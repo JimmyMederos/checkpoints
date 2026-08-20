@@ -1,0 +1,13 @@
+# checkpoint-recover — independent recovery executable. Lane-owned
+# directory; workspace membership is conductor-owned. Gate 1 evidence:
+# "recovery reconstructs JS stores independently" (GOVERNING-DIRECTION).
+[package]
+name = "checkpoint-recover"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+checkpoint-format = { path = "../checkpoint-format" }
+checkpoint-fs = { path = "../checkpoint-fs" }
+sha2.workspace = true
