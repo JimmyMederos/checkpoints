@@ -2,9 +2,9 @@
 //!
 //! Byte-exact port of the frozen JS engine (`packages/checkpoint-engine`,
 //! tree `9005218a7c0f6a4964bfa07389c97477eaab1f42`) per
-//! `rust-campaign/INTERFACES.md`. Lane D owns this crate. Zero-dependency
-//! discipline: the only crate dependency is `sha2`, per the campaign
-//! dependency policy.
+//! `rust-campaign/INTERFACES.md`. Lane D owns this crate. Dependencies per
+//! the governing policy (`rust-campaign/DEPENDENCY_POLICY.md`): currently
+//! only `sha2`; canonical serialization is never delegated.
 //!
 //! # Decisions this crate pins down
 //!

@@ -3,7 +3,6 @@ name = "checkpoint-format"
 description = "Canonical JSON, SHA-256 ids, strict schemas, refusal codes — byte-exact port of the frozen JS engine"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
 publish.workspace = true
 
 [dependencies]
