@@ -1,0 +1,467 @@
+//! Reconstruction: writing the recovered store into a NEW, witnessed-empty
+//! destination — never back into the source.
+//!
+//! What a safe reconstruction contains, by member class:
+//!
+//! - **records**: every record whose content re-derived both its hashes
+//!   (`authentic`), re-filed under its VERIFIED id (a misfiled record is
+//!   re-addressed to the id its bytes prove — that is not minting, it is
+//!   re-shelving a verified book). Damaged/unreadable records are excluded
+//!   and named.
+//! - **blobs**: every blob whose bytes hash to the address they sat at,
+//!   verbatim; misplaced content (bad filename/shard) is re-filed under the
+//!   hash its bytes actually produce — content-addressing means the name
+//!   was never the authority, the hash is. Corrupt bytes are NEVER copied
+//!   (the never-serve-corrupt law, `cas.mjs:134-142`).
+//! - **heads / current-head**: verbatim when they parse (heads carry no
+//!   identity hash; V10 accepts name/filename drift).
+//! - **store.json**: verbatim when its integrity hash verifies. A tampered
+//!   config is excluded, NEVER re-stamped — re-stamping would mint a new
+//!   claim, and minting is a writer act recovery does not have. The report
+//!   says the destination needs re-bootstrap.
+//! - **journal**: the intact rows, verbatim, with a tolerated torn tail
+//!   dropped (exactly the heal-on-next-append of `journal.mjs:118-120`). A
+//!   torn INTERIOR means the file was rewritten — the journal is excluded
+//!   wholesale and the reason named.
+//! - **never copied**: `tmp/` orphans, `quarantine/`, `lock.json`,
+//!   `restore/`, `gc/`, unknown members — transient or evidence, not store
+//!   content.
+//!
+//! Destination discipline (FS-THREAT-MODEL §4.3, mirrored from the
+//! reconcile materializer's scratch authority): the destination must be
+//! freshly created by this call or witnessed empty by enumeration under a
+//! rooted handle; the root identity is revalidated before the first write;
+//! every write is a durable stage→fsync→rename→dir-fsync publication
+//! (`durable.mjs:68-91` via checkpoint-fs `RootedDir::durable_write`).
+
+use std::path::Path;
+
+use checkpoint_format::error::refusal;
+use checkpoint_format::{sha256_hex, CheckpointError, JsonObject, JsonValue};
+use checkpoint_fs::backend::DirHandle;
+use checkpoint_fs::{ByteBudget, HandleIdentity, PublishOptions, RootedDir};
+
+use crate::journal::scan_journal_with;
+use crate::scan::{StoreScan, CAS_OBJECT_BUDGET};
+use crate::verdict::State;
+
+/// One planned copy: source-relative read path → destination-relative write
+/// path, with the role budget for the re-read and the identity the bytes
+/// must still prove at copy time.
+#[derive(Debug, Clone)]
+pub struct PlanEntry {
+    pub kind: &'static str,
+    pub source_rel: String,
+    pub dest_rel: String,
+    pub budget: ByteBudget,
+    /// For records/blobs: the sha256 the CONTENT must still prove (record
+    /// verification is stronger — it re-checks both hashes — but the id IS
+    /// the content address only for blobs; records re-verify fully).
+    pub expect_blob_hash: Option<String>,
+}
+
+/// One exclusion from the reconstruction, with the reason.
+#[derive(Debug, Clone)]
+pub struct Exclusion {
+    pub kind: &'static str,
+    pub id: String,
+    pub reason: String,
+}
+
+/// The reconstruction plan: pure data derived from the scan.
+#[derive(Debug, Default)]
+pub struct ReconstructionPlan {
+    pub entries: Vec<PlanEntry>,
+    pub excluded: Vec<Exclusion>,
+    /// Journal republication state: include intact rows / exclude with
+    /// reason / absent.
+    pub journal: JournalPlan,
+    pub config_included: bool,
+    pub current_head_included: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum JournalPlan {
+    #[default]
+    Absent,
+    /// Re-publish the intact rows (a tolerated torn tail is dropped).
+    IntactRows,
+    /// Torn interior or unreadable: excluded, reason named.
+    Excluded(String),
+}
+
+/// Derive the reconstruction plan from a scan. Pure: no I/O, no clock.
+pub fn plan_reconstruction(scan: &StoreScan) -> ReconstructionPlan {
+    let mut plan = ReconstructionPlan::default();
+
+    // store.json: authentic bytes only, verbatim.
+    if scan.config == State::Authentic {
+        plan.config_included = true;
+        plan.entries.push(PlanEntry {
+            kind: "config",
+            source_rel: "store.json".to_string(),
+            dest_rel: "store.json".to_string(),
+            budget: ByteBudget::STORE_CONFIG,
+            expect_blob_hash: None,
+        });
+    } else if scan.config != State::Absent {
+        plan.excluded.push(Exclusion {
+            kind: "config",
+            id: "store.json".to_string(),
+            reason: exclusion_reason(&scan.config),
+        });
+    }
+
+    // current-head.json: verbatim when intact.
+    if scan.current_head == State::Intact {
+        plan.current_head_included = true;
+        plan.entries.push(PlanEntry {
+            kind: "current-head",
+            source_rel: "current-head.json".to_string(),
+            dest_rel: "current-head.json".to_string(),
+            budget: ByteBudget::CURRENT_HEAD,
+            expect_blob_hash: None,
+        });
+    } else if scan.current_head != State::Absent {
+        plan.excluded.push(Exclusion {
+            kind: "current-head",
+            id: "current-head.json".to_string(),
+            reason: exclusion_reason(&scan.current_head),
+        });
+    }
+
+    // Heads: verbatim when intact. A dangling head (checkpoint_id absent
+    // from the records) is a REAL state (`VALID-V1-STORE.md`: a missing
+    // head is a real state) and is carried faithfully.
+    for head in &scan.heads {
+        if head.state == State::Intact {
+            plan.entries.push(PlanEntry {
+                kind: "head",
+                source_rel: format!("heads/{}", head.file),
+                dest_rel: format!("heads/{}", head.file),
+                budget: ByteBudget::HEAD,
+                expect_blob_hash: None,
+            });
+        } else {
+            plan.excluded.push(Exclusion {
+                kind: "head",
+                id: head.file.clone(),
+                reason: exclusion_reason(&head.state),
+            });
+        }
+    }
+
+    // Records: authentic only, re-filed under the VERIFIED id.
+    for record in &scan.records {
+        if record.state == State::Authentic {
+            let id = record
+                .verified_id
+                .clone()
+                .expect("authentic records carry their verified id");
+            plan.entries.push(PlanEntry {
+                kind: "record",
+                source_rel: record.rel_path.clone(),
+                dest_rel: format!("records/{}/{}.json", &id[..2], id),
+                budget: ByteBudget::RECORD,
+                expect_blob_hash: None,
+            });
+        } else {
+            plan.excluded.push(Exclusion {
+                kind: "record",
+                id: record.filed_id.clone(),
+                reason: exclusion_reason(&record.state),
+            });
+        }
+    }
+
+    // Blobs: authentic bytes only, filed under the address the BYTES prove
+    // (for well-formed names that is the filed address; for misplaced
+    // content it is the actual hash).
+    for blob in &scan.blobs {
+        if blob.state == State::Authentic {
+            let address = blob
+                .filed_hash
+                .clone()
+                .or_else(|| blob.actual_hash.clone())
+                .expect("an authentic blob carries a hash");
+            plan.entries.push(PlanEntry {
+                kind: "blob",
+                source_rel: blob.rel_path.clone(),
+                dest_rel: format!("objects/{}/{}", &address[..2], address),
+                budget: CAS_OBJECT_BUDGET,
+                expect_blob_hash: Some(address),
+            });
+        } else {
+            plan.excluded.push(Exclusion {
+                kind: "blob",
+                id: blob
+                    .filed_hash
+                    .clone()
+                    .unwrap_or_else(|| blob.rel_path.clone()),
+                reason: exclusion_reason(&blob.state),
+            });
+        }
+    }
+
+    // Journal: intact rows only.
+    plan.journal = match &scan.journal.state {
+        State::Absent => JournalPlan::Absent,
+        State::Intact => JournalPlan::IntactRows,
+        state => JournalPlan::Excluded(exclusion_reason(state)),
+    };
+
+    plan
+}
+
+fn exclusion_reason(state: &State) -> String {
+    match state {
+        State::Damaged { code, detail } => format!("{code}: {detail}"),
+        State::Unreadable { code, detail } => format!("{code}: {detail}"),
+        other => other.label().to_string(),
+    }
+}
+
+/// Authority to reconstruct into one witnessed-empty destination directory.
+///
+/// Constructed only by [`Self::acquire`]; the field is private so no caller
+/// can forge authority over a directory whose emptiness was not witnessed.
+/// Mirrors `ScratchMaterializeAuthority`'s acquisition law
+/// (FS-THREAT-MODEL §4.3) without importing it — independence is the point
+/// of this crate.
+pub struct ReconstructAuthority<D: DirHandle> {
+    root: RootedDir<D>,
+}
+
+impl<D: DirHandle> ReconstructAuthority<D> {
+    /// Acquire the destination: if `path` does not exist it is created
+    /// (exclusive creation is the emptiness witness); if it exists it must
+    /// be a directory that enumerates EMPTY, or the acquisition refuses
+    /// `recover/dest-not-empty`. A destination that already contains store
+    /// members is non-empty and refused by the same check. Emptiness is
+    /// witnessed through a rooted handle on the PARENT, enumerating the
+    /// destination by name — never by re-resolving a path string.
+    pub fn acquire(path: &Path) -> Result<Self, CheckpointError> {
+        let display = path.display().to_string();
+        let name = path.file_name().ok_or_else(|| {
+            refusal(
+                "recover/dest-unnamed",
+                format!("destination {display} has no final component"),
+                JsonObject::from([("dest", JsonValue::from(display.clone()))]),
+            )
+        })?;
+        let parent_path = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .to_path_buf();
+        if !path.exists() {
+            std::fs::create_dir(path).map_err(|e| {
+                CheckpointError::io(
+                    e,
+                    format!("cannot create the destination {display}"),
+                    JsonObject::new(),
+                )
+            })?;
+        }
+        let parent: RootedDir<D> = RootedDir::open(&parent_path)?;
+        let name_str = name.to_string_lossy().into_owned();
+        match parent.read_dir(&name_str)? {
+            Some(entries) if entries.is_empty() => {}
+            Some(entries) => {
+                let sample: Vec<JsonValue> = entries
+                    .iter()
+                    .take(5)
+                    .map(|e| JsonValue::Str(e.name.to_string_lossy().into_owned()))
+                    .collect();
+                return Err(refusal(
+                    "recover/dest-not-empty",
+                    format!(
+                        "destination {display} is not empty; reconstruction writes only into a freshly created or witnessed-empty directory"
+                    ),
+                    JsonObject::from([
+                        ("dest", JsonValue::from(display)),
+                        ("holds", JsonValue::Array(sample)),
+                        ("held_count", JsonValue::Int(entries.len() as i64)),
+                    ]),
+                ));
+            }
+            None => {
+                return Err(refusal(
+                    "recover/dest-vanished",
+                    format!("destination {display} vanished between creation and enumeration"),
+                    JsonObject::from([("dest", JsonValue::from(display))]),
+                ));
+            }
+        }
+        drop(parent);
+        let root = RootedDir::open(path)?;
+        Ok(ReconstructAuthority { root })
+    }
+
+    /// The witnessed identity of the destination root (audit hook).
+    pub fn identity(&self) -> HandleIdentity {
+        self.root.identity()
+    }
+}
+
+/// The reconstruction receipt: what was written, what was excluded, and
+/// whether anything the scan could not account for changed under us.
+#[derive(Debug, Default)]
+pub struct ReconstructionReceipt {
+    pub written: Vec<(String, u64)>,
+    pub excluded: Vec<Exclusion>,
+    /// Sources that changed or vanished between scan and copy — the scan's
+    /// witness no longer holds for them, so they were skipped rather than
+    /// trusted.
+    pub changed_since_scan: Vec<String>,
+    /// The journal rows re-published (0 when the journal was absent or
+    /// excluded).
+    pub journal_rows: u64,
+    /// A tolerated torn tail was dropped during republication.
+    pub journal_torn_tail_dropped: bool,
+}
+
+/// Execute the plan: re-read every source member through the rooted source
+/// handle, RE-VERIFY it at copy time (the scan's witness is revalidated
+/// before effects — a member that changed since the scan is skipped, never
+/// trusted), and publish it into the destination with durable store
+/// discipline.
+pub fn execute_reconstruction<S: DirHandle, T: DirHandle>(
+    plan: &ReconstructionPlan,
+    source: &RootedDir<S>,
+    authority: &ReconstructAuthority<T>,
+) -> Result<ReconstructionReceipt, CheckpointError> {
+    // Revalidate the destination witness before the first effect (§4.3).
+    authority.root.revalidate()?;
+
+    let mut receipt = ReconstructionReceipt {
+        excluded: plan.excluded.clone(),
+        ..ReconstructionReceipt::default()
+    };
+
+    for entry in &plan.entries {
+        let bytes = match source.read_file_bounded(&entry.source_rel, entry.budget) {
+            Ok(Some(bytes)) => bytes,
+            // Vanished or unreadable since the scan: skip, name it.
+            Ok(None) => {
+                receipt.changed_since_scan.push(entry.source_rel.clone());
+                continue;
+            }
+            Err(_) => {
+                receipt.changed_since_scan.push(entry.source_rel.clone());
+                continue;
+            }
+        };
+        // Copy-time re-verification. Blobs re-hash to their address;
+        // records re-verify both hashes through the format primitives
+        // (re-deriving identity from the bytes just read, not from the
+        // scan's memory).
+        if let Some(expect) = &entry.expect_blob_hash {
+            if sha256_hex(&bytes) != *expect {
+                receipt.changed_since_scan.push(entry.source_rel.clone());
+                continue;
+            }
+        }
+        if entry.kind == "record" {
+            let still_authentic = checkpoint_format::parse_json_bytes(&bytes)
+                .and_then(|value| {
+                    checkpoint_format::records::assert_supported_schema(&value)?;
+                    let object = value.as_object().cloned().ok_or_else(|| {
+                        refusal(
+                            "record/unknown-schema-major",
+                            "checkpoint record is not a JSON object",
+                            JsonObject::new(),
+                        )
+                    })?;
+                    checkpoint_format::records::verify_record(&object)?;
+                    Ok(object)
+                })
+                .ok()
+                .and_then(|object| {
+                    object
+                        .get("id")
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_string)
+                })
+                .map(|id| entry.dest_rel == format!("records/{}/{}.json", &id[..2], id))
+                .unwrap_or(false);
+            if !still_authentic {
+                receipt.changed_since_scan.push(entry.source_rel.clone());
+                continue;
+            }
+        }
+        let outcome =
+            authority
+                .root
+                .durable_write(&entry.dest_rel, &bytes, PublishOptions::DURABLE)?;
+        let _ = outcome;
+        receipt
+            .written
+            .push((entry.dest_rel.clone(), bytes.len() as u64));
+    }
+
+    // The journal is re-scanned at copy time with its raw lines kept, so
+    // the republication carries verbatim bytes and the torn-tail law is
+    // applied to the CURRENT file, not the scan's memory of it.
+    match &plan.journal {
+        JournalPlan::Absent | JournalPlan::Excluded(_) => {}
+        JournalPlan::IntactRows => {
+            let scan = scan_journal_with(source, true);
+            if scan.state == State::Intact {
+                let mut out = Vec::new();
+                for line in &scan.intact_lines {
+                    out.extend_from_slice(line);
+                    out.push(b'\n');
+                }
+                if !out.is_empty() {
+                    authority
+                        .root
+                        .durable_write("journal.jsonl", &out, PublishOptions::DURABLE)?;
+                    receipt
+                        .written
+                        .push(("journal.jsonl".to_string(), out.len() as u64));
+                }
+                receipt.journal_rows = scan.rows.len() as u64;
+                receipt.journal_torn_tail_dropped = scan.torn_tail.is_some();
+            } else {
+                // Changed for the worse since the scan: skip, name it.
+                receipt.changed_since_scan.push("journal.jsonl".to_string());
+            }
+        }
+    }
+
+    Ok(receipt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exclusion_reason_names_code_and_detail() {
+        let reason = exclusion_reason(&State::Damaged {
+            code: "cas/corrupt-object".to_string(),
+            detail: "bytes hash elsewhere".to_string(),
+        });
+        assert_eq!(reason, "cas/corrupt-object: bytes hash elsewhere");
+        assert_eq!(exclusion_reason(&State::Absent), "absent");
+    }
+
+    #[test]
+    fn authority_refuses_a_non_empty_destination() {
+        // Full authority behavior is covered by the integration tests; the
+        // refusal itself is pure enough to check here.
+        let dir =
+            std::env::temp_dir().join(format!("recover-test-nonempty-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("something"), b"x").unwrap();
+        let result =
+            ReconstructAuthority::<checkpoint_fs::backend::std_impl::StdDir>::acquire(&dir);
+        std::fs::remove_dir_all(&dir).ok();
+        let err = match result {
+            Ok(_) => panic!("non-empty destination was accepted"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, "recover/dest-not-empty");
+    }
+}
