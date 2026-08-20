@@ -1,0 +1,156 @@
+//! std-only containment backend for Linux: handle-relative operations via
+//! `/proc/self/fd/<fd>/<name>`.
+//!
+//! Why this works and where it is honest:
+//!
+//! - Opening `/proc/self/fd/N/name` is the kernel's own handle-relative
+//!   resolution: the procfs magic link for `N` resolves to the DIRECTORY the
+//!   descriptor pins, so a renamed ancestor after root-open cannot redirect
+//!   the lookup (R1) — the descriptor, not the path string, is the authority.
+//! - `O_NOFOLLOW` applies to the terminal component of each open; because we
+//!   open exactly one component per syscall, every component gets no-follow
+//!   semantics (C3) without any emulation loop.
+//! - `O_DIRECTORY` type-checks directories at open time; regular-file reads
+//!   are re-checked by `fstat` on the returned handle (C4).
+//! - Every syscall path is short (`/proc/self/fd/N/<one component>`), so
+//!   total relative-path length is not bounded by PATH_MAX the way an
+//!   absolute-path walk is.
+//!
+//! Limits (stated per the unsafe honesty rule U1–U3): this backend uses NO
+//! unsafe and NO libc; the open-flag constants below are the Linux stable
+//! ABI values written out by hand. It depends on `/proc/self/fd` being
+//! mounted, which is universal on real Linux but can be absent in exotic
+//! sandboxes — that failure is loud (the root open fails), never silent.
+//! On non-Linux Unix there is no std-only openat; that is a cap-std/rustix
+//! job and the spike report says so.
+
+use std::ffi::{OsStr, OsString};
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
+
+use super::{DirEntryInfo, DirHandle, EntryKind, EntryMeta, HandleIdentity};
+
+/// Linux stable-ABI open flags (octal, as in `fcntl.h`). Written out so the
+/// backend needs no libc. Getting these wrong is SILENT containment loss:
+/// a draft of this file had O_NOFOLLOW = 0o100000 (actually O_LARGEFILE) and
+/// the intermediate-symlink escape test caught it. The values are verified
+/// behaviorally by the torture suite and textually against the kernel UAPI
+/// header in `tests/torture.rs`.
+const O_DIRECTORY: i32 = 0o200000;
+const O_NOFOLLOW: i32 = 0o400000;
+const O_NONBLOCK: i32 = 0o4000;
+
+/// A directory handle pinned by an open descriptor.
+pub struct StdDir {
+    file: File,
+}
+
+impl StdDir {
+    /// `/proc/self/fd/<fd>` — this directory, addressable as a path.
+    fn self_path(&self) -> PathBuf {
+        PathBuf::from(format!("/proc/self/fd/{}", self.file.as_raw_fd()))
+    }
+
+    /// `/proc/self/fd/<fd>/<name>` — one component relative to this handle.
+    fn child_path(&self, name: &OsStr) -> PathBuf {
+        let mut p: OsString = self.self_path().into_os_string();
+        p.push("/");
+        p.push(name);
+        PathBuf::from(p)
+    }
+
+    fn open_child(&self, name: &OsStr, custom_flags: i32) -> io::Result<File> {
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(custom_flags)
+            .open(self.child_path(name))
+    }
+}
+
+impl DirHandle for StdDir {
+    fn open_root(path: &Path) -> io::Result<Self> {
+        // Authority acquisition: the one absolute-path resolution in the
+        // crate. Follows a symlinked root path exactly as the JS
+        // `path.resolve` + open would; everything after this is
+        // handle-relative.
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(O_DIRECTORY)
+            .open(path)?;
+        Ok(StdDir { file })
+    }
+
+    fn open_subdir(&self, name: &OsStr) -> io::Result<Self> {
+        let file = self.open_child(name, O_DIRECTORY | O_NOFOLLOW)?;
+        Ok(StdDir { file })
+    }
+
+    fn open_file(&self, name: &OsStr) -> io::Result<File> {
+        // O_NONBLOCK so a FIFO presented where a regular file is expected
+        // cannot hang the open; the type check happens on the handle right
+        // after (C4).
+        self.open_child(name, O_NOFOLLOW | O_NONBLOCK)
+    }
+
+    fn symlink_metadata(&self, name: &OsStr) -> io::Result<EntryMeta> {
+        let md = std::fs::symlink_metadata(self.child_path(name))?;
+        Ok(EntryMeta {
+            kind: EntryKind::from(md.file_type()),
+            len: md.len(),
+        })
+    }
+
+    fn entries(&self) -> io::Result<Vec<DirEntryInfo>> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(self.self_path())? {
+            let entry = entry?;
+            let kind = match entry.file_type() {
+                Ok(ft) => EntryKind::from(ft),
+                Err(_) => EntryKind::Unknown,
+            };
+            out.push(DirEntryInfo {
+                name: entry.file_name(),
+                kind,
+            });
+        }
+        Ok(out)
+    }
+
+    fn create_dir(&self, name: &OsStr) -> io::Result<()> {
+        std::fs::create_dir(self.child_path(name))
+    }
+
+    fn create_staging(&self, name: &OsStr) -> io::Result<File> {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(O_NOFOLLOW)
+            .open(self.child_path(name))
+    }
+
+    fn rename(&self, from: &OsStr, dest_dir: &Self, to: &OsStr) -> io::Result<()> {
+        std::fs::rename(self.child_path(from), dest_dir.child_path(to))
+    }
+
+    fn remove_file(&self, name: &OsStr) -> io::Result<()> {
+        std::fs::remove_file(self.child_path(name))
+    }
+
+    fn sync_dir(&self) -> io::Result<bool> {
+        // fsync on a directory handle is a real POSIX guarantee (R5).
+        self.file.sync_all()?;
+        Ok(true)
+    }
+
+    fn identity(&self) -> io::Result<HandleIdentity> {
+        let md = self.file.metadata()?;
+        Ok(HandleIdentity {
+            device: md.dev(),
+            inode: md.ino(),
+        })
+    }
+}
