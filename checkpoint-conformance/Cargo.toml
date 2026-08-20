@@ -1,0 +1,13 @@
+[package]
+name = "checkpoint-conformance"
+description = "JS-generated golden stores and cross-checks that Rust answers match the frozen engine exactly"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+checkpoint-format = { path = "../crates/checkpoint-format" }
+checkpoint-cas = { path = "../crates/checkpoint-cas" }
+checkpoint-history = { path = "../crates/checkpoint-history" }
+checkpoint-integrity = { path = "../crates/checkpoint-integrity" }

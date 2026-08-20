@@ -1,0 +1,12 @@
+[package]
+name = "checkpoint-integrity"
+description = "Three-state verify/prove over a checkpoint store — read-only"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+checkpoint-format = { path = "../checkpoint-format" }
+checkpoint-cas = { path = "../checkpoint-cas" }
+checkpoint-history = { path = "../checkpoint-history" }

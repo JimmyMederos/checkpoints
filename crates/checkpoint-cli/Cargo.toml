@@ -1,0 +1,17 @@
+[package]
+name = "checkpoint-cli"
+description = "Read-only CLI over the checkpoint nucleus; stable machine JSON output"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "checkpoint-rs"
+path = "src/main.rs"
+
+[dependencies]
+checkpoint-format = { path = "../checkpoint-format" }
+checkpoint-cas = { path = "../checkpoint-cas" }
+checkpoint-history = { path = "../checkpoint-history" }
+checkpoint-integrity = { path = "../checkpoint-integrity" }

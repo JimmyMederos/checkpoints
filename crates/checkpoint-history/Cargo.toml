@@ -1,0 +1,11 @@
+[package]
+name = "checkpoint-history"
+description = "Records, heads, journal, graph traversal, reachability, fork points — read-only"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+checkpoint-format = { path = "../checkpoint-format" }
+checkpoint-cas = { path = "../checkpoint-cas" }
