@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use checkpoint_format::canonical::{canonicalize, sha256_hex};
+use checkpoint_format::canonical::{canonicalize, sha256_hex, stringify_json};
 use checkpoint_format::heads::{encode_uri_component, head_filename};
 use checkpoint_format::parse::{js_number_to_string, parse_json};
 use checkpoint_format::value::{JsonObject, JsonValue};
@@ -47,6 +47,13 @@ impl Case {
         Case {
             name: name.to_string(),
             kind: "numstr",
+            input: input.to_string(),
+        }
+    }
+    fn stringify(name: &str, input: &str) -> Self {
+        Case {
+            name: name.to_string(),
+            kind: "stringify",
             input: input.to_string(),
         }
     }
@@ -164,6 +171,23 @@ fn battery() -> Vec<Case> {
         Case::numstr("numstr-bound-just-under-1e21", "999999999999999900000"),
         Case::numstr("numstr-bound-1e-6", "0.000001"),
         Case::numstr("numstr-bound-under-1e-6", "0.0000001"),
+        // --- JSON.stringify: insertion order preserved, NOT canonical ---
+        Case::stringify("stringify-unsorted", r#"{"b":1,"a":2}"#),
+        Case::stringify(
+            "stringify-nested-unsorted",
+            r#"{"z":{"b":[1,{"y":null,"x":true}],"a":{}},"a":[]}"#,
+        ),
+        Case::stringify(
+            "stringify-unicode-unsorted",
+            "{\"中\":1,\"é\":2,\"a\":3,\"😀\":4}",
+        ),
+        Case::stringify(
+            "stringify-escapes",
+            r#"{"q":"a\"b\\c\u0001\u001f","ls":"x\u2028y"}"#,
+        ),
+        Case::stringify("stringify-array", r#"[[3,{"k":"v"}],null,true,-7]"#),
+        Case::stringify("stringify-empty", "{}"),
+        Case::stringify("stringify-scalar-string", "\"plain\""),
     ];
     // A record-shaped document, hashed end-to-end.
     cases.push(Case::canonical(
@@ -299,6 +323,12 @@ fn byte_exact_against_frozen_js_engine() {
                     js_number_to_string(parsed) == result.get("out").unwrap().as_str().unwrap()
                 }
             }
+            "stringify" => {
+                status == "ok" && {
+                    let value = parse_json(&case.input).unwrap();
+                    stringify_json(&value).unwrap() == result.get("out").unwrap().as_str().unwrap()
+                }
+            }
             other => panic!("unknown case kind {other}"),
         };
         if !check {
@@ -307,6 +337,7 @@ fn byte_exact_against_frozen_js_engine() {
                 "encode_uri" => encode_uri_component(&case.input),
                 "head_name" => format!("{:?}", head_filename(&case.input)),
                 "numstr" => js_number_to_string(case.input.parse().unwrap()),
+                "stringify" => stringify_json(&parse_json(&case.input).unwrap()).unwrap(),
                 _ => unreachable!(),
             };
             failures.push(format!(

@@ -1,0 +1,215 @@
+//! Node errno spellings for raw OS errors.
+//!
+//! The JS engine propagates raw OS errors whose `.code` is Node's errno
+//! spelling (`"ENOENT"`, `"EACCES"`, `"EIO"`, …), and cannot-tell surfaces
+//! carry that spelling in `detail.code` — the INTERFACES.md cannot-tell list
+//! (`EPERM EACCES EBUSY EMFILE ENFILE EAGAIN EIO ETIMEDOUT EISDIR UNKNOWN`)
+//! is the law, and Rust `ErrorKind` debug names (`"PermissionDenied"`) are
+//! the WRONG bytes. This module is the one mapping, owned here so no lane
+//! grows a second table.
+//!
+//! Mapping strategy: `raw_os_error()` (the authoritative errno number on
+//! Linux) first, `ErrorKind` as the fallback for errors constructed without
+//! an OS source. Anything unrecognized spells `"UNKNOWN"` — which is itself
+//! in the cannot-tell vocabulary, so uncertainty degrades honestly.
+
+use std::io::ErrorKind;
+
+/// The Node errno spelling for `err`: `"ENOENT"`, `"EACCES"`, `"EIO"`, …,
+/// `"UNKNOWN"` when nothing matches.
+pub fn os_code(err: &std::io::Error) -> String {
+    errno_spelling(err).to_string()
+}
+
+/// The static spelling table, so [`crate::CheckpointError::io`] can use the
+/// spelling as its `&'static str` code.
+pub(crate) fn errno_spelling(err: &std::io::Error) -> &'static str {
+    if let Some(errno) = err.raw_os_error() {
+        // Linux errno numbers.
+        return match errno {
+            1 => "EPERM",
+            2 => "ENOENT",
+            4 => "EINTR",
+            5 => "EIO",
+            6 => "ENXIO",
+            7 => "E2BIG",
+            9 => "EBADF",
+            11 => "EAGAIN",
+            12 => "ENOMEM",
+            13 => "EACCES",
+            14 => "EFAULT",
+            16 => "EBUSY",
+            17 => "EEXIST",
+            18 => "EXDEV",
+            19 => "ENODEV",
+            20 => "ENOTDIR",
+            21 => "EISDIR",
+            22 => "EINVAL",
+            23 => "ENFILE",
+            24 => "EMFILE",
+            26 => "ETXTBSY",
+            27 => "EFBIG",
+            28 => "ENOSPC",
+            29 => "ESPIPE",
+            30 => "EROFS",
+            31 => "EMLINK",
+            32 => "EPIPE",
+            34 => "ERANGE",
+            35 => "EDEADLK",
+            36 => "ENAMETOOLONG",
+            39 => "ENOTEMPTY",
+            40 => "ELOOP",
+            98 => "EADDRINUSE",
+            99 => "EADDRNOTAVAIL",
+            100 => "ENETDOWN",
+            101 => "ENETUNREACH",
+            103 => "ECONNABORTED",
+            104 => "ECONNRESET",
+            107 => "ENOTCONN",
+            110 => "ETIMEDOUT",
+            111 => "ECONNREFUSED",
+            113 => "EHOSTUNREACH",
+            115 => "EINPROGRESS",
+            116 => "ESTALE",
+            122 => "EDQUOT",
+            _ => "UNKNOWN",
+        };
+    }
+    // No OS source (a hand-constructed io::Error): fall back to the kind.
+    // Only STABLE ErrorKind variants are matched here; the newer ones
+    // (IsADirectory, ReadOnlyFilesystem, StorageFull, …) are unstable on
+    // this toolchain — and on Linux those kinds only ever arise WITH an OS
+    // source, so real errors reach them through the errno table above.
+    #[allow(unreachable_patterns)]
+    match err.kind() {
+        ErrorKind::NotFound => "ENOENT",
+        ErrorKind::PermissionDenied => "EACCES",
+        ErrorKind::ConnectionRefused => "ECONNREFUSED",
+        ErrorKind::ConnectionReset => "ECONNRESET",
+        ErrorKind::ConnectionAborted => "ECONNABORTED",
+        ErrorKind::NotConnected => "ENOTCONN",
+        ErrorKind::AddrInUse => "EADDRINUSE",
+        ErrorKind::AddrNotAvailable => "EADDRNOTAVAIL",
+        ErrorKind::BrokenPipe => "EPIPE",
+        ErrorKind::AlreadyExists => "EEXIST",
+        ErrorKind::WouldBlock => "EAGAIN",
+        ErrorKind::InvalidInput | ErrorKind::InvalidData => "EINVAL",
+        ErrorKind::TimedOut => "ETIMEDOUT",
+        ErrorKind::Interrupted => "EINTR",
+        ErrorKind::OutOfMemory => "ENOMEM",
+        // WriteZero, UnexpectedEof, Unsupported, HostUnreachable,
+        // NetworkUnreachable, NetworkDown, and anything Rust adds later: no
+        // honest errno spelling exists here, and UNKNOWN is in the
+        // cannot-tell vocabulary by design.
+        _ => "UNKNOWN",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    fn tempdir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "checkpoint-format-oscode-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn enoent_from_a_real_missing_file() {
+        let err = fs::read(tempdir("enoent").join("missing")).unwrap_err();
+        assert_eq!(os_code(&err), "ENOENT");
+    }
+
+    #[test]
+    fn eisdir_from_writing_over_a_directory() {
+        let dir = tempdir("eisdir");
+        let err = fs::write(&dir, b"x").unwrap_err();
+        assert_eq!(os_code(&err), "EISDIR");
+    }
+
+    #[test]
+    fn enotdir_from_a_file_used_as_a_directory() {
+        let dir = tempdir("enotdir");
+        let file = dir.join("afile");
+        fs::write(&file, b"x").unwrap();
+        let err = fs::read(file.join("child")).unwrap_err();
+        assert_eq!(os_code(&err), "ENOTDIR");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn eacces_from_a_permission_denied_file() {
+        let dir = tempdir("eacces");
+        let file = dir.join("locked");
+        fs::write(&file, b"x").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+        match fs::read(&file) {
+            Err(err) => assert_eq!(os_code(&err), "EACCES"),
+            Ok(_) => {
+                // Root ignores mode bits: the EACCES path cannot be
+                // exercised in this environment.
+                eprintln!(
+                    "WARNING: EACCES test skipped — running with privileges that bypass file modes"
+                );
+            }
+        }
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
+    fn eexist_and_enotempty() {
+        let dir = tempdir("eexist");
+        let file = dir.join("x");
+        fs::write(&file, b"x").unwrap();
+        let err = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&file)
+            .unwrap_err();
+        assert_eq!(os_code(&err), "EEXIST");
+        let err = fs::remove_dir(&dir).unwrap_err();
+        assert_eq!(os_code(&err), "ENOTEMPTY");
+    }
+
+    #[test]
+    fn kind_fallback_without_os_source() {
+        let err = std::io::Error::new(ErrorKind::NotFound, "synthetic");
+        assert_eq!(os_code(&err), "ENOENT");
+        let err = std::io::Error::new(ErrorKind::PermissionDenied, "synthetic");
+        assert_eq!(os_code(&err), "EACCES");
+        let err = std::io::Error::new(ErrorKind::TimedOut, "synthetic");
+        assert_eq!(os_code(&err), "ETIMEDOUT");
+        let err = std::io::Error::new(ErrorKind::WriteZero, "synthetic");
+        assert_eq!(os_code(&err), "UNKNOWN");
+    }
+
+    #[test]
+    fn cannot_tell_vocabulary_is_covered() {
+        // INTERFACES.md: EPERM EACCES EBUSY EMFILE ENFILE EAGAIN EIO
+        // ETIMEDOUT EISDIR UNKNOWN — every one reachable through the table.
+        for (errno, spelling) in [
+            (1, "EPERM"),
+            (13, "EACCES"),
+            (16, "EBUSY"),
+            (24, "EMFILE"),
+            (23, "ENFILE"),
+            (11, "EAGAIN"),
+            (5, "EIO"),
+            (110, "ETIMEDOUT"),
+            (21, "EISDIR"),
+        ] {
+            let err = std::io::Error::from_raw_os_error(errno);
+            assert_eq!(os_code(&err), spelling, "errno {errno}");
+        }
+        let err = std::io::Error::from_raw_os_error(4999);
+        assert_eq!(os_code(&err), "UNKNOWN");
+    }
+}

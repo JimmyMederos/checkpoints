@@ -58,6 +58,10 @@ const results = battery.map((c) => {
   if (c.kind === "numstr") {
     return { name: c.name, status: "ok", out: String(JSON.parse(c.input)) };
   }
+  if (c.kind === "stringify") {
+    // JSON.stringify preserves JSON.parse's key (insertion) order.
+    return { name: c.name, status: "ok", out: JSON.stringify(JSON.parse(c.input)) };
+  }
   throw new Error(`unknown case kind: ${c.kind}`);
 });
 

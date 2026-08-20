@@ -9,7 +9,7 @@
 
 use std::fmt;
 
-use crate::value::JsonObject;
+use crate::value::{JsonObject, JsonValue};
 
 /// The error class, mirroring the four `CheckpointError` subclasses in
 /// `errors.mjs`.
@@ -26,16 +26,25 @@ pub enum ErrorKind {
     /// The per-project single-writer lock is held elsewhere
     /// (`CheckpointLockError`).
     Lock,
+    /// A raw OS error propagated from a syscall — the honest typed model of
+    /// "the JS threw a raw `Error` with an errno `.code` here". The Node
+    /// errno spelling lives in `detail["code"]` (injected by
+    /// [`CheckpointError::io`]); the cannot-tell vocabulary in
+    /// INTERFACES.md matches on that spelling.
+    Io,
 }
 
 impl ErrorKind {
-    /// The JS class name this kind corresponds to.
+    /// The JS class name this kind corresponds to. `Io` corresponds to no
+    /// checkpoint class: the JS propagates a raw `Error`, so this is
+    /// `"Error"`.
     pub fn js_class_name(self) -> &'static str {
         match self {
             ErrorKind::Refusal => "CheckpointRefusal",
             ErrorKind::Integrity => "CheckpointIntegrityError",
             ErrorKind::Key => "CheckpointKeyError",
             ErrorKind::Lock => "CheckpointLockError",
+            ErrorKind::Io => "Error",
         }
     }
 }
@@ -112,6 +121,21 @@ pub fn lock_error(
     CheckpointError::new(ErrorKind::Lock, code, message, detail)
 }
 
+impl CheckpointError {
+    /// Wrap a raw OS error — the typed model of "the JS threw a raw `Error`
+    /// here". The Node errno spelling (`ENOENT`, `EACCES`, `EIO`, …)
+    /// becomes BOTH `code` and `detail["code"]` — that is exactly where JS
+    /// callers and the cannot-tell vocabulary (INTERFACES.md) read it. An
+    /// explicitly provided `code` key in `detail` is NOT overwritten.
+    pub fn io(err: std::io::Error, message: impl Into<String>, mut detail: JsonObject) -> Self {
+        let spelling = crate::os_code::errno_spelling(&err);
+        if !detail.contains_key("code") {
+            detail.set("code", JsonValue::from(spelling));
+        }
+        CheckpointError::new(ErrorKind::Io, spelling, message, detail)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,5 +166,26 @@ mod tests {
         );
         assert_eq!(ErrorKind::Key.js_class_name(), "CheckpointKeyError");
         assert_eq!(ErrorKind::Lock.js_class_name(), "CheckpointLockError");
+        // Io models a raw JS `Error` with an errno `.code`, not a checkpoint class.
+        assert_eq!(ErrorKind::Io.js_class_name(), "Error");
+    }
+
+    #[test]
+    fn io_injects_errno_spelling_without_overwriting() {
+        let raw = std::io::Error::from_raw_os_error(2);
+        let err = CheckpointError::io(raw, "could not read the thing", JsonObject::new());
+        assert_eq!(err.kind, ErrorKind::Io);
+        assert_eq!(err.code, "ENOENT");
+        assert_eq!(err.detail.get("code"), Some(&JsonValue::from("ENOENT")));
+
+        let raw = std::io::Error::from_raw_os_error(5);
+        let err = CheckpointError::io(
+            raw,
+            "could not write the thing",
+            JsonObject::from([("code", JsonValue::from("CUSTOM"))]),
+        );
+        // An explicit detail.code wins; the field code still carries the errno.
+        assert_eq!(err.code, "EIO");
+        assert_eq!(err.detail.get("code"), Some(&JsonValue::from("CUSTOM")));
     }
 }

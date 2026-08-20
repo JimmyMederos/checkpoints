@@ -26,7 +26,38 @@ pub const SAFE_INTEGER_ABS_MAX_I64: i64 = 9_007_199_254_740_991; // 2^53 − 1
 /// Canonical JSON text for `value` (`canonicalize` in `canonical.mjs`).
 pub fn canonicalize(value: &JsonValue) -> Result<String, CheckpointError> {
     let mut out = String::new();
-    encode_value(value, "$", 0, &mut out)?;
+    encode_value(value, "$", 0, true, &mut out)?;
+    Ok(out)
+}
+
+/// Byte-exact JS `JSON.stringify(value)` — INSERTION ORDER PRESERVED, no
+/// key sort. This is the serializer for measurements, not addresses:
+/// `budget.mjs` `exactBytes`/`sealBudget` measure `Buffer.byteLength(JSON.stringify(...))`,
+/// and a sorted rendering would measure different bytes whenever insertion
+/// order differs from sorted order.
+///
+/// Shares the string-escaping table and integer discipline with
+/// [`canonicalize`] (one implementation, one owner — lanes must not grow a
+/// second copy).
+///
+/// Observable-behavior notes:
+/// - **undefined is unrepresentable.** JS `JSON.stringify` DROPS an
+///   undefined object value and emits `null` for an undefined array entry —
+///   but the inputs the engine actually stringifies (budget payloads, log
+///   records) are plain parsed-JSON values, where undefined cannot occur.
+///   `JsonValue` has no undefined variant, so that JS behavior is
+///   unreachable here and needs no code.
+/// - **Non-integer numbers are unrepresentable** too (`JsonValue` is
+///   integer-only); the parser refuses them with `canonical/non-integer`
+///   before they can reach this function.
+/// - A hand-built `Int` outside the safe range is refused with
+///   `canonical/unsafe-integer`, same as canonicalize. (Strictly, JS
+///   `JSON.stringify` would render it; no value that reaches the engine's
+///   stringify call sites can be out of range, so the disciplines agree on
+///   every observable input.)
+pub fn stringify_json(value: &JsonValue) -> Result<String, CheckpointError> {
+    let mut out = String::new();
+    encode_value(value, "$", 0, false, &mut out)?;
     Ok(out)
 }
 
@@ -67,6 +98,7 @@ fn encode_value(
     value: &JsonValue,
     path: &str,
     depth: usize,
+    sort_keys: bool,
     out: &mut String,
 ) -> Result<(), CheckpointError> {
     if depth > MAX_DEPTH {
@@ -105,18 +137,32 @@ fn encode_value(
                 if index > 0 {
                     out.push(',');
                 }
-                encode_value(entry, &format!("{path}[{index}]"), depth + 1, out)?;
+                encode_value(
+                    entry,
+                    &format!("{path}[{index}]"),
+                    depth + 1,
+                    sort_keys,
+                    out,
+                )?;
             }
             out.push(']');
         }
         JsonValue::Object(object) => {
-            // The sort IS the canon: UTF-16 code unit order, NOT byte order.
-            // They differ whenever an astral key (UTF-16 lead surrogate in
-            // D800–DBFF) competes with a BMP key at or above U+E000 — and
-            // only then; UTF-8 byte order equals code-point order, which
-            // agrees with UTF-16 order everywhere else.
-            let mut entries: Vec<(&str, &JsonValue)> = object.iter().collect();
-            entries.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+            // sort_keys = canonicalize: the sort IS the canon, UTF-16 code
+            // unit order, NOT byte order. They differ whenever an astral key
+            // (UTF-16 lead surrogate in D800–DBFF) competes with a BMP key
+            // at or above U+E000 — and only then; UTF-8 byte order equals
+            // code-point order, which agrees with UTF-16 order everywhere
+            // else.
+            // sort_keys = stringify_json: JS JSON.stringify emits keys in
+            // insertion order, so the entries are used as-is.
+            let entries: Vec<(&str, &JsonValue)> = if sort_keys {
+                let mut entries: Vec<(&str, &JsonValue)> = object.iter().collect();
+                entries.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+                entries
+            } else {
+                object.iter().collect()
+            };
             out.push('{');
             for (index, (key, entry)) in entries.iter().enumerate() {
                 if index > 0 {
@@ -124,7 +170,7 @@ fn encode_value(
                 }
                 write_json_string(key, out);
                 out.push(':');
-                encode_value(entry, &format!("{path}.{key}"), depth + 1, out)?;
+                encode_value(entry, &format!("{path}.{key}"), depth + 1, sort_keys, out)?;
             }
             out.push('}');
         }
@@ -293,5 +339,41 @@ mod tests {
         let omitted = omit(&object, &["id"]);
         assert_eq!(omitted.len(), 2);
         assert!(!omitted.contains_key("id"));
+    }
+
+    #[test]
+    fn stringify_preserves_insertion_order() {
+        // THE distinction from canonicalize: no key sort.
+        assert_eq!(canon(r#"{"b":1,"a":2}"#), r#"{"a":2,"b":1}"#);
+        let value = parse_json(r#"{"b":1,"a":2}"#).unwrap();
+        assert_eq!(stringify_json(&value).unwrap(), r#"{"b":1,"a":2}"#);
+        // Nested: order preserved at every level.
+        let value = parse_json(r#"{"z":{"b":[1,{"y":null,"x":true}],"a":{}},"a":[]}"#).unwrap();
+        assert_eq!(
+            stringify_json(&value).unwrap(),
+            r#"{"z":{"b":[1,{"y":null,"x":true}],"a":{}},"a":[]}"#
+        );
+    }
+
+    #[test]
+    fn stringify_shares_the_escaping_and_integer_discipline() {
+        // Same JSON.stringify escaping table as canonicalize.
+        let value = JsonValue::from("a\"b\\c\u{1}\u{1f}\u{2028}é😀");
+        assert_eq!(
+            stringify_json(&value).unwrap(),
+            canonicalize(&value).unwrap()
+        );
+        assert_eq!(
+            stringify_json(&value).unwrap(),
+            "\"a\\\"b\\\\c\\u0001\\u001f\u{2028}é😀\""
+        );
+        // Scalars and empty containers render identically.
+        for text in ["null", "true", "42", "-9007199254740991", "[]", "{}"] {
+            let value = parse_json(text).unwrap();
+            assert_eq!(stringify_json(&value).unwrap(), text);
+        }
+        // Hand-built unsafe integer: refused, same code as canonicalize.
+        let err = stringify_json(&JsonValue::Int(SAFE_INTEGER_ABS_MAX_I64 + 1)).unwrap_err();
+        assert_eq!(err.code, "canonical/unsafe-integer");
     }
 }

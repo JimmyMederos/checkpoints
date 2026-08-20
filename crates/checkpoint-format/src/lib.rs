@@ -60,6 +60,16 @@
 //! - `json/lone-surrogate`, `json/invalid-utf8` — the divergences above.
 //! - `head/bad-shape` — a head file that parses but violates the pinned
 //!   field types (JS `HeadStore.read` only `JSON.parse`s).
+//!
+//! # Cross-lane pins (conductor, 2026-08-20)
+//!
+//! - [`stringify_json`] is the one insertion-order JS `JSON.stringify`
+//!   serializer (budget byte-measurement). One escaping table, one owner —
+//!   lanes must not duplicate it.
+//! - [`os_code`] is the one Node-errno-spelling mapping for raw OS errors;
+//!   [`ErrorKind::Io`] + [`CheckpointError::io`] model "the JS threw a raw
+//!   `Error` here" with the spelling in `code`/`detail.code`, which is what
+//!   the INTERFACES.md cannot-tell vocabulary matches on.
 
 pub mod canonical;
 pub mod config;
@@ -67,11 +77,14 @@ pub mod error;
 pub mod heads;
 pub mod ids;
 pub mod layout;
+pub mod os_code;
 pub mod parse;
 pub mod records;
 pub mod value;
 
-pub use canonical::{canonical_bytes, canonicalize, hash_canonical, omit, sha256_hex};
+pub use canonical::{
+    canonical_bytes, canonicalize, hash_canonical, omit, sha256_hex, stringify_json,
+};
 pub use config::{assert_store_ownership, decode_config, stamp_config, StoreConfig};
 pub use error::{CheckpointError, ErrorKind};
 pub use heads::{
@@ -79,6 +92,7 @@ pub use heads::{
 };
 pub use ids::{ContentHash, RecordId};
 pub use layout::{layout, StorePaths};
+pub use os_code::os_code;
 pub use parse::{parse_json, parse_json_bytes};
 pub use records::{
     assert_supported_schema, compute_id, compute_integrity, decode_record, schema_major,
