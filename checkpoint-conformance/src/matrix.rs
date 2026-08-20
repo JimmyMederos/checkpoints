@@ -109,7 +109,11 @@ impl Matrix {
                     "- Mode: **developer** — pure-Rust answers only; the node recapture oracle \
                      leg was NOT run (recorded `not-run`, never green).\n",
                 );
-                out.push_str("- Regenerate: `cargo test -p checkpoint-conformance`\n");
+                out.push_str(
+                    "- Diagnostic only: a developer-mode run never publishes `CONFORMANCE.md` \
+                     (only a green certification run does).\n",
+                );
+                out.push_str("- Re-run: `cargo test -p checkpoint-conformance`\n");
             }
             Mode::Certification => {
                 out.push_str(

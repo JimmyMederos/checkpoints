@@ -15,9 +15,11 @@
 //!    DIFF is a test failure. Any other env value: oracle legs are `not-run`
 //!    and loudly marked.
 //! 5. Fixture-hash gate (AFTER) — a code path that dirtied a fixture fails.
-//! 6. `CONFORMANCE.md` is rendered in both modes but PUBLISHED only when the
-//!    gate is green — a failed run never rewrites the committed evidence
-//!    file with a matrix describing that failure.
+//! 6. `CONFORMANCE.md` is rendered in both modes but PUBLISHED only by a
+//!    green CERTIFICATION run: the committed file is the certification
+//!    rendering, so a green developer run must not downgrade it, and a
+//!    failed run must not leave the committed evidence file describing
+//!    that failure. A developer run prints its matrix summary only.
 //!
 //! Runnable from any cwd (everything anchors at `CARGO_MANIFEST_DIR`).
 
@@ -291,9 +293,10 @@ fn conformance_gate() {
     hash_gate(&root, "after");
 
     // 6. The matrix document: rendered always (the summary line is run
-    //    evidence either way) but PUBLISHED only when the gate is green —
-    //    a failed run must not leave the committed CONFORMANCE.md
-    //    describing that failure.
+    //    evidence either way). PUBLISHED only by a green CERTIFICATION run —
+    //    the committed CONFORMANCE.md is the certification rendering, so a
+    //    green developer run must not downgrade it, and a failed run must
+    //    not leave the committed evidence file describing that failure.
     let markdown = matrix.render(mode);
     eprintln!(
         "conformance matrix ({}): {} rows — {} green / {} blocked / {} failed / {} not-run",
@@ -328,7 +331,13 @@ fn conformance_gate() {
         failures.join("\n  ")
     );
 
-    std::fs::write(root.join("CONFORMANCE.md"), &markdown)
-        .unwrap_or_else(|err| panic!("cannot write CONFORMANCE.md: {err}"));
-    eprintln!("gate green — wrote CONFORMANCE.md");
+    if certify {
+        std::fs::write(root.join("CONFORMANCE.md"), &markdown)
+            .unwrap_or_else(|err| panic!("cannot write CONFORMANCE.md: {err}"));
+        eprintln!("gate green — wrote CONFORMANCE.md (certification rendering)");
+    } else {
+        eprintln!(
+            "gate green (developer) — CONFORMANCE.md NOT written: the committed file is the certification rendering; run `{CERTIFY_COMMAND}` to publish"
+        );
+    }
 }

@@ -17,7 +17,9 @@
 //!
 //! - Read-only against the committed fixtures. Nothing here writes under
 //!   `fixtures/`, `expected/`, or `fixture-hashes.txt`; the only file this
-//!   crate writes is `CONFORMANCE.md`, from the test binary.
+//!   crate writes is `CONFORMANCE.md`, from the test binary, and ONLY a
+//!   green certification run publishes it — the committed file is the
+//!   certification rendering; a green developer run leaves it untouched.
 //! - The fixture-hash manifest (`fixture-hashes.txt`, regenerated ONLY by
 //!   `node gen/fixture-hashes.mjs`) is verified before AND after the answer
 //!   runs — a Rust or node code path that dirtied a fixture fails loudly.
