@@ -1,0 +1,1 @@
+{"codec_version":1,"lane":"files","payload":{"captured_at":"2026-01-06T00:00:00.000Z","entries":[{"hash":"65b502105b611dce00587d4d729070bd052939cea0c2fd4e5b9e0ec452c57ad9","kind":"file","mode":420,"path":"doc.txt","size":26}],"ignore":{"patterns":[],"source":null},"root_id":"conformance-files-root/unknown-lane","skipped":[]}}

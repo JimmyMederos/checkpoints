@@ -1,0 +1,1 @@
+{"codec_version":1,"lane":"files","payload":{"captured_at":"2026-01-07T00:00:00.000Z","entries":[{"hash":"0a938fa2f65370cd8fd2e88d352c9abc67c4ce68e4d7a6db14d9e2fba5003580","kind":"file","mode":420,"path":"one.txt","size":13}],"ignore":{"patterns":[],"source":null},"root_id":"conformance-files-root/branched-graph","skipped":[]}}
