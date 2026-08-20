@@ -1,0 +1,9 @@
+[package]
+name = "checkpoint-fs"
+description = "Rooted, capability-scoped filesystem authority: containment, no-follow, bounded streaming, atomic publication"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+checkpoint-format = { path = "../checkpoint-format" }

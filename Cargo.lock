@@ -52,6 +52,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "checkpoint-fs"
+version = "0.0.0"
+dependencies = [
+ "checkpoint-format",
+]
+
+[[package]]
 name = "checkpoint-history"
 version = "0.0.0"
 dependencies = [
