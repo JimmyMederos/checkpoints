@@ -1,9 +1,11 @@
 //! Read-only Rust nucleus of the frozen checkpoint-engine history and graph
 //! read side (Lane F of the Rust rebuild).
 //!
-//! Provenance: ported from `packages/checkpoint-engine/src/` at base commit
-//! `a98b09a` ("run-manifest: record package-manager command on suite
-//! summaries", 2026-08-19) — `records.mjs`, `heads.mjs`, `journal.mjs`,
+//! Provenance: ported from `packages/checkpoint-engine/src/` — frozen
+//! StateEngine baseline `559c757e0db1f4dda058801c3c934baad8c72ea2`,
+//! Checkpoints commit `66f99a0caf12c893c25f5445eecf63865702c79d`, package
+//! tree `9005218a7c0f6a4964bfa07389c97477eaab1f42` (verified: HEAD's package
+//! tree is byte-identical). Sources: `records.mjs`, `heads.mjs`, `journal.mjs`,
 //! `journal-horizon.mjs`, `history-window`, `graph.mjs` + `budget.mjs`,
 //! `reachability.mjs`, `lanes.mjs` (read half), and the read-only sliver of
 //! `store.mjs` (`log`, `roots`, `reachableObjects`, `totalBytes`). The module
