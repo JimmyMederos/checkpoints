@@ -7,3 +7,15 @@ publish.workspace = true
 
 [dependencies]
 sha2.workspace = true
+
+# Parser-comparison lane (GOVERNING-DIRECTION.md §"Parser comparison",
+# DEPENDENCY_POLICY.md "Under evaluation"): serde_json is evaluation-only —
+# it backs candidate B in tests/parser_comparison/ and is NOT used by any
+# production code path in this crate. `unbounded_depth` + an explicit lexical
+# depth/size guard, because serde_json's recursion limit is compile-fixed at
+# 128 and can only be disabled, never raised (see PARSER-COMPARISON.md).
+# `serde` appears only to name the `Deserialize` trait in the harness; it is
+# serde_json's mandatory transitive dependency.
+[dev-dependencies]
+serde_json = { version = "1", default-features = false, features = ["std", "unbounded_depth"] }
+serde = { version = "1", default-features = false }

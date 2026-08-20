@@ -384,7 +384,11 @@ impl<'a> Parser<'a> {
 /// non-integer (incl. NaN/Infinity) → `canonical/non-integer`; integer
 /// outside the safe range → `canonical/unsafe-integer`; otherwise the exact
 /// `i64`. `-0.0` becomes `0`, matching JS `String(-0) === "0"`.
-pub(crate) fn classify_number(value: f64, path: &str) -> Result<i64, CheckpointError> {
+///
+/// Public so that any parse front-end whose number pipeline differs from
+/// this crate's parser (e.g. one that yields i64/u64/f64 separately) can
+/// apply the SAME JS semantics instead of growing its own.
+pub fn classify_number(value: f64, path: &str) -> Result<i64, CheckpointError> {
     if !value.is_finite() || value.trunc() != value {
         return Err(refusal(
             "canonical/non-integer",

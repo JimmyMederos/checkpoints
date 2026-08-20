@@ -15,6 +15,9 @@ use checkpoint_format::heads::{encode_uri_component, head_filename};
 use checkpoint_format::parse::{js_number_to_string, parse_json};
 use checkpoint_format::value::{JsonObject, JsonValue};
 
+#[path = "shared/mod.rs"]
+mod shared;
+
 struct Case {
     name: String,
     kind: &'static str,
@@ -67,67 +70,14 @@ impl Case {
 }
 
 fn battery() -> Vec<Case> {
-    let mut cases = vec![
-        // --- scalars and containers ---
-        Case::canonical("null", "null"),
-        Case::canonical("true", "true"),
-        Case::canonical("false", "false"),
-        Case::canonical("zero", "0"),
-        Case::canonical("empty-array", "[]"),
-        Case::canonical("empty-object", "{}"),
-        Case::canonical("empty-string", r#""""#),
-        // --- nested objects, mixed shapes ---
-        Case::canonical(
-            "nested",
-            r#"{"b":[1,{"c":null},[true,false]],"a":{"z":{"y":[{"x":0}]}}}"#,
-        ),
-        Case::canonical("deepish", r#"[[[{"a":[{"b":[{"c":[]}]}]}]]]"#),
-        Case::canonical(
-            "whitespace",
-            "  {  \"a\" : [ 1 ,\t2 ] ,\n\"b\" : null }\r\n",
-        ),
-        // --- unicode keys, astral chars, the UTF-16-vs-byte distinguisher ---
-        Case::canonical("unicode-keys", "{\"é\":1,\"z\":2,\"a\":3}"),
-        Case::canonical("astral-vs-e000", "{\"\":1,\"😀\":2,\"z\":3}"),
-        Case::canonical("astral-keys", "{\"😀\":1,\"中\":2,\"😃\":3}"),
-        Case::canonical(
-            "mixed-keys",
-            "{\"Z\":1,\"z\":2,\"É\":3,\"è\":4,\"!\":5,\"~\":6}",
-        ),
-        Case::canonical("key-order-insertion", "{\"zzz\":1,\"aaa\":2,\"mmm\":3}"),
-        // --- control chars and escaping ---
-        Case::canonical("escapes", r#""a\"b\\c\/d\b\f\n\r\t""#),
-        Case::canonical("control-uu", r#""\u0001\u001f""#),
-        Case::canonical("line-separators", "\"a\u{2028}b\u{2029}c\""),
-        Case::canonical("del-c1", "\"\u{7f}\u{85}\u{9f}\""),
-        Case::canonical("unicode-string", "\"héllo 中😀 world\""),
-        // --- numbers: integral-valued fractions/exponents, boundaries ---
-        Case::canonical("exp-integral", "1e2"),
-        Case::canonical("frac-integral", "5.0"),
-        Case::canonical("neg-zero", "-0"),
-        Case::canonical("exp-plus", "1E+05"),
-        Case::canonical("exp-frac-integral", "2.50e3"),
-        Case::canonical("safe-max", "9007199254740991"),
-        Case::canonical("safe-min", "-9007199254740991"),
-        Case::canonical("unsafe-2^53", "9007199254740992"),
-        Case::canonical("unsafe-neg-2^53", "-9007199254740992"),
-        // Rounds to exactly 2^53 in the double pipeline.
-        Case::canonical("unsafe-by-rounding", "9007199254740993"),
-        Case::canonical("unsafe-big-exp", "1e20"),
-        Case::canonical("non-integer", "1.5"),
-        Case::canonical("non-integer-tiny", "0.1"),
-        Case::canonical("non-integer-exp", "1e-3"),
-        Case::canonical("infinity-overflow", "1e400"),
-        Case::canonical("neg-infinity-overflow", "-1e400"),
-        Case::canonical("underflow-to-zero", "1e-999"),
-        Case::canonical("deeply-refused", "{\"a\":[1,0.5]}"),
-        // --- duplicate keys, parser refusals ---
-        Case::canonical("duplicate-keys", "{\"a\":1,\"a\":2,\"b\":3}"),
-        Case::canonical("parse-error-truncated", "[1,"),
-        Case::canonical("parse-error-trailing", "1 2"),
-        Case::canonical("parse-error-empty", ""),
-        Case::canonical("parse-error-leading-zero", "01"),
-        Case::canonical("parse-error-raw-control", "\"raw\tcontrol\""),
+    // The canonical cases live in tests/shared/ so the parser-comparison
+    // harness feeds BOTH parser candidates the exact list the node oracle
+    // pins.
+    let mut cases: Vec<Case> = shared::canonical_cases()
+        .into_iter()
+        .map(|(name, input)| Case::canonical(name, input))
+        .collect();
+    cases.extend([
         // --- head names and the filename mapping ---
         Case::head_name("head-main", "main"),
         Case::head_name("head-slashes", "a/b/c"),
@@ -188,12 +138,7 @@ fn battery() -> Vec<Case> {
         Case::stringify("stringify-array", r#"[[3,{"k":"v"}],null,true,-7]"#),
         Case::stringify("stringify-empty", "{}"),
         Case::stringify("stringify-scalar-string", "\"plain\""),
-    ];
-    // A record-shaped document, hashed end-to-end.
-    cases.push(Case::canonical(
-        "record-shaped",
-        r#"{"schema_version":"1.0","project_id":"p","root_id":"r","producer":{"app":"a","version":"1"},"ts":"2026-08-20T00:00:00.000Z","parents":[],"timeline_id":"default","lanes":{"env":{"entries":{"API_KEY":{"sealed":"a2V5","kdf":{"algorithm":"scrypt","salt":"c2FsdA=="}},"deadbeef":{"value":1}}}}}"#,
-    ));
+    ]);
     cases
 }
 
