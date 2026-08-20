@@ -71,6 +71,13 @@
 //!   crash artifact); a torn INTERIOR line refuses `receipts/torn-interior`,
 //!   which verify reads as `receipts-unreadable` — a rewritten receipt file
 //!   is not the sweep's word.
+//! - **R-6, OWNER-RULED 2026-08-20** (rust-campaign/RULINGS.md §"R-6
+//!   resolved on evidence"): `receipts-unreadable` classifies CANNOT-TELL —
+//!   an I/O condition is not a corruption verdict. The frozen JS is
+//!   internally split here (verify-verb.mjs:212 maps it to damaged where
+//!   sweep.mjs:257's wording says cannot-tell); the owner ruled that the
+//!   three-state honesty doctrine governs over JS parity, so this port takes
+//!   the sweep.mjs reading and the JS's verify-side mapping is NOT ported.
 //! - **Orphan byte accounting** uses lstat where the JS `stat` follows
 //!   symlinks; a hostile symlink inside `objects/` can shift `orphans.bytes`
 //!   (a report column, never a verdict input).

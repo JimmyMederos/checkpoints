@@ -927,3 +927,55 @@ fn prove_temporary_scratch_goes_unless_kept() {
 
     let _ = std::fs::remove_dir_all(&work);
 }
+
+#[test]
+fn prove_default_scratch_refuses_a_tmpdir_inside_the_store() {
+    // N-1 regression: with no --into the scratch is minted under TMPDIR —
+    // a TMPDIR pointed INSIDE the store would write checkpoint-prove-* into
+    // the store being proved (and --keep would leave it there). The default
+    // branch runs the same canonicalized inside-store refusal as --into, in
+    // a subprocess so the process-global TMPDIR touches no other test.
+    let corpus = corpus_dir();
+    let work = tempdir("prove-tmpdir-inside");
+    let store = work.join("store");
+    copy_dir(&corpus.join("fixtures").join("single-files"), &store);
+    let doc = expected_doc(&corpus, "single-files");
+    let now = answer_now_ms(&doc);
+
+    let outcome = Command::new(BIN)
+        .args([
+            "--store",
+            &store.display().to_string(),
+            "prove",
+            "--json",
+            "--no-tree",
+        ])
+        .env_remove("CHECKPOINT_ENV_KEY")
+        .env("CHECKPOINT_RS_NOW_MS", format!("{now}"))
+        .env("TMPDIR", &store)
+        .output()
+        .expect("spawn checkpoint-rs");
+    let code = outcome.status.code().unwrap_or(-1);
+    let stderr = String::from_utf8_lossy(&outcome.stderr);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.starts_with("REFUSED [prove/target-inside-store] "),
+        "stderr:\n{stderr}"
+    );
+    let minted: Vec<String> = std::fs::read_dir(&store)
+        .expect("store dir")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| name.starts_with("checkpoint-prove-"))
+        .collect();
+    assert!(
+        minted.is_empty(),
+        "no scratch was minted inside the store: {minted:?}"
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}

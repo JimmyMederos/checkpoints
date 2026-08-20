@@ -27,7 +27,7 @@ use checkpoint_history::store::StoreReader;
 use crate::envelope::{open_all, KeyProvider, SealedEntry};
 use crate::jsval::field;
 use crate::receipts::{
-    explain_missing_object, quarantine_copy, why_it_is_gone, StoreFs, GONE_RETIRED,
+    explain_missing_object, quarantine_copy, why_it_is_gone, StoreFs, GONE_RETIRED, GONE_UNREADABLE,
 };
 
 pub const VERIFY_SCHEMA_VERSION: i64 = 1;
@@ -162,6 +162,19 @@ fn account_for_missing(fs: &StoreFs, store: &StoreReader, kind: &str, id: &str) 
         return MissingAccount {
             state: VERIFY_RETIRED,
             gone: JsonValue::from(GONE_RETIRED),
+            detail,
+        };
+    }
+    // R-6, OWNER-RULED 2026-08-20 (rust-campaign/RULINGS.md §"R-6 resolved
+    // on evidence"): receipts that cannot be READ are an I/O condition, not
+    // a corruption verdict — cannot-tell. This diverges from the frozen JS
+    // deliberately: verify-verb.mjs:212 maps receipts-unreadable to damaged
+    // where sweep.mjs:257's own wording says cannot-tell; the tension is
+    // JS-internal and the three-state honesty doctrine governs over parity.
+    if gone.state == GONE_UNREADABLE {
+        return MissingAccount {
+            state: VERIFY_CANNOT_TELL,
+            gone: JsonValue::from(gone.state),
             detail,
         };
     }

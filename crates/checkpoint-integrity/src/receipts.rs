@@ -16,8 +16,9 @@
 //! while a torn line ANYWHERE ELSE refuses `receipts/torn-interior`. A crash
 //! can only tear the last line of an append-only file, so an interior tear
 //! means the file was rewritten and no row in it is the sweep's word; verify
-//! then reads the run as `receipts-unreadable` (damaged per R-6's JS-exact
-//! mapping) rather than trusting rewritten evidence.
+//! then reads the run as `receipts-unreadable`, which the owner-ruled R-6
+//! doctrine classifies CANNOT-TELL (an I/O condition is not a corruption
+//! verdict) rather than trusting rewritten evidence.
 
 use std::path::{Path, PathBuf};
 

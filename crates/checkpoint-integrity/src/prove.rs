@@ -119,7 +119,11 @@ struct ResolvedTarget {
 /// unless `keep`. `root` is the live tree to compare against at the end
 /// (READ only); `None` skips the comparison (`--no-tree`).
 ///
-/// The store is only ever READ. The scratch is written through the
+/// The store is only ever READ — by BOTH target branches: an `--into`
+/// directory and the minted temporary scratch alike pass the canonicalized
+/// inside-store refusal, so a symlinked alias of the store or a TMPDIR
+/// pointed into it is refused, never written (N-1). The scratch is written
+/// through the
 /// witnessed-empty authority and — when temporary and not kept — removed
 /// even when this returns an error (the JS `finally`).
 pub fn prove_checkpoint(
@@ -468,6 +472,12 @@ fn resolve_target(into: Option<&Path>, store_root: &Path) -> Result<ResolvedTarg
         let parent = std::env::temp_dir();
         let name = fresh_name("checkpoint-prove");
         let path = parent.join(&name);
+        // N-1: the minted scratch runs the SAME canonicalized inside-store
+        // refusal as an operator-named --into. TMPDIR pointed inside the
+        // store would otherwise write checkpoint-prove-* INTO the store root
+        // — and --keep would leave it there — so "the store is only ever
+        // READ" holds for both branches or neither.
+        assert_not_inside_store(&path, store_root)?;
         std::fs::create_dir_all(&path)?;
         return Ok(ResolvedTarget {
             display: path.display().to_string(),
@@ -477,37 +487,8 @@ fn resolve_target(into: Option<&Path>, store_root: &Path) -> Result<ResolvedTarg
     };
 
     let path = lexical_resolve(into)?;
-    let store = lexical_resolve(store_root)?;
     let display = path.display().to_string();
-    let store_display = store.display().to_string();
-    let inside_store = || {
-        refusal(
-            TARGET_INSIDE_STORE,
-            format!("refusing to rehearse into {display}: that is inside the store itself"),
-            JsonObject::from([
-                ("target", JsonValue::from(display.as_str())),
-                ("store", JsonValue::from(store_display.as_str())),
-            ]),
-        )
-    };
-    if display == store_display
-        || display.starts_with(&format!("{store_display}{}", std::path::MAIN_SEPARATOR))
-    {
-        return Err(inside_store());
-    }
-    // A lexical escape is not the only way in: a symlinked ALIAS of the
-    // store makes `--into alias/scratch` lexically outside and physically
-    // INSIDE, and the rehearsal would then write into the store it is
-    // proving. Compare canonicalized paths (the same check
-    // checkpoint-recover runs on `--dest`): the store root exists, the
-    // target may not — canonicalize its deepest existing ancestor and
-    // re-append the tail. The result still REPORTS the operator's spelling;
-    // only this refusal consults the canonical form.
-    let store_canonical = std::fs::canonicalize(&store)?;
-    let target_canonical = canonicalize_lenient(&path)?;
-    if target_canonical == store_canonical || target_canonical.starts_with(&store_canonical) {
-        return Err(inside_store());
-    }
+    assert_not_inside_store(&path, store_root)?;
     match std::fs::read_dir(&path) {
         Ok(entries) => {
             let mut holds: Vec<String> = Vec::new();
@@ -555,6 +536,42 @@ fn resolve_target(into: Option<&Path>, store_root: &Path) -> Result<ResolvedTarg
         path,
         temporary: false,
     })
+}
+
+/// The inside-store refusal, shared by both target branches and decided on
+/// CANONICALIZED paths, not the lexical spelling: a symlinked alias of the
+/// store is still the store, and a TMPDIR inside the store is still inside
+/// it. The reported `target` keeps the operator's (or the minted) spelling;
+/// only the refusal consults the canonical form. A lexical escape is not
+/// the only way in, so the lexical prefix check runs first and the
+/// canonical one follows: the store root exists, the target may not —
+/// canonicalize its deepest existing ancestor and re-append the tail (the
+/// same check checkpoint-recover runs on `--dest`).
+fn assert_not_inside_store(path: &Path, store_root: &Path) -> Result<(), Error> {
+    let store = lexical_resolve(store_root)?;
+    let display = path.display().to_string();
+    let store_display = store.display().to_string();
+    let inside_store = || {
+        refusal(
+            TARGET_INSIDE_STORE,
+            format!("refusing to rehearse into {display}: that is inside the store itself"),
+            JsonObject::from([
+                ("target", JsonValue::from(display.as_str())),
+                ("store", JsonValue::from(store_display.as_str())),
+            ]),
+        )
+    };
+    if display == store_display
+        || display.starts_with(&format!("{store_display}{}", std::path::MAIN_SEPARATOR))
+    {
+        return Err(inside_store());
+    }
+    let store_canonical = std::fs::canonicalize(&store)?;
+    let target_canonical = canonicalize_lenient(path)?;
+    if target_canonical == store_canonical || target_canonical.starts_with(&store_canonical) {
+        return Err(inside_store());
+    }
+    Ok(())
 }
 
 /// `path.resolve(p)`: lexical only (no symlink resolution), relative to the

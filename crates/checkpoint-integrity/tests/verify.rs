@@ -316,8 +316,9 @@ fn a_torn_interior_receipt_line_means_the_receipts_cannot_be_read() {
     // can only tear the LAST line of an append-only file, so a torn
     // INTERIOR line means the receipt file was rewritten and no row in it
     // is the sweep's word. read_rows refuses `receipts/torn-interior`,
-    // which surfaces as `receipts-unreadable` — mapped to damaged per R-6's
-    // JS-exact rule.
+    // which surfaces as `receipts-unreadable` — classified CANNOT-TELL per
+    // the owner-ruled R-6 doctrine (an I/O condition is not a corruption
+    // verdict), NOT damaged as the frozen JS mapped it.
     let store_copy = fixture_copy("single-files", "torn-interior");
     let (hash, blob) = first_blob(&store_copy);
     std::fs::remove_file(&blob).expect("remove blob");
@@ -339,12 +340,16 @@ fn a_torn_interior_receipt_line_means_the_receipts_cannot_be_read() {
 
     let store = StoreReader::new(&store_copy);
     let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
-    assert_eq!(state_of(&verdict), VERIFY_DAMAGED);
+    assert_eq!(state_of(&verdict), VERIFY_CANNOT_TELL);
     let rows = findings(&verdict);
     let row = rows
         .iter()
         .find(|row| field(row, "q").and_then(JsonValue::as_str) == Some("object-present"))
         .expect("object-present row");
+    assert_eq!(
+        field(row, "state").and_then(JsonValue::as_str),
+        Some(VERIFY_CANNOT_TELL)
+    );
     assert_eq!(
         field(row, "gone").and_then(JsonValue::as_str),
         Some("receipts-unreadable")
@@ -360,6 +365,70 @@ fn a_torn_interior_receipt_line_means_the_receipts_cannot_be_read() {
         detail.contains("receipts/torn-interior"),
         "the detail names the refusal: {detail}"
     );
+    let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
+}
+
+#[test]
+fn unreadable_receipts_are_cannot_tell_not_damage() {
+    // R-6 regression, the I/O-error road in (the torn-interior road is
+    // covered above): the gc/ directory itself cannot be READ, so no receipt
+    // can account for the missing blob. Owner-ruled: receipts-unreadable is
+    // CANNOT-TELL (exit-3 class) — an I/O condition is not a corruption
+    // verdict — where the frozen JS (verify-verb.mjs:212) said damaged.
+    let store_copy = fixture_copy("single-files", "gc-eacces");
+    let (_hash, blob) = first_blob(&store_copy);
+    std::fs::remove_file(&blob).expect("remove blob");
+    let gc = store_copy.join("gc");
+    std::fs::create_dir_all(&gc).expect("gc dir");
+    let mut perms = std::fs::metadata(&gc).expect("meta").permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(0o000);
+    }
+    std::fs::set_permissions(&gc, perms).expect("chmod");
+    // chmod-based denial is a no-op for euid 0 — a genuine environment
+    // limit (not a missing fixture): prove the sabotage did not bite, say
+    // so, and stop rather than passing vacuously.
+    if std::fs::read_dir(&gc).is_ok() {
+        eprintln!(
+            "SKIP-LOUD: running with a uid that ignores file modes; cannot-tell row not exercised"
+        );
+        let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
+        return;
+    }
+
+    let store = StoreReader::new(&store_copy);
+    let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+    assert_eq!(state_of(&verdict), VERIFY_CANNOT_TELL);
+    let rows = findings(&verdict);
+    let row = rows
+        .iter()
+        .find(|row| field(row, "q").and_then(JsonValue::as_str) == Some("object-present"))
+        .expect("object-present row");
+    assert_eq!(
+        field(row, "state").and_then(JsonValue::as_str),
+        Some(VERIFY_CANNOT_TELL)
+    );
+    assert_eq!(
+        field(row, "gone").and_then(JsonValue::as_str),
+        Some("receipts-unreadable")
+    );
+    let detail = field(row, "detail")
+        .and_then(JsonValue::as_str)
+        .expect("detail");
+    assert!(
+        detail.contains("WHY IT IS GONE CANNOT BE DETERMINED"),
+        "the honest sentence: {detail}"
+    );
+    // Restore permissions so the tempdir can be cleaned.
+    let mut perms = std::fs::metadata(&gc).expect("meta").permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(0o755);
+    }
+    std::fs::set_permissions(&gc, perms).expect("chmod back");
     let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
 }
 
