@@ -1,0 +1,711 @@
+//! Lane manifests — the read side of `lanes.mjs` plus the three pinned lane
+//! codecs' `decode`/`blobRefs` (`files-lane.mjs`, `env-lane.mjs`,
+//! `state-lane.mjs`).
+//!
+//! SCOPE (lane rules): manifest DECODING only, for the reachability walk.
+//! No restore planning execution, no capture, no `writeManifest`.
+//! `plan_restore` is included as the pure SHAPE (which lanes a restore may
+//! apply and why the rest were left out) — it performs no I/O and plans
+//! nothing itself beyond the record's lane entries.
+
+use checkpoint_format::records::CheckpointRecord;
+use checkpoint_format::{JsonObject, JsonValue};
+
+use crate::error::{refusal, Error};
+use crate::js::js_field;
+use crate::text::utf16_cmp;
+use checkpoint_cas::BlobReader;
+
+pub const FILES_LANE: &str = "files";
+pub const FILES_CODEC_VERSION: i64 = 1;
+pub const ENV_LANE: &str = "env";
+pub const ENV_CODEC_VERSION: i64 = 1;
+pub const STATE_LANE: &str = "state";
+pub const STATE_CODEC_VERSION: i64 = 1;
+
+/// A lane's declared capabilities (`LaneRegistry` snapshot shape).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LaneCapabilities {
+    pub restorable: bool,
+    pub report_only: bool,
+    pub scopes: Vec<String>,
+}
+
+/// One registered lane: the contract, plus decode/blobRefs behavior.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Lane {
+    pub name: &'static str,
+    pub codec_version: i64,
+    pub capabilities: LaneCapabilities,
+}
+
+/// The engine's lane registry, read side. The port registers exactly the
+/// three lanes the frozen engine ships; an unknown lane is an unknown graph
+/// and every consumer fails closed on it.
+pub struct LaneRegistryReader {
+    lanes: Vec<Lane>,
+}
+
+impl LaneRegistryReader {
+    /// The pinned registry: files, env, state (all codec v1), in the order
+    /// `store.mjs` constructs them.
+    pub fn engine_lanes() -> Self {
+        LaneRegistryReader {
+            lanes: vec![
+                Lane {
+                    name: FILES_LANE,
+                    codec_version: FILES_CODEC_VERSION,
+                    capabilities: LaneCapabilities {
+                        restorable: true,
+                        report_only: false,
+                        scopes: Vec::new(),
+                    },
+                },
+                Lane {
+                    name: ENV_LANE,
+                    codec_version: ENV_CODEC_VERSION,
+                    capabilities: LaneCapabilities {
+                        restorable: true,
+                        report_only: false,
+                        scopes: Vec::new(),
+                    },
+                },
+                Lane {
+                    name: STATE_LANE,
+                    codec_version: STATE_CODEC_VERSION,
+                    capabilities: LaneCapabilities {
+                        restorable: false,
+                        report_only: true,
+                        scopes: Vec::new(),
+                    },
+                },
+            ],
+        }
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.lanes.iter().any(|lane| lane.name == name)
+    }
+
+    pub fn get(&self, name: &str) -> Result<&Lane, Error> {
+        self.lanes
+            .iter()
+            .find(|lane| lane.name == name)
+            .ok_or_else(|| {
+                refusal(
+                    "lane/unknown",
+                    format!("this engine does not know the {name} lane"),
+                    JsonObject::from([("lane", JsonValue::from(name))]),
+                )
+            })
+    }
+
+    /// `names()`: the registry's names, default-sorted.
+    pub fn names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self.lanes.iter().map(|lane| lane.name).collect();
+        names.sort_by(|a, b| utf16_cmp(a, b));
+        names
+    }
+}
+
+impl Default for LaneRegistryReader {
+    fn default() -> Self {
+        Self::engine_lanes()
+    }
+}
+
+/// JS `>` for the codec-version check (`entry.codec_version > lane.codec_version`).
+/// Mixed string/number comparisons coerce the string with `Number()`; a
+/// non-numeric shape makes the comparison false (NaN compares false).
+fn js_greater_than(value: &JsonValue, than: i64) -> bool {
+    let left = match value {
+        JsonValue::Int(n) => *n as f64,
+        JsonValue::Str(s) => s.trim().parse::<f64>().unwrap_or(f64::NAN),
+        _ => return false,
+    };
+    left > than as f64
+}
+
+/// Read and decode a lane payload out of a record (`readManifest`).
+///
+/// - record carries no such lane → `lane/absent`;
+/// - unknown lane → `lane/unknown`;
+/// - `entry.codec_version > lane.codec_version` → `lane/codec-too-new`;
+/// - manifest blob read/hash-verify via the CAS reader (its own codes);
+/// - malformed manifest JSON → the `json/*` spelling of the JS raw
+///   `SyntaxError` (register #16).
+pub fn read_manifest(
+    blobs: &BlobReader,
+    registry: &LaneRegistryReader,
+    record: &CheckpointRecord,
+    lane_name: &str,
+) -> Result<JsonValue, Error> {
+    let entry = record.lanes().and_then(|lanes| lanes.get(lane_name));
+    let Some(entry) = entry else {
+        return Err(refusal(
+            "lane/absent",
+            format!(
+                "checkpoint {} carries no {lane_name} lane",
+                record.id().as_str()
+            ),
+            JsonObject::from([
+                ("id", JsonValue::from(record.id().as_str())),
+                ("lane", JsonValue::from(lane_name)),
+            ]),
+        ));
+    };
+    let lane = registry.get(lane_name)?;
+    let codec_version = js_field(entry, "codec_version")
+        .cloned()
+        .unwrap_or(JsonValue::Null);
+    if js_greater_than(&codec_version, lane.codec_version) {
+        return Err(refusal(
+            "lane/codec-too-new",
+            format!(
+                "{lane_name} lane was written by codec v{}; this engine speaks v{}",
+                crate::js::js_string(&codec_version),
+                lane.codec_version
+            ),
+            JsonObject::from([
+                ("lane", JsonValue::from(lane_name)),
+                ("wrote", codec_version),
+                ("speaks", JsonValue::Int(lane.codec_version)),
+            ]),
+        ));
+    }
+    let manifest_hash = js_field(entry, "manifest_hash")
+        .cloned()
+        .unwrap_or(JsonValue::Null);
+    let descriptor = JsonValue::Object(JsonObject::from([
+        ("kind", JsonValue::from("whole")),
+        ("hash", manifest_hash),
+    ]));
+    let bytes = blobs.read_all(&descriptor)?;
+    let manifest = checkpoint_format::parse_json_bytes(&bytes)?;
+    let payload = js_field(&manifest, "payload").cloned();
+    decode_lane_payload(lane.name, payload)
+}
+
+/// The lane codec's `decode`, dispatched by lane name.
+pub fn decode_lane_payload(
+    lane_name: &str,
+    payload: Option<JsonValue>,
+) -> Result<JsonValue, Error> {
+    match lane_name {
+        FILES_LANE => decode_files_payload(payload),
+        ENV_LANE => decode_env_payload(payload),
+        STATE_LANE => decode_state_payload(payload),
+        other => Err(refusal(
+            "lane/unknown",
+            format!("this engine does not know the {other} lane"),
+            JsonObject::from([("lane", JsonValue::from(other))]),
+        )),
+    }
+}
+
+/// files-lane `decode`: the payload is validated, never rewritten — a
+/// manifest whose authority cannot be stated refuses, never silently widens.
+fn decode_files_payload(payload: Option<JsonValue>) -> Result<JsonValue, Error> {
+    let entries_ok = payload
+        .as_ref()
+        .and_then(|p| js_field(p, "entries"))
+        .is_some_and(|e| e.as_array().is_some());
+    if !entries_ok {
+        return Err(refusal(
+            "files/bad-manifest",
+            "files lane manifest is not a files payload",
+            JsonObject::new(),
+        ));
+    }
+    let ignore_ok = payload
+        .as_ref()
+        .and_then(|p| js_field(p, "ignore"))
+        .and_then(|i| js_field(i, "patterns"))
+        .is_some_and(|p| p.as_array().is_some());
+    if !ignore_ok {
+        return Err(refusal(
+            "files/no-ignore-set",
+            "files lane manifest carries no capture-time ignore set; restoring it could delete files the checkpoint never had an opinion about",
+            JsonObject::new(),
+        ));
+    }
+    // REFUSE, never silently widen: a manifest carrying a corrupt scope is a
+    // manifest whose authority nobody can state. Validated, not rewritten.
+    if let Some(scope) = payload.as_ref().and_then(|p| js_field(p, "scope")) {
+        normalize_scope_selectors(Some(scope.clone()))?;
+    }
+    Ok(payload.expect("checked above"))
+}
+
+/// env-lane `decode`. Values are sealed INTO the manifest itself, so this
+/// lane references no blob beyond the manifest blob the walk already marks.
+fn decode_env_payload(payload: Option<JsonValue>) -> Result<JsonValue, Error> {
+    let providers_ok = payload
+        .as_ref()
+        .and_then(|p| js_field(p, "providers"))
+        .is_some_and(|p| p.as_array().is_some());
+    if !providers_ok {
+        return Err(refusal(
+            "env/bad-manifest",
+            "env lane manifest is not an env payload",
+            JsonObject::from([("payload", payload.clone().unwrap_or(JsonValue::Null))]),
+        ));
+    }
+    Ok(payload.expect("checked above"))
+}
+
+/// state-lane `decode`.
+fn decode_state_payload(payload: Option<JsonValue>) -> Result<JsonValue, Error> {
+    let floors_ok = payload
+        .as_ref()
+        .and_then(|p| js_field(p, "floors"))
+        .is_some_and(|p| p.as_array().is_some());
+    if !floors_ok {
+        return Err(refusal(
+            "state/bad-manifest",
+            "state lane manifest is not a floor-cursor payload",
+            JsonObject::from([("payload", payload.clone().unwrap_or(JsonValue::Null))]),
+        ));
+    }
+    Ok(payload.expect("checked above"))
+}
+
+/// The lane codec's `blobRefs`: every content object the lane put in the
+/// store, read FROM THE MANIFEST ENTRY, never by resolving a hash.
+///
+/// Returns `Ok(None)` where the JS returns `null` — the lane saying it could
+/// not tell from what it was given (the walk turns that into cannot-tell).
+/// env and state DECLARE empty: they store no content objects at all, and a
+/// declared-empty is a different fact from an absent declaration.
+pub fn lane_blob_refs(lane_name: &str, payload: &JsonValue) -> Result<Option<Vec<String>>, Error> {
+    match lane_name {
+        FILES_LANE => {
+            let Some(entries) = js_field(payload, "entries").and_then(JsonValue::as_array) else {
+                return Ok(None); // MUTANT:files-blobrefs-guesses-on-unreadable
+            };
+            let mut hashes = Vec::new();
+            for entry in entries {
+                // A LINK ENTRY has no content object — its target is a string
+                // in the manifest — so it contributes nothing.
+                if js_field(entry, "kind") == Some(&JsonValue::from("file")) {
+                    if let Some(hash) = js_field(entry, "hash").and_then(JsonValue::as_str) {
+                        if !hash.is_empty() {
+                            hashes.push(hash.to_string());
+                        }
+                    }
+                }
+            }
+            Ok(Some(hashes))
+        }
+        // EXPLICITLY EMPTY — declared, never omitted.
+        ENV_LANE | STATE_LANE => Ok(Some(Vec::new())), // MUTANT:env-blobrefs-claims-unknown / state-blobrefs-claims-unknown
+        other => Err(refusal(
+            "lane/unknown",
+            format!("this engine does not know the {other} lane"),
+            JsonObject::from([("lane", JsonValue::from(other))]),
+        )),
+    }
+}
+
+/// `normalizeScopeSelectors` — the selector list a capture/plan is scoped
+/// by. REFUSES rather than narrowing to nothing. Ported for decode-side
+/// validation (the result is discarded there, exactly as in the JS decode).
+pub fn normalize_scope_selectors(scope: Option<JsonValue>) -> Result<Option<Vec<String>>, Error> {
+    let Some(scope) = scope else {
+        return Ok(None);
+    };
+    if scope.is_null() {
+        return Ok(None);
+    }
+    let raw: Option<&[JsonValue]> = match &scope {
+        JsonValue::Array(entries) => Some(entries.as_slice()),
+        other => js_field(other, "selectors").and_then(JsonValue::as_array),
+    };
+    let Some(raw) = raw else {
+        return Err(refusal(
+            "files/bad-scope",
+            "a capture scope must be a list of paths",
+            JsonObject::from([("scope", scope.clone())]),
+        ));
+    };
+    if raw.is_empty() {
+        return Err(refusal(
+            "files/empty-scope",
+            "a capture scope with no paths would capture nothing; omit the scope to capture the whole root",
+            JsonObject::new(),
+        ));
+    }
+    let mut selectors = Vec::new();
+    for value in raw {
+        let Some(text) = value.as_str() else {
+            return Err(refusal(
+                "files/bad-scope",
+                "every path in a capture scope must be a string",
+                JsonObject::from([("value", value.clone())]),
+            ));
+        };
+        // The one POSIX spelling: trim, `\`→`/`, strip a leading `./`,
+        // strip trailing slashes.
+        let mut normalized = text.trim().replace('\\', "/");
+        if let Some(stripped) = normalized.strip_prefix("./") {
+            normalized = stripped.to_string();
+        }
+        while normalized.ends_with('/') {
+            normalized.pop();
+        }
+        if normalized.is_empty() && !text.trim().is_empty() {
+            return Err(refusal(
+                "files/bad-scope",
+                "a capture scope path must name something",
+                JsonObject::from([("value", value.clone())]),
+            ));
+        }
+        if normalized.starts_with('/') || has_dotdot_segment(&normalized) {
+            return Err(refusal(
+                "files/scope-escapes-root",
+                "a capture scope path must be relative and must not climb out of the root",
+                JsonObject::from([("value", value.clone())]),
+            ));
+        }
+        selectors.push(normalized);
+    }
+    Ok(Some(selectors))
+}
+
+/// JS `/(^|\/)\.\.(\/|$)/u` — a `..` path segment anywhere.
+fn has_dotdot_segment(path: &str) -> bool {
+    path.split('/').any(|segment| segment == "..")
+}
+
+/// Which lanes a restore may actually apply, and why the rest were left out
+/// (`planRestore` — SHAPE ONLY: pure over the record, no I/O, no execution).
+/// Iterates lane entries in the JS order: `Object.entries(lanes).sort()` —
+/// default pair-string sort, which for unique keys degenerates to a UTF-16
+/// code-unit key sort (ambiguity register #4).
+pub fn plan_restore(
+    record: &CheckpointRecord,
+    registry: &LaneRegistryReader,
+    select: Option<&[String]>,
+) -> Result<PlanRestore, Error> {
+    let mut apply = Vec::new();
+    let mut excluded = Vec::new();
+    let mut notices = Vec::new();
+
+    let mut entries: Vec<(&str, &JsonValue)> = record
+        .lanes()
+        .map(|lanes| lanes.iter().collect())
+        .unwrap_or_default();
+    entries.sort_by(|(a, _), (b, _)| utf16_cmp(a, b));
+
+    for (name, entry) in entries {
+        let chosen = select.is_none_or(|select| select.iter().any(|s| s == name));
+        if !registry.has(name) {
+            excluded.push(PlanExcluded {
+                lane: name.to_string(),
+                reason: ExclusionReason::UnknownLane,
+                entry: entry.clone(),
+            });
+            notices.push(PlanNotice {
+                level: NoticeLevel::Loud,
+                code: "lane/unknown-preserved",
+                lane: name.to_string(),
+                message: format!(
+                    "checkpoint {} carries an unknown lane \"{name}\" (codec v{}). It is preserved untouched and excluded from restore.",
+                    record.id().as_str(),
+                    crate::js::js_string(
+                        js_field(entry, "codec_version").unwrap_or(&JsonValue::Null)
+                    ),
+                ),
+            });
+            continue;
+        }
+        let lane = registry.get(name)?;
+        let codec_version = js_field(entry, "codec_version")
+            .cloned()
+            .unwrap_or(JsonValue::Null);
+        if js_greater_than(&codec_version, lane.codec_version) {
+            excluded.push(PlanExcluded {
+                lane: name.to_string(),
+                reason: ExclusionReason::CodecTooNew,
+                entry: entry.clone(),
+            });
+            notices.push(PlanNotice {
+                level: NoticeLevel::Loud,
+                code: "lane/codec-too-new",
+                lane: name.to_string(),
+                message: format!(
+                    "lane \"{name}\" was written by codec v{}; this engine speaks v{}. Preserved untouched and excluded from restore.",
+                    crate::js::js_string(&codec_version),
+                    lane.codec_version,
+                ),
+            });
+            continue;
+        }
+        if !lane.capabilities.restorable || lane.capabilities.report_only {
+            // MUTANT:report-only-lane-selected
+            excluded.push(PlanExcluded {
+                lane: name.to_string(),
+                reason: if lane.capabilities.report_only {
+                    ExclusionReason::ReportOnly
+                } else {
+                    ExclusionReason::NotRestorable
+                },
+                entry: entry.clone(),
+            });
+            notices.push(PlanNotice {
+                level: NoticeLevel::Notice,
+                code: "lane/report-only",
+                lane: name.to_string(),
+                message: format!(
+                    "lane \"{name}\" is report-only in this version; it is shown, never written."
+                ),
+            });
+            continue;
+        }
+        if !chosen {
+            excluded.push(PlanExcluded {
+                lane: name.to_string(),
+                reason: ExclusionReason::NotSelected,
+                entry: entry.clone(),
+            });
+            continue;
+        }
+        apply.push(PlanApply {
+            lane: name.to_string(),
+            entry: entry.clone(),
+        });
+    }
+
+    Ok(PlanRestore {
+        apply,
+        excluded,
+        notices,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanApply {
+    pub lane: String,
+    pub entry: JsonValue,
+}
+
+/// Why a lane was excluded from a restore plan. Not serialized (there is
+/// no `to_json` on [`PlanRestore`]); `as_str` is for callers and tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExclusionReason {
+    /// The store names a lane this engine does not know.
+    UnknownLane,
+    /// The lane entry was written by a newer codec than this engine speaks.
+    CodecTooNew,
+    /// The lane is report-only in this version.
+    ReportOnly,
+    /// The lane cannot be restored at all.
+    NotRestorable,
+    /// The caller's selector did not name this lane.
+    NotSelected,
+}
+
+impl ExclusionReason {
+    /// The pinned string (`unknown-lane` / `codec-too-new` / `report-only` /
+    /// `not-restorable` / `not-selected`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ExclusionReason::UnknownLane => "unknown-lane",
+            ExclusionReason::CodecTooNew => "codec-too-new",
+            ExclusionReason::ReportOnly => "report-only",
+            ExclusionReason::NotRestorable => "not-restorable",
+            ExclusionReason::NotSelected => "not-selected",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanExcluded {
+    pub lane: String,
+    pub reason: ExclusionReason,
+    pub entry: JsonValue,
+}
+
+/// How loud a restore-plan notice is (`loud` needs an ack, `notice` is
+/// informational).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NoticeLevel {
+    /// Must be seen before the plan is applied.
+    Loud,
+    /// Informational.
+    Notice,
+}
+
+impl NoticeLevel {
+    /// The pinned string (`loud` / `notice`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NoticeLevel::Loud => "loud",
+            NoticeLevel::Notice => "notice",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanNotice {
+    pub level: NoticeLevel,
+    pub code: &'static str,
+    pub lane: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanRestore {
+    pub apply: Vec<PlanApply>,
+    pub excluded: Vec<PlanExcluded>,
+    pub notices: Vec<PlanNotice>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use checkpoint_format::records::{
+        compute_id, compute_integrity, decode_record, CheckpointRecord,
+    };
+
+    fn record_with_lanes(lanes: JsonObject) -> CheckpointRecord {
+        let draft = JsonObject::from([
+            ("schema_version", JsonValue::from("1.0")),
+            ("project_id", JsonValue::from("p")),
+            ("root_id", JsonValue::from("r")),
+            (
+                "producer",
+                JsonValue::Object(JsonObject::from([
+                    ("app", JsonValue::from("t")),
+                    ("version", JsonValue::from("1")),
+                ])),
+            ),
+            ("ts", JsonValue::from("2026-08-19T00:00:00.000Z")),
+            ("parents", JsonValue::Array(vec![])),
+            ("timeline_id", JsonValue::from("default")),
+            ("lanes", JsonValue::Object(lanes)),
+        ]);
+        let id = compute_id(&draft).unwrap().to_string();
+        let mut record = draft;
+        record.set("id", JsonValue::from(id.as_str()));
+        record.set("short_serial", JsonValue::from(&id[..8]));
+        let integrity = compute_integrity(&record).unwrap().to_string();
+        record.set("integrity", JsonValue::from(integrity.as_str()));
+        decode_record(&checkpoint_format::canonicalize(&JsonValue::Object(record)).unwrap())
+            .unwrap()
+    }
+
+    fn lane_entry(codec_version: i64) -> JsonValue {
+        JsonValue::Object(JsonObject::from([
+            ("codec_version", JsonValue::Int(codec_version)),
+            ("manifest_hash", JsonValue::from("ab".repeat(32))),
+        ]))
+    }
+
+    #[test]
+    fn scope_selectors_normalize_the_one_posix_spelling() {
+        let scope = JsonValue::Array(vec![
+            JsonValue::from(" ./src// "),
+            JsonValue::from("docs\\guide\\"),
+        ]);
+        let got = normalize_scope_selectors(Some(scope)).unwrap().unwrap();
+        // trim, backslash → slash, leading ./ stripped, trailing slashes stripped.
+        assert_eq!(got[0], "src");
+        assert_eq!(got[1], "docs/guide");
+        // A null/absent scope selects everything (no list).
+        assert_eq!(normalize_scope_selectors(None).unwrap(), None);
+        assert_eq!(
+            normalize_scope_selectors(Some(JsonValue::Null)).unwrap(),
+            None
+        );
+        // An empty list would capture nothing — refused, never widened.
+        let err = normalize_scope_selectors(Some(JsonValue::Array(vec![]))).unwrap_err();
+        assert_eq!(err.code_string(), "files/empty-scope");
+        let err = normalize_scope_selectors(Some(JsonValue::from("src"))).unwrap_err();
+        assert_eq!(err.code_string(), "files/bad-scope");
+    }
+
+    #[test]
+    fn plan_restore_fences_the_state_lane() {
+        let registry = LaneRegistryReader::engine_lanes();
+        let record = record_with_lanes(JsonObject::from([
+            ("files", lane_entry(1)),
+            ("env", lane_entry(1)),
+            ("state", lane_entry(1)),
+        ]));
+        let plan = plan_restore(&record, &registry, None).unwrap();
+        let applied: Vec<&str> = plan.apply.iter().map(|a| a.lane.as_str()).collect();
+        assert_eq!(applied, vec!["env", "files"]); // sorted, state fenced out
+        let state = plan.excluded.iter().find(|e| e.lane == "state").unwrap();
+        assert_eq!(state.reason, ExclusionReason::ReportOnly);
+        // An explicit selection narrows further.
+        let plan = plan_restore(&record, &registry, Some(&["files".to_string()])).unwrap();
+        assert_eq!(plan.apply.len(), 1);
+        assert_eq!(plan.apply[0].lane, "files");
+        assert!(plan
+            .excluded
+            .iter()
+            .any(|e| e.lane == "env" && e.reason == ExclusionReason::NotSelected));
+    }
+
+    #[test]
+    fn plan_restore_preserves_unknown_and_too_new_lanes_loudly() {
+        let registry = LaneRegistryReader::engine_lanes();
+        let record = record_with_lanes(JsonObject::from([
+            ("files", lane_entry(2)),     // codec too new
+            ("holochain", lane_entry(1)), // unknown
+        ]));
+        let plan = plan_restore(&record, &registry, None).unwrap();
+        assert!(plan.apply.is_empty());
+        let files = plan.excluded.iter().find(|e| e.lane == "files").unwrap();
+        assert_eq!(files.reason, ExclusionReason::CodecTooNew);
+        let unknown = plan
+            .excluded
+            .iter()
+            .find(|e| e.lane == "holochain")
+            .unwrap();
+        assert_eq!(unknown.reason, ExclusionReason::UnknownLane);
+        // Both exclusions are LOUD — silence here is how data gets lost.
+        assert!(plan.notices.iter().all(|n| n.level == NoticeLevel::Loud));
+        assert_eq!(plan.notices.len(), 2);
+    }
+
+    #[test]
+    fn blob_refs_come_from_the_manifest_entry() {
+        // files: every file entry's hash; link entries declare nothing.
+        let payload = JsonValue::Object(JsonObject::from([
+            (
+                "entries",
+                JsonValue::Array(vec![
+                    JsonValue::Object(JsonObject::from([
+                        ("kind", JsonValue::from("file")),
+                        ("hash", JsonValue::from("ab".repeat(32))),
+                    ])),
+                    JsonValue::Object(JsonObject::from([
+                        ("kind", JsonValue::from("link")),
+                        ("target", JsonValue::from("/elsewhere")),
+                    ])),
+                ]),
+            ),
+            (
+                "ignore",
+                JsonValue::Object(JsonObject::from([("patterns", JsonValue::Array(vec![]))])),
+            ),
+        ]));
+        let refs = lane_blob_refs(FILES_LANE, &payload).unwrap().unwrap();
+        assert_eq!(refs, vec!["ab".repeat(32)]);
+        // env and state DECLARE empty — different from null (cannot tell).
+        let env_payload =
+            JsonValue::Object(JsonObject::from([("providers", JsonValue::Array(vec![]))]));
+        assert_eq!(
+            lane_blob_refs(ENV_LANE, &env_payload).unwrap(),
+            Some(Vec::new())
+        );
+        let state_payload =
+            JsonValue::Object(JsonObject::from([("floors", JsonValue::Array(vec![]))]));
+        assert_eq!(
+            lane_blob_refs(STATE_LANE, &state_payload).unwrap(),
+            Some(Vec::new())
+        );
+    }
+}

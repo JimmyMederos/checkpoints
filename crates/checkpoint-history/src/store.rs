@@ -1,0 +1,328 @@
+//! `StoreReader` — the read-only composition over the store layout, wiring
+//! the pieces exactly as `store.mjs` does: `resolve`, `log`, `graph`,
+//! `roots` (with the RULED horizon wired in), `reachable`.
+//!
+//! Read-only nucleus: nothing here writes, nothing takes the lock.
+
+use std::path::Path;
+
+use checkpoint_format::heads::DEFAULT_HEAD;
+use checkpoint_format::layout::{layout, StorePaths};
+use checkpoint_format::{JsonObject, JsonValue};
+
+use crate::error::{refusal, Error};
+use crate::graph::read_graph;
+use crate::graph::DIVERGENCE_LIMIT;
+use crate::heads::HeadStoreReader;
+use crate::horizon::{JournalHorizon, JOURNAL_HORIZON_MS};
+use crate::journal::JournalReader;
+use crate::js::{js_field, js_object_keys};
+use crate::lanes::LaneRegistryReader;
+use crate::reachability::{
+    collect_roots, reachable_objects, CollectedRoots, ReachableSet, Root, WalkOutcome,
+};
+use crate::records::RecordStoreReader;
+use crate::text::utf16_cmp;
+use crate::window::apply_hide_window;
+use checkpoint_cas::BlobReader;
+
+/// The read-only store facade.
+pub struct StoreReader {
+    pub paths: StorePaths,
+    pub records: RecordStoreReader,
+    pub heads: HeadStoreReader,
+    pub journal: JournalReader,
+    pub blobs: BlobReader,
+    pub registry: LaneRegistryReader,
+}
+
+impl StoreReader {
+    /// Open the store rooted at `root` for reading (no writes, no lock).
+    pub fn new(root: impl AsRef<Path>) -> Self {
+        let paths = layout(root);
+        StoreReader {
+            records: RecordStoreReader::new(&paths.records_dir),
+            heads: HeadStoreReader::new(&paths.heads_dir, &paths.current_file),
+            journal: JournalReader::new(&paths.root),
+            blobs: BlobReader::new(&paths),
+            registry: LaneRegistryReader::engine_lanes(),
+            paths,
+        }
+    }
+
+    fn walk_stores(&self) -> crate::reachability::WalkStores<'_> {
+        crate::reachability::WalkStores {
+            records: &self.records,
+            heads: &self.heads,
+            journal: &self.journal,
+            blobs: &self.blobs,
+            registry: &self.registry,
+            records_dir: self.paths.records_dir.clone(),
+        }
+    }
+
+    /// `store.resolve(reference)`: a head name if one exists by that name,
+    /// otherwise a checkpoint id/serial. Null/empty reference → the current
+    /// head, falling back to the default head; a store with no such head
+    /// refuses `store/empty`.
+    pub fn resolve(&self, reference: Option<&str>) -> Result<Resolution, Error> {
+        match reference {
+            None | Some("") => {
+                let current = match self.heads.current()? {
+                    crate::heads::CurrentHead::Absent | crate::heads::CurrentHead::NoName => None,
+                    crate::heads::CurrentHead::Name(value) => value.as_str().map(str::to_string),
+                };
+                let current = current.unwrap_or_else(|| DEFAULT_HEAD.to_string());
+                if !self.heads.exists(&current)? {
+                    return Err(refusal(
+                        "store/empty",
+                        "this store has no checkpoints yet",
+                        JsonObject::from([("head", JsonValue::from(current.as_str()))]),
+                    ));
+                }
+                let head = self.heads.read(&current)?;
+                let id = js_field(&head, "checkpoint_id")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                Ok(Resolution {
+                    kind: ResolutionKind::Head,
+                    head: Some(current),
+                    id,
+                })
+            }
+            Some(reference) => {
+                if self.heads.exists(reference)? {
+                    let head = self.heads.read(reference)?;
+                    let id = js_field(&head, "checkpoint_id")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    return Ok(Resolution {
+                        kind: ResolutionKind::Head,
+                        head: Some(reference.to_string()),
+                        id,
+                    });
+                }
+                Ok(Resolution {
+                    kind: ResolutionKind::Checkpoint,
+                    head: None,
+                    id: self.records.resolve(reference)?.into_string(),
+                })
+            }
+        }
+    }
+
+    /// `store.log(reference, { limit, all, now })`: one line's ancestry as a
+    /// windowed history view. The window is applied to the WALK's rows after
+    /// the limit cut; `complete`/`truncated`/`stop_reason` are computed from
+    /// the walk, never from the windowed rows.
+    pub fn log(
+        &self,
+        reference: Option<&str>,
+        limit: Option<i64>,
+        all: bool,
+        now: f64,
+    ) -> Result<JsonValue, Error> {
+        let limit = limit.unwrap_or(20);
+        let from = self.resolve(reference)?;
+        let walk = self
+            .records
+            .traverse(&from.id, Some(limit.max(0) as usize))?;
+        let mut walked: Vec<JsonValue> = Vec::new();
+        for entry in &walk.entries {
+            let row = match entry.state {
+                crate::records::EntryState::Present => {
+                    let record = entry.record.as_ref().expect("present entry");
+                    let mut lane_keys = record
+                        .value()
+                        .get("lanes")
+                        .map(js_object_keys)
+                        .unwrap_or_default();
+                    lane_keys.sort_by(|a, b| utf16_cmp(a, b));
+                    JsonValue::Object(JsonObject::from([
+                        ("state", JsonValue::from("present")),
+                        ("id", JsonValue::from(entry.id.as_str())),
+                        (
+                            "short_serial",
+                            record
+                                .value()
+                                .get("short_serial")
+                                .cloned()
+                                .unwrap_or(JsonValue::Null),
+                        ),
+                        (
+                            "ts",
+                            record.value().get("ts").cloned().unwrap_or(JsonValue::Null),
+                        ),
+                        (
+                            "lanes",
+                            JsonValue::Array(
+                                lane_keys
+                                    .iter()
+                                    .map(|k| JsonValue::from(k.as_str()))
+                                    .collect(),
+                            ),
+                        ),
+                        (
+                            "parents",
+                            record
+                                .value()
+                                .get("parents")
+                                .cloned()
+                                .unwrap_or(JsonValue::Null),
+                        ),
+                    ]))
+                }
+                crate::records::EntryState::Pruned => JsonValue::Object(JsonObject::from([
+                    ("state", JsonValue::from("pruned")),
+                    ("id", JsonValue::from(entry.id.as_str())),
+                    ("short_serial", JsonValue::Null),
+                    ("ts", JsonValue::Null),
+                    ("lanes", JsonValue::Null),
+                    ("parents", JsonValue::Null),
+                ])),
+            };
+            walked.push(row);
+        }
+        let (rows, window) = apply_hide_window(&walked, now, all, None)?; // MUTANT:log-window-not-applied
+        let pruned = walk
+            .entries
+            .iter()
+            .any(|entry| entry.state == crate::records::EntryState::Pruned); // MUTANT:log-stop-reason-guesses-pruned
+        Ok(JsonValue::Object(JsonObject::from([
+            ("from", from.to_json()),
+            ("complete", JsonValue::Bool(walk.complete)),
+            ("truncated", JsonValue::Bool(walk.truncated)),
+            (
+                "stop_reason",
+                JsonValue::from(if pruned {
+                    "pruned"
+                } else if walk.truncated {
+                    "limit"
+                } else {
+                    "end"
+                }),
+            ),
+            ("limit", JsonValue::Int(limit)),
+            ("entries", JsonValue::Array(rows)),
+            ("window", window.to_json()),
+        ])))
+    }
+
+    /// `store.graph(...)` — the whole save-DAG. See [`read_graph`].
+    pub fn graph(&self, now: f64, detail: &str, budget_bytes: u64) -> Result<JsonValue, Error> {
+        read_graph(&self.records, &self.heads, now, detail, budget_bytes)
+    }
+
+    /// `store.roots({ now })` — every root in this store with why, with the
+    /// RULED horizon wired in (the only place it is), and the applied
+    /// horizon carried beside the count (`horizon_ms`).
+    pub fn roots(&self, now: f64) -> Result<WalkOutcome<CollectedRoots>, Error> {
+        let horizon = JournalHorizon::for_journal(&self.journal, now, None)?; // MUTANT:roots-product-wires-a-horizon
+        let paths = self.paths.clone();
+        let read_intent = move || -> Result<Option<JsonValue>, Error> {
+            // store.mjs: <root>/restore/restore-intent.json — ENOENT is a
+            // recognized absence; an intent file that EXISTS and cannot be
+            // read is a root we cannot enumerate.
+            let file = paths.root.join("restore").join("restore-intent.json");
+            match std::fs::read(&file) {
+                Ok(bytes) => {
+                    let text = String::from_utf8(bytes).map_err(|_| {
+                        refusal(
+                            "json/invalid-utf8",
+                            "input is not valid UTF-8",
+                            JsonObject::new(),
+                        )
+                    })?;
+                    Ok(Some(checkpoint_format::parse_json(&text)?))
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(err) => Err(err.into()),
+            }
+        };
+        let found = collect_roots(&self.walk_stores(), Some(&read_intent), Some(&horizon))?;
+        // The number that was applied, carried beside the count.
+        Ok(match found {
+            WalkOutcome::Complete(mut collected) => {
+                collected
+                    .journal
+                    .set("horizon_ms", JsonValue::Int(JOURNAL_HORIZON_MS as i64));
+                WalkOutcome::Complete(collected)
+            }
+            other => other,
+        })
+    }
+
+    /// `store.reachable(roots)` — the one reachability answer.
+    pub fn reachable(&self, roots: &[Root]) -> Result<WalkOutcome<ReachableSet>, Error> {
+        reachable_objects(&self.walk_stores(), roots)
+    }
+
+    /// `divergence` between two checkpoint ids (see [`crate::graph::divergence`]).
+    pub fn divergence(
+        &self,
+        a_id: &str,
+        b_id: &str,
+        limit: Option<usize>,
+    ) -> Result<crate::graph::Divergence, Error> {
+        crate::graph::divergence(&self.records, a_id, b_id, limit.or(Some(DIVERGENCE_LIMIT)))
+    }
+}
+
+/// What `store.resolve` found the reference to be (`{kind: "head" |
+/// "checkpoint", ...}` — the wire strings are pinned).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ResolutionKind {
+    /// The reference named a head.
+    Head,
+    /// The reference resolved to a checkpoint id/serial.
+    Checkpoint,
+}
+
+impl ResolutionKind {
+    /// The pinned wire string (`head` / `checkpoint`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ResolutionKind::Head => "head",
+            ResolutionKind::Checkpoint => "checkpoint",
+        }
+    }
+}
+
+/// `store.resolve` result: `{kind: "head"|"checkpoint", head, id}`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Resolution {
+    pub kind: ResolutionKind,
+    pub head: Option<String>,
+    pub id: String,
+}
+
+impl Resolution {
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::Object(JsonObject::from([
+            ("kind", JsonValue::from(self.kind.as_str())),
+            (
+                "head",
+                self.head
+                    .as_deref()
+                    .map(JsonValue::from)
+                    .unwrap_or(JsonValue::Null),
+            ),
+            ("id", JsonValue::from(self.id.as_str())),
+        ]))
+    }
+}
+
+/// Re-exported defaults so callers see the pinned numbers in one place.
+pub mod defaults {
+    pub use crate::graph::DIVERGENCE_LIMIT;
+    pub use crate::graph::{GraphDetail, DEFAULT_GRAPH_BUDGET_BYTES};
+    pub use crate::records::TRAVERSE_LIMIT;
+
+    /// The default `read_graph` zoom level.
+    pub const GRAPH_DETAIL: GraphDetail = GraphDetail::Full;
+    pub const GRAPH_BUDGET_BYTES: u64 = DEFAULT_GRAPH_BUDGET_BYTES;
+    pub const LOG_LIMIT: i64 = 20;
+    pub const JOURNAL_HISTORY_LIMIT: i64 = 10;
+}
