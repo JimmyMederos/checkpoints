@@ -438,8 +438,11 @@ pub fn js_number_to_string(value: f64) -> String {
     let n = exponent + 1;
     let body = if n > 21 {
         exponent_notation(&digits, n)
-    } else if n > k {
-        // Fixed notation, trailing zeros: digits followed by (n-k) zeros.
+    } else if n >= k {
+        // Fixed notation, no decimal point: digits followed by (n-k) zeros.
+        // ECMAScript Number::toString uses k <= n <= 21 here — with n == k
+        // (plain integers like 42) the digit string IS the rendering; the
+        // interior-point branch below must only fire when n < k.
         let mut s = digits.clone();
         s.extend(std::iter::repeat_n('0', (n - k) as usize));
         s
@@ -668,7 +671,7 @@ mod tests {
     #[allow(clippy::approx_constant)]
     fn js_number_rendering_matches_js() {
         // Expected values produced by node `String(x)` (see oracle test too).
-        let cases: [(f64, &str); 13] = [
+        let cases: [(f64, &str); 21] = [
             (0.1, "0.1"),
             (1e-7, "1e-7"),
             (1.5e-7, "1.5e-7"),
@@ -682,6 +685,16 @@ mod tests {
             (0.0, "0"),
             (-0.0, "0"),
             (f64::INFINITY, "Infinity"),
+            // Plain integers: the n == k case (regression: 42.0 rendered as
+            // "42." before the k <= n fix).
+            (5.0, "5"),
+            (7.0, "7"),
+            (42.0, "42"),
+            (100.0, "100"),
+            (9007199254740991.0, "9007199254740991"),
+            (-42.0, "-42"),
+            (-9007199254740991.0, "-9007199254740991"),
+            (1.5, "1.5"),
         ];
         for (value, expected) in cases {
             assert_eq!(js_number_to_string(value), expected, "value {value}");

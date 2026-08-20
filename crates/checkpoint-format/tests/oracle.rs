@@ -149,6 +149,21 @@ fn battery() -> Vec<Case> {
         Case::numstr("numstr-f64-edge", "123456789012345680000"),
         Case::numstr("numstr-neg", "-2.5"),
         Case::numstr("numstr-pi", "3.14159"),
+        // Plain integers across magnitudes — regression for the n == k
+        // branch that once rendered String(42) as "42." — plus the
+        // 10^21 / 10^-6 notation boundaries on both sides.
+        Case::numstr("numstr-int-0", "0"),
+        Case::numstr("numstr-int-5", "5"),
+        Case::numstr("numstr-int-7", "7"),
+        Case::numstr("numstr-int-42", "42"),
+        Case::numstr("numstr-int-100", "100"),
+        Case::numstr("numstr-int-neg-42", "-42"),
+        Case::numstr("numstr-int-safe-max", "9007199254740991"),
+        Case::numstr("numstr-int-neg-safe-max", "-9007199254740991"),
+        Case::numstr("numstr-int-unsafe-2^53", "9007199254740992"),
+        Case::numstr("numstr-bound-just-under-1e21", "999999999999999900000"),
+        Case::numstr("numstr-bound-1e-6", "0.000001"),
+        Case::numstr("numstr-bound-under-1e-6", "0.0000001"),
     ];
     // A record-shaped document, hashed end-to-end.
     cases.push(Case::canonical(
