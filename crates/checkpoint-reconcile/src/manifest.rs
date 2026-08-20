@@ -1,0 +1,523 @@
+//! Typed tree manifests — the planner's inputs.
+//!
+//! The JS planner's inputs are the decoded FILES payload
+//! (`{root_id, captured_at, ignore, scope?, entries, skipped}` —
+//! `captureFiles`, `src/files-lane.mjs:441-517`) and a live walk of the
+//! target tree (`walkTree`, `:180-236`). Both arrive here as DATA:
+//!
+//! - [`TreeManifest`] is the checkpoint side: typed entries, validated at
+//!   construction so a [`ReconcilePlan`](crate::plan::ReconcilePlan) can
+//!   never carry a path outside the validated relative form
+//!   (checkpoint-fs C5; INTERFACES.md §"Reconciliation planner").
+//! - [`TreeObservation`] is the dest side: what a caller observed walking
+//!   the tree through `checkpoint-fs`. The JS planner hashes dest files
+//!   inside `fileMatchesManifest` (`src/files-lane.mjs:312-332`); here the
+//!   OBSERVER hashes (streaming, under the role budget) and records
+//!   `hash: None` where it could not — the asymmetric predicate
+//!   (laws.md #33: metadata may prove CHANGED, never unchanged) then fails
+//!   closed exactly as the JS `catch → return false` does.
+//!
+//! Entry shape, from the walk and the writer (`src/files-lane.mjs:220`,
+//! `:233`, `:486-488`): a file entry is `{path, kind: "file", size, hash,
+//! mode?}`; a link entry is `{path, kind: "link", target}`. `mode` is
+//! OMITTED (not null) where the platform cannot observe POSIX modes
+//! (`:482-487`); historical entries may carry a `size` that disagrees
+//! with the blob length (VALID-V1-STORE §5 V4) — the planner therefore
+//! treats `size` as a claim that can be absent, never as a fact about the
+//! blob.
+
+use checkpoint_format::{CheckpointError, ContentHash, JsonObject, JsonValue};
+
+use crate::policy::validate_selectors;
+
+/// Permission bits only — `MODE_MASK` (`src/files-lane.mjs:357`).
+pub const MODE_MASK: u32 = 0o7777;
+
+/// One entry of a checkpoint's FILES manifest, typed.
+///
+/// `hash` stays a raw `Option<String>` rather than a [`ContentHash`]
+/// because the matcher must distinguish "no hash recorded" and "a hash
+/// recorded that is not a manifest digest" from a valid one — the JS
+/// predicate tests `/^[0-9a-f]{64}$/` and fails closed on anything else
+/// (`MANIFEST_DIGEST`, `src/files-lane.mjs:289,314`), so a hostile or
+/// corrupt manifest entry degrades to "rewrite it", never to a panic or a
+/// trusted bad value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManifestEntry {
+    /// A regular file: content address, the capture-time size claim, and
+    /// the optional POSIX mode claim.
+    File {
+        path: String,
+        hash: Option<String>,
+        size: Option<u64>,
+        mode: Option<u32>,
+    },
+    /// A symlink: its identity IS its target (`src/files-lane.mjs:307-308`);
+    /// a link has no content object (`blobRefs`, `:1072-1079`).
+    Link { path: String, target: String },
+}
+
+impl ManifestEntry {
+    pub fn path(&self) -> &str {
+        match self {
+            ManifestEntry::File { path, .. } | ManifestEntry::Link { path, .. } => path,
+        }
+    }
+}
+
+/// What the observer found at one path in the dest tree.
+///
+/// Files and links only — the two kinds `walkTree` emits
+/// (`src/files-lane.mjs:219-233`). Directories are descended, never
+/// emitted; special files are reported separately as [`SpecialEntry`].
+///
+/// `hash: None` on a file means NOT PROVEN — either the observer was not
+/// asked to hash (diff's `--detail files` zoom reads no content,
+/// `src/diff-verb.mjs:263-266`) or the file could not be read. The
+/// planner never treats it as "same" (the asymmetric predicate).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ObservedEntry {
+    File {
+        path: String,
+        size: u64,
+        hash: Option<ContentHash>,
+        mode: Option<u32>,
+    },
+    Link {
+        path: String,
+        target: String,
+    },
+}
+
+impl ObservedEntry {
+    pub fn path(&self) -> &str {
+        match self {
+            ObservedEntry::File { path, .. } | ObservedEntry::Link { path, .. } => path,
+        }
+    }
+}
+
+/// What a non-file, non-directory, non-link walk entry was
+/// (`specialKind`, `src/files-lane.mjs:248-254`). Special files are never
+/// claimed by a capture and never deleted by a restore; the planner NAMES
+/// them (see `PLAN-NOTES.md` — the JS plan walk drops them silently).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SpecialKind {
+    Fifo,
+    Socket,
+    BlockDevice,
+    CharacterDevice,
+    Unknown,
+}
+
+impl SpecialKind {
+    /// The pinned strings of `specialKind` (`src/files-lane.mjs:248-254`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SpecialKind::Fifo => "fifo",
+            SpecialKind::Socket => "socket",
+            SpecialKind::BlockDevice => "block-device",
+            SpecialKind::CharacterDevice => "character-device",
+            SpecialKind::Unknown => "unknown",
+        }
+    }
+}
+
+/// A special file the dest walk could not claim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpecialEntry {
+    pub path: String,
+    pub kind: SpecialKind,
+}
+
+/// The checkpoint side of a reconciliation: a decoded FILES payload,
+/// typed and validated.
+///
+/// Validation at construction (all refusals typed, nothing half-built):
+///
+/// - every entry path must satisfy checkpoint-fs C5
+///   (`validate_rel_path`). The JS planner never validates manifest paths;
+///   its executor refuses an escaping write mid-restore
+///   (`restore/write-escape`, `src/files-restore.mjs:1070`). Refusing at
+///   construction is the same answer earlier, before anything is planned
+///   — a contract-compatible correction under "malformed control data
+///   fails safely" (GOVERNING-DIRECTION §"Defect corrections"). Valid
+///   stores never contain such a path: capture mints repo-relative POSIX
+///   paths only.
+/// - duplicate entry paths refuse (`reconcile/duplicate-path`). The JS
+///   builds `new Map(entries)` and silently keeps the LAST
+///   (`src/files-lane.mjs:789`); capture mints unique paths, so this is
+///   unreachable from a valid store, and silent last-wins is not a
+///   behavior worth porting.
+/// - the scope, if present, must be a list of validated selectors — the
+///   decode-side law that an unreadable scope must never widen into full
+///   delete authority (`files/bad-scope`, `src/files-lane.mjs:1022-1038`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeManifest {
+    root_id: Option<String>,
+    ignore_patterns: Vec<String>,
+    scope: Option<Vec<String>>,
+    entries: Vec<ManifestEntry>,
+}
+
+impl TreeManifest {
+    pub fn new(
+        root_id: Option<String>,
+        ignore_patterns: Vec<String>,
+        scope: Option<Vec<String>>,
+        entries: Vec<ManifestEntry>,
+    ) -> Result<TreeManifest, CheckpointError> {
+        if let Some(scope) = &scope {
+            validate_selectors(scope)?;
+        }
+        let mut seen: Vec<&str> = Vec::with_capacity(entries.len());
+        for entry in &entries {
+            let path = entry.path();
+            checkpoint_fs::validate_rel_path(path)?;
+            if seen.contains(&path) {
+                return Err(duplicate_path(path));
+            }
+            seen.push(path);
+        }
+        Ok(TreeManifest {
+            root_id,
+            ignore_patterns,
+            scope,
+            entries,
+        })
+    }
+
+    /// Build from a decoded FILES lane payload (`JsonValue`), re-running
+    /// the codec's own decode validation so there is exactly one
+    /// definition of "is this a files payload"
+    /// (`checkpoint_history::lanes::decode_lane_payload`, mirroring
+    /// `files-lane.mjs` `decode` at `:1029-1040`).
+    ///
+    /// Entry fields are read tolerantly, mirroring how the JS predicate
+    /// and planner consume them: a non-integer `size` or an out-of-range
+    /// `mode` becomes NO CLAIM rather than a refusal (the JS comparisons
+    /// fail closed the same way — `observed.size !== entry.size` is never
+    /// equal for a nonsense size, and `Number.isInteger(entry.mode)`
+    /// gates the mode claim, `src/files-lane.mjs:316,389`). A missing or
+    /// non-string `path`, an unknown `kind`, or a link without a string
+    /// `target` refuses `reconcile/bad-entry`: the shipped writer never
+    /// mints any of those, and malformed control data fails safe.
+    pub fn from_payload(payload: &JsonValue) -> Result<TreeManifest, CheckpointError> {
+        let payload = checkpoint_history::lanes::decode_lane_payload(
+            checkpoint_history::lanes::FILES_LANE,
+            Some(payload.clone()),
+        )
+        .map_err(history_err)?;
+        let object = payload
+            .as_object()
+            .expect("decode returned an object payload");
+
+        let root_id = object
+            .get("root_id")
+            .and_then(JsonValue::as_str)
+            .map(str::to_string);
+        let ignore_patterns = object
+            .get("ignore")
+            .and_then(JsonValue::as_object)
+            .and_then(|ignore| ignore.get("patterns"))
+            .and_then(JsonValue::as_array)
+            .expect("decode checked ignore.patterns")
+            .iter()
+            .map(|pattern| pattern.as_str().unwrap_or_default().to_string())
+            .collect();
+        let scope = match object.get("scope") {
+            None | Some(JsonValue::Null) => None,
+            Some(scope) => {
+                // The codec's decode already validated the shape; normalize
+                // to the typed selector list via the same rules.
+                checkpoint_history::lanes::normalize_scope_selectors(Some(scope.clone()))
+                    .map_err(history_err)?
+            }
+        };
+
+        let raw_entries = object
+            .get("entries")
+            .and_then(JsonValue::as_array)
+            .expect("decode checked entries");
+        let mut entries = Vec::with_capacity(raw_entries.len());
+        for raw in raw_entries {
+            entries.push(parse_entry(raw)?);
+        }
+        TreeManifest::new(root_id, ignore_patterns, scope, entries)
+    }
+
+    pub fn root_id(&self) -> Option<&str> {
+        self.root_id.as_deref()
+    }
+
+    pub fn ignore_patterns(&self) -> &[String] {
+        &self.ignore_patterns
+    }
+
+    /// The capture-time scope (`src/files-lane.mjs:508`); `None` for a
+    /// whole-root capture — omitted from the manifest entirely there.
+    pub fn scope(&self) -> Option<&[String]> {
+        self.scope.as_deref()
+    }
+
+    pub fn entries(&self) -> &[ManifestEntry] {
+        &self.entries
+    }
+
+    /// Does the manifest hold this path? (`manifest.has(row.path)`,
+    /// `src/files-lane.mjs:870`.)
+    pub fn contains(&self, path: &str) -> bool {
+        self.entries.iter().any(|entry| entry.path() == path)
+    }
+}
+
+/// The dest side of a reconciliation: what the caller observed walking
+/// the target tree.
+///
+/// `root_id` is the JS `rootIdentity` of the target
+/// (`sha256(lowercase(resolved path))[..32]`, `src/files-lane.mjs:586`),
+/// computed by the CALLER — it needs the absolute path, which a pure
+/// planner never sees. `None` reads as "not computed", which the root
+/// guard treats as not-equal (the JS `actual` is always a string; an
+/// uncomputed identity can never satisfy an expectation).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TreeObservation {
+    pub root_id: Option<String>,
+    pub entries: Vec<ObservedEntry>,
+    /// Special files the walk could not claim (`src/files-lane.mjs:229`).
+    /// They are named by the planner and never touched.
+    pub specials: Vec<SpecialEntry>,
+}
+
+impl TreeObservation {
+    /// An observation of nothing — an empty directory. This is prove's
+    /// scratch case (`src/prove-verb.mjs:207-233`).
+    pub fn empty() -> TreeObservation {
+        TreeObservation::default()
+    }
+
+    pub fn get(&self, path: &str) -> Option<&ObservedEntry> {
+        self.entries.iter().find(|entry| entry.path() == path)
+    }
+}
+
+/// One raw manifest entry → the typed shape. See `from_payload` for the
+/// tolerance rules and their JS citations.
+fn parse_entry(raw: &JsonValue) -> Result<ManifestEntry, CheckpointError> {
+    let bad = |reason: &str| {
+        checkpoint_format::error::refusal(
+            "reconcile/bad-entry",
+            format!("files manifest entry is not restorable data: {reason}"),
+            JsonObject::from([("entry", raw.clone())]),
+        )
+    };
+    let Some(object) = raw.as_object() else {
+        return Err(bad("an entry is not an object"));
+    };
+    let Some(path) = object.get("path").and_then(JsonValue::as_str) else {
+        return Err(bad("an entry carries no path string"));
+    };
+    match object.get("kind").and_then(JsonValue::as_str) {
+        Some("file") => {
+            let hash = object
+                .get("hash")
+                .and_then(JsonValue::as_str)
+                .map(str::to_string);
+            // A negative or non-integer size is NO CLAIM: the JS
+            // comparison `observed.size !== entry.size`
+            // (`src/files-lane.mjs:316`) can only fail closed on it.
+            let size = object
+                .get("size")
+                .and_then(JsonValue::as_int)
+                .and_then(|size| u64::try_from(size).ok());
+            // Modes are claimed only in the mask's range
+            // (`MODE_MASK`, `src/files-lane.mjs:357`); anything wider is
+            // no-claim rather than a masked guess at a hostile value.
+            let mode = object
+                .get("mode")
+                .and_then(JsonValue::as_int)
+                .and_then(|mode| u32::try_from(mode).ok())
+                .filter(|mode| *mode <= MODE_MASK);
+            Ok(ManifestEntry::File {
+                path: path.to_string(),
+                hash,
+                size,
+                mode,
+            })
+        }
+        Some("link") => {
+            let Some(target) = object.get("target").and_then(JsonValue::as_str) else {
+                return Err(bad("a link entry carries no target string"));
+            };
+            Ok(ManifestEntry::Link {
+                path: path.to_string(),
+                target: target.to_string(),
+            })
+        }
+        _ => Err(bad("an entry's kind is neither \"file\" nor \"link\"")),
+    }
+}
+
+/// Convert a `checkpoint_history::Error` into the `CheckpointError` this
+/// crate speaks. Decode failures are always the checkpoint family; an `Io`
+/// arm is handled for completeness.
+fn history_err(err: checkpoint_history::Error) -> CheckpointError {
+    match err {
+        checkpoint_history::Error::Checkpoint(err) => err,
+        checkpoint_history::Error::Io(err) => CheckpointError::io(
+            err,
+            "lane payload decode hit a raw OS error",
+            JsonObject::new(),
+        ),
+    }
+}
+
+/// `reconcile/duplicate-path` — Rust-only. The JS folds duplicates into a
+/// `Map` last-wins (`src/files-lane.mjs:789`); capture never mints them.
+fn duplicate_path(path: &str) -> CheckpointError {
+    checkpoint_format::error::refusal(
+        "reconcile/duplicate-path",
+        format!("files manifest carries the path {path:?} twice; capture never mints that, so this manifest is not valid capture output"),
+        JsonObject::from([("path", JsonValue::from(path))]),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use checkpoint_format::JsonObject;
+
+    fn file(path: &str) -> ManifestEntry {
+        ManifestEntry::File {
+            path: path.to_string(),
+            hash: Some("ab".repeat(32)),
+            size: Some(3),
+            mode: Some(0o644),
+        }
+    }
+
+    #[test]
+    fn construction_validates_paths_and_duplicates() {
+        let err = TreeManifest::new(None, vec![], None, vec![file("../escape")]).unwrap_err();
+        assert_eq!(err.code, "fs/path-invalid");
+        let err = TreeManifest::new(None, vec![], None, vec![file("/abs")]).unwrap_err();
+        assert_eq!(err.code, "fs/path-invalid");
+        let err = TreeManifest::new(None, vec![], None, vec![file("a\\b")]).unwrap_err();
+        assert_eq!(err.code, "fs/path-invalid");
+        let err = TreeManifest::new(None, vec![], None, vec![file("x"), file("x")]).unwrap_err();
+        assert_eq!(err.code, "reconcile/duplicate-path");
+    }
+
+    #[test]
+    fn from_payload_round_trips_a_decoded_manifest() {
+        let payload = JsonValue::Object(JsonObject::from([
+            ("root_id", JsonValue::from("abc123")),
+            (
+                "ignore",
+                JsonValue::Object(JsonObject::from([(
+                    "patterns",
+                    JsonValue::Array(vec![JsonValue::from("build")]),
+                )])),
+            ),
+            (
+                "entries",
+                JsonValue::Array(vec![
+                    JsonValue::Object(JsonObject::from([
+                        ("path", JsonValue::from("a.txt")),
+                        ("kind", JsonValue::from("file")),
+                        ("size", JsonValue::Int(5)),
+                        ("hash", JsonValue::from("cd".repeat(32))),
+                        ("mode", JsonValue::Int(0o755)),
+                    ])),
+                    JsonValue::Object(JsonObject::from([
+                        ("path", JsonValue::from("ln")),
+                        ("kind", JsonValue::from("link")),
+                        ("target", JsonValue::from("a.txt")),
+                    ])),
+                ]),
+            ),
+        ]));
+        let manifest = TreeManifest::from_payload(&payload).unwrap();
+        assert_eq!(manifest.root_id(), Some("abc123"));
+        assert_eq!(manifest.ignore_patterns(), &["build".to_string()]);
+        assert_eq!(
+            manifest.entries(),
+            &[
+                ManifestEntry::File {
+                    path: "a.txt".to_string(),
+                    hash: Some("cd".repeat(32)),
+                    size: Some(5),
+                    mode: Some(0o755),
+                },
+                ManifestEntry::Link {
+                    path: "ln".to_string(),
+                    target: "a.txt".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn from_payload_refuses_what_the_codec_refuses() {
+        // No ignore set: the exact JS decode refusal (`files-lane.mjs:1031`).
+        let payload = JsonValue::Object(JsonObject::from([("entries", JsonValue::Array(vec![]))]));
+        let err = TreeManifest::from_payload(&payload).unwrap_err();
+        assert_eq!(err.code, "files/no-ignore-set");
+        // A corrupt scope must never silently widen to full authority.
+        let payload = JsonValue::Object(JsonObject::from([
+            ("entries", JsonValue::Array(vec![])),
+            (
+                "ignore",
+                JsonValue::Object(JsonObject::from([("patterns", JsonValue::Array(vec![]))])),
+            ),
+            ("scope", JsonValue::Array(vec![])),
+        ]));
+        let err = TreeManifest::from_payload(&payload).unwrap_err();
+        assert_eq!(err.code, "files/empty-scope");
+    }
+
+    #[test]
+    fn from_payload_fails_closed_on_malformed_entries() {
+        let with_entry = |entry: JsonValue| {
+            JsonValue::Object(JsonObject::from([
+                ("entries", JsonValue::Array(vec![entry])),
+                (
+                    "ignore",
+                    JsonValue::Object(JsonObject::from([("patterns", JsonValue::Array(vec![]))])),
+                ),
+            ]))
+        };
+        // Unknown kind.
+        let err = TreeManifest::from_payload(&with_entry(JsonValue::Object(JsonObject::from([
+            ("path", JsonValue::from("x")),
+            ("kind", JsonValue::from("dir")),
+        ]))))
+        .unwrap_err();
+        assert_eq!(err.code, "reconcile/bad-entry");
+        // Link without a target.
+        let err = TreeManifest::from_payload(&with_entry(JsonValue::Object(JsonObject::from([
+            ("path", JsonValue::from("x")),
+            ("kind", JsonValue::from("link")),
+        ]))))
+        .unwrap_err();
+        assert_eq!(err.code, "reconcile/bad-entry");
+        // Nonsense size/mode degrade to NO CLAIM, not a refusal.
+        let manifest =
+            TreeManifest::from_payload(&with_entry(JsonValue::Object(JsonObject::from([
+                ("path", JsonValue::from("x")),
+                ("kind", JsonValue::from("file")),
+                ("size", JsonValue::Int(-7)),
+                ("mode", JsonValue::Int(0o10000)),
+            ]))))
+            .unwrap();
+        assert_eq!(
+            manifest.entries(),
+            &[ManifestEntry::File {
+                path: "x".to_string(),
+                hash: None,
+                size: None,
+                mode: None,
+            }]
+        );
+    }
+}

@@ -1,0 +1,602 @@
+//! Planner unit scenarios — one test per decision class of the JS
+//! `planRestoreFiles` (`src/files-lane.mjs:706-955`), exercised against the
+//! pure Rust planner.
+
+use checkpoint_format::ContentHash;
+use checkpoint_reconcile::{
+    plan_reconcile, Boundary, Conflict, Effect, ManifestEntry, ObservedEntry, ObservedKind,
+    ReconcilePlan, ReconcilePolicy, SpecialEntry, SpecialKind, TreeManifest, TreeObservation,
+};
+
+fn hash(ch: char) -> String {
+    ch.to_string().repeat(64)
+}
+
+fn mfile(path: &str, h: char, size: u64, mode: Option<u32>) -> ManifestEntry {
+    ManifestEntry::File {
+        path: path.to_string(),
+        hash: Some(hash(h)),
+        size: Some(size),
+        mode,
+    }
+}
+
+fn mlink(path: &str, target: &str) -> ManifestEntry {
+    ManifestEntry::Link {
+        path: path.to_string(),
+        target: target.to_string(),
+    }
+}
+
+fn ofile(path: &str, size: u64, h: Option<char>, mode: Option<u32>) -> ObservedEntry {
+    ObservedEntry::File {
+        path: path.to_string(),
+        size,
+        hash: h.map(|c| ContentHash::new(hash(c)).unwrap()),
+        mode,
+    }
+}
+
+fn olink(path: &str, target: &str) -> ObservedEntry {
+    ObservedEntry::Link {
+        path: path.to_string(),
+        target: target.to_string(),
+    }
+}
+
+fn manifest(entries: Vec<ManifestEntry>) -> TreeManifest {
+    TreeManifest::new(None, vec![], None, entries).unwrap()
+}
+
+fn observation(entries: Vec<ObservedEntry>) -> TreeObservation {
+    TreeObservation {
+        root_id: None,
+        entries,
+        specials: vec![],
+    }
+}
+
+fn plan(source: &TreeManifest, dest: &TreeObservation) -> ReconcilePlan {
+    plan_reconcile(source, dest, &ReconcilePolicy::default()).unwrap()
+}
+
+#[test]
+fn empty_destination_is_all_creates() {
+    let source = manifest(vec![
+        mfile("a.txt", 'a', 3, Some(0o644)),
+        mlink("ln", "a.txt"),
+    ]);
+    let plan = plan(&source, &observation(vec![]));
+    assert_eq!(
+        plan.effects,
+        vec![
+            Effect::CreateFile {
+                path: "a.txt".to_string(),
+                hash: Some(hash('a')),
+                size: Some(3),
+                mode: Some(0o644),
+            },
+            Effect::CreateLink {
+                path: "ln".to_string(),
+                target: "a.txt".to_string(),
+            },
+        ]
+    );
+    assert!(plan.conflicts.is_empty());
+    assert_eq!(plan.summary.creates, 2);
+    assert_eq!(plan.summary.updates, 0);
+}
+
+#[test]
+fn identical_file_plans_nothing() {
+    let source = manifest(vec![mfile("a.txt", 'a', 3, Some(0o644))]);
+    let dest = observation(vec![ofile("a.txt", 3, Some('a'), Some(0o644))]);
+    let plan = plan(&source, &dest);
+    assert!(plan.effects.is_empty());
+    assert!(plan.conflicts.is_empty());
+}
+
+#[test]
+fn changed_bytes_plan_an_update() {
+    let source = manifest(vec![mfile("a.txt", 'a', 3, None)]);
+    let dest = observation(vec![ofile("a.txt", 3, Some('b'), None)]);
+    let plan = plan(&source, &dest);
+    assert_eq!(
+        plan.effects,
+        vec![Effect::WriteFile {
+            path: "a.txt".to_string(),
+            hash: Some(hash('a')),
+            size: Some(3),
+            mode: None,
+            prior: ObservedKind::File,
+        }]
+    );
+    assert_eq!(plan.summary.updates, 1);
+}
+
+#[test]
+fn size_mismatch_plans_an_update_even_with_matching_hash_claim() {
+    // The asymmetric predicate: size AND hash must both match
+    // (files-lane.mjs:312-332).
+    let source = manifest(vec![mfile("a.txt", 'a', 3, None)]);
+    let dest = observation(vec![ofile("a.txt", 99, Some('a'), None)]);
+    let plan = plan(&source, &dest);
+    assert!(matches!(plan.effects[0], Effect::WriteFile { .. }));
+}
+
+#[test]
+fn unproven_destination_file_plans_an_update() {
+    // hash: None on the observation = NOT PROVEN, fails closed (law #33).
+    let source = manifest(vec![mfile("a.txt", 'a', 3, None)]);
+    let dest = observation(vec![ofile("a.txt", 3, None, None)]);
+    let plan = plan(&source, &dest);
+    assert!(matches!(plan.effects[0], Effect::WriteFile { .. }));
+}
+
+#[test]
+fn malformed_manifest_hash_claim_plans_an_update() {
+    // Not a /^[0-9a-f]{64}$/ string: the predicate can never match
+    // (files-lane.mjs:316-319), so the plan is always "write it".
+    let source = manifest(vec![ManifestEntry::File {
+        path: "a.txt".to_string(),
+        hash: Some("not-a-hash".to_string()),
+        size: Some(3),
+        mode: None,
+    }]);
+    let dest = observation(vec![ofile("a.txt", 3, Some('a'), None)]);
+    let plan = plan(&source, &dest);
+    assert!(matches!(
+        plan.effects[0],
+        Effect::WriteFile {
+            ref hash,
+            ..
+        } if *hash == Some("not-a-hash".to_string())
+    ));
+}
+
+#[test]
+fn missing_size_claim_plans_an_update() {
+    let source = manifest(vec![ManifestEntry::File {
+        path: "a.txt".to_string(),
+        hash: Some(hash('a')),
+        size: None,
+        mode: None,
+    }]);
+    let dest = observation(vec![ofile("a.txt", 3, Some('a'), None)]);
+    let plan = plan(&source, &dest);
+    assert!(matches!(plan.effects[0], Effect::WriteFile { .. }));
+}
+
+#[test]
+fn matching_bytes_with_differing_mode_plan_a_masked_chmod() {
+    let source = manifest(vec![mfile("run.sh", 'a', 3, Some(0o755))]);
+    let dest = observation(vec![ofile("run.sh", 3, Some('a'), Some(0o644))]);
+    let plan = plan(&source, &dest);
+    assert_eq!(
+        plan.effects,
+        vec![Effect::Chmod {
+            path: "run.sh".to_string(),
+            mode: 0o755,
+        }]
+    );
+    assert_eq!(plan.summary.chmods, 1);
+}
+
+#[test]
+fn chmod_is_masked_to_permission_bits() {
+    // A claim carrying bits outside MODE_MASK is applied masked
+    // (files-restore.mjs:511).
+    let source = manifest(vec![mfile("run.sh", 'a', 3, Some(0o100755))]);
+    let dest = observation(vec![ofile("run.sh", 3, Some('a'), Some(0o644))]);
+    let plan = plan(&source, &dest);
+    assert_eq!(
+        plan.effects,
+        vec![Effect::Chmod {
+            path: "run.sh".to_string(),
+            mode: 0o755,
+        }]
+    );
+}
+
+#[test]
+fn no_mode_claim_never_plans_a_chmod() {
+    let source = manifest(vec![mfile("a.txt", 'a', 3, None)]);
+    let dest = observation(vec![ofile("a.txt", 3, Some('a'), Some(0o777))]);
+    let plan = plan(&source, &dest);
+    assert!(plan.effects.is_empty());
+}
+
+#[test]
+fn unobservable_modes_never_plan_a_chmod() {
+    let source = manifest(vec![mfile("a.txt", 'a', 3, Some(0o755))]);
+    // Platform cannot observe modes, or the observer could not read one:
+    // unenforceable, not differs (files-lane.mjs:388-393).
+    let dest = observation(vec![ofile("a.txt", 3, Some('a'), None)]);
+    let plan = plan(&source, &dest);
+    assert!(plan.effects.is_empty());
+
+    let policy = ReconcilePolicy {
+        mode_observable: false,
+        ..ReconcilePolicy::default()
+    };
+    let dest = observation(vec![ofile("a.txt", 3, Some('a'), Some(0o644))]);
+    let plan = plan_reconcile(&source, &dest, &policy).unwrap();
+    assert!(plan.effects.is_empty());
+}
+
+#[test]
+fn unclaimed_destination_file_is_deleted() {
+    let source = manifest(vec![]);
+    let dest = observation(vec![ofile("stray.txt", 1, Some('a'), None)]);
+    let plan = plan(&source, &dest);
+    assert_eq!(
+        plan.effects,
+        vec![Effect::Delete {
+            path: "stray.txt".to_string(),
+            kind: ObservedKind::File,
+        }]
+    );
+    assert_eq!(plan.summary.deletes, 1);
+}
+
+#[test]
+fn a_link_where_the_manifest_wants_a_file_is_an_update() {
+    let source = manifest(vec![mfile("x", 'a', 3, None)]);
+    let dest = observation(vec![olink("x", "elsewhere")]);
+    let plan = plan(&source, &dest);
+    assert_eq!(
+        plan.effects,
+        vec![Effect::WriteFile {
+            path: "x".to_string(),
+            hash: Some(hash('a')),
+            size: Some(3),
+            mode: None,
+            prior: ObservedKind::Link,
+        }]
+    );
+}
+
+#[test]
+fn a_link_on_disk_is_rewritten_even_when_the_target_matches() {
+    // The JS executor rewrites every manifest link unconditionally
+    // (files-restore.mjs:595-654); the Rust plan names the rewrite.
+    let source = manifest(vec![mlink("ln", "a.txt")]);
+    let dest = observation(vec![olink("ln", "a.txt")]);
+    let plan = plan(&source, &dest);
+    assert_eq!(
+        plan.effects,
+        vec![Effect::RewriteLink {
+            path: "ln".to_string(),
+            target: "a.txt".to_string(),
+            prior_target: "a.txt".to_string(),
+        }]
+    );
+}
+
+#[test]
+fn a_retargeted_link_is_visible_in_the_plan() {
+    // The JS tree-form diff loses this (no plan row); the Rust plan carries
+    // the prior target — the data gap flagged in PLAN-NOTES.md.
+    let source = manifest(vec![mlink("ln", "victim.txt")]);
+    let dest = observation(vec![olink("ln", "attacker-controlled")]);
+    let plan = plan(&source, &dest);
+    assert_eq!(
+        plan.effects,
+        vec![Effect::RewriteLink {
+            path: "ln".to_string(),
+            target: "victim.txt".to_string(),
+            prior_target: "attacker-controlled".to_string(),
+        }]
+    );
+}
+
+#[test]
+fn protected_names_are_inert_in_the_manifest_and_protected_on_disk() {
+    let source = manifest(vec![mfile("sub/.git/hooks/x", 'a', 3, None)]);
+    let dest = observation(vec![
+        ofile("sub/.git/config", 1, Some('b'), None),
+        ofile("stray.txt", 1, Some('c'), None),
+    ]);
+    let plan = plan(&source, &dest);
+    assert_eq!(
+        plan.conflicts,
+        vec![
+            Conflict::ProtectedByBoundary {
+                path: "sub/.git/config".to_string(),
+                boundary: Boundary::ProtectedName(".git".to_string()),
+            },
+            Conflict::InertByBoundary {
+                path: "sub/.git/hooks/x".to_string(),
+                boundary: Boundary::ProtectedName(".git".to_string()),
+            },
+        ]
+    );
+    // Only the stray is deletable.
+    assert_eq!(
+        plan.effects,
+        vec![Effect::Delete {
+            path: "stray.txt".to_string(),
+            kind: ObservedKind::File,
+        }]
+    );
+}
+
+#[test]
+fn store_and_floor_prefixes_protect() {
+    let policy = ReconcilePolicy {
+        store_prefix: Some(".checkpoint".to_string()),
+        floor_prefixes: vec!["node_modules/.state".to_string()],
+        ..ReconcilePolicy::default()
+    };
+    let source = manifest(vec![]);
+    let dest = observation(vec![
+        ofile(".checkpoint/store/ab/cdef", 1, Some('a'), None),
+        ofile("node_modules/.state/session", 1, Some('b'), None),
+        ofile("keep.txt", 1, Some('c'), None),
+    ]);
+    let plan = plan_reconcile(&source, &dest, &policy).unwrap();
+    assert_eq!(
+        plan.conflicts,
+        vec![
+            Conflict::ProtectedByBoundary {
+                path: ".checkpoint/store/ab/cdef".to_string(),
+                boundary: Boundary::CheckpointStore,
+            },
+            Conflict::ProtectedByBoundary {
+                path: "node_modules/.state/session".to_string(),
+                boundary: Boundary::StateFloor,
+            },
+        ]
+    );
+    assert_eq!(plan.effects.len(), 1);
+}
+
+#[test]
+fn ignored_dest_paths_are_protected_by_the_captured_ignore_set() {
+    let source = TreeManifest::new(
+        None,
+        vec!["build".to_string(), "*.log".to_string()],
+        None,
+        vec![],
+    )
+    .unwrap();
+    let dest = observation(vec![
+        ofile("build/out.o", 1, Some('a'), None),
+        ofile("x/error.log", 1, Some('b'), None),
+        ofile("src/main.rs", 1, Some('c'), None),
+    ]);
+    let plan = plan(&source, &dest);
+    assert_eq!(
+        plan.conflicts,
+        vec![
+            Conflict::ProtectedByIgnore {
+                path: "build/out.o".to_string(),
+                kind: ObservedKind::File,
+            },
+            Conflict::ProtectedByIgnore {
+                path: "x/error.log".to_string(),
+                kind: ObservedKind::File,
+            },
+        ]
+    );
+    assert_eq!(plan.summary.protected, 2);
+    assert_eq!(
+        plan.effects,
+        vec![Effect::Delete {
+            path: "src/main.rs".to_string(),
+            kind: ObservedKind::File,
+        }]
+    );
+}
+
+#[test]
+fn a_scope_disarms_deletes_and_names_only_in_selection_strays() {
+    let policy = ReconcilePolicy {
+        scope: Some(vec!["src".to_string()]),
+        ..ReconcilePolicy::default()
+    };
+    let source = manifest(vec![mfile("src/a.rs", 'a', 3, None)]);
+    let dest = observation(vec![
+        ofile("src/a.rs", 3, Some('a'), None),
+        ofile("src/stray.rs", 1, Some('b'), None),
+        ofile("outside.txt", 1, Some('c'), None),
+        ofile(".git/config", 1, Some('d'), None),
+    ]);
+    let plan = plan_reconcile(&source, &dest, &policy).unwrap();
+    // No deletes anywhere; the in-selection stray is left_alone; the
+    // out-of-selection stray and the protected path are NOT NAMED.
+    assert!(plan.effects.is_empty());
+    assert_eq!(
+        plan.conflicts,
+        vec![Conflict::LeftAlone {
+            path: "src/stray.rs".to_string(),
+        }]
+    );
+    assert_eq!(plan.summary.left_alone, 1);
+    assert_eq!(plan.summary.deletes, 0);
+}
+
+#[test]
+fn the_empty_selector_means_the_whole_root() {
+    let policy = ReconcilePolicy {
+        scope: Some(vec![String::new()]),
+        ..ReconcilePolicy::default()
+    };
+    let source = manifest(vec![mfile("a.txt", 'a', 3, None)]);
+    let dest = observation(vec![ofile("stray.txt", 1, Some('b'), None)]);
+    let plan = plan_reconcile(&source, &dest, &policy).unwrap();
+    // Scope active (even though it names everything): deletes disarmed,
+    // stray named left_alone.
+    assert_eq!(
+        plan.conflicts,
+        vec![Conflict::LeftAlone {
+            path: "stray.txt".to_string(),
+        }]
+    );
+    assert!(matches!(plan.effects[0], Effect::CreateFile { .. }));
+}
+
+#[test]
+fn the_manifest_scope_applies_when_the_policy_carries_none() {
+    let source = TreeManifest::new(None, vec![], Some(vec!["src".to_string()]), vec![]).unwrap();
+    let dest = observation(vec![ofile("src/stray.rs", 1, Some('b'), None)]);
+    let plan = plan(&source, &dest);
+    assert_eq!(
+        plan.conflicts,
+        vec![Conflict::LeftAlone {
+            path: "src/stray.rs".to_string(),
+        }]
+    );
+}
+
+#[test]
+fn policy_scope_overrides_the_manifest_scope() {
+    // files-lane.mjs:707 — caller scope ?? payload.scope.
+    let source = TreeManifest::new(
+        None,
+        vec![],
+        Some(vec!["src".to_string()]),
+        vec![mfile("docs/d.md", 'a', 3, None)],
+    )
+    .unwrap();
+    let policy = ReconcilePolicy {
+        scope: Some(vec!["docs".to_string()]),
+        ..ReconcilePolicy::default()
+    };
+    let dest = observation(vec![]);
+    let plan = plan_reconcile(&source, &dest, &policy).unwrap();
+    assert!(matches!(plan.effects[0], Effect::CreateFile { .. }));
+}
+
+#[test]
+fn a_root_mismatch_refuses_without_an_override() {
+    let source =
+        TreeManifest::new(Some("expected-root".to_string()), vec![], None, vec![]).unwrap();
+    let dest = TreeObservation {
+        root_id: Some("other-root".to_string()),
+        ..observation(vec![])
+    };
+    let err = plan_reconcile(&source, &dest, &ReconcilePolicy::default()).unwrap_err();
+    assert_eq!(err.code, "files/root-mismatch");
+}
+
+#[test]
+fn an_uncomputed_dest_identity_counts_as_a_mismatch() {
+    let source =
+        TreeManifest::new(Some("expected-root".to_string()), vec![], None, vec![]).unwrap();
+    let err =
+        plan_reconcile(&source, &observation(vec![]), &ReconcilePolicy::default()).unwrap_err();
+    assert_eq!(err.code, "files/root-mismatch");
+}
+
+#[test]
+fn accept_different_root_records_the_override() {
+    let source =
+        TreeManifest::new(Some("expected-root".to_string()), vec![], None, vec![]).unwrap();
+    let dest = TreeObservation {
+        root_id: Some("actual-root".to_string()),
+        ..observation(vec![])
+    };
+    let policy = ReconcilePolicy {
+        accept_different_root: true,
+        root_override_captured_for: Some("prove".to_string()),
+        ..ReconcilePolicy::default()
+    };
+    let plan = plan_reconcile(&source, &dest, &policy).unwrap();
+    let over = plan.root_override.expect("override recorded");
+    assert_eq!(over.expected_root_id.as_deref(), Some("expected-root"));
+    assert_eq!(over.actual_root_id.as_deref(), Some("actual-root"));
+    assert_eq!(over.captured_for.as_deref(), Some("prove"));
+    assert_eq!(plan.root_id.as_deref(), Some("actual-root"));
+}
+
+#[test]
+fn case_insensitive_destinations_refuse_folded_collisions() {
+    let source = manifest(vec![
+        mfile("README", 'a', 3, None),
+        mfile("readme", 'b', 3, None),
+    ]);
+    let policy = ReconcilePolicy {
+        case_insensitive: true,
+        ..ReconcilePolicy::default()
+    };
+    let err = plan_reconcile(&source, &observation(vec![]), &policy).unwrap_err();
+    assert_eq!(err.code, "files/case-collision");
+    // Case-sensitive destinations plan both creates.
+    let plan = plan(&source, &observation(vec![]));
+    assert_eq!(plan.summary.creates, 2);
+}
+
+#[test]
+fn unaddressable_dest_paths_are_named_and_never_deleted() {
+    // A colon-named Linux file fails C5; the JS planner would emit a delete
+    // row that fails at execute time. The Rust plan refuses to plan it.
+    let source = manifest(vec![]);
+    let dest = observation(vec![ofile("weird:name.txt", 1, Some('a'), None)]);
+    let plan = plan(&source, &dest);
+    assert_eq!(
+        plan.conflicts,
+        vec![Conflict::Unaddressable {
+            path: "weird:name.txt".to_string(),
+            reason: "destination path fails C5 validation",
+        }]
+    );
+    assert!(plan.effects.is_empty());
+    assert_eq!(plan.summary.deletes, 0);
+}
+
+#[test]
+fn special_files_are_named_never_planned() {
+    let source = manifest(vec![]);
+    let mut dest = observation(vec![]);
+    dest.specials.push(SpecialEntry {
+        path: "run/fifo".to_string(),
+        kind: SpecialKind::Fifo,
+    });
+    let plan = plan(&source, &dest);
+    assert_eq!(
+        plan.conflicts,
+        vec![Conflict::NotClaimed {
+            path: "run/fifo".to_string(),
+            kind: SpecialKind::Fifo,
+        }]
+    );
+    assert!(plan.effects.is_empty());
+}
+
+#[test]
+fn plan_lists_are_sorted_and_the_summary_is_exact() {
+    let source = manifest(vec![
+        mfile("z/new.txt", 'a', 1, None),
+        mfile("a/changed.txt", 'b', 2, Some(0o755)),
+        mfile("m/chmod.sh", 'c', 3, Some(0o755)),
+    ]);
+    let dest = observation(vec![
+        ofile("a/changed.txt", 2, Some('e'), Some(0o755)),
+        ofile("m/chmod.sh", 3, Some('c'), Some(0o644)),
+        ofile("b/stray.txt", 1, Some('d'), None),
+    ]);
+    let plan = plan(&source, &dest);
+    let kinds: Vec<&str> = plan
+        .effects
+        .iter()
+        .map(|e| match e {
+            Effect::CreateFile { .. } => "create",
+            Effect::WriteFile { .. } => "update",
+            Effect::Chmod { .. } => "chmod",
+            Effect::CreateLink { .. } => "create-link",
+            Effect::RewriteLink { .. } => "rewrite-link",
+            Effect::Delete { .. } => "delete",
+        })
+        .collect();
+    assert_eq!(kinds, vec!["update", "delete", "chmod", "create"]);
+    let paths: Vec<&str> = plan.effects.iter().map(Effect::path).collect();
+    assert_eq!(
+        paths,
+        vec!["a/changed.txt", "b/stray.txt", "m/chmod.sh", "z/new.txt"]
+    );
+    assert_eq!(plan.summary.creates, 1);
+    assert_eq!(plan.summary.updates, 1);
+    assert_eq!(plan.summary.chmods, 1);
+    assert_eq!(plan.summary.deletes, 1);
+}
