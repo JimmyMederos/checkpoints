@@ -1,0 +1,146 @@
+//! Typed errors — the refusal vocabulary, ported from `errors.mjs`.
+//!
+//! Every failure this crate reports is a [`CheckpointError`] carrying a
+//! machine-readable `code` (`area/subcode`), a human message, and structured
+//! `detail`. Codes that originate in the frozen JS engine are preserved
+//! byte-for-byte; callers and the conformance corpus match on them. Codes the
+//! JS never issues (because it would have thrown a raw `SyntaxError` or
+//! `TypeError` instead) are listed in the crate-level docs.
+
+use std::fmt;
+
+use crate::value::JsonObject;
+
+/// The error class, mirroring the four `CheckpointError` subclasses in
+/// `errors.mjs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ErrorKind {
+    /// The caller asked for something the laws forbid, or handed us a bad
+    /// argument (`CheckpointRefusal`).
+    Refusal,
+    /// Stored bytes did not match the address they were stored under
+    /// (`CheckpointIntegrityError`).
+    Integrity,
+    /// A sealed ENV entry could not be opened (`CheckpointKeyError`).
+    Key,
+    /// The per-project single-writer lock is held elsewhere
+    /// (`CheckpointLockError`).
+    Lock,
+}
+
+impl ErrorKind {
+    /// The JS class name this kind corresponds to.
+    pub fn js_class_name(self) -> &'static str {
+        match self {
+            ErrorKind::Refusal => "CheckpointRefusal",
+            ErrorKind::Integrity => "CheckpointIntegrityError",
+            ErrorKind::Key => "CheckpointKeyError",
+            ErrorKind::Lock => "CheckpointLockError",
+        }
+    }
+}
+
+/// A typed checkpoint error: `code`, message, structured detail.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CheckpointError {
+    pub kind: ErrorKind,
+    /// Machine-readable `area/subcode` string. JS-originated codes are
+    /// byte-exact; see crate docs for the Rust-only additions.
+    pub code: &'static str,
+    pub message: String,
+    pub detail: JsonObject,
+}
+
+impl CheckpointError {
+    pub fn new(
+        kind: ErrorKind,
+        code: &'static str,
+        message: impl Into<String>,
+        detail: JsonObject,
+    ) -> Self {
+        CheckpointError {
+            kind,
+            code,
+            message: message.into(),
+            detail,
+        }
+    }
+}
+
+impl fmt::Display for CheckpointError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for CheckpointError {}
+
+/// Build a refusal, mirroring `refuse(code, message, detail)` in
+/// `errors.mjs`.
+pub fn refusal(
+    code: &'static str,
+    message: impl Into<String>,
+    detail: JsonObject,
+) -> CheckpointError {
+    CheckpointError::new(ErrorKind::Refusal, code, message, detail)
+}
+
+/// Build an integrity error (`CheckpointIntegrityError`).
+pub fn integrity_error(
+    code: &'static str,
+    message: impl Into<String>,
+    detail: JsonObject,
+) -> CheckpointError {
+    CheckpointError::new(ErrorKind::Integrity, code, message, detail)
+}
+
+/// Build a key error (`CheckpointKeyError`).
+pub fn key_error(
+    code: &'static str,
+    message: impl Into<String>,
+    detail: JsonObject,
+) -> CheckpointError {
+    CheckpointError::new(ErrorKind::Key, code, message, detail)
+}
+
+/// Build a lock error (`CheckpointLockError`).
+pub fn lock_error(
+    code: &'static str,
+    message: impl Into<String>,
+    detail: JsonObject,
+) -> CheckpointError {
+    CheckpointError::new(ErrorKind::Lock, code, message, detail)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::value::JsonValue;
+
+    #[test]
+    fn carries_code_message_detail() {
+        let err = refusal(
+            "canonical/non-integer",
+            "canonical encoding refuses a non-integer number at $",
+            JsonObject::from([("path", JsonValue::Str("$".to_string()))]),
+        );
+        assert_eq!(err.kind, ErrorKind::Refusal);
+        assert_eq!(err.code, "canonical/non-integer");
+        assert_eq!(
+            err.detail.get("path"),
+            Some(&JsonValue::Str("$".to_string()))
+        );
+        assert!(format!("{err}").starts_with("canonical/non-integer: "));
+    }
+
+    #[test]
+    fn kinds_match_js_classes() {
+        assert_eq!(ErrorKind::Refusal.js_class_name(), "CheckpointRefusal");
+        assert_eq!(
+            ErrorKind::Integrity.js_class_name(),
+            "CheckpointIntegrityError"
+        );
+        assert_eq!(ErrorKind::Key.js_class_name(), "CheckpointKeyError");
+        assert_eq!(ErrorKind::Lock.js_class_name(), "CheckpointLockError");
+    }
+}

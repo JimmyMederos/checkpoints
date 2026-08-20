@@ -1,4 +1,87 @@
 //! checkpoint-format — canonical JSON, SHA-256 ids, strict schemas, refusals.
 //!
-//! Byte-exact port of the frozen JS engine. See `rust-campaign/INTERFACES.md`.
-//! Lane D owns this crate.
+//! Byte-exact port of the frozen JS engine (`packages/checkpoint-engine`,
+//! tree `9005218a7c0f6a4964bfa07389c97477eaab1f42`) per
+//! `rust-campaign/INTERFACES.md`. Lane D owns this crate. Zero-dependency
+//! discipline: the only crate dependency is `sha2`, per the campaign
+//! dependency policy.
+//!
+//! # Decisions this crate pins down
+//!
+//! - **JSON numbers are doubles at the gate, integers in the model.** The
+//!   parser mimics the JS `JSON.parse` → `canonicalize` pipeline: every
+//!   number literal parses as an IEEE-754 double (correctly rounded, same
+//!   as V8), then must satisfy `Number.isInteger` and
+//!   `Number.isSafeInteger` (|n| ≤ 2^53−1). Consequences, each pinned by
+//!   oracle tests against node: `1e2`/`5.0`/`-0` are accepted and
+//!   canonicalize to `100`/`5`/`0`; `1e400` overflows to Infinity and
+//!   refuses `canonical/non-integer`; `9007199254740993` rounds to 2^53 and
+//!   refuses `canonical/unsafe-integer` rather than keeping full precision.
+//! - **The value model has no float, no undefined.** `canonical/non-integer`
+//!   is raised by the parser instead of the canonicalizer (same code,
+//!   message, and detail, at the same point in the read pipeline);
+//!   `canonical/undefined` and `canonical/unsupported-type` are
+//!   unrepresentable. A hand-built `JsonValue::Int` outside the safe range
+//!   is still refused by `canonicalize` (`canonical/unsafe-integer`).
+//! - **Key order is UTF-16 code-unit order**, not byte order (they differ
+//!   only when an astral key competes with a BMP key ≥ U+E000; the
+//!   `"é" vs "z"` pair does NOT distinguish them — byte order and UTF-16
+//!   order agree there. The distinguishing test uses `😀` vs U+E000, and
+//!   the oracle battery settles everything against node).
+//! - **Depth bound**: parser and canonicalizer refuse nesting past
+//!   [`parse::MAX_DEPTH`] (512) — a hostile document refuses, never
+//!   stack-overflows. Persisted entities in this engine are shallow, so
+//!   the bound cannot bite a legitimate store.
+//!
+//! # Deliberate divergences from the JS (all pinned in INTERFACES.md or
+//! forced by Rust's type system; none affect any byte the engine persists)
+//!
+//! - **Lone surrogates**: `JSON.parse` accepts `"\ud800"` and
+//!   `JSON.stringify` re-escapes it. Rust `str` cannot hold a lone
+//!   surrogate, and INTERFACES.md pins "decoding JSON containing them is a
+//!   refusal, not a lossy conversion" → `json/lone-surrogate`.
+//! - **Invalid UTF-8 input**: Node's `readFile(path, "utf8")` lossy-decodes
+//!   to U+FFFD before parsing; [`parse::parse_json_bytes`] refuses
+//!   (`json/invalid-utf8`) rather than risk a lossy read changing a content
+//!   address.
+//! - **Refusal detail strings for rejected numbers** are rendered with an
+//!   exact ECMAScript `Number::toString` port
+//!   ([`parse::js_number_to_string`]), so even `1e21`-style detail values
+//!   match the JS byte-for-byte.
+//!
+//! # Rust-only refusal codes (the JS throws raw SyntaxError/TypeError or
+//! returns garbage in these cases; every code the JS itself issues is
+//! preserved byte-exact)
+//!
+//! - `json/malformed` — invalid JSON syntax (JS: raw `SyntaxError`; note
+//!   `loadConfig` wraps it into `store/config-unreadable`, which
+//!   [`config::decode_config`] reproduces).
+//! - `json/too-deep`, `canonical/too-deep` — the depth bound above.
+//! - `json/lone-surrogate`, `json/invalid-utf8` — the divergences above.
+//! - `head/bad-shape` — a head file that parses but violates the pinned
+//!   field types (JS `HeadStore.read` only `JSON.parse`s).
+
+pub mod canonical;
+pub mod config;
+pub mod error;
+pub mod heads;
+pub mod ids;
+pub mod layout;
+pub mod parse;
+pub mod records;
+pub mod value;
+
+pub use canonical::{canonical_bytes, canonicalize, hash_canonical, omit, sha256_hex};
+pub use config::{assert_store_ownership, decode_config, stamp_config, StoreConfig};
+pub use error::{CheckpointError, ErrorKind};
+pub use heads::{
+    assert_head_name, assert_tip_unmoved, decode_head, encode_uri_component, head_filename, Head,
+};
+pub use ids::{ContentHash, RecordId};
+pub use layout::{layout, StorePaths};
+pub use parse::{parse_json, parse_json_bytes};
+pub use records::{
+    assert_supported_schema, compute_id, compute_integrity, decode_record, schema_major,
+    verify_record, CheckpointRecord,
+};
+pub use value::{JsonObject, JsonValue};

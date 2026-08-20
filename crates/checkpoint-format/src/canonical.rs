@@ -1,0 +1,297 @@
+//! Canonical JSON — byte-exact port of `canonical.mjs`.
+//!
+//! One encoding, no choices: UTF-8 JSON, no insignificant whitespace, object
+//! keys sorted by UTF-16 code unit (JS `Array.prototype.sort` default), JS
+//! `JSON.stringify`-exact string escaping, integers only in the safe range.
+//!
+//! The JS raises four refusal codes from `encodeValue`. Here:
+//! - `canonical/non-integer` — unreachable through this module (the value
+//!   model has no float); the *parser* raises it instead, at the same point
+//!   in the read pipeline and with the same code, message, and detail.
+//! - `canonical/unsafe-integer` — raised here for a directly-constructed
+//!   `Int` outside |n| ≤ 2^53−1, and by the parser for literals that land
+//!   outside the range.
+//! - `canonical/undefined` / `canonical/unsupported-type` — unrepresentable
+//!   in the Rust value model.
+
+use sha2::{Digest, Sha256};
+
+use crate::error::{refusal, CheckpointError};
+use crate::parse::MAX_DEPTH;
+use crate::value::{JsonObject, JsonValue};
+
+/// `Number.MAX_SAFE_INTEGER`: the inclusive bound for canonical integers.
+pub const SAFE_INTEGER_ABS_MAX_I64: i64 = 9_007_199_254_740_991; // 2^53 − 1
+
+/// Canonical JSON text for `value` (`canonicalize` in `canonical.mjs`).
+pub fn canonicalize(value: &JsonValue) -> Result<String, CheckpointError> {
+    let mut out = String::new();
+    encode_value(value, "$", 0, &mut out)?;
+    Ok(out)
+}
+
+/// Canonical UTF-8 bytes for `value` (`canonicalBytes`).
+pub fn canonical_bytes(value: &JsonValue) -> Result<Vec<u8>, CheckpointError> {
+    Ok(canonicalize(value)?.into_bytes())
+}
+
+/// Lowercase hex sha256 of `bytes` (`sha256Hex`).
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    hex
+}
+
+/// Lowercase hex sha256 over the canonical encoding of `value`
+/// (`hashCanonical`).
+pub fn hash_canonical(value: &JsonValue) -> Result<String, CheckpointError> {
+    Ok(sha256_hex(&canonical_bytes(value)?))
+}
+
+/// A shallow copy of `object` without the listed keys (`omit` in
+/// `canonical.mjs`).
+pub fn omit(object: &JsonObject, keys: &[&str]) -> JsonObject {
+    let mut out = JsonObject::new();
+    for (key, value) in object.iter() {
+        if !keys.contains(&key) {
+            out.set(key, value.clone());
+        }
+    }
+    out
+}
+
+fn encode_value(
+    value: &JsonValue,
+    path: &str,
+    depth: usize,
+    out: &mut String,
+) -> Result<(), CheckpointError> {
+    if depth > MAX_DEPTH {
+        // A value this deep can only be built by hand (the parser refuses
+        // first); refuse rather than recurse without bound.
+        return Err(refusal(
+            "canonical/too-deep",
+            format!("canonical encoding refuses nesting deeper than {MAX_DEPTH} at {path}"),
+            JsonObject::from([
+                ("path", JsonValue::from(path)),
+                ("max_depth", JsonValue::Int(MAX_DEPTH as i64)),
+            ]),
+        ));
+    }
+    match value {
+        JsonValue::Null => out.push_str("null"),
+        JsonValue::Bool(true) => out.push_str("true"),
+        JsonValue::Bool(false) => out.push_str("false"),
+        JsonValue::Int(n) => {
+            if n.unsigned_abs() > SAFE_INTEGER_ABS_MAX_I64 as u64 {
+                return Err(refusal(
+                    "canonical/unsafe-integer",
+                    format!("canonical encoding refuses an unsafe integer at {path}"),
+                    JsonObject::from([
+                        ("path", JsonValue::from(path)),
+                        ("value", JsonValue::from(n.to_string())),
+                    ]),
+                ));
+            }
+            out.push_str(&n.to_string());
+        }
+        JsonValue::Str(s) => write_json_string(s, out),
+        JsonValue::Array(entries) => {
+            out.push('[');
+            for (index, entry) in entries.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                encode_value(entry, &format!("{path}[{index}]"), depth + 1, out)?;
+            }
+            out.push(']');
+        }
+        JsonValue::Object(object) => {
+            // The sort IS the canon: UTF-16 code unit order, NOT byte order.
+            // They differ whenever an astral key (UTF-16 lead surrogate in
+            // D800–DBFF) competes with a BMP key at or above U+E000 — and
+            // only then; UTF-8 byte order equals code-point order, which
+            // agrees with UTF-16 order everywhere else.
+            let mut entries: Vec<(&str, &JsonValue)> = object.iter().collect();
+            entries.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+            out.push('{');
+            for (index, (key, entry)) in entries.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                write_json_string(key, out);
+                out.push(':');
+                encode_value(entry, &format!("{path}.{key}"), depth + 1, out)?;
+            }
+            out.push('}');
+        }
+    }
+    Ok(())
+}
+
+/// Append the JS `JSON.stringify` escaping of `s`: `"` and `\` escaped;
+/// control chars below U+0020 as `\b \f \n \r \t` or `\u00XX` (lowercase
+/// hex); EVERYTHING else raw UTF-8, including U+2028 and U+2029 (which JS
+/// emits unescaped in string literals since ES2019).
+pub(crate) fn write_json_string(s: &str, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if (ch as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", ch as u32));
+            }
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse::parse_json;
+
+    fn canon(text: &str) -> String {
+        canonicalize(&parse_json(text).unwrap()).unwrap()
+    }
+
+    fn obj(entries: &[(&str, JsonValue)]) -> JsonValue {
+        let mut object = JsonObject::new();
+        for (key, value) in entries {
+            object.set(*key, value.clone());
+        }
+        JsonValue::Object(object)
+    }
+
+    #[test]
+    fn scalars_render() {
+        assert_eq!(canon("null"), "null");
+        assert_eq!(canon("true"), "true");
+        assert_eq!(canon("42"), "42");
+        assert_eq!(canon("-9007199254740991"), "-9007199254740991");
+        assert_eq!(canon(r#""hi""#), r#""hi""#);
+    }
+
+    #[test]
+    fn containers_render_compactly() {
+        assert_eq!(canon("[1, null, [true]]"), "[1,null,[true]]");
+        assert_eq!(canon("{}"), "{}");
+        assert_eq!(canon("[]"), "[]");
+        assert_eq!(
+            canon(r#"{"b":1,"a":{"d":4,"c":3}}"#),
+            r#"{"a":{"c":3,"d":4},"b":1}"#
+        );
+    }
+
+    #[test]
+    fn keys_sort_by_utf16_not_bytes() {
+        // THE distinguishing case: an astral key (UTF-16 lead surrogate
+        // D83D) sorts BEFORE a BMP key at U+E000, while UTF-8 byte order
+        // (== code-point order) puts U+1F600 AFTER U+E000.
+        let value = obj(&[
+            ("\u{E000}", JsonValue::Int(1)),
+            ("\u{1F600}", JsonValue::Int(2)),
+            ("z", JsonValue::Int(3)),
+        ]);
+        assert_eq!(
+            canonicalize(&value).unwrap(),
+            "{\"z\":3,\"\u{1F600}\":2,\"\u{E000}\":1}"
+        );
+        // Sanity: plain ASCII and é/z (both orders agree here — byte order
+        // is NOT distinguished by "é" vs "z", the oracle pins the rest).
+        assert_eq!(canon(r#"{"é":1,"z":2,"a":3}"#), "{\"a\":3,\"z\":2,\"é\":1}");
+        assert_eq!(
+            canon("{\"中\":4,\"😀\":5,\"é\":6}"),
+            "{\"é\":6,\"中\":4,\"😀\":5}"
+        );
+    }
+
+    #[test]
+    fn string_escaping_is_json_stringify_exact() {
+        assert_eq!(canon(r#""a\"b\\c""#), r#""a\"b\\c""#);
+        // Named control escapes.
+        assert_eq!(
+            canonicalize(&JsonValue::from("\u{8}\u{9}\u{a}\u{c}\u{d}")).unwrap(),
+            r#""\b\t\n\f\r""#
+        );
+        // Other control chars: \u00XX lowercase.
+        assert_eq!(
+            canonicalize(&JsonValue::from("\u{0}\u{1}\u{1f}")).unwrap(),
+            "\"\\u0000\\u0001\\u001f\""
+        );
+        // U+2028 / U+2029 raw, and non-ASCII raw UTF-8.
+        assert_eq!(
+            canonicalize(&JsonValue::from("a\u{2028}b\u{2029}c")).unwrap(),
+            "\"a\u{2028}b\u{2029}c\""
+        );
+        assert_eq!(
+            canonicalize(&JsonValue::from("é中😀")).unwrap(),
+            "\"é中😀\""
+        );
+        // DEL and C1 controls are NOT escaped by JSON.stringify.
+        assert_eq!(
+            canonicalize(&JsonValue::from("\u{7f}\u{85}")).unwrap(),
+            "\"\u{7f}\u{85}\""
+        );
+    }
+
+    #[test]
+    fn unsafe_integers_refuse_at_canonicalize() {
+        let err = canonicalize(&JsonValue::Int(SAFE_INTEGER_ABS_MAX_I64 + 1)).unwrap_err();
+        assert_eq!(err.code, "canonical/unsafe-integer");
+        assert_eq!(
+            err.detail.get("value"),
+            Some(&JsonValue::from("9007199254740992"))
+        );
+        let err = canonicalize(&JsonValue::Int(i64::MIN)).unwrap_err();
+        assert_eq!(err.code, "canonical/unsafe-integer");
+        assert!(canonicalize(&JsonValue::Int(SAFE_INTEGER_ABS_MAX_I64)).is_ok());
+        assert!(canonicalize(&JsonValue::Int(-SAFE_INTEGER_ABS_MAX_I64)).is_ok());
+    }
+
+    #[test]
+    fn depth_bound_applies_to_hand_built_values() {
+        let mut value = JsonValue::Int(1);
+        for _ in 0..MAX_DEPTH {
+            value = JsonValue::Array(vec![value]);
+        }
+        assert!(canonicalize(&value).is_ok());
+        value = JsonValue::Array(vec![value]);
+        assert_eq!(canonicalize(&value).unwrap_err().code, "canonical/too-deep");
+    }
+
+    #[test]
+    fn sha256_hex_matches_known_vector() {
+        // sha256("") and sha256("abc"), well-known vectors.
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn omit_drops_listed_keys() {
+        let object = JsonObject::from([
+            ("a", JsonValue::Int(1)),
+            ("id", JsonValue::from("x")),
+            ("b", JsonValue::Int(2)),
+        ]);
+        let omitted = omit(&object, &["id"]);
+        assert_eq!(omitted.len(), 2);
+        assert!(!omitted.contains_key("id"));
+    }
+}

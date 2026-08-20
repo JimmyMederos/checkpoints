@@ -1,0 +1,329 @@
+//! `store.json` schema — the `writeConfig`/`loadConfig` parts of
+//! `store.mjs`: integrity stamping, and a strict decode that tolerates (but
+//! never consults) the retired `settings.chunking` block.
+//!
+//! Check ORDER mirrors `loadConfig`: integrity first (when the `integrity`
+//! field is a string), then schema major. Store ownership
+//! (`store/foreign-store`) is a separate call because the expected
+//! project/root ids come from the caller, not the file.
+
+use std::path::Path;
+
+use crate::canonical::{hash_canonical, omit};
+use crate::error::{refusal, CheckpointError};
+use crate::parse::parse_json;
+use crate::records::schema_major;
+use crate::value::{JsonObject, JsonValue};
+
+pub const STORE_FILE: &str = "store.json";
+pub const STORE_SCHEMA_VERSION: &str = "1.0";
+
+/// The writeConfig stamp: `integrity = hashCanonical(config − ["integrity"])`.
+/// Pure — no I/O. The returned object carries `integrity` last, matching
+/// the JS spread (canonicalization sorts keys, so this is observable only
+/// through iteration).
+///
+/// HONEST LIMIT carried over from the JS: this is an UNKEYED hash. It
+/// detects bit rot and an edit made without recomputing; it does not resist
+/// someone who can write to the store.
+pub fn stamp_config(config: &JsonObject) -> Result<JsonObject, CheckpointError> {
+    let mut stamped = omit(config, &["integrity"]);
+    let integrity = hash_canonical(&JsonValue::Object(stamped.clone()))?;
+    stamped.set("integrity", JsonValue::from(integrity));
+    Ok(stamped)
+}
+
+/// A decoded, integrity-checked store config. Accessors are typed views;
+/// the raw object stays available because `loadConfig` deliberately has NO
+/// unknown-key check (a retired setting parses and is ignored, never
+/// refused — see below).
+#[derive(Debug, Clone)]
+pub struct StoreConfig {
+    value: JsonObject,
+}
+
+impl StoreConfig {
+    pub fn value(&self) -> &JsonObject {
+        &self.value
+    }
+
+    fn str_field(&self, key: &str) -> Option<&str> {
+        self.value.get(key).and_then(JsonValue::as_str)
+    }
+
+    pub fn schema_version(&self) -> Option<&str> {
+        self.str_field("schema_version")
+    }
+
+    pub fn project_id(&self) -> Option<&str> {
+        self.str_field("project_id")
+    }
+
+    pub fn root_id(&self) -> Option<&str> {
+        self.str_field("root_id")
+    }
+
+    pub fn integrity(&self) -> Option<&str> {
+        self.str_field("integrity")
+    }
+
+    /// The `settings` block, whatever it contains — including a retired
+    /// `chunking` block, which NOTHING in this engine consults.
+    pub fn settings(&self) -> Option<&JsonObject> {
+        self.value.get("settings").and_then(JsonValue::as_object)
+    }
+}
+
+/// Strict store-config decode (`loadConfig`, minus the ENOENT branch —
+/// absent-vs-unreadable is a store-lane distinction). `root` is the store
+/// root path, used only in refusal messages and details (matching the JS).
+///
+/// - Unparseable JSON → `store/config-unreadable` (the JS wraps the raw
+///   `SyntaxError` into exactly this refusal).
+/// - `integrity` present and a string, but wrong → `store/config-tampered`.
+///   Absent or non-string integrity is NOT checked (same as JS).
+/// - Schema major mismatch → `store/unknown-schema-major`.
+/// - A retired `settings.chunking` block parses and is IGNORED, never
+///   refused. There is deliberately no unknown-key check; adding one is the
+///   regression the JS comments warn about, and it would brick every store
+///   minted before 2026-08-09.
+pub fn decode_config(text: &str, root: &str) -> Result<StoreConfig, CheckpointError> {
+    let store_file = Path::new(root).join(STORE_FILE);
+    let store_file = store_file.to_string_lossy();
+    let value = parse_json(text).map_err(|error| {
+        refusal(
+            "store/config-unreadable",
+            format!(
+                "store config at {store_file} is not valid JSON (truncated or corrupt): {}",
+                error.message
+            ),
+            JsonObject::from([
+                ("root", JsonValue::from(root)),
+                ("cause", JsonValue::from(error.message)),
+            ]),
+        )
+    })?;
+
+    // The only store file that is neither a content address nor a name
+    // carries its own hash for exactly that reason.
+    let object = value.as_object();
+    if let Some(claimed) = object
+        .and_then(|o| o.get("integrity"))
+        .and_then(JsonValue::as_str)
+    {
+        let actual = hash_canonical(&JsonValue::Object(omit(
+            object.expect("integrity implies object"),
+            &["integrity"],
+        )))?;
+        if actual != claimed {
+            return Err(refusal(
+                "store/config-tampered",
+                format!("store config at {store_file} does not match its integrity hash"),
+                JsonObject::from([
+                    ("root", JsonValue::from(root)),
+                    ("claimed", JsonValue::from(claimed)),
+                    ("actual", JsonValue::from(actual)),
+                ]),
+            ));
+        }
+    }
+
+    let found_version = object.and_then(|o| o.get("schema_version"));
+    if schema_major(found_version) != schema_major(Some(&JsonValue::from(STORE_SCHEMA_VERSION))) {
+        let found_display = found_version
+            .map(|v| match v {
+                JsonValue::Str(s) => s.clone(),
+                other => crate::canonical::canonicalize(other).unwrap_or_else(|_| "?".into()),
+            })
+            .unwrap_or_else(|| "null".into());
+        return Err(refusal(
+            "store/unknown-schema-major",
+            format!(
+                "store at {root} is schema {found_display}; this engine speaks {STORE_SCHEMA_VERSION}"
+            ),
+            JsonObject::from([
+                ("root", JsonValue::from(root)),
+                ("found", found_version.cloned().unwrap_or(JsonValue::Null)),
+                ("speaks", JsonValue::from(STORE_SCHEMA_VERSION)),
+            ]),
+        ));
+    }
+
+    // A non-object config has no schema_version and refused above; reaching
+    // here with a non-object is impossible, but refuse rather than panic.
+    let Some(object) = value.into_object() else {
+        return Err(refusal(
+            "store/unknown-schema-major",
+            format!("store at {root} is schema null; this engine speaks {STORE_SCHEMA_VERSION}"),
+            JsonObject::from([
+                ("root", JsonValue::from(root)),
+                ("found", JsonValue::Null),
+                ("speaks", JsonValue::from(STORE_SCHEMA_VERSION)),
+            ]),
+        ));
+    };
+    Ok(StoreConfig { value: object })
+}
+
+/// The ownership check from `loadConfig`: the config's `project_id` and
+/// `root_id` must be the ones the caller asked to open.
+pub fn assert_store_ownership(
+    config: &StoreConfig,
+    project_id: &str,
+    root_id: &str,
+    root: &str,
+) -> Result<(), CheckpointError> {
+    if config.project_id() != Some(project_id) || config.root_id() != Some(root_id) {
+        return Err(refusal(
+            "store/foreign-store",
+            format!(
+                "store at {root} belongs to {}/{}, not {project_id}/{root_id}",
+                config.project_id().unwrap_or("null"),
+                config.root_id().unwrap_or("null")
+            ),
+            JsonObject::from([
+                ("root", JsonValue::from(root)),
+                (
+                    "found",
+                    JsonValue::Object(JsonObject::from([
+                        (
+                            "project_id",
+                            config
+                                .value
+                                .get("project_id")
+                                .cloned()
+                                .unwrap_or(JsonValue::Null),
+                        ),
+                        (
+                            "root_id",
+                            config
+                                .value
+                                .get("root_id")
+                                .cloned()
+                                .unwrap_or(JsonValue::Null),
+                        ),
+                    ])),
+                ),
+                (
+                    "wanted",
+                    JsonValue::Object(JsonObject::from([
+                        ("project_id", JsonValue::from(project_id)),
+                        ("root_id", JsonValue::from(root_id)),
+                    ])),
+                ),
+            ]),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canonical::canonicalize;
+
+    fn config_object() -> JsonObject {
+        JsonObject::from([
+            ("schema_version", JsonValue::from(STORE_SCHEMA_VERSION)),
+            ("project_id", JsonValue::from("proj")),
+            ("root_id", JsonValue::from("root")),
+            (
+                "settings",
+                JsonValue::Object(JsonObject::from([(
+                    "env_key_kdf",
+                    JsonValue::Object(JsonObject::from([
+                        ("algorithm", JsonValue::from("scrypt")),
+                        ("salt", JsonValue::from("AAAAAAAAAAAAAAAAAAAAAA==")),
+                    ])),
+                )])),
+            ),
+        ])
+    }
+
+    fn stamped_text(config: &JsonObject) -> String {
+        canonicalize(&JsonValue::Object(stamp_config(config).unwrap())).unwrap()
+    }
+
+    #[test]
+    fn stamp_then_decode_round_trips() {
+        let config = decode_config(&stamped_text(&config_object()), "/store").unwrap();
+        assert_eq!(config.schema_version(), Some("1.0"));
+        assert_eq!(config.project_id(), Some("proj"));
+        assert_eq!(config.root_id(), Some("root"));
+        assert_eq!(config.integrity().unwrap().len(), 64);
+    }
+
+    #[test]
+    fn tampered_config_refuses() {
+        let mut stamped = stamp_config(&config_object()).unwrap();
+        stamped.set("project_id", JsonValue::from("edited"));
+        let err = decode_config(
+            &canonicalize(&JsonValue::Object(stamped)).unwrap(),
+            "/store",
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "store/config-tampered");
+        assert!(err.detail.contains_key("claimed"));
+        assert!(err.detail.contains_key("actual"));
+    }
+
+    #[test]
+    fn retired_chunking_block_is_tolerated_not_consulted() {
+        // Stores minted before 2026-08-09 carry settings.chunking, stamped
+        // under the integrity hash. It must parse and be ignored.
+        let mut config = config_object();
+        config.set(
+            "settings",
+            JsonValue::Object(JsonObject::from([
+                (
+                    "chunking",
+                    JsonValue::Object(JsonObject::from([
+                        ("min", JsonValue::Int(262144)),
+                        ("target", JsonValue::Int(1048576)),
+                        ("max", JsonValue::Int(8388608)),
+                    ])),
+                ),
+                ("anything_else", JsonValue::from("future keys too")),
+            ])),
+        );
+        let config = decode_config(&stamped_text(&config), "/store").unwrap();
+        assert!(config.settings().unwrap().contains_key("chunking"));
+    }
+
+    #[test]
+    fn absent_integrity_is_not_checked() {
+        // Same as loadConfig: only a string `integrity` triggers the check.
+        let text = canonicalize(&JsonValue::Object(config_object())).unwrap();
+        assert!(decode_config(&text, "/store").is_ok());
+    }
+
+    #[test]
+    fn unreadable_config_refuses_with_cause() {
+        let err = decode_config("{ torn", "/store").unwrap_err();
+        assert_eq!(err.code, "store/config-unreadable");
+        assert!(err.message.contains("/store/store.json"));
+        assert!(err.detail.contains_key("cause"));
+    }
+
+    #[test]
+    fn unknown_schema_major_refuses() {
+        let mut config = config_object();
+        config.set("schema_version", JsonValue::from("2.0"));
+        let err = decode_config(&stamped_text(&config), "/store").unwrap_err();
+        assert_eq!(err.code, "store/unknown-schema-major");
+        assert_eq!(
+            err.detail.get("speaks"),
+            Some(&JsonValue::from(STORE_SCHEMA_VERSION))
+        );
+    }
+
+    #[test]
+    fn foreign_store_refuses_with_found_and_wanted() {
+        let config = decode_config(&stamped_text(&config_object()), "/store").unwrap();
+        assert!(assert_store_ownership(&config, "proj", "root", "/store").is_ok());
+        let err = assert_store_ownership(&config, "other", "root", "/store").unwrap_err();
+        assert_eq!(err.code, "store/foreign-store");
+        assert!(err.detail.contains_key("found"));
+        assert!(err.detail.contains_key("wanted"));
+    }
+}
