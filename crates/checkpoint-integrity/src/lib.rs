@@ -57,6 +57,20 @@
 //!   cannot-tell. `RootedDir` refuses `fs/type-mismatch` instead; this port
 //!   maps that one case onto the EISDIR cannot-tell verdict so the
 //!   classification survives the handle-based swap.
+//! - **The verdict classifier consults `detail.code`** (the R-7 fold,
+//!   extended to verify): a typed wrapper carrying the errno the JS
+//!   classifier would have seen (`cas/object-unreadable`) is classified on
+//!   that errno, so an EACCES/EISDIR inside the wrapper is cannot-tell. A
+//!   self-chosen budget or depth refusal (`fs/budget-exceeded`,
+//!   `cas/object-too-large`, `json/too-deep`) is likewise cannot-tell —
+//!   honesty about OUR limit on read, never a corruption verdict, and never
+//!   a reason a store will not open (FS-THREAT-MODEL §8 B2/B3).
+//! - **Receipt files obey the journal's tear law** (CL-2/V8, resolving
+//!   ambiguity #54): the frozen JS `readRows` skipped an unparseable line
+//!   ANYWHERE in the file. This port tolerates only a torn FINAL line (the
+//!   crash artifact); a torn INTERIOR line refuses `receipts/torn-interior`,
+//!   which verify reads as `receipts-unreadable` — a rewritten receipt file
+//!   is not the sweep's word.
 //! - **Orphan byte accounting** uses lstat where the JS `stat` follows
 //!   symlinks; a hostile symlink inside `objects/` can shift `orphans.bytes`
 //!   (a report column, never a verdict input).

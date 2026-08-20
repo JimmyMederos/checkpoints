@@ -33,12 +33,17 @@ use checkpoint_integrity::prove::{
     prove_checkpoint, prove_checkpoint_for_testing, NOT_PROVED, PROVED, PROVE_CANNOT_TELL,
 };
 
-fn corpus_dir() -> Option<PathBuf> {
+fn corpus_dir() -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
         .join("checkpoint-conformance");
-    dir.join("fixtures").is_dir().then_some(dir)
+    assert!(
+        dir.join("fixtures").is_dir(),
+        "checkpoint-conformance fixtures dir not found next to the workspace: {}",
+        dir.display()
+    );
+    dir
 }
 
 fn copy_dir(from: &Path, to: &Path) {
@@ -241,13 +246,7 @@ fn run_prove(store: &StoreReader, into: &Path, now: f64) -> Result<JsonValue, Er
 
 #[test]
 fn prove_matches_the_corpus() {
-    let Some(corpus) = corpus_dir() else {
-        eprintln!(
-            "SKIP-LOUD: checkpoint-conformance fixtures not found next to the workspace; \
-             prove corpus cross-check not run"
-        );
-        return;
-    };
+    let corpus = corpus_dir();
     let mut fixtures: Vec<String> = std::fs::read_dir(corpus.join("fixtures"))
         .expect("fixtures dir")
         .map(|entry| {
@@ -395,10 +394,7 @@ fn prove_matches_the_corpus() {
 
 #[test]
 fn prove_refuses_a_non_empty_into() {
-    let Some(corpus) = corpus_dir() else {
-        eprintln!("SKIP-LOUD: corpus not found");
-        return;
-    };
+    let corpus = corpus_dir();
     let work = tempdir("non-empty-into");
     let store_copy = work.join("store");
     copy_dir(&corpus.join("fixtures").join("single-files"), &store_copy);
@@ -429,10 +425,7 @@ fn prove_refuses_a_non_empty_into() {
 
 #[test]
 fn prove_refuses_a_target_inside_the_store() {
-    let Some(corpus) = corpus_dir() else {
-        eprintln!("SKIP-LOUD: corpus not found");
-        return;
-    };
+    let corpus = corpus_dir();
     let work = tempdir("inside-store");
     let store_copy = work.join("store");
     copy_dir(&corpus.join("fixtures").join("single-files"), &store_copy);
@@ -451,11 +444,37 @@ fn prove_refuses_a_target_inside_the_store() {
 }
 
 #[test]
-fn prove_temporary_scratch_goes_unless_kept() {
-    let Some(corpus) = corpus_dir() else {
-        eprintln!("SKIP-LOUD: corpus not found");
-        return;
+fn prove_refuses_a_symlinked_alias_of_the_store() {
+    // F-8 regression: the inside-store check must see through a symlinked
+    // alias — `--into alias/scratch` is lexically OUTSIDE the store and
+    // physically INSIDE it, and a rehearsal there would write into the
+    // store being proved.
+    let corpus = corpus_dir();
+    let work = tempdir("alias-into");
+    let store_copy = work.join("store");
+    copy_dir(&corpus.join("fixtures").join("single-files"), &store_copy);
+    let alias = work.join("alias");
+    std::os::unix::fs::symlink(&store_copy, &alias).expect("symlink alias");
+
+    let store = StoreReader::new(&store_copy);
+    let into = alias.join("scratch");
+    let error =
+        prove_checkpoint(&store, None, Some(&into), false, None, || 0.0).expect_err("must refuse");
+    let Error::Checkpoint(error) = error else {
+        panic!("a typed refusal, not raw I/O");
     };
+    assert_eq!(error.code, "prove/target-inside-store");
+    assert!(error.message.ends_with("that is inside the store itself"));
+    assert!(
+        !store_copy.join("scratch").exists(),
+        "nothing was written into the store"
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn prove_temporary_scratch_goes_unless_kept() {
+    let corpus = corpus_dir();
     let work = tempdir("temporary-scratch");
     let store_copy = work.join("store");
     copy_dir(&corpus.join("fixtures").join("single-files"), &store_copy);
@@ -512,10 +531,7 @@ fn first_file_path(store: &StoreReader) -> String {
 
 #[test]
 fn prove_sabotage_deleted_file_is_not_proved() {
-    let Some(corpus) = corpus_dir() else {
-        eprintln!("SKIP-LOUD: corpus not found");
-        return;
-    };
+    let corpus = corpus_dir();
     let work = tempdir("sabotage-delete");
     let store_copy = work.join("store");
     copy_dir(&corpus.join("fixtures").join("single-files"), &store_copy);
@@ -555,10 +571,7 @@ fn prove_sabotage_deleted_file_is_not_proved() {
 
 #[test]
 fn prove_sabotage_unreadable_file_is_cannot_tell() {
-    let Some(corpus) = corpus_dir() else {
-        eprintln!("SKIP-LOUD: corpus not found");
-        return;
-    };
+    let corpus = corpus_dir();
     let work = tempdir("sabotage-chmod");
     let store_copy = work.join("store");
     copy_dir(&corpus.join("fixtures").join("single-files"), &store_copy);
@@ -611,10 +624,7 @@ fn prove_sabotage_unreadable_file_is_cannot_tell() {
 
 #[test]
 fn prove_sabotage_directory_at_a_files_path_is_cannot_tell_eisdir() {
-    let Some(corpus) = corpus_dir() else {
-        eprintln!("SKIP-LOUD: corpus not found");
-        return;
-    };
+    let corpus = corpus_dir();
     let work = tempdir("sabotage-dir");
     let store_copy = work.join("store");
     copy_dir(&corpus.join("fixtures").join("single-files"), &store_copy);

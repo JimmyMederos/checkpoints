@@ -11,13 +11,18 @@ use checkpoint_integrity::verify::{
     verify_store, VERIFY_CANNOT_TELL, VERIFY_DAMAGED, VERIFY_INTACT,
 };
 
-fn corpus_fixtures() -> Option<PathBuf> {
+fn corpus_fixtures() -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
         .join("checkpoint-conformance")
         .join("fixtures");
-    dir.is_dir().then_some(dir)
+    assert!(
+        dir.is_dir(),
+        "checkpoint-conformance fixtures dir not found next to the workspace: {}",
+        dir.display()
+    );
+    dir
 }
 
 fn copy_dir(from: &Path, to: &Path) {
@@ -33,8 +38,8 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-fn fixture_copy(fixture: &str, tag: &str) -> Option<PathBuf> {
-    let fixtures = corpus_fixtures()?;
+fn fixture_copy(fixture: &str, tag: &str) -> PathBuf {
+    let fixtures = corpus_fixtures();
     let dir = std::env::temp_dir().join(format!(
         "checkpoint-integrity-test-{}-{tag}",
         std::process::id()
@@ -42,7 +47,7 @@ fn fixture_copy(fixture: &str, tag: &str) -> Option<PathBuf> {
     let _ = std::fs::remove_dir_all(&dir);
     let dest = dir.join("store");
     copy_dir(&fixtures.join(fixture), &dest);
-    Some(dest)
+    dest
 }
 
 fn field<'a>(value: &'a JsonValue, key: &str) -> Option<&'a JsonValue> {
@@ -61,23 +66,32 @@ fn findings(verdict: &JsonValue) -> &[JsonValue] {
         .expect("findings")
 }
 
-/// The first content blob in the store (name = hash), for damage tests.
+/// The first CONTENT blob in the store (name = hash), for damage tests.
+/// Never the lane manifest: readdir order is the filesystem's choice, and a
+/// pick that lands on the manifest breaks the manifest-decode leg instead,
+/// masking the row under test (observed: the same fixture copies in a
+/// different readdir order on /tmp and this test picked the manifest).
 fn first_blob(store_root: &Path) -> (String, PathBuf) {
+    let (_manifest_hash, manifest_path) = manifest_blob(store_root);
     let objects = store_root.join("objects");
-    let shard = std::fs::read_dir(&objects)
-        .expect("objects")
-        .map(|e| e.expect("shard").file_name())
-        .find(|name| name.to_string_lossy().len() == 2)
-        .expect("a shard");
-    let shard_dir = objects.join(&shard);
-    let hash = std::fs::read_dir(&shard_dir)
-        .expect("shard dir")
-        .map(|e| e.expect("blob").file_name())
-        .find(|name| name.to_string_lossy().len() == 64)
-        .expect("a blob");
-    let hash = hash.to_string_lossy().into_owned();
-    let path = shard_dir.join(&hash);
-    (hash, path)
+    for shard in std::fs::read_dir(&objects).expect("objects") {
+        let shard = shard.expect("shard").file_name();
+        if shard.to_string_lossy().len() != 2 {
+            continue;
+        }
+        let shard_dir = objects.join(&shard);
+        for entry in std::fs::read_dir(&shard_dir).expect("shard dir") {
+            let name = entry.expect("blob").file_name();
+            if name.to_string_lossy().len() != 64 {
+                continue;
+            }
+            let path = shard_dir.join(&name);
+            if path != manifest_path {
+                return (name.to_string_lossy().into_owned(), path);
+            }
+        }
+    }
+    panic!("a content blob")
 }
 
 #[test]
@@ -86,10 +100,7 @@ fn keyless_sealed_values_are_cannot_tell_not_damaged() {
     // GIVEN (provider answers null → env/key-missing) is cannot-tell. The
     // frozen JS reports DAMAGED here because it checks the dead codes
     // env/unknown-key[-version]; doctrine overrules.
-    let Some(store_copy) = fixture_copy("full-lanes", "keyless") else {
-        eprintln!("SKIP-LOUD: corpus fixtures absent");
-        return;
-    };
+    let store_copy = fixture_copy("full-lanes", "keyless");
     let store = StoreReader::new(&store_copy);
     let wrong_id = StaticKeyProvider::new().insert("some-other-key", "1", &[0x03; 32]);
     let verdict = verify_store(&store, Some(&wrong_id), true, || 0.0).expect("verify");
@@ -119,10 +130,7 @@ fn wrong_key_is_damage_not_cannot_tell() {
     // A key that IS given but cannot authenticate is a statement about the
     // bytes: env/authentication-failed → damaged (three-state honesty cuts
     // both ways).
-    let Some(store_copy) = fixture_copy("full-lanes", "wrongkey") else {
-        eprintln!("SKIP-LOUD: corpus fixtures absent");
-        return;
-    };
+    let store_copy = fixture_copy("full-lanes", "wrongkey");
     let store = StoreReader::new(&store_copy);
     let wrong_key = StaticKeyProvider::new().insert("conformance-key", "1", &[0x04; 32]);
     let verdict = verify_store(&store, Some(&wrong_key), true, || 0.0).expect("verify");
@@ -141,10 +149,7 @@ fn wrong_key_is_damage_not_cannot_tell() {
 
 #[test]
 fn unreadable_object_is_cannot_tell_never_damage() {
-    let Some(store_copy) = fixture_copy("single-files", "eacces") else {
-        eprintln!("SKIP-LOUD: corpus fixtures absent");
-        return;
-    };
+    let store_copy = fixture_copy("single-files", "eacces");
     // chmod-based denial is a no-op for euid 0 — skip loudly.
     if std::process::Command::new("id")
         .arg("-u")
@@ -193,10 +198,7 @@ fn unreadable_object_is_cannot_tell_never_damage() {
 
 #[test]
 fn quarantined_bytes_are_named_not_a_mystery() {
-    let Some(store_copy) = fixture_copy("single-files", "quar") else {
-        eprintln!("SKIP-LOUD: corpus fixtures absent");
-        return;
-    };
+    let store_copy = fixture_copy("single-files", "quar");
     let (hash, blob) = first_blob(&store_copy);
     std::fs::remove_file(&blob).expect("remove blob");
     let quarantine = store_copy.join("quarantine");
@@ -231,10 +233,7 @@ fn quarantined_bytes_are_named_not_a_mystery() {
 
 #[test]
 fn sweep_receipts_make_a_missing_object_retired_not_damage() {
-    let Some(store_copy) = fixture_copy("single-files", "retired") else {
-        eprintln!("SKIP-LOUD: corpus fixtures absent");
-        return;
-    };
+    let store_copy = fixture_copy("single-files", "retired");
     let (hash, blob) = first_blob(&store_copy);
     std::fs::remove_file(&blob).expect("remove blob");
     let run = store_copy.join("gc").join("2026-01-30T00-00-00-000Z");
@@ -285,10 +284,7 @@ fn sweep_receipts_make_a_missing_object_retired_not_damage() {
 
 #[test]
 fn a_plan_without_a_swept_row_is_not_retirement() {
-    let Some(store_copy) = fixture_copy("single-files", "planned") else {
-        eprintln!("SKIP-LOUD: corpus fixtures absent");
-        return;
-    };
+    let store_copy = fixture_copy("single-files", "planned");
     let (hash, blob) = first_blob(&store_copy);
     std::fs::remove_file(&blob).expect("remove blob");
     let run = store_copy.join("gc").join("r1");
@@ -315,13 +311,14 @@ fn a_plan_without_a_swept_row_is_not_retirement() {
 }
 
 #[test]
-fn torn_receipt_lines_are_skipped_wherever_they_sit() {
-    // Ambiguity #54: readRows skips an unparseable line ANYWHERE in the
-    // file; the rows around the tear are still evidence.
-    let Some(store_copy) = fixture_copy("single-files", "torn-receipt") else {
-        eprintln!("SKIP-LOUD: corpus fixtures absent");
-        return;
-    };
+fn a_torn_interior_receipt_line_means_the_receipts_cannot_be_read() {
+    // F-1 regression (CL-2/V8 tear law, resolving ambiguity #54): a crash
+    // can only tear the LAST line of an append-only file, so a torn
+    // INTERIOR line means the receipt file was rewritten and no row in it
+    // is the sweep's word. read_rows refuses `receipts/torn-interior`,
+    // which surfaces as `receipts-unreadable` — mapped to damaged per R-6's
+    // JS-exact rule.
+    let store_copy = fixture_copy("single-files", "torn-interior");
     let (hash, blob) = first_blob(&store_copy);
     std::fs::remove_file(&blob).expect("remove blob");
     let run = store_copy.join("gc").join("r1");
@@ -342,20 +339,76 @@ fn torn_receipt_lines_are_skipped_wherever_they_sit() {
 
     let store = StoreReader::new(&store_copy);
     let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+    assert_eq!(state_of(&verdict), VERIFY_DAMAGED);
+    let rows = findings(&verdict);
+    let row = rows
+        .iter()
+        .find(|row| field(row, "q").and_then(JsonValue::as_str) == Some("object-present"))
+        .expect("object-present row");
+    assert_eq!(
+        field(row, "gone").and_then(JsonValue::as_str),
+        Some("receipts-unreadable")
+    );
+    let detail = field(row, "detail")
+        .and_then(JsonValue::as_str)
+        .expect("detail");
+    assert!(
+        detail.contains("WHY IT IS GONE CANNOT BE DETERMINED"),
+        "the honest sentence, not a retirement claim: {detail}"
+    );
+    assert!(
+        detail.contains("receipts/torn-interior"),
+        "the detail names the refusal: {detail}"
+    );
+    let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
+}
+
+#[test]
+fn a_torn_final_receipt_line_is_a_crash_artifact_and_tolerated() {
+    // The other half of the tear law: a torn FINAL line is what a crash
+    // actually leaves behind. It is tolerated — the intact rows before it
+    // are still the sweep's word, so the retirement is honored.
+    let store_copy = fixture_copy("single-files", "torn-tail");
+    let (hash, blob) = first_blob(&store_copy);
+    std::fs::remove_file(&blob).expect("remove blob");
+    let run = store_copy.join("gc").join("r1");
+    std::fs::create_dir_all(&run).expect("run dir");
+    std::fs::write(
+        run.join("swept.jsonl"),
+        format!("{{\"kind\":\"blob\",\"id\":\"{hash}\",\"present\":true}}\n"),
+    )
+    .expect("swept");
+    // An intact decision row, then a torn FINAL line.
+    std::fs::write(
+        run.join("decisions.jsonl"),
+        format!(
+            "{{\"kind\":\"blob\",\"id\":\"{hash}\",\"verdict\":\"collectable\",\"reason\":\"kept despite the tear\"}}\n{{\"kind\":\"blob\",\"id\":\"{hash}\",\"verd"
+        ),
+    )
+    .expect("decisions");
+
+    let store = StoreReader::new(&store_copy);
+    let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
     assert_eq!(
         state_of(&verdict),
         VERIFY_INTACT,
         "the tear must not hide the retirement"
+    );
+    let rows = findings(&verdict);
+    let row = rows
+        .iter()
+        .find(|row| field(row, "q").and_then(JsonValue::as_str) == Some("object-present"))
+        .expect("object-present row");
+    assert_eq!(
+        field(row, "gone").and_then(JsonValue::as_str),
+        Some("retired")
     );
     let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
 }
 
 #[test]
 fn quick_can_never_say_intact_and_lists_no_rows() {
-    let Some(store_copy) = fixture_copy("single-files", "quick") else {
-        eprintln!("SKIP-LOUD: corpus fixtures absent");
-        return;
-    };
+    let store_copy = fixture_copy("single-files", "quick");
     let store = StoreReader::new(&store_copy);
     let verdict = verify_store(&store, None, false, || 0.0).expect("verify");
     assert_eq!(state_of(&verdict), VERIFY_CANNOT_TELL);
@@ -384,10 +437,7 @@ fn quick_can_never_say_intact_and_lists_no_rows() {
 
 #[test]
 fn quick_still_catches_gone_bytes() {
-    let Some(store_copy) = fixture_copy("single-files", "quickgone") else {
-        eprintln!("SKIP-LOUD: corpus fixtures absent");
-        return;
-    };
+    let store_copy = fixture_copy("single-files", "quickgone");
     let (_hash, blob) = first_blob(&store_copy);
     std::fs::remove_file(&blob).expect("remove blob");
     let store = StoreReader::new(&store_copy);
@@ -406,10 +456,7 @@ fn quick_still_catches_gone_bytes() {
 
 #[test]
 fn a_torn_last_journal_line_is_tolerated_an_interior_tear_is_not() {
-    let Some(store_copy) = fixture_copy("single-files", "journal-tail") else {
-        eprintln!("SKIP-LOUD: corpus fixtures absent");
-        return;
-    };
+    let store_copy = fixture_copy("single-files", "journal-tail");
     // Torn FINAL line: a crash artifact, tolerated (the entries before it
     // are still history).
     let journal = store_copy.join("journal.jsonl");
@@ -458,10 +505,7 @@ fn a_torn_last_journal_line_is_tolerated_an_interior_tear_is_not() {
 fn a_directory_at_an_object_address_is_cannot_tell_eisdir() {
     // The JS open()+read() fails EISDIR (a CANNOT_TELL_CODE); RootedDir
     // refuses fs/type-mismatch — verify maps the verdict back (crate docs).
-    let Some(store_copy) = fixture_copy("single-files", "eisdir") else {
-        eprintln!("SKIP-LOUD: corpus fixtures absent");
-        return;
-    };
+    let store_copy = fixture_copy("single-files", "eisdir");
     let (_hash, blob) = first_blob(&store_copy);
     std::fs::remove_file(&blob).expect("remove blob");
     std::fs::create_dir_all(&blob).expect("directory in its place");
@@ -477,6 +521,179 @@ fn a_directory_at_an_object_address_is_cannot_tell_eisdir() {
                     .is_some_and(|d| d.starts_with("EISDIR: "))
         }),
         "{rows:?}"
+    );
+    let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
+}
+
+/// The files-lane manifest blob of the checkpoint `main` names (hash +
+/// path), for tests that sabotage the manifest itself rather than a content
+/// blob.
+fn manifest_blob(store_root: &Path) -> (String, PathBuf) {
+    let head_text =
+        std::fs::read_to_string(store_root.join("heads").join("main.json")).expect("head");
+    let head = checkpoint_format::parse_json(&head_text).expect("head parses");
+    let id = field(&head, "checkpoint_id")
+        .and_then(JsonValue::as_str)
+        .expect("checkpoint_id");
+    let record_text = std::fs::read_to_string(
+        store_root
+            .join("records")
+            .join(&id[..2])
+            .join(format!("{id}.json")),
+    )
+    .expect("record");
+    let record = checkpoint_format::parse_json(&record_text).expect("record parses");
+    let hash = field(&record, "lanes")
+        .and_then(|lanes| field(lanes, "files"))
+        .and_then(|files| field(files, "manifest_hash"))
+        .and_then(JsonValue::as_str)
+        .expect("files lane manifest_hash")
+        .to_string();
+    let path = store_root.join("objects").join(&hash[..2]).join(&hash);
+    (hash, path)
+}
+
+#[test]
+fn an_unreadable_lane_manifest_is_cannot_tell_on_both_legs() {
+    // F-2 regression (the R-7 fold extended to verify): the manifest blob is
+    // unreadable. The decode leg wraps the errno in `cas/object-unreadable`
+    // (detail.code = EACCES) and the Q4 re-hash leg raises the bare errno;
+    // BOTH must classify cannot-tell — a typed wrapper must never smuggle an
+    // I/O condition into a damage verdict.
+    let store_copy = fixture_copy("single-files", "manifest-eacces");
+    let (_hash, manifest) = manifest_blob(&store_copy);
+    let mut perms = std::fs::metadata(&manifest).expect("meta").permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(0o000);
+    }
+    std::fs::set_permissions(&manifest, perms).expect("chmod");
+    // chmod-based denial is a no-op for euid 0 — a genuine environment
+    // limit (not a missing fixture): prove the sabotage did not bite, say
+    // so, and stop rather than passing vacuously.
+    if std::fs::read(&manifest).is_ok() {
+        eprintln!(
+            "SKIP-LOUD: running with a uid that ignores file modes; cannot-tell rows not exercised"
+        );
+        let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
+        return;
+    }
+
+    let store = StoreReader::new(&store_copy);
+    let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+    assert_eq!(state_of(&verdict), VERIFY_CANNOT_TELL);
+    let rows = findings(&verdict);
+    assert!(
+        rows.iter().any(|row| {
+            field(row, "q").and_then(JsonValue::as_str) == Some("lane-manifest-decodes")
+                && field(row, "state").and_then(JsonValue::as_str) == Some(VERIFY_CANNOT_TELL)
+                && field(row, "detail")
+                    .and_then(JsonValue::as_str)
+                    .is_some_and(|d| d.starts_with("cas/object-unreadable: "))
+        }),
+        "the decode leg classifies on the carried errno: {rows:?}"
+    );
+    assert!(
+        rows.iter().any(|row| {
+            field(row, "q").and_then(JsonValue::as_str) == Some("object-verifies")
+                && field(row, "state").and_then(JsonValue::as_str) == Some(VERIFY_CANNOT_TELL)
+                && field(row, "detail")
+                    .and_then(JsonValue::as_str)
+                    .is_some_and(|d| d.starts_with("EACCES: "))
+        }),
+        "the re-hash leg names the manifest blob itself: {rows:?}"
+    );
+    // Restore permissions so the tempdir can be cleaned.
+    let mut perms = std::fs::metadata(&manifest).expect("meta").permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(0o644);
+    }
+    std::fs::set_permissions(&manifest, perms).expect("chmod back");
+    let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
+}
+
+#[test]
+fn a_directory_at_the_manifest_address_is_cannot_tell_on_both_legs() {
+    // F-2 regression, second shape: a directory where the manifest blob
+    // belongs. The decode leg's read fails EISDIR, wrapped
+    // `cas/object-unreadable` (detail.code = EISDIR); the re-hash leg
+    // refuses fs/type-mismatch(directory) and is mapped onto the JS EISDIR
+    // row. Both legs are I/O conditions: cannot-tell, never damage.
+    let store_copy = fixture_copy("single-files", "manifest-eisdir");
+    let (_hash, manifest) = manifest_blob(&store_copy);
+    std::fs::remove_file(&manifest).expect("remove manifest blob");
+    std::fs::create_dir_all(&manifest).expect("directory in its place");
+
+    let store = StoreReader::new(&store_copy);
+    let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+    assert_eq!(state_of(&verdict), VERIFY_CANNOT_TELL);
+    let rows = findings(&verdict);
+    assert!(
+        rows.iter().any(|row| {
+            field(row, "q").and_then(JsonValue::as_str) == Some("lane-manifest-decodes")
+                && field(row, "state").and_then(JsonValue::as_str) == Some(VERIFY_CANNOT_TELL)
+                && field(row, "detail")
+                    .and_then(JsonValue::as_str)
+                    .is_some_and(|d| d.starts_with("cas/object-unreadable: "))
+        }),
+        "the decode leg classifies on the carried EISDIR: {rows:?}"
+    );
+    assert!(
+        rows.iter().any(|row| {
+            field(row, "q").and_then(JsonValue::as_str) == Some("object-verifies")
+                && field(row, "state").and_then(JsonValue::as_str) == Some(VERIFY_CANNOT_TELL)
+                && field(row, "detail")
+                    .and_then(JsonValue::as_str)
+                    .is_some_and(|d| d.starts_with("EISDIR: "))
+        }),
+        "the re-hash leg is the EISDIR row: {rows:?}"
+    );
+    let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
+}
+
+#[test]
+fn an_oversized_head_is_cannot_tell_never_damaged() {
+    // F-3 regression: a head past the 64 KiB read budget refuses
+    // fs/budget-exceeded — honesty about OUR self-chosen limit on read
+    // (FS-THREAT-MODEL §8 B2/B3), not corruption. The JS reads and parses
+    // that head fine, so the verdict must not be damaged.
+    let store_copy = fixture_copy("single-files", "big-head");
+    let head_path = store_copy.join("heads").join("main.json");
+    let text = std::fs::read_to_string(&head_path).expect("head");
+    let mut head = checkpoint_format::parse_json(&text).expect("head parses");
+    let JsonValue::Object(head_object) = &mut head else {
+        panic!("a head file is an object");
+    };
+    head_object.set("padding", JsonValue::from("x".repeat(100 * 1024)));
+    let text = checkpoint_format::stringify_json(&head).expect("head serializes");
+    assert!(
+        text.len() > 64 * 1024,
+        "the padded head really is over the budget"
+    );
+    std::fs::write(&head_path, text).expect("rewrite head");
+
+    let store = StoreReader::new(&store_copy);
+    let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+    assert_eq!(state_of(&verdict), VERIFY_CANNOT_TELL);
+    let rows = findings(&verdict);
+    assert!(
+        rows.iter().any(|row| {
+            field(row, "q").and_then(JsonValue::as_str) == Some("head-file-readable")
+                && field(row, "state").and_then(JsonValue::as_str) == Some(VERIFY_CANNOT_TELL)
+                && field(row, "detail")
+                    .and_then(JsonValue::as_str)
+                    .is_some_and(|d| d.starts_with("fs/budget-exceeded: "))
+        }),
+        "the over-budget head is a cannot-tell row: {rows:?}"
+    );
+    assert!(
+        !rows
+            .iter()
+            .any(|row| field(row, "state").and_then(JsonValue::as_str) == Some(VERIFY_DAMAGED)),
+        "a budget breach is never damage: {rows:?}"
     );
     let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
 }

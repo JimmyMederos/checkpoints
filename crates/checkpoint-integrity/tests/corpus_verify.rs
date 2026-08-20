@@ -26,12 +26,17 @@ use checkpoint_history::store::StoreReader;
 use checkpoint_integrity::envelope::StaticKeyProvider;
 use checkpoint_integrity::verify::verify_store;
 
-fn corpus_dir() -> Option<PathBuf> {
+fn corpus_dir() -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
         .join("checkpoint-conformance");
-    dir.join("fixtures").is_dir().then_some(dir)
+    assert!(
+        dir.join("fixtures").is_dir(),
+        "checkpoint-conformance fixtures dir not found next to the workspace: {}",
+        dir.display()
+    );
+    dir
 }
 
 fn copy_dir(from: &Path, to: &Path) {
@@ -139,13 +144,7 @@ fn strip_finding_details(value: &JsonValue) -> JsonValue {
 
 #[test]
 fn verify_matches_the_corpus() {
-    let Some(corpus) = corpus_dir() else {
-        eprintln!(
-            "SKIP-LOUD: checkpoint-conformance fixtures not found next to the workspace; \
-             corpus cross-check not run"
-        );
-        return;
-    };
+    let corpus = corpus_dir();
     let mut fixtures: Vec<String> = std::fs::read_dir(corpus.join("fixtures"))
         .expect("fixtures dir")
         .map(|entry| {

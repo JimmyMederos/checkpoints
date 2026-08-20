@@ -456,7 +456,10 @@ fn restore_refused(
 /// Where to rehearse (`prove-verb.mjs:207-233`). A non-empty target is
 /// REFUSED — the executor deletes what the manifest lacks, so pointing this
 /// verb at a directory with anything in it would hand a rehearsal the
-/// authority of the real thing.
+/// authority of the real thing. The inside-store refusal is decided on
+/// CANONICALIZED paths, not the lexical spelling: a symlinked alias of the
+/// store is still the store. The reported `target` keeps the operator's
+/// spelling; only the refusal consults the canonical form.
 fn resolve_target(into: Option<&Path>, store_root: &Path) -> Result<ResolvedTarget, Error> {
     let Some(into) = into else {
         // mkdtemp("checkpoint-prove-"): a fresh temporary directory nobody
@@ -477,17 +480,33 @@ fn resolve_target(into: Option<&Path>, store_root: &Path) -> Result<ResolvedTarg
     let store = lexical_resolve(store_root)?;
     let display = path.display().to_string();
     let store_display = store.display().to_string();
-    if display == store_display
-        || display.starts_with(&format!("{store_display}{}", std::path::MAIN_SEPARATOR))
-    {
-        return Err(refusal(
+    let inside_store = || {
+        refusal(
             TARGET_INSIDE_STORE,
             format!("refusing to rehearse into {display}: that is inside the store itself"),
             JsonObject::from([
                 ("target", JsonValue::from(display.as_str())),
                 ("store", JsonValue::from(store_display.as_str())),
             ]),
-        ));
+        )
+    };
+    if display == store_display
+        || display.starts_with(&format!("{store_display}{}", std::path::MAIN_SEPARATOR))
+    {
+        return Err(inside_store());
+    }
+    // A lexical escape is not the only way in: a symlinked ALIAS of the
+    // store makes `--into alias/scratch` lexically outside and physically
+    // INSIDE, and the rehearsal would then write into the store it is
+    // proving. Compare canonicalized paths (the same check
+    // checkpoint-recover runs on `--dest`): the store root exists, the
+    // target may not — canonicalize its deepest existing ancestor and
+    // re-append the tail. The result still REPORTS the operator's spelling;
+    // only this refusal consults the canonical form.
+    let store_canonical = std::fs::canonicalize(&store)?;
+    let target_canonical = canonicalize_lenient(&path)?;
+    if target_canonical == store_canonical || target_canonical.starts_with(&store_canonical) {
+        return Err(inside_store());
     }
     match std::fs::read_dir(&path) {
         Ok(entries) => {
@@ -557,6 +576,36 @@ fn lexical_resolve(path: &Path) -> Result<PathBuf, Error> {
         }
     }
     Ok(normalized)
+}
+
+/// `fs.realpath` for a path that may not exist yet: canonicalize the deepest
+/// EXISTING ancestor, then re-append the non-existing tail. A middle
+/// component that is a dangling symlink cannot be canonicalized (and cannot
+/// be written through either); the tail past it is re-appended lexically.
+fn canonicalize_lenient(path: &Path) -> Result<PathBuf, Error> {
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = path.to_path_buf();
+    loop {
+        match std::fs::canonicalize(&cursor) {
+            Ok(resolved) => {
+                let mut out = resolved;
+                for part in tail.iter().rev() {
+                    out.push(part);
+                }
+                return Ok(out);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => match cursor.file_name() {
+                Some(name) => {
+                    tail.push(name.to_os_string());
+                    cursor.pop();
+                }
+                // The filesystem root itself does not resolve: nothing
+                // further to strip, so the error is the answer.
+                None => return Err(err.into()),
+            },
+            Err(err) => return Err(err.into()),
+        }
+    }
 }
 
 /// A unique scratch name under the OS temp dir: `{prefix}-{pid:x}-{16 hex}`,

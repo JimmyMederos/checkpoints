@@ -69,13 +69,17 @@ const OBJECT_BUDGET: checkpoint_fs::ByteBudget = checkpoint_fs::ByteBudget {
     bytes: u64::MAX,
 };
 
-/// Head files: the threat-model's head budget. A head past 64 KiB fails
-/// `fs/budget-exceeded`, which classifies `damaged` — the same verdict a
-/// JSON parse of that file would reach in the JS.
+/// Head files: the threat-model's head budget. A head past 64 KiB refuses
+/// `fs/budget-exceeded`, which classifies CANNOT-TELL (FS-THREAT-MODEL §8
+/// B2/B3): a self-chosen budget breach on read is honesty about OUR limit,
+/// never a statement about the bytes — the JS reads and parses that head
+/// fine, so calling it damaged would be a false corruption verdict.
 const HEAD_BUDGET: checkpoint_fs::ByteBudget = checkpoint_fs::ByteBudget::HEAD;
 
-/// Which verdict an error is: an fs condition we could not see past is
-/// cannot-tell; anything else is a statement about the bytes.
+/// Which verdict a bare errno spelling is: an fs condition we could not see
+/// past is cannot-tell; anything else is a statement about the bytes. Typed
+/// (`area/code`) errors go through [`classify_checkpoint_error`], which also
+/// consults the errno a wrapper carries in `detail.code`.
 pub fn classify_error_code(code: &str) -> &'static str {
     if CANNOT_TELL_CODES.contains(&code) {
         VERIFY_CANNOT_TELL
@@ -84,8 +88,36 @@ pub fn classify_error_code(code: &str) -> &'static str {
     }
 }
 
+/// The classifier for a typed [`CheckpointError`]. Two folds beyond the
+/// errno table (R-7, extended to verify):
+///
+/// - A wrapper that CARRIES the errno the JS classifier would have seen —
+///   `cas/object-unreadable`'s `detail.code` is exactly that spelling — is
+///   classified on the carried errno, so an EACCES/EISDIR inside the wrapper
+///   is cannot-tell rather than a false damage verdict.
+/// - A self-chosen budget or depth refusal (`fs/budget-exceeded`,
+///   `cas/object-too-large`, `json/too-deep`) is honesty about our own
+///   limit, never corruption, and must not make a store unopenable.
+fn classify_checkpoint_error(error: &CheckpointError) -> &'static str {
+    if let Some(errno) = error.detail.get("code").and_then(JsonValue::as_str) {
+        if CANNOT_TELL_CODES.contains(&errno) {
+            return VERIFY_CANNOT_TELL;
+        }
+    }
+    if matches!(
+        error.code,
+        "fs/budget-exceeded" | "cas/object-too-large" | "json/too-deep"
+    ) {
+        return VERIFY_CANNOT_TELL;
+    }
+    classify_error_code(error.code)
+}
+
 fn classify_error(error: &Error) -> &'static str {
-    classify_error_code(&error.code_string())
+    match error {
+        Error::Checkpoint(error) => classify_checkpoint_error(error),
+        Error::Io(_) => classify_error_code(&error.code_string()),
+    }
 }
 
 /// `reason(error)`: `{code}: {message}`. For raw OS errors the message is
@@ -466,7 +498,7 @@ pub fn verify_store(
             Err(error) => {
                 // The JS `read(id)` hits the same id gate (`record/bad-id`).
                 recorder.record(
-                    classify_error_code(error.code),
+                    classify_checkpoint_error(&error),
                     JsonObject::from([
                         ("q", JsonValue::from("record-verifies")),
                         ("kind", JsonValue::from(OBJECT_RECORD)),
@@ -536,7 +568,7 @@ pub fn verify_store(
                 Err(error) => {
                     // `has(parent)` hits the id gate in the JS too.
                     recorder.record(
-                        classify_error_code(error.code),
+                        classify_checkpoint_error(&error),
                         JsonObject::from([
                             ("q", JsonValue::from("ancestry-complete")),
                             ("kind", JsonValue::from(OBJECT_RECORD)),
@@ -719,7 +751,7 @@ pub fn verify_store(
         // ENOENT is a store with no heads yet — a real answer.
         Ok(None) => {}
         Err(error) => recorder.record(
-            classify_error_code(error.code),
+            classify_checkpoint_error(&error),
             JsonObject::from([
                 ("q", JsonValue::from("heads-enumerable")),
                 ("kind", JsonValue::from("store")),
@@ -741,7 +773,7 @@ pub fn verify_store(
                 Ok(head) => head,
                 Err(error) => {
                     recorder.record(
-                        classify_error_code(error.code),
+                        classify_checkpoint_error(&error),
                         JsonObject::from([
                             ("q", JsonValue::from("head-file-readable")),
                             ("kind", JsonValue::from("head")),
@@ -775,7 +807,7 @@ pub fn verify_store(
             }
             Err(error) => {
                 recorder.record(
-                    classify_error_code(error.code),
+                    classify_checkpoint_error(&error),
                     JsonObject::from([
                         ("q", JsonValue::from("head-file-readable")),
                         ("kind", JsonValue::from("head")),
@@ -934,7 +966,7 @@ pub fn verify_store(
                 Err(error) => {
                     let mut row = base("object-present");
                     row.set("detail", JsonValue::from(reason_checkpoint(&error)));
-                    recorder.record(classify_error_code(error.code), row, true);
+                    recorder.record(classify_checkpoint_error(&error), row, true);
                 }
             }
             continue;
@@ -986,7 +1018,7 @@ pub fn verify_store(
             Err(error) => {
                 let mut row = base("object-verifies");
                 row.set("detail", JsonValue::from(reason_checkpoint(&error)));
-                recorder.record(classify_error_code(error.code), row, true);
+                recorder.record(classify_checkpoint_error(&error), row, true);
             }
         }
     }

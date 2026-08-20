@@ -10,15 +10,18 @@
 //! are ported verbatim from `whyItIsGone`.
 //!
 //! All filesystem access goes through [`StoreFs`], the crate's one
-//! `checkpoint_fs::RootedDir` shim. A receipt file that does not parse
-//! line-for-line has its torn lines silently skipped ANYWHERE in the file
-//! (doctrine ambiguity #54: `readRows` catches per line, not just at the
-//! tail — the append-only receipt log keeps the rows before the tear as
-//! evidence either way).
+//! `checkpoint_fs::RootedDir` shim. A receipt file obeys the append-only
+//! tear law the journal scan lives by (CL-2/V8): a torn FINAL line is a
+//! crash artifact and is tolerated — the rows before it are still evidence —
+//! while a torn line ANYWHERE ELSE refuses `receipts/torn-interior`. A crash
+//! can only tear the last line of an append-only file, so an interior tear
+//! means the file was rewritten and no row in it is the sweep's word; verify
+//! then reads the run as `receipts-unreadable` (damaged per R-6's JS-exact
+//! mapping) rather than trusting rewritten evidence.
 
 use std::path::{Path, PathBuf};
 
-use checkpoint_format::{CheckpointError, JsonValue};
+use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 use checkpoint_fs::{ByteBudget, DirEntryInfo, EntryKind, EntryMeta, RootedDir, StdRootedDir};
 
 /// The sweep's run layout (`sweep.mjs`): `gc/<run>/decisions.jsonl` +
@@ -168,21 +171,46 @@ pub fn quarantine_copy(fs: &StoreFs, store_root: &Path, hash: &str) -> Option<Pa
 }
 
 /// One receipt file as rows. An absent file is no rows; unreadable
-/// propagates; torn lines are skipped wherever they sit.
+/// propagates. The tear law mirrors `JournalScan`: a torn FINAL line is
+/// tolerated (a crash artifact — the rows before it are still evidence), a
+/// torn INTERIOR line refuses `receipts/torn-interior`. The tolerated tail
+/// is dropped from the row stream silently: `GoneExplanation` has no
+/// torn-channel and growing one would change verdict JSON — the law's teeth
+/// are the interior refusal.
 fn read_rows(fs: &StoreFs, rel: &str) -> Result<Vec<JsonValue>, CheckpointError> {
     let Some(bytes) = fs.read_file(rel, RECEIPT_BUDGET)? else {
         return Ok(Vec::new());
     };
     // Node's readFile(path, "utf8") lossy-decodes; the rows that survive are
-    // still evidence, exactly as a torn line is.
+    // still evidence, exactly as a torn last line is.
     let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<&str> = text
+        .split('\n')
+        .filter(|line| !line.trim().is_empty())
+        .collect();
     let mut rows = Vec::new();
-    for line in text.split('\n') {
-        if line.trim().is_empty() {
-            continue;
-        }
-        if let Ok(row) = checkpoint_format::parse_json(line) {
-            rows.push(row);
+    for (index, line) in lines.iter().enumerate() {
+        match checkpoint_format::parse_json(line) {
+            Ok(row) => rows.push(row),
+            Err(parse_error) => {
+                if index == lines.len() - 1 {
+                    break;
+                }
+                return Err(checkpoint_format::error::refusal(
+                    "receipts/torn-interior",
+                    format!(
+                        "receipt file at {rel} has an unparseable line at position {} of {}; a crash can only tear the LAST line, so this file was rewritten",
+                        index + 1,
+                        lines.len()
+                    ),
+                    JsonObject::from([
+                        ("file", JsonValue::from(rel)),
+                        ("line_number", JsonValue::Int(index as i64 + 1)),
+                        ("total_lines", JsonValue::Int(lines.len() as i64)),
+                        ("cause", JsonValue::from(parse_error.message)),
+                    ]),
+                ));
+            }
         }
     }
     Ok(rows)

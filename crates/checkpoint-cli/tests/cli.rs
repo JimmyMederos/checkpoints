@@ -20,12 +20,17 @@ use checkpoint_format::JsonValue;
 
 const BIN: &str = env!("CARGO_BIN_EXE_checkpoint-rs");
 
-fn corpus_dir() -> Option<PathBuf> {
+fn corpus_dir() -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
         .join("checkpoint-conformance");
-    dir.join("fixtures").is_dir().then_some(dir)
+    assert!(
+        dir.join("fixtures").is_dir(),
+        "checkpoint-conformance fixtures dir not found next to the workspace: {}",
+        dir.display()
+    );
+    dir
 }
 
 fn copy_dir(from: &Path, to: &Path) {
@@ -308,13 +313,7 @@ fn check_answer(doc: &JsonValue, key: &str, outcome: &Outcome, store: &Path) {
 
 #[test]
 fn json_answers_match_the_corpus() {
-    let Some(corpus) = corpus_dir() else {
-        eprintln!(
-            "SKIP-LOUD: checkpoint-conformance fixtures not found next to the workspace; \
-             CLI corpus cross-check not run"
-        );
-        return;
-    };
+    let corpus = corpus_dir();
     let mut fixtures: Vec<String> = std::fs::read_dir(corpus.join("fixtures"))
         .expect("fixtures dir")
         .map(|entry| {
@@ -457,10 +456,7 @@ fn json_answers_match_the_corpus() {
 
 #[test]
 fn verify_exit_codes_carry_the_three_answers() {
-    let Some(corpus) = corpus_dir() else {
-        eprintln!("SKIP-LOUD: corpus not found");
-        return;
-    };
+    let corpus = corpus_dir();
     // intact → 0 (text mode, so the renderer is exercised too).
     let work = tempdir("exit-intact");
     let store = work.join("store");
@@ -503,10 +499,7 @@ fn a_key_under_the_wrong_id_is_cannot_tell_never_damaged() {
     // CL-1 through the CLI surface: the full-lanes envelopes are sealed under
     // key id "conformance-key"; the CLI's id is "checkpoint-env". Supplying
     // the right BYTES under the wrong id must answer cannot-tell, not damage.
-    let Some(corpus) = corpus_dir() else {
-        eprintln!("SKIP-LOUD: corpus not found");
-        return;
-    };
+    let corpus = corpus_dir();
     let work = tempdir("wrong-key-id");
     let store = work.join("store");
     copy_dir(&corpus.join("fixtures").join("full-lanes"), &store);
@@ -587,9 +580,8 @@ fn help_prints_usage_and_exits_zero() {
 fn flag_parser_refusals_are_typed() {
     let work = tempdir("flag-refusals");
     let store = work.join("store");
-    if let Some(corpus) = corpus_dir() {
-        copy_dir(&corpus.join("fixtures").join("scoped-save"), &store);
-    }
+    let corpus = corpus_dir();
+    copy_dir(&corpus.join("fixtures").join("scoped-save"), &store);
 
     // A value-taking flag with no value.
     let outcome = run_cli(&["log", "--store", &store.display().to_string(), "--limit"]);
@@ -602,38 +594,33 @@ fn flag_parser_refusals_are_typed() {
         outcome.stderr
     );
 
-    if corpus_dir().is_some() {
-        // A non-numeric --limit is typed, never a NaN.
-        let outcome = run_cli_at(&store, 0.0, &["log", "--limit", "abc"]);
-        assert_eq!(outcome.code, 1);
-        assert!(
-            outcome
-                .stderr
-                .starts_with("REFUSED [cli/usage] --limit takes a whole number; got \"abc\""),
-            "stderr:\n{}",
-            outcome.stderr
-        );
+    // A non-numeric --limit is typed, never a NaN.
+    let outcome = run_cli_at(&store, 0.0, &["log", "--limit", "abc"]);
+    assert_eq!(outcome.code, 1);
+    assert!(
+        outcome
+            .stderr
+            .starts_with("REFUSED [cli/usage] --limit takes a whole number; got \"abc\""),
+        "stderr:\n{}",
+        outcome.stderr
+    );
 
-        // A non-finite --budget, the JS refusal ported.
-        let outcome = run_cli_at(&store, 0.0, &["graph", "--budget", "abc"]);
-        assert_eq!(outcome.code, 1);
-        assert!(
-            outcome
-                .stderr
-                .starts_with("REFUSED [cli/usage] --budget takes a number of bytes; got \"abc\""),
-            "stderr:\n{}",
-            outcome.stderr
-        );
-    }
+    // A non-finite --budget, the JS refusal ported.
+    let outcome = run_cli_at(&store, 0.0, &["graph", "--budget", "abc"]);
+    assert_eq!(outcome.code, 1);
+    assert!(
+        outcome
+            .stderr
+            .starts_with("REFUSED [cli/usage] --budget takes a number of bytes; got \"abc\""),
+        "stderr:\n{}",
+        outcome.stderr
+    );
     let _ = std::fs::remove_dir_all(&work);
 }
 
 #[test]
 fn text_modes_render_from_the_same_payload() {
-    let Some(corpus) = corpus_dir() else {
-        eprintln!("SKIP-LOUD: corpus not found");
-        return;
-    };
+    let corpus = corpus_dir();
     let work = tempdir("text-modes");
     let store = work.join("store");
     copy_dir(&corpus.join("fixtures").join("branched-graph"), &store);
@@ -706,10 +693,7 @@ fn run_prove_cli(store: &Path, into: &Path, now: f64) -> Outcome {
 
 #[test]
 fn prove_json_answers_match_the_corpus() {
-    let Some(corpus) = corpus_dir() else {
-        eprintln!("SKIP-LOUD: corpus not found");
-        return;
-    };
+    let corpus = corpus_dir();
     let mut fixtures: Vec<String> = std::fs::read_dir(corpus.join("fixtures"))
         .expect("fixtures dir")
         .map(|entry| {
@@ -833,10 +817,7 @@ fn prove_json_answers_match_the_corpus() {
 
 #[test]
 fn prove_text_render_and_exit_code_carry_proved() {
-    let Some(corpus) = corpus_dir() else {
-        eprintln!("SKIP-LOUD: corpus not found");
-        return;
-    };
+    let corpus = corpus_dir();
     let work = tempdir("prove-text");
     let store = work.join("store");
     copy_dir(&corpus.join("fixtures").join("scoped-save"), &store);
@@ -874,10 +855,7 @@ fn prove_text_render_and_exit_code_carry_proved() {
 
 #[test]
 fn prove_into_refusals_are_typed() {
-    let Some(corpus) = corpus_dir() else {
-        eprintln!("SKIP-LOUD: corpus not found");
-        return;
-    };
+    let corpus = corpus_dir();
     let work = tempdir("prove-into-refusals");
     let store = work.join("store");
     copy_dir(&corpus.join("fixtures").join("single-files"), &store);
@@ -914,10 +892,7 @@ fn prove_into_refusals_are_typed() {
 
 #[test]
 fn prove_temporary_scratch_goes_unless_kept() {
-    let Some(corpus) = corpus_dir() else {
-        eprintln!("SKIP-LOUD: corpus not found");
-        return;
-    };
+    let corpus = corpus_dir();
     let work = tempdir("prove-temporary");
     let store = work.join("store");
     copy_dir(&corpus.join("fixtures").join("single-files"), &store);
