@@ -444,10 +444,10 @@ fn real_js_written_blob_verifies() {
     // Lane C fixture, READ-ONLY source, copied into our temp dir first.
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../checkpoint-conformance/fixtures/full-lanes/objects/dd/ddfbf4d52923d9deeab8b358263f2260e9f84b843a28709d318cb68764690886");
-    if !fixture.exists() {
-        eprintln!("SKIP real_js_written_blob_verifies: lane C fixture not present at {fixture:?}");
-        return;
-    }
+    assert!(
+        fixture.is_file(),
+        "checkpoint-conformance fixtures not present at {fixture:?} — a vacuous green is false evidence (F-10)"
+    );
     let bytes = fs::read(&fixture).unwrap();
     let hash = ContentHash::new(fixture.file_name().unwrap().to_str().unwrap()).unwrap();
     // Sanity: the fixture name really is the sha256 of its bytes.
