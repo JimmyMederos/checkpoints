@@ -33,6 +33,8 @@ use checkpoint_history::{
     reachable_objects, read_manifest, CurrentHead, JournalRow, ReachableSet, Root, RootKind,
     WalkOutcome, WalkStores, DEFAULT_GRAPH_BUDGET_BYTES,
 };
+use checkpoint_integrity::envelope::{KeyProvider, StaticKeyProvider};
+use checkpoint_integrity::verify::verify_store;
 
 use crate::expected::ExpectedDoc;
 use crate::inventory::Fixture;
@@ -40,7 +42,6 @@ use crate::inventory::Fixture;
 /// Dependency strings named on blocked rows (the CONFORMANCE.md legend).
 pub const DEP_DIFF: &str =
     "checkpoint-history/checkpoint-engine diff-verb + text-diff port (shared reconciliation planner, Gate 1/2)";
-pub const DEP_VERIFY: &str = "checkpoint-integrity verify (Lane G)";
 pub const DEP_PROVE: &str = "checkpoint-integrity prove + scratch materializer (Lane G)";
 pub const DEP_UNMAPPED: &str =
     "no reproducer registered for this answer key — investigate before it can gate";
@@ -118,18 +119,8 @@ pub fn produce(fixture: &Fixture, key: &str, expected: &ExpectedDoc) -> Produced
             dependency: DEP_DIFF,
             note: "the diff verb and its text-diff port do not exist in Rust yet".to_string(),
         },
-        "verify" => Produced::Blocked {
-            dependency: DEP_VERIFY,
-            note: "tri-state verify does not exist in Rust yet".to_string(),
-        },
-        "verify_without_key" => Produced::Blocked {
-            dependency: DEP_VERIFY,
-            note: "CL-1 (VALID-V1-STORE §7.1/§9): on this keyless sealed store the committed JS \
-                   expected verdict is `damaged` (exit 1) while Rust doctrine answers \
-                   CANNOT-TELL (exit 3) — a KNOWN classified correction, not a parity defect. \
-                   When Lane G lands, this row compares against that recorded divergence."
-                .to_string(),
-        },
+        "verify" => attempt(&store, |s| verify_answer(s, expected, true, now)),
+        "verify_without_key" => attempt(&store, |s| verify_answer(s, expected, false, now)),
         "prove" | "prove_on_copy" | "prove_damaged_copy" | "prove_no_files_lane" => {
             let note = match expected
                 .answers()
@@ -496,6 +487,42 @@ fn journal_horizon_answer(store: &StoreReader, now: f64) -> Result<JsonValue, Er
 /// detail, 64 KiB budget).
 fn graph_answer(store: &StoreReader, now: f64) -> Result<JsonValue, Error> {
     store.graph(now, "full", DEFAULT_GRAPH_BUDGET_BYTES)
+}
+
+// ---- verify ---------------------------------------------------------------
+
+/// `answers.verify` / `answers.verify_without_key`: the generator ran
+/// `verifyStore({store, registry, keyProvider, readData: true, now})` with the
+/// pinned conformance key provider, and again with `keyProvider: null`.
+///
+/// The key MATERIAL (32 bytes of 0x03) is a corpus constant pinned by
+/// `gen/generate.mjs` and never recorded in the expected docs (secrets are
+/// not corpus data); the key id/version come from the doc's own `constants`
+/// block so a regenerated corpus cannot drift from this arm.
+///
+/// The walk is read-only (checkpoint-integrity hashes objects itself and
+/// never quarantines), so it runs against the fixture IN PLACE — the hash
+/// gate's before/after bracket is the tripwire that would catch a violation.
+fn verify_answer(
+    store: &StoreReader,
+    expected: &ExpectedDoc,
+    with_key: bool,
+    now: f64,
+) -> Result<JsonValue, Error> {
+    let key_id = expected
+        .constant_str("key_id")
+        .unwrap_or_else(|_| "conformance-key".to_string());
+    let key_version = expected
+        .constant_str("key_version")
+        .unwrap_or_else(|_| "1".to_string());
+    let provider =
+        with_key.then(|| StaticKeyProvider::new().insert(&key_id, &key_version, &[0x03; 32]));
+    verify_store(
+        store,
+        provider.as_ref().map(|p| p as &dyn KeyProvider),
+        true,
+        || now,
+    )
 }
 
 // ---- reachability -------------------------------------------------------------

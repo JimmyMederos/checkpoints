@@ -59,4 +59,22 @@ impl ExpectedDoc {
                 )
             })
     }
+
+    /// A string constant out of the `constants` block (e.g. `key_id`).
+    /// Integers render as JS `String(n)` would (the corpus pins
+    /// `key_version: 1` as a number, not a string).
+    pub fn constant_str(&self, key: &str) -> Result<String, String> {
+        match self
+            .get("constants")
+            .and_then(JsonValue::as_object)
+            .and_then(|c| c.get(key))
+        {
+            Some(JsonValue::Str(text)) => Ok(text.clone()),
+            Some(JsonValue::Int(n)) => Ok(n.to_string()),
+            _ => Err(format!(
+                "{}: expected doc carries no constants.{key}",
+                self.name
+            )),
+        }
+    }
 }
