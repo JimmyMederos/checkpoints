@@ -15,7 +15,9 @@
 //!    DIFF is a test failure. Any other env value: oracle legs are `not-run`
 //!    and loudly marked.
 //! 5. Fixture-hash gate (AFTER) — a code path that dirtied a fixture fails.
-//! 6. `CONFORMANCE.md` is written from the matrix in both modes.
+//! 6. `CONFORMANCE.md` is rendered in both modes but PUBLISHED only when the
+//!    gate is green — a failed run never rewrites the committed evidence
+//!    file with a matrix describing that failure.
 //!
 //! Runnable from any cwd (everything anchors at `CARGO_MANIFEST_DIR`).
 
@@ -288,24 +290,45 @@ fn conformance_gate() {
     // 5. AFTER: nothing — Rust or node — may have dirtied a fixture.
     hash_gate(&root, "after");
 
-    // 6. The matrix document.
+    // 6. The matrix document: rendered always (the summary line is run
+    //    evidence either way) but PUBLISHED only when the gate is green —
+    //    a failed run must not leave the committed CONFORMANCE.md
+    //    describing that failure.
     let markdown = matrix.render(mode);
-    std::fs::write(root.join("CONFORMANCE.md"), &markdown)
-        .unwrap_or_else(|err| panic!("cannot write CONFORMANCE.md: {err}"));
     eprintln!(
-        "conformance matrix ({}): {} rows — {} green / {} blocked / {} failed / {} not-run; wrote CONFORMANCE.md",
+        "conformance matrix ({}): {} rows — {} green / {} blocked / {} failed / {} not-run",
         mode.label(),
         matrix.rows.len(),
-        matrix.rows.iter().filter(|r| r.verdict.word() == "green").count(),
-        matrix.rows.iter().filter(|r| r.verdict.word() == "blocked").count(),
-        matrix.rows.iter().filter(|r| r.verdict.word() == "failed").count(),
-        matrix.rows.iter().filter(|r| r.verdict.word() == "not-run").count(),
+        matrix
+            .rows
+            .iter()
+            .filter(|r| r.verdict.word() == "green")
+            .count(),
+        matrix
+            .rows
+            .iter()
+            .filter(|r| r.verdict.word() == "blocked")
+            .count(),
+        matrix
+            .rows
+            .iter()
+            .filter(|r| r.verdict.word() == "failed")
+            .count(),
+        matrix
+            .rows
+            .iter()
+            .filter(|r| r.verdict.word() == "not-run")
+            .count(),
     );
 
     assert!(
         failures.is_empty(),
-        "conformance gate FAILED ({} failure(s)):\n  {}",
+        "conformance gate FAILED ({} failure(s)) — CONFORMANCE.md NOT written:\n  {}",
         failures.len(),
         failures.join("\n  ")
     );
+
+    std::fs::write(root.join("CONFORMANCE.md"), &markdown)
+        .unwrap_or_else(|err| panic!("cannot write CONFORMANCE.md: {err}"));
+    eprintln!("gate green — wrote CONFORMANCE.md");
 }
