@@ -70,7 +70,6 @@ dependencies = [
 name = "checkpoint-cli"
 version = "0.0.0"
 dependencies = [
- "checkpoint-cas",
  "checkpoint-format",
  "checkpoint-history",
  "checkpoint-integrity",
@@ -118,6 +117,18 @@ version = "0.0.0"
 dependencies = [
  "checkpoint-cas",
  "checkpoint-format",
+ "checkpoint-fs",
+ "checkpoint-history",
+ "sha2",
+]
+
+[[package]]
+name = "checkpoint-reconcile"
+version = "0.0.0"
+dependencies = [
+ "checkpoint-cas",
+ "checkpoint-format",
+ "checkpoint-fs",
  "checkpoint-history",
 ]
 

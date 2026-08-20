@@ -1,5 +1,4 @@
 fn main() {
-    // Lane G fills this in. Read-only verbs only; stable machine JSON on stdout.
-    eprintln!("checkpoint-rs: not yet implemented");
-    std::process::exit(2);
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    std::process::exit(checkpoint_cli::run(&argv));
 }

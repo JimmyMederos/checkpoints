@@ -11,6 +11,5 @@ path = "src/main.rs"
 
 [dependencies]
 checkpoint-format = { path = "../checkpoint-format" }
-checkpoint-cas = { path = "../checkpoint-cas" }
 checkpoint-history = { path = "../checkpoint-history" }
 checkpoint-integrity = { path = "../checkpoint-integrity" }

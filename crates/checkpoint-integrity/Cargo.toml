@@ -9,3 +9,8 @@ publish.workspace = true
 checkpoint-format = { path = "../checkpoint-format" }
 checkpoint-cas = { path = "../checkpoint-cas" }
 checkpoint-history = { path = "../checkpoint-history" }
+checkpoint-fs = { path = "../checkpoint-fs" }
+# sha2 is the one approved crypto primitive carrier (workspace-pinned,
+# dependency-policy listed); HKDF/HMAC/AES-GCM/scrypt are derived from it
+# in-crate — see src/crypto.rs for why.
+sha2 = { workspace = true }

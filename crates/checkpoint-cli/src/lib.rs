@@ -1,0 +1,407 @@
+//! `checkpoint-rs` — the typed, READ-ONLY CLI over the checkpoint nucleus
+//! (Lane G of the Rust rebuild).
+//!
+//! Verbs: `heads`, `log`, `journal`, `show`, `graph`, `verify`, plus the two
+//! Rust-added diagnostics `ids` and `reachability` (the lane C `records` /
+//! `reachability` answer shapes — they have no JS CLI counterpart). The
+//! mutation surface (`init`, `save`, `fork`, `load`, `restore`, `take`,
+//! `gc`, ...) is deliberately ABSENT: this binary never writes to a store.
+//! `prove` awaits the reconcile lane's materializer and is not here yet.
+//!
+//! Ported from `packages/checkpoint-engine/bin/checkpoint.mjs` (frozen
+//! package tree `9005218a7c0f6a4964bfa07389c97477eaab1f42`): `parseArgs`,
+//! the key loading, `emit`/`summarizeDetail`/`bytes`, the per-verb text
+//! renders, and the top-level refusal reporter.
+//!
+//! ## Documented divergences from the JS CLI
+//!
+//! - **Never mints.** `resolveStore` in the JS opens through `openStore`,
+//!   which creates a missing store as a side effect. An absent `store.json`
+//!   here is the `cli/no-project` refusal (exit 1), never a new store.
+//! - **`--limit` is typed.** A non-numeric `--limit` is the typed refusal
+//!   `cli/usage`; the JS `Number("abc")` NaN coercion is a non-contractual
+//!   quirk (GOVERNING-DIRECTION §"Non-contractual JavaScript quirks") and is
+//!   not ported.
+//! - **No stack traces.** A non-typed failure (raw I/O) prints its message,
+//!   not a JS stack; the exit code is still 1.
+//! - **`CHECKPOINT_RS_NOW_MS`** (epoch ms) is a test-only clock override for
+//!   the windowed views; it is not part of the operator surface.
+
+#![forbid(unsafe_code)]
+
+pub mod answers;
+pub mod args;
+pub mod emit;
+pub mod render;
+pub mod store;
+
+use std::io::Write;
+
+use checkpoint_format::canonical::stringify_json;
+use checkpoint_format::error::refusal;
+use checkpoint_format::{JsonObject, JsonValue};
+use checkpoint_history::graph::DEFAULT_GRAPH_BUDGET_BYTES;
+use checkpoint_integrity::verify::{
+    render_verify, verify_store, VERIFY_CANNOT_TELL, VERIFY_DAMAGED,
+};
+use checkpoint_integrity::KeyProvider;
+
+use crate::args::{parse_args, ParsedArgs};
+use crate::emit::{emit, pretty, summarize_detail};
+use crate::store::{load_key_provider, now_ms, resolve_store, CliError};
+
+/// The verbs this binary carries. Everything else the JS CLI prints is a
+/// mutation verb and lands here as `unknown command` (exit 2), exactly as an
+/// unrecognized verb does in the JS.
+const USAGE: &str =
+    "checkpoint-rs — read-only views over a checkpoint store (immutable records, movable heads)
+
+  checkpoint-rs heads     [--against <name>]
+  checkpoint-rs log       [<ref>] [--limit <n>] [--all]
+  checkpoint-rs journal   [--limit <n>] [--all]
+  checkpoint-rs show      [<ref>]
+  checkpoint-rs graph     [--detail lines|full] [--budget <bytes>]
+  checkpoint-rs verify    [--quick] [--key-file <path>]
+
+  Rust-added diagnostics (no JS CLI counterpart; wire shapes are the lane C
+  `records` / `reachability` answer shapes):
+  checkpoint-rs ids           every record, read — a torn record's refusal IS its row
+  checkpoint-rs reachability  the collector's roots + reachability walk
+
+  READ-ONLY. Nothing here writes to the store. The mutation verbs (init,
+  save, fork, load, restore, take, gc, ...) live in the JS engine CLI.
+
+  IS MY STORE INTACT — verify reads every record, every head, and every
+  object referenced by either, RE-HASHES the bytes, and reports what it
+  found. THREE ANSWERS, NEVER TWO, and the exit code carries them:
+  0 INTACT, 1 DAMAGED, 3 CANNOT TELL. --quick CANNOT PRINT THE WORD INTACT:
+  presence only, and an object it did not read is reported cannot-tell.
+
+  --json          machine-readable output (JSON.stringify(value, null, 2))
+  --store <dir>   store root (default .checkpoints)
+  --all           history views only: include entries older than the 30-day window
+  --key-file <p>  key for opening sealed ENV values during verify (or
+                  CHECKPOINT_ENV_KEY); 32 raw bytes is used as-is, anything
+                  else is stretched with scrypt against the store's own salt";
+
+/// `--limit`, typed. The JS `Number(...)` NaN coercion is not ported: a
+/// non-numeric limit is a refusal, not a silent 0/NaN.
+fn parse_limit(flags: &ParsedArgs) -> Result<Option<i64>, CliError> {
+    match flags.flag("limit") {
+        None => Ok(None),
+        Some(raw) => match raw.parse::<i64>() {
+            Ok(limit) => Ok(Some(limit)),
+            Err(_) => Err(refusal(
+                "cli/usage",
+                format!(
+                    "--limit takes a whole number; got {}",
+                    stringify_json(&JsonValue::from(raw)).unwrap_or_else(|_| raw.to_string())
+                ),
+                JsonObject::from([("limit", JsonValue::from(raw))]),
+            )
+            .into()),
+        },
+    }
+}
+
+/// The shared open: resolve the store (never minting) and load the key
+/// provider — every verb does both, exactly as the JS `resolveStore` loads
+/// the key for every command.
+fn open(
+    flags: &ParsedArgs,
+) -> Result<
+    (
+        store::OpenedStore,
+        Option<checkpoint_integrity::StaticKeyProvider>,
+    ),
+    CliError,
+> {
+    let opened = resolve_store(flags)?;
+    let key = load_key_provider(flags, &opened.config)?;
+    Ok((opened, key))
+}
+
+fn dispatch(
+    argv: &[String],
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Result<i32, CliError> {
+    let parsed = parse_args(argv)?;
+
+    if parsed.command == "help" || parsed.flag_bool("help") {
+        writeln!(stdout, "{USAGE}").map_err(into_io)?;
+        return Ok(0);
+    }
+
+    match parsed.command.as_str() {
+        "heads" => {
+            let (opened, _) = open(&parsed)?;
+            let against = parsed.flag("against").unwrap_or("main");
+            let listing = answers::list_heads_answer(&opened.store, against)?;
+            emit(&parsed, &listing, &render::heads_lines(&listing), stdout)?;
+            Ok(0)
+        }
+        "log" => {
+            let (opened, _) = open(&parsed)?;
+            let limit = parse_limit(&parsed)?;
+            let result = opened.store.log(
+                parsed.positional.first().map(String::as_str),
+                limit,
+                parsed.flag_bool("all"),
+                now_ms(),
+            )?;
+            emit(&parsed, &result, &render::log_lines(&result), stdout)?;
+            Ok(0)
+        }
+        "journal" => {
+            let (opened, _) = open(&parsed)?;
+            let limit = parse_limit(&parsed)?;
+            let view = opened
+                .store
+                .journal
+                .history(limit, parsed.flag_bool("all"), now_ms())?;
+            // The `history` key is kept for --json consumers that already
+            // read it; the window rides alongside rather than reshaping what
+            // was there.
+            let payload = JsonValue::Object(JsonObject::from([
+                ("history", JsonValue::Array(view.entries)),
+                ("window", view.window.to_json()),
+            ]));
+            emit(&parsed, &payload, &render::journal_lines(&payload), stdout)?;
+            Ok(0)
+        }
+        "show" => {
+            let (opened, _) = open(&parsed)?;
+            let result =
+                answers::show_answer(&opened.store, parsed.positional.first().map(String::as_str))?;
+            emit(&parsed, &result, &render::show_lines(&result), stdout)?;
+            Ok(0)
+        }
+        "graph" => {
+            let (opened, _) = open(&parsed)?;
+            let detail = parsed.flag("detail").unwrap_or("full");
+            let budget = match parsed.flag("budget") {
+                None => DEFAULT_GRAPH_BUDGET_BYTES,
+                Some(raw) => {
+                    let parsed_budget = raw.parse::<f64>().unwrap_or(f64::NAN);
+                    if !parsed_budget.is_finite() {
+                        return Err(refusal(
+                            "cli/usage",
+                            format!(
+                                "--budget takes a number of bytes; got {}",
+                                stringify_json(&JsonValue::from(raw))
+                                    .unwrap_or_else(|_| raw.to_string())
+                            ),
+                            JsonObject::from([("budget", JsonValue::from(raw))]),
+                        )
+                        .into());
+                    }
+                    // Rust's float→int cast saturates; a negative budget
+                    // becomes 0 and `read_graph` refuses `graph/bad-budget`
+                    // loudly rather than wrapping.
+                    parsed_budget as u64
+                }
+            };
+            let result = opened.store.graph(now_ms(), detail, budget)?;
+            emit(&parsed, &result, &render::render_graph(&result), stdout)?;
+            Ok(0)
+        }
+        "verify" => {
+            let (opened, key) = open(&parsed)?;
+            // THE TRUST VERB. It writes nothing, and its EXIT CODE is the
+            // answer: 0 intact, 1 damaged, 3 cannot-tell. Three answers need
+            // three codes; folding cannot-tell into either of the others is
+            // exactly the guess this verb exists to refuse.
+            let verdict = verify_store(
+                &opened.store,
+                key.as_ref().map(|provider| provider as &dyn KeyProvider),
+                !parsed.flag_bool("quick"), // MUTANT:cli-verify-ignores-quick
+                now_ms,
+            )?;
+            emit(&parsed, &verdict, &render_verify(&verdict), stdout)?;
+            let state = verdict
+                .as_object()
+                .and_then(|v| v.get("state"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            if state == VERIFY_DAMAGED {
+                return Ok(1); // MUTANT:cli-verify-exits-zero-on-damage
+            }
+            if state == VERIFY_CANNOT_TELL {
+                return Ok(3); // MUTANT:cli-verify-cannot-tell-exits-zero
+            }
+            Ok(0)
+        }
+        "ids" => {
+            let (opened, _) = open(&parsed)?;
+            let result = answers::ids_answer(&opened.store)?;
+            let mut lines = Vec::new();
+            for row in result.as_array().unwrap_or(&[]) {
+                let object = row.as_object();
+                let id = object
+                    .and_then(|o| o.get("id"))
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("");
+                match object.and_then(|o| o.get("error")) {
+                    Some(error) => lines.push(format!(
+                        "{id}  ERROR [{}] {}",
+                        error
+                            .as_object()
+                            .and_then(|e| e.get("code"))
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or(""),
+                        error
+                            .as_object()
+                            .and_then(|e| e.get("message"))
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("")
+                    )),
+                    None => lines.push(format!(
+                        "{}  {}  {}",
+                        object
+                            .and_then(|o| o.get("short_serial"))
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or(""),
+                        id,
+                        object
+                            .and_then(|o| o.get("ts"))
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("")
+                    )),
+                }
+            }
+            emit(&parsed, &result, &lines, stdout)?;
+            Ok(0)
+        }
+        "reachability" => {
+            let (opened, _) = open(&parsed)?;
+            let result = answers::reachability_answer(&opened.store, now_ms())?;
+            let mut lines = Vec::new();
+            let roots = result.as_object().and_then(|r| r.get("roots"));
+            match roots.and_then(|r| r.as_object()) {
+                Some(roots) if roots.get("complete") == Some(&JsonValue::Bool(true)) => {
+                    let count = roots
+                        .get("roots")
+                        .and_then(JsonValue::as_array)
+                        .map(|r| r.len())
+                        .unwrap_or(0);
+                    lines.push(format!("{count} root(s)"));
+                }
+                Some(roots) => lines.push(format!(
+                    "roots: CANNOT TELL — {}",
+                    roots
+                        .get("reason")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("")
+                )),
+                None => {}
+            }
+            let reachable = result.as_object().and_then(|r| r.get("reachable"));
+            match reachable.and_then(|r| r.as_object()) {
+                Some(reach) if reach.get("complete") == Some(&JsonValue::Bool(true)) => {
+                    let records = reach
+                        .get("records")
+                        .and_then(JsonValue::as_int)
+                        .unwrap_or(0);
+                    let objects = reach
+                        .get("objects")
+                        .and_then(JsonValue::as_array)
+                        .map(|o| o.len())
+                        .unwrap_or(0);
+                    let bytes: i64 = reach
+                        .get("objects")
+                        .and_then(JsonValue::as_array)
+                        .unwrap_or(&[])
+                        .iter()
+                        .filter_map(|o| {
+                            o.as_object()
+                                .and_then(|o| o.get("bytes"))
+                                .and_then(JsonValue::as_int)
+                        })
+                        .sum();
+                    lines.push(format!(
+                        "{records} record(s), {objects} object(s), {} reachable",
+                        emit::bytes(bytes as f64)
+                    ));
+                }
+                Some(reach) if reach.get("skipped").is_some() => {
+                    lines.push("walk skipped: root set incomplete".to_string());
+                }
+                Some(reach) => lines.push(format!(
+                    "reachable: CANNOT TELL — {}",
+                    reach
+                        .get("reason")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("")
+                )),
+                None => {}
+            }
+            emit(&parsed, &result, &lines, stdout)?;
+            Ok(0)
+        }
+        other => {
+            write!(stderr, "unknown command: {other}\n\n{USAGE}\n").map_err(into_io)?;
+            Ok(2)
+        }
+    }
+}
+
+fn into_io(err: std::io::Error) -> CliError {
+    CliError::from(err)
+}
+
+/// The CLI top-level reporter (`bin/checkpoint.mjs`'s `.catch`): a typed
+/// refusal prints `REFUSED [code] message` plus the summarized detail and
+/// exits 1; a raw failure prints its message only (no Rust stack — the JS
+/// prints `error.stack`, and a stack is not part of the contract) and exits 1.
+fn report(err: CliError, stderr: &mut impl Write) -> i32 {
+    if let Some(error) = err.checkpoint() {
+        let _ = writeln!(stderr, "REFUSED [{}] {}", error.code, error.message);
+        // A ceremony states its consequence BEFORE the yes — anything alarming
+        // about the checkpoint being pointed at belongs on the same screen.
+        if let Some(notices) = error
+            .detail
+            .get("consequence")
+            .and_then(JsonValue::as_object)
+            .and_then(|c| c.get("capture_notices"))
+            .and_then(JsonValue::as_array)
+        {
+            for notice in notices {
+                let loud = notice
+                    .as_object()
+                    .and_then(|n| n.get("level"))
+                    .and_then(JsonValue::as_str)
+                    == Some("loud");
+                let message = notice
+                    .as_object()
+                    .and_then(|n| n.get("message"))
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("");
+                let _ = writeln!(stderr, "{} {message}", if loud { "!!" } else { "--" });
+            }
+        }
+        if !error.detail.is_empty() {
+            if let Ok(rendered) = pretty(&JsonValue::Object(summarize_detail(&error.detail))) {
+                let _ = writeln!(stderr, "{rendered}");
+            }
+        }
+        return 1;
+    }
+    let _ = writeln!(stderr, "{err:?}");
+    1
+}
+
+/// Run the CLI against explicit streams (the testable entry).
+pub fn run_with(argv: &[String], stdout: &mut impl Write, stderr: &mut impl Write) -> i32 {
+    match dispatch(argv, stdout, stderr) {
+        Ok(code) => code,
+        Err(err) => report(err, stderr),
+    }
+}
+
+/// Run the CLI against the process streams.
+pub fn run(argv: &[String]) -> i32 {
+    let mut stdout = std::io::stdout().lock();
+    let mut stderr = std::io::stderr().lock();
+    run_with(argv, &mut stdout, &mut stderr)
+}
