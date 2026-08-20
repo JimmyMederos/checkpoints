@@ -1,12 +1,13 @@
 //! `checkpoint-rs` — the typed, READ-ONLY CLI over the checkpoint nucleus
 //! (Lane G of the Rust rebuild).
 //!
-//! Verbs: `heads`, `log`, `journal`, `show`, `graph`, `verify`, plus the two
-//! Rust-added diagnostics `ids` and `reachability` (the lane C `records` /
-//! `reachability` answer shapes — they have no JS CLI counterpart). The
-//! mutation surface (`init`, `save`, `fork`, `load`, `restore`, `take`,
-//! `gc`, ...) is deliberately ABSENT: this binary never writes to a store.
-//! `prove` awaits the reconcile lane's materializer and is not here yet.
+//! Verbs: `heads`, `log`, `journal`, `show`, `graph`, `verify`, `prove`, plus
+//! the two Rust-added diagnostics `ids` and `reachability` (the lane C
+//! `records` / `reachability` answer shapes — they have no JS CLI
+//! counterpart). The mutation surface (`init`, `save`, `fork`, `load`,
+//! `restore`, `take`, `gc`, ...) is deliberately ABSENT: this binary never
+//! writes to a store. `prove` writes only the scratch directory it rehearses
+//! into (operator-named via `--into`, or a temporary one it removes).
 //!
 //! Ported from `packages/checkpoint-engine/bin/checkpoint.mjs` (frozen
 //! package tree `9005218a7c0f6a4964bfa07389c97477eaab1f42`): `parseArgs`,
@@ -41,6 +42,7 @@ use checkpoint_format::canonical::stringify_json;
 use checkpoint_format::error::refusal;
 use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_history::graph::DEFAULT_GRAPH_BUDGET_BYTES;
+use checkpoint_integrity::prove::{prove_checkpoint, render_prove, NOT_PROVED, PROVE_CANNOT_TELL};
 use checkpoint_integrity::verify::{
     render_verify, verify_store, VERIFY_CANNOT_TELL, VERIFY_DAMAGED,
 };
@@ -62,6 +64,7 @@ const USAGE: &str =
   checkpoint-rs show      [<ref>]
   checkpoint-rs graph     [--detail lines|full] [--budget <bytes>]
   checkpoint-rs verify    [--quick] [--key-file <path>]
+  checkpoint-rs prove     [<ref>] [--into <dir>] [--keep] [--no-tree] [--root <dir>]
 
   Rust-added diagnostics (no JS CLI counterpart; wire shapes are the lane C
   `records` / `reachability` answer shapes):
@@ -76,6 +79,13 @@ const USAGE: &str =
   found. THREE ANSWERS, NEVER TWO, and the exit code carries them:
   0 INTACT, 1 DAMAGED, 3 CANNOT TELL. --quick CANNOT PRINT THE WORD INTACT:
   presence only, and an object it did not read is reported cannot-tell.
+
+  DOES IT COME BACK — prove rehearses the real restore into a scratch
+  directory (never your tree), reads every file back off the disk, and
+  RE-HASHES it against the manifest. Exit 0 PROVED, 1 NOT PROVED,
+  3 CANNOT TELL. --into must be empty or absent; omit it and a temporary
+  directory is used and removed (unless --keep). The working tree is only
+  ever READ, for the closing comparison; --no-tree skips even that.
 
   --json          machine-readable output (JSON.stringify(value, null, 2))
   --store <dir>   store root (default .checkpoints)
@@ -229,6 +239,44 @@ fn dispatch(
             }
             if state == VERIFY_CANNOT_TELL {
                 return Ok(3); // MUTANT:cli-verify-cannot-tell-exits-zero
+            }
+            Ok(0)
+        }
+        "prove" => {
+            let (opened, _) = open(&parsed)?;
+            // DOES THIS CHECKPOINT ACTUALLY COME BACK — the rehearsal. It
+            // writes only the scratch it restores into (never the store,
+            // never your tree), and its EXIT CODE is the answer: 0 proved,
+            // 1 not-proved, 3 cannot-tell. The live tree is READ for the
+            // last comparison and never written; --no-tree skips even that.
+            let into = parsed.flag("into").map(std::path::PathBuf::from);
+            let root = if parsed.flag_bool("no-tree") {
+                None
+            } else {
+                match parsed.flag("root") {
+                    Some(raw) => Some(std::path::PathBuf::from(raw)),
+                    None => Some(std::env::current_dir().map_err(into_io)?),
+                }
+            };
+            let result = prove_checkpoint(
+                &opened.store,
+                parsed.positional.first().map(String::as_str),
+                into.as_deref(),
+                parsed.flag_bool("keep"), // MUTANT:cli-prove-ignores-into is the --into read above
+                root.as_deref(),
+                now_ms,
+            )?;
+            emit(&parsed, &result, &render_prove(&result), stdout)?;
+            let state = result
+                .as_object()
+                .and_then(|v| v.get("state"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            if state == NOT_PROVED {
+                return Ok(1); // MUTANT:cli-prove-exits-zero-when-unproved
+            }
+            if state == PROVE_CANNOT_TELL {
+                return Ok(3); // MUTANT:cli-prove-cannot-tell-exits-zero
             }
             Ok(0)
         }

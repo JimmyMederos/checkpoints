@@ -1,8 +1,12 @@
-//! checkpoint-integrity — the trust verbs: three-state `verify` (and, once
-//! the shared scratch materializer lands in `checkpoint-reconcile`, `prove`).
+//! checkpoint-integrity — the trust verbs: three-state `verify` and the
+//! `prove` rehearsal, which restores one checkpoint into a witnessed-empty
+//! scratch through the real Gate-1 machinery (`checkpoint-reconcile`'s
+//! planner + scratch materializer) and re-reads every byte off the disk.
 //! Read-only: nothing in this crate writes to a store, moves an object, or
 //! quarantines — the JS `verifyStore` hashes objects itself for exactly that
-//! reason, and this port keeps the property.
+//! reason, and this port keeps the property. (`prove` WRITES the scratch
+//! directory the operator named or the temporary one it minted, never the
+//! store.)
 //!
 //! Provenance: ported from the frozen `packages/checkpoint-engine` (tree
 //! `9005218a7c0f6a4964bfa07389c97477eaab1f42`): `src/verify-verb.mjs`,
@@ -63,9 +67,10 @@
 //!   store whose only finding is retention doing its job reports `intact`,
 //!   exactly as the JS.
 //!
-//! `prove` is DEFERRED: per the governing direction it must exercise the
-//! real shared scratch materializer (`checkpoint-reconcile`, Gate 1), which
-//! is being built by another lane. No toy stand-in is shipped here.
+//! `prove` runs the rehearsal through the shared scratch materializer
+//! (`checkpoint-reconcile`, Gate 1) — see `prove.rs` for the classified
+//! divergences (unsupported link/chmod effects in Gate 1, the read-only
+//! nucleus's `quarantined: null`, the read-back errno mappings).
 
 #![forbid(unsafe_code)]
 
@@ -73,8 +78,10 @@ pub mod b64;
 pub mod crypto;
 pub mod envelope;
 mod jsval;
+pub mod prove;
 pub mod receipts;
 pub mod verify;
 
 pub use envelope::{key_from_passphrase, KeyProvider, StaticKeyProvider};
+pub use prove::{prove_checkpoint, render_prove, NOT_PROVED, PROVED, PROVE_CANNOT_TELL};
 pub use verify::{render_verify, verify_store, CANNOT_TELL_CODES, VERIFY_SCHEMA_VERSION};

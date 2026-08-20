@@ -677,3 +677,278 @@ fn text_modes_render_from_the_same_payload() {
     );
     let _ = std::fs::remove_dir_all(&work);
 }
+
+// ---- prove ----------------------------------------------------------------
+//
+// The rehearsal verb. `--json` answers compare against the corpus `prove`
+// rows with the work dir normalized to `$WORK` (the generator's token; the
+// prove target lives under the work dir, not the store). Refusals assert
+// exit 1 with `REFUSED [<code>]` on stderr, as every verb does. The
+// damaged fixtures prove against a throwaway COPY of the fixture (the
+// corpus law: the JS CAS quarantines on read; this nucleus never does, but
+// the rehearsal still never touches a checked-in fixture).
+
+/// Run prove the way the corpus generator does: explicit empty `--into`
+/// under the work dir, no tree comparison, pinned clock.
+fn run_prove_cli(store: &Path, into: &Path, now: f64) -> Outcome {
+    run_cli_at(
+        store,
+        now,
+        &[
+            "prove",
+            "--json",
+            "--no-tree",
+            "--into",
+            &into.display().to_string(),
+        ],
+    )
+}
+
+#[test]
+fn prove_json_answers_match_the_corpus() {
+    let Some(corpus) = corpus_dir() else {
+        eprintln!("SKIP-LOUD: corpus not found");
+        return;
+    };
+    let mut fixtures: Vec<String> = std::fs::read_dir(corpus.join("fixtures"))
+        .expect("fixtures dir")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    fixtures.sort();
+    assert_eq!(fixtures.len(), 14, "the corpus pins fourteen fixtures");
+
+    let mut proved = 0;
+    let mut refused = 0;
+
+    for fixture in &fixtures {
+        let doc = expected_doc(&corpus, fixture);
+        let now = answer_now_ms(&doc);
+        let work = tempdir(&format!("prove-{fixture}"));
+        let store = work.join("store");
+        copy_dir(&corpus.join("fixtures").join(fixture), &store);
+        let prove = answers(&doc).get("prove").expect("answers.prove");
+
+        if let Some(expected) = field(prove, "thrown") {
+            // empty-store: the refusal IS the answer.
+            let into = work.join(format!("prove-{fixture}"));
+            let outcome = run_prove_cli(&store, &into, now);
+            assert_eq!(outcome.code, 1, "{fixture}.prove: {}", outcome.stdout);
+            let code = field(expected, "code")
+                .and_then(JsonValue::as_str)
+                .expect("thrown.code");
+            assert!(
+                outcome.stderr.starts_with(&format!("REFUSED [{code}] ")),
+                "{fixture}.prove stderr:\n{}",
+                outcome.stderr
+            );
+            refused += 1;
+        } else if field(prove, "skipped").is_some() {
+            // The damaged fixtures and history-window skip `prove` itself;
+            // their pinned answers run below.
+        } else {
+            let into = work.join(format!("prove-{fixture}"));
+            let outcome = run_prove_cli(&store, &into, now);
+            assert_eq!(
+                outcome.code, 0,
+                "{fixture}.prove: exit {} stderr {}",
+                outcome.code, outcome.stderr
+            );
+            let mine = json_stdout(&outcome, "prove");
+            let normalized = normalize_paths(&mine, &work.display().to_string(), "$WORK");
+            if let Err(reason) = answers_match(prove, &normalized, "prove") {
+                panic!("prove --json mismatch on {fixture}: {reason}");
+            }
+            proved += 1;
+        }
+
+        // history-window: a checkpoint with no files lane is refused by name.
+        if let Some(expected) = answers(&doc)
+            .get("prove_no_files_lane")
+            .and_then(|a| field(a, "thrown"))
+        {
+            let into = work.join(format!("prove-{fixture}"));
+            let outcome = run_prove_cli(&store, &into, now);
+            assert_eq!(outcome.code, 1, "prove_no_files_lane: {}", outcome.stdout);
+            let code = field(expected, "code")
+                .and_then(JsonValue::as_str)
+                .expect("thrown.code");
+            assert!(
+                outcome.stderr.starts_with(&format!("REFUSED [{code}] ")),
+                "prove_no_files_lane stderr:\n{}",
+                outcome.stderr
+            );
+        }
+
+        // The damaged fixtures: prove against a throwaway copy, exactly as
+        // the generator's prove_on_copy does.
+        if let Some(copy_answer) = answers(&doc).get("prove_on_copy") {
+            let scratch = work.join(format!("prove-copy-{fixture}"));
+            let copy_root = scratch.join("store");
+            copy_dir(&corpus.join("fixtures").join(fixture), &copy_root);
+            let into = scratch.join("into");
+            let outcome = run_prove_cli(&copy_root, &into, now);
+            assert_eq!(
+                outcome.code, 1,
+                "{fixture}.prove_on_copy: exit {} stdout {}",
+                outcome.code, outcome.stdout
+            );
+            let code = field(copy_answer, "result")
+                .and_then(|r| field(r, "thrown"))
+                .and_then(|t| field(t, "code"))
+                .and_then(JsonValue::as_str)
+                .expect("prove_on_copy.result.thrown.code");
+            if code.contains('/') {
+                assert!(
+                    outcome.stderr.starts_with(&format!("REFUSED [{code}] ")),
+                    "{fixture}.prove_on_copy stderr:\n{}",
+                    outcome.stderr
+                );
+            } else {
+                // Raw V8 surface (truncated-record's SyntaxError): the Rust
+                // side answers with a TYPED code (rule 1 of answers_match).
+                let opened = outcome
+                    .stderr
+                    .strip_prefix("REFUSED [")
+                    .and_then(|rest| rest.split(']').next());
+                assert!(
+                    opened.is_some_and(|c| c.contains('/')),
+                    "{fixture}.prove_on_copy: expected a typed refusal against raw V8 {code:?}:\n{}",
+                    outcome.stderr
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    assert_eq!(proved, 7, "seven fixtures carry a full prove result");
+    assert_eq!(refused, 1, "empty-store refuses store/empty");
+}
+
+#[test]
+fn prove_text_render_and_exit_code_carry_proved() {
+    let Some(corpus) = corpus_dir() else {
+        eprintln!("SKIP-LOUD: corpus not found");
+        return;
+    };
+    let work = tempdir("prove-text");
+    let store = work.join("store");
+    copy_dir(&corpus.join("fixtures").join("scoped-save"), &store);
+    let doc = expected_doc(&corpus, "scoped-save");
+    let now = answer_now_ms(&doc);
+    let into = work.join("prove-scoped-save");
+
+    let outcome = run_cli_at(
+        &store,
+        now,
+        &["prove", "--no-tree", "--into", &into.display().to_string()],
+    );
+    assert_eq!(outcome.code, 0, "proved exits 0: {}", outcome.stderr);
+    assert!(
+        outcome
+            .stdout
+            .starts_with("PROVED — every file came back byte-for-byte\n"),
+        "the headline:\n{}",
+        outcome.stdout
+    );
+    assert!(
+        outcome
+            .stdout
+            .contains(&format!("restored into {}", into.display())),
+        "line two names the target:\n{}",
+        outcome.stdout
+    );
+    assert!(
+        outcome.stdout.contains("2 manifest entries: 2 matched, 0 wrong bytes, 0 missing, 0 cannot-tell — 23 B read back and re-hashed"),
+        "the tally line:\n{}",
+        outcome.stdout
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn prove_into_refusals_are_typed() {
+    let Some(corpus) = corpus_dir() else {
+        eprintln!("SKIP-LOUD: corpus not found");
+        return;
+    };
+    let work = tempdir("prove-into-refusals");
+    let store = work.join("store");
+    copy_dir(&corpus.join("fixtures").join("single-files"), &store);
+    let doc = expected_doc(&corpus, "single-files");
+    let now = answer_now_ms(&doc);
+
+    // A target with anything in it is refused by name.
+    let occupied = work.join("occupied");
+    std::fs::create_dir_all(&occupied).expect("mkdir");
+    std::fs::write(occupied.join("already-here.txt"), b"mine").expect("plant");
+    let outcome = run_prove_cli(&store, &occupied, now);
+    assert_eq!(outcome.code, 1);
+    assert!(
+        outcome
+            .stderr
+            .starts_with("REFUSED [prove/target-not-empty] "),
+        "stderr:\n{}",
+        outcome.stderr
+    );
+
+    // A target inside the store itself is refused by name.
+    let inside = store.join("objects");
+    let outcome = run_prove_cli(&store, &inside, now);
+    assert_eq!(outcome.code, 1);
+    assert!(
+        outcome
+            .stderr
+            .starts_with("REFUSED [prove/target-inside-store] "),
+        "stderr:\n{}",
+        outcome.stderr
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn prove_temporary_scratch_goes_unless_kept() {
+    let Some(corpus) = corpus_dir() else {
+        eprintln!("SKIP-LOUD: corpus not found");
+        return;
+    };
+    let work = tempdir("prove-temporary");
+    let store = work.join("store");
+    copy_dir(&corpus.join("fixtures").join("single-files"), &store);
+    let doc = expected_doc(&corpus, "single-files");
+    let now = answer_now_ms(&doc);
+
+    // No --into: a temporary scratch is minted and removed after the run.
+    let outcome = run_cli_at(&store, now, &["prove", "--json", "--no-tree"]);
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    let result = json_stdout(&outcome, "prove");
+    assert_eq!(field(&result, "temporary"), Some(&JsonValue::Bool(true)));
+    let target = field(&result, "target")
+        .and_then(JsonValue::as_str)
+        .expect("target")
+        .to_string();
+    assert!(
+        !Path::new(&target).exists(),
+        "a temporary scratch is removed after the run"
+    );
+
+    // --keep keeps it, and the receipt says so.
+    let outcome = run_cli_at(&store, now, &["prove", "--json", "--no-tree", "--keep"]);
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    let result = json_stdout(&outcome, "prove --keep");
+    assert_eq!(field(&result, "kept"), Some(&JsonValue::Bool(true)));
+    let target = field(&result, "target")
+        .and_then(JsonValue::as_str)
+        .expect("target")
+        .to_string();
+    assert!(Path::new(&target).is_dir(), "--keep keeps the scratch");
+    let _ = std::fs::remove_dir_all(&target);
+
+    let _ = std::fs::remove_dir_all(&work);
+}
