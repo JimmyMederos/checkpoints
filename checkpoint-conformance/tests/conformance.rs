@@ -216,8 +216,13 @@ fn conformance_gate() {
             .answers()
             .unwrap_or_else(|err| panic!("{err}"))
             .clone();
+        // One fresh scratch dir per fixture: the prove legs stage their
+        // `into` trees and throwaway damaged copies here (never in the
+        // fixture), and the Drop guard removes it even on a failing unwind.
+        let work = TempDir::new(&format!("ckpt-conformance-{}", fixture.name))
+            .unwrap_or_else(|err| panic!("cannot create scratch dir for {}: {err}", fixture.name));
         for (key, expected_answer) in answers.iter() {
-            let verdict = match produce(fixture, key, &expected) {
+            let verdict = match produce(fixture, key, &expected, work.path()) {
                 Produced::Answer(produced) => {
                     compare_answer(key, expected_answer, &produced, &fixture.store_dir)
                 }

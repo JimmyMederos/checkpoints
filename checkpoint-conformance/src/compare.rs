@@ -258,6 +258,152 @@ fn compare_reachability(expected: &JsonValue, actual: &JsonValue) -> Verdict {
     ))
 }
 
+/// `prove_on_copy` / `prove_damaged_copy`: `{note, result}`. The note is
+/// generator prose the Rust leg reproduces verbatim (compared exactly); the
+/// result routes through the thrown rule when both sides refused (which is
+/// where the quarantine-divergence and raw-V8 tolerances live).
+fn compare_prove_copy(expected: &JsonValue, actual: &JsonValue, key: &str) -> Verdict {
+    if let Some(found) = first_mismatch(
+        at(expected, "note"),
+        at(actual, "note"),
+        &format!("{key}.note"),
+    ) {
+        return Verdict::Failed(found);
+    }
+    let expected_result = at(expected, "result");
+    let actual_result = at(actual, "result");
+    match (
+        field(expected_result, "thrown"),
+        field(actual_result, "thrown"),
+    ) {
+        (Some(expected_info), Some(actual_info)) => {
+            compare_thrown(expected_info, actual_info, &format!("{key}.result.thrown"))
+        }
+        (None, None) => {
+            match first_mismatch(expected_result, actual_result, &format!("{key}.result")) {
+                None => Verdict::Green("note exact; result structural match".to_string()),
+                Some(found) => Verdict::Failed(found),
+            }
+        }
+        (Some(_), None) => Verdict::Failed(format!(
+            "{key}.result: expected refusal {}, Rust answered {}",
+            snippet(at(expected_result, "thrown")),
+            snippet(actual_result)
+        )),
+        (None, Some(actual_info)) => Verdict::Failed(format!(
+            "{key}.result: Rust refused with {} where the JS engine answered",
+            snippet(at(actual_info, "code"))
+        )),
+    }
+}
+
+/// The prove/restore-refused quarantine divergence (lane E's read-only
+/// nucleus, carried by lane G's prove port and pinned in
+/// `crates/checkpoint-integrity/src/prove.rs` module docs): where the
+/// expected refusal's `detail.cause.code` is `cas/corrupt-object`, EXACTLY
+/// two leaves may differ — `cause.detail.quarantined` (JS: the
+/// `$WORK/.../quarantine/<hash>.<actual8>.bin` path; Rust: `null`) and
+/// `cause.message` (JS suffix `; quarantined`; Rust suffix `; not quarantined
+/// (read-only nucleus)`). Both shapes are ASSERTED before the leaves are
+/// tolerated, so the tolerance cannot silently widen; everything else in the
+/// detail compares structurally.
+fn compare_corrupt_cause(
+    expected_info: &JsonValue,
+    actual_info: &JsonValue,
+    path: &str,
+) -> Verdict {
+    let expected_cause = field(expected_info, "detail").and_then(|d| field(d, "cause"));
+    let actual_cause = field(actual_info, "detail").and_then(|d| field(d, "cause"));
+    let (Some(expected_cause), Some(actual_cause)) = (expected_cause, actual_cause) else {
+        return Verdict::Failed(format!("{path}.detail.cause: missing on one side"));
+    };
+    let expected_message = field_str(expected_cause, "message").unwrap_or("");
+    let actual_message = field_str(actual_cause, "message").unwrap_or("");
+    let expected_quarantined = field(expected_cause, "detail")
+        .and_then(|d| field(d, "quarantined"))
+        .unwrap_or(&NULL)
+        .clone();
+    let actual_quarantined = field(actual_cause, "detail")
+        .and_then(|d| field(d, "quarantined"))
+        .unwrap_or(&NULL)
+        .clone();
+    let Some(expected_prefix) = expected_message.strip_suffix("; quarantined") else {
+        return Verdict::Failed(format!(
+            "{path}.detail.cause.message: JS side lost its `; quarantined` suffix: {}",
+            snippet(&JsonValue::from(expected_message))
+        ));
+    };
+    let Some(actual_prefix) = actual_message.strip_suffix("; not quarantined (read-only nucleus)")
+    else {
+        return Verdict::Failed(format!(
+            "{path}.detail.cause.message: Rust side lost its read-only-nucleus suffix: {}",
+            snippet(&JsonValue::from(actual_message))
+        ));
+    };
+    if expected_prefix != actual_prefix {
+        return Verdict::Failed(format!(
+            "{path}.detail.cause.message: prefix expected {expected_prefix:?} got {actual_prefix:?}"
+        ));
+    }
+    if !matches!(&expected_quarantined, JsonValue::Str(q) if q.contains("/quarantine/")) {
+        return Verdict::Failed(format!(
+            "{path}.detail.cause.detail.quarantined: JS side lost its quarantine path shape: {}",
+            snippet(&expected_quarantined)
+        ));
+    }
+    if actual_quarantined != JsonValue::Null {
+        return Verdict::Failed(format!(
+            "{path}.detail.cause.detail.quarantined: the read-only nucleus must say null, got {}",
+            snippet(&actual_quarantined)
+        ));
+    }
+    // Shapes asserted: blank the two tolerated leaves on both sides and
+    // compare the rest of the detail structurally.
+    let blank = |info: &JsonValue| {
+        let mut out = info.as_object().expect("thrown info").clone();
+        let mut detail = out
+            .get("detail")
+            .and_then(JsonValue::as_object)
+            .expect("detail")
+            .clone();
+        let mut cause = detail
+            .get("cause")
+            .and_then(JsonValue::as_object)
+            .expect("cause")
+            .clone();
+        cause.set("message", JsonValue::from("<quarantine-message>"));
+        let mut cause_detail = cause
+            .get("detail")
+            .and_then(JsonValue::as_object)
+            .expect("cause.detail")
+            .clone();
+        cause_detail.set("quarantined", JsonValue::from("<quarantined>"));
+        cause.set("detail", JsonValue::Object(cause_detail));
+        detail.set("cause", JsonValue::Object(cause));
+        out.set("detail", JsonValue::Object(detail));
+        JsonValue::Object(out)
+    };
+    let expected_blanked = blank(expected_info);
+    let actual_blanked = blank(actual_info);
+    match (
+        field(&expected_blanked, "detail"),
+        field(&actual_blanked, "detail"),
+    ) {
+        (Some(expected), Some(actual)) => {
+            if let Some(found) = first_mismatch(expected, actual, &format!("{path}.detail")) {
+                return Verdict::Failed(found);
+            }
+        }
+        _ => return Verdict::Failed(format!("{path}.detail: missing after blanking")),
+    }
+    Verdict::Green(format!(
+        "refusal prove/restore-refused + detail byte-exact except the two pinned quarantine leaves \
+         (lane E read-only nucleus): js quarantined={} vs rust null; cause.message suffix `; quarantined` \
+         vs `; not quarantined (read-only nucleus)`",
+        snippet(&expected_quarantined)
+    ))
+}
+
 /// The `{thrown}` rule. `expected_info`/`actual_info` are the
 /// `{code, message, detail?}` objects.
 fn compare_thrown(expected_info: &JsonValue, actual_info: &JsonValue, path: &str) -> Verdict {
@@ -269,6 +415,16 @@ fn compare_thrown(expected_info: &JsonValue, actual_info: &JsonValue, path: &str
             return Verdict::Failed(format!(
                 "{path}.code: expected {expected_code} got {actual_code}"
             ));
+        }
+        // The prove quarantine divergence: two tolerated leaves, shapes
+        // asserted first (see compare_corrupt_cause).
+        if expected_code == "prove/restore-refused"
+            && field(expected_info, "detail")
+                .and_then(|d| field(d, "cause"))
+                .and_then(|c| field_str(c, "code"))
+                == Some("cas/corrupt-object")
+        {
+            return compare_corrupt_cause(expected_info, actual_info, path);
         }
         // `detail` is machine-facing; compare it structurally. An absent
         // expected detail means the JS error carried none — the Rust side
@@ -535,6 +691,7 @@ pub fn compare_answer(
         "records" => compare_records(expected, actual),
         "reachability" => compare_reachability(expected, actual),
         "verify" | "verify_without_key" => compare_verify(expected, actual, key),
+        "prove_on_copy" | "prove_damaged_copy" => compare_prove_copy(expected, actual, key),
         "heads" => {
             if let Some(found) = first_mismatch(
                 at(expected, "current"),
