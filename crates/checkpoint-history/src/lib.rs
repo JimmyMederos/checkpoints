@@ -79,6 +79,7 @@ pub mod lanes;
 pub mod reachability;
 pub mod records;
 pub mod store;
+pub mod store_fs;
 mod text;
 pub mod window;
 
@@ -95,7 +96,7 @@ pub use horizon::{
 };
 pub use journal::{
     assert_reversible, describe_entry, human_age, HistoryView, JournalReader, JournalRow,
-    JournalScan, JOURNAL_FILE,
+    JournalScan, JOURNAL_FILE, JOURNAL_LINE_BUDGET,
 };
 pub use lanes::{
     decode_lane_payload, lane_blob_refs, normalize_scope_selectors, plan_restore, read_manifest,
@@ -111,7 +112,12 @@ pub use records::{
     assert_acyclic_chain, EntryState, ReadEntry, RecordStoreReader, TraverseResult, TRAVERSE_LIMIT,
 };
 pub use store::{Resolution, ResolutionKind, StoreReader};
+pub use store_fs::StoreFs;
 pub use window::{
     apply_hide_window, classify_age, render_hide_window, AgeVerdict, WindowReceipt,
     HISTORY_HIDE_WINDOW_MS,
 };
+
+// Re-exported so consumers (the CLI's config read) can name the role budgets
+// without a direct checkpoint-fs dependency edge.
+pub use checkpoint_fs::ByteBudget;

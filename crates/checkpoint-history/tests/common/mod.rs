@@ -5,6 +5,10 @@
 //! `HeadStore.create` shape, journal rows are `canonicalize(row) + "\n"`,
 //! blobs land at `objects/<hh>/<hash>`. The readers under test then see a
 //! store that is indistinguishable from one the JS engine wrote.
+//!
+//! Compiled into each integration binary, so any one binary sees helpers the
+//! others use as dead code; the allowance is module-wide on purpose.
+#![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
 

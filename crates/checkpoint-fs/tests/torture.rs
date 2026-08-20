@@ -179,14 +179,12 @@ fn hostile_path_shapes_are_refused_before_any_syscall() {
 /// values against the kernel UAPI header textually as a second layer.
 #[test]
 fn open_flag_constants_match_kernel_uapi() {
-    let header = std::fs::read_to_string("/usr/include/asm-generic/fcntl.h");
-    let Ok(header) = header else {
-        eprintln!(
-            "SKIP-LOUD: /usr/include/asm-generic/fcntl.h unreadable; \
-                   flag constants are covered behaviorally by the escape tests only"
-        );
-        return;
-    };
+    // FAIL HARD when the precondition is absent (F-10): the header ships with
+    // the Linux toolchain this gate runs on, and a vacuous pass is false
+    // evidence — without this pin the constants are covered only
+    // behaviorally by the escape tests.
+    let header = std::fs::read_to_string("/usr/include/asm-generic/fcntl.h")
+        .expect("kernel UAPI header /usr/include/asm-generic/fcntl.h must be readable on the Linux gate host");
     for (name, octal) in [
         ("O_DIRECTORY", "00200000"),
         ("O_NOFOLLOW", "00400000"),
@@ -637,13 +635,13 @@ fn over_long_relative_paths_work_component_by_component() {
 
 #[test]
 fn chmod_000_directory_is_a_typed_refusal() {
-    if support::euid() == 0 {
-        eprintln!(
-            "SKIP-LOUD: running as root, chmod-000 is readable; \
-             chmod_000_directory_is_a_typed_refusal provides no coverage here"
-        );
-        return;
-    }
+    // FAIL HARD as root (F-10): chmod-000 is readable by root, so a root run
+    // cannot produce this evidence — say so red, never green.
+    assert_ne!(
+        support::euid(),
+        0,
+        "chmod_000_directory_is_a_typed_refusal requires a non-root run (chmod-000 does not deny root)"
+    );
     let tmp = TempDir::new("unreadable");
     for_both_backends!(tmp, |rooted, base| {
         let root_path = base.join("root");

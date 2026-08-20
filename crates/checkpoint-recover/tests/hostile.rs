@@ -389,12 +389,12 @@ fn cyclic_frontier_cannot_loop_the_walk() {
 
 #[test]
 fn unreadable_member_is_cannot_tell_never_damage() {
-    if running_as_root() {
-        eprintln!(
-            "SKIP-LOUD: unreadable_member_is_cannot_tell_never_damage cannot run as root (chmod 000 does not deny root)"
-        );
-        return;
-    }
+    // FAIL HARD as root (F-10): chmod 000 does not deny root, so a root run
+    // cannot produce this evidence — say so red, never green.
+    assert!(
+        !running_as_root(),
+        "unreadable_member_is_cannot_tell_never_damage requires a non-root run (chmod 000 does not deny root)"
+    );
     let temp = TempDir::new("unreadable");
     let (id, _) = mint_store(temp.path());
     let rel = format!("records/{}/{}.json", &id[..2], id);

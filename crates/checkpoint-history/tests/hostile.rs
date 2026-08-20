@@ -1,0 +1,316 @@
+//! Hostile-store tests for the rooted read path (gate-1 review F-4 / F-12).
+//!
+//! The review's three repros — a symlinked record file opened and parsed, a
+//! symlinked `records/` directory verified on outside bytes, a symlinked
+//! journal swallowed as a torn tail — plus the budget half: oversized
+//! record/head/journal-line reads refuse typed `fs/budget-exceeded` instead
+//! of reading unbounded. All assertions are at the reader level; the
+//! downstream verdict classification of these refusals is the integrity
+//! lane's surface.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+
+use checkpoint_format::{JsonObject, JsonValue, RecordId};
+use checkpoint_history::{HeadStoreReader, JournalReader, RecordStoreReader};
+
+use common::{mint_record, paths_of, temp_store, write_head};
+
+/// A directory OUTSIDE the store root (a sibling in the temp dir).
+fn outside_dir(root: &Path, tag: &str) -> PathBuf {
+    let dir = root.parent().unwrap().join(format!(
+        "ckpt-history-hostile-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn code_of(err: &checkpoint_history::Error) -> String {
+    err.code_string()
+}
+
+/// F-4 repro 1: a record file replaced by a symlink out of the root was
+/// opened, read, and parsed. Now it is a typed refusal, never followed.
+#[cfg(unix)]
+#[test]
+fn symlinked_record_file_is_refused_not_followed() {
+    let root = temp_store("record-link");
+    let paths = paths_of(&root);
+    let minted = mint_record(
+        &paths,
+        "2026-01-01T00:00:00.000Z",
+        &[],
+        JsonObject::new(),
+        "a",
+    );
+    let id = RecordId::new(minted.id.clone()).unwrap();
+    let record_path = paths
+        .records_dir
+        .join(&minted.id[..2])
+        .join(format!("{}.json", minted.id));
+
+    let outside = outside_dir(&root, "record-target");
+    let outside_file = outside.join("outside.json");
+    std::fs::write(&outside_file, b"{\"not\":\"this store\"}").unwrap();
+    std::fs::remove_file(&record_path).unwrap();
+    std::os::unix::fs::symlink(&outside_file, &record_path).unwrap();
+
+    let records = RecordStoreReader::new(&paths.records_dir);
+    let err = records.read(&id).unwrap_err();
+    assert_eq!(code_of(&err), "fs/type-mismatch", "read must refuse typed");
+    let err = records.has(&id).unwrap_err();
+    assert_eq!(code_of(&err), "fs/type-mismatch", "has must refuse typed");
+}
+
+/// F-4 repro 2: the whole `records/` directory symlinked to an outside copy
+/// verified "intact" on outside bytes. Now the walk refuses typed.
+#[cfg(unix)]
+#[test]
+fn symlinked_records_directory_is_refused_not_read() {
+    let root = temp_store("records-dir-link");
+    let paths = paths_of(&root);
+    mint_record(
+        &paths,
+        "2026-01-01T00:00:00.000Z",
+        &[],
+        JsonObject::new(),
+        "a",
+    );
+
+    let outside = outside_dir(&root, "records-target");
+    let outside_records = outside.join("records");
+    std::fs::rename(&paths.records_dir, &outside_records).unwrap();
+    std::os::unix::fs::symlink(&outside_records, &paths.records_dir).unwrap();
+
+    let records = RecordStoreReader::new(&paths.records_dir);
+    let err = records.list_ids().unwrap_err();
+    assert_eq!(code_of(&err), "fs/type-mismatch", "list must refuse typed");
+}
+
+/// F-4 repro 3: a symlinked `journal.jsonl` pointing at one-line outside
+/// garbage was read through the link and swallowed as a torn tail (journal
+/// "intact", 0 entries). Now it is a typed refusal.
+#[cfg(unix)]
+#[test]
+fn symlinked_journal_is_refused_not_swallowed_as_torn_tail() {
+    let root = temp_store("journal-link");
+    let outside = outside_dir(&root, "journal-target");
+    let outside_journal = outside.join("journal.jsonl");
+    std::fs::write(&outside_journal, b"this is not a journal line").unwrap();
+    std::os::unix::fs::symlink(&outside_journal, root.join("journal.jsonl")).unwrap();
+
+    let journal = JournalReader::new(&root);
+    let err = journal.scan().unwrap_err();
+    assert_eq!(code_of(&err), "fs/type-mismatch", "scan must refuse typed");
+}
+
+/// A symlinked `current-head.json` is likewise refused, never followed.
+#[cfg(unix)]
+#[test]
+fn symlinked_current_head_is_refused() {
+    let root = temp_store("current-link");
+    let paths = paths_of(&root);
+    let minted = mint_record(
+        &paths,
+        "2026-01-01T00:00:00.000Z",
+        &[],
+        JsonObject::new(),
+        "a",
+    );
+    write_head(
+        &paths,
+        "main",
+        &minted.id,
+        false,
+        None,
+        "2026-01-01T00:00:00.000Z",
+    );
+
+    let outside = outside_dir(&root, "current-target");
+    let outside_file = outside.join("current-head.json");
+    std::fs::write(&outside_file, b"{\"name\":\"main\"}").unwrap();
+    std::os::unix::fs::symlink(&outside_file, &paths.current_file).unwrap();
+
+    let heads = HeadStoreReader::new(&paths.heads_dir, &paths.current_file);
+    let err = heads.current().unwrap_err();
+    assert_eq!(
+        code_of(&err),
+        "fs/type-mismatch",
+        "current must refuse typed"
+    );
+}
+
+/// F-12: a record past the 1 MiB record budget refuses typed
+/// `fs/budget-exceeded` (role `record`) instead of reading unbounded.
+#[test]
+fn oversized_record_read_refuses_budget_exceeded() {
+    let root = temp_store("record-budget");
+    let paths = paths_of(&root);
+    let minted = mint_record(
+        &paths,
+        "2026-01-01T00:00:00.000Z",
+        &[],
+        JsonObject::new(),
+        "a",
+    );
+    let id = RecordId::new(minted.id.clone()).unwrap();
+    let record_path = paths
+        .records_dir
+        .join(&minted.id[..2])
+        .join(format!("{}.json", minted.id));
+    // Oversized bytes: the budget refuses from the handle's measured size
+    // BEFORE a byte is read, so the content never reaches the parser.
+    std::fs::write(&record_path, vec![b'x'; 1024 * 1024 + 1]).unwrap();
+
+    let records = RecordStoreReader::new(&paths.records_dir);
+    let err = records.read(&id).unwrap_err();
+    assert_eq!(code_of(&err), "fs/budget-exceeded");
+    match &err {
+        checkpoint_history::Error::Checkpoint(e) => {
+            assert_eq!(
+                e.detail.get("role").and_then(JsonValue::as_str),
+                Some("record")
+            );
+        }
+        other => panic!("expected a typed refusal, got {other}"),
+    }
+    // Presence is a metadata probe, not a read: still answerable.
+    assert!(records.has(&id).unwrap());
+}
+
+/// F-12: a head file past the 64 KiB head budget refuses typed.
+#[test]
+fn oversized_head_read_refuses_budget_exceeded() {
+    let root = temp_store("head-budget");
+    let paths = paths_of(&root);
+    let minted = mint_record(
+        &paths,
+        "2026-01-01T00:00:00.000Z",
+        &[],
+        JsonObject::new(),
+        "a",
+    );
+    write_head(
+        &paths,
+        "main",
+        &minted.id,
+        false,
+        None,
+        "2026-01-01T00:00:00.000Z",
+    );
+    std::fs::write(paths.heads_dir.join("main.json"), vec![b'x'; 64 * 1024 + 1]).unwrap();
+
+    let heads = HeadStoreReader::new(&paths.heads_dir, &paths.current_file);
+    let err = heads.read("main").unwrap_err();
+    assert_eq!(code_of(&err), "fs/budget-exceeded");
+}
+
+/// F-12: the journal budget is PER LINE (§8: "stream per line; 16 MiB per
+/// line"): one 16 MiB+1 line refuses typed `fs/budget-exceeded`
+/// (role `journal-line`) without buffering the hostile line whole.
+#[test]
+fn oversized_journal_line_refuses_budget_exceeded() {
+    let root = temp_store("journal-budget");
+    std::fs::write(root.join("journal.jsonl"), vec![b'x'; 16 * 1024 * 1024 + 1]).unwrap();
+
+    let journal = JournalReader::new(&root);
+    let err = journal.scan().unwrap_err();
+    assert_eq!(code_of(&err), "fs/budget-exceeded");
+    match &err {
+        checkpoint_history::Error::Checkpoint(e) => {
+            assert_eq!(
+                e.detail.get("role").and_then(JsonValue::as_str),
+                Some("journal-line")
+            );
+        }
+        other => panic!("expected a typed refusal, got {other}"),
+    }
+}
+
+/// Absent is an answer (C8): a store root that does not exist reads as
+/// absent at every member, exactly as the raw-path reads answered ENOENT —
+/// never an error, never a mint.
+#[test]
+fn absent_store_root_reads_as_absent_everywhere() {
+    let root = std::env::temp_dir().join(format!(
+        "ckpt-history-hostile-absent-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    // Never created.
+    let paths = paths_of(&root);
+    let records = RecordStoreReader::new(&paths.records_dir);
+    assert_eq!(records.list_ids().unwrap(), Vec::<String>::new());
+    let id64 = "ab".repeat(32);
+    let err = records
+        .read(&RecordId::new(id64.clone()).unwrap())
+        .unwrap_err();
+    assert_eq!(code_of(&err), "record/missing");
+    let heads = HeadStoreReader::new(&paths.heads_dir, &paths.current_file);
+    assert_eq!(heads.list().unwrap(), Vec::<JsonValue>::new());
+    assert!(!heads.exists("main").unwrap());
+    assert_eq!(
+        heads.current().unwrap(),
+        checkpoint_history::CurrentHead::Absent
+    );
+    let journal = JournalReader::new(&root);
+    let scan = journal.scan().unwrap();
+    assert!(scan.rows.is_empty() && scan.torn.is_none());
+}
+
+/// Control: an ordinary store still reads through the rooted path —
+/// journal, records, and heads all answer as before.
+#[test]
+fn ordinary_store_reads_through_the_rooted_path() {
+    let root = temp_store("rooted-control");
+    let paths = paths_of(&root);
+    let minted = mint_record(
+        &paths,
+        "2026-01-01T00:00:00.000Z",
+        &[],
+        JsonObject::new(),
+        "a",
+    );
+    write_head(
+        &paths,
+        "main",
+        &minted.id,
+        false,
+        None,
+        "2026-01-01T00:00:00.000Z",
+    );
+    common::write_current(&paths, "main", "2026-01-01T00:00:00.000Z");
+    common::write_journal(
+        &root,
+        &[common::journal_row(
+            1,
+            "2026-01-01T00:00:00.000Z",
+            "command",
+            Some("save"),
+            "save main",
+            JsonValue::Null,
+            JsonValue::Null,
+        )],
+    );
+
+    let records = RecordStoreReader::new(&paths.records_dir);
+    let id = RecordId::new(minted.id.clone()).unwrap();
+    assert_eq!(records.read(&id).unwrap().id().as_str(), minted.id);
+    let heads = HeadStoreReader::new(&paths.heads_dir, &paths.current_file);
+    assert!(heads.exists("main").unwrap());
+    assert_eq!(
+        heads.current().unwrap(),
+        checkpoint_history::CurrentHead::Name(JsonValue::from("main"))
+    );
+    let journal = JournalReader::new(&root);
+    assert_eq!(journal.scan().unwrap().rows.len(), 1);
+}

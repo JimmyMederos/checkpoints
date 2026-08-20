@@ -191,7 +191,8 @@ pub struct WalkStores<'a> {
     pub journal: &'a JournalReader,
     pub blobs: &'a BlobReader,
     pub registry: &'a LaneRegistryReader,
-    /// `paths` in the JS signature — used for the record file's byte size.
+    /// `paths` in the JS signature. Retained for API stability; record byte
+    /// sizes now come from `records.byte_size` through the rooted handle.
     pub records_dir: PathBuf,
 }
 
@@ -470,16 +471,25 @@ pub fn reachable_objects(
 
     // `sizeOf`: an unreadable object size is never coerced to 0 — it is
     // UNREADABLE as its own fact, which the caller turns into cannot-tell.
-    let size_of = |file: &std::path::Path| -> Result<Result<u64, String>, Error> {
-        match std::fs::metadata(file) {
-            Ok(meta) => Ok(Ok(meta.len())),
-            Err(err) => Ok(Err(crate::error::os_code(&err).to_string())), // MUTANT:reach-size-swallows-to-zero
+    // Sizes come through the contained readers now (F-4): record files via
+    // the rooted handle's lstat, blobs via `BlobReader::size` (which refuses
+    // a symlinked object); neither follows a link out of the store.
+
+    /// `sizeOf` for a blob, keeping the old `fs::metadata` spellings: absent
+    /// reads as `ENOENT`; an unreadable/symlinked object carries the errno
+    /// spelling the JS would have thrown (read back out of
+    /// `cas/object-unreadable`'s detail, as `js_error_code` does).
+    fn blob_size(blobs: &BlobReader, hash: &ContentHash) -> Result<u64, String> {
+        match blobs.size(hash) {
+            Ok(len) => Ok(len),
+            Err(err) if err.code == "cas/missing-object" => Err("ENOENT".to_string()),
+            Err(err) => Err(js_error_code(&Error::Checkpoint(err))),
         }
-    };
+    }
 
     // `note`: mark one object; existing keys just gain the root label.
     macro_rules! note {
-        ($kind:expr, $id:expr, $file:expr, $label:expr) => {{
+        ($kind:expr, $id:expr, $size:expr, $label:expr) => {{
             let kind: ObjectKind = $kind;
             let id: &str = $id;
             let key = format!("{}:{id}", kind.as_str());
@@ -490,7 +500,7 @@ pub fn reachable_objects(
                 }
                 None
             } else {
-                match size_of(&$file)? {
+                match $size {
                     Ok(bytes) => {
                         object_index.push(key);
                         objects.push(ReachableObject {
@@ -569,11 +579,11 @@ pub fn reachable_objects(
             record_count += 1;
         }
 
-        let record_file = stores
-            .records_dir
-            .join(&record_id[..2])
-            .join(format!("{record_id}.json"));
-        if let Some(failed) = note!(ObjectKind::Record, &record_id, record_file, label) {
+        let record_size = stores
+            .records
+            .byte_size(&record.id())
+            .map_err(|err| err.code_string()); // MUTANT:reach-size-swallows-to-zero
+        if let Some(failed) = note!(ObjectKind::Record, &record_id, record_size, label) {
             return Ok(failed);
         }
 
@@ -595,11 +605,11 @@ pub fn reachable_objects(
             // walk rather than becoming cannot-tell. The hash gate is
             // `ContentHash::new`; `path_for` itself is infallible past it.
             let manifest_hash = ContentHash::new(manifest_hash)?;
-            let manifest_path = stores.blobs.path_for(&manifest_hash);
+            let manifest_size = blob_size(stores.blobs, &manifest_hash);
             if let Some(failed) = note!(
                 ObjectKind::Blob,
                 manifest_hash.as_str(),
-                manifest_path,
+                manifest_size,
                 label
             ) {
                 return Ok(failed);
@@ -660,8 +670,8 @@ pub fn reachable_objects(
                     ));
                 }
                 let hash = ContentHash::new(hash)?;
-                let blob_path = stores.blobs.path_for(&hash);
-                if let Some(failed) = note!(ObjectKind::Blob, hash.as_str(), blob_path, label) {
+                let blob_size = blob_size(stores.blobs, &hash);
+                if let Some(failed) = note!(ObjectKind::Blob, hash.as_str(), blob_size, label) {
                     return Ok(failed);
                 }
             }

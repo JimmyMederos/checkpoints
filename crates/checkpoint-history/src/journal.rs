@@ -19,16 +19,26 @@ use std::path::{Path, PathBuf};
 
 use checkpoint_format::parse::js_number_to_string;
 use checkpoint_format::{JsonObject, JsonValue};
+use checkpoint_fs::ByteBudget;
 
 use crate::error::{refusal, Error};
 use crate::js::{
     js_field, js_map_key, js_max, js_round, js_slice_neg_limit_start, js_strict_eq, js_string,
     js_truthy,
 };
+use crate::store_fs::StoreFs;
 use crate::text::parse_iso_ms;
 use crate::window::{apply_hide_window, WindowReceipt};
 
 pub const JOURNAL_FILE: &str = "journal.jsonl";
+
+/// The journal's §8 read budget: "stream per line; 16 MiB per line"
+/// (PROPOSED — rows embed full head-state snapshots, so they scale with
+/// head count, `src/store.mjs:843-849`). checkpoint-fs's `budget.rs` carries
+/// no journal role (threat-model Q2 gap, reported to the conductor), so the
+/// bound lives here; a line past it refuses typed `fs/budget-exceeded`
+/// instead of buffering unboundedly (F-12).
+pub const JOURNAL_LINE_BUDGET: ByteBudget = ByteBudget::custom("journal-line", 16 * 1024 * 1024);
 
 /// The journal row `kind`, classified the way the JS `=== "undo" | "redo" |
 /// "command"` comparisons do. `Other` carries any unknown string — a
@@ -154,13 +164,18 @@ pub struct HistoryView {
 }
 
 /// The read side of `CommandJournal`. No append: the read-only nucleus.
+/// Reads go through [`StoreFs`]: a symlinked `journal.jsonl` is a typed
+/// `fs/type-mismatch` refusal, never followed (F-4) — it can no longer be
+/// swallowed as a torn tail.
 pub struct JournalReader {
+    fs: StoreFs,
     file: PathBuf,
 }
 
 impl JournalReader {
     pub fn new(store_root: impl AsRef<Path>) -> Self {
         JournalReader {
+            fs: StoreFs::open(store_root.as_ref()),
             file: store_root.as_ref().join(JOURNAL_FILE),
         }
     }
@@ -169,28 +184,36 @@ impl JournalReader {
         &self.file
     }
 
-    /// Parse the log, tolerating the ONE torn line a crash can leave.
+    /// Parse the log, tolerating the ONE torn line a crash can leave. The
+    /// file streams line-by-line under [`JOURNAL_LINE_BUDGET`] (§8); a line
+    /// past the budget refuses `fs/budget-exceeded` (F-12).
     pub fn scan(&self) -> Result<JournalScan, Error> {
-        let bytes = match std::fs::read(&self.file) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+        let raw_lines = match self.fs.stream_lines(JOURNAL_FILE, JOURNAL_LINE_BUDGET)? {
+            Some(lines) => lines,
+            None => {
                 return Ok(JournalScan {
                     rows: Vec::new(),
                     intact: Vec::new(),
                     torn: None,
                 });
             }
-            Err(err) => return Err(err.into()),
         };
-        let text = String::from_utf8(bytes).map_err(|_| {
-            refusal(
-                "json/invalid-utf8",
-                "input is not valid UTF-8",
-                JsonObject::new(),
-            )
-        })?;
-        let lines: Vec<&str> = text
-            .split('\n')
+        // Whole-file parity: invalid UTF-8 ANYWHERE is the refusal, checked
+        // before any line is judged torn or intact (all-whitespace lines are
+        // ASCII, so a blank line can never hide invalid bytes).
+        let mut decoded: Vec<String> = Vec::with_capacity(raw_lines.len());
+        for line in &raw_lines {
+            decoded.push(String::from_utf8(line.clone()).map_err(|_| {
+                refusal(
+                    "json/invalid-utf8",
+                    "input is not valid UTF-8",
+                    JsonObject::new(),
+                )
+            })?);
+        }
+        let lines: Vec<&str> = decoded
+            .iter()
+            .map(String::as_str)
             .filter(|line| !line.trim().is_empty())
             .collect();
         let mut rows = Vec::new();

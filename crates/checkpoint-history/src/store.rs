@@ -220,14 +220,18 @@ impl StoreReader {
     /// horizon carried beside the count (`horizon_ms`).
     pub fn roots(&self, now: f64) -> Result<WalkOutcome<CollectedRoots>, Error> {
         let horizon = JournalHorizon::for_journal(&self.journal, now, None)?; // MUTANT:roots-product-wires-a-horizon
-        let paths = self.paths.clone();
+        let fs = crate::store_fs::StoreFs::open(&self.paths.root);
         let read_intent = move || -> Result<Option<JsonValue>, Error> {
             // store.mjs: <root>/restore/restore-intent.json — ENOENT is a
             // recognized absence; an intent file that EXISTS and cannot be
-            // read is a root we cannot enumerate.
-            let file = paths.root.join("restore").join("restore-intent.json");
-            match std::fs::read(&file) {
-                Ok(bytes) => {
+            // read is a root we cannot enumerate. Read through the rooted
+            // handle under the restore-intent budget: a symlinked intent is
+            // a typed refusal, never followed (F-4).
+            match fs.read_file(
+                "restore/restore-intent.json",
+                checkpoint_fs::ByteBudget::RESTORE_INTENT,
+            )? {
+                Some(bytes) => {
                     let text = String::from_utf8(bytes).map_err(|_| {
                         refusal(
                             "json/invalid-utf8",
@@ -237,8 +241,7 @@ impl StoreReader {
                     })?;
                     Ok(Some(checkpoint_format::parse_json(&text)?))
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(err) => Err(err.into()),
+                None => Ok(None),
             }
         };
         let found = collect_roots(&self.walk_stores(), Some(&read_intent), Some(&horizon))?;

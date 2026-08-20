@@ -81,15 +81,24 @@ pub struct OpenedStore {
 pub fn resolve_store(flags: &ParsedArgs) -> Result<OpenedStore, CliError> {
     let root = resolve_store_root(flags)?;
     let root_display = root.to_string_lossy().to_string();
-    let store_file = root.join(STORE_FILE);
 
-    let text = match std::fs::read_to_string(&store_file) {
-        Ok(text) => text,
+    // The config is a store member: read it through the rooted handle under
+    // the store-config budget (F-4/F-12). A symlinked `store.json` is a typed
+    // `fs/type-mismatch` refusal, never followed out of the root.
+    let text = match checkpoint_history::StoreFs::open(&root)
+        .read_file(STORE_FILE, checkpoint_history::ByteBudget::STORE_CONFIG)
+    {
+        Ok(Some(bytes)) => String::from_utf8(bytes).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "store.json is not valid UTF-8",
+            )
+        })?,
         // NEVER MINT. An absent store.json is the no-store refusal, and an
         // UNREADABLE one is an error in its own right — it must not read as
         // "no store here yet" (the same absent-vs-unreadable law the head
         // store carries).
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+        Ok(None) => {
             return Err(refusal(
                 "cli/no-project",
                 "no store here yet — run `checkpoint init --project <id>` first",

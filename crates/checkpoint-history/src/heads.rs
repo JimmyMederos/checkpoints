@@ -17,13 +17,15 @@
 //! `divergence` is an ancestry walk over the RECORD DAG, not a head
 //! operation — it lives in [`crate::graph`] with the other DAG walks.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use checkpoint_format::heads::head_filename;
 use checkpoint_format::{JsonObject, JsonValue};
+use checkpoint_fs::{ByteBudget, EntryKind};
 
 use crate::error::{refusal, Error};
 use crate::js::js_strict_eq;
+use crate::store_fs::{eisdir, member_rel, split_root, StoreFs};
 use crate::text::locale_compare_ascii;
 
 /// What `current-head.json` said, with the JS undefined/null distinction
@@ -41,52 +43,75 @@ pub enum CurrentHead {
     Name(JsonValue),
 }
 
-/// The read side of `HeadStore`.
+/// The read side of `HeadStore`. All reads go through [`StoreFs`] (the
+/// rooted handle at the store root): a symlinked `heads/` directory, head
+/// file, or `current-head.json` is a typed refusal, never followed (F-4);
+/// head bytes are read under `ByteBudget::HEAD`, the current-head file under
+/// `ByteBudget::CURRENT_HEAD` (§8/B1).
 pub struct HeadStoreReader {
-    dir: PathBuf,
-    current_file: PathBuf,
+    fs: StoreFs,
+    /// The heads directory's own name as a rooted-path prefix (`"heads"`).
+    prefix: String,
+    /// `current-head.json` as a root-relative path.
+    current_rel: String,
 }
 
 impl HeadStoreReader {
     pub fn new(heads_dir: impl AsRef<Path>, current_file: impl AsRef<Path>) -> Self {
+        let (root, prefix) = split_root(heads_dir.as_ref());
+        let current_rel = current_file
+            .as_ref()
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
         HeadStoreReader {
-            dir: heads_dir.as_ref().to_path_buf(),
-            current_file: current_file.as_ref().to_path_buf(),
+            fs: StoreFs::open(&root),
+            prefix,
+            current_rel,
         }
     }
 
     /// `heads/<encodeURIComponent(name)>.json` after the name gate.
-    fn path_for(&self, name: &str) -> Result<PathBuf, Error> {
-        Ok(self.dir.join(head_filename(name)?))
+    fn rel_for(&self, name: &str) -> Result<String, Error> {
+        Ok(member_rel(&self.prefix, &head_filename(name)?))
     }
 
     /// `exists`: ENOENT is the one recognized absence; the name-gate refusal
     /// and every other I/O error propagate (this answer is a write
-    /// permission in the full engine — it must not guess).
+    /// permission in the full engine — it must not guess). The JS readFile
+    /// probe fails EISDIR on a directory named like a head — reproduced; a
+    /// symlinked head file is the F-4 typed refusal, never followed.
     pub fn exists(&self, name: &str) -> Result<bool, Error> {
-        let path = self.path_for(name)?;
-        match std::fs::read(&path) {
-            Ok(_) => Ok(true),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(err) => Err(err.into()),
+        let rel = self.rel_for(name)?;
+        match self.fs.metadata(&rel)? {
+            None => Ok(false),
+            Some(meta) => match meta.kind {
+                EntryKind::File => Ok(true),
+                EntryKind::Dir => Err(eisdir().into()),
+                other => {
+                    Err(
+                        checkpoint_fs::error::type_mismatch(&rel, "regular file", other.describe())
+                            .into(),
+                    )
+                }
+            },
         }
     }
 
     /// `read`: plain parse, no field validation (like the JS). ENOENT →
     /// `head/missing`; malformed JSON propagates as the typed `json/*`
-    /// spelling of the JS raw `SyntaxError`.
+    /// spelling of the JS raw `SyntaxError`. Read under `ByteBudget::HEAD`.
     pub fn read(&self, name: &str) -> Result<JsonValue, Error> {
-        let path = self.path_for(name)?;
-        let bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+        let rel = self.rel_for(name)?;
+        let bytes = match self.fs.read_file(&rel, ByteBudget::HEAD)? {
+            Some(bytes) => bytes,
+            None => {
                 return Err(refusal(
                     "head/missing",
                     format!("no head named {name}"),
                     JsonObject::from([("name", JsonValue::from(name))]),
                 ));
             }
-            Err(err) => return Err(err.into()),
         };
         let text = String::from_utf8(bytes).map_err(|_| {
             refusal(
@@ -102,19 +127,32 @@ impl HeadStoreReader {
     /// `name.localeCompare(name)`. An absent heads directory is an empty
     /// store; an unreadable one propagates.
     pub fn list(&self) -> Result<Vec<JsonValue>, Error> {
-        let entries = match std::fs::read_dir(&self.dir) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(err) => return Err(err.into()),
+        let entries = match self.fs.read_dir(&self.prefix)? {
+            Some(entries) => entries,
+            None => return Ok(Vec::new()),
         };
         let mut heads = Vec::new();
         for entry in entries {
-            let entry = entry?;
-            let name = entry.file_name().to_string_lossy().into_owned();
+            let name = entry.name.to_string_lossy().into_owned();
             if !name.ends_with(".json") {
                 continue;
             }
-            let bytes = std::fs::read(entry.path())?;
+            // A directory named `*.json` fails the JS readFile probe EISDIR —
+            // reproduce it; a symlinked entry is the F-4 typed refusal.
+            if entry.kind == EntryKind::Dir {
+                return Err(eisdir().into());
+            }
+            // A vanished entry is ENOENT propagated, exactly as the old
+            // `std::fs::read(entry.path())?` did (R3 race, never a panic).
+            let bytes = match self
+                .fs
+                .read_file(&member_rel(&self.prefix, &name), ByteBudget::HEAD)?
+            {
+                Some(bytes) => bytes,
+                None => {
+                    return Err(std::io::Error::from(std::io::ErrorKind::NotFound).into());
+                }
+            };
             let text = String::from_utf8(bytes).map_err(|_| {
                 refusal(
                     "json/invalid-utf8",
@@ -163,13 +201,15 @@ impl HeadStoreReader {
     /// `current`: the name in `current-head.json`. Absent file →
     /// [`CurrentHead::Absent`] (JS `null`); every other error — including a
     /// malformed file — propagates rather than reading as "no current head".
+    /// Read under `ByteBudget::CURRENT_HEAD`; a symlinked file is refused
+    /// typed, never followed (F-4).
     pub fn current(&self) -> Result<CurrentHead, Error> {
-        let bytes = match std::fs::read(&self.current_file) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(CurrentHead::Absent)
-            }
-            Err(err) => return Err(err.into()),
+        let bytes = match self
+            .fs
+            .read_file(&self.current_rel, ByteBudget::CURRENT_HEAD)?
+        {
+            Some(bytes) => bytes,
+            None => return Ok(CurrentHead::Absent),
         };
         let text = String::from_utf8(bytes).map_err(|_| {
             refusal(

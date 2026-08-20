@@ -16,13 +16,15 @@
 //! population) and is included for parity with the JS display semantics —
 //! the WRITE path that consumes it belongs to another lane.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use checkpoint_format::records::{decode_record, CheckpointRecord, MIN_SERIAL_LENGTH};
 use checkpoint_format::{JsonObject, JsonValue, RecordId};
+use checkpoint_fs::{ByteBudget, EntryKind};
 
 use crate::error::{refusal, Error};
 use crate::js::{bad_id, checked_record_id, first_parent_js, js_map_key, js_strict_eq, js_string};
+use crate::store_fs::{eisdir, member_rel, split_root, StoreFs};
 use crate::text::utf16_cmp;
 
 /// Default ancestry-walk bound (`traverse`'s `limit = 100`).
@@ -72,22 +74,30 @@ impl ReadEntry {
     }
 }
 
-/// The read side of `RecordStore`.
+/// The read side of `RecordStore`. All reads go through [`StoreFs`] (the
+/// rooted handle at the store root): a symlinked `records/` directory or
+/// record file is a typed `fs/type-mismatch` refusal, never followed (F-4),
+/// and record bytes are read under `ByteBudget::RECORD` (§8/B1).
 pub struct RecordStoreReader {
-    dir: PathBuf,
+    fs: StoreFs,
+    /// The records directory's own name as a rooted-path prefix (`"records"`).
+    prefix: String,
 }
 
 impl RecordStoreReader {
     pub fn new(records_dir: impl AsRef<Path>) -> Self {
+        let (root, prefix) = split_root(records_dir.as_ref());
         RecordStoreReader {
-            dir: records_dir.as_ref().to_path_buf(),
+            fs: StoreFs::open(&root),
+            prefix,
         }
     }
 
-    /// `records/<hh>/<id>.json` after the id gate (`#pathFor`).
-    fn path_for(&self, id: &JsonValue) -> Result<PathBuf, Error> {
+    /// `records/<hh>/<id>.json` after the id gate (`#pathFor`), as a
+    /// root-relative path for the rooted handle.
+    fn rel_for(&self, id: &JsonValue) -> Result<String, Error> {
         let id = checked_record_id(id)?;
-        Ok(self.dir.join(&id[..2]).join(format!("{id}.json")))
+        Ok(member_rel(&self.prefix, &format!("{}/{id}.json", &id[..2])))
     }
 
     /// Ids in the shard a prefix selects; the whole store when the prefix is
@@ -102,15 +112,13 @@ impl RecordStoreReader {
         };
         let mut ids = Vec::new();
         for shard in shards {
-            let entries = match std::fs::read_dir(self.dir.join(&shard)) {
-                Ok(entries) => entries,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(err) => return Err(err.into()),
+            let entries = match self.fs.read_dir(&member_rel(&self.prefix, &shard))? {
+                Some(entries) => entries,
+                None => continue,
             };
             for entry in entries {
-                let entry = entry?;
                 // Node readdir decodes names lossily to UTF-8; mirror that.
-                let name = entry.file_name().to_string_lossy().into_owned();
+                let name = entry.name.to_string_lossy().into_owned();
                 if let Some(id) = name.strip_suffix(".json") {
                     ids.push(id.to_string());
                 }
@@ -119,18 +127,29 @@ impl RecordStoreReader {
         Ok(ids)
     }
 
-    /// Subdirectory names of the records dir (`#shards`); ENOENT = empty.
+    /// Subdirectory names of the records dir (`#shards`); ENOENT = empty. The
+    /// enumeration's lstat types replace `file_type().is_dir()`: a symlinked
+    /// shard is skipped exactly as the JS `Dirent.isDirectory()` skips it.
     fn shards(&self) -> Result<Vec<String>, Error> {
-        let entries = match std::fs::read_dir(&self.dir) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(err) => return Err(err.into()),
+        let entries = match self.fs.read_dir(&self.prefix)? {
+            Some(entries) => entries,
+            None => return Ok(Vec::new()),
         };
         let mut names = Vec::new();
         for entry in entries {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                names.push(entry.file_name().to_string_lossy().into_owned());
+            let is_dir = match entry.kind {
+                EntryKind::Dir => true,
+                EntryKind::Unknown => matches!(
+                    self.fs.metadata(&member_rel(
+                        &self.prefix,
+                        &entry.name.to_string_lossy()
+                    ))?,
+                    Some(meta) if meta.kind == EntryKind::Dir
+                ),
+                _ => false,
+            };
+            if is_dir {
+                names.push(entry.name.to_string_lossy().into_owned());
             }
         }
         Ok(names)
@@ -149,19 +168,31 @@ impl RecordStoreReader {
     }
 
     fn has_value(&self, id: &JsonValue) -> Result<bool, Error> {
-        let path = self.path_for(id)?;
+        let rel = self.rel_for(id)?;
         // JS probes with readFile (not stat): a directory named like a record
-        // fails EISDIR and PROPAGATES. fs::read reproduces that.
-        match std::fs::read(&path) {
-            Ok(_) => Ok(true),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(err) => Err(err.into()),
+        // fails EISDIR and PROPAGATES — reproduced. A SYMLINKED record file
+        // the JS would have followed is the F-4 typed refusal instead; the
+        // rooted lstat never follows it.
+        match self.fs.metadata(&rel)? {
+            None => Ok(false),
+            Some(meta) => match meta.kind {
+                EntryKind::File => Ok(true),
+                EntryKind::Dir => Err(eisdir().into()),
+                other => {
+                    Err(
+                        checkpoint_fs::error::type_mismatch(&rel, "regular file", other.describe())
+                            .into(),
+                    )
+                }
+            },
         }
     }
 
     /// Strict read: parse, schema-major gate, both hash verifications
     /// (`read`). ENOENT → `record/missing`; malformed JSON is the typed
     /// `json/*` spelling of the JS raw `SyntaxError` (see format crate docs).
+    /// The bytes are read under `ByteBudget::RECORD` (§8): an oversized
+    /// record refuses `fs/budget-exceeded`, a symlinked one `fs/type-mismatch`.
     pub fn read(&self, id: &RecordId) -> Result<CheckpointRecord, Error> {
         self.read_value(&JsonValue::from(id.as_str()))
     }
@@ -170,17 +201,16 @@ impl RecordStoreReader {
     /// semantics (a non-string id hits the same `record/bad-id` gate the JS
     /// regex coercion produces).
     pub(crate) fn read_value(&self, id: &JsonValue) -> Result<CheckpointRecord, Error> {
-        let path = self.path_for(id)?;
-        let text = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+        let rel = self.rel_for(id)?;
+        let text = match self.fs.read_file(&rel, ByteBudget::RECORD)? {
+            Some(bytes) => bytes,
+            None => {
                 return Err(refusal(
                     "record/missing",
                     format!("checkpoint {} is not in this store", js_string(id)),
                     JsonObject::from([("id", id.clone())]),
                 ));
             }
-            Err(err) => return Err(err.into()),
         };
         // Node's readFile(path, "utf8") lossy-decodes; the format crate's
         // parser refuses invalid UTF-8 instead (pinned divergence).
@@ -192,6 +222,23 @@ impl RecordStoreReader {
             )
         })?;
         Ok(decode_record(&text)?)
+    }
+
+    /// Byte length of the record file (`sizeOf` in reachability.mjs): lstat
+    /// through the root handle, never following a symlink. Absent is the
+    /// ENOENT-shaped error the walk turns into cannot-tell, never a coerced 0.
+    pub fn byte_size(&self, id: &RecordId) -> Result<u64, Error> {
+        let rel = self.rel_for(&JsonValue::from(id.as_str()))?;
+        match self.fs.metadata(&rel)? {
+            Some(meta) if meta.kind == EntryKind::File => Ok(meta.len),
+            None => Err(std::io::Error::from(std::io::ErrorKind::NotFound).into()),
+            Some(meta) => {
+                Err(
+                    checkpoint_fs::error::type_mismatch(&rel, "regular file", meta.kind.describe())
+                        .into(),
+                )
+            }
+        }
     }
 
     /// `read`, but a thinned/absent record answers `pruned` instead of
