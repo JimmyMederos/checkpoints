@@ -61,10 +61,11 @@
 //! - unreadable (any other I/O error, or a symlinked object file): the Rust
 //!   error `cas/object-unreadable`, NEVER collapsed into absent. The JS
 //!   propagates the raw OS error here (`src/cas.mjs:129-131`, `has()` at
-//!   `:80-81`); Rust must return `CheckpointError`, so the raw error is
-//!   preserved in `detail` (`io_kind` is the `std::io::ErrorKind` debug
-//!   name, or `"Symlink"`; `cause` is the OS message or the symlink
-//!   explanation).
+//!   `:80-81`) whose `.code` is the Node errno spelling (`"EACCES"`, …) and
+//!   cannot-tell surfaces read exactly that from `detail.code` — so the
+//!   detail carries `code` via [`os_code`], plus `io_kind` (the
+//!   `std::io::ErrorKind` debug name, or `"Symlink"`) and `cause` (the OS
+//!   message or the symlink explanation) as diagnostics.
 //!
 //! # Rust-only codes (the JS throws a raw OS error or is silent in these
 //! cases; every JS-issued code — `cas/bad-hash`, `cas/missing-object`,
@@ -93,7 +94,7 @@ use std::path::PathBuf;
 
 use checkpoint_format::error::{integrity_error, refusal};
 use checkpoint_format::{
-    sha256_hex, CheckpointError, ContentHash, JsonObject, JsonValue, StorePaths,
+    os_code, sha256_hex, CheckpointError, ContentHash, JsonObject, JsonValue, StorePaths,
 };
 
 /// The CAS read cap: `MAX_CAPTURE_FILE_BYTES` (256 MiB), the size at which
@@ -142,6 +143,7 @@ impl BlobReader {
                 if metadata.file_type().is_symlink() {
                     Err(unreadable(
                         hash,
+                        "UNKNOWN",
                         "Symlink",
                         "object path is a symlink; the read-only nucleus refuses to follow it",
                     ))
@@ -253,20 +255,38 @@ fn missing(hash: &ContentHash) -> CheckpointError {
 }
 
 /// `cas/object-unreadable` (Rust-only) for a raw I/O error the JS would
-/// have propagated untyped.
+/// have propagated untyped. `detail.code` carries the Node errno spelling
+/// (`checkpoint_format::os_code`) — the bytes cannot-tell surfaces read.
 fn unreadable_io(hash: &ContentHash, error: &io::Error) -> CheckpointError {
-    unreadable(hash, &format!("{:?}", error.kind()), error.to_string())
+    unreadable(
+        hash,
+        os_code(error),
+        &format!("{:?}", error.kind()),
+        error.to_string(),
+    )
 }
 
 /// `cas/object-unreadable` (Rust-only): the object exists but cannot be
-/// read through — cannot-tell, never absent.
-fn unreadable(hash: &ContentHash, io_kind: &str, cause: impl Into<String>) -> CheckpointError {
+/// read through — cannot-tell, never absent. `code` is the Node errno
+/// spelling (`"EACCES"`, …); the fail-closed symlink case has no errno and
+/// carries `"UNKNOWN"` — itself in the pinned cannot-tell vocabulary
+/// (`EPERM EACCES EBUSY EMFILE ENFILE EAGAIN EIO ETIMEDOUT EISDIR
+/// UNKNOWN`), so consumers of `detail.code` always get an honest
+/// in-vocabulary answer. `io_kind` is the `std::io::ErrorKind` debug name
+/// (or `"Symlink"`), kept as extra diagnostic.
+fn unreadable(
+    hash: &ContentHash,
+    code: impl Into<String>,
+    io_kind: &str,
+    cause: impl Into<String>,
+) -> CheckpointError {
     let cause = cause.into();
     refusal(
         "cas/object-unreadable",
         format!("object {hash} is unreadable: {cause}"),
         JsonObject::from([
             ("hash", JsonValue::from(hash.as_str())),
+            ("code", JsonValue::from(code.into())),
             ("io_kind", JsonValue::from(io_kind)),
             ("cause", JsonValue::from(cause)),
         ]),

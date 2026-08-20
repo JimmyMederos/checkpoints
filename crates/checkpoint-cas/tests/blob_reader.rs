@@ -308,6 +308,9 @@ fn symlinked_object_file_is_unreadable_never_read_through() {
     ] {
         assert_eq!(error.kind, ErrorKind::Refusal);
         assert_eq!(error.code, "cas/object-unreadable");
+        // Fail-closed, no underlying errno: "UNKNOWN" — itself in the
+        // pinned cannot-tell vocabulary.
+        assert_eq!(error.detail.get("code"), Some(&JsonValue::from("UNKNOWN")));
         assert_eq!(
             error.detail.get("io_kind"),
             Some(&JsonValue::from("Symlink"))
@@ -385,6 +388,10 @@ fn unreadable_object_is_cannot_tell_never_absent() {
     ] {
         assert_eq!(error.kind, ErrorKind::Refusal);
         assert_eq!(error.code, "cas/object-unreadable");
+        // The Node errno spelling, byte-exact: the JS propagates a raw OS
+        // error whose `.code` is "EACCES", and cannot-tell surfaces read
+        // exactly this from detail.code.
+        assert_eq!(error.detail.get("code"), Some(&JsonValue::from("EACCES")));
         assert_eq!(
             error.detail.get("io_kind"),
             Some(&JsonValue::from("PermissionDenied"))
@@ -406,6 +413,30 @@ fn io_error_kind_discriminates_unreadable_causes() {
     let hash = absent_hash();
     assert_eq!(store.reader().has(&hash), Ok(false));
     let _ = io::Error::from(io::ErrorKind::NotFound); // keep io import honest
+
+    // A second errno spelling through the public surface: a regular file
+    // where the shard DIRECTORY belongs makes every lookup fail ENOTDIR —
+    // unreadable (cannot-tell), never absent, never missing.
+    let store = TempStore::new("enotdir");
+    let hash = absent_hash();
+    fs::write(
+        store.paths.objects_dir.join(hash.shard()),
+        b"not a directory",
+    )
+    .unwrap();
+    let reader = store.reader();
+    for error in [
+        reader.has(&hash).unwrap_err(),
+        reader.size(&hash).unwrap_err(),
+    ] {
+        assert_eq!(error.kind, ErrorKind::Refusal);
+        assert_eq!(error.code, "cas/object-unreadable");
+        assert_eq!(error.detail.get("code"), Some(&JsonValue::from("ENOTDIR")));
+        assert_eq!(
+            error.detail.get("io_kind"),
+            Some(&JsonValue::from("NotADirectory"))
+        );
+    }
 }
 
 #[test]
