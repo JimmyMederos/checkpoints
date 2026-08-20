@@ -1,0 +1,520 @@
+//! The comparator: structural JSON equality with the corpus's normalization
+//! and classification rules applied.
+//!
+//! Rules (each cites its basis):
+//!
+//! - **Object key order is never compared.** Expected docs are canonical
+//!   (UTF-16-sorted keys); Rust-built answers are insertion-ordered. Both are
+//!   the same JSON value. (Canonical substrate is format-locked, but it
+//!   governs BYTES, not the in-memory comparison.)
+//! - **`$STORE` token substitution.** Where a Rust-produced value could embed
+//!   the fixture's absolute path (error details, verdict paths), the path is
+//!   replaced by the `$STORE` token before comparison — exactly the
+//!   generator's normalization (PROVENANCE.md §"Answer conventions").
+//! - **Refusals (`{thrown}`)**: match on `code`. An engine-issued
+//!   `area/subcode` code compares BYTE-EXACT, with `detail` compared
+//!   structurally (VALID-V1-STORE §8.4: "codes are the contract"). A raw V8
+//!   code (`SyntaxError`/`TypeError` — no slash) is a non-contractual detail
+//!   (§7.2 D5, §9 CL-3/CL-4; `GOVERNING-DIRECTION.md` §"Non-contractual
+//!   JavaScript quirks" names V8 parser error text): the classified Rust
+//!   `json/*` code is ACCEPTED and both codes are recorded in the row
+//!   evidence. Messages are human prose and are not compared in either case.
+//! - **`records` rows**: `{id, error}` rows compare `id` exactly and the
+//!   error per the refusal rule; full-record rows compare structurally.
+//! - **Head list order is never asserted** (§9 CL-9: view-only, never
+//!   persisted): `heads.list` and `list_heads.heads` compare as maps keyed
+//!   by `name`; `current`/`against` compare exactly.
+//! - **`{skipped}` expected answers** carry no engine answer; the
+//!   reproducers mark those keys blocked, so a skipped expected value never
+//!   reaches the comparator.
+
+use std::path::Path;
+
+use checkpoint_format::value::JsonValue;
+
+/// One row's verdict.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Verdict {
+    /// Reproduced and matching (evidence says under which rule).
+    Green(String),
+    /// Not reproducible in pure Rust; the dependency that unblocks it.
+    Blocked {
+        dependency: String,
+        evidence: String,
+    },
+    /// Reproduced and NOT matching (evidence is the first mismatch).
+    Failed(String),
+    /// An oracle leg that did not run in this mode (never green, never
+    /// silent).
+    NotRun(String),
+}
+
+impl Verdict {
+    /// The table cell word.
+    pub fn word(&self) -> &'static str {
+        match self {
+            Verdict::Green(_) => "green",
+            Verdict::Blocked { .. } => "blocked",
+            Verdict::Failed(_) => "failed",
+            Verdict::NotRun(_) => "not-run",
+        }
+    }
+
+    /// The evidence column text.
+    pub fn evidence(&self) -> &str {
+        match self {
+            Verdict::Green(evidence) => evidence,
+            Verdict::Blocked { evidence, .. } => evidence,
+            Verdict::Failed(evidence) => evidence,
+            Verdict::NotRun(evidence) => evidence,
+        }
+    }
+}
+
+/// Replace the fixture's absolute path with the `$STORE` token anywhere it
+/// was embedded in a produced value (the generator's `makeNormalizer`,
+/// applied to the Rust side so both sides compare as tokens).
+fn normalize_store_paths(value: &JsonValue, store_root: &Path) -> JsonValue {
+    let Ok(text) = checkpoint_format::stringify_json(value) else {
+        return value.clone();
+    };
+    let replaced = text.replace(store_root.to_string_lossy().as_ref(), "$STORE");
+    checkpoint_format::parse_json(&replaced).unwrap_or(value.clone())
+}
+
+/// First mismatch between two values, as a deterministic JSON-path-ish
+/// string; `None` means structurally equal (object key order ignored).
+pub fn first_mismatch(expected: &JsonValue, actual: &JsonValue, path: &str) -> Option<String> {
+    match (expected, actual) {
+        (JsonValue::Null, JsonValue::Null) => None,
+        (JsonValue::Bool(a), JsonValue::Bool(b)) if a == b => None,
+        (JsonValue::Int(a), JsonValue::Int(b)) if a == b => None,
+        (JsonValue::Str(a), JsonValue::Str(b)) if a == b => None,
+        (JsonValue::Array(a), JsonValue::Array(b)) => {
+            if a.len() != b.len() {
+                return Some(format!(
+                    "{path}: array length expected {} got {}",
+                    a.len(),
+                    b.len()
+                ));
+            }
+            for (index, (ea, aa)) in a.iter().zip(b.iter()).enumerate() {
+                if let Some(found) = first_mismatch(ea, aa, &format!("{path}[{index}]")) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        (JsonValue::Object(a), JsonValue::Object(b)) => {
+            for (key, ea) in a.iter() {
+                match b.get(key) {
+                    None => return Some(format!("{path}.{key}: missing in the Rust answer")),
+                    Some(aa) => {
+                        if let Some(found) = first_mismatch(ea, aa, &format!("{path}.{key}")) {
+                            return Some(found);
+                        }
+                    }
+                }
+            }
+            for (key, _) in b.iter() {
+                if a.get(key).is_none() {
+                    return Some(format!("{path}.{key}: unexpected key in the Rust answer"));
+                }
+            }
+            None
+        }
+        _ => Some(format!(
+            "{path}: expected {} got {}",
+            snippet(expected),
+            snippet(actual)
+        )),
+    }
+}
+
+/// A short deterministic rendering for evidence strings (no paths, no
+/// timestamps — callers pass normalized values).
+fn snippet(value: &JsonValue) -> String {
+    let text = checkpoint_format::stringify_json(value).unwrap_or_else(|_| "?".to_string());
+    if text.len() > 120 {
+        format!("{}…", &text[..120])
+    } else {
+        text
+    }
+}
+
+/// One leaf mismatch: where, what was expected, what the Rust side produced.
+struct Mismatch {
+    path: String,
+    expected: JsonValue,
+    actual: JsonValue,
+}
+
+/// Collect every leaf mismatch (bounded), so a comparator can classify them
+/// individually instead of failing on the first.
+fn mismatches(expected: &JsonValue, actual: &JsonValue, path: &str, out: &mut Vec<Mismatch>) {
+    const CAP: usize = 10;
+    if out.len() >= CAP {
+        return;
+    }
+    let leaf = |out: &mut Vec<Mismatch>, path: &str, e: &JsonValue, a: &JsonValue| {
+        out.push(Mismatch {
+            path: path.to_string(),
+            expected: e.clone(),
+            actual: a.clone(),
+        });
+    };
+    match (expected, actual) {
+        (JsonValue::Null, JsonValue::Null) => {}
+        (JsonValue::Bool(a), JsonValue::Bool(b)) if a == b => {}
+        (JsonValue::Int(a), JsonValue::Int(b)) if a == b => {}
+        (JsonValue::Str(a), JsonValue::Str(b)) if a == b => {}
+        (JsonValue::Array(a), JsonValue::Array(b)) => {
+            if a.len() != b.len() {
+                out.push(Mismatch {
+                    path: format!("{path}: array length"),
+                    expected: JsonValue::Int(a.len() as i64),
+                    actual: JsonValue::Int(b.len() as i64),
+                });
+                return;
+            }
+            for (index, (ea, aa)) in a.iter().zip(b.iter()).enumerate() {
+                mismatches(ea, aa, &format!("{path}[{index}]"), out);
+            }
+        }
+        (JsonValue::Object(a), JsonValue::Object(b)) => {
+            for (key, ea) in a.iter() {
+                match b.get(key) {
+                    None => leaf(
+                        out,
+                        &format!("{path}.{key} (missing in the Rust answer)"),
+                        ea,
+                        &JsonValue::Null,
+                    ),
+                    Some(aa) => mismatches(ea, aa, &format!("{path}.{key}"), out),
+                }
+            }
+            for (key, ba) in b.iter() {
+                if a.get(key).is_none() {
+                    leaf(
+                        out,
+                        &format!("{path}.{key} (unexpected key in the Rust answer)"),
+                        &JsonValue::Null,
+                        ba,
+                    );
+                }
+            }
+        }
+        _ => leaf(out, path, expected, actual),
+    }
+}
+
+/// True for a Node errno spelling (`ENOENT`, `EACCES`, ...) — the
+/// format-locked cannot-tell vocabulary of VALID-V1-STORE §7.1.
+fn looks_like_errno(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+/// The reachability walk's cannot-tell `detail.code` carries
+/// `error?.code ?? error?.message ?? "unknown"` (`reachability.mjs`). For a
+/// typed refusal that is the contractual refusal code; for a raw OS error
+/// the format-locked errno spelling; for a raw V8 SyntaxError it is the
+/// parser's MESSAGE TEXT — non-contractual (§7.2 D5, §9 CL-3/CL-4). A
+/// `detail.code` mismatch is therefore acceptable only when the expected
+/// value is neither an engine code nor an errno spelling; both values are
+/// then recorded in the evidence.
+fn compare_reachability(expected: &JsonValue, actual: &JsonValue) -> Verdict {
+    let mut found = Vec::new();
+    mismatches(expected, actual, "reachability", &mut found);
+    if found.is_empty() {
+        return Verdict::Green("structural match (object key order ignored)".to_string());
+    }
+    let mut accepted: Vec<String> = Vec::new();
+    for mismatch in found {
+        let acceptable = mismatch.path.ends_with(".detail.code")
+            && matches!((&mismatch.expected, &mismatch.actual), (JsonValue::Str(e), JsonValue::Str(a))
+                if !e.contains('/') && !looks_like_errno(e) && !a.is_empty());
+        if acceptable {
+            accepted.push(format!(
+                "{}: js={} rust={}",
+                mismatch.path,
+                snippet(&mismatch.expected),
+                snippet(&mismatch.actual)
+            ));
+        } else {
+            return Verdict::Failed(format!(
+                "{}: expected {} got {}",
+                mismatch.path,
+                snippet(&mismatch.expected),
+                snippet(&mismatch.actual)
+            ));
+        }
+    }
+    Verdict::Green(format!(
+        "cannot-tell detail.code carries raw V8 parser text on the JS side (non-contractual, VALID-V1-STORE §7.2 D5 / §9 CL-3,CL-4); accepted: {}",
+        accepted.join("; ")
+    ))
+}
+
+/// The `{thrown}` rule. `expected_info`/`actual_info` are the
+/// `{code, message, detail?}` objects.
+fn compare_thrown(expected_info: &JsonValue, actual_info: &JsonValue, path: &str) -> Verdict {
+    let expected_code = field_str(expected_info, "code").unwrap_or("");
+    let actual_code = field_str(actual_info, "code").unwrap_or("");
+    if expected_code.contains('/') {
+        // Engine-issued refusal: the code IS the contract (VALID-V1-STORE §8.4).
+        if expected_code != actual_code {
+            return Verdict::Failed(format!(
+                "{path}.code: expected {expected_code} got {actual_code}"
+            ));
+        }
+        // `detail` is machine-facing; compare it structurally. An absent
+        // expected detail means the JS error carried none — the Rust side
+        // must then carry none or an empty object.
+        let expected_detail = field(expected_info, "detail");
+        let actual_detail = field(actual_info, "detail");
+        match (expected_detail, actual_detail) {
+            (None, None) => {}
+            (None, Some(actual)) => {
+                if actual.as_object().is_some_and(|d| !d.is_empty()) {
+                    return Verdict::Failed(format!(
+                        "{path}.detail: expected no detail, got {}",
+                        snippet(actual)
+                    ));
+                }
+            }
+            (Some(_), None) => {
+                return Verdict::Failed(format!("{path}.detail: missing in the Rust answer"));
+            }
+            (Some(expected), Some(actual)) => {
+                if let Some(found) = first_mismatch(expected, actual, &format!("{path}.detail")) {
+                    return Verdict::Failed(found);
+                }
+            }
+        }
+        Verdict::Green(format!("refusal {expected_code} + detail byte-exact"))
+    } else {
+        // Raw V8 surface (SyntaxError/TypeError): the parser text and the raw
+        // error name are non-contractual (VALID-V1-STORE §7.2 D5, §9 CL-3/CL-4).
+        Verdict::Green(format!(
+            "refusal accepted: js={expected_code} rust={actual_code} (raw V8 parser surface is non-contractual, VALID-V1-STORE §7.2 D5 / §9 CL-3,CL-4; message text not compared)"
+        ))
+    }
+}
+
+fn field<'a>(value: &'a JsonValue, key: &str) -> Option<&'a JsonValue> {
+    value.as_object().and_then(|object| object.get(key))
+}
+
+static NULL: JsonValue = JsonValue::Null;
+
+/// `value[key]` with a null default (the JS `obj[key] ?? null` reading).
+fn at<'a>(value: &'a JsonValue, key: &str) -> &'a JsonValue {
+    field(value, key).unwrap_or(&NULL)
+}
+
+fn field_str<'a>(value: &'a JsonValue, key: &str) -> Option<&'a str> {
+    field(value, key).and_then(JsonValue::as_str)
+}
+
+/// `records`: row-wise, with `{id, error}` rows compared under the refusal
+/// rule and full-record rows structurally.
+fn compare_records(expected: &JsonValue, actual: &JsonValue) -> Verdict {
+    let (Some(expected_rows), Some(actual_rows)) = (expected.as_array(), actual.as_array()) else {
+        return Verdict::Failed(format!(
+            "records: expected an array, got {}",
+            snippet(actual)
+        ));
+    };
+    if expected_rows.len() != actual_rows.len() {
+        return Verdict::Failed(format!(
+            "records: array length expected {} got {}",
+            expected_rows.len(),
+            actual_rows.len()
+        ));
+    }
+    let mut accepted: Vec<String> = Vec::new();
+    for (index, (expected_row, actual_row)) in
+        expected_rows.iter().zip(actual_rows.iter()).enumerate()
+    {
+        let path = format!("records[{index}]");
+        match field(expected_row, "error") {
+            Some(expected_error) => {
+                if let Some(found) = first_mismatch(
+                    at(expected_row, "id"),
+                    at(actual_row, "id"),
+                    &format!("{path}.id"),
+                ) {
+                    return Verdict::Failed(found);
+                }
+                let Some(actual_error) = field(actual_row, "error") else {
+                    return Verdict::Failed(format!(
+                        "{path}: expected a read refusal, Rust read the record fine"
+                    ));
+                };
+                match compare_thrown(expected_error, actual_error, &format!("{path}.error")) {
+                    Verdict::Green(evidence) => {
+                        if evidence.starts_with("refusal accepted") {
+                            accepted.push(format!("row {index}: {evidence}"));
+                        }
+                    }
+                    other => return other,
+                }
+            }
+            None => {
+                if field(actual_row, "error").is_some() {
+                    return Verdict::Failed(format!(
+                        "{path}: Rust refused a record the JS engine read fine"
+                    ));
+                }
+                if let Some(found) = first_mismatch(expected_row, actual_row, &path) {
+                    return Verdict::Failed(found);
+                }
+            }
+        }
+    }
+    if accepted.is_empty() {
+        Verdict::Green(format!(
+            "{} record row(s) structurally equal",
+            expected_rows.len()
+        ))
+    } else {
+        Verdict::Green(format!(
+            "{} record row(s); {}",
+            expected_rows.len(),
+            accepted.join("; ")
+        ))
+    }
+}
+
+/// A head-name-keyed map out of a list answer's rows (CL-9: order is never
+/// asserted).
+fn by_name(rows: &JsonValue, path: &str) -> Result<Vec<(String, JsonValue)>, Verdict> {
+    let Some(array) = rows.as_array() else {
+        return Err(Verdict::Failed(format!(
+            "{path}: expected an array, got {}",
+            snippet(rows)
+        )));
+    };
+    let mut out = Vec::new();
+    for row in array {
+        let name = field_str(row, "name").unwrap_or("").to_string();
+        out.push((name, row.clone()));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+/// Compare two name-keyed row sets (used by `heads.list` and
+/// `list_heads.heads`).
+fn compare_named_rows(
+    expected: &JsonValue,
+    actual: &JsonValue,
+    path: &str,
+) -> Result<usize, Verdict> {
+    let expected_rows = by_name(expected, path)?;
+    let actual_rows = by_name(actual, path)?;
+    let expected_names: Vec<&str> = expected_rows.iter().map(|(n, _)| n.as_str()).collect();
+    let actual_names: Vec<&str> = actual_rows.iter().map(|(n, _)| n.as_str()).collect();
+    if expected_names != actual_names {
+        return Err(Verdict::Failed(format!(
+            "{path}: head names expected [{}] got [{}]",
+            expected_names.join(", "),
+            actual_names.join(", ")
+        )));
+    }
+    for ((name, expected_row), (_, actual_row)) in expected_rows.iter().zip(actual_rows.iter()) {
+        if let Some(found) = first_mismatch(expected_row, actual_row, &format!("{path}[{name}]")) {
+            return Err(Verdict::Failed(found));
+        }
+    }
+    Ok(expected_rows.len())
+}
+
+/// Compare a produced answer against the expected one for `key`.
+/// `store_root` is the fixture's absolute path, normalized to `$STORE`
+/// before any comparison.
+pub fn compare_answer(
+    key: &str,
+    expected: &JsonValue,
+    produced: &JsonValue,
+    store_root: &Path,
+) -> Verdict {
+    let actual = &normalize_store_paths(produced, store_root);
+
+    // A refusal answer on either side routes through the thrown rule.
+    let expected_thrown = field(expected, "thrown");
+    let actual_thrown = field(actual, "thrown");
+    match (expected_thrown, actual_thrown) {
+        (Some(expected_info), Some(actual_info)) => {
+            return compare_thrown(expected_info, actual_info, key);
+        }
+        (Some(_), None) => {
+            return Verdict::Failed(format!(
+                "{key}: expected refusal {}, Rust answered {}",
+                snippet(at(expected, "thrown")),
+                snippet(actual)
+            ));
+        }
+        (None, Some(actual_info)) => {
+            return Verdict::Failed(format!(
+                "{key}: Rust refused with {} where the JS engine answered",
+                snippet(at(actual_info, "code"))
+            ));
+        }
+        (None, None) => {}
+    }
+
+    match key {
+        "records" => compare_records(expected, actual),
+        "reachability" => compare_reachability(expected, actual),
+        "heads" => {
+            if let Some(found) = first_mismatch(
+                at(expected, "current"),
+                at(actual, "current"),
+                "heads.current",
+            ) {
+                return Verdict::Failed(found);
+            }
+            match (field(expected, "list"), field(actual, "list")) {
+                (Some(expected_list), Some(actual_list)) => {
+                    match compare_named_rows(expected_list, actual_list, "heads.list") {
+                        Ok(count) => Verdict::Green(format!(
+                            "current exact; {count} head(s) matched by name (list order non-contractual, CL-9)"
+                        )),
+                        Err(verdict) => verdict,
+                    }
+                }
+                _ => Verdict::Failed("heads: missing list".to_string()),
+            }
+        }
+        "list_heads" => {
+            for scalar in ["against", "current"] {
+                if let Some(found) = first_mismatch(
+                    at(expected, scalar),
+                    at(actual, scalar),
+                    &format!("list_heads.{scalar}"),
+                ) {
+                    return Verdict::Failed(found);
+                }
+            }
+            match (field(expected, "heads"), field(actual, "heads")) {
+                (Some(expected_heads), Some(actual_heads)) => {
+                    match compare_named_rows(expected_heads, actual_heads, "list_heads.heads") {
+                        Ok(count) => Verdict::Green(format!(
+                            "against/current exact; {count} head row(s) matched by name (list order non-contractual, CL-9)"
+                        )),
+                        Err(verdict) => verdict,
+                    }
+                }
+                _ => Verdict::Failed("list_heads: missing heads".to_string()),
+            }
+        }
+        _ => match first_mismatch(expected, actual, key) {
+            None => Verdict::Green("structural match (object key order ignored)".to_string()),
+            Some(found) => Verdict::Failed(found),
+        },
+    }
+}

@@ -318,6 +318,15 @@ async function mintFilesCheckpoint(store, clock, workRoot, filesRootId, { scope 
 
 // ---- the answer battery --------------------------------------------------------
 
+/** The id of the one record no parent points from — the root of every line. */
+async function rootRecordId(store) {
+  for (const id of await store.records.listIds()) {
+    const record = await store.records.read(id);
+    if ((record.parents ?? []).length === 0) return id;
+  }
+  throw new Error("no parentless record in this store");
+}
+
 async function standardAnswers(store, answerNowMs) {
   const answers = {};
   answers.records = await attempt(async () => {
@@ -541,21 +550,22 @@ const FIXTURES = [
         readCursor: async (floor) => ({ kind: "byte-offset", value: floor.name === "alpha" ? 4096 : 8192 }),
         now: steppingIso(clock),
       });
-      const first = await store.checkpoint({ lanes: { files: files1, env: env1, state: state1 }, ts: clock.now() });
+      await store.checkpoint({ lanes: { files: files1, env: env1, state: state1 }, ts: clock.now() });
       clock.advance(DAY_MS);
       await fs.writeFile(path.join(root, "notes.md"), "# full lanes\n\nrevision two\n");
       await fs.chmod(path.join(root, "notes.md"), 0o644);
       const files2 = await captureFiles({ root, blobs: store.blobs, storeRoot: store.root, rootId: "conformance-files-root/full-lanes", now: clock.now });
       await store.checkpoint({ lanes: { files: files2 }, ts: clock.now() });
-      return { firstId: first.record.id };
     },
-    async answer(ctx, name, answerNowMs, minted) {
+    async answer(ctx, name, answerNowMs) {
       const store = await openAnswer(path.join(ctx.fixturesDir, name), answerNowMs);
       const answers = await standardAnswers(store, answerNowMs);
       answers.verify_without_key = await attempt(() =>
         verifyStore({ store, registry: store.registry, keyProvider: null, readData: true, now: () => answerNowMs }),
       );
-      answers.show_first = await attempt(() => store.show(minted.firstId));
+      // The FIRST checkpoint is the one no parent points from: the parentless
+      // record. Derived from the store, so recapture needs no mint-time state.
+      answers.show_first = await attempt(async () => store.show(await rootRecordId(store)));
       answers.prove = await proveAnswer(store, ctx, null, name, answerNowMs);
       return answers;
     },
@@ -605,7 +615,7 @@ const FIXTURES = [
       await fs.rm(path.join(root, "remove.txt"));
       await fs.writeFile(path.join(root, "added.txt"), "new in the second checkpoint\n");
       await fs.chmod(path.join(root, "added.txt"), 0o644);
-      const c2 = await mintFilesCheckpoint(store, clock, root, "conformance-files-root/diff-and-fork");
+      await mintFilesCheckpoint(store, clock, root, "conformance-files-root/diff-and-fork");
       clock.advance(DAY_MS);
       await store.fork(c1.record.id, "side", { confirm: true });
       clock.advance(DAY_MS);
@@ -615,17 +625,22 @@ const FIXTURES = [
       await fs.writeFile(path.join(root, "change.txt"), "line one\nline two\nline three\nside line\n");
       await fs.chmod(path.join(root, "change.txt"), 0o644);
       const payload = await captureFiles({ root, blobs: store.blobs, storeRoot: store.root, rootId: "conformance-files-root/diff-and-fork", now: clock.now });
-      const sideTip = await store.checkpoint({ lanes: { files: payload }, head: "side", ts: clock.now() });
-      return { c1Id: c1.record.id, c2Id: c2.record.id, sideTipId: sideTip.record.id };
+      await store.checkpoint({ lanes: { files: payload }, head: "side", ts: clock.now() });
     },
-    async answer(ctx, name, answerNowMs, minted) {
+    async answer(ctx, name, answerNowMs) {
       const store = await openAnswer(path.join(ctx.fixturesDir, name), answerNowMs);
       const answers = await standardAnswers(store, answerNowMs);
-      answers.diff_c1_to_c2_files = await attempt(() => diffCheckpoints({ store, from: minted.c1Id, to: minted.c2Id, detail: DIFF_DETAIL_FILES }));
-      answers.diff_c1_to_c2_hunks = await attempt(() => diffCheckpoints({ store, from: minted.c1Id, to: minted.c2Id, detail: DIFF_DETAIL_HUNKS }));
+      // References derived from the committed store, never from mint-time state:
+      // c2 is main's tip, side's tip is the side head, c1 is c2's only parent.
+      const heads = await store.heads.list();
+      const c2Id = heads.find((head) => head.name === "main").checkpoint_id;
+      const sideTipId = heads.find((head) => head.name === "side").checkpoint_id;
+      const c1Id = (await store.records.read(c2Id)).parents[0];
+      answers.diff_c1_to_c2_files = await attempt(() => diffCheckpoints({ store, from: c1Id, to: c2Id, detail: DIFF_DETAIL_FILES }));
+      answers.diff_c1_to_c2_hunks = await attempt(() => diffCheckpoints({ store, from: c1Id, to: c2Id, detail: DIFF_DETAIL_HUNKS }));
       answers.diff_since_fork = await attempt(() => diffCheckpoints({ store, from: "side", to: "main", sinceFork: true, detail: DIFF_DETAIL_FILES }));
-      answers.fork_point_main_vs_side = await attempt(() => findForkPoint({ records: store.records, a: minted.c2Id, b: minted.sideTipId }));
-      answers.fork_point_c1_vs_c2 = await attempt(() => findForkPoint({ records: store.records, a: minted.c1Id, b: minted.c2Id }));
+      answers.fork_point_main_vs_side = await attempt(() => findForkPoint({ records: store.records, a: c2Id, b: sideTipId }));
+      answers.fork_point_c1_vs_c2 = await attempt(() => findForkPoint({ records: store.records, a: c1Id, b: c2Id }));
       answers.prove = await proveAnswer(store, ctx, null, name, answerNowMs);
       return answers;
     },
@@ -832,13 +847,13 @@ function expectedDocument(spec, ctx, answers, treeSha) {
 async function runFixture(ctx, spec) {
   resetPrng(spec.name);
   const fixtureRoot = path.join(ctx.fixturesDir, spec.name);
-  const minted = await spec.mint({ fixtureRoot, ctx });
+  await spec.mint({ fixtureRoot, ctx });
   const answerNowMs = Date.parse(spec.answerNow);
   // Answers first, digest on both sides: a fixture must not move while the
   // engine is only being ASKED questions about it. (prove on damaged stores is
   // run against copies for exactly this reason.)
   const before = await treeDigest(fixtureRoot);
-  const answers = await spec.answer(ctx, spec.name, answerNowMs, minted);
+  const answers = await spec.answer(ctx, spec.name, answerNowMs);
   const after = await treeDigest(fixtureRoot);
   if (before !== after) throw new Error(`fixture ${spec.name} changed bytes during answer capture (${before} -> ${after})`);
   const norm = makeNormalizer();
@@ -959,11 +974,20 @@ async function selfcheck() {
 
 // ---- entry ------------------------------------------------------------------------
 
-const args = process.argv.slice(2);
-if (args.includes("--selfcheck")) {
-  await selfcheck();
-} else {
-  const outAt = args.indexOf("--out");
-  const outRoot = outAt >= 0 ? path.resolve(args[outAt + 1]) : fileURLToPath(new URL("..", import.meta.url));
-  await generate(outRoot);
+// Exported for recapture.mjs, which re-runs the ANSWER half of every fixture
+// against the committed stores. Importing this module performs the entropy pin
+// and the engine import, but must not generate — generation runs only when this
+// file is the entry point.
+export { FIXTURES, treeDigest, treeMap, makeNormalizer, expectedDocument, canonicalize };
+
+const invokedAs = process.argv[1] ? path.resolve(process.argv[1]) : null;
+if (invokedAs === fileURLToPath(import.meta.url)) {
+  const args = process.argv.slice(2);
+  if (args.includes("--selfcheck")) {
+    await selfcheck();
+  } else {
+    const outAt = args.indexOf("--out");
+    const outRoot = outAt >= 0 ? path.resolve(args[outAt + 1]) : fileURLToPath(new URL("..", import.meta.url));
+    await generate(outRoot);
+  }
 }
