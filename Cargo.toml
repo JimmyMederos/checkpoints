@@ -20,10 +20,9 @@ members = [
 [workspace.package]
 version = "0.0.0"
 edition = "2021"
-# No `license` field: the repo's "SEE LICENSE IN LICENSE" references a file
-# that does not exist on either machine (Gate 0 finding, recorded in
-# rust-campaign/GATE0.md). A license choice is an owner decision; until then
-# the crates claim nothing they cannot evidence.
+# Dual-licensed MIT OR Apache-2.0 per owner ruling (rust-campaign/RULINGS.md,
+# 2026-08-20); see LICENSE / LICENSE-MIT / LICENSE-APACHE.
+license = "MIT OR Apache-2.0"
 publish = false
 
 # Dependency policy: see rust-campaign/DEPENDENCY_POLICY.md. The frozen
