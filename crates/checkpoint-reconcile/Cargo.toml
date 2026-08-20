@@ -1,0 +1,16 @@
+# checkpoint-reconcile — pure reconciliation planner + scratch-only
+# materializer. Lane-owned directory; workspace membership is conductor-owned.
+# Interface pin: rust-campaign/INTERFACES.md §"Reconciliation planner and
+# scratch materialization".
+[package]
+name = "checkpoint-reconcile"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+checkpoint-format = { path = "../checkpoint-format" }
+checkpoint-cas = { path = "../checkpoint-cas" }
+checkpoint-history = { path = "../checkpoint-history" }
+checkpoint-fs = { path = "../checkpoint-fs" }
+sha2.workspace = true
