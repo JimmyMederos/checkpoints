@@ -26,7 +26,7 @@ pub const SAFE_INTEGER_ABS_MAX_I64: i64 = 9_007_199_254_740_991; // 2^53 − 1
 /// Canonical JSON text for `value` (`canonicalize` in `canonical.mjs`).
 pub fn canonicalize(value: &JsonValue) -> Result<String, CheckpointError> {
     let mut out = String::new();
-    encode_value(value, "$", 0, true, &mut out)?;
+    encode_value(value, true, &mut out)?;
     Ok(out)
 }
 
@@ -57,7 +57,7 @@ pub fn canonicalize(value: &JsonValue) -> Result<String, CheckpointError> {
 ///   every observable input.)
 pub fn stringify_json(value: &JsonValue) -> Result<String, CheckpointError> {
     let mut out = String::new();
-    encode_value(value, "$", 0, false, &mut out)?;
+    encode_value(value, false, &mut out)?;
     Ok(out)
 }
 
@@ -94,88 +94,171 @@ pub fn omit(object: &JsonObject, keys: &[&str]) -> JsonObject {
     out
 }
 
+/// Encode `value` onto `out`.
+///
+/// Iterative, with an explicit heap stack (ruling R-8): the parser refuses
+/// past `MAX_DEPTH`, but a hand-built value can be arbitrarily deep, and
+/// native recursion would overflow a small thread stack before the
+/// `canonical/too-deep` refusal could fire. Refusal codes, messages, and
+/// `path` details are byte-identical to the recursive version.
 fn encode_value(
     value: &JsonValue,
-    path: &str,
-    depth: usize,
     sort_keys: bool,
     out: &mut String,
 ) -> Result<(), CheckpointError> {
-    if depth > MAX_DEPTH {
-        // A value this deep can only be built by hand (the parser refuses
-        // first); refuse rather than recurse without bound.
-        return Err(refusal(
-            "canonical/too-deep",
-            format!("canonical encoding refuses nesting deeper than {MAX_DEPTH} at {path}"),
-            JsonObject::from([
-                ("path", JsonValue::from(path)),
-                ("max_depth", JsonValue::Int(MAX_DEPTH as i64)),
-            ]),
-        ));
+    /// One open container: its remaining children plus the `path.len()` it
+    /// opened at. A child's path suffix is appended after the mark and
+    /// truncated back to it when the child completes — the same path
+    /// discipline the recursive encoder's `{path}[{index}]` / `{path}.{key}`
+    /// formatting produced.
+    struct Open<'a> {
+        mark: usize,
+        frame: Frame<'a>,
     }
-    match value {
-        JsonValue::Null => out.push_str("null"),
-        JsonValue::Bool(true) => out.push_str("true"),
-        JsonValue::Bool(false) => out.push_str("false"),
-        JsonValue::Int(n) => {
-            if n.unsigned_abs() > SAFE_INTEGER_ABS_MAX_I64 as u64 {
-                return Err(refusal(
-                    "canonical/unsafe-integer",
-                    format!("canonical encoding refuses an unsafe integer at {path}"),
-                    JsonObject::from([
-                        ("path", JsonValue::from(path)),
-                        ("value", JsonValue::from(n.to_string())),
-                    ]),
-                ));
-            }
-            out.push_str(&n.to_string());
+
+    enum Frame<'a> {
+        Array {
+            rest: std::slice::Iter<'a, JsonValue>,
+            next_index: usize,
+        },
+        Object {
+            /// Entries in emit order (UTF-16 sorted iff `sort_keys`).
+            entries: Vec<(&'a str, &'a JsonValue)>,
+            next: usize,
+        },
+    }
+
+    let mut stack: Vec<Open> = Vec::new();
+    let mut path = String::from("$");
+    let mut current = value;
+
+    'descend: loop {
+        // The depth of `current` is the number of open containers above it.
+        if stack.len() > MAX_DEPTH {
+            // A value this deep can only be built by hand (the parser
+            // refuses first); refuse rather than recurse without bound.
+            return Err(refusal(
+                "canonical/too-deep",
+                format!("canonical encoding refuses nesting deeper than {MAX_DEPTH} at {path}"),
+                JsonObject::from([
+                    ("path", JsonValue::from(path.as_str())),
+                    ("max_depth", JsonValue::Int(MAX_DEPTH as i64)),
+                ]),
+            ));
         }
-        JsonValue::Str(s) => write_json_string(s, out),
-        JsonValue::Array(entries) => {
-            out.push('[');
-            for (index, entry) in entries.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
+        match current {
+            JsonValue::Null => out.push_str("null"),
+            JsonValue::Bool(true) => out.push_str("true"),
+            JsonValue::Bool(false) => out.push_str("false"),
+            JsonValue::Int(n) => {
+                if n.unsigned_abs() > SAFE_INTEGER_ABS_MAX_I64 as u64 {
+                    return Err(refusal(
+                        "canonical/unsafe-integer",
+                        format!("canonical encoding refuses an unsafe integer at {path}"),
+                        JsonObject::from([
+                            ("path", JsonValue::from(path.as_str())),
+                            ("value", JsonValue::from(n.to_string())),
+                        ]),
+                    ));
                 }
-                encode_value(
-                    entry,
-                    &format!("{path}[{index}]"),
-                    depth + 1,
-                    sort_keys,
-                    out,
-                )?;
+                out.push_str(&n.to_string());
             }
-            out.push(']');
+            JsonValue::Str(s) => write_json_string(s, out),
+            JsonValue::Array(entries) => {
+                out.push('[');
+                let mut rest = entries.iter();
+                // The first element is descended into directly; `rest` is
+                // advanced past it so the climb continues at element 1.
+                if let Some(first) = rest.next() {
+                    let mark = path.len();
+                    path.push_str("[0]");
+                    stack.push(Open {
+                        mark,
+                        frame: Frame::Array {
+                            rest,
+                            next_index: 1,
+                        },
+                    });
+                    current = first;
+                    continue 'descend;
+                }
+                out.push(']');
+            }
+            JsonValue::Object(object) => {
+                // sort_keys = canonicalize: the sort IS the canon, UTF-16 code
+                // unit order, NOT byte order. They differ whenever an astral key
+                // (UTF-16 lead surrogate in D800–DBFF) competes with a BMP key
+                // at or above U+E000 — and only then; UTF-8 byte order equals
+                // code-point order, which agrees with UTF-16 order everywhere
+                // else.
+                // sort_keys = stringify_json: JS JSON.stringify emits keys in
+                // insertion order, so the entries are used as-is.
+                let entries: Vec<(&str, &JsonValue)> = if sort_keys {
+                    let mut entries: Vec<(&str, &JsonValue)> = object.iter().collect();
+                    entries.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+                    entries
+                } else {
+                    object.iter().collect()
+                };
+                out.push('{');
+                if let Some(&(key, entry)) = entries.first() {
+                    write_json_string(key, out);
+                    out.push(':');
+                    let mark = path.len();
+                    path.push('.');
+                    path.push_str(key);
+                    stack.push(Open {
+                        mark,
+                        frame: Frame::Object { entries, next: 1 },
+                    });
+                    current = entry;
+                    continue 'descend;
+                }
+                out.push('}');
+            }
         }
-        JsonValue::Object(object) => {
-            // sort_keys = canonicalize: the sort IS the canon, UTF-16 code
-            // unit order, NOT byte order. They differ whenever an astral key
-            // (UTF-16 lead surrogate in D800–DBFF) competes with a BMP key
-            // at or above U+E000 — and only then; UTF-8 byte order equals
-            // code-point order, which agrees with UTF-16 order everywhere
-            // else.
-            // sort_keys = stringify_json: JS JSON.stringify emits keys in
-            // insertion order, so the entries are used as-is.
-            let entries: Vec<(&str, &JsonValue)> = if sort_keys {
-                let mut entries: Vec<(&str, &JsonValue)> = object.iter().collect();
-                entries.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
-                entries
-            } else {
-                object.iter().collect()
+
+        // The value at `current` is complete: climb. Truncate the path to
+        // the parent's mark, then either descend into the next sibling or
+        // close the parent container and climb again.
+        loop {
+            let Some(open) = stack.last_mut() else {
+                return Ok(());
             };
-            out.push('{');
-            for (index, (key, entry)) in entries.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
+            path.truncate(open.mark);
+            match &mut open.frame {
+                Frame::Array { rest, next_index } => match rest.next() {
+                    Some(child) => {
+                        out.push(',');
+                        path.push('[');
+                        path.push_str(&next_index.to_string());
+                        path.push(']');
+                        *next_index += 1;
+                        current = child;
+                        continue 'descend;
+                    }
+                    None => {
+                        out.push(']');
+                        stack.pop();
+                    }
+                },
+                Frame::Object { entries, next } => {
+                    if let Some(&(key, entry)) = entries.get(*next) {
+                        out.push(',');
+                        write_json_string(key, out);
+                        out.push(':');
+                        path.push('.');
+                        path.push_str(key);
+                        *next += 1;
+                        current = entry;
+                        continue 'descend;
+                    }
+                    out.push('}');
+                    stack.pop();
                 }
-                write_json_string(key, out);
-                out.push(':');
-                encode_value(entry, &format!("{path}.{key}"), depth + 1, sort_keys, out)?;
             }
-            out.push('}');
         }
     }
-    Ok(())
 }
 
 /// Append the JS `JSON.stringify` escaping of `s`: `"` and `\` escaped;

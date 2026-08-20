@@ -24,10 +24,14 @@
 //!   surrogate is a refusal (`json/lone-surrogate`), never a lossy
 //!   conversion — see the crate-level docs for why this is a deliberate,
 //!   pinned divergence from `JSON.parse` (which accepts them).
-//! - **Depth is bounded** (`MAX_DEPTH`): a hostile deeply-nested input is
-//!   refused (`json/too-deep`), not stack-overflowed. `JSON.parse` accepts
-//!   far deeper nesting; persisted entities in this engine are shallow
-//!   (records, heads, config), so the bound cannot bite a legitimate store.
+//! - **Depth is bounded** (`MAX_DEPTH`, ruling R-8): a hostile deeply-nested
+//!   input is refused (`json/too-deep`), not stack-overflowed — the parser
+//!   is iterative with an explicit heap stack, so the refusal fires before
+//!   the bound is crossed on ANY thread stack size. Persisted entities are
+//!   NOT shallow by construction: a manifest nested ~600 deep is
+//!   demonstrably valid on the JS side (adversarial finding F-5 falsified
+//!   the earlier "persisted entities are shallow" premise), so the bound
+//!   sits above that with margin and below the measured V8 ceiling.
 //! - **Malformed input** is a typed refusal (`json/malformed`), never a
 //!   panic. In JS a `SyntaxError` escapes raw; `loadConfig` wraps it into
 //!   `store/config-unreadable` and record reads let it propagate. The
@@ -40,7 +44,15 @@ use crate::error::{refusal, CheckpointError};
 use crate::value::{JsonObject, JsonValue};
 
 /// Maximum array/object nesting the parser (and canonicalizer) accept.
-pub const MAX_DEPTH: usize = 512;
+///
+/// Ruling R-8 (after adversarial finding F-5): the bound is 1024 — above
+/// the deepest payload demonstrated valid on the JS side (a manifest at
+/// depth ~600) and below the measured V8 `canonicalize` ceiling (~1812 on
+/// node v24.19), so every payload this crate accepts still round-trips
+/// through the JS reference implementation. Parser and canonicalizer are
+/// iterative with explicit heap stacks, so a breach refuses `json/too-deep`
+/// / `canonical/too-deep` on any thread stack size instead of overflowing.
+pub const MAX_DEPTH: usize = 1024;
 
 /// Parse JSON text into the integer-only value model.
 pub fn parse_json(text: &str) -> Result<JsonValue, CheckpointError> {
@@ -51,7 +63,7 @@ pub fn parse_json(text: &str) -> Result<JsonValue, CheckpointError> {
         path: String::from("$"),
     };
     parser.skip_whitespace();
-    let value = parser.parse_value(0)?;
+    let value = parser.parse_value()?;
     parser.skip_whitespace();
     if parser.pos != parser.bytes.len() {
         return Err(parser.malformed("unexpected trailing content after the JSON value"));
@@ -86,6 +98,28 @@ struct Parser<'a> {
     path: String,
 }
 
+/// One open container on the parser's explicit stack (ruling R-8: the
+/// parser is iterative, so a hostile deep document refuses `json/too-deep`
+/// instead of overflowing the native call stack).
+enum Frame {
+    Array {
+        entries: Vec<JsonValue>,
+    },
+    Object {
+        object: JsonObject,
+        /// Key of the member whose value is being parsed.
+        pending_key: Option<String>,
+    },
+}
+
+/// An open container plus the `path.len()` it opened at. A child's path
+/// suffix is appended after the mark and truncated back to it when the
+/// child completes — the same path discipline the recursive parser had.
+struct OpenFrame {
+    mark: usize,
+    frame: Frame,
+}
+
 impl<'a> Parser<'a> {
     fn malformed(&self, what: &str) -> CheckpointError {
         refusal(
@@ -117,100 +151,166 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_value(&mut self, depth: usize) -> Result<JsonValue, CheckpointError> {
-        match self.peek() {
-            None => Err(self.malformed("unexpected end of input")),
-            Some(b'n') => {
-                self.expect_literal("null")?;
-                Ok(JsonValue::Null)
+    /// Parse one JSON value at the cursor.
+    ///
+    /// Iterative, with an explicit heap stack (ruling R-8): native recursion
+    /// would let a document near `MAX_DEPTH` overflow a small thread stack
+    /// before the refusal could fire. The depth check runs when a container
+    /// OPENS, before its bracket is consumed, so a refusal reports the same
+    /// byte offset the recursive parser did. Every refusal message, byte
+    /// offset, and detail path is byte-identical to the recursive version.
+    fn parse_value(&mut self) -> Result<JsonValue, CheckpointError> {
+        let mut stack: Vec<OpenFrame> = Vec::new();
+        let mut completed: Option<JsonValue> = None;
+
+        // Descend: dispatch the value at the cursor. A scalar completes
+        // immediately; a non-empty container pushes a frame and loops.
+        'descend: loop {
+            if completed.is_none() {
+                self.skip_whitespace();
+                completed = Some(match self.peek() {
+                    None => return Err(self.malformed("unexpected end of input")),
+                    Some(b'n') => {
+                        self.expect_literal("null")?;
+                        JsonValue::Null
+                    }
+                    Some(b't') => {
+                        self.expect_literal("true")?;
+                        JsonValue::Bool(true)
+                    }
+                    Some(b'f') => {
+                        self.expect_literal("false")?;
+                        JsonValue::Bool(false)
+                    }
+                    Some(b'"') => JsonValue::Str(self.parse_string()?),
+                    Some(b'-' | b'0'..=b'9') => self.parse_number()?,
+                    Some(open @ (b'[' | b'{')) => {
+                        if stack.len() >= MAX_DEPTH {
+                            return Err(self.too_deep());
+                        }
+                        let is_array = open == b'[';
+                        self.pos += 1;
+                        self.skip_whitespace();
+                        let mark = self.path.len();
+                        if self.peek() == Some(if is_array { b']' } else { b'}' }) {
+                            // Empty container: completes immediately.
+                            self.pos += 1;
+                            if is_array {
+                                JsonValue::Array(Vec::new())
+                            } else {
+                                JsonValue::Object(JsonObject::new())
+                            }
+                        } else {
+                            let mut frame = if is_array {
+                                Frame::Array {
+                                    entries: Vec::new(),
+                                }
+                            } else {
+                                Frame::Object {
+                                    object: JsonObject::new(),
+                                    pending_key: None,
+                                }
+                            };
+                            if is_array {
+                                self.path.push_str("[0]");
+                            } else {
+                                self.object_key(&mut frame, mark)?;
+                            }
+                            stack.push(OpenFrame { mark, frame });
+                            continue 'descend;
+                        }
+                    }
+                    Some(_) => return Err(self.malformed("unexpected character")),
+                });
             }
-            Some(b't') => {
-                self.expect_literal("true")?;
-                Ok(JsonValue::Bool(true))
+
+            // Climb: attach the completed value to its parent, then either
+            // descend into the next sibling or close the parent container.
+            let value = completed.take().expect("dispatch completes a value");
+            let is_array = {
+                let Some(open) = stack.last_mut() else {
+                    return Ok(value);
+                };
+                self.path.truncate(open.mark);
+                match &mut open.frame {
+                    Frame::Array { entries } => entries.push(value),
+                    Frame::Object {
+                        object,
+                        pending_key,
+                    } => {
+                        let key = pending_key
+                            .take()
+                            .expect("pending key is set before descending");
+                        // Duplicate key: last value wins (JS semantics).
+                        object.set(key, value);
+                    }
+                }
+                matches!(open.frame, Frame::Array { .. })
+            };
+            self.skip_whitespace();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                    let open = stack.last_mut().expect("a frame is open");
+                    if is_array {
+                        let Frame::Array { entries } = &mut open.frame else {
+                            unreachable!("is_array was just checked");
+                        };
+                        self.path.push('[');
+                        self.path.push_str(&entries.len().to_string());
+                        self.path.push(']');
+                    } else {
+                        let mark = open.mark;
+                        self.object_key(&mut open.frame, mark)?;
+                    }
+                    continue 'descend;
+                }
+                Some(close) if close == if is_array { b']' } else { b'}' } => {
+                    self.pos += 1;
+                    let open = stack.pop().expect("a frame is open");
+                    self.path.truncate(open.mark);
+                    completed = Some(match open.frame {
+                        Frame::Array { entries } => JsonValue::Array(entries),
+                        Frame::Object { object, .. } => JsonValue::Object(object),
+                    });
+                }
+                // Covers both a wrong byte and end of input, matching the
+                // recursive parser's catch-all arm.
+                _ => {
+                    return Err(self.malformed(if is_array {
+                        "expected ',' or ']' in array"
+                    } else {
+                        "expected ',' or '}' in object"
+                    }));
+                }
             }
-            Some(b'f') => {
-                self.expect_literal("false")?;
-                Ok(JsonValue::Bool(false))
-            }
-            Some(b'"') => Ok(JsonValue::Str(self.parse_string()?)),
-            Some(b'-' | b'0'..=b'9') => self.parse_number(),
-            Some(b'[') => self.parse_array(depth),
-            Some(b'{') => self.parse_object(depth),
-            Some(_) => Err(self.malformed("unexpected character")),
         }
     }
 
-    fn parse_array(&mut self, depth: usize) -> Result<JsonValue, CheckpointError> {
-        if depth >= MAX_DEPTH {
-            return Err(self.too_deep());
-        }
-        self.pos += 1; // '['
-        let mut entries = Vec::new();
+    /// Parse the `"key":` prefix of the next object member: record the key
+    /// as pending and extend the refusal path with `.key`. The path is
+    /// first truncated to the frame's mark so a refusal raised while
+    /// parsing the key itself reports the container's path, not a stale
+    /// sibling suffix (the recursive parser's loop-start truncate).
+    fn object_key(&mut self, frame: &mut Frame, mark: usize) -> Result<(), CheckpointError> {
+        self.path.truncate(mark);
         self.skip_whitespace();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(JsonValue::Array(entries));
+        if self.peek() != Some(b'"') {
+            return Err(self.malformed("expected a string key in object"));
         }
-        loop {
-            self.skip_whitespace();
-            let path_len = self.path.len();
-            self.path.push('[');
-            self.path.push_str(&entries.len().to_string());
-            self.path.push(']');
-            let entry = self.parse_value(depth + 1);
-            self.path.truncate(path_len);
-            entries.push(entry?);
-            self.skip_whitespace();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(JsonValue::Array(entries));
-                }
-                _ => return Err(self.malformed("expected ',' or ']' in array")),
-            }
-        }
-    }
-
-    fn parse_object(&mut self, depth: usize) -> Result<JsonValue, CheckpointError> {
-        if depth >= MAX_DEPTH {
-            return Err(self.too_deep());
-        }
-        self.pos += 1; // '{'
-        let mut object = JsonObject::new();
+        let key = self.parse_string()?;
         self.skip_whitespace();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(JsonValue::Object(object));
+        if self.peek() != Some(b':') {
+            return Err(self.malformed("expected ':' in object"));
         }
-        loop {
-            self.skip_whitespace();
-            if self.peek() != Some(b'"') {
-                return Err(self.malformed("expected a string key in object"));
-            }
-            let key = self.parse_string()?;
-            self.skip_whitespace();
-            if self.peek() != Some(b':') {
-                return Err(self.malformed("expected ':' in object"));
-            }
-            self.pos += 1;
-            self.skip_whitespace();
-            let path_len = self.path.len();
-            self.path.push('.');
-            self.path.push_str(&key);
-            let value = self.parse_value(depth + 1);
-            self.path.truncate(path_len);
-            object.set(key, value?); // duplicate key: last value wins (JS semantics)
-            self.skip_whitespace();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(JsonValue::Object(object));
-                }
-                _ => return Err(self.malformed("expected ',' or '}' in object")),
-            }
-        }
+        self.pos += 1;
+        self.path.push('.');
+        self.path.push_str(&key);
+        let Frame::Object { pending_key, .. } = frame else {
+            unreachable!("object_key is only called on object frames");
+        };
+        *pending_key = Some(key);
+        Ok(())
     }
 
     fn too_deep(&self) -> CheckpointError {
@@ -649,6 +749,58 @@ mod tests {
             "}".repeat(MAX_DEPTH + 1)
         );
         assert_eq!(parse_json(&hostile).unwrap_err().code, "json/too-deep");
+    }
+
+    /// F-5 regression (ruling R-8): a manifest nested 600 deep — measured
+    /// valid on the JS side, where the old 512 bound refused it — parses
+    /// and canonicalizes byte-identically.
+    #[test]
+    fn f5_depth_600_manifest_round_trips() {
+        let payload = format!("{}1{}", "[".repeat(600), "]".repeat(600));
+        let value = parse_json(&payload).expect("depth 600 is within the R-8 bound");
+        assert_eq!(
+            crate::canonicalize(&value).expect("depth 600 canonicalizes"),
+            payload
+        );
+    }
+
+    /// R-8 proof: on a 1 MiB thread stack (half the default test-thread
+    /// stack — the naive recursive raise SIGABRT'd on 2 MiB at depth 1025),
+    /// depth MAX_DEPTH+1 refuses BEFORE any native recursion could overflow,
+    /// for both the parser (`json/too-deep`) and a hand-built value at the
+    /// canonicalizer (`canonical/too-deep`), and depth MAX_DEPTH itself is
+    /// accepted on the same small stack.
+    #[test]
+    fn refusal_before_overflow_on_a_1_mib_stack() {
+        std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(|| {
+                let accepted = format!("{}1{}", "[".repeat(MAX_DEPTH), "]".repeat(MAX_DEPTH));
+                let value = parse_json(&accepted).expect("MAX_DEPTH is accepted");
+                assert_eq!(
+                    crate::canonicalize(&value).expect("MAX_DEPTH canonicalizes"),
+                    accepted
+                );
+
+                let hostile = format!(
+                    "{}1{}",
+                    "[".repeat(MAX_DEPTH + 1),
+                    "]".repeat(MAX_DEPTH + 1)
+                );
+                assert_eq!(parse_json(&hostile).unwrap_err().code, "json/too-deep");
+
+                let mut deep = JsonValue::Int(1);
+                for _ in 0..=MAX_DEPTH {
+                    deep = JsonValue::Array(vec![deep]);
+                }
+                assert_eq!(
+                    crate::canonicalize(&deep).unwrap_err().code,
+                    "canonical/too-deep"
+                );
+            })
+            .expect("spawn the 1 MiB thread")
+            .join()
+            .expect("refusal fired before any stack overflow");
     }
 
     #[test]

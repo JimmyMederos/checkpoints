@@ -199,15 +199,17 @@ fn blocker_lone_surrogates_refuse_identically() {
     }
 }
 
-/// Blocker fixture: depth. The shared 512 law binds both candidates
-/// equally; serde_json's own 128 limit never fires (guard first).
+/// Blocker fixture: depth. The shared 1024 law (ruling R-8, raised from 512
+/// after adversarial finding F-5) binds both candidates equally; serde_json's
+/// own 128 limit never fires (guard first).
 #[test]
 fn blocker_depth_bound_is_shared() {
-    for depth in [512, 513, 2000] {
+    use checkpoint_format::parse::MAX_DEPTH;
+    for depth in [MAX_DEPTH, MAX_DEPTH + 1, 2000] {
         let input = format!("{}1{}", "[".repeat(depth), "]".repeat(depth));
         for (pname, parser) in PARSERS {
             let result = parser(input.as_bytes());
-            if depth <= 512 {
+            if depth <= MAX_DEPTH {
                 assert!(result.is_ok(), "parser {pname} must accept depth {depth}");
             } else {
                 assert_eq!(

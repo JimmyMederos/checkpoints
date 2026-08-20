@@ -28,10 +28,13 @@
 //!   `"é" vs "z"` pair does NOT distinguish them — byte order and UTF-16
 //!   order agree there. The distinguishing test uses `😀` vs U+E000, and
 //!   the oracle battery settles everything against node).
-//! - **Depth bound**: parser and canonicalizer refuse nesting past
-//!   [`parse::MAX_DEPTH`] (512) — a hostile document refuses, never
-//!   stack-overflows. Persisted entities in this engine are shallow, so
-//!   the bound cannot bite a legitimate store.
+//! - **Depth bound** (ruling R-8): parser and canonicalizer refuse nesting
+//!   past [`parse::MAX_DEPTH`] (1024) — a hostile document refuses, never
+//!   stack-overflows, because both are iterative with explicit heap stacks.
+//!   1024 sits above the deepest payload demonstrated valid on the JS side
+//!   (a manifest at depth ~600; adversarial finding F-5 falsified the
+//!   earlier "persisted entities are shallow" premise) and below the
+//!   measured V8 `canonicalize` ceiling (~1812 on node v24.19).
 //!
 //! # Deliberate divergences from the JS (all pinned in INTERFACES.md or
 //! forced by Rust's type system; none affect any byte the engine persists)

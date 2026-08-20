@@ -27,8 +27,8 @@ pub fn hostile_corpus() -> Vec<CorpusEntry> {
         corpus.push(CorpusEntry::new(format!("truncated@{i}"), &doc[..i]));
     }
 
-    // --- deep nesting around the shared 512 law, and beyond ---
-    for depth in [128, 129, 511, 512, 513, 600, 2000] {
+    // --- deep nesting around the shared 1024 law (ruling R-8), and beyond ---
+    for depth in [128, 129, 511, 512, 513, 600, 1023, 1024, 1025, 2000] {
         corpus.push(CorpusEntry::new(
             format!("deep-{depth}"),
             format!("{}1{}", "[".repeat(depth), "]".repeat(depth)),

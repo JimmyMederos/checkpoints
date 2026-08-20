@@ -17,7 +17,9 @@ stays reproducible (commands at the bottom).**
 - **A** — `src/parse.rs`: hand-rolled strict parser directly into the
   integer-only `JsonValue` model, with JS f64 number semantics (CL-3),
   duplicate-key last-wins (CL-4), lone-surrogate refusal (CL-6), UTF-8
-  refusal, depth bound 512, JS-style `$`-path refusal details.
+  refusal, depth bound 1024 (ruling R-8), iterative with an explicit heap
+  stack so deep input refuses rather than overflowing any thread stack,
+  JS-style `$`-path refusal details.
 - **B** — `tests/parser_comparison/candidate_b.rs`: lexical guard (size,
   UTF-8, depth) → serde_json (`unbounded_depth` + `disable_recursion_limit`)
   → iterative conversion into `JsonValue` with the shared `classify_number`.
@@ -30,12 +32,13 @@ stays reproducible (commands at the bottom).**
 |---|---|---|---|---|
 | node-oracle battery (`tests/shared/`) | 45 | 30 | 15 | 0 |
 | lane C fixtures (all `.json`/`.jsonl`, 14 stores) | 118 | 117 | 1 (the deliberately truncated record) | 0 |
-| hostile corpus (generated) | 135 | 33 | 102 | 0 |
+| hostile corpus (generated) | 141 | 41 | 100 | 0 |
 
 Additionally `fixture_records_verify_identically_under_both` runs
 `verify_record`/`compute_id` on every record-shaped fixture member under
 both parses: verdicts and ids agree. The hostile corpus covers truncations
-at every 7th byte of a record document, depth 128/129/511/512/513/600/2000,
+at every 7th byte of a record document, depth
+128/129/511/512/513/600/1023/1024/1025/2000,
 strings to 4 MiB, duplicate keys incl. `__proto__` (×1, ×2, ×1000), all
 lone-surrogate shapes, invalid UTF-8 (raw, in-string, in-key), BOM, NUL,
 number boundaries (±2^53∓1, i64/u64 edges, 1e±400, 1e-999, 5e-324, -0,
@@ -55,7 +58,15 @@ the 10k-key peak read 25 MB there vs 1.4 MB isolated — hence the example).
 | 10k-key object (159 KB) | 1.44 MB | 2.37 MB | 1.9 MB | 4.8 MB |
 | 4 MiB string | 6.3 MB | 4.2 MB | 8.4 MB | 4.2 MB |
 | 100k array (589 KB) | 6.3 MB | 10.5 MB | 8.9 MB | 16.8 MB |
-| depth-512 nesting (1 KB) | 68 KB | 158 KB | 70 KB | 253 KB |
+| depth-512 nesting (1 KB) | 94 KB | 154 KB | 124 KB | 248 KB |
+| depth-1024 nesting (2 KB, R-8 bound) | 188 KB | 308 KB | 248 KB | 496 KB |
+
+Post-R-8 note: A is now iterative with an explicit heap stack (ruling R-8),
+so the depth rows measure heap frames instead of native call-stack frames —
+the deep-512 row moved 68 KB → 94 KB peak (~187 B/frame, linear in depth),
+while every shallow-path row is byte-identical to the pre-R-8 recursive
+parser. B's rows are unchanged (its code is untouched), which confirms the
+measurement is stable run to run.
 
 B builds the full `serde_json::Value` tree and then the `JsonValue` tree, so
 containers peak ~1.6–2.3× A. B wins only the huge-single-string case
@@ -129,23 +140,27 @@ JSON-semantics code the dependency was meant to eliminate.
    (`blocker_lone_surrogates_refuse_identically`, hostile corpus
    `surrogate-*`). Reopening = owner ruling accepting lossy decode at a
    canonical boundary, per CL-6.
-2. **Nesting deeper than 512.** Measured on node v24.19.0: `JSON.parse` is
+2. **Nesting deeper than 1024.** Measured on node v24.19.0: `JSON.parse` is
    ITERATIVE — it survived 2,000,000 nesting; `canonicalize` is recursive
    and RangeErrors between depth 1812 (ok) and 1875 (RangeError). The
    writer path (mint) and the read path (`records.read` → `verifyRecord` →
    `hashCanonical`) both go through `canonicalize`, so **the JS engine can
    neither mint nor re-read a record deeper than ~1.8k** — deep records are
    a raw RangeError in JS, not a typed refusal. The shipped lanes mint
-   shallow payloads (<16 deep); the window in which a store is JS-writable
-   but Rust-refused is depth 513–~1800, reachable only by a custom lane
-   minting a pathological payload. **Recommendation for the conductor:
-   `MAX_DEPTH = 512` stands for Gate 1 (VALID-V1-STORE §8 pins it
-   textually); if custom-lane depth ever matters, raise the shared law to
-   1024 (still under the JS ceiling with margin, both candidates handle it
-   — depth-2000 refusal is exercised in the harness). That is a law-level
-   pin, so this lane leaves the constant untouched.** B's serde-default
-   (128) would be strictly worse; B-with-guard matches A exactly
-   (`blocker_depth_bound_is_shared`: 512 accepted, 513/2000 →
+   shallow payloads (<16 deep), but adversarial finding F-5 demonstrated a
+   manifest payload nested 600 deep that the JS side reads intact while the
+   old 512 bound refused it in Rust — falsifying the "persisted entities
+   are shallow" premise this blocker originally rested on. **RESOLVED by
+   ruling R-8 (2026-08-20): the shared law is now `MAX_DEPTH = 1024`** —
+   above the demonstrated-valid 600 with margin, below the JS ceiling
+   (~1812), so every accepted payload still round-trips through JS — **and
+   the parser and canonicalizer are iterative with explicit heap stacks**,
+   so a breach refuses `json/too-deep` / `canonical/too-deep` on any thread
+   stack size instead of overflowing (proven on a 1 MiB stack at depth
+   MAX_DEPTH+1 by `refusal_before_overflow_on_a_1_mib_stack`; the naive
+   recursive raise SIGABRT'd there). B's serde-default (128) would be
+   strictly worse; B-with-guard matches A exactly
+   (`blocker_depth_bound_is_shared`: 1024 accepted, 1025/2000 →
    `json/too-deep`, both).
 3. **Invalid UTF-8.** Premise demonstrated: every file the shipped writer
    creates that is later JSON-parsed (records, heads, config,
@@ -187,7 +202,7 @@ JSON-semantics code the dependency was meant to eliminate.
 
 ## Panic surface
 
-Neither candidate panicked anywhere on the 298-corpus-entry run; every
+Neither candidate panicked anywhere on the 304-corpus-entry run; every
 failure is a typed `CheckpointError`. B's one structural panic risk
 (deep-`Value` recursive drop) is neutralized by the guard bounding depth
 before serde_json runs, and by the conversion moving children out

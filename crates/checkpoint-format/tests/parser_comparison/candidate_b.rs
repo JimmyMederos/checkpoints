@@ -12,8 +12,8 @@
 //!    either refuses valid input at 128+ or stack-overflows on hostile
 //!    input. With the guard capping depth at MAX_DEPTH, the built
 //!    `serde_json::Value` is also bounded, so its (recursive) Drop is safe.
-//! 2. **serde_json parse** (unbounded_depth so the 512 law, not 128, is
-//!    what binds).
+//! 2. **serde_json parse** (unbounded_depth so the 1024 law (ruling R-8),
+//!    not 128, is what binds).
 //! 3. **Iterative conversion** into `JsonValue` with JS number semantics:
 //!    serde_json parses integer literals EXACTLY (i64/u64), JSON.parse
 //!    rounds to f64 — the CL-3 trap. Mapping: any exact integer inside the
