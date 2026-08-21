@@ -298,6 +298,12 @@ async function writeWorkTree(workDir, name, files) {
   for (const file of files) {
     const full = path.join(root, ...file.path.split("/"));
     await fs.mkdir(path.dirname(full), { recursive: true });
+    if (file.link !== undefined) {
+      // A symlink entry: created as a link, never followed, target verbatim.
+      await fs.rm(full, { force: true });
+      await fs.symlink(file.link, full);
+      continue;
+    }
     await fs.writeFile(full, file.text);
     await fs.chmod(full, file.mode ?? 0o644);
   }
@@ -484,6 +490,34 @@ const FIXTURES = [
         { path: "bin/run.sh", text: "#!/bin/sh\necho conformance\n", mode: 0o755 },
       ]);
       await mintFilesCheckpoint(store, clock, root, "conformance-files-root/single-files");
+    },
+    async answer(ctx, name, answerNowMs) {
+      const store = await openAnswer(path.join(ctx.fixturesDir, name), answerNowMs);
+      const answers = await standardAnswers(store, answerNowMs);
+      answers.prove = await proveAnswer(store, ctx, null, name, answerNowMs);
+      return answers;
+    },
+  },
+
+  {
+    name: "link-modes",
+    answerNow: DEFAULT_ANSWER_NOW,
+    constants: { files_root_id: "conformance-files-root/link-modes" },
+    notes:
+      "Audit correction 4 corpus leg: one checkpoint whose FILES lane carries every entry shape the lane records — plain files at three OBSERVED POSIX modes (readme.txt 0o644, bin/run.sh 0o755 executable, etc/secret.conf 0o600 private) and four symlinks captured AS LINKS, never followed (§2a law 3): `latest` -> `bin/run.sh` (a file), `conf` -> `etc` (a directory), `broken` -> `no/such/target` (dangling: capture records it, restore recreates it, prove reads it back matched), `escape` -> `../outside` (a target that LEAVES the root: writing the link never writes THROUGH it, so restore recreates it and prove matches it by target string). prove earns `proved` with 3 files + 4 links all matched; verify counts only the 4 content objects, a link having no content object. PLATFORM: captured on Linux; modes are observable POSIX-only — on win32 MODE_OBSERVABLE=false and prove's mode rows answer `unenforceable` instead of `matched`. That is a documented platform split, not corpus drift; the committed corpus is the Linux capture.",
+    async mint({ fixtureRoot, ctx }) {
+      const clock = makeClock();
+      const store = await openMint(fixtureRoot, clock);
+      const root = await writeWorkTree(ctx.workDir, "link-modes", [
+        { path: "readme.txt", text: "read me\n" },
+        { path: "bin/run.sh", text: "#!/bin/sh\necho link-modes\n", mode: 0o755 },
+        { path: "etc/secret.conf", text: "token=conformance\n", mode: 0o600 },
+        { path: "latest", link: "bin/run.sh" },
+        { path: "conf", link: "etc" },
+        { path: "broken", link: "no/such/target" },
+        { path: "escape", link: "../outside" },
+      ]);
+      await mintFilesCheckpoint(store, clock, root, "conformance-files-root/link-modes");
     },
     async answer(ctx, name, answerNowMs) {
       const store = await openAnswer(path.join(ctx.fixturesDir, name), answerNowMs);

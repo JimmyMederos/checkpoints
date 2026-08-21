@@ -41,6 +41,10 @@ An initialized store with zero checkpoints: layout dirs, store.json, no records/
 
 One checkpoint, one FILES lane, three small text files — bin/run.sh carries mode 0o755, the rest 0o644. The minimal non-empty store; prove earns `proved`.
 
+### link-modes
+
+Audit correction 4 corpus leg: one checkpoint whose FILES lane carries every entry shape the lane records — plain files at three OBSERVED POSIX modes (readme.txt 0o644, bin/run.sh 0o755 executable, etc/secret.conf 0o600 private) and four symlinks captured AS LINKS, never followed (§2a law 3): `latest` -> `bin/run.sh` (a file), `conf` -> `etc` (a directory), `broken` -> `no/such/target` (dangling: capture records it, restore recreates it, prove reads it back matched), `escape` -> `../outside` (a target that LEAVES the root: writing the link never writes THROUGH it, so restore recreates it and prove matches it by target string). prove earns `proved` with 3 files + 4 links all matched; verify counts only the 4 content objects, a link having no content object. PLATFORM: captured on Linux; modes are observable POSIX-only — on win32 MODE_OBSERVABLE=false and prove's mode rows answer `unenforceable` instead of `matched`. That is a documented platform split, not corpus drift; the committed corpus is the Linux capture.
+
 ### branched-graph
 
 main holds three chained checkpoints (the third is minted with promote: true, so main is a promoted-pin root). `experiment` forks main's MIDDLE checkpoint and gains one divergent checkpoint; `archive-c1` forks the FIRST. current-head.json stays on main: neither fork nor a checkpoint on another head moves it — only load/setCurrent do.

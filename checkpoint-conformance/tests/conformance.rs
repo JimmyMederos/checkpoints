@@ -202,8 +202,8 @@ fn conformance_gate() {
     let corpus = inventory::discover(&root).unwrap_or_else(|err| panic!("{err}"));
     assert_eq!(
         corpus.fixtures.len(),
-        14,
-        "the corpus is 14 fixtures; found {}",
+        15,
+        "the corpus is 15 fixtures; found {}",
         corpus.fixtures.len()
     );
 
