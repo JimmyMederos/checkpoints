@@ -320,10 +320,10 @@ fn cyclic_frontier_cannot_loop_the_walk() {
     // its own id, so a cycle needs a sha256 fixed point). The walk's
     // obligation is termination on whatever IS on disk; drive it directly
     // with a synthetic cycle to prove the seen-set bound.
-    use checkpoint_recover::journal::JournalScan;
-    use checkpoint_recover::reach::{collect_roots, reachable_objects};
-    use checkpoint_recover::scan::*;
-    use checkpoint_recover::verdict::State;
+    use checkpoint_salvage::journal::JournalScan;
+    use checkpoint_salvage::reach::{collect_roots, reachable_objects};
+    use checkpoint_salvage::scan::*;
+    use checkpoint_salvage::verdict::State;
 
     let a = "aa".repeat(32);
     let b = "bb".repeat(32);

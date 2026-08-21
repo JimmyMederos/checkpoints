@@ -175,7 +175,7 @@ pub fn render_json(report: &RecoveryReport) -> String {
     let scan = &report.scan;
     let mut doc = JsonObject::new();
 
-    doc.set("tool", JsonValue::from("checkpoint-recover"));
+    doc.set("tool", JsonValue::from("checkpoint-salvage"));
     doc.set("store", JsonValue::from(report.store_path.clone()));
     doc.set(
         "mode",

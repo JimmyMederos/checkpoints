@@ -1,9 +1,9 @@
-//! checkpoint-recover — the independent recovery executable (CLI half).
+//! checkpoint-salvage — the independent recovery executable (CLI half).
 //!
 //! Usage:
 //!
 //! ```text
-//! checkpoint-recover <store-root> [--dest <dir>]
+//! checkpoint-salvage <store-root> [--dest <dir>]
 //! ```
 //!
 //! Default is report mode: read-only, JSON on stdout. With `--dest` the
@@ -16,16 +16,16 @@ use std::process::ExitCode;
 
 use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_fs::StdRootedDir;
-use checkpoint_recover::reconstruct::{execute_reconstruction, ReconstructAuthority};
-use checkpoint_recover::report::{assess, render_json};
+use checkpoint_salvage::reconstruct::{execute_reconstruction, ReconstructAuthority};
+use checkpoint_salvage::report::{assess, render_json};
 
 fn usage() -> String {
-    "usage: checkpoint-recover <store-root> [--dest <dir>]\n  report mode (default) is read-only; --dest reconstructs into a NEW empty directory".to_string()
+    "usage: checkpoint-salvage <store-root> [--dest <dir>]\n  report mode (default) is read-only; --dest reconstructs into a NEW empty directory".to_string()
 }
 
 fn error_json(code: &str, message: &str) -> String {
     let mut doc = JsonObject::new();
-    doc.set("tool", JsonValue::from("checkpoint-recover"));
+    doc.set("tool", JsonValue::from("checkpoint-salvage"));
     doc.set(
         "error",
         JsonValue::Object(JsonObject::from([
@@ -150,8 +150,8 @@ fn main() -> ExitCode {
     print!("{}", render_json(&report));
 
     match report.verdict {
-        checkpoint_recover::verdict::Verdict::Intact => ExitCode::SUCCESS,
-        checkpoint_recover::verdict::Verdict::Damaged => ExitCode::from(1),
-        checkpoint_recover::verdict::Verdict::CannotTell => ExitCode::from(3),
+        checkpoint_salvage::verdict::Verdict::Intact => ExitCode::SUCCESS,
+        checkpoint_salvage::verdict::Verdict::Damaged => ExitCode::from(1),
+        checkpoint_salvage::verdict::Verdict::CannotTell => ExitCode::from(3),
     }
 }

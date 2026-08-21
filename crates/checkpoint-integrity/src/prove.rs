@@ -546,7 +546,7 @@ fn resolve_target(into: Option<&Path>, store_root: &Path) -> Result<ResolvedTarg
 /// the only way in, so the lexical prefix check runs first and the
 /// canonical one follows: the store root exists, the target may not —
 /// canonicalize its deepest existing ancestor and re-append the tail (the
-/// same check checkpoint-recover runs on `--dest`).
+/// same check checkpoint-salvage runs on `--dest`).
 fn assert_not_inside_store(path: &Path, store_root: &Path) -> Result<(), Error> {
     let store = lexical_resolve(store_root)?;
     let display = path.display().to_string();

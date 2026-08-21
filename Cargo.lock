@@ -135,7 +135,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "checkpoint-recover"
+name = "checkpoint-salvage"
 version = "0.0.0"
 dependencies = [
  "checkpoint-format",

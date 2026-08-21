@@ -1,6 +1,6 @@
 //! `StoreFs` — this crate's one filesystem authority over the store tree
 //! (F-4: the engine's read path goes through `checkpoint-fs`, like
-//! `checkpoint-integrity`'s receipts shim and `checkpoint-recover`'s scans).
+//! `checkpoint-integrity`'s receipts shim and `checkpoint-salvage`'s scans).
 //!
 //! Every store-member read resolves component-by-component from the opened
 //! root handle with no-follow on every component (FS-THREAT-MODEL C2/C3):

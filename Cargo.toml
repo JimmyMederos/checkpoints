@@ -13,7 +13,7 @@ members = [
     "crates/checkpoint-reconcile",
     "crates/checkpoint-integrity",
     "crates/checkpoint-cli",
-    "crates/checkpoint-recover",
+    "crates/checkpoint-salvage",
     "checkpoint-conformance",
 ]
 

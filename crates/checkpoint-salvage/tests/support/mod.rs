@@ -47,7 +47,7 @@ pub struct TempDir {
 impl TempDir {
     pub fn new(tag: &str) -> TempDir {
         let path = std::env::temp_dir().join(format!(
-            "checkpoint-recover-test-{tag}-{}-{}",
+            "checkpoint-salvage-test-{tag}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -154,12 +154,12 @@ pub fn expected_doc(fixture_name: &str) -> JsonValue {
 /// Run the real binary against `store` (optionally with `--dest`), returning
 /// (exit code, parsed stdout JSON).
 pub fn run_binary(store: &Path, dest: Option<&Path>) -> (i32, JsonValue) {
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_checkpoint-recover"));
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_checkpoint-salvage"));
     command.arg(store);
     if let Some(dest) = dest {
         command.arg("--dest").arg(dest);
     }
-    let output = command.output().expect("run checkpoint-recover");
+    let output = command.output().expect("run checkpoint-salvage");
     let stdout = String::from_utf8(output.stdout).expect("stdout is utf8");
     let code = output.status.code().unwrap_or(-1);
     let json = checkpoint_format::parse_json(&stdout)
@@ -182,7 +182,7 @@ pub fn mint_record(ts: &str, parents: Vec<&str>, lanes: JsonObject) -> JsonObjec
         (
             "producer",
             JsonValue::Object(JsonObject::from([
-                ("app", JsonValue::from("checkpoint-recover-test")),
+                ("app", JsonValue::from("checkpoint-salvage-test")),
                 ("version", JsonValue::from("0.0.0")),
             ])),
         ),
