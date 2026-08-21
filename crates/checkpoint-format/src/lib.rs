@@ -74,6 +74,8 @@
 //!   `Error` here" with the spelling in `code`/`detail.code`, which is what
 //!   the INTERFACES.md cannot-tell vocabulary matches on.
 
+#![forbid(unsafe_code)]
+
 pub mod canonical;
 pub mod config;
 pub mod error;

@@ -1,4 +1,10 @@
-//! checkpoint-salvage — the independent recovery executable (CLI half).
+//! checkpoint-salvage — store salvage/reconstruction executable (CLI half).
+//!
+//! "Independent" is scoped per audit correction 7: this crate shares
+//! `checkpoint-format` (identity bytes) and `checkpoint-fs` (containment)
+//! by justification, derives store semantics on its own, and is drilled
+//! against the frozen JS oracle — it is not yet platform/fault-independent
+//! recovery evidence.
 //!
 //! Usage:
 //!

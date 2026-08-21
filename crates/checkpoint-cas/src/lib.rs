@@ -88,6 +88,8 @@
 //! is `undefined` in JS; the message says `undefined` to match, while the
 //! detail carries `null` — `JsonValue` cannot represent `undefined`.
 
+#![forbid(unsafe_code)]
+
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read};
 use std::path::PathBuf;

@@ -69,6 +69,8 @@
 //! - Budget sizes are taken as integers; a fractional `budgetBytes`
 //!   (absurd in practice) is outside the ported model.
 
+#![forbid(unsafe_code)]
+
 pub mod error;
 pub mod graph;
 pub mod heads;
