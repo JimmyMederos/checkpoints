@@ -140,6 +140,21 @@ impl ByteBudget {
         role: "files-content",
         bytes: 256 * MIB,
     };
+    /// One directory enumeration — 64 Ki ENTRIES CALIBRATED (the `bytes`
+    /// field carries an entry COUNT for this role: the bound is on
+    /// readdir cardinality, not file size). Corpus maximum across
+    /// `checkpoint-conformance/fixtures/*` (14 stores, 2026-08-21): 12
+    /// entries in a single directory (`history-window/records`); 12 × 4096
+    /// = 49152, next power of two = 65536. Sharded layouts spread members
+    /// across 256 shard dirs, so 64 Ki entries in ONE directory is
+    /// ~5400× any observed store and covers a 16M-record store at uniform
+    /// distribution. JS `readdir` slurps the whole listing; a directory
+    /// past the bound is admitted by explicit operator override, never by
+    /// default.
+    pub const DIR_ENTRIES: ByteBudget = ByteBudget {
+        role: "dir-entries",
+        bytes: 64 * KIB,
+    };
 
     /// An explicit custom-lane/provider budget (§8: "budget declared at lane
     /// registration"; the registration API shape is threat-model Q2).
@@ -150,8 +165,9 @@ impl ByteBudget {
     /// Every role [`BudgetPolicy::parse`] accepts. Custom lane-registered
     /// budgets are not reachable through the operator override surface yet
     /// (threat-model Q2); `cas-object` is the salvage blob-read role
-    /// (mirrors the engine's CAS read ceiling).
-    pub const POLICY_ROLES: [&'static str; 10] = [
+    /// (mirrors the engine's CAS read ceiling); `dir-entries` bounds
+    /// directory enumeration cardinality (its `bytes` is an entry count).
+    pub const POLICY_ROLES: [&'static str; 11] = [
         "store-config",
         "current-head",
         "head",
@@ -162,6 +178,7 @@ impl ByteBudget {
         "files-manifest",
         "files-content",
         "cas-object",
+        "dir-entries",
     ];
 }
 

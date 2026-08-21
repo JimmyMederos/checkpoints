@@ -201,6 +201,13 @@ impl StoreRoot {
         }
     }
 
+    /// The rooted store handle itself, for identity comparison by the
+    /// output-side authority (CL-19: the source/output relationship is
+    /// revalidated by handle identity, not path strings).
+    pub fn handle(&self) -> &StdRootedDir {
+        &self.root
+    }
+
     /// `<store>/records` walk, mirroring `listRecords` in the script:
     ///
     /// - An UNREADABLE records directory is a named error
@@ -211,7 +218,8 @@ impl StoreRoot {
     ///   containment correction instead — same exit path.
     /// - Shard and file enumeration keep the OS read order, like `readdir`
     ///   (both sides are thin wrappers over `getdents`; ties in the
-    ///   timestamp sort then break identically).
+    ///   timestamp sort then break identically), bounded per directory by
+    ///   the calibrated `dir-entries` role budget (F-6 operator-raisable).
     /// - Entries not ending in `.json` are skipped; the id is the filename
     ///   minus `.json`, validated as a content address before the record
     ///   path is constructed.
@@ -225,7 +233,12 @@ impl StoreRoot {
     ///   agree; exotic `ts` values (non-ASCII) could order differently.
     pub fn list_records(&self, policy: &BudgetPolicy) -> Result<Vec<RecordRow>, RecoverError> {
         let records_dir = format!("{}/records", self.display.display());
-        let shards = match self.root.read_dir("records") {
+        // Enumeration is cardinality-bounded under the calibrated
+        // `dir-entries` role (a hostile store cannot hand back an unbounded
+        // listing); the refusal names the operator override like any other
+        // budget breach.
+        let dir_budget = policy.apply(ByteBudget::DIR_ENTRIES);
+        let shards = match self.root.read_dir_bounded("records", dir_budget) {
             Ok(Some(shards)) => shards,
             // records/ absent (or vanished): the script's readdir fails
             // ENOENT and the named error propagates.
@@ -244,7 +257,7 @@ impl StoreRoot {
             let shard_name = shard.name.to_string_lossy().into_owned();
             let shard_rel = format!("records/{shard_name}");
             let shard_display = format!("{records_dir}/{shard_name}");
-            let files = match self.root.read_dir(&shard_rel) {
+            let files = match self.root.read_dir_bounded(&shard_rel, dir_budget) {
                 Ok(Some(files)) => files,
                 // Vanished between the two readdirs (R3): the JS meets
                 // ENOENT from the inner readdir, uncaught.

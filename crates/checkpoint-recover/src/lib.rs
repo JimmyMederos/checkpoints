@@ -35,8 +35,51 @@
 //! calibrated F-6 role budgets (`record`, `files-manifest`,
 //! `files-content` — operator-raisable per named role via
 //! `CHECKPOINT_RS_BUDGET_OVERRIDES` or `--budget role=bytes`, never
-//! lowered, never disabled). Honest stores read byte-identically; the
-//! node-gated parity harness proves it.
+//! lowered, never disabled), and record discovery is itself bounded: each
+//! shard enumeration refuses past the calibrated `dir-entries` entry-count
+//! budget (same override path, same raise-only discipline). Honest stores
+//! read byte-identically; the node-gated parity harness proves it.
+//!
+//! A third classified correction (Gate 1 fifth-audit P1; **CL-17**,
+//! contract-compatible safety correction): manifest modes are stripped of
+//! the setuid and setgid bits by default. The script applies `entry.mode`
+//! verbatim under its trust posture; a recovered tree must not hand the
+//! operator privileged executables minted by a store they did not write.
+//! The sticky bit survives (it is not privilege escalation), the separately
+//! armed `--allow-privileged-modes` flag restores the script's verbatim
+//! application, and the receipt records both the strip count and the armed
+//! flag — conditionally, so honest-run receipts stay byte-identical to the
+//! script's rendering.
+//!
+//! A fourth (Gate 1 fifth-audit P0; **CL-18**, contract-compatible safety
+//! correction): the `--out` authority is acquired continuously, not by
+//! name. The script's `mkdir -p` + per-entry `path.join` writes resolve the
+//! output path fresh at every syscall, so a symlink AT the final component
+//! is followed, and replacing the out NAME mid-run redirects every later
+//! write wherever the name then points. This port binds the final component
+//! of `out` ONCE by no-follow, identity-witnessed open — the salvage
+//! `ReconstructAuthority::acquire` pattern minus the emptiness witness
+//! (recovery writes into existing directories) — creating missing
+//! intermediates handle-relative (`mkdir -p` parity) and refusing a symlink
+//! at ANY component on the way down, the final one included, typed. After
+//! acquisition the name can be swapped, parked, or replaced without
+//! redirecting a single write.
+//!
+//! A fifth (Gate 1 fifth-audit P1; **CL-19**, contract-compatible safety
+//! correction): the source/output relationship is validated by acquired
+//! handle identity (dev+inode), not path strings. An `out` that IS the
+//! store or sits BENEATH it lets a recovery overwrite the very records and
+//! blobs it reads; both are typed refusals raised BEFORE anything is
+//! created (recover/out-is-store, recover/out-inside-store). The CLI adds
+//! the cheap string-level refusal as usage class (exit 2); the
+//! identity check inside `recover` (exit 1) is the authoritative layer and
+//! sees through aliases and mid-run swaps the strings cannot. The normal
+//! case — the store BENEATH `out`, recovering into the project root above
+//! `.checkpoints` — is NOT refused: the store's relative prefix is
+//! confirmed by re-walking it from the out handle and comparing identities,
+//! and any manifest entry resolving into that subtree is counted per-entry
+//! (recover/out-intersects-store), never written, so recovery cannot be
+//! turned against the store it reads.
 //!
 //! # Layout
 //!
@@ -62,7 +105,10 @@
 //!   above; the store-side containment + bounded-read correction (rooted
 //!   no-follow reads from a once-acquired handle, content-address shape
 //!   validation before path construction, calibrated role budgets with an
-//!   operator raise path); and the restricted-value-model parser
+//!   operator raise path); the setuid/setgid strip with its armed override
+//!   (CL-17); the continuously-acquired `--out` authority (CL-18); the
+//!   identity-validated source/output relationship with store-subtree
+//!   protection (CL-19); and the restricted-value-model parser
 //!   (`checkpoint-format`) refusing what `JSON.parse` would accept on
 //!   non-format-locked input (floats, lone surrogates, invalid UTF-8, depth
 //!   > 1024).

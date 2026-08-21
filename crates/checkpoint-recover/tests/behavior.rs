@@ -80,7 +80,7 @@ fn recovery_writes_files_modes_and_receipt() {
     assert_eq!(mode_of(&out.join("readme.md")), 0o644);
     assert_eq!(mode_of(&out.join("src/nested/deep.txt")), 0o755);
 
-    let outcome = recover(&store, ID, Some(&out), false, &default_policy()).unwrap();
+    let outcome = recover(&store, ID, Some(&out), false, &default_policy(), false).unwrap();
     assert_eq!(outcome.exit_code, 0);
     assert_eq!(outcome.receipt.files, 2);
     assert_eq!(outcome.receipt.bytes, 23);
@@ -181,7 +181,7 @@ fn no_files_lane_names_what_the_checkpoint_carries() {
         ID,
         "{\"ts\":\"2026-08-21T02:00:01.000Z\",\"lanes\":{\"env\":{\"codec_version\":1,\"manifest_hash\":\"aa\"}}}",
     );
-    let err = recover(&store, ID, None, false, &default_policy()).unwrap_err();
+    let err = recover(&store, ID, None, false, &default_policy(), false).unwrap_err();
     assert_eq!(
         err.message,
         "checkpoint aaaa1111bbbb has no files lane (it carries: env)"
@@ -198,6 +198,7 @@ fn no_files_lane_names_what_the_checkpoint_carries() {
         None,
         false,
         &default_policy(),
+        false,
     )
     .unwrap_err();
     assert_eq!(
@@ -221,7 +222,7 @@ fn corrupt_blob_costs_one_entry_and_sets_exit_1() {
     std::fs::write(&path, &bytes).unwrap();
 
     let out = dir.path().join("rebuilt");
-    let outcome = recover(&store, ID, Some(&out), false, &default_policy()).unwrap();
+    let outcome = recover(&store, ID, Some(&out), false, &default_policy(), false).unwrap();
     assert_eq!(outcome.exit_code, 1);
     assert_eq!(outcome.receipt.corrupt(), 1);
     assert_eq!(outcome.receipt.bad[0].path, "readme.md");
@@ -246,7 +247,7 @@ fn size_mismatch_is_recorded_but_the_file_still_comes_back() {
     );
     put_record(&store, ID, &record_json(&manifest));
     let out = dir.path().join("rebuilt");
-    let outcome = recover(&store, ID, Some(&out), false, &default_policy()).unwrap();
+    let outcome = recover(&store, ID, Some(&out), false, &default_policy(), false).unwrap();
     assert_eq!(outcome.exit_code, 1);
     assert_eq!(outcome.receipt.files, 1);
     assert_eq!(outcome.receipt.bytes, 10);
@@ -262,7 +263,7 @@ fn verify_only_counts_and_writes_nothing() {
     let (dir, _manifest) = build_store();
     let store = dir.path().join(".checkpoints");
     let out = dir.path().join("rebuilt");
-    let outcome = recover(&store, ID, Some(&out), true, &default_policy()).unwrap();
+    let outcome = recover(&store, ID, Some(&out), true, &default_policy(), false).unwrap();
     assert_eq!(outcome.exit_code, 0);
     assert_eq!(outcome.receipt.files, 2);
     assert_eq!(outcome.receipt.bytes, 23);
@@ -287,7 +288,7 @@ fn escaping_entry_paths_are_refused_typed_and_counted() {
     );
     put_record(&store, ID, &record_json(&manifest));
     let out = dir.path().join("rebuilt");
-    let outcome = recover(&store, ID, Some(&out), false, &default_policy()).unwrap();
+    let outcome = recover(&store, ID, Some(&out), false, &default_policy(), false).unwrap();
     assert_eq!(outcome.exit_code, 1);
     assert_eq!(outcome.receipt.corrupt(), 1);
     assert_eq!(outcome.receipt.bad[0].path, "../escapee.txt");
@@ -325,7 +326,7 @@ fn symlinks_are_recreated_and_failures_counted_with_the_windows_hint() {
     // the script counts it rather than replacing (recovery never replaces).
     std::fs::create_dir_all(out.join("src/blocked")).unwrap();
 
-    let outcome = recover(&store, ID, Some(&out), false, &default_policy()).unwrap();
+    let outcome = recover(&store, ID, Some(&out), false, &default_policy(), false).unwrap();
     assert_eq!(outcome.exit_code, 1);
     assert_eq!(outcome.receipt.links, 2);
     assert_eq!(outcome.receipt.files, 1);
@@ -353,7 +354,7 @@ fn verify_only_counts_links_without_creating_them() {
     );
     put_record(&store, ID, &record_json(&manifest));
     let out = dir.path().join("rebuilt");
-    let outcome = recover(&store, ID, Some(&out), true, &default_policy()).unwrap();
+    let outcome = recover(&store, ID, Some(&out), true, &default_policy(), false).unwrap();
     assert_eq!(outcome.exit_code, 0);
     assert_eq!(outcome.receipt.links, 1);
     assert_eq!(outcome.receipt.files, 0);

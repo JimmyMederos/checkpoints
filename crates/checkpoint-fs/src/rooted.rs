@@ -187,6 +187,32 @@ impl<D: DirHandle> RootedDir<D> {
             .map_err(|e| io_err(e, "read_dir", rel))
     }
 
+    /// [`Self::read_dir`] under a cardinality budget (§8, the `dir-entries`
+    /// role: the budget's `bytes` is an entry COUNT here). A listing past
+    /// the limit is a typed `fs/budget-exceeded` refusal naming
+    /// path/role/count/limit (B1) — a hostile store cannot make the caller
+    /// materialize an unbounded entry vector. Enumerating past the limit
+    /// reads no member bytes; the refusal is on the listing alone.
+    pub fn read_dir_bounded(
+        &self,
+        rel: &str,
+        budget: ByteBudget,
+    ) -> Result<Option<Vec<DirEntryInfo>>, CheckpointError> {
+        let entries = match self.read_dir(rel)? {
+            Some(entries) => entries,
+            None => return Ok(None),
+        };
+        if entries.len() as u64 > budget.bytes {
+            return Err(budget_exceeded(
+                rel,
+                budget.role,
+                entries.len() as u64,
+                budget.bytes,
+            ));
+        }
+        Ok(Some(entries))
+    }
+
     /// Stream the regular file at `rel` into `sink` under `budget`.
     ///
     /// The type check and the size check happen on the opened handle

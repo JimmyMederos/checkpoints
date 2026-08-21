@@ -60,6 +60,14 @@ impl Args {
         self.get("verify-only") == Some("true")
     }
 
+    /// `args.get("allow-privileged-modes") === "true"` — the separately
+    /// armed CL-17 override: manifest setuid/setgid bits are applied
+    /// verbatim instead of stripped. The script tolerates unknown keys, so
+    /// a JS run treats the flag as inert.
+    pub fn allow_privileged_modes(&self) -> bool {
+        self.get("allow-privileged-modes") == Some("true")
+    }
+
     /// `args.get("list") === "true"`.
     pub fn list(&self) -> bool {
         self.get("list") == Some("true")
@@ -186,12 +194,34 @@ pub fn run_from(argv: &[String], cwd: &Path) -> i32 {
     };
 
     let out = args.out_raw().map(|out| resolve_path(cwd, out));
+    // Source/output relationship, usage class (CL-19): the cheap
+    // string-level refusal on the resolved paths. `recover` revalidates by
+    // ACQUIRED HANDLE IDENTITY before any effect (aliases and swaps the
+    // strings cannot see); this layer is the early, exit-2 answer.
+    if let Some(out) = &out {
+        if out == &store {
+            eprintln!(
+                "recover/out-is-store: the output directory {} IS the source store",
+                out.display()
+            );
+            return 2;
+        }
+        if out.starts_with(&store) {
+            eprintln!(
+                "recover/out-inside-store: the output directory {} is inside the source store {}",
+                out.display(),
+                store.display()
+            );
+            return 2;
+        }
+    }
     match recover::recover(
         &store,
         reference,
         out.as_deref(),
         args.verify_only(),
         &policy,
+        args.allow_privileged_modes(),
     ) {
         Ok(Outcome {
             receipt_json,

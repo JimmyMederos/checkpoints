@@ -504,7 +504,7 @@ fn manifest_budget_below_and_at_pass_above_refuses_naming_the_override() {
     // ABOVE: typed refusal naming the operator override (F-6) — the fstat
     // gate refuses before a byte moves.
     let (_dir, store) = store_with_sized_manifest(MANIFEST_BUDGET + 1);
-    let err = recover(&store, ID, None, false, &BudgetPolicy::new()).unwrap_err();
+    let err = recover(&store, ID, None, false, &BudgetPolicy::new(), false).unwrap_err();
     assert!(
         err.message.contains("fs/budget-exceeded"),
         "{}",
@@ -559,7 +559,7 @@ fn content_blob_budget_below_and_at_pass_above_refuses_naming_the_override() {
     // the files-content override path — the fstat gate refuses before a
     // byte moves.
     let (_dir, store) = store_with_sized_blob(CONTENT_BUDGET + 1);
-    let outcome = recover(&store, ID, None, false, &BudgetPolicy::new()).unwrap();
+    let outcome = recover(&store, ID, None, false, &BudgetPolicy::new(), false).unwrap();
     assert_eq!(outcome.exit_code, 1);
     assert_eq!(outcome.receipt.corrupt(), 1);
     let error = &outcome.receipt.bad[0].error;
@@ -751,7 +751,7 @@ fn content_blob_symlink_swap_race_never_writes_the_sentinel() {
     let attacker = spawn_swap_attacker(blob.clone(), parked, sentinel);
     let mut ok_runs = 0;
     for _ in 0..100 {
-        if let Ok(outcome) = recover(&store, ID, Some(&out), false, &policy) {
+        if let Ok(outcome) = recover(&store, ID, Some(&out), false, &policy, false) {
             ok_runs += 1;
             // Exit 0 (real blob read) or 1 (swap contained and counted)
             // are both honest; what must NEVER happen is sentinel bytes
@@ -778,4 +778,298 @@ fn content_blob_symlink_swap_race_never_writes_the_sentinel() {
         std::fs::read(out.join("readme.md")).unwrap(),
         b"top level\n"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Gate 1 fifth-audit corrections: CL-17 (privileged modes), CL-18 (`--out`
+// authority continuity), CL-19 (source/output relationship + store-subtree
+// protection), and the bounded `dir-entries` enumeration.
+// ---------------------------------------------------------------------------
+
+/// A store with one checkpoint whose manifest carries one file entry
+/// (`readme.md`, real content-addressed bytes).
+fn store_with_readme() -> TempDir {
+    let dir = TempDir::new("fifth-audit");
+    let store = dir.path().join(".checkpoints");
+    let readme = put_blob(&store, b"top level\n");
+    let manifest = put_manifest(
+        &store,
+        &format!(
+            "[{{\"path\":\"readme.md\",\"kind\":\"file\",\"size\":10,\"hash\":\"{readme}\"}}]"
+        ),
+    );
+    put_record(&store, ID, &record_json(&manifest));
+    dir
+}
+
+/// Run the real binary against `dir`'s store recovering ID into `out`.
+fn run_recover(dir: &TempDir, out: &Path, extra: &[&str]) -> (i32, String, String) {
+    let store = dir.path().join(".checkpoints");
+    let mut argv: Vec<String> = vec![
+        "--store".to_string(),
+        store.display().to_string(),
+        "--ref".to_string(),
+        ID.to_string(),
+        "--out".to_string(),
+        out.display().to_string(),
+    ];
+    argv.extend(extra.iter().map(|arg| arg.to_string()));
+    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    run_bin(&refs, dir.path(), &[])
+}
+
+// --- CL-18: the `--out` authority is bound by handle, never by name. -------
+
+#[test]
+fn out_final_component_symlink_is_refused_typed_and_never_followed() {
+    // Case 1: the out NAME is a symlink to an outside directory.
+    let dir = store_with_readme();
+    let store = dir.path().join(".checkpoints");
+    let store_tree = common::tree_snapshot(&store);
+    let outside = TempDir::new("out-link-sentinel");
+    let out = dir.path().join("rebuilt");
+    symlink(outside.path(), &out).unwrap();
+
+    let (code, stdout, stderr) = run_recover(&dir, &out, &[]);
+    assert_eq!(code, 1, "stdout: {stdout} stderr: {stderr}");
+    assert_eq!(stdout, "", "a followed link would print a receipt");
+    assert!(
+        stderr.contains("fs/type-mismatch"),
+        "typed refusal expected: {stderr}"
+    );
+    assert!(
+        std::fs::read_dir(outside.path()).unwrap().next().is_none(),
+        "bytes were written through the symlink"
+    );
+    assert_eq!(common::tree_snapshot(&store), store_tree, "store mutated");
+
+    // Case 2: the out NAME is a symlink pointing AT the source store.
+    let dir = store_with_readme();
+    let store = dir.path().join(".checkpoints");
+    let store_tree = common::tree_snapshot(&store);
+    let out = dir.path().join("rebuilt");
+    symlink(&store, &out).unwrap();
+
+    let (code, stdout, stderr) = run_recover(&dir, &out, &[]);
+    assert_eq!(code, 1, "stdout: {stdout} stderr: {stderr}");
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.contains("fs/type-mismatch"),
+        "typed refusal expected (the symlink fails no-follow before any identity check): {stderr}"
+    );
+    assert_eq!(
+        common::tree_snapshot(&store),
+        store_tree,
+        "a followed link would have written readme.md INTO the store"
+    );
+}
+
+#[test]
+fn out_name_swap_race_never_redirects_writes() {
+    let dir = store_with_readme();
+    let store = dir.path().join(".checkpoints");
+    let store_tree = common::tree_snapshot(&store);
+    // The swapped-in symlink points OUTSIDE everything; its tree must never
+    // gain a byte.
+    let outside = TempDir::new("out-race-sentinel");
+    let outside_tree = common::tree_snapshot(outside.path());
+
+    let out = dir.path().join("rebuilt");
+    // The attacker needs a real `out` to park: pre-create it (recovery into
+    // an existing directory is the normal case).
+    std::fs::create_dir(&out).unwrap();
+    let parked = dir.path().join("parked");
+    let attacker = spawn_swap_attacker(out.clone(), parked.clone(), outside.path().to_path_buf());
+
+    let mut codes = std::collections::BTreeSet::new();
+    for _ in 0..50 {
+        let (code, _stdout, _stderr) = run_recover(&dir, &out, &[]);
+        // 0: bound the real out. 1: hit the symlink window (typed refusal)
+        // or a mid-swap missing name. Both are honest; 2 is not.
+        assert!(code == 0 || code == 1, "unexpected exit {code}");
+        codes.insert(code);
+        assert_eq!(
+            common::tree_snapshot(outside.path()),
+            outside_tree,
+            "a write escaped through the swapped name"
+        );
+        assert_eq!(
+            common::tree_snapshot(&store),
+            store_tree,
+            "the store was mutated"
+        );
+    }
+    drop(attacker);
+    assert!(
+        codes.contains(&0),
+        "the race never let an honest recovery through: {codes:?}"
+    );
+    // Quiescent: wherever the files landed (the bound inode may sit at
+    // `parked` after a mid-run rename), they are the real bytes and only
+    // ever inside the output authority.
+    for candidate in [&out, &parked] {
+        if let Ok(bytes) = std::fs::read(candidate.join("readme.md")) {
+            assert_eq!(bytes, b"top level\n");
+        }
+    }
+}
+
+// --- CL-17: setuid/setgid modes strip by default, restore when armed. ------
+
+#[test]
+fn setuid_mode_is_stripped_by_default_and_restored_when_armed() {
+    let dir = TempDir::new("setuid-strip");
+    let store = dir.path().join(".checkpoints");
+    let hash = put_blob(&store, b"#!/bin/sh\n");
+    // mode 0o4755 = 2541: setuid + 0755.
+    let manifest = put_manifest(
+        &store,
+        &format!(
+            "[{{\"path\":\"tool\",\"kind\":\"file\",\"size\":10,\"hash\":\"{hash}\",\"mode\":2541}}]"
+        ),
+    );
+    put_record(&store, ID, &record_json(&manifest));
+
+    // Default: the setuid bit is stripped, the receipt says so, and the
+    // armed flag does not render.
+    let out = dir.path().join("rebuilt");
+    let (code, stdout, stderr) = run_recover(&dir, &out, &[]);
+    assert_eq!(code, 0, "stdout: {stdout} stderr: {stderr}");
+    assert_eq!(common::mode_of(&out.join("tool")), 0o755, "{stdout}");
+    assert!(
+        stdout.contains("\"privileged_modes_stripped\": 1"),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains("privileged_modes_allowed"),
+        "the armed flag must not render when not armed: {stdout}"
+    );
+
+    // Armed: the mode applies verbatim and the receipt records the arming.
+    let out2 = dir.path().join("rebuilt-armed");
+    let (code, stdout, stderr) = run_recover(&dir, &out2, &["--allow-privileged-modes"]);
+    assert_eq!(code, 0, "stdout: {stdout} stderr: {stderr}");
+    assert_eq!(common::mode_of(&out2.join("tool")), 0o4755, "{stdout}");
+    assert!(
+        stdout.contains("\"privileged_modes_allowed\": true"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("\"privileged_modes_stripped\": 0"),
+        "armed renders the strip count even at zero: {stdout}"
+    );
+}
+
+// --- CL-19: the source/output relationship, by identity. -------------------
+
+#[test]
+fn out_is_store_or_beneath_it_is_a_usage_refusal() {
+    let (dir, _manifest) = build_store();
+    let store = dir.path().join(".checkpoints");
+    let store_tree = common::tree_snapshot(&store);
+
+    // out == store.
+    let store_s = store.display().to_string();
+    let args: Vec<&str> = vec!["--store", &store_s, "--ref", ID, "--out", &store_s];
+    let (code, stdout, stderr) = run_bin(&args, dir.path(), &[]);
+    assert_eq!(code, 2, "stdout: {stdout} stderr: {stderr}");
+    assert!(stderr.contains("recover/out-is-store"), "{stderr}");
+
+    // out beneath the store.
+    let inside = store.join("rebuilt");
+    let inside_s = inside.display().to_string();
+    let args: Vec<&str> = vec!["--store", &store_s, "--ref", ID, "--out", &inside_s];
+    let (code, stdout, stderr) = run_bin(&args, dir.path(), &[]);
+    assert_eq!(code, 2, "stdout: {stdout} stderr: {stderr}");
+    assert!(stderr.contains("recover/out-inside-store"), "{stderr}");
+
+    assert_eq!(common::tree_snapshot(&store), store_tree, "store mutated");
+}
+
+#[test]
+fn out_is_store_is_also_refused_by_handle_identity() {
+    // The authoritative layer (CL-19): the library call refuses by acquired
+    // handle identity even with no CLI string check in front of it.
+    let (dir, _manifest) = build_store();
+    let store = dir.path().join(".checkpoints");
+    let err = recover(&store, ID, Some(&store), false, &BudgetPolicy::new(), false).unwrap_err();
+    assert!(
+        err.message.contains("recover/out-is-store"),
+        "{}",
+        err.message
+    );
+}
+
+#[test]
+fn store_beneath_out_is_allowed_but_its_subtree_is_protected() {
+    let dir = TempDir::new("store-beneath-out");
+    let store = dir.path().join(".checkpoints");
+    let good = put_blob(&store, b"good bytes\n");
+    let evil = put_blob(&store, b"pwned\n");
+    let manifest = put_manifest(
+        &store,
+        &format!(
+            "[{{\"path\":\".checkpoints/pwned.txt\",\"kind\":\"file\",\"size\":6,\"hash\":\"{evil}\"}},{{\"path\":\"good.txt\",\"kind\":\"file\",\"size\":11,\"hash\":\"{good}\"}}]"
+        ),
+    );
+    put_record(&store, ID, &record_json(&manifest));
+    let store_tree = common::tree_snapshot(&store);
+
+    // Recover into the PROJECT ROOT above the store — the normal case.
+    let out = dir.path().to_path_buf();
+    let (code, stdout, stderr) = run_recover(&dir, &out, &[]);
+    assert_eq!(code, 1, "stdout: {stdout} stderr: {stderr}");
+    assert!(stdout.contains("recover/out-intersects-store"), "{stdout}");
+    assert!(stdout.contains(".checkpoints/pwned.txt"), "{stdout}");
+    // The store is byte-identical and the healthy entry came back.
+    assert_eq!(common::tree_snapshot(&store), store_tree, "store mutated");
+    assert!(!store.join("pwned.txt").exists());
+    assert_eq!(
+        std::fs::read(out.join("good.txt")).unwrap(),
+        b"good bytes\n"
+    );
+}
+
+// --- Bounded enumeration: the calibrated `dir-entries` role. ---------------
+
+#[test]
+fn record_enumeration_above_the_dir_entries_budget_refuses_naming_the_override() {
+    const LIMIT: usize = 64 * 1024;
+    let dir = TempDir::new("dir-entries-budget");
+    let store = dir.path().join(".checkpoints");
+    let shard = store.join("records").join("aa");
+    std::fs::create_dir_all(&shard).unwrap();
+    // LIMIT+1 tiny honest records in ONE shard. Written directly (not via
+    // put_record) so the fixture build does not repeat path joins.
+    for index in 0..=LIMIT {
+        let id = format!("aa{index:062x}");
+        std::fs::write(
+            shard.join(format!("{id}.json")),
+            "{\"ts\":\"2026-08-21T02:00:01.000Z\",\"lanes\":{}}",
+        )
+        .unwrap();
+    }
+
+    let store_s = store.display().to_string();
+    let args: Vec<&str> = vec!["--store", &store_s, "--list"];
+    let (code, stdout, stderr) = run_bin(&args, dir.path(), &[]);
+    assert_eq!(code, 1, "stdout: {stdout} stderr: {stderr}");
+    assert_eq!(stdout, "");
+    assert!(stderr.contains("fs/budget-exceeded"), "{stderr}");
+    assert!(stderr.contains("'dir-entries'"), "{stderr}");
+    assert!(
+        stderr.contains("CHECKPOINT_RS_BUDGET_OVERRIDES"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("--budget dir-entries="), "{stderr}");
+
+    // The operator raise path admits the same tree (raise-only discipline:
+    // the refusal above ran at the calibrated limit).
+    let (code, stdout, stderr) = run_bin(
+        &args,
+        dir.path(),
+        &[("CHECKPOINT_RS_BUDGET_OVERRIDES", "dir-entries=131072")],
+    );
+    assert_eq!(code, 0, "raised override: {stderr}");
+    assert!(stdout.contains("aa0000000000"), "{stdout}");
 }

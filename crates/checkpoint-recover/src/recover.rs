@@ -18,7 +18,7 @@ use checkpoint_fs::budget::BudgetPolicy;
 use checkpoint_fs::{validate_rel_path, PublishOptions, StdRootedDir};
 
 use crate::receipt::{render_receipt, BadEntry, Receipt};
-use crate::store::{find_record, js_display, node_fs_error, StoreRoot};
+use crate::store::{find_record, js_display, StoreRoot};
 use crate::{slice12, RecoverError};
 
 /// What a recovery run produced: the receipt, its exact stdout rendering,
@@ -57,13 +57,21 @@ fn code_or_message(err: &checkpoint_format::CheckpointError) -> String {
 /// The store is acquired ONCE under rooted filesystem authority and every
 /// store-side read goes through that handle, bounded by the operator budget
 /// `policy` (the contract-compatible safety correction classified in
-/// `store.rs`); the `--out` side was always contained (C5).
+/// `store.rs`). The `--out` side is contained (C5) AND continuously
+/// acquired (CL-18): one shared helper binds the final component by handle
+/// with no-follow, refuses an output that IS or is BENEATH the source store
+/// by handle identity, and — when the store sits beneath `out` — protects
+/// the store's subtree from manifest entries (CL-19). Manifest modes are
+/// stripped of setuid/setgid unless the operator armed
+/// `--allow-privileged-modes` (CL-17).
+#[allow(clippy::too_many_arguments)]
 pub fn recover(
     store: &Path,
     reference: &str,
     out: Option<&Path>,
     verify_only: bool,
     policy: &BudgetPolicy,
+    allow_privileged_modes: bool,
 ) -> Result<Outcome, RecoverError> {
     let store_root = StoreRoot::open(store)?;
     let rows = store_root.list_records(policy)?;
@@ -139,11 +147,12 @@ pub fn recover(
     let mut links: u64 = 0;
     let mut bytes: u64 = 0;
     let mut bad: Vec<BadEntry> = Vec::new();
+    let mut privileged_modes_stripped: u64 = 0;
 
-    // The output root is opened LAZILY on the first write attempt: the
-    // script only ever creates `--out` through a per-entry `mkdir -p`, so an
-    // empty manifest (or verify-only) must leave the path absent.
-    let mut out_root: Option<Rc<StdRootedDir>> = None;
+    // The output authority is acquired LAZILY on the first write attempt:
+    // the script only ever creates `--out` through a per-entry `mkdir -p`,
+    // so an empty manifest (or verify-only) must leave the path absent.
+    let mut out_authority: Option<Rc<OutAuthority>> = None;
     let writing = out.is_some() && !verify_only;
 
     for entry in entries {
@@ -180,7 +189,9 @@ pub fn recover(
             };
             let link_result = place_link(
                 out.expect("writing implies out"),
-                &mut out_root,
+                store,
+                store_root.handle(),
+                &mut out_authority,
                 &components,
                 entry,
             );
@@ -239,20 +250,39 @@ pub fn recover(
         if writing {
             let entry_path = usable_path(entry_path)?;
             // The same containment correction as the link arm, per-entry.
-            if let Err(err) = validate_rel_path(entry_path) {
-                bad.push(BadEntry {
-                    path: entry_path.to_string(),
-                    error: err.to_string(),
-                });
-                continue;
-            }
+            let components = match validate_rel_path(entry_path) {
+                Ok(components) => components,
+                Err(err) => {
+                    bad.push(BadEntry {
+                        path: entry_path.to_string(),
+                        error: err.to_string(),
+                    });
+                    continue;
+                }
+            };
             let out = out.expect("writing implies out");
-            let root = ensure_out_root(out, &mut out_root)?;
+            let authority =
+                ensure_out_authority(out, store, store_root.handle(), &mut out_authority)?;
+            // CL-19: an entry that resolves INTO the source store's subtree
+            // under `out` is refused and counted, never written.
+            if let Some(prefix) = &authority.store_prefix {
+                if components.len() >= prefix.len() && components[..prefix.len()] == prefix[..] {
+                    bad.push(BadEntry {
+                        path: entry_path.to_string(),
+                        error: format!(
+                            "recover/out-intersects-store: entry path {entry_path:?} resolves inside the source store subtree under --out"
+                        ),
+                    });
+                    continue;
+                }
+            }
             // `durable_write` mirrors the engine's own restore content write
             // (atomic staging, `CONTENT_WRITE_FSYNC = false`) and creates the
             // parent chain like the script's `mkdir -p`. A write failure
             // propagates uncaught in the JS; same here (exit 1, no receipt).
-            root.durable_write(entry_path, &content, PublishOptions::ATOMIC_ONLY)
+            authority
+                .root
+                .durable_write(entry_path, &content, PublishOptions::ATOMIC_ONLY)
                 .map_err(|err| RecoverError::new(err.to_string()))?;
             // `entry.mode !== undefined && process.platform !== "win32"`.
             // MODE_MASK (0o7777) is applied inside checkpoint-fs — a
@@ -268,9 +298,25 @@ pub fn recover(
                             "recover/bad-manifest: an entry mode is not a non-negative integer",
                         )
                     })?;
+                // CL-17 (contract-compatible safety correction): setuid and
+                // setgid bits are STRIPPED by default — a recovered tree must
+                // not hand the operator privileged executables from a store
+                // they did not mint. Sticky (0o1000) stays. The separately
+                // armed `--allow-privileged-modes` restores exactly, and the
+                // receipt records both the strip count and the armed flag.
+                let applied = if allow_privileged_modes {
+                    mode
+                } else {
+                    if mode & 0o6000 != 0 {
+                        privileged_modes_stripped += 1;
+                    }
+                    mode & !0o6000
+                };
                 // A chmod failure propagates uncaught in the JS (the
                 // mutation battery's M1 kill path is exactly ENOENT chmod).
-                root.chmod(entry_path, mode)
+                authority
+                    .root
+                    .chmod(entry_path, applied)
                     .map_err(|err| RecoverError::new(err.to_string()))?;
             }
         }
@@ -292,6 +338,8 @@ pub fn recover(
         links,
         bytes,
         bad,
+        privileged_modes_stripped,
+        privileged_modes_allowed: allow_privileged_modes,
         out: if writing {
             out.map(|out| out.display().to_string())
         } else {
@@ -317,19 +365,178 @@ fn usable_path(entry_path: Option<&str>) -> Result<&str, RecoverError> {
         .ok_or_else(|| RecoverError::new("recover/bad-manifest: an entry path is not a string"))
 }
 
-/// Lazily create and open the `--out` root (see the lazy-open note at the
-/// loop). `create_dir_all` mirrors the script's `mkdir(dirname, recursive)`;
-/// its failure carries the Node fs message spelling.
-fn ensure_out_root<'a>(
+/// The `--out` authority (CL-18, contract-compatible safety correction):
+/// the rooted output handle, bound to the FINAL component of `out` by
+/// no-follow open so the authority pins the witnessed inode — replacing the
+/// out NAME after acquisition cannot redirect a single write, and a symlink
+/// AT the final component fails typed instead of being followed (the
+/// demanded behavior change over `create_dir_all` + a following open).
+/// `store_prefix` is the store's subtree path under `out`, present only when
+/// the store sits beneath `out` AND the walk re-confirmed it by handle
+/// identity (CL-19).
+struct OutAuthority {
+    root: StdRootedDir,
+    store_prefix: Option<Vec<String>>,
+}
+
+/// Lazily acquire the `--out` authority (see the lazy-acquire note at the
+/// loop). This is the ONE acquisition helper — both the file arm and the
+/// link arm go through it.
+fn ensure_out_authority<'a>(
     out: &Path,
-    slot: &'a mut Option<Rc<StdRootedDir>>,
-) -> Result<&'a StdRootedDir, RecoverError> {
+    store: &Path,
+    store_root: &StdRootedDir,
+    slot: &'a mut Option<Rc<OutAuthority>>,
+) -> Result<&'a OutAuthority, RecoverError> {
     if slot.is_none() {
-        std::fs::create_dir_all(out).map_err(|err| node_fs_error("mkdir", &err, out))?;
-        let root = StdRootedDir::open(out).map_err(|err| RecoverError::new(err.to_string()))?;
-        *slot = Some(Rc::new(root));
+        *slot = Some(Rc::new(acquire_out_authority(out, store, store_root)?));
     }
-    Ok(slot.as_ref().expect("just opened").as_ref())
+    Ok(slot.as_ref().expect("just acquired").as_ref())
+}
+
+/// Acquire the output authority (the salvage `ReconstructAuthority::acquire`
+/// pattern, minus the emptiness witness — recovery writes into existing
+/// directories):
+///
+/// 1. Walk UP from `out`'s parent chain to the deepest existing ancestor;
+///    that open is the one ambient acquisition (FS-THREAT-MODEL §4). The
+///    probes on the way up are observations only.
+/// 2. Descend component-by-component: each EXISTING component is bound by
+///    `open_child_root` (no-follow, identity-witnessed); each MISSING one is
+///    created handle-relative (`ensure_dir_all` — the script's `mkdir -p`
+///    parity, intermediates included) and then bound. A symlink at ANY
+///    component on the way down — the final one included — fails typed.
+/// 3. The relationship to the source store is revalidated by HANDLE
+///    IDENTITY (dev+inode), not path strings: binding the store's own inode
+///    means `out` IS the store (final component) or is BENEATH it (more
+///    components to go) — both are typed refusals raised BEFORE anything is
+///    created or written (recover/out-is-store, recover/out-inside-store).
+/// 4. The normal case — the store BENEATH `out` (recovering into the
+///    project root above `.checkpoints`) — is NOT refused; the store's
+///    relative prefix is confirmed by re-walking it from the out handle and
+///    comparing identities, and carried for per-entry intersection refusals.
+fn acquire_out_authority(
+    out: &Path,
+    store: &Path,
+    store_root: &StdRootedDir,
+) -> Result<OutAuthority, RecoverError> {
+    let display = out.display().to_string();
+    let name = out
+        .file_name()
+        .ok_or_else(|| {
+            RecoverError::new(format!(
+                "recover/out-unnamed: output directory {display} has no final component"
+            ))
+        })?
+        .to_string_lossy()
+        .into_owned();
+    let parent = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    // The parent's missing tail: walk up until a directory exists.
+    let mut missing: Vec<String> = Vec::new();
+    let mut anchor = parent.to_path_buf();
+    while !anchor.is_dir() {
+        let comp = anchor.file_name().and_then(|c| {
+            anchor
+                .parent()
+                .map(|p| (c.to_string_lossy().into_owned(), p))
+        });
+        let Some((comp, next)) = comp else {
+            return Err(RecoverError::new(format!(
+                "recover/out-unreachable: no existing ancestor for output directory {display}"
+            )));
+        };
+        missing.push(comp);
+        anchor = next.to_path_buf();
+    }
+    missing.reverse();
+
+    let store_id = store_root.identity();
+    let mut cur = StdRootedDir::open(&anchor).map_err(|err| RecoverError::new(err.to_string()))?;
+    let mut components = missing;
+    components.push(name);
+    let last_index = components.len() - 1;
+    for (index, comp) in components.iter().enumerate() {
+        if cur.identity() == store_id {
+            // We are AT the store's inode with components still to descend
+            // or create — refuse before touching anything beneath it.
+            return Err(out_inside_store(&display));
+        }
+        match cur.open_child_root(comp) {
+            Ok(child) => {
+                if child.identity() == store_id {
+                    return Err(if index == last_index {
+                        out_is_store(&display)
+                    } else {
+                        out_inside_store(&display)
+                    });
+                }
+                cur = child;
+            }
+            Err(err) if err.kind == ErrorKind::Io && err.code == "ENOENT" => {
+                // Missing intermediate or final: create handle-relative
+                // (mkdir -p parity), then bind by handle — a symlink
+                // swapped in between fails no-follow, typed.
+                cur.ensure_dir_all(comp)
+                    .map_err(|err| RecoverError::new(err.to_string()))?;
+                cur = cur
+                    .open_child_root(comp)
+                    .map_err(|err| RecoverError::new(err.to_string()))?;
+            }
+            // A symlink (or non-directory) at a component — the final one
+            // included — is a typed refusal, never followed (CL-18).
+            Err(err) => return Err(RecoverError::new(err.to_string())),
+        }
+    }
+    let store_prefix = confirm_store_prefix(out, store, &cur, store_root);
+    Ok(OutAuthority {
+        root: cur,
+        store_prefix,
+    })
+}
+
+fn out_is_store(display: &str) -> RecoverError {
+    RecoverError::new(format!(
+        "recover/out-is-store: the output directory {display} IS the source store"
+    ))
+}
+
+fn out_inside_store(display: &str) -> RecoverError {
+    RecoverError::new(format!(
+        "recover/out-inside-store: the output directory {display} is inside the source store"
+    ))
+}
+
+/// The store's subtree prefix under `out`, when there is one: the
+/// string-level prefix is only a CANDIDATE — it is confirmed by re-walking
+/// the components from the out handle (`open_child_root`, no-follow) and
+/// comparing the bound handle's identity against the store root's. A walk
+/// that cannot complete (absent component, symlinked component) means the
+/// string path is not the real store location: no prefix, and any write
+/// toward it still fails no-follow on its own walk.
+fn confirm_store_prefix(
+    out: &Path,
+    store: &Path,
+    out_root: &StdRootedDir,
+    store_root: &StdRootedDir,
+) -> Option<Vec<String>> {
+    let rel = store.strip_prefix(out).ok()?;
+    let components: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let mut cur = None;
+    for comp in &components {
+        let base = match &cur {
+            Some(dir) => dir,
+            None => out_root,
+        };
+        cur = Some(base.open_child_root(comp).ok()?);
+    }
+    let bound = cur?;
+    (bound.identity() == store_root.identity()).then_some(components)
 }
 
 /// Place one symlink under the output root, inside the per-entry counted
@@ -345,7 +552,9 @@ fn ensure_out_root<'a>(
 /// produce (this is the harness's obstruction scenario).
 fn place_link(
     out: &Path,
-    out_root: &mut Option<Rc<StdRootedDir>>,
+    store: &Path,
+    store_root: &StdRootedDir,
+    out_authority: &mut Option<Rc<OutAuthority>>,
     components: &[String],
     entry: &checkpoint_format::JsonObject,
 ) -> Result<(), String> {
@@ -364,12 +573,18 @@ fn place_link(
     // The counted region yields `error.code ?? error.message`: errno
     // spellings for OS failures, full text for typed refusals.
     let counted: Result<(), String> = (|| {
-        if out_root.is_none() {
-            std::fs::create_dir_all(out).map_err(|err| checkpoint_format::os_code(&err))?;
-            let root = StdRootedDir::open(out).map_err(|err| code_or_message(&err))?;
-            *out_root = Some(Rc::new(root));
+        let authority = ensure_out_authority(out, store, store_root, out_authority)
+            .map_err(|err| err.message)?;
+        // CL-19: the same store-subtree protection as the file arm,
+        // counted per-entry like every other counted failure here.
+        if let Some(prefix) = &authority.store_prefix {
+            if components.len() >= prefix.len() && components[..prefix.len()] == prefix[..] {
+                return Err(format!(
+                    "recover/out-intersects-store: entry path {rel:?} resolves inside the source store subtree under --out"
+                ));
+            }
         }
-        let root = out_root.as_ref().expect("just opened").as_ref();
+        let root = &authority.root;
         if components.len() > 1 {
             root.ensure_dir_all(&components[..components.len() - 1].join("/"))
                 .map_err(|err| code_or_message(&err))?;

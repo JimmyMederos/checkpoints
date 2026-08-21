@@ -1,7 +1,10 @@
 //! The recovery receipt — byte-exact `JSON.stringify(receipt, null, 1)`
 //! from `recover.mjs:176-193`: ONE-space indent, fixed key order
 //! (`checkpoint, id, captured_at, entries, files, links, bytes, corrupt,
-//! bad, out`), `bad` sliced to 10 while `corrupt` counts all.
+//! bad, out`), `bad` sliced to 10 while `corrupt` counts all. The CL-17
+//! privileged-mode members (`privileged_modes_allowed`,
+//! `privileged_modes_stripped`) render between `bad` and `out` ONLY when
+//! they have something to say — an honest run's key set is untouched.
 //!
 //! `checkpoint-format`'s `stringify_json` is the campaign's one COMPACT
 //! `JSON.stringify` serializer (no indent support); this module is the
@@ -23,6 +26,13 @@ pub struct BadEntry {
 /// does not carry the key at all: `JSON.stringify` DROPS an `undefined`
 /// object member, so the key is omitted then (JSON `null`, by contrast,
 /// renders as `null` — a different byte stream, kept distinct here).
+///
+/// The CL-17 privileged-mode members are CONDITIONAL (like `captured_at`):
+/// `privileged_modes_allowed` renders only when the operator armed
+/// `--allow-privileged-modes`, and `privileged_modes_stripped` renders when
+/// entries were stripped (always, when armed). On an honest manifest with
+/// no privileged bits and no flag, neither key exists and the receipt is
+/// byte-identical to the script's fixed key order.
 #[derive(Debug, Clone)]
 pub struct Receipt {
     pub checkpoint: String,
@@ -33,6 +43,13 @@ pub struct Receipt {
     pub links: u64,
     pub bytes: u64,
     pub bad: Vec<BadEntry>,
+    /// Entries whose manifest mode carried setuid/setgid bits that recovery
+    /// stripped (CL-17). Zero when none — the key renders only when this is
+    /// nonzero or the override is armed.
+    pub privileged_modes_stripped: u64,
+    /// The operator armed `--allow-privileged-modes` (CL-17): privileged
+    /// bits were applied verbatim. Rendered prominently when armed.
+    pub privileged_modes_allowed: bool,
     /// The resolved `--out` path when writing happened (`out && !verifyOnly
     /// ? out : null`).
     pub out: Option<String>,
@@ -130,6 +147,30 @@ pub fn render_receipt(receipt: &Receipt) -> String {
             &mut first,
         );
         member("bad", render_bad(&receipt.bad), &mut out, &mut first);
+        // CL-17 members sit between `bad` and `out`, and only when they
+        // have something to say (see the struct doc) — an honest run's
+        // receipt keeps the script's exact key set.
+        if receipt.privileged_modes_allowed {
+            member(
+                "privileged_modes_allowed",
+                "true".to_string(),
+                &mut out,
+                &mut first,
+            );
+            member(
+                "privileged_modes_stripped",
+                receipt.privileged_modes_stripped.to_string(),
+                &mut out,
+                &mut first,
+            );
+        } else if receipt.privileged_modes_stripped > 0 {
+            member(
+                "privileged_modes_stripped",
+                receipt.privileged_modes_stripped.to_string(),
+                &mut out,
+                &mut first,
+            );
+        }
         member(
             "out",
             receipt
@@ -185,6 +226,8 @@ mod tests {
             links: 0,
             bytes: 42,
             bad: Vec::new(),
+            privileged_modes_stripped: 0,
+            privileged_modes_allowed: false,
             out: Some("/tmp/rebuilt".to_string()),
         }
     }
@@ -219,6 +262,28 @@ mod tests {
         // Exact nested shape of one bad entry.
         assert!(rendered.contains("[\n  {\n   \"path\": \"f0\",\n   \"error\": \"e0\"\n  },"));
         assert!(rendered.contains("}\n ]"));
+    }
+
+    #[test]
+    fn privileged_mode_members_render_only_when_they_have_something_to_say() {
+        // Default + nothing stripped: the script's exact key set (asserted
+        // byte-exactly by the order test above).
+        let mut receipt = sample();
+        receipt.privileged_modes_stripped = 2;
+        let rendered = render_receipt(&receipt);
+        assert!(rendered.contains("\n \"privileged_modes_stripped\": 2,\n"));
+        assert!(!rendered.contains("privileged_modes_allowed"));
+        // The CL-17 members sit between bad and out.
+        let bad_at = rendered.find("\n \"bad\":").unwrap();
+        let stripped_at = rendered.find("privileged_modes_stripped").unwrap();
+        let out_at = rendered.find("\n \"out\":").unwrap();
+        assert!(bad_at < stripped_at && stripped_at < out_at);
+
+        let mut receipt = sample();
+        receipt.privileged_modes_allowed = true;
+        let rendered = render_receipt(&receipt);
+        assert!(rendered.contains("\n \"privileged_modes_allowed\": true,\n"));
+        assert!(rendered.contains("\n \"privileged_modes_stripped\": 0,\n"));
     }
 
     #[test]
