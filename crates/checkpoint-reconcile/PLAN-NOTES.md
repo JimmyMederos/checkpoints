@@ -177,7 +177,34 @@ Classifications used below:
 - **Stop-on-first-failure.** The first failing effect is `Failed` and every
   later effect is `NotAttempted`, mirroring the prove rehearsal's stop at
   the first refused write (`prove/restore-refused`,
-  `src/prove-verb.mjs:226-241`).
+  `src/prove-verb.mjs:226-241`). A link that cannot be created stops the
+  run, as `restore/link-unwritable` stops the JS restore
+  (`src/files-restore.mjs:1103-1110`).
+- **Links execute** through `RootedDir::create_symlink` (checkpoint-fs,
+  commit ac2b5ef1): target stored verbatim, never resolved (A5); an
+  existing entry unlinked as-the-thing-it-is and replaced, reported as
+  `SymlinkOutcome::Replaced { replaced }` (`files-restore.mjs:1102-1104`,
+  unlink law at `:1041-1043`); a directory at the link path is a typed
+  refusal, never a recursive removal.
+- **Modes execute** through `RootedDir::chmod` (no-follow end to end,
+  masked with `MODE_MASK` inside the fs layer): after a fresh write when
+  the manifest claims a mode and the platform observes modes
+  (`files-restore.mjs:1145-1146`), and for plan `Chmod` effects (`:1130`).
+  Outcomes record what actually happened (`Written::mode_applied`,
+  `Chmodded { mode }`, `ChmodSkipped { reason }`), never what was
+  requested. Under `MaterializeOptions::mode_observable = false` fresh-write
+  chmods are skipped entirely, the JS `MODE_OBSERVABLE` gate.
+- **Execution pass order.** The JS executor runs one write pass in manifest
+  order because `resolveForWrite` mkdirs parents recursively
+  (`files-restore.mjs:229`). checkpoint-fs `create_symlink` does NOT
+  auto-create parents (silently growing a chain a plan never named would
+  widen the effect), so the materializer executes in three passes, each in
+  plan order: (1) file writes and deletes — a write auto-creates its parent
+  chain inside `durable_write`, the JS parity point; (2) links — every
+  parent a plan can create now exists; (3) chmods — every file a plan can
+  write now exists. A link whose parent NO effect creates fails typed
+  (`ENOENT`); a chmod of an absent path is `ChmodSkipped` (C8). The report
+  keeps one outcome per effect in PLAN order regardless.
 - **Authority is minted, never assumed.** `ScratchMaterializeAuthority` has
   a private constructor; acquisition witnesses emptiness
   (`prove/target-not-empty`, `src/prove-verb.mjs:226`; absent target is
@@ -192,20 +219,22 @@ Classifications used below:
 
 ### Gate-1 gaps (dependency requests to the conductor)
 
-- **D-1. No symlink creation primitive.** checkpoint-fs `DirHandle` has no
-  `create_symlink`. Link effects (`CreateLink`, `RewriteLink`) are reported
-  `EntryOutcome::Unsupported` and do not stop the run. **Request:** a
-  no-follow `create_symlink` (and unlink-for-replace) on the fs backend —
-  Gate 4 live restore needs it; prove rehearsals need it to verify links.
-- **D-2. No chmod primitive.** Chmod effects are reported `Unsupported`
-  likewise. **Request:** a chmod on the fs backend; Gate 4 needs it for
-  live restore (`src/files-restore.mjs:511`).
+- **D-1. RESOLVED (commit ac2b5ef1).** checkpoint-fs grew
+  `RootedDir::create_symlink(rel, target) -> SymlinkOutcome`; link effects
+  now execute and report `EntryOutcome::Linked`.
+- **D-2. RESOLVED (commit ac2b5ef1).** checkpoint-fs grew
+  `RootedDir::chmod(rel, mode) -> Option<()>` (no-follow, masked
+  internally); chmod effects now execute and report
+  `EntryOutcome::Chmodded` / `ChmodSkipped`.
 - **D-3. No public delete primitive.** A `Delete` effect against an absent
   scratch entry answers `AlreadyAbsent` (the normal scratch case); against
   a *present* entry it refuses `reconcile/scratch-delete-unsupported` — the
   materializer never deletes. Live-restore deletion is a Gate-4 concern
   with its own ceremony (`src/files-restore.mjs` unusual-delete set); no
   request from this lane.
+- `EntryOutcome::Unsupported` is retained but produced by NO current
+  effect; it exists for future effect kinds and for platforms where an
+  effect genuinely cannot run.
 
 ### Explicitly out of scope here
 

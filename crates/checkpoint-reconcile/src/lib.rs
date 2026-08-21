@@ -37,9 +37,12 @@
 //!   (restore semantics needs the plan to say it); the scratch
 //!   materializer has no delete primitive and refuses a plan whose delete
 //!   effect has a present target.
-//! - No symlink creation and no chmod: `checkpoint-fs` exposes neither
-//!   primitive in Gate 1. Link and chmod effects are reported as
-//!   [`materialize::EntryOutcome::Unsupported`]; see PLAN-NOTES.md.
+//! - Symlink creation and chmod DO execute in the scratch (through
+//!   `checkpoint-fs` `create_symlink`/`chmod`, landed in commit ac2b5ef1),
+//!   reported as [`materialize::EntryOutcome::Linked`] /
+//!   `Chmodded` / `ChmodSkipped` — Gate-1 exit-audit correction 4
+//!   (rust-campaign/GATE1.md): prove must rehearse the same effects real
+//!   FILES recovery performs.
 //! - No ignore-file parsing (`parseIgnore` is capture-side, Gate 2), no
 //!   restore-intent records (Gate 4 live restore), no rescue (Gate 4).
 #![forbid(unsafe_code)]
@@ -51,6 +54,7 @@ pub mod plan;
 pub mod policy;
 mod text;
 
+pub use checkpoint_fs::SymlinkOutcome;
 pub use manifest::{
     ManifestEntry, ObservedEntry, SpecialEntry, SpecialKind, TreeManifest, TreeObservation,
     MODE_MASK,

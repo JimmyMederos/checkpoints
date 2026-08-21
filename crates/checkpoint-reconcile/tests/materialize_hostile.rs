@@ -221,6 +221,7 @@ fn an_oversize_blob_is_refused_against_the_cap() {
         &blobs,
         MaterializeOptions {
             max_blob_bytes: 1024,
+            ..MaterializeOptions::default()
         },
     )
     .unwrap();
@@ -263,8 +264,8 @@ fn a_missing_or_malformed_hash_claim_fails_with_cas_bad_hash() {
 }
 
 #[test]
-fn links_and_chmods_are_unsupported_but_do_not_stop_the_files() {
-    let temp = TempDir::new("unsupported");
+fn links_and_chmods_execute_and_do_not_stop_the_files() {
+    let temp = TempDir::new("executed");
     let mut blobs = MapBlobs::new();
     let hash = blobs.put(b"content");
     let auth = authority(&temp);
@@ -275,24 +276,341 @@ fn links_and_chmods_are_unsupported_but_do_not_stop_the_files() {
             target: "a-file.txt".to_string(),
         },
         Effect::Chmod {
-            path: "c-chmod.sh".to_string(),
+            path: "a-file.txt".to_string(),
             mode: 0o755,
         },
     ]);
     let report = scratch_materialize(&plan, &auth, &blobs).unwrap();
-    // Unsupported effects are reported, not attempted, and do not block
-    // completion of the effects checkpoint-fs CAN honour.
     assert!(report.completed);
     assert!(matches!(report.outcomes[0], EntryOutcome::Written { .. }));
     match &report.outcomes[1] {
-        EntryOutcome::Unsupported { effect, .. } => assert_eq!(*effect, "link"),
-        other => panic!("expected Unsupported, got {other:?}"),
+        EntryOutcome::Linked {
+            outcome, target, ..
+        } => {
+            assert_eq!(*outcome, checkpoint_reconcile::SymlinkOutcome::Created);
+            assert_eq!(target, "a-file.txt");
+        }
+        other => panic!("expected Linked, got {other:?}"),
+    }
+    assert!(matches!(
+        report.outcomes[2],
+        EntryOutcome::Chmodded { mode: 0o755, .. }
+    ));
+    // The link lands verbatim and reads through to the file's bytes.
+    let scratch = scratch_path(&temp);
+    assert_eq!(
+        std::fs::read_link(scratch.join("b-link")).unwrap(),
+        PathBuf::from("a-file.txt")
+    );
+    assert_eq!(std::fs::read(scratch.join("b-link")).unwrap(), b"content");
+    // The chmod landed observably.
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(scratch.join("a-file.txt"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o755
+    );
+}
+
+#[test]
+fn link_rewrite_over_file_and_over_link_reports_replaced_kind() {
+    let temp = TempDir::new("link-replace");
+    let mut blobs = MapBlobs::new();
+    let hash = blobs.put(b"file-body");
+    let auth = authority(&temp);
+    let plan = empty_plan(vec![
+        // A file lands first, then a link replaces it (JS rm force +
+        // symlink, files-restore.mjs:1102-1104, unlink-as-the-thing-it-is
+        // at :1041-1043).
+        create("x", &hash, 9),
+        Effect::RewriteLink {
+            path: "x".to_string(),
+            target: "/etc/hostname".to_string(),
+            prior_target: String::new(),
+        },
+        // A link over a link: Created first, Replaced{Symlink} second.
+        Effect::CreateLink {
+            path: "y".to_string(),
+            target: "first".to_string(),
+        },
+        Effect::RewriteLink {
+            path: "y".to_string(),
+            target: "second".to_string(),
+            prior_target: "first".to_string(),
+        },
+    ]);
+    let report = scratch_materialize(&plan, &auth, &blobs).unwrap();
+    assert!(report.completed);
+    match &report.outcomes[1] {
+        EntryOutcome::Linked { outcome, .. } => assert_eq!(
+            *outcome,
+            checkpoint_reconcile::SymlinkOutcome::Replaced {
+                replaced: checkpoint_fs::EntryKind::File
+            }
+        ),
+        other => panic!("expected Linked, got {other:?}"),
     }
     match &report.outcomes[2] {
-        EntryOutcome::Unsupported { effect, .. } => assert_eq!(*effect, "chmod"),
-        other => panic!("expected Unsupported, got {other:?}"),
+        EntryOutcome::Linked { outcome, .. } => {
+            assert_eq!(*outcome, checkpoint_reconcile::SymlinkOutcome::Created)
+        }
+        other => panic!("expected Linked, got {other:?}"),
     }
-    assert!(scratch_path(&temp).join("a-file.txt").exists());
+    match &report.outcomes[3] {
+        EntryOutcome::Linked { outcome, .. } => assert_eq!(
+            *outcome,
+            checkpoint_reconcile::SymlinkOutcome::Replaced {
+                replaced: checkpoint_fs::EntryKind::Symlink
+            }
+        ),
+        other => panic!("expected Linked, got {other:?}"),
+    }
+    let scratch = scratch_path(&temp);
+    // Targets stored verbatim, never resolved (A5) — including one pointing
+    // outside the root.
+    assert_eq!(
+        std::fs::read_link(scratch.join("x")).unwrap(),
+        PathBuf::from("/etc/hostname")
+    );
+    assert_eq!(
+        std::fs::read_link(scratch.join("y")).unwrap(),
+        PathBuf::from("second")
+    );
+}
+
+#[test]
+fn link_into_a_parent_no_effect_creates_is_a_typed_refusal() {
+    let temp = TempDir::new("link-missing-parent");
+    let blobs = MapBlobs::new();
+    let auth = authority(&temp);
+    let plan = empty_plan(vec![Effect::CreateLink {
+        path: "no/such/parent/ln".to_string(),
+        target: "x".to_string(),
+    }]);
+    let report = scratch_materialize(&plan, &auth, &blobs).unwrap();
+    match &report.outcomes[0] {
+        EntryOutcome::Failed { error, .. } => {
+            // checkpoint-fs create_symlink does NOT auto-create parents; an
+            // absent parent is the typed io NotFound (ENOENT spelling).
+            assert_eq!(error.code, "ENOENT");
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
+    assert!(!scratch_path(&temp).join("no").exists());
+}
+
+#[test]
+fn link_through_a_symlinked_parent_is_contained_and_typed() {
+    let temp = TempDir::new("link-through-link");
+    let outside = TempDir::new("link-through-sentinel");
+    std::fs::write(outside.0.join("sentinel.txt"), b"do not touch").unwrap();
+    let blobs = MapBlobs::new();
+    let auth = authority(&temp);
+    // The PLAN ITSELF plants the symlinked parent (so the witnessed-empty
+    // re-check passes), then asks for a link beneath it.
+    let plan = empty_plan(vec![
+        Effect::CreateLink {
+            path: "hook".to_string(),
+            target: outside.0.to_str().unwrap().to_string(),
+        },
+        Effect::CreateLink {
+            path: "hook/sentinel.txt".to_string(),
+            target: "payload".to_string(),
+        },
+    ]);
+    let report = scratch_materialize(&plan, &auth, &blobs).unwrap();
+    assert!(!report.completed);
+    assert!(matches!(report.outcomes[0], EntryOutcome::Linked { .. }));
+    match &report.outcomes[1] {
+        EntryOutcome::Failed { error, .. } => {
+            // The parent walk is no-follow: a symlinked parent component is
+            // a typed refusal, never a write THROUGH the link.
+            assert_eq!(error.code, "fs/type-mismatch");
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read(outside.0.join("sentinel.txt")).unwrap(),
+        b"do not touch"
+    );
+}
+
+#[test]
+fn a_directory_at_the_link_path_is_a_typed_refusal_never_a_removal() {
+    let temp = TempDir::new("link-over-dir");
+    let mut blobs = MapBlobs::new();
+    let hash = blobs.put(b"resident");
+    let auth = authority(&temp);
+    let plan = empty_plan(vec![
+        // Creates the directory "dir" as a side effect of the write.
+        create("dir/resident.txt", &hash, 8),
+        Effect::CreateLink {
+            path: "dir".to_string(),
+            target: "elsewhere".to_string(),
+        },
+    ]);
+    let report = scratch_materialize(&plan, &auth, &blobs).unwrap();
+    assert!(!report.completed);
+    assert!(matches!(report.outcomes[0], EntryOutcome::Written { .. }));
+    match &report.outcomes[1] {
+        EntryOutcome::Failed { error, .. } => assert_eq!(error.code, "fs/type-mismatch"),
+        other => panic!("expected Failed, got {other:?}"),
+    }
+    // The directory and its contents survive untouched.
+    assert_eq!(
+        std::fs::read(scratch_path(&temp).join("dir/resident.txt")).unwrap(),
+        b"resident"
+    );
+}
+
+#[test]
+fn chmod_on_a_written_file_applies_the_masked_mode_observably() {
+    let temp = TempDir::new("chmod-file");
+    let mut blobs = MapBlobs::new();
+    let hash = blobs.put(b"mode me");
+    let auth = authority(&temp);
+    let plan = empty_plan(vec![
+        // Fresh write WITHOUT a mode claim: born with the umask's mode.
+        Effect::CreateFile {
+            path: "run.sh".to_string(),
+            hash: Some(hash),
+            size: Some(7),
+            mode: None,
+        },
+        Effect::Chmod {
+            path: "run.sh".to_string(),
+            mode: 0o751,
+        },
+    ]);
+    let report = scratch_materialize(&plan, &auth, &blobs).unwrap();
+    assert!(report.completed);
+    match &report.outcomes[0] {
+        EntryOutcome::Written { mode_applied, .. } => assert_eq!(*mode_applied, None),
+        other => panic!("expected Written, got {other:?}"),
+    }
+    assert!(matches!(
+        report.outcomes[1],
+        EntryOutcome::Chmodded { mode: 0o751, .. }
+    ));
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(scratch_path(&temp).join("run.sh"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o751
+    );
+}
+
+#[test]
+fn a_fresh_write_with_a_mode_claim_is_chmodded_before_the_write_is_done() {
+    // files-restore.mjs:1145-1146 — the write is not finished until the
+    // file is the file that was captured.
+    let temp = TempDir::new("write-mode");
+    let mut blobs = MapBlobs::new();
+    let hash = blobs.put(b"executable");
+    let auth = authority(&temp);
+    let plan = empty_plan(vec![create("tool", &hash, 10)]);
+    let report = scratch_materialize(&plan, &auth, &blobs).unwrap();
+    match &report.outcomes[0] {
+        EntryOutcome::Written { mode_applied, .. } => {
+            assert_eq!(*mode_applied, Some(0o644));
+        }
+        other => panic!("expected Written, got {other:?}"),
+    }
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(scratch_path(&temp).join("tool"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o644
+    );
+}
+
+#[test]
+fn chmod_of_an_absent_path_is_skipped_not_failed() {
+    let temp = TempDir::new("chmod-absent");
+    let blobs = MapBlobs::new();
+    let auth = authority(&temp);
+    let plan = empty_plan(vec![Effect::Chmod {
+        path: "ghost.txt".to_string(),
+        mode: 0o755,
+    }]);
+    let report = scratch_materialize(&plan, &auth, &blobs).unwrap();
+    match &report.outcomes[0] {
+        EntryOutcome::ChmodSkipped { reason, .. } => {
+            assert_eq!(*reason, "absent at materialize time")
+        }
+        other => panic!("expected ChmodSkipped, got {other:?}"),
+    }
+    // The requested mode did not land, so the plan did not complete.
+    assert!(!report.completed);
+}
+
+#[test]
+fn chmod_of_a_symlink_is_a_typed_no_follow_refusal() {
+    let temp = TempDir::new("chmod-link");
+    let blobs = MapBlobs::new();
+    let auth = authority(&temp);
+    let plan = empty_plan(vec![
+        Effect::CreateLink {
+            path: "ln".to_string(),
+            target: "/etc/hostname".to_string(),
+        },
+        Effect::Chmod {
+            path: "ln".to_string(),
+            mode: 0o777,
+        },
+    ]);
+    let report = scratch_materialize(&plan, &auth, &blobs).unwrap();
+    assert!(matches!(report.outcomes[0], EntryOutcome::Linked { .. }));
+    match &report.outcomes[1] {
+        EntryOutcome::Failed { error, .. } => {
+            // No-follow end to end: never chmod THROUGH the link.
+            assert_eq!(error.code, "fs/type-mismatch");
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
+    // The link itself is untouched.
+    assert_eq!(
+        std::fs::read_link(scratch_path(&temp).join("ln")).unwrap(),
+        PathBuf::from("/etc/hostname")
+    );
+}
+
+#[test]
+fn parent_creating_effects_run_before_link_effects_regardless_of_plan_order() {
+    // The planner sorts by path, which can place a link before the file
+    // write that creates its parent directory ("a/ln" < "a/z.txt"). The
+    // materializer's pass order (module docs) is what makes the plan land
+    // anyway: writes first, links second — mirroring the JS executor's
+    // resolveForWrite recursive mkdir (files-restore.mjs:229).
+    let temp = TempDir::new("ordering");
+    let mut blobs = MapBlobs::new();
+    let hash = blobs.put(b"zzz");
+    let auth = authority(&temp);
+    let plan = empty_plan(vec![
+        Effect::CreateLink {
+            path: "a/ln".to_string(),
+            target: "z.txt".to_string(),
+        },
+        create("a/z.txt", &hash, 3),
+    ]);
+    let report = scratch_materialize(&plan, &auth, &blobs).unwrap();
+    assert!(report.completed);
+    // Outcomes stay in PLAN order even though execution ran the write first.
+    assert!(matches!(report.outcomes[0], EntryOutcome::Linked { .. }));
+    assert!(matches!(report.outcomes[1], EntryOutcome::Written { .. }));
+    assert_eq!(
+        std::fs::read(scratch_path(&temp).join("a/ln")).unwrap(),
+        b"zzz"
+    );
 }
 
 #[test]

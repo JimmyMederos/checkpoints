@@ -30,8 +30,10 @@ use checkpoint_format::{CheckpointError, ContentHash, JsonObject, JsonValue};
 
 use crate::policy::validate_selectors;
 
-/// Permission bits only — `MODE_MASK` (`src/files-lane.mjs:357`).
-pub const MODE_MASK: u32 = 0o7777;
+/// Permission bits only — `MODE_MASK` (`src/files-lane.mjs:357`). One
+/// definition, owned by the fs layer (which masks inside `chmod`); the
+/// planner uses the same value when masking a claim into a `Chmod` effect.
+pub const MODE_MASK: u32 = checkpoint_fs::MODE_MASK;
 
 /// One entry of a checkpoint's FILES manifest, typed.
 ///

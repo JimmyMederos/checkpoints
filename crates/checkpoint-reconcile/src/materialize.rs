@@ -2,7 +2,7 @@
 //! scratch directory through checkpoint-fs `RootedDir` containment.
 //!
 //! This is the Gate-1 rehearsal half of the restore executor
-//! (`src/commands/lib/files-restore.mjs` `executeRestoreFiles`): the same
+//! (`src/files-restore.mjs` `executeRestoreFiles`): the same
 //! write discipline (resolve-for-write, rename-over publish, never follow a
 //! link), applied inside a directory the authority minted and witnessed, so a
 //! proof rehearsal can never touch a byte outside the scratch.
@@ -21,27 +21,58 @@
 //!
 //! - Content writes publish rename-over with `PublishOptions::ATOMIC_ONLY`,
 //!   mirroring `CONTENT_WRITE_FSYNC = false`
-//!   (`src/commands/lib/files-restore.mjs:305`): restore content writes are
+//!   (`src/files-restore.mjs:305`): restore content writes are
 //!   atomic but not individually fsync'd.
 //! - A blob whose bytes do not hash back to its content address is never
 //!   written — the materializer fails the entry and stops, mirroring the
 //!   store's never-serve-corrupt law (`cas/corrupt-object`) and the prove
 //!   verb's stop-on-first-failure (`prove/restore-refused`,
-//!   `src/commands/prove-verb.mjs`).
+//!   `src/prove-verb.mjs`).
 //! - Deletes in the plan are answered `AlreadyAbsent` when the entry is
 //!   absent (the common case: the scratch started empty) and refused as
 //!   unsupported otherwise — checkpoint-fs exposes no public delete
 //!   primitive in Gate 1, and a fresh scratch has nothing to delete.
-//! - Links and chmods are reported `Unsupported` and do NOT stop the
-//!   materialization: checkpoint-fs has no `create_symlink` or `chmod`
-//!   primitive yet (see PLAN-NOTES.md — dependency request to the
-//!   conductor).
+//! - Links are created through `RootedDir::create_symlink`: the target is
+//!   stored verbatim and never resolved (A5), an existing file/link/special
+//!   is unlinked AS THE THING IT IS and replaced
+//!   (`files-restore.mjs:1102-1104` `rm force` + `symlink(target, resolved)`;
+//!   unlink-as-the-thing-it-is at `:1041-1043`), and a directory at the link
+//!   path is a typed refusal, never a recursive removal. A link failure
+//!   stops the run, exactly as `restore/link-unwritable` stops the JS
+//!   restore.
+//! - Modes are applied through `RootedDir::chmod` (no-follow end to end,
+//!   masked with `MODE_MASK` inside the fs layer): after a fresh write when
+//!   the manifest claims a mode (`files-restore.mjs:1145-1146` — "a fresh
+//!   file is born with the umask's mode, not the checkpoint's"), and for a
+//!   plan `Chmod` effect (`:1130`). On platforms without POSIX modes
+//!   (`MODE_OBSERVABLE = false`) the JS skips chmod entirely; the
+//!   materializer does the same under `MaterializeOptions::mode_observable`
+//!   and the outcomes say what actually happened, never what was requested.
+//!
+//! # Execution order
+//!
+//! The JS executor runs one write pass in manifest order and gets away with
+//! it because `resolveForWrite` mkdirs parents recursively
+//! (`files-restore.mjs:229`). checkpoint-fs `create_symlink` deliberately
+//! does NOT auto-create parents — silently growing a chain a plan never
+//! named would widen the effect — so this materializer executes in three
+//! passes, each in plan order:
+//!
+//! 1. file writes and deletes (a write auto-creates its parent chain inside
+//!    `durable_write`, exactly as JS `resolveForWrite` does);
+//! 2. link effects — every parent a plan can create now exists;
+//! 3. chmod effects — every file a plan can write now exists.
+//!
+//! A link whose parent NO effect creates fails typed (`ENOENT`) rather than
+//! conjuring directories; a chmod of an absent path is `ChmodSkipped`
+//! (C8), not a failure. Stop-on-first-failure holds across the whole
+//! sequence; the report keeps one outcome per effect, in PLAN order.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use checkpoint_format::{error, sha256_hex, CheckpointError, ContentHash, JsonObject, JsonValue};
 use checkpoint_fs::backend::DirHandle;
-use checkpoint_fs::{HandleIdentity, PublishOptions, RootedDir};
+use checkpoint_fs::{HandleIdentity, PublishOptions, RootedDir, SymlinkOutcome, MODE_MASK};
 
 use crate::plan::{Effect, ReconcilePlan};
 
@@ -69,12 +100,20 @@ impl BlobSource for &checkpoint_cas::BlobReader {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MaterializeOptions {
     pub max_blob_bytes: u64,
+    /// Whether this platform observes POSIX modes (`MODE_OBSERVABLE`,
+    /// `src/files-lane.mjs:366`). When false, fresh-write chmods are skipped
+    /// entirely — the JS executor's `if (Number.isInteger(entry.mode) &&
+    /// MODE_OBSERVABLE)` gate (`files-restore.mjs:1145`) — and
+    /// `Written::mode_applied` stays `None`, so the report says what
+    /// actually happened. Defaults to `!cfg!(windows)`.
+    pub mode_observable: bool,
 }
 
 impl Default for MaterializeOptions {
     fn default() -> Self {
         Self {
             max_blob_bytes: DEFAULT_MAX_BLOB_BYTES,
+            mode_observable: !cfg!(windows),
         }
     }
 }
@@ -97,7 +136,7 @@ impl<D: DirHandle> ScratchMaterializeAuthority<D> {
     ///
     /// The directory must exist and enumerate empty; a non-empty scratch is
     /// refused `reconcile/scratch-not-empty` (mirroring
-    /// `prove/target-not-empty`, `src/commands/prove-verb.mjs:226`).
+    /// `prove/target-not-empty`, `src/prove-verb.mjs:226`).
     pub fn from_directory(parent: RootedDir<D>, name: &str) -> Result<Self, CheckpointError> {
         checkpoint_fs::validate_rel_path(name)?;
         let identity = parent.identity();
@@ -196,19 +235,42 @@ fn scratch_not_empty(name: &str, entries: &[checkpoint_fs::DirEntryInfo]) -> Che
 /// Outcome of one planned effect under materialization.
 #[derive(Debug)]
 pub enum EntryOutcome {
-    /// Bytes were written and published rename-over.
+    /// Bytes were written and published rename-over. `mode_applied` records
+    /// the mode actually chmod'd onto the fresh file (`Some`, masked) or
+    /// that no chmod ran (`None` — no claim, or modes unobservable on this
+    /// platform). The report says what happened, not what was requested.
     Written {
         path: String,
         bytes: u64,
         sha256: String,
         expected_size: Option<u64>,
         expected_mode: Option<u32>,
+        mode_applied: Option<u32>,
     },
     /// A planned delete found nothing to delete (expected in a fresh
     /// scratch).
     AlreadyAbsent { path: String },
-    /// The effect needs a primitive checkpoint-fs does not expose in Gate 1
-    /// (link creation, chmod). Does not stop the materialization.
+    /// A link effect executed: `outcome` is the fs layer's own account —
+    /// `Created`, or `Replaced { replaced }` naming the kind that was
+    /// unlinked as-the-thing-it-was. `target` is stored verbatim (A5: never
+    /// resolved, may point anywhere).
+    Linked {
+        path: String,
+        target: String,
+        outcome: SymlinkOutcome,
+    },
+    /// A chmod effect applied. `mode` is the masked mode actually set.
+    Chmodded { path: String, mode: u32 },
+    /// A chmod effect whose target was absent at materialize time (C8) —
+    /// reported, not failed: the JS `lstat`-then-`chmod` sequence answers
+    /// absence the same way in the scratch case.
+    ChmodSkipped { path: String, reason: &'static str },
+    /// The effect needs a primitive checkpoint-fs does not expose.
+    /// **Currently produced by no effect in the vocabulary**: links and
+    /// chmods execute since the fs layer grew `create_symlink`/`chmod`
+    /// (commit ac2b5ef1), and a delete against a present entry is a
+    /// `Failed` refusal, not an `Unsupported`. Retained for future effect
+    /// kinds and for platforms where an effect genuinely cannot run.
     Unsupported {
         path: String,
         effect: &'static str,
@@ -229,6 +291,9 @@ impl EntryOutcome {
         match self {
             Self::Written { path, .. }
             | Self::AlreadyAbsent { path }
+            | Self::Linked { path, .. }
+            | Self::Chmodded { path, .. }
+            | Self::ChmodSkipped { path, .. }
             | Self::Unsupported { path, .. }
             | Self::Failed { path, .. }
             | Self::NotAttempted { path } => path,
@@ -236,16 +301,17 @@ impl EntryOutcome {
     }
 }
 
-/// The materialization report: one outcome per planned effect, in plan order.
+/// The materialization report: one outcome per planned effect, in plan
+/// order (execution order is the three passes documented at module level).
 #[derive(Debug)]
 pub struct MaterializeReport {
     /// Scratch directory name (relative to the authority's parent root).
     pub scratch: String,
     pub outcomes: Vec<EntryOutcome>,
-    /// True when every effect completed (`Written` or `AlreadyAbsent`).
-    /// `Unsupported` effects do not block completion — they are reported, not
-    /// attempted, matching the prove rehearsal's treatment of unenforceable
-    /// modes.
+    /// True when every effect reached its intended terminal state:
+    /// `Written`, `AlreadyAbsent`, `Linked`, or `Chmodded`. `ChmodSkipped`
+    /// does NOT count — the requested mode is not on the tree, and the
+    /// honest answer to "did the plan land" is no.
     pub completed: bool,
 }
 
@@ -296,17 +362,33 @@ pub fn scratch_materialize_with_options<D: DirHandle>(
         Some(_) => {}
     }
 
-    let mut outcomes: Vec<EntryOutcome> = Vec::with_capacity(plan.effects.len());
+    let mut outcomes: Vec<Option<EntryOutcome>> = (0..plan.effects.len()).map(|_| None).collect();
     let mut stopped = false;
 
-    for effect in &plan.effects {
+    // Execution order (module docs): file writes and deletes first (a write
+    // auto-creates its parent chain inside durable_write, mirroring JS
+    // resolveForWrite's recursive mkdir, files-restore.mjs:229), then links
+    // (their parents now exist if any effect creates them), then chmods
+    // (their files now exist). checkpoint-fs create_symlink does NOT
+    // auto-create parents, so a single plan-order pass could strand a link
+    // whose parent only a later-sorting file effect creates.
+    let pass_rank = |effect: &Effect| match effect {
+        Effect::CreateFile { .. } | Effect::WriteFile { .. } | Effect::Delete { .. } => 0,
+        Effect::CreateLink { .. } | Effect::RewriteLink { .. } => 1,
+        Effect::Chmod { .. } => 2,
+    };
+    let mut execution_order: Vec<usize> = (0..plan.effects.len()).collect();
+    execution_order.sort_by_key(|&i| pass_rank(&plan.effects[i]));
+
+    for index in execution_order {
         if stopped {
-            outcomes.push(EntryOutcome::NotAttempted {
-                path: effect.path().to_string(),
+            outcomes[index] = Some(EntryOutcome::NotAttempted {
+                path: plan.effects[index].path().to_string(),
             });
             continue;
         }
 
+        let effect = &plan.effects[index];
         let outcome = match effect {
             Effect::Delete { path, .. } => {
                 match authority.parent.metadata(&join(&authority.name, path))? {
@@ -325,16 +407,51 @@ pub fn scratch_materialize_with_options<D: DirHandle>(
                     }
                 }
             }
-            Effect::Chmod { path, .. } => EntryOutcome::Unsupported {
-                path: path.clone(),
-                effect: "chmod",
-                reason: "checkpoint-fs has no chmod primitive in Gate 1",
-            },
-            Effect::CreateLink { path, .. } | Effect::RewriteLink { path, .. } => {
-                EntryOutcome::Unsupported {
-                    path: path.clone(),
-                    effect: "link",
-                    reason: "checkpoint-fs has no create_symlink primitive in Gate 1",
+            Effect::Chmod { path, mode } => {
+                // No-follow end to end; the fs layer masks with MODE_MASK
+                // (files-restore.mjs:1130 chmod(resolved, entry.mode &
+                // MODE_MASK)). Ok(None) = absent (C8) — skipped, not failed.
+                match authority.parent.chmod(&join(&authority.name, path), *mode) {
+                    Ok(Some(())) => EntryOutcome::Chmodded {
+                        path: path.clone(),
+                        mode: mode & MODE_MASK,
+                    },
+                    Ok(None) => EntryOutcome::ChmodSkipped {
+                        path: path.clone(),
+                        reason: "absent at materialize time",
+                    },
+                    Err(error) => {
+                        stopped = true;
+                        EntryOutcome::Failed {
+                            path: path.clone(),
+                            error,
+                        }
+                    }
+                }
+            }
+            Effect::CreateLink { path, target } | Effect::RewriteLink { path, target, .. } => {
+                // rm force + symlink(target, resolved), one typed call
+                // (files-restore.mjs:1102-1104): the fs layer unlinks an
+                // existing file/link/special AS THE THING IT IS
+                // (:1041-1043), refuses a directory typed, stores the target
+                // verbatim, and never creates parents. A failure stops the
+                // run, as restore/link-unwritable stops the JS restore.
+                match authority
+                    .parent
+                    .create_symlink(&join(&authority.name, path), target)
+                {
+                    Ok(outcome) => EntryOutcome::Linked {
+                        path: path.clone(),
+                        target: target.clone(),
+                        outcome,
+                    },
+                    Err(error) => {
+                        stopped = true;
+                        EntryOutcome::Failed {
+                            path: path.clone(),
+                            error,
+                        }
+                    }
                 }
             }
             Effect::CreateFile {
@@ -366,15 +483,17 @@ pub fn scratch_materialize_with_options<D: DirHandle>(
                 }
             },
         };
-        outcomes.push(outcome);
+        outcomes[index] = Some(outcome);
     }
 
+    let outcomes: Vec<EntryOutcome> = outcomes.into_iter().flatten().collect();
     let completed = outcomes.iter().all(|o| {
         matches!(
             o,
             EntryOutcome::Written { .. }
                 | EntryOutcome::AlreadyAbsent { .. }
-                | EntryOutcome::Unsupported { .. }
+                | EntryOutcome::Linked { .. }
+                | EntryOutcome::Chmodded { .. }
         )
     });
     Ok(MaterializeReport {
@@ -448,11 +567,33 @@ fn write_file<D: DirHandle>(
     root.durable_write(&rel, &bytes, PublishOptions::ATOMIC_ONLY)
         .map_err(fail)?;
 
+    // A FRESH FILE IS BORN WITH THE UMASK'S MODE, NOT THE CHECKPOINT'S
+    // (files-restore.mjs:1142-1146): when the manifest claims a mode and
+    // this platform observes modes, the write is not finished until the
+    // file carries the claim. Skipped entirely where modes are
+    // unobservable, exactly as the JS `MODE_OBSERVABLE` gate.
+    let mut mode_applied = None;
+    if let (Some(mode), true) = (mode, options.mode_observable) {
+        match root.chmod(&rel, mode).map_err(fail)? {
+            Some(()) => mode_applied = Some(mode & MODE_MASK),
+            // The file vanished between write and chmod (A3): the write
+            // cannot be called done. Typed, and the run stops.
+            None => {
+                return Err(fail(CheckpointError::io(
+                    std::io::Error::from(std::io::ErrorKind::NotFound),
+                    "file vanished between write and chmod",
+                    JsonObject::from([("path", JsonValue::Str(path.to_string()))]),
+                )));
+            }
+        }
+    }
+
     Ok(EntryOutcome::Written {
         path: path.to_string(),
         bytes: bytes.len() as u64,
         sha256: hash.as_str().to_string(),
         expected_size: size,
         expected_mode: mode,
+        mode_applied,
     })
 }
