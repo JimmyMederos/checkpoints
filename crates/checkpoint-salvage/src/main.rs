@@ -14,8 +14,12 @@
 //!
 //! Default is report mode: read-only, JSON on stdout. With `--dest` the
 //! recovered store is also written into a new empty destination directory.
-//! Exit codes: 0 intact / reconstruction complete, 1 damaged / partial,
-//! 3 cannot-tell, 2 usage or destination refusal.
+//! A reconstruction succeeds only when its receipt is COMPLETE — every
+//! planned member published and copy-time reverified; an incomplete receipt
+//! exits 1 whatever the scan verdict, with each unpublished/changed member
+//! named in `receipt.incomplete_reasons`. Exit codes: 0 intact /
+//! reconstruction complete, 1 damaged / partial / incomplete, 3
+//! cannot-tell, 2 usage or destination refusal.
 //!
 //! Budgets (F-6): every member class reads under a CALIBRATED role budget
 //! (checkpoint-fs `budget.rs`). A valid historical member over the default
@@ -32,7 +36,7 @@ use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_fs::budget::BudgetPolicy;
 use checkpoint_fs::StdRootedDir;
 use checkpoint_salvage::reconstruct::{execute_reconstruction_with, ReconstructAuthority};
-use checkpoint_salvage::report::{assess_with, render_json};
+use checkpoint_salvage::report::{assess_with, exit_code, render_json};
 
 fn usage() -> String {
     "usage: checkpoint-salvage <store-root> [--dest <dir>] [--budget <role>=<bytes>]...\n  report mode (default) is read-only; --dest reconstructs into a NEW empty directory\n  --budget raises ONE named role budget (e.g. --budget record=16MiB); CHECKPOINT_RS_BUDGET_OVERRIDES accepts the same spec".to_string()
@@ -199,9 +203,5 @@ fn main() -> ExitCode {
 
     print!("{}", render_json(&report));
 
-    match report.verdict {
-        checkpoint_salvage::verdict::Verdict::Intact => ExitCode::SUCCESS,
-        checkpoint_salvage::verdict::Verdict::Damaged => ExitCode::from(1),
-        checkpoint_salvage::verdict::Verdict::CannotTell => ExitCode::from(3),
-    }
+    ExitCode::from(exit_code(&report))
 }

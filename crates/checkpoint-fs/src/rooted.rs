@@ -12,7 +12,7 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use checkpoint_format::{CheckpointError, JsonObject};
+use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 
 use crate::backend::{DirEntryInfo, DirHandle, EntryKind, EntryMeta, HandleIdentity};
 use crate::budget::ByteBudget;
@@ -96,6 +96,48 @@ impl<D: DirHandle> RootedDir<D> {
     /// The identity witnessed at open time (R2).
     pub fn identity(&self) -> HandleIdentity {
         self.identity
+    }
+
+    /// Acquire a DIRECT child directory as a new rooted authority, entirely
+    /// handle-relative: the named component is opened through
+    /// [`DirHandle::open_subdir`] (no-follow on the name — a symlink swapped
+    /// in at the name fails typed, never followed, C3/A3) and the child
+    /// handle's identity is witnessed exactly as at [`RootedDir::open`]
+    /// (R2). The returned `RootedDir` is bound to the child HANDLE, so it
+    /// pins the witnessed inode: renaming or replacing the NAME afterwards
+    /// cannot redirect anything the child authority does. This is the
+    /// acquisition primitive for witnessed-empty destination authorities
+    /// (FS-THREAT-MODEL §4.3) that must not re-resolve a path string between
+    /// witness and use. `name` must be a single component. Absence surfaces
+    /// as an `ENOENT`-coded error (C8), for callers that distinguish
+    /// vanished from hostile.
+    pub fn open_child_root(&self, name: &str) -> Result<RootedDir<D>, CheckpointError> {
+        let components = validate_rel_path(name)?;
+        if components.len() != 1 {
+            return Err(checkpoint_format::error::refusal(
+                "fs/path-invalid",
+                format!("child root name {name:?} must be a single component"),
+                JsonObject::from([("path", JsonValue::from(name))]),
+            ));
+        }
+        let root = self
+            .root
+            .open_subdir(OsStr::new(&components[0]))
+            .map_err(|e| open_subdir_err(e, name))?;
+        let identity = root
+            .identity()
+            .map_err(|e| io_err(e, "witness child root identity", name))?;
+        Ok(RootedDir { root, identity })
+    }
+
+    /// Enumerate the root handle itself (the `read_dir(".")` a relative-path
+    /// API cannot spell). Runs on the very handle this `RootedDir` is bound
+    /// to, so an emptiness witness through it is a statement about the
+    /// pinned inode, not about whatever a path would resolve to now (§4.3).
+    pub fn root_entries(&self) -> Result<Vec<DirEntryInfo>, CheckpointError> {
+        self.root
+            .entries()
+            .map_err(|e| io_err(e, "enumerate root", "<root>"))
     }
 
     /// Re-witness the root handle. The handle pins the directory, so a

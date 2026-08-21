@@ -185,6 +185,23 @@ fn states_row(state: &State) -> JsonObject {
     row
 }
 
+/// The process exit law: an INCOMPLETE reconstruction receipt exits 1
+/// whatever the scan verdict — completeness (every planned member published
+/// and copy-time reverified) is a condition on success, not an annotation.
+/// Otherwise the verdict decides: intact 0, damaged 1, cannot-tell 3.
+pub fn exit_code(report: &RecoveryReport) -> u8 {
+    if let Some(receipt) = &report.receipt {
+        if !receipt.complete {
+            return 1;
+        }
+    }
+    match report.verdict {
+        Verdict::Intact => 0,
+        Verdict::Damaged => 1,
+        Verdict::CannotTell => 3,
+    }
+}
+
 /// Render the report as JSON text (plus a trailing newline).
 pub fn render_json(report: &RecoveryReport) -> String {
     let scan = &report.scan;
@@ -548,6 +565,17 @@ pub fn render_json(report: &RecoveryReport) -> String {
                 (
                     "journal_torn_tail_dropped",
                     JsonValue::from(receipt.journal_torn_tail_dropped),
+                ),
+                ("complete", JsonValue::from(receipt.complete)),
+                (
+                    "incomplete_reasons",
+                    JsonValue::Array(
+                        receipt
+                            .incomplete_reasons
+                            .iter()
+                            .map(|r| JsonValue::from(r.clone()))
+                            .collect(),
+                    ),
                 ),
             ])),
         );

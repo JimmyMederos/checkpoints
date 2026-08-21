@@ -244,13 +244,32 @@ pub struct ReconstructAuthority<D: DirHandle> {
 }
 
 impl<D: DirHandle> ReconstructAuthority<D> {
-    /// Acquire the destination: if `path` does not exist it is created
-    /// (exclusive creation is the emptiness witness); if it exists it must
-    /// be a directory that enumerates EMPTY, or the acquisition refuses
-    /// `recover/dest-not-empty`. A destination that already contains store
-    /// members is non-empty and refused by the same check. Emptiness is
-    /// witnessed through a rooted handle on the PARENT, enumerating the
-    /// destination by name — never by re-resolving a path string.
+    /// Acquire the destination as a CONTINUOUS, handle-relative witness
+    /// (FS-THREAT-MODEL §4.3; the P0 TOCTOU fix): one ambient acquisition
+    /// (the parent, §4) and everything after it through opened handles.
+    ///
+    /// 1. Open the PARENT once.
+    /// 2. If the child is absent, create it handle-relative
+    ///    (`ensure_dir_all` — never an ambient `create_dir`, so a symlink
+    ///    planted at the name between observation and creation fails
+    ///    no-follow instead of being followed).
+    /// 3. Acquire the child by HANDLE (`open_child_root`): a symlink
+    ///    swapped in at the name fails no-follow here, typed.
+    /// 4. Witness emptiness by enumerating the bound child handle itself
+    ///    (`root_entries`) — the witness is a statement about the pinned
+    ///    inode, never about a re-resolved path string.
+    ///
+    /// The authority binds to that witnessed child handle, so replacing the
+    /// destination NAME after acquisition cannot redirect a single write:
+    /// bytes land in the originally-witnessed empty directory wherever its
+    /// name now points, and replacing it before/during acquisition fails
+    /// no-follow. Zero outside writes, by construction.
+    ///
+    /// Refusals: `recover/dest-unnamed` (no final component),
+    /// `recover/dest-vanished` (the child vanished between creation and
+    /// acquisition), `recover/dest-not-empty` (the witness enumerates
+    /// anything — a destination that already contains store members is
+    /// non-empty by the same check).
     pub fn acquire(path: &Path) -> Result<Self, CheckpointError> {
         let display = path.display().to_string();
         let name = path.file_name().ok_or_else(|| {
@@ -265,48 +284,42 @@ impl<D: DirHandle> ReconstructAuthority<D> {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."))
             .to_path_buf();
-        if !path.exists() {
-            std::fs::create_dir(path).map_err(|e| {
-                CheckpointError::io(
-                    e,
-                    format!("cannot create the destination {display}"),
-                    JsonObject::new(),
-                )
-            })?;
-        }
         let parent: RootedDir<D> = RootedDir::open(&parent_path)?;
         let name_str = name.to_string_lossy().into_owned();
-        match parent.read_dir(&name_str)? {
-            Some(entries) if entries.is_empty() => {}
-            Some(entries) => {
-                let sample: Vec<JsonValue> = entries
-                    .iter()
-                    .take(5)
-                    .map(|e| JsonValue::Str(e.name.to_string_lossy().into_owned()))
-                    .collect();
-                return Err(refusal(
-                    "recover/dest-not-empty",
-                    format!(
-                        "destination {display} is not empty; reconstruction writes only into a freshly created or witnessed-empty directory"
-                    ),
-                    JsonObject::from([
-                        ("dest", JsonValue::from(display)),
-                        ("holds", JsonValue::Array(sample)),
-                        ("held_count", JsonValue::Int(entries.len() as i64)),
-                    ]),
-                ));
-            }
-            None => {
+        parent.ensure_dir_all(&name_str)?;
+        let child = match parent.open_child_root(&name_str) {
+            Ok(child) => child,
+            Err(error) if error.code == "ENOENT" => {
                 return Err(refusal(
                     "recover/dest-vanished",
-                    format!("destination {display} vanished between creation and enumeration"),
+                    format!("destination {display} vanished between creation and acquisition"),
                     JsonObject::from([("dest", JsonValue::from(display))]),
                 ));
             }
+            // A symlink (or non-directory) at the name: the typed fs refusal
+            // propagates — the name was never followed.
+            Err(error) => return Err(error),
+        };
+        let entries = child.root_entries()?;
+        if !entries.is_empty() {
+            let sample: Vec<JsonValue> = entries
+                .iter()
+                .take(5)
+                .map(|e| JsonValue::Str(e.name.to_string_lossy().into_owned()))
+                .collect();
+            return Err(refusal(
+                "recover/dest-not-empty",
+                format!(
+                    "destination {display} is not empty; reconstruction writes only into a freshly created or witnessed-empty directory"
+                ),
+                JsonObject::from([
+                    ("dest", JsonValue::from(display)),
+                    ("holds", JsonValue::Array(sample)),
+                    ("held_count", JsonValue::Int(entries.len() as i64)),
+                ]),
+            ));
         }
-        drop(parent);
-        let root = RootedDir::open(path)?;
-        Ok(ReconstructAuthority { root })
+        Ok(ReconstructAuthority { root: child })
     }
 
     /// The witnessed identity of the destination root (audit hook).
@@ -330,6 +343,13 @@ pub struct ReconstructionReceipt {
     pub journal_rows: u64,
     /// A tolerated torn tail was dropped during republication.
     pub journal_torn_tail_dropped: bool,
+    /// The completeness law: `true` only when every planned member was
+    /// published and copy-time reverified — nothing changed under us, no
+    /// planned member went unpublished, no journal re-scan degraded.
+    pub complete: bool,
+    /// Why the receipt is incomplete, one entry per affected member, each
+    /// NAMING the member. Empty iff `complete`.
+    pub incomplete_reasons: Vec<String>,
 }
 
 /// Execute the plan: re-read every source member through the rooted source
@@ -451,6 +471,27 @@ pub fn execute_reconstruction_with<S: DirHandle, T: DirHandle>(
             }
         }
     }
+
+    // The completeness law: the reconstruction is complete only if every
+    // planned member was published and copy-time reverified. Anything that
+    // changed or vanished between scan and copy (records, blobs, heads,
+    // config, the journal re-scan) names its member; a planned member that
+    // was never published and never accounted for is named too.
+    let mut incomplete_reasons: Vec<String> = Vec::new();
+    for path in &receipt.changed_since_scan {
+        incomplete_reasons.push(format!("{path}: changed or vanished between scan and copy"));
+    }
+    let published: std::collections::BTreeSet<&str> =
+        receipt.written.iter().map(|(p, _)| p.as_str()).collect();
+    for entry in &plan.entries {
+        if !published.contains(entry.dest_rel.as_str())
+            && !receipt.changed_since_scan.contains(&entry.source_rel)
+        {
+            incomplete_reasons.push(format!("{}: planned but not published", entry.dest_rel));
+        }
+    }
+    receipt.complete = incomplete_reasons.is_empty();
+    receipt.incomplete_reasons = incomplete_reasons;
 
     Ok(receipt)
 }
