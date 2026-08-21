@@ -6,9 +6,13 @@
 //!
 //! 1. Fixture-hash gate (BEFORE) — any drift fails loudly, naming the file.
 //! 2. Every fixture × every answer key in its expected doc: reproduce in pure
-//!    Rust or mark blocked. Pure-Rust `failed` rows fail the suite.
-//! 3. A loud stderr banner lists every blocked row and its dependency, plus
-//!    the certification command. Blocked never fails developer mode.
+//!    Rust or mark blocked. Every row is tiered (`matrix::tier_of`): a failed
+//!    row always fails the suite, and a blocked GATE-1-REQUIRED row fails it
+//!    too, in either mode (Gate 1 exit-audit correction 6 — a certificate
+//!    carries zero blocked requirements). Gate-2-future rows are visible but
+//!    never gating.
+//! 3. A loud stderr banner lists every blocked row, its tier, and its
+//!    dependency, plus the certification command.
 //! 4. `CKPT_CONFORMANCE=certify`: node is HARD-required, the recapture runs
 //!    into a fresh temp dir, and every recaptured doc is byte-compared
 //!    against the committed expected doc in Rust. An unavailable oracle or a
@@ -31,7 +35,7 @@ use checkpoint_conformance::compare::{compare_answer, Verdict};
 use checkpoint_conformance::expected::ExpectedDoc;
 use checkpoint_conformance::hashgate;
 use checkpoint_conformance::inventory;
-use checkpoint_conformance::matrix::{Matrix, Mode};
+use checkpoint_conformance::matrix::{self, GateTier, Matrix, Mode};
 use checkpoint_conformance::tempdir::TempDir;
 
 const CERTIFY_COMMAND: &str = "CKPT_CONFORMANCE=certify cargo test -p checkpoint-conformance";
@@ -235,15 +239,32 @@ fn conformance_gate() {
                     evidence: note,
                 },
             };
-            if let Verdict::Failed(evidence) = &verdict {
-                failures.push(format!("{}::{key}: {evidence}", fixture.name));
+            match &verdict {
+                Verdict::Failed(evidence) => {
+                    failures.push(format!("{}::{key}: {evidence}", fixture.name));
+                }
+                // Audit correction 6: a blocked GATE-1-REQUIRED row fails the
+                // gate in BOTH modes — a generator skip or an unlanded
+                // gate-1 verb may not hide inside "blocked". Gate-2-future
+                // rows stay visible and non-gating.
+                Verdict::Blocked {
+                    dependency,
+                    evidence,
+                } if matrix::tier_of(key) == GateTier::Gate1Required => {
+                    failures.push(format!(
+                        "{}::{key}: gate-1-required row blocked ({dependency}): {evidence}",
+                        fixture.name
+                    ));
+                }
+                _ => {}
             }
             matrix.push(&fixture.name, key, verdict);
         }
     }
 
-    // 3. The blocked-row banner: loud, on stderr, never a developer-mode
-    //    failure.
+    // 3. The blocked-row banner: loud, on stderr. Gate-2-future blocked rows
+    //    are visible but never fail; a blocked gate-1-required row already
+    //    failed the gate above (audit correction 6).
     let blocked: Vec<&checkpoint_conformance::matrix::Row> = matrix
         .rows
         .iter()
@@ -251,7 +272,7 @@ fn conformance_gate() {
         .collect();
     eprintln!("================================================================================");
     eprintln!(
-        " CHECKPOINT-CONFORMANCE: {} blocked row(s) (never fail developer mode)",
+        " CHECKPOINT-CONFORMANCE: {} blocked row(s) (gate-2-future rows never fail; a blocked gate-1-required row FAILS the gate)",
         blocked.len()
     );
     for row in &blocked {
@@ -260,7 +281,12 @@ fn conformance_gate() {
             evidence,
         } = &row.verdict
         {
-            eprintln!("   {} :: {} — {dependency}", row.fixture, row.key);
+            eprintln!(
+                "   {} :: {} [{}] — {dependency}",
+                row.fixture,
+                row.key,
+                row.tier.label()
+            );
             eprintln!("       {evidence}");
         }
     }
@@ -323,6 +349,20 @@ fn conformance_gate() {
             .filter(|r| r.verdict.word() == "not-run")
             .count(),
     );
+    for tier in [GateTier::Gate1Required, GateTier::Gate2Future] {
+        eprintln!(
+            "  {}: {} green / {} blocked / {} failed / {} not-run{}",
+            tier.label(),
+            matrix.count_tier(tier, "green"),
+            matrix.count_tier(tier, "blocked"),
+            matrix.count_tier(tier, "failed"),
+            matrix.count_tier(tier, "not-run"),
+            match tier {
+                GateTier::Gate1Required => " (GATING)",
+                GateTier::Gate2Future => " (visible, non-gating)",
+            },
+        );
+    }
 
     assert!(
         failures.is_empty(),

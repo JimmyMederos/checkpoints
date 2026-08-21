@@ -28,7 +28,7 @@ node checkpoint-conformance/gen/generate.mjs --selfcheck   # two-temp-dir byte-c
 - A verb that succeeds carries its raw verdict object.
 - A verb that refuses carries `{ "thrown": { code, message, detail? } }` — the refusal IS the engine's answer; match on `code`.
 - A verb deliberately not run carries `{ "skipped": "<reason>" }`.
-- `prove` on deliberately damaged fixtures runs against a throwaway `fs.cp` copy under `.work` (reported as `prove_on_copy`), because prove reads through the real CAS, which quarantines a corrupt blob — a write the fixture must never see. The same applies to `prove_damaged_copy` in prove-recovery. No other verb used here mutates a store: `verifyStore` hashes objects itself precisely to avoid the quarantine side effect.
+- `prove` on deliberately damaged fixtures is captured against a throwaway `fs.cp` copy under `.work`, because prove reads through the real CAS, which quarantines a corrupt blob — a write the fixture must never see. The copy runs with `proveAnswer`'s own `into` path, so after `$WORK` normalization the `prove` answer is byte-identical to a direct run's; `prove_on_copy` pins the same refusal again wrapped in the copy note. (Audit correction 6: these `prove` answers were once `{skipped}`; the JS verb always answered them — the skip was fixture-write safety, not a missing answer.) The same applies to `prove_damaged_copy` in prove-recovery. No other verb used here mutates a store: `verifyStore` hashes objects itself precisely to avoid the quarantine side effect.
 - `reachability.reachable.objects` is the engine's Map serialized as a key-sorted array; `journal_horizon.offered_seqs` is the engine's Set serialized sorted. Both conversions are ordering-only.
 
 ## Fixtures

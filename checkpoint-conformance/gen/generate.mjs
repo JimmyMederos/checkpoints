@@ -363,6 +363,30 @@ async function proveAnswer(store, ctx, norm, label, answerNowMs, ref = null) {
   return attempt(() => proveCheckpoint({ store, ref, into, now: () => answerNowMs }));
 }
 
+// The damaged-store `prove` answer (audit correction 6 — a Gate 1 certificate
+// carries zero blocked requirements, so a generator-skip may not hide a real
+// answer). The JS prove verb DOES answer these stores: a refusal record IS
+// the answer. Capturing it against the committed fixture is still forbidden —
+// prove reads through the real CAS, which QUARANTINES a corrupt blob (a
+// write) — so the capture runs against a throwaway copy, but with
+// proveAnswer's own `into` path. After $WORK normalization the captured
+// answer is byte-identical to what a direct run against the fixture would
+// have answered. This is oracle capture of an answer the old generator
+// skipped, not fixture editing: no committed fixture byte moves.
+async function proveDamagedAnswer(ctx, name, answerNowMs) {
+  const scratch = path.join(ctx.workDir, `prove-copy-${name}`);
+  await fs.rm(scratch, { recursive: true, force: true });
+  const copyRoot = path.join(scratch, "store");
+  await fs.cp(path.join(ctx.fixturesDir, name), copyRoot, { recursive: true });
+  const store = await openAnswer(copyRoot, answerNowMs);
+  const into = path.join(ctx.workDir, `prove-${name}`);
+  await fs.rm(into, { recursive: true, force: true });
+  const result = await attempt(() => proveCheckpoint({ store, ref: null, into, now: () => answerNowMs }));
+  await fs.rm(scratch, { recursive: true, force: true });
+  await fs.rm(into, { recursive: true, force: true });
+  return result;
+}
+
 // prove reads through the real CAS, which QUARANTINES a corrupt blob — a write.
 // On a damaged store it therefore runs against a throwaway copy under .work,
 // never against the fixture.
@@ -423,7 +447,7 @@ async function corruptFixtureAnswers(ctx, name, answerNowMs) {
   const fixtureRoot = path.join(ctx.fixturesDir, name);
   const store = await openAnswer(fixtureRoot, answerNowMs);
   const answers = await standardAnswers(store, answerNowMs);
-  answers.prove = { skipped: "fixture is deliberately damaged; prove would quarantine through the CAS read path — see prove_on_copy" };
+  answers.prove = await proveDamagedAnswer(ctx, name, answerNowMs);
   answers.prove_on_copy = await proveOnCopy(ctx, null, name, answerNowMs);
   return answers;
 }
@@ -675,7 +699,12 @@ const FIXTURES = [
         }
         return { offered_seqs: [...offered].sort((a, b) => a - b), entries };
       });
-      answers.prove = { skipped: "checkpoints carry no files lane; prove refuses prove/no-files-lane — the refusal is pinned as prove_no_files_lane" };
+      // prove DOES answer this store: the prove/no-files-lane refusal, which
+      // is also pinned under prove_no_files_lane (same call, same `into`).
+      // The old generator-skip hid a real Gate-1 answer (audit correction 6);
+      // the refusal happens before any CAS read, so capturing it against the
+      // real fixture writes nothing — prove_no_files_lane proves that.
+      answers.prove = await proveAnswer(store, ctx, null, name, answerNowMs);
       answers.prove_no_files_lane = await proveAnswer(store, ctx, null, name, answerNowMs);
       return answers;
     },
@@ -898,7 +927,7 @@ async function writeProvenance(outRoot, results) {
   lines.push("- A verb that succeeds carries its raw verdict object.");
   lines.push("- A verb that refuses carries `{ \"thrown\": { code, message, detail? } }` — the refusal IS the engine's answer; match on `code`.");
   lines.push("- A verb deliberately not run carries `{ \"skipped\": \"<reason>\" }`.");
-  lines.push("- `prove` on deliberately damaged fixtures runs against a throwaway `fs.cp` copy under `.work` (reported as `prove_on_copy`), because prove reads through the real CAS, which quarantines a corrupt blob — a write the fixture must never see. The same applies to `prove_damaged_copy` in prove-recovery. No other verb used here mutates a store: `verifyStore` hashes objects itself precisely to avoid the quarantine side effect.");
+  lines.push("- `prove` on deliberately damaged fixtures is captured against a throwaway `fs.cp` copy under `.work`, because prove reads through the real CAS, which quarantines a corrupt blob — a write the fixture must never see. The copy runs with `proveAnswer`'s own `into` path, so after `$WORK` normalization the `prove` answer is byte-identical to a direct run's; `prove_on_copy` pins the same refusal again wrapped in the copy note. (Audit correction 6: these `prove` answers were once `{skipped}`; the JS verb always answered them — the skip was fixture-write safety, not a missing answer.) The same applies to `prove_damaged_copy` in prove-recovery. No other verb used here mutates a store: `verifyStore` hashes objects itself precisely to avoid the quarantine side effect.");
   lines.push("- `reachability.reachable.objects` is the engine's Map serialized as a key-sorted array; `journal_horizon.offered_seqs` is the engine's Set serialized sorted. Both conversions are ordering-only.");
   lines.push("");
   lines.push("## Fixtures");

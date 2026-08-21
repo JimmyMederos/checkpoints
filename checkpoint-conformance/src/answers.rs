@@ -108,9 +108,11 @@ pub fn produce(fixture: &Fixture, key: &str, expected: &ExpectedDoc, work: &Path
         }
     };
     // A `{skipped}` whole answer is the generator saying it never ran this
-    // verb against this fixture (deliberately — e.g. prove on a damaged
-    // store would quarantine through the CAS read path). That is corpus
-    // design, not a Rust gap, and the row says so.
+    // verb against this fixture. That is corpus design, not a Rust gap — but
+    // since audit correction 6 the corpus carries NO skipped gate-1 answers
+    // (the damaged-store prove answers are captured through a throwaway
+    // copy), so this branch firing on a gate-1-required key now FAILS the
+    // gate instead of silently blocking it.
     if let Some(reason) = expected
         .answers()
         .ok()
@@ -585,9 +587,13 @@ fn copy_dir(from: &Path, to: &Path) {
 
 /// `answers.prove` / `answers.prove_no_files_lane`: `proveCheckpoint({store,
 /// ref: null, into, now})` with `into` at the generator's `$WORK/prove-<name>`
-/// (`gen/generate.mjs` `proveAnswer`). On a GOOD store this is read-only
-/// against the fixture (the rehearsal writes only under `into`); the hash
-/// gate's before/after bracket is the tripwire.
+/// (`gen/generate.mjs` `proveAnswer`). Read-only against the fixture on every
+/// store shape: the rehearsal writes only under `into`, and the read-only
+/// nucleus never quarantines — on a damaged store Rust REFUSES where the JS
+/// engine quarantined (the `compare_corrupt_cause` tolerance pins that
+/// divergence). The hash gate's before/after bracket is the tripwire. The
+/// generator captures the same answer through a throwaway copy
+/// (`proveDamagedAnswer`) because the JS engine's capture WOULD quarantine.
 fn prove_answer(store: &StoreReader, name: &str, work: &Path, now: f64) -> Produced {
     let into = work.join(format!("prove-{name}"));
     prove_attempt(
