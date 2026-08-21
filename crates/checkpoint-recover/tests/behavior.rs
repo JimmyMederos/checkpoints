@@ -1,0 +1,368 @@
+//! Pure-Rust behavioral tests over hand-built stores — no node, no engine.
+//! These run on every `cargo test` and cover the contract points the parity
+//! harness (`parity.rs`, node-gated) then byte-compares against the real
+//! `recover.mjs`: blob verification, ref resolution, containment refusals,
+//! symlink failure counting, mode preservation, verify-only discipline, and
+//! the exit-code/usage contract through the real binary.
+
+mod common;
+
+use std::path::Path;
+use std::process::Command;
+
+use checkpoint_recover::cli;
+use checkpoint_recover::recover::recover;
+use checkpoint_recover::store::{list_records, read_blob};
+use common::{mode_of, put_blob, put_manifest, put_record, read_link, record_json, TempDir};
+
+const ID: &str = "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff6666aaaa1111bbbb2222";
+
+/// A store with one checkpoint whose manifest lists `readme.md` and
+/// `src/nested/deep.txt` (sizes and hashes real).
+fn build_store() -> (TempDir, String) {
+    let dir = TempDir::new("store");
+    let store = dir.path().join(".checkpoints");
+    let readme = put_blob(&store, b"top level\n");
+    let deep = put_blob(&store, b"deep content\n");
+    let manifest = put_manifest(
+        &store,
+        &format!(
+            "[{{\"path\":\"readme.md\",\"kind\":\"file\",\"size\":10,\"hash\":\"{readme}\",\"mode\":420}},{{\"path\":\"src/nested/deep.txt\",\"kind\":\"file\",\"size\":13,\"hash\":\"{deep}\",\"mode\":493}}]"
+        ),
+    );
+    put_record(&store, ID, &record_json(&manifest));
+    (dir, manifest)
+}
+
+fn run_bin(args: &[&str], cwd: &Path) -> (i32, String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_checkpoint-recover"))
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .unwrap();
+    (
+        output.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn recovery_writes_files_modes_and_receipt() {
+    let (dir, _manifest) = build_store();
+    let store = dir.path().join(".checkpoints");
+    let out = dir.path().join("rebuilt");
+    let out_s = out.display().to_string();
+    let argv = vec![
+        "--store".to_string(),
+        store.display().to_string(),
+        "--ref".to_string(),
+        ID.to_string(),
+        "--out".to_string(),
+        out_s.clone(),
+    ];
+    let exit = cli::run_from(&argv, dir.path());
+    assert_eq!(exit, 0);
+    assert_eq!(
+        std::fs::read(out.join("readme.md")).unwrap(),
+        b"top level\n"
+    );
+    assert_eq!(
+        std::fs::read(out.join("src/nested/deep.txt")).unwrap(),
+        b"deep content\n"
+    );
+    assert_eq!(mode_of(&out.join("readme.md")), 0o644);
+    assert_eq!(mode_of(&out.join("src/nested/deep.txt")), 0o755);
+
+    let outcome = recover(&store, ID, Some(&out), false).unwrap();
+    assert_eq!(outcome.exit_code, 0);
+    assert_eq!(outcome.receipt.files, 2);
+    assert_eq!(outcome.receipt.bytes, 23);
+    assert_eq!(outcome.receipt.entries, 2);
+    assert_eq!(outcome.receipt.checkpoint, "0042"); // short_serial wins over id12
+    assert_eq!(outcome.receipt.out.as_deref(), Some(out_s.as_str()));
+}
+
+#[test]
+fn usage_error_is_exit_2_with_the_exact_message() {
+    let dir = TempDir::new("usage");
+    let (code, stdout, stderr) = run_bin(&[], dir.path());
+    assert_eq!(code, 2);
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        "need --ref <short-serial|id>   (or --list to see what is in the store)\n"
+    );
+}
+
+#[test]
+fn unreadable_records_dir_is_a_named_error_never_an_empty_store() {
+    let dir = TempDir::new("norecords");
+    let store = dir.path().join(".checkpoints"); // does not exist at all
+    let err = list_records(&store).unwrap_err();
+    assert_eq!(
+        err.message,
+        format!(
+            "cannot read {}: ENOENT: no such file or directory, scandir '{}'",
+            store.join("records").display(),
+            store.join("records").display()
+        )
+    );
+    // Through the binary: exit 1 via the thrown path (also under --list).
+    let (code, _, stderr) = run_bin(
+        &["--store", &store.display().to_string(), "--list"],
+        dir.path(),
+    );
+    assert_eq!(code, 1);
+    assert!(stderr.contains("cannot read"), "stderr: {stderr}");
+}
+
+#[test]
+fn blob_verification_names_both_hashes() {
+    let dir = TempDir::new("corrupt");
+    let store = dir.path().join(".checkpoints");
+    let hash = put_blob(&store, b"alpha\nbeta\n");
+    // Flip one byte: the bytes no longer hash to their name.
+    let path = store.join("objects").join(&hash[..2]).join(&hash);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[0] ^= 0xff;
+    std::fs::write(&path, &bytes).unwrap();
+    let err = read_blob(&store, &hash).unwrap_err();
+    assert!(
+        err.message
+            .starts_with(&format!("BLOB CORRUPT: {hash} hashes to ")),
+        "message: {}",
+        err.message
+    );
+    let actual = err.message.rsplit(' ').next().unwrap();
+    assert_eq!(actual.len(), 64);
+    assert_ne!(actual, hash);
+}
+
+#[test]
+fn a_missing_blob_speaks_node_enoent() {
+    let dir = TempDir::new("missing");
+    let store = dir.path().join(".checkpoints");
+    std::fs::create_dir_all(store.join("objects")).unwrap();
+    let hash = "ab".repeat(32);
+    let err = read_blob(&store, &hash).unwrap_err();
+    let expected_path = store.join("objects").join("ab").join(&hash);
+    assert_eq!(
+        err.message,
+        format!(
+            "ENOENT: no such file or directory, open '{}'",
+            expected_path.display()
+        )
+    );
+}
+
+#[test]
+fn no_files_lane_names_what_the_checkpoint_carries() {
+    let dir = TempDir::new("nolanes");
+    let store = dir.path().join(".checkpoints");
+    // A record carrying an env lane only.
+    put_record(
+        &store,
+        ID,
+        "{\"ts\":\"2026-08-21T02:00:01.000Z\",\"lanes\":{\"env\":{\"codec_version\":1,\"manifest_hash\":\"aa\"}}}",
+    );
+    let err = recover(&store, ID, None, false).unwrap_err();
+    assert_eq!(
+        err.message,
+        "checkpoint aaaa1111bbbb has no files lane (it carries: env)"
+    );
+    // And one carrying nothing.
+    put_record(
+        &store,
+        &ID.replace('a', "b"),
+        "{\"ts\":\"2026-08-21T02:00:02.000Z\",\"lanes\":{}}",
+    );
+    let err = recover(&store, &ID.replace('a', "b"), None, false).unwrap_err();
+    assert_eq!(
+        err.message,
+        "checkpoint bbbb1111bbbb has no files lane (it carries: nothing)"
+    );
+}
+
+#[test]
+fn corrupt_blob_costs_one_entry_and_sets_exit_1() {
+    let (dir, _manifest) = build_store();
+    let store = dir.path().join(".checkpoints");
+    // Corrupt readme.md's blob.
+    let readme_hash = checkpoint_format::sha256_hex(b"top level\n");
+    let path = store
+        .join("objects")
+        .join(&readme_hash[..2])
+        .join(&readme_hash);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[0] ^= 0xff;
+    std::fs::write(&path, &bytes).unwrap();
+
+    let out = dir.path().join("rebuilt");
+    let outcome = recover(&store, ID, Some(&out), false).unwrap();
+    assert_eq!(outcome.exit_code, 1);
+    assert_eq!(outcome.receipt.corrupt(), 1);
+    assert_eq!(outcome.receipt.bad[0].path, "readme.md");
+    assert!(outcome.receipt.bad[0].error.starts_with("BLOB CORRUPT: "));
+    // The corrupt file was NOT written; the healthy one was.
+    assert!(!out.join("readme.md").exists());
+    assert_eq!(
+        std::fs::read(out.join("src/nested/deep.txt")).unwrap(),
+        b"deep content\n"
+    );
+}
+
+#[test]
+fn size_mismatch_is_recorded_but_the_file_still_comes_back() {
+    let dir = TempDir::new("sizemismatch");
+    let store = dir.path().join(".checkpoints");
+    let hash = put_blob(&store, b"top level\n");
+    // Manifest claims size 999 — the bytes are what the address says.
+    let manifest = put_manifest(
+        &store,
+        &format!("[{{\"path\":\"readme.md\",\"kind\":\"file\",\"size\":999,\"hash\":\"{hash}\"}}]"),
+    );
+    put_record(&store, ID, &record_json(&manifest));
+    let out = dir.path().join("rebuilt");
+    let outcome = recover(&store, ID, Some(&out), false).unwrap();
+    assert_eq!(outcome.exit_code, 1);
+    assert_eq!(outcome.receipt.files, 1);
+    assert_eq!(outcome.receipt.bytes, 10);
+    assert_eq!(outcome.receipt.bad[0].error, "size 10 != manifest 999");
+    assert_eq!(
+        std::fs::read(out.join("readme.md")).unwrap(),
+        b"top level\n"
+    );
+}
+
+#[test]
+fn verify_only_counts_and_writes_nothing() {
+    let (dir, _manifest) = build_store();
+    let store = dir.path().join(".checkpoints");
+    let out = dir.path().join("rebuilt");
+    let outcome = recover(&store, ID, Some(&out), true).unwrap();
+    assert_eq!(outcome.exit_code, 0);
+    assert_eq!(outcome.receipt.files, 2);
+    assert_eq!(outcome.receipt.bytes, 23);
+    assert_eq!(outcome.receipt.out, None);
+    assert!(!out.exists(), "verify-only must not even create --out");
+}
+
+#[test]
+fn escaping_entry_paths_are_refused_typed_and_counted() {
+    // THE CLASSIFIED DIVERGENCE (contract-compatible correction, C5): the JS
+    // `path.join(out, "../escapee.txt")` writes OUTSIDE the output root; this
+    // port refuses the path typed, counts it in `bad`, and recovers the rest.
+    let dir = TempDir::new("escape");
+    let store = dir.path().join(".checkpoints");
+    let good = put_blob(&store, b"top level\n");
+    let evil = put_blob(&store, b"pwned\n");
+    let manifest = put_manifest(
+        &store,
+        &format!(
+            "[{{\"path\":\"../escapee.txt\",\"kind\":\"file\",\"size\":6,\"hash\":\"{evil}\"}},{{\"path\":\"readme.md\",\"kind\":\"file\",\"size\":10,\"hash\":\"{good}\"}}]"
+        ),
+    );
+    put_record(&store, ID, &record_json(&manifest));
+    let out = dir.path().join("rebuilt");
+    let outcome = recover(&store, ID, Some(&out), false).unwrap();
+    assert_eq!(outcome.exit_code, 1);
+    assert_eq!(outcome.receipt.corrupt(), 1);
+    assert_eq!(outcome.receipt.bad[0].path, "../escapee.txt");
+    assert!(
+        outcome.receipt.bad[0].error.starts_with("fs/path-invalid"),
+        "error: {}",
+        outcome.receipt.bad[0].error
+    );
+    assert!(
+        !dir.path().join("escapee.txt").exists(),
+        "the escaping write must not happen"
+    );
+    // The rest of the checkpoint still came back (per-entry isolation).
+    assert_eq!(
+        std::fs::read(out.join("readme.md")).unwrap(),
+        b"top level\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinks_are_recreated_and_failures_counted_with_the_windows_hint() {
+    let dir = TempDir::new("links");
+    let store = dir.path().join(".checkpoints");
+    let readme = put_blob(&store, b"top level\n");
+    let manifest = put_manifest(
+        &store,
+        &format!(
+            "[{{\"path\":\"latest.txt\",\"kind\":\"link\",\"target\":\"readme.md\"}},{{\"path\":\"readme.md\",\"kind\":\"file\",\"size\":10,\"hash\":\"{readme}\"}},{{\"path\":\"src/blocked\",\"kind\":\"link\",\"target\":\"../readme.md\"}}]"
+        ),
+    );
+    put_record(&store, ID, &record_json(&manifest));
+    let out = dir.path().join("rebuilt");
+    // Obstruct one link's path with a DIRECTORY: symlink(2) fails EEXIST and
+    // the script counts it rather than replacing (recovery never replaces).
+    std::fs::create_dir_all(out.join("src/blocked")).unwrap();
+
+    let outcome = recover(&store, ID, Some(&out), false).unwrap();
+    assert_eq!(outcome.exit_code, 1);
+    assert_eq!(outcome.receipt.links, 2);
+    assert_eq!(outcome.receipt.files, 1);
+    assert_eq!(read_link(&out.join("latest.txt")), "readme.md");
+    assert!(
+        out.join("src/blocked").is_dir(),
+        "the obstruction stays put"
+    );
+    assert_eq!(outcome.receipt.corrupt(), 1);
+    assert_eq!(outcome.receipt.bad[0].path, "src/blocked");
+    assert_eq!(
+        outcome.receipt.bad[0].error,
+        "could not create the symlink (EEXIST) — on Windows this needs Developer Mode or an elevated shell"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn verify_only_counts_links_without_creating_them() {
+    let dir = TempDir::new("linkverify");
+    let store = dir.path().join(".checkpoints");
+    let manifest = put_manifest(
+        &store,
+        "[{\"path\":\"latest.txt\",\"kind\":\"link\",\"target\":\"readme.md\"}]",
+    );
+    put_record(&store, ID, &record_json(&manifest));
+    let out = dir.path().join("rebuilt");
+    let outcome = recover(&store, ID, Some(&out), true).unwrap();
+    assert_eq!(outcome.exit_code, 0);
+    assert_eq!(outcome.receipt.links, 1);
+    assert_eq!(outcome.receipt.files, 0);
+    assert!(!out.exists());
+}
+
+#[test]
+fn ambiguous_and_unknown_refs_refuse_through_the_binary() {
+    let dir = TempDir::new("refs");
+    let store = dir.path().join(".checkpoints");
+    put_record(
+        &store,
+        "ab00000000000000000000000000000000000000000000000000000000000001",
+        "{\"ts\":\"2026-08-21T02:00:01.000Z\",\"lanes\":{}}",
+    );
+    put_record(
+        &store,
+        "ab00000000000000000000000000000000000000000000000000000000000002",
+        "{\"ts\":\"2026-08-21T02:00:02.000Z\",\"lanes\":{}}",
+    );
+
+    let store_s = store.display().to_string();
+    let (code, stdout, stderr) = run_bin(&["--store", &store_s, "--ref", "ab"], dir.path());
+    assert_eq!(code, 1);
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr.trim(),
+        "ab matches 2 checkpoints: ab0000000000, ab0000000000"
+    );
+
+    let (code, _, stderr) = run_bin(&["--store", &store_s, "--ref", "zz"], dir.path());
+    assert_eq!(code, 1);
+    assert_eq!(stderr.trim(), "no record matching zz");
+}

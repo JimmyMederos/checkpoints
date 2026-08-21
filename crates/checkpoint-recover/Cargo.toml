@@ -13,3 +13,8 @@ publish.workspace = true
 checkpoint-format = { path = "../checkpoint-format" }
 checkpoint-fs = { path = "../checkpoint-fs" }
 sha2.workspace = true
+
+# Tests reuse checkpoint-format for hashing fixture bytes (the same identity
+# bytes the binary verifies with) — no new dependency, no new sharing.
+[dev-dependencies]
+checkpoint-format = { path = "../checkpoint-format" }
