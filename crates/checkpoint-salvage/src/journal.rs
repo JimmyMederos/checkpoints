@@ -13,22 +13,29 @@
 //!   through.
 //!
 //! Streaming discipline (`FS-THREAT-MODEL.md` §8): the file is consumed in
-//! 64 KiB chunks; each LINE is bounded (`JOURNAL_LINE_BUDGET`, the PROPOSED
-//! 16 MiB per-line figure — rows embed full head-state snapshots) and parsed
-//! as it completes, so the scan never holds more than one line plus the
-//! parsed rows. A line over budget is cannot-tell (a budget is a statement
-//! about us, §8 B2), code `recover/journal-line-too-large`.
+//! 64 KiB chunks; each LINE is bounded (default `ByteBudget::JOURNAL_LINE`,
+//! the CALIBRATED 16 MiB per-line figure — rows embed full head-state
+//! snapshots) and parsed as it completes, so the scan never holds more than
+//! one line plus the parsed rows. The bound is checked on every accumulator
+//! extension AND on line completion, so a line that crosses the budget in
+//! the same chunk that terminates it cannot slip through. A line over budget
+//! is cannot-tell (a budget is a statement about us, §8 B2), code
+//! `recover/journal-line-too-large`, and the detail names the operator
+//! override path (F-6).
 
 use std::io::Write;
 
 use checkpoint_format::{parse_json_bytes, CheckpointError, JsonValue};
 use checkpoint_fs::backend::DirHandle;
+use checkpoint_fs::budget::override_hint;
 use checkpoint_fs::{ByteBudget, RootedDir};
 
 use crate::verdict::{classify_error, State};
 
-/// PROPOSED per-line budget (`FS-THREAT-MODEL.md` §8 journal row).
-pub const JOURNAL_LINE_BUDGET: u64 = 16 * 1024 * 1024;
+/// The default per-line budget: the calibrated checkpoint-fs role
+/// (`FS-THREAT-MODEL.md` §8 journal row, F-6). A `BudgetPolicy` can raise it
+/// per store; this constant is where the default lives.
+pub const JOURNAL_LINE_BUDGET: ByteBudget = ByteBudget::JOURNAL_LINE;
 
 /// The outcome of scanning `journal.jsonl`.
 #[derive(Debug)]
@@ -68,6 +75,8 @@ impl JournalScan {
 pub struct LineScan {
     /// Bytes of the line currently being accumulated.
     line: Vec<u8>,
+    /// The per-line budget in force (calibrated default or operator-raised).
+    budget: ByteBudget,
     /// 1-based position among non-blank lines.
     line_number: u64,
     rows: Vec<JsonValue>,
@@ -90,9 +99,10 @@ pub struct LineScan {
 pub struct Halted;
 
 impl LineScan {
-    pub fn new(keep_lines: bool) -> Self {
+    pub fn new(keep_lines: bool, budget: ByteBudget) -> Self {
         LineScan {
             line: Vec::new(),
+            budget,
             line_number: 0,
             rows: Vec::new(),
             intact_lines: keep_lines.then(Vec::new),
@@ -101,6 +111,19 @@ impl LineScan {
             failure: None,
             total_lines: 0,
             bytes: 0,
+        }
+    }
+
+    /// The per-line budget refusal (cannot-tell, override path named — F-6).
+    fn over_budget(&self) -> State {
+        State::Unreadable {
+            code: "recover/journal-line-too-large".to_string(),
+            detail: format!(
+                "journal line {} exceeds the {}-byte per-line budget; cannot tell what it held; {}",
+                self.line_number + 1,
+                self.budget.bytes,
+                override_hint(self.budget.role)
+            ),
         }
     }
 
@@ -123,15 +146,8 @@ impl LineScan {
         }
         if start < chunk.len() {
             self.line.extend_from_slice(&chunk[start..]);
-            if self.line.len() as u64 > JOURNAL_LINE_BUDGET {
-                self.failure = Some(State::Unreadable {
-                    code: "recover/journal-line-too-large".to_string(),
-                    detail: format!(
-                        "journal line {} exceeds the {}-byte per-line budget; cannot tell what it held",
-                        self.line_number + 1,
-                        JOURNAL_LINE_BUDGET
-                    ),
-                });
+            if self.line.len() as u64 > self.budget.bytes {
+                self.failure = Some(self.over_budget());
                 return Err(Halted);
             }
         }
@@ -167,6 +183,13 @@ impl LineScan {
     /// moment another non-blank line follows it.
     fn finish_line(&mut self, body: &[u8]) -> Result<(), Halted> {
         self.line.extend_from_slice(body);
+        // Completion-time budget check: a line that crossed the bound in the
+        // SAME chunk that terminates it never passed through the partial-line
+        // check in `feed`, so it is checked here before it can be parsed.
+        if self.line.len() as u64 > self.budget.bytes {
+            self.failure = Some(self.over_budget());
+            return Err(Halted);
+        }
         let line = std::mem::take(&mut self.line);
         if line.iter().all(|b| b.is_ascii_whitespace()) {
             return Ok(()); // blank lines drop silently, anywhere (V9)
@@ -204,20 +227,26 @@ impl LineScan {
     }
 }
 
-/// Scan `<root>/journal.jsonl` through the rooted handle.
+/// Scan `<root>/journal.jsonl` through the rooted handle under the
+/// calibrated default per-line budget.
 pub fn scan_journal<D: DirHandle>(root: &RootedDir<D>) -> JournalScan {
-    scan_journal_with(root, false)
+    scan_journal_with(root, false, JOURNAL_LINE_BUDGET)
 }
 
 /// Scan the journal; `keep_lines` retains verbatim intact line bytes for the
-/// reconstruct pass.
-pub fn scan_journal_with<D: DirHandle>(root: &RootedDir<D>, keep_lines: bool) -> JournalScan {
+/// reconstruct pass. `line_budget` is the policy-applied per-line budget
+/// (calibrated default, or operator-raised per F-6).
+pub fn scan_journal_with<D: DirHandle>(
+    root: &RootedDir<D>,
+    keep_lines: bool,
+    line_budget: ByteBudget,
+) -> JournalScan {
     // No TOTAL byte cap exists in the threat model for the journal (§8:
     // "stream per line"); memory stays bounded by one line plus parsed rows
     // regardless of file length. The u64::MAX total is not an allocation
     // budget — the sink never holds the file.
     let budget = ByteBudget::custom("journal", u64::MAX);
-    let mut scan = LineScan::new(keep_lines);
+    let mut scan = LineScan::new(keep_lines, line_budget);
     let mut sink = ScanSink(&mut scan);
     match root.stream_file("journal.jsonl", budget, &mut sink) {
         Ok(Some(outcome)) => {
@@ -264,7 +293,7 @@ mod tests {
     use super::*;
 
     fn scan(text: &str) -> JournalScan {
-        let mut scan = LineScan::new(true);
+        let mut scan = LineScan::new(true, JOURNAL_LINE_BUDGET);
         // Feed in awkward chunk sizes to prove chunk-boundary independence;
         // a terminal classification stops the feed, which is fine.
         for chunk in text.as_bytes().chunks(3) {
@@ -323,7 +352,7 @@ mod tests {
 
     #[test]
     fn unparseable_line_after_torn_candidate_convicts_it() {
-        let mut scan = LineScan::new(false);
+        let mut scan = LineScan::new(false, JOURNAL_LINE_BUDGET);
         scan.feed(b"{bad}\n").unwrap();
         // A second non-blank line arrives: the first was interior.
         assert!(scan.feed(b"{\"seq\":2}\n").is_err());
@@ -344,9 +373,37 @@ mod tests {
 
     #[test]
     fn line_over_budget_is_cannot_tell_never_damage() {
-        let mut scan = LineScan::new(false);
-        let big = vec![b'x'; (JOURNAL_LINE_BUDGET + 1) as usize];
+        let mut scan = LineScan::new(false, JOURNAL_LINE_BUDGET);
+        let big = vec![b'x'; (JOURNAL_LINE_BUDGET.bytes + 1) as usize];
         assert!(scan.feed(&big).is_err());
+        let done = scan.finish();
+        match done.state {
+            State::Unreadable {
+                ref code,
+                ref detail,
+            } => {
+                assert_eq!(code, "recover/journal-line-too-large");
+                // F-6: the refusal names the operator override path.
+                assert!(
+                    detail.contains("CHECKPOINT_RS_BUDGET_OVERRIDES"),
+                    "{detail}"
+                );
+                assert!(detail.contains("--budget journal-line="), "{detail}");
+            }
+            ref other => panic!("expected cannot-tell, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn line_crossing_budget_in_its_terminating_chunk_is_still_refused() {
+        // The enforcement gap: a line that crosses the budget and is
+        // TERMINATED in the same chunk never passed the partial-line check;
+        // the completion-time check in finish_line must catch it.
+        let budget = ByteBudget::custom("journal-line", 64);
+        let mut scan = LineScan::new(false, budget);
+        let mut line = vec![b'x'; 100];
+        line.push(b'\n');
+        assert!(scan.feed(&line).is_err());
         let done = scan.finish();
         match done.state {
             State::Unreadable { ref code, .. } => {
@@ -354,5 +411,19 @@ mod tests {
             }
             ref other => panic!("expected cannot-tell, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn operator_raised_budget_admits_the_line() {
+        // Same shape as the previous test, budget raised the way
+        // `--budget journal-line=…` would raise it: intact.
+        let budget = ByteBudget::custom("journal-line", 256);
+        let mut scan = LineScan::new(false, budget);
+        let mut line = format!("{{\"seq\":1,\"pad\":\"{}\"}}", "x".repeat(100)).into_bytes();
+        line.push(b'\n');
+        scan.feed(&line).unwrap();
+        let done = scan.finish();
+        assert_eq!(done.state, State::Intact);
+        assert_eq!(done.rows.len(), 1);
     }
 }

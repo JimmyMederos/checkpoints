@@ -41,9 +41,10 @@ use checkpoint_format::{sha256_hex, CheckpointError, JsonObject, JsonValue};
 use checkpoint_fs::backend::DirHandle;
 use checkpoint_fs::{ByteBudget, HandleIdentity, PublishOptions, RootedDir};
 
-use crate::journal::scan_journal_with;
+use crate::journal::{scan_journal_with, JOURNAL_LINE_BUDGET};
 use crate::scan::{StoreScan, CAS_OBJECT_BUDGET};
 use crate::verdict::State;
+use checkpoint_fs::budget::BudgetPolicy;
 
 /// One planned copy: source-relative read path → destination-relative write
 /// path, with the role budget for the re-read and the identity the bytes
@@ -91,7 +92,17 @@ pub enum JournalPlan {
 }
 
 /// Derive the reconstruction plan from a scan. Pure: no I/O, no clock.
+/// Calibrated default budgets (F-6); the operator override path is
+/// [`plan_reconstruction_with`].
 pub fn plan_reconstruction(scan: &StoreScan) -> ReconstructionPlan {
+    plan_reconstruction_with(scan, &BudgetPolicy::new())
+}
+
+/// [`plan_reconstruction`] under an explicit operator budget policy: every
+/// planned re-read carries the SAME policy-applied budget the scan read
+/// under, so a member the operator admitted at scan time is still readable
+/// at copy time (F-6 — the scan/copy budgets can never disagree).
+pub fn plan_reconstruction_with(scan: &StoreScan, policy: &BudgetPolicy) -> ReconstructionPlan {
     let mut plan = ReconstructionPlan::default();
 
     // store.json: authentic bytes only, verbatim.
@@ -101,7 +112,7 @@ pub fn plan_reconstruction(scan: &StoreScan) -> ReconstructionPlan {
             kind: "config",
             source_rel: "store.json".to_string(),
             dest_rel: "store.json".to_string(),
-            budget: ByteBudget::STORE_CONFIG,
+            budget: policy.apply(ByteBudget::STORE_CONFIG),
             expect_blob_hash: None,
         });
     } else if scan.config != State::Absent {
@@ -119,7 +130,7 @@ pub fn plan_reconstruction(scan: &StoreScan) -> ReconstructionPlan {
             kind: "current-head",
             source_rel: "current-head.json".to_string(),
             dest_rel: "current-head.json".to_string(),
-            budget: ByteBudget::CURRENT_HEAD,
+            budget: policy.apply(ByteBudget::CURRENT_HEAD),
             expect_blob_hash: None,
         });
     } else if scan.current_head != State::Absent {
@@ -139,7 +150,7 @@ pub fn plan_reconstruction(scan: &StoreScan) -> ReconstructionPlan {
                 kind: "head",
                 source_rel: format!("heads/{}", head.file),
                 dest_rel: format!("heads/{}", head.file),
-                budget: ByteBudget::HEAD,
+                budget: policy.apply(ByteBudget::HEAD),
                 expect_blob_hash: None,
             });
         } else {
@@ -162,7 +173,7 @@ pub fn plan_reconstruction(scan: &StoreScan) -> ReconstructionPlan {
                 kind: "record",
                 source_rel: record.rel_path.clone(),
                 dest_rel: format!("records/{}/{}.json", &id[..2], id),
-                budget: ByteBudget::RECORD,
+                budget: policy.apply(ByteBudget::RECORD),
                 expect_blob_hash: None,
             });
         } else {
@@ -188,7 +199,7 @@ pub fn plan_reconstruction(scan: &StoreScan) -> ReconstructionPlan {
                 kind: "blob",
                 source_rel: blob.rel_path.clone(),
                 dest_rel: format!("objects/{}/{}", &address[..2], address),
-                budget: CAS_OBJECT_BUDGET,
+                budget: policy.apply(CAS_OBJECT_BUDGET),
                 expect_blob_hash: Some(address),
             });
         } else {
@@ -331,6 +342,17 @@ pub fn execute_reconstruction<S: DirHandle, T: DirHandle>(
     source: &RootedDir<S>,
     authority: &ReconstructAuthority<T>,
 ) -> Result<ReconstructionReceipt, CheckpointError> {
+    execute_reconstruction_with(plan, source, authority, &BudgetPolicy::new())
+}
+
+/// [`execute_reconstruction`] under an explicit operator budget policy (the
+/// journal re-scan reads under the same per-line budget the scan did).
+pub fn execute_reconstruction_with<S: DirHandle, T: DirHandle>(
+    plan: &ReconstructionPlan,
+    source: &RootedDir<S>,
+    authority: &ReconstructAuthority<T>,
+    policy: &BudgetPolicy,
+) -> Result<ReconstructionReceipt, CheckpointError> {
     // Revalidate the destination witness before the first effect (§4.3).
     authority.root.revalidate()?;
 
@@ -406,7 +428,7 @@ pub fn execute_reconstruction<S: DirHandle, T: DirHandle>(
     match &plan.journal {
         JournalPlan::Absent | JournalPlan::Excluded(_) => {}
         JournalPlan::IntactRows => {
-            let scan = scan_journal_with(source, true);
+            let scan = scan_journal_with(source, true, policy.apply(JOURNAL_LINE_BUDGET));
             if scan.state == State::Intact {
                 let mut out = Vec::new();
                 for line in &scan.intact_lines {

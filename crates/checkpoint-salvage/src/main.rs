@@ -3,24 +3,33 @@
 //! Usage:
 //!
 //! ```text
-//! checkpoint-salvage <store-root> [--dest <dir>]
+//! checkpoint-salvage <store-root> [--dest <dir>] [--budget <role>=<bytes>]...
 //! ```
 //!
 //! Default is report mode: read-only, JSON on stdout. With `--dest` the
 //! recovered store is also written into a new empty destination directory.
 //! Exit codes: 0 intact / reconstruction complete, 1 damaged / partial,
 //! 3 cannot-tell, 2 usage or destination refusal.
+//!
+//! Budgets (F-6): every member class reads under a CALIBRATED role budget
+//! (checkpoint-fs `budget.rs`). A valid historical member over the default
+//! is admitted by an explicit operator raise of that ONE named role:
+//! `--budget record=16MiB` (repeatable, comma-lists accepted) or
+//! `CHECKPOINT_RS_BUDGET_OVERRIDES="record=16MiB"`. A refusal over budget
+//! names this path in its detail. Overrides raise; they never lower and
+//! never disable the budget system.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use checkpoint_format::{JsonObject, JsonValue};
+use checkpoint_fs::budget::BudgetPolicy;
 use checkpoint_fs::StdRootedDir;
-use checkpoint_salvage::reconstruct::{execute_reconstruction, ReconstructAuthority};
-use checkpoint_salvage::report::{assess, render_json};
+use checkpoint_salvage::reconstruct::{execute_reconstruction_with, ReconstructAuthority};
+use checkpoint_salvage::report::{assess_with, render_json};
 
 fn usage() -> String {
-    "usage: checkpoint-salvage <store-root> [--dest <dir>]\n  report mode (default) is read-only; --dest reconstructs into a NEW empty directory".to_string()
+    "usage: checkpoint-salvage <store-root> [--dest <dir>] [--budget <role>=<bytes>]...\n  report mode (default) is read-only; --dest reconstructs into a NEW empty directory\n  --budget raises ONE named role budget (e.g. --budget record=16MiB); CHECKPOINT_RS_BUDGET_OVERRIDES accepts the same spec".to_string()
 }
 
 fn error_json(code: &str, message: &str) -> String {
@@ -71,12 +80,20 @@ fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let mut store: Option<PathBuf> = None;
     let mut dest: Option<PathBuf> = None;
+    let mut budget_specs: Vec<String> = Vec::new();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--dest" => match args.next() {
                 Some(value) => dest = Some(PathBuf::from(value)),
                 None => {
                     eprintln!("--dest needs a directory");
+                    return ExitCode::from(2);
+                }
+            },
+            "--budget" => match args.next() {
+                Some(value) => budget_specs.push(value),
+                None => {
+                    eprintln!("--budget needs role=bytes (e.g. --budget record=16MiB)");
                     return ExitCode::from(2);
                 }
             },
@@ -102,6 +119,33 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
 
+    // Operator budget policy (F-6): the environment supplies the base, each
+    // `--budget` raises one named role on top. A malformed spec — env or
+    // flag — is a loud typed refusal, never a silently ignored instruction.
+    let policy = match BudgetPolicy::from_env() {
+        Ok(policy) => policy,
+        Err(error) => {
+            print!("{}", error_json(error.code, &error.message));
+            return ExitCode::from(2);
+        }
+    };
+    let mut policy = policy;
+    for spec in &budget_specs {
+        match BudgetPolicy::parse(spec) {
+            Ok(parsed) => {
+                for role in checkpoint_fs::ByteBudget::POLICY_ROLES {
+                    if let Some(bytes) = parsed.override_for(role) {
+                        policy = policy.with_override(role, bytes);
+                    }
+                }
+            }
+            Err(error) => {
+                print!("{}", error_json(error.code, &error.message));
+                return ExitCode::from(2);
+            }
+        }
+    }
+
     // Containment acquisition: the root handle is opened once and every
     // subsequent access is component-by-component beneath it (C2/R1). An
     // absent root is NOT a store answer — it is a usage-class fact.
@@ -123,7 +167,7 @@ fn main() -> ExitCode {
         }
     };
 
-    let mut report = assess(&root, &store);
+    let mut report = assess_with(&root, &store, &policy);
 
     if let Some(dest) = dest {
         if let Err(message) = assert_dest_is_not_source(&store, &dest) {
@@ -138,7 +182,7 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-        match execute_reconstruction(&report.reconstruction, &root, &authority) {
+        match execute_reconstruction_with(&report.reconstruction, &root, &authority, &policy) {
             Ok(receipt) => report.receipt = Some(receipt),
             Err(error) => {
                 print!("{}", error_json(error.code, &error.message));

@@ -387,9 +387,10 @@ fn chmod_swap_race_never_chmods_the_outside_target() {
 #[test]
 fn journal_line_role_is_registered_at_16_mib() {
     // Threat-model §8 journal row, added for the F-4 lane gap: the role
-    // exists with the PROPOSED 16 MiB number and the same role name
-    // checkpoint-history's local constant uses, so the later move is a
-    // pure constant swap.
+    // exists with the calibrated 16 MiB number (F-6 lane; rows embed full
+    // before/after head-state snapshots, store.mjs:843-849) and the same
+    // role name checkpoint-history's local constant used, so the move was
+    // a pure constant swap.
     assert_eq!(checkpoint_fs::ByteBudget::JOURNAL_LINE.role, "journal-line");
     assert_eq!(
         checkpoint_fs::ByteBudget::JOURNAL_LINE.bytes,

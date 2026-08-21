@@ -33,12 +33,13 @@ use crate::window::{apply_hide_window, WindowReceipt};
 pub const JOURNAL_FILE: &str = "journal.jsonl";
 
 /// The journal's §8 read budget: "stream per line; 16 MiB per line"
-/// (PROPOSED — rows embed full head-state snapshots, so they scale with
-/// head count, `src/store.mjs:843-849`). checkpoint-fs's `budget.rs` carries
-/// no journal role (threat-model Q2 gap, reported to the conductor), so the
-/// bound lives here; a line past it refuses typed `fs/budget-exceeded`
-/// instead of buffering unboundedly (F-12).
-pub const JOURNAL_LINE_BUDGET: ByteBudget = ByteBudget::custom("journal-line", 16 * 1024 * 1024);
+/// (CALIBRATED — rows embed full head-state snapshots, so they scale with
+/// head count, `src/store.mjs:843-849`). The role now lives in
+/// checkpoint-fs (`ByteBudget::JOURNAL_LINE`, ac2b5ef1); this constant is a
+/// pure alias kept so the call sites and the exported name do not move. A
+/// line past it refuses typed `fs/budget-exceeded` — carrying the F-6
+/// override hint — instead of buffering unboundedly (F-12).
+pub const JOURNAL_LINE_BUDGET: ByteBudget = ByteBudget::JOURNAL_LINE;
 
 /// The journal row `kind`, classified the way the JS `=== "undo" | "redo" |
 /// "command"` comparisons do. `Other` carries any unknown string — a

@@ -21,10 +21,12 @@ use checkpoint_fs::{ByteBudget, RootedDir};
 
 use crate::journal::{scan_journal_with, JournalScan};
 use crate::verdict::{classify_error, State};
+use checkpoint_fs::budget::BudgetPolicy;
 
 /// CAS object read budget: mirrors the engine's `MAX_READ_BYTES`
 /// (256 MiB) carried by checkpoint-cas/checkpoint-reconcile. A blob larger
-/// than this is cannot-tell (§8 B2), never damage.
+/// than this is cannot-tell (§8 B2), never damage. Operator-raisable through
+/// the `cas-object` policy role.
 pub const CAS_OBJECT_BUDGET: ByteBudget = ByteBudget::custom("cas-object", 256 * 1024 * 1024);
 
 /// A 64-lowercase-hex address (CAS blob or record id).
@@ -154,14 +156,29 @@ fn dir_state(result: &State) -> DirScan {
 /// that are not addresses are reported as misplaced/misfiled, never
 /// silently skipped: an inventory that drops what it cannot classify is the
 /// lie this tool exists to refute.
+///
+/// Calibrated default budgets (F-6); the operator override path is
+/// [`scan_store_with`].
 pub fn scan_store<D: DirHandle>(root: &RootedDir<D>) -> StoreScan {
-    let (config, config_value) = scan_config_value(root);
-    let (current_head, current_name) = scan_current_head(root);
-    let (heads_dir, heads) = scan_heads(root);
-    let (records_dir, records) = scan_records(root);
-    let (objects_dir, blobs) = scan_objects(root);
-    let journal = scan_journal_with(root, false);
-    let (restore_intent, restore_intent_value) = scan_restore_intent(root);
+    scan_store_with(root, &BudgetPolicy::new())
+}
+
+/// [`scan_store`] under an explicit operator budget policy: each member
+/// class reads under `policy.apply(<role default>)`, so a valid historical
+/// member over the calibrated default is admitted by the operator's named
+/// raise, never by a weakened system (F-6).
+pub fn scan_store_with<D: DirHandle>(root: &RootedDir<D>, policy: &BudgetPolicy) -> StoreScan {
+    let (config, config_value) = scan_config_value_with(root, policy);
+    let (current_head, current_name) = scan_current_head(root, policy);
+    let (heads_dir, heads) = scan_heads(root, policy);
+    let (records_dir, records) = scan_records(root, policy);
+    let (objects_dir, blobs) = scan_objects(root, policy);
+    let journal = scan_journal_with(
+        root,
+        false,
+        policy.apply(crate::journal::JOURNAL_LINE_BUDGET),
+    );
+    let (restore_intent, restore_intent_value) = scan_restore_intent(root, policy);
     let (quarantine, quarantine_files) = scan_quarantine(root);
     let unknown_members = scan_unknown_members(root);
 
@@ -193,8 +210,18 @@ pub fn scan_store<D: DirHandle>(root: &RootedDir<D>) -> StoreScan {
 }
 
 /// The decoded config when it authenticated (used for informational fields).
+/// Calibrated default budget; the operator override path is
+/// [`scan_config_value_with`].
 pub fn scan_config_value<D: DirHandle>(root: &RootedDir<D>) -> (State, Option<StoreConfig>) {
-    match root.read_file_bounded("store.json", ByteBudget::STORE_CONFIG) {
+    scan_config_value_with(root, &BudgetPolicy::new())
+}
+
+/// [`scan_config_value`] under an explicit operator budget policy (F-6).
+pub fn scan_config_value_with<D: DirHandle>(
+    root: &RootedDir<D>,
+    policy: &BudgetPolicy,
+) -> (State, Option<StoreConfig>) {
+    match root.read_file_bounded("store.json", policy.apply(ByteBudget::STORE_CONFIG)) {
         Ok(Some(bytes)) => match std::str::from_utf8(&bytes) {
             Ok(text) => match decode_config(text, "<store>") {
                 Ok(config) => (State::Authentic, Some(config)),
@@ -213,8 +240,11 @@ pub fn scan_config_value<D: DirHandle>(root: &RootedDir<D>) -> (State, Option<St
     }
 }
 
-fn scan_current_head<D: DirHandle>(root: &RootedDir<D>) -> (State, Option<String>) {
-    match root.read_file_bounded("current-head.json", ByteBudget::CURRENT_HEAD) {
+fn scan_current_head<D: DirHandle>(
+    root: &RootedDir<D>,
+    policy: &BudgetPolicy,
+) -> (State, Option<String>) {
+    match root.read_file_bounded("current-head.json", policy.apply(ByteBudget::CURRENT_HEAD)) {
         Ok(Some(bytes)) => match std::str::from_utf8(&bytes) {
             Ok(text) => match decode_current_head(text) {
                 Ok(name) => (State::Intact, Some(name)),
@@ -233,7 +263,10 @@ fn scan_current_head<D: DirHandle>(root: &RootedDir<D>) -> (State, Option<String
     }
 }
 
-fn scan_heads<D: DirHandle>(root: &RootedDir<D>) -> (DirScan, Vec<HeadScan>) {
+fn scan_heads<D: DirHandle>(
+    root: &RootedDir<D>,
+    policy: &BudgetPolicy,
+) -> (DirScan, Vec<HeadScan>) {
     let entries = match root.read_dir("heads") {
         Ok(Some(entries)) => entries,
         Ok(None) => return (dir_state(&State::Absent), Vec::new()),
@@ -258,7 +291,7 @@ fn scan_heads<D: DirHandle>(root: &RootedDir<D>) -> (DirScan, Vec<HeadScan>) {
             continue;
         }
         let rel = format!("heads/{name}");
-        let scan = match root.read_file_bounded(&rel, ByteBudget::HEAD) {
+        let scan = match root.read_file_bounded(&rel, policy.apply(ByteBudget::HEAD)) {
             Ok(Some(bytes)) => {
                 let (state, head) = match std::str::from_utf8(&bytes) {
                     Ok(text) => match decode_head(text) {
@@ -303,7 +336,10 @@ fn scan_heads<D: DirHandle>(root: &RootedDir<D>) -> (DirScan, Vec<HeadScan>) {
     (DirScan::enumerated(), heads)
 }
 
-fn scan_records<D: DirHandle>(root: &RootedDir<D>) -> (DirScan, Vec<RecordScan>) {
+fn scan_records<D: DirHandle>(
+    root: &RootedDir<D>,
+    policy: &BudgetPolicy,
+) -> (DirScan, Vec<RecordScan>) {
     let shards = match root.read_dir("records") {
         Ok(Some(entries)) => entries,
         Ok(None) => return (dir_state(&State::Absent), Vec::new()),
@@ -342,7 +378,7 @@ fn scan_records<D: DirHandle>(root: &RootedDir<D>) -> (DirScan, Vec<RecordScan>)
                 && is_hex_address(&filed_id)
                 && shard_ok
                 && filed_id.starts_with(&shard_name);
-            match root.read_file_bounded(&rel, ByteBudget::RECORD) {
+            match root.read_file_bounded(&rel, policy.apply(ByteBudget::RECORD)) {
                 Ok(Some(bytes)) => {
                     records.push(authenticate_record(filed_id, rel, &bytes, !well_formed));
                 }
@@ -419,7 +455,10 @@ fn authenticate_record(
     }
 }
 
-fn scan_objects<D: DirHandle>(root: &RootedDir<D>) -> (DirScan, Vec<BlobScan>) {
+fn scan_objects<D: DirHandle>(
+    root: &RootedDir<D>,
+    policy: &BudgetPolicy,
+) -> (DirScan, Vec<BlobScan>) {
     let shards = match root.read_dir("objects") {
         Ok(Some(entries)) => entries,
         Ok(None) => return (dir_state(&State::Absent), Vec::new()),
@@ -452,7 +491,7 @@ fn scan_objects<D: DirHandle>(root: &RootedDir<D>) -> (DirScan, Vec<BlobScan>) {
             let rel = format!("objects/{shard_name}/{file}");
             let well_formed =
                 is_hex_address(&file) && shard_ok && file.starts_with(shard_name.as_str());
-            match root.hash_file_streaming(&rel, CAS_OBJECT_BUDGET) {
+            match root.hash_file_streaming(&rel, policy.apply(CAS_OBJECT_BUDGET)) {
                 Ok(Some((outcome, actual))) => {
                     let authentic = well_formed && actual == file;
                     blobs.push(BlobScan {
@@ -495,8 +534,12 @@ fn scan_objects<D: DirHandle>(root: &RootedDir<D>) -> (DirScan, Vec<BlobScan>) {
 
 fn scan_restore_intent<D: DirHandle>(
     root: &RootedDir<D>,
+    policy: &BudgetPolicy,
 ) -> (State, Option<checkpoint_format::JsonObject>) {
-    match root.read_file_bounded("restore/restore-intent.json", ByteBudget::RESTORE_INTENT) {
+    match root.read_file_bounded(
+        "restore/restore-intent.json",
+        policy.apply(ByteBudget::RESTORE_INTENT),
+    ) {
         Ok(Some(bytes)) => match parse_json_bytes(&bytes) {
             Ok(JsonValue::Object(object)) => (State::Intact, Some(object)),
             Ok(_) => (

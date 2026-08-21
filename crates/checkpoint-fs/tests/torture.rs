@@ -808,11 +808,11 @@ fn sparse_oversized_file_refuses_without_reading() {
         eprintln!("sparse 300 MiB refused in {elapsed:?} (size measured from handle)");
 
         // Small-strict roles refuse what FILES would accept.
-        let dense = vec![0xABu8; 2 * 1024 * 1024];
+        let dense = vec![0xABu8; 4 * 1024 * 1024 + 1];
         std::fs::write(root_path.join("dense.bin"), &dense).unwrap();
         let err = rooted
             .hash_file_streaming("dense.bin", ByteBudget::STORE_CONFIG)
-            .expect_err("2 MiB exceeds the config budget");
+            .expect_err("4 MiB + 1 exceeds the calibrated config budget");
         assert_eq!(err.code, "fs/budget-exceeded");
         assert_eq!(
             err.detail.get("role").and_then(|v| v.as_str()),

@@ -31,6 +31,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use checkpoint_format::{parse_json_bytes, sha256_hex, JsonObject, JsonValue};
 use checkpoint_fs::backend::DirHandle;
+use checkpoint_fs::budget::BudgetPolicy;
 use checkpoint_fs::{ByteBudget, RootedDir};
 
 use crate::scan::StoreScan;
@@ -326,6 +327,7 @@ pub fn reachable_objects<D: DirHandle>(
     scan: &StoreScan,
     root: &RootedDir<D>,
     roots: &[Root],
+    policy: &BudgetPolicy,
 ) -> Reachability {
     let mut walk = Reachability {
         complete: false,
@@ -435,7 +437,7 @@ pub fn reachable_objects<D: DirHandle>(
                     continue;
                 }
                 if lane_name == "files" {
-                    match read_files_manifest_blob_refs(root, manifest_hash) {
+                    match read_files_manifest_blob_refs(root, manifest_hash, policy) {
                         Ok(hashes) => {
                             for hash in hashes {
                                 note_blob_ref(scan, &mut walk, &hash, &label);
@@ -474,6 +476,7 @@ pub fn reachable_objects<D: DirHandle>(
 fn read_files_manifest_blob_refs<D: DirHandle>(
     root: &RootedDir<D>,
     manifest_hash: &str,
+    policy: &BudgetPolicy,
 ) -> Result<Vec<String>, JsonObject> {
     let rel = format!(
         "objects/{}/{}",
@@ -487,7 +490,7 @@ fn read_files_manifest_blob_refs<D: DirHandle>(
             ("code", JsonValue::from(code)),
         ])
     };
-    let bytes = match root.read_file_bounded(&rel, ByteBudget::FILES_MANIFEST) {
+    let bytes = match root.read_file_bounded(&rel, policy.apply(ByteBudget::FILES_MANIFEST)) {
         Ok(Some(bytes)) => bytes,
         Ok(None) => return Err(detail_with("ENOENT")),
         Err(error) => return Err(detail_with(error.code)),

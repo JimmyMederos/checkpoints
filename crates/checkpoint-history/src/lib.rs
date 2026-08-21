@@ -119,5 +119,7 @@ pub use window::{
 };
 
 // Re-exported so consumers (the CLI's config read) can name the role budgets
-// without a direct checkpoint-fs dependency edge.
+// and the operator override policy without a direct checkpoint-fs dependency
+// edge.
+pub use checkpoint_fs::budget::BudgetPolicy;
 pub use checkpoint_fs::ByteBudget;

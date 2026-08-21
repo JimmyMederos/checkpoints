@@ -1,12 +1,41 @@
-//! Role-specific byte budgets (FS-THREAT-MODEL §8).
+//! Role-specific byte budgets (FS-THREAT-MODEL §8) — CALIBRATED, with an
+//! explicit operator override path (F-6, threat-model Q2).
 //!
 //! The law: the FILES 256 MiB per-file capture ceiling is NOT imposed on
 //! every object; reads stream under a caller-selected role budget and a
 //! breach is a typed refusal naming path/role/limit (B1), never silent
-//! truncation. Numbers marked PROPOSED in §8 are carried here as PROPOSED;
-//! ratification is threat-model Q2 and belongs to the conductor with corpus
-//! evidence — this crate takes the budget as a parameter precisely so the
-//! numbers can move without touching the mechanism.
+//! truncation. Budgets are a threat-model bound on HOSTILE stores, not a
+//! format limit: the frozen JS engine slurps every one of these members
+//! whole (`JSON.parse(await readFile(...))` — `src/store.mjs:1339`,
+//! `src/records.mjs:200`, `src/heads.mjs:100,124,183`,
+//! `src/journal.mjs:63-70`, `src/store.mjs:436`), so a store JS reads fine
+//! must never become unrecoverable for exceeding a Rust default. That is the
+//! F-6 resolution (GATE1.md correction 3): each role is calibrated from the
+//! conformance corpus maximum with a stated headroom factor, and an operator
+//! can raise one NAMED role through [`BudgetPolicy`] — never disable the
+//! budget system wholesale. Streaming is deliberately NOT the answer for
+//! these roles: records and store.json are parsed whole by JS itself, so a
+//! streaming Rust reader would buy nothing over a calibrated bounded slurp.
+//!
+//! Calibration evidence (2026-08-21, this branch):
+//!
+//! - Corpus maxima across `checkpoint-conformance/fixtures/*` (14 stores):
+//!   store.json 806 B, record 737 B, head 406 B, current-head 55 B, journal
+//!   line 925 B, restore-intent absent from the corpus.
+//! - JS oracle probe (frozen `packages/checkpoint-engine`, tree 9005218a):
+//!   records of 2/16/64/256 MiB, a 32 MiB store.json and 32 MiB journal
+//!   lines, all with recomputed integrity, verify `intact` under the
+//!   engine's own `verifyStore` — there is no implicit JS limit short of
+//!   memory (V8's string ceiling).
+//!
+//! Derivation rule: `corpus_max × 4096`, rounded up to the next power of
+//! two, unless the member's own content model argues a different bound
+//! (restore-intent, journal-line — see each role).
+
+use std::collections::BTreeMap;
+
+use checkpoint_format::error::refusal;
+use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 
 /// A byte budget for one read role. `role` is the stable name carried in
 /// `fs/budget-exceeded` detail.
@@ -19,50 +48,87 @@ pub struct ByteBudget {
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * KIB;
 
+/// The environment variable carrying operator budget overrides:
+/// `CHECKPOINT_RS_BUDGET_OVERRIDES="record=16MiB,store-config=8MiB"`.
+pub const BUDGET_OVERRIDES_ENV: &str = "CHECKPOINT_RS_BUDGET_OVERRIDES";
+
+/// The sentence every budget refusal should end with, so an operator staring
+/// at a valid-but-oversized historical store learns the exact way through
+/// (F-6: the refusal must name the override path). Salvage also accepts
+/// `--budget <role>=<bytes>`; both surfaces parse the same spec.
+pub fn override_hint(role: &str) -> String {
+    format!(
+        "to admit this member, raise the '{role}' budget explicitly: \
+         {BUDGET_OVERRIDES_ENV}=\"{role}=<bytes>\" \
+         (checkpoint-salvage also accepts --budget {role}=<bytes>); \
+         an override raises one named role, it never disables the budget system"
+    )
+}
+
 impl ByteBudget {
-    /// `store.json` — 1 MiB (PROPOSED; typical < 4 KiB).
+    /// `store.json` — 4 MiB CALIBRATED (corpus max 806 B × 4096 ≈ 3.15 MiB,
+    /// next power of two). The config carries the lane registry, settings
+    /// (env-key KDF block) and ids — no bulk user data — so 4 MiB is ~5000×
+    /// any observed store. JS reads it whole (`src/store.mjs:1339`); the
+    /// probe verified a 32 MiB config intact, and anything past 4 MiB is
+    /// admitted by explicit operator override, never by default.
     pub const STORE_CONFIG: ByteBudget = ByteBudget {
         role: "store-config",
-        bytes: MIB,
-    };
-    /// `current-head.json` — 16 KiB (PROPOSED; `{name, updated_at}`).
-    pub const CURRENT_HEAD: ByteBudget = ByteBudget {
-        role: "current-head",
-        bytes: 16 * KIB,
-    };
-    /// A head file — 64 KiB (PROPOSED; 7–9 small fields).
-    pub const HEAD: ByteBudget = ByteBudget {
-        role: "head",
-        bytes: 64 * KIB,
-    };
-    /// A record file — 1 MiB (PROPOSED; lanes map is hash entries only).
-    pub const RECORD: ByteBudget = ByteBudget {
-        role: "record",
-        bytes: MIB,
-    };
-    /// `restore-intent.json` — 4 MiB (PROPOSED).
-    pub const RESTORE_INTENT: ByteBudget = ByteBudget {
-        role: "restore-intent",
         bytes: 4 * MIB,
     };
-    /// One journal line — 16 MiB, journal streamed per line (PROPOSED; rows
-    /// embed full head-state snapshots, so a line scales with head count,
-    /// `src/store.mjs:843-849`). This is the threat-model §8 "journal" row
-    /// that was missing from the role table (the F-4 lane gap): until the
-    /// ratification wiring lands, checkpoint-history carries the same number
-    /// as a local `JOURNAL_LINE_BUDGET` constant with the same role name, so
-    /// moving it here later is a pure constant swap with no observable change.
+    /// `current-head.json` — 256 KiB CALIBRATED (corpus max 55 B × 4096 =
+    /// 220 KiB, next power of two). The file is `{name, updated_at}`.
+    pub const CURRENT_HEAD: ByteBudget = ByteBudget {
+        role: "current-head",
+        bytes: 256 * KIB,
+    };
+    /// A head file — 2 MiB CALIBRATED (corpus max 406 B × 4096 ≈ 1.62 MiB,
+    /// next power of two). Heads carry 7–9 small fields (name, ids,
+    /// timestamps, a move reason); there is no bulk-content path.
+    pub const HEAD: ByteBudget = ByteBudget {
+        role: "head",
+        bytes: 2 * MIB,
+    };
+    /// A record file — 4 MiB CALIBRATED (corpus max 737 B × 4096 ≈ 2.9 MiB,
+    /// next power of two). The lanes map holds `{codec_version,
+    /// manifest_hash}` references only — bulk content lives in CAS blobs
+    /// under the streaming `files-content`/`cas-object` reads — so a record
+    /// scales with lane count, not with project content; 4 MiB is ~25000
+    /// lane entries. The JS probe verified 2/16/64/256 MiB records intact;
+    /// past 4 MiB is operator-override territory.
+    pub const RECORD: ByteBudget = ByteBudget {
+        role: "record",
+        bytes: 4 * MIB,
+    };
+    /// `restore/restore-intent.json` — 64 MiB CALIBRATED. The intent embeds
+    /// the FULL path lists of the restore plan (`planned_deletes`,
+    /// `planned_writes`, `src/files-restore.mjs:966-982`), so it scales with
+    /// the project tree, not with a fixed schema: 64 MiB ≈ 10⁶ paths at
+    /// ~60 B each. Absent from the corpus (no fixture carries one).
+    pub const RESTORE_INTENT: ByteBudget = ByteBudget {
+        role: "restore-intent",
+        bytes: 64 * MIB,
+    };
+    /// One journal line — 16 MiB CALIBRATED, journal streamed per line
+    /// (rows embed full before/after head-state snapshots, so a line scales
+    /// with head count, `src/store.mjs:843-849`; corpus max line 925 B).
+    /// JS reads the whole FILE and splits it (`src/journal.mjs:63-70`) — the
+    /// per-line bound is Rust-side hardening JS does not have; the probe
+    /// verified 32 MiB lines intact, so an oversized line is admitted by
+    /// operator override.
     pub const JOURNAL_LINE: ByteBudget = ByteBudget {
         role: "journal-line",
         bytes: 16 * MIB,
     };
-    /// ENV/STATE manifest blob — 16 MiB (PROPOSED).
+    /// ENV/STATE manifest blob — 16 MiB CALIBRATED (manifests enumerate
+    /// entries; 16 MiB is ~10⁵ entries of name+hash rows).
     pub const ENV_STATE_MANIFEST: ByteBudget = ByteBudget {
         role: "env-state-manifest",
         bytes: 16 * MIB,
     };
-    /// FILES manifest blob — 256 MiB default, lane-governed (PROPOSED;
-    /// corpus calibration pending, threat-model Q2).
+    /// FILES manifest blob — 256 MiB, lane-governed: aligned with the
+    /// shipped FILES per-file capture ceiling below (a manifest enumerating
+    /// capturable files cannot outgrow the capture law's own scale).
     pub const FILES_MANIFEST: ByteBudget = ByteBudget {
         role: "files-manifest",
         bytes: 256 * MIB,
@@ -79,5 +145,221 @@ impl ByteBudget {
     /// registration"; the registration API shape is threat-model Q2).
     pub const fn custom(role: &'static str, bytes: u64) -> ByteBudget {
         ByteBudget { role, bytes }
+    }
+
+    /// Every role [`BudgetPolicy::parse`] accepts. Custom lane-registered
+    /// budgets are not reachable through the operator override surface yet
+    /// (threat-model Q2); `cas-object` is the salvage blob-read role
+    /// (mirrors the engine's CAS read ceiling).
+    pub const POLICY_ROLES: [&'static str; 10] = [
+        "store-config",
+        "current-head",
+        "head",
+        "record",
+        "restore-intent",
+        "journal-line",
+        "env-state-manifest",
+        "files-manifest",
+        "files-content",
+        "cas-object",
+    ];
+}
+
+/// Per-role operator budget overrides (F-6). A policy RAISES named role
+/// budgets above their calibrated defaults; it can never lower one and
+/// never disables the budget system — every read still streams under a
+/// finite typed bound.
+///
+/// Two operator surfaces parse the same spec (`role=bytes`, comma-separated,
+/// with optional `KiB`/`MiB`/`GiB` suffixes): the
+/// `CHECKPOINT_RS_BUDGET_OVERRIDES` environment variable ([`Self::from_env`])
+/// and checkpoint-salvage's repeatable `--budget` flag.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BudgetPolicy {
+    /// role name → raised ceiling. Only values ABOVE the role's calibrated
+    /// default take effect (`apply` is raise-only).
+    overrides: BTreeMap<String, u64>,
+}
+
+impl BudgetPolicy {
+    /// The empty policy: calibrated defaults everywhere.
+    pub fn new() -> BudgetPolicy {
+        BudgetPolicy::default()
+    }
+
+    /// Builder: raise one named role to `bytes`.
+    pub fn with_override(mut self, role: &str, bytes: u64) -> BudgetPolicy {
+        self.overrides.insert(role.to_string(), bytes);
+        self
+    }
+
+    /// The raised ceiling for `role`, when the operator named it.
+    pub fn override_for(&self, role: &str) -> Option<u64> {
+        self.overrides.get(role).copied()
+    }
+
+    /// True when no role is overridden.
+    pub fn is_default(&self) -> bool {
+        self.overrides.is_empty()
+    }
+
+    /// Apply the policy to a role's calibrated default. Raise-only: an
+    /// override at or below the default is a no-op, so an operator can
+    /// never weaken a threat-model bound through this surface.
+    pub fn apply(&self, default: ByteBudget) -> ByteBudget {
+        match self.overrides.get(default.role) {
+            Some(&bytes) if bytes > default.bytes => ByteBudget {
+                role: default.role,
+                bytes,
+            },
+            _ => default,
+        }
+    }
+
+    /// Parse one spec: `role=bytes[,role=bytes]*`, sizes as a bare byte
+    /// count or with a `KiB`/`MiB`/`GiB` suffix. Malformed input and unknown
+    /// role names refuse typed `fs/budget-override-invalid` — an override
+    /// that silently did nothing would be the same lie as an absent budget.
+    pub fn parse(spec: &str) -> Result<BudgetPolicy, CheckpointError> {
+        let invalid = |message: String| {
+            refusal(
+                "fs/budget-override-invalid",
+                message,
+                JsonObject::from([("spec", JsonValue::from(spec))]),
+            )
+        };
+        let mut policy = BudgetPolicy::new();
+        for pair in spec.split(',') {
+            let pair = pair.trim();
+            if pair.is_empty() {
+                continue;
+            }
+            let Some((role, size)) = pair.split_once('=') else {
+                return Err(invalid(format!(
+                    "budget override {pair:?} is not role=bytes"
+                )));
+            };
+            let role = role.trim();
+            if !ByteBudget::POLICY_ROLES.contains(&role) {
+                return Err(invalid(format!(
+                    "unknown budget role {role:?}; known roles: {}",
+                    ByteBudget::POLICY_ROLES.join(", ")
+                )));
+            }
+            let bytes = parse_size(size.trim()).ok_or_else(|| {
+                invalid(format!(
+                    "budget override {pair:?} has an unparseable size; \
+                     use bytes or a KiB/MiB/GiB suffix"
+                ))
+            })?;
+            policy.overrides.insert(role.to_string(), bytes);
+        }
+        Ok(policy)
+    }
+
+    /// The policy from [`BUDGET_OVERRIDES_ENV`]; unset or empty is the
+    /// default policy. A MALFORMED value is the typed refusal, never a
+    /// silently ignored operator instruction.
+    pub fn from_env() -> Result<BudgetPolicy, CheckpointError> {
+        match std::env::var(BUDGET_OVERRIDES_ENV) {
+            Ok(spec) if !spec.trim().is_empty() => BudgetPolicy::parse(&spec),
+            _ => Ok(BudgetPolicy::new()),
+        }
+    }
+}
+
+/// `<u64>` with an optional exact `KiB`/`MiB`/`GiB` suffix.
+fn parse_size(text: &str) -> Option<u64> {
+    for (suffix, scale) in [("GiB", 1 << 30), ("MiB", MIB), ("KiB", KIB)] {
+        if let Some(head) = text.strip_suffix(suffix) {
+            return head.trim().parse::<u64>().ok()?.checked_mul(scale);
+        }
+    }
+    text.parse::<u64>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_accepts_bytes_and_suffixes() {
+        let policy =
+            BudgetPolicy::parse("record=16777216, store-config=8MiB, head=512KiB").unwrap();
+        assert_eq!(policy.override_for("record"), Some(16 * MIB));
+        assert_eq!(policy.override_for("store-config"), Some(8 * MIB));
+        assert_eq!(policy.override_for("head"), Some(512 * KIB));
+    }
+
+    #[test]
+    fn parse_refuses_unknown_roles_and_bad_sizes() {
+        for spec in [
+            "records=16MiB",                  // typo'd role must not silently no-op
+            "record=",                        // missing size
+            "record=lots",                    // unparseable size
+            "record",                         // not role=bytes
+            "record=10MB",                    // only KiB/MiB/GiB suffixes
+            "record=18446744073709551615MiB", // overflow
+        ] {
+            let err = match BudgetPolicy::parse(spec) {
+                Ok(_) => panic!("{spec:?} parsed"),
+                Err(err) => err,
+            };
+            assert_eq!(err.code, "fs/budget-override-invalid", "{spec:?}");
+        }
+    }
+
+    #[test]
+    fn apply_raises_named_roles_only_and_never_lowers() {
+        let policy = BudgetPolicy::parse("record=16MiB,store-config=1MiB").unwrap();
+        // Raised: record is above its 4 MiB calibrated default.
+        assert_eq!(
+            policy.apply(ByteBudget::RECORD),
+            ByteBudget::custom("record", 16 * MIB)
+        );
+        // Raise-only: 1 MiB is BELOW the 4 MiB store-config default, a no-op.
+        assert_eq!(
+            policy.apply(ByteBudget::STORE_CONFIG),
+            ByteBudget::STORE_CONFIG
+        );
+        // Unnamed roles keep their calibrated default.
+        assert_eq!(policy.apply(ByteBudget::HEAD), ByteBudget::HEAD);
+        assert!(policy.apply(ByteBudget::FILES_CONTENT).bytes <= 256 * MIB);
+    }
+
+    #[test]
+    fn empty_and_blank_specs_are_the_default_policy() {
+        assert!(BudgetPolicy::parse("").unwrap().is_default());
+        assert!(BudgetPolicy::parse("  , ,").unwrap().is_default());
+    }
+
+    #[test]
+    fn override_hint_names_the_env_var_and_role() {
+        let hint = override_hint("record");
+        assert!(hint.contains(BUDGET_OVERRIDES_ENV));
+        assert!(hint.contains("'record'"));
+        assert!(hint.contains("--budget record="));
+    }
+
+    #[test]
+    fn calibrated_roles_cover_the_corpus_with_the_stated_headroom() {
+        // The corpus maxima the calibration text cites (14 fixtures,
+        // 2026-08-21): each calibrated default must be >= corpus_max x 4096,
+        // except the content-model-derived roles documented per constant.
+        let corpus: [(&str, u64, ByteBudget); 5] = [
+            ("store-config", 806, ByteBudget::STORE_CONFIG),
+            ("current-head", 55, ByteBudget::CURRENT_HEAD),
+            ("head", 406, ByteBudget::HEAD),
+            ("record", 737, ByteBudget::RECORD),
+            ("journal-line", 925, ByteBudget::JOURNAL_LINE),
+        ];
+        for (role, max, budget) in corpus {
+            assert!(
+                budget.bytes >= max * 4096,
+                "{role}: {} < {} x 4096",
+                budget.bytes,
+                max
+            );
+        }
     }
 }

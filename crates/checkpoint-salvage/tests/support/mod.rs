@@ -154,10 +154,28 @@ pub fn expected_doc(fixture_name: &str) -> JsonValue {
 /// Run the real binary against `store` (optionally with `--dest`), returning
 /// (exit code, parsed stdout JSON).
 pub fn run_binary(store: &Path, dest: Option<&Path>) -> (i32, JsonValue) {
+    run_binary_with(store, dest, &[], &[])
+}
+
+/// [`run_binary`] with extra CLI args and extra environment — the F-6
+/// operator override surfaces (`--budget role=bytes`,
+/// `CHECKPOINT_RS_BUDGET_OVERRIDES`) are exercised through the real binary.
+pub fn run_binary_with(
+    store: &Path,
+    dest: Option<&Path>,
+    extra_args: &[&str],
+    env: &[(&str, &str)],
+) -> (i32, JsonValue) {
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_checkpoint-salvage"));
     command.arg(store);
     if let Some(dest) = dest {
         command.arg("--dest").arg(dest);
+    }
+    for arg in extra_args {
+        command.arg(arg);
+    }
+    for (key, value) in env {
+        command.env(key, value);
     }
     let output = command.output().expect("run checkpoint-salvage");
     let stdout = String::from_utf8(output.stdout).expect("stdout is utf8");

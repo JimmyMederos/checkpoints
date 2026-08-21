@@ -8,7 +8,11 @@
 //! `journal.jsonl` is a typed `fs/type-mismatch` refusal, never followed out
 //! of the root. Reads are bounded by the §8 role budgets (B1: a breach is a
 //! typed `fs/budget-exceeded` refusal naming path/role/limit, never silent
-//! truncation).
+//! truncation). Budgets are CALIBRATED per role (checkpoint-fs `budget.rs`,
+//! F-6) and an operator may RAISE one named role through
+//! `CHECKPOINT_RS_BUDGET_OVERRIDES` ([`BudgetPolicy`]); every
+//! `fs/budget-exceeded` refusal surfaced here carries the override hint, so
+//! a valid-but-oversized historical store names its own way through.
 //!
 //! Acquisition failure is recorded, not thrown, so each read site keeps its
 //! JS-paired behavior: an ABSENT store tree (ENOENT at root open) reads as
@@ -20,13 +24,19 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use checkpoint_format::CheckpointError;
+use checkpoint_fs::budget::{override_hint, BudgetPolicy};
 use checkpoint_fs::{ByteBudget, DirEntryInfo, EntryMeta, RootedDir, StdRootedDir};
 
 /// The crate's one filesystem authority: a `RootedDir` over the store root,
-/// plus the open-time error when acquisition failed.
+/// plus the open-time error when acquisition failed, plus the operator
+/// budget policy (env-derived by default; a MALFORMED override spec is
+/// recorded and surfaced at the first budgeted read, never silently
+/// ignored).
 pub struct StoreFs {
     rooted: Option<StdRootedDir>,
     open_error: Option<CheckpointError>,
+    policy: BudgetPolicy,
+    policy_error: Option<CheckpointError>,
 }
 
 fn clone_error(error: &CheckpointError) -> CheckpointError {
@@ -38,20 +48,79 @@ fn clone_error(error: &CheckpointError) -> CheckpointError {
     )
 }
 
+/// A budget refusal names its own override path (F-6): the operator reading
+/// `fs/budget-exceeded` learns exactly how to admit the member. The role
+/// comes from the refusal's own detail; the calibrated limit stays in place
+/// until the operator raises it.
+fn with_override_hint(error: CheckpointError) -> CheckpointError {
+    if error.code != "fs/budget-exceeded" {
+        return error;
+    }
+    let role = error
+        .detail
+        .get("role")
+        .and_then(checkpoint_format::JsonValue::as_str)
+        .unwrap_or("store-config");
+    let hint = override_hint(role);
+    let mut detail = error.detail.clone();
+    detail.set(
+        "override",
+        checkpoint_format::JsonValue::from(hint.as_str()),
+    );
+    CheckpointError::new(
+        error.kind,
+        error.code,
+        format!("{}; {hint}", error.message),
+        detail,
+    )
+}
+
 impl StoreFs {
     /// Acquire the store root handle (the one ambient path resolution, per
     /// FS-THREAT-MODEL §4). Never fails: an acquisition error is recorded and
-    /// surfaced at each read site instead.
+    /// surfaced at each read site instead. The budget policy comes from
+    /// `CHECKPOINT_RS_BUDGET_OVERRIDES` (F-6 operator override); a malformed
+    /// spec is recorded like an acquisition error and surfaces, typed, at the
+    /// first budgeted read.
     pub fn open(root: &Path) -> Self {
+        let (policy, policy_error) = match BudgetPolicy::from_env() {
+            Ok(policy) => (policy, None),
+            Err(error) => (BudgetPolicy::new(), Some(error)),
+        };
+        Self::open_with_policy(root, policy).with_policy_error(policy_error)
+    }
+
+    /// Acquire with an EXPLICIT policy (tests, embedders); the environment
+    /// is not consulted on this path.
+    pub fn open_with_policy(root: &Path, policy: BudgetPolicy) -> Self {
         match RootedDir::open(root) {
             Ok(rooted) => StoreFs {
                 rooted: Some(rooted),
                 open_error: None,
+                policy,
+                policy_error: None,
             },
             Err(error) => StoreFs {
                 rooted: None,
                 open_error: Some(error),
+                policy,
+                policy_error: None,
             },
+        }
+    }
+
+    fn with_policy_error(mut self, policy_error: Option<CheckpointError>) -> Self {
+        self.policy_error = policy_error;
+        self
+    }
+
+    /// The recorded policy error, when the env override spec was malformed.
+    /// Surfaced lazily at budgeted reads, exactly like `open_error`, so an
+    /// unreadable-policy process cannot pretend it read under defaults.
+    fn policy_check(&self) -> Result<(), CheckpointError> {
+        match &self.policy_error {
+            Some(error) => Err(clone_error(error)),
+            None => Ok(()),
         }
     }
 
@@ -67,14 +136,19 @@ impl StoreFs {
 
     /// `readFile(rel)` under the role budget: `Ok(None)` = absent. A
     /// symlinked member is `fs/type-mismatch`; an oversized one is
-    /// `fs/budget-exceeded`; both typed, neither followed nor truncated.
+    /// `fs/budget-exceeded` carrying the operator override hint (F-6); both
+    /// typed, neither followed nor truncated. The operator policy raises the
+    /// passed role budget before the read.
     pub fn read_file(
         &self,
         rel: &str,
         budget: ByteBudget,
     ) -> Result<Option<Vec<u8>>, CheckpointError> {
+        self.policy_check()?;
         match (&self.rooted, &self.open_error) {
-            (Some(rooted), _) => rooted.read_file_bounded(rel, budget),
+            (Some(rooted), _) => rooted
+                .read_file_bounded(rel, self.policy.apply(budget))
+                .map_err(with_override_hint),
             (None, Some(error)) if error.code == "ENOENT" => Ok(None),
             (None, Some(error)) => Err(clone_error(error)),
             (None, None) => unreachable!("open records one or the other"),
@@ -94,18 +168,20 @@ impl StoreFs {
 
     /// Stream a line-oriented file (the journal): `Ok(None)` = absent.
     ///
-    /// The §8 journal budget is PER LINE ("stream per line; 16 MiB per
-    /// line", PROPOSED), so the file itself streams without a whole-file
-    /// ceiling while the sink enforces the per-line bound: a line past
-    /// `line_budget` aborts the stream AT the breach and refuses typed
-    /// (`fs/budget-exceeded`), never buffering the hostile line whole.
-    /// checkpoint-fs's `budget.rs` carries no journal role (threat-model Q2
-    /// gap — reported to the conductor), so the bound is enforced here.
+    /// The §8 journal budget is PER LINE ("stream per line"; the calibrated
+    /// 16 MiB role is `ByteBudget::JOURNAL_LINE`), so the file itself streams
+    /// without a whole-file ceiling while the sink enforces the per-line
+    /// bound: a line past `line_budget` aborts the stream AT the breach and
+    /// refuses typed (`fs/budget-exceeded` with the F-6 override hint), never
+    /// buffering the hostile line whole. The operator policy raises
+    /// `line_budget` before the stream starts.
     pub fn stream_lines(
         &self,
         rel: &str,
         line_budget: ByteBudget,
     ) -> Result<Option<Vec<Vec<u8>>>, CheckpointError> {
+        self.policy_check()?;
+        let line_budget = self.policy.apply(line_budget);
         match (&self.rooted, &self.open_error) {
             (Some(rooted), _) => {
                 let mut sink = LineSink::new(line_budget.bytes);
@@ -117,12 +193,12 @@ impl StoreFs {
                     Ok(None) => return Ok(None),
                     Err(err) => {
                         if let Some(over) = sink.over_budget {
-                            return Err(checkpoint_fs::error::budget_exceeded(
+                            return Err(with_override_hint(checkpoint_fs::error::budget_exceeded(
                                 rel,
                                 line_budget.role,
                                 over,
                                 line_budget.bytes,
-                            ));
+                            )));
                         }
                         return Err(err);
                     }
@@ -226,5 +302,89 @@ pub(crate) fn member_rel(prefix: &str, rel: &str) -> String {
         rel.to_string()
     } else {
         format!("{prefix}/{rel}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> TempDir {
+            let path = std::env::temp_dir().join(format!(
+                "checkpoint-history-storefs-test-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            TempDir(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
+    /// F-6: a member above the calibrated default refuses typed AND the
+    /// refusal names the operator override path.
+    #[test]
+    fn over_calibrated_bound_refuses_naming_the_override() {
+        let dir = TempDir::new("over");
+        let big = vec![b'x'; (ByteBudget::RECORD.bytes + 1) as usize];
+        std::fs::write(dir.0.join("rec.json"), big).unwrap();
+        let fs = StoreFs::open_with_policy(&dir.0, BudgetPolicy::new());
+        let err = fs
+            .read_file("rec.json", ByteBudget::RECORD)
+            .expect_err("over the calibrated default must refuse");
+        assert_eq!(err.code, "fs/budget-exceeded");
+        assert!(
+            err.message.contains("CHECKPOINT_RS_BUDGET_OVERRIDES"),
+            "{}",
+            err.message
+        );
+        assert!(err.message.contains("'record'"), "{}", err.message);
+        assert!(err.detail.get("override").is_some());
+    }
+
+    /// F-6: the operator-raised named role reads the same member fine; an
+    /// override below the default cannot weaken the bound (raise-only).
+    #[test]
+    fn operator_raised_role_reads_and_raise_only_holds() {
+        let dir = TempDir::new("raised");
+        let over = (ByteBudget::RECORD.bytes + 1) as usize;
+        std::fs::write(dir.0.join("rec.json"), vec![b'x'; over]).unwrap();
+        let policy = BudgetPolicy::new().with_override("record", 8 * 1024 * 1024);
+        let fs = StoreFs::open_with_policy(&dir.0, policy);
+        let bytes = fs
+            .read_file("rec.json", ByteBudget::RECORD)
+            .unwrap()
+            .expect("present");
+        assert_eq!(bytes.len(), over);
+        // Raise-only: a "lower" override is a no-op — the default still holds.
+        let policy = BudgetPolicy::new().with_override("record", 128);
+        let fs = StoreFs::open_with_policy(&dir.0, policy);
+        assert!(fs.read_file("rec.json", ByteBudget::RECORD).is_err());
+    }
+
+    /// A malformed env override spec is a loud typed refusal at the first
+    /// budgeted read, never a silently ignored operator instruction.
+    #[test]
+    fn malformed_policy_is_a_typed_refusal_not_silence() {
+        let dir = TempDir::new("policy");
+        std::fs::write(dir.0.join("f"), b"x").unwrap();
+        let err = BudgetPolicy::parse("records=16MiB").expect_err("typo'd role refuses");
+        let fs =
+            StoreFs::open_with_policy(&dir.0, BudgetPolicy::new()).with_policy_error(Some(err));
+        let err = fs
+            .read_file("f", ByteBudget::RECORD)
+            .expect_err("malformed policy must surface");
+        assert_eq!(err.code, "fs/budget-override-invalid");
     }
 }

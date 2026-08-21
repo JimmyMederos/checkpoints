@@ -147,9 +147,24 @@ impl Verdict {
 ///   so we cannot tell — the same class JS assigns `EISDIR`, which is in the
 ///   closed set.
 /// - `fs/budget-exceeded` — a member larger than a read budget. A budget is
-///   a statement about us, not about the bytes (threat model §8 B2).
+///   a statement about us, not about the bytes (threat model §8 B2). F-6:
+///   the classified detail NAMES the operator override path, so a valid
+///   historical store over the calibrated default is never a dead end.
 pub fn classify_error(error: &CheckpointError) -> State {
-    let detail = error.message.clone();
+    let detail = if error.code == "fs/budget-exceeded" {
+        let role = error
+            .detail
+            .get("role")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("store-config");
+        format!(
+            "{}; {}",
+            error.message,
+            checkpoint_fs::budget::override_hint(role)
+        )
+    } else {
+        error.message.clone()
+    };
     match error.kind {
         ErrorKind::Io if CANNOT_TELL_CODES.contains(&error.code) => State::Unreadable {
             code: error.code.to_string(),
@@ -224,6 +239,25 @@ mod tests {
     fn hash_mismatch_is_damaged() {
         let err = refusal("record/id-mismatch", "m", JsonObject::new());
         assert!(classify_error(&err).is_damaged());
+    }
+
+    #[test]
+    fn budget_refusal_detail_names_the_override_path() {
+        let err = refusal(
+            "fs/budget-exceeded",
+            "\"store.json\": 2097152 bytes exceeds the store-config budget of 1048576 bytes",
+            JsonObject::from([("role", JsonValue::from("store-config"))]),
+        );
+        match classify_error(&err) {
+            State::Unreadable { detail, .. } => {
+                assert!(
+                    detail.contains("CHECKPOINT_RS_BUDGET_OVERRIDES"),
+                    "{detail}"
+                );
+                assert!(detail.contains("--budget store-config="), "{detail}");
+            }
+            other => panic!("budget must stay cannot-tell, got {other:?}"),
+        }
     }
 
     #[test]

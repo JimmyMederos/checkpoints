@@ -380,7 +380,12 @@ fn cyclic_frontier_cannot_loop_the_walk() {
     assert!(failure.is_none());
     let temp = TempDir::new("cycle-walk");
     let root = checkpoint_fs::StdRootedDir::open(temp.path()).unwrap();
-    let walk = reachable_objects(&scan, &root, &roots);
+    let walk = reachable_objects(
+        &scan,
+        &root,
+        &roots,
+        &checkpoint_fs::budget::BudgetPolicy::new(),
+    );
     assert!(walk.complete, "cycle must not poison completeness");
     assert_eq!(walk.records, 2, "both records marked exactly once each");
 }
@@ -418,9 +423,9 @@ fn unreadable_member_is_cannot_tell_never_damage() {
 fn budget_exhaustion_is_cannot_tell_and_reads_nothing_past_the_budget() {
     let temp = TempDir::new("budget");
     let _ = mint_store(temp.path());
-    // A sparse 2 MiB record (budget: 1 MiB) and a sparse 300 MiB blob
-    // (budget: 256 MiB) — refused from the handle's measured size BEFORE a
-    // byte is read, so the sparse files cost no I/O.
+    // A sparse 5 MiB record (calibrated budget: 4 MiB) and a sparse 300 MiB
+    // blob (budget: 256 MiB) — refused from the handle's measured size
+    // BEFORE a byte is read, so the sparse files cost no I/O.
     let fake_record = "ff".repeat(32);
     let record_path = temp.path().join(format!(
         "records/{}/{}.json",
@@ -430,7 +435,7 @@ fn budget_exhaustion_is_cannot_tell_and_reads_nothing_past_the_budget() {
     std::fs::create_dir_all(record_path.parent().unwrap()).unwrap();
     std::fs::File::create(&record_path)
         .unwrap()
-        .set_len(2 * 1024 * 1024)
+        .set_len(5 * 1024 * 1024)
         .unwrap();
     let fake_blob = "ee".repeat(32);
     let blob_path = temp

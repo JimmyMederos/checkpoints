@@ -34,8 +34,9 @@ src/path.rs), then resolve component-by-component through opened handles
 - `metadata` — lstat-style, terminal symlink never followed (C3);
 - `read_dir` — enumeration, streaming-safe under concurrent mutation (R3);
 - `stream_file` / `hash_file_streaming` / `read_file_bounded` — reads under
-  an explicit `ByteBudget` (src/budget.rs, §8 roles: PROPOSED numbers carried
-  as PROPOSED; `FILES_CONTENT` 256 MiB is the shipped law);
+  an explicit `ByteBudget` (src/budget.rs, §8 roles: numbers CALIBRATED
+  against corpus maxima by the F-6 lane, derivation in budget.rs;
+  `FILES_CONTENT` 256 MiB is the shipped law);
 - `ensure_dir_all`, `durable_write`, `durable_promote` — atomic
   destination-local staging + publication mirroring
   `packages/checkpoint-engine/src/durable.mjs:68-91` (stage O_EXCL beside
@@ -202,8 +203,9 @@ revalidation token only).
 ## Open questions handed back
 
 - Q1: answered for Linux (std procfd backend). Windows/macOS legs still owed.
-- Q2: PROPOSED budget numbers carried as constants in src/budget.rs;
-  ratification still needs corpus evidence (conductor).
+- Q2: ANSWERED (F-6 lane, 2026-08-21): budget numbers are calibrated against
+  corpus maxima × 4096 headroom with per-role derivation in src/budget.rs,
+  plus the raise-only BudgetPolicy operator override; no longer PROPOSED.
 - Q5 (scratch emptiness proof under race): the race harnesses here are the
   primitives (witnessed identity + revalidate + EEXIST create), but the
   protocol itself remains undesigned — Gate 1 review input.

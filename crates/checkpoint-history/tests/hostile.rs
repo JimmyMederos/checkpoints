@@ -148,6 +148,8 @@ fn symlinked_current_head_is_refused() {
 
 /// F-12: a record past the 1 MiB record budget refuses typed
 /// `fs/budget-exceeded` (role `record`) instead of reading unbounded.
+/// F-6: the bound is the CALIBRATED 4 MiB (was the PROPOSED 1 MiB), and the
+/// refusal names the operator override path.
 #[test]
 fn oversized_record_read_refuses_budget_exceeded() {
     let root = temp_store("record-budget");
@@ -166,7 +168,7 @@ fn oversized_record_read_refuses_budget_exceeded() {
         .join(format!("{}.json", minted.id));
     // Oversized bytes: the budget refuses from the handle's measured size
     // BEFORE a byte is read, so the content never reaches the parser.
-    std::fs::write(&record_path, vec![b'x'; 1024 * 1024 + 1]).unwrap();
+    std::fs::write(&record_path, vec![b'x'; 4 * 1024 * 1024 + 1]).unwrap();
 
     let records = RecordStoreReader::new(&paths.records_dir);
     let err = records.read(&id).unwrap_err();
@@ -177,6 +179,13 @@ fn oversized_record_read_refuses_budget_exceeded() {
                 e.detail.get("role").and_then(JsonValue::as_str),
                 Some("record")
             );
+            // F-6: the refusal names the override path.
+            assert!(
+                e.message.contains("CHECKPOINT_RS_BUDGET_OVERRIDES"),
+                "{}",
+                e.message
+            );
+            assert!(e.detail.get("override").is_some());
         }
         other => panic!("expected a typed refusal, got {other}"),
     }
@@ -184,7 +193,44 @@ fn oversized_record_read_refuses_budget_exceeded() {
     assert!(records.has(&id).unwrap());
 }
 
-/// F-12: a head file past the 64 KiB head budget refuses typed.
+/// F-6: a record above the OLD 1 MiB default but within the calibrated
+/// 4 MiB bound reads fine under defaults (the JS engine slurps records
+/// whole — `records.mjs:200` — so Rust must not refuse what verify calls
+/// intact).
+#[test]
+fn record_above_old_default_within_calibrated_bound_reads() {
+    let root = temp_store("record-calibrated");
+    let paths = paths_of(&root);
+    let minted = mint_record(
+        &paths,
+        "2026-01-01T00:00:00.000Z",
+        &[],
+        JsonObject::new(),
+        "a",
+    );
+    let id = RecordId::new(minted.id.clone()).unwrap();
+    let record_path = paths
+        .records_dir
+        .join(&minted.id[..2])
+        .join(format!("{}.json", minted.id));
+    // Well-formed JSON padded past the old 1 MiB default (content will fail
+    // verification — that is a statement about the bytes, reached only AFTER
+    // the budget admits the read, which is the point under test).
+    let mut bytes = b"{\"pad\":\"".to_vec();
+    bytes.extend_from_slice(&vec![b'x'; 1024 * 1024]);
+    bytes.extend_from_slice(b"\"}");
+    std::fs::write(&record_path, bytes).unwrap();
+    let records = RecordStoreReader::new(&paths.records_dir);
+    let err = records.read(&id).unwrap_err();
+    assert_ne!(
+        code_of(&err),
+        "fs/budget-exceeded",
+        "within calibrated bounds the budget must not bite: {err}"
+    );
+}
+
+/// F-12: a head file past the head budget refuses typed. F-6: the bound is
+/// the CALIBRATED 2 MiB (was the PROPOSED 64 KiB).
 #[test]
 fn oversized_head_read_refuses_budget_exceeded() {
     let root = temp_store("head-budget");
@@ -204,7 +250,11 @@ fn oversized_head_read_refuses_budget_exceeded() {
         None,
         "2026-01-01T00:00:00.000Z",
     );
-    std::fs::write(paths.heads_dir.join("main.json"), vec![b'x'; 64 * 1024 + 1]).unwrap();
+    std::fs::write(
+        paths.heads_dir.join("main.json"),
+        vec![b'x'; 2 * 1024 * 1024 + 1],
+    )
+    .unwrap();
 
     let heads = HeadStoreReader::new(&paths.heads_dir, &paths.current_file);
     let err = heads.read("main").unwrap_err();

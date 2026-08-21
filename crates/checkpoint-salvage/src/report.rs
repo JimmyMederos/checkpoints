@@ -13,9 +13,11 @@ use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_fs::backend::DirHandle;
 use checkpoint_fs::RootedDir;
 
+use checkpoint_fs::budget::BudgetPolicy;
+
 use crate::reach::{collect_roots, reachable_objects, Reachability, OBJECT_BLOB, OBJECT_RECORD};
-use crate::reconstruct::{plan_reconstruction, ReconstructionPlan};
-use crate::scan::{scan_store, StoreScan};
+use crate::reconstruct::{plan_reconstruction_with, ReconstructionPlan};
+use crate::scan::{scan_store_with, StoreScan};
 use crate::verdict::{State, Verdict};
 
 /// Everything the tool knows about a store, before JSON rendering.
@@ -34,13 +36,26 @@ pub struct RecoveryReport {
 }
 
 /// Scan and assess the store at `root` (already opened under containment).
+/// Calibrated default budgets (F-6); the operator override path is
+/// [`assess_with`].
 pub fn assess<D: DirHandle>(root: &RootedDir<D>, store_path: &Path) -> RecoveryReport {
-    let scan = scan_store(root);
+    assess_with(root, store_path, &BudgetPolicy::new())
+}
+
+/// [`assess`] under an explicit operator budget policy (F-6): scan,
+/// reachability walk and reconstruction plan all read under the SAME
+/// policy, so a member admitted by the operator is consistent end to end.
+pub fn assess_with<D: DirHandle>(
+    root: &RootedDir<D>,
+    store_path: &Path,
+    policy: &BudgetPolicy,
+) -> RecoveryReport {
+    let scan = scan_store_with(root, policy);
 
     // Roots first: a root set that cannot be enumerated makes the walk
     // cannot-tell regardless of what the walk itself could read.
     let (roots, roots_failure) = collect_roots(&scan);
-    let mut reachability = reachable_objects(&scan, root, &roots);
+    let mut reachability = reachable_objects(&scan, root, &roots, policy);
     if let Some(failure) = &roots_failure {
         reachability.complete = false;
         reachability.roots_complete = false;
@@ -139,7 +154,7 @@ pub fn assess<D: DirHandle>(root: &RootedDir<D>, store_path: &Path) -> RecoveryR
         }
     }
 
-    let reconstruction = plan_reconstruction(&scan);
+    let reconstruction = plan_reconstruction_with(&scan, policy);
 
     RecoveryReport {
         store_path: store_path.display().to_string(),
