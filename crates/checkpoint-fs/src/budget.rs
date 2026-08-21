@@ -22,6 +22,10 @@
 //! - Corpus maxima across `checkpoint-conformance/fixtures/*` (14 stores):
 //!   store.json 806 B, record 737 B, head 406 B, current-head 55 B, journal
 //!   line 925 B, restore-intent absent from the corpus.
+//! - Operation-wide traversal maxima across the same corpus (the recover
+//!   record walk, sixth-audit BLOCKER 2): 13 directories visited, 24
+//!   entries examined, 12 records accepted, 5610 B cumulative record bytes
+//!   (all `history-window`).
 //! - JS oracle probe (frozen `packages/checkpoint-engine`, tree 9005218a):
 //!   records of 2/16/64/256 MiB, a 32 MiB store.json and 32 MiB journal
 //!   lines, all with recomputed integrity, verify `intact` under the
@@ -155,6 +159,43 @@ impl ByteBudget {
         role: "dir-entries",
         bytes: 64 * KIB,
     };
+    /// Directories visited by ONE operation-wide traversal (the recover
+    /// record walk) — 64 Ki DIRECTORIES CALIBRATED (the `bytes` field
+    /// carries a COUNT for the walk roles). Sixth-audit BLOCKER 2: the
+    /// bound is on the WHOLE operation, not per directory — a hostile store
+    /// cannot defeat a per-directory bound by sharding. Corpus maximum
+    /// across `checkpoint-conformance/fixtures/*` (14 stores, 2026-08-21):
+    /// 13 directories visited (`history-window`); 13 × 4096 = 53248, next
+    /// power of two = 65536.
+    pub const WALK_DIRS: ByteBudget = ByteBudget {
+        role: "walk-dirs",
+        bytes: 64 * KIB,
+    };
+    /// Entries examined by ONE operation-wide traversal — 128 Ki ENTRIES
+    /// CALIBRATED (count). Corpus maximum: 24 entries examined
+    /// (`history-window`); 24 × 4096 = 98304, next power of two = 131072.
+    pub const WALK_ENTRIES: ByteBudget = ByteBudget {
+        role: "walk-entries",
+        bytes: 128 * KIB,
+    };
+    /// Records accepted by ONE operation-wide traversal — 64 Ki RECORDS
+    /// CALIBRATED (count). Corpus maximum: 12 records (`history-window`);
+    /// 12 × 4096 = 49152, next power of two = 65536. A store past the bound
+    /// is admitted by explicit operator override, never by default.
+    pub const WALK_RECORDS: ByteBudget = ByteBudget {
+        role: "walk-records",
+        bytes: 64 * KIB,
+    };
+    /// Cumulative retained record bytes across ONE operation-wide
+    /// traversal — 32 MiB CALIBRATED (a genuine BYTE bound: the total the
+    /// walk holds in memory at once). Corpus maximum: 5610 B total
+    /// (`history-window`); 5610 × 4096 ≈ 21.9 MiB, next power of two =
+    /// 32 MiB. Each record individually stays under the `record` role; this
+    /// bounds the AGGREGATE.
+    pub const WALK_RECORD_BYTES: ByteBudget = ByteBudget {
+        role: "walk-record-bytes",
+        bytes: 32 * MIB,
+    };
 
     /// An explicit custom-lane/provider budget (§8: "budget declared at lane
     /// registration"; the registration API shape is threat-model Q2).
@@ -166,8 +207,11 @@ impl ByteBudget {
     /// budgets are not reachable through the operator override surface yet
     /// (threat-model Q2); `cas-object` is the salvage blob-read role
     /// (mirrors the engine's CAS read ceiling); `dir-entries` bounds
-    /// directory enumeration cardinality (its `bytes` is an entry count).
-    pub const POLICY_ROLES: [&'static str; 11] = [
+    /// directory enumeration cardinality (its `bytes` is an entry count);
+    /// the `walk-*` roles bound ONE operation-wide traversal (counts for
+    /// `walk-dirs`/`walk-entries`/`walk-records`, cumulative bytes for
+    /// `walk-record-bytes`).
+    pub const POLICY_ROLES: [&'static str; 15] = [
         "store-config",
         "current-head",
         "head",
@@ -179,6 +223,10 @@ impl ByteBudget {
         "files-content",
         "cas-object",
         "dir-entries",
+        "walk-dirs",
+        "walk-entries",
+        "walk-records",
+        "walk-record-bytes",
     ];
 }
 
@@ -359,16 +407,41 @@ mod tests {
     }
 
     #[test]
+    fn walk_roles_parse_and_raise_like_every_other_role() {
+        let policy = BudgetPolicy::parse("walk-records=131072,walk-record-bytes=64MiB").unwrap();
+        assert_eq!(
+            policy.apply(ByteBudget::WALK_RECORDS),
+            ByteBudget::custom("walk-records", 131072)
+        );
+        assert_eq!(
+            policy.apply(ByteBudget::WALK_RECORD_BYTES),
+            ByteBudget::custom("walk-record-bytes", 64 * MIB)
+        );
+        // Raise-only: at/below the default is a no-op.
+        assert_eq!(
+            BudgetPolicy::parse("walk-dirs=1024")
+                .unwrap()
+                .apply(ByteBudget::WALK_DIRS),
+            ByteBudget::WALK_DIRS
+        );
+    }
+
+    #[test]
     fn calibrated_roles_cover_the_corpus_with_the_stated_headroom() {
         // The corpus maxima the calibration text cites (14 fixtures,
         // 2026-08-21): each calibrated default must be >= corpus_max x 4096,
         // except the content-model-derived roles documented per constant.
-        let corpus: [(&str, u64, ByteBudget); 5] = [
+        let corpus: [(&str, u64, ByteBudget); 9] = [
             ("store-config", 806, ByteBudget::STORE_CONFIG),
             ("current-head", 55, ByteBudget::CURRENT_HEAD),
             ("head", 406, ByteBudget::HEAD),
             ("record", 737, ByteBudget::RECORD),
             ("journal-line", 925, ByteBudget::JOURNAL_LINE),
+            // Operation-wide traversal roles (sixth-audit BLOCKER 2).
+            ("walk-dirs", 13, ByteBudget::WALK_DIRS),
+            ("walk-entries", 24, ByteBudget::WALK_ENTRIES),
+            ("walk-records", 12, ByteBudget::WALK_RECORDS),
+            ("walk-record-bytes", 5610, ByteBudget::WALK_RECORD_BYTES),
         ];
         for (role, max, budget) in corpus {
             assert!(

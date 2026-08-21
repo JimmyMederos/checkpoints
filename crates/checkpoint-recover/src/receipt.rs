@@ -50,6 +50,14 @@ pub struct Receipt {
     /// The operator armed `--allow-privileged-modes` (CL-17): privileged
     /// bits were applied verbatim. Rendered prominently when armed.
     pub privileged_modes_allowed: bool,
+    /// Effective operator raises of the operation-wide walk roles
+    /// (`walk-dirs`/`walk-entries`/`walk-records`/`walk-record-bytes`,
+    /// sixth-audit BLOCKER 2), as `(role, raised ceiling)` pairs sorted by
+    /// role. Renders as the conditional `budget_overrides` object member
+    /// between the CL-17 members and `out` ONLY when non-empty (the CL-17
+    /// pattern): an honest run at calibrated defaults has no such key, and
+    /// its receipt stays byte-identical to the script's fixed key order.
+    pub budget_overrides: Vec<(String, u64)>,
     /// The resolved `--out` path when writing happened (`out && !verifyOnly
     /// ? out : null`).
     pub out: Option<String>,
@@ -171,6 +179,16 @@ pub fn render_receipt(receipt: &Receipt) -> String {
                 &mut first,
             );
         }
+        // BLOCKER 2 receipt visibility: armed walk-role overrides render
+        // only when there are any (same conditional-member pattern).
+        if !receipt.budget_overrides.is_empty() {
+            member(
+                "budget_overrides",
+                render_budget_overrides(&receipt.budget_overrides),
+                &mut out,
+                &mut first,
+            );
+        }
         member(
             "out",
             receipt
@@ -212,6 +230,24 @@ fn render_bad(bad: &[BadEntry]) -> String {
     out
 }
 
+/// `"budget_overrides": {...}` at receipt-member depth: object keys indent
+/// 2, the closing brace indents 1 — the `JSON.stringify(…, null, 1)` depth
+/// arithmetic.
+fn render_budget_overrides(overrides: &[(String, u64)]) -> String {
+    let mut out = String::from("{");
+    for (index, (role, bytes)) in overrides.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push_str("\n  ");
+        write_json_string(role, &mut out);
+        out.push_str(": ");
+        out.push_str(&bytes.to_string());
+    }
+    out.push_str("\n }");
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,6 +264,7 @@ mod tests {
             bad: Vec::new(),
             privileged_modes_stripped: 0,
             privileged_modes_allowed: false,
+            budget_overrides: Vec::new(),
             out: Some("/tmp/rebuilt".to_string()),
         }
     }
@@ -284,6 +321,26 @@ mod tests {
         let rendered = render_receipt(&receipt);
         assert!(rendered.contains("\n \"privileged_modes_allowed\": true,\n"));
         assert!(rendered.contains("\n \"privileged_modes_stripped\": 0,\n"));
+    }
+
+    #[test]
+    fn budget_overrides_render_only_when_armed() {
+        // Default: no such key (the byte-exact order test above proves the
+        // honest key set).
+        assert!(!render_receipt(&sample()).contains("budget_overrides"));
+
+        let mut receipt = sample();
+        receipt.budget_overrides = vec![("walk-records".to_string(), 131072)];
+        let rendered = render_receipt(&receipt);
+        assert!(
+            rendered.contains("\n \"budget_overrides\": {\n  \"walk-records\": 131072\n },\n"),
+            "{rendered}"
+        );
+        // The member sits between bad and out.
+        let bad_at = rendered.find("\n \"bad\":").unwrap();
+        let overrides_at = rendered.find("budget_overrides").unwrap();
+        let out_at = rendered.find("\n \"out\":").unwrap();
+        assert!(bad_at < overrides_at && overrides_at < out_at);
     }
 
     #[test]

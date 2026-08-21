@@ -35,9 +35,17 @@
 //! calibrated F-6 role budgets (`record`, `files-manifest`,
 //! `files-content` — operator-raisable per named role via
 //! `CHECKPOINT_RS_BUDGET_OVERRIDES` or `--budget role=bytes`, never
-//! lowered, never disabled), and record discovery is itself bounded: each
-//! shard enumeration refuses past the calibrated `dir-entries` entry-count
-//! budget (same override path, same raise-only discipline). Honest stores
+//! lowered, never disabled), and record discovery is itself bounded TWICE
+//! (Gate 1 sixth-audit BLOCKER 2): each directory enumeration is
+//! INCREMENTAL, stopping at the calibrated `dir-entries` entry-count limit
+//! without materializing the rest of the listing (the memory bound is
+//! real), and ONE operation-wide tracker bounds the whole walk —
+//! directories visited, entries examined, accepted records, cumulative
+//! retained record bytes — under the calibrated `walk-dirs` /
+//! `walk-entries` / `walk-records` / `walk-record-bytes` roles, so a
+//! hostile store cannot defeat a per-directory bound by sharding (same
+//! override path, same raise-only discipline; an armed walk-role override
+//! is recorded on the receipt, conditionally, CL-17 pattern). Honest stores
 //! read byte-identically; the node-gated parity harness proves it.
 //!
 //! A third classified correction (Gate 1 fifth-audit P1; **CL-17**,
@@ -75,17 +83,20 @@
 //! identity check inside `recover` (exit 1) is the authoritative layer and
 //! sees through aliases and mid-run swaps the strings cannot. The normal
 //! case — the store BENEATH `out`, recovering into the project root above
-//! `.checkpoints` — is NOT refused: the store's relative prefix is derived
-//! from SPELLING-INDEPENDENT paths (boundary-review F1: both sides are
-//! canonicalized before the string-level `strip_prefix`, so a
-//! symlink-aliased `--out` or `--store` spelling cannot silently disengage
-//! the protection), confirmed by re-walking it from the out handle and
-//! comparing identities, and any manifest entry resolving into that
-//! subtree is counted per-entry (recover/out-intersects-store), never
-//! written, so recovery cannot be turned against the store it reads. For
+//! `.checkpoints` — is NOT refused: the store's identity is registered
+//! FORBIDDEN on the output handle (Gate 1 sixth-audit BLOCKER 1:
+//! enforcement moved from a name-derived cached prefix to
+//! `RootedDir::forbid_identity`), and every effect's own component walk
+//! re-witnesses each opened directory and refuses typed
+//! (fs/forbidden-identity) the moment it ENTERS the store's inode — under
+//! ANY name, so renaming the store beneath `out` mid-recovery cannot slip
+//! the guard. The refusal keeps per-entry counted-failure discipline
+//! (receipt `bad`, exit 1). The CLI's early usage refusal compares
+//! canonicalized spellings (boundary-review F1) so aliased spellings cannot
+//! slip THAT layer either; the identity layers remain authoritative. For
 //! every spelling of the same two directories exactly one outcome holds:
 //! out-is-store refused, out-inside-store refused, store-beneath-out with
-//! the subtree protected, or disjoint.
+//! the subtree protected by inode, or disjoint.
 //!
 //! # Layout
 //!

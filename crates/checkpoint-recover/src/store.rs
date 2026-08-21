@@ -31,6 +31,7 @@ use checkpoint_format::{
     parse_json_bytes, sha256_hex, CheckpointError, ErrorKind, JsonObject, JsonValue,
 };
 use checkpoint_fs::budget::{override_hint, BudgetPolicy};
+use checkpoint_fs::error::budget_exceeded;
 use checkpoint_fs::{ByteBudget, StdRootedDir};
 
 use crate::{slice12, RecoverError};
@@ -172,6 +173,85 @@ fn require_address(kind: &str, value: &str) -> Result<(), RecoverError> {
     )))
 }
 
+/// The operation-wide traversal budget (Gate 1 sixth-audit BLOCKER 2): ONE
+/// tracker shared across the whole record walk — directories visited,
+/// entries examined, accepted records, cumulative retained record bytes —
+/// so a hostile store cannot defeat a PER-DIRECTORY bound by sharding the
+/// damage across many small directories. Every step checks its calibrated
+/// GLOBAL role (`walk-dirs` / `walk-entries` / `walk-records` /
+/// `walk-record-bytes`); the refusal is `fs/budget-exceeded`-shaped, names
+/// the exhausted global role, and carries the F-6 operator override hint.
+struct WalkTracker {
+    dirs: u64,
+    entries: u64,
+    records: u64,
+    record_bytes: u64,
+    dirs_budget: ByteBudget,
+    entries_budget: ByteBudget,
+    records_budget: ByteBudget,
+    record_bytes_budget: ByteBudget,
+}
+
+impl WalkTracker {
+    fn new(policy: &BudgetPolicy) -> WalkTracker {
+        WalkTracker {
+            dirs: 0,
+            entries: 0,
+            records: 0,
+            record_bytes: 0,
+            dirs_budget: policy.apply(ByteBudget::WALK_DIRS),
+            entries_budget: policy.apply(ByteBudget::WALK_ENTRIES),
+            records_budget: policy.apply(ByteBudget::WALK_RECORDS),
+            record_bytes_budget: policy.apply(ByteBudget::WALK_RECORD_BYTES),
+        }
+    }
+
+    /// One counter step against its global role. Over the limit is the
+    /// typed refusal; `fs_read_error` appends the operator override hint.
+    fn step(
+        counter: &mut u64,
+        by: u64,
+        budget: ByteBudget,
+        display: &str,
+    ) -> Result<(), RecoverError> {
+        *counter += by;
+        if *counter > budget.bytes {
+            let err = budget_exceeded(display, budget.role, *counter, budget.bytes);
+            return Err(fs_read_error(&err, "scandir", display));
+        }
+        Ok(())
+    }
+
+    /// A directory entered by the walk.
+    fn visit_dir(&mut self, display: &str) -> Result<(), RecoverError> {
+        Self::step(&mut self.dirs, 1, self.dirs_budget, display)
+    }
+
+    /// Entries examined from one directory's listing (the per-directory
+    /// `dir-entries` bound already applied to the listing itself; this is
+    /// the GLOBAL count across every directory the walk touches).
+    fn examine_entries(&mut self, count: usize, display: &str) -> Result<(), RecoverError> {
+        Self::step(
+            &mut self.entries,
+            count as u64,
+            self.entries_budget,
+            display,
+        )
+    }
+
+    /// One record accepted (read, parsed, retained): count AND cumulative
+    /// retained bytes.
+    fn accept_record(&mut self, bytes: usize, display: &str) -> Result<(), RecoverError> {
+        Self::step(&mut self.records, 1, self.records_budget, display)?;
+        Self::step(
+            &mut self.record_bytes,
+            bytes as u64,
+            self.record_bytes_budget,
+            display,
+        )
+    }
+}
+
 /// The store under rooted filesystem authority: one `StdRootedDir` handle,
 /// acquired once at [`StoreRoot::open`] and carried through record
 /// discovery, record reads, manifest reads, and blob reads. `display` is
@@ -234,9 +314,11 @@ impl StoreRoot {
     pub fn list_records(&self, policy: &BudgetPolicy) -> Result<Vec<RecordRow>, RecoverError> {
         let records_dir = format!("{}/records", self.display.display());
         // Enumeration is cardinality-bounded under the calibrated
-        // `dir-entries` role (a hostile store cannot hand back an unbounded
-        // listing); the refusal names the operator override like any other
-        // budget breach.
+        // `dir-entries` role PER DIRECTORY, and the walk as a whole is
+        // bounded by ONE operation-wide tracker (`walk-*` roles): a hostile
+        // store cannot hand back an unbounded listing, and cannot defeat
+        // the bound by sharding it across many directories.
+        let mut walk = WalkTracker::new(policy);
         let dir_budget = policy.apply(ByteBudget::DIR_ENTRIES);
         let shards = match self.root.read_dir_bounded("records", dir_budget) {
             Ok(Some(shards)) => shards,
@@ -250,6 +332,8 @@ impl StoreRoot {
             // followed (containment correction).
             Err(err) => return Err(fs_read_error(&err, "scandir", &records_dir)),
         };
+        walk.visit_dir(&records_dir)?;
+        walk.examine_entries(shards.len(), &records_dir)?;
         let mut rows = Vec::new();
         for shard in shards {
             // Node decodes filenames lossily to UTF-8; `to_string_lossy`
@@ -269,6 +353,8 @@ impl StoreRoot {
                 // same exit path.
                 Err(err) => return Err(fs_read_error(&err, "scandir", &shard_display)),
             };
+            walk.visit_dir(&shard_display)?;
+            walk.examine_entries(files.len(), &shard_display)?;
             for file in files {
                 let name = file.name.to_string_lossy().into_owned();
                 if !name.ends_with(".json") {
@@ -298,6 +384,9 @@ impl StoreRoot {
                 // typed `json/*` spelling.
                 let value =
                     parse_json_bytes(&bytes).map_err(|err| RecoverError::new(err.to_string()))?;
+                // Accepted: the record counts against the operation-wide
+                // totals (count + retained bytes) BEFORE it joins the rows.
+                walk.accept_record(bytes.len(), &record_display)?;
                 rows.push(record_row(id, value)?);
             }
         }

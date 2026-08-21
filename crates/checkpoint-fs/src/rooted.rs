@@ -79,6 +79,13 @@ impl PublishOptions {
 pub struct RootedDir<D: DirHandle> {
     root: D,
     identity: HandleIdentity,
+    /// Identities this authority must NEVER act through (Gate 1 sixth-audit
+    /// BLOCKER 1): every directory handle opened by a component walk is
+    /// re-witnessed and compared against this set BEFORE the operation's
+    /// effect, so a renamed/swapped member is refused by INODE wherever its
+    /// name now sits — no cached path prefix can go stale. Tiny by
+    /// construction (callers register a handful of identities).
+    forbidden: Vec<HandleIdentity>,
 }
 
 impl<D: DirHandle> RootedDir<D> {
@@ -90,12 +97,53 @@ impl<D: DirHandle> RootedDir<D> {
         let identity = root
             .identity()
             .map_err(|e| io_err(e, "witness root identity", &path.display().to_string()))?;
-        Ok(RootedDir { root, identity })
+        Ok(RootedDir {
+            root,
+            identity,
+            forbidden: Vec::new(),
+        })
     }
 
     /// The identity witnessed at open time (R2).
     pub fn identity(&self) -> HandleIdentity {
         self.identity
+    }
+
+    /// Register a forbidden identity (sixth-audit BLOCKER 1): from now on,
+    /// every component walk this authority performs (`durable_write`,
+    /// `ensure_dir_all`, `create_symlink`, `chmod`, `metadata`, reads)
+    /// re-witnesses each opened directory handle's identity and refuses
+    /// typed (`fs/forbidden-identity`) the moment the walk ENTERS a
+    /// forbidden inode — before any effect. Enforcement lives in the
+    /// effect's own traversal, so a directory RENAMED beneath this root
+    /// mid-operation is still caught: the walk enters the inode regardless
+    /// of what it is named now. Cost: one identity witness (fstat) per
+    /// opened component, only while the set is non-empty.
+    pub fn forbid_identity(&mut self, identity: HandleIdentity) {
+        self.forbidden.push(identity);
+    }
+
+    /// Refuse when `dir`'s witnessed identity is forbidden (see
+    /// [`Self::forbid_identity`]). Cheap path: an empty set costs one
+    /// branch, no syscall.
+    fn check_not_forbidden(&self, dir: &D, rel: &str) -> Result<(), CheckpointError> {
+        if self.forbidden.is_empty() {
+            return Ok(());
+        }
+        let identity = dir
+            .identity()
+            .map_err(|e| io_err(e, "witness component identity", rel))?;
+        if self.forbidden.contains(&identity) {
+            return Err(checkpoint_format::error::refusal(
+                "fs/forbidden-identity",
+                format!(
+                    "refusing to act through {rel:?}: the walk entered a directory \
+                     whose identity is forbidden for this authority"
+                ),
+                JsonObject::from([("path", JsonValue::from(rel))]),
+            ));
+        }
+        Ok(())
     }
 
     /// Acquire a DIRECT child directory as a new rooted authority, entirely
@@ -127,7 +175,11 @@ impl<D: DirHandle> RootedDir<D> {
         let identity = root
             .identity()
             .map_err(|e| io_err(e, "witness child root identity", name))?;
-        Ok(RootedDir { root, identity })
+        Ok(RootedDir {
+            root,
+            identity,
+            forbidden: Vec::new(),
+        })
     }
 
     /// Enumerate the root handle itself (the `read_dir(".")` a relative-path
@@ -188,29 +240,34 @@ impl<D: DirHandle> RootedDir<D> {
     }
 
     /// [`Self::read_dir`] under a cardinality budget (§8, the `dir-entries`
-    /// role: the budget's `bytes` is an entry COUNT here). A listing past
-    /// the limit is a typed `fs/budget-exceeded` refusal naming
-    /// path/role/count/limit (B1) — a hostile store cannot make the caller
-    /// materialize an unbounded entry vector. Enumerating past the limit
-    /// reads no member bytes; the refusal is on the listing alone.
+    /// role: the budget's `bytes` is an entry COUNT here). The enumeration
+    /// itself is INCREMENTAL (sixth-audit BLOCKER 2): the backend stops
+    /// reading the moment a `(limit + 1)`-th entry shows up, so a hostile
+    /// directory can never make the caller materialize a listing beyond the
+    /// limit — the memory bound is real, not a check on an already-slurped
+    /// vector. A listing past the limit is a typed `fs/budget-exceeded`
+    /// refusal naming path/role/count/limit (B1). Enumerating past the
+    /// limit reads no member bytes; the refusal is on the listing alone.
     pub fn read_dir_bounded(
         &self,
         rel: &str,
         budget: ByteBudget,
     ) -> Result<Option<Vec<DirEntryInfo>>, CheckpointError> {
-        let entries = match self.read_dir(rel)? {
-            Some(entries) => entries,
+        let components = validate_rel_path(rel)?;
+        let dir = match self.walk(&components, rel)? {
+            Some(dir) => dir,
             None => return Ok(None),
         };
-        if entries.len() as u64 > budget.bytes {
-            return Err(budget_exceeded(
-                rel,
-                budget.role,
-                entries.len() as u64,
-                budget.bytes,
-            ));
-        }
-        Ok(Some(entries))
+        dir.entries_limited(budget.bytes).map(Some).map_err(|e| {
+            if e.kind() == io::ErrorKind::QuotaExceeded {
+                // The walk stopped AT the boundary: `limit + 1` is the
+                // count actually observed, not the directory's true
+                // (unknown) cardinality.
+                budget_exceeded(rel, budget.role, budget.bytes + 1, budget.bytes)
+            } else {
+                io_err(e, "read_dir", rel)
+            }
+        })
     }
 
     /// Stream the regular file at `rel` into `sink` under `budget`.
@@ -330,13 +387,18 @@ impl<D: DirHandle> RootedDir<D> {
 
     /// Create the directory chain for `rel` (every component a real
     /// directory, type-checked on open). Mirrors `ensureDir` in durable.mjs.
+    /// Each opened or freshly created component is forbidden-identity
+    /// checked before the walk descends through it (BLOCKER 1).
     pub fn ensure_dir_all(&self, rel: &str) -> Result<(), CheckpointError> {
         let components = validate_rel_path(rel)?;
         let mut dir = self.root_handle_clone()?;
         for component in &components {
             let name = OsStr::new(component);
             match dir.open_subdir(name) {
-                Ok(child) => dir = child,
+                Ok(child) => {
+                    self.check_not_forbidden(&child, rel)?;
+                    dir = child;
+                }
                 Err(e) if is_absent(&e) => {
                     dir.create_dir(name)
                         .or_else(|e| {
@@ -349,7 +411,12 @@ impl<D: DirHandle> RootedDir<D> {
                             }
                         })
                         .map_err(|e| io_err(e, "create_dir", rel))?;
-                    dir = dir.open_subdir(name).map_err(|e| open_subdir_err(e, rel))?;
+                    let child = dir.open_subdir(name).map_err(|e| open_subdir_err(e, rel))?;
+                    // A component swapped in under the creation race lands
+                    // here too: the re-opened child is identity-checked
+                    // before anything descends through it.
+                    self.check_not_forbidden(&child, rel)?;
+                    dir = child;
                 }
                 Err(e) => return Err(open_subdir_err(e, rel)),
             }
@@ -533,12 +600,18 @@ impl<D: DirHandle> RootedDir<D> {
     }
 
     /// Walk all `components` to a directory handle. `Ok(None)` = an
-    /// intermediate is absent.
+    /// intermediate is absent. Every opened component is checked against the
+    /// forbidden-identity set BEFORE the walk descends through it (BLOCKER 1
+    /// — enforcement lives here, in the traversal every effect funnels
+    /// through; no separate preflight walk exists anywhere).
     fn walk(&self, components: &[String], rel: &str) -> Result<Option<D>, CheckpointError> {
         let mut dir = self.root_handle_clone()?;
         for component in components {
             match dir.open_subdir(OsStr::new(component)) {
-                Ok(child) => dir = child,
+                Ok(child) => {
+                    self.check_not_forbidden(&child, rel)?;
+                    dir = child;
+                }
                 Err(e) if is_absent(&e) => return Ok(None),
                 Err(e) => return Err(open_subdir_err(e, rel)),
             }
@@ -675,5 +748,151 @@ impl Write for HashSink<'_> {
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    //! Sixth-audit BLOCKER tests at the shared-abstraction level:
+    //! forbidden-identity enforcement in the effect's own walk, and
+    //! genuinely incremental bounded enumeration.
+
+    use super::*;
+    use crate::StdRootedDir;
+    use std::path::PathBuf;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "ckpt-fs-rooted-test-{label}-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&path).unwrap();
+            TempDir(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A directory standing in for "the source store": real bytes that must
+    /// never be touched through the output authority.
+    fn victim_dir(parent: &Path, name: &str) -> PathBuf {
+        let dir = parent.join(name);
+        std::fs::create_dir_all(dir.join("objects")).unwrap();
+        std::fs::write(dir.join("objects/blob"), b"source bytes").unwrap();
+        dir
+    }
+
+    #[test]
+    fn forbidden_identity_refuses_every_effect_by_inode_after_a_rename() {
+        let base = TempDir::new("forbidden");
+        let out_path = base.path().join("out");
+        std::fs::create_dir(&out_path).unwrap();
+        // The "store" starts OUTSIDE the output root.
+        let store_path = victim_dir(base.path(), "store");
+        let store_id = StdRootedDir::open(&store_path).unwrap().identity();
+
+        let mut out = StdRootedDir::open(&out_path).unwrap();
+        out.forbid_identity(store_id);
+
+        // Mid-operation, the store is RENAMED beneath the output root at a
+        // name a pending effect is about to use. No name-derived state can
+        // know this; the walk must catch the INODE.
+        let moved = out_path.join("victim");
+        std::fs::rename(&store_path, &moved).unwrap();
+
+        // File effect: durable_write funnels through ensure_dir_all + walk.
+        let err = out
+            .durable_write("victim/pwned.txt", b"x", PublishOptions::ATOMIC_ONLY)
+            .unwrap_err();
+        assert_eq!(err.code, "fs/forbidden-identity", "{err}");
+        // Link effect: create_symlink funnels through walk_parent.
+        let err = out.create_symlink("victim/link", "target").unwrap_err();
+        assert_eq!(err.code, "fs/forbidden-identity", "{err}");
+        // Directory creation: ensure_dir_all checks each opened component.
+        let err = out.ensure_dir_all("victim/sub").unwrap_err();
+        assert_eq!(err.code, "fs/forbidden-identity", "{err}");
+        // Mode effect: chmod funnels through walk_parent.
+        let err = out.chmod("victim/objects/blob", 0o644).unwrap_err();
+        assert_eq!(err.code, "fs/forbidden-identity", "{err}");
+        // Metadata/read walks refuse too.
+        let err = out.metadata("victim/objects/blob").unwrap_err();
+        assert_eq!(err.code, "fs/forbidden-identity", "{err}");
+
+        // The store's bytes are untouched, and ordinary paths still work.
+        assert_eq!(
+            std::fs::read(moved.join("objects/blob")).unwrap(),
+            b"source bytes"
+        );
+        out.durable_write("good/file.txt", b"ok", PublishOptions::ATOMIC_ONLY)
+            .unwrap();
+        assert_eq!(
+            std::fs::read(out_path.join("good/file.txt")).unwrap(),
+            b"ok"
+        );
+    }
+
+    #[test]
+    fn forbidden_identity_catches_a_deeper_component_not_just_the_first() {
+        // The forbidden inode sits two components deep: the walk must check
+        // EVERY opened directory handle, not only the first.
+        let base = TempDir::new("forbidden-deep");
+        let out_path = base.path().join("out");
+        std::fs::create_dir_all(out_path.join("a")).unwrap();
+        let store_path = victim_dir(base.path(), "store");
+        let store_id = StdRootedDir::open(&store_path).unwrap().identity();
+        std::fs::rename(&store_path, out_path.join("a/b")).unwrap();
+
+        let mut out = StdRootedDir::open(&out_path).unwrap();
+        out.forbid_identity(store_id);
+        let err = out
+            .durable_write("a/b/pwned.txt", b"x", PublishOptions::ATOMIC_ONLY)
+            .unwrap_err();
+        assert_eq!(err.code, "fs/forbidden-identity", "{err}");
+    }
+
+    #[test]
+    fn bounded_enumeration_stops_reading_at_the_limit() {
+        let base = TempDir::new("incremental");
+        let dir = base.path().join("wide");
+        std::fs::create_dir(&dir).unwrap();
+        const TOTAL: u64 = 100;
+        const LIMIT: u64 = 10;
+        for index in 0..TOTAL {
+            std::fs::write(dir.join(format!("f{index:03}")), b"x").unwrap();
+        }
+        let root = StdRootedDir::open(base.path()).unwrap();
+        let budget = ByteBudget::custom("dir-entries", LIMIT);
+        let before = crate::backend::std_impl::ENTRIES_LIMITED_READ
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let err = root.read_dir_bounded("wide", budget).unwrap_err();
+        let after = crate::backend::std_impl::ENTRIES_LIMITED_READ
+            .load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(err.code, "fs/budget-exceeded", "{err}");
+        // The incremental walk consumed AT MOST limit + 1 dirents — not the
+        // directory's true 100. This is the memory-bound proof: the full
+        // listing was never materialized.
+        assert!(
+            after - before <= LIMIT + 1,
+            "read {} dirents for a limit of {LIMIT}",
+            after - before
+        );
+        // At and below the limit, enumeration succeeds.
+        let budget = ByteBudget::custom("dir-entries", TOTAL);
+        let entries = root.read_dir_bounded("wide", budget).unwrap().unwrap();
+        assert_eq!(entries.len() as u64, TOTAL);
     }
 }

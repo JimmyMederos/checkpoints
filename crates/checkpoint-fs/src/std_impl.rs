@@ -34,6 +34,26 @@ use std::path::{Path, PathBuf};
 
 use super::{DirEntryInfo, DirHandle, EntryKind, EntryMeta, HandleIdentity};
 
+/// Classify one `read_dir` entry into the backend's entry-info shape.
+fn classify(entry: std::fs::DirEntry) -> DirEntryInfo {
+    let kind = match entry.file_type() {
+        Ok(ft) => EntryKind::from(ft),
+        Err(_) => EntryKind::Unknown,
+    };
+    DirEntryInfo {
+        name: entry.file_name(),
+        kind,
+    }
+}
+
+/// Test-only witness for the incrementality claim of
+/// [`StdDir::entries_limited`]: counts dirents actually consumed from the
+/// `read_dir` iterator, so a unit test can prove the walk STOPPED at the
+/// limit instead of slurping the directory whole.
+#[cfg(test)]
+pub static ENTRIES_LIMITED_READ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// Linux stable-ABI open flags (octal, as in `fcntl.h`). Written out so the
 /// backend needs no libc. Getting these wrong is SILENT containment loss:
 /// a draft of this file had O_NOFOLLOW = 0o100000 (actually O_LARGEFILE) and
@@ -108,14 +128,31 @@ impl DirHandle for StdDir {
         let mut out = Vec::new();
         for entry in std::fs::read_dir(self.self_path())? {
             let entry = entry?;
-            let kind = match entry.file_type() {
-                Ok(ft) => EntryKind::from(ft),
-                Err(_) => EntryKind::Unknown,
-            };
-            out.push(DirEntryInfo {
-                name: entry.file_name(),
-                kind,
-            });
+            out.push(classify(entry));
+        }
+        Ok(out)
+    }
+
+    /// The genuinely incremental enumeration (sixth-audit BLOCKER 2):
+    /// `read_dir` is an iterator, so the moment a `(limit + 1)`-th entry
+    /// arrives the walk STOPS — at most `limit` entries are ever
+    /// materialized, and the listing beyond the limit is never read, no
+    /// matter how large the directory really is.
+    fn entries_limited(&self, limit: u64) -> io::Result<Vec<DirEntryInfo>> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(self.self_path())? {
+            let entry = entry?;
+            #[cfg(test)]
+            ENTRIES_LIMITED_READ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if out.len() as u64 >= limit {
+                return Err(io::Error::new(
+                    io::ErrorKind::QuotaExceeded,
+                    format!(
+                        "directory holds more than {limit} entries (limit crossed during enumeration)"
+                    ),
+                ));
+            }
+            out.push(classify(entry));
         }
         Ok(out)
     }

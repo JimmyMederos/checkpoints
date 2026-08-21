@@ -1022,7 +1022,9 @@ fn store_beneath_out_is_allowed_but_its_subtree_is_protected() {
     let out = dir.path().to_path_buf();
     let (code, stdout, stderr) = run_recover(&dir, &out, &[]);
     assert_eq!(code, 1, "stdout: {stdout} stderr: {stderr}");
-    assert!(stdout.contains("recover/out-intersects-store"), "{stdout}");
+    // Sixth-audit BLOCKER 1: the counted refusal is the forbidden-identity
+    // one — the write's own walk entered the store's INODE.
+    assert!(stdout.contains("fs/forbidden-identity"), "{stdout}");
     assert!(stdout.contains(".checkpoints/pwned.txt"), "{stdout}");
     // The store is byte-identical and the healthy entry came back.
     assert_eq!(common::tree_snapshot(&store), store_tree, "store mutated");
@@ -1067,23 +1069,31 @@ fn record_enumeration_above_the_dir_entries_budget_refuses_naming_the_override()
     assert!(stderr.contains("--budget dir-entries="), "{stderr}");
 
     // The operator raise path admits the same tree (raise-only discipline:
-    // the refusal above ran at the calibrated limit).
+    // the refusal above ran at the calibrated limit). Both crossed roles are
+    // raised: the per-directory `dir-entries` AND the operation-wide
+    // `walk-records` (65537 records > the 65536 global cap) — one override
+    // entry per crossed role, never a disable.
     let (code, stdout, stderr) = run_bin(
         &args,
         dir.path(),
-        &[("CHECKPOINT_RS_BUDGET_OVERRIDES", "dir-entries=131072")],
+        &[(
+            "CHECKPOINT_RS_BUDGET_OVERRIDES",
+            "dir-entries=131072,walk-records=131072",
+        )],
     );
     assert_eq!(code, 0, "raised override: {stderr}");
     assert!(stdout.contains("aa0000000000"), "{stdout}");
 }
 
 // ---------------------------------------------------------------------------
-// Boundary-review F1: symlink-aliased spellings of `--out` / `--store` must
-// NOT disengage the CL-19 store-subtree protection. The prefix derivation is
-// canonicalized before `strip_prefix`; these tests fail if that
-// canonicalization is removed (the aliased `strip_prefix` then misses, the
-// hostile entry writes INTO the store, and the byte-snapshot assertion
-// fires).
+// Boundary-review F1 (retained as regression coverage): symlink-aliased
+// spellings of `--out` / `--store` must NOT disengage the CL-19
+// store-subtree protection. Since sixth-audit BLOCKER 1 the enforcement is
+// forbidden-identity in the effect's own walk — spelling-independent by
+// construction — so these tests prove the aliased spellings stay protected
+// end to end (the counted refusal, the byte-identical store, the recovered
+// good entry), and would fire if enforcement regressed to anything
+// name-derived.
 // ---------------------------------------------------------------------------
 
 /// Fixture: `base/project` (real dirs) with the store at
@@ -1120,7 +1130,9 @@ fn assert_f1_protected(
     stderr: &str,
 ) {
     assert_eq!(code, 1, "stdout: {stdout} stderr: {stderr}");
-    assert!(stdout.contains("recover/out-intersects-store"), "{stdout}");
+    // Forbidden-identity enforcement is spelling-independent by
+    // construction — the aliased spellings never enter the check.
+    assert!(stdout.contains("fs/forbidden-identity"), "{stdout}");
     assert!(stdout.contains(".checkpoints/pwned.txt"), "{stdout}");
     assert_eq!(
         common::tree_snapshot(store),
@@ -1183,4 +1195,329 @@ fn both_spellings_aliased_keep_the_store_subtree_protected() {
     let args: Vec<&str> = vec!["--store", &store_s, "--ref", ID, "--out", &out_s];
     let (code, stdout, stderr) = run_bin(&args, base.path(), &[]);
     assert_f1_protected(&project, &store, &store_tree, code, &stdout, &stderr);
+}
+
+// ---------------------------------------------------------------------------
+// Gate 1 sixth-audit BLOCKER 1: the cached store_prefix is gone; enforcement
+// is forbidden-identity inside every effect's own walk. The deterministic
+// half lives in checkpoint-fs (rooted.rs tests: authority acquired, store
+// renamed beneath pending FILE and LINK paths, every effect refuses by
+// inode, source bytes unchanged). This is the recover-level integration:
+// the store swings beneath a pending entry path WHILE recoveries run.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn store_rename_swap_beneath_out_never_writes_into_the_store() {
+    let dir = TempDir::new("race-store-beneath-out");
+    let store = dir.path().join(".checkpoints");
+    let good = put_blob(&store, b"good bytes\n");
+    let evil = put_blob(&store, b"pwned\n");
+    let manifest = put_manifest(
+        &store,
+        &format!(
+            "[{{\"path\":\"victim/pwned.txt\",\"kind\":\"file\",\"size\":6,\"hash\":\"{evil}\"}},{{\"path\":\"good.txt\",\"kind\":\"file\",\"size\":11,\"hash\":\"{good}\"}}]"
+        ),
+    );
+    put_record(&store, ID, &record_json(&manifest));
+    let store_tree = common::tree_snapshot(&store);
+
+    let out = dir.path().join("rebuilt");
+    std::fs::create_dir(&out).unwrap();
+    let victim = out.join("victim");
+    let policy = BudgetPolicy::new();
+
+    // The attacker: swing the OPEN source store between its real name and
+    // the hostile entry's pending parent path. Both renames are atomic; a
+    // rename onto a non-empty directory fails, which just narrows the state
+    // space to honest ones (victim absent, victim IS the store, or victim
+    // is a plain recovery-made dir). Store-side reads are handle-relative
+    // and immune to the renames.
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    let store_c = store.clone();
+    let victim_c = victim.clone();
+    let attacker = std::thread::spawn(move || {
+        while !flag.load(Ordering::Relaxed) {
+            std::fs::rename(&store_c, &victim_c).ok();
+            // Leave the HOSTILE state (the store parked at the pending
+            // parent path) in place long enough that recoveries regularly
+            // run entirely inside it too — without dwell here the forbidden
+            // state is a zero-width window between two renames and the race
+            // only ever shows the honest side under load.
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            std::fs::rename(&victim_c, &store_c).ok();
+            // Leave the honest state in place long enough that recoveries
+            // regularly run entirely inside it (race.rs discipline): the
+            // race must prove BOTH outcomes honest, not starve one side —
+            // an unslept swapper phase-locks against recover's near-constant
+            // runtime and only ever shows one state.
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            std::thread::yield_now();
+        }
+        // Quiescence duty: if the store is parked at `victim` (it carries
+        // `records/`; a recovery-made plain victim dir does not), move it
+        // back so the post-join assertions see the honest tree.
+        if store_c.join("records").metadata().is_err()
+            && victim_c.join("records").metadata().is_ok()
+        {
+            std::fs::rename(&victim_c, &store_c).ok();
+        }
+    });
+
+    let mut refused = 0;
+    let mut written = 0;
+    let mut transient = 0;
+    // Count COMPLETED recoveries, not attempts: the store path itself is
+    // mid-swap for a share of wall time (that share grows under parallel
+    // test load), and a StoreRoot::open failure is neither outcome. The
+    // attempt cap keeps a pathological scheduler from spinning forever.
+    let mut attempts = 0;
+    while refused + written < 200 && attempts < 4000 {
+        attempts += 1;
+        match recover(&store, ID, Some(&out), false, &policy, false) {
+            Ok(outcome) => {
+                assert!(
+                    outcome.exit_code == 0 || outcome.exit_code == 1,
+                    "exit {}",
+                    outcome.exit_code
+                );
+                match outcome
+                    .receipt
+                    .bad
+                    .iter()
+                    .find(|entry| entry.path == "victim/pwned.txt")
+                {
+                    Some(entry) => {
+                        // Caught: the write's own walk entered the store's
+                        // inode, and the entry is NAMED in `bad`.
+                        assert!(
+                            entry.error.contains("fs/forbidden-identity"),
+                            "{}",
+                            entry.error
+                        );
+                        refused += 1;
+                    }
+                    None => {
+                        // The write went through while the store sat at its
+                        // real name: the bytes under `victim` are the real
+                        // blob's, and the store was elsewhere.
+                        assert_eq!(std::fs::read(victim.join("pwned.txt")).unwrap(), b"pwned\n");
+                        written += 1;
+                    }
+                }
+            }
+            // The store path itself was mid-swap when StoreRoot::open ran —
+            // the named cannot-read refusal is the honest transient answer.
+            Err(_) => transient += 1,
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    attacker.join().expect("attacker thread");
+    // Joined: the tree is quiescent for these assertions.
+    assert_eq!(
+        common::tree_snapshot(&store),
+        store_tree,
+        "the source store was mutated across 200 raced recoveries"
+    );
+    assert_eq!(
+        refused + written,
+        200,
+        "the attempt cap exhausted before 200 recoveries completed (refused={refused}, written={written}, transient={transient})"
+    );
+    assert!(
+        refused > 0,
+        "the race never caught the store beneath the pending path (refused={refused}, written={written}, transient={transient})"
+    );
+    assert!(
+        written > 0,
+        "the race never let an honest write through (refused={refused}, written={written}, transient={transient})"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Gate 1 sixth-audit BLOCKER 2: the traversal budget is ONE tracker shared
+// across the whole walk — it must NOT reset per directory. Each test builds
+// shards that are individually under the per-directory `dir-entries` limit
+// but jointly over a global cap. Hard links keep 10⁵-entry fixtures cheap
+// (dirents, not data). Removing a tracker's increment makes its test fail:
+// no refusal fires.
+// ---------------------------------------------------------------------------
+
+/// Hard-link one of eight rotating `templates` into `dir` under `count`
+/// names minted by `name`. (Links, not copies: 10⁵-entry fixtures cost
+/// dirents, not disk; eight source inodes stay far under the filesystem's
+/// per-inode link-count ceiling.)
+fn fill_dir(dir: &Path, templates: &[PathBuf], count: u64, name: impl Fn(u64) -> String) {
+    std::fs::create_dir_all(dir).unwrap();
+    for index in 0..count {
+        std::fs::hard_link(
+            &templates[(index as usize) % templates.len()],
+            dir.join(name(index)),
+        )
+        .unwrap();
+    }
+}
+
+/// `count` copies of `content` as rotating link sources (see [`fill_dir`]).
+fn templates(base: &Path, label: &str, content: &[u8]) -> Vec<PathBuf> {
+    (0..8)
+        .map(|index| {
+            let path = base.join(format!("{label}-{index}"));
+            std::fs::write(&path, content).unwrap();
+            path
+        })
+        .collect()
+}
+
+#[test]
+fn walk_records_budget_is_operation_wide_not_per_shard() {
+    const PER_SHARD: u64 = 21846; // 3 × 21846 = 65538 > 65536 calibrated cap
+    let dir = TempDir::new("walk-records-global");
+    let store = dir.path().join(".checkpoints");
+    let templates = templates(
+        dir.path(),
+        "record-template",
+        b"{\"ts\":\"2026-08-21T02:00:01.000Z\",\"lanes\":{}}",
+    );
+    for shard in ["aa", "bb", "cc"] {
+        fill_dir(
+            &store.join("records").join(shard),
+            &templates,
+            PER_SHARD,
+            |index| format!("{shard}{index:062x}.json"),
+        );
+    }
+
+    let root = StoreRoot::open(&store).expect("open store");
+    let err = root
+        .list_records(&BudgetPolicy::new())
+        .expect_err("over the global cap");
+    assert!(
+        err.message.contains("fs/budget-exceeded"),
+        "{}",
+        err.message
+    );
+    assert!(err.message.contains("'walk-records'"), "{}", err.message);
+    assert!(
+        err.message.contains("CHECKPOINT_RS_BUDGET_OVERRIDES"),
+        "{}",
+        err.message
+    );
+    assert!(
+        err.message.contains("--budget walk-records="),
+        "{}",
+        err.message
+    );
+
+    // Raising the GLOBAL role admits the same store.
+    let policy = BudgetPolicy::new().with_override("walk-records", 131072);
+    let rows = root.list_records(&policy).expect("raised admits");
+    assert_eq!(rows.len() as u64, 3 * PER_SHARD);
+}
+
+#[test]
+fn walk_record_bytes_budget_is_operation_wide_not_per_shard() {
+    // 9 records of EXACTLY the per-record 4 MiB `record` budget (each
+    // passes individually): 8 × 4 MiB == the 32 MiB global cap exactly, the
+    // 9th crosses it.
+    const RECORD_SIZE: usize = 4 * 1024 * 1024;
+    let dir = TempDir::new("walk-bytes-global");
+    let store = dir.path().join(".checkpoints");
+    let templates = templates(
+        dir.path(),
+        "big-record-template",
+        sized_record_json(RECORD_SIZE).as_bytes(),
+    );
+    for (shard, range) in [("aa", 0..3u64), ("bb", 3..6u64), ("cc", 6..9u64)] {
+        let shard_dir = store.join("records").join(shard);
+        std::fs::create_dir_all(&shard_dir).unwrap();
+        for index in range {
+            std::fs::hard_link(
+                &templates[(index as usize) % templates.len()],
+                shard_dir.join(format!("{shard}{index:062x}.json")),
+            )
+            .unwrap();
+        }
+    }
+
+    let root = StoreRoot::open(&store).expect("open store");
+    let err = root
+        .list_records(&BudgetPolicy::new())
+        .expect_err("over the global bytes cap");
+    assert!(
+        err.message.contains("fs/budget-exceeded"),
+        "{}",
+        err.message
+    );
+    assert!(
+        err.message.contains("'walk-record-bytes'"),
+        "{}",
+        err.message
+    );
+    assert!(
+        err.message.contains("--budget walk-record-bytes="),
+        "{}",
+        err.message
+    );
+
+    let policy = BudgetPolicy::new().with_override("walk-record-bytes", 64 * 1024 * 1024);
+    let rows = root.list_records(&policy).expect("raised admits");
+    assert_eq!(rows.len(), 9);
+}
+
+#[test]
+fn walk_entries_budget_is_operation_wide_not_per_shard() {
+    // Entries EXAMINED, none of them records: 3 shards × 43700 non-.json
+    // entries = 131100 > 131072 calibrated cap, each shard comfortably
+    // under the per-directory 65536 `dir-entries` limit.
+    const PER_SHARD: u64 = 43700;
+    let dir = TempDir::new("walk-entries-global");
+    let store = dir.path().join(".checkpoints");
+    let templates = templates(dir.path(), "entry-template", b"x");
+    for shard in ["aa", "bb", "cc"] {
+        fill_dir(
+            &store.join("records").join(shard),
+            &templates,
+            PER_SHARD,
+            |index| format!("f{index:05}.bin"),
+        );
+    }
+
+    let root = StoreRoot::open(&store).expect("open store");
+    let err = root
+        .list_records(&BudgetPolicy::new())
+        .expect_err("over the global entries cap");
+    assert!(
+        err.message.contains("fs/budget-exceeded"),
+        "{}",
+        err.message
+    );
+    assert!(err.message.contains("'walk-entries'"), "{}", err.message);
+    assert!(
+        err.message.contains("--budget walk-entries="),
+        "{}",
+        err.message
+    );
+
+    let policy = BudgetPolicy::new().with_override("walk-entries", 262144);
+    let rows = root.list_records(&policy).expect("raised admits");
+    assert_eq!(rows.len(), 0, "no .json records at all");
+}
+
+#[test]
+fn armed_walk_override_is_recorded_on_the_receipt() {
+    let (dir, _manifest) = build_store();
+    let out = dir.path().join("rebuilt");
+    let (code, stdout, stderr) = run_recover(&dir, &out, &["--budget", "walk-records=131072"]);
+    assert_eq!(code, 0, "stdout: {stdout} stderr: {stderr}");
+    assert!(
+        stdout.contains("\"budget_overrides\": {\n  \"walk-records\": 131072\n }"),
+        "{stdout}"
+    );
+    // The default run (every other test, and the parity harness) carries no
+    // such member.
+    let out2 = dir.path().join("rebuilt-2");
+    let (code, stdout, _) = run_recover(&dir, &out2, &[]);
+    assert_eq!(code, 0);
+    assert!(!stdout.contains("budget_overrides"), "{stdout}");
 }

@@ -15,7 +15,7 @@ use std::rc::Rc;
 
 use checkpoint_format::{parse_json_bytes, ErrorKind, JsonValue};
 use checkpoint_fs::budget::BudgetPolicy;
-use checkpoint_fs::{validate_rel_path, PublishOptions, StdRootedDir};
+use checkpoint_fs::{validate_rel_path, ByteBudget, PublishOptions, StdRootedDir};
 
 use crate::receipt::{render_receipt, BadEntry, Receipt};
 use crate::store::{find_record, js_display, StoreRoot};
@@ -60,8 +60,10 @@ fn code_or_message(err: &checkpoint_format::CheckpointError) -> String {
 /// `store.rs`). The `--out` side is contained (C5) AND continuously
 /// acquired (CL-18): one shared helper binds the final component by handle
 /// with no-follow, refuses an output that IS or is BENEATH the source store
-/// by handle identity, and — when the store sits beneath `out` — protects
-/// the store's subtree from manifest entries (CL-19). Manifest modes are
+/// by handle identity, and — when the store sits beneath `out` — registers
+/// the store's identity as FORBIDDEN on the output handle, so every
+/// effect's own walk refuses the store's inode under ANY name, mid-run
+/// renames included (CL-19). Manifest modes are
 /// stripped of setuid/setgid unless the operator armed
 /// `--allow-privileged-modes` (CL-17).
 #[allow(clippy::too_many_arguments)]
@@ -189,7 +191,6 @@ pub fn recover(
             };
             let link_result = place_link(
                 out.expect("writing implies out"),
-                store,
                 store_root.handle(),
                 &mut out_authority,
                 &components,
@@ -250,7 +251,11 @@ pub fn recover(
         if writing {
             let entry_path = usable_path(entry_path)?;
             // The same containment correction as the link arm, per-entry.
-            let components = match validate_rel_path(entry_path) {
+            // The components themselves are not needed here — the write's
+            // own walk re-validates and the forbidden-identity enforcement
+            // needs no name-derived prefix — but the VALIDATION must stay
+            // per-entry counted.
+            let _components = match validate_rel_path(entry_path) {
                 Ok(components) => components,
                 Err(err) => {
                     bad.push(BadEntry {
@@ -261,29 +266,31 @@ pub fn recover(
                 }
             };
             let out = out.expect("writing implies out");
-            let authority =
-                ensure_out_authority(out, store, store_root.handle(), &mut out_authority)?;
-            // CL-19: an entry that resolves INTO the source store's subtree
-            // under `out` is refused and counted, never written.
-            if let Some(prefix) = &authority.store_prefix {
-                if components.len() >= prefix.len() && components[..prefix.len()] == prefix[..] {
-                    bad.push(BadEntry {
-                        path: entry_path.to_string(),
-                        error: format!(
-                            "recover/out-intersects-store: entry path {entry_path:?} resolves inside the source store subtree under --out"
-                        ),
-                    });
-                    continue;
-                }
-            }
+            let authority = ensure_out_authority(out, store_root.handle(), &mut out_authority)?;
             // `durable_write` mirrors the engine's own restore content write
             // (atomic staging, `CONTENT_WRITE_FSYNC = false`) and creates the
             // parent chain like the script's `mkdir -p`. A write failure
-            // propagates uncaught in the JS; same here (exit 1, no receipt).
-            authority
-                .root
-                .durable_write(entry_path, &content, PublishOptions::ATOMIC_ONLY)
-                .map_err(|err| RecoverError::new(err.to_string()))?;
+            // propagates uncaught in the JS; same here (exit 1, no receipt) —
+            // EXCEPT `fs/forbidden-identity` (sixth-audit BLOCKER 1): an
+            // entry whose walk entered the source store's INODE is a COUNTED
+            // per-entry failure (the recovery law: one hostile entry must
+            // not cost the rest) — the same counting discipline
+            // `recover/out-intersects-store` had, with enforcement now in
+            // the effect's own traversal, immune to mid-run renames.
+            if let Err(err) =
+                authority
+                    .root
+                    .durable_write(entry_path, &content, PublishOptions::ATOMIC_ONLY)
+            {
+                if err.code == "fs/forbidden-identity" {
+                    bad.push(BadEntry {
+                        path: entry_path.to_string(),
+                        error: err.to_string(),
+                    });
+                    continue;
+                }
+                return Err(RecoverError::new(err.to_string()));
+            }
             // `entry.mode !== undefined && process.platform !== "win32"`.
             // MODE_MASK (0o7777) is applied inside checkpoint-fs — a
             // contract-compatible hardening for hand-crafted manifests; minted
@@ -313,11 +320,20 @@ pub fn recover(
                     mode & !0o6000
                 };
                 // A chmod failure propagates uncaught in the JS (the
-                // mutation battery's M1 kill path is exactly ENOENT chmod).
-                authority
-                    .root
-                    .chmod(entry_path, applied)
-                    .map_err(|err| RecoverError::new(err.to_string()))?;
+                // mutation battery's M1 kill path is exactly ENOENT chmod);
+                // the one counted exception is `fs/forbidden-identity` — a
+                // mid-run rename swung the store's inode beneath this entry
+                // between write and chmod, and the recovery law counts it.
+                if let Err(err) = authority.root.chmod(entry_path, applied) {
+                    if err.code == "fs/forbidden-identity" {
+                        bad.push(BadEntry {
+                            path: entry_path.to_string(),
+                            error: err.to_string(),
+                        });
+                        continue;
+                    }
+                    return Err(RecoverError::new(err.to_string()));
+                }
             }
         }
     }
@@ -329,6 +345,22 @@ pub fn recover(
         // Format-locked away (serials are strings); rendered JS-style.
         Some(other) => js_display(Some(other)),
     };
+    // Sixth-audit BLOCKER 2, receipt visibility: an ARMED operator override
+    // for an operation-wide walk role is recorded on the receipt
+    // (conditional member, the CL-17 pattern — absent on honest runs, so
+    // the script-parity byte stream is untouched).
+    let budget_overrides: Vec<(String, u64)> = [
+        ByteBudget::WALK_DIRS,
+        ByteBudget::WALK_ENTRIES,
+        ByteBudget::WALK_RECORDS,
+        ByteBudget::WALK_RECORD_BYTES,
+    ]
+    .into_iter()
+    .filter_map(|default| {
+        let applied = policy.apply(default);
+        (applied.bytes != default.bytes).then_some((default.role.to_string(), applied.bytes))
+    })
+    .collect();
     let receipt = Receipt {
         checkpoint,
         id: found.id.clone(),
@@ -340,6 +372,7 @@ pub fn recover(
         bad,
         privileged_modes_stripped,
         privileged_modes_allowed: allow_privileged_modes,
+        budget_overrides,
         out: if writing {
             out.map(|out| out.display().to_string())
         } else {
@@ -371,12 +404,14 @@ fn usable_path(entry_path: Option<&str>) -> Result<&str, RecoverError> {
 /// out NAME after acquisition cannot redirect a single write, and a symlink
 /// AT the final component fails typed instead of being followed (the
 /// demanded behavior change over `create_dir_all` + a following open).
-/// `store_prefix` is the store's subtree path under `out`, present only when
-/// the store sits beneath `out` AND the walk re-confirmed it by handle
-/// identity (CL-19).
+/// The source store's identity is registered FORBIDDEN on the handle
+/// (CL-19, sixth-audit BLOCKER 1): every effect's own component walk
+/// re-witnesses each opened directory and refuses the moment it ENTERS the
+/// store's inode — by identity, not by any name-derived prefix, so a
+/// mid-recovery rename of the store beneath `out` is caught wherever it
+/// sits.
 struct OutAuthority {
     root: StdRootedDir,
-    store_prefix: Option<Vec<String>>,
 }
 
 /// Lazily acquire the `--out` authority (see the lazy-acquire note at the
@@ -384,12 +419,11 @@ struct OutAuthority {
 /// link arm go through it.
 fn ensure_out_authority<'a>(
     out: &Path,
-    store: &Path,
     store_root: &StdRootedDir,
     slot: &'a mut Option<Rc<OutAuthority>>,
 ) -> Result<&'a OutAuthority, RecoverError> {
     if slot.is_none() {
-        *slot = Some(Rc::new(acquire_out_authority(out, store, store_root)?));
+        *slot = Some(Rc::new(acquire_out_authority(out, store_root)?));
     }
     Ok(slot.as_ref().expect("just acquired").as_ref())
 }
@@ -412,12 +446,13 @@ fn ensure_out_authority<'a>(
 ///    components to go) — both are typed refusals raised BEFORE anything is
 ///    created or written (recover/out-is-store, recover/out-inside-store).
 /// 4. The normal case — the store BENEATH `out` (recovering into the
-///    project root above `.checkpoints`) — is NOT refused; the store's
-///    relative prefix is confirmed by re-walking it from the out handle and
-///    comparing identities, and carried for per-entry intersection refusals.
+///    project root above `.checkpoints`) — is NOT refused; instead the
+///    store's identity is registered FORBIDDEN on the bound handle
+///    (`RootedDir::forbid_identity`), so every later effect refuses the
+///    moment its own walk enters the store's inode, under ANY name
+///    (sixth-audit BLOCKER 1: no cached prefix to go stale).
 fn acquire_out_authority(
     out: &Path,
-    store: &Path,
     store_root: &StdRootedDir,
 ) -> Result<OutAuthority, RecoverError> {
     let display = out.display().to_string();
@@ -490,11 +525,13 @@ fn acquire_out_authority(
             Err(err) => return Err(RecoverError::new(err.to_string())),
         }
     }
-    let store_prefix = confirm_store_prefix(out, store, &cur, store_root);
-    Ok(OutAuthority {
-        root: cur,
-        store_prefix,
-    })
+    // The bound handle must never act THROUGH the source store's inode,
+    // wherever a rename may move it mid-recovery: register the identity as
+    // forbidden. Enforcement now lives in every effect's own component walk
+    // (checkpoint-fs, BLOCKER 1) — there is no name-derived prefix to
+    // confirm or to go stale.
+    cur.forbid_identity(store_id);
+    Ok(OutAuthority { root: cur })
 }
 
 fn out_is_store(display: &str) -> RecoverError {
@@ -509,56 +546,15 @@ fn out_inside_store(display: &str) -> RecoverError {
     ))
 }
 
-/// The store's subtree prefix under `out`, when there is one. The prefix is
-/// DERIVED from spelling-independent paths (F1): a symlink-aliased spelling
-/// of `--out` or `--store` (a symlinked home/project dir — common) must not
-/// silently disengage the protection, so both sides are canonicalized
-/// BEFORE the string-level `strip_prefix`. The derived prefix is still only
-/// a CANDIDATE — it is confirmed by re-walking the components from the out
-/// handle (`open_child_root`, no-follow) and comparing the bound handle's
-/// identity against the store root's. A walk that cannot complete (absent
-/// component, symlinked component) means the path is not the real store
-/// location: no prefix, and any write toward it still fails no-follow on
-/// its own walk.
-fn confirm_store_prefix(
-    out: &Path,
-    store: &Path,
-    out_root: &StdRootedDir,
-    store_root: &StdRootedDir,
-) -> Option<Vec<String>> {
-    // Both sides EXIST here (acquisition created `out` if it was missing),
-    // so full canonicalization is always expected to succeed; the helper's
-    // ancestor-fallback is for the CLI layer's not-yet-created `out`.
-    let rel = canonical_spelling(store)
-        .strip_prefix(canonical_spelling(out))
-        .ok()?
-        .to_path_buf();
-    let components: Vec<String> = rel
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect();
-    let mut cur = None;
-    for comp in &components {
-        let base = match &cur {
-            Some(dir) => dir,
-            None => out_root,
-        };
-        cur = Some(base.open_child_root(comp).ok()?);
-    }
-    let bound = cur?;
-    (bound.identity() == store_root.identity()).then_some(components)
-}
-
 /// A spelling-independent form of `path` (F1): canonicalize the deepest
 /// EXISTING ancestor — `std::fs::canonicalize` resolves every symlink alias
 /// on the way down — then append the not-yet-created remainder (lexical
-/// components only; a missing tail cannot contain a symlink). Relationship
-/// checks (`strip_prefix`, `starts_with`, `==`) over these forms mean the
-/// same thing for every spelling of the same two directories. The acquired
-/// HANDLE IDENTITY checks in `acquire_out_authority` remain the
-/// authoritative layer; this exists so the string-level DERIVATIONS match
-/// reality. If canonicalization itself fails (an unreadable ancestor), the
-/// unresolved path is returned — the identity layer still decides.
+/// components only; a missing tail cannot contain a symlink). This serves
+/// the CLI's string-level EARLY refusal (usage class, exit 2) so a
+/// symlink-aliased `--out`/`--store` cannot slip it; the authoritative
+/// layers are the acquired-handle identity checks in
+/// [`acquire_out_authority`] and the forbidden-identity walk enforcement
+/// registered there — neither consults path strings at all.
 pub(crate) fn canonical_spelling(path: &Path) -> std::path::PathBuf {
     let mut missing: Vec<std::ffi::OsString> = Vec::new();
     let mut anchor = path.to_path_buf();
@@ -594,7 +590,6 @@ pub(crate) fn canonical_spelling(path: &Path) -> std::path::PathBuf {
 /// produce (this is the harness's obstruction scenario).
 fn place_link(
     out: &Path,
-    store: &Path,
     store_root: &StdRootedDir,
     out_authority: &mut Option<Rc<OutAuthority>>,
     components: &[String],
@@ -615,17 +610,12 @@ fn place_link(
     // The counted region yields `error.code ?? error.message`: errno
     // spellings for OS failures, full text for typed refusals.
     let counted: Result<(), String> = (|| {
-        let authority = ensure_out_authority(out, store, store_root, out_authority)
-            .map_err(|err| err.message)?;
-        // CL-19: the same store-subtree protection as the file arm,
-        // counted per-entry like every other counted failure here.
-        if let Some(prefix) = &authority.store_prefix {
-            if components.len() >= prefix.len() && components[..prefix.len()] == prefix[..] {
-                return Err(format!(
-                    "recover/out-intersects-store: entry path {rel:?} resolves inside the source store subtree under --out"
-                ));
-            }
-        }
+        let authority =
+            ensure_out_authority(out, store_root, out_authority).map_err(|err| err.message)?;
+        // Store-subtree protection (CL-19, BLOCKER 1) needs NO string check
+        // here: the forbidden-identity enforcement lives in the walks these
+        // very calls perform, and a typed refusal joins every other counted
+        // failure below.
         let root = &authority.root;
         if components.len() > 1 {
             root.ensure_dir_all(&components[..components.len() - 1].join("/"))

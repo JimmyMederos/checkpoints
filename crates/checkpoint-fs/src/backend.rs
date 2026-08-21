@@ -109,6 +109,27 @@ pub trait DirHandle: Sized {
     /// Enumerate this directory's entries.
     fn entries(&self) -> io::Result<Vec<DirEntryInfo>>;
 
+    /// Enumerate this directory's entries under a cardinality limit,
+    /// INCREMENTALLY: the read stops the moment a `(limit + 1)`-th entry
+    /// shows up, returning the distinct over-limit error
+    /// ([`io::ErrorKind::QuotaExceeded`]) WITHOUT materializing the rest of
+    /// the listing — the memory bound is real, not a check on an already
+    /// fully-slurped vector (Gate 1 sixth-audit BLOCKER 2). Backends with an
+    /// incremental readdir override this; the default slurps and checks,
+    /// preserving the refusal contract for backends that cannot stop early.
+    fn entries_limited(&self, limit: u64) -> io::Result<Vec<DirEntryInfo>> {
+        let entries = self.entries()?;
+        if entries.len() as u64 > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::QuotaExceeded,
+                format!(
+                    "directory holds more than {limit} entries (limit crossed during enumeration)"
+                ),
+            ));
+        }
+        Ok(entries)
+    }
+
     /// Create a direct child directory.
     fn create_dir(&self, name: &OsStr) -> io::Result<()>;
 
