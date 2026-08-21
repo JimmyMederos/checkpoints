@@ -75,11 +75,17 @@
 //! identity check inside `recover` (exit 1) is the authoritative layer and
 //! sees through aliases and mid-run swaps the strings cannot. The normal
 //! case — the store BENEATH `out`, recovering into the project root above
-//! `.checkpoints` — is NOT refused: the store's relative prefix is
-//! confirmed by re-walking it from the out handle and comparing identities,
-//! and any manifest entry resolving into that subtree is counted per-entry
-//! (recover/out-intersects-store), never written, so recovery cannot be
-//! turned against the store it reads.
+//! `.checkpoints` — is NOT refused: the store's relative prefix is derived
+//! from SPELLING-INDEPENDENT paths (boundary-review F1: both sides are
+//! canonicalized before the string-level `strip_prefix`, so a
+//! symlink-aliased `--out` or `--store` spelling cannot silently disengage
+//! the protection), confirmed by re-walking it from the out handle and
+//! comparing identities, and any manifest entry resolving into that
+//! subtree is counted per-entry (recover/out-intersects-store), never
+//! written, so recovery cannot be turned against the store it reads. For
+//! every spelling of the same two directories exactly one outcome holds:
+//! out-is-store refused, out-inside-store refused, store-beneath-out with
+//! the subtree protected, or disjoint.
 //!
 //! # Layout
 //!

@@ -843,7 +843,10 @@ fn out_final_component_symlink_is_refused_typed_and_never_followed() {
     );
     assert_eq!(common::tree_snapshot(&store), store_tree, "store mutated");
 
-    // Case 2: the out NAME is a symlink pointing AT the source store.
+    // Case 2: the out NAME is a symlink pointing AT the source store. The
+    // CLI's spelling-independent relationship check (F1) resolves the alias
+    // and refuses out-is-store as usage class (exit 2) BEFORE acquisition —
+    // the write layer's no-follow never even runs, and nothing is written.
     let dir = store_with_readme();
     let store = dir.path().join(".checkpoints");
     let store_tree = common::tree_snapshot(&store);
@@ -851,11 +854,11 @@ fn out_final_component_symlink_is_refused_typed_and_never_followed() {
     symlink(&store, &out).unwrap();
 
     let (code, stdout, stderr) = run_recover(&dir, &out, &[]);
-    assert_eq!(code, 1, "stdout: {stdout} stderr: {stderr}");
+    assert_eq!(code, 2, "stdout: {stdout} stderr: {stderr}");
     assert_eq!(stdout, "");
     assert!(
-        stderr.contains("fs/type-mismatch"),
-        "typed refusal expected (the symlink fails no-follow before any identity check): {stderr}"
+        stderr.contains("recover/out-is-store"),
+        "spelling-independent usage refusal expected: {stderr}"
     );
     assert_eq!(
         common::tree_snapshot(&store),
@@ -1072,4 +1075,112 @@ fn record_enumeration_above_the_dir_entries_budget_refuses_naming_the_override()
     );
     assert_eq!(code, 0, "raised override: {stderr}");
     assert!(stdout.contains("aa0000000000"), "{stdout}");
+}
+
+// ---------------------------------------------------------------------------
+// Boundary-review F1: symlink-aliased spellings of `--out` / `--store` must
+// NOT disengage the CL-19 store-subtree protection. The prefix derivation is
+// canonicalized before `strip_prefix`; these tests fail if that
+// canonicalization is removed (the aliased `strip_prefix` then misses, the
+// hostile entry writes INTO the store, and the byte-snapshot assertion
+// fires).
+// ---------------------------------------------------------------------------
+
+/// Fixture: `base/project` (real dirs) with the store at
+/// `project/.checkpoints`, carrying one checkpoint whose manifest has a
+/// hostile entry naming `.checkpoints/pwned.txt` plus one good entry.
+/// Returns (base, project, store, store byte-snapshot).
+fn f1_fixture() -> (TempDir, PathBuf, PathBuf, Vec<(String, String)>) {
+    let base = TempDir::new("f1-alias");
+    let project = base.path().join("project");
+    let store = project.join(".checkpoints");
+    std::fs::create_dir_all(&store).unwrap();
+    let good = put_blob(&store, b"good bytes\n");
+    let evil = put_blob(&store, b"pwned\n");
+    let manifest = put_manifest(
+        &store,
+        &format!(
+            "[{{\"path\":\".checkpoints/pwned.txt\",\"kind\":\"file\",\"size\":6,\"hash\":\"{evil}\"}},{{\"path\":\"good.txt\",\"kind\":\"file\",\"size\":11,\"hash\":\"{good}\"}}]"
+        ),
+    );
+    put_record(&store, ID, &record_json(&manifest));
+    let store_tree = common::tree_snapshot(&store);
+    (base, project, store, store_tree)
+}
+
+/// The shared F1 assertions: the hostile entry is COUNTED (exit 1), the
+/// store is byte-identical, and the good entry still came back at the REAL
+/// project root, whichever spellings the operator used.
+fn assert_f1_protected(
+    project: &Path,
+    store: &Path,
+    store_tree: &[(String, String)],
+    code: i32,
+    stdout: &str,
+    stderr: &str,
+) {
+    assert_eq!(code, 1, "stdout: {stdout} stderr: {stderr}");
+    assert!(stdout.contains("recover/out-intersects-store"), "{stdout}");
+    assert!(stdout.contains(".checkpoints/pwned.txt"), "{stdout}");
+    assert_eq!(
+        common::tree_snapshot(store),
+        store_tree,
+        "an aliased spelling let recovery write INTO the source store"
+    );
+    assert!(!store.join("pwned.txt").exists());
+    assert_eq!(
+        std::fs::read(project.join("good.txt")).unwrap(),
+        b"good bytes\n"
+    );
+}
+
+#[test]
+fn aliased_store_spelling_keeps_the_store_subtree_protected() {
+    // The reviewer's exact repro: `--store` spelled through a symlink to the
+    // real store, `--out` the direct project root above it.
+    let (base, project, store, store_tree) = f1_fixture();
+    let alias = base.path().join("store-alias");
+    symlink(&store, &alias).unwrap();
+
+    let alias_s = alias.display().to_string();
+    let out_s = project.display().to_string();
+    let args: Vec<&str> = vec!["--store", &alias_s, "--ref", ID, "--out", &out_s];
+    let (code, stdout, stderr) = run_bin(&args, base.path(), &[]);
+    assert_f1_protected(&project, &store, &store_tree, code, &stdout, &stderr);
+}
+
+#[test]
+fn aliased_out_spelling_keeps_the_store_subtree_protected() {
+    // `--out` spelled through a symlinked PARENT (the final component must
+    // be a real directory — CL-18 refuses a symlink AT it): `link/project`
+    // where `link` aliases the project base. `--store` is direct.
+    let (base, project, store, store_tree) = f1_fixture();
+    let link_base = TempDir::new("f1-out-link");
+    let link = link_base.path().join("base-link");
+    symlink(base.path(), &link).unwrap();
+    let out = link.join("project");
+
+    let store_s = store.display().to_string();
+    let out_s = out.display().to_string();
+    let args: Vec<&str> = vec!["--store", &store_s, "--ref", ID, "--out", &out_s];
+    let (code, stdout, stderr) = run_bin(&args, base.path(), &[]);
+    assert_f1_protected(&project, &store, &store_tree, code, &stdout, &stderr);
+}
+
+#[test]
+fn both_spellings_aliased_keep_the_store_subtree_protected() {
+    // Different symlink spellings for BOTH sides.
+    let (base, project, store, store_tree) = f1_fixture();
+    let store_alias = base.path().join("store-alias");
+    symlink(&store, &store_alias).unwrap();
+    let link_base = TempDir::new("f1-both-link");
+    let link = link_base.path().join("base-link");
+    symlink(base.path(), &link).unwrap();
+    let out = link.join("project");
+
+    let store_s = store_alias.display().to_string();
+    let out_s = out.display().to_string();
+    let args: Vec<&str> = vec!["--store", &store_s, "--ref", ID, "--out", &out_s];
+    let (code, stdout, stderr) = run_bin(&args, base.path(), &[]);
+    assert_f1_protected(&project, &store, &store_tree, code, &stdout, &stderr);
 }

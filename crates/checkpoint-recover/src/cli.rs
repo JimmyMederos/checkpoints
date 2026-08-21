@@ -195,11 +195,17 @@ pub fn run_from(argv: &[String], cwd: &Path) -> i32 {
 
     let out = args.out_raw().map(|out| resolve_path(cwd, out));
     // Source/output relationship, usage class (CL-19): the cheap
-    // string-level refusal on the resolved paths. `recover` revalidates by
-    // ACQUIRED HANDLE IDENTITY before any effect (aliases and swaps the
-    // strings cannot see); this layer is the early, exit-2 answer.
+    // string-level refusal, computed over SPELLING-INDEPENDENT paths (F1)
+    // so a symlink-aliased `--out` or `--store` cannot slip it. `out` may
+    // not exist yet (lazy acquisition); `canonical_spelling` canonicalizes
+    // the deepest existing ancestor and appends the remainder lexically.
+    // `recover` revalidates by ACQUIRED HANDLE IDENTITY before any effect
+    // (aliases and swaps the strings cannot see); this layer is the early,
+    // exit-2 answer.
     if let Some(out) = &out {
-        if out == &store {
+        let out = recover::canonical_spelling(out);
+        let store = recover::canonical_spelling(&store);
+        if out == store {
             eprintln!(
                 "recover/out-is-store: the output directory {} IS the source store",
                 out.display()

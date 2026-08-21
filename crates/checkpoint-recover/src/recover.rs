@@ -509,20 +509,30 @@ fn out_inside_store(display: &str) -> RecoverError {
     ))
 }
 
-/// The store's subtree prefix under `out`, when there is one: the
-/// string-level prefix is only a CANDIDATE — it is confirmed by re-walking
-/// the components from the out handle (`open_child_root`, no-follow) and
-/// comparing the bound handle's identity against the store root's. A walk
-/// that cannot complete (absent component, symlinked component) means the
-/// string path is not the real store location: no prefix, and any write
-/// toward it still fails no-follow on its own walk.
+/// The store's subtree prefix under `out`, when there is one. The prefix is
+/// DERIVED from spelling-independent paths (F1): a symlink-aliased spelling
+/// of `--out` or `--store` (a symlinked home/project dir — common) must not
+/// silently disengage the protection, so both sides are canonicalized
+/// BEFORE the string-level `strip_prefix`. The derived prefix is still only
+/// a CANDIDATE — it is confirmed by re-walking the components from the out
+/// handle (`open_child_root`, no-follow) and comparing the bound handle's
+/// identity against the store root's. A walk that cannot complete (absent
+/// component, symlinked component) means the path is not the real store
+/// location: no prefix, and any write toward it still fails no-follow on
+/// its own walk.
 fn confirm_store_prefix(
     out: &Path,
     store: &Path,
     out_root: &StdRootedDir,
     store_root: &StdRootedDir,
 ) -> Option<Vec<String>> {
-    let rel = store.strip_prefix(out).ok()?;
+    // Both sides EXIST here (acquisition created `out` if it was missing),
+    // so full canonicalization is always expected to succeed; the helper's
+    // ancestor-fallback is for the CLI layer's not-yet-created `out`.
+    let rel = canonical_spelling(store)
+        .strip_prefix(canonical_spelling(out))
+        .ok()?
+        .to_path_buf();
     let components: Vec<String> = rel
         .components()
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
@@ -537,6 +547,38 @@ fn confirm_store_prefix(
     }
     let bound = cur?;
     (bound.identity() == store_root.identity()).then_some(components)
+}
+
+/// A spelling-independent form of `path` (F1): canonicalize the deepest
+/// EXISTING ancestor — `std::fs::canonicalize` resolves every symlink alias
+/// on the way down — then append the not-yet-created remainder (lexical
+/// components only; a missing tail cannot contain a symlink). Relationship
+/// checks (`strip_prefix`, `starts_with`, `==`) over these forms mean the
+/// same thing for every spelling of the same two directories. The acquired
+/// HANDLE IDENTITY checks in `acquire_out_authority` remain the
+/// authoritative layer; this exists so the string-level DERIVATIONS match
+/// reality. If canonicalization itself fails (an unreadable ancestor), the
+/// unresolved path is returned — the identity layer still decides.
+pub(crate) fn canonical_spelling(path: &Path) -> std::path::PathBuf {
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    let mut anchor = path.to_path_buf();
+    // `exists` follows symlinks — an observation only, choosing how much of
+    // the path the kernel can resolve for us.
+    while !anchor.exists() {
+        let Some(name) = anchor.file_name() else {
+            break;
+        };
+        missing.push(name.to_os_string());
+        anchor = anchor
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| std::path::PathBuf::from("/"));
+    }
+    let mut resolved = std::fs::canonicalize(&anchor).unwrap_or(anchor);
+    for component in missing.iter().rev() {
+        resolved.push(component);
+    }
+    resolved
 }
 
 /// Place one symlink under the output root, inside the per-entry counted
