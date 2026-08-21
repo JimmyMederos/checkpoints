@@ -726,11 +726,25 @@ fn prove_json_answers_match_the_corpus() {
             let code = field(expected, "code")
                 .and_then(JsonValue::as_str)
                 .expect("thrown.code");
-            assert!(
-                outcome.stderr.starts_with(&format!("REFUSED [{code}] ")),
-                "{fixture}.prove stderr:\n{}",
-                outcome.stderr
-            );
+            if code.contains('/') {
+                assert!(
+                    outcome.stderr.starts_with(&format!("REFUSED [{code}] ")),
+                    "{fixture}.prove stderr:\n{}",
+                    outcome.stderr
+                );
+            } else {
+                // Raw V8 surface (SyntaxError/TypeError — no slash): the raw
+                // error NAME is a non-contractual detail (VALID-V1-STORE
+                // §7.2 D5, §9 CL-3/CL-4 — the same classification the
+                // conformance comparator applies). The contract here is that
+                // the CLI refuses, exit 1, with a typed code — which one is
+                // the port's own vocabulary. truncated-record pins this row.
+                assert!(
+                    outcome.stderr.starts_with("REFUSED ["),
+                    "{fixture}.prove: expected a typed refusal for raw-V8 js code {code}, stderr:\n{}",
+                    outcome.stderr
+                );
+            }
             refused += 1;
         } else if field(prove, "skipped").is_some() {
             // The damaged fixtures and history-window skip `prove` itself;
@@ -812,7 +826,13 @@ fn prove_json_answers_match_the_corpus() {
     }
 
     assert_eq!(proved, 7, "seven fixtures carry a full prove result");
-    assert_eq!(refused, 1, "empty-store refuses store/empty");
+    // Since the prove corpus completion (b5f02019, audit correction 6) NO
+    // fixture skips prove: the other seven carry thrown answers — empty-store
+    // (store/empty), dangling-head (record/missing), history-window
+    // (prove/no-files-lane), missing-object/truncated-blob/wrong-bytes
+    // (prove/restore-refused), truncated-record (raw V8 SyntaxError, typed on
+    // the Rust side).
+    assert_eq!(refused, 7, "seven fixtures refuse prove by name");
 }
 
 #[test]
