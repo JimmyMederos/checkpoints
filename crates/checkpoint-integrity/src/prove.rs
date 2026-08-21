@@ -20,30 +20,42 @@
 //! - A corrupt or missing object surfaces as the FIRST `Failed` outcome with
 //!   a `cas/*` code and becomes `prove/restore-refused` with the cause
 //!   carried whole, exactly as the JS wraps the executor's `cas/*` throws.
-//! - **Links and chmods are `EntryOutcome::Unsupported` in Gate 1**
-//!   (checkpoint-fs grows no `create_symlink`/`chmod` until Gate 2 — rulings
-//!   R-1/R-3). A link entry is therefore read back as `cannot-tell` with the
-//!   reason spelled out, NEVER as `missing` (that would call a healthy
-//!   checkpoint damaged) and never as `matched` (that would fake a verdict).
-//!   The conformance corpus captures zero links, so no expected answer
-//!   exercises this row.
-//! - **`restore_summary.written` counts files only.** The JS executor counts
-//!   link creations in `written` (`files-restore.mjs:1111`); the Gate-1
-//!   materializer never creates links, so a manifest WITH links would report
-//!   a smaller `written` than the JS. Corpus-safe (zero links); resolves
-//!   with Gate 2.
+//! - **Links and modes EXECUTE in the rehearsal** (Gate-1 audit correction
+//!   4, materializer half — commit 4ceac09f; the R-1/R-3 `Unsupported`
+//!   interlude is over). Link entries are created with their targets
+//!   verbatim (A5) and fresh-write mode claims are chmod'd on
+//!   (`Written.mode_applied`), so prove now exercises the same effects real
+//!   FILES recovery will perform. Read-back verifies both off the DISK,
+//!   never off the materializer's report: a link is re-read with
+//!   `readlink` and compared verbatim against the manifest's claim
+//!   (`proveLink`, `prove-verb.mjs:316-338`), a mode is re-observed with
+//!   the same lstat as before. An `Unsupported` outcome — no effect in the
+//!   current vocabulary produces one — is read back as `cannot-tell` with
+//!   the reason named, NEVER as `missing` (that would call a healthy
+//!   checkpoint damaged) and never as `matched` (that would fake a
+//!   verdict): a rehearsal that could not exercise an effect the real
+//!   recovery performs says so in the verdict. The conformance corpus
+//!   captures zero links, so no expected answer exercises the link rows.
+//! - **`restore_summary.written` counts files and links**, exactly as the
+//!   JS executor counts link creations in `written`
+//!   (`files-restore.mjs:1111`) — since correction 4 the rehearsal creates
+//!   links, so the JS counting is ported outright. Corpus-safe (zero
+//!   links): no expected answer changes.
 //! - **The quarantine divergence (lane E's, carried):** the JS CAS read moves
 //!   a corrupt object into `quarantine/`; this read-only nucleus leaves it in
 //!   place, so a `cas/corrupt-object` cause carries `quarantined: null` and
 //!   the message spelling `; not quarantined (read-only nucleus)` where the
 //!   JS has the quarantine path. The corpus comparator tolerates exactly
 //!   those two leaves.
-//! - **Mode observation goes through one `std::fs::symlink_metadata`** on the
-//!   scratch path: `EntryMeta` carries kind+len but no mode bits in Gate 1,
-//!   and the JS reads the mode off the same `lstat` it existence-checks with.
+//! - **Mode and link-target observation leave the handle layer for one bare
+//!   call each** on the scratch path: `std::fs::symlink_metadata` for the
+//!   mode bits (`EntryMeta` carries kind+len but no mode bits in Gate 1, and
+//!   the JS reads the mode off the same `lstat` it existence-checks with)
+//!   and `std::fs::read_link` for the link target (checkpoint-fs exposes no
+//!   read-link primitive in Gate 1, and the JS `readlink` follows nothing).
 //!   The path is authority-owned scratch and the entry path is C5-validated;
-//!   the read is a bare lstat that follows nothing. Content reads stay fully
-//!   handle-contained through `RootedDir`.
+//!   neither call follows the terminal component, so A5 holds. Content reads
+//!   stay fully handle-contained through `RootedDir`.
 //! - **Read-back error spellings:** `RootedDir` refuses `fs/type-mismatch`
 //!   where the JS hits a raw errno — a directory at a file's path maps onto
 //!   the JS `EISDIR`, a non-directory walk component onto `ENOTDIR` (the same
@@ -60,7 +72,6 @@
 //!   `"prove"` the reconcile crate's doc comment suggests; the value never
 //!   reaches the prove result either way.
 
-use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
 use checkpoint_format::value::{JsonObject, JsonValue};
@@ -300,26 +311,25 @@ fn rehearse(
         }
     }
 
-    // Links the Gate-1 materializer could not create. They read back as
-    // cannot-tell with the reason named — never as missing (that would call
-    // a healthy checkpoint damaged) and never as matched (that would fake a
-    // verdict). Ruling R-3.
-    let unsupported_links: BTreeSet<&str> = report
+    // What the materializer ACTUALLY did, per path. The verdict still comes
+    // from the disk — this map exists so an effect the rehearsal could not
+    // exercise (an `Unsupported` outcome; no effect in the current
+    // vocabulary produces one) is NAMED in the verdict rather than read back
+    // as if it had run. Chmod effects arise only for seeded trees
+    // (`TreeObservation::empty()` plans are all-create), so a fresh-scratch
+    // rehearsal sees Written/Linked/AlreadyAbsent; fresh-write mode claims
+    // land via `Written.mode_applied` and are re-observed off the disk.
+    let accounts: std::collections::HashMap<&str, &EntryOutcome> = report
         .outcomes
         .iter()
-        .filter_map(|outcome| match outcome {
-            EntryOutcome::Unsupported { path, effect, .. } if *effect == "link" => {
-                Some(path.as_str())
-            }
-            _ => None,
-        })
+        .map(|outcome| (outcome.path(), outcome))
         .collect();
 
     if let Some(sabotage) = sabotage {
         sabotage(&target.path);
     }
 
-    let readback = read_back(&manifest, target, &unsupported_links)?;
+    let readback = read_back(&manifest, target, &accounts)?;
     let counts = tally(&readback.rows);
     // The verdict is the worst per-entry outcome, and cannot-tell is its own
     // answer rather than a rounded-down pass. (MUTANT:prove-never-proves)
@@ -340,7 +350,12 @@ fn rehearse(
     let written = report
         .outcomes
         .iter()
-        .filter(|outcome| matches!(outcome, EntryOutcome::Written { .. }))
+        .filter(|outcome| {
+            matches!(
+                outcome,
+                EntryOutcome::Written { .. } | EntryOutcome::Linked { .. }
+            )
+        })
         .count() as i64;
     let findings: Vec<JsonValue> = readback
         .rows
@@ -391,8 +406,9 @@ fn rehearse(
         ("counts", counts),
         // The restore's OWN account of what it did, carried beside the
         // verdict and never used to reach it. Over a fresh scratch every
-        // counter but `written` is zero; `written` counts files only in
-        // Gate 1 (the JS counts links too — see the module docs).
+        // counter but `written` is zero; `written` counts files AND links,
+        // exactly as the JS executor counts link creations
+        // (`files-restore.mjs:1111`).
         (
             "restore_summary",
             JsonValue::Object(JsonObject::from([
@@ -653,11 +669,14 @@ struct ReadBack {
 
 /// READ THE DISK. Not the materializer's report — that is the claim being
 /// tested. Every manifest entry is re-read from the scratch and re-hashed
-/// here, so the verdict comes from the bytes that landed.
+/// here, so the verdict comes from the bytes that landed. `accounts` is the
+/// materializer's per-path account, consulted ONLY to name an effect the
+/// rehearsal could not exercise (an `Unsupported` outcome) instead of
+/// guessing at the disk.
 fn read_back(
     manifest: &TreeManifest,
     target: &ResolvedTarget,
-    unsupported_links: &BTreeSet<&str>,
+    accounts: &std::collections::HashMap<&str, &EntryOutcome>,
 ) -> Result<ReadBack, Error> {
     // A second handle over the same directory: the write authority is
     // consumed by the materializer, and read-back gets its own contained
@@ -677,40 +696,19 @@ fn read_back(
             mode,
         } = entry
         else {
-            // A link entry. Gate 1 cannot create links (R-1/R-3): the row is
-            // cannot-tell with the reason named, never missing, never
-            // matched. `links` counts BEFORE the check, exactly as the JS
-            // increments before `proveLink`.
-            let path = entry.path();
+            // A link entry. `links` counts BEFORE the check, exactly as the
+            // JS increments before `proveLink`.
             links += 1;
-            if unsupported_links.contains(path) {
-                rows.push(row(&[
-                    ("path", JsonValue::from(path)),
-                    ("state", JsonValue::from(ENTRY_CANNOT_TELL)),
-                    ("kind", JsonValue::from("link")),
-                    (
-                        "detail",
-                        JsonValue::from(
-                            "link creation is not supported by checkpoint-fs in Gate 1 (ruling R-3); the rehearsal could not produce this link",
-                        ),
-                    ),
-                ]));
-            } else {
-                // Unreachable in Gate 1 (every link effect is Unsupported);
-                // the honest answer if a future materializer creates links
-                // without teaching this read-back about them.
-                rows.push(row(&[
-                    ("path", JsonValue::from(path)),
-                    ("state", JsonValue::from(ENTRY_CANNOT_TELL)),
-                    ("kind", JsonValue::from("link")),
-                    (
-                        "detail",
-                        JsonValue::from(
-                            "the link outcome was not recorded, so it cannot be checked",
-                        ),
-                    ),
-                ]));
-            }
+            let (path, claimed) = match entry {
+                ManifestEntry::Link { path, target } => (path.as_str(), target.as_str()),
+                ManifestEntry::File { .. } => unreachable!("the else of a File match"),
+            };
+            rows.push(prove_link(
+                path,
+                claimed,
+                accounts.get(path).copied(),
+                &target.path,
+            ));
             continue;
         };
 
@@ -876,6 +874,102 @@ fn read_back(
         links,
         bytes,
     })
+}
+
+/// `proveLink` (`prove-verb.mjs:316-338`): read the restored link back
+/// WITHOUT following it and compare the target verbatim, as the manifest
+/// stored it — a link that points somewhere else is a restored tree that
+/// behaves differently from the captured one. The verdict comes from the
+/// disk; the materializer's account is consulted first ONLY so an effect
+/// the rehearsal could not exercise is named rather than guessed at.
+fn prove_link(
+    path: &str,
+    claimed: &str,
+    outcome: Option<&EntryOutcome>,
+    scratch: &Path,
+) -> JsonValue {
+    match outcome {
+        Some(EntryOutcome::Linked { .. }) => {}
+        Some(EntryOutcome::Unsupported { reason, .. }) => {
+            // A rehearsal that could not exercise an effect the real
+            // recovery performs says so — never missing (not damage), never
+            // matched (not a fake pass).
+            return row(&[
+                ("path", JsonValue::from(path)),
+                ("state", JsonValue::from(ENTRY_CANNOT_TELL)),
+                ("kind", JsonValue::from("link")),
+                (
+                    "detail",
+                    JsonValue::from(format!(
+                        "the rehearsal could not exercise this link effect ({reason}); the platform, not the store, stopped the check"
+                    )),
+                ),
+            ]);
+        }
+        _ => {
+            // NotAttempted follows a Failed the rehearsal already refused
+            // on; anything else here means the materializer changed without
+            // teaching this read-back — the honest answer is cannot-tell.
+            return row(&[
+                ("path", JsonValue::from(path)),
+                ("state", JsonValue::from(ENTRY_CANNOT_TELL)),
+                ("kind", JsonValue::from("link")),
+                (
+                    "detail",
+                    JsonValue::from("the link outcome was not recorded, so it cannot be checked"),
+                ),
+            ]);
+        }
+    }
+    // The JS `readlink(full)`: one bare read_link on the authority-owned
+    // scratch path — the same justified exception as the mode lstat (module
+    // docs). The entry path is C5-validated and the terminal component is
+    // never followed (A5).
+    match std::fs::read_link(scratch.join(path)) {
+        Ok(actual) => {
+            let actual = actual.to_string_lossy().into_owned();
+            if actual == claimed {
+                row(&[
+                    ("path", JsonValue::from(path)),
+                    ("state", JsonValue::from(ENTRY_MATCHED)),
+                    ("kind", JsonValue::from("link")),
+                ])
+            } else {
+                row(&[
+                    ("path", JsonValue::from(path)),
+                    ("state", JsonValue::from(ENTRY_WRONG_BYTES)),
+                    ("kind", JsonValue::from("link")),
+                    ("expected", JsonValue::from(claimed)),
+                    ("actual", JsonValue::from(actual.as_str())),
+                    (
+                        "detail",
+                        JsonValue::from("the restored link points somewhere else"),
+                    ),
+                ])
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => row(&[
+            ("path", JsonValue::from(path)),
+            ("state", JsonValue::from(ENTRY_MISSING)),
+            ("kind", JsonValue::from("link")),
+            (
+                "detail",
+                JsonValue::from("the restore did not produce this link"),
+            ),
+        ]),
+        Err(error) => row(&[
+            ("path", JsonValue::from(path)),
+            ("state", JsonValue::from(ENTRY_CANNOT_TELL)),
+            ("kind", JsonValue::from("link")),
+            (
+                "detail",
+                JsonValue::from(format!(
+                    "{} reading the restored link",
+                    checkpoint_format::os_code(&error)
+                )),
+            ),
+        ]),
+    }
 }
 
 /// A mode this platform cannot observe is not a mode that matched
