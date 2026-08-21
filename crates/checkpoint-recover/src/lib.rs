@@ -18,6 +18,26 @@
 //! segments escape the output root; this port refuses escaping paths typed
 //! (C5), which is a contract-compatible correction, not a format change.
 //!
+//! A second classified correction (Gate 1 fourth-audit P0;
+//! **contract-compatible safety correction**, CL taxonomy — precedent CL-12,
+//! the containment correction on manifest entry paths): store-side reads are
+//! contained and bounded. The script reads the store with plain joins under
+//! the operator-supplied `--store` and unbounded whole-file slurps (trust
+//! posture "the store is mine"). This port acquires the store ONCE through
+//! `checkpoint_fs::StdRootedDir::open` and carries that handle through
+//! record discovery, record reads, manifest reads, and blob reads: every
+//! intermediate and terminal component is no-follow and type-checked (a
+//! symlink anywhere in `records/`, a shard, a record file, `objects/`, an
+//! object shard, a manifest, or a blob fails typed, never followed), record
+//! ids and blob hashes are validated as 64-lowercase-hex BEFORE any path is
+//! constructed (a malformed address is a typed refusal, never a traversal
+//! attempt), and records, manifests, and content blobs read under the
+//! calibrated F-6 role budgets (`record`, `files-manifest`,
+//! `files-content` — operator-raisable per named role via
+//! `CHECKPOINT_RS_BUDGET_OVERRIDES` or `--budget role=bytes`, never
+//! lowered, never disabled). Honest stores read byte-identically; the
+//! node-gated parity harness proves it.
+//!
 //! # Layout
 //!
 //! - [`cli`] — the Map-based argument parser (value-less flags = `"true"`,
@@ -39,12 +59,13 @@
 //! classification comment at the code site:
 //!
 //! - **Contract-compatible correction** — the `..` containment refusal
-//!   above, and the restricted-value-model parser (`checkpoint-format`)
-//!   refusing what `JSON.parse` would accept on non-format-locked input
-//!   (floats, lone surrogates, invalid UTF-8, depth > 1024). Store-SIDE
-//!   paths, by contrast, are read with the same plain joins the script uses
-//!   (operator-supplied `--store`, same trust posture) — no hardening there,
-//!   deliberately.
+//!   above; the store-side containment + bounded-read correction (rooted
+//!   no-follow reads from a once-acquired handle, content-address shape
+//!   validation before path construction, calibrated role budgets with an
+//!   operator raise path); and the restricted-value-model parser
+//!   (`checkpoint-format`) refusing what `JSON.parse` would accept on
+//!   non-format-locked input (floats, lone surrogates, invalid UTF-8, depth
+//!   > 1024).
 //! - **Format-locked** — behaviors unreachable on engine-minted stores
 //!   (non-string `path`/`hash`/`manifest_hash`, non-integer `mode`, …) get
 //!   typed refusals; the JS would throw a raw `TypeError`. Same exit path

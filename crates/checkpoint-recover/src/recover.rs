@@ -14,10 +14,11 @@ use std::path::Path;
 use std::rc::Rc;
 
 use checkpoint_format::{parse_json_bytes, ErrorKind, JsonValue};
+use checkpoint_fs::budget::BudgetPolicy;
 use checkpoint_fs::{validate_rel_path, PublishOptions, StdRootedDir};
 
 use crate::receipt::{render_receipt, BadEntry, Receipt};
-use crate::store::{find_record, js_display, list_records, node_fs_error, read_blob};
+use crate::store::{find_record, js_display, node_fs_error, StoreRoot};
 use crate::{slice12, RecoverError};
 
 /// What a recovery run produced: the receipt, its exact stdout rendering,
@@ -52,13 +53,20 @@ fn code_or_message(err: &checkpoint_format::CheckpointError) -> String {
 /// The whole recovery: discover records, resolve `reference`, walk the
 /// files-lane manifest, and write into `out` unless `verify_only` (or no
 /// `out` — the script then only counts, receipt `out: null`).
+///
+/// The store is acquired ONCE under rooted filesystem authority and every
+/// store-side read goes through that handle, bounded by the operator budget
+/// `policy` (the contract-compatible safety correction classified in
+/// `store.rs`); the `--out` side was always contained (C5).
 pub fn recover(
     store: &Path,
     reference: &str,
     out: Option<&Path>,
     verify_only: bool,
+    policy: &BudgetPolicy,
 ) -> Result<Outcome, RecoverError> {
-    let rows = list_records(store)?;
+    let store_root = StoreRoot::open(store)?;
+    let rows = store_root.list_records(policy)?;
     let found = find_record(&rows, reference)?;
     let record = &found.record;
 
@@ -96,7 +104,7 @@ pub fn recover(
 
     // The manifest blob read is NOT per-entry isolated in the script: a
     // missing/corrupt manifest blob propagates (exit 1, no receipt).
-    let manifest_bytes = read_blob(store, manifest_hash)?;
+    let manifest_bytes = store_root.read_manifest(policy, manifest_hash)?;
     // CLASSIFICATION (contract-compatible correction): the script's
     // `JSON.parse(Buffer.toString("utf8"))` lossy-decodes invalid UTF-8 and
     // accepts floats/lone surrogates; the restricted-value-model parser
@@ -199,7 +207,7 @@ pub fn recover(
             })?,
         };
         let path_for_bad = entry_path.unwrap_or("undefined").to_string();
-        let content = match read_blob(store, hash) {
+        let content = match store_root.read_blob(policy, hash) {
             Ok(content) => content,
             // HANDLER parity: missing or corrupt bytes cost exactly this one
             // entry, named by path; the rest of the checkpoint still comes back.

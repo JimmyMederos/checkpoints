@@ -1,0 +1,781 @@
+//! Hostile-store tests for the containment + bounded-read correction (Gate 1
+//! fourth-audit P0): the store is acquired once under rooted filesystem
+//! authority, so a symlink ANYWHERE in the store-side path (`records/`, a
+//! shard, a record file, `objects/`, an object shard, a manifest, a content
+//! blob) fails typed and is NEVER followed, a malformed content address is a
+//! typed refusal before any path is constructed, and every read is bounded
+//! by its calibrated F-6 role budget.
+//!
+//! Every symlink test PROVES the containment: the real bytes live ONLY in a
+//! sentinel OUTSIDE the store root, so a read that followed the symlink
+//! would emit sentinel bytes (listed, receipted, or written under `--out`).
+//! The assertions catch that — and confirm the process refuses/errors
+//! instead. Stores are hand-built with the crate's test-support helpers; no
+//! engine code participates.
+
+#![cfg(unix)]
+
+mod common;
+
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+
+use checkpoint_format::JsonValue;
+use checkpoint_fs::budget::BudgetPolicy;
+use checkpoint_recover::recover::recover;
+use checkpoint_recover::store::StoreRoot;
+use common::{put_blob, put_manifest, put_record, record_json, TempDir};
+
+const ID: &str = "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff6666aaaa1111bbbb2222";
+/// Marker bytes that exist ONLY outside the store root. Any appearance of
+/// this string in tool output proves a symlink was followed.
+const SENTINEL: &str = "SENTINEL-ONLY-BYTES-OUTSIDE-STORE";
+
+const RECORD_BUDGET: usize = 4 * 1024 * 1024;
+const MANIFEST_BUDGET: usize = 256 * 1024 * 1024;
+const CONTENT_BUDGET: usize = 256 * 1024 * 1024;
+
+/// Run the real binary; the budget override env var is always scrubbed
+/// unless a test hands one in, so the process environment cannot leak a
+/// policy into a run.
+fn run_bin(args: &[&str], cwd: &Path, env: &[(&str, &str)]) -> (i32, String, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_checkpoint-recover"));
+    command
+        .args(args)
+        .current_dir(cwd)
+        .env_remove("CHECKPOINT_RS_BUDGET_OVERRIDES");
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let output = command.output().unwrap();
+    (
+        output.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// A store with one checkpoint whose manifest lists `readme.md` and
+/// `src/nested/deep.txt` (sizes and hashes real). Returns the temp dir and
+/// the manifest hash.
+fn build_store() -> (TempDir, String) {
+    let dir = TempDir::new("hostile-store");
+    let store = dir.path().join(".checkpoints");
+    let readme = put_blob(&store, b"top level\n");
+    let deep = put_blob(&store, b"deep content\n");
+    let manifest = put_manifest(
+        &store,
+        &format!(
+            "[{{\"path\":\"readme.md\",\"kind\":\"file\",\"size\":10,\"hash\":\"{readme}\",\"mode\":420}},{{\"path\":\"src/nested/deep.txt\",\"kind\":\"file\",\"size\":13,\"hash\":\"{deep}\",\"mode\":493}}]"
+        ),
+    );
+    put_record(&store, ID, &record_json(&manifest));
+    (dir, manifest)
+}
+
+fn store_args(store: &Path) -> Vec<String> {
+    vec!["--store".to_string(), store.display().to_string()]
+}
+
+/// A record JSON with the sentinel marker as its `ts`, so a followed link
+/// shows up in `--list` output.
+fn sentinel_record_json() -> String {
+    format!("{{\"ts\":\"{SENTINEL}\",\"lanes\":{{}},\"short_serial\":\"9999\"}}")
+}
+
+/// Assert the sentinel marker appears NOWHERE in what the tool emitted.
+fn assert_never_served(stdout: &str, stderr: &str) {
+    assert!(
+        !stdout.contains(SENTINEL) && !stderr.contains(SENTINEL),
+        "sentinel bytes escaped the store root\nstdout: {stdout}\nstderr: {stderr}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Symlinks in the store-side path: typed refusal, never followed.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn symlinked_records_dir_is_refused_and_never_followed() {
+    let dir = TempDir::new("records-dir-link");
+    let store = dir.path().join(".checkpoints");
+    std::fs::create_dir_all(&store).unwrap();
+    // The only records tree lives OUTSIDE the store.
+    let outside = TempDir::new("records-dir-sentinel");
+    let sentinel_id = "c".repeat(64);
+    put_record(outside.path(), &sentinel_id, &sentinel_record_json());
+    symlink(outside.path().join("records"), store.join("records")).unwrap();
+
+    let args = store_args(&store);
+    let args: Vec<&str> = args.iter().map(String::as_str).chain(["--list"]).collect();
+    let (code, stdout, stderr) = run_bin(&args, dir.path(), &[]);
+    assert_eq!(code, 1, "stdout: {stdout} stderr: {stderr}");
+    assert_eq!(stdout, "", "a followed link would list the sentinel record");
+    assert!(
+        stderr.contains("fs/type-mismatch"),
+        "typed refusal expected: {stderr}"
+    );
+    assert_never_served(&stdout, &stderr);
+}
+
+#[test]
+fn symlinked_record_shard_is_refused_and_never_followed() {
+    let dir = TempDir::new("record-shard-link");
+    let store = dir.path().join(".checkpoints");
+    // One honest record, plus a symlinked shard whose only content is the
+    // outside sentinel record.
+    let manifest = put_manifest(&store, "[]");
+    put_record(&store, ID, &record_json(&manifest));
+    let outside = TempDir::new("record-shard-sentinel");
+    let sentinel_id = "e".repeat(64);
+    put_record(outside.path(), &sentinel_id, &sentinel_record_json());
+    symlink(
+        outside.path().join("records").join("ee"),
+        store.join("records").join("ee"),
+    )
+    .unwrap();
+
+    let args = store_args(&store);
+    let args: Vec<&str> = args.iter().map(String::as_str).chain(["--list"]).collect();
+    let (code, stdout, stderr) = run_bin(&args, dir.path(), &[]);
+    assert_eq!(code, 1, "stdout: {stdout} stderr: {stderr}");
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.contains("fs/type-mismatch"),
+        "typed refusal expected: {stderr}"
+    );
+    assert_never_served(&stdout, &stderr);
+}
+
+#[test]
+fn symlinked_record_file_is_refused_and_never_followed() {
+    let dir = TempDir::new("record-file-link");
+    let store = dir.path().join(".checkpoints");
+    // The record NAME sits in the store; its bytes live only outside.
+    let outside = TempDir::new("record-file-sentinel");
+    let sentinel_record = outside.path().join("record.json");
+    std::fs::write(&sentinel_record, sentinel_record_json()).unwrap();
+    let record_path = store.join("records").join("aa").join(format!("{ID}.json"));
+    std::fs::create_dir_all(record_path.parent().unwrap()).unwrap();
+    symlink(&sentinel_record, &record_path).unwrap();
+
+    let args = store_args(&store);
+    let args: Vec<&str> = args.iter().map(String::as_str).chain(["--list"]).collect();
+    let (code, stdout, stderr) = run_bin(&args, dir.path(), &[]);
+    assert_eq!(code, 1, "stdout: {stdout} stderr: {stderr}");
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.contains("fs/type-mismatch"),
+        "typed refusal expected: {stderr}"
+    );
+    assert_never_served(&stdout, &stderr);
+}
+
+#[test]
+fn symlinked_objects_dir_is_refused_and_never_followed() {
+    let (dir, _manifest) = build_store();
+    let store = dir.path().join(".checkpoints");
+    // Move the WHOLE objects tree outside the store and link it back: a
+    // following implementation would recover cleanly from bytes it no
+    // longer owns.
+    let moved = dir.path().join("objects-elsewhere");
+    std::fs::rename(store.join("objects"), &moved).unwrap();
+    symlink(&moved, store.join("objects")).unwrap();
+
+    let out = dir.path().join("rebuilt");
+    let args = store_args(&store);
+    let out_s = out.display().to_string();
+    let args: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .chain(["--ref", ID, "--out", &out_s])
+        .collect();
+    let (code, stdout, stderr) = run_bin(&args, dir.path(), &[]);
+    assert_eq!(code, 1, "stdout: {stdout} stderr: {stderr}");
+    // The manifest read propagates: no receipt, no recovered files.
+    assert_eq!(stdout, "", "a followed link would print a receipt");
+    assert!(
+        stderr.contains("fs/type-mismatch"),
+        "typed refusal expected: {stderr}"
+    );
+    assert!(
+        !out.join("readme.md").exists(),
+        "bytes living only outside the store were served"
+    );
+}
+
+#[test]
+fn symlinked_object_shard_is_refused_and_never_followed() {
+    let (dir, manifest) = build_store();
+    let store = dir.path().join(".checkpoints");
+    // Move the manifest's shard outside; link it back.
+    let shard = &manifest[..2];
+    let moved = dir.path().join("shard-elsewhere");
+    std::fs::rename(store.join("objects").join(shard), &moved).unwrap();
+    symlink(&moved, store.join("objects").join(shard)).unwrap();
+
+    let out = dir.path().join("rebuilt");
+    let args = store_args(&store);
+    let out_s = out.display().to_string();
+    let args: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .chain(["--ref", ID, "--out", &out_s])
+        .collect();
+    let (code, stdout, stderr) = run_bin(&args, dir.path(), &[]);
+    assert_eq!(code, 1, "stdout: {stdout} stderr: {stderr}");
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.contains("fs/type-mismatch"),
+        "typed refusal expected: {stderr}"
+    );
+    assert!(!out.join("readme.md").exists());
+}
+
+#[test]
+fn symlinked_manifest_blob_is_refused_and_never_followed() {
+    let (dir, manifest) = build_store();
+    let store = dir.path().join(".checkpoints");
+    // The manifest NAME stays; its bytes live only outside.
+    let blob = store.join("objects").join(&manifest[..2]).join(&manifest);
+    let moved = dir.path().join("manifest-elsewhere");
+    std::fs::rename(&blob, &moved).unwrap();
+    symlink(&moved, &blob).unwrap();
+
+    let out = dir.path().join("rebuilt");
+    let args = store_args(&store);
+    let out_s = out.display().to_string();
+    let args: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .chain(["--ref", ID, "--out", &out_s])
+        .collect();
+    let (code, stdout, stderr) = run_bin(&args, dir.path(), &[]);
+    assert_eq!(code, 1, "stdout: {stdout} stderr: {stderr}");
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.contains("fs/type-mismatch"),
+        "typed refusal expected: {stderr}"
+    );
+    assert!(!out.join("readme.md").exists());
+}
+
+#[test]
+fn symlinked_content_blob_is_counted_typed_and_never_followed() {
+    let (dir, _manifest) = build_store();
+    let store = dir.path().join(".checkpoints");
+    // readme.md's content bytes live only outside the store.
+    let readme_hash = checkpoint_format::sha256_hex(b"top level\n");
+    let blob = store
+        .join("objects")
+        .join(&readme_hash[..2])
+        .join(&readme_hash);
+    let moved = dir.path().join("content-elsewhere");
+    std::fs::rename(&blob, &moved).unwrap();
+    symlink(&moved, &blob).unwrap();
+
+    let out = dir.path().join("rebuilt");
+    let args = store_args(&store);
+    let out_s = out.display().to_string();
+    let args: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .chain(["--ref", ID, "--out", &out_s])
+        .collect();
+    let (code, stdout, stderr) = run_bin(&args, dir.path(), &[]);
+    // Per-entry failure isolation: the typed refusal is COUNTED, the healthy
+    // entry still comes back.
+    assert_eq!(code, 1, "stdout: {stdout} stderr: {stderr}");
+    assert!(stdout.contains("\"corrupt\": 1"), "{stdout}");
+    assert!(stdout.contains("fs/type-mismatch"), "{stdout}");
+    assert!(
+        !out.join("readme.md").exists(),
+        "content living only outside the store was written"
+    );
+    assert_eq!(
+        std::fs::read(out.join("src/nested/deep.txt")).unwrap(),
+        b"deep content\n"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Malformed content addresses: typed refusal BEFORE path construction.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn malformed_record_ids_are_refused_before_path_construction() {
+    for bad_id in [
+        "z".repeat(64),   // wrong charset
+        "A".repeat(64),   // uppercase
+        "ab".to_string(), // wrong length
+        "..".to_string(), // traversal spelling
+    ] {
+        let dir = TempDir::new("bad-record-id");
+        let store = dir.path().join(".checkpoints");
+        let path = store
+            .join("records")
+            .join("aa")
+            .join(format!("{bad_id}.json"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, sentinel_record_json()).unwrap();
+
+        let args = store_args(&store);
+        let args: Vec<&str> = args.iter().map(String::as_str).chain(["--list"]).collect();
+        let (code, stdout, stderr) = run_bin(&args, dir.path(), &[]);
+        assert_eq!(code, 1, "id {bad_id:?}: stdout: {stdout}");
+        assert_eq!(stdout, "");
+        assert!(
+            stderr.contains("recover/bad-content-address"),
+            "id {bad_id:?}: typed refusal expected: {stderr}"
+        );
+        assert_never_served(&stdout, &stderr);
+    }
+}
+
+#[test]
+fn malformed_manifest_hash_is_refused_before_path_construction() {
+    let dir = TempDir::new("bad-manifest-hash");
+    let store = dir.path().join(".checkpoints");
+    // A traversal-shaped "hash" whose target exists OUTSIDE the store: if a
+    // path were ever built from it, the sentinel bytes would be read.
+    let secret = dir.path().join("secret.txt");
+    std::fs::write(&secret, SENTINEL).unwrap();
+    put_record(
+        &store,
+        ID,
+        "{\"ts\":\"2026-08-21T02:00:01.000Z\",\"lanes\":{\"files\":{\"codec_version\":1,\"manifest_hash\":\"../../secret.txt\"}},\"short_serial\":\"0042\"}",
+    );
+    let args = store_args(&store);
+    let args: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .chain(["--ref", ID])
+        .collect();
+    let (code, stdout, stderr) = run_bin(&args, dir.path(), &[]);
+    assert_eq!(code, 1, "stdout: {stdout} stderr: {stderr}");
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.contains("recover/bad-content-address"),
+        "typed refusal expected: {stderr}"
+    );
+    assert_never_served(&stdout, &stderr);
+}
+
+#[test]
+fn malformed_entry_hash_is_counted_typed() {
+    let dir = TempDir::new("bad-entry-hash");
+    let store = dir.path().join(".checkpoints");
+    let good = put_blob(&store, b"deep content\n");
+    let manifest = put_manifest(
+        &store,
+        &format!(
+            "[{{\"path\":\"evil.bin\",\"kind\":\"file\",\"size\":6,\"hash\":\"a/b/c\"}},{{\"path\":\"deep.txt\",\"kind\":\"file\",\"size\":13,\"hash\":\"{good}\"}}]"
+        ),
+    );
+    put_record(&store, ID, &record_json(&manifest));
+    let out = dir.path().join("rebuilt");
+    let args = store_args(&store);
+    let out_s = out.display().to_string();
+    let args: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .chain(["--ref", ID, "--out", &out_s])
+        .collect();
+    let (code, stdout, _stderr) = run_bin(&args, dir.path(), &[]);
+    assert_eq!(code, 1, "{stdout}");
+    assert!(stdout.contains("\"corrupt\": 1"), "{stdout}");
+    assert!(stdout.contains("recover/bad-content-address"), "{stdout}");
+    assert!(stdout.contains("\"path\": \"evil.bin\""), "{stdout}");
+    assert!(!out.join("evil.bin").exists());
+    assert_eq!(
+        std::fs::read(out.join("deep.txt")).unwrap(),
+        b"deep content\n"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Calibrated role budgets: below and AT pass, ABOVE refuses typed and names
+// the operator override (F-6).
+// ---------------------------------------------------------------------------
+
+/// A record JSON of EXACTLY `exact` bytes (the pad rides in an unknown key;
+/// `--list` needs only `ts`/`lanes`).
+fn sized_record_json(exact: usize) -> String {
+    let prefix = "{\"ts\":\"2026-08-21T02:00:01.000Z\",\"lanes\":{},\"pad\":\"";
+    let suffix = "\"}";
+    let pad = exact
+        .checked_sub(prefix.len() + suffix.len())
+        .expect("size above the skeleton");
+    format!("{prefix}{}{suffix}", "r".repeat(pad))
+}
+
+/// A files-lane manifest of EXACTLY `exact` bytes wrapping `entries_json`.
+fn sized_manifest(entries_json: &str, exact: usize) -> Vec<u8> {
+    let prefix = format!(
+        "{{\"payload\":{{\"captured_at\":\"2026-08-21T02:00:00.000Z\",\"entries\":{entries_json},\"pad\":\""
+    );
+    let suffix = "\"}}";
+    let pad = exact
+        .checked_sub(prefix.len() + suffix.len())
+        .expect("size above the skeleton");
+    format!("{prefix}{}{suffix}", "p".repeat(pad)).into_bytes()
+}
+
+fn list_with_record(bytes: usize) -> (TempDir, PathBuf, String) {
+    let dir = TempDir::new("budget-record");
+    let store = dir.path().join(".checkpoints");
+    let id = "d".repeat(64);
+    put_record(&store, &id, &sized_record_json(bytes));
+    (dir, store, id)
+}
+
+#[test]
+fn record_budget_below_and_at_pass_above_refuses_naming_the_override() {
+    for size in [RECORD_BUDGET - 1, RECORD_BUDGET] {
+        let (dir, store, id) = list_with_record(size);
+        let args = store_args(&store);
+        let args: Vec<&str> = args.iter().map(String::as_str).chain(["--list"]).collect();
+        let (code, stdout, stderr) = run_bin(&args, dir.path(), &[]);
+        assert_eq!(code, 0, "size {size}: stderr: {stderr}");
+        assert!(stdout.contains(&id[..12]), "size {size}: {stdout}");
+    }
+    let (dir, store, _id) = list_with_record(RECORD_BUDGET + 1);
+    let args = store_args(&store);
+    let args: Vec<&str> = args.iter().map(String::as_str).chain(["--list"]).collect();
+    let (code, stdout, stderr) = run_bin(&args, dir.path(), &[]);
+    assert_eq!(code, 1, "{stdout}");
+    assert!(stderr.contains("fs/budget-exceeded"), "{stderr}");
+    assert!(stderr.contains("'record'"), "{stderr}");
+    assert!(
+        stderr.contains("CHECKPOINT_RS_BUDGET_OVERRIDES"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("--budget record="), "{stderr}");
+}
+
+/// A store whose manifest blob is EXACTLY `manifest_bytes` long, referencing
+/// one small real entry.
+fn store_with_sized_manifest(manifest_bytes: usize) -> (TempDir, PathBuf) {
+    let dir = TempDir::new("budget-manifest");
+    let store = dir.path().join(".checkpoints");
+    let readme = put_blob(&store, b"top level\n");
+    let manifest = sized_manifest(
+        &format!(
+            "[{{\"path\":\"readme.md\",\"kind\":\"file\",\"size\":10,\"hash\":\"{readme}\"}}]"
+        ),
+        manifest_bytes,
+    );
+    let manifest_hash = put_blob(&store, &manifest);
+    put_record(&store, ID, &record_json(&manifest_hash));
+    (dir, store)
+}
+
+#[test]
+fn manifest_budget_below_and_at_pass_above_refuses_naming_the_override() {
+    // Below and AT the calibrated files-manifest budget, the bounded read
+    // succeeds (the read layer is the budget's boundary; parse of a small
+    // manifest through the full pipeline is covered everywhere else).
+    for size in [MANIFEST_BUDGET - 1, MANIFEST_BUDGET] {
+        let (_dir, store) = store_with_sized_manifest(size);
+        let root = StoreRoot::open(&store).expect("open store");
+        // The manifest hash for a padded manifest must be recomputed: the
+        // store helper wrote the blob under its real address, so look the
+        // address up from the record.
+        let rows = root.list_records(&BudgetPolicy::new()).expect("list");
+        let manifest_hash = rows[0]
+            .record
+            .get("lanes")
+            .and_then(JsonValue::as_object)
+            .and_then(|lanes| lanes.get("files"))
+            .and_then(JsonValue::as_object)
+            .and_then(|files| files.get("manifest_hash"))
+            .and_then(JsonValue::as_str)
+            .expect("manifest_hash")
+            .to_string();
+        let bytes = root
+            .read_manifest(&BudgetPolicy::new(), &manifest_hash)
+            .unwrap_or_else(|err| panic!("size {size}: {err}"));
+        assert_eq!(bytes.len(), size);
+    }
+    // ABOVE: typed refusal naming the operator override (F-6) — the fstat
+    // gate refuses before a byte moves.
+    let (_dir, store) = store_with_sized_manifest(MANIFEST_BUDGET + 1);
+    let err = recover(&store, ID, None, false, &BudgetPolicy::new()).unwrap_err();
+    assert!(
+        err.message.contains("fs/budget-exceeded"),
+        "{}",
+        err.message
+    );
+    assert!(err.message.contains("'files-manifest'"), "{}", err.message);
+    assert!(
+        err.message.contains("CHECKPOINT_RS_BUDGET_OVERRIDES"),
+        "{}",
+        err.message
+    );
+    assert!(
+        err.message.contains("--budget files-manifest="),
+        "{}",
+        err.message
+    );
+}
+
+/// A store whose one content blob is EXACTLY `content_bytes` long.
+fn store_with_sized_blob(content_bytes: usize) -> (TempDir, PathBuf) {
+    let dir = TempDir::new("budget-blob");
+    let store = dir.path().join(".checkpoints");
+    let content = vec![b'x'; content_bytes];
+    let hash = put_blob(&store, &content);
+    let manifest = put_manifest(
+        &store,
+        &format!(
+            "[{{\"path\":\"big.bin\",\"kind\":\"file\",\"size\":{content_bytes},\"hash\":\"{hash}\"}}]"
+        ),
+    );
+    put_record(&store, ID, &record_json(&manifest));
+    (dir, store)
+}
+
+#[test]
+fn content_blob_budget_below_and_at_pass_above_refuses_naming_the_override() {
+    // The blob's address is the sha256 of `size` 0x78 bytes — recompute it
+    // rather than trusting the fixture layout.
+    let content_hash = |size: usize| checkpoint_format::sha256_hex(&vec![b'x'; size]);
+    // Below and AT the calibrated files-content budget, the bounded
+    // streaming read serves and verifies the bytes.
+    for size in [CONTENT_BUDGET - 1, CONTENT_BUDGET] {
+        let (_dir, store) = store_with_sized_blob(size);
+        let root = StoreRoot::open(&store).expect("open store");
+        let hash = content_hash(size);
+        let bytes = root
+            .read_blob(&BudgetPolicy::new(), &hash)
+            .unwrap_or_else(|err| panic!("size {size}: {err}"));
+        assert_eq!(bytes.len(), size);
+    }
+    // ABOVE: per-entry isolation counts the typed refusal (exit 1), naming
+    // the files-content override path — the fstat gate refuses before a
+    // byte moves.
+    let (_dir, store) = store_with_sized_blob(CONTENT_BUDGET + 1);
+    let outcome = recover(&store, ID, None, false, &BudgetPolicy::new()).unwrap();
+    assert_eq!(outcome.exit_code, 1);
+    assert_eq!(outcome.receipt.corrupt(), 1);
+    let error = &outcome.receipt.bad[0].error;
+    assert!(error.contains("fs/budget-exceeded"), "{error}");
+    assert!(error.contains("files-content"), "{error}");
+    assert!(error.contains("CHECKPOINT_RS_BUDGET_OVERRIDES"), "{error}");
+    assert!(error.contains("--budget files-content="), "{error}");
+}
+
+#[test]
+fn operator_override_admits_the_oversized_record_and_malformed_specs_refuse() {
+    let (dir, store, id) = list_with_record(RECORD_BUDGET + 1);
+    let base = store_args(&store);
+    let with_flag: Vec<String> = base
+        .iter()
+        .cloned()
+        .chain([
+            "--budget".to_string(),
+            "record=8MiB".to_string(),
+            "--list".to_string(),
+        ])
+        .collect();
+    let refs: Vec<&str> = with_flag.iter().map(String::as_str).collect();
+    let (code, stdout, stderr) = run_bin(&refs, dir.path(), &[]);
+    assert_eq!(code, 0, "--budget raise: {stderr}");
+    assert!(stdout.contains(&id[..12]), "{stdout}");
+
+    let base = store_args(&store);
+    let refs: Vec<&str> = base.iter().map(String::as_str).chain(["--list"]).collect();
+    let (code, stdout, stderr) = run_bin(
+        &refs,
+        dir.path(),
+        &[("CHECKPOINT_RS_BUDGET_OVERRIDES", "record=8MiB")],
+    );
+    assert_eq!(code, 0, "env raise: {stderr}");
+    assert!(stdout.contains(&id[..12]), "{stdout}");
+
+    // A malformed operator instruction is a loud typed usage refusal (exit
+    // 2), never a silently ignored one — on both surfaces.
+    let base = store_args(&store);
+    let bad_flag: Vec<String> = base
+        .iter()
+        .cloned()
+        .chain([
+            "--budget".to_string(),
+            "record=lots".to_string(),
+            "--list".to_string(),
+        ])
+        .collect();
+    let refs: Vec<&str> = bad_flag.iter().map(String::as_str).collect();
+    let (code, _, stderr) = run_bin(&refs, dir.path(), &[]);
+    assert_eq!(code, 2, "{stderr}");
+    assert!(stderr.contains("fs/budget-override-invalid"), "{stderr}");
+
+    let base = store_args(&store);
+    let refs: Vec<&str> = base.iter().map(String::as_str).chain(["--list"]).collect();
+    let (code, _, stderr) = run_bin(
+        &refs,
+        dir.path(),
+        &[("CHECKPOINT_RS_BUDGET_OVERRIDES", "records=8MiB")],
+    );
+    assert_eq!(code, 2, "{stderr}");
+    assert!(stderr.contains("fs/budget-override-invalid"), "{stderr}");
+}
+
+// ---------------------------------------------------------------------------
+// Replacement races: a store component swapped for a symlink between
+// discovery and read is contained by no-follow, whichever way the
+// interleaving lands.
+// ---------------------------------------------------------------------------
+
+fn is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+/// Atomically place a symlink to `target` at `path` (temp name + rename).
+fn place_symlink(target: &Path, path: &Path, tmp: &Path) {
+    std::fs::remove_file(tmp).ok();
+    if symlink(target, tmp).is_ok() {
+        std::fs::rename(tmp, path).ok();
+    }
+}
+
+/// The attacker: continuously move the real store component aside, plant a
+/// symlink to the outside sentinel at its name, pull the real one back.
+/// Every step is an atomic rename/unlink, so every intermediate state is one
+/// a hostile writer could actually hold the name in.
+struct Attacker {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+fn spawn_swap_attacker(real: PathBuf, parked: PathBuf, sentinel: PathBuf) -> Attacker {
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        let tmp = real.with_file_name("swap-link");
+        while !flag.load(Ordering::Relaxed) {
+            std::fs::rename(&real, &parked).ok();
+            place_symlink(&sentinel, &real, &tmp);
+            remove_file_or_link(&real);
+            std::fs::rename(&parked, &real).ok();
+            // Leave the honest state in place long enough that readers
+            // regularly see it — the race must prove BOTH outcomes honest,
+            // not starve the read side.
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            std::thread::yield_now();
+        }
+        remove_file_or_link(&tmp);
+    });
+    Attacker {
+        stop,
+        handle: Some(handle),
+    }
+}
+
+fn remove_file_or_link(path: &Path) {
+    if is_symlink(path) || path.is_file() {
+        std::fs::remove_file(path).ok();
+    }
+}
+
+impl Drop for Attacker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            handle.join().expect("attacker thread");
+        }
+    }
+}
+
+#[test]
+fn record_file_symlink_swap_race_never_serves_the_sentinel() {
+    let dir = TempDir::new("race-record");
+    let store = dir.path().join(".checkpoints");
+    let manifest = put_manifest(&store, "[]");
+    put_record(&store, ID, &record_json(&manifest));
+    let record_path = store.join("records").join("aa").join(format!("{ID}.json"));
+    let parked = store.join("records").join("aa").join("parked.json");
+    // The swapped-in record's bytes live ONLY outside the store.
+    let outside = TempDir::new("race-record-sentinel");
+    let sentinel = outside.path().join("record.json");
+    std::fs::write(&sentinel, sentinel_record_json()).unwrap();
+
+    let root = StoreRoot::open(&store).expect("open store");
+    let policy = BudgetPolicy::new();
+    let attacker = spawn_swap_attacker(record_path.clone(), parked, sentinel);
+    let mut ok_runs = 0;
+    for _ in 0..200 {
+        // Typed refusals and vanished-member ENOENTs are both honest
+        // answers to a mid-swap tree.
+        if let Ok(rows) = root.list_records(&policy) {
+            ok_runs += 1;
+            for row in &rows {
+                let ts = checkpoint_recover::store::js_display(row.ts.as_ref());
+                assert_ne!(ts, SENTINEL, "the race served the sentinel record");
+            }
+        }
+    }
+    drop(attacker);
+    assert!(ok_runs > 0, "the race never let an honest read through");
+    // The attacker is joined: the tree is quiescent for this check.
+    assert!(
+        !is_symlink(&record_path),
+        "the real record must be back in place"
+    );
+}
+
+#[test]
+fn content_blob_symlink_swap_race_never_writes_the_sentinel() {
+    let (dir, _manifest) = build_store();
+    let store = dir.path().join(".checkpoints");
+    let readme_hash = checkpoint_format::sha256_hex(b"top level\n");
+    let blob = store
+        .join("objects")
+        .join(&readme_hash[..2])
+        .join(&readme_hash);
+    let parked = store.join("objects").join(&readme_hash[..2]).join("parked");
+    // The swapped-in blob's bytes live ONLY outside the store.
+    let outside = TempDir::new("race-blob-sentinel");
+    let sentinel = outside.path().join("blob");
+    std::fs::write(&sentinel, SENTINEL).unwrap();
+    let sentinel_tree = common::tree_snapshot(outside.path());
+
+    let out = dir.path().join("rebuilt");
+    let policy = BudgetPolicy::new();
+    let attacker = spawn_swap_attacker(blob.clone(), parked, sentinel);
+    let mut ok_runs = 0;
+    for _ in 0..100 {
+        if let Ok(outcome) = recover(&store, ID, Some(&out), false, &policy) {
+            ok_runs += 1;
+            // Exit 0 (real blob read) or 1 (swap contained and counted)
+            // are both honest; what must NEVER happen is sentinel bytes
+            // on disk.
+            let _ = outcome;
+        }
+        if let Ok(bytes) = std::fs::read(out.join("readme.md")) {
+            assert_eq!(
+                bytes, b"top level\n",
+                "readme.md must only ever hold the real content"
+            );
+        }
+        // Zero bytes written outside the output authority.
+        assert_eq!(
+            common::tree_snapshot(outside.path()),
+            sentinel_tree,
+            "the sentinel tree was mutated"
+        );
+    }
+    drop(attacker);
+    assert!(ok_runs > 0, "the race never let an honest read through");
+    assert!(!is_symlink(&blob), "the real blob must be back in place");
+    assert_eq!(
+        std::fs::read(out.join("readme.md")).unwrap(),
+        b"top level\n"
+    );
+}

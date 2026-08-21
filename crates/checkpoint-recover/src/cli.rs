@@ -10,8 +10,11 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use checkpoint_fs::budget::BudgetPolicy;
+use checkpoint_fs::ByteBudget;
+
 use crate::recover::{self, Outcome};
-use crate::store;
+use crate::store::{self, StoreRoot};
 use crate::RecoverError;
 
 /// The parsed argv, kept as an insertion-ordered string map — all the
@@ -129,13 +132,42 @@ pub fn run(argv: &[String]) -> i32 {
     run_from(argv, &cwd)
 }
 
+/// The operator budget policy (F-6, mirroring checkpoint-salvage): the
+/// `CHECKPOINT_RS_BUDGET_OVERRIDES` environment supplies the base, and
+/// `--budget role=bytes` raises named roles on top (a comma-list is one
+/// value; a REPEATED `--budget` keeps the last, the parser's Map.set
+/// discipline). A malformed spec — env or flag — is a loud typed refusal
+/// (exit 2, usage class), never a silently ignored operator instruction.
+/// The script tolerates and ignores unknown keys, so a JS run treats
+/// `--budget` as inert — parity on the shared flags is untouched.
+fn budget_policy(args: &Args) -> Result<BudgetPolicy, RecoverError> {
+    let mut policy = BudgetPolicy::from_env().map_err(|err| RecoverError::new(err.to_string()))?;
+    if let Some(spec) = args.get("budget") {
+        let parsed = BudgetPolicy::parse(spec).map_err(|err| RecoverError::new(err.to_string()))?;
+        for role in ByteBudget::POLICY_ROLES {
+            if let Some(bytes) = parsed.override_for(role) {
+                policy = policy.with_override(role, bytes);
+            }
+        }
+    }
+    Ok(policy)
+}
+
 /// The entry point with an explicit cwd (tests; `run` otherwise).
 pub fn run_from(argv: &[String], cwd: &Path) -> i32 {
     let args = parse_args(argv);
     let store = resolve_path(cwd, args.store_raw());
 
+    let policy = match budget_policy(&args) {
+        Ok(policy) => policy,
+        Err(err) => {
+            eprintln!("{}", err.message);
+            return 2;
+        }
+    };
+
     if args.list() {
-        return match store::list_records(&store) {
+        return match StoreRoot::open(&store).and_then(|root| root.list_records(&policy)) {
             Ok(rows) => {
                 print!("{}", store::render_list(&rows));
                 0
@@ -154,7 +186,13 @@ pub fn run_from(argv: &[String], cwd: &Path) -> i32 {
     };
 
     let out = args.out_raw().map(|out| resolve_path(cwd, out));
-    match recover::recover(&store, reference, out.as_deref(), args.verify_only()) {
+    match recover::recover(
+        &store,
+        reference,
+        out.as_deref(),
+        args.verify_only(),
+        &policy,
+    ) {
         Ok(Outcome {
             receipt_json,
             exit_code,

@@ -82,6 +82,33 @@ pub fn record_json(manifest_hash: &str) -> String {
     )
 }
 
+/// A sorted `(relpath, sha256)` snapshot of every regular file under `dir`
+/// — the "not one byte changed" witness for race assertions.
+pub fn tree_snapshot(dir: &Path) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        for entry in std::fs::read_dir(&current).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                stack.push(path);
+            } else {
+                let bytes = std::fs::read(&path).unwrap();
+                out.push((
+                    path.strip_prefix(dir)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
+                    sha256_hex(&bytes),
+                ));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 /// Read a symlink's target verbatim.
 #[cfg(unix)]
 pub fn read_link(path: &Path) -> String {

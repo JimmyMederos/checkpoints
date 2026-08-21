@@ -54,13 +54,13 @@ pub const BUDGET_OVERRIDES_ENV: &str = "CHECKPOINT_RS_BUDGET_OVERRIDES";
 
 /// The sentence every budget refusal should end with, so an operator staring
 /// at a valid-but-oversized historical store learns the exact way through
-/// (F-6: the refusal must name the override path). Salvage also accepts
-/// `--budget <role>=<bytes>`; both surfaces parse the same spec.
+/// (F-6: the refusal must name the override path). Salvage and recover also
+/// accept `--budget <role>=<bytes>`; all surfaces parse the same spec.
 pub fn override_hint(role: &str) -> String {
     format!(
         "to admit this member, raise the '{role}' budget explicitly: \
          {BUDGET_OVERRIDES_ENV}=\"{role}=<bytes>\" \
-         (checkpoint-salvage also accepts --budget {role}=<bytes>); \
+         (checkpoint-salvage and checkpoint-recover also accept --budget {role}=<bytes>); \
          an override raises one named role, it never disables the budget system"
     )
 }
