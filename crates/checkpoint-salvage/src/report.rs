@@ -501,7 +501,7 @@ pub fn render_json(report: &RecoveryReport) -> String {
         crate::reconstruct::JournalPlan::Absent => {
             recon.set("journal", JsonValue::from("absent"));
         }
-        crate::reconstruct::JournalPlan::IntactRows => {
+        crate::reconstruct::JournalPlan::IntactRows { .. } => {
             recon.set("journal", JsonValue::from("intact-rows"));
         }
         crate::reconstruct::JournalPlan::Excluded(reason) => {

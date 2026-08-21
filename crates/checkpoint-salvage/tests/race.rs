@@ -153,21 +153,22 @@ fn symlink_swap_race_never_escapes_the_acquired_destination() {
     let dest = parent.path().join("dest");
     let parked = parent.path().join("parked");
 
-    let attacker = spawn_attacker(
-        dest.clone(),
-        parked.clone(),
-        outside.path().to_path_buf(),
-        store.path().to_path_buf(),
-    );
-
     for _ in 0..150 {
         remove_entry(&dest);
         remove_entry(&parked);
-        // Fresh empty destination; the attacker may plant a symlink in the
-        // gap before `create_dir` returns — that IS the race, so an EEXIST
-        // just means this iteration exercises the refusal path.
         std::fs::create_dir(&dest).ok();
+        // The attacker runs only while the binary runs, then is stopped and
+        // JOINED before any observation: every assertion below reads a
+        // quiescent tree, so the landed check cannot race the attacker
+        // renaming the acquired inode between the dest/parked probes.
+        let attacker = spawn_attacker(
+            dest.clone(),
+            parked.clone(),
+            outside.path().to_path_buf(),
+            store.path().to_path_buf(),
+        );
         let (code, json) = run_binary(store.path(), Some(&dest));
+        drop(attacker);
         assert!(
             matches!(code, 0..=3),
             "unexpected exit code {code}: {json:?}"
@@ -195,7 +196,6 @@ fn symlink_swap_race_never_escapes_the_acquired_destination() {
             assert!(landed, "exit 0 but no real destination holds store.json");
         }
     }
-    drop(attacker);
 }
 
 #[test]

@@ -173,9 +173,12 @@ pub fn scan_store_with<D: DirHandle>(root: &RootedDir<D>, policy: &BudgetPolicy)
     let (heads_dir, heads) = scan_heads(root, policy);
     let (records_dir, records) = scan_records(root, policy);
     let (objects_dir, blobs) = scan_objects(root, policy);
+    // keep_lines: the reconstruction plan pins a byte-exact witness (row
+    // count + digest of the intact lines) so a journal that changed after
+    // the scan is named at copy time, never silently republished.
     let journal = scan_journal_with(
         root,
-        false,
+        true,
         policy.apply(crate::journal::JOURNAL_LINE_BUDGET),
     );
     let (restore_intent, restore_intent_value) = scan_restore_intent(root, policy);

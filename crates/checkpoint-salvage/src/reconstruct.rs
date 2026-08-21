@@ -85,10 +85,27 @@ pub struct ReconstructionPlan {
 pub enum JournalPlan {
     #[default]
     Absent,
-    /// Re-publish the intact rows (a tolerated torn tail is dropped).
-    IntactRows,
+    /// Re-publish the intact rows (a tolerated torn tail is dropped). The
+    /// witness pins republication to what the scan saw: `rows` is the
+    /// scan-time intact row count and `digest` the sha256 of the exact byte
+    /// payload to be republished (the intact lines serialized, torn tail
+    /// excluded — so a tolerated torn tail still republishes). At copy time
+    /// the re-scanned journal must match BOTH, or the journal is named as
+    /// changed since scan and nothing is published.
+    IntactRows { rows: u64, digest: String },
     /// Torn interior or unreadable: excluded, reason named.
     Excluded(String),
+}
+
+/// The exact byte payload republication writes for a set of intact journal
+/// lines: each line verbatim, newline-terminated.
+fn journal_payload(intact_lines: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for line in intact_lines {
+        out.extend_from_slice(line);
+        out.push(b'\n');
+    }
+    out
 }
 
 /// Derive the reconstruction plan from a scan. Pure: no I/O, no clock.
@@ -214,10 +231,14 @@ pub fn plan_reconstruction_with(scan: &StoreScan, policy: &BudgetPolicy) -> Reco
         }
     }
 
-    // Journal: intact rows only.
+    // Journal: intact rows only, pinned to the scan-time witness (row count
+    // + digest of the exact republish payload, torn tail excluded).
     plan.journal = match &scan.journal.state {
         State::Absent => JournalPlan::Absent,
-        State::Intact => JournalPlan::IntactRows,
+        State::Intact => JournalPlan::IntactRows {
+            rows: scan.journal.intact_lines.len() as u64,
+            digest: sha256_hex(&journal_payload(&scan.journal.intact_lines)),
+        },
         state => JournalPlan::Excluded(exclusion_reason(state)),
     };
 
@@ -345,7 +366,8 @@ pub struct ReconstructionReceipt {
     pub journal_torn_tail_dropped: bool,
     /// The completeness law: `true` only when every planned member was
     /// published and copy-time reverified — nothing changed under us, no
-    /// planned member went unpublished, no journal re-scan degraded.
+    /// planned member went unpublished, and the journal re-scan matched
+    /// the scan-time witness (row count + republish-payload digest).
     pub complete: bool,
     /// Why the receipt is incomplete, one entry per affected member, each
     /// NAMING the member. Empty iff `complete`.
@@ -444,27 +466,46 @@ pub fn execute_reconstruction_with<S: DirHandle, T: DirHandle>(
 
     // The journal is re-scanned at copy time with its raw lines kept, so
     // the republication carries verbatim bytes and the torn-tail law is
-    // applied to the CURRENT file, not the scan's memory of it.
+    // applied to the CURRENT file, not the scan's memory of it. But the
+    // re-scan is only the transport: republication is PINNED to the
+    // scan-time witness (row count + payload digest), so a journal that
+    // changed after the scan — truncated to a valid prefix, emptied,
+    // grown, or rewritten byte-wise — is named as changed since scan and
+    // NOTHING is published. A torn-tail-only difference still republishes:
+    // the digest excludes the torn tail, whose law applies to the current
+    // file.
+    let mut journal_mutation: Option<String> = None;
     match &plan.journal {
         JournalPlan::Absent | JournalPlan::Excluded(_) => {}
-        JournalPlan::IntactRows => {
+        JournalPlan::IntactRows { rows, digest } => {
             let scan = scan_journal_with(source, true, policy.apply(JOURNAL_LINE_BUDGET));
             if scan.state == State::Intact {
-                let mut out = Vec::new();
-                for line in &scan.intact_lines {
-                    out.extend_from_slice(line);
-                    out.push(b'\n');
+                let out = journal_payload(&scan.intact_lines);
+                let observed_rows = scan.intact_lines.len() as u64;
+                let observed_digest = sha256_hex(&out);
+                if observed_rows == *rows && observed_digest == *digest {
+                    if !out.is_empty() {
+                        authority.root.durable_write(
+                            "journal.jsonl",
+                            &out,
+                            PublishOptions::DURABLE,
+                        )?;
+                        receipt
+                            .written
+                            .push(("journal.jsonl".to_string(), out.len() as u64));
+                    }
+                    receipt.journal_rows = scan.rows.len() as u64;
+                    receipt.journal_torn_tail_dropped = scan.torn_tail.is_some();
+                } else {
+                    // Mutation that stays within State::Intact — invisible
+                    // to the re-scan state, caught by the witness.
+                    journal_mutation = Some(format!(
+                        "journal.jsonl: changed between scan and copy (witnessed {rows} rows sha256 {}…; observed {observed_rows} rows sha256 {}…)",
+                        &digest[..16],
+                        &observed_digest[..16],
+                    ));
+                    receipt.changed_since_scan.push("journal.jsonl".to_string());
                 }
-                if !out.is_empty() {
-                    authority
-                        .root
-                        .durable_write("journal.jsonl", &out, PublishOptions::DURABLE)?;
-                    receipt
-                        .written
-                        .push(("journal.jsonl".to_string(), out.len() as u64));
-                }
-                receipt.journal_rows = scan.rows.len() as u64;
-                receipt.journal_torn_tail_dropped = scan.torn_tail.is_some();
             } else {
                 // Changed for the worse since the scan: skip, name it.
                 receipt.changed_since_scan.push("journal.jsonl".to_string());
@@ -479,7 +520,11 @@ pub fn execute_reconstruction_with<S: DirHandle, T: DirHandle>(
     // was never published and never accounted for is named too.
     let mut incomplete_reasons: Vec<String> = Vec::new();
     for path in &receipt.changed_since_scan {
-        incomplete_reasons.push(format!("{path}: changed or vanished between scan and copy"));
+        let reason = match (path.as_str(), &journal_mutation) {
+            ("journal.jsonl", Some(detail)) => detail.clone(),
+            _ => format!("{path}: changed or vanished between scan and copy"),
+        };
+        incomplete_reasons.push(reason);
     }
     let published: std::collections::BTreeSet<&str> =
         receipt.written.iter().map(|(p, _)| p.as_str()).collect();

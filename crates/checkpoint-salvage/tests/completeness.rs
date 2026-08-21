@@ -46,6 +46,25 @@ fn reconstruct_after(mutate: impl FnOnce(&Path, &str, &str)) -> (TempDir, Recons
     (store, receipt)
 }
 
+/// [`reconstruct_after`] with a `prepare` step that shapes the store BEFORE
+/// the scan — the journal drills below scan a two-row journal, then mutate.
+fn reconstruct_prepared_after(
+    prepare: impl FnOnce(&Path, &str),
+    mutate: impl FnOnce(&Path, &str),
+) -> (TempDir, ReconstructionReceipt) {
+    let store = TempDir::new("completeness-store");
+    let (id, _) = mint_store(store.path());
+    prepare(store.path(), &id);
+    let root = StdRootedDir::open(store.path()).expect("open source");
+    let plan = plan_reconstruction(&scan_store(&root));
+    mutate(store.path(), &id);
+    let dest = TempDir::new("completeness-dest");
+    let authority = StdAuthority::acquire(dest.path()).expect("authority over empty dest");
+    let receipt = execute_reconstruction_with(&plan, &root, &authority, &BudgetPolicy::new())
+        .expect("reconstruction executes (skips, never fails, on raced members)");
+    (store, receipt)
+}
+
 /// The process exit law, evaluated against a fresh report of the (mutated)
 /// store carrying this receipt.
 fn exit_code_with(store: &TempDir, receipt: ReconstructionReceipt) -> u8 {
@@ -141,5 +160,118 @@ fn untouched_store_reconstructs_complete_and_exits_zero() {
         receipt.incomplete_reasons
     );
     assert!(receipt.incomplete_reasons.is_empty());
+    assert_eq!(exit_code_with(&store, receipt), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Journal witness drills (Gate-1 re-review D1): republication is pinned to
+// the scan-time witness — row count + digest of the exact republish
+// payload. Degradation that stays within State::Intact is still a mutation
+// after scan: the journal is named, nothing is published, exit is 1.
+// ---------------------------------------------------------------------------
+
+/// Prepare: a two-row journal, scanned intact.
+fn two_row_journal(path: &Path, id: &str) {
+    write_journal(
+        path,
+        &[journal_row(1, "main", id), journal_row(2, "main", id)],
+    );
+}
+
+fn assert_journal_not_published(receipt: &ReconstructionReceipt) {
+    assert!(
+        !receipt
+            .written
+            .iter()
+            .any(|(path, _)| path == "journal.jsonl"),
+        "a mutated journal must not be published: {:?}",
+        receipt.written
+    );
+}
+
+#[test]
+fn journal_prefix_truncated_after_scan_is_named_and_incomplete() {
+    let (store, receipt) = reconstruct_prepared_after(
+        two_row_journal,
+        // Two scan-witnessed rows shrink to a valid one-row Intact prefix.
+        |path, id| write_journal(path, &[journal_row(1, "main", id)]),
+    );
+    assert_incomplete_naming(&receipt, "journal.jsonl");
+    let reasons = receipt.incomplete_reasons.join("\n");
+    assert!(reasons.contains("witnessed 2 rows"), "{reasons}");
+    assert!(reasons.contains("observed 1 rows"), "{reasons}");
+    assert_journal_not_published(&receipt);
+    assert_eq!(exit_code_with(&store, receipt), 1);
+}
+
+#[test]
+fn journal_emptied_after_scan_is_named_and_incomplete() {
+    let (store, receipt) = reconstruct_prepared_after(two_row_journal, |path, _| {
+        // Zeroed at copy time: an empty journal re-scans as Intact, so only
+        // the witness catches it.
+        write_member(path, "journal.jsonl", b"");
+    });
+    assert_incomplete_naming(&receipt, "journal.jsonl");
+    let reasons = receipt.incomplete_reasons.join("\n");
+    assert!(reasons.contains("observed 0 rows"), "{reasons}");
+    assert_journal_not_published(&receipt);
+    assert_eq!(exit_code_with(&store, receipt), 1);
+}
+
+#[test]
+fn journal_grown_after_scan_is_named_and_incomplete() {
+    let (store, receipt) = reconstruct_prepared_after(
+        two_row_journal,
+        // A third valid row appended after the scan: republication must
+        // never carry rows the scan never witnessed.
+        |path, id| {
+            write_journal(
+                path,
+                &[
+                    journal_row(1, "main", id),
+                    journal_row(2, "main", id),
+                    journal_row(3, "main", id),
+                ],
+            );
+        },
+    );
+    assert_incomplete_naming(&receipt, "journal.jsonl");
+    let reasons = receipt.incomplete_reasons.join("\n");
+    assert!(reasons.contains("observed 3 rows"), "{reasons}");
+    assert_journal_not_published(&receipt);
+    assert_eq!(exit_code_with(&store, receipt), 1);
+}
+
+#[test]
+fn torn_tail_after_scan_still_republishes_complete() {
+    // The tolerated shape must survive the witness: a torn TAIL appearing
+    // after the scan is dropped, the witnessed intact rows republish, the
+    // receipt stays complete. The witness digest excludes the torn tail.
+    let (store, receipt) = reconstruct_prepared_after(two_row_journal, |path, id| {
+        let mut text = String::new();
+        for seq in [1, 2] {
+            text.push_str(
+                &canonicalize(&JsonValue::Object(journal_row(seq, "main", id))).expect("row"),
+            );
+            text.push('\n');
+        }
+        text.push_str("{torn-tail");
+        write_member(path, "journal.jsonl", text.as_bytes());
+    });
+    assert!(
+        receipt.complete,
+        "torn-tail-only difference must stay tolerated: {:?}",
+        receipt.incomplete_reasons
+    );
+    assert!(receipt.journal_torn_tail_dropped);
+    assert_eq!(receipt.journal_rows, 2);
+    assert!(
+        receipt
+            .written
+            .iter()
+            .any(|(path, _)| path == "journal.jsonl"),
+        "the witnessed rows must republish: {:?}",
+        receipt.written
+    );
     assert_eq!(exit_code_with(&store, receipt), 0);
 }
