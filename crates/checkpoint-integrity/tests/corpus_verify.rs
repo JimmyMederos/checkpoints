@@ -156,7 +156,7 @@ fn verify_matches_the_corpus() {
         })
         .collect();
     fixtures.sort();
-    assert_eq!(fixtures.len(), 14, "the corpus pins fourteen fixtures");
+    assert_eq!(fixtures.len(), 15, "the corpus pins fifteen fixtures");
 
     for fixture in &fixtures {
         let doc = expected_doc(&corpus, fixture);

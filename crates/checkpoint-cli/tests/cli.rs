@@ -325,7 +325,7 @@ fn json_answers_match_the_corpus() {
         })
         .collect();
     fixtures.sort();
-    assert_eq!(fixtures.len(), 14, "the corpus pins fourteen fixtures");
+    assert_eq!(fixtures.len(), 15, "the corpus pins fifteen fixtures");
 
     for fixture in &fixtures {
         let doc = expected_doc(&corpus, fixture);
@@ -705,7 +705,7 @@ fn prove_json_answers_match_the_corpus() {
         })
         .collect();
     fixtures.sort();
-    assert_eq!(fixtures.len(), 14, "the corpus pins fourteen fixtures");
+    assert_eq!(fixtures.len(), 15, "the corpus pins fifteen fixtures");
 
     let mut proved = 0;
     let mut refused = 0;
@@ -825,7 +825,10 @@ fn prove_json_answers_match_the_corpus() {
         let _ = std::fs::remove_dir_all(&work);
     }
 
-    assert_eq!(proved, 7, "seven fixtures carry a full prove result");
+    assert_eq!(
+        proved, 8,
+        "eight fixtures carry a full prove result (link-modes included, 289ec40a)"
+    );
     // Since the prove corpus completion (b5f02019, audit correction 6) NO
     // fixture skips prove: the other seven carry thrown answers — empty-store
     // (store/empty), dangling-head (record/missing), history-window

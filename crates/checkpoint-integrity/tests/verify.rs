@@ -725,10 +725,14 @@ fn a_directory_at_the_manifest_address_is_cannot_tell_on_both_legs() {
 
 #[test]
 fn an_oversized_head_is_cannot_tell_never_damaged() {
-    // F-3 regression: a head past the 64 KiB read budget refuses
+    // F-3 regression: a head past the read budget refuses
     // fs/budget-exceeded — honesty about OUR self-chosen limit on read
     // (FS-THREAT-MODEL §8 B2/B3), not corruption. The JS reads and parses
-    // that head fine, so the verdict must not be damaged.
+    // that head fine, so the verdict must not be damaged. Since the F-6
+    // calibration (656c8883) the HEAD budget is 2 MiB (corpus max 406 B
+    // x 4096), so the pad must cross THAT line; the JS probe verified a
+    // 2 MiB head-class member reads intact, which is exactly why the
+    // verdict must be cannot-tell (plus the override hint), never damaged.
     let store_copy = fixture_copy("single-files", "big-head");
     let head_path = store_copy.join("heads").join("main.json");
     let text = std::fs::read_to_string(&head_path).expect("head");
@@ -736,11 +740,11 @@ fn an_oversized_head_is_cannot_tell_never_damaged() {
     let JsonValue::Object(head_object) = &mut head else {
         panic!("a head file is an object");
     };
-    head_object.set("padding", JsonValue::from("x".repeat(100 * 1024)));
+    head_object.set("padding", JsonValue::from("x".repeat(2 * 1024 * 1024)));
     let text = checkpoint_format::stringify_json(&head).expect("head serializes");
     assert!(
-        text.len() > 64 * 1024,
-        "the padded head really is over the budget"
+        text.len() > 2 * 1024 * 1024,
+        "the padded head really is over the calibrated budget"
     );
     std::fs::write(&head_path, text).expect("rewrite head");
 

@@ -259,7 +259,7 @@ fn prove_matches_the_corpus() {
         })
         .collect();
     fixtures.sort();
-    assert_eq!(fixtures.len(), 14, "the corpus pins fourteen fixtures");
+    assert_eq!(fixtures.len(), 15, "the corpus pins fifteen fixtures");
 
     let mut full_results = 0;
     let mut thrown = 0;
@@ -388,11 +388,14 @@ fn prove_matches_the_corpus() {
 
     // The sweep really exercised every shape: nothing in this test is
     // allowed to degenerate into a no-op. Census of the current corpus
-    // (b5f02019 "prove corpus completion"): seven fixtures prove in full,
-    // seven throw a refusal (dangling-head, empty-store, history-window,
-    // missing-object, truncated-blob, truncated-record, wrong-bytes), and
-    // none skip prove itself.
-    assert_eq!(full_results, 7, "seven fixtures carry a full prove result");
+    // (b5f02019 "prove corpus completion", 289ec40a link-modes): eight
+    // fixtures prove in full, seven throw a refusal (dangling-head,
+    // empty-store, history-window, missing-object, truncated-blob,
+    // truncated-record, wrong-bytes), and none skip prove itself.
+    assert_eq!(
+        full_results, 8,
+        "eight fixtures carry a full prove result (link-modes included, 289ec40a)"
+    );
     assert_eq!(thrown, 7, "seven fixtures throw a prove refusal");
     assert_eq!(skipped, 0, "no fixture skips prove itself");
 }
