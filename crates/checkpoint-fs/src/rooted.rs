@@ -24,7 +24,26 @@ use crate::path::validate_rel_path;
 const STREAM_CHUNK: usize = 64 * 1024;
 
 /// Linux `ELOOP`: a terminal symlink met under `O_NOFOLLOW`.
+#[cfg(target_os = "linux")]
 const ELOOP: i32 = 40;
+
+/// The mode mask applied to every chmod through this crate — the JS
+/// `MODE_MASK = 0o7777` (`src/files-lane.mjs:357`). Masking happens HERE,
+/// inside the fs layer, so no caller can set bits outside the checkpoint
+/// mode vocabulary through [`RootedDir::chmod`].
+pub const MODE_MASK: u32 = 0o7777;
+
+/// The result of a [`RootedDir::create_symlink`]: whether the link was
+/// freshly created or replaced an existing entry (the unlink-for-replace
+/// discipline — R-3, mirroring files-restore.mjs:1103-1104).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SymlinkOutcome {
+    /// No entry existed at the path; the link was created.
+    Created,
+    /// An existing file or symlink was unlinked AS THE THING IT WAS (a link
+    /// unlinked as a link, never followed) and the link was created.
+    Replaced { replaced: EntryKind },
+}
 
 /// The result of a streaming read: how many bytes were actually streamed
 /// (the length actually hashed/read is what callers record — the governing
@@ -209,7 +228,7 @@ impl<D: DirHandle> RootedDir<D> {
         let mut file = match dir.open_file(OsStr::new(last)) {
             Ok(file) => file,
             Err(e) if is_absent(&e) => return Ok(None), // vanished since lstat (R3)
-            Err(e) if e.raw_os_error() == Some(ELOOP) => {
+            Err(e) if nofollow_refused(&e) => {
                 // Swapped to a symlink between lstat and open (A3): contained
                 // by no-follow, reported typed.
                 return Err(type_mismatch(rel, "regular file", "symlink"));
@@ -341,6 +360,110 @@ impl<D: DirHandle> RootedDir<D> {
         Ok(PublishOutcome { dir_synced })
     }
 
+    /// Create the symlink `rel` → `target` (R-3), under the materializer's
+    /// effect discipline: this is the link effect of a reconciliation plan
+    /// (`Effect::CreateLink`/`Effect::RewriteLink` in checkpoint-reconcile),
+    /// mirroring the JS restore's `rm(force) + symlink(target, resolved)`
+    /// (files-restore.mjs:1103-1104) without ever following anything.
+    ///
+    /// - The parent chain is walked component-by-component through opened
+    ///   no-follow handles (C2/C3); a symlink in ANY parent component is a
+    ///   typed `fs/type-mismatch` refusal — the effect never acts THROUGH a
+    ///   symlinked parent.
+    /// - `target` is stored VERBATIM and never resolved: links may point
+    ///   anywhere, inside or outside the root (A5: only traversal is
+    ///   contained; the link target is data, exactly like JS
+    ///   `symlink(entry.target, resolved)`).
+    /// - Unlink-for-replace: an existing file/symlink/special at `rel` is
+    ///   removed AS THE THING IT IS — `unlink` takes the name, never the
+    ///   target (files-restore.mjs:1041-1043) — then the link is created. A
+    ///   DIRECTORY at `rel` is a typed refusal, never a recursive removal.
+    /// - Races (A3): the lstat→unlink window is safe because unlink never
+    ///   follows; the unlink→create window fails EEXIST-shaped if an
+    ///   attacker plants a new entry — create never overwrites.
+    ///
+    /// Parent directories are NOT auto-created: the materializer's plan
+    /// orders parent creation before link effects, and silently growing a
+    /// chain a plan never named would widen the effect. An absent parent is
+    /// a typed NotFound.
+    pub fn create_symlink(
+        &self,
+        rel: &str,
+        target: &str,
+    ) -> Result<SymlinkOutcome, CheckpointError> {
+        let components = validate_rel_path(rel)?;
+        let (dir, last) = self.walk_parent(&components, rel)?.ok_or_else(|| {
+            io_err(
+                io::Error::from(io::ErrorKind::NotFound),
+                "open link parent",
+                rel,
+            )
+        })?;
+        let name = OsStr::new(last);
+        match dir.symlink_metadata(name) {
+            Ok(meta) => {
+                if meta.kind == EntryKind::Dir {
+                    return Err(type_mismatch(
+                        rel,
+                        "file or symlink to replace",
+                        "directory",
+                    ));
+                }
+                dir.remove_file(name)
+                    .map_err(|e| io_err(e, "unlink for replace", rel))?;
+                dir.create_symlink(OsStr::new(target), name)
+                    .map_err(|e| io_err(e, "create symlink", rel))?;
+                Ok(SymlinkOutcome::Replaced {
+                    replaced: meta.kind,
+                })
+            }
+            Err(e) if is_absent(&e) => {
+                dir.create_symlink(OsStr::new(target), name)
+                    .map_err(|e| io_err(e, "create symlink", rel))?;
+                Ok(SymlinkOutcome::Created)
+            }
+            Err(e) => Err(io_err(e, "inspect", rel)),
+        }
+    }
+
+    /// Set the permission bits of the regular file at `rel`, masked with
+    /// [`MODE_MASK`] (R-3; the materializer's `Effect::Chmod`, mirroring
+    /// files-restore.mjs:1130,1146 `chmod(resolved, entry.mode & MODE_MASK)`).
+    ///
+    /// No-follow end to end: the parent walk refuses symlinked components,
+    /// the terminal lstat refuses a symlink typed, and the backend applies
+    /// the mode through a no-follow opened handle (fchmod discipline), so a
+    /// file swapped for a symlink inside the check-to-use window fails typed
+    /// instead of chmodding the link's target (A3). `Ok(None)` = absent
+    /// (C8); a non-regular file is `fs/type-mismatch`.
+    pub fn chmod(&self, rel: &str, mode: u32) -> Result<Option<()>, CheckpointError> {
+        let components = validate_rel_path(rel)?;
+        let (dir, last) = match self.walk_parent(&components, rel)? {
+            Some(pair) => pair,
+            None => return Ok(None),
+        };
+        let name = OsStr::new(last);
+        match dir.symlink_metadata(name) {
+            Ok(meta) => {
+                if meta.kind != EntryKind::File {
+                    return Err(type_mismatch(rel, "regular file", meta.kind.describe()));
+                }
+            }
+            Err(e) if is_absent(&e) => return Ok(None),
+            Err(e) => return Err(io_err(e, "inspect", rel)),
+        }
+        match dir.chmod(name, mode & MODE_MASK) {
+            Ok(()) => Ok(Some(())),
+            Err(e) if is_absent(&e) => Ok(None), // vanished since lstat (R3)
+            Err(e) if nofollow_refused(&e) => {
+                // Swapped to a symlink between lstat and open (A3):
+                // contained by no-follow, reported typed.
+                Err(type_mismatch(rel, "regular file", "symlink"))
+            }
+            Err(e) => Err(io_err(e, "chmod", rel)),
+        }
+    }
+
     /// Walk all `components` to a directory handle. `Ok(None)` = an
     /// intermediate is absent.
     fn walk(&self, components: &[String], rel: &str) -> Result<Option<D>, CheckpointError> {
@@ -409,13 +532,37 @@ fn is_absent(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::NotFound
 }
 
+/// A no-follow refusal from the platform: the terminal component turned out
+/// to be a symlink/reparse point under a no-follow open (C3). ELOOP on
+/// Linux; on Windows the backend maps the reparse-point NTSTATUS codes to a
+/// single DOS code (`windows_impl::ERROR_CANT_RESOLVE_FILENAME`).
+#[cfg(target_os = "linux")]
+fn nofollow_refused(e: &io::Error) -> bool {
+    e.raw_os_error() == Some(ELOOP)
+}
+
+/// The Windows shape of [`nofollow_refused`].
+#[cfg(windows)]
+fn nofollow_refused(e: &io::Error) -> bool {
+    e.raw_os_error() == Some(crate::backend::windows_impl::ERROR_CANT_RESOLVE_FILENAME)
+}
+
 /// ENOTDIR from a walk step means a non-directory where a directory was
-/// required; ELOOP means a symlink met under no-follow. Both are typed,
-/// never raw errnos to the caller (P4, C3).
+/// required; a no-follow refusal means a symlink met under no-follow. Both
+/// are typed, never raw errnos to the caller (P4, C3). The Windows backend
+/// maps its wrong-container-type statuses to `ERROR_DIRECTORY` (267).
 fn open_subdir_err(e: io::Error, rel: &str) -> CheckpointError {
+    #[cfg(target_os = "linux")]
+    const WRONG_CONTAINER: i32 = 20; // ENOTDIR
+    #[cfg(windows)]
+    const WRONG_CONTAINER: i32 = crate::backend::windows_impl::ERROR_DIRECTORY;
+    if nofollow_refused(&e) {
+        return type_mismatch(rel, "directory", "symlink component");
+    }
     match e.raw_os_error() {
-        Some(20) => type_mismatch(rel, "directory", "non-directory component"),
-        Some(ELOOP) => type_mismatch(rel, "directory", "symlink component"),
+        Some(code) if code == WRONG_CONTAINER => {
+            type_mismatch(rel, "directory", "non-directory component")
+        }
         _ => io_err(e, "open directory", rel),
     }
 }

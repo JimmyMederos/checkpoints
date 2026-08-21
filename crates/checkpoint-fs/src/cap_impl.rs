@@ -145,6 +145,34 @@ impl DirHandle for CapDir {
         self.dir.remove_file(Path::new(name))
     }
 
+    fn create_symlink(&self, target: &OsStr, name: &OsStr) -> io::Result<()> {
+        // NOT `Dir::symlink`: cap-std containment-checks the TARGET of a
+        // symlink it creates, which conflicts with the A5 law this crate
+        // enforces (link targets may point anywhere; only traversal is
+        // contained). Create through the pinned descriptor's procfs path
+        // instead — symlink(2) never resolves `target`, and an existing
+        // entry at `name` fails EEXIST.
+        use std::os::fd::{AsFd, AsRawFd};
+        let fd = self.dir.as_fd().as_raw_fd();
+        let mut link: std::ffi::OsString = format!("/proc/self/fd/{fd}/").into();
+        link.push(name);
+        std::os::unix::fs::symlink(target, link)
+    }
+
+    fn chmod(&self, name: &OsStr, mode: u32) -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        // Same discipline as std_impl: no-follow open, fchmod the handle.
+        let file = self.dir.open_with(
+            Path::new(name),
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(O_NOFOLLOW | O_NONBLOCK),
+        )?;
+        // fchmod the opened handle (into_std keeps the same descriptor).
+        file.into_std()
+            .set_permissions(std::fs::Permissions::from_mode(mode))
+    }
+
     fn sync_dir(&self) -> io::Result<bool> {
         // cap-std Dir handles are O_PATH (cap-primitives dir_utils.rs:117),
         // and every public reopen (`open_dir(".")`) stays O_PATH — fsync on

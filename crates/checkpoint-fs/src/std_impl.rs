@@ -140,6 +140,22 @@ impl DirHandle for StdDir {
         std::fs::remove_file(self.child_path(name))
     }
 
+    fn create_symlink(&self, target: &OsStr, name: &OsStr) -> io::Result<()> {
+        // symlink(2) creates the link AT the handle-relative path and never
+        // resolves `target`; an existing entry at `name` fails EEXIST, so
+        // this can never write through anything.
+        std::os::unix::fs::symlink(target, self.child_path(name))
+    }
+
+    fn chmod(&self, name: &OsStr, mode: u32) -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        // Open no-follow, then fchmod THE HANDLE: a symlink at `name` fails
+        // the open with ELOOP, and an entry swapped in after the open cannot
+        // redirect the chmod — the descriptor pins the inode (A3/C3).
+        let file = self.open_child(name, O_NOFOLLOW | O_NONBLOCK)?;
+        file.set_permissions(std::fs::Permissions::from_mode(mode))
+    }
+
     fn sync_dir(&self) -> io::Result<bool> {
         // fsync on a directory handle is a real POSIX guarantee (R5).
         self.file.sync_all()?;

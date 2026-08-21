@@ -45,6 +45,17 @@ impl ByteBudget {
         role: "restore-intent",
         bytes: 4 * MIB,
     };
+    /// One journal line — 16 MiB, journal streamed per line (PROPOSED; rows
+    /// embed full head-state snapshots, so a line scales with head count,
+    /// `src/store.mjs:843-849`). This is the threat-model §8 "journal" row
+    /// that was missing from the role table (the F-4 lane gap): until the
+    /// ratification wiring lands, checkpoint-history carries the same number
+    /// as a local `JOURNAL_LINE_BUDGET` constant with the same role name, so
+    /// moving it here later is a pure constant swap with no observable change.
+    pub const JOURNAL_LINE: ByteBudget = ByteBudget {
+        role: "journal-line",
+        bytes: 16 * MIB,
+    };
     /// ENV/STATE manifest blob — 16 MiB (PROPOSED).
     pub const ENV_STATE_MANIFEST: ByteBudget = ByteBudget {
         role: "env-state-manifest",

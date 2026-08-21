@@ -121,8 +121,29 @@ pub trait DirHandle: Sized {
     /// destination-local by construction (C7).
     fn rename(&self, from: &OsStr, dest_dir: &Self, to: &OsStr) -> io::Result<()>;
 
-    /// Best-effort removal of a direct child file (staging cleanup).
+    /// Best-effort removal of a direct child file (staging cleanup, and the
+    /// unlink-for-replace half of [`RootedDir::create_symlink`](crate::RootedDir::create_symlink)).
+    /// Removes the NAME, never a target: a symlink is unlinked as a link
+    /// (files-restore.mjs:1041-1043). A directory at `name` is an error
+    /// (EISDIR-shaped), never a recursive removal.
     fn remove_file(&self, name: &OsStr) -> io::Result<()>;
+
+    /// Create a symlink at direct child `name` pointing at `target`
+    /// VERBATIM. The target is data, never a path the engine resolves: it is
+    /// not validated, not required to exist, and may point anywhere — inside
+    /// or outside the root (A5: links may point anywhere; only traversal is
+    /// contained). Must NOT follow or overwrite an existing entry at `name`
+    /// (EEXIST-shaped failure; replacement is `RootedDir`'s
+    /// unlink-then-create discipline, mirroring files-restore.mjs:1103-1104).
+    fn create_symlink(&self, target: &OsStr, name: &OsStr) -> io::Result<()>;
+
+    /// Set the permission bits of direct child `name` WITHOUT following a
+    /// terminal symlink: the mode is applied through a no-follow opened
+    /// handle (fchmod discipline), so an entry swapped to a symlink between
+    /// the caller's lstat and this call fails no-follow-shaped instead of
+    /// chmodding the link's target (A3). Callers mask `mode` with
+    /// [`crate::rooted::MODE_MASK`] before it reaches here.
+    fn chmod(&self, name: &OsStr, mode: u32) -> io::Result<()>;
 
     /// fsync this directory handle (R5). Returns `Ok(false)` where the
     /// platform cannot sync a directory — the JS `syncDir` no-op on win32,
@@ -139,5 +160,22 @@ pub trait DirHandle: Sized {
 pub mod std_impl;
 
 /// The cap-std backend (under evaluation — `rust-campaign/DEPENDENCY_POLICY.md`).
+/// Linux-only: it exists as the spike's comparison backend against the std
+/// `/proc/self/fd` implementation, and its raw-flag escapes below assume the
+/// Linux ABI. The Windows containment backend is [`windows_impl`].
+#[cfg(target_os = "linux")]
 #[path = "cap_impl.rs"]
 pub mod cap_impl;
+
+/// The Windows backend: handle-relative opens via `NtCreateFile` with
+/// `OBJ_DONT_REPARSE` (no-follow per component, C3) over `windows-sys`.
+/// This is the ONE module where the threat model's unsafe honesty rule (§6
+/// U2) permits unsafe: direct OS integration on Windows genuinely requires
+/// it (U3), so it is isolated here with stated invariants, an
+/// `#[allow(unsafe_code)]` scoped to this module only (the crate root is
+/// `#![deny(unsafe_code)]`), and the hostile suite runs against it. Every
+/// other module in the crate — and every other crate in the workspace —
+/// remains unsafe-free.
+#[cfg(windows)]
+#[path = "windows_impl.rs"]
+pub mod windows_impl;
