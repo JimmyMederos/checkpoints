@@ -91,7 +91,12 @@
 //! (fs/forbidden-identity) the moment it ENTERS the store's inode — under
 //! ANY name, so renaming the store beneath `out` mid-recovery cannot slip
 //! the guard. The refusal keeps per-entry counted-failure discipline
-//! (receipt `bad`, exit 1). The CLI's early usage refusal compares
+//! (receipt `bad`, exit 1). Modes ride the same discipline: a
+//! mode-carrying file entry is written by
+//! `RootedDir::durable_write_with_mode`, which fchmod's the STAGING inode
+//! BEFORE the publish rename (sixth-audit follow-up A-F1), so no
+//! post-rename chmod window exists for a hardlink swap onto the published
+//! name to land a chmod on a store blob's inode. The CLI's early usage refusal compares
 //! canonicalized spellings (boundary-review F1) so aliased spellings cannot
 //! slip THAT layer either; the identity layers remain authoritative. For
 //! every spelling of the same two directories exactly one outcome holds:

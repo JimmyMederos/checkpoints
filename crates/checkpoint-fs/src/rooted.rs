@@ -30,7 +30,8 @@ const ELOOP: i32 = 40;
 /// The mode mask applied to every chmod through this crate — the JS
 /// `MODE_MASK = 0o7777` (`src/files-lane.mjs:357`). Masking happens HERE,
 /// inside the fs layer, so no caller can set bits outside the checkpoint
-/// mode vocabulary through [`RootedDir::chmod`].
+/// mode vocabulary through [`RootedDir::chmod`] or
+/// [`RootedDir::durable_write_with_mode`].
 pub const MODE_MASK: u32 = 0o7777;
 
 /// The result of a [`RootedDir::create_symlink`]: whether the link was
@@ -436,6 +437,35 @@ impl<D: DirHandle> RootedDir<D> {
         bytes: &[u8],
         options: PublishOptions,
     ) -> Result<PublishOutcome, CheckpointError> {
+        self.durable_write_inner(rel, bytes, None, options)
+    }
+
+    /// [`durable_write`](Self::durable_write) carrying the published file's
+    /// permission bits: the mode (masked with [`MODE_MASK`]) is applied to
+    /// the STAGING file's own fd — fchmod discipline — BEFORE the publish
+    /// rename, so the rename publishes an already-moded inode. There is no
+    /// post-rename chmod window for a hardlink swap onto the published name
+    /// to swing onto some OTHER inode (Gate 1 sixth-audit follow-up A-F1:
+    /// the write→chmod window could be raced onto a store blob's inode;
+    /// applying the mode pre-publish removes the window, and the published
+    /// bytes+mode are unchanged, so JS parity is preserved).
+    pub fn durable_write_with_mode(
+        &self,
+        rel: &str,
+        bytes: &[u8],
+        mode: u32,
+        options: PublishOptions,
+    ) -> Result<PublishOutcome, CheckpointError> {
+        self.durable_write_inner(rel, bytes, Some(mode), options)
+    }
+
+    fn durable_write_inner(
+        &self,
+        rel: &str,
+        bytes: &[u8],
+        mode: Option<u32>,
+        options: PublishOptions,
+    ) -> Result<PublishOutcome, CheckpointError> {
         let components = validate_rel_path(rel)?;
         let (parent_components, final_name) = components.split_at(components.len() - 1);
         let final_name = &final_name[0];
@@ -455,7 +485,19 @@ impl<D: DirHandle> RootedDir<D> {
         let staged = dir
             .create_staging(OsStr::new(&staging))
             .map_err(|e| io_err(e, "stage", rel))?;
-        let result = finish_write(&dir, staged, &staging, final_name, bytes, options, rel);
+        let result = finish_write(
+            &dir,
+            staged,
+            &staging,
+            final_name,
+            bytes,
+            options,
+            // A-F1: the mode rides through to be fchmod'd onto the staging
+            // INODE after the bytes land (a write strips setuid/setgid) and
+            // before the publish rename.
+            mode.map(|mode| mode & MODE_MASK),
+            rel,
+        );
         if result.is_err() {
             let _ = dir.remove_file(OsStr::new(&staging)); // sweep staging (cas.mjs:91-107)
         }
@@ -641,6 +683,11 @@ impl<D: DirHandle> RootedDir<D> {
 }
 
 /// Write-fsync-rename-dirsync a staged file into place (durable.mjs:68-91).
+/// A carried `mode` is fchmod'd onto the staging INODE through its own fd
+/// after the bytes land (a write strips setuid/setgid bits) and BEFORE the
+/// publish rename, so the mode travels with the inode and no post-rename
+/// chmod window exists (A-F1).
+#[allow(clippy::too_many_arguments)]
 fn finish_write<D: DirHandle>(
     dir: &D,
     mut staged: std::fs::File,
@@ -648,6 +695,7 @@ fn finish_write<D: DirHandle>(
     final_name: &str,
     bytes: &[u8],
     options: PublishOptions,
+    mode: Option<u32>,
     rel: &str,
 ) -> Result<PublishOutcome, CheckpointError> {
     staged
@@ -658,6 +706,9 @@ fn finish_write<D: DirHandle>(
             .sync_all()
             .map_err(|e| io_err(e, "fsync file", rel))?;
     }
+    if let Some(mode) = mode {
+        chmod_staged_file(&staged, mode, rel)?;
+    }
     drop(staged);
     dir.rename(OsStr::new(staging), dir, OsStr::new(final_name))
         .map_err(|e| io_err(e, "rename", rel))?;
@@ -667,6 +718,29 @@ fn finish_write<D: DirHandle>(
         false
     };
     Ok(PublishOutcome { dir_synced })
+}
+
+/// fchmod an open staging file (A-F1): the mode lands on the staging INODE
+/// through its own fd while the file is still the O_EXCL staging name, so
+/// the publish rename ships an already-moded file and no post-rename chmod
+/// window exists. Modes are unobservable on Windows (recover's mode arm is
+/// `cfg(not(windows))` for the same reason) — a no-op there.
+#[cfg(unix)]
+fn chmod_staged_file(staged: &std::fs::File, mode: u32, rel: &str) -> Result<(), CheckpointError> {
+    use std::os::unix::fs::PermissionsExt;
+    staged
+        .set_permissions(std::fs::Permissions::from_mode(mode))
+        .map_err(|e| io_err(e, "chmod staging", rel))
+}
+
+/// The Windows shape of [`chmod_staged_file`]: modes are unobservable.
+#[cfg(windows)]
+fn chmod_staged_file(
+    _staged: &std::fs::File,
+    _mode: u32,
+    _rel: &str,
+) -> Result<(), CheckpointError> {
+    Ok(())
 }
 
 fn is_absent(e: &io::Error) -> bool {
@@ -894,5 +968,31 @@ mod tests {
         let budget = ByteBudget::custom("dir-entries", TOTAL);
         let entries = root.read_dir_bounded("wide", budget).unwrap().unwrap();
         assert_eq!(entries.len() as u64, TOTAL);
+    }
+
+    #[test]
+    fn write_with_mode_publishes_the_masked_mode_on_the_fresh_inode() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = TempDir::new("write-with-mode");
+        let root = StdRootedDir::open(base.path()).unwrap();
+        // Bits outside MODE_MASK (here the 0o120000 file-type vocabulary) are
+        // masked inside the fs layer; the published file carries 0o4755.
+        root.durable_write_with_mode("a/b.txt", b"moded\n", 0o124755, PublishOptions::ATOMIC_ONLY)
+            .unwrap();
+        let published = base.path().join("a/b.txt");
+        assert_eq!(std::fs::read(&published).unwrap(), b"moded\n");
+        assert_eq!(
+            std::fs::metadata(&published).unwrap().permissions().mode() & 0o7777,
+            0o4755
+        );
+        // No mode: the file keeps the umask's mode (JS: mode arm skipped).
+        root.durable_write("plain.txt", b"p", PublishOptions::ATOMIC_ONLY)
+            .unwrap();
+        let plain = std::fs::metadata(base.path().join("plain.txt"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_ne!(plain, 0o4755, "a modeless write picked up the mode");
     }
 }

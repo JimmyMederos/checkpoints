@@ -18,6 +18,7 @@
 mod common;
 
 use std::os::unix::fs::symlink;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1232,12 +1233,44 @@ fn store_rename_swap_beneath_out_never_writes_into_the_store() {
     // space to honest ones (victim absent, victim IS the store, or victim
     // is a plain recovery-made dir). Store-side reads are handle-relative
     // and immune to the renames.
+    //
+    // R1 (review defect): the FIRST completed recovery populates `victim/`
+    // and a rename onto a non-empty directory fails — an unmanaged attacker
+    // is permanently disarmed after one honest write, so engagement must
+    // land in the first recovery (a startup scheduling race that full-suite
+    // load starves). The fix is a pause/ack handshake: the main thread
+    // pauses the attacker BETWEEN recoveries, waits for the quiesced ack
+    // (store back at its real name), and removes the recovery-made victim,
+    // so EVERY recovery faces a live swapper.
     let stop = Arc::new(AtomicBool::new(false));
+    let paused = Arc::new(AtomicBool::new(false));
+    let acked = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&stop);
+    let pause = Arc::clone(&paused);
+    let ack = Arc::clone(&acked);
     let store_c = store.clone();
     let victim_c = victim.clone();
     let attacker = std::thread::spawn(move || {
-        while !flag.load(Ordering::Relaxed) {
+        // Quiescence duty, shared by the pause handshake and the final
+        // stop: if the store is parked at `victim` (it carries `records/`;
+        // a recovery-made plain victim dir does not), move it back.
+        fn quiesce(store: &Path, victim: &Path) {
+            if store.join("records").metadata().is_err()
+                && victim.join("records").metadata().is_ok()
+            {
+                std::fs::rename(victim, store).ok();
+            }
+        }
+        while !flag.load(Ordering::SeqCst) {
+            if pause.load(Ordering::SeqCst) {
+                quiesce(&store_c, &victim_c);
+                ack.store(true, Ordering::SeqCst);
+                while pause.load(Ordering::SeqCst) && !flag.load(Ordering::SeqCst) {
+                    std::thread::yield_now();
+                }
+                ack.store(false, Ordering::SeqCst);
+                continue;
+            }
             std::fs::rename(&store_c, &victim_c).ok();
             // Leave the HOSTILE state (the store parked at the pending
             // parent path) in place long enough that recoveries regularly
@@ -1254,14 +1287,7 @@ fn store_rename_swap_beneath_out_never_writes_into_the_store() {
             std::thread::sleep(std::time::Duration::from_millis(1));
             std::thread::yield_now();
         }
-        // Quiescence duty: if the store is parked at `victim` (it carries
-        // `records/`; a recovery-made plain victim dir does not), move it
-        // back so the post-join assertions see the honest tree.
-        if store_c.join("records").metadata().is_err()
-            && victim_c.join("records").metadata().is_ok()
-        {
-            std::fs::rename(&victim_c, &store_c).ok();
-        }
+        quiesce(&store_c, &victim_c);
     });
 
     let mut refused = 0;
@@ -1310,8 +1336,23 @@ fn store_rename_swap_beneath_out_never_writes_into_the_store() {
             // the named cannot-read refusal is the honest transient answer.
             Err(_) => transient += 1,
         }
+        // Re-arm (R1): pause the attacker and wait for the quiesced ack —
+        // after it, the store is at its real name and `victim`, if present,
+        // is recovery-made, so removing it cannot race a swap.
+        paused.store(true, Ordering::SeqCst);
+        while !acked.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        if victim.exists() {
+            std::fs::remove_dir_all(&victim).unwrap();
+        }
+        paused.store(false, Ordering::SeqCst);
+        // The re-arm phase-locks the attacker's cycle to the recovery
+        // boundary; jitter the next recovery's start across the attacker's
+        // 2ms cycle so BOTH states are sampled (race.rs discipline).
+        std::thread::sleep(std::time::Duration::from_micros((attempts * 700) % 2000));
     }
-    stop.store(true, Ordering::Relaxed);
+    stop.store(true, Ordering::SeqCst);
     attacker.join().expect("attacker thread");
     // Joined: the tree is quiescent for these assertions.
     assert_eq!(
@@ -1520,4 +1561,113 @@ fn armed_walk_override_is_recorded_on_the_receipt() {
     let (code, stdout, _) = run_recover(&dir, &out2, &[]);
     assert_eq!(code, 0);
     assert!(!stdout.contains("budget_overrides"), "{stdout}");
+}
+
+// ---------------------------------------------------------------------------
+// Gate 1 sixth-audit follow-up A-F1: the mode is fchmod'd onto the STAGING
+// inode BEFORE the publish rename (`durable_write_with_mode`), so the JS
+// write→chmod window — in which a hardlink swap onto the published name
+// lands the chmod on a STORE BLOB's inode — does not exist. The drill ports
+// the reviewer's attack shape (a 0o444 store blob hardlinked and swept onto
+// every mode-carrying entry name across recoveries; they observed
+// 0o444→0o640 across 3000 windows pre-fix): the blob's mode AND bytes must
+// never change, and every published entry carries its manifest mode.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn hardlink_swap_onto_published_names_never_rechmods_a_store_blob() {
+    const ENTRY_COUNT: u64 = 50;
+    const RECOVERIES: u64 = 60;
+    let dir = TempDir::new("a-f1-hardlink-swap");
+    let store = dir.path().join(".checkpoints");
+    let blob_bytes = b"blob bytes the store owns\n";
+    let blob = put_blob(&store, blob_bytes);
+    let blob_path = store.join("objects").join(&blob[..2]).join(&blob);
+    // Read-only store blob: any chmod that lands on its INODE is visible
+    // from the store side, whichever name the mode arrived through.
+    std::fs::set_permissions(&blob_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let entries = (0..ENTRY_COUNT)
+        .map(|index| {
+            format!(
+                "{{\"path\":\"sweep/f{index:02}.txt\",\"kind\":\"file\",\"size\":{},\"hash\":\"{blob}\",\"mode\":416}}",
+                blob_bytes.len()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let manifest = put_manifest(&store, &format!("[{entries}]"));
+    put_record(&store, ID, &record_json(&manifest));
+    let store_tree = common::tree_snapshot(&store);
+
+    let out = dir.path().join("rebuilt");
+    let sweep = out.join("sweep");
+    std::fs::create_dir_all(&sweep).unwrap();
+    let policy = BudgetPolicy::new();
+
+    // The attacker: continuously swap each published entry name onto a
+    // HARDLINK of the store blob (link a staging alias, rename over the
+    // entry name — atomic). Any post-rename chmod of the entry name then
+    // fchmod's the blob's inode; a pre-publish fchmod cannot be reached
+    // because the staging name is random and O_EXCL.
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    let blob_c = blob_path.clone();
+    let sweep_c = sweep.clone();
+    let attacker = std::thread::spawn(move || {
+        let alias = sweep_c.join(".swap-alias");
+        let mut index = 0u64;
+        while !flag.load(Ordering::Relaxed) {
+            std::fs::remove_file(&alias).ok();
+            if std::fs::hard_link(&blob_c, &alias).is_ok() {
+                std::fs::rename(
+                    &alias,
+                    sweep_c.join(format!("f{:02}.txt", index % ENTRY_COUNT)),
+                )
+                .ok();
+            }
+            index += 1;
+            std::thread::yield_now();
+        }
+    });
+
+    for _ in 0..RECOVERIES {
+        let outcome =
+            recover(&store, ID, Some(&out), false, &policy, false).expect("recovery runs");
+        assert!(
+            outcome.exit_code == 0 || outcome.exit_code == 1,
+            "exit {}",
+            outcome.exit_code
+        );
+    }
+    stop.store(true, Ordering::Relaxed);
+    attacker.join().expect("attacker thread");
+
+    // Joined: the tree is quiescent for these assertions. The blob's inode
+    // kept its 0o444 mode and its bytes across all 50 × 60 swap windows.
+    assert_eq!(
+        std::fs::metadata(&blob_path).unwrap().permissions().mode() & 0o7777,
+        0o444,
+        "a chmod landed on the store blob's inode"
+    );
+    assert_eq!(std::fs::read(&blob_path).unwrap(), blob_bytes);
+    assert_eq!(
+        common::tree_snapshot(&store),
+        store_tree,
+        "the source store was mutated"
+    );
+    // The honest outcome is intact too: one quiesced recovery (no live
+    // attacker — the last swap could have landed after the final raced
+    // recovery) republishes every entry with its manifest mode (0o640).
+    let outcome = recover(&store, ID, Some(&out), false, &policy, false).expect("final recovery");
+    assert_eq!(outcome.exit_code, 0, "{:?}", outcome.receipt);
+    for index in 0..ENTRY_COUNT {
+        let published = sweep.join(format!("f{index:02}.txt"));
+        assert_eq!(std::fs::read(&published).unwrap(), blob_bytes);
+        assert_eq!(
+            std::fs::metadata(&published).unwrap().permissions().mode() & 0o7777,
+            0o640,
+            "{:?}",
+            published
+        );
+    }
 }

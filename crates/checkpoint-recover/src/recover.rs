@@ -267,21 +267,73 @@ pub fn recover(
             };
             let out = out.expect("writing implies out");
             let authority = ensure_out_authority(out, store_root.handle(), &mut out_authority)?;
+            // The mode is computed BEFORE the write so it can be applied to
+            // the staging inode pre-publish (A-F1, below).
+            // `entry.mode !== undefined && process.platform !== "win32"`.
+            // MODE_MASK (0o7777) is applied inside checkpoint-fs — a
+            // contract-compatible hardening for hand-crafted manifests; minted
+            // modes never carry bits outside the mask.
+            #[cfg(not(windows))]
+            let applied_mode: Option<u32> = match entry.get("mode") {
+                Some(mode_value) => {
+                    let mode = mode_value
+                        .as_int()
+                        .and_then(|mode| u32::try_from(mode).ok())
+                        .ok_or_else(|| {
+                            RecoverError::new(
+                                "recover/bad-manifest: an entry mode is not a non-negative integer",
+                            )
+                        })?;
+                    // CL-17 (contract-compatible safety correction): setuid and
+                    // setgid bits are STRIPPED by default — a recovered tree must
+                    // not hand the operator privileged executables from a store
+                    // they did not mint. Sticky (0o1000) stays. The separately
+                    // armed `--allow-privileged-modes` restores exactly, and the
+                    // receipt records both the strip count and the armed flag.
+                    if !allow_privileged_modes && mode & 0o6000 != 0 {
+                        privileged_modes_stripped += 1;
+                    }
+                    Some(if allow_privileged_modes {
+                        mode
+                    } else {
+                        mode & !0o6000
+                    })
+                }
+                None => None,
+            };
+            #[cfg(windows)]
+            let applied_mode: Option<u32> = None;
             // `durable_write` mirrors the engine's own restore content write
             // (atomic staging, `CONTENT_WRITE_FSYNC = false`) and creates the
-            // parent chain like the script's `mkdir -p`. A write failure
-            // propagates uncaught in the JS; same here (exit 1, no receipt) —
-            // EXCEPT `fs/forbidden-identity` (sixth-audit BLOCKER 1): an
-            // entry whose walk entered the source store's INODE is a COUNTED
-            // per-entry failure (the recovery law: one hostile entry must
-            // not cost the rest) — the same counting discipline
-            // `recover/out-intersects-store` had, with enforcement now in
-            // the effect's own traversal, immune to mid-run renames.
-            if let Err(err) =
-                authority
-                    .root
-                    .durable_write(entry_path, &content, PublishOptions::ATOMIC_ONLY)
-            {
+            // parent chain like the script's `mkdir -p`. A mode-carrying
+            // entry goes through `durable_write_with_mode` (sixth-audit
+            // follow-up A-F1): the mode is fchmod'd onto the STAGING inode
+            // BEFORE the publish rename, so the write→chmod window the JS
+            // has — in which a hardlink swap onto the published name could
+            // land the chmod on a store blob's inode — does not exist here;
+            // the published bytes+mode are identical to the JS outcome.
+            // A write failure propagates uncaught in the JS; same here
+            // (exit 1, no receipt) — EXCEPT `fs/forbidden-identity`
+            // (sixth-audit BLOCKER 1): an entry whose walk entered the
+            // source store's INODE is a COUNTED per-entry failure (the
+            // recovery law: one hostile entry must not cost the rest) — the
+            // same counting discipline `recover/out-intersects-store` had,
+            // with enforcement now in the effect's own traversal, immune to
+            // mid-run renames.
+            let published = match applied_mode {
+                Some(mode) => authority.root.durable_write_with_mode(
+                    entry_path,
+                    &content,
+                    mode,
+                    PublishOptions::ATOMIC_ONLY,
+                ),
+                None => {
+                    authority
+                        .root
+                        .durable_write(entry_path, &content, PublishOptions::ATOMIC_ONLY)
+                }
+            };
+            if let Err(err) = published {
                 if err.code == "fs/forbidden-identity" {
                     bad.push(BadEntry {
                         path: entry_path.to_string(),
@@ -290,50 +342,6 @@ pub fn recover(
                     continue;
                 }
                 return Err(RecoverError::new(err.to_string()));
-            }
-            // `entry.mode !== undefined && process.platform !== "win32"`.
-            // MODE_MASK (0o7777) is applied inside checkpoint-fs — a
-            // contract-compatible hardening for hand-crafted manifests; minted
-            // modes never carry bits outside the mask.
-            #[cfg(not(windows))]
-            if let Some(mode_value) = entry.get("mode") {
-                let mode = mode_value
-                    .as_int()
-                    .and_then(|mode| u32::try_from(mode).ok())
-                    .ok_or_else(|| {
-                        RecoverError::new(
-                            "recover/bad-manifest: an entry mode is not a non-negative integer",
-                        )
-                    })?;
-                // CL-17 (contract-compatible safety correction): setuid and
-                // setgid bits are STRIPPED by default — a recovered tree must
-                // not hand the operator privileged executables from a store
-                // they did not mint. Sticky (0o1000) stays. The separately
-                // armed `--allow-privileged-modes` restores exactly, and the
-                // receipt records both the strip count and the armed flag.
-                let applied = if allow_privileged_modes {
-                    mode
-                } else {
-                    if mode & 0o6000 != 0 {
-                        privileged_modes_stripped += 1;
-                    }
-                    mode & !0o6000
-                };
-                // A chmod failure propagates uncaught in the JS (the
-                // mutation battery's M1 kill path is exactly ENOENT chmod);
-                // the one counted exception is `fs/forbidden-identity` — a
-                // mid-run rename swung the store's inode beneath this entry
-                // between write and chmod, and the recovery law counts it.
-                if let Err(err) = authority.root.chmod(entry_path, applied) {
-                    if err.code == "fs/forbidden-identity" {
-                        bad.push(BadEntry {
-                            path: entry_path.to_string(),
-                            error: err.to_string(),
-                        });
-                        continue;
-                    }
-                    return Err(RecoverError::new(err.to_string()));
-                }
             }
         }
     }
