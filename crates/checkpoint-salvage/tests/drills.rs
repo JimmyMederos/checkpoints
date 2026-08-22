@@ -46,6 +46,14 @@ fn answers(doc: &JsonValue) -> &JsonObject {
     get(doc, "answers").as_object().expect("answers object")
 }
 
+/// Gate-2 writer-journey fixtures carry only their writer_* keys; drills that
+/// need a specific recorded answer skip those (their gating lives in
+/// checkpoint-conformance).
+fn doc_has_answer(name: &str, key: &str) -> bool {
+    let doc = expected_doc(name);
+    answers(&doc).get(key).is_some()
+}
+
 /// Index a `JsonObject` by key, yielding Null when absent.
 fn oget<'a>(obj: &'a JsonObject, key: &str) -> &'a JsonValue {
     obj.get(key).unwrap_or(&JsonValue::Null)
@@ -368,6 +376,12 @@ fn store_member_files(root: &Path) -> BTreeSet<String> {
 fn drill_all_fixtures_undamaged_reports_match_ground_truth() {
     for name in fixture_names() {
         assert_fixture_hash_gate(&name);
+        // Ground-truth comparison needs answers.verify; Gate-2 writer-journey
+        // fixtures carry only their writer_* keys and are gated in
+        // checkpoint-conformance.
+        if !doc_has_answer(&name, "verify") {
+            continue;
+        }
         let temp = TempDir::new(&format!("drill-pristine-{name}"));
         copy_dir(&fixtures_dir().join(&name), temp.path());
         let (_, report) = run_binary(temp.path(), None);
@@ -384,6 +398,10 @@ fn drill_all_fixtures_reconstruct_round_trips_authentic_bytes() {
         let temp = TempDir::new(&format!("drill-rebuild-{name}"));
         copy_dir(&fixtures_dir().join(&name), temp.path());
         let expected = expected_doc(&name);
+        // Same declared-key scoping as the pristine drill above.
+        if !doc_has_answer(&name, "verify") {
+            continue;
+        }
         let counts = get(oget(answers(&expected), "verify"), "counts")
             .as_object()
             .unwrap()
