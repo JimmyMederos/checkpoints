@@ -77,4 +77,13 @@ impl ExpectedDoc {
             )),
         }
     }
+
+    /// A raw constant out of the `constants` block (for structured values —
+    /// e.g. the `producer` object).
+    pub fn constant(&self, key: &str) -> Result<&JsonValue, String> {
+        self.get("constants")
+            .and_then(JsonValue::as_object)
+            .and_then(|c| c.get(key))
+            .ok_or_else(|| format!("{}: expected doc carries no constants.{key}", self.name))
+    }
 }

@@ -1,0 +1,184 @@
+//! Lane-manifest publication — the write half of `lanes.mjs`
+//! (`writeManifest`, `src/lanes.mjs:99-108`).
+//!
+//! A record references a lane only as `{codec_version, manifest_hash}` — an
+//! engine that does not know a lane never has to parse it to preserve it.
+//! The manifest itself is ONE canonical-JSON CAS object:
+//! `canonicalBytes({lane, codec_version, payload})`.
+//!
+//! Registration-contract refusals on the write side (`lanes.mjs:30-68`):
+//! - `lane/bad-name` — a lane needs a name;
+//! - `lane/bad-codec-version` — an integer codec_version >= 1;
+//! - `lane/bad-codec` and `lane/no-blob-refs` guard CODEC OBJECTS
+//!   (encode/decode/blobRefs callables). This port's write side receives
+//!   already-encoded payloads and takes no codec objects, so both refusals
+//!   are structurally unreachable here: there is no absent codec or absent
+//!   blobRefs declaration to refuse. The contract they enforce is carried
+//!   by the read side's declared-empty discipline
+//!   (`checkpoint_history::lanes::lane_blob_refs`).
+
+use checkpoint_format::{canonical_bytes, CheckpointError, JsonObject, JsonValue};
+
+use crate::publish::{PublishedReceipt, Publisher};
+
+/// One lane's write-side registration facts (`register({name,
+/// codecVersion})`, minus the codec object this port does not carry).
+#[derive(Debug, Clone)]
+pub struct LaneSpec {
+    pub name: String,
+    pub codec_version: i64,
+}
+
+impl LaneSpec {
+    pub fn new(name: impl Into<String>, codec_version: i64) -> Self {
+        LaneSpec {
+            name: name.into(),
+            codec_version,
+        }
+    }
+
+    /// The registration checks that survive the typed shape
+    /// (`lanes.mjs:31-38`).
+    pub fn validate(&self) -> Result<(), CheckpointError> {
+        if self.name.is_empty() {
+            return Err(checkpoint_format::error::refusal(
+                "lane/bad-name",
+                "a lane needs a name",
+                JsonObject::from([("name", JsonValue::Null)]),
+            ));
+        }
+        if self.codec_version < 1 {
+            return Err(checkpoint_format::error::refusal(
+                "lane/bad-codec-version",
+                format!("lane {} needs an integer codec_version >= 1", self.name),
+                JsonObject::from([
+                    ("name", JsonValue::from(self.name.as_str())),
+                    ("codecVersion", JsonValue::Int(self.codec_version)),
+                ]),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The result of one manifest publication: the record-facing entry plus the
+/// publication receipt.
+#[derive(Debug, Clone)]
+pub struct ManifestPublication {
+    pub entry: JsonObject,
+    pub receipt: PublishedReceipt,
+}
+
+/// Encode a lane payload into the CAS; returns the record-facing lane entry
+/// (`writeManifest`, `src/lanes.mjs:99-108`). The manifest is canonical
+/// bytes of `{lane, codec_version, payload}` stored as ONE whole object.
+pub fn write_manifest(
+    publisher: &Publisher,
+    spec: &LaneSpec,
+    payload: &JsonValue,
+) -> Result<ManifestPublication, CheckpointError> {
+    spec.validate()?;
+    let manifest = JsonObject::from([
+        ("lane", JsonValue::from(spec.name.as_str())),
+        ("codec_version", JsonValue::Int(spec.codec_version)),
+        ("payload", payload.clone()),
+    ]);
+    let bytes = canonical_bytes(&JsonValue::Object(manifest))?;
+    // JS stages blobs under the "blob" label (putBytes' stagingPath arg).
+    let receipt = publisher.publish_bytes("blob", &bytes)?;
+    Ok(ManifestPublication {
+        entry: JsonObject::from([
+            ("codec_version", JsonValue::Int(spec.codec_version)),
+            ("manifest_hash", JsonValue::from(receipt.hash.as_str())),
+        ]),
+        receipt,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempRoot(PathBuf);
+
+    impl TempRoot {
+        fn new(tag: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "ckpt-store-manifest-{tag}-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::SeqCst)
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            TempRoot(path)
+        }
+
+        fn publisher(&self) -> Publisher {
+            Publisher::open(&self.0).unwrap()
+        }
+    }
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Persisted-bytes claim: the manifest object on disk is EXACTLY the
+    /// canonical form of {codec_version, lane, payload}, addressable at its
+    /// own sha256.
+    #[test]
+    fn manifest_object_is_canonical_bytes_of_the_pinned_shape() {
+        let root = TempRoot::new("bytes");
+        let pubr = root.publisher();
+        let payload = JsonObject::from([("floors", JsonValue::Array(vec![]))]);
+        let published = write_manifest(
+            &pubr,
+            &LaneSpec::new("state", 1),
+            &JsonValue::Object(payload),
+        )
+        .unwrap();
+
+        assert_eq!(
+            published.entry.get("codec_version"),
+            Some(&JsonValue::Int(1))
+        );
+        let hash = published
+            .entry
+            .get("manifest_hash")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        assert_eq!(hash, published.receipt.hash.as_str());
+        assert!(!published.receipt.deduped);
+
+        let path = root.0.join(format!("objects/{}/{}", &hash[..2], hash));
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            r#"{"codec_version":1,"lane":"state","payload":{"floors":[]}}"#
+        );
+    }
+
+    #[test]
+    fn registration_refusals_carry_exact_codes_and_details() {
+        let root = TempRoot::new("refusals");
+        let pubr = root.publisher();
+        let err = write_manifest(&pubr, &LaneSpec::new("", 1), &JsonValue::Null).unwrap_err();
+        assert_eq!(err.code, "lane/bad-name");
+        assert_eq!(err.message, "a lane needs a name");
+
+        let err = write_manifest(&pubr, &LaneSpec::new("files", 0), &JsonValue::Null).unwrap_err();
+        assert_eq!(err.code, "lane/bad-codec-version");
+        assert_eq!(
+            err.message,
+            "lane files needs an integer codec_version >= 1"
+        );
+        // camelCase detail key, byte-exact with lanes.mjs:33.
+        assert_eq!(err.detail.get("codecVersion"), Some(&JsonValue::Int(0)));
+        // Nothing was written for either refusal.
+        assert!(!root.0.join("objects").exists());
+    }
+}

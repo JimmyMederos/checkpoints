@@ -10,10 +10,15 @@
 //!
 //! Provenance: ported from the frozen `packages/checkpoint-engine` (tree
 //! `9005218a7c0f6a4964bfa07389c97477eaab1f42`): `src/verify-verb.mjs`,
-//! `src/envelope.mjs` (open half), and the `explainMissingObject` /
+//! `src/envelope.mjs` (the full surface since Gate 2/R-4: open AND the
+//! wire-compatible seal path), and the `explainMissingObject` /
 //! `whyItIsGone` receipt reader out of `src/sweep.mjs`. Campaign authority:
 //! `rust-campaign/GOVERNING-DIRECTION.md`, verdict vocabulary pinned by
 //! `rust-campaign/INTERFACES.md` §"Verify / prove verdict vocabulary".
+//! ENV crypto primitives are carried by the established crates admitted
+//! under `rust-campaign/DEPENDENCY_POLICY.md` (ruling R-4): the Gate-1
+//! hand-rolled implementations retired to test-only cross-check vectors
+//! inside [`crypto::legacy`].
 //!
 //! ## The three-answers law
 //!

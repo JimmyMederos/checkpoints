@@ -474,6 +474,11 @@ impl DirHandle for WinDir {
         Ok(EntryMeta {
             kind: kind_of_attributes(info.dwFileAttributes),
             len: ((info.nFileSizeHigh as u64) << 32) | info.nFileSizeLow as u64,
+            // win32 cannot observe POSIX modes (the JS capture omits the
+            // field there, files-lane.mjs:359-371), and the reparse
+            // special-kind vocabulary is POSIX-only: both stay `None`.
+            mode: None,
+            special: None,
         })
     }
 

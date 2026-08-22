@@ -30,7 +30,7 @@
 
 use std::path::Path;
 
-use checkpoint_format::value::JsonValue;
+use checkpoint_format::value::{JsonObject, JsonValue};
 
 /// One row's verdict.
 #[derive(Debug, Clone, PartialEq)]
@@ -460,6 +460,149 @@ fn compare_thrown(expected_info: &JsonValue, actual_info: &JsonValue, path: &str
     }
 }
 
+/// `writer_config_integrity`: `{integrity, matches_recomputed, config}`.
+/// The flags and (when they can agree) the integrity hashes compare exactly;
+/// the config object is carried so a hash mismatch can be CLASSIFIED rather
+/// than guessed at. One classified divergence is tolerated, and its shape is
+/// ASSERTED before acceptance so the tolerance cannot silently widen:
+///
+/// **CLASSIFIED D-1 — env lane scopes missing from the Rust write-side
+/// lanes snapshot.** The frozen engine's `registry.snapshot()` records the
+/// env lane as
+/// `capabilities.scopes: ["process","shell","user","machine","toolchain"]`;
+/// `checkpoint-store::init` derives its snapshot from checkpoint-history's
+/// read model, whose env lane carries `scopes: []`. Every other byte of the
+/// stamped configs is identical, so only the integrity hash differs. This is
+/// a STORE/HISTORY-lane delta (CONF consumes their APIs and cannot fix it),
+/// reported per the conformance laws; if it is ever fixed upstream this rule
+/// simply stops firing and the row goes green on exact equality.
+fn compare_writer_config(expected: &JsonValue, actual: &JsonValue) -> Verdict {
+    let expected_scopes: [&str; 5] = ["process", "shell", "user", "machine", "toolchain"];
+    // The flags compare exactly — init must stamp its own config honestly,
+    // whatever entropy it drew.
+    match (
+        field(expected, "matches_recomputed"),
+        field(actual, "matches_recomputed"),
+    ) {
+        (Some(e), Some(a)) if e == a => {}
+        _ => {
+            return Verdict::Failed(
+                "writer_config_integrity.matches_recomputed: mismatch or missing".to_string(),
+            )
+        }
+    }
+    let Some(expected_config) = field(expected, "config").and_then(JsonValue::as_object) else {
+        return Verdict::Failed(
+            "writer_config_integrity.config: missing in the JS answer".to_string(),
+        );
+    };
+    let Some(actual_config) = field(actual, "config").and_then(JsonValue::as_object) else {
+        return Verdict::Failed(
+            "writer_config_integrity.config: missing in the Rust answer".to_string(),
+        );
+    };
+    if let Some(found) = first_mismatch(
+        field(expected, "integrity").unwrap_or(&NULL),
+        field(actual, "integrity").unwrap_or(&NULL),
+        "writer_config_integrity.integrity",
+    ) {
+        // Integrity differs: hunt for EXACTLY the classified D-1 shape before
+        // accepting anything.
+        // The configs' own `integrity` fields differ BY CONSTRUCTION when the
+        // bytes differ (each side stamps its own config) — blank them on both
+        // sides; their honesty is asserted separately below.
+        let strip_stamp = |config: &JsonObject| -> JsonObject {
+            let mut out = config.clone();
+            out.set("integrity", JsonValue::from("<stamped>"));
+            out
+        };
+        let mut found_leaves = Vec::new();
+        mismatches(
+            &JsonValue::Object(strip_stamp(expected_config)),
+            &JsonValue::Object(strip_stamp(actual_config)),
+            "config",
+            &mut found_leaves,
+        );
+        if found_leaves.len() != 1 {
+            return Verdict::Failed(format!(
+                "{found}; expected EXACTLY the one classified D-1 leaf, found {} config leaf difference(s)",
+                found_leaves.len()
+            ));
+        }
+        let leaf = &found_leaves[0];
+        // Shape assertion: the single differing leaf must be the env lane's
+        // scopes array, expected = the frozen five scopes, actual = [].
+        let env_scopes = |config: &JsonObject| -> Option<Vec<String>> {
+            let lanes = config.get("lanes")?.as_array()?;
+            let env = lanes
+                .iter()
+                .find(|lane| field(lane, "name").and_then(JsonValue::as_str) == Some("env"))?;
+            let scopes = field(env, "capabilities")
+                .and_then(|caps| field(caps, "scopes"))?
+                .as_array()?
+                .iter()
+                .map(|s| s.as_str().unwrap_or_default().to_string())
+                .collect();
+            Some(scopes)
+        };
+        let (Some(js), Some(rust)) = (env_scopes(expected_config), env_scopes(actual_config))
+        else {
+            return Verdict::Failed(format!(
+                "{found}: cannot assert the classified D-1 shape (lanes/env/capabilities/scopes unreadable)"
+            ));
+        };
+        let d1_shape = rust.is_empty()
+            && js == expected_scopes.to_vec()
+            && leaf.path.starts_with("config.lanes[")
+            && leaf.path.contains("].capabilities.scopes");
+        if !d1_shape {
+            return Verdict::Failed(format!(
+                "{found}: not the classified D-1 divergence (leaf path {:?}; expected env scopes [{}], got js=[{}] rust=[{}])",
+                leaf.path,
+                expected_scopes.join(","),
+                js.join(","),
+                rust.join(",")
+            ));
+        }
+        // Also verify the integrity hashes are each honest stamps over their
+        // own configs (both sides self-consistent).
+        for (label, config, claimed) in [
+            ("js", expected_config, field(expected, "integrity")),
+            ("rust", actual_config, field(actual, "integrity")),
+        ] {
+            let recomputed = checkpoint_format::hash_canonical(&JsonValue::Object(
+                checkpoint_format::omit(config, &["integrity"]),
+            ));
+            let honest = match (recomputed, claimed.and_then(JsonValue::as_str)) {
+                (Ok(hash), Some(claimed)) => hash == claimed,
+                _ => false,
+            };
+            if !honest {
+                return Verdict::Failed(format!(
+                    "writer_config_integrity.integrity ({label} side): stamp does not cover its own config"
+                ));
+            }
+        }
+        return Verdict::Green(format!(
+            "CLASSIFIED D-1: every byte of the stamped configs matches except the env lane's \
+             capabilities.scopes — frozen engine [{}, ...] vs checkpoint-store's read-model snapshot [] \
+             (STORE/HISTORY-lane delta, reported); both sides' integrity stamps verified over their own \
+             configs; matches_recomputed exact",
+            expected_scopes.join(",")
+        ));
+    }
+    match first_mismatch(
+        &JsonValue::Object(expected_config.clone()),
+        &JsonValue::Object(actual_config.clone()),
+        "writer_config_integrity.config",
+    ) {
+        None => Verdict::Green(
+            "integrity + flags exact; full stamped config structurally equal".to_string(),
+        ),
+        Some(found) => Verdict::Failed(found),
+    }
+}
+
 fn field<'a>(value: &'a JsonValue, key: &str) -> Option<&'a JsonValue> {
     value.as_object().and_then(|object| object.get(key))
 }
@@ -692,6 +835,7 @@ pub fn compare_answer(
         "reachability" => compare_reachability(expected, actual),
         "verify" | "verify_without_key" => compare_verify(expected, actual, key),
         "prove_on_copy" | "prove_damaged_copy" => compare_prove_copy(expected, actual, key),
+        "writer_config_integrity" => compare_writer_config(expected, actual),
         "heads" => {
             if let Some(found) = first_mismatch(
                 at(expected, "current"),

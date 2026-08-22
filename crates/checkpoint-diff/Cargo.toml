@@ -1,0 +1,15 @@
+[package]
+name = "checkpoint-diff"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+checkpoint-format = { path = "../checkpoint-format" }
+checkpoint-cas = { path = "../checkpoint-cas" }
+checkpoint-history = { path = "../checkpoint-history" }
+checkpoint-integrity = { path = "../checkpoint-integrity" }
+checkpoint-reconcile = { path = "../checkpoint-reconcile" }
+
+[dev-dependencies]

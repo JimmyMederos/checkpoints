@@ -35,7 +35,7 @@ pub mod error;
 pub mod path;
 pub mod rooted;
 
-pub use backend::{DirEntryInfo, EntryKind, EntryMeta, HandleIdentity};
+pub use backend::{DirEntryInfo, EntryKind, EntryMeta, HandleIdentity, SpecialKind};
 pub use budget::ByteBudget;
 pub use path::{validate_rel_path, MAX_PATH_COMPONENTS};
 pub use rooted::{

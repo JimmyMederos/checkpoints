@@ -12,6 +12,15 @@ checkpoint-history = { path = "../checkpoint-history" }
 checkpoint-fs = { path = "../checkpoint-fs" }
 checkpoint-reconcile = { path = "../checkpoint-reconcile" }
 # sha2 is the one approved crypto primitive carrier (workspace-pinned,
-# dependency-policy listed); HKDF/HMAC/AES-GCM/scrypt are derived from it
-# in-crate — see src/crypto.rs for why.
+# dependency-policy listed).
 sha2 = { workspace = true }
+# Gate 2 (R-4): established crypto crates for the ENV seal path. Per-dep
+# records live in rust-campaign/DEPENDENCY_POLICY.md; canonical identity
+# bytes remain hand-controlled by checkpoint-format.
+aes-gcm = { workspace = true }
+hkdf = { workspace = true }
+scrypt = { workspace = true }
+base64 = { workspace = true }
+getrandom = { workspace = true }
+zeroize = { workspace = true }
+subtle = { workspace = true }

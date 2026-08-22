@@ -89,7 +89,18 @@ const {
   LaneRegistry,
   openStore,
   canonicalize,
+  canonicalBytes,
+  hashCanonical,
+  omit,
   sha256Hex,
+  durableWrite,
+  BlobStore,
+  RecordStore,
+  writeManifest,
+  layout,
+  SCHEMA_VERSION,
+  STORE_SCHEMA_VERSION,
+  DEFAULT_SCRYPT,
   captureFiles,
   captureEnv,
   captureFloorCursors,
@@ -127,6 +138,21 @@ const KEY_PROVIDER = staticKeyProvider({ [KEY_ID]: { [KEY_VERSION]: KEY_BYTES } 
 
 const DEFAULT_ANSWER_NOW = "2026-02-01T00:00:00.000Z";
 const DAY_MS = 24 * 60 * 60 * 1000;
+
+// ---- writer-basics pins (the JS side of the Gate-2 writer journey) ----------
+
+// The pinned KDF salt for the writer-basics store.json (see the fixture spec's
+// constants note). "writer-basics-16" is exactly 16 UTF-8 bytes.
+const KDF_SALT_B64 = Buffer.from("writer-basics-16", "utf8").toString("base64");
+const FILES_ROOT_ID = "conformance-files-root/writer-basics";
+// The seeded content blobs, in localeCompare-sorted path order. The Rust
+// answer arm mirrors these EXACT bytes (see checkpoint-conformance/src/
+// answers.rs §writer journey) — changing either side without the other is a
+// corpus defect, and the hash gate + certify gate both go red.
+const WRITER_SEEDS = [
+  { path: "bin/run.sh", text: "#!/bin/sh\necho writer-basics\n", mode: 0o755 },
+  { path: "hello.txt", text: "hello, writer journey\n", mode: 0o644 },
+];
 
 function standardRegistry() {
   return new LaneRegistry([envLaneDefinition(), filesLaneDefinition(), stateLaneDefinition()]);
@@ -700,6 +726,129 @@ const FIXTURES = [
       answers.fork_point_main_vs_side = await attempt(() => findForkPoint({ records: store.records, a: c2Id, b: sideTipId }));
       answers.fork_point_c1_vs_c2 = await attempt(() => findForkPoint({ records: store.records, a: c1Id, b: c2Id }));
       answers.prove = await proveAnswer(store, ctx, null, name, answerNowMs);
+      return answers;
+    },
+  },
+
+  {
+    name: "writer-basics",
+    answerNow: DEFAULT_ANSWER_NOW,
+    constants: {
+      files_root_id: "conformance-files-root/writer-basics",
+      // The one entropy this mint PINS instead of drawing from the PRNG: the
+      // fresh-config KDF salt. Everything else the engine leaves to chance is
+      // pinned by the corpus machinery; the salt is pinned here because the
+      // Rust answer arm drives checkpoint-store::init_store, which mints its
+      // own salt, so the corpus treats the salt like any other identity
+      // constant and the Rust arm substitutes it before comparing stamps.
+      // "writer-basics-16" is exactly 16 UTF-8 bytes; b64 is the JS encoding.
+      kdf_salt_b64: KDF_SALT_B64,
+    },
+    notes:
+      "Gate 2 writer journey, minted WITHOUT head movement or journal (save ordering law: Gate 2 ends at record publication) using ONLY the frozen engine's low-level exports — BlobStore.putBytes for two seeded content blobs, writeManifest for a hand-built files-lane payload, RecordStore.mint for one record over empty parents. store.json is replicated byte-exactly as openStore bootstrap's writeConfig writes it (omit/hashCanonical/canonicalBytes/durableWrite + DEFAULT_SCRYPT + registry.snapshot(); writeConfig itself is module-private), with the KDF salt pinned via constants.kdf_salt_b64 — cited per the determinism law: pinned HERE, never in the engine. Expected answers are computed BY THE ENGINE at mint time and recomputed at recapture from the committed bytes alone: config integrity, blob hashes (re-hashed through the CAS read path), manifest hash, record id/serial/integrity.",
+    async mint({ fixtureRoot }) {
+      const clock = makeClock();
+      const registry = standardRegistry();
+      const paths = layout(fixtureRoot);
+      for (const dir of [paths.objectsDir, paths.recordsDir, paths.headsDir, paths.tmpDir]) {
+        await fs.mkdir(dir, { recursive: true });
+      }
+
+      // init-equivalent: the exact fresh-config writeConfig performs
+      // (store.mjs:60-75 + bootstrap draft store.mjs:1482-1488). writeConfig is
+      // not exported, so the shape is replicated with exported engine helpers:
+      // omit/hashCanonical/canonicalBytes (canonical.mjs), durableWrite
+      // (durable.mjs), DEFAULT_SCRYPT (envelope.mjs), STORE_SCHEMA_VERSION /
+      // SCHEMA_VERSION / layout (store.mjs+records.mjs), registry.snapshot().
+      let config = {
+        schema_version: STORE_SCHEMA_VERSION,
+        record_schema_version: SCHEMA_VERSION,
+        project_id: PROJECT_ID,
+        root_id: ROOT_ID,
+        created_at: clock.now().toISOString(),
+        settings: { env_key_kdf: { algorithm: "scrypt", salt: KDF_SALT_B64, ...DEFAULT_SCRYPT } },
+        lanes: registry.snapshot(),
+      };
+      const stamped = omit(config, ["integrity"]);
+      stamped.integrity = hashCanonical(stamped);
+      await durableWrite(paths.storeFile, canonicalBytes(stamped), { tmpDir: paths.tmpDir });
+
+      // Seeded content blobs through the low-level CAS only.
+      const blobs = new BlobStore({ objectsDir: paths.objectsDir, tmpDir: paths.tmpDir, quarantineDir: paths.quarantineDir });
+      const seeds = WRITER_SEEDS.map((seed) => ({ ...seed, bytes: Buffer.from(seed.text, "utf8") }));
+      const entries = [];
+      for (const seed of seeds) {
+        const stored = await blobs.putBytes(seed.bytes);
+        entries.push({ path: seed.path, kind: "file", size: seed.bytes.length, hash: stored.hash, mode: seed.mode });
+      }
+
+      // A files-lane payload built by hand from the seeded entries (the same
+      // shape captureFiles mints: whole-root capture, empty ignore set).
+      const payload = {
+        root_id: FILES_ROOT_ID,
+        captured_at: clock.now().toISOString(),
+        ignore: { source: null, patterns: [] },
+        entries,
+        skipped: [],
+      };
+      const { entry } = await writeManifest(blobs, registry, "files", payload);
+
+      // One record over empty parents — the save prefix's end state: manifests
+      // published, record written, NO head move, NO journal append.
+      const records = new RecordStore({ recordsDir: paths.recordsDir, tmpDir: paths.tmpDir });
+      await records.mint({
+        projectId: PROJECT_ID,
+        rootId: ROOT_ID,
+        producer: PRODUCER,
+        ts: clock.now().toISOString(),
+        parents: [],
+        lanes: { files: entry },
+      });
+    },
+    async answer(ctx, name, answerNowMs) {
+      const store = await openAnswer(path.join(ctx.fixturesDir, name), answerNowMs);
+
+      // Every key below is recomputed from the committed bytes alone (never
+      // from mint-time state), so recapture byte-matches generation.
+      const ids = await store.records.listIds();
+      if (ids.length !== 1) throw new Error(`writer-basics: expected exactly one record, found ${ids.length}`);
+      const record = await store.records.read(ids[0]);
+
+      const answers = {};
+      // The stamped store.json: its integrity stamp plus an independent
+      // re-computation over config − ["integrity"], and the whole stamped
+      // config itself so the Rust comparator can pin every other byte through
+      // structure rather than only through the hash.
+      const cfg = store.config;
+      answers.writer_config_integrity = await attempt(() => ({
+        integrity: cfg.integrity,
+        matches_recomputed: hashCanonical(omit(cfg, ["integrity"])) === cfg.integrity,
+        config: cfg,
+      }));
+      // Each seeded content blob, read back through the verifying CAS path
+      // (readBytes refuses a hash mismatch) and re-hashed independently.
+      answers.writer_blob_hashes = await attempt(async () => {
+        const rows = [];
+        for (const seed of [...WRITER_SEEDS].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))) {
+          const hash = sha256Hex(Buffer.from(seed.text, "utf8"));
+          const readBack = await store.blobs.readAll({ kind: "whole", hash });
+          rows.push({ path: seed.path, hash, size: readBack.length, verified: sha256Hex(readBack) === hash });
+        }
+        return rows;
+      });
+      // The record-facing files-lane entry, decoded through the lane codec to
+      // prove the manifest is really there.
+      answers.writer_manifest_hash = await attempt(async () => {
+        const payload = await store.readLane(record.id, "files");
+        return {
+          manifest_hash: record.lanes.files.manifest_hash,
+          codec_version: record.lanes.files.codec_version,
+          entries: payload.entries.length,
+        };
+      });
+      answers.writer_record_id = record.id;
+      answers.writer_record_serial = record.short_serial;
+      answers.writer_record_integrity = record.integrity;
       return answers;
     },
   },

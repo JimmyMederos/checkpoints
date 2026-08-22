@@ -32,7 +32,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
-use super::{DirEntryInfo, DirHandle, EntryKind, EntryMeta, HandleIdentity};
+use super::{DirEntryInfo, DirHandle, EntryKind, EntryMeta, HandleIdentity, SpecialKind};
 
 /// Classify one `read_dir` entry into the backend's entry-info shape.
 fn classify(entry: std::fs::DirEntry) -> DirEntryInfo {
@@ -117,11 +117,35 @@ impl DirHandle for StdDir {
     }
 
     fn symlink_metadata(&self, name: &OsStr) -> io::Result<EntryMeta> {
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
         let md = std::fs::symlink_metadata(self.child_path(name))?;
+        let ft = md.file_type();
+        // Mode bits masked with MODE_MASK here in the fs layer (the JS
+        // capture records `stats.mode & 0o7777`, files-lane.mjs:357,369-371);
+        // a write strips setuid/setgid but lstat of an untouched tree can
+        // still observe them, so the mask is applied at observation.
+        let mode = Some(md.permissions().mode() & crate::rooted::MODE_MASK);
+        let special = if ft.is_fifo() {
+            Some(SpecialKind::Fifo)
+        } else if ft.is_socket() {
+            Some(SpecialKind::Socket)
+        } else if ft.is_block_device() {
+            Some(SpecialKind::BlockDevice)
+        } else if ft.is_char_device() {
+            Some(SpecialKind::CharacterDevice)
+        } else {
+            None
+        };
         Ok(EntryMeta {
-            kind: EntryKind::from(md.file_type()),
+            kind: EntryKind::from(ft),
             len: md.len(),
+            mode,
+            special,
         })
+    }
+
+    fn read_link(&self, name: &OsStr) -> io::Result<PathBuf> {
+        std::fs::read_link(self.child_path(name))
     }
 
     fn entries(&self) -> io::Result<Vec<DirEntryInfo>> {

@@ -202,8 +202,8 @@ fn conformance_gate() {
     let corpus = inventory::discover(&root).unwrap_or_else(|err| panic!("{err}"));
     assert_eq!(
         corpus.fixtures.len(),
-        15,
-        "the corpus is 15 fixtures; found {}",
+        16,
+        "the corpus is 16 fixtures; found {}",
         corpus.fixtures.len()
     );
 
@@ -243,14 +243,15 @@ fn conformance_gate() {
                 Verdict::Failed(evidence) => {
                     failures.push(format!("{}::{key}: {evidence}", fixture.name));
                 }
-                // Audit correction 6: a blocked GATE-1-REQUIRED row fails the
-                // gate in BOTH modes — a generator skip or an unlanded
-                // gate-1 verb may not hide inside "blocked". Gate-2-future
-                // rows stay visible and non-gating.
+                // Audit correction 6: a blocked GATING row fails the gate in
+                // BOTH modes — a generator skip, an unlanded gate-1 verb, or
+                // an UNANSWERED gate-2-required row (the capability landed;
+                // divergence is not allowed to hide inside "blocked") may not
+                // hide. Gate-2-future rows stay visible and non-gating.
                 Verdict::Blocked {
                     dependency,
                     evidence,
-                } if matrix::tier_of(key) == GateTier::Gate1Required => {
+                } if matrix::tier_of(key).gates() => {
                     failures.push(format!(
                         "{}::{key}: gate-1-required row blocked ({dependency}): {evidence}",
                         fixture.name
@@ -272,7 +273,7 @@ fn conformance_gate() {
         .collect();
     eprintln!("================================================================================");
     eprintln!(
-        " CHECKPOINT-CONFORMANCE: {} blocked row(s) (gate-2-future rows never fail; a blocked gate-1-required row FAILS the gate)",
+        " CHECKPOINT-CONFORMANCE: {} blocked row(s) (gate-2-future rows never fail; a blocked gating row — gate-1-required or gate-2-required — FAILS the gate)",
         blocked.len()
     );
     for row in &blocked {
@@ -349,7 +350,11 @@ fn conformance_gate() {
             .filter(|r| r.verdict.word() == "not-run")
             .count(),
     );
-    for tier in [GateTier::Gate1Required, GateTier::Gate2Future] {
+    for tier in [
+        GateTier::Gate1Required,
+        GateTier::Gate2Required,
+        GateTier::Gate2Future,
+    ] {
         eprintln!(
             "  {}: {} green / {} blocked / {} failed / {} not-run{}",
             tier.label(),
@@ -358,8 +363,8 @@ fn conformance_gate() {
             matrix.count_tier(tier, "failed"),
             matrix.count_tier(tier, "not-run"),
             match tier {
-                GateTier::Gate1Required => " (GATING)",
                 GateTier::Gate2Future => " (visible, non-gating)",
+                _ => " (GATING)",
             },
         );
     }

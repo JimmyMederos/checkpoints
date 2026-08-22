@@ -67,7 +67,18 @@ impl LaneRegistryReader {
                     capabilities: LaneCapabilities {
                         restorable: true,
                         report_only: false,
-                        scopes: Vec::new(),
+                        // Parity (D-1, Gate 2): the frozen engine's registry
+                        // snapshot carries the env authority scopes into
+                        // store.json (`env-lane.mjs:198`, `SCOPES` at :30);
+                        // an empty list here wrote a different config byte
+                        // shape than every JS-written store.
+                        scopes: vec![
+                            "process".into(),
+                            "shell".into(),
+                            "user".into(),
+                            "machine".into(),
+                            "toolchain".into(),
+                        ],
                     },
                 },
                 Lane {

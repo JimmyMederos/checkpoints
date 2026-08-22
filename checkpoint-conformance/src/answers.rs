@@ -24,6 +24,7 @@
 
 use std::path::Path;
 
+use checkpoint_diff::{diff_checkpoints, diff_since_fork, Detail, DiffOptions};
 use checkpoint_format::value::{JsonObject, JsonValue};
 use checkpoint_format::{ContentHash, RecordId};
 use checkpoint_history::error::Error;
@@ -38,13 +39,12 @@ use checkpoint_history::{
 use checkpoint_integrity::envelope::{KeyProvider, StaticKeyProvider};
 use checkpoint_integrity::prove::prove_checkpoint;
 use checkpoint_integrity::verify::verify_store;
+use checkpoint_store::{init_store, save_prefix, SaveArgs};
 
 use crate::expected::ExpectedDoc;
 use crate::inventory::Fixture;
 
 /// Dependency strings named on blocked rows (the CONFORMANCE.md legend).
-pub const DEP_DIFF: &str =
-    "checkpoint-history/checkpoint-engine diff-verb + text-diff port (shared reconciliation planner, Gate 1/2)";
 pub const DEP_GENERATOR_SKIPPED: &str =
     "no Rust gap — the generator deliberately never ran this verb against this fixture";
 pub const DEP_UNMAPPED: &str =
@@ -146,10 +146,23 @@ pub fn produce(fixture: &Fixture, key: &str, expected: &ExpectedDoc, work: &Path
         "show" => attempt(&store, |s| show_answer(s, None)),
         "show_first" => attempt(&store, show_first_answer),
         "read_lane_future" => attempt(&store, read_lane_future_answer),
-        "diff_c1_to_c2_files" | "diff_c1_to_c2_hunks" | "diff_since_fork" => Produced::Blocked {
-            dependency: DEP_DIFF,
-            note: "the diff verb and its text-diff port do not exist in Rust yet".to_string(),
-        },
+        "writer_config_integrity" => writer_config_integrity_answer(expected, work),
+        "writer_blob_hashes" => writer_blob_hashes_answer(expected, work),
+        "writer_manifest_hash" => writer_manifest_hash_answer(expected, work),
+        "writer_record_id" | "writer_record_serial" | "writer_record_integrity" => {
+            writer_record_answer(key, expected, work)
+        }
+        "diff_c1_to_c2_files" => attempt(&store, |s| diff_c1_to_c2(s, Detail::Files)),
+        "diff_c1_to_c2_hunks" => attempt(&store, |s| diff_c1_to_c2(s, Detail::Hunks)),
+        "diff_since_fork" => attempt(&store, |s| {
+            // The generator called `diffCheckpoints({from: "side", to: "main",
+            // sinceFork: true, detail: FILES})` — head-name refs, files detail.
+            let options = DiffOptions {
+                detail: Detail::Files,
+                ..DiffOptions::default()
+            };
+            diff_since_fork(s, Some("side"), Some("main"), &options)
+        }),
         "verify" => attempt(&store, |s| verify_answer(s, expected, true, now)),
         "verify_without_key" => attempt(&store, |s| verify_answer(s, expected, false, now)),
         "prove" | "prove_no_files_lane" => prove_answer(&store, &fixture.name, work, now),
@@ -808,6 +821,18 @@ fn fork_point_main_vs_side_answer(store: &StoreReader) -> Result<JsonValue, Erro
     find_fork_point(&store.records, &c2, &side, None)
 }
 
+/// `answers.diff_c1_to_c2_{files,hunks}`:
+/// `diffCheckpoints({from: c1Id, to: c2Id, detail})` — full-id refs derived
+/// from the committed store exactly like the generator's.
+fn diff_c1_to_c2(store: &StoreReader, detail: Detail) -> Result<JsonValue, Error> {
+    let (c1, c2, _) = diff_fixture_ids(store)?;
+    let options = DiffOptions {
+        detail,
+        ..DiffOptions::default()
+    };
+    diff_checkpoints(store, Some(&c1), &c2, &options)
+}
+
 // ---- show ----------------------------------------------------------------------
 
 /// `planRestore`'s wire shape (the history crate keeps the plan typed; the
@@ -1202,4 +1227,275 @@ fn read_lane_future_answer(store: &StoreReader) -> Result<JsonValue, Error> {
     let from = store.resolve(None)?;
     let record = store.records.read(&RecordId::new(from.id.clone())?)?;
     read_manifest(&store.blobs, &store.registry, &record, "future")
+}
+
+// ---- Gate-2 writer journey (writer-basics) ------------------------------------
+//
+// The Rust half of the writer-basics fixture: drive `checkpoint-store`'s
+// landed Gate-2 write path — disposable init (`init_store`), immutable object
+// publication (`publish_bytes`), lane-manifest publication and record mint
+// (`save_prefix`, the save ordering law's prefix: manifests → record, no head
+// movement, no journal) — over the SAME seeded logical inputs the JS mint used,
+// inside a throwaway store under `work`, then answer from what was written.
+//
+// ENTROPY NOTE: `init_store` mints its own KDF salt; the corpus pins the JS
+// salt in constants.kdf_salt_b64 precisely so this arm can substitute it and
+// compare stamps. The substitution is asserted, never silent: every arm below
+// first verifies that init stamped ITS OWN config honestly before comparing
+// anything against the expected doc.
+
+/// The seeded content blobs of writer-basics — EXACT mirrors of `WRITER_SEEDS`
+/// in `gen/generate.mjs` (the JS mint is the source of truth; changing either
+/// side without the other is a corpus defect the certify gate turns red).
+const WRITER_SEEDS: [(&str, &str, u32); 2] = [
+    ("bin/run.sh", "#!/bin/sh\necho writer-basics\n", 0o755),
+    ("hello.txt", "hello, writer journey\n", 0o644),
+];
+
+/// Everything one full writer journey produced, plus the facts the arms need.
+struct WriterJourney {
+    root: std::path::PathBuf,
+    /// `(path, hash, size)` per seeded blob, localeCompare-sorted by path.
+    blobs: Vec<(String, String, u64)>,
+    manifest_hash: String,
+    codec_version: i64,
+    entry_count: usize,
+    record_id: String,
+    record_serial: String,
+    record_integrity: String,
+}
+
+/// Drive the whole Gate-2 prefix over the fixture's pinned inputs into a
+/// disposable temp store. Panics are infrastructure failures (a broken crate),
+/// not answer mismatches — those flow through the comparator as verdicts.
+fn run_writer_journey(expected: &ExpectedDoc, work: &Path) -> WriterJourney {
+    let root = work.join("writer-journey");
+    let project_id = expected
+        .constant_str("project_id")
+        .expect("constants.project_id");
+    let root_id = expected.constant_str("root_id").expect("constants.root_id");
+    let files_root_id = expected
+        .constant_str("files_root_id")
+        .expect("writer-basics carries constants.files_root_id");
+    let epoch_ms: i64 = expected
+        .constant_str("epoch_ms")
+        .expect("expected doc carries constants.epoch_ms")
+        .parse()
+        .expect("epoch_ms is an integer");
+    let producer = expected
+        .constant("producer")
+        .expect("constants.producer")
+        .clone();
+    let producer_app = field(&producer, "app")
+        .and_then(JsonValue::as_str)
+        .expect("producer.app")
+        .to_string();
+    let producer_version = field(&producer, "version")
+        .and_then(JsonValue::as_str)
+        .expect("producer.version")
+        .to_string();
+
+    // INIT — disposable store bootstrap (idempotent openStore analog). Each
+    // answer arm runs its own journey, so any previous scratch store in this
+    // per-key slot is swept first.
+    let _ = std::fs::remove_dir_all(&root);
+    let outcome = init_store(&root, &project_id, &root_id, || epoch_ms as u64)
+        .expect("writer journey: init_store");
+    debug_assert!(
+        outcome.created,
+        "writer journey: the scratch store must be fresh"
+    );
+
+    // OBJECTS — BlobStore.putBytes over the seeded contents.
+    let publisher = outcome.store.publisher();
+    let mut blobs: Vec<(String, String, u64)> = Vec::new();
+    for (path, text, _mode) in WRITER_SEEDS.iter() {
+        let bytes = text.as_bytes();
+        let receipt = publisher
+            .publish_bytes("blob", bytes)
+            .expect("writer journey: publish_bytes");
+        blobs.push((
+            path.to_string(),
+            receipt.hash.as_str().to_string(),
+            receipt.size,
+        ));
+    }
+
+    // MANIFEST + RECORD — the save prefix over a hand-built files payload of
+    // exactly the entries the JS mint built (whole-root capture, empty ignore
+    // set, mode recorded off-win32 masked).
+    let captured_at = checkpoint_store::iso_ms_utc(epoch_ms);
+    let ts = captured_at.clone();
+    let mut entries = Vec::new();
+    for (path, hash, size) in &blobs {
+        let mode = WRITER_SEEDS
+            .iter()
+            .find(|(seed_path, _, _)| seed_path == path)
+            .map(|(_, _, m)| *m as i64)
+            .expect("seed row");
+        entries.push(JsonValue::Object(JsonObject::from([
+            ("path", JsonValue::from(path.as_str())),
+            ("kind", JsonValue::from("file")),
+            ("size", JsonValue::Int(*size as i64)),
+            ("hash", JsonValue::from(hash.as_str())),
+            ("mode", JsonValue::Int(mode)),
+        ])));
+    }
+    let payload = JsonObject::from([
+        ("root_id", JsonValue::from(files_root_id.as_str())),
+        ("captured_at", JsonValue::from(captured_at.as_str())),
+        (
+            "ignore",
+            JsonValue::Object(JsonObject::from([
+                ("source", JsonValue::Null),
+                ("patterns", JsonValue::Array(Vec::new())),
+            ])),
+        ),
+        ("entries", JsonValue::Array(entries.clone())),
+        ("skipped", JsonValue::Array(Vec::new())),
+    ]);
+    let args = SaveArgs {
+        producer_app: &producer_app,
+        producer_version: &producer_version,
+        ..SaveArgs::new(vec![("files".to_string(), JsonValue::Object(payload))], &ts)
+    };
+    let checkpoint_store::SaveReceipt {
+        record,
+        entries: lane_entries,
+        ..
+    } = save_prefix(publisher, &project_id, &root_id, &args).expect("writer journey: save_prefix");
+
+    let files_entry = lane_entries.get("files").expect("files lane entry").clone();
+    let manifest_hash = field(&files_entry, "manifest_hash")
+        .and_then(JsonValue::as_str)
+        .expect("entry.manifest_hash")
+        .to_string();
+    let codec_version = field(&files_entry, "codec_version")
+        .and_then(JsonValue::as_int)
+        .expect("entry.codec_version");
+
+    WriterJourney {
+        root,
+        blobs,
+        manifest_hash,
+        codec_version,
+        entry_count: entries.len(),
+        record_id: record.id().as_str().to_string(),
+        record_serial: record.short_serial().unwrap().to_string(),
+        record_integrity: record
+            .value()
+            .get("integrity")
+            .and_then(JsonValue::as_str)
+            .expect("record.integrity")
+            .to_string(),
+    }
+}
+
+/// Read back the scratch store's stamped config as a raw object.
+fn writer_config_object(journey: &WriterJourney) -> JsonObject {
+    use checkpoint_format::config::STORE_FILE;
+    let bytes = std::fs::read(journey.root.join(STORE_FILE)).expect("scratch store.json readable");
+    checkpoint_format::parse_json_bytes(&bytes)
+        .expect("scratch store.json parses")
+        .into_object()
+        .expect("store.json is an object")
+}
+
+/// `answers.writer_config_integrity`: the stamped store.json's integrity stamp.
+///
+/// The Rust init runs with its own entropy, so the comparison proceeds in two
+/// asserted steps: (1) the config `init_store` ACTUALLY wrote must carry an
+/// honest self-stamp (`matches_recomputed`, compared against the expected
+/// doc's same flag); (2) with the fixture's PINNED KDF salt substituted and
+/// the stamp recomputed over config − ["integrity"], the resulting integrity
+/// hash must equal the JS engine's — which structurally pins every other byte
+/// of the config (schema versions, created_at, project/root ids, lanes
+/// snapshot, scrypt settings) through the hash itself.
+fn writer_config_integrity_answer(expected: &ExpectedDoc, work: &Path) -> Produced {
+    use checkpoint_format::{hash_canonical, omit};
+
+    let journey = run_writer_journey(expected, work);
+    let config = writer_config_object(&journey);
+    let recomputed = hash_canonical(&JsonValue::Object(omit(&config, &["integrity"])))
+        .expect("config re-stamp hashes");
+    let stamped_honestly = matches!(config.get("integrity"), Some(actual) if actual.as_str() == Some(recomputed.as_str()));
+
+    // Substitute the pinned entropy and restamp — what init would have written
+    // given the fixture's salt. (JsonObject is insertion-ordered without
+    // get_mut, so the settings block is rebuilt in place.)
+    let kdf_salt = expected
+        .constant_str("kdf_salt_b64")
+        .expect("writer-basics carries constants.kdf_salt_b64");
+    let mut substituted = config;
+    {
+        let mut settings = substituted
+            .remove("settings")
+            .and_then(JsonValue::into_object)
+            .expect("config.settings");
+        let mut kdf = settings
+            .remove("env_key_kdf")
+            .and_then(JsonValue::into_object)
+            .expect("settings.env_key_kdf");
+        kdf.set("salt", JsonValue::from(kdf_salt.as_str()));
+        settings.set("env_key_kdf", JsonValue::Object(kdf));
+        substituted.set("settings", JsonValue::Object(settings));
+    }
+    let integrity = hash_canonical(&JsonValue::Object(omit(&substituted, &["integrity"])))
+        .expect("substituted config hashes");
+    // The reported config is the stamped, salt-substituted one — the exact
+    // object whose integrity hash is reported, so the comparator can pin
+    // every other byte structurally.
+    substituted.set("integrity", JsonValue::from(integrity.as_str()));
+
+    Produced::Answer(JsonValue::Object(JsonObject::from([
+        ("integrity", JsonValue::from(integrity.as_str())),
+        ("matches_recomputed", JsonValue::Bool(stamped_honestly)),
+        ("config", JsonValue::Object(substituted)),
+    ])))
+}
+
+/// `answers.writer_blob_hashes`: each seeded content blob read back from its
+/// CAS address and re-hashed independently.
+fn writer_blob_hashes_answer(expected: &ExpectedDoc, work: &Path) -> Produced {
+    let journey = run_writer_journey(expected, work);
+    let mut rows = Vec::new();
+    for (path, hash, size) in &journey.blobs {
+        let rel = format!("objects/{}/{}", &hash[..2], hash);
+        let bytes = std::fs::read(journey.root.join(&rel)).expect("published blob readable");
+        rows.push(JsonValue::Object(JsonObject::from([
+            ("path", JsonValue::from(path.as_str())),
+            ("hash", JsonValue::from(hash.as_str())),
+            ("size", JsonValue::Int(*size as i64)),
+            (
+                "verified",
+                JsonValue::Bool(checkpoint_format::sha256_hex(&bytes) == *hash),
+            ),
+        ])));
+    }
+    Produced::Answer(JsonValue::Array(rows))
+}
+
+/// `answers.writer_manifest_hash`: the record-facing files-lane entry.
+fn writer_manifest_hash_answer(expected: &ExpectedDoc, work: &Path) -> Produced {
+    let journey = run_writer_journey(expected, work);
+    Produced::Answer(JsonValue::Object(JsonObject::from([
+        (
+            "manifest_hash",
+            JsonValue::from(journey.manifest_hash.as_str()),
+        ),
+        ("codec_version", JsonValue::Int(journey.codec_version)),
+        ("entries", JsonValue::Int(journey.entry_count as i64)),
+    ])))
+}
+
+/// `answers.writer_record_{id,serial,integrity}`: the minted record's identity.
+fn writer_record_answer(key: &str, expected: &ExpectedDoc, work: &Path) -> Produced {
+    let journey = run_writer_journey(expected, work);
+    let value = match key {
+        "writer_record_id" => journey.record_id,
+        "writer_record_serial" => journey.record_serial,
+        "writer_record_integrity" => journey.record_integrity,
+        other => unreachable!("produce routes only the three record keys here, got {other}"),
+    };
+    Produced::Answer(JsonValue::from(value.as_str()))
 }

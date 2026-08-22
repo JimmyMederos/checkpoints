@@ -36,7 +36,13 @@ pub enum GateTier {
     /// A Gate 1 requirement: blocked or failed rows of this tier fail the
     /// gate in BOTH modes.
     Gate1Required,
-    /// Declared Gate 2 scope: visible in the matrix, never gating.
+    /// Declared Gate 2 scope whose Rust capability HAS landed: gating exactly
+    /// like [`GateTier::Gate1Required`] — blocked or failed rows of this tier
+    /// fail the gate in BOTH modes (a landed capability that cannot reproduce
+    /// its pinned answers is divergence, not future scope).
+    Gate2Required,
+    /// Declared Gate 2 scope with no landed capability yet: visible in the
+    /// matrix, never gating.
     Gate2Future,
 }
 
@@ -44,8 +50,15 @@ impl GateTier {
     pub fn label(self) -> &'static str {
         match self {
             GateTier::Gate1Required => "gate-1-required",
+            GateTier::Gate2Required => "gate-2-required",
             GateTier::Gate2Future => "gate-2-future",
         }
+    }
+
+    /// True when blocked/failed rows of this tier fail the gate in both
+    /// modes (the gate logic treats the required tiers identically).
+    pub fn gates(self) -> bool {
+        !matches!(self, GateTier::Gate2Future)
     }
 }
 
@@ -55,9 +68,13 @@ impl GateTier {
 /// else — including the already-answered fork-point queries, the oracle legs,
 /// and every read-side verb — is a Gate 1 requirement. New future-scope keys
 /// (e.g. the link/mode corpus rows) get mapped here as they land.
+///
+/// Gate 2 update: the diff verb and the writer journey HAVE landed
+/// (`checkpoint-diff`, `checkpoint-store`), so their keys are now
+/// [`GateTier::Gate2Required`] — gated exactly like Gate 1.
 pub fn tier_of(key: &str) -> GateTier {
-    if key.starts_with("diff_") {
-        GateTier::Gate2Future
+    if key.starts_with("diff_") || key.starts_with("writer_") {
+        GateTier::Gate2Required
     } else {
         GateTier::Gate1Required
     }
@@ -88,13 +105,14 @@ pub fn class_of(key: &str) -> &'static str {
         _ if key.starts_with("diff_") || key.starts_with("fork_point_") => "diff",
         "show" | "show_first" => "show",
         "read_lane_future" => "lane",
+        key if key.starts_with("writer_") => "writer",
         "recapture" => "oracle",
         _ => "other",
     }
 }
 
 /// Summary order for the rollup section.
-const CLASS_ORDER: [&str; 13] = [
+const CLASS_ORDER: [&str; 14] = [
     "ids",
     "heads",
     "reachability",
@@ -106,6 +124,7 @@ const CLASS_ORDER: [&str; 13] = [
     "diff",
     "show",
     "lane",
+    "writer",
     "oracle",
     "other",
 ];
@@ -174,9 +193,9 @@ impl Matrix {
             "- Fixture bytes were hash-gated against `fixture-hashes.txt` before and after the run.\n",
         );
         out.push_str(
-            "- Tiers: `gate-1-required` rows gate the certificate — ZERO blocked or failed are \
-             allowed among them, in either mode; `gate-2-future` rows are declared Gate 2 scope \
-             (visible, non-gating).\n",
+            "- Tiers: `gate-1-required` and `gate-2-required` rows gate the certificate — ZERO \
+             blocked or failed are allowed among them, in either mode; `gate-2-future` rows are \
+             declared Gate 2 scope with no landed capability yet (visible, non-gating).\n",
         );
         out.push_str(
             "- Verdicts: `green` reproduced and matching; `blocked` not reproducible in pure Rust \
@@ -234,9 +253,15 @@ impl Matrix {
                 .filter(|r| r.verdict.word() == "not-run")
                 .count(),
         ));
-        for tier in [GateTier::Gate1Required, GateTier::Gate2Future] {
+        for tier in [
+            GateTier::Gate1Required,
+            GateTier::Gate2Required,
+            GateTier::Gate2Future,
+        ] {
             let suffix = match tier {
-                GateTier::Gate1Required => " (GATING: zero blocked/failed allowed)",
+                GateTier::Gate1Required | GateTier::Gate2Required => {
+                    " (GATING: zero blocked/failed allowed)"
+                }
                 GateTier::Gate2Future => " (visible, non-gating)",
             };
             out.push_str(&format!(
@@ -290,9 +315,9 @@ impl Matrix {
             }
             out.push_str(
                 "\nBlocked rows are evidence of unlanded Rust capability, not of divergence. A \
-                 blocked gate-1-required row FAILS the gate in either mode; gate-2-future rows \
-                 are visible but non-gating. Certification additionally requires the node oracle \
-                 leg to be green.\n",
+                 blocked GATING row (gate-1-required or gate-2-required) FAILS the gate in either \
+                 mode; gate-2-future rows are visible but non-gating. Certification additionally \
+                 requires the node oracle leg to be green.\n",
             );
         }
         out

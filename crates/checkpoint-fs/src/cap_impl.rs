@@ -24,7 +24,7 @@
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use cap_std::fs::{Dir, MetadataExt as CapMetadataExt, OpenOptions, OpenOptionsExt};
 
@@ -97,10 +97,20 @@ impl DirHandle for CapDir {
 
     fn symlink_metadata(&self, name: &OsStr) -> io::Result<EntryMeta> {
         let md = self.dir.symlink_metadata(Path::new(name))?;
+        // The comparison backend leaves the Gate 2 additions (`mode`,
+        // `special`) at their unobservable `None` — cap-std's metadata
+        // surface does not expose the POSIX vocabulary without backend
+        // work; the capture lane runs on the std backend.
         Ok(EntryMeta {
             kind: kind_of(md.file_type()),
             len: md.len(),
+            mode: None,
+            special: None,
         })
+    }
+
+    fn read_link(&self, name: &OsStr) -> io::Result<PathBuf> {
+        self.dir.read_link(Path::new(name))
     }
 
     fn entries(&self) -> io::Result<Vec<DirEntryInfo>> {

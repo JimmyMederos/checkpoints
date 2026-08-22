@@ -1,6 +1,8 @@
 //! Base64 for the envelope wire format.
 //!
-//! Two directions with two different laws:
+//! Carried by the `base64` crate per Gate-2 ruling R-4
+//! (rust-campaign/DEPENDENCY_POLICY.md); this module is the Node-semantics
+//! seam, not a hand-rolled codec. Two directions with two different laws:
 //!
 //! - [`decode_lenient`] mirrors Node's `Buffer.from(text, "base64")` used on
 //!   envelope fields: characters outside the alphabet are ignored and
@@ -8,11 +10,23 @@
 //!   this implementation stops at the first `=`. Envelope fields written by
 //!   either engine are canonical base64, so the difference is reachable only
 //!   on a malformed envelope — which then fails authentication either way.)
-//! - [`encode_standard`] is the RFC 4648 padded encoding, used when the AAD
-//!   re-encodes the DECODED salt (`salt.toString("base64")` in
-//!   `envelope.mjs`) — this must be exact, it feeds authentication.
+//! - [`encode_standard`] is the RFC 4648 padded encoding (`Buffer.toString(
+//!   "base64")`), used when the AAD re-encodes the DECODED salt — this must
+//!   be exact, it feeds authentication.
 
-const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+use base64::alphabet;
+use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+use base64::Engine;
+
+/// The crate engine behind both directions: standard alphabet; decoding
+/// tolerates present-or-absent padding because [`decode_lenient`] strips
+/// padding itself before handing text over.
+const ENGINE: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::STANDARD,
+    GeneralPurposeConfig::new()
+        .with_decode_padding_mode(DecodePaddingMode::Indifferent)
+        .with_decode_allow_trailing_bits(true),
+);
 
 fn decode_char(byte: u8) -> Option<u8> {
     match byte {
@@ -30,67 +44,31 @@ fn decode_char(byte: u8) -> Option<u8> {
 /// of 2 or 3 sextets still yields its 1 or 2 bytes (a lone trailing sextet
 /// yields nothing, as in Node).
 pub fn decode_lenient(text: &str) -> Vec<u8> {
-    let mut sextets: Vec<u8> = Vec::with_capacity(text.len() * 3 / 4);
+    // Keep only alphabet characters before the first `=`; everything else
+    // (whitespace, junk) is skipped exactly as Node's decoder does.
+    let mut chars: Vec<u8> = Vec::with_capacity(text.len());
     for byte in text.bytes() {
         if byte == b'=' {
             break;
         }
-        if let Some(value) = decode_char(byte) {
-            sextets.push(value);
+        if decode_char(byte).is_some() {
+            chars.push(byte);
         }
     }
-    let mut out = Vec::with_capacity(sextets.len() * 3 / 4);
-    let mut chunks = sextets.chunks_exact(4);
-    for group in &mut chunks {
-        let n = ((group[0] as u32) << 18)
-            | ((group[1] as u32) << 12)
-            | ((group[2] as u32) << 6)
-            | group[3] as u32;
-        out.extend_from_slice(&n.to_be_bytes()[1..]);
+    // A lone trailing sextet carries no bits (Node decodes it to nothing);
+    // the crate would call that an impossible length, so drop it here.
+    if chars.len() % 4 == 1 {
+        chars.pop();
     }
-    match chunks.remainder() {
-        [a, b] => {
-            let n = ((*a as u32) << 18) | ((*b as u32) << 12);
-            out.push(n.to_be_bytes()[1]);
-        }
-        [a, b, c] => {
-            let n = ((*a as u32) << 18) | ((*b as u32) << 12) | ((*c as u32) << 6);
-            out.extend_from_slice(&n.to_be_bytes()[1..3]);
-        }
-        _ => {}
-    }
-    out
+    ENGINE
+        .decode(&chars)
+        .expect("alphabet-only stream of decodable length cannot fail")
 }
 
 /// RFC 4648 standard encoding with padding — the exact bytes JS
 /// `Buffer.toString("base64")` produces for the AAD salt field.
 pub fn encode_standard(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    let mut chunks = bytes.chunks_exact(3);
-    for group in &mut chunks {
-        let n = ((group[0] as u32) << 16) | ((group[1] as u32) << 8) | group[2] as u32;
-        for shift in [18, 12, 6, 0] {
-            out.push(ALPHABET[(n >> shift) as usize & 63] as char);
-        }
-    }
-    match chunks.remainder() {
-        [a] => {
-            let n = (*a as u32) << 16;
-            out.push(ALPHABET[(n >> 18) as usize & 63] as char);
-            out.push(ALPHABET[(n >> 12) as usize & 63] as char);
-            out.push('=');
-            out.push('=');
-        }
-        [a, b] => {
-            let n = ((*a as u32) << 16) | ((*b as u32) << 8);
-            out.push(ALPHABET[(n >> 18) as usize & 63] as char);
-            out.push(ALPHABET[(n >> 12) as usize & 63] as char);
-            out.push(ALPHABET[(n >> 6) as usize & 63] as char);
-            out.push('=');
-        }
-        _ => {}
-    }
-    out
+    ENGINE.encode(bytes)
 }
 
 #[cfg(test)]

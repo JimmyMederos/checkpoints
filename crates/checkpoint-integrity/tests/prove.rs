@@ -259,7 +259,7 @@ fn prove_matches_the_corpus() {
         })
         .collect();
     fixtures.sort();
-    assert_eq!(fixtures.len(), 15, "the corpus pins fifteen fixtures");
+    assert_eq!(fixtures.len(), 16, "the corpus pins sixteen fixtures");
 
     let mut full_results = 0;
     let mut thrown = 0;
@@ -267,6 +267,17 @@ fn prove_matches_the_corpus() {
 
     for fixture in &fixtures {
         let doc = expected_doc(&corpus, fixture);
+        // Gate-2 writer-journey fixtures carry only writer_* keys; prove
+        // coverage for them is gated in checkpoint-conformance.
+        {
+            let answers = doc.as_object().and_then(|d| d.get("answers"));
+            if !answers
+                .and_then(|a| a.as_object())
+                .is_some_and(|a| a.contains_key("prove"))
+            {
+                continue;
+            }
+        }
         let now = answer_now_ms(&doc);
         let work = tempdir(fixture);
         let store_copy = work.join("store");

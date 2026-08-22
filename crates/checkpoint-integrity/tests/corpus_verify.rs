@@ -156,10 +156,19 @@ fn verify_matches_the_corpus() {
         })
         .collect();
     fixtures.sort();
-    assert_eq!(fixtures.len(), 15, "the corpus pins fifteen fixtures");
+    assert_eq!(fixtures.len(), 16, "the corpus pins sixteen fixtures");
 
     for fixture in &fixtures {
         let doc = expected_doc(&corpus, fixture);
+        // Gate-2 writer-journey fixtures carry only writer_* keys; verify
+        // coverage for them is gated in checkpoint-conformance.
+        let doc_answers = doc.as_object().and_then(|d| d.get("answers"));
+        if !doc_answers
+            .and_then(|a| a.as_object())
+            .is_some_and(|a| a.contains_key("verify"))
+        {
+            continue;
+        }
         let now = answer_now_ms(&doc);
         let work = tempdir(fixture);
         let store_copy = work.join("store");

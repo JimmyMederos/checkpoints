@@ -1,0 +1,18 @@
+[package]
+name = "checkpoint-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+checkpoint-format = { path = "../checkpoint-format" }
+checkpoint-fs = { path = "../checkpoint-fs" }
+checkpoint-cas = { path = "../checkpoint-cas" }
+checkpoint-history = { path = "../checkpoint-history" }
+
+[dev-dependencies]
+
+[[test]]
+name = "crash_seams"
+harness = false

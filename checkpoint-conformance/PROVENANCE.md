@@ -61,6 +61,10 @@ The work root holds THREE files; the capture scope names TWO. The manifest recor
 
 Two checkpoints on main with one file changed, one removed, one added, one untouched; `side` forks the FIRST and makes its own edit. Expected answers pin diffCheckpoints at both detail levels, the since-fork three-way form, and findForkPoint for a parted pair (main vs side) and an ancestor pair (c1 vs c2).
 
+### writer-basics
+
+Gate 2 writer journey, minted WITHOUT head movement or journal (save ordering law: Gate 2 ends at record publication) using ONLY the frozen engine's low-level exports — BlobStore.putBytes for two seeded content blobs, writeManifest for a hand-built files-lane payload, RecordStore.mint for one record over empty parents. store.json is replicated byte-exactly as openStore bootstrap's writeConfig writes it (omit/hashCanonical/canonicalBytes/durableWrite + DEFAULT_SCRYPT + registry.snapshot(); writeConfig itself is module-private), with the KDF salt pinned via constants.kdf_salt_b64 — cited per the determinism law: pinned HERE, never in the engine. Expected answers are computed BY THE ENGINE at mint time and recomputed at recapture from the committed bytes alone: config integrity, blob hashes (re-hashed through the CAS read path), manifest hash, record id/serial/integrity.
+
 ### history-window
 
 Twelve lane-less checkpoints whose timestamps stride backwards from the pinned answer clock: checkpoint i is (125 - 10*i) days old. Against the 30-day hide window that hides 9 of 12 log rows (i<=9 are older than 30 days); against the 90-day journal horizon, entries 1 and 2 are beyond it while entry 3 (95 days) survives only through the OFFER FLOOR — the picker's default page of 10 covers seqs 3..12, and undoTarget offers seq 12. One fixture covers both windows, which share the answer clock by construction.

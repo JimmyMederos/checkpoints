@@ -240,6 +240,67 @@ impl<D: DirHandle> RootedDir<D> {
             .map_err(|e| io_err(e, "read_dir", rel))
     }
 
+    /// Read the target of the symlink at `rel`, VERBATIM and never resolved
+    /// (the JS `readlink` arm, `src/files-lane.mjs:219-221`: links are
+    /// recorded AS LINKS; a target escaping the root is data, not a path
+    /// this authority follows — A5). Non-UTF-8 targets are decoded lossily
+    /// (the JS string model has no lossy case to mirror). `Ok(None)` =
+    /// absent. ADDITIVE for the Gate 2 CAPTURE lane.
+    pub fn symlink_target(&self, rel: &str) -> Result<Option<String>, CheckpointError> {
+        let components = validate_rel_path(rel)?;
+        let (dir, last) = match self.walk_parent(&components, rel)? {
+            Some(pair) => pair,
+            None => return Ok(None),
+        };
+        match dir.read_link(OsStr::new(last)) {
+            Ok(target) => Ok(Some(posix_slashed(&target))),
+            Err(e) if is_absent(&e) => Ok(None), // vanished since classification (R3)
+            Err(e) => Err(io_err(e, "readlink", rel)),
+        }
+    }
+
+    /// Open the regular file at `rel` through the rooted authority and
+    /// hand back the std handle itself. This is the acquisition primitive
+    /// for the Gate 2 stable-capture protocol (GATE2-INTERFACES §FILES
+    /// capture pins): capture must inspect the handle's identity/type/size,
+    /// stream-hash, RE-inspect THE SAME HANDLE, and retry on divergence —
+    /// which requires the handle, not a one-shot read. The type check
+    /// happens twice (lstat before open, fstat on the returned handle,
+    /// closing the check-to-use window, C4/A3); every component is opened
+    /// no-follow (C3). `Ok(None)` = absent.
+    ///
+    /// ADDITIVE for the Gate 2 CAPTURE lane.
+    pub fn open_regular_file(&self, rel: &str) -> Result<Option<std::fs::File>, CheckpointError> {
+        let components = validate_rel_path(rel)?;
+        let (dir, last) = match self.walk_parent(&components, rel)? {
+            Some(pair) => pair,
+            None => return Ok(None),
+        };
+        match dir.symlink_metadata(OsStr::new(last)) {
+            Ok(meta) => {
+                if meta.kind != EntryKind::File {
+                    return Err(type_mismatch(rel, "regular file", meta.kind.describe()));
+                }
+            }
+            Err(e) if is_absent(&e) => return Ok(None),
+            Err(e) => return Err(io_err(e, "inspect", rel)),
+        }
+        let file = match dir.open_file(OsStr::new(last)) {
+            Ok(file) => file,
+            Err(e) if is_absent(&e) => return Ok(None), // vanished since lstat (R3)
+            Err(e) if nofollow_refused(&e) => {
+                // Swapped to a symlink between lstat and open (A3).
+                return Err(type_mismatch(rel, "regular file", "symlink"));
+            }
+            Err(e) => return Err(io_err(e, "open", rel)),
+        };
+        let stat = file.metadata().map_err(|e| io_err(e, "fstat", rel))?;
+        if !stat.is_file() {
+            return Err(type_mismatch(rel, "regular file", "special file"));
+        }
+        Ok(Some(file))
+    }
+
     /// [`Self::read_dir`] under a cardinality budget (§8, the `dir-entries`
     /// role: the budget's `bytes` is an entry COUNT here). The enumeration
     /// itself is INCREMENTAL (sixth-audit BLOCKER 2): the backend stops
@@ -745,6 +806,20 @@ fn chmod_staged_file(
 
 fn is_absent(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::NotFound
+}
+
+/// The JS `toPosix` (`src/files-lane.mjs:141-143`): separators to `/`.
+/// On Unix nothing changes; win32's `\` becomes `/`.
+fn posix_slashed(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    #[cfg(windows)]
+    {
+        s.replace('\\', "/")
+    }
+    #[cfg(not(windows))]
+    {
+        s.into_owned()
+    }
 }
 
 /// A no-follow refusal from the platform: the terminal component turned out

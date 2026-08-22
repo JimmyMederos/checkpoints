@@ -325,10 +325,17 @@ fn json_answers_match_the_corpus() {
         })
         .collect();
     fixtures.sort();
-    assert_eq!(fixtures.len(), 15, "the corpus pins fifteen fixtures");
+    assert_eq!(fixtures.len(), 16, "the corpus pins sixteen fixtures");
 
     for fixture in &fixtures {
         let doc = expected_doc(&corpus, fixture);
+        // Gate-2 writer-journey fixtures (writer-basics) carry only their
+        // writer_* answer keys; the CLI read battery exercises exactly the
+        // keys a doc declares (same rule as journal_history below). Their
+        // gating lives in checkpoint-conformance.
+        if answers(&doc).get("records").is_none() {
+            continue;
+        }
         let now = answer_now_ms(&doc);
         let work = tempdir(fixture);
         let store = work.join("store");
@@ -705,13 +712,18 @@ fn prove_json_answers_match_the_corpus() {
         })
         .collect();
     fixtures.sort();
-    assert_eq!(fixtures.len(), 15, "the corpus pins fifteen fixtures");
+    assert_eq!(fixtures.len(), 16, "the corpus pins sixteen fixtures");
 
     let mut proved = 0;
     let mut refused = 0;
 
     for fixture in &fixtures {
         let doc = expected_doc(&corpus, fixture);
+        // Same scoping rule as the read battery: only fixtures that recorded
+        // a prove answer take part (writer-journey fixtures do not).
+        if answers(&doc).get("prove").is_none() {
+            continue;
+        }
         let now = answer_now_ms(&doc);
         let work = tempdir(&format!("prove-{fixture}"));
         let store = work.join("store");

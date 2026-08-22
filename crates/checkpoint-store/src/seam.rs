@@ -1,0 +1,41 @@
+//! Crash/pause seams for kill-testing publication boundaries.
+//!
+//! Mirrors the JS env protocol (`src/crash-points.mjs`) so the existing torture-harness patterns carry over:
+//! arming requires BOTH `CHECKPOINT_ALLOW_CRASH_POINTS=1` and
+//! `CHECKPOINT_CRASH_AT=<name>`; an unknown name is a hard error. The seam
+//! prints a synchronous announce marker on stdout, then aborts without
+//! running destructors.
+
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Exhaustive declared list; extend only with the capability that fires it.
+pub const CRASH_POINTS: &[&str] = &[
+    "save:manifests-written-record-unwritten",
+    "save:record-written-head-unmoved",
+];
+
+static ARMING_CHECKED: AtomicBool = AtomicBool::new(false);
+
+/// Fire point `name`: abort the process at this exact boundary when armed.
+/// In production (not armed) this is a no-op.
+pub fn crash_point(name: &str) {
+    if !CRASH_POINTS.contains(&name) {
+        panic!("unknown crash point: {name}");
+    }
+    if std::env::var("CHECKPOINT_ALLOW_CRASH_POINTS").as_deref() != Ok("1") {
+        return;
+    }
+    let Ok(target) = std::env::var("CHECKPOINT_CRASH_AT") else {
+        return;
+    };
+    if target != name {
+        return;
+    }
+    // Synchronous unbuffered announce before death, like the JS harness.
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "CRASH-POINT {name}");
+    let _ = out.flush();
+    ARMING_CHECKED.store(true, Ordering::SeqCst);
+    std::process::abort();
+}

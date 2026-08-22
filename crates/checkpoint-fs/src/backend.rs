@@ -23,7 +23,7 @@
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// What a directory entry or lstat turned out to be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,12 +64,45 @@ impl From<std::fs::FileType> for EntryKind {
     }
 }
 
+/// The POSIX special-file vocabulary the FILES capture names in its
+/// `skipped` rows (`specialKind`, `src/files-lane.mjs:248-254`: "WHAT it was,
+/// not merely that it was skipped"). ADDITIVE (Gate 2 CAPTURE lane): the
+/// coarse [`EntryKind::Other`] could not say WHICH kind of special file a
+/// tree held, and "3 entries skipped" is not something an operator can act
+/// on. [`EntryKind`] itself is left untouched so existing exhaustive
+/// matches in other crates keep compiling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpecialKind {
+    Fifo,
+    Socket,
+    BlockDevice,
+    CharacterDevice,
+}
+
+impl SpecialKind {
+    /// The exact JS spelling carried in `skipped[].kind`.
+    pub fn describe(self) -> &'static str {
+        match self {
+            SpecialKind::Fifo => "fifo",
+            SpecialKind::Socket => "socket",
+            SpecialKind::BlockDevice => "block-device",
+            SpecialKind::CharacterDevice => "character-device",
+        }
+    }
+}
+
 /// lstat-style metadata: type and length, taken without following a terminal
-/// symlink (C3).
+/// symlink (C3). `mode`/`special` are Gate 2 additions (CAPTURE lane):
+/// `mode` carries the permission bits masked with
+/// [`crate::rooted::MODE_MASK`] where the platform can observe them
+/// (`None` on win32 — JS omits the field there, `files-lane.mjs:359-371`);
+/// `special` refines [`EntryKind::Other`] into the named vocabulary above.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EntryMeta {
     pub kind: EntryKind,
     pub len: u64,
+    pub mode: Option<u32>,
+    pub special: Option<SpecialKind>,
 }
 
 /// A directory entry yielded by enumeration: name plus best-effort type
@@ -105,6 +138,20 @@ pub trait DirHandle: Sized {
 
     /// lstat a direct child (terminal symlink not followed).
     fn symlink_metadata(&self, name: &OsStr) -> io::Result<EntryMeta>;
+
+    /// Read the target of a direct child symlink, VERBATIM (the JS
+    /// `readlink`, `src/files-lane.mjs:220` — a link's target is data,
+    /// never a path the engine resolves). The default is an honest
+    /// `Unsupported` for backends that cannot read reparse targets yet;
+    /// the capture lane surfaces that as a typed error rather than
+    /// inventing a target.
+    fn read_link(&self, name: &OsStr) -> io::Result<PathBuf> {
+        let _ = name;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this backend cannot read symlink targets",
+        ))
+    }
 
     /// Enumerate this directory's entries.
     fn entries(&self) -> io::Result<Vec<DirEntryInfo>>;
