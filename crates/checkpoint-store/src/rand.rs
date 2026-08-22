@@ -2,43 +2,115 @@
 //!
 //! Convention mirror of `checkpoint-fs` (`rooted.rs::random_suffix_hex`) and
 //! the JS engine's `randomBytes(8).toString("hex")` staging suffix
-//! (`src/durable.mjs:42-44`): `/dev/urandom` is the primary source; a
-//! time-xor-counter fallback keeps the process working where the device file
-//! does not exist (the randomness only needs to make O_EXCL collisions rare,
-//! not secret — exclusivity comes from the exclusive create itself).
+//! (`src/durable.mjs:42-44`).
 //!
-//! No dependency was added for this (lane ruling): the workspace admits
-//! `getrandom` under DEPENDENCY_POLICY.md, but this lane was directed to use
-//! std-only randomness. The salt base64 below is a hand-rolled standard
-//! alphabet encoder over exactly 16 bytes — the fixed input shape makes a
-//! second base64 implementation here a dozen lines rather than a new edge.
+//! Entropy comes EXCLUSIVELY from the OS through the workspace's `getrandom`
+//! 0.2 dependency — the capability DEPENDENCY_POLICY.md records as "not
+//! self-implementable without FFI": `getrandom` IS the
+//! getrandom(2)/BCryptGenRandom boundary, small, reviewed, and the accepted
+//! cost of OS entropy (see its per-dep record in
+//! `rust-campaign/DEPENDENCY_POLICY.md`, the same record checkpoint-integrity
+//! cites for per-seal salt/nonce).
+//!
+//! Gate-2 wave-1 hardening REMOVAL: this module previously read `/dev/urandom`
+//! with a time-xor-counter deterministic fallback. On platforms without a
+//! device file (notably Windows) the fallback was ALWAYS used — including for
+//! the ENV KDF SALT minted at init — defeating salt-uniqueness guarantees.
+//! The fallback is gone. Entropy failure fails CLOSED with the typed refusal
+//! [`entropy_unavailable`] (`random/entropy-unavailable`); there is no
+//! deterministic byte path left in this module, and no call site can obtain
+//! predictable bytes.
+//!
+//! The base64 below remains a hand-rolled standard-alphabet encoder over
+//! exactly 16 bytes — the fixed input shape makes a second base64
+//! implementation here a dozen lines rather than a new edge.
+//!
+//! # Injectable entropy seam (Gate 2 wave-1 hardening)
+//!
+//! [`EntropySource`] is the minimal capability every consumer needs
+//! (fill a buffer, fail typed); [`GetrandomSource`] is the production
+//! implementation over getrandom(2)/BCryptGenRandom. The seam exists so the
+//! FAIL-CLOSED law is kill-testable: a source that cannot deliver entropy
+//! must surface the typed `random/entropy-unavailable` refusal out of the
+//! staging-name and KDF-salt paths — never a panic, never fallback bytes.
+//! Public API signatures of `init_store`/`Publisher::open` are unchanged;
+//! injection flows through [`crate::publish::Publisher::open_with_entropy`]
+//! and the `_from` primitives below (default parameter pattern: production
+//! always constructs [`GetrandomSource`]).
 
-use std::io::Read;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
-/// Read `n` bytes of randomness. Infallible at the call sites this crate
-/// needs: `/dev/urandom` first, deterministic fallback second.
-pub(crate) fn random_bytes(n: usize) -> Vec<u8> {
+use checkpoint_format::error::refusal;
+use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
+use getrandom::getrandom;
+
+/// A source of OS entropy. One method, failing CLOSED: implementations
+/// return the typed refusal on unavailability and NEVER substitute
+/// deterministic bytes.
+pub trait EntropySource: Send + Sync {
+    /// Fill `buf` with entropy or refuse typed
+    /// (`random/entropy-unavailable`-class), never degrade.
+    fn fill(&self, buf: &mut [u8]) -> Result<(), CheckpointError>;
+}
+
+/// The production source: OS entropy exclusively via the workspace's
+/// reviewed `getrandom` dependency (see the module doc). No fallback path.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GetrandomSource;
+
+impl EntropySource for GetrandomSource {
+    fn fill(&self, buf: &mut [u8]) -> Result<(), CheckpointError> {
+        getrandom(buf).map_err(|e| entropy_unavailable(&e))
+    }
+}
+
+/// Fill `buf` from `source`.
+pub fn fill_random_from(source: &dyn EntropySource, buf: &mut [u8]) -> Result<(), CheckpointError> {
+    source.fill(buf)
+}
+
+/// Read `n` bytes from `source`, or the typed
+/// `random/entropy-unavailable` refusal.
+pub fn random_bytes_from(source: &dyn EntropySource, n: usize) -> Result<Vec<u8>, CheckpointError> {
     let mut bytes = vec![0u8; n];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        if f.read_exact(&mut bytes).is_ok() {
-            return bytes;
-        }
-    }
-    // Fallback (see module docs): nanos xor a process-wide counter.
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let mut state = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0)
-        ^ COUNTER.fetch_add(1, Ordering::Relaxed).rotate_left(32);
-    for byte in bytes.iter_mut() {
-        state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        *byte = (state >> 33) as u8;
-    }
-    bytes
+    source.fill(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// The process default source (production). Kept behind one binding so no
+/// call site grows its own constructor.
+pub(crate) fn default_source() -> Arc<dyn EntropySource> {
+    Arc::new(GetrandomSource)
+}
+
+/// Read `n` bytes of OS randomness, or the typed
+/// `random/entropy-unavailable` refusal.
+pub(crate) fn random_bytes(n: usize) -> Result<Vec<u8>, CheckpointError> {
+    random_bytes_from(default_source().as_ref(), n)
+}
+
+/// The typed refusal for an unavailable OS entropy source. A refusal (not an
+/// io error): the failure is not "the device was busy", it is "this process
+/// cannot honestly obtain randomness, and every consumer of these bytes
+/// (staging exclusivity, KDF salt uniqueness) requires them to be
+/// unpredictable".
+pub(crate) fn entropy_unavailable(err: &getrandom::Error) -> CheckpointError {
+    refusal(
+        "random/entropy-unavailable",
+        format!(
+            "OS entropy source unavailable ({err}); refusing to derive \
+             predictable bytes for names or key-derivation salts"
+        ),
+        JsonObject::from([
+            ("source", JsonValue::from("getrandom")),
+            (
+                "recover",
+                JsonValue::from(
+                    "run on a platform with a working OS entropy source; there is no fallback",
+                ),
+            ),
+        ]),
+    )
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -47,12 +119,21 @@ fn hex(bytes: &[u8]) -> String {
 
 /// A collision-free staging name, mirroring `stagingPath`
 /// (`src/durable.mjs:42-44`): `<label>-<pid hex>-<16 random hex>.tmp`.
-pub(crate) fn staging_name(label: &str) -> String {
-    format!(
+///
+/// Fallible and source-threaded: the random suffix comes from `source` —
+/// OS entropy or the typed refusal. There is NO infallible wrapper: every
+/// caller propagates the refusal (wave-1 hardening removed the panicking
+/// `staging_name` compatibility shim along with the deterministic fallback
+/// it guarded against).
+pub(crate) fn try_staging_name(
+    source: &dyn EntropySource,
+    label: &str,
+) -> Result<String, CheckpointError> {
+    Ok(format!(
         "{label}-{:x}-{}.tmp",
         std::process::id(),
-        hex(&random_bytes(8))
-    )
+        hex(&random_bytes_from(source, 8)?)
+    ))
 }
 
 /// Standard-alphabet, padded base64 (`Buffer.toString("base64")`) — used for
@@ -85,6 +166,22 @@ pub(crate) fn base64(data: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    /// THE hardening pin: the mapped entropy refusal carries the typed code,
+    /// is a Refusal (not an io error), and names the source + remedy.
+    #[test]
+    fn entropy_failure_maps_to_the_typed_refusal() {
+        let err = entropy_unavailable(&getrandom::Error::UNSUPPORTED);
+        assert_eq!(err.code, "random/entropy-unavailable");
+        assert_eq!(
+            err.kind,
+            checkpoint_format::ErrorKind::Refusal,
+            "fail-closed must be a refusal, not an io-class error"
+        );
+        assert!(err.message.contains("refusing to derive"));
+        assert!(err.detail.contains_key("source"));
+        assert!(err.detail.contains_key("recover"));
+    }
+
     #[test]
     fn base64_matches_known_vectors() {
         // RFC 4648 test vectors.
@@ -98,14 +195,23 @@ mod tests {
     #[test]
     fn sixteen_random_salt_bytes_encode_to_the_pinned_length() {
         // b64(16 random bytes) is exactly 24 chars ending "==".
-        let salt = base64(&random_bytes(16));
+        let salt = base64(&random_bytes(16).unwrap());
         assert_eq!(salt.len(), 24);
         assert!(salt.ends_with("=="));
     }
 
+    /// Fresh OS entropy every call — two draws of the same length differ
+    /// (256 bits colliding is no accident).
+    #[test]
+    fn successive_draws_of_os_entropy_differ() {
+        let a = random_bytes(32).unwrap();
+        let b = random_bytes(32).unwrap();
+        assert_ne!(a, b);
+    }
+
     #[test]
     fn staging_names_match_the_js_shape() {
-        let name = staging_name("blob");
+        let name = try_staging_name(&GetrandomSource, "blob").unwrap();
         // <label>-<pid hex>-<16 hex>.tmp
         let pid = std::process::id();
         let prefix = format!("blob-{pid:x}-");

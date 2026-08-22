@@ -24,6 +24,44 @@
 //!   foreign configs propagate their own typed refusals from
 //!   [`checkpoint_format::config`] exactly as `loadConfig` raises them.
 //!
+//! # Gate-2 wave-1 hardening: pinned parent authority
+//!
+//! The bootstrap previously began with a raw
+//! `std::fs::create_dir_all(store_root)` BEFORE any authority was acquired.
+//! An attacker controlling the parent directory could redirect the entire
+//! store by planting a symlink at the final path component. The acquisition
+//! now runs entirely through rooted handles:
+//!
+//! 1. the store root's PARENT directory is opened as a [`StdRootedDir`] and
+//!    its identity witnessed (`FS-THREAT-MODEL §4` — the one ambient
+//!    resolution);
+//! 2. after the [`InitAuthorityProbe`] seam hook, the parent NAME is
+//!    re-witnessed against the pinned identity (read-only ambient lstat) —
+//!    a parent swapped in that window is the typed refusal
+//!    `store/parent-swapped`, before ANY effect;
+//! 3. the final component is validated WITHOUT following symlinks through
+//!    the pinned handle (lstat): a symlinked store root — dangling or not —
+//!    is the typed refusal `store/root-symlink`; a non-directory is
+//!    `fs/type-mismatch`;
+//! 4. a missing store root is created THROUGH the parent handle
+//!    (`create_dir`, no-follow reopen on race), then opened as a child-root
+//!    authority (`open_child_root`);
+//! 5. the publisher's own root open must witness the SAME identity as the
+//!    child-root authority (`fs/root-identity-changed` otherwise), closing
+//!    the check-to-use window between creation and publication;
+//! 6. ALL layout creation (`objects/ records/ heads/ tmp/`) happens through
+//!    the publisher's pinned store-root handle, as before.
+//!
+//! Parity notes (documented divergences, both pre-existing):
+//! - MISSING ANCESTOR directories of the parent are still created with a
+//!   recursive ambient ensure exactly as the JS `ensureDir` chain did — the
+//!   hardening boundary is the FINAL component (the store root itself),
+//!   which is never created or resolved through an ambient path;
+//! - the config write flows through `Publisher::durable_write_via_tmp`
+//!   (tmp/-staged, crash-orphan confinement to `tmp/` preserved); its
+//!   cross-directory promote rename remains publish.rs's documented
+//!   divergence, owned by the publish lane.
+//!
 //! # Gate-3 divergence (documented)
 //!
 //! JS bootstrap takes the per-project FILE lock and waits out contention,
@@ -35,7 +73,7 @@
 //! safety-correction deferred by conductor ruling — disposable single-writer
 //! stores only.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use checkpoint_format::config::{
@@ -45,7 +83,7 @@ use checkpoint_format::config::{
 use checkpoint_format::layout::StorePaths;
 use checkpoint_format::records::SCHEMA_VERSION;
 use checkpoint_format::{canonical_bytes, canonicalize, CheckpointError, JsonObject, JsonValue};
-use checkpoint_fs::ByteBudget;
+use checkpoint_fs::{ByteBudget, EntryKind, StdRootedDir};
 use checkpoint_history::lanes::LaneRegistryReader;
 
 use crate::publish::Publisher;
@@ -107,6 +145,20 @@ pub struct InitOutcome {
     pub created: bool,
 }
 
+/// Test seam for the authority-acquisition window, mirroring
+/// checkpoint-capture's `RaceProbe` convention: the hook fires at the one
+/// point a racing attacker could act between pinning the parent authority
+/// and any validation or mutation of the store-root component. Production
+/// passes `()`.
+pub trait InitAuthorityProbe {
+    /// Called after the parent directory's handle is pinned and its identity
+    /// witnessed, BEFORE the parent name is re-witnessed and the store-root
+    /// component is validated/created.
+    fn on_parent_pinned(&self, _parent: &Path) {}
+}
+
+impl InitAuthorityProbe for () {}
+
 /// Open (or create) the disposable store at `root`
 /// (`openStore`, `src/store.mjs:1303+`). `now_epoch_ms` is the injected
 /// clock, consulted once for a fresh `created_at`.
@@ -119,11 +171,29 @@ pub fn init_store(
     root_id: &str,
     now_epoch_ms: impl Fn() -> u64,
 ) -> Result<InitOutcome, CheckpointError> {
-    // ensureDir is recursive in the JS; the root itself may not exist yet.
-    std::fs::create_dir_all(root).map_err(|e| {
-        checkpoint_fs::error::io(e, "create store root", &root.display().to_string())
-    })?;
+    init_store_with_probe(root, project_id, root_id, now_epoch_ms, &())
+}
+
+/// [`init_store`] with an authority-race probe injected (test seam; see
+/// [`InitAuthorityProbe`]). The public contract is identical.
+pub fn init_store_with_probe(
+    root: &Path,
+    project_id: &str,
+    root_id: &str,
+    now_epoch_ms: impl Fn() -> u64,
+    probe: &impl InitAuthorityProbe,
+) -> Result<InitOutcome, CheckpointError> {
+    // PINNED PARENT AUTHORITY FIRST (wave-1 hardening): no ambient mutation
+    // happens before a rooted handle pins the parent of the store root.
+    let store_rooted = acquire_store_root(root, probe)?;
     let publisher = Publisher::open(root)?;
+    // Close the check-to-use window between creating/opening the store root
+    // through the parent authority and the publisher's own root open (§4):
+    // a name swapped in between must not redirect publication.
+    if publisher.rooted().identity() != store_rooted.identity() {
+        return Err(root_identity_changed(root));
+    }
+    drop(store_rooted);
     let paths = publisher.paths().clone();
 
     // The four working directories; quarantine/ deliberately NOT created
@@ -173,7 +243,7 @@ pub fn init_store(
                 None => {
                     current = Some(write_config(
                         &publisher,
-                        &fresh_config(project_id, root_id, now_epoch_ms()),
+                        &fresh_config(project_id, root_id, now_epoch_ms())?,
                     )?);
                     created = true;
                 }
@@ -193,7 +263,7 @@ pub fn init_store(
                             .and_then(JsonValue::as_object)
                             .cloned()
                             .unwrap_or_default();
-                        settings.set("env_key_kdf", JsonValue::Object(new_kdf_settings()));
+                        settings.set("env_key_kdf", JsonValue::Object(new_kdf_settings()?));
                         config.set("settings", JsonValue::Object(settings));
                         config = write_config(&publisher, &config)?;
                         created = true;
@@ -224,6 +294,96 @@ pub fn init_store(
     })
 }
 
+/// Acquire authority over the store root through its PINNED PARENT (see the
+/// module docs, "pinned parent authority"). Returns the child-root authority
+/// on the store root itself; the caller cross-checks it against whatever the
+/// publisher opens.
+fn acquire_store_root(
+    root: &Path,
+    probe: &impl InitAuthorityProbe,
+) -> Result<StdRootedDir, CheckpointError> {
+    let name = root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| path_invalid_root(root))?;
+    let parent_path = match root.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."), // a bare relative store name sits in cwd
+    };
+
+    let parent = match StdRootedDir::open(&parent_path) {
+        Ok(parent) => parent,
+        // Parity with the JS recursive ensureDir (`store.mjs:1321`): missing
+        // ANCESTORS are still ensured ambiently exactly as before this
+        // hardening. The FINAL component — the store root itself — is never
+        // created or resolved through an ambient path; everything below acts
+        // through the pinned handle.
+        Err(e) if e.code == "ENOENT" => {
+            std::fs::create_dir_all(&parent_path).map_err(|e| {
+                checkpoint_fs::error::io(
+                    e,
+                    "ensure store-root parents",
+                    &parent_path.display().to_string(),
+                )
+            })?;
+            StdRootedDir::open(&parent_path)?
+        }
+        Err(e) => return Err(e),
+    };
+    let pinned_identity = parent.identity();
+
+    // The acquisition window: a racing attacker swaps directories HERE.
+    probe.on_parent_pinned(&parent_path);
+
+    // Re-witness the NAME against the pinned identity (read-only ambient
+    // lstat) BEFORE any effect. A swapped parent refuses typed instead of
+    // creating anything through the redirected path.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let now = std::fs::symlink_metadata(&parent_path).map_err(|e| {
+            checkpoint_fs::error::io(
+                e,
+                "re-witness store-root parent",
+                &parent_path.display().to_string(),
+            )
+        })?;
+        if (now.dev(), now.ino()) != (pinned_identity.device, pinned_identity.inode) {
+            return Err(parent_swapped(root, &parent_path));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pinned_identity;
+    }
+
+    // Validate/resolve the final component WITHOUT following symlinks (C3):
+    // lstat through the pinned handle answers what the NAME currently is.
+    match parent.metadata(name)? {
+        Some(meta) => match meta.kind {
+            EntryKind::Dir => {}
+            // Dangling or not — a symlinked store root is refused, never
+            // followed: an attacker controlling the parent must not be able
+            // to redirect the store onto a directory of their choosing.
+            EntryKind::Symlink => return Err(store_root_symlink(root)),
+            other => {
+                return Err(checkpoint_fs::error::type_mismatch(
+                    name,
+                    "directory",
+                    other.describe(),
+                ))
+            }
+        },
+        None => parent.ensure_dir_all(name)?,
+    }
+
+    // Open the created/existing store root as a rooted authority THROUGH the
+    // parent handle: no-follow on the name (a symlink swapped into the race
+    // window fails typed `fs/type-mismatch`, never followed), identity
+    // witnessed exactly like any authority acquisition (R2).
+    parent.open_child_root(name)
+}
+
 /// `needsBootstrap(found)` (`store.mjs:1401`): no config, no KDF salt block,
 /// or a non-string `integrity` all require bootstrap work.
 fn needs_bootstrap(config: Option<&JsonObject>) -> bool {
@@ -250,8 +410,12 @@ fn write_config(publisher: &Publisher, config: &JsonObject) -> Result<JsonObject
 /// The fresh-config draft (`store.mjs:1482-1488`) plus the registry snapshot
 /// the constructor passes as `lanes` (the CLI registers files/env/state,
 /// `bin/checkpoint.mjs:213`; the read model lives in checkpoint-history).
-fn fresh_config(project_id: &str, root_id: &str, now_epoch_ms: u64) -> JsonObject {
-    JsonObject::from([
+fn fresh_config(
+    project_id: &str,
+    root_id: &str,
+    now_epoch_ms: u64,
+) -> Result<JsonObject, CheckpointError> {
+    Ok(JsonObject::from([
         ("schema_version", JsonValue::from(STORE_SCHEMA_VERSION)),
         ("record_schema_version", JsonValue::from(SCHEMA_VERSION)),
         ("project_id", JsonValue::from(project_id)),
@@ -264,23 +428,30 @@ fn fresh_config(project_id: &str, root_id: &str, now_epoch_ms: u64) -> JsonObjec
             "settings",
             JsonValue::Object(JsonObject::from([(
                 "env_key_kdf",
-                JsonValue::Object(new_kdf_settings()),
+                JsonValue::Object(new_kdf_settings()?),
             )])),
         ),
         ("lanes", registry_snapshot()),
-    ])
+    ]))
 }
 
 /// `newKdfSettings` (`store.mjs:69-71`) over `DEFAULT_SCRYPT`
 /// (`envelope.mjs:172`): scrypt with a fresh public 16-byte salt.
-pub fn new_kdf_settings() -> JsonObject {
-    JsonObject::from([
+///
+/// The salt is OS entropy via [`crate::rand`] — getrandom exclusively, no
+/// deterministic fallback (wave-1 hardening: the old fallback was ALWAYS
+/// used on Windows, making salts predictable). An unavailable entropy source
+/// refuses typed `random/entropy-unavailable`; a store is never bootstrapped
+/// over a predictable salt.
+pub fn new_kdf_settings() -> Result<JsonObject, CheckpointError> {
+    let salt = random_bytes(16)?;
+    Ok(JsonObject::from([
         ("algorithm", JsonValue::from("scrypt")),
-        ("salt", JsonValue::from(base64(&random_bytes(16)))),
+        ("salt", JsonValue::from(base64(&salt))),
         ("N", JsonValue::Int(DEFAULT_SCRYPT_N)),
         ("r", JsonValue::Int(8)),
         ("p", JsonValue::Int(1)),
-    ])
+    ]))
 }
 
 /// `registry.snapshot()` (`lanes.mjs:90-98`): names default-sorted, each lane
@@ -323,6 +494,80 @@ fn registry_snapshot() -> JsonValue {
                 ]))
             })
             .collect(),
+    )
+}
+
+/// The store root's final path component is a symlink (dangling or not):
+/// refused, never followed — an attacker controlling the parent directory
+/// must not be able to redirect the store onto a directory of their
+/// choosing. ADDITIVE Rust-only code (wave-1 hardening; the JS engine never
+/// defended its own bootstrap).
+fn store_root_symlink(root: &Path) -> CheckpointError {
+    checkpoint_format::error::refusal(
+        "store/root-symlink",
+        format!(
+            "refusing to open store root {}: the final path component is a symlink and the \
+             parent directory is not trusted to resolve it",
+            root.display()
+        ),
+        JsonObject::from([
+            ("root", JsonValue::from(root.display().to_string())),
+            (
+                "recover",
+                JsonValue::from(
+                    "create the store at a real directory path; remove the symlink at the \
+                     store-root name",
+                ),
+            ),
+        ]),
+    )
+}
+
+/// The parent directory's NAME stopped resolving to the identity pinned at
+/// authority acquisition (renamed/replaced in the check-to-use window).
+/// Refused before ANY effect, so nothing is ever written through the
+/// redirected path. ADDITIVE Rust-only code (wave-1 hardening).
+fn parent_swapped(root: &Path, parent: &Path) -> CheckpointError {
+    checkpoint_format::error::refusal(
+        "store/parent-swapped",
+        format!(
+            "the parent {} of store root {} was replaced after its authority was pinned; \
+             refusing to create or open the store through a redirected path",
+            parent.display(),
+            root.display()
+        ),
+        JsonObject::from([
+            ("root", JsonValue::from(root.display().to_string())),
+            ("parent", JsonValue::from(parent.display().to_string())),
+            (
+                "recover",
+                JsonValue::from("retry the init on a stable parent directory"),
+            ),
+        ]),
+    )
+}
+
+/// The publisher's root open witnessed a different identity than the
+/// child-root authority acquired through the pinned parent: the store-root
+/// name was swapped in between. Reuses the fs vocabulary of `RootedDir`'s
+/// revalidation arm.
+fn root_identity_changed(root: &Path) -> CheckpointError {
+    checkpoint_format::error::refusal(
+        "fs/root-identity-changed",
+        format!(
+            "store root {} changed identity between authority acquisition and publisher open",
+            root.display()
+        ),
+        JsonObject::from([("root", JsonValue::from(root.display().to_string()))]),
+    )
+}
+
+/// The path cannot yield a store-root component at all (`/`, `.`, `..`,
+/// non-UTF-8 tails): there is nothing to pin a name onto.
+fn path_invalid_root(root: &Path) -> CheckpointError {
+    checkpoint_fs::error::path_invalid(
+        &root.display().to_string(),
+        "the store root needs a final path component that names the store directory",
     )
 }
 

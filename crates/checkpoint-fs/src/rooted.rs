@@ -9,8 +9,7 @@
 
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};
-use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
 
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 
@@ -65,14 +64,311 @@ pub struct PublishOutcome {
 /// Mirrors `durable.mjs`'s `fsync` option: `true` = atomicity + durability
 /// (the store default), `false` = atomicity only (restore content writes,
 /// `CONTENT_WRITE_FSYNC = false`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PublishOptions {
+///
+/// The struct carries an OPTIONAL boundary observer (`on_boundary`,
+/// GATE2-INTERFACES.md §Kill/pause seams): when set, it is invoked
+/// synchronously with a boundary name at each authority-carrying step of
+/// [`RootedDir::stage_publication`](RootedDir::stage_publication) /
+/// [`StagedPublication::promote`] — exactly the five declared seam names:
+/// `save:staging-created`, `save:staged-synced`, `save:parent-created`,
+/// `save:promoted`, `save:dest-synced`. checkpoint-fs stays POLICY-FREE: it
+/// never reads environment or decides what firing means; it only calls the
+/// hook, synchronously, immediately after the named effect completes and
+/// before anything further happens. Production passes `None` (the
+/// `DURABLE`/`ATOMIC_ONLY` consts). The lifetime exists so the observer can
+/// be a borrowed closure; every pre-existing use (`PublishOptions::DURABLE`)
+/// continues to compile unchanged.
+///
+/// A second OPTIONAL field, `on_pre_promote`, is the TEST-ONLY fault/race
+/// injection point for the post-promote verification guard (Gate 2
+/// writer-hardening lane): it fires synchronously AFTER the destination
+/// parent has been acquired and identity-witnessed (`save:parent-created`)
+/// and BEFORE the promotion rename — exactly the window the verification
+/// exists to defend, and a window no boundary observer covers. Production
+/// never sets it (both consts carry `None`, and nothing else in this
+/// workspace constructs `PublishOptions` literally); like `on_boundary`,
+/// checkpoint-fs stays POLICY-FREE — it only calls the hook and never reads
+/// environment or interprets what the hook did.
+#[derive(Clone, Copy)]
+pub struct PublishOptions<'r> {
     pub fsync: bool,
+    pub on_boundary: Option<&'r (dyn Fn(&str) + Send + Sync)>,
+    /// Test-only race-injection hook between destination acquisition and
+    /// the rename. Production: always `None`.
+    pub on_pre_promote: Option<&'r (dyn Fn() + Send + Sync)>,
 }
 
-impl PublishOptions {
-    pub const DURABLE: PublishOptions = PublishOptions { fsync: true };
-    pub const ATOMIC_ONLY: PublishOptions = PublishOptions { fsync: false };
+impl PublishOptions<'static> {
+    pub const DURABLE: PublishOptions<'static> = PublishOptions {
+        fsync: true,
+        on_boundary: None,
+        on_pre_promote: None,
+    };
+    pub const ATOMIC_ONLY: PublishOptions<'static> = PublishOptions {
+        fsync: false,
+        on_boundary: None,
+        on_pre_promote: None,
+    };
+}
+
+impl PublishOptions<'_> {
+    /// Announce one publication boundary through the optional observer
+    /// (synchronous, before any later effect; a missing observer is the
+    /// production no-op).
+    fn announce(&self, boundary: &str) {
+        if let Some(on_boundary) = self.on_boundary {
+            on_boundary(boundary);
+        }
+    }
+}
+
+/// A publication staged under the authority's tmp/ tree and not yet
+/// promoted — the in-flight state of
+/// [`RootedDir::stage_publication`](RootedDir::stage_publication).
+///
+/// The staged file is held by TWO handles, both pinned at creation:
+/// the staging file's own fd (written + fsynced before this type exists)
+/// and the tmp directory handle the staging NAME lives in. Every further
+/// effect — promotion rename, failure sweep — resolves through one of those
+/// held handles (`*at`-style relative operations), never through a path
+/// string re-resolved against the ambient filesystem (R1/C2): renaming or
+/// symlink-swapping `<root>/tmp` after staging cannot redirect or strand
+/// the staged bytes.
+///
+/// Sweep-on-failure is structural (C7 / `cas.mjs:101-107`): if the holder
+/// is dropped without a successful [`promote`](Self::promote) — an error
+/// return, a panic, an early `?` anywhere upstream — [`Drop`] unlinks the
+/// staging name THROUGH the pinned tmp handle. A successful promote marks
+/// the name consumed first, so the sweep can never touch the published
+/// inode.
+pub struct StagedPublication<'r, D: DirHandle> {
+    /// The root authority this staging was derived from; promotion
+    /// re-derives the destination parent THROUGH it, so a caller cannot
+    /// promote across authorities.
+    root: &'r RootedDir<D>,
+    /// The pinned directory holding the staging name (the walked tmp/
+    /// inode, NOT the possibly-replaced `<root>/tmp` name).
+    tmp_dir: D,
+    /// The staging file's single-component name inside `tmp_dir`.
+    staging: String,
+    /// True while the staging name still exists in `tmp_dir`. Cleared by a
+    /// successful promote (name consumed by the rename) and by the sweep.
+    live: bool,
+}
+
+impl<D: DirHandle> Drop for StagedPublication<'_, D> {
+    fn drop(&mut self) {
+        if self.live {
+            self.live = false;
+            // Failure sweep THROUGH AUTHORITY (f): unlink relative to the
+            // PINNED tmp handle. unlink takes the name, never a target
+            // (C3), and cannot reach outside the witnessed tmp inode even
+            // if `<root>/tmp` itself was renamed or re-linked mid-flight.
+            // Best-effort exactly like `cas.mjs:91-107`: a sweep error must
+            // not mask the operation's own outcome.
+            let _ = self.tmp_dir.remove_file(OsStr::new(&self.staging));
+        }
+    }
+}
+
+impl<D: DirHandle> StagedPublication<'_, D> {
+    /// The staging file's name inside the authority's tmp/ tree
+    /// (`<label>-<pid hex>-<16 hex>.tmp`, `durable.mjs:42-44`).
+    pub fn staging_name(&self) -> &str {
+        &self.staging
+    }
+
+    /// Promote the staged file to `final_name` inside `dest_parent_rel`
+    /// with CONTINUOUS authority (steps c–e of the publication lifecycle):
+    ///
+    /// - **c) destination-parent acquisition**: the parent chain is
+    ///   created if absent ([`RootedDir::ensure_dir_all`]) and then
+    ///   RE-DERIVED as a child-root chain through THIS staging's root
+    ///   handle — every component opened no-follow ([`DirHandle::open_subdir`];
+    ///   a symlink swapped in at any component fails typed
+    ///   `fs/type-mismatch`, C3/A3) and identity-witnessed on open (R2,
+    ///   forbidden-set checked). No precomputed `PathBuf` is trusted; the
+    ///   only path string used is the validated component list itself.
+    /// - **root binding witness (R2)**: before the effect, the root's
+    ///   acquisition binding is revalidated
+    ///   ([`RootedDir::revalidate_binding`]) — a store root renamed or
+    ///   replaced after open refuses typed BEFORE anything moves.
+    /// - **d) promotion**: a single *at()-style RELATIVE rename between
+    ///   the two HELD handles — the pinned tmp dir and the freshly
+    ///   acquired destination dir ([`DirHandle::rename`]). Both ends of
+    ///   the rename resolve against pinned inodes, so neither the source
+    ///   nor the target can be redirected by a concurrent swap (C7).
+    /// - **post-promote verification**: the rename alone does not prove
+    ///   visibility — a shard directory swapped away between acquisition
+    ///   and rename leaves the bytes whole but UNREACHABLE at the address.
+    ///   The destination parent is therefore re-derived through the root
+    ///   handle once more and its identity compared with the handle the
+    ///   rename ran through; only when the witness matches AND the final
+    ///   name holds a regular file there is the promotion acknowledged.
+    ///   Otherwise the typed refusal `fs/promote-unverified` is returned
+    ///   (the caller gets NO receipt for invisible bytes). The moved
+    ///   staging name is gone from tmp/ either way, so the Drop sweep is
+    ///   a harmless ENOENT; the orphaned copy sits in a detached inode the
+    ///   next GC pass reclaims.
+    /// - **e) destination-directory fsync** (R5): real fsync on POSIX;
+    ///   win32 answers the honest `dir_synced: false` (the platform
+    ///   backend's documented no-op) — no cfg here, the backend owns it.
+    ///
+    /// On ANY error the staged file is swept through authority (Drop) and
+    /// the refusal propagates (`cas.mjs:101-107`).
+    pub fn promote(
+        mut self,
+        dest_parent_rel: &str,
+        final_name: &str,
+        options: PublishOptions,
+    ) -> Result<PublishOutcome, CheckpointError> {
+        let result = self.promote_inner(dest_parent_rel, final_name, options);
+        if result.is_ok() {
+            // The rename consumed the staging name; Drop must not sweep.
+            self.live = false;
+        }
+        // On Err, `live` stays set: Drop sweeps THROUGH AUTHORITY (f).
+        result
+    }
+
+    fn promote_inner(
+        &self,
+        dest_parent_rel: &str,
+        final_name: &str,
+        options: PublishOptions,
+    ) -> Result<PublishOutcome, CheckpointError> {
+        // C5: both names validated before any syscall. An empty parent
+        // names the ROOT ITSELF (e.g. `store.json` at the store top level);
+        // validate_rel_path refuses empty strings, so the root case is
+        // spelled explicitly rather than smuggled through validation.
+        let components = if dest_parent_rel.is_empty() {
+            Vec::new()
+        } else {
+            validate_rel_path(dest_parent_rel)?
+        };
+        validate_rel_path(final_name)?;
+
+        // R2: revalidate the ROOT BINDING before the effect. Everything
+        // below resolves through handles pinned at/below this root, so a
+        // replaced root would otherwise silently redirect nothing — but it
+        // WOULD strand the publish into a detached tree while the visible
+        // store path holds different bytes. Refuse instead.
+        self.root.revalidate_binding()?;
+
+        // c) create the destination chain if absent, then acquire the
+        // destination parent as a CHILD ROOT through the root handle:
+        // every component opened no-follow and forbidden-checked (the
+        // walk witnesses each opened handle's identity before descending).
+        if !components.is_empty() {
+            self.root.ensure_dir_all(dest_parent_rel)?;
+        }
+        let dest_dir = self
+            .root
+            .walk(&components, dest_parent_rel)?
+            .ok_or_else(|| {
+                io_err(
+                    io::Error::from(io::ErrorKind::NotFound),
+                    "open destination directory",
+                    dest_parent_rel,
+                )
+            })?;
+        let dest_identity = dest_dir
+            .identity()
+            .map_err(|e| io_err(e, "witness destination identity", dest_parent_rel))?;
+        // The destination shard/parent is acquired, created if absent, and
+        // identity-witnessed: the last point a death is recoverable as
+        // "nothing was published".
+        options.announce("save:parent-created");
+
+        // TEST-ONLY race-injection point (see PublishOptions::on_pre_promote):
+        // the exact window the post-promote verification below defends.
+        // Production never sets the hook; this branch is a no-op there.
+        if let Some(on_pre_promote) = options.on_pre_promote {
+            on_pre_promote();
+        }
+
+        // d) ONE relative rename between two held handles (C7). If the
+        // destination name was swapped to a symlink AFTER our walk, the
+        // rename still lands IN THE WITNESSED DIRECTORY INODE (rename(2)
+        // never follows the resolved target of a dirfd-relative path) —
+        // nothing escapes, and the verification below catches the swap.
+        self.tmp_dir
+            .rename(OsStr::new(&self.staging), &dest_dir, OsStr::new(final_name))
+            .map_err(|e| io_err(e, "promote", dest_parent_rel))?;
+        // The rename is ATOMIC (POSIX): from here on the destination name
+        // holds either nothing or the whole file — a death at this boundary
+        // leaves whole, byte-verifiable bytes at their address.
+        options.announce("save:promoted");
+
+        // Post-promote verification (see method doc): re-derive the
+        // destination parent through the root handle and confirm the
+        // rename is VISIBLE at its address through that fresh walk.
+        let witness = if components.is_empty() {
+            self.root.root_handle_clone()?
+        } else {
+            self.root
+                .walk(&components, dest_parent_rel)?
+                .ok_or_else(|| {
+                    io_err(
+                        io::Error::from(io::ErrorKind::NotFound),
+                        "re-derive destination directory",
+                        dest_parent_rel,
+                    )
+                })?
+        };
+        let verified = (|| -> Result<bool, CheckpointError> {
+            let now = witness
+                .identity()
+                .map_err(|e| io_err(e, "re-witness destination", dest_parent_rel))?;
+            if now != dest_identity {
+                return Ok(false);
+            }
+            match witness.symlink_metadata(OsStr::new(final_name)) {
+                Ok(meta) => Ok(meta.kind == EntryKind::File),
+                Err(e) if is_absent(&e) => Ok(false),
+                Err(e) => Err(io_err(e, "verify promotion", dest_parent_rel)),
+            }
+        })();
+        if !verified? {
+            return Err(checkpoint_format::error::refusal(
+                "fs/promote-unverified",
+                format!(
+                    "the promoted name {final_name:?} is not visible at its address \
+                     through a fresh authority walk: the destination directory was \
+                     replaced during the rename; no receipt is issued"
+                ),
+                JsonObject::from([
+                    ("path", JsonValue::from(dest_parent_rel)),
+                    ("name", JsonValue::from(final_name)),
+                ]),
+            ));
+        }
+
+        // e) fsync the destination directory we renamed INTO (its handle
+        // pins the inode regardless of later name games). POSIX: a real
+        // barrier; win32: the backend returns the honest `false`.
+        let dir_synced = if options.fsync {
+            let synced = dest_dir
+                .sync_dir()
+                .map_err(|e| io_err(e, "sync dir", dest_parent_rel))?;
+            // The destination-directory barrier has run (POSIX): a death at
+            // this boundary is durability-equivalent to full success — only
+            // the receipt never reached the caller.
+            options.announce("save:dest-synced");
+            synced
+        } else {
+            false
+        };
+        Ok(PublishOutcome { dir_synced })
+    }
+
+    /// Explicitly discard the staged file: unlink THROUGH AUTHORITY (the
+    /// pinned tmp handle) and consume the holder. Errors are swallowed —
+    /// discarding a vanished staging file is success.
+    pub fn discard(mut self) {
+        self.live = false;
+        let _ = self.tmp_dir.remove_file(OsStr::new(&self.staging));
+    }
 }
 
 /// A directory tree rooted at an opened handle, with its identity witnessed
@@ -87,6 +383,14 @@ pub struct RootedDir<D: DirHandle> {
     /// name now sits — no cached path prefix can go stale. Tiny by
     /// construction (callers register a handful of identities).
     forbidden: Vec<HandleIdentity>,
+    /// The path this authority was ACQUIRED from, retained solely as a
+    /// revalidation witness ([`Self::revalidate_binding`]): effects always
+    /// run through the pinned handle chain, but a writer that must issue
+    /// receipts for the tree AT ITS NAME needs to know when the name has
+    /// stopped naming the witnessed inode. `None` for child-root
+    /// authorities ([`Self::open_child_root`]), whose continuity is the
+    /// parent handle chain and which have no independent name binding.
+    acquired_from: Option<PathBuf>,
 }
 
 impl<D: DirHandle> RootedDir<D> {
@@ -102,6 +406,7 @@ impl<D: DirHandle> RootedDir<D> {
             root,
             identity,
             forbidden: Vec::new(),
+            acquired_from: Some(path.to_path_buf()),
         })
     }
 
@@ -180,6 +485,7 @@ impl<D: DirHandle> RootedDir<D> {
             root,
             identity,
             forbidden: Vec::new(),
+            acquired_from: None,
         })
     }
 
@@ -206,6 +512,43 @@ impl<D: DirHandle> RootedDir<D> {
                 "fs/root-identity-changed",
                 "the root handle no longer has the identity witnessed at open",
                 JsonObject::new(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Revalidate the root's NAME BINDING (R2, the real §4 witness): re-open
+    /// the acquisition path — the one ambient resolution this type still
+    /// performs, and a pure READ (the reopened handle witnesses and is
+    /// dropped; no effect ever runs through it) — and compare its identity
+    /// with the one witnessed at [`RootedDir::open`]. A store root renamed
+    /// away, replaced with a fresh directory, or re-linked to some OTHER
+    /// inode after open refuses typed `fs/root-identity-changed`: without
+    /// this, a writer holding only the pinned handle would keep issuing
+    /// receipts for a tree its name no longer names. A re-open FAILURE is
+    /// not silently read as "changed" — it propagates honestly (C8:
+    /// cannot-tell is never collapsed), which still refuses any writer that
+    /// calls this before its effects. Child-root authorities (no independent
+    /// binding) are trivially continuous.
+    pub fn revalidate_binding(&self) -> Result<(), CheckpointError> {
+        let Some(path) = &self.acquired_from else {
+            return Ok(());
+        };
+        let fresh = D::open_root(path)
+            .map_err(|e| io_err(e, "revalidate root binding", &path.display().to_string()))?;
+        let now = fresh
+            .identity()
+            .map_err(|e| io_err(e, "re-witness root binding", &path.display().to_string()))?;
+        drop(fresh);
+        if now != self.identity {
+            return Err(checkpoint_format::error::refusal(
+                "fs/root-identity-changed",
+                format!(
+                    "the path {:?} no longer names the directory witnessed at open \
+                     (the store root was renamed, replaced, or re-linked)",
+                    path.display().to_string()
+                ),
+                JsonObject::from([("path", JsonValue::from(path.display().to_string()))]),
             ));
         }
         Ok(())
@@ -542,7 +885,7 @@ impl<D: DirHandle> RootedDir<D> {
                 rel,
             )
         })?;
-        let staging = staging_name("write");
+        let staging = staging_name("write")?;
         let staged = dir
             .create_staging(OsStr::new(&staging))
             .map_err(|e| io_err(e, "stage", rel))?;
@@ -596,6 +939,117 @@ impl<D: DirHandle> RootedDir<D> {
             false
         };
         Ok(PublishOutcome { dir_synced })
+    }
+
+    /// Stage bytes for a LATER cross-directory promotion, holding authority
+    /// continuously until [`StagedPublication::promote`] or
+    /// [`StagedPublication::discard`] — the tmp/-based lifecycle
+    /// `BlobStore.putBytes` runs (`src/cas.mjs:86-109`), which
+    /// [`Self::durable_write`]'s destination-local staging cannot spell:
+    /// its rename is within ONE directory, while the CAS protocol stages in
+    /// `<root>/tmp/` and promotes into `objects/<hh>/`.
+    ///
+    /// Authority argument of every step:
+    ///
+    /// - **binding witness (R2)**: the root's name binding is revalidated
+    ///   before anything is created — a store root swapped after open
+    ///   refuses typed instead of staging into a ghost tree.
+    /// - **tmp acquisition (C2/C3)**: `tmp_rel` is validated (C5), created
+    ///   if absent ([`Self::ensure_dir_all`]), then RE-DERIVED as a child
+    ///   root through the root handle — every component opened no-follow,
+    ///   so a `<root>/tmp` replaced by a symlink (to anywhere) fails typed
+    ///   `fs/type-mismatch` BEFORE the create; staging never follows it.
+    /// - **a) exclusive create**: [`DirHandle::create_staging`] —
+    ///   O_CREAT|O_EXCL|O_NOFOLLOW relative to the PINNED tmp handle; a
+    ///   link planted at the staging name fails rather than being written
+    ///   through.
+    /// - **b) staged-file fsync**: on the staging fd itself, while the
+    ///   bytes are still private to tmp/ (`durable.mjs:79-81`; skipped
+    ///   under `PublishOptions::ATOMIC_ONLY`, R5).
+    /// - **f) failure sweep**: any post-create failure unlinks the staging
+    ///   name THROUGH THE PINNED TMP HANDLE before returning; the returned
+    ///   holder's [`Drop`](StagedPublication) keeps that guarantee for
+    ///   every later failure path, including panics.
+    pub fn stage_publication(
+        &self,
+        tmp_rel: &str,
+        label: &str,
+        bytes: &[u8],
+        options: PublishOptions,
+    ) -> Result<StagedPublication<'_, D>, CheckpointError> {
+        let staging = staging_name(label)?;
+        self.stage_named_publication(tmp_rel, &staging, bytes, options)
+    }
+
+    /// [`Self::stage_publication`] with a CALLER-SUPPLIED staging name —
+    /// for authorities whose layer owns the staging-name vocabulary (the
+    /// store mints `<label>-<pid>-<entropy>.tmp` names itself). The name
+    /// must be a single validated component (C5); exclusivity still comes
+    /// from the exclusive create, so a colliding name fails EEXIST-shaped
+    /// rather than clobbering.
+    pub fn stage_named_publication(
+        &self,
+        tmp_rel: &str,
+        staging: &str,
+        bytes: &[u8],
+        options: PublishOptions,
+    ) -> Result<StagedPublication<'_, D>, CheckpointError> {
+        let components = validate_rel_path(tmp_rel)?;
+        if validate_rel_path(staging)?.len() != 1 {
+            return Err(checkpoint_format::error::refusal(
+                "fs/path-invalid",
+                format!("staging name {staging:?} must be a single component"),
+                JsonObject::from([("path", JsonValue::from(staging))]),
+            ));
+        }
+        // R2 binding witness before the first effect (the create below).
+        self.revalidate_binding()?;
+        // C2/C3: acquire the tmp directory through the root handle chain;
+        // ensure_dir_all type-checks every component it opens no-follow.
+        self.ensure_dir_all(tmp_rel)?;
+        let tmp_dir = self.walk(&components, tmp_rel)?.ok_or_else(|| {
+            io_err(
+                io::Error::from(io::ErrorKind::NotFound),
+                "open staging directory",
+                tmp_rel,
+            )
+        })?;
+        // a) exclusive create through the pinned handle (no-follow).
+        let mut staged = tmp_dir
+            .create_staging(OsStr::new(staging))
+            .map_err(|e| io_err(e, "stage", tmp_rel))?;
+        options.announce("save:staging-created");
+        // b) write + fsync on the staging fd. Any post-create failure is
+        // swept THROUGH AUTHORITY (f) before the error propagates.
+        let result = (|| -> Result<(), CheckpointError> {
+            staged
+                .write_all(bytes)
+                .map_err(|e| io_err(e, "write staging", tmp_rel))?;
+            if options.fsync {
+                staged
+                    .sync_all()
+                    .map_err(|e| io_err(e, "fsync file", tmp_rel))?;
+            }
+            Ok(())
+        })();
+        drop(staged);
+        if let Err(err) = result {
+            let _ = tmp_dir.remove_file(OsStr::new(staging));
+            return Err(err);
+        }
+        // The staged bytes are private to tmp/ and (under DURABLE) fsynced:
+        // this is the last boundary before promotion begins.
+        options.announce("save:staged-synced");
+        if let Err(err) = result {
+            let _ = tmp_dir.remove_file(OsStr::new(staging));
+            return Err(err);
+        }
+        Ok(StagedPublication {
+            root: self,
+            tmp_dir,
+            staging: staging.to_string(),
+            live: true,
+        })
     }
 
     /// Create the symlink `rel` → `target` (R-3), under the materializer's
@@ -859,31 +1313,31 @@ fn open_subdir_err(e: io::Error, rel: &str) -> CheckpointError {
 
 /// A collision-free staging name, mirroring `stagingPath`
 /// (`src/durable.mjs:42-44`): `{label}-{pid:x}-{8 random bytes hex}.tmp`.
-fn staging_name(label: &str) -> String {
-    format!(
+///
+/// Wave-1 hardening: the suffix is OS randomness via getrandom, failing
+/// closed with a typed error — no /dev/urandom device dependency and no
+/// deterministic fallback anywhere in the write path (the old time-xor-
+/// counter fallback was a wave-1 review finding). Exclusivity itself still
+/// rests on O_EXCL at create; randomness only keeps collisions rare.
+fn staging_name(label: &str) -> Result<String, CheckpointError> {
+    let mut bytes = [0u8; 8];
+    getrandom::getrandom(&mut bytes).map_err(|e| {
+        checkpoint_format::error::refusal(
+            "random/entropy-unavailable",
+            format!("OS entropy unavailable for a staging name: {e}"),
+            JsonObject::from([(
+                "reason",
+                JsonValue::from(
+                    "staging names require OS entropy; no deterministic fallback exists",
+                ),
+            )]),
+        )
+    })?;
+    Ok(format!(
         "{label}-{:x}-{}.tmp",
         std::process::id(),
-        random_suffix_hex()
-    )
-}
-
-fn random_suffix_hex() -> String {
-    let mut bytes = [0u8; 8];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        if f.read_exact(&mut bytes).is_ok() {
-            return bytes.iter().map(|b| format!("{b:02x}")).collect();
-        }
-    }
-    // Fallback: time xor a process-wide counter. Collision-freedom still
-    // holds via O_EXCL on create_staging; the randomness only needs to make
-    // collisions rare, not secret.
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos() as u64)
-        .unwrap_or(0);
-    let value = nanos ^ COUNTER.fetch_add(1, Ordering::Relaxed).rotate_left(32);
-    format!("{value:016x}")
+        bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    ))
 }
 
 /// A sink that feeds streamed bytes into a sha2 hasher.
@@ -1069,5 +1523,140 @@ mod tests {
             .mode()
             & 0o7777;
         assert_ne!(plain, 0o4755, "a modeless write picked up the mode");
+    }
+
+    /// The full publication lifecycle at the primitive level: stage into a
+    /// nested tmp/, promote across directories into objects/<hh>, dir-synced,
+    /// nothing left behind.
+    #[test]
+    fn staged_publication_round_trips_across_directories() {
+        let base = TempDir::new("stage-roundtrip");
+        let root = StdRootedDir::open(base.path()).unwrap();
+        let staged = root
+            .stage_publication("tmp", "blob", b"published bytes", PublishOptions::DURABLE)
+            .unwrap();
+        assert!(staged.staging_name().ends_with(".tmp"));
+        let outcome = staged
+            .promote("objects/2c", "deadbeef", PublishOptions::DURABLE)
+            .unwrap();
+        assert!(outcome.dir_synced);
+        assert_eq!(
+            std::fs::read(base.path().join("objects/2c/deadbeef")).unwrap(),
+            b"published bytes"
+        );
+        let tmp_leftovers: Vec<_> = std::fs::read_dir(base.path().join("tmp"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(tmp_leftovers.is_empty(), "{tmp_leftovers:?}");
+    }
+
+    /// Root swapped BETWEEN staging and promotion: the promotion refuses
+    /// typed and the already-staged file is still swept THROUGH AUTHORITY
+    /// (the pinned tmp handle of the ORIGINAL tree), leaving tmp/ empty.
+    #[test]
+    fn root_swapped_after_staging_refuses_promotion_and_sweeps() {
+        let base = TempDir::new("stage-root-swap");
+        let root_path = base.path().join("store");
+        std::fs::create_dir(&root_path).unwrap();
+        let root = StdRootedDir::open(&root_path).unwrap();
+
+        let staged = root
+            .stage_publication("tmp", "blob", b"in flight", PublishOptions::DURABLE)
+            .unwrap();
+
+        // Swap the root name for a fresh directory after staging.
+        let moved = base.path().join("store-old");
+        std::fs::rename(&root_path, &moved).unwrap();
+        std::fs::create_dir(&root_path).unwrap();
+
+        let err = staged
+            .promote("objects/2c", "deadbeef", PublishOptions::DURABLE)
+            .unwrap_err();
+        assert_eq!(err.code, "fs/root-identity-changed", "{err}");
+
+        // Swept THROUGH AUTHORITY: the DETACHED original tree's tmp/ is
+        // empty even though its name no longer resolves there.
+        let leftovers: Vec<_> = std::fs::read_dir(moved.join("tmp"))
+            .expect("original tree's tmp exists")
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        // The replacement tree never saw anything either.
+        assert!(!root_path.join("tmp").exists());
+        assert!(!root_path.join("objects").exists());
+    }
+
+    /// An explicit [`StagedPublication::discard`] unlinks through authority.
+    #[test]
+    fn discard_sweeps_the_staged_file_through_authority() {
+        let base = TempDir::new("stage-discard");
+        let root = StdRootedDir::open(base.path()).unwrap();
+        let staged = root
+            .stage_publication("tmp", "blob", b"doomed", PublishOptions::DURABLE)
+            .unwrap();
+        staged.discard();
+        let leftovers: Vec<_> = std::fs::read_dir(base.path().join("tmp"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    /// Dropping an unconsumed holder on an error path sweeps too (the
+    /// panic/`?`-safety guarantee), including when tmp/ was renamed mid-flight:
+    /// the sweep follows the PINNED inode, not the name.
+    #[test]
+    fn drop_on_error_path_sweeps_even_when_tmp_was_renamed() {
+        let base = TempDir::new("stage-drop-rename");
+        let root_path = base.path().join("store");
+        std::fs::create_dir(&root_path).unwrap();
+        let root = StdRootedDir::open(&root_path).unwrap();
+        {
+            let _staged = root
+                .stage_publication("tmp", "blob", b"abandoned", PublishOptions::DURABLE)
+                .unwrap();
+            // Adversary renames tmp/ aside mid-flight; the holder keeps the
+            // pinned handle.
+            std::fs::rename(root_path.join("tmp"), root_path.join("tmp-moved")).unwrap();
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(root_path.join("tmp-moved"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "sweep followed the pinned inode: {leftovers:?}"
+        );
+    }
+
+    /// A destination parent swapped for a symlink before promotion refuses
+    /// typed at the child-root walk — the promotion never follows it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn promotion_refuses_a_symlinked_destination_parent() {
+        use std::os::unix::fs::symlink;
+
+        let base = TempDir::new("stage-shard-link");
+        let root = StdRootedDir::open(base.path()).unwrap();
+        std::fs::create_dir(base.path().join("objects")).unwrap();
+        let decoy = base.path().join("decoy");
+        std::fs::create_dir(&decoy).unwrap();
+        symlink(&decoy, base.path().join("objects/2c")).unwrap();
+
+        let staged = root
+            .stage_publication("tmp", "blob", b"never lands", PublishOptions::DURABLE)
+            .unwrap();
+        let err = staged
+            .promote("objects/2c", "deadbeef", PublishOptions::DURABLE)
+            .unwrap_err();
+        assert_eq!(err.code, "fs/type-mismatch", "{err}");
+        assert!(std::fs::read_dir(&decoy).unwrap().next().is_none());
+        // And the refused staging file was swept.
+        let leftovers: Vec<_> = std::fs::read_dir(base.path().join("tmp"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 }

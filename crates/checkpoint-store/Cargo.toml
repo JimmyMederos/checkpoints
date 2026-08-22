@@ -10,6 +10,10 @@ checkpoint-format = { path = "../checkpoint-format" }
 checkpoint-fs = { path = "../checkpoint-fs" }
 checkpoint-cas = { path = "../checkpoint-cas" }
 checkpoint-history = { path = "../checkpoint-history" }
+# OS-backed randomness (staging names, KDF salt). Per-dep record in
+# rust-campaign/DEPENDENCY_POLICY.md; entropy failure is typed and fails
+# closed — no deterministic fallback (wave-1 hardening).
+getrandom = { workspace = true }
 
 [dev-dependencies]
 

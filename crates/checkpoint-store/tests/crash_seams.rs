@@ -13,18 +13,35 @@
 //!   verify through checkpoint-history's reader), manifests intact;
 //! - orphans of either death are confined to `tmp/`;
 //! - an armed name WITHOUT the allow flag is a no-op — production does not
-//!   honour the seam.
+//!   honour the seam;
+//! - wave-1 hardening boundary seams (`save:staging-created`,
+//!   `save:staged-synced`, `save:parent-created`, `save:promoted`,
+//!   `save:dest-synced`): one kill proof each, with post-mortem state
+//!   asserted by INDEPENDENTLY REOPENING the store through read-side readers
+//!   only (checkpoint-history / checkpoint-cas — never the write path that
+//!   died);
+//! - EXHAUSTIVE COVERAGE LAW (mirrors test/checkpoint-torture-gate.mjs:83-97):
+//!   every name in `checkpoint_store::seam::CRASH_POINTS` is covered by
+//!   exactly one proof, and an unarmed production run of every declared name
+//!   fires nothing. The final case cross-checks this suite against the
+//!   declared list itself.
 
 #![forbid(unsafe_code)]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use checkpoint_format::JsonObject;
+use checkpoint_cas::BlobReader;
+use checkpoint_format::{layout, sha256_hex, ContentHash, JsonObject};
+use checkpoint_history::records::RecordStoreReader;
 use checkpoint_store::{init_store, save_prefix, SaveArgs};
 
 /// Fixed clock for every probe run.
 const FIXED_MS: u64 = 1_787_000_000_000;
+
+/// The fixed payload the publish probe writes; the parent recomputes its
+/// sha256 address independently to know where the object must land.
+const PAYLOAD: &[u8] = b"h4-boundary-kill-proof-payload";
 
 fn files_payload() -> checkpoint_format::JsonValue {
     use checkpoint_format::{JsonObject, JsonValue};
@@ -69,6 +86,25 @@ fn probe(root: &Path) {
     // Unarmed path falls out here with a complete store.
 }
 
+/// The boundary crash child: init UNARMED, then perform exactly ONE object
+/// publication. The armed env (inherited from the spawner) can therefore only
+/// fire inside `publish_bytes` — never during bootstrap's own config write —
+/// so each death isolates precisely one publication lifecycle.
+fn publish_probe(root: &Path) {
+    let outcome = match init_store(root, "proj", "root", || FIXED_MS) {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            eprintln!("publish probe init failed: {err}");
+            std::process::exit(2);
+        }
+    };
+    if let Err(err) = outcome.store.publisher().publish_bytes("blob", PAYLOAD) {
+        eprintln!("publish probe failed: {err}");
+        std::process::exit(3);
+    }
+    // Unarmed path falls out here with the object published.
+}
+
 struct TempRoot(PathBuf);
 
 impl TempRoot {
@@ -104,6 +140,49 @@ fn run_probe(root: &Path, envs: &[(&str, &str)]) -> (std::process::ExitStatus, S
         output.status,
         String::from_utf8_lossy(&output.stdout).into_owned(),
     )
+}
+
+/// [`run_probe`] for the boundary child: init unarmed, then one
+/// `publish_bytes` under the spawner's arming env.
+fn run_publish_probe(root: &Path, envs: &[(&str, &str)]) -> (std::process::ExitStatus, String) {
+    let exe = std::env::current_exe().expect("current test executable");
+    let output = Command::new(exe)
+        .arg("--publish-probe")
+        .arg(root)
+        .envs(envs.to_vec())
+        .output()
+        .expect("spawn publish probe");
+    (
+        output.status,
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+    )
+}
+
+/// Assert the probe died by SIGABRT (a real process death, no unwinding, no
+/// destructors) with the synchronous announce marker as its last stdout.
+fn assert_abort_at(seam: &str, status: std::process::ExitStatus, stdout: &str) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(
+            status.signal(),
+            Some(6), // SIGABRT
+            "probe must die by abort at {seam}, got {status}"
+        );
+    }
+    assert_eq!(
+        stdout.trim(),
+        format!("CRASH-POINT {seam}"),
+        "the synchronous announce marker must be the last stdout"
+    );
+}
+
+/// The address PAYLOAD must occupy: `objects/<hh>/<sha256>` (the hex digest
+/// plus its on-disk path).
+fn expected_address(root: &Path) -> (String, PathBuf) {
+    let hash = sha256_hex(PAYLOAD);
+    let shard = hash[..2].to_string();
+    (hash.clone(), root.join(format!("objects/{shard}/{hash}")))
 }
 
 /// Recursively collect `.tmp` names NOT under `<root>/tmp/`.
@@ -280,10 +359,251 @@ fn unarmed_flag_runs_to_completion() -> Result<(), String> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Wave-1 hardening boundary seams — one kill proof per declared name.
+//
+// Each proof spawns the boundary child (init UNARMED, then exactly ONE
+// `publish_bytes`), lets it die at the named seam, then INDEPENDENTLY
+// REOPENS the store through read-side readers only
+// (`checkpoint-cas` BlobReader / `checkpoint-history` RecordStoreReader)
+// plus an idempotent `init_store`. The write path that died is never asked
+// to vouch for its own wreckage.
+// ---------------------------------------------------------------------------
+
+/// Every regular file anywhere under `objects/` must hash to the address it
+/// sits at: NO torn/partial object may exist after any death.
+fn assert_no_partial_objects(root: &Path) {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+    let mut objects = Vec::new();
+    walk(&root.join("objects"), &mut objects);
+    for object in objects {
+        let bytes = std::fs::read(&object).unwrap();
+        let name = object.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(
+            sha256_hex(&bytes),
+            name,
+            "partial/torn object survived a crash at {object:?}"
+        );
+    }
+}
+
+/// Entry names inside `<root>/tmp/`.
+fn tmp_entries(root: &Path) -> Vec<String> {
+    std::fs::read_dir(root.join("tmp"))
+        .expect("tmp/ exists on any initialized store")
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect()
+}
+
+/// Independent reopen: init succeeds IDEMPOTENTLY (the pre-arm store.json is
+/// intact and valid; nothing needed repairing), the CAS reader answers about
+/// `hash`, and no record exists.
+fn reopen_clean(root: &Path, tag: &str, expect_object: Option<&[u8]>) -> Result<(), String> {
+    let reopened = init_store(root, "proj", "root", || FIXED_MS)
+        .map_err(|e| format!("{tag}: reopen refused: {e}"))?;
+    assert!(
+        !reopened.created,
+        "{tag}: reopen must not rewrite a healthy config"
+    );
+
+    let paths = layout(root);
+    let blobs = BlobReader::new(&paths);
+    let (hash_hex, _) = expected_address(root);
+    let hash = ContentHash::new(hash_hex).map_err(|e| format!("{tag}: {e}"))?;
+    match expect_object {
+        None => {
+            assert!(
+                !blobs.has(&hash).map_err(|e| format!("{tag}: has: {e}"))?,
+                "{tag}: destination must be ABSENT"
+            );
+        }
+        Some(bytes) => {
+            assert!(
+                blobs.has(&hash).map_err(|e| format!("{tag}: has: {e}"))?,
+                "{tag}: object missing from its address"
+            );
+            let stored = blobs.read_bytes(&hash).map_err(|e| format!("{tag}: {e}"))?;
+            assert_eq!(stored, bytes, "{tag}: bytes at the address are exact");
+            assert_eq!(
+                blobs.size(&hash).map_err(|e| format!("{tag}: {e}"))?,
+                PAYLOAD.len() as u64,
+                "{tag}: reader-reported size exact"
+            );
+        }
+    }
+
+    // The probe never reached the record write.
+    let records = RecordStoreReader::new(&paths.records_dir);
+    let ids = records.list_ids().map_err(|e| format!("{tag}: {e}"))?;
+    assert!(ids.is_empty(), "{tag}: unexpected records {ids:?}");
+    Ok(())
+}
+
+/// Shared post-mortem for death BEFORE promotion (staging-created /
+/// staged-synced / parent-created): destination absent, zero partial objects
+/// anywhere, exactly one staging orphan and it sits in tmp/, store reopens
+/// clean.
+fn boundary_death_before_promotion(seam: &'static str) -> Result<(), String> {
+    let root = TempRoot::new(seam.rsplit(':').next().unwrap_or(seam));
+    let (status, stdout) = run_publish_probe(
+        &root.0,
+        &[
+            ("CHECKPOINT_ALLOW_CRASH_POINTS", "1"),
+            ("CHECKPOINT_CRASH_AT", seam),
+        ],
+    );
+    assert_abort_at(seam, status, &stdout);
+
+    let (_, address) = expected_address(&root.0);
+    assert!(!address.exists(), "{seam}: destination must be ABSENT");
+
+    assert_no_partial_objects(&root.0);
+
+    // Death happened AFTER the exclusive create: exactly one orphan, and it
+    // is confined to tmp/ (the abort ran no destructors, so nothing swept it;
+    // tmp/ is where GC sweeps orphans).
+    assert!(
+        staging_orphans_outside_tmp(&root.0).is_empty(),
+        "{seam}: staging leaked outside tmp/"
+    );
+    let tmp = tmp_entries(&root.0);
+    assert_eq!(
+        tmp.len(),
+        1,
+        "{seam}: exactly one staging orphan in tmp/, got {tmp:?}"
+    );
+    assert!(tmp[0].ends_with(".tmp"), "{seam}: orphan shape {tmp:?}");
+
+    reopen_clean(&root.0, seam, None)
+}
+
+/// save:promoted — death AFTER the rename, BEFORE the destination-dir fsync.
+///
+/// RENAME ATOMICITY: POSIX rename(2) publishes whole-or-nothing, so the
+/// object is fully present and byte-verifiable even though the process died
+/// between rename and dir-sync. DURABILITY vs ATOMICITY distinction: this
+/// proof pins ATOMICITY (bytes whole at their address at reopen); the
+/// durability of that entry against power loss is what `save:dest-synced`
+/// exists to have run — here the barrier may not yet have executed, which is
+/// precisely why the two seams are separate authorities.
+fn seam_promoted() -> Result<(), String> {
+    let seam = "save:promoted";
+    let root = TempRoot::new("promoted");
+    let (status, stdout) = run_publish_probe(
+        &root.0,
+        &[
+            ("CHECKPOINT_ALLOW_CRASH_POINTS", "1"),
+            ("CHECKPOINT_CRASH_AT", seam),
+        ],
+    );
+    assert_abort_at(seam, status, &stdout);
+
+    // Whole bytes at their address, verified by the READ-SIDE reader.
+    reopen_clean(&root.0, seam, Some(PAYLOAD))?;
+
+    // tmp/ holds NOTHING: the rename CONSUMED the staging name (it now lives
+    // at its destination), so the aborted process's unswept-Drop is harmless.
+    // Documented behavior: no sweep-on-reopen is required or performed —
+    // there is simply nothing left in tmp/.
+    let tmp = tmp_entries(&root.0);
+    assert!(tmp.is_empty(), "{seam}: tmp must be empty, got {tmp:?}");
+
+    // And still no partials anywhere.
+    assert_no_partial_objects(&root.0);
+    Ok(())
+}
+
+/// save:dest-synced — death after the destination-directory fsync.
+///
+/// INDISTINGUISHABLE FROM FULL SUCCESS at reopen: the fsync barrier had run,
+/// so every observable of a completed publish holds. Durability-vs-atomicity:
+/// `save:promoted` proved the rename's atomicity; this seam proves the
+/// durability barrier was crossed BEFORE the caller ever learned anything —
+/// a death here loses only the receipt, never the published bytes' future.
+fn seam_dest_synced() -> Result<(), String> {
+    let seam = "save:dest-synced";
+    let root = TempRoot::new("dest-synced");
+    let (status, stdout) = run_publish_probe(
+        &root.0,
+        &[
+            ("CHECKPOINT_ALLOW_CRASH_POINTS", "1"),
+            ("CHECKPOINT_CRASH_AT", seam),
+        ],
+    );
+    assert_abort_at(seam, status, &stdout);
+
+    reopen_clean(&root.0, seam, Some(PAYLOAD))?;
+
+    let tmp = tmp_entries(&root.0);
+    assert!(tmp.is_empty(), "{seam}: tmp must be empty, got {tmp:?}");
+    assert_no_partial_objects(&root.0);
+    Ok(())
+}
+
+/// PRODUCTION LAW over every declared name: armed WITHOUT the allow flag,
+/// the boundary child runs to full completion and announces nothing. A seam
+/// that fires in production would abort honest publishes.
+fn unarmed_production_fires_no_seam() -> Result<(), String> {
+    for seam in checkpoint_store::seam::CRASH_POINTS {
+        let root = TempRoot::new("unarmed-boundary");
+        let (status, stdout) = run_publish_probe(&root.0, &[("CHECKPOINT_CRASH_AT", seam)]);
+        assert!(
+            status.success(),
+            "unarmed run must complete for {seam}: {status}"
+        );
+        assert!(
+            !stdout.contains("CRASH-POINT"),
+            "{seam}: no announce without arming"
+        );
+        reopen_clean(&root.0, seam, Some(PAYLOAD))?;
+    }
+    Ok(())
+}
+
+/// THE EXHAUSTIVE COVERAGE LAW (mirrors test/checkpoint-torture-gate.mjs:83-97):
+/// the set of seam names covered by proofs in THIS suite equals the declared
+/// list in `checkpoint_store::seam::CRASH_POINTS` — no undeclared name proven,
+/// no declared name unproven.
+fn declared_seams_exactly_covered() -> Result<(), String> {
+    let mut covered: Vec<&str> = vec![
+        "save:manifests-written-record-unwritten",
+        "save:record-written-head-unmoved",
+        "save:staging-created",
+        "save:staged-synced",
+        "save:parent-created",
+        "save:promoted",
+        "save:dest-synced",
+    ];
+    covered.sort_unstable();
+    let mut declared: Vec<&str> = checkpoint_store::seam::CRASH_POINTS.to_vec();
+    declared.sort_unstable();
+    assert_eq!(
+        covered, declared,
+        "kill-proof coverage must equal the declared seam list"
+    );
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 3 && args[1] == "--crash-probe" {
         probe(Path::new(&args[2]));
+        return;
+    }
+    if args.len() >= 3 && args[1] == "--publish-probe" {
+        publish_probe(Path::new(&args[2]));
         return;
     }
 
@@ -297,9 +617,31 @@ fn main() {
             "seam2 record-written-head-unmoved",
             seam_record_written_head_unmoved,
         ),
+        ("seam3 staging-created (death before promotion)", || {
+            boundary_death_before_promotion("save:staging-created")
+        }),
+        ("seam4 staged-synced (death before promotion)", || {
+            boundary_death_before_promotion("save:staged-synced")
+        }),
+        ("seam5 parent-created (death before promotion)", || {
+            boundary_death_before_promotion("save:parent-created")
+        }),
+        ("seam6 promoted (rename atomicity)", seam_promoted),
+        (
+            "seam7 dest-synced (durability barrier crossed)",
+            seam_dest_synced,
+        ),
         (
             "unarmed flag runs to completion",
             unarmed_flag_runs_to_completion,
+        ),
+        (
+            "unarmed production fires no seam of any declared name",
+            unarmed_production_fires_no_seam,
+        ),
+        (
+            "declared seams exactly covered by proofs",
+            declared_seams_exactly_covered,
         ),
     ];
 

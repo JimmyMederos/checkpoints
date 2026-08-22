@@ -13,6 +13,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub const CRASH_POINTS: &[&str] = &[
     "save:manifests-written-record-unwritten",
     "save:record-written-head-unmoved",
+    // Wave-1 hardening: publication boundary granularity (GATE2-INTERFACES.md
+    // §Kill/pause seams). Fired by the optional PublishOptions observer wired
+    // in crate::publish — checkpoint-fs itself stays policy-free.
+    "save:staging-created",
+    "save:staged-synced",
+    "save:parent-created",
+    "save:promoted",
+    "save:dest-synced",
 ];
 
 static ARMING_CHECKED: AtomicBool = AtomicBool::new(false);

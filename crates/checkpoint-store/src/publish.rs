@@ -14,36 +14,91 @@
 //! 2. staging under `<root>/tmp/` with an exclusive create (`wx`,
 //!    `durable.mjs:42-44`), filename `<label>-<pid hex>-<16 random hex>.tmp`.
 //! 3. fsync of the staged file, rename into the shard, then fsync of the
-//!    shard directory — best-effort and no-op on Windows exactly like JS
-//!    `syncDir` (`durable.mjs:17`, honest platform note).
+//!    shard directory — POSIX; win32 reports the honest `dir_synced: false`
+//!    exactly like JS `syncDir` (`durable.mjs:17`, honest platform note).
 //! 4. a promote failure sweeps the staging file and rethrows
 //!    (`cas.mjs:101-107`).
 //!
-//! # Authority routing (documented divergence)
+//! # Authority continuity (Gate 2 wave-1 writer hardening)
 //!
-//! Directory creation, presence inspection, and every path component are
-//! validated through the [`checkpoint_fs::RootedDir`] authority opened on
-//! the store root (`ensure_dir_all` / `metadata`; C5/C2/C3 containment).
-//! The two RENAMES themselves go through `std::fs::rename` on paths derived
-//! from `checkpoint_format::layout` + validated components, because the fs
-//! crate's `durable_promote` only renames WITHIN one directory while the JS
-//! protocol promotes ACROSS directories (`tmp/` → shard). Classification:
-//! required-parity behavior implemented at the layer available; all names in
-//! those renames are validated single components joined under root, so no
-//! ambient path resolution is added. A second divergence, mirrored from the
-//! JS rather than introduced: `durableWrite` does NOT sweep its staging file
-//! on failure (only `putBytes`' promote does) — orphans are confined to
-//! `tmp/` where GC sweeps them.
+//! EVERY filesystem effect of this module runs through the
+//! [`checkpoint_fs::RootedDir`] authority — there are no ambient
+//! `std::fs::rename`/`OpenOptions`/`remove_file` calls on joined paths left.
+//! Staging, promotion, verification, and cleanup all flow through
+//! [`checkpoint_fs::RootedDir::stage_publication`] /
+//! [`checkpoint_fs::StagedPublication`]: the tmp directory and destination
+//! shard are held as pinned, identity-witnessed handles derived through the
+//! root handle chain (no-follow per component), the promotion is one
+//! *at()-style relative rename between two held handles, a root renamed or
+//! replaced after open refuses typed (`fs/root-identity-changed`) before any
+//! effect, and any post-create failure sweeps the staged file THROUGH the
+//! pinned tmp handle. A successful promotion is additionally VERIFIED
+//! through a fresh authority walk before its receipt is issued
+//! (`fs/promote-unverified` otherwise) — an Ok receipt names bytes visible
+//! at their address, never bytes stranded in a detached inode by a mid-air
+//! shard swap.
+//!
+//! # Dedup integrity correction (documented classification:
+//! contract-compatible safety correction)
+//!
+//! The JS short-circuits dedup on mere ADDRESS presence (`has(hash)`,
+//! `cas.mjs:89`): corrupt bytes at the target address yield a successful
+//! deduped receipt pointing at bad data. This port verifies BEFORE deduping:
+//! the existing object is stream-hashed under a bounded read budget and
+//! compared against its address. A match returns `deduped = true`; a
+//! mismatch refuses typed `cas/corrupt-object` with the reader's exact
+//! verdict shape (`{hash, actual, quarantined: null}`, mirroring
+//! checkpoint-cas' read-side nucleus): the writer does NOT republish over
+//! the corrupt object and does NOT quarantine it — the bytes stay exactly
+//! where they are, and the refusal mirrors what a reader of the same address
+//! would report. Classification: a safety correction to an unsafe JS
+//! short-circuit; the success surfaces (`deduped` receipt shape, hash,
+//! size) are byte-identical to the contract, only the corrupt-at-address
+//! case changes from "silently succeed" to a typed refusal. Reads are
+//! bounded (`cas-object` role, the CAS read cap) so a hostile oversized
+//! object cannot balloon memory.
 
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::Arc;
 
+use checkpoint_format::error::integrity_error;
 use checkpoint_format::layout::{layout, StorePaths};
-use checkpoint_format::{sha256_hex, CheckpointError, ContentHash};
-use checkpoint_fs::path::validate_rel_path;
-use checkpoint_fs::{RootedDir, StdRootedDir};
+use checkpoint_format::{sha256_hex, CheckpointError, ContentHash, JsonObject, JsonValue};
+use checkpoint_fs::{ByteBudget, PublishOptions, RootedDir, StdRootedDir};
 
-use crate::rand::staging_name;
+use crate::rand::{default_source, try_staging_name, EntropySource};
+
+/// The seam observer wired into every OBJECT publication: checkpoint-fs
+/// announces the boundary; this side owns the policy — the JS-protocol crash
+/// seam (`crate::seam`). Function item, so the `&dyn` coercion is `'static`
+/// and `PublishOptions` keeps its const-shaped ergonomics.
+fn seam_on_boundary(boundary: &str) {
+    crate::seam::crash_point(boundary);
+}
+
+/// [`PublishOptions::DURABLE`] carrying the five publication-boundary seams.
+/// Wired ONLY on object publication (`publish_bytes`, the path lane manifests
+/// ride); record and config writes keep their own coarser save-level seams,
+/// so an armed boundary name can never fire during init's bootstrap write or
+/// a record mint.
+fn seam_options() -> PublishOptions<'static> {
+    let on_boundary: &(dyn Fn(&str) + Send + Sync) = &seam_on_boundary;
+    PublishOptions {
+        fsync: true,
+        on_boundary: Some(on_boundary),
+        on_pre_promote: None,
+    }
+}
+
+/// The dedup rehash budget: the CAS read cap (`MAX_CAPTURE_FILE_BYTES`,
+/// 256 MiB — no legitimate store holds a larger blob because capture refuses
+/// such files by name) under the `cas-object` role, so a corrupt-or-hostile
+/// object at a valid address can never make the write path allocate past the
+/// same bound the read path enforces.
+const DEDUP_REHASH_BUDGET: ByteBudget = ByteBudget {
+    role: "cas-object",
+    bytes: 256 * 1024 * 1024,
+};
 
 /// The result of an object publication (`putBytes` return shape):
 /// `{hash, size, deduped}`.
@@ -59,15 +114,35 @@ pub struct PublishedReceipt {
 pub struct Publisher {
     paths: StorePaths,
     root: StdRootedDir,
+    /// The entropy source minting staging-name suffixes (Gate 2 wave-1
+    /// entropy seam). Production carries [`crate::rand::GetrandomSource`];
+    /// tests inject a failing source to kill-test the typed refusal.
+    entropy: Arc<dyn EntropySource>,
 }
 
 impl Publisher {
     /// Acquire the store root. Fails typed when the root cannot be opened as
-    /// a directory (init creates it first; see `crate::init`).
+    /// a directory (init creates it first; see `crate::init`). The opened
+    /// handle's identity is witnessed against the acquisition path, and
+    /// every publication revalidates that binding before its effects
+    /// (`fs/root-identity-changed` when the path stops naming the witnessed
+    /// inode).
     pub fn open(root: &Path) -> Result<Publisher, CheckpointError> {
+        Publisher::open_with_entropy(root, default_source())
+    }
+
+    /// [`Publisher::open`] with an INJECTED ENTROPY SOURCE for staging-name
+    /// minting — the test seam of the fail-closed entropy law. The public
+    /// contract is identical; production uses [`Publisher::open`], which
+    /// supplies the OS-entropy [`GetrandomSource`].
+    pub fn open_with_entropy(
+        root: &Path,
+        entropy: Arc<dyn EntropySource>,
+    ) -> Result<Publisher, CheckpointError> {
         Ok(Publisher {
             paths: layout(root),
             root: RootedDir::open(root)?,
+            entropy,
         })
     }
 
@@ -82,17 +157,36 @@ impl Publisher {
         &self.root
     }
 
-    /// `objects/<hh>/<hash>` presence check (`BlobStore.has`, `cas.mjs:58`):
-    /// ENOENT is the recognized absence (`Ok(None)` from the rooted lstat);
-    /// any other I/O error propagates — absent and unreadable are different
-    /// facts everywhere.
-    fn object_present(&self, hash: &ContentHash) -> Result<bool, CheckpointError> {
+    /// `objects/<hh>/<hash>` integrity witness (`BlobStore.has` hardened):
+    /// `Ok(None)` = absent at the address (the rooted walk answers ENOENT as
+    /// absent, C8); `Ok(true)` = present AND its stored bytes re-hash to the
+    /// address they were filed under; `Err(cas/corrupt-object)` = present
+    /// but corrupt — mirrored from the reader's verdict, bytes left in
+    /// place (see the module doc's dedup correction note).
+    fn verified_object_at_address(&self, hash: &ContentHash) -> Result<bool, CheckpointError> {
         let rel = format!("objects/{}/{}", hash.shard(), hash.as_str());
-        Ok(self.root.metadata(&rel)?.is_some())
+        match self.root.hash_file_streaming(&rel, DEDUP_REHASH_BUDGET)? {
+            Some((_, actual)) if actual == hash.as_str() => Ok(true),
+            Some((_, actual)) => Err(integrity_error(
+                "cas/corrupt-object",
+                format!(
+                    "object {hash} failed verification (bytes hash to {actual}); \
+                     refusing dedup onto corrupt bytes (not quarantined, not \
+                     overwritten — the corrupt verdict is left for the reader)"
+                ),
+                JsonObject::from([
+                    ("hash", JsonValue::from(hash.as_str())),
+                    ("actual", JsonValue::from(actual)),
+                    ("quarantined", JsonValue::Null),
+                ]),
+            )),
+            None => Ok(false),
+        }
     }
 
     /// Store bytes; returns the address. Storing content already present is
-    /// free (`putBytes`, `src/cas.mjs:86-109`).
+    /// free (`putBytes`, `src/cas.mjs:86-109`) — after the stored bytes are
+    /// verified against their address (see the module doc).
     pub fn publish_bytes(
         &self,
         label: &str,
@@ -102,7 +196,7 @@ impl Publisher {
         // true for sha256_hex output, kept because the gate owns the code.
         let hash = ContentHash::new(sha256_hex(bytes))?;
         let size = bytes.len() as u64;
-        if self.object_present(&hash)? {
+        if self.verified_object_at_address(&hash)? {
             return Ok(PublishedReceipt {
                 hash,
                 size,
@@ -110,28 +204,16 @@ impl Publisher {
             });
         }
 
-        let staged_path = self.stage_in_tmp(label, bytes)?;
+        // Stage in tmp/ THROUGH AUTHORITY, then promote into the shard with
+        // a handle-relative rename + post-promote visibility verification.
+        // Any failure sweeps the staging file through the pinned tmp handle
+        // (StagedPublication's Drop) and propagates (cas.mjs:101-107).
         let shard_rel = format!("objects/{}", hash.shard());
-        let promote = || -> Result<(), CheckpointError> {
-            self.root.ensure_dir_all(&shard_rel)?;
-            let target = self
-                .paths
-                .objects_dir
-                .join(hash.shard())
-                .join(hash.as_str());
-            std::fs::rename(&staged_path, &target).map_err(|e| {
-                checkpoint_fs::error::io(e, "promote", &target.display().to_string())
-            })?;
-            sync_dir_best_effort(&self.paths.objects_dir.join(hash.shard()));
-            Ok(())
-        };
-        let result = promote();
-        if result.is_err() {
-            // HANDLER: cleanup then rethrow — the staging file is swept, the
-            // failure propagates (cas.mjs:101-107).
-            let _ = std::fs::remove_file(&staged_path);
-        }
-        result?;
+        let staging = try_staging_name(self.entropy.as_ref(), label)?;
+        let staged = self
+            .root
+            .stage_named_publication("tmp", &staging, bytes, seam_options())?;
+        staged.promote(&shard_rel, hash.as_str(), seam_options())?;
         Ok(PublishedReceipt {
             hash,
             size,
@@ -139,87 +221,40 @@ impl Publisher {
         })
     }
 
-    /// Stage bytes under `<root>/tmp/` with an exclusive create and fsync
-    /// them (`putBytes` stage arm, `cas.mjs:92-99`). Returns the staged
-    /// path. On failure the orphan stays in `tmp/` for GC sweep, exactly as
-    /// the JS.
-    pub(crate) fn stage_in_tmp(
-        &self,
-        label: &str,
-        bytes: &[u8],
-    ) -> Result<PathBuf, CheckpointError> {
-        self.root.ensure_dir_all("tmp")?;
-        let staged_rel = staging_name(label);
-        validate_rel_path(&staged_rel)?;
-        let staged_path = self.paths.tmp_dir.join(&staged_rel);
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&staged_path)
-            .map_err(|e| {
-                checkpoint_fs::error::io(e, "stage", &staged_path.display().to_string())
-            })?;
-        file.write_all(bytes)
-            .map_err(|e| checkpoint_fs::error::io(e, "write staging", &staged_rel))?;
-        file.sync_all()
-            .map_err(|e| checkpoint_fs::error::io(e, "fsync staging", &staged_rel))?;
-        drop(file);
-        Ok(staged_path)
-    }
-
     /// Write-or-nothing publication of a small entity (record, config),
     /// mirroring `durableWrite(target, bytes, {tmpDir})`
     /// (`src/durable.mjs:68-91`): stage in `tmp/`, fsync the file, ensure
     /// the destination directory, rename, fsync the destination directory
-    /// (best-effort / win32 no-op). Atomicity comes from the rename;
-    /// durability from the syncs.
+    /// (POSIX real barrier / win32 honest `dir_synced: false`). Atomicity
+    /// comes from the rename; durability from the syncs. All of it runs
+    /// through the rooted authority — see the module doc.
     ///
     /// Mirrored JS behavior (not a defect introduced here): this path has NO
-    /// staging sweep on failure — an orphan stays under `tmp/`.
+    /// explicit staging sweep on SUCCESS — nothing is left to sweep; on any
+    /// failure the staging file IS swept through authority (a deliberate
+    /// hardening over the JS orphan-in-tmp behavior, confined to tmp/
+    /// either way where GC sweeps it).
     pub(crate) fn durable_write_via_tmp(
         &self,
         target_rel: &str,
         bytes: &[u8],
     ) -> Result<(), CheckpointError> {
-        validate_rel_path(target_rel)?;
+        checkpoint_fs::validate_rel_path(target_rel)?;
         let (parent_rel, final_name) = match target_rel.rsplit_once('/') {
-            Some((parent, name)) => (parent, name),
-            None => ("", target_rel),
+            Some((parent, name)) => (parent.to_string(), name.to_string()),
+            None => (String::new(), target_rel.to_string()),
         };
-        if !parent_rel.is_empty() {
-            self.root.ensure_dir_all(parent_rel)?;
-        }
-        let staged_path = self.stage_in_tmp("write", bytes)?;
-        let target_path = self.paths.root.join(target_rel);
-        std::fs::rename(&staged_path, &target_path)
-            .map_err(|e| checkpoint_fs::error::io(e, "rename", target_rel))?;
-        if !parent_rel.is_empty() {
-            sync_dir_best_effort(&self.paths.root.join(parent_rel));
-        }
-        let _ = final_name;
+        let staging = try_staging_name(self.entropy.as_ref(), "write")?;
+        self.root
+            .stage_named_publication("tmp", &staging, bytes, PublishOptions::DURABLE)?
+            .promote(&parent_rel, &final_name, PublishOptions::DURABLE)?;
         Ok(())
-    }
-}
-
-/// fsync a directory where the platform supports it; a documented no-op on
-/// Windows (`syncDir`, `src/durable.mjs:11-31`). Best-effort like the JS: a
-/// failed dir sync means "no extra guarantee", never an error — the
-/// file-level fsync + atomic rename still hold.
-fn sync_dir_best_effort(dir: &Path) {
-    #[cfg(unix)]
-    {
-        if let Ok(handle) = std::fs::File::open(dir) {
-            let _ = handle.sync_all();
-        }
-    }
-    #[cfg(windows)]
-    {
-        let _ = dir;
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::sync::atomic::Ordering;
 
     use super::*;
@@ -300,8 +335,8 @@ mod tests {
 
     /// Promote failure sweeps the staging file and rethrows (cas.mjs:101-107).
     ///
-    /// The blocking must sit BETWEEN staging and promote: anything at the
-    /// target address dedupes short, and a non-directory at `objects/` or
+    /// The blocking must sit BETWEEN staging and promote: anything at
+    /// the target address dedupes short, and a non-directory at `objects/` or
     /// its shard refuses the presence walk BEFORE staging. A read-only shard
     /// directory is the one deterministic post-stage failure: the presence
     /// walk only needs r-x, ensure_dir_all only opens existing components,
@@ -342,5 +377,305 @@ mod tests {
 
         // Restore perms so Drop can clean up.
         std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// DEDUP INTEGRITY CORRECTION: corrupt bytes at a valid address refuse
+    /// the publish typed (`cas/corrupt-object`, the reader's verdict), the
+    /// original bytes stay untouched, nothing is quarantined or republished,
+    /// and no staging file leaks into tmp/.
+    #[test]
+    fn dedup_onto_a_corrupt_object_refuses_and_leaves_bytes_in_place() {
+        let root = TempRoot::new();
+        let pubr = root.publisher();
+        let bytes = b"payload-for-corruption";
+        let receipt = pubr.publish_bytes("blob", bytes).unwrap();
+        assert!(!receipt.deduped);
+
+        // The adversarial actor plants corrupt bytes at the valid address.
+        let rel = format!("objects/{}/{}", receipt.hash.shard(), receipt.hash.as_str());
+        let address = root.0.join(&rel);
+        std::fs::write(&address, b"corrupt-not-the-payload").unwrap();
+
+        let err = pubr.publish_bytes("blob", bytes).unwrap_err();
+        assert_eq!(err.code, "cas/corrupt-object", "{err}");
+
+        // Original (corrupt) bytes untouched — not republished, not moved.
+        assert_eq!(std::fs::read(&address).unwrap(), b"corrupt-not-the-payload");
+        // No staging leftovers from the refused publish.
+        let leftovers: Vec<String> = std::fs::read_dir(root.0.join("tmp"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert!(leftovers.is_empty(), "tmp swept, got {leftovers:?}");
+    }
+
+    /// STORE-ROOT REPLACEMENT: between validation and publish the whole root
+    /// directory is swapped for a fresh one. The publish fails TYPED
+    /// (`fs/root-identity-changed`), nothing lands in the replacement tree,
+    /// and outside sentinels prove nothing escaped.
+    #[test]
+    fn store_root_replaced_between_validation_and_publish_fails_typed() {
+        let base = TempRoot::new();
+        let root_path = base.0.join("store");
+        std::fs::create_dir(&root_path).unwrap();
+        let pubr = Publisher::open(&root_path).unwrap();
+
+        // Outside sentinel: a sibling directory a redirected write could hit.
+        let outside = base.0.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("sentinel"), b"untouched").unwrap();
+
+        // Swap: rename the witnessed root away, put a fresh dir at its name.
+        let old = base.0.join("store-old");
+        std::fs::rename(&root_path, &old).unwrap();
+        std::fs::create_dir(&root_path).unwrap();
+
+        let err = pubr.publish_bytes("blob", b"escape").unwrap_err();
+        assert_eq!(err.code, "fs/root-identity-changed", "{err}");
+
+        // Nothing was written through the replaced path…
+        let planted: Vec<String> = std::fs::read_dir(&root_path)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert!(planted.is_empty(), "fresh replacement tree got {planted:?}");
+        // …and nothing escaped outside.
+        assert_eq!(
+            std::fs::read(outside.join("sentinel")).unwrap(),
+            b"untouched"
+        );
+        let outside_entries: Vec<String> = std::fs::read_dir(&outside)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(outside_entries, vec!["sentinel".to_string()]);
+        // The detached original tree holds no published object either: the
+        // refusal fired BEFORE staging.
+        let old_entries: Vec<String> = std::fs::read_dir(&old)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert!(old_entries.is_empty(), "old tree got {old_entries:?}");
+    }
+
+    /// STORE-ROOT REPLACEMENT via SYMLINK: the root name re-linked at a
+    /// directory OUTSIDE the original tree must fail typed and never write
+    /// through the link.
+    #[cfg(unix)]
+    #[test]
+    fn store_root_relinked_to_a_symlink_outside_fails_typed() {
+        let base = TempRoot::new();
+        let root_path = base.0.join("store");
+        std::fs::create_dir(&root_path).unwrap();
+        let pubr = Publisher::open(&root_path).unwrap();
+
+        let decoy = base.0.join("decoy-store");
+        std::fs::create_dir(&decoy).unwrap();
+        std::fs::write(decoy.join("sentinel"), b"untouched").unwrap();
+
+        std::fs::remove_dir(&root_path).unwrap();
+        std::os::unix::fs::symlink(&decoy, &root_path).unwrap();
+
+        let err = pubr.publish_bytes("blob", b"escape").unwrap_err();
+        assert_eq!(err.code, "fs/root-identity-changed", "{err}");
+        // The symlink target holds only the sentinel: nothing followed.
+        let entries: Vec<String> = std::fs::read_dir(&decoy)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(entries, vec!["sentinel".to_string()]);
+    }
+
+    /// TMP REPLACEMENT: `<root>/tmp` swapped for a symlink pointing OUTSIDE
+    /// the root mid-flight — staging refuses typed instead of following it,
+    /// and the outside directory stays untouched.
+    #[cfg(unix)]
+    #[test]
+    fn tmp_replaced_by_an_outside_symlink_is_never_followed() {
+        let base = TempRoot::new();
+        let pubr = base.publisher();
+
+        let outside = base.0.join("outside-tmp");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("sentinel"), b"untouched").unwrap();
+
+        // Adversarial swap before the publish's staging step.
+        let tmp = base.0.join("tmp");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::os::unix::fs::symlink(&outside, &tmp).unwrap();
+
+        let err = pubr.publish_bytes("blob", b"escape-via-tmp").unwrap_err();
+        assert_eq!(err.code, "fs/type-mismatch", "{err}");
+
+        // The link target holds only the sentinel: staging never followed.
+        let entries: Vec<String> = std::fs::read_dir(&outside)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(entries, vec!["sentinel".to_string()]);
+    }
+
+    /// SHARD REPLACEMENT: `objects/<hh>` replaced by a symlink to another
+    /// directory — inside the root or outside it — refuses typed and writes
+    /// nothing through the link.
+    #[cfg(unix)]
+    #[test]
+    fn shard_replaced_by_a_symlink_refuses_promotion() {
+        for target_inside_root in [true, false] {
+            let base = TempRoot::new();
+            let pubr = base.publisher();
+
+            let objects = base.0.join("objects");
+            std::fs::create_dir(&objects).unwrap();
+            let inside_decoy = objects.join("decoy");
+            std::fs::create_dir(&inside_decoy).unwrap();
+            let outside_decoy = base.0.join("outside-shard");
+            std::fs::create_dir(&outside_decoy).unwrap();
+            std::fs::write(outside_decoy.join("sentinel"), b"untouched").unwrap();
+
+            let bytes = b"shard-swap-probe";
+            let hash = ContentHash::new(sha256_hex(bytes)).unwrap();
+            let shard_link = objects.join(hash.shard());
+            let target = if target_inside_root {
+                inside_decoy.clone()
+            } else {
+                outside_decoy.clone()
+            };
+            std::os::unix::fs::symlink(&target, &shard_link).unwrap();
+
+            let err = pubr.publish_bytes("blob", bytes).unwrap_err();
+            assert_eq!(
+                err.code, "fs/type-mismatch",
+                "{err} (inside={target_inside_root})"
+            );
+
+            // Neither decoy received the object; the outside sentinel stands.
+            assert!(std::fs::read_dir(&inside_decoy).unwrap().next().is_none());
+            let entries: Vec<String> = std::fs::read_dir(&outside_decoy)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            assert_eq!(entries, vec!["sentinel".to_string()]);
+            // And no staging leaked into tmp/.
+            if let Ok(entries) = std::fs::read_dir(base.0.join("tmp")) {
+                let leftovers: Vec<String> = entries
+                    .map(|e| e.unwrap().file_name().into_string().unwrap())
+                    .collect();
+                assert!(leftovers.is_empty(), "tmp swept, got {leftovers:?}");
+            }
+        }
+    }
+
+    /// RENAME RACE: while a burst of publishes runs, an adversary repeatedly
+    /// swaps the `objects/` tree. Every outcome is complete-or-refused, zero
+    /// partial files exist anywhere under objects/, every staged file is
+    /// consumed or swept (tmp/ ends empty), and sentinels stand.
+    #[test]
+    fn concurrent_shard_swaps_yield_complete_or_refused_never_partial() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::thread;
+
+        let base = TempRoot::new();
+        let root_path = base.0.join("store");
+        std::fs::create_dir(&root_path).unwrap();
+        std::fs::write(root_path.join("sentinel"), b"untouched").unwrap();
+
+        let publisher = Arc::new(Publisher::open(&root_path).unwrap());
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let racer_stop = stop.clone();
+        let racer_root = root_path.clone();
+        let racer = thread::spawn(move || {
+            let objects = racer_root.join("objects");
+            let mut generation = 0u64;
+            while !racer_stop.load(Ordering::SeqCst) {
+                generation += 1;
+                // Swap: move the live tree aside, discard it, start fresh.
+                let _ = std::fs::rename(&objects, racer_root.join("objects.away"));
+                let _ = std::fs::remove_dir_all(racer_root.join("objects.away"));
+                let _ = std::fs::create_dir(&objects);
+                let _ = generation;
+                thread::sleep(std::time::Duration::from_micros(200));
+                thread::yield_now();
+            }
+        });
+
+        const THREADS: usize = 4;
+        const PUBLISHES_PER_THREAD: usize = 40;
+        type PublishResult = (Vec<u8>, Result<PublishedReceipt, CheckpointError>);
+        let mut handles = Vec::new();
+        for t in 0..THREADS {
+            let publisher = publisher.clone();
+            handles.push(thread::spawn(move || {
+                let mut results: Vec<PublishResult> = Vec::new();
+                for i in 0..PUBLISHES_PER_THREAD {
+                    let bytes = format!("race-payload-{t}-{i}-{}", std::process::id()).into_bytes();
+                    let receipt = publisher.publish_bytes("blob", &bytes);
+                    results.push((bytes, receipt));
+                }
+                results
+            }));
+        }
+        let all: Vec<Vec<PublishResult>> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        stop.store(true, Ordering::SeqCst);
+        racer.join().unwrap();
+
+        let mut oks = 0usize;
+        let mut refused = 0usize;
+        for results in &all {
+            for (bytes, result) in results {
+                match result {
+                    Ok(receipt) => {
+                        assert_eq!(receipt.hash.as_str(), sha256_hex(bytes));
+                        assert!(!receipt.deduped);
+                        oks += 1;
+                    }
+                    Err(err) => {
+                        // Typed refusals only; every code names its class.
+                        assert!(!err.code.is_empty(), "empty code: {err}");
+                        refused += 1;
+                    }
+                }
+            }
+        }
+        assert!(oks > 0, "race refused everything; test exercised nothing");
+        assert!(
+            refused > 0,
+            "racer never won a swap; test exercised nothing"
+        );
+
+        // ZERO PARTIALS: every regular file anywhere under objects/ hashes
+        // to the address it sits at. A torn promote would violate this.
+        fn assert_whole_objects(dir: &Path) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                if path.is_dir() {
+                    assert_whole_objects(&path);
+                } else {
+                    let bytes = std::fs::read(&path).unwrap();
+                    let name = entry.file_name().into_string().unwrap();
+                    assert_eq!(sha256_hex(&bytes), name, "partial/torn object at {path:?}");
+                }
+            }
+        }
+        assert_whole_objects(&root_path.join("objects"));
+
+        // Every staging file was promoted away or swept through authority.
+        let leftovers: Vec<String> = std::fs::read_dir(root_path.join("tmp"))
+            .expect("tmp exists")
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "staging swept under race, got {leftovers:?}"
+        );
+
+        // Sentinels intact.
+        assert_eq!(
+            std::fs::read(root_path.join("sentinel")).unwrap(),
+            b"untouched"
+        );
     }
 }

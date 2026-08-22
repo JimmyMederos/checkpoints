@@ -479,6 +479,223 @@ fn stability_protocol_refuses_after_bounded_retries() {
     assert!(sink.blobs.is_empty(), "{:?}", sink.blobs.keys());
 }
 
+/// Shrink mid-hash (window (d), the other direction): a writer truncates
+/// between hash end and re-inspection → the round is discarded and retried;
+/// the published pair describes the stable second round.
+#[test]
+fn shrink_mid_hash_is_detected_and_retried() {
+    struct TruncatingProbe {
+        root: PathBuf,
+        rel: &'static str,
+        fired: Cell<bool>,
+    }
+    impl RaceProbe for TruncatingProbe {
+        fn on_hashed(&self, rel: &str) {
+            if rel == self.rel && !self.fired.get() {
+                self.fired.set(true);
+                let f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(self.root.join(rel))
+                    .unwrap();
+                f.set_len(3).unwrap(); // 8 bytes hashed → 8 ≠ 3 on obs 2
+            }
+        }
+    }
+
+    let base = TempDir::new("shrink");
+    let root_path = base.path();
+    std::fs::write(root_path.join("cut.txt"), b"12345678").unwrap();
+
+    let root = StdRootedDir::open(root_path).unwrap();
+    let mut sink = MemorySink::default();
+    let probe = TruncatingProbe {
+        root: root_path.to_path_buf(),
+        rel: "cut.txt",
+        fired: Cell::new(false),
+    };
+    let captured = checkpoint_capture::read_for_capture(
+        &root,
+        "cut.txt",
+        &mut sink,
+        MAX_CAPTURE_FILE_BYTES,
+        &probe,
+    )
+    .unwrap();
+
+    assert_eq!(captured.size, 3, "{captured:?}");
+    assert_eq!(captured.hash, sha256_hex(b"123"));
+    assert_eq!(
+        sink.blobs.get(&captured.hash).map(Vec::as_slice),
+        Some(b"123".as_slice())
+    );
+}
+
+// ------------------------------------------------- hostile boundary pins
+
+/// WINDOW (b), DOCUMENTATION PIN — same-length in-place swap injected
+/// between hash end and re-inspection. This is the window the protocol
+/// does NOT detect, BY DESIGN (conductor guidance: internal consistency +
+/// detected-change refusal, never an atomic snapshot; double-read would be
+/// a silent 2x-I/O upgrade requiring conductor approval).
+///
+/// The test asserts the promise that DOES hold: the published entry is
+/// internally consistent — size equals the stored blob's length and the
+/// manifest hash equals the re-hash of exactly those bytes. It is NOT a
+/// weakness claim about undetected modification; it pins what the entry
+/// means: the bytes present AT THE MOMENT THEY WERE READ, not throughout
+/// the capture.
+#[test]
+fn same_length_in_place_swap_is_undetected_but_entry_stays_internally_consistent() {
+    struct InPlaceSwapProbe {
+        root: PathBuf,
+        rel: &'static str,
+    }
+    impl RaceProbe for InPlaceSwapProbe {
+        fn on_hashed(&self, rel: &str) {
+            if rel == self.rel {
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(self.root.join(rel))
+                    .unwrap();
+                use std::io::Seek;
+                f.seek(std::io::SeekFrom::Start(0)).unwrap();
+                f.write_all(b"XXXX").unwrap(); // SAME length: AAAA -> XXXX
+                f.sync_all().unwrap();
+            }
+        }
+    }
+
+    let base = TempDir::new("inplace");
+    let root_path = base.path();
+    std::fs::write(root_path.join("swap.bin"), b"AAAA").unwrap();
+
+    let root = StdRootedDir::open(root_path).unwrap();
+    let mut sink = MemorySink::default();
+    let probe = InPlaceSwapProbe {
+        root: root_path.to_path_buf(),
+        rel: "swap.bin",
+    };
+    let captured = checkpoint_capture::read_for_capture(
+        &root,
+        "swap.bin",
+        &mut sink,
+        MAX_CAPTURE_FILE_BYTES,
+        &probe,
+    )
+    .unwrap();
+
+    // The disk file now holds XXXX — the swap was NOT detected. What must
+    // hold instead is internal consistency of the PUBLISHED pair:
+    assert_eq!(captured.size, 4, "{captured:?}");
+    assert_eq!(
+        captured.hash,
+        sha256_hex(b"AAAA"),
+        "the entry describes the bytes actually read (AAAA), not disk-now"
+    );
+    let blob = sink.blobs.get(&captured.hash).expect("blob published");
+    assert_eq!(blob.len() as u64, captured.size, "size == bytes hashed");
+    assert_eq!(sha256_hex(blob), captured.hash, "hash == those bytes");
+
+    // And the honest non-detection itself: the on-disk content differs from
+    // the published description RIGHT NOW, with no refusal having fired.
+    assert_eq!(std::fs::read(root_path.join("swap.bin")).unwrap(), b"XXXX");
+}
+
+/// Path-level inode swap AFTER open (rename/replace keeping the path),
+/// injected at the same seam. VERIFIED against the actual protocol: the
+/// held descriptor still names the OLD inode, whose stamp cannot change,
+/// so this is invisible to observation 2 BY DESIGN — the module doc's
+/// scope note. The capture succeeds publishing a COMPLETE, internally
+/// consistent image of one inode (the one the handle opened); path-level
+/// identity movement after open is outside the handle-scoped stability
+/// contract (GOVERNING-DIRECTION step 4: "inspect the same handle again").
+/// A post-hash lstat-by-path cross-check remains a proposed strengthening
+/// awaiting conductor ruling.
+#[test]
+fn inode_swap_mid_hash_publishes_one_complete_inode_image() {
+    struct InodeSwapProbe {
+        root: PathBuf,
+        rel: &'static str,
+        replacement: &'static [u8],
+    }
+    impl RaceProbe for InodeSwapProbe {
+        fn on_hashed(&self, rel: &str) {
+            if rel == self.rel {
+                let tmp = self.root.join(format!("{rel}.replacement"));
+                std::fs::write(&tmp, self.replacement).unwrap();
+                std::fs::rename(&tmp, self.root.join(rel)).unwrap();
+            }
+        }
+    }
+
+    let base = TempDir::new("inode-swap");
+    let root_path = base.path();
+    std::fs::write(root_path.join("live.dat"), b"OLD-INODE-BYTES").unwrap();
+
+    let root = StdRootedDir::open(root_path).unwrap();
+    let mut sink = MemorySink::default();
+    let probe = InodeSwapProbe {
+        root: root_path.to_path_buf(),
+        rel: "live.dat",
+        replacement: b"REPLACED!",
+    };
+    let captured = checkpoint_capture::read_for_capture(
+        &root,
+        "live.dat",
+        &mut sink,
+        MAX_CAPTURE_FILE_BYTES,
+        &probe,
+    )
+    .unwrap();
+
+    // The path now names a DIFFERENT inode holding REPLACED!; capture
+    // published the complete old-inode image instead — consistent pair:
+    assert_eq!(captured.size, 15, "{captured:?}");
+    assert_eq!(captured.hash, sha256_hex(b"OLD-INODE-BYTES"));
+    let blob = sink.blobs.get(&captured.hash).expect("blob published");
+    assert_eq!(blob.len() as u64, captured.size);
+    assert_eq!(sha256_hex(blob), captured.hash);
+    assert_eq!(
+        std::fs::read(root_path.join("live.dat")).unwrap(),
+        b"REPLACED!"
+    );
+}
+
+/// WINDOW (c): modification AFTER close/publish. The source is overwritten
+/// once the capture has finished; the PUBLISHED pair stays verifiable —
+/// blob bytes re-hash to the manifest hash and match the recorded size.
+/// Integrity of published data is unaffected by later disk mutation.
+#[test]
+fn post_publish_disk_modification_leaves_the_published_pair_verifiable() {
+    let base = TempDir::new("post-publish");
+    let root_path = base.path();
+    std::fs::write(root_path.join("kept.txt"), b"published bytes").unwrap();
+
+    let root = StdRootedDir::open(root_path).unwrap();
+    let mut sink = MemorySink::default();
+    let captured = checkpoint_capture::read_for_capture(
+        &root,
+        "kept.txt",
+        &mut sink,
+        MAX_CAPTURE_FILE_BYTES,
+        &(),
+    )
+    .unwrap();
+
+    // AFTER publish: clobber the source out from under the entry.
+    std::fs::write(root_path.join("kept.txt"), b"TAMPERED AFTER THE FACT").unwrap();
+
+    // The published pair is untouched by the tampering:
+    let blob = sink.blobs.get(&captured.hash).expect("published blob");
+    assert_eq!(blob.as_slice(), b"published bytes");
+    assert_eq!(blob.len() as u64, captured.size);
+    assert_eq!(sha256_hex(blob), captured.hash);
+    assert_ne!(
+        std::fs::read(root_path.join("kept.txt")).unwrap(),
+        b"published bytes"
+    );
+}
+
 #[test]
 fn walk_budgets_refuse_depth_and_entries() {
     // Depth budget.

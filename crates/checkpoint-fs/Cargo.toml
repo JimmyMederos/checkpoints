@@ -8,6 +8,11 @@ publish.workspace = true
 [dependencies]
 checkpoint-format = { path = "../checkpoint-format" }
 sha2.workspace = true
+# OS-backed randomness for staging-name suffixes (wave-1 hardening: no
+# deterministic fallback anywhere in the write path; entropy failure is
+# typed and fails closed). Per-dep record in
+# rust-campaign/DEPENDENCY_POLICY.md.
+getrandom = { workspace = true }
 # UNDER EVALUATION (rust-campaign/DEPENDENCY_POLICY.md): the Gate 1 spike
 # decides cap-std vs direct rustix. Record fields filled in SPIKE-REPORT.md.
 # Linux-only comparison backend; the module is cfg(target_os = "linux").
