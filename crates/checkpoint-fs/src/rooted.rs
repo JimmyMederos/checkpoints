@@ -61,6 +61,22 @@ pub struct PublishOutcome {
     pub dir_synced: bool,
 }
 
+/// A caller-supplied content expectation for a publication (Gate 2
+/// writer-hardening BLOCKER 1): when carried on [`PublishOptions`], the
+/// post-promote verification streams the published bytes THROUGH THE
+/// NO-FOLLOW OPENED DESTINATION HANDLE under `budget` and refuses the
+/// receipt (`fs/promote-unverified`, reason `"content"`) unless the
+/// stream-hash equals `sha256_hex` (case-insensitive hex compare). A budget
+/// breach refuses typed `fs/budget-exceeded` BEFORE reading past the limit
+/// (the fstat size pre-check keeps a sparse oversized file from ever being
+/// read). Production callers (checkpoint-store) supply the CAS digest they
+/// intend to publish; `None` skips the leg.
+#[derive(Debug, Clone, Copy)]
+pub struct ContentExpectation<'r> {
+    pub sha256_hex: &'r str,
+    pub budget: ByteBudget,
+}
+
 /// Mirrors `durable.mjs`'s `fsync` option: `true` = atomicity + durability
 /// (the store default), `false` = atomicity only (restore content writes,
 /// `CONTENT_WRITE_FSYNC = false`).
@@ -89,6 +105,13 @@ pub struct PublishOutcome {
 /// workspace constructs `PublishOptions` literally); like `on_boundary`,
 /// checkpoint-fs stays POLICY-FREE — it only calls the hook and never reads
 /// environment or interprets what the hook did.
+///
+/// A third OPTIONAL field, `expected_content`, carries the
+/// [`ContentExpectation`] for the post-promote CONTENT leg (BLOCKER 1):
+/// `Some` makes [`StagedPublication::promote`] prove the published bytes
+/// hash to the expected digest under the caller's role budget before any
+/// receipt is issued. Production passes `None` where no expectation exists
+/// and `Some` where the layer owns the intended digest.
 #[derive(Clone, Copy)]
 pub struct PublishOptions<'r> {
     pub fsync: bool,
@@ -96,6 +119,10 @@ pub struct PublishOptions<'r> {
     /// Test-only race-injection hook between destination acquisition and
     /// the rename. Production: always `None`.
     pub on_pre_promote: Option<&'r (dyn Fn() + Send + Sync)>,
+    /// Content-leg expectation for the post-promote verification
+    /// (see [`ContentExpectation`]). Production: `None`, or `Some` with the
+    /// layer's own intended digest.
+    pub expected_content: Option<ContentExpectation<'r>>,
 }
 
 impl PublishOptions<'static> {
@@ -103,11 +130,13 @@ impl PublishOptions<'static> {
         fsync: true,
         on_boundary: None,
         on_pre_promote: None,
+        expected_content: None,
     };
     pub const ATOMIC_ONLY: PublishOptions<'static> = PublishOptions {
         fsync: false,
         on_boundary: None,
         on_pre_promote: None,
+        expected_content: None,
     };
 }
 
@@ -154,6 +183,15 @@ pub struct StagedPublication<'r, D: DirHandle> {
     /// True while the staging name still exists in `tmp_dir`. Cleared by a
     /// successful promote (name consumed by the rename) and by the sweep.
     live: bool,
+    /// The staged INODE's identity, witnessed by fstat on the staging fd at
+    /// staging creation (Gate 2 writer-hardening BLOCKER 1) via
+    /// [`crate::backend::file_identity`]. The post-promote verification's
+    /// identity leg compares this against an fstat of the file AT THE
+    /// PROMOTED NAME through a fresh authority walk: only when they match
+    /// is the promoted name provably the staged inode and not a swapped-in
+    /// impostor. `None` where the platform cannot witness an open file's
+    /// identity (win32) — the visibility/directory legs still run there.
+    staged_identity: Option<HandleIdentity>,
 }
 
 impl<D: DirHandle> Drop for StagedPublication<'_, D> {
@@ -198,18 +236,34 @@ impl<D: DirHandle> StagedPublication<'_, D> {
     ///   acquired destination dir ([`DirHandle::rename`]). Both ends of
     ///   the rename resolve against pinned inodes, so neither the source
     ///   nor the target can be redirected by a concurrent swap (C7).
-    /// - **post-promote verification**: the rename alone does not prove
-    ///   visibility — a shard directory swapped away between acquisition
-    ///   and rename leaves the bytes whole but UNREACHABLE at the address.
-    ///   The destination parent is therefore re-derived through the root
-    ///   handle once more and its identity compared with the handle the
-    ///   rename ran through; only when the witness matches AND the final
-    ///   name holds a regular file there is the promotion acknowledged.
-    ///   Otherwise the typed refusal `fs/promote-unverified` is returned
-    ///   (the caller gets NO receipt for invisible bytes). The moved
-    ///   staging name is gone from tmp/ either way, so the Drop sweep is
-    ///   a harmless ENOENT; the orphaned copy sits in a detached inode the
-    ///   next GC pass reclaims.
+    /// - **post-promote verification (three legs)**: the rename alone does
+    ///   not prove anything — a swap between rename and verification must
+    ///   never earn a receipt. The destination parent is re-derived through
+    ///   the root handle once more and, through that fresh witness:
+    ///   1. "directory" — its identity is compared with the handle the
+    ///      rename ran through (visibility at the address);
+    ///   2. "identity" — the final name is opened NO-FOLLOW (a symlink
+    ///      refuses ELOOP-shaped, its target never followed) and fstat'd;
+    ///      where both sides are available it must BE the staged inode;
+    ///   3. "content" — with a [`ContentExpectation`] present, the opened
+    ///      handle is stream-hashed under the expectation's budget and
+    ///      compared case-insensitively against the expected hex digest.
+    ///
+    ///   Any failure returns the typed refusal `fs/promote-unverified`
+    ///   with detail `{"path","name","reason"}`, reason one of
+    ///   identity|content|directory|absent (the caller gets NO receipt).
+    ///   A budget breach refuses typed `fs/budget-exceeded` before reading.
+    ///   The moved staging name is gone from tmp/ either way, so the Drop
+    ///   sweep is a harmless ENOENT; the orphaned copy sits in a detached
+    ///   inode the next GC pass reclaims.
+    /// - **receipt guard (BLOCKER 2)**: after the destination-directory
+    ///   fsync and the `save:dest-synced` boundary,
+    ///   [`RootedDir::revalidate_binding`] runs ONE more time immediately
+    ///   before [`PublishOutcome`] is returned; its refusal propagates
+    ///   typed. This encodes the durability-vs-receipt asymmetry: bytes
+    ///   may be published AND durable in a tree the root's name no longer
+    ///   names — durable truth that is unreachable through the operator's
+    ///   store path still refuses the RECEIPT (`fs/root-identity-changed`).
     /// - **e) destination-directory fsync** (R5): real fsync on POSIX;
     ///   win32 answers the honest `dir_synced: false` (the platform
     ///   backend's documented no-op) — no cfg here, the backend owns it.
@@ -300,9 +354,26 @@ impl<D: DirHandle> StagedPublication<'_, D> {
         // leaves whole, byte-verifiable bytes at their address.
         options.announce("save:promoted");
 
-        // Post-promote verification (see method doc): re-derive the
-        // destination parent through the root handle and confirm the
-        // rename is VISIBLE at its address through that fresh walk.
+        // Post-promote verification (see method doc), THREE LEGS through
+        // the freshly re-derived destination handle:
+        //
+        // 1. "directory" — the fresh walk's witnessed identity must equal
+        //    the identity the rename ran through (the pre-existing
+        //    visibility guard);
+        // 2. "identity" — the final name is opened NO-FOLLOW through that
+        //    same witness handle (a terminal symlink refuses ELOOP-shaped
+        //    and is NEVER followed) and fstat'd; where both identities are
+        //    available the file AT THE PROMOTED NAME must BE the staged
+        //    inode ([`Self::staged_identity`]);
+        // 3. "content" — when the caller supplied a
+        //    [`ContentExpectation`], the opened destination handle is
+        //    stream-hashed under the expectation's budget; a breach
+        //    refuses typed `fs/budget-exceeded`, a digest mismatch refuses
+        //    reason "content".
+        //
+        // Every leg failure earns the same typed refusal
+        // (`fs/promote-unverified`) with a machine-readable `reason`
+        // naming WHICH proof failed — never a success receipt.
         let witness = if components.is_empty() {
             self.root.root_handle_clone()?
         } else {
@@ -316,32 +387,59 @@ impl<D: DirHandle> StagedPublication<'_, D> {
                     )
                 })?
         };
-        let verified = (|| -> Result<bool, CheckpointError> {
-            let now = witness
-                .identity()
-                .map_err(|e| io_err(e, "re-witness destination", dest_parent_rel))?;
-            if now != dest_identity {
-                return Ok(false);
-            }
-            match witness.symlink_metadata(OsStr::new(final_name)) {
-                Ok(meta) => Ok(meta.kind == EntryKind::File),
-                Err(e) if is_absent(&e) => Ok(false),
-                Err(e) => Err(io_err(e, "verify promotion", dest_parent_rel)),
-            }
-        })();
-        if !verified? {
-            return Err(checkpoint_format::error::refusal(
+        let unverified = |reason: &'static str| {
+            checkpoint_format::error::refusal(
                 "fs/promote-unverified",
                 format!(
-                    "the promoted name {final_name:?} is not visible at its address \
-                     through a fresh authority walk: the destination directory was \
-                     replaced during the rename; no receipt is issued"
+                    "the promoted name {final_name:?} did not verify at its address \
+                     through a fresh authority walk ({reason} leg): no receipt is issued"
                 ),
                 JsonObject::from([
                     ("path", JsonValue::from(dest_parent_rel)),
                     ("name", JsonValue::from(final_name)),
+                    ("reason", JsonValue::from(reason)),
                 ]),
-            ));
+            )
+        };
+        // Leg 1 — directory: the rename must be VISIBLE at its address.
+        let now = witness
+            .identity()
+            .map_err(|e| io_err(e, "re-witness destination", dest_parent_rel))?;
+        if now != dest_identity {
+            return Err(unverified("directory"));
+        }
+        // Leg 2 — identity: the thing AT THE NAME must be the staged inode.
+        // The open is NO-FOLLOW on the terminal component: a swapped-in
+        // symlink fails ELOOP-shaped here and its target is never touched.
+        let mut promoted = match witness.open_file(OsStr::new(final_name)) {
+            Ok(file) => file,
+            Err(e) if is_absent(&e) => return Err(unverified("absent")),
+            Err(e) if nofollow_refused(&e) => return Err(unverified("identity")),
+            Err(e) => return Err(io_err(e, "open promoted name", dest_parent_rel)),
+        };
+        let stat = promoted
+            .metadata()
+            .map_err(|e| io_err(e, "fstat promoted name", dest_parent_rel))?;
+        if !stat.is_file() {
+            return Err(unverified("identity"));
+        }
+        if let Some(staged_identity) = self.staged_identity {
+            if let Some(now) = crate::backend::file_identity(&promoted)
+                .map_err(|e| io_err(e, "witness promoted identity", dest_parent_rel))?
+            {
+                if now != staged_identity {
+                    return Err(unverified("identity"));
+                }
+            }
+        }
+        // Leg 3 — content: the staged inode's BYTES are what the caller
+        // meant to publish.
+        if let Some(expectation) = options.expected_content {
+            let digest =
+                stream_hash_under_budget(&mut promoted, expectation.budget, dest_parent_rel)?;
+            if !digest.eq_ignore_ascii_case(expectation.sha256_hex) {
+                return Err(unverified("content"));
+            }
         }
 
         // e) fsync the destination directory we renamed INTO (its handle
@@ -359,6 +457,21 @@ impl<D: DirHandle> StagedPublication<'_, D> {
         } else {
             false
         };
+        // Receipt guard, the LAST witness before Ok (Gate 2 writer-hardening
+        // BLOCKER 2): revalidate the root's NAME binding once more,
+        // immediately before issuing the receipt.
+        //
+        // Durability-vs-receipt asymmetry (documented): at this point the
+        // bytes ARE published and — under `fsync: true` — DURABLE at their
+        // address in whatever tree the pinned handles named. But if the
+        // store root's NAME was swapped mid-flight, that tree is DETACHED
+        // from the path the operator's store lives at: the truth is
+        // unreachable through the store path. Durability of the bytes is
+        // not transferable to a receipt for bytes the operator cannot
+        // reach, so the receipt is refused typed
+        // (`fs/root-identity-changed`) even though nothing needs redoing
+        // inside the detached tree. The refusal propagates as-is.
+        self.root.revalidate_binding()?;
         Ok(PublishOutcome { dir_synced })
     }
 
@@ -1019,9 +1132,12 @@ impl<D: DirHandle> RootedDir<D> {
             .create_staging(OsStr::new(staging))
             .map_err(|e| io_err(e, "stage", tmp_rel))?;
         options.announce("save:staging-created");
-        // b) write + fsync on the staging fd. Any post-create failure is
-        // swept THROUGH AUTHORITY (f) before the error propagates.
-        let result = (|| -> Result<(), CheckpointError> {
+        // b) write + fsync on the staging fd, then witness the staging
+        // INODE's identity through that same fd (BLOCKER 1: this is the
+        // identity the post-promote verification compares against). Any
+        // post-create failure is swept THROUGH AUTHORITY (f) before the
+        // error propagates.
+        let outcome = (|| -> Result<Option<HandleIdentity>, CheckpointError> {
             staged
                 .write_all(bytes)
                 .map_err(|e| io_err(e, "write staging", tmp_rel))?;
@@ -1030,25 +1146,26 @@ impl<D: DirHandle> RootedDir<D> {
                     .sync_all()
                     .map_err(|e| io_err(e, "fsync file", tmp_rel))?;
             }
-            Ok(())
+            crate::backend::file_identity(&staged)
+                .map_err(|e| io_err(e, "witness staged identity", tmp_rel))
         })();
         drop(staged);
-        if let Err(err) = result {
-            let _ = tmp_dir.remove_file(OsStr::new(staging));
-            return Err(err);
-        }
+        let staged_identity = match outcome {
+            Ok(identity) => identity,
+            Err(err) => {
+                let _ = tmp_dir.remove_file(OsStr::new(staging));
+                return Err(err);
+            }
+        };
         // The staged bytes are private to tmp/ and (under DURABLE) fsynced:
         // this is the last boundary before promotion begins.
         options.announce("save:staged-synced");
-        if let Err(err) = result {
-            let _ = tmp_dir.remove_file(OsStr::new(staging));
-            return Err(err);
-        }
         Ok(StagedPublication {
             root: self,
             tmp_dir,
             staging: staging.to_string(),
             live: true,
+            staged_identity,
         })
     }
 
@@ -1340,9 +1457,45 @@ fn staging_name(label: &str) -> Result<String, CheckpointError> {
     ))
 }
 
+/// Stream-hash an OPENED file handle to sha256 hex under `budget` (the
+/// post-promote verification's content leg): the size is measured on the
+/// handle first, so an oversized file refuses `fs/budget-exceeded` BEFORE a
+/// single byte is read; a file grown past the budget mid-stream refuses at
+/// the breach. Returns the lowercase hex digest of exactly the bytes
+/// streamed.
+fn stream_hash_under_budget(
+    file: &mut std::fs::File,
+    budget: ByteBudget,
+    rel: &str,
+) -> Result<String, CheckpointError> {
+    use sha2::Digest;
+    let stat = file.metadata().map_err(|e| io_err(e, "fstat", rel))?;
+    if stat.len() > budget.bytes {
+        return Err(budget_exceeded(rel, budget.role, stat.len(), budget.bytes));
+    }
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = [0u8; STREAM_CHUNK];
+    let mut total: u64 = 0;
+    loop {
+        let n = file.read(&mut buf).map_err(|e| io_err(e, "read", rel))?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > budget.bytes {
+            return Err(budget_exceeded(rel, budget.role, total, budget.bytes));
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    Ok(digest[..]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>())
+}
+
 /// A sink that feeds streamed bytes into a sha2 hasher.
 struct HashSink<'a>(&'a mut sha2::Sha256);
-
 impl Write for HashSink<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         use sha2::Digest;

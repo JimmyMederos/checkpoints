@@ -39,8 +39,8 @@ pub use backend::{DirEntryInfo, EntryKind, EntryMeta, HandleIdentity, SpecialKin
 pub use budget::ByteBudget;
 pub use path::{validate_rel_path, MAX_PATH_COMPONENTS};
 pub use rooted::{
-    PublishOptions, PublishOutcome, RootedDir, StagedPublication, StreamOutcome, SymlinkOutcome,
-    MODE_MASK,
+    ContentExpectation, PublishOptions, PublishOutcome, RootedDir, StagedPublication,
+    StreamOutcome, SymlinkOutcome, MODE_MASK,
 };
 
 /// The std-only `/proc/self/fd` backend — Linux, no unsafe, no libc.

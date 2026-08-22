@@ -30,15 +30,77 @@
 //! parents array, so a genuine cycle needs a SHA-256 fixed point (see the
 //! long comment in `records.mjs`). The reuse of history's guard keeps the
 //! edited-store/corrupt-backup posture without duplicating its tests.
+//!
+//! # Fresh-write receipt proof (`PublishOptions.expected_content`)
+//!
+//! The mint's durable write carries a [`ContentExpectation`] computed BEFORE
+//! staging (`sha256_hex(bytes)` over the very bytes being written) under the
+//! `record` role budget ([`ByteBudget::RECORD`]), so the post-promote
+//! verification stream-hashes the PROMOTED bytes before any success: a
+//! record receipt certifies the bytes visible at `records/<hh>/<id>.json`,
+//! never merely a name. `store.json` writes flow through the same helper
+//! under the `store-config` role ([`ByteBudget::STORE_CONFIG`]); lane
+//! manifests ride `Publisher::publish_bytes`, which already supplies the
+//! `cas-object` expectation.
+//!
+//! Placement note: [`crate::publish`] is another hardening lane's file, so
+//! the options-parameterized durable write lives HERE as this lane's
+//! extension rather than as a parameter on
+//! `durable_write_via_tmp_verified` (whose behavior is unchanged for any
+//! caller that does not adopt it). Staging names are minted from the process
+//! default OS-entropy source (`random/entropy-unavailable` refuses typed);
+//! the per-publisher injected-source seam remains owned by `publish_bytes`,
+//! whose staging path is the one the entropy killing-tests pin.
 
 use checkpoint_format::records::{
     compute_id, compute_integrity, decode_record, CheckpointRecord, RESERVED_TIMELINE_ID,
     SCHEMA_VERSION,
 };
-use checkpoint_format::{canonical_bytes, canonicalize, CheckpointError, JsonObject, JsonValue};
+use checkpoint_format::{
+    canonical_bytes, canonicalize, sha256_hex, CheckpointError, JsonObject, JsonValue,
+};
+use checkpoint_fs::{ByteBudget, ContentExpectation, PublishOptions};
 use checkpoint_history::records::RecordStoreReader;
 
 use crate::publish::Publisher;
+
+/// Write-or-nothing publication of a small entity WITH a content
+/// expectation: tmp/-staged,
+/// exclusive create, fsync, cross-directory promote, dest-dir sync — all
+/// through the rooted authority), plus `expected_content` carrying the
+/// sha256 of the bytes computed BEFORE staging under the caller's role
+/// budget. The post-promote verification therefore refuses typed
+/// (`fs/promote-unverified`) if anything but exactly these bytes is visible
+/// at the final name when the receipt would issue.
+pub(crate) fn durable_write_via_tmp_verified(
+    publisher: &Publisher,
+    target_rel: &str,
+    bytes: &[u8],
+    budget: ByteBudget,
+) -> Result<(), CheckpointError> {
+    checkpoint_fs::validate_rel_path(target_rel)?;
+    let expected_sha256 = sha256_hex(bytes);
+    let (parent_rel, final_name) = match target_rel.rsplit_once('/') {
+        Some((parent, name)) => (parent.to_string(), name.to_string()),
+        None => (String::new(), target_rel.to_string()),
+    };
+    let staging_source = crate::rand::default_source();
+    let staging = crate::rand::try_staging_name(staging_source.as_ref(), "write")?;
+    let options = PublishOptions {
+        fsync: true,
+        on_boundary: None,
+        on_pre_promote: None,
+        expected_content: Some(ContentExpectation {
+            sha256_hex: &expected_sha256,
+            budget,
+        }),
+    };
+    publisher
+        .rooted()
+        .stage_named_publication("tmp", &staging, bytes, options)?
+        .promote(&parent_rel, &final_name, options)?;
+    Ok(())
+}
 
 /// A failure from the read-pure history helpers this mint reuses, flattened
 /// into the one error type this crate speaks.
@@ -216,7 +278,7 @@ impl<'a> RecordWriter<'a> {
 
         let bytes = canonical_bytes(&JsonValue::Object(record.clone()))?;
         let rel = format!("records/{}/{}.json", id.shard(), id.as_str());
-        self.publisher.durable_write_via_tmp(&rel, &bytes)?;
+        durable_write_via_tmp_verified(self.publisher, &rel, &bytes, ByteBudget::RECORD)?;
 
         // The returned value is the record AS WRITTEN — decoded back through
         // the strict gate so the receipt can never disagree with the bytes.
@@ -479,5 +541,69 @@ mod tests {
         );
         // First record's serial is untouched — serials are mint-once data.
         assert_eq!(first.record.short_serial().unwrap(), &id_a[..8]);
+    }
+
+    /// BLOCKER-1 COMPLETENESS (records): with the exact option shape the
+    /// mint now carries (`expected_content` = sha256 of the staged bytes
+    /// under the `record` role), a final-name swap between the promotion
+    /// rename and the verification refuses typed — no receipt is ever issued
+    /// for attacker bytes at `records/<hh>/<id>.json`.
+    #[test]
+    fn record_final_name_swapped_between_rename_and_verification_refuses() {
+        use std::sync::Mutex;
+
+        let root = TempRoot::new("swap");
+        let publisher = root.publisher();
+
+        let bytes = b"record-bytes-swapped";
+        let expected_sha256 = sha256_hex(bytes);
+        let shard_rel = "records/ab";
+        let final_name = "deadbeef.json";
+
+        // The adversary replaces the just-renamed file with attacker bytes,
+        // exactly in the rename-to-verification window.
+        let final_path = root.0.join(shard_rel).join(final_name);
+        let swap = Mutex::new(Some(final_path.clone()));
+        let on_boundary = move |name: &str| {
+            if name == "save:promoted" {
+                let path = swap.lock().unwrap().take().expect("fired twice");
+                std::fs::remove_file(&path).unwrap();
+                std::fs::write(&path, b"attacker bytes").unwrap();
+            }
+        };
+        let options = PublishOptions {
+            fsync: true,
+            on_boundary: Some(&on_boundary),
+            on_pre_promote: None,
+            expected_content: Some(ContentExpectation {
+                sha256_hex: &expected_sha256,
+                budget: ByteBudget::RECORD,
+            }),
+        };
+
+        let err = publisher
+            .rooted()
+            .stage_named_publication("tmp", "write-probe.tmp", bytes, options)
+            .unwrap()
+            .promote(shard_rel, final_name, options)
+            .unwrap_err();
+        assert_eq!(err.code, "fs/promote-unverified", "{err}");
+        match err.detail.get("reason") {
+            Some(JsonValue::Str(reason)) => {
+                assert!(
+                    matches!(reason.as_str(), "identity" | "content"),
+                    "{reason}"
+                );
+            }
+            other => panic!("no machine-readable reason in {err}: {other:?}"),
+        }
+
+        // The attacker's content sits at the name but is NOT certified.
+        assert_eq!(std::fs::read(&final_path).unwrap(), b"attacker bytes");
+        // Staging accounted: nothing left in tmp/.
+        let leftovers: Vec<_> = std::fs::read_dir(root.0.join("tmp"))
+            .expect("tmp exists")
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 }

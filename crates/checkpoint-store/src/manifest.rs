@@ -16,6 +16,15 @@
 //!   blobRefs declaration to refuse. The contract they enforce is carried
 //!   by the read side's declared-empty discipline
 //!   (`checkpoint_history::lanes::lane_blob_refs`).
+//!
+//! # Fresh-publish receipt proof (`PublishOptions.expected_content`)
+//!
+//! Manifest publication rides [`Publisher::publish_bytes`] ("blob" staging,
+//! as in JS), whose options already carry the content expectation computed
+//! BEFORE staging — `sha256_hex = sha256(bytes)` under the role-derived
+//! `cas-object` budget sized to the payload — so every manifest receipt
+//! certifies the PROMOTED bytes at their CAS address, never merely a name
+//! (blocker-1 completeness; see publish.rs's `object_publish_options`).
 
 use checkpoint_format::{canonical_bytes, CheckpointError, JsonObject, JsonValue};
 
@@ -98,6 +107,7 @@ pub fn write_manifest(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use checkpoint_fs::{ByteBudget, ContentExpectation, PublishOptions};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -180,5 +190,64 @@ mod tests {
         assert_eq!(err.detail.get("codecVersion"), Some(&JsonValue::Int(0)));
         // Nothing was written for either refusal.
         assert!(!root.0.join("objects").exists());
+    }
+
+    /// BLOCKER-1 COMPLETENESS (lane manifests): with the exact option shape
+    /// `write_manifest` rides (`publish_bytes`' `expected_content` — sha256
+    /// of the staged bytes under the role-derived `cas-object` budget), a
+    /// final-name swap between the promotion rename and the verification
+    /// refuses typed — no receipt is ever issued for attacker bytes at the
+    /// manifest's CAS address.
+    #[test]
+    fn manifest_final_name_swapped_between_rename_and_verification_refuses() {
+        use checkpoint_format::sha256_hex;
+        use std::sync::Mutex;
+
+        let root = TempRoot::new("swap");
+        let pubr = root.publisher();
+
+        let bytes: &[u8] = br#"{"codec_version":1,"lane":"state","payload":{}}"#;
+        let expected_sha256 = sha256_hex(bytes);
+        let shard_rel = "objects/2c";
+        let final_name = "deadbeef";
+
+        // The adversary replaces the just-renamed object with attacker
+        // bytes, exactly in the rename-to-verification window.
+        let final_path = root.0.join(shard_rel).join(final_name);
+        let swap = Mutex::new(Some(final_path.clone()));
+        let on_boundary = move |name: &str| {
+            if name == "save:promoted" {
+                let path = swap.lock().unwrap().take().expect("fired twice");
+                std::fs::remove_file(&path).unwrap();
+                std::fs::write(&path, b"attacker bytes").unwrap();
+            }
+        };
+        let options = PublishOptions {
+            fsync: true,
+            on_boundary: Some(&on_boundary),
+            on_pre_promote: None,
+            expected_content: Some(ContentExpectation {
+                sha256_hex: &expected_sha256,
+                budget: ByteBudget::custom("cas-object", bytes.len() as u64),
+            }),
+        };
+
+        let err = pubr
+            .rooted()
+            .stage_named_publication("tmp", "blob-probe.tmp", bytes, options)
+            .unwrap()
+            .promote(shard_rel, final_name, options)
+            .unwrap_err();
+        assert_eq!(err.code, "fs/promote-unverified", "{err}");
+        match err.detail.get("reason") {
+            Some(JsonValue::Str(reason)) => {
+                assert!(
+                    matches!(reason.as_str(), "identity" | "content"),
+                    "{reason}"
+                );
+            }
+            other => panic!("no machine-readable reason in {err}: {other:?}"),
+        }
+        assert_eq!(std::fs::read(&final_path).unwrap(), b"attacker bytes");
     }
 }

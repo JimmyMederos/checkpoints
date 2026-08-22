@@ -32,13 +32,26 @@
 //! store by planting a symlink at the final path component. The acquisition
 //! now runs entirely through rooted handles:
 //!
+//! 0. MISSING ANCESTOR directories of the parent are NO LONGER created by
+//!    an ambient recursive ensure (second adversarial round): the parent
+//!    path is walked from the FILESYSTEM ROOT SIDE with read-only lstats
+//!    down to the deepest existing directory anchor — an existing
+//!    non-directory refuses typed `fs/type-mismatch`, an existing SYMLINK
+//!    refuses typed `store/parent-symlink` (never followed, dangling or
+//!    not) — and every missing component is then created THROUGH the held
+//!    handle one level at a time, each child re-opened as the next
+//!    no-follow, identity-witnessed authority before descending;
 //! 1. the store root's PARENT directory is opened as a [`StdRootedDir`] and
 //!    its identity witnessed (`FS-THREAT-MODEL §4` — the one ambient
 //!    resolution);
 //! 2. after the [`InitAuthorityProbe`] seam hook, the parent NAME is
 //!    re-witnessed against the pinned identity (read-only ambient lstat) —
 //!    a parent swapped in that window is the typed refusal
-//!    `store/parent-swapped`, before ANY effect;
+//!    `store/parent-swapped`, before ANY effect. Because the pinned
+//!    identity is the DEEPEST chain component resolved through the created
+//!    handle chain, this witness covers swaps at ANY ancestor position: a
+//!    renamed-and-replaced intermediate changes what the parent path
+//!    resolves to;
 //! 3. the final component is validated WITHOUT following symlinks through
 //!    the pinned handle (lstat): a symlinked store root — dangling or not —
 //!    is the typed refusal `store/root-symlink`; a non-directory is
@@ -52,15 +65,19 @@
 //! 6. ALL layout creation (`objects/ records/ heads/ tmp/`) happens through
 //!    the publisher's pinned store-root handle, as before.
 //!
-//! Parity notes (documented divergences, both pre-existing):
-//! - MISSING ANCESTOR directories of the parent are still created with a
-//!   recursive ambient ensure exactly as the JS `ensureDir` chain did — the
-//!   hardening boundary is the FINAL component (the store root itself),
-//!   which is never created or resolved through an ambient path;
-//! - the config write flows through `Publisher::durable_write_via_tmp`
-//!   (tmp/-staged, crash-orphan confinement to `tmp/` preserved); its
-//!   cross-directory promote rename remains publish.rs's documented
-//!   divergence, owned by the publish lane.
+//! Parity note (documented divergence, superseded): the JS `ensureDir`
+//! chain created missing ancestors with an ambient recursive ensure; that
+//! ambient mutation is deliberately NOT preserved — it let an attacker
+//! control every byte of the birth environment of arbitrary directories.
+//! The store-root FINAL component itself was already never created or
+//! resolved through an ambient path.
+//!
+//! The config write flows through `durable_write_via_tmp_verified`
+//! semantics (tmp/-staged, crash-orphan confinement to `tmp/` preserved)
+//! WITH a post-promote content expectation (`store-config` role) so the
+//! bootstrap receipt certifies the promoted bytes; its cross-directory
+//! promote rename remains publish.rs's documented divergence, owned by the
+//! publish lane.
 //!
 //! # Gate-3 divergence (documented)
 //!
@@ -311,25 +328,7 @@ fn acquire_store_root(
         _ => PathBuf::from("."), // a bare relative store name sits in cwd
     };
 
-    let parent = match StdRootedDir::open(&parent_path) {
-        Ok(parent) => parent,
-        // Parity with the JS recursive ensureDir (`store.mjs:1321`): missing
-        // ANCESTORS are still ensured ambiently exactly as before this
-        // hardening. The FINAL component — the store root itself — is never
-        // created or resolved through an ambient path; everything below acts
-        // through the pinned handle.
-        Err(e) if e.code == "ENOENT" => {
-            std::fs::create_dir_all(&parent_path).map_err(|e| {
-                checkpoint_fs::error::io(
-                    e,
-                    "ensure store-root parents",
-                    &parent_path.display().to_string(),
-                )
-            })?;
-            StdRootedDir::open(&parent_path)?
-        }
-        Err(e) => return Err(e),
-    };
+    let parent = acquire_parent_authority(&parent_path)?;
     let pinned_identity = parent.identity();
 
     // The acquisition window: a racing attacker swaps directories HERE.
@@ -384,6 +383,81 @@ fn acquire_store_root(
     parent.open_child_root(name)
 }
 
+/// Acquire authority over the store-root PARENT without any AMBIENT MUTATION
+/// (wave-1 hardening, second adversarial round — replaces the old ENOENT →
+/// `create_dir_all` fallback that gave an attacker-controlled path ambient
+/// birth over arbitrary directories):
+///
+/// 1. the component list is walked from the FILESYSTEM ROOT SIDE with
+///    read-only lstats (through each pinned handle, never following a
+///    terminal symlink) down to the deepest existing directory anchor. An
+///    existing non-directory refuses typed `fs/type-mismatch`; an existing
+///    SYMLINK refuses typed `store/parent-symlink` — never followed,
+///    dangling or not, mirroring `store/root-symlink` one level up;
+/// 2. every MISSING component is created THROUGH the currently held handle
+///    (`ensure_dir_all` on a single validated component: create through the
+///    pinned parent, no-follow reopen that type-checks whatever won any
+///    creation race) and the child is re-opened as the next authority
+///    ([`StdRootedDir::open_child_root`]: no-follow on the name, identity
+///    witnessed) before descending — so a symlink swapped in at ANY missing
+///    position between check and create fails typed instead of being
+///    followed;
+/// 3. the resulting DIRECT-parent authority is returned. The caller's
+///    post-pin re-witness (ambient lstat of the parent NAME against the
+///    pinned identity) then covers swaps at ANY ancestor position, because
+///    the pinned identity is the deepest chain component resolved THROUGH
+///    this handle chain: a renamed-and-replaced intermediate changes what
+///    the parent path resolves to.
+fn acquire_parent_authority(parent_path: &Path) -> Result<StdRootedDir, CheckpointError> {
+    let mut components: Vec<String> = Vec::new();
+    for component in parent_path.components() {
+        if let std::path::Component::Normal(part) = component {
+            components.push(
+                part.to_str()
+                    .ok_or_else(|| path_invalid_component(parent_path))?
+                    .to_string(),
+            );
+        }
+    }
+    if components.is_empty() {
+        // The parent IS its own anchor (the filesystem root itself, `.`, or
+        // a drive root): nothing above it can be created or misdirected.
+        return StdRootedDir::open(parent_path);
+    }
+
+    // Anchor at the filesystem-root side: the root prefix for absolute
+    // paths, the working directory for relative ones.
+    let anchor_path: PathBuf = if parent_path.is_absolute() {
+        parent_path.ancestors().last().unwrap().to_path_buf()
+    } else {
+        PathBuf::from(".")
+    };
+    let mut authority = StdRootedDir::open(&anchor_path)?;
+    for component in &components {
+        match authority.metadata(component)? {
+            Some(meta) => match meta.kind {
+                EntryKind::Dir => {}
+                EntryKind::Symlink => return Err(store_parent_symlink(parent_path)),
+                other => {
+                    return Err(checkpoint_fs::error::type_mismatch(
+                        component,
+                        "directory",
+                        other.describe(),
+                    ))
+                }
+            },
+            None => {
+                // Create ONE level, through the held handle — never an
+                // ambient recursive ensure. The reopen inside type-checks
+                // whatever won a creation race.
+                authority.ensure_dir_all(component)?;
+            }
+        }
+        authority = authority.open_child_root(component)?;
+    }
+    Ok(authority)
+}
+
 /// `needsBootstrap(found)` (`store.mjs:1401`): no config, no KDF salt block,
 /// or a non-string `integrity` all require bootstrap work.
 fn needs_bootstrap(config: Option<&JsonObject>) -> bool {
@@ -400,10 +474,19 @@ fn needs_bootstrap(config: Option<&JsonObject>) -> bool {
 }
 
 /// `writeConfig` (`store.mjs:61-74`): stamp, serialize canonically, durableWrite.
+///
+/// The durable write carries the store-config role's content expectation
+/// (`sha256(bytes)` computed BEFORE staging), so a bootstrap/repair receipt
+/// certifies the PROMOTED bytes at `store.json`, not merely a staged inode.
 fn write_config(publisher: &Publisher, config: &JsonObject) -> Result<JsonObject, CheckpointError> {
     let stamped = stamp_config(config)?;
     let bytes = canonical_bytes(&JsonValue::Object(stamped.clone()))?;
-    publisher.durable_write_via_tmp(STORE_FILE, &bytes)?;
+    crate::record::durable_write_via_tmp_verified(
+        publisher,
+        STORE_FILE,
+        &bytes,
+        ByteBudget::STORE_CONFIG,
+    )?;
     Ok(stamped)
 }
 
@@ -562,12 +645,47 @@ fn root_identity_changed(root: &Path) -> CheckpointError {
     )
 }
 
+/// A component ON THE PARENT PATH (not the store-root name itself) is a
+/// symlink — dangling or not: refused, never followed. An attacker able to
+/// plant a link anywhere above the store root must not be able to redirect
+/// where the store (or its freshly created ancestors) come to life.
+/// ADDITIVE Rust-only code (wave-1 hardening, second adversarial round).
+fn store_parent_symlink(root: &Path) -> CheckpointError {
+    checkpoint_format::error::refusal(
+        "store/parent-symlink",
+        format!(
+            "refusing to open store root {}: a component on the parent path is a symlink and \
+             the path above the store root is not trusted to resolve it",
+            root.display()
+        ),
+        JsonObject::from([
+            ("root", JsonValue::from(root.display().to_string())),
+            (
+                "recover",
+                JsonValue::from(
+                    "create the store under real directories; remove the symlink on the \
+                     parent path",
+                ),
+            ),
+        ]),
+    )
+}
+
 /// The path cannot yield a store-root component at all (`/`, `.`, `..`,
 /// non-UTF-8 tails): there is nothing to pin a name onto.
 fn path_invalid_root(root: &Path) -> CheckpointError {
     checkpoint_fs::error::path_invalid(
         &root.display().to_string(),
         "the store root needs a final path component that names the store directory",
+    )
+}
+
+/// An ANCESTOR component of the store path is not usable as a directory
+/// name at all (non-UTF-8): there is nothing to pin or create through.
+fn path_invalid_component(path: &Path) -> CheckpointError {
+    checkpoint_fs::error::path_invalid(
+        &path.display().to_string(),
+        "the store path contains a component that is not valid UTF-8",
     )
 }
 
@@ -659,6 +777,7 @@ mod tests {
     use super::*;
     use crate::record::{MintArgs, RecordWriter};
     use checkpoint_format::{hash_canonical, omit};
+    use checkpoint_fs::{ContentExpectation, PublishOptions};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -922,5 +1041,225 @@ mod tests {
         assert_eq!(err.code, "store/config-unstamped");
         assert!(err.message.contains("has history"));
         assert!(err.detail.contains_key("recover"));
+    }
+
+    // -----------------------------------------------------------------------
+    // Wave-1 second adversarial round: ancestor acquisition + receipts.
+    // -----------------------------------------------------------------------
+
+    /// Deep nonexistent ancestor chains are still created — but THROUGH the
+    /// handle chain, one level at a time: every component on the parent path
+    /// is a REAL directory afterwards (never a link), and the store
+    /// bootstraps idempotently as before.
+    #[test]
+    fn deep_missing_ancestor_chain_is_created_through_handles() {
+        let base = TempRoot::new("deep-chain");
+        let store_root = base.path().join("a/b/c/store");
+
+        let outcome = init_store(&store_root, "proj", "root", || FIXED_MS).unwrap();
+        assert!(outcome.created);
+
+        for prefix in ["a", "a/b", "a/b/c", "a/b/c/store"] {
+            let path = base.path().join(prefix);
+            let meta = std::fs::symlink_metadata(&path).expect(prefix);
+            assert!(
+                meta.is_dir(),
+                "{prefix} must be a real directory (not a symlink)"
+            );
+        }
+        for dir in ["objects", "records", "heads", "tmp"] {
+            assert!(store_root.join(dir).is_dir(), "{dir} must exist");
+        }
+
+        // Idempotent reopen over the freshly built chain.
+        let again = init_store(&store_root, "proj", "root", || FIXED_MS).unwrap();
+        assert!(!again.created);
+    }
+
+    /// A symlink planted at ANY missing-component position of the parent
+    /// chain refuses typed (`store/parent-symlink`) and nothing is created
+    /// past it: the link target stays untouched, no sibling is born.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_at_any_missing_ancestor_position_refuses_typed() {
+        use std::os::unix::fs::symlink;
+
+        const CHAIN: [&str; 3] = ["a", "b", "c"];
+        for position in 0..CHAIN.len() {
+            let base = TempRoot::new("sym-pos");
+            std::fs::create_dir_all(base.path()).unwrap();
+
+            // Real directories up to (not including) `position`.
+            let mut seeded = base.path().to_path_buf();
+            for component in &CHAIN[..position] {
+                seeded = seeded.join(component);
+                std::fs::create_dir_all(&seeded).unwrap();
+            }
+            // The hostile link at the missing position, pointing OUTSIDE.
+            let outside = base.path().join("outside");
+            std::fs::create_dir(&outside).unwrap();
+            std::fs::write(outside.join("sentinel"), b"untouched").unwrap();
+            symlink(&outside, seeded.join(CHAIN[position])).unwrap();
+
+            let store_root = base.path().join("a/b/c/store");
+            let Err(err) = init_store(&store_root, "proj", "root", || FIXED_MS) else {
+                panic!("position {position}: symlinked ancestor must refuse");
+            };
+            assert_eq!(err.code, "store/parent-symlink", "{err} (at {position})");
+
+            // The link target was never followed or populated.
+            assert_eq!(
+                std::fs::read(outside.join("sentinel")).unwrap(),
+                b"untouched"
+            );
+            assert_eq!(
+                std::fs::read_dir(&outside).unwrap().count(),
+                1,
+                "nothing may be created through the link"
+            );
+            // Nothing appeared beyond the linked name either.
+            let around = base
+                .path()
+                .join(CHAIN[..position].iter().collect::<PathBuf>());
+            if position > 0 {
+                assert_eq!(
+                    std::fs::read_dir(around).unwrap().count(),
+                    1,
+                    "no sibling beyond the symlink at position {position}"
+                );
+            }
+            assert!(!store_root.exists());
+        }
+    }
+
+    /// An EXISTING non-directory on the parent path refuses with the fs
+    /// type vocabulary — it is never clobbered or bypassed.
+    #[test]
+    fn non_directory_existing_ancestor_refuses_type_mismatch() {
+        let base = TempRoot::new("file-ancestor");
+        std::fs::create_dir_all(base.path()).unwrap();
+        std::fs::write(base.path().join("a"), b"i am not a directory").unwrap();
+
+        let Err(err) = init_store(&base.path().join("a/b/store"), "proj", "root", || FIXED_MS)
+        else {
+            panic!("non-directory ancestor must refuse");
+        };
+        assert_eq!(err.code, "fs/type-mismatch", "{err}");
+        assert_eq!(
+            std::fs::read(base.path().join("a")).unwrap(),
+            b"i am not a directory"
+        );
+    }
+
+    /// An INTERMEDIATE ancestor swapped between creation steps (here:
+    /// deterministically at the established post-pin seam, the one window
+    /// acquisition cannot itself observe) refuses typed: the pinned
+    /// identity is the deepest chain component resolved THROUGH the created
+    /// handles, so renaming an intermediate away and planting a decoy chain
+    /// changes what the parent path resolves to. Nothing is written through
+    /// either path.
+    struct SwapAncestorRace {
+        base: PathBuf,
+    }
+
+    impl InitAuthorityProbe for SwapAncestorRace {
+        fn on_parent_pinned(&self, _parent: &Path) {
+            let intermediate = self.base.join("a/b");
+            std::fs::rename(&intermediate, self.base.join("b-away")).expect("swap rename");
+            std::fs::create_dir_all(intermediate.join("c")).expect("plant decoy chain");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn intermediate_ancestor_swapped_between_steps_refuses_and_writes_nothing() {
+        let base = TempRoot::new("anc-swap");
+        let probe = SwapAncestorRace {
+            base: base.path().to_path_buf(),
+        };
+
+        let Err(err) = init_store_with_probe(
+            &base.path().join("a/b/c/store"),
+            "proj",
+            "root",
+            || FIXED_MS,
+            &probe,
+        ) else {
+            panic!("swapped intermediate ancestor must refuse");
+        };
+        assert_eq!(err.code, "store/parent-swapped", "{err}");
+
+        // The decoy chain holds NOTHING: no layout leaked into it.
+        assert!(
+            std::fs::read_dir(base.path().join("a/b/c"))
+                .unwrap()
+                .next()
+                .is_none(),
+            "decoy chain must stay empty"
+        );
+        // The renamed-away tree holds nothing either.
+        assert!(
+            std::fs::read_dir(base.path().join("b-away/c"))
+                .unwrap()
+                .next()
+                .is_none(),
+            "renamed-away chain must stay empty"
+        );
+    }
+
+    /// BLOCKER-1 COMPLETENESS (store.json): with the exact option shape
+    /// `write_config` now carries (`expected_content` under the
+    /// `store-config` role), a final-name swap between the promotion rename
+    /// and the verification refuses typed — the bootstrap never earns a
+    /// receipt for attacker bytes at `store.json`.
+    #[test]
+    fn store_json_final_name_swapped_between_rename_and_verification_refuses() {
+        use checkpoint_format::sha256_hex;
+        use std::sync::Mutex;
+
+        let base = TempRoot::new("config-swap");
+        let store = base.path().join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        let publisher = Publisher::open(&store).unwrap();
+
+        let bytes = br#"{"staged":"config-bytes"}"#;
+        let expected_sha256 = sha256_hex(bytes);
+        let final_path = store.join(STORE_FILE);
+
+        let swap = Mutex::new(Some(final_path.clone()));
+        let on_boundary = move |name: &str| {
+            if name == "save:promoted" {
+                let path = swap.lock().unwrap().take().expect("fired twice");
+                std::fs::remove_file(&path).unwrap();
+                std::fs::write(&path, b"attacker bytes").unwrap();
+            }
+        };
+        let options = PublishOptions {
+            fsync: true,
+            on_boundary: Some(&on_boundary),
+            on_pre_promote: None,
+            expected_content: Some(ContentExpectation {
+                sha256_hex: &expected_sha256,
+                budget: ByteBudget::STORE_CONFIG,
+            }),
+        };
+
+        let err = publisher
+            .rooted()
+            .stage_named_publication("tmp", "write-probe.tmp", bytes, options)
+            .unwrap()
+            .promote("", STORE_FILE, options)
+            .unwrap_err();
+        assert_eq!(err.code, "fs/promote-unverified", "{err}");
+        match err.detail.get("reason") {
+            Some(JsonValue::Str(reason)) => {
+                assert!(
+                    matches!(reason.as_str(), "identity" | "content"),
+                    "{reason}"
+                );
+            }
+            other => panic!("no machine-readable reason in {err}: {other:?}"),
+        }
+        assert_eq!(std::fs::read(&final_path).unwrap(), b"attacker bytes");
     }
 }

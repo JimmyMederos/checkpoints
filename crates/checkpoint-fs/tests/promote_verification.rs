@@ -71,6 +71,7 @@ fn shard_swapped_between_acquisition_and_rename_refuses_the_receipt() {
         fsync: true,
         on_boundary: None,
         on_pre_promote: Some(&move || swap_shard_away(&root_path, "objects/2c")),
+        expected_content: None,
     };
 
     // The promote must NOT return a receipt: the renamed bytes are not

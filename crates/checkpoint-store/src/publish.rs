@@ -43,20 +43,56 @@
 //!
 //! The JS short-circuits dedup on mere ADDRESS presence (`has(hash)`,
 //! `cas.mjs:89`): corrupt bytes at the target address yield a successful
-//! deduped receipt pointing at bad data. This port verifies BEFORE deduping:
-//! the existing object is stream-hashed under a bounded read budget and
-//! compared against its address. A match returns `deduped = true`; a
-//! mismatch refuses typed `cas/corrupt-object` with the reader's exact
-//! verdict shape (`{hash, actual, quarantined: null}`, mirroring
-//! checkpoint-cas' read-side nucleus): the writer does NOT republish over
-//! the corrupt object and does NOT quarantine it — the bytes stay exactly
-//! where they are, and the refusal mirrors what a reader of the same address
+//! deduped receipt pointing at bad data. This port verifies BEFORE deduping,
+//! under the ROLE-DERIVED protocol (R-10, as refined by the wave-2
+//! adversarial round):
+//!
+//! 1. **stat** the existing object through authority
+//!    ([`RootedDir::metadata`], no-follow);
+//! 2. **size gate**: its length != `bytes.len()` — the expected size, which
+//!    this call itself knows because it holds the payload — refuses typed
+//!    `cas/corrupt-object` with detail `{hash, actual: "size-mismatch",
+//!    quarantined: null}` (the reader's verdict shape);
+//! 3. **bounded rehash**: equal size stream-hashes EXACTLY `bytes.len()`
+//!    bytes (the budget IS the expected size — bounded by construction,
+//!    zero unbounded memory) and compares against the address; a mismatch
+//!    refuses typed `cas/corrupt-object` as today.
+//!
+//! A match returns `deduped = true`. The writer does NOT republish over the
+//! corrupt object and does NOT quarantine it — the bytes stay exactly where
+//! they are, and the refusal mirrors what a reader of the same address
 //! would report. Classification: a safety correction to an unsafe JS
 //! short-circuit; the success surfaces (`deduped` receipt shape, hash,
 //! size) are byte-identical to the contract, only the corrupt-at-address
-//! case changes from "silently succeed" to a typed refusal. Reads are
-//! bounded (`cas-object` role, the CAS read cap) so a hostile oversized
-//! object cannot balloon memory.
+//! case changes from "silently succeed" to a typed refusal.
+//!
+//! # Role-derived budgets, not a global ceiling
+//!
+//! There is deliberately NO fixed byte ceiling on dedup rehash or on
+//! publication itself. Governing law (rust-campaign/GOVERNING-DIRECTION.md,
+//! §"Streaming and role-specific budgets") forbids imposing the FILES 256
+//! MiB per-file capture ceiling on every CAS object: custom lane manifests
+//! may legally exceed it. The rehash bound is derived FROM THE CALL — the
+//! expected size is `bytes.len()` — so any legitimately published object of
+//! any size rehashes in O(size) streamed I/O with O(1) buffered memory,
+//! and publication above the old cap stays IDEMPOTENT (first publish and
+//! republish of identical bytes both succeed). R-10 (dedup rehash before
+//! `deduped = true`) and R-13 (publish internally consistent entries:
+//! size == length hashed, hash == bytes hashed) both hold at every size.
+//!
+//! # Fresh-publish receipt proof (`PublishOptions.expected_content`)
+//!
+//! ADOPTED: checkpoint-fs landed the pinned `ContentExpectation
+//! { sha256_hex, budget }` interface, and [`Publisher::publish_bytes`]
+//! supplies it on every fresh publish — `sha256_hex = sha256(bytes)` (the
+//! content address) and `budget = ByteBudget { role: "cas-object", bytes:
+//! bytes.len() }`, role-derived by construction (the budget is exactly the
+//! payload size). The post-promote verification therefore stream-hashes the
+//! published bytes through the no-follow handle before the receipt issues:
+//! every object receipt certifies PROMOTED BYTES, not merely a name. The
+//! record/manifest/store.json writers (`record.rs`, `manifest.rs`,
+//! `init.rs`) are OTHER LANES' files and should adopt `expected_content`
+//! next — their hashes are known pre-write.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -64,41 +100,45 @@ use std::sync::Arc;
 use checkpoint_format::error::integrity_error;
 use checkpoint_format::layout::{layout, StorePaths};
 use checkpoint_format::{sha256_hex, CheckpointError, ContentHash, JsonObject, JsonValue};
-use checkpoint_fs::{ByteBudget, PublishOptions, RootedDir, StdRootedDir};
+use checkpoint_fs::{
+    ByteBudget, ContentExpectation, EntryKind, PublishOptions, RootedDir, StdRootedDir,
+};
 
 use crate::rand::{default_source, try_staging_name, EntropySource};
 
 /// The seam observer wired into every OBJECT publication: checkpoint-fs
 /// announces the boundary; this side owns the policy — the JS-protocol crash
-/// seam (`crate::seam`). Function item, so the `&dyn` coercion is `'static`
-/// and `PublishOptions` keeps its const-shaped ergonomics.
+/// seam (`crate::seam`). Function item, so the `&dyn` coercion is `'static`.
 fn seam_on_boundary(boundary: &str) {
     crate::seam::crash_point(boundary);
 }
 
-/// [`PublishOptions::DURABLE`] carrying the five publication-boundary seams.
-/// Wired ONLY on object publication (`publish_bytes`, the path lane manifests
-/// ride); record and config writes keep their own coarser save-level seams,
-/// so an armed boundary name can never fire during init's bootstrap write or
-/// a record mint.
-fn seam_options() -> PublishOptions<'static> {
+/// [`PublishOptions::DURABLE`] plus the five publication-boundary seams AND
+/// the FRESH-PUBLISH RECEIPT PROOF: `expected_content` carries the content
+/// address just computed from the very bytes being staged, under a
+/// ROLE-DERIVED budget sized exactly to the payload (`bytes.len()`), so the
+/// post-promote verification makes every success receipt certify PROMOTED
+/// BYTES, not merely a name (checkpoint-fs BLOCKER 1 interface; R-13:
+/// published entries are internally consistent — size == length hashed,
+/// hash == bytes hashed). Wired ONLY on object publication (`publish_bytes`,
+/// the path lane manifests ride); record and config writes keep their own
+/// coarser save-level seams, so an armed boundary name can never fire during
+/// init's bootstrap write or a record mint.
+fn object_publish_options(hash_hex: &str, payload_len: u64) -> PublishOptions<'_> {
     let on_boundary: &(dyn Fn(&str) + Send + Sync) = &seam_on_boundary;
     PublishOptions {
         fsync: true,
         on_boundary: Some(on_boundary),
         on_pre_promote: None,
+        expected_content: Some(ContentExpectation {
+            sha256_hex: hash_hex,
+            budget: ByteBudget {
+                role: "cas-object",
+                bytes: payload_len,
+            },
+        }),
     }
 }
-
-/// The dedup rehash budget: the CAS read cap (`MAX_CAPTURE_FILE_BYTES`,
-/// 256 MiB — no legitimate store holds a larger blob because capture refuses
-/// such files by name) under the `cas-object` role, so a corrupt-or-hostile
-/// object at a valid address can never make the write path allocate past the
-/// same bound the read path enforces.
-const DEDUP_REHASH_BUDGET: ByteBudget = ByteBudget {
-    role: "cas-object",
-    bytes: 256 * 1024 * 1024,
-};
 
 /// The result of an object publication (`putBytes` return shape):
 /// `{hash, size, deduped}`.
@@ -157,29 +197,64 @@ impl Publisher {
         &self.root
     }
 
+    /// The typed `cas/corrupt-object` refusal with the reader's exact
+    /// verdict shape (`{hash, actual, quarantined: null}`, mirroring
+    /// checkpoint-cas' read-side nucleus): bytes left in place, not
+    /// quarantined, not overwritten.
+    fn corrupt_object_error(&self, hash: &ContentHash, actual: &str) -> CheckpointError {
+        integrity_error(
+            "cas/corrupt-object",
+            format!(
+                "object {hash} failed verification (actual: {actual}); \
+                 refusing dedup onto corrupt bytes (not quarantined, not \
+                 overwritten — the corrupt verdict is left for the reader)"
+            ),
+            JsonObject::from([
+                ("hash", JsonValue::from(hash.as_str())),
+                ("actual", JsonValue::from(actual)),
+                ("quarantined", JsonValue::Null),
+            ]),
+        )
+    }
+
     /// `objects/<hh>/<hash>` integrity witness (`BlobStore.has` hardened):
     /// `Ok(None)` = absent at the address (the rooted walk answers ENOENT as
     /// absent, C8); `Ok(true)` = present AND its stored bytes re-hash to the
     /// address they were filed under; `Err(cas/corrupt-object)` = present
     /// but corrupt — mirrored from the reader's verdict, bytes left in
     /// place (see the module doc's dedup correction note).
-    fn verified_object_at_address(&self, hash: &ContentHash) -> Result<bool, CheckpointError> {
+    ///
+    /// ROLE-DERIVED PROTOCOL (R-10; GOVERNING-DIRECTION §"Streaming and
+    /// role-specific budgets"): `expected_len` is `bytes.len()` — the size
+    /// this very call holds — never a global constant. Stat first; a
+    /// wrong-length or non-regular occupant refuses
+    /// `actual: "size-mismatch"` WITHOUT reading a byte; an equal-size
+    /// occupant is stream-hashed under a budget that is exactly
+    /// `expected_len`, so the rehash is bounded by construction at every
+    /// payload size and idempotency holds above any fixed cap.
+    fn verified_object_at_address(
+        &self,
+        hash: &ContentHash,
+        expected_len: u64,
+    ) -> Result<bool, CheckpointError> {
         let rel = format!("objects/{}/{}", hash.shard(), hash.as_str());
-        match self.root.hash_file_streaming(&rel, DEDUP_REHASH_BUDGET)? {
-            Some((_, actual)) if actual == hash.as_str() => Ok(true),
-            Some((_, actual)) => Err(integrity_error(
-                "cas/corrupt-object",
-                format!(
-                    "object {hash} failed verification (bytes hash to {actual}); \
-                     refusing dedup onto corrupt bytes (not quarantined, not \
-                     overwritten — the corrupt verdict is left for the reader)"
-                ),
-                JsonObject::from([
-                    ("hash", JsonValue::from(hash.as_str())),
-                    ("actual", JsonValue::from(actual)),
-                    ("quarantined", JsonValue::Null),
-                ]),
-            )),
+        let Some(meta) = self.root.metadata(&rel)? else {
+            return Ok(false);
+        };
+        if meta.kind != EntryKind::File || meta.len != expected_len {
+            return Err(self.corrupt_object_error(hash, "size-mismatch"));
+        }
+        let budget = ByteBudget {
+            role: "cas-object",
+            bytes: expected_len,
+        };
+        match self.root.hash_file_streaming(&rel, budget)? {
+            Some((outcome, actual)) if outcome.bytes == expected_len && actual == hash.as_str() => {
+                Ok(true)
+            }
+            Some((_, actual)) => Err(self.corrupt_object_error(hash, &actual)),
+            // Vanished between stat and read (C8): treat as absent; the
+            // caller proceeds to a fresh publish of the very bytes it holds.
             None => Ok(false),
         }
     }
@@ -196,7 +271,9 @@ impl Publisher {
         // true for sha256_hex output, kept because the gate owns the code.
         let hash = ContentHash::new(sha256_hex(bytes))?;
         let size = bytes.len() as u64;
-        if self.verified_object_at_address(&hash)? {
+        // Dedup verification is ROLE-DERIVED: the expected size is exactly
+        // this call's payload length (see `verified_object_at_address`).
+        if self.verified_object_at_address(&hash, size)? {
             return Ok(PublishedReceipt {
                 hash,
                 size,
@@ -210,45 +287,16 @@ impl Publisher {
         // (StagedPublication's Drop) and propagates (cas.mjs:101-107).
         let shard_rel = format!("objects/{}", hash.shard());
         let staging = try_staging_name(self.entropy.as_ref(), label)?;
+        let options = object_publish_options(hash.as_str(), size);
         let staged = self
             .root
-            .stage_named_publication("tmp", &staging, bytes, seam_options())?;
-        staged.promote(&shard_rel, hash.as_str(), seam_options())?;
+            .stage_named_publication("tmp", &staging, bytes, options)?;
+        staged.promote(&shard_rel, hash.as_str(), options)?;
         Ok(PublishedReceipt {
             hash,
             size,
             deduped: false,
         })
-    }
-
-    /// Write-or-nothing publication of a small entity (record, config),
-    /// mirroring `durableWrite(target, bytes, {tmpDir})`
-    /// (`src/durable.mjs:68-91`): stage in `tmp/`, fsync the file, ensure
-    /// the destination directory, rename, fsync the destination directory
-    /// (POSIX real barrier / win32 honest `dir_synced: false`). Atomicity
-    /// comes from the rename; durability from the syncs. All of it runs
-    /// through the rooted authority — see the module doc.
-    ///
-    /// Mirrored JS behavior (not a defect introduced here): this path has NO
-    /// explicit staging sweep on SUCCESS — nothing is left to sweep; on any
-    /// failure the staging file IS swept through authority (a deliberate
-    /// hardening over the JS orphan-in-tmp behavior, confined to tmp/
-    /// either way where GC sweeps it).
-    pub(crate) fn durable_write_via_tmp(
-        &self,
-        target_rel: &str,
-        bytes: &[u8],
-    ) -> Result<(), CheckpointError> {
-        checkpoint_fs::validate_rel_path(target_rel)?;
-        let (parent_rel, final_name) = match target_rel.rsplit_once('/') {
-            Some((parent, name)) => (parent.to_string(), name.to_string()),
-            None => (String::new(), target_rel.to_string()),
-        };
-        let staging = try_staging_name(self.entropy.as_ref(), "write")?;
-        self.root
-            .stage_named_publication("tmp", &staging, bytes, PublishOptions::DURABLE)?
-            .promote(&parent_rel, &final_name, PublishOptions::DURABLE)?;
-        Ok(())
     }
 }
 
@@ -407,6 +455,64 @@ mod tests {
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         assert!(leftovers.is_empty(), "tmp swept, got {leftovers:?}");
+    }
+
+    /// ROLE-DERIVED SIZE GATE: an object of the WRONG LENGTH at a valid
+    /// address refuses WITHOUT reading its bytes — typed
+    /// `cas/corrupt-object` with detail `actual: "size-mismatch"`, the
+    /// reader's verdict shape.
+    #[test]
+    fn dedup_onto_a_wrong_length_object_refuses_size_mismatch() {
+        let root = TempRoot::new();
+        let pubr = root.publisher();
+        let bytes = b"size-gate-payload";
+        let receipt = pubr.publish_bytes("blob", bytes).unwrap();
+
+        // Plant a wrong-LENGTH occupant (same prefix, different length).
+        let rel = format!("objects/{}/{}", receipt.hash.shard(), receipt.hash.as_str());
+        let address = root.0.join(&rel);
+        std::fs::write(&address, b"size-gate-payload-trailing").unwrap();
+
+        let err = pubr.publish_bytes("blob", bytes).unwrap_err();
+        assert_eq!(err.code, "cas/corrupt-object", "{err}");
+        assert_eq!(
+            err.detail.get("actual").and_then(|v| v.as_str()),
+            Some("size-mismatch"),
+            "detail: {:?}",
+            err.detail
+        );
+        assert_eq!(err.detail.get("quarantined"), Some(&JsonValue::Null));
+        // The occupant is untouched — not republished over.
+        assert_eq!(
+            std::fs::read(&address).unwrap(),
+            b"size-gate-payload-trailing"
+        );
+    }
+
+    /// Same-length wrong BYTES still refuse via the rehash arm, with
+    /// `actual` naming what the occupant hashes to (the reader's shape).
+    #[test]
+    fn dedup_onto_same_length_wrong_bytes_refuses_with_hash_detail() {
+        let root = TempRoot::new();
+        let pubr = root.publisher();
+        let bytes = b"equal-length-A";
+        let receipt = pubr.publish_bytes("blob", bytes).unwrap();
+        assert_eq!(bytes.len(), b"equal-length-B".len());
+
+        let rel = format!("objects/{}/{}", receipt.hash.shard(), receipt.hash.as_str());
+        let address = root.0.join(&rel);
+        std::fs::write(&address, b"equal-length-B").unwrap();
+
+        let err = pubr.publish_bytes("blob", bytes).unwrap_err();
+        assert_eq!(err.code, "cas/corrupt-object", "{err}");
+        assert_eq!(
+            err.detail.get("actual").and_then(|v| v.as_str()),
+            Some(sha256_hex(b"equal-length-B").as_str()),
+            "detail: {:?}",
+            err.detail
+        );
+        // Occupant untouched.
+        assert_eq!(std::fs::read(&address).unwrap(), b"equal-length-B");
     }
 
     /// STORE-ROOT REPLACEMENT: between validation and publish the whole root
