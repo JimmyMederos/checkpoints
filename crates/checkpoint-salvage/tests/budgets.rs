@@ -16,6 +16,11 @@
 //! The members are minted with checkpoint-format primitives exactly as the
 //! JS oracle probe minted them (pad field, re-derived id/integrity), so
 //! "valid" is proven by construction, not by assertion.
+//!
+//! Seventh-audit seam 2 adds the journal AGGREGATE roles, exercised below
+//! with the two hostile shapes a per-line bound leaves open: millions of
+//! small valid rows (count) and a byte-heavy journal (total bytes, retained
+//! rows, republish payload).
 
 mod support;
 
@@ -328,5 +333,230 @@ fn malformed_budget_env_is_a_typed_usage_refusal_not_silence() {
     assert_eq!(
         error.get("code").and_then(JsonValue::as_str),
         Some("fs/budget-override-invalid")
+    );
+}
+
+// -- seam 2: journal aggregate bounds -----------------------------------------
+
+const CALIBRATED_JOURNAL_ROWS: u64 = 64 * 1024;
+const PAD_1MIB: usize = 1024 * 1024;
+
+/// A journal of `rows` minimal valid rows — the many-small-rows hostile
+/// shape: every row is individually legal, the COUNT is the attack.
+fn write_many_row_journal(root: &std::path::Path, rows: u64) {
+    let mut text = String::new();
+    for seq in 1..=rows {
+        text.push_str(&format!("{{\"seq\":{seq}}}\n"));
+    }
+    write_member(root, "journal.jsonl", text.as_bytes());
+}
+
+/// A journal of `rows` valid rows of ~`pad` bytes each — the byte-heavy
+/// hostile shape (total stream, retained rows, republish payload).
+fn write_padded_journal(root: &std::path::Path, rows: u64, pad: usize) {
+    let payload = "j".repeat(pad);
+    let mut text = String::new();
+    for seq in 1..=rows {
+        text.push_str(&format!("{{\"seq\":{seq},\"probe_pad\":\"{payload}\"}}\n"));
+    }
+    write_member(root, "journal.jsonl", text.as_bytes());
+}
+
+fn journal_row_of(report: &JsonValue) -> &JsonObject {
+    at(report, "journal")
+        .and_then(JsonValue::as_object)
+        .expect("journal row")
+}
+
+#[test]
+fn many_small_rows_over_row_cap_is_cannot_tell_naming_the_override() {
+    let (store, _) = store_with_padded_record(0);
+    write_many_row_journal(store.path(), CALIBRATED_JOURNAL_ROWS + 1);
+    let (code, report) = run_binary(store.path(), None);
+    assert_eq!(code, 3, "cannot-tell, never damage: {report:?}");
+    let journal = journal_row_of(&report);
+    assert_eq!(
+        journal.get("state").and_then(JsonValue::as_str),
+        Some("unreadable")
+    );
+    assert_eq!(
+        journal.get("code").and_then(JsonValue::as_str),
+        Some("recover/journal-too-many-rows")
+    );
+    let detail = journal.get("detail").and_then(JsonValue::as_str).unwrap();
+    assert!(
+        detail.contains("CHECKPOINT_RS_BUDGET_OVERRIDES"),
+        "{detail}"
+    );
+    assert!(detail.contains("--budget journal-rows="), "{detail}");
+}
+
+#[test]
+fn many_small_rows_at_and_below_row_cap_read_fine() {
+    // AT the cap: exactly 64 Ki rows scan intact and are counted honestly.
+    let (store, _) = store_with_padded_record(0);
+    write_many_row_journal(store.path(), CALIBRATED_JOURNAL_ROWS);
+    let (code, report) = run_binary(store.path(), None);
+    assert_eq!(code, 0, "at-cap journal must read: {report:?}");
+    assert_eq!(
+        journal_row_of(&report)
+            .get("entries")
+            .and_then(JsonValue::as_int),
+        Some(CALIBRATED_JOURNAL_ROWS as i64)
+    );
+    // BELOW the cap: trivially intact.
+    let (store, _) = store_with_padded_record(0);
+    write_many_row_journal(store.path(), CALIBRATED_JOURNAL_ROWS - 1);
+    let (code, report) = run_binary(store.path(), None);
+    assert_eq!(code, 0, "below-cap journal must read: {report:?}");
+}
+
+#[test]
+fn operator_raise_admits_the_many_row_journal() {
+    let (store, _) = store_with_padded_record(0);
+    write_many_row_journal(store.path(), CALIBRATED_JOURNAL_ROWS + 1);
+    let (code, report) = run_binary_with(
+        store.path(),
+        None,
+        &["--budget", "journal-rows=131072"],
+        &[],
+    );
+    assert_eq!(code, 0, "the raise admits the same store: {report:?}");
+    assert_eq!(
+        journal_row_of(&report)
+            .get("entries")
+            .and_then(JsonValue::as_int),
+        Some((CALIBRATED_JOURNAL_ROWS + 1) as i64)
+    );
+}
+
+#[test]
+fn journal_over_total_bytes_cap_is_cannot_tell_naming_the_override() {
+    let (store, _) = store_with_padded_record(0);
+    write_padded_journal(store.path(), 65, PAD_1MIB); // ≈68 MiB
+    let (code, report) = run_binary(store.path(), None);
+    assert_eq!(code, 3, "cannot-tell, never damage: {report:?}");
+    let journal = journal_row_of(&report);
+    assert_eq!(
+        journal.get("state").and_then(JsonValue::as_str),
+        Some("unreadable")
+    );
+    assert_eq!(
+        journal.get("code").and_then(JsonValue::as_str),
+        Some("fs/budget-exceeded")
+    );
+    let detail = journal.get("detail").and_then(JsonValue::as_str).unwrap();
+    assert!(
+        detail.contains("CHECKPOINT_RS_BUDGET_OVERRIDES"),
+        "{detail}"
+    );
+    assert!(detail.contains("--budget journal-bytes="), "{detail}");
+}
+
+#[test]
+fn retained_cap_counts_but_truncates_honestly_until_raised() {
+    let (store, _) = store_with_padded_record(0);
+    write_padded_journal(store.path(), 65, PAD_1MIB); // ≈68 MiB
+                                                      // Stream cap raised, retained-rows cap at its 64 MiB default: the scan
+                                                      // completes but retention truncates — counted honestly, never a silent
+                                                      // subset for the root walk.
+    let (code, report) = run_binary_with(
+        store.path(),
+        None,
+        &["--budget", "journal-bytes=128MiB"],
+        &[],
+    );
+    assert_eq!(code, 3, "truncated roots are cannot-tell: {report:?}");
+    let journal = journal_row_of(&report);
+    assert_eq!(
+        journal.get("state").and_then(JsonValue::as_str),
+        Some("intact")
+    );
+    assert_eq!(
+        journal.get("entries").and_then(JsonValue::as_int),
+        Some(65),
+        "the count stays honest past the retention cap"
+    );
+    assert_eq!(journal.get("rows_truncated"), Some(&JsonValue::Bool(true)));
+    let reasons = at(&report, "reachability")
+        .and_then(|r| at(r, "reasons"))
+        .and_then(JsonValue::as_array)
+        .expect("reachability reasons");
+    assert!(
+        reasons
+            .iter()
+            .any(|r| at(r, "reason").and_then(JsonValue::as_str) == Some("journal-rows-truncated")),
+        "the truncation is named: {report:?}"
+    );
+    // Raising the retained-rows role admits the same store whole.
+    let (code, report) = run_binary_with(
+        store.path(),
+        None,
+        &["--budget", "journal-bytes=128MiB,journal-row-bytes=128MiB"],
+        &[],
+    );
+    assert_eq!(code, 0, "the raise admits the same store: {report:?}");
+}
+
+#[test]
+fn witness_cap_blocks_journal_republication_until_raised() {
+    let (store, _) = store_with_padded_record(0);
+    write_padded_journal(store.path(), 65, PAD_1MIB); // ≈68 MiB
+                                                      // Scan-side caps raised, the republish-payload cap at its 64 MiB
+                                                      // default: the journal is named, NEVER published, receipt incomplete.
+    let dest = TempDir::new("budget-witness-dest");
+    let dest_path = dest.path().join("out");
+    let (code, report) = run_binary_with(
+        store.path(),
+        Some(&dest_path),
+        &["--budget", "journal-bytes=128MiB,journal-row-bytes=128MiB"],
+        &[],
+    );
+    assert_eq!(code, 1, "an incomplete receipt exits 1: {report:?}");
+    let receipt = at(&report, "receipt")
+        .and_then(JsonValue::as_object)
+        .expect("receipt");
+    assert_eq!(receipt.get("complete"), Some(&JsonValue::Bool(false)));
+    let reasons = receipt
+        .get("incomplete_reasons")
+        .and_then(JsonValue::as_array)
+        .expect("incomplete_reasons")
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(reasons.contains("journal.jsonl"), "{reasons}");
+    assert!(
+        reasons.contains("recover/journal-witness-too-large"),
+        "{reasons}"
+    );
+    assert!(
+        !dest_path.join("journal.jsonl").exists(),
+        "an over-witness-cap journal must not be published"
+    );
+    // With the witness role raised too, the same store republishes
+    // byte-exact and complete.
+    let dest2 = TempDir::new("budget-witness-dest2");
+    let dest2_path = dest2.path().join("out");
+    let (code, report) = run_binary_with(
+        store.path(),
+        Some(&dest2_path),
+        &[
+            "--budget",
+            "journal-bytes=128MiB,journal-row-bytes=128MiB,journal-witness-bytes=128MiB",
+        ],
+        &[],
+    );
+    assert_eq!(code, 0, "the raise republishes the journal: {report:?}");
+    assert_eq!(
+        at(&report, "receipt")
+            .and_then(|r| at(r, "complete"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        std::fs::read(dest2_path.join("journal.jsonl")).unwrap(),
+        std::fs::read(store.path().join("journal.jsonl")).unwrap(),
+        "the republished journal is byte-exact"
     );
 }

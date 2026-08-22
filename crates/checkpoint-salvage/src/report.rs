@@ -350,7 +350,12 @@ pub fn render_json(report: &RecoveryReport) -> String {
 
     // -- journal -----------------------------------------------------------
     let mut journal = states_row(&scan.journal.state);
-    journal.set("entries", JsonValue::from(scan.journal.rows.len() as i64));
+    journal.set("entries", JsonValue::from(scan.journal.intact_rows as i64));
+    if scan.journal.rows_truncated {
+        // Retention cap reached (journal-row-bytes): `entries` is the honest
+        // TOTAL; the parsed rows held for rooting are a prefix of it.
+        journal.set("rows_truncated", JsonValue::from(true));
+    }
     journal.set("lines", JsonValue::from(scan.journal.total_lines as i64));
     journal.set("bytes", JsonValue::from(scan.journal.bytes as i64));
     if scan.journal.torn_tail.is_some() {

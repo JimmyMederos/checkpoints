@@ -40,11 +40,17 @@
 //!   path is a typed refusal, never a recursive removal. A link failure
 //!   stops the run, exactly as `restore/link-unwritable` stops the JS
 //!   restore.
-//! - Modes are applied through `RootedDir::chmod` (no-follow end to end,
-//!   masked with `MODE_MASK` inside the fs layer): after a fresh write when
-//!   the manifest claims a mode (`files-restore.mjs:1145-1146` — "a fresh
-//!   file is born with the umask's mode, not the checkpoint's"), and for a
-//!   plan `Chmod` effect (`:1130`). On platforms without POSIX modes
+//! - Modes on FRESH writes are applied by `RootedDir::durable_write_with_mode`:
+//!   the claimed mode is fchmod'd onto the STAGING fd after the bytes land
+//!   and BEFORE the publish rename, so no post-rename chmod window exists
+//!   for a hardlink swap onto the published name to swing the chmod onto
+//!   some other inode — the store a prove rehearsal reads from stays
+//!   read-only even against a concurrently manipulated `--into` directory
+//!   (Gate 1 seventh-audit seam 1; the same fix recover took at d27867e6).
+//!   Standalone planned `Chmod` effects — a mode repair on an entry the
+//!   plan did not write — go through `RootedDir::chmod` (no-follow end to
+//!   end, masked with `MODE_MASK` inside the fs layer,
+//!   `files-restore.mjs:1130`). On platforms without POSIX modes
 //!   (`MODE_OBSERVABLE = false`) the JS skips chmod entirely; the
 //!   materializer does the same under `MaterializeOptions::mode_observable`
 //!   and the outcomes say what actually happened, never what was requested.
@@ -564,29 +570,27 @@ fn write_file<D: DirHandle>(
     }
 
     let rel = join(scratch, path);
-    root.durable_write(&rel, &bytes, PublishOptions::ATOMIC_ONLY)
-        .map_err(fail)?;
-
     // A FRESH FILE IS BORN WITH THE UMASK'S MODE, NOT THE CHECKPOINT'S
     // (files-restore.mjs:1142-1146): when the manifest claims a mode and
     // this platform observes modes, the write is not finished until the
-    // file carries the claim. Skipped entirely where modes are
+    // file carries the claim. The mode is fchmod'd onto the STAGING fd
+    // before the publish rename (`durable_write_with_mode`) — there is NO
+    // post-rename chmod window for a hardlink swap onto the published name
+    // to swing onto a store blob's inode (Gate 1 seventh-audit seam 1; the
+    // same fix recover took at d27867e6). Skipped entirely where modes are
     // unobservable, exactly as the JS `MODE_OBSERVABLE` gate.
-    let mut mode_applied = None;
-    if let (Some(mode), true) = (mode, options.mode_observable) {
-        match root.chmod(&rel, mode).map_err(fail)? {
-            Some(()) => mode_applied = Some(mode & MODE_MASK),
-            // The file vanished between write and chmod (A3): the write
-            // cannot be called done. Typed, and the run stops.
-            None => {
-                return Err(fail(CheckpointError::io(
-                    std::io::Error::from(std::io::ErrorKind::NotFound),
-                    "file vanished between write and chmod",
-                    JsonObject::from([("path", JsonValue::Str(path.to_string()))]),
-                )));
-            }
+    let mode_applied = match (mode, options.mode_observable) {
+        (Some(mode), true) => {
+            root.durable_write_with_mode(&rel, &bytes, mode, PublishOptions::ATOMIC_ONLY)
+                .map_err(fail)?;
+            Some(mode & MODE_MASK)
         }
-    }
+        _ => {
+            root.durable_write(&rel, &bytes, PublishOptions::ATOMIC_ONLY)
+                .map_err(fail)?;
+            None
+        }
+    };
 
     Ok(EntryOutcome::Written {
         path: path.to_string(),

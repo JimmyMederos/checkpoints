@@ -199,9 +199,29 @@ pub fn collect_roots(scan: &StoreScan) -> (Vec<Root>, Option<CannotTell>) {
 
     // The journal is a root — both snapshot keys, every entry, no horizon
     // (module docs). A torn-interior journal is unreadable as a root source
-    // (`journal-unreadable`); a tolerated torn tail is not.
+    // (`journal-unreadable`); a tolerated torn tail is not. Retention
+    // truncated by the journal-row-bytes cap means the rows held are a
+    // PREFIX of the journal — rooting on a subset silently would be a lie,
+    // so the truncation is cannot-tell with the operator override named.
     match &scan.journal.state {
         State::Absent | State::Intact => {
+            if scan.journal.rows_truncated {
+                return (
+                    roots,
+                    Some(cannot_tell(
+                        "journal-rows-truncated",
+                        JsonObject::from([(
+                            "detail",
+                            JsonValue::from(format!(
+                                "journal holds {} intact rows but retention stopped at the journal-row-bytes budget; only {} rows could be rooted on; {}",
+                                scan.journal.intact_rows,
+                                scan.journal.rows.len(),
+                                checkpoint_fs::budget::override_hint("journal-row-bytes")
+                            )),
+                        )]),
+                    )),
+                );
+            }
             for entry in &scan.journal.rows {
                 let Some(object) = entry.as_object() else {
                     // `journal-entry-malformed` (reachability.mjs:383-385).

@@ -133,7 +133,78 @@ impl WinDir {
     fn raw(&self) -> HANDLE {
         self.file.as_raw_handle() as HANDLE
     }
+
+    /// The FindFirstFileW/FindNextFileW walk shared by `entries` and
+    /// `entries_limited`. No handle-relative enumeration exists in the
+    /// public API (I1): derive the pinned directory's current path and
+    /// append `\*`. With `Some(limit)`, the walk stops the moment a
+    /// `(limit + 1)`-th entry shows up — incremental, never a slurp.
+    fn find_entries(&self, limit: Option<u64>) -> io::Result<Vec<DirEntryInfo>> {
+        let mut pattern = handle_path(&self.file)?.into_os_string();
+        pattern.push("\\*");
+        let wide = wide(&pattern);
+        let mut data: WIN32_FIND_DATAW = unsafe { zeroed() };
+        // Safety: `wide` and `data` are live, correctly sized buffers.
+        let search = unsafe { FindFirstFileW(wide.as_ptr(), &mut data) };
+        if search == INVALID_HANDLE_VALUE {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) {
+                return Ok(Vec::new()); // empty directory
+            }
+            return Err(e);
+        }
+        let mut out = Vec::new();
+        loop {
+            let len = data
+                .cFileName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(data.cFileName.len());
+            let name = OsString::from_wide(&data.cFileName[..len]);
+            if name != "." && name != ".." {
+                #[cfg(test)]
+                if limit.is_some() {
+                    ENTRIES_LIMITED_READ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                if let Some(limit) = limit {
+                    if out.len() as u64 >= limit {
+                        // The (limit + 1)-th entry: stop NOW. Safety: `search`
+                        // is a live find handle.
+                        unsafe { FindClose(search) };
+                        return Err(io::Error::new(
+                            io::ErrorKind::QuotaExceeded,
+                            format!(
+                                "directory holds more than {limit} entries (limit crossed during enumeration)"
+                            ),
+                        ));
+                    }
+                }
+                out.push(DirEntryInfo {
+                    name,
+                    kind: kind_of_attributes(data.dwFileAttributes),
+                });
+            }
+            // Safety: `search` is a live find handle; `data` stays valid.
+            if unsafe { FindNextFileW(search, &mut data) } == 0 {
+                let e = io::Error::last_os_error();
+                unsafe { FindClose(search) };
+                if e.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
+                    return Ok(out);
+                }
+                return Err(e);
+            }
+        }
+    }
 }
+
+/// Test-only witness for the incrementality claim of
+/// [`WinDir::entries_limited`]: counts entries actually consumed from the
+/// FindNextFile walk, so the leg test can prove the walk STOPPED at the
+/// limit instead of slurping the directory whole (the std_impl
+/// `ENTRIES_LIMITED_READ` discipline).
+#[cfg(test)]
+pub static ENTRIES_LIMITED_READ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 /// UTF-16 with trailing NUL, for the Win32 path-based calls.
 fn wide(s: &OsStr) -> Vec<u16> {
@@ -407,45 +478,19 @@ impl DirHandle for WinDir {
     }
 
     fn entries(&self) -> io::Result<Vec<DirEntryInfo>> {
-        // No handle-relative enumeration exists in the public API (I1):
-        // derive the pinned directory's current path and append `\*`.
-        let mut pattern = handle_path(&self.file)?.into_os_string();
-        pattern.push("\\*");
-        let wide = wide(&pattern);
-        let mut data: WIN32_FIND_DATAW = unsafe { zeroed() };
-        // Safety: `wide` and `data` are live, correctly sized buffers.
-        let search = unsafe { FindFirstFileW(wide.as_ptr(), &mut data) };
-        if search == INVALID_HANDLE_VALUE {
-            let e = io::Error::last_os_error();
-            if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) {
-                return Ok(Vec::new()); // empty directory
-            }
-            return Err(e);
-        }
-        let mut out = Vec::new();
-        loop {
-            let len = data
-                .cFileName
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(data.cFileName.len());
-            let name = OsString::from_wide(&data.cFileName[..len]);
-            if name != "." && name != ".." {
-                out.push(DirEntryInfo {
-                    name,
-                    kind: kind_of_attributes(data.dwFileAttributes),
-                });
-            }
-            // Safety: `search` is a live find handle; `data` stays valid.
-            if unsafe { FindNextFileW(search, &mut data) } == 0 {
-                let e = io::Error::last_os_error();
-                unsafe { FindClose(search) };
-                if e.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
-                    return Ok(out);
-                }
-                return Err(e);
-            }
-        }
+        self.find_entries(None)
+    }
+
+    /// The genuinely incremental enumeration (sixth-audit BLOCKER 2, seventh
+    /// audit seam 3): `FindFirstFileW`/`FindNextFileW` yield one entry per
+    /// call, so the moment a `(limit + 1)`-th entry arrives the walk STOPS
+    /// (FindClose, QuotaExceeded) — at most `limit` entries are ever
+    /// materialized and the listing beyond the limit is never consumed, the
+    /// same discipline as the std backend's `read_dir` iterator. Without
+    /// this override the trait default would slurp the whole directory and
+    /// check after the fact — the memory bound would be a lie.
+    fn entries_limited(&self, limit: u64) -> io::Result<Vec<DirEntryInfo>> {
+        self.find_entries(Some(limit))
     }
 
     fn create_dir(&self, name: &OsStr) -> io::Result<()> {
@@ -646,5 +691,42 @@ impl DirHandle for WinDir {
             device: info.dwVolumeSerialNumber as u64,
             inode: ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The seam-3 leg proof: `entries_limited` is incremental on this
+    /// backend — the FindNextFile walk STOPS at the (limit + 1)-th entry
+    /// instead of materializing the whole listing (the std_impl
+    /// `bounded_enumeration_stops_reading_at_the_limit` discipline).
+    #[test]
+    fn entries_limited_stops_reading_at_the_limit() {
+        let base =
+            std::env::temp_dir().join(format!("checkpoint-fs-win-entries-{}", std::process::id()));
+        let dir = base.join("wide");
+        std::fs::create_dir_all(&dir).unwrap();
+        const TOTAL: u64 = 100;
+        const LIMIT: u64 = 10;
+        for index in 0..TOTAL {
+            std::fs::write(dir.join(format!("f{index:03}")), b"x").unwrap();
+        }
+        let root = WinDir::open_root(&base).unwrap();
+        let wide = root.open_subdir(OsStr::new("wide")).unwrap();
+        let before = ENTRIES_LIMITED_READ.load(std::sync::atomic::Ordering::Relaxed);
+        let err = wide.entries_limited(LIMIT).unwrap_err();
+        let mid = ENTRIES_LIMITED_READ.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(err.kind(), io::ErrorKind::QuotaExceeded, "{err}");
+        assert!(
+            mid - before <= LIMIT + 1,
+            "consumed {} entries for a limit of {LIMIT}",
+            mid - before
+        );
+        // At the true cardinality, enumeration succeeds.
+        let entries = wide.entries_limited(TOTAL).unwrap();
+        assert_eq!(entries.len() as u64, TOTAL);
+        std::fs::remove_dir_all(&base).ok();
     }
 }

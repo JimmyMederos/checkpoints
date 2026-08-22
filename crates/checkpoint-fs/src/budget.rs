@@ -22,6 +22,11 @@
 //! - Corpus maxima across `checkpoint-conformance/fixtures/*` (14 stores):
 //!   store.json 806 B, record 737 B, head 406 B, current-head 55 B, journal
 //!   line 925 B, restore-intent absent from the corpus.
+//! - Journal aggregate maxima across the same corpus (seventh-audit seam 2):
+//!   journal file 10171 B / 12 rows (`history-window`); the retained parsed
+//!   rows and the reconstruction republish payload are both bounded by the
+//!   file's intact-line bytes, so all three aggregate roles calibrate off
+//!   the same maximum.
 //! - Operation-wide traversal maxima across the same corpus (the recover
 //!   record walk, sixth-audit BLOCKER 2): 13 directories visited, 24
 //!   entries examined, 12 records accepted, 5610 B cumulative record bytes
@@ -124,6 +129,39 @@ impl ByteBudget {
         role: "journal-line",
         bytes: 16 * MIB,
     };
+    /// The whole journal stream — 64 MiB CALIBRATED (seventh-audit seam 2;
+    /// corpus max 10171 B × 4096 ≈ 39.7 MiB, next power of two). A per-line
+    /// bound alone is defeated by millions of small valid rows; this is the
+    /// total-bytes cap the stream stops at.
+    pub const JOURNAL_BYTES: ByteBudget = ByteBudget {
+        role: "journal-bytes",
+        bytes: 64 * MIB,
+    };
+    /// Journal ROWS in one scan — 64 Ki ROWS CALIBRATED (the `bytes` field
+    /// carries a row COUNT for this role). Corpus max 12 rows
+    /// (`history-window`) × 4096 = 49152, next power of two = 65536.
+    pub const JOURNAL_ROWS: ByteBudget = ByteBudget {
+        role: "journal-rows",
+        bytes: 64 * KIB,
+    };
+    /// Retained parsed journal rows — 64 MiB CALIBRATED (corpus max intact
+    /// line bytes ≈ the 10171 B file × 4096 ≈ 39.7 MiB, next power of two;
+    /// measured by source-line bytes, the honest proxy for the parsed
+    /// `JsonValue` retention). Rows past the cap are COUNTED but not
+    /// retained — the scan stays honest about the total, the root walk
+    /// reports the truncation rather than silently rooting on a subset.
+    pub const JOURNAL_ROW_BYTES: ByteBudget = ByteBudget {
+        role: "journal-row-bytes",
+        bytes: 64 * MIB,
+    };
+    /// The reconstruction republish payload — 64 MiB CALIBRATED (same
+    /// derivation: the payload is exactly the intact lines, so it cannot
+    /// exceed the file; the cap is the buffer held between witness
+    /// verification and the durable write).
+    pub const JOURNAL_WITNESS_BYTES: ByteBudget = ByteBudget {
+        role: "journal-witness-bytes",
+        bytes: 64 * MIB,
+    };
     /// ENV/STATE manifest blob — 16 MiB CALIBRATED (manifests enumerate
     /// entries; 16 MiB is ~10⁵ entries of name+hash rows).
     pub const ENV_STATE_MANIFEST: ByteBudget = ByteBudget {
@@ -210,14 +248,20 @@ impl ByteBudget {
     /// directory enumeration cardinality (its `bytes` is an entry count);
     /// the `walk-*` roles bound ONE operation-wide traversal (counts for
     /// `walk-dirs`/`walk-entries`/`walk-records`, cumulative bytes for
-    /// `walk-record-bytes`).
-    pub const POLICY_ROLES: [&'static str; 15] = [
+    /// `walk-record-bytes`); the `journal-*` roles bound one journal scan
+    /// (total stream bytes, row COUNT, retained parsed-row bytes, and the
+    /// reconstruction republish payload).
+    pub const POLICY_ROLES: [&'static str; 19] = [
         "store-config",
         "current-head",
         "head",
         "record",
         "restore-intent",
         "journal-line",
+        "journal-bytes",
+        "journal-rows",
+        "journal-row-bytes",
+        "journal-witness-bytes",
         "env-state-manifest",
         "files-manifest",
         "files-content",
@@ -431,12 +475,23 @@ mod tests {
         // The corpus maxima the calibration text cites (14 fixtures,
         // 2026-08-21): each calibrated default must be >= corpus_max x 4096,
         // except the content-model-derived roles documented per constant.
-        let corpus: [(&str, u64, ByteBudget); 9] = [
+        let corpus: [(&str, u64, ByteBudget); 13] = [
             ("store-config", 806, ByteBudget::STORE_CONFIG),
             ("current-head", 55, ByteBudget::CURRENT_HEAD),
             ("head", 406, ByteBudget::HEAD),
             ("record", 737, ByteBudget::RECORD),
             ("journal-line", 925, ByteBudget::JOURNAL_LINE),
+            // Journal aggregate roles (seventh-audit seam 2): file bytes /
+            // rows / retained parsed bytes / republish payload, all off the
+            // history-window maxima (10171 B file, 12 rows).
+            ("journal-bytes", 10171, ByteBudget::JOURNAL_BYTES),
+            ("journal-rows", 12, ByteBudget::JOURNAL_ROWS),
+            ("journal-row-bytes", 10171, ByteBudget::JOURNAL_ROW_BYTES),
+            (
+                "journal-witness-bytes",
+                10171,
+                ByteBudget::JOURNAL_WITNESS_BYTES,
+            ),
             // Operation-wide traversal roles (sixth-audit BLOCKER 2).
             ("walk-dirs", 13, ByteBudget::WALK_DIRS),
             ("walk-entries", 24, ByteBudget::WALK_ENTRIES),

@@ -807,3 +807,111 @@ fn create_fresh_mints_unique_empty_scratches() {
         b"fresh"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Gate 1 seventh-audit seam 1: a fresh file's mode is fchmod'd onto the
+// STAGING inode before the publish rename (`durable_write_with_mode`), so
+// the write→chmod window — in which a hardlink swap onto the published name
+// lands the chmod on a STORE BLOB's inode — does not exist. Ported from the
+// recover drill (`hardlink_swap_onto_published_names_never_rechmods_a_store_blob`,
+// crates/checkpoint-recover/tests/hostile.rs, fix at d27867e6): a 0o444
+// sentinel (stand-in for a store object) is hardlinked and swept onto every
+// mode-carrying publish name across many windows; its mode AND bytes must
+// never change, and a quiesced final run publishes correct bytes+modes.
+//
+// The audit asked for the regression through prove; prove's wiring lives in
+// checkpoint-integrity (a follow-up lane), so the drill runs at the exact
+// seam the defect lived in — the scratch materializer prove calls.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn hardlink_swap_onto_published_names_never_rechmods_a_store_blob() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    const ENTRY_COUNT: u64 = 2000;
+    const PUBLISHED_MODE: u32 = 0o640;
+
+    let temp = TempDir::new("seam1-hardlink-swap");
+    let sentinel_bytes = b"store object bytes the store owns\n".to_vec();
+    let sentinel = temp.0.join("sentinel-blob");
+    std::fs::write(&sentinel, &sentinel_bytes).unwrap();
+    // Read-only store object: any chmod landing on its INODE is visible
+    // from the store side, whichever name the mode arrived through.
+    std::fs::set_permissions(&sentinel, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+    let mut blobs = MapBlobs::new();
+    let hash = blobs.put(b"published payload\n");
+    let effects: Vec<Effect> = (0..ENTRY_COUNT)
+        .map(|index| Effect::CreateFile {
+            path: format!("sweep/f{index:04}.txt"),
+            hash: Some(hash.clone()),
+            size: Some(18),
+            mode: Some(PUBLISHED_MODE),
+        })
+        .collect();
+    let plan = empty_plan(effects);
+
+    // The attacker: continuously swap each publish name onto a HARDLINK of
+    // the sentinel (link a staging alias, rename over the name — atomic).
+    // Any post-rename chmod of the name then fchmod's the sentinel's inode;
+    // a pre-publish fchmod cannot be reached because the staging name is
+    // random and O_EXCL. The attacker never creates directories, so it can
+    // only act once the materializer's first write has made `sweep` — and
+    // can never trip the witnessed-empty re-check.
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    let sentinel_c = sentinel.clone();
+    let sweep_c = scratch_path(&temp).join("sweep");
+    let attacker = std::thread::spawn(move || {
+        let alias = sweep_c.join(".swap-alias");
+        let mut index = 0u64;
+        while !flag.load(Ordering::Relaxed) {
+            std::fs::remove_file(&alias).ok();
+            if std::fs::hard_link(&sentinel_c, &alias).is_ok() {
+                let target = index % ENTRY_COUNT;
+                std::fs::rename(&alias, sweep_c.join(format!("f{target:04}.txt"))).ok();
+            }
+            index += 1;
+            std::thread::yield_now();
+        }
+    });
+
+    // ONE raced run over many publish windows (re-acquiring the
+    // witnessed-empty scratch per round would race the attacker's strays —
+    // the flake discipline recover's race tests follow).
+    let auth = authority(&temp);
+    let raced = scratch_materialize(&plan, &auth, &blobs).unwrap();
+    assert!(
+        raced.completed,
+        "a swap must never break a publish: {raced:?}"
+    );
+    stop.store(true, Ordering::Relaxed);
+    attacker.join().expect("attacker thread");
+
+    // Joined: the tree is quiescent for these assertions. The sentinel's
+    // inode kept its 0o444 mode and its bytes across all swap windows.
+    assert_eq!(
+        std::fs::metadata(&sentinel).unwrap().permissions().mode() & 0o7777,
+        0o444,
+        "a chmod landed on the sentinel's inode — the write→chmod window is back"
+    );
+    assert_eq!(std::fs::read(&sentinel).unwrap(), sentinel_bytes);
+
+    // The honest outcome is intact too: one quiesced run (no live attacker)
+    // publishes every entry with its manifest bytes and mode.
+    std::fs::remove_dir_all(scratch_path(&temp)).ok();
+    let auth = authority(&temp);
+    let report = scratch_materialize(&plan, &auth, &blobs).unwrap();
+    assert!(report.completed);
+    for index in 0..ENTRY_COUNT {
+        let published = scratch_path(&temp).join(format!("sweep/f{index:04}.txt"));
+        assert_eq!(std::fs::read(&published).unwrap(), b"published payload\n");
+        assert_eq!(
+            std::fs::metadata(&published).unwrap().permissions().mode() & 0o7777,
+            PUBLISHED_MODE,
+            "{published:?}"
+        );
+    }
+}
