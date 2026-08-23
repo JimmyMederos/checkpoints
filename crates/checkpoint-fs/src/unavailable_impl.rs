@@ -19,16 +19,8 @@ use std::path::{Path, PathBuf};
 
 use super::{DirEntryInfo, DirHandle, EntryMeta, HandleIdentity};
 
-/// Refuse with the platform-gap error. The rooted layer maps ErrorKind::
-/// Unsupported to the typed `fs/platform-unavailable` refusal.
 fn unavailable(operation: &'static str) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::Unsupported,
-        format!(
-            "{operation}: this platform has no certified checkpoint-fs backend \
-             ({SELECTED_ON})"
-        ),
-    )
+    io::Error::new(io::ErrorKind::Unsupported, super::PlatformGap(operation))
 }
 
 /// The fail-closed handle. Constructing one succeeds (so types compose);

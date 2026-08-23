@@ -14,7 +14,9 @@
 //! exact seeded plaintext (compared by sha256), and the STATE barrier/floors
 //! as the engine reads them back.
 //!
-//! Runs in normal `cargo test`; if node itself is unavailable the leg skips
+//! Runs in normal `cargo test`; if node itself is unavailable the leg FAILS
+//! (Gate 2 exit correction — an unavailable oracle is never green; see the
+//! `no_node_is_a_failed_gate_never_a_pass` regression)
 //! LOUDLY on stderr (an unavailable oracle must never look green silently).
 
 use std::path::Path;
@@ -221,7 +223,7 @@ fn js_opens_and_verifies_a_rust_written_store() -> Result<(), String> {
     let (state_hash, state_codec) = lane_entry("state");
 
     // ---- the leg: the frozen engine opens the Rust-written store ------------
-    let output = Command::new("node")
+    let output = Command::new(node_bin())
         .arg(manifest_dir.join("gen/open-rust-store.mjs"))
         .arg(&store_root)
         .output()

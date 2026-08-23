@@ -63,9 +63,15 @@ pub fn budget_exceeded(path: &str, role: &str, size: u64, limit: u64) -> Checkpo
 /// as *absent* before reaching this; anything here propagates with its Node
 /// errno spelling intact (C8).
 pub fn io(err: std::io::Error, op: &'static str, path: &str) -> CheckpointError {
-    // The fallback backend's refusals (ErrorKind::Unsupported) map to the
-    // typed platform gap, not to a fake errno spelling (Gate 2 exit).
-    if err.kind() == std::io::ErrorKind::Unsupported {
+    // ONLY the fallback backend's distinguished marker maps to the typed
+    // platform gap (Gate 2 exit revision): generic Unsupported errors keep
+    // their own spelling so an unrelated "unsupported operation" is never
+    // misdiagnosed as a whole-platform gap.
+    let is_gap = err
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<crate::backend::PlatformGap>())
+        .is_some();
+    if is_gap {
         return platform_unavailable(op);
     }
     CheckpointError::io(

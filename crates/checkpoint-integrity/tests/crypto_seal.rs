@@ -145,33 +145,37 @@ fn js_corpus_envelopes_open_in_rust() {
 // Leg 2: node (the frozen oracle) opens what Rust seals.
 // ---------------------------------------------------------------------------
 
-/// Loud, honest skip ONLY when node truly cannot run.
-fn node_available() -> bool {
-    match Command::new("node").arg("--version").output() {
-        Ok(output) if output.status.success() => true,
-        Ok(output) => {
-            eprintln!(
-                "SKIP-LOUD: node exists but --version failed ({:?}); \
-                 the JS-opens-Rust-envelope leg did NOT run",
-                output.status.code()
-            );
-            false
+/// The node binary to drive. Overridable ONLY for the no-Node regression
+/// (`CKPT_NODE_BIN=/nonexistent cargo test ...`); production always uses
+/// `node` from PATH. Same mechanism and negative regression as the
+/// cross-open leg (Gate 2 exit correction: an unavailable oracle is never a
+/// silent pass on a REQUIRED cross-language leg).
+fn node_bin() -> String {
+    std::env::var("CKPT_NODE_BIN").unwrap_or_else(|_| "node".to_string())
+}
+
+/// REQUIRED-leg node check: `Err` = the gate FAILS. There is no skip.
+fn node_version(node_bin: &str) -> Result<String, String> {
+    match Command::new(node_bin).arg("--version").output() {
+        Ok(output) if output.status.success() => {
+            Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
         }
-        Err(error) => {
-            eprintln!(
-                "SKIP-LOUD: node is not runnable ({error}); \
-                 the JS-opens-Rust-envelope leg did NOT run"
-            );
-            false
-        }
+        Ok(output) => Err(format!(
+            "SKIP-LOUD is ABOLISHED for this leg: node exists but --version failed \
+             ({:?}); the JS-opens-Rust-envelope gate FAILS instead",
+            output.status.code()
+        )),
+        Err(error) => Err(format!(
+            "node is not runnable ({error}) — the JS-opens-Rust-envelope gate \
+             FAILS: an unavailable oracle is never green"
+        )),
     }
 }
 
 #[test]
-fn js_engine_opens_a_rust_sealed_envelope() {
-    if !node_available() {
-        return;
-    }
+fn js_engine_opens_a_rust_sealed_envelope() -> Result<(), String> {
+    let version = node_version(&node_bin())?;
+    eprintln!("crypto-seal cross-open: node {version}");
 
     // Seal a known plaintext under a known key through the production path.
     let key_id = "conformance-key";
@@ -249,7 +253,7 @@ try {
     );
 
     let envelope_json = checkpoint_format::stringify_json(&envelope).expect("serialize");
-    let output = Command::new("node")
+    let output = Command::new(node_bin())
         .arg(&script_path)
         .env("CKPT_ENVELOPE_MJS", &oracle_path)
         .env("CKPT_ENVELOPE_JSON", envelope_json)
@@ -288,6 +292,18 @@ try {
         Some(&JsonValue::from(plaintext)),
         "JS-opened plaintext differs from what Rust sealed"
     );
+    Ok(())
+}
+
+/// The no-Node regression: the EXACT failure path of this required leg,
+/// driven with an injected bogus binary. Before the Gate 2 exit correction
+/// this path printed "SKIP-LOUD" and returned Ok — exit 0 on a mandatory
+/// cross-language leg with no oracle. It must be an Err.
+#[test]
+fn no_node_is_a_failed_gate_never_a_pass() {
+    let err = node_version("/nonexistent-node-binary-for-regression").unwrap_err();
+    assert!(err.contains("node is not runnable"), "{err}");
+    assert!(err.contains("never green"), "{err}");
 }
 
 // ---------------------------------------------------------------------------

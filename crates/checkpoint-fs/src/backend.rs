@@ -249,6 +249,26 @@ pub trait DirHandle: Sized {
     fn identity(&self) -> io::Result<HandleIdentity>;
 }
 
+/// A DISTINGUISHED marker error type: ONLY the fallback backend's refusals
+/// carry it, so the error layer maps exactly those to the typed
+/// `fs/platform-unavailable` verdict — generic Unsupported errors from any
+/// other source keep their own spelling (a blanket kind-mapping would
+/// misdiagnose unrelated unsupported operations as whole-platform gaps).
+#[derive(Debug)]
+pub struct PlatformGap(pub &'static str);
+
+impl std::fmt::Display for PlatformGap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: this platform has no certified checkpoint-fs backend",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for PlatformGap {}
+
 /// The std-only backend: `/proc/self/fd`-relative opens, no unsafe, no libc.
 #[cfg(target_os = "linux")]
 #[path = "std_impl.rs"]
