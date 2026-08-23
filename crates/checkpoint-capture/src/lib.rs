@@ -44,6 +44,10 @@ pub mod ignore;
 pub mod payload;
 pub mod stable_read;
 pub mod state;
+pub use state::{
+    capture_floor_cursors, plan_floor_capture, BARRIER_ASSEMBLAGE, BARRIER_SNAPSHOT, FLOOR_READ,
+    FLOOR_UNREADABLE, STATE_CODEC_VERSION, STATE_LANE, STATE_REPORT_ONLY, STATE_RESTORABLE,
+};
 pub mod walk;
 
 pub use ignore::{ignore_matches, is_ignored, parse_ignore, read_ignore, IgnoreSet, IGNORE_FILE};

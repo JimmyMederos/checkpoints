@@ -9,16 +9,39 @@
 use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 use checkpoint_integrity::envelope::{seal_value, KeyProvider};
+use zeroize::Zeroizing;
 
 // ---------------------------------------------------------------------------
 // Providers
 // ---------------------------------------------------------------------------
 
 /// One raw environment entry before policy exclusions.
-#[derive(Debug, Clone)]
+///
+/// REVISION 6 hardening: the VALUE is owned inside `Zeroizing` (wiped on
+/// drop) and `Debug` is REDACTED — a canary must never reach a log line,
+/// panic diagnostic, or test failure message through formatting.
+#[derive(Clone)]
 pub struct RawEnvEntry {
     pub name: String,
-    pub value: String,
+    pub value: Zeroizing<String>,
+}
+
+impl std::fmt::Debug for RawEnvEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawEnvEntry")
+            .field("name", &self.name)
+            .field("value", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl RawEnvEntry {
+    pub fn new(name: impl Into<String>, value: impl Into<String>) -> Self {
+        RawEnvEntry {
+            name: name.into(),
+            value: Zeroizing::new(value.into()),
+        }
+    }
 }
 
 /// One provider's declaration for this capture (port of the JS provider
@@ -41,7 +64,10 @@ impl EnvProviderSpec {
     /// environment at capture time.
     pub fn process() -> Self {
         let entries = std::env::vars()
-            .map(|(name, value)| RawEnvEntry { name, value })
+            .map(|(name, value)| RawEnvEntry {
+                name,
+                value: Zeroizing::new(value),
+            })
             .collect();
         EnvProviderSpec {
             id: "process".to_string(),
@@ -86,7 +112,8 @@ pub struct EnvCaptureSpec<'a> {
     pub exclude_names: Vec<String>,
     /// Forbidden VALUES — exact match, typically the key material itself
     /// (bin/checkpoint.mjs:157–160 collects both trimmed and untrimmed).
-    pub exclude_values: Vec<String>,
+    /// Owned copies zeroize on drop (REVISION 6).
+    pub exclude_values: Vec<Zeroizing<String>>,
     pub providers: Vec<EnvProviderSpec>,
 }
 
@@ -175,6 +202,7 @@ pub fn capture_env(spec: &EnvCaptureSpec<'_>) -> Result<JsonValue, CheckpointErr
             // Value-based exclusion: the KEY MATERIAL itself must never be
             // sealed under another name (bin:135 forbiddenValues).
             if forbidden.contains(&entry.value.as_str()) {
+                // Zeroizing derefs to str
                 skipped_rows.push((
                     entry.name.clone(),
                     JsonValue::Object(JsonObject::from([
@@ -191,7 +219,7 @@ pub fn capture_env(spec: &EnvCaptureSpec<'_>) -> Result<JsonValue, CheckpointErr
                 &JsonValue::from(entry.name.as_str()),
                 &JsonValue::from(provider.scope.as_str()),
                 Some(&capture_id),
-                &entry.value,
+                entry.value.as_str(),
             )?;
             sealed_rows.push((
                 entry.name.clone(),

@@ -76,14 +76,15 @@ fn three_lane_journey_publishes_files_env_and_state() {
     std::fs::write(project.join("notes.txt"), b"hello notes\n").unwrap();
 
     let store = Store::new("three-lane");
-    let floors_file = temp_dir("floor");
-    std::fs::write(floors_file.join("messages.jsonl"), b"one\ntwo\n").unwrap();
+    // REVISION 6: the floor lives INSIDE the project root — the exact shape
+    // that used to leak floor bytes into FILES. Its cursor must be captured
+    // by STATE while its bytes are excluded from FILES by a derived boundary.
+    std::fs::create_dir_all(project.join(".state")).unwrap();
+    let floor_path = project.join(".state/messages.jsonl");
+    std::fs::write(&floor_path, b"one\ntwo\n").unwrap();
     let floors = JsonValue::Array(vec![JsonValue::Object(JsonObject::from([
         ("name", JsonValue::from("messages")),
-        (
-            "path",
-            JsonValue::from(floors_file.join("messages.jsonl").display().to_string()),
-        ),
+        ("path", JsonValue::from(floor_path.display().to_string())),
     ]))]);
 
     // Deterministic env: set then read through the process provider.
@@ -109,7 +110,7 @@ fn three_lane_journey_publishes_files_env_and_state() {
             key_version: JsonValue::from("1"),
             capture_id: "journey-capture-1".to_string(),
             exclude_names: vec!["JOURNEY_TEST_IGNORED".to_string()],
-            exclude_values: vec!["top-secret-value".to_string()],
+            exclude_values: vec![zeroize::Zeroizing::new("top-secret-value".to_string())],
             providers: vec![
                 EnvProviderSpec::unavailable("shell", "shell", "not available in this build"),
                 EnvProviderSpec {
@@ -119,22 +120,12 @@ fn three_lane_journey_publishes_files_env_and_state() {
                     available: true,
                     note: None,
                     entries: vec![
-                        RawEnvEntry {
-                            name: "JOURNEY_TEST_SECRET".to_string(),
-                            value: "swordfish-canary".to_string(),
-                        },
-                        RawEnvEntry {
-                            name: "JOURNEY_TEST_IGNORED ".to_string(), // trimmed → policy hit
-                            value: "ignored-value".to_string(),
-                        },
-                        RawEnvEntry {
-                            name: "JOURNEY_TEST_LEAK".to_string(),
-                            value: "top-secret-value".to_string(), // value exclusion
-                        },
-                        RawEnvEntry {
-                            name: "JOURNEY_TEST_OK".to_string(),
-                            value: "safe-to-seal".to_string(),
-                        },
+                        RawEnvEntry::new("JOURNEY_TEST_SECRET", "swordfish-canary"),
+                        // trimmed → policy hit:
+                        RawEnvEntry::new("JOURNEY_TEST_IGNORED ", "ignored-value"),
+                        // value exclusion:
+                        RawEnvEntry::new("JOURNEY_TEST_LEAK", "top-secret-value"),
+                        RawEnvEntry::new("JOURNEY_TEST_OK", "safe-to-seal"),
                     ],
                 },
             ],
@@ -347,20 +338,145 @@ fn three_lane_journey_publishes_files_env_and_state() {
 
     std::env::remove_var("JOURNEY_TEST_SECRET");
     std::fs::remove_dir_all(&project).unwrap();
-    std::fs::remove_dir_all(&floors_file).unwrap();
 }
 
+/// The no-key case runs through the REAL save_journey: the sentence is
+/// pinned AND the preflight ordering is proven — the CAS and records are
+/// byte-unchanged because the refusal fires before any capture.
 #[test]
-fn env_without_key_refuses_with_the_js_sentence_verbatim() {
+fn env_without_key_refuses_before_any_publication() {
+    use checkpoint_store::save::SaveJourney;
     let store = Store::new("no-key");
-    let err = checkpoint_store::lane_env::no_env_key_refusal();
+    let project = temp_dir("no-key-proj");
+    seed_project(&project);
+
+    // Sentinel: an env var whose value WOULD have been sealed.
+    std::env::set_var("JOURNEY_NOKEY_VAR", "journey-nokey-value");
+
+    let mut journey = SaveJourney {
+        publisher: &store.publisher(),
+        project_id: "journey-project",
+        root_id: "journey-root",
+        producer_app: "checkpoint",
+        producer_version: "0.0.0",
+        now: &clock,
+        files: Some(FilesJourneySpec {
+            root_path: project.clone(),
+            request: CaptureRequest {
+                store_root: Some(store.root.clone()),
+                ..Default::default()
+            },
+        }),
+        env: Some(EnvJourneySpec {
+            key_provider: None,
+            key_id: JsonValue::from("conformance-key"),
+            key_version: JsonValue::from("1"),
+            capture_id: "journey-nokey-1".to_string(),
+            exclude_names: vec![],
+            exclude_values: vec![],
+            providers: vec![checkpoint_store::lane_env::EnvProviderSpec {
+                id: "process".to_string(),
+                scope: "process".to_string(),
+                writable: true,
+                available: true,
+                note: None,
+                entries: vec![checkpoint_store::lane_env::RawEnvEntry::new(
+                    "JOURNEY_NOKEY_VAR",
+                    "journey-nokey-value",
+                )],
+            }],
+        }),
+        state: None,
+        parent: None,
+    };
+    let err = match save_journey(&mut journey) {
+        Err(err) => err,
+        Ok(_) => panic!("expected the no-env-key refusal"),
+    };
     assert_eq!(err.code, "cli/no-env-key");
     assert_eq!(
         err.message,
         "--env needs a key: pass --key-file <path> or set CHECKPOINT_ENV_KEY. \
          Refusing rather than capturing secrets in the clear."
     );
-    let _ = &store;
+    // Preflight proof: NOTHING was published — not FILES blobs, not manifests.
+    let cas_empty = std::fs::read_dir(store.root.join("objects"))
+        .unwrap()
+        .next()
+        .is_none();
+    assert!(
+        cas_empty,
+        "CAS must be untouched after the no-env-key preflight"
+    );
+    let mut violations = Vec::new();
+    visit_files(&store.root, &mut |bytes| {
+        if bytes.windows(18).any(|w| w == b"journey-nokey-value") {
+            violations.push("journey-nokey-value");
+        }
+    });
+    assert!(
+        violations.is_empty(),
+        "plaintext reached the store: {violations:?}"
+    );
+
+    std::env::remove_var("JOURNEY_NOKEY_VAR");
+    std::fs::remove_dir_all(&project).unwrap();
+}
+
+/// Malformed STATE floors refuse BEFORE any capture/publication too.
+#[test]
+fn malformed_state_floors_refuse_before_any_publication() {
+    let store = Store::new("bad-floors");
+    let project = temp_dir("bad-floors-proj");
+    seed_project(&project);
+
+    let mut journey = SaveJourney {
+        publisher: &store.publisher(),
+        project_id: "journey-project",
+        root_id: "journey-root",
+        producer_app: "checkpoint",
+        producer_version: "0.0.0",
+        now: &clock,
+        files: Some(FilesJourneySpec {
+            root_path: project.clone(),
+            request: CaptureRequest {
+                store_root: Some(store.root.clone()),
+                ..Default::default()
+            },
+        }),
+        env: None,
+        state: Some(StateJourneySpec {
+            floors: JsonValue::Array(vec![]), // zero floors -> state/no-floors
+            transaction: None,
+            read_cursor: None,
+        }),
+        parent: None,
+    };
+    let err = match save_journey(&mut journey) {
+        Err(err) => err,
+        Ok(_) => panic!("expected state/no-floors"),
+    };
+    assert_eq!(err.code, "state/no-floors");
+    let cas_empty = std::fs::read_dir(store.root.join("objects"))
+        .unwrap()
+        .next()
+        .is_none();
+    assert!(
+        cas_empty,
+        "CAS must be untouched after a STATE preflight refusal"
+    );
+    std::fs::remove_dir_all(&project).unwrap();
+}
+
+/// Plaintext canaries must never render through DEBUG formatting of the
+/// plaintext-bearing structures (logs, panic diagnostics, test failures).
+#[test]
+fn debug_formatting_never_renders_plaintext() {
+    let entry =
+        checkpoint_store::lane_env::RawEnvEntry::new("CANARY_NAME", "swordfish-debug-canary");
+    let rendered = format!("{:?}", entry);
+    assert!(!rendered.contains("swordfish-debug-canary"), "{rendered}");
+    assert!(rendered.contains("[REDACTED]"), "{rendered}");
 }
 
 #[test]
@@ -468,10 +584,17 @@ fn unknown_explicit_parent_refuses_before_anything_publishes() {
         Ok(_) => panic!("expected refusal"),
     };
     assert_eq!(err.code, "record/missing");
-    // JS parity: the FILES CAPTURE legitimately put blobs into the CAS
-    // before checkpoint() read the parent — but NO record exists and NO lane
-    // manifest was published (the refusal precedes the manifest loop,
-    // store.mjs:177).
+    // REVISION 6: parent validity is PREFLIGHTED — nothing was captured or
+    // published at all (review finding 2: capture blobs must not outlive a
+    // preflight refusal).
+    let cas_empty = std::fs::read_dir(store.root.join("objects"))
+        .unwrap()
+        .next()
+        .is_none();
+    assert!(
+        cas_empty,
+        "CAS must be empty after a preflight parent refusal"
+    );
     let records_empty = std::fs::read_dir(store.root.join("records"))
         .unwrap()
         .filter_map(|e| e.ok())

@@ -502,7 +502,7 @@ pub struct EnvJourneySpec<'a> {
     pub key_version: JsonValue,
     pub capture_id: String,
     pub exclude_names: Vec<String>,
-    pub exclude_values: Vec<String>,
+    pub exclude_values: Vec<zeroize::Zeroizing<String>>,
     pub providers: Vec<crate::lane_env::EnvProviderSpec>,
 }
 
@@ -584,21 +584,50 @@ pub fn save_journey(journey: &mut SaveJourney<'_>) -> Result<JourneyReceipt, Che
     let mut lanes: Vec<(String, JsonValue)> = Vec::new();
     let mut notices: Vec<Notice> = Vec::new();
 
-    // 1. FILES — stable-capture walk; blobs stream straight into the CAS.
-    if let Some(spec) = journey.files.take() {
-        let (name, payload, file_notices) = journey.capture_files_lane(spec)?;
-        lanes.push((name, payload));
-        notices.extend(file_notices);
+    // =====================================================================
+    // PREFLIGHT — everything that can refuse does so BEFORE any capture or
+    // CAS publication (REVISION 6; review finding 2). The frozen engine's
+    // observable order is: ENV key check, STATE list validation, parent
+    // resolution, then capture, then checkpoint publication.
+    // =====================================================================
+
+    // P1. ENV key availability — the JS CLI refuses "--env without a key"
+    //     before any capture runs (bin/checkpoint.mjs:653-656).
+    if let Some(env) = journey.env.as_ref() {
+        if env.key_provider.is_none() {
+            return Err(no_env_key_refusal());
+        }
     }
 
-    // 2. ENV — exclusion policy first, then per-entry sealing. Requesting
-    //    env without key material refuses with the JS CLI sentence verbatim.
+    // P2. STATE floor-list validation — planFloorCapture validates the WHOLE
+    //     declaration before anything reads or publishes. The validated set
+    //     also feeds the FILES boundary derivation below.
+    let state_plan = match journey.state.as_ref() {
+        Some(state) => Some(checkpoint_capture::state::plan_floor_capture(
+            &state.floors,
+            Some(journey.publisher.paths().root.as_path()),
+        )?),
+        None => None,
+    };
+
+    // P3. Explicit-parent validity — store.checkpoint() resolves the parent
+    //     before writing manifests (store.mjs:177); a bad parent must not
+    //     leave capture blobs behind either, so it resolves HERE.
+    let reader = RecordStoreReader::new(&journey.publisher.paths().records_dir);
+    if let Some(parent) = journey.parent {
+        let parent_id = RecordId::new(parent)?;
+        reader.read(&parent_id).map_err(flatten)?;
+    }
+
+    // =====================================================================
+    // CAPTURE — in the frozen CLI's observable order.
+    // =====================================================================
+
+    // C1. ENV capture and sealing.
     if let Some(env) = journey.env.take() {
-        let Some(key_provider) = env.key_provider else {
-            return Err(no_env_key_refusal());
-        };
         let spec = EnvCaptureSpec {
-            key_provider,
+            // Preflight P1 guarantees presence.
+            key_provider: env.key_provider.expect("preflighted"),
             key_id: env.key_id,
             key_version: env.key_version,
             capture_id: env.capture_id,
@@ -610,8 +639,34 @@ pub fn save_journey(journey: &mut SaveJourney<'_>) -> Result<JourneyReceipt, Che
         lanes.push(("env".to_string(), crate::lane_env::capture_env(&spec)?));
     }
 
-    // 3. STATE — floor cursors with derived barrier strength. The store root
-    //    anchors the state/floor-inside-store refusal.
+    // C2. FILES capture with DERIVED FLOOR BOUNDARIES (REVISION 6; review
+    //     finding 1): every declared floor lexically inside the project root
+    //     becomes a protected boundary so its BYTES can never enter the
+    //     FILES manifest or the CAS — floors are represented by STATE
+    //     cursors, never restored as ordinary files.
+    let mut files_spec = journey.files.take();
+    if let (Some(spec), Some(plan)) = (&mut files_spec, &state_plan) {
+        // Derive floor boundaries: every declared floor lexically inside the
+        // project root becomes a protected boundary so its BYTES can never
+        // enter the FILES manifest or the CAS.
+        let root = checkpoint_capture::walk::lexical_resolve(&spec.root_path);
+        for floor in plan {
+            let candidate = std::path::Path::new(&floor.path);
+            if checkpoint_capture::walk::lexical_resolve(candidate).starts_with(&root) {
+                spec.request.floor_paths.push(candidate.to_path_buf());
+            }
+        }
+    }
+    if let Some(spec) = files_spec {
+        let (name, payload, file_notices) = journey.capture_files_lane(spec)?;
+        lanes.push((name, payload));
+        notices.extend(file_notices);
+    }
+
+    // C3. STATE cursor observation — AFTER the FILES walk, exactly like the
+    //     frozen flow reads cursors around the tree scan. The list was fully
+    //     validated in preflight P2, so this cannot refuse mid-capture on
+    //     shape.
     if let Some(state) = journey.state.take() {
         let payload = capture_floor_cursors(
             &state.floors,
@@ -623,7 +678,7 @@ pub fn save_journey(journey: &mut SaveJourney<'_>) -> Result<JourneyReceipt, Che
         lanes.push(("state".to_string(), payload));
     }
 
-    // 4.–5. Publish manifests + mint the record via the hardened prefix.
+    // C4. Publication through the hardened prefix (manifests -> record).
     let args = SaveArgs {
         lanes,
         producer_app: journey.producer_app,

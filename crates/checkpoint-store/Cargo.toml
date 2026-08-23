@@ -16,6 +16,7 @@ checkpoint-integrity = { path = "../checkpoint-integrity" }
 # rust-campaign/DEPENDENCY_POLICY.md; entropy failure is typed and fails
 # closed — no deterministic fallback (wave-1 hardening).
 getrandom = { workspace = true }
+zeroize = { workspace = true }
 # Streaming sha256 for the dedup content leg: the existing object's bytes
 # are hashed THROUGH THE HELD HANDLE (continuous witness), which the fs
 # crate's path-based hash_file_streaming cannot express. Same workspace

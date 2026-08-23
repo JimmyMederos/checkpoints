@@ -55,7 +55,9 @@ pub trait KeyProvider {
 /// material must never print it (secrets-never-logged law).
 #[derive(Default)]
 pub struct StaticKeyProvider {
-    table: Vec<(String, String, Vec<u8>)>,
+    /// REVISION 6 hardening: held key material zeroizes on drop, not just
+    /// the temporary clones inside seal/open.
+    table: Vec<(String, String, Zeroizing<Vec<u8>>)>,
 }
 
 impl std::fmt::Debug for StaticKeyProvider {
@@ -73,8 +75,11 @@ impl StaticKeyProvider {
 
     /// Insert `key` under (`key_id`, `String(key_version)`).
     pub fn insert(mut self, key_id: &str, key_version: &str, key: &[u8]) -> Self {
-        self.table
-            .push((key_id.to_string(), key_version.to_string(), key.to_vec()));
+        self.table.push((
+            key_id.to_string(),
+            key_version.to_string(),
+            Zeroizing::new(key.to_vec()),
+        ));
         self
     }
 }
@@ -93,7 +98,7 @@ impl KeyProvider for StaticKeyProvider {
             .table
             .iter()
             .find(|(kid, ver, _)| kid == id && *ver == version)
-            .map(|(_, _, key)| key.clone()))
+            .map(|(_, _, key)| (**key).clone()))
     }
 }
 
