@@ -27,7 +27,7 @@
 //! `Publisher::open_with_probe`.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use checkpoint_format::{sha256_hex, JsonValue};
@@ -373,14 +373,6 @@ fn wrong_bytes_occupant_keeps_the_hash_detail_shape() {
 // REVISION 4 — the freshly witnessed ADDRESS is content-verified.
 // ---------------------------------------------------------------------------
 
-use checkpoint_store::publish::SIMULATE_IDENTITY_UNAVAILABLE;
-
-use std::sync::Mutex;
-
-/// Serializes the flag-based tests: SIMULATE_IDENTITY_UNAVAILABLE is a
-/// process-global and the suite runs its tests in parallel by default.
-static IDENTITY_FLAG_LOCK: Mutex<()> = Mutex::new(());
-
 /// Adversary that rewrites the occupant IN PLACE (same inode, same length,
 /// different bytes) through a separately opened fd AFTER the held-handle
 /// hash completed. No collision is involved: the first hash legitimately
@@ -439,9 +431,13 @@ fn same_inode_rewrite_after_first_hash_is_caught_by_the_fresh_content_hash() {
 /// alone suffices.
 #[test]
 fn final_name_replaced_with_same_length_wrong_content_refuses() {
+    /// WHOLESALE replacement: unlink the verified occupant, then create a
+    /// NEW inode with the same length at the same name (std::fs::write on an
+    /// existing path would be an in-place rewrite — a different attack).
     struct ReplaceName(std::path::PathBuf, Vec<u8>);
     impl DedupProbe for ReplaceName {
         fn on_content_verified(&self, _hash: &str) {
+            std::fs::remove_file(&self.0).unwrap();
             std::fs::write(&self.0, &self.1).unwrap();
         }
     }
@@ -462,33 +458,74 @@ fn final_name_replaced_with_same_length_wrong_content_refuses() {
     );
 }
 
-/// With file identity UNAVAILABLE (the Windows shape, simulated), a
-/// wholesale final-name replacement after the first hash must STILL fail:
-/// the freshly reopened address is hashed again and the wrong content
-/// refuses via `cas/corrupt-object`. Content alone fails closed.
+/// With file identity UNAVAILABLE (the Windows shape), a wholesale
+/// final-name replacement after the first hash must STILL fail closed on
+/// the fresh-content leg alone.
+///
+/// EVIDENCE QUALITY (revision 5): the earlier version of this test flipped
+/// a `#[cfg(test)]` library knob that integration builds compile OUT — the
+/// flag did nothing there, and `std::fs::write` onto the existing path was
+/// an in-place REWRITE, not a replacement. Both defects are fixed: the
+/// publisher now runs with an INJECTED `IdentityPolicy` answering `None`
+/// (asserted consulted via a call counter), and the adversary unlinks the
+/// verified occupant before writing a NEW inode of the same length at the
+/// same name.
 #[test]
 fn identity_unavailable_final_name_replacement_still_fails_closed_on_content() {
-    let _guard = IDENTITY_FLAG_LOCK.lock().unwrap();
-    struct ReplaceNameFlagged(std::path::PathBuf, Vec<u8>);
-    impl DedupProbe for ReplaceNameFlagged {
+    use checkpoint_store::publish::{IdentityPolicy, PlatformIdentity};
+
+    /// Policy that answers None like an identity-less platform, counting
+    /// consultations so the test can PROVE it was asked (and answered None).
+    struct NoneIdentity {
+        calls: Arc<AtomicUsize>,
+    }
+    impl IdentityPolicy for NoneIdentity {
+        fn witness(
+            &self,
+            _file: &std::fs::File,
+        ) -> std::io::Result<Option<checkpoint_fs::HandleIdentity>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    // First publish through a NORMAL platform-identity publisher.
+    let st = SwappableStore::new("rev5-no-identity");
+    let pubr = st.publisher();
+    let bytes = b"rev5-noid-payload-----";
+    assert!(!pubr.publish_bytes("blob", bytes).unwrap().deduped);
+
+    // Adversary: unlink the verified occupant; create a NEW inode with
+    // same-length evil bytes at the same name.
+    let addr = st.object_address(bytes);
+    let evil: &[u8] = b"rev5-NOID-EVIL--------";
+    assert_eq!(bytes.len(), evil.len());
+
+    struct ReplaceViaUnlink(std::path::PathBuf, Vec<u8>);
+    impl DedupProbe for ReplaceViaUnlink {
         fn on_content_verified(&self, _hash: &str) {
-            SIMULATE_IDENTITY_UNAVAILABLE.store(true, Ordering::Relaxed);
+            std::fs::remove_file(&self.0).unwrap();
             std::fs::write(&self.0, &self.1).unwrap();
         }
     }
 
-    let st = SwappableStore::new("rev4-no-identity");
-    let pubr = st.publisher();
-    let bytes = b"rev4-noid-payload-----";
-    assert!(!pubr.publish_bytes("blob", bytes).unwrap().deduped);
+    // Reopen with BOTH injections: dedup probe AND the None identity
+    // policy — through open_full, the production code path, no cfg(test).
+    let probed = Publisher::open_full(
+        &st.store,
+        Arc::new(checkpoint_store::GetrandomSource),
+        Arc::new(ReplaceViaUnlink(addr.clone(), evil.to_vec())),
+        Arc::new(NoneIdentity {
+            calls: calls.clone(),
+        }),
+    )
+    .unwrap();
 
-    let evil = b"rev4-NOID-EVIL--------";
-    assert_eq!(bytes.len(), evil.len());
-    let adversary = Arc::new(ReplaceNameFlagged(st.object_address(bytes), evil.to_vec()));
-    let probed = st.publisher_with(adversary);
     let err = probed.publish_bytes("blob", bytes).unwrap_err();
-    // Identity legs were skipped (simulated None): ONLY the fresh-content
-    // hash can refuse here.
+    // Identity legs were skipped (policy answered None): ONLY the
+    // fresh-content hash can refuse here.
     assert_eq!(err.code, "cas/corrupt-object", "{err}");
     assert_eq!(
         err.detail.get("actual").and_then(|v| v.as_str()),
@@ -496,5 +533,13 @@ fn identity_unavailable_final_name_replacement_still_fails_closed_on_content() {
         "detail: {:?}",
         err.detail
     );
-    SIMULATE_IDENTITY_UNAVAILABLE.store(false, Ordering::Relaxed);
+    // The injected policy WAS consulted during verification (identity
+    // demonstrably unavailable, not accidentally skipped).
+    assert!(
+        calls.load(Ordering::SeqCst) >= 2,
+        "identity policy consulted {} times",
+        calls.load(Ordering::SeqCst)
+    );
+    drop(probed);
+    let _ = PlatformIdentity; // referenced in docs; keeps import honest
 }

@@ -150,30 +150,9 @@ use std::sync::Arc;
 use checkpoint_format::error::integrity_error;
 use checkpoint_format::layout::{layout, StorePaths};
 use checkpoint_format::{sha256_hex, CheckpointError, ContentHash, JsonObject, JsonValue};
-/// REVISION 4 test hook: forces the `file_identity`-unavailable platform
-/// shape (Windows) on any platform, so the final-witness CONTENT leg can be
-/// proven to fail closed without inode support. TEST-ONLY KNOB: no
-/// production caller sets it; the single Relaxed load per dedup witness is
-/// the entire cost.
-#[doc(hidden)]
-pub static SIMULATE_IDENTITY_UNAVAILABLE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// `file_identity` with the revision-4 test hook applied. The production
-/// path is untouched (the hook is compiled out of non-test builds).
-fn dedup_file_identity(
-    file: &std::fs::File,
-) -> std::io::Result<Option<checkpoint_fs::HandleIdentity>> {
-    #[cfg(test)]
-    if SIMULATE_IDENTITY_UNAVAILABLE.load(std::sync::atomic::Ordering::Relaxed) {
-        return Ok(None);
-    }
-    file_identity(file)
-}
-
 use checkpoint_fs::{
-    backend::file_identity, ByteBudget, ContentExpectation, EntryKind, PublishOptions, RootedDir,
-    StdRootedDir,
+    backend::file_identity, ByteBudget, ContentExpectation, EntryKind, HandleIdentity,
+    PublishOptions, RootedDir, StdRootedDir,
 };
 
 use crate::rand::{default_source, try_staging_name, EntropySource};
@@ -253,6 +232,37 @@ pub struct Publisher {
     /// no-op unit; tests inject a [`DedupProbe`] to swap the root or the
     /// final address mid-verification deterministically.
     dedup_probe: Arc<dyn DedupProbe>,
+    /// The identity policy (REVISION 4): how a publication witnesses a
+    /// file's inode identity. Production carries [`PlatformIdentity`]
+    /// (backend `file_identity`; honest `None` on platforms without inode
+    /// witness support). Tests may inject a policy answering None on ANY
+    /// platform, exercising the content-only fail-closed path through the
+    /// real production code.
+    identity: Arc<dyn IdentityPolicy>,
+}
+
+/// How a publication witnesses a file's inode identity (REVISION 4).
+///
+/// Production carries [`PlatformIdentity`]. The trait exists so the
+/// identity-UNAVAILABLE platform shape (Windows today) can be exercised by
+/// integration tests on every platform WITHOUT a production behavior
+/// switch: the test injects a policy that answers `Ok(None)` and the whole
+/// guard chain runs exactly as it would on Windows — the final-address
+/// CONTENT hash alone must fail closed.
+pub trait IdentityPolicy: Send + Sync {
+    /// Witness an open file's identity. `Ok(None)` = this platform/policy
+    /// cannot witness inode identity (never pretend to match).
+    fn witness(&self, file: &std::fs::File) -> std::io::Result<Option<HandleIdentity>>;
+}
+
+/// Production identity policy: the backend's `file_identity` (dev/ino where
+/// the OS exposes it; honest `None` where it does not).
+pub struct PlatformIdentity;
+
+impl IdentityPolicy for PlatformIdentity {
+    fn witness(&self, file: &std::fs::File) -> std::io::Result<Option<HandleIdentity>> {
+        file_identity(file)
+    }
 }
 
 impl Publisher {
@@ -293,11 +303,26 @@ impl Publisher {
         entropy: Arc<dyn EntropySource>,
         dedup_probe: Arc<dyn DedupProbe>,
     ) -> Result<Publisher, CheckpointError> {
+        Publisher::open_full(root, entropy, dedup_probe, Arc::new(PlatformIdentity))
+    }
+
+    /// The complete injection constructor (REVISION 4): entropy source,
+    /// dedup probe, AND identity policy. Tests inject an
+    /// [`IdentityPolicy`] answering `None` to exercise the
+    /// identity-unavailable platform shape through the unmodified
+    /// production path.
+    pub fn open_full(
+        root: &Path,
+        entropy: Arc<dyn EntropySource>,
+        dedup_probe: Arc<dyn DedupProbe>,
+        identity: Arc<dyn IdentityPolicy>,
+    ) -> Result<Publisher, CheckpointError> {
         Ok(Publisher {
             paths: layout(root),
             root: RootedDir::open(root)?,
             entropy,
             dedup_probe,
+            identity,
         })
     }
 
@@ -391,7 +416,9 @@ impl Publisher {
         if !stat.is_file() || stat.len() != expected_len {
             return Err(self.corrupt_object_error(hash, "size-mismatch"));
         }
-        let hashed_identity = dedup_file_identity(&held)
+        let hashed_identity = self
+            .identity
+            .witness(&held)
             .map_err(|e| checkpoint_fs::error::io(e, "witness dedup identity", &rel))?;
 
         // Injection seam #1: the occupant is opened, witnessed, sized — an
@@ -435,7 +462,8 @@ impl Publisher {
         };
         if let (Some(witnessed), Some(now)) = (
             hashed_identity,
-            dedup_file_identity(&fresh)
+            self.identity
+                .witness(&fresh)
                 .map_err(|e| checkpoint_fs::error::io(e, "witness dedup address", &rel))?,
         ) {
             if witnessed != now {
