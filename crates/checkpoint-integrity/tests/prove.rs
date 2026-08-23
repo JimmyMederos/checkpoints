@@ -411,6 +411,23 @@ fn prove_matches_the_corpus() {
     assert_eq!(skipped, 0, "no fixture skips prove itself");
 }
 
+/// Plant a symlink whose stored target text is exactly `target`
+/// (relative or absolute as given). Directory targets get directory links
+/// where the platform distinguishes them.
+#[cfg(unix)]
+fn plant_symlink(target: &Path, link: &Path) {
+    std::os::unix::fs::symlink(target, link).expect("symlink");
+}
+
+#[cfg(windows)]
+fn plant_symlink(target: &Path, link: &Path) {
+    if target.is_dir() {
+        std::os::windows::fs::symlink_dir(target, link).expect("symlink");
+    } else {
+        std::os::windows::fs::symlink_file(target, link).expect("symlink");
+    }
+}
+
 #[test]
 fn prove_refuses_a_non_empty_into() {
     let corpus = corpus_dir();
@@ -473,7 +490,7 @@ fn prove_refuses_a_symlinked_alias_of_the_store() {
     let store_copy = work.join("store");
     copy_dir(&corpus.join("fixtures").join("single-files"), &store_copy);
     let alias = work.join("alias");
-    std::os::unix::fs::symlink(&store_copy, &alias).expect("symlink alias");
+    plant_symlink(&store_copy, &alias);
 
     let store = StoreReader::new(&store_copy);
     let into = alias.join("scratch");
@@ -588,6 +605,8 @@ fn prove_sabotage_deleted_file_is_not_proved() {
     let _ = std::fs::remove_dir_all(&work);
 }
 
+// POSIX-only: manufactures EACCES via mode 0o000 permission bits.
+#[cfg(unix)]
 #[test]
 fn prove_sabotage_unreadable_file_is_cannot_tell() {
     let corpus = corpus_dir();
@@ -970,7 +989,7 @@ fn prove_sabotage_retargeted_link_is_wrong_bytes() {
         Some(&|scratch: &Path| {
             let link = scratch.join("hello-link");
             std::fs::remove_file(&link).expect("sabotage unlink");
-            std::os::unix::fs::symlink("evil.txt", &link).expect("sabotage retarget");
+            plant_symlink(Path::new("evil.txt"), &link);
         }),
     )
     .expect("sabotage is a verdict, never a crash");

@@ -25,7 +25,7 @@ use std::path::Path;
 
 use checkpoint_format::CheckpointError;
 use checkpoint_fs::budget::{override_hint, BudgetPolicy};
-use checkpoint_fs::{ByteBudget, DirEntryInfo, EntryMeta, RootedDir, StdRootedDir};
+use checkpoint_fs::{ByteBudget, DirEntryInfo, EntryMeta, PlatformRootedDir, RootedDir};
 
 /// The crate's one filesystem authority: a `RootedDir` over the store root,
 /// plus the open-time error when acquisition failed, plus the operator
@@ -33,7 +33,7 @@ use checkpoint_fs::{ByteBudget, DirEntryInfo, EntryMeta, RootedDir, StdRootedDir
 /// recorded and surfaced at the first budgeted read, never silently
 /// ignored).
 pub struct StoreFs {
-    rooted: Option<StdRootedDir>,
+    rooted: Option<PlatformRootedDir>,
     open_error: Option<CheckpointError>,
     policy: BudgetPolicy,
     policy_error: Option<CheckpointError>,

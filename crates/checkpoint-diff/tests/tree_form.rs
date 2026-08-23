@@ -4,8 +4,6 @@
 //! Golden structural equality uses the conformance comparator's semantics:
 //! object key order ignored, everything else exact.
 
-use std::fs::Permissions;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -56,9 +54,17 @@ fn clock() -> String {
     "2026-04-05T06:07:08.000Z".to_string()
 }
 
+#[cfg(unix)]
 fn chmod(path: &Path, mode: u32) {
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
 }
+
+// Windows has no chmod; mode-only expectations are POSIX-gated at the test
+// level, so the fixture helper degrades to a no-op there.
+#[cfg(not(unix))]
+fn chmod(_path: &Path, _mode: u32) {}
 
 fn put(root: &Path, rel: &str, bytes: &[u8], mode: u32) {
     let full = root.join(rel);
@@ -121,9 +127,15 @@ fn seed_golden(base: &Path) {
     symlink(base, "ln_flip", "kept.txt");
 }
 
+#[cfg(unix)]
 fn symlink(base: &Path, link: &str, target: &str) {
     // RELATIVE target, so readlink records the verbatim text a capture would.
     std::os::unix::fs::symlink(target, base.join(link)).unwrap();
+}
+
+#[cfg(windows)]
+fn symlink(base: &Path, link: &str, target: &str) {
+    std::os::windows::fs::symlink_file(target, base.join(link)).unwrap();
 }
 
 /// The golden project AFTER the save: one of each inversion class.
@@ -260,6 +272,9 @@ fn tree_row(path: &str, status: &str, from: JsonValue, to: JsonValue) -> JsonVal
 // Tests
 // ---------------------------------------------------------------------------
 
+// POSIX-only: the golden expectations pin chmod-derived mode values and
+// symlink kind-flips, both of which have no Windows shape.
+#[cfg(unix)]
 #[test]
 fn golden_tree_form_matches_hand_built_expected() {
     let fx = fixture("golden", seed_golden);
@@ -506,6 +521,8 @@ fn root_mismatch_is_a_loud_notice_naming_the_flag_never_a_refusal() {
     assert_eq!(files.len(), 2, "a.txt removed + b.txt added");
 }
 
+// POSIX-only: manufactures EACCES via mode 0o000 permission bits.
+#[cfg(unix)]
 #[test]
 fn unreadable_tree_content_is_named_not_silently_empty() {
     let fx = fixture("unreadable", |base| {
@@ -558,6 +575,8 @@ fn unreadable_tree_content_is_named_not_silently_empty() {
     chmod(&locked, 0o644);
 }
 
+// POSIX-only: manufactures EACCES via mode 0o000 permission bits.
+#[cfg(unix)]
 #[test]
 fn unreadable_content_reports_hunks_unreadable_with_detail() {
     let fx = fixture("unreadable-hunks", |base| {

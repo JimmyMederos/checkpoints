@@ -15,7 +15,7 @@
 //! plain joins under the operator-supplied `--store` and unbounded
 //! whole-file slurps (trust posture "the store is mine"). This port instead
 //! acquires the store ONCE through [`StoreRoot::open`]
-//! (`checkpoint_fs::StdRootedDir`) and reads every member handle-relatively:
+//! (`checkpoint_fs::PlatformRootedDir`) and reads every member handle-relatively:
 //! every intermediate and terminal component is no-follow and type-checked
 //! (a symlink ANYWHERE in the store-side path fails typed, never followed),
 //! record ids and blob hashes are validated as 64-lowercase-hex BEFORE any
@@ -32,7 +32,7 @@ use checkpoint_format::{
 };
 use checkpoint_fs::budget::{override_hint, BudgetPolicy};
 use checkpoint_fs::error::budget_exceeded;
-use checkpoint_fs::{ByteBudget, StdRootedDir};
+use checkpoint_fs::{ByteBudget, PlatformRootedDir};
 
 use crate::{slice12, RecoverError};
 
@@ -252,13 +252,13 @@ impl WalkTracker {
     }
 }
 
-/// The store under rooted filesystem authority: one `StdRootedDir` handle,
+/// The store under rooted filesystem authority: one `PlatformRootedDir` handle,
 /// acquired once at [`StoreRoot::open`] and carried through record
 /// discovery, record reads, manifest reads, and blob reads. `display` is
 /// the operator-supplied path kept ONLY for byte-exact Node-style error
 /// rendering — no access ever goes through it.
 pub struct StoreRoot {
-    root: StdRootedDir,
+    root: PlatformRootedDir,
     display: PathBuf,
 }
 
@@ -272,7 +272,7 @@ impl StoreRoot {
     /// `--list` and the recover path, so every acquisition failure lands
     /// there.
     pub fn open(store: &Path) -> Result<StoreRoot, RecoverError> {
-        match StdRootedDir::open(store) {
+        match PlatformRootedDir::open(store) {
             Ok(root) => Ok(StoreRoot {
                 root,
                 display: store.to_path_buf(),
@@ -284,7 +284,7 @@ impl StoreRoot {
     /// The rooted store handle itself, for identity comparison by the
     /// output-side authority (CL-19: the source/output relationship is
     /// revalidated by handle identity, not path strings).
-    pub fn handle(&self) -> &StdRootedDir {
+    pub fn handle(&self) -> &PlatformRootedDir {
         &self.root
     }
 

@@ -14,7 +14,9 @@ use checkpoint_fs::budget::BudgetPolicy;
 use checkpoint_recover::cli;
 use checkpoint_recover::recover::recover;
 use checkpoint_recover::store::StoreRoot;
-use common::{mode_of, put_blob, put_manifest, put_record, read_link, record_json, TempDir};
+#[cfg(unix)]
+use common::{mode_of, read_link};
+use common::{put_blob, put_manifest, put_record, record_json, TempDir};
 
 const ID: &str = "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff6666aaaa1111bbbb2222";
 
@@ -77,8 +79,12 @@ fn recovery_writes_files_modes_and_receipt() {
         std::fs::read(out.join("src/nested/deep.txt")).unwrap(),
         b"deep content\n"
     );
-    assert_eq!(mode_of(&out.join("readme.md")), 0o644);
-    assert_eq!(mode_of(&out.join("src/nested/deep.txt")), 0o755);
+    // Mode preservation is a POSIX semantic; Windows has no chmod.
+    #[cfg(unix)]
+    {
+        assert_eq!(mode_of(&out.join("readme.md")), 0o644);
+        assert_eq!(mode_of(&out.join("src/nested/deep.txt")), 0o755);
+    }
 
     let outcome = recover(&store, ID, Some(&out), false, &default_policy(), false).unwrap();
     assert_eq!(outcome.exit_code, 0);

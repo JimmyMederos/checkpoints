@@ -382,7 +382,7 @@ fn cyclic_frontier_cannot_loop_the_walk() {
     let (roots, failure) = collect_roots(&scan);
     assert!(failure.is_none());
     let temp = TempDir::new("cycle-walk");
-    let root = checkpoint_fs::StdRootedDir::open(temp.path()).unwrap();
+    let root = checkpoint_fs::PlatformRootedDir::open(temp.path()).unwrap();
     let walk = reachable_objects(
         &scan,
         &root,
@@ -395,6 +395,9 @@ fn cyclic_frontier_cannot_loop_the_walk() {
 
 // -- three-state honesty ----------------------------------------------------
 
+// POSIX-only: manufactures EACCES via mode 0o000 permission bits (and the
+// root guard below is a POSIX uid concept).
+#[cfg(unix)]
 #[test]
 fn unreadable_member_is_cannot_tell_never_damage() {
     // FAIL HARD as root (F-10): chmod 000 does not deny root, so a root run
@@ -649,7 +652,7 @@ fn source_symlink_escape_is_contained_and_cannot_tell() {
     let records = temp.path().join("records");
     let saved = temp.path().join("records-saved");
     std::fs::rename(&records, &saved).unwrap();
-    std::os::unix::fs::symlink(outside.path(), &records).unwrap();
+    plant_symlink(outside.path(), &records);
 
     let (code, report) = run_binary(temp.path(), None);
     assert_eq!(code, 3);
@@ -668,7 +671,7 @@ fn destination_symlink_escape_is_refused_and_writes_nothing_outside() {
     let outside = TempDir::new("symlink-dest-outside");
     let dest = TempDir::new("symlink-dest");
     // Plant a symlink at dest/records pointing outside.
-    std::os::unix::fs::symlink(outside.path(), dest.path().join("records")).unwrap();
+    plant_symlink(outside.path(), &dest.path().join("records"));
 
     let (code, report) = run_binary(temp.path(), Some(dest.path()));
     // dest is not empty (it holds the symlink) → dest-not-empty refusal
@@ -746,6 +749,22 @@ fn reconstruct_an_intact_store_byte_for_byte() {
 
 // -- platform helpers --------------------------------------------------------
 
+/// Plant a symlink whose stored target is exactly `target`. Directory
+/// targets get directory links where the platform distinguishes them.
+#[cfg(unix)]
+fn plant_symlink(target: &Path, link: &Path) {
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+#[cfg(windows)]
+fn plant_symlink(target: &Path, link: &Path) {
+    if target.is_dir() {
+        std::os::windows::fs::symlink_dir(target, link).unwrap();
+    } else {
+        std::os::windows::fs::symlink_file(target, link).unwrap();
+    }
+}
+
 #[cfg(unix)]
 fn deny_read(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
@@ -758,6 +777,7 @@ fn restore_read(path: &Path) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
 }
 
+#[cfg(unix)]
 fn running_as_root() -> bool {
     std::process::Command::new("id")
         .arg("-u")

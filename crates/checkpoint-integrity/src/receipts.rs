@@ -23,7 +23,7 @@
 use std::path::{Path, PathBuf};
 
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
-use checkpoint_fs::{ByteBudget, DirEntryInfo, EntryKind, EntryMeta, RootedDir, StdRootedDir};
+use checkpoint_fs::{ByteBudget, DirEntryInfo, EntryKind, EntryMeta, PlatformRootedDir, RootedDir};
 
 /// The sweep's run layout (`sweep.mjs`): `gc/<run>/decisions.jsonl` +
 /// `gc/<run>/swept.jsonl`.
@@ -46,7 +46,7 @@ const RECEIPT_BUDGET: ByteBudget = ByteBudget {
 /// while any other acquisition failure is the error every site would have
 /// raised.
 pub struct StoreFs {
-    rooted: Option<StdRootedDir>,
+    rooted: Option<PlatformRootedDir>,
     open_error: Option<CheckpointError>,
 }
 

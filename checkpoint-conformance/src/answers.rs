@@ -24,7 +24,6 @@
 
 use std::cell::Cell;
 use std::ffi::OsString;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use checkpoint_capture::payload::CaptureRequest;
@@ -1693,8 +1692,22 @@ fn run_writer_lanes_reconstruction(
         let full = project_root.join(path.replace('/', std::path::MAIN_SEPARATOR_STR));
         std::fs::create_dir_all(full.parent().expect("seed parent")).expect("seed mkdir");
         std::fs::write(&full, text).expect("seed write");
-        std::fs::set_permissions(&full, std::fs::Permissions::from_mode(*mode))
-            .expect("seed chmod");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&full, std::fs::Permissions::from_mode(*mode))
+                .expect("seed chmod");
+        }
+        #[cfg(not(unix))]
+        {
+            // Windows: the JS omits the mode field entirely and chmod honours
+            // only the write bit (files-lane.mjs:359–365); read-only is the
+            // one enforceable fact.
+            let readonly = (*mode & 0o200) == 0;
+            let mut perms = std::fs::metadata(&full).expect("seed stat").permissions();
+            perms.set_readonly(readonly);
+            std::fs::set_permissions(&full, perms).expect("seed chmod");
+        }
     }
     std::fs::create_dir_all(&floors_dir).expect("floors mkdir");
     for (name, size) in [("alpha", 4096usize), ("beta", 8192)] {

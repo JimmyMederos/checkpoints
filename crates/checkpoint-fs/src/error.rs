@@ -63,9 +63,25 @@ pub fn budget_exceeded(path: &str, role: &str, size: u64, limit: u64) -> Checkpo
 /// as *absent* before reaching this; anything here propagates with its Node
 /// errno spelling intact (C8).
 pub fn io(err: std::io::Error, op: &'static str, path: &str) -> CheckpointError {
+    // The fallback backend's refusals (ErrorKind::Unsupported) map to the
+    // typed platform gap, not to a fake errno spelling (Gate 2 exit).
+    if err.kind() == std::io::ErrorKind::Unsupported {
+        return platform_unavailable(op);
+    }
     CheckpointError::io(
         err,
         format!("{op} failed for {path:?}"),
         JsonObject::from([("op", JsonValue::from(op)), ("path", JsonValue::from(path))]),
+    )
+}
+
+/// `fs/platform-unavailable` — the selected fallback backend refused an
+/// operation because the platform has no certified containment backend
+/// (Gate 2 exit compile subgate). Fail-closed by construction.
+pub fn platform_unavailable(operation: &'static str) -> CheckpointError {
+    refusal(
+        "fs/platform-unavailable",
+        format!("{operation}: this platform has no certified checkpoint-fs backend"),
+        JsonObject::from([("operation", JsonValue::from(operation))]),
     )
 }

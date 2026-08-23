@@ -51,7 +51,7 @@
 //!    not) — and every missing component is then created THROUGH the held
 //!    handle one level at a time, each child re-opened as the next
 //!    no-follow, identity-witnessed authority before descending;
-//! 2. the store root's PARENT directory is opened as a [`StdRootedDir`] and
+//! 2. the store root's PARENT directory is opened as a [`PlatformRootedDir`] and
 //!    its identity witnessed (`FS-THREAT-MODEL §4` — the one ambient
 //!    resolution);
 //! 3. after the [`InitAuthorityProbe`] seam hook, the parent NAME is
@@ -110,7 +110,7 @@ use checkpoint_format::config::{
 use checkpoint_format::layout::StorePaths;
 use checkpoint_format::records::SCHEMA_VERSION;
 use checkpoint_format::{canonical_bytes, canonicalize, CheckpointError, JsonObject, JsonValue};
-use checkpoint_fs::{ByteBudget, EntryKind, StdRootedDir};
+use checkpoint_fs::{ByteBudget, EntryKind, PlatformRootedDir};
 use checkpoint_history::lanes::LaneRegistryReader;
 
 use crate::publish::Publisher;
@@ -394,7 +394,7 @@ pub(crate) fn normalize_absolute_lexical(path: &Path) -> Result<PathBuf, Checkpo
 fn acquire_store_root(
     root: &Path,
     probe: &impl InitAuthorityProbe,
-) -> Result<StdRootedDir, CheckpointError> {
+) -> Result<PlatformRootedDir, CheckpointError> {
     // BLOCKER CORRECTION (REV 3): normalize the requested store-root path
     // into a normalized ABSOLUTE LEXICAL path BEFORE anything derives from
     // it. Without this, `../store` lost its ParentDir component in the
@@ -482,7 +482,7 @@ fn acquire_store_root(
 ///    (`ensure_dir_all` on a single validated component: create through the
 ///    pinned parent, no-follow reopen that type-checks whatever won any
 ///    creation race) and the child is re-opened as the next authority
-///    ([`StdRootedDir::open_child_root`]: no-follow on the name, identity
+///    ([`PlatformRootedDir::open_child_root`]: no-follow on the name, identity
 ///    witnessed) before descending — so a symlink swapped in at ANY missing
 ///    position between check and create fails typed instead of being
 ///    followed;
@@ -498,7 +498,7 @@ fn acquire_store_root(
 /// redundant separators. The Normal-only filter below therefore drops
 /// NOTHING meaningful; it survives only as defense in depth for the
 /// non-UTF-8 refusal.
-fn acquire_parent_authority(parent_path: &Path) -> Result<StdRootedDir, CheckpointError> {
+fn acquire_parent_authority(parent_path: &Path) -> Result<PlatformRootedDir, CheckpointError> {
     let mut components: Vec<String> = Vec::new();
     for component in parent_path.components() {
         if let std::path::Component::Normal(part) = component {
@@ -512,7 +512,7 @@ fn acquire_parent_authority(parent_path: &Path) -> Result<StdRootedDir, Checkpoi
     if components.is_empty() {
         // The parent IS its own anchor (the filesystem root itself, `.`, or
         // a drive root): nothing above it can be created or misdirected.
-        return StdRootedDir::open(parent_path);
+        return PlatformRootedDir::open(parent_path);
     }
 
     // Anchor at the filesystem-root side: the root prefix for absolute
@@ -522,7 +522,7 @@ fn acquire_parent_authority(parent_path: &Path) -> Result<StdRootedDir, Checkpoi
     } else {
         PathBuf::from(".")
     };
-    let mut authority = StdRootedDir::open(&anchor_path)?;
+    let mut authority = PlatformRootedDir::open(&anchor_path)?;
     for component in &components {
         match authority.metadata(component)? {
             Some(meta) => match meta.kind {

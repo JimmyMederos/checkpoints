@@ -458,7 +458,7 @@ mod tests {
 
 use checkpoint_capture::payload::{capture_files, CaptureOutcome, CaptureRequest};
 use checkpoint_capture::state::capture_floor_cursors;
-use checkpoint_fs::StdRootedDir;
+use checkpoint_fs::PlatformRootedDir;
 use checkpoint_integrity::envelope::KeyProvider;
 
 use crate::lane_env::{no_env_key_refusal, EnvCaptureSpec};
@@ -552,7 +552,7 @@ impl<'a> SaveJourney<'a> {
         &self,
         spec: FilesJourneySpec,
     ) -> Result<(String, JsonValue, Vec<Notice>), CheckpointError> {
-        let root = StdRootedDir::open(&spec.root_path)?;
+        let root = PlatformRootedDir::open(&spec.root_path)?;
         let outcome: CaptureOutcome = capture_files(
             &spec.root_path,
             &root,

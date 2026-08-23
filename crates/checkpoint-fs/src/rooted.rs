@@ -1408,6 +1408,13 @@ fn nofollow_refused(e: &io::Error) -> bool {
     e.raw_os_error() == Some(crate::backend::windows_impl::ERROR_CANT_RESOLVE_FILENAME)
 }
 
+/// The fail-closed fallback shape of [`nofollow_refused`]: no certified
+/// backend exists on this platform, so no refusal code can ever arise.
+#[cfg(not(any(target_os = "linux", windows)))]
+fn nofollow_refused(_e: &io::Error) -> bool {
+    false
+}
+
 /// ENOTDIR from a walk step means a non-directory where a directory was
 /// required; a no-follow refusal means a symlink met under no-follow. Both
 /// are typed, never raw errnos to the caller (P4, C3). The Windows backend
@@ -1417,6 +1424,10 @@ fn open_subdir_err(e: io::Error, rel: &str) -> CheckpointError {
     const WRONG_CONTAINER: i32 = 20; // ENOTDIR
     #[cfg(windows)]
     const WRONG_CONTAINER: i32 = crate::backend::windows_impl::ERROR_DIRECTORY;
+    // Fail-closed fallback platform: no backend, so this code can never be
+    // produced; a sentinel that no raw OS error carries.
+    #[cfg(not(any(target_os = "linux", windows)))]
+    const WRONG_CONTAINER: i32 = i32::MIN;
     if nofollow_refused(&e) {
         return type_mismatch(rel, "directory", "symlink component");
     }

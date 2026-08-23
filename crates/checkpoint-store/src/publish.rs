@@ -152,7 +152,7 @@ use checkpoint_format::layout::{layout, StorePaths};
 use checkpoint_format::{sha256_hex, CheckpointError, ContentHash, JsonObject, JsonValue};
 use checkpoint_fs::{
     backend::file_identity, ByteBudget, ContentExpectation, EntryKind, HandleIdentity,
-    PublishOptions, RootedDir, StdRootedDir,
+    PlatformRootedDir, PublishOptions, RootedDir,
 };
 
 use crate::rand::{default_source, try_staging_name, EntropySource};
@@ -223,7 +223,7 @@ pub struct PublishedReceipt {
 /// root plus the pinned paths. All publication flows through this type.
 pub struct Publisher {
     paths: StorePaths,
-    root: StdRootedDir,
+    root: PlatformRootedDir,
     /// The entropy source minting staging-name suffixes (Gate 2 wave-1
     /// entropy seam). Production carries [`crate::rand::GetrandomSource`];
     /// tests inject a failing source to kill-test the typed refusal.
@@ -333,7 +333,7 @@ impl Publisher {
 
     /// The rooted authority over the store root (for callers composing
     /// rooted reads around their publications).
-    pub(crate) fn rooted(&self) -> &StdRootedDir {
+    pub(crate) fn rooted(&self) -> &PlatformRootedDir {
         &self.root
     }
 

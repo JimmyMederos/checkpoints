@@ -54,3 +54,29 @@ pub type CapRootedDir = RootedDir<backend::cap_impl::CapDir>;
 /// The Windows handle-relative backend (`windows-sys`; the U2 unsafe module).
 #[cfg(windows)]
 pub type WinRootedDir = RootedDir<backend::windows_impl::WinDir>;
+
+/// THE SELECTED PRODUCTION ROOT for this platform (Gate 2 exit compile
+/// subgate): every downstream crate holds THIS alias, so the workspace
+/// compiles on all three OS targets while runtime authority stays platform-
+/// honest.
+///
+/// - linux: the std `/proc/self/fd` openat backend ([`StdRootedDir`])
+/// - windows: the Win32 no-reparse handle backend ([`WinRootedDir`])
+/// - other unix (macOS): the fail-closed fallback — compiles everywhere,
+///   refuses every operation at runtime with `fs/platform-unavailable`
+///   until a certified backend lands (Gate 6 evidence, never an assumption).
+#[cfg(target_os = "linux")]
+pub type PlatformRootedDir = StdRootedDir;
+#[cfg(windows)]
+pub type PlatformRootedDir = WinRootedDir;
+#[cfg(not(any(target_os = "linux", windows)))]
+pub type PlatformRootedDir = RootedDir<backend::unavailable_impl::UnavailableDir>;
+
+/// The selected inner [`DirHandle`] backend type (for generic authorities
+/// parameterized on the backend itself rather than the rooted wrapper).
+#[cfg(target_os = "linux")]
+pub type PlatformDir = backend::std_impl::StdDir;
+#[cfg(windows)]
+pub type PlatformDir = backend::windows_impl::WinDir;
+#[cfg(not(any(target_os = "linux", windows)))]
+pub type PlatformDir = backend::unavailable_impl::UnavailableDir;

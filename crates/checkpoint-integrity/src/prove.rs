@@ -76,7 +76,7 @@ use std::path::{Component, Path, PathBuf};
 
 use checkpoint_format::value::{JsonObject, JsonValue};
 use checkpoint_format::{CheckpointError, RecordId};
-use checkpoint_fs::{ByteBudget, StdRootedDir};
+use checkpoint_fs::{ByteBudget, PlatformRootedDir};
 use checkpoint_history::error::{refusal, Error};
 use checkpoint_history::lanes::{read_manifest, FILES_LANE};
 use checkpoint_history::store::StoreReader;
@@ -292,7 +292,7 @@ fn rehearse(
                 "prove target has no final component",
             ))
         })?;
-    let parent = StdRootedDir::open(&parent_path).map_err(Error::Checkpoint)?;
+    let parent = PlatformRootedDir::open(&parent_path).map_err(Error::Checkpoint)?;
     let authority =
         ScratchMaterializeAuthority::from_directory(parent, &name).map_err(Error::Checkpoint)?;
     let report = scratch_materialize(&plan, &authority, &store.blobs).map_err(Error::Checkpoint)?;
@@ -681,7 +681,7 @@ fn read_back(
     // A second handle over the same directory: the write authority is
     // consumed by the materializer, and read-back gets its own contained
     // root rather than reaching into private state.
-    let root = StdRootedDir::open(&target.path).map_err(Error::Checkpoint)?;
+    let root = PlatformRootedDir::open(&target.path).map_err(Error::Checkpoint)?;
     let mut rows = Vec::new();
     let mut files = 0u64;
     let mut links = 0u64;
@@ -1085,7 +1085,7 @@ fn compare_tree(manifest: &TreeManifest, root: &Path) -> Result<JsonValue, Error
         .iter()
         .filter(|entry| matches!(entry, ManifestEntry::File { .. }))
         .count();
-    let tree = match StdRootedDir::open(&root_path) {
+    let tree = match PlatformRootedDir::open(&root_path) {
         Ok(tree) => tree,
         Err(error) => {
             // The JS never opens the root itself; per-file `open` fails

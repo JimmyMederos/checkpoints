@@ -15,7 +15,7 @@ use std::rc::Rc;
 
 use checkpoint_format::{parse_json_bytes, ErrorKind, JsonValue};
 use checkpoint_fs::budget::BudgetPolicy;
-use checkpoint_fs::{validate_rel_path, ByteBudget, PublishOptions, StdRootedDir};
+use checkpoint_fs::{validate_rel_path, ByteBudget, PlatformRootedDir, PublishOptions};
 
 use crate::receipt::{render_receipt, BadEntry, Receipt};
 use crate::store::{find_record, js_display, StoreRoot};
@@ -419,7 +419,7 @@ fn usable_path(entry_path: Option<&str>) -> Result<&str, RecoverError> {
 /// mid-recovery rename of the store beneath `out` is caught wherever it
 /// sits.
 struct OutAuthority {
-    root: StdRootedDir,
+    root: PlatformRootedDir,
 }
 
 /// Lazily acquire the `--out` authority (see the lazy-acquire note at the
@@ -427,7 +427,7 @@ struct OutAuthority {
 /// link arm go through it.
 fn ensure_out_authority<'a>(
     out: &Path,
-    store_root: &StdRootedDir,
+    store_root: &PlatformRootedDir,
     slot: &'a mut Option<Rc<OutAuthority>>,
 ) -> Result<&'a OutAuthority, RecoverError> {
     if slot.is_none() {
@@ -461,7 +461,7 @@ fn ensure_out_authority<'a>(
 ///    (sixth-audit BLOCKER 1: no cached prefix to go stale).
 fn acquire_out_authority(
     out: &Path,
-    store_root: &StdRootedDir,
+    store_root: &PlatformRootedDir,
 ) -> Result<OutAuthority, RecoverError> {
     let display = out.display().to_string();
     let name = out
@@ -497,7 +497,8 @@ fn acquire_out_authority(
     missing.reverse();
 
     let store_id = store_root.identity();
-    let mut cur = StdRootedDir::open(&anchor).map_err(|err| RecoverError::new(err.to_string()))?;
+    let mut cur =
+        PlatformRootedDir::open(&anchor).map_err(|err| RecoverError::new(err.to_string()))?;
     let mut components = missing;
     components.push(name);
     let last_index = components.len() - 1;
@@ -598,7 +599,7 @@ pub(crate) fn canonical_spelling(path: &Path) -> std::path::PathBuf {
 /// produce (this is the harness's obstruction scenario).
 fn place_link(
     out: &Path,
-    store_root: &StdRootedDir,
+    store_root: &PlatformRootedDir,
     out_authority: &mut Option<Rc<OutAuthority>>,
     components: &[String],
     entry: &checkpoint_format::JsonObject,

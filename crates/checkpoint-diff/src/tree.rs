@@ -45,7 +45,7 @@ use checkpoint_capture::payload::root_identity;
 use checkpoint_capture::walk::{lexical_resolve, walk_tree, Boundary, WalkBudgets, WalkEntryKind};
 use checkpoint_format::value::{JsonObject, JsonValue};
 use checkpoint_format::{ContentHash, RecordId};
-use checkpoint_fs::{ByteBudget, StdRootedDir};
+use checkpoint_fs::{ByteBudget, PlatformRootedDir};
 use checkpoint_history::error::Error;
 use checkpoint_history::lanes::{read_manifest, STATE_LANE};
 use checkpoint_history::store::StoreReader;
@@ -297,7 +297,7 @@ pub fn diff_tree(
 
     // HUNKS: blob content via the CAS reader, tree content via rooted
     // streaming reads — the SAME pipeline and states as the checkpoint form.
-    let rooted = StdRootedDir::open(&root_path)?;
+    let rooted = PlatformRootedDir::open(&root_path)?;
     if options.detail == Detail::Hunks {
         for row in &mut rows {
             fill_tree_row_hunks(store, &rooted, &view, row, options)?;
@@ -399,7 +399,7 @@ struct TreeView {
 /// metadata may prove CHANGED, never unchanged (manifest.rs asymmetric law).
 fn observe_tree(store: &StoreReader, record_id: &str, root_path: &Path) -> Result<TreeView, Error> {
     let floor_paths = state_floor_paths(store, record_id);
-    let rooted = StdRootedDir::open(root_path)?;
+    let rooted = PlatformRootedDir::open(root_path)?;
     // An empty ignore set is a real absence here, not silence: the walk must
     // SEE ignored paths so the planner can classify them.
     let ignore = checkpoint_capture::IgnoreSet::none();
@@ -564,7 +564,7 @@ fn tree_side(
 /// (MUTANT:tree-side-hash-never-recorded).
 fn fill_tree_row_hunks(
     store: &StoreReader,
-    rooted: &StdRootedDir,
+    rooted: &PlatformRootedDir,
     view: &TreeView,
     row: &mut Row,
     options: &DiffOptions,

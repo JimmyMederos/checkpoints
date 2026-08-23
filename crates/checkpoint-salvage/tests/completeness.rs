@@ -13,7 +13,7 @@ use std::path::Path;
 
 use checkpoint_format::{canonicalize, JsonObject, JsonValue};
 use checkpoint_fs::budget::BudgetPolicy;
-use checkpoint_fs::StdRootedDir;
+use checkpoint_fs::PlatformRootedDir;
 use checkpoint_salvage::reconstruct::{
     execute_reconstruction_with, plan_reconstruction, ReconstructAuthority, ReconstructionReceipt,
 };
@@ -21,7 +21,7 @@ use checkpoint_salvage::report::{assess, exit_code};
 use checkpoint_salvage::scan::scan_store;
 use support::*;
 
-type StdAuthority = ReconstructAuthority<checkpoint_fs::backend::std_impl::StdDir>;
+type StdAuthority = ReconstructAuthority<checkpoint_fs::PlatformDir>;
 
 fn record_rel(id: &str) -> String {
     format!("records/{}/{}.json", &id[..2], id)
@@ -36,7 +36,7 @@ fn blob_rel(hash: &str) -> String {
 fn reconstruct_after(mutate: impl FnOnce(&Path, &str, &str)) -> (TempDir, ReconstructionReceipt) {
     let store = TempDir::new("completeness-store");
     let (id, content_hash) = mint_store(store.path());
-    let root = StdRootedDir::open(store.path()).expect("open source");
+    let root = PlatformRootedDir::open(store.path()).expect("open source");
     let plan = plan_reconstruction(&scan_store(&root));
     mutate(store.path(), &id, &content_hash);
     let dest = TempDir::new("completeness-dest");
@@ -55,7 +55,7 @@ fn reconstruct_prepared_after(
     let store = TempDir::new("completeness-store");
     let (id, _) = mint_store(store.path());
     prepare(store.path(), &id);
-    let root = StdRootedDir::open(store.path()).expect("open source");
+    let root = PlatformRootedDir::open(store.path()).expect("open source");
     let plan = plan_reconstruction(&scan_store(&root));
     mutate(store.path(), &id);
     let dest = TempDir::new("completeness-dest");
@@ -68,7 +68,7 @@ fn reconstruct_prepared_after(
 /// The process exit law, evaluated against a fresh report of the (mutated)
 /// store carrying this receipt.
 fn exit_code_with(store: &TempDir, receipt: ReconstructionReceipt) -> u8 {
-    let root = StdRootedDir::open(store.path()).expect("open source");
+    let root = PlatformRootedDir::open(store.path()).expect("open source");
     let mut report = assess(&root, store.path());
     report.receipt = Some(receipt);
     exit_code(&report)

@@ -34,7 +34,7 @@ use std::process::ExitCode;
 
 use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_fs::budget::BudgetPolicy;
-use checkpoint_fs::StdRootedDir;
+use checkpoint_fs::PlatformRootedDir;
 use checkpoint_salvage::reconstruct::{execute_reconstruction_with, ReconstructAuthority};
 use checkpoint_salvage::report::{assess_with, exit_code, render_json};
 
@@ -169,7 +169,7 @@ fn main() -> ExitCode {
         );
         return ExitCode::from(2);
     }
-    let root = match StdRootedDir::open(&store) {
+    let root = match PlatformRootedDir::open(&store) {
         Ok(root) => root,
         Err(error) => {
             print!("{}", error_json(error.code, &error.message));
@@ -184,14 +184,13 @@ fn main() -> ExitCode {
             print!("{}", error_json("recover/dest-inside-source", &message));
             return ExitCode::from(2);
         }
-        let authority =
-            match ReconstructAuthority::<checkpoint_fs::backend::std_impl::StdDir>::acquire(&dest) {
-                Ok(authority) => authority,
-                Err(error) => {
-                    print!("{}", error_json(error.code, &error.message));
-                    return ExitCode::from(2);
-                }
-            };
+        let authority = match ReconstructAuthority::<checkpoint_fs::PlatformDir>::acquire(&dest) {
+            Ok(authority) => authority,
+            Err(error) => {
+                print!("{}", error_json(error.code, &error.message));
+                return ExitCode::from(2);
+            }
+        };
         match execute_reconstruction_with(&report.reconstruction, &root, &authority, &policy) {
             Ok(receipt) => report.receipt = Some(receipt),
             Err(error) => {

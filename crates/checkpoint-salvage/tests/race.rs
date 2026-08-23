@@ -17,14 +17,14 @@ use std::thread::JoinHandle;
 
 use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_fs::budget::BudgetPolicy;
-use checkpoint_fs::StdRootedDir;
+use checkpoint_fs::PlatformRootedDir;
 use checkpoint_salvage::reconstruct::{
     execute_reconstruction_with, plan_reconstruction, ReconstructAuthority,
 };
 use checkpoint_salvage::scan::scan_store;
 use support::*;
 
-type StdAuthority = ReconstructAuthority<checkpoint_fs::backend::std_impl::StdDir>;
+type StdAuthority = ReconstructAuthority<checkpoint_fs::PlatformDir>;
 
 fn is_symlink(path: &Path) -> bool {
     std::fs::symlink_metadata(path)
@@ -215,7 +215,7 @@ fn mid_reconstruction_name_swap_writes_only_to_the_acquired_handle() {
     write_blob(store.path(), &vec![b'x'; 512 * 1024]);
     let source_digest = tree_hashes(store.path());
 
-    let root = StdRootedDir::open(store.path()).expect("open source");
+    let root = PlatformRootedDir::open(store.path()).expect("open source");
     let plan = plan_reconstruction(&scan_store(&root));
 
     let outside = TempDir::new("race-outside-mid");

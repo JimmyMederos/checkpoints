@@ -197,10 +197,28 @@ mod tests {
         verify(&fixtures, &manifest).unwrap();
     }
 
+    /// Plant a symlink whose stored target text is exactly `target`.
+    /// Directory targets get directory links where the platform
+    /// distinguishes them.
+    #[cfg(unix)]
+    fn plant_symlink(target: &str, link: &std::path::Path) {
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    #[cfg(windows)]
+    fn plant_symlink(target: &str, link: &std::path::Path) {
+        let target_path = link.parent().unwrap_or(link).join(target);
+        if target_path.is_dir() {
+            std::os::windows::fs::symlink_dir(target, link).unwrap();
+        } else {
+            std::os::windows::fs::symlink_file(target, link).unwrap();
+        }
+    }
+
     #[test]
     fn planted_symlink_trips_the_gate() {
         let (_temp, fixtures, manifest) = clean_tree("ckpt-hashgate-symlink");
-        std::os::unix::fs::symlink("real.txt", fixtures.join("planted-link")).unwrap();
+        plant_symlink("real.txt", &fixtures.join("planted-link"));
         let err = verify(&fixtures, &manifest).unwrap_err();
         assert!(
             err.contains("planted-link") && err.contains("symbolic link"),
@@ -215,7 +233,7 @@ mod tests {
         std::fs::write(fixtures.join("sub").join("inner.txt"), b"inner").unwrap();
         // A link pointing at a directory: the walk must record the link,
         // not recurse through it (so no `dir-link/inner.txt` entry exists).
-        std::os::unix::fs::symlink("sub", fixtures.join("dir-link")).unwrap();
+        plant_symlink("sub", &fixtures.join("dir-link"));
         let err = verify(&fixtures, &manifest).unwrap_err();
         assert!(
             err.contains("dir-link") && err.contains("symbolic link"),

@@ -17,7 +17,6 @@
 //! Runs in normal `cargo test`; if node itself is unavailable the leg skips
 //! LOUDLY on stderr (an unavailable oracle must never look green silently).
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
@@ -38,23 +37,37 @@ fn field_str<'a>(value: &'a JsonValue, key: &str) -> Option<&'a str> {
     field(value, key).and_then(JsonValue::as_str)
 }
 
+/// The node binary to drive. Overridable ONLY for the no-Node regression
+/// test (`CKPT_NODE_BIN=/nonexistent cargo test ...`); production always
+/// uses `node` from PATH.
+fn node_bin() -> String {
+    std::env::var("CKPT_NODE_BIN").unwrap_or_else(|_| "node".to_string())
+}
+
+fn node_version(node_bin: &str) -> Result<String, String> {
+    match Command::new(node_bin).arg("--version").output() {
+        Ok(output) if output.status.success() => {
+            Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        }
+        _ => Err(format!(
+            "node is unavailable (bin: {node_bin:?}) — the JS-opens-Rust cross-open leg \
+             is REQUIRED by the Gate 2 exit criteria and cannot pass without it. \
+             An unavailable oracle is never green."
+        )),
+    }
+}
+
+/// GATE 2 EXIT CORRECTION (P1): this leg used to print "NOT a green result"
+/// and RETURN OK when Node was missing — a false green on a mandatory
+/// cross-language leg. It now FAILS when Node is absent, and the failure
+/// path itself has a regression (`no_node_is_a_failed_gate_never_a_pass`,
+/// driven through the same code with an injected bogus binary).
 #[test]
-fn js_opens_and_verifies_a_rust_written_store() {
+fn js_opens_and_verifies_a_rust_written_store() -> Result<(), String> {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
 
-    let node_version = match Command::new("node").arg("--version").output() {
-        Ok(output) if output.status.success() => {
-            String::from_utf8_lossy(&output.stdout).trim().to_string()
-        }
-        _ => {
-            eprintln!(
-                "SKIPPED LOUDLY: node is unavailable — the JS-opens-Rust cross-open leg \
-                 (gen/open-rust-store.mjs) did NOT run; this is NOT a green result"
-            );
-            return;
-        }
-    };
-    eprintln!("cross-open: node {node_version}");
+    let version = node_version(&node_bin())?;
+    eprintln!("cross-open: node {version}");
 
     // ---- the Rust writer journey (seeded, deterministic, THREE lanes) -------
     let work = TempDir::new("ckpt-cross-open").expect("scratch dir");
@@ -76,8 +89,16 @@ fn js_opens_and_verifies_a_rust_written_store() {
         let full = project_root.join(path.replace('/', std::path::MAIN_SEPARATOR_STR));
         std::fs::create_dir_all(full.parent().expect("seed parent")).expect("seed mkdir");
         std::fs::write(&full, text).expect("seed write");
-        std::fs::set_permissions(&full, std::fs::Permissions::from_mode(*mode))
-            .expect("seed chmod");
+        // Mode bits are POSIX-only; the engine's read-only leg does not
+        // compare them where the OS cannot express them.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&full, std::fs::Permissions::from_mode(*mode))
+                .expect("seed chmod");
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
     }
     // STATE floors: real temp files of known sizes, observed by the default
     // stat cursor with NO transaction token.
@@ -369,4 +390,16 @@ fn js_opens_and_verifies_a_rust_written_store() {
          (config stamp + record {expected_record_id} + 5 blobs; files/env/state lanes read back, \
          ENV opened by the engine, state barrier/floors matched)"
     );
+    Ok(())
+}
+
+/// The no-Node regression: the EXACT failure path of a required leg, driven
+/// with an injected bogus binary. Before the Gate 2 exit correction this
+/// path printed "NOT a green result" and returned Ok — exit 0 on a mandatory
+/// leg with no oracle. It must be an Err.
+#[test]
+fn no_node_is_a_failed_gate_never_a_pass() {
+    let err = node_version("/nonexistent-node-binary-for-regression").unwrap_err();
+    assert!(err.contains("node is unavailable"), "{err}");
+    assert!(err.contains("never green"), "{err}");
 }

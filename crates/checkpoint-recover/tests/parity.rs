@@ -211,12 +211,11 @@ fn walk_tree(root: &Path, skip_checkpoints: bool) -> BTreeMap<String, TreeEntry>
                     },
                 );
             } else {
-                use std::os::unix::fs::PermissionsExt;
                 map.insert(
                     rel,
                     TreeEntry::File {
                         hash: sha256_hex(&std::fs::read(&full).unwrap()),
-                        mode: meta.permissions().mode() & 0o7777,
+                        mode: file_mode(&meta),
                     },
                 );
             }
@@ -227,6 +226,19 @@ fn walk_tree(root: &Path, skip_checkpoints: bool) -> BTreeMap<String, TreeEntry>
         recurse(root, "", skip_checkpoints, &mut map);
     }
     map
+}
+
+/// POSIX permission bits of a file (0 on platforms without chmod — the
+/// mode comparisons only run where both sides can express modes).
+#[cfg(unix)]
+fn file_mode(meta: &std::fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o7777
+}
+
+#[cfg(not(unix))]
+fn file_mode(_meta: &std::fs::Metadata) -> u32 {
+    0
 }
 
 /// Run JS then Rust against the same store with the same args (both
@@ -600,6 +612,8 @@ fn parity_corrupt_blob_counting() {
     assert_eq!(rust_tree.len(), 1);
 }
 
+// POSIX-only: symlink capture/reconstruction semantics (symlink(2)).
+#[cfg(unix)]
 #[test]
 fn parity_symlink_entries_reconstructed() {
     if !node_gate("symlinks") {
@@ -644,6 +658,8 @@ fn parity_symlink_entries_reconstructed() {
     assert!(String::from_utf8_lossy(&rust.stdout).contains("\"links\": 2"));
 }
 
+// POSIX-only: symlink capture and symlink(2) EEXIST counting semantics.
+#[cfg(unix)]
 #[test]
 fn parity_symlink_creation_failure_is_counted_identically() {
     if !node_gate("symlink-eexist") {
@@ -696,6 +712,8 @@ fn parity_symlink_creation_failure_is_counted_identically() {
     );
 }
 
+// POSIX-only: mode preservation is a chmod semantic with no Windows shape.
+#[cfg(unix)]
 #[test]
 fn parity_mode_preservation() {
     if !node_gate("modes") {

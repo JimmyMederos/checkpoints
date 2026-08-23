@@ -24,7 +24,7 @@
 //! contained and bounded. The script reads the store with plain joins under
 //! the operator-supplied `--store` and unbounded whole-file slurps (trust
 //! posture "the store is mine"). This port acquires the store ONCE through
-//! `checkpoint_fs::StdRootedDir::open` and carries that handle through
+//! `checkpoint_fs::PlatformRootedDir::open` and carries that handle through
 //! record discovery, record reads, manifest reads, and blob reads: every
 //! intermediate and terminal component is no-follow and type-checked (a
 //! symlink anywhere in `records/`, a shard, a record file, `objects/`, an

@@ -562,8 +562,7 @@ mod tests {
             std::env::temp_dir().join(format!("recover-test-nonempty-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("something"), b"x").unwrap();
-        let result =
-            ReconstructAuthority::<checkpoint_fs::backend::std_impl::StdDir>::acquire(&dir);
+        let result = ReconstructAuthority::<checkpoint_fs::PlatformDir>::acquire(&dir);
         std::fs::remove_dir_all(&dir).ok();
         let err = match result {
             Ok(_) => panic!("non-empty destination was accepted"),

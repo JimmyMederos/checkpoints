@@ -274,3 +274,10 @@ pub mod cap_impl;
 #[cfg(windows)]
 #[path = "windows_impl.rs"]
 pub mod windows_impl;
+
+/// The platform-availability fallback (Gate 2 exit compile subgate):
+/// compiles everywhere else (macOS today) and refuses every operation at
+/// runtime — a certified backend is Gate-6 evidence, never an assumption.
+#[cfg(not(any(target_os = "linux", windows)))]
+#[path = "unavailable_impl.rs"]
+pub mod unavailable_impl;
