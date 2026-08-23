@@ -150,6 +150,27 @@ use std::sync::Arc;
 use checkpoint_format::error::integrity_error;
 use checkpoint_format::layout::{layout, StorePaths};
 use checkpoint_format::{sha256_hex, CheckpointError, ContentHash, JsonObject, JsonValue};
+/// REVISION 4 test hook: forces the `file_identity`-unavailable platform
+/// shape (Windows) on any platform, so the final-witness CONTENT leg can be
+/// proven to fail closed without inode support. TEST-ONLY KNOB: no
+/// production caller sets it; the single Relaxed load per dedup witness is
+/// the entire cost.
+#[doc(hidden)]
+pub static SIMULATE_IDENTITY_UNAVAILABLE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// `file_identity` with the revision-4 test hook applied. The production
+/// path is untouched (the hook is compiled out of non-test builds).
+fn dedup_file_identity(
+    file: &std::fs::File,
+) -> std::io::Result<Option<checkpoint_fs::HandleIdentity>> {
+    #[cfg(test)]
+    if SIMULATE_IDENTITY_UNAVAILABLE.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(None);
+    }
+    file_identity(file)
+}
+
 use checkpoint_fs::{
     backend::file_identity, ByteBudget, ContentExpectation, EntryKind, PublishOptions, RootedDir,
     StdRootedDir,
@@ -370,7 +391,7 @@ impl Publisher {
         if !stat.is_file() || stat.len() != expected_len {
             return Err(self.corrupt_object_error(hash, "size-mismatch"));
         }
-        let hashed_identity = file_identity(&held)
+        let hashed_identity = dedup_file_identity(&held)
             .map_err(|e| checkpoint_fs::error::io(e, "witness dedup identity", &rel))?;
 
         // Injection seam #1: the occupant is opened, witnessed, sized — an
@@ -414,12 +435,29 @@ impl Publisher {
         };
         if let (Some(witnessed), Some(now)) = (
             hashed_identity,
-            file_identity(&fresh)
+            dedup_file_identity(&fresh)
                 .map_err(|e| checkpoint_fs::error::io(e, "witness dedup address", &rel))?,
         ) {
             if witnessed != now {
                 return Err(self.address_unverified_error(hash, "identity"));
             }
+        }
+
+        // Leg 4 — CONTENT OF THE FRESH WITNESS (REVISION 4): the identity
+        // comparison alone cannot certify bytes. A same-inode same-length
+        // rewrite after step 4 changes content WITHOUT changing identity,
+        // and on platforms where `file_identity` answers None even a
+        // wholesale final-name replacement passes the identity leg. So the
+        // freshly reopened handle is hashed AGAIN under the same exact-length
+        // role budget and must equal the expected content address — on EVERY
+        // platform, unconditionally. The identity comparison above remains
+        // as an additional guard where available.
+        let mut fresh = fresh;
+        let witness_digest = Self::stream_hash_held(&mut fresh, budget, &rel)?;
+        if witness_digest != hash.as_str() {
+            // The occupant at the address does not hash to its address:
+            // the reader's own verdict shape, not a promote-shaped refusal.
+            return Err(self.corrupt_object_error(hash, &witness_digest));
         }
         drop(fresh);
         drop(held);

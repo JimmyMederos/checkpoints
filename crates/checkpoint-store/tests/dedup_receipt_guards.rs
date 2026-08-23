@@ -368,3 +368,133 @@ fn wrong_bytes_occupant_keeps_the_hash_detail_shape() {
     );
     assert_eq!(err.detail.get("quarantined"), Some(&JsonValue::Null));
 }
+
+// ---------------------------------------------------------------------------
+// REVISION 4 — the freshly witnessed ADDRESS is content-verified.
+// ---------------------------------------------------------------------------
+
+use checkpoint_store::publish::SIMULATE_IDENTITY_UNAVAILABLE;
+
+use std::sync::Mutex;
+
+/// Serializes the flag-based tests: SIMULATE_IDENTITY_UNAVAILABLE is a
+/// process-global and the suite runs its tests in parallel by default.
+static IDENTITY_FLAG_LOCK: Mutex<()> = Mutex::new(());
+
+/// Adversary that rewrites the occupant IN PLACE (same inode, same length,
+/// different bytes) through a separately opened fd AFTER the held-handle
+/// hash completed. No collision is involved: the first hash legitimately
+/// matched the OLD bytes; only the fresh-witness CONTENT leg can catch it.
+struct RewriteInPlace {
+    path: std::path::PathBuf,
+    replacement: &'static [u8],
+}
+
+impl DedupProbe for RewriteInPlace {
+    fn on_content_verified(&self, _hash: &str) {
+        use std::io::{Seek, Write};
+        let mut fd = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&self.path)
+            .unwrap();
+        fd.seek(std::io::SeekFrom::Start(0)).unwrap();
+        fd.write_all(self.replacement).unwrap();
+        assert_eq!(fd.metadata().unwrap().len(), self.replacement.len() as u64);
+    }
+}
+
+/// Same-inode, same-length rewrite after the first hash: the identity legs
+/// see an unchanged inode, the root binding matches, and WITHOUT the
+/// revision-4 fresh-content hash the receipt would certify rewritten bytes
+/// for which "no collision" was required by nobody. The fresh witness must
+/// re-hash and refuse `cas/corrupt-object` naming what the occupant NOW
+/// hashes to.
+#[test]
+fn same_inode_rewrite_after_first_hash_is_caught_by_the_fresh_content_hash() {
+    let st = SwappableStore::new("rev4-inplace");
+    let pubr = st.publisher();
+    let bytes = b"rev4-original-payload";
+    assert!(!pubr.publish_bytes("blob", bytes).unwrap().deduped);
+    assert_eq!(bytes.len(), b"rev4-EVIL-----payload".len());
+
+    let adversary = Arc::new(RewriteInPlace {
+        path: st.object_address(bytes),
+        replacement: b"rev4-EVIL-----payload",
+    });
+    let probed = st.publisher_with(adversary);
+    let err = probed.publish_bytes("blob", bytes).unwrap_err();
+    assert_eq!(err.code, "cas/corrupt-object", "{err}");
+    assert_eq!(
+        err.detail.get("actual").and_then(|v| v.as_str()),
+        Some(sha256_hex(b"rev4-EVIL-----payload").as_str()),
+        "detail: {:?}",
+        err.detail
+    );
+}
+
+/// Final-name replaced with a DIFFERENT same-length wrong-content file at
+/// the seam: refused. On Unix this also exercises the identity leg; the
+/// assertion pins the refusal itself (either guard may fire first), while
+/// the dedicated unavailable-identity test below proves the CONTENT leg
+/// alone suffices.
+#[test]
+fn final_name_replaced_with_same_length_wrong_content_refuses() {
+    struct ReplaceName(std::path::PathBuf, Vec<u8>);
+    impl DedupProbe for ReplaceName {
+        fn on_content_verified(&self, _hash: &str) {
+            std::fs::write(&self.0, &self.1).unwrap();
+        }
+    }
+
+    let st = SwappableStore::new("rev4-swap-name");
+    let pubr = st.publisher();
+    let bytes = b"rev4-swap-name-payload";
+    assert!(!pubr.publish_bytes("blob", bytes).unwrap().deduped);
+
+    let evil = b"rev4-SWAP-NAME-EVIL!!!";
+    assert_eq!(bytes.len(), evil.len());
+    let adversary = Arc::new(ReplaceName(st.object_address(bytes), evil.to_vec()));
+    let probed = st.publisher_with(adversary);
+    let err = probed.publish_bytes("blob", bytes).unwrap_err();
+    assert!(
+        err.code == "cas/address-unverified" || err.code == "cas/corrupt-object",
+        "{err}"
+    );
+}
+
+/// With file identity UNAVAILABLE (the Windows shape, simulated), a
+/// wholesale final-name replacement after the first hash must STILL fail:
+/// the freshly reopened address is hashed again and the wrong content
+/// refuses via `cas/corrupt-object`. Content alone fails closed.
+#[test]
+fn identity_unavailable_final_name_replacement_still_fails_closed_on_content() {
+    let _guard = IDENTITY_FLAG_LOCK.lock().unwrap();
+    struct ReplaceNameFlagged(std::path::PathBuf, Vec<u8>);
+    impl DedupProbe for ReplaceNameFlagged {
+        fn on_content_verified(&self, _hash: &str) {
+            SIMULATE_IDENTITY_UNAVAILABLE.store(true, Ordering::Relaxed);
+            std::fs::write(&self.0, &self.1).unwrap();
+        }
+    }
+
+    let st = SwappableStore::new("rev4-no-identity");
+    let pubr = st.publisher();
+    let bytes = b"rev4-noid-payload-----";
+    assert!(!pubr.publish_bytes("blob", bytes).unwrap().deduped);
+
+    let evil = b"rev4-NOID-EVIL--------";
+    assert_eq!(bytes.len(), evil.len());
+    let adversary = Arc::new(ReplaceNameFlagged(st.object_address(bytes), evil.to_vec()));
+    let probed = st.publisher_with(adversary);
+    let err = probed.publish_bytes("blob", bytes).unwrap_err();
+    // Identity legs were skipped (simulated None): ONLY the fresh-content
+    // hash can refuse here.
+    assert_eq!(err.code, "cas/corrupt-object", "{err}");
+    assert_eq!(
+        err.detail.get("actual").and_then(|v| v.as_str()),
+        Some(sha256_hex(evil).as_str()),
+        "detail: {:?}",
+        err.detail
+    );
+    SIMULATE_IDENTITY_UNAVAILABLE.store(false, Ordering::Relaxed);
+}
