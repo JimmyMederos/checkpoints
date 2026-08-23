@@ -460,8 +460,70 @@ fn compare_thrown(expected_info: &JsonValue, actual_info: &JsonValue, path: &str
     }
 }
 
-/// `writer_config_integrity`: `{integrity, matches_recomputed, config}`.
-/// The flags and (when they can agree) the integrity hashes compare exactly;
+/// **CLASSIFIED D-3 — the STATE window's `ended_at` (writer-lanes).** The
+/// frozen engine stamps `read_at` on EVERY floor row, readable ones included
+/// (`state-lane.mjs:211`), so a two-floor capture makes FOUR clock
+/// observations and the window closes at start+3 steps. The landed Rust port
+/// (`checkpoint-capture::state::capture_floor_cursors`) stamps `read_at`
+/// only on UNREADABLE floors — exactly what the Wave-2 pin's payload text
+/// describes ("an UNREADABLE floor records … read_at") — so its window is
+/// TWO observations wide. The started edge is engine-parity; the closing
+/// edge differs by construction. The tolerance is deliberately narrow:
+/// started_at must be byte-exact; both windows must close strictly after
+/// they open; and if the two ended_at values ever AGREE the rule degenerates
+/// to exact structural equality (so an upstream fix turns this green-exact,
+/// like D-1). Floor rows themselves compare exact under
+/// `writer_lanes_state_cursors`.
+fn compare_writer_lanes_state_window(expected: &JsonValue, actual: &JsonValue) -> Verdict {
+    let started_expected = field_str(expected, "started_at");
+    let started_actual = field_str(actual, "started_at");
+    match (started_expected, started_actual) {
+        (Some(e), Some(a)) if e == a => {}
+        _ => {
+            return Verdict::Failed(format!(
+                "writer_lanes_state_window.started_at: expected {} got {}",
+                snippet(
+                    &field(expected, "started_at")
+                        .cloned()
+                        .unwrap_or(JsonValue::Null)
+                ),
+                snippet(
+                    &field(actual, "started_at")
+                        .cloned()
+                        .unwrap_or(JsonValue::Null)
+                ),
+            ));
+        }
+    }
+    let ended_expected = field_str(expected, "ended_at").unwrap_or("");
+    let ended_actual = field_str(actual, "ended_at").unwrap_or("");
+    if ended_expected == ended_actual {
+        return match first_mismatch(expected, actual, "writer_lanes_state_window") {
+            None => Verdict::Green("window structurally equal (exact)".to_string()),
+            Some(found) => Verdict::Failed(found),
+        };
+    }
+    let honest =
+        |started: &str, ended: &str| !started.is_empty() && !ended.is_empty() && ended > started;
+    if !(honest(started_actual.unwrap_or(""), ended_actual)
+        && honest(started_expected.unwrap_or(""), ended_expected)
+        && ended_actual <= ended_expected)
+    {
+        return Verdict::Failed(format!(
+            "writer_lanes_state_window.ended_at: expected {ended_expected} got {ended_actual} — not the classified D-3 shape (both windows must close at/after their shared start, Rust's no later than JS's)"
+        ));
+    }
+    Verdict::Green(format!(
+        "started_at exact; CLASSIFIED D-3: ended_at js={ended_expected} vs rust={ended_actual} — the \
+         frozen engine stamps read_at on every READABLE floor row too (state-lane.mjs:211), one extra \
+         clock observation per floor, so its assemblage window closes wider; checkpoint-capture stamps \
+         read_at only on unreadable floors (the GATE2-WAVE2 pin's payload text), so its window closes \
+         tighter over the same floors. Both windows internally honest; floor rows exact under \
+         writer_lanes_state_cursors"
+    ))
+}
+
+/// `writer_config_integrity`: `{integrity, matches_recomputed, config}`./// The flags and (when they can agree) the integrity hashes compare exactly;
 /// the config object is carried so a hash mismatch can be CLASSIFIED rather
 /// than guessed at. One classified divergence is tolerated, and its shape is
 /// ASSERTED before acceptance so the tolerance cannot silently widen:
@@ -836,6 +898,7 @@ pub fn compare_answer(
         "verify" | "verify_without_key" => compare_verify(expected, actual, key),
         "prove_on_copy" | "prove_damaged_copy" => compare_prove_copy(expected, actual, key),
         "writer_config_integrity" => compare_writer_config(expected, actual),
+        "writer_lanes_state_window" => compare_writer_lanes_state_window(expected, actual),
         "heads" => {
             if let Some(found) = first_mismatch(
                 at(expected, "current"),

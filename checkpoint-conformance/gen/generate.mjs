@@ -104,6 +104,7 @@ const {
   captureFiles,
   captureEnv,
   captureFloorCursors,
+  openValue,
   processEnvProvider,
   staticProvider,
   staticKeyProvider,
@@ -152,6 +153,19 @@ const FILES_ROOT_ID = "conformance-files-root/writer-basics";
 const WRITER_SEEDS = [
   { path: "bin/run.sh", text: "#!/bin/sh\necho writer-basics\n", mode: 0o755 },
   { path: "hello.txt", text: "hello, writer journey\n", mode: 0o644 },
+];
+
+// The writer-lanes pins (the JS side of the Gate-2 Wave-2 multi-lane journey).
+// "writer-lanes-16x" is exactly 16 UTF-8 bytes; the salt is PINNED here per
+// the determinism law, never drawn from the PRNG, so store.json replicates
+// byte-exactly regardless of draw order.
+const KDF_SALT_LANES_B64 = Buffer.from("writer-lanes-16x", "utf8").toString("base64");
+const FILES_ROOT_ID_LANES = "conformance-files-root/writer-lanes";
+const ENV_CAPTURE_ID_LANES = "conformance-capture-writer-lanes-1";
+const WRITER_LANES_SEEDS = [
+  { path: "etc/app.conf", text: "mode fact: 0o600\n", mode: 0o600 },
+  { path: "notes.txt", text: "writer-lanes notes\n", mode: 0o644 },
+  { path: "run.sh", text: "#!/bin/sh\necho writer-lanes\n", mode: 0o755 },
 ];
 
 function standardRegistry() {
@@ -854,6 +868,210 @@ const FIXTURES = [
   },
 
   {
+    name: "writer-lanes",
+    answerNow: DEFAULT_ANSWER_NOW,
+    constants: {
+      files_root_id: FILES_ROOT_ID_LANES,
+      env_capture_id: ENV_CAPTURE_ID_LANES,
+      kdf_salt_b64: KDF_SALT_LANES_B64,
+      state_floors: ["/floors/writer-lanes-alpha.log", "/floors/writer-lanes-beta.log"],
+    },
+    notes:
+      "Gate 2 Wave 2 MULTI-LANE writer journey, minted WITHOUT head movement or journal using ONLY " +
+      "the frozen engine's low-level exports, exactly like writer-basics: BlobStore.putBytes for three " +
+      "seeded content blobs (etc/app.conf carries the mode fact 0o600), writeManifest for a hand-built " +
+      "files payload (captured_at pinned at EPOCH+1000), an ENV payload from captureEnv over two fixed " +
+      "providers sealed with the pinned conformance key (captured_at EPOCH+2000, fixed capture id), a " +
+      "STATE payload from captureFloorCursors over two floors at PINNED literal paths with an injected " +
+      "byte-offset cursor and NO transaction token — barrier is therefore the honest `assemblage` with " +
+      "window EPOCH+3000..EPOCH+4000 from the stepping ISO clock — and one record over empty parents " +
+      "at ts EPOCH+5000. store.json replicates writeConfig byte-exactly with the KDF salt pinned via " +
+      "KDF salt pinned via constants.kdf_salt_b64. DETERMINISM DISCIPLINE (approach (b), documented): " +
+      "envelope salts/nonces are entropy — deterministic HERE only because the generator's PRNG pins " +
+      "crypto.randomBytes, so the Rust side can never re-seal to the same bytes. The corpus therefore " +
+      "splits its answers. IDENTITY keys (record id/integrity/serial, per-lane manifest hashes) pin the " +
+      "JS-minted bytes; the Rust arm republishes THE COMMITTED lane payloads through checkpoint-store's " +
+      "save_prefix into a fresh disposable store — the ONE documented entropy carve-out (env envelopes " +
+      "ride over verbatim) — and asserts the minted record is byte-identical, proving record-minting " +
+      "parity given identical manifests. RECONSTRUCTION keys are reproducible WITHOUT any carve-out: the " +
+      "Rust arm genuinely recaptures all three lanes via save_journey over the same logical inputs " +
+      "(seeded tree in a temp root; env entries injected as process-provider entries read from the live " +
+      "environment, set then restored; floors as temp files of known sizes) and asserts: the FILES lane " +
+      "manifest hash EXACTLY (the fully-deterministic single-lane assertion — no envelope, no absolute " +
+      "path enters it), each envelope OPENED back to plaintext via integrity open_value (compared by " +
+      "sha256 of the plaintext, never by ciphertext bytes), and the state barrier/window/cursors " +
+      "exactly — EXCEPT the window's closing edge, the one CLASSIFIED divergence D-3 (compare.rs): " +
+      "the frozen engine stamps read_at on readable floor rows too (state-lane.mjs:211), so its " +
+      "assemblage window closes wider than checkpoint-capture's two-observation window over the " +
+      "same floors; the started edge and every floor row are exact.",
+    async mint({ fixtureRoot, ctx }) {
+      const clock = makeClock();
+      const registry = standardRegistry();
+      const paths = layout(fixtureRoot);
+      for (const dir of [paths.objectsDir, paths.recordsDir, paths.headsDir, paths.tmpDir]) {
+        await fs.mkdir(dir, { recursive: true });
+      }
+
+      // init-equivalent: the exact fresh-config writeConfig performs (see
+      // writer-basics; the salt is pinned, not drawn).
+      let config = {
+        schema_version: STORE_SCHEMA_VERSION,
+        record_schema_version: SCHEMA_VERSION,
+        project_id: PROJECT_ID,
+        root_id: ROOT_ID,
+        created_at: clock.now().toISOString(),
+        settings: { env_key_kdf: { algorithm: "scrypt", salt: KDF_SALT_LANES_B64, ...DEFAULT_SCRYPT } },
+        lanes: registry.snapshot(),
+      };
+      const stamped = omit(config, ["integrity"]);
+      stamped.integrity = hashCanonical(stamped);
+      await durableWrite(paths.storeFile, canonicalBytes(stamped), { tmpDir: paths.tmpDir });
+
+      const blobs = new BlobStore({ objectsDir: paths.objectsDir, tmpDir: paths.tmpDir, quarantineDir: paths.quarantineDir });
+
+      // FILES at t1: hand-built from the seeded bytes, the same shape
+      // captureFiles mints for a whole-root capture.
+      clock.set(EPOCH_MS + 1000);
+      const seeds = [...WRITER_LANES_SEEDS].sort((a, b) => a.path.localeCompare(b.path));
+      const entries = [];
+      for (const seed of seeds) {
+        const bytes = Buffer.from(seed.text, "utf8");
+        const stored = await blobs.putBytes(bytes);
+        entries.push({ path: seed.path, kind: "file", size: bytes.length, hash: stored.hash, mode: seed.mode });
+      }
+      const filesPayload = {
+        root_id: FILES_ROOT_ID_LANES,
+        captured_at: clock.now().toISOString(),
+        ignore: { source: null, patterns: [] },
+        entries,
+        skipped: [],
+      };
+      const filesEntry = (await writeManifest(blobs, registry, "files", filesPayload)).entry;
+
+      // ENV at t2: two fixed providers, sealed with the pinned conformance key.
+      clock.set(EPOCH_MS + 2000);
+      const envPayload = await captureEnv({
+        providers: [
+          processEnvProvider({ env: { CONFORMANCE_APP_HOME: "/opt/conformance", CONFORMANCE_TOKEN: "s3cr3t-token-value" } }),
+          staticProvider({ name: "shell-adapter", scope: "shell", entries: { CONFORMANCE_SHELL_FLAG: "on" }, canWrite: true }),
+        ],
+        keyProvider: KEY_PROVIDER,
+        keyId: KEY_ID,
+        keyVersion: KEY_VERSION,
+        captureId: ENV_CAPTURE_ID_LANES,
+        now: clock.now,
+      });
+      const envEntry = (await writeManifest(blobs, registry, "env", envPayload)).entry;
+
+      // STATE t3..t4: NO transaction token -> assemblage with a real window.
+      // The floor PATHS are pinned literals (never temp-dir paths): absolute
+      // scratch paths would leak the generating machine into the STORE BYTES,
+      // which no normalization ever touches ($WORK normalizes DOCS only) —
+      // the corpus determinism law forbids that (this exact defect was caught
+      // by --selfcheck during review). Cursor VALUES stay cross-language
+      // honest: the Rust reconstruction observes REAL temp floor files of the
+      // same sizes through the default stat cursor, so 4096/8192 parity is
+      // earned, not assumed.
+      clock.set(EPOCH_MS + 3000);
+      const statePayload = await captureFloorCursors({
+        floors: [
+          { name: "alpha", path: "/floors/writer-lanes-alpha.log" },
+          { name: "beta", path: "/floors/writer-lanes-beta.log" },
+        ],
+        storeRoot: fixtureRoot,
+        readCursor: async (floor) => ({ kind: "byte-offset", value: floor.name === "alpha" ? 4096 : 8192 }),
+        now: steppingIso(clock),
+      });
+      const stateEntry = (await writeManifest(blobs, registry, "state", statePayload)).entry;
+
+      // The record at t5 over empty parents — the save prefix's end state.
+      clock.set(EPOCH_MS + 5000);
+      const records = new RecordStore({ recordsDir: paths.recordsDir, tmpDir: paths.tmpDir });
+      await records.mint({
+        projectId: PROJECT_ID,
+        rootId: ROOT_ID,
+        producer: PRODUCER,
+        ts: clock.now().toISOString(),
+        parents: [],
+        lanes: { files: filesEntry, env: envEntry, state: stateEntry },
+      });
+    },
+    async answer(ctx, name, answerNowMs) {
+      const store = await openAnswer(path.join(ctx.fixturesDir, name), answerNowMs);
+      const ids = await store.records.listIds();
+      if (ids.length !== 1) throw new Error(`writer-lanes: expected exactly one record, found ${ids.length}`);
+      const record = await store.records.read(ids[0]);
+
+      const answers = {};
+      // ---- identity keys (the JS-minted bytes) ----
+      answers.writer_lanes_record_id = record.id;
+      answers.writer_lanes_record_integrity = record.integrity;
+      answers.writer_lanes_serial = record.short_serial;
+      answers.writer_lanes_lane_entries = Object.fromEntries(
+        ["env", "files", "state"].map((lane) => [
+          lane,
+          { codec_version: record.lanes[lane].codec_version, manifest_hash: record.lanes[lane].manifest_hash },
+        ]),
+      );
+
+      // ---- reconstruction keys (reproducible without the entropy carve-out) ----
+      const filesPayload = await store.readLane(record.id, "files");
+      answers.writer_lanes_files_entry_count = filesPayload.entries.length;
+      const modeRow = filesPayload.entries.find((row) => row.path === "etc/app.conf");
+      if (!modeRow) throw new Error("writer-lanes: etc/app.conf missing from the committed files payload");
+      answers.writer_lanes_files_entry = {
+        manifest_hash: record.lanes.files.manifest_hash,
+        codec_version: record.lanes.files.codec_version,
+        mode_fact: modeRow.mode,
+        paths: filesPayload.entries.map((row) => row.path),
+      };
+
+      const envPayload = await store.readLane(record.id, "env");
+      answers.writer_lanes_env_shape = {
+        captured_at: envPayload.captured_at,
+        capture_id: envPayload.capture_id,
+        providers: envPayload.providers.map((provider) => ({
+          available: provider.available,
+          note: provider.note ?? null,
+          provider: provider.provider,
+          scope: provider.scope,
+          writable: provider.writable,
+        })),
+        shell_entries: envPayload.providers.find((provider) => provider.provider === "shell-adapter").entries.length,
+      };
+      // Open EVERY sealed entry back to plaintext with the engine's own
+      // openValue and pin the sha256 of the plaintext — never the envelope
+      // bytes, which carry per-entry entropy.
+      const openedRows = [];
+      for (const provider of envPayload.providers) {
+        for (const sealed of provider.entries) {
+          const value = await openValue({
+            keyProvider: KEY_PROVIDER,
+            envelope: sealed.envelope,
+            name: sealed.name,
+            scope: provider.scope,
+            captureId: envPayload.capture_id,
+          });
+          const bytes = Buffer.from(value, "utf8");
+          openedRows.push({ name: sealed.name, scope: provider.scope, size: bytes.length, value_sha256: sha256Hex(bytes) });
+        }
+      }
+      openedRows.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      answers.writer_lanes_env_open_roundtrip = openedRows;
+
+      const statePayload = await store.readLane(record.id, "state");
+      answers.writer_lanes_state_barrier = statePayload.barrier;
+      answers.writer_lanes_state_window = statePayload.window;
+      answers.writer_lanes_state_cursors = statePayload.floors.map((floor) => ({
+        cursor: { kind: floor.cursor.kind, value: floor.cursor.value },
+        name: floor.name,
+        state: floor.state,
+      }));
+      return answers;
+    },
+  },
+
+  {
     name: "history-window",
     answerNow: "2026-08-01T00:00:00.000Z",
     constants: { history_hide_window_ms: HISTORY_HIDE_WINDOW_MS, journal_horizon_ms: JOURNAL_HORIZON_MS },
@@ -1104,6 +1322,7 @@ async function writeProvenance(outRoot, results) {
   lines.push("- **Paths**: captured work roots are scratch dirs under `.work/`; only relative paths enter manifests. Captured answers embed absolute paths (store root, prove target); those are normalized to `$STORE`/`$WORK`/`$TMPDIR` tokens before canonicalization, so expected files are byte-identical regardless of where the corpus is generated.");
   lines.push("- **Modes**: every work-root file is chmodded before capture (0o644; 0o755 where a fixture exercises executables). Fixture store files are mode-normalized (files 0o644, dirs 0o755) after answer capture, so the generating machine's umask cannot leak into the tree.");
   lines.push("- **Expected bytes**: expected files are written with the engine's own `canonicalize` plus one trailing newline. `fixture_tree_sha256` in each expected file is a sha256 over the sorted `relpath hash` lines of the fixture tree (bytes only, no modes/mtimes), taken after minting and asserted unchanged across answer capture.");
+  lines.push("- **Envelope-RNG carve-out (writer-lanes)**: envelope salts/nonces ARE entropy; they are deterministic here only because the PRNG pins `crypto.randomBytes` at generation time, so a Rust re-seal can never reproduce them. The writer-lanes fixture therefore splits its answers: identity keys (record id/integrity/serial, per-lane manifest hashes) pin the JS-minted bytes and the Rust arm republishes THE COMMITTED lane payloads through checkpoint-store's save prefix (the documented carve-out — env envelopes ride over verbatim), while reconstruction keys (files manifest hash — the fully-deterministic single-lane assertion, env open-roundtrip by plaintext sha256, state barrier/window/cursors) are reproduced from genuinely recaptured inputs with no carve-out. See the fixture's notes block.");
   lines.push("");
   lines.push("## Answer conventions");
   lines.push("");

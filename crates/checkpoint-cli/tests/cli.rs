@@ -325,7 +325,7 @@ fn json_answers_match_the_corpus() {
         })
         .collect();
     fixtures.sort();
-    assert_eq!(fixtures.len(), 16, "the corpus pins sixteen fixtures");
+    assert_eq!(fixtures.len(), 17, "the corpus pins seventeen fixtures");
 
     for fixture in &fixtures {
         let doc = expected_doc(&corpus, fixture);
@@ -712,7 +712,7 @@ fn prove_json_answers_match_the_corpus() {
         })
         .collect();
     fixtures.sort();
-    assert_eq!(fixtures.len(), 16, "the corpus pins sixteen fixtures");
+    assert_eq!(fixtures.len(), 17, "the corpus pins seventeen fixtures");
 
     let mut proved = 0;
     let mut refused = 0;

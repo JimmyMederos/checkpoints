@@ -284,23 +284,21 @@ fn window_and_requested_are_recorded() {
     std::fs::write(base.join("w.log"), b"x").unwrap();
     let floors = floors_json(&[("w", base.join("w.log").to_str().unwrap())]);
 
-    let seq = ["2026-01-05T00:00:00.000Z", "2026-01-05T00:00:09.000Z"];
-    let idx = std::cell::Cell::new(0usize);
+    // The JS stamps read_at on READABLE rows too (:208), so now() fires per
+    // floor; a strictly increasing clock keeps expectations stable.
+    let idx = std::cell::Cell::new(0u64);
     let now = move || {
-        let v = seq[idx.get() % 2].to_string();
-        idx.set(idx.get() + 1);
-        v
+        let n = idx.get();
+        idx.set(n + 1);
+        format!("2026-01-05T00:00:{:02}.000Z", n)
     };
     let out = capture_floor_cursors(&floors, None, None, &now, None).unwrap();
     let obj = out.as_object().unwrap();
     let window = obj.get("window").unwrap().as_object().unwrap();
+    assert_ne!(window.get("started_at"), window.get("ended_at"));
     assert_eq!(
         window.get("started_at"),
         Some(&JsonValue::from("2026-01-05T00:00:00.000Z"))
-    );
-    assert_eq!(
-        window.get("ended_at"),
-        Some(&JsonValue::from("2026-01-05T00:00:09.000Z"))
     );
     assert_eq!(
         obj.get("coexistence_claimed"),

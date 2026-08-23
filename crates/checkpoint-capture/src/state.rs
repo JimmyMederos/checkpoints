@@ -264,18 +264,24 @@ pub fn capture_floor_cursors(
             }
         };
         let row = match reader(floor) {
-            Ok((kind, value)) => JsonValue::Object(JsonObject::from([
-                ("name", JsonValue::from(floor.name.as_str())),
-                ("path", path_field(floor)),
-                ("state", JsonValue::from(FLOOR_READ)),
-                (
-                    "cursor",
-                    JsonValue::Object(JsonObject::from([
-                        ("kind", JsonValue::from(kind.as_str())),
-                        ("value", JsonValue::from(value as i64)),
-                    ])),
-                ),
-            ])),
+            Ok((kind, value)) => {
+                // JS parity (:208): READABLE rows carry `read_at` too — the
+                // D-3 conformance divergence proved this port omitted it.
+                let read_at = now();
+                JsonValue::Object(JsonObject::from([
+                    ("name", JsonValue::from(floor.name.as_str())),
+                    ("path", path_field(floor)),
+                    ("state", JsonValue::from(FLOOR_READ)),
+                    (
+                        "cursor",
+                        JsonValue::Object(JsonObject::from([
+                            ("kind", JsonValue::from(kind.as_str())),
+                            ("value", JsonValue::from(value as i64)),
+                        ])),
+                    ),
+                    ("read_at", JsonValue::from(read_at)),
+                ]))
+            }
             Err(error) => {
                 // HANDLER (fails-safe-by-design, :209–228): one unreadable
                 // floor must not abort the capture, but ABSENT AND UNREADABLE

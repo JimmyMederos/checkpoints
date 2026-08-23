@@ -3,22 +3,31 @@
 //! certification_leg patterns).
 //!
 //! A disposable store is written ENTIRELY by the Rust `checkpoint-store`
-//! crate — `init_store`, `publish_bytes`, then `save_prefix` (manifests →
-//! record, the Gate-2 prefix) over seeded inputs — after which the FROZEN
-//! JavaScript engine is driven through `gen/open-rust-store.mjs` to open and
-//! verify it read-only. The leg asserts `opened:true`, verdict `intact`,
-//! verified config stamp, and that the single record's id/integrity match
-//! exactly what `checkpoint-store` reported from its own receipts.
+//! crate — `init_store`, then a FULL three-lane `save_journey` (FILES capture
+//! + sealed ENV + report-only STATE → manifests → record, the Gate-2 prefix)
+//! over seeded inputs — after which the FROZEN JavaScript engine is driven
+//! through `gen/open-rust-store.mjs` to open and verify it read-only. The leg
+//! asserts `opened:true`, verdict `intact`, verified config stamp, record
+//! id/integrity matching the receipts, all THREE lane manifests present at
+//! their CAS addresses with the registered codec_versions, every sealed ENV
+//! envelope opened BY THE ENGINE to the exact seeded plaintext (compared by
+//! sha256), and the STATE barrier/floors as the engine reads them back.
 //!
 //! Runs in normal `cargo test`; if node itself is unavailable the leg skips
 //! LOUDLY on stderr (an unavailable oracle must never look green silently).
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
+use checkpoint_capture::payload::CaptureRequest;
 use checkpoint_conformance::tempdir::TempDir;
 use checkpoint_format::value::{JsonObject, JsonValue};
-use checkpoint_store::{init_store, save_prefix, SaveArgs};
+use checkpoint_store::init_store;
+use checkpoint_store::lane_env::{EnvProviderSpec, RawEnvEntry};
+use checkpoint_store::save::{
+    save_journey, EnvJourneySpec, FilesJourneySpec, SaveJourney, StateJourneySpec,
+};
 
 fn field<'a>(value: &'a JsonValue, key: &str) -> Option<&'a JsonValue> {
     value.as_object().and_then(|object| object.get(key))
@@ -46,70 +55,116 @@ fn js_opens_and_verifies_a_rust_written_store() {
     };
     eprintln!("cross-open: node {node_version}");
 
-    // ---- the Rust writer journey (seeded, deterministic) --------------------
+    // ---- the Rust writer journey (seeded, deterministic, THREE lanes) -------
     let work = TempDir::new("ckpt-cross-open").expect("scratch dir");
     let store_root = work.path().join("store");
+    let project_root = work.path().join("project");
+    let floors_dir = work.path().join("floors");
     let project_id = "conformance/project";
     let root_id = "conformance/root";
     const EPOCH_MS: u64 = 1_767_571_200_000; // 2026-01-05T00:00:00.000Z
 
     let initialized = init_store(&store_root, project_id, root_id, || EPOCH_MS).expect("init");
-    let publisher = initialized.store.publisher();
 
     // Seeded content blobs (the same journey the writer-basics arms drive).
     const SEEDS: [(&str, &str, u32); 2] = [
         ("bin/run.sh", "#!/bin/sh\necho writer-basics\n", 0o755),
         ("hello.txt", "hello, writer journey\n", 0o644),
     ];
-    let mut rows: Vec<(&str, String, i64, i64)> = Vec::new();
     for (path, text, mode) in SEEDS.iter() {
-        let receipt = publisher
-            .publish_bytes("blob", text.as_bytes())
-            .expect("publish blob");
-        rows.push((
-            path,
-            receipt.hash.as_str().to_string(),
-            receipt.size as i64,
-            *mode as i64,
-        ));
+        let full = project_root.join(path.replace('/', std::path::MAIN_SEPARATOR_STR));
+        std::fs::create_dir_all(full.parent().expect("seed parent")).expect("seed mkdir");
+        std::fs::write(&full, text).expect("seed write");
+        std::fs::set_permissions(&full, std::fs::Permissions::from_mode(*mode))
+            .expect("seed chmod");
     }
-    let entries: Vec<JsonValue> = rows
-        .iter()
-        .map(|(path, hash, size, mode)| {
-            JsonValue::Object(JsonObject::from([
-                ("path", JsonValue::from(*path)),
-                ("kind", JsonValue::from("file")),
-                ("size", JsonValue::Int(*size)),
-                ("hash", JsonValue::from(hash.as_str())),
-                ("mode", JsonValue::Int(*mode)),
-            ]))
-        })
-        .collect();
-    let captured_at = checkpoint_store::iso_ms_utc(EPOCH_MS as i64);
-    let payload = JsonObject::from([
-        (
-            "root_id",
-            JsonValue::from("conformance-files-root/writer-basics"),
-        ),
-        ("captured_at", JsonValue::from(captured_at.as_str())),
-        (
-            "ignore",
-            JsonValue::Object(JsonObject::from([
-                ("source", JsonValue::Null),
-                ("patterns", JsonValue::Array(Vec::new())),
-            ])),
-        ),
-        ("entries", JsonValue::Array(entries)),
-        ("skipped", JsonValue::Array(Vec::new())),
+    // STATE floors: real temp files of known sizes, observed by the default
+    // stat cursor with NO transaction token.
+    std::fs::create_dir_all(&floors_dir).expect("floors mkdir");
+    for (name, size) in [("alpha", 4096usize), ("beta", 8192)] {
+        std::fs::write(floors_dir.join(format!("{name}.log")), vec![0u8; size])
+            .expect("floor write");
+    }
+
+    let key_provider = checkpoint_integrity::envelope::StaticKeyProvider::new().insert(
+        "conformance-key",
+        "1",
+        &[0x03; 32],
+    );
+    let floors_json = JsonValue::Array(vec![
+        JsonValue::Object(JsonObject::from([
+            ("name", JsonValue::from("alpha")),
+            (
+                "path",
+                JsonValue::from(floors_dir.join("alpha.log").display().to_string()),
+            ),
+        ])),
+        JsonValue::Object(JsonObject::from([
+            ("name", JsonValue::from("beta")),
+            (
+                "path",
+                JsonValue::from(floors_dir.join("beta.log").display().to_string()),
+            ),
+        ])),
     ]);
-    let ts = captured_at.clone();
-    let saved = save_prefix(
-        publisher,
+    // Clock schedule: env t2, state window t3/t4, record ts t5 (+1000 per call).
+    let clock = std::cell::Cell::new(EPOCH_MS as i64 + 2000);
+    let now = || {
+        let current = clock.get();
+        clock.set(current + 1000);
+        checkpoint_store::iso_ms_utc(current)
+    };
+
+    let mut journey = SaveJourney {
+        publisher: initialized.store.publisher(),
         project_id,
         root_id,
-        &SaveArgs::new(vec![("files".to_string(), JsonValue::Object(payload))], &ts),
-    )
-    .expect("save prefix");
+        producer_app: "checkpoint-conformance",
+        producer_version: "1.0.0",
+        now: &now,
+        files: Some(FilesJourneySpec {
+            root_path: project_root.clone(),
+            request: CaptureRequest {
+                root_id: Some("conformance-files-root/cross-open".to_string()),
+                captured_at: Some(checkpoint_store::iso_ms_utc(EPOCH_MS as i64 + 1000)),
+                ..Default::default()
+            },
+        }),
+        env: Some(EnvJourneySpec {
+            key_provider: Some(&key_provider),
+            key_id: JsonValue::from("conformance-key"),
+            key_version: JsonValue::from("1"),
+            capture_id: "cross-open-capture-1".to_string(),
+            exclude_names: vec![],
+            exclude_values: vec![],
+            providers: vec![
+                EnvProviderSpec {
+                    id: "shell-adapter".to_string(),
+                    scope: "shell".to_string(),
+                    writable: true,
+                    available: true,
+                    note: None,
+                    entries: vec![RawEnvEntry::new("CROSS_OPEN_FLAG", "on")],
+                },
+                EnvProviderSpec {
+                    id: "process".to_string(),
+                    scope: "process".to_string(),
+                    writable: true,
+                    available: true,
+                    note: None,
+                    entries: vec![RawEnvEntry::new("CROSS_OPEN_TOKEN", "swordfish-canary")],
+                },
+            ],
+        }),
+        state: Some(StateJourneySpec {
+            floors: floors_json,
+            transaction: None,
+            read_cursor: None,
+        }),
+        parent: None,
+    };
+    let journey_receipt = save_journey(&mut journey).expect("three-lane save journey");
+    let saved = &journey_receipt.save;
     let expected_record_id = saved.record.id().as_str().to_string();
     let expected_record_integrity = saved
         .record
@@ -124,6 +179,24 @@ fn js_opens_and_verifies_a_rust_written_store() {
         .integrity()
         .expect("stamped config carries integrity")
         .to_string();
+    let lane_entry = |lane: &str| -> (String, i64) {
+        let entry = saved
+            .entries
+            .get(lane)
+            .unwrap_or_else(|| panic!("{lane} lane entry"));
+        (
+            field(entry, "manifest_hash")
+                .and_then(JsonValue::as_str)
+                .expect("manifest_hash")
+                .to_string(),
+            field(entry, "codec_version")
+                .and_then(JsonValue::as_int)
+                .expect("codec_version"),
+        )
+    };
+    let (files_hash, files_codec) = lane_entry("files");
+    let (env_hash, env_codec) = lane_entry("env");
+    let (state_hash, state_codec) = lane_entry("state");
 
     // ---- the leg: the frozen engine opens the Rust-written store ------------
     let output = Command::new("node")
@@ -188,13 +261,111 @@ fn js_opens_and_verifies_a_rust_written_store() {
     let blobs = field(&summary, "blobs_verified")
         .and_then(JsonValue::as_object)
         .expect("blobs_verified object");
-    // 2 seeded content blobs + 1 published lane-manifest blob = 3 CAS objects.
-    assert_eq!(blobs.get("total"), Some(&JsonValue::Int(3)));
-    assert_eq!(blobs.get("matched"), Some(&JsonValue::Int(3)));
+    // 2 seeded content blobs + 3 published lane-manifest blobs = 5 CAS objects.
+    assert_eq!(blobs.get("total"), Some(&JsonValue::Int(5)));
+    assert_eq!(blobs.get("matched"), Some(&JsonValue::Int(5)));
     assert_eq!(blobs.get("mismatched"), Some(&JsonValue::Int(0)));
+
+    // ---- the multi-lane extension: three lane manifests, engine-opened ENV,
+    // ---- engine-read STATE -----------------------------------------------
+    let lanes = field(&summary, "lanes")
+        .and_then(JsonValue::as_object)
+        .expect("lanes observation (single verified record)");
+    let assert_lane = |lane: &str, hash: &str, codec: i64| {
+        let row = lanes
+            .get(lane)
+            .unwrap_or_else(|| panic!("{lane} lane missing from the JS observation"));
+        assert_eq!(
+            field(row, "codec_version").and_then(JsonValue::as_int),
+            Some(codec),
+            "{lane} codec_version must round-trip through the frozen engine"
+        );
+        assert_eq!(
+            field_str(row, "manifest_hash"),
+            Some(hash),
+            "{lane} manifest hash must be readable at its own CAS address"
+        );
+        assert_eq!(
+            field(row, "payload_ok").and_then(JsonValue::as_bool),
+            Some(true),
+            "the engine must read the {lane} manifest payload"
+        );
+    };
+    assert_lane("files", files_hash.as_str(), files_codec);
+    assert_lane("env", env_hash.as_str(), env_codec);
+    assert_lane("state", state_hash.as_str(), state_codec);
+
+    // ENV envelopes opened BY THE ENGINE return exactly the seeded plaintexts
+    // (compared by sha256 of the plaintext; the plaintexts themselves never
+    // travel).
+    let openings = lanes
+        .get("env")
+        .and_then(|env| field(env, "openings"))
+        .and_then(JsonValue::as_array)
+        .expect("env openings");
+    let mut expected_openings: Vec<(String, String, String)> = vec![
+        (
+            "CROSS_OPEN_FLAG".to_string(),
+            "shell".to_string(),
+            checkpoint_format::sha256_hex(b"on"),
+        ),
+        (
+            "CROSS_OPEN_TOKEN".to_string(),
+            "process".to_string(),
+            checkpoint_format::sha256_hex(b"swordfish-canary"),
+        ),
+    ];
+    expected_openings.sort();
+    let mut actual_openings: Vec<(String, String, String)> = openings
+        .iter()
+        .map(|opening| {
+            (
+                field_str(opening, "name").unwrap_or_default().to_string(),
+                field_str(opening, "scope").unwrap_or_default().to_string(),
+                field_str(opening, "value_sha256")
+                    .unwrap_or_default()
+                    .to_string(),
+            )
+        })
+        .collect();
+    actual_openings.sort();
+    assert_eq!(
+        actual_openings, expected_openings,
+        "every sealed ENV entry must open inside the engine to the exact seeded plaintext"
+    );
+
+    // STATE barrier/floors as the ENGINE reads them back.
+    let state_row = lanes.get("state").expect("state row");
+    assert_eq!(
+        field_str(state_row, "barrier"),
+        Some("assemblage"),
+        "no transaction token => derived barrier must be an assemblage"
+    );
+    let floors = field(state_row, "floors")
+        .and_then(JsonValue::as_array)
+        .expect("state floors");
+    let cursor_of = |name: &str| -> (String, i64) {
+        floors
+            .iter()
+            .find(|floor| field_str(floor, "name") == Some(name))
+            .map(|floor| {
+                (
+                    field_str(floor, "cursor_kind")
+                        .unwrap_or_default()
+                        .to_string(),
+                    field(floor, "cursor_value")
+                        .and_then(JsonValue::as_int)
+                        .unwrap_or_default(),
+                )
+            })
+            .unwrap_or_else(|| panic!("floor {name} missing"))
+    };
+    assert_eq!(cursor_of("alpha"), ("byte-offset".to_string(), 4096));
+    assert_eq!(cursor_of("beta"), ("byte-offset".to_string(), 8192));
 
     eprintln!(
         "cross-open: PASS — the frozen JS engine opened and verified the Rust-written store intact \
-         (config stamp + record {expected_record_id} + 3 blobs)"
+         (config stamp + record {expected_record_id} + 5 blobs; files/env/state lanes read back, \
+         ENV opened by the engine, state barrier/floors matched)"
     );
 }

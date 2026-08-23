@@ -12,3 +12,4 @@ checkpoint-history = { path = "../crates/checkpoint-history" }
 checkpoint-integrity = { path = "../crates/checkpoint-integrity" }
 checkpoint-diff = { path = "../crates/checkpoint-diff" }
 checkpoint-store = { path = "../crates/checkpoint-store" }
+checkpoint-capture = { path = "../crates/checkpoint-capture" }
