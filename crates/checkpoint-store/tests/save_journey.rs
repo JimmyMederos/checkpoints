@@ -622,3 +622,45 @@ fn visit_files(dir: &PathBuf, f: &mut dyn FnMut(&[u8])) {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// REVISION 7 — non-UTF-8 environment entries refuse typed, never panic.
+// ---------------------------------------------------------------------------
+
+/// A real Unix hostile environment: an entry whose VALUE carries invalid
+/// UTF-8 bytes. `std::env::vars()` would PANIC here; `vars_os` plus the
+/// typed guard must answer a deterministic refusal instead — and neither
+/// the raw bytes nor any lossy rendering may leak into the refusal's
+/// machine output beyond the documented lossy name spelling.
+#[cfg(unix)]
+#[test]
+fn non_unicode_env_entries_refuse_typed_never_panic() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let invalid_value = OsStr::from_bytes(b"canary-\xFF-nonunicode");
+    // SAFETY (test-only): single-threaded manipulation of this test's own
+    // variable; no other test reads it.
+    unsafe { std::env::set_var("JOURNEY_INVALID_ENV", invalid_value) };
+
+    // The provider constructor itself refuses typed — this is where vars()
+    // used to panic.
+    let err = match checkpoint_store::lane_env::EnvProviderSpec::process() {
+        Err(err) => err,
+        Ok(_) => panic!("non-Unicode entries must refuse, not capture"),
+    };
+    assert_eq!(err.code, "env/entry-not-unicode", "{err}");
+    assert!(err.message.contains("not valid Unicode"), "{err}");
+
+    // Raw bytes cannot appear in any String rendering by construction; pin
+    // that the LOSSY detail is what carries diagnostics, and the exact
+    // invalid byte sequence appears nowhere in code/message/detail strings.
+    let rendered = format!("{err:?}");
+    assert!(!rendered.contains("canary-"), "{rendered}");
+
+    std::env::remove_var("JOURNEY_INVALID_ENV");
+
+    // After removal the provider is honest again.
+    let ok = checkpoint_store::lane_env::EnvProviderSpec::process().expect("clean after removal");
+    assert!(ok.available);
+}

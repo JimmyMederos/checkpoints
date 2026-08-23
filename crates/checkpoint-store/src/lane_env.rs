@@ -62,21 +62,53 @@ pub struct EnvProviderSpec {
 impl EnvProviderSpec {
     /// The process-environment provider (`scope: "process"`). Reads the live
     /// environment at capture time.
-    pub fn process() -> Self {
-        let entries = std::env::vars()
-            .map(|(name, value)| RawEnvEntry {
+    ///
+    /// REVISION 7: iterates `vars_os`, because `std::env::vars` PANICS on
+    /// Unix when any entry carries non-UTF-8 bytes — the hostile-input
+    /// standard demands a typed, deterministic refusal, never a process
+    /// panic. An entry whose name or value cannot be represented as a string
+    /// refuses the capture outright (`env/entry-not-unicode`, Rust-only
+    /// typed addition): sealing needs UTF-8 text, silently skipping would
+    /// mint a capture narrower than the caller believes (state-lane
+    /// doctrine), and diagnostics carry only a LOSSY spelling so raw bytes
+    /// can never enter receipts or store data.
+    pub fn process() -> Result<Self, CheckpointError> {
+        let mut entries = Vec::new();
+        for raw in std::env::vars_os() {
+            let (raw_name, raw_value) = raw;
+            let converted = (raw_name.clone().into_string(), raw_value.into_string());
+            let (name, value) = match converted {
+                (Ok(name), Ok(value)) => (name, value),
+                (bad_name, _) => {
+                    // Diagnostics carry a LOSSY spelling of the offending
+                    // name; raw bytes can never reach a String.
+                    let shown: String = match bad_name {
+                        Ok(good) => good,
+                        Err(os) => os.to_string_lossy().into_owned(),
+                    };
+                    return Err(refusal(
+                        "env/entry-not-unicode",
+                        format!(
+                            "a process environment entry is not valid Unicode and cannot be \
+                             sealed or honestly skipped: {shown}"
+                        ),
+                        JsonObject::from([("name_lossy", JsonValue::from(shown.as_ref()))]),
+                    ));
+                }
+            };
+            entries.push(RawEnvEntry {
                 name,
                 value: Zeroizing::new(value),
-            })
-            .collect();
-        EnvProviderSpec {
+            });
+        }
+        Ok(EnvProviderSpec {
             id: "process".to_string(),
             scope: "process".to_string(),
             writable: true,
             available: true,
             note: None,
             entries,
-        }
+        })
     }
 
     /// An explicitly unavailable provider (e.g. shell/registry scopes off-
