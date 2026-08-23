@@ -10,6 +10,9 @@ checkpoint-format = { path = "../checkpoint-format" }
 checkpoint-cas = { path = "../checkpoint-cas" }
 checkpoint-history = { path = "../checkpoint-history" }
 checkpoint-integrity = { path = "../checkpoint-integrity" }
+checkpoint-capture = { path = "../checkpoint-capture" }
+checkpoint-fs = { path = "../checkpoint-fs" }
 checkpoint-reconcile = { path = "../checkpoint-reconcile" }
 
 [dev-dependencies]
+checkpoint-store = { path = "../checkpoint-store" }

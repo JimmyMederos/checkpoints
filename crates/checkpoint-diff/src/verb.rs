@@ -159,7 +159,7 @@ impl Default for DiffOptions {
     }
 }
 
-fn validate(options: &DiffOptions) -> Result<(), Error> {
+pub(crate) fn validate(options: &DiffOptions) -> Result<(), Error> {
     // diff/bad-detail fires at Detail::parse; budget/context here
     // (diff-verb.mjs:206-211).
     if options.budget_bytes <= 0 {
@@ -186,8 +186,26 @@ fn validate(options: &DiffOptions) -> Result<(), Error> {
 /// One side of one row: the manifest's own facts about a path at one end.
 /// `Absent` renders as `null`, never `{}` (`sideFromEntry`,
 /// diff-verb.mjs:682-689).
+/// Which side of reality a descriptor describes (`sideFromEntry`'s
+/// `source:"manifest"` vs the tree form's `source:"tree"`,
+/// diff-verb.mjs:685/:719).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SideSource {
+    Manifest,
+    Tree,
+}
+
+impl SideSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            SideSource::Manifest => "manifest",
+            SideSource::Tree => "tree",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
-enum SideEntry {
+pub(crate) enum SideEntry {
     Absent,
     Present {
         kind: String,
@@ -195,6 +213,14 @@ enum SideEntry {
         hash: Option<String>,
         mode: Option<i64>,
         target: Option<String>,
+        /// The checkpoint pair/fork forms only ever describe manifests; the
+        /// tree form constructs its sides with [`SideSource::Tree`].
+        source: SideSource,
+        /// JS tree-side race fact (:733): a path that vanished between plan
+        /// and read is described as UNREADABLE with its code — never absent.
+        /// Manifest sides never carry it. Wire shape: separate key, not a
+        /// hash marker ("absent is not unreadable" law).
+        unreadable: Option<String>,
     },
 }
 
@@ -208,6 +234,8 @@ impl SideEntry {
                 hash,
                 mode,
                 target,
+                source,
+                unreadable,
             } => {
                 // Key order: kind, size, hash, source, [mode], [target].
                 let mut side = JsonObject::new();
@@ -219,7 +247,14 @@ impl SideEntry {
                         .map(JsonValue::from)
                         .unwrap_or(JsonValue::Null),
                 );
-                side.set("source", JsonValue::from("manifest"));
+                side.set("source", JsonValue::from(source.as_str()));
+                // JS tree-side race fact (:733): a separate `unreadable` key
+                // on an otherwise-null side. Manifest sides never carry it.
+                if source == &SideSource::Tree {
+                    if let Some(code) = unreadable {
+                        side.set("unreadable", JsonValue::from(code.as_str()));
+                    }
+                }
                 if let Some(mode) = mode {
                     side.set("mode", JsonValue::Int(*mode));
                 }
@@ -244,14 +279,14 @@ impl SideEntry {
         }
     }
 
-    fn hash_str(&self) -> Option<&str> {
+    pub(crate) fn hash_str(&self) -> Option<&str> {
         match self {
             SideEntry::Present { hash, .. } => hash.as_deref(),
             SideEntry::Absent => None,
         }
     }
 
-    fn target_str(&self) -> Option<&str> {
+    pub(crate) fn target_str(&self) -> Option<&str> {
         match self {
             SideEntry::Present { target, .. } => target.as_deref(),
             SideEntry::Absent => None,
@@ -266,7 +301,7 @@ impl SideEntry {
     }
 
     /// A link side diffs as its target text + "\n" (diff-verb.mjs:750, :761).
-    fn link_bytes(&self) -> Option<Vec<u8>> {
+    pub(crate) fn link_bytes(&self) -> Option<Vec<u8>> {
         match self {
             SideEntry::Present { kind, target, .. } if kind == "link" => {
                 Some(format!("{}\n", target.as_deref().unwrap_or("")).into_bytes())
@@ -294,13 +329,13 @@ impl SideEntry {
 /// A manifest payload's entries keyed by path, PRESERVING the entries array
 /// order (`manifestMap` + JS Map iteration order, diff-verb.mjs:477-480):
 /// rows are emitted in before-side order first, then after-only additions.
-struct ManifestMap<'a> {
-    order: Vec<String>,
-    entries: HashMap<String, &'a JsonObject>,
+pub(crate) struct ManifestMap<'a> {
+    pub(crate) order: Vec<String>,
+    pub(crate) entries: HashMap<String, &'a JsonObject>,
 }
 
 impl<'a> ManifestMap<'a> {
-    fn new(payload: &'a JsonValue) -> Self {
+    pub(crate) fn new(payload: &'a JsonValue) -> Self {
         let mut map = ManifestMap {
             order: Vec::new(),
             entries: HashMap::new(),
@@ -335,7 +370,7 @@ impl<'a> ManifestMap<'a> {
     }
 }
 
-fn entry_side(entry: &JsonObject) -> SideEntry {
+pub(crate) fn entry_side(entry: &JsonObject) -> SideEntry {
     let field_str = |key: &str| entry.get(key).and_then(JsonValue::as_str);
     SideEntry::Present {
         kind: field_str("kind").unwrap_or_default().to_string(),
@@ -346,6 +381,9 @@ fn entry_side(entry: &JsonObject) -> SideEntry {
         // that gate.
         mode: entry.get("mode").and_then(JsonValue::as_int),
         target: field_str("target").map(str::to_string),
+        // JS manifest sides never carry the tree race fact (:733).
+        unreadable: None,
+        source: SideSource::Manifest,
     }
 }
 
@@ -356,7 +394,7 @@ fn entry_side(entry: &JsonObject) -> SideEntry {
 /// Where a row's hunk envelope lives: the row itself (two-way) or each changed
 /// side (fork). Mirrors `hunkHolders` (diff-verb.mjs:332-334).
 #[derive(Debug, Clone)]
-enum HolderKind {
+pub(crate) enum HolderKind {
     Row,
     ForkSide { status: String },
 }
@@ -367,24 +405,24 @@ enum HolderKind {
 /// which is a different wire fact from carrying nulls (the JS appends keys
 /// only where `Object.assign` ran).
 #[derive(Debug, Clone)]
-struct Holder {
-    kind: HolderKind,
-    to: SideEntry,
-    hunks: Vec<JsonValue>,
-    hunks_state: Option<String>,
-    more_changes: Option<i64>,
-    extra: Option<ExtraFields>,
+pub(crate) struct Holder {
+    pub(crate) kind: HolderKind,
+    pub(crate) to: SideEntry,
+    pub(crate) hunks: Vec<JsonValue>,
+    pub(crate) hunks_state: Option<String>,
+    pub(crate) more_changes: Option<i64>,
+    pub(crate) extra: Option<ExtraFields>,
 }
 
 #[derive(Debug, Clone)]
-struct ExtraFields {
-    hunks_detail: Option<String>,
-    content: Option<String>,
-    final_newline: Option<(bool, bool)>,
+pub(crate) struct ExtraFields {
+    pub(crate) hunks_detail: Option<String>,
+    pub(crate) content: Option<String>,
+    pub(crate) final_newline: Option<(bool, bool)>,
 }
 
 impl Holder {
-    fn new_row(to: SideEntry) -> Holder {
+    pub(crate) fn new_row(to: SideEntry) -> Holder {
         Holder {
             kind: HolderKind::Row,
             to,
@@ -417,7 +455,8 @@ impl Holder {
 
     /// `Object.assign(holder, hunksFor-result)` — existing keys replaced IN
     /// PLACE, new keys appended in the literal's order (diff-verb.mjs:779-790).
-    fn assign_envelope(&mut self, env: Envelope) {
+    /// Shared with the tree form's hunk pipeline.
+    pub(crate) fn assign_envelope(&mut self, env: Envelope) {
         self.hunks = env.hunks;
         self.hunks_state = Some(env.state.to_string());
         self.more_changes = env.more_changes;
@@ -441,10 +480,10 @@ impl Holder {
         });
     }
 
-    fn set_mode_only(&mut self) {
-        // Equal content by definition — there is nothing to show and saying
-        // "no hunks" about it would read as a failure to look
-        // (diff-verb.mjs:274-280).
+    /// Set the mode-only verdict: equal content by definition — there is
+    /// nothing to show and saying "no hunks" about it would read as a failure
+    /// to look (diff-verb.mjs:274-280). Shared with the tree form.
+    pub(crate) fn set_mode_only(&mut self) {
         self.hunks = Vec::new();
         self.hunks_state = Some(HUNKS_NO_CONTENT_CHANGE.to_string());
     }
@@ -509,14 +548,14 @@ impl Holder {
 /// One row, either shape (two-way `manifestRow` diff-verb.mjs:670-680; fork
 /// row diff-verb.mjs:579-587).
 #[derive(Debug, Clone)]
-struct Row {
-    path: String,
-    body: RowBody,
+pub(crate) struct Row {
+    pub(crate) path: String,
+    pub(crate) body: RowBody,
 }
 
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)] // wire-shape parity beats boxing the hot path
-enum RowBody {
+pub(crate) enum RowBody {
     TwoWay {
         status: String,
         from: SideEntry,
@@ -565,7 +604,7 @@ impl Row {
         }
     }
 
-    fn holders_mut(&mut self) -> Vec<&mut Holder> {
+    pub(crate) fn holders_mut(&mut self) -> Vec<&mut Holder> {
         match &mut self.body {
             RowBody::TwoWay { holder, .. } => vec![holder],
             RowBody::Fork { a, b, .. } => {
@@ -611,7 +650,7 @@ impl Row {
         }
     }
 
-    fn to_json(&self) -> JsonValue {
+    pub(crate) fn to_json(&self) -> JsonValue {
         // Key order: two-way {path,status,from,to,hunks,hunks_state,
         // more_changes[,hunks_detail,content,final_newline]}; fork
         // {path,diverged,changed_on,identical_change,base,a,b}.
@@ -669,7 +708,9 @@ impl Row {
     }
 }
 
-fn two_way_row(status: &str, path: &str, from: SideEntry, to: SideEntry) -> Row {
+/// The tree form builds its rows through the same constructor — the row
+/// shape (and its key order) is one fact, not two.
+pub(crate) fn two_way_row(status: &str, path: &str, from: SideEntry, to: SideEntry) -> Row {
     Row {
         path: path.to_string(),
         body: RowBody::TwoWay {
@@ -714,7 +755,7 @@ pub fn diff_since_fork(
 
 /// The name to PRINT: what the caller typed, or the head they are standing on
 /// when they typed nothing. Never the literal "null" (diff-verb.mjs:217-219).
-fn display_label(typed: Option<&str>, resolved: &Resolution) -> String {
+pub(crate) fn display_label(typed: Option<&str>, resolved: &Resolution) -> String {
     typed
         .map(str::to_string)
         .or_else(|| resolved.head.clone())
@@ -729,7 +770,7 @@ fn short_ref(resolved: &Resolution, label: &str) -> String {
 }
 
 /// UTF-16 code-unit order — the JS default string comparator.
-fn utf16_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+pub(crate) fn utf16_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     a.encode_utf16().cmp(b.encode_utf16())
 }
 
@@ -980,15 +1021,15 @@ fn fill_row_hunks(store: &StoreReader, row: &mut Row, options: &DiffOptions) -> 
 /// One `hunksFor` result (diff-verb.mjs:746-791): every failure to read is its
 /// own verdict.
 #[derive(Debug, Clone)]
-struct Envelope {
-    hunks: Vec<JsonValue>,
-    state: &'static str,
-    more_changes: Option<i64>,
-    detail: Option<String>,
+pub(crate) struct Envelope {
+    pub(crate) hunks: Vec<JsonValue>,
+    pub(crate) state: &'static str,
+    pub(crate) more_changes: Option<i64>,
+    pub(crate) detail: Option<String>,
     /// CARRIED FROM THE CLASSIFIER, never re-derived from the state
     /// (diff-verb.mjs:784-788): a file never classified answers null.
-    content: Option<&'static str>,
-    final_newline: Option<(bool, bool)>,
+    pub(crate) content: Option<&'static str>,
+    pub(crate) final_newline: Option<(bool, bool)>,
 }
 
 /// The hunks for one row, reading each side's bytes from its manifest hash
@@ -1022,8 +1063,8 @@ fn hunks_for(
             }
         }
     }
-    // (The tree-source and unreadable arms of the JS belong to the deferred
-    // tree form; manifest sides carry no such descriptors.)
+    // (The tree-source and unreadable arms of the JS belong to the tree form,
+    // which lives in `tree.rs` and reuses `blob_bytes` for its manifest side.)
     let mut to_bytes: Option<Vec<u8>> = None;
     if !matches!(to, SideEntry::Absent) {
         if let Some(bytes) = to.link_bytes() {
@@ -1062,8 +1103,9 @@ fn hunks_for(
 
 /// A blob, or the reason its bytes are not here — never an empty buffer
 /// (`blobBytes`, diff-verb.mjs:794-810). Outer `Err` propagates; inner
-/// `Err(state, detail)` becomes the row's hunk verdict.
-fn blob_bytes(
+/// `Err(state, detail)` becomes the row's hunk verdict. Shared with the tree
+/// form's manifest-side reads.
+pub(crate) fn blob_bytes(
     store: &StoreReader,
     hash: Option<&str>,
 ) -> Result<Result<Vec<u8>, (&'static str, String)>, Error> {
@@ -1100,8 +1142,9 @@ fn blob_bytes(
 /// The files lane of one side, with the two failures told apart
 /// (`readFilesLane`, diff-verb.mjs:354-368): "this checkpoint has no files
 /// lane" is translated; every other read failure propagates with its own code
-/// rather than being flattened into a friendlier and less true one.
-fn read_files_lane(
+/// rather than being flattened into a friendlier and less true one. Shared
+/// with the tree form.
+pub(crate) fn read_files_lane(
     store: &StoreReader,
     resolved: &Resolution,
     label: &str,
@@ -1569,7 +1612,7 @@ fn read_fork_base(
 // ---------------------------------------------------------------------------
 
 /// Selector text normalized to manifest shape. A bare `.` is the whole tree.
-fn normalize_selectors(paths: &[String]) -> Vec<String> {
+pub(crate) fn normalize_selectors(paths: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for raw in paths {
         let text = raw.trim().replace('\\', "/");
@@ -1589,7 +1632,7 @@ fn normalize_selectors(paths: &[String]) -> Vec<String> {
 /// `inSelection` (files-lane.mjs:1000-1007): the whole-tree selector, exact
 /// match, or subtree under `<selector>/`.
 /// MUTANT:selector-matches-by-substring
-fn in_selection(selectors: &[String], rel_path: &str) -> bool {
+pub(crate) fn in_selection(selectors: &[String], rel_path: &str) -> bool {
     selectors.iter().any(|selector| {
         selector.is_empty()
             || rel_path == selector
@@ -1605,8 +1648,13 @@ fn in_selection(selectors: &[String], rel_path: &str) -> bool {
 
 /// The two-way counts (`summarize`). ONE DERIVATION: a path the FROM side
 /// holds and no row reports on did not change. Callers append
-/// `files_listed`/`files_dropped` last (diff-verb.mjs:316-317).
-fn summarize(matched: &[Row], from_paths: &[String], selectors: &[String]) -> JsonObject {
+/// `files_listed`/`files_dropped` last (diff-verb.mjs:316-317). The tree form
+/// reuses this and overwrites `ignored_at_capture` IN PLACE (key order kept).
+pub(crate) fn summarize(
+    matched: &[Row],
+    from_paths: &[String],
+    selectors: &[String],
+) -> JsonObject {
     let in_scope = |candidates: &[String]| -> usize {
         candidates
             .iter()
@@ -1716,8 +1764,12 @@ fn summarize_fork(matched: &[Row], base_paths: &[String], selectors: &[String]) 
 /// Fit the payload to its byte budget by DROPPING HUNKS, NEVER ROWS
 /// (`fitToBudget`). End-of-path-order first, then a refill pass, then the
 /// corrective pass (`CORRECTION_LIMIT` = 8); below the all-stripped floor the
-/// receipt publishes honestly with `met:false`.
-fn fit_to_budget(payload: JsonObject, rows: &[Row], budget_bytes: i64) -> Result<JsonValue, Error> {
+/// receipt publishes honestly with `met:false`. Shared with the tree form.
+pub(crate) fn fit_to_budget(
+    payload: JsonObject,
+    rows: &[Row],
+    budget_bytes: i64,
+) -> Result<JsonValue, Error> {
     let total = rows.len();
 
     // Full and stripped renderings of every row; costs are per-row byte deltas
@@ -1927,6 +1979,8 @@ mod tests {
             hash: Some("deadbeef".to_string()),
             mode,
             target: None,
+            source: SideSource::Manifest,
+            unreadable: None,
         };
         assert!(SideEntry::same_outcome(
             &SideEntry::Absent,
@@ -1957,6 +2011,8 @@ mod tests {
                     hash: Some("a".repeat(64)),
                     mode: Some(0o644),
                     target: None,
+                    source: SideSource::Manifest,
+                    unreadable: None,
                 },
                 holder: Holder::new_row(SideEntry::Present {
                     kind: "file".to_string(),
@@ -1964,6 +2020,8 @@ mod tests {
                     hash: Some("b".repeat(64)),
                     mode: Some(0o644),
                     target: None,
+                    source: SideSource::Manifest,
+                    unreadable: None,
                 }),
             },
         };

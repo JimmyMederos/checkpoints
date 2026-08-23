@@ -8,10 +8,10 @@
 //! compare.rs semantics, key order ignored but `budget.actual_bytes` measured
 //! over the frozen verb's own insertion order).
 //!
-//! Shipped forms: [`verb::diff_checkpoints`] (save-vs-save) and
-//! [`verb::diff_since_fork`] (three-way detection, no merge). The tree form is
-//! DEFERRED to a later integration wave and deliberately not exposed — see the
-//! module docs in [`verb`] for where it plugs in.
+//! Shipped forms: [`verb::diff_checkpoints`] (save-vs-save),
+//! [`verb::diff_since_fork`] (three-way detection, no merge) and
+//! [`tree::diff_tree`] (`diff <ref>` against the live working tree — the
+//! shared capture observation + planner inversion).
 //!
 //! The fork form reuses `checkpoint_history::find_fork_point` — the same
 //! ported first-parent interleaved walk the graph verb answers with; it is not
@@ -21,6 +21,7 @@
 
 pub mod budget;
 pub mod text_diff;
+pub mod tree;
 pub mod verb;
 
 pub use text_diff::{
@@ -28,6 +29,7 @@ pub use text_diff::{
     DEFAULT_CONTEXT_LINES, MAX_DIFF_FILE_BYTES, MAX_DIFF_LINES, MAX_EDIT_DISTANCE,
     MAX_ROWS_PER_FILE,
 };
+pub use tree::{diff_tree, DIFF_FORM_TREE};
 pub use verb::{
     diff_checkpoints, diff_since_fork, Detail, DiffOptions, DEFAULT_DIFF_BUDGET_BYTES,
     DIFF_DETAIL_FILES, DIFF_DETAIL_HUNKS, DIFF_FORM_CHECKPOINT, DIFF_FORM_FORK,
