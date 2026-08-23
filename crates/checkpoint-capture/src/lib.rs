@@ -43,6 +43,7 @@
 pub mod ignore;
 pub mod payload;
 pub mod stable_read;
+pub mod state;
 pub mod walk;
 
 pub use ignore::{ignore_matches, is_ignored, parse_ignore, read_ignore, IgnoreSet, IGNORE_FILE};

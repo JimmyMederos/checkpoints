@@ -1,0 +1,501 @@
+//! Full save journey tests (Gate 2 Wave 2): FILES + ENV + STATE captured,
+//! sealed, and published through the hardened save prefix on disposable
+//! stores only. Deterministic clocks; no heads/journal anywhere.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use checkpoint_capture::payload::CaptureRequest;
+use checkpoint_format::{sha256_hex, JsonObject, JsonValue};
+use checkpoint_integrity::envelope::{open_value, StaticKeyProvider};
+use checkpoint_store::lane_env::{EnvProviderSpec, RawEnvEntry};
+use checkpoint_store::save::{
+    save_journey, EnvJourneySpec, FilesJourneySpec, SaveJourney, StateJourneySpec,
+};
+
+fn temp_dir(label: &str) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "ckpt-store-journey-{label}-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&path).unwrap();
+    path
+}
+
+fn clock() -> String {
+    static N: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "2026-01-05T00:00:{:02}.000Z",
+        N.fetch_add(1, Ordering::SeqCst) % 60
+    )
+}
+
+const KEY: &[u8] = &[3u8; 32];
+
+fn key_provider() -> StaticKeyProvider {
+    StaticKeyProvider::new().insert("conformance-key", "1", KEY)
+}
+
+struct Store {
+    root: PathBuf,
+}
+impl Store {
+    fn new(label: &str) -> Self {
+        let root = temp_dir(label).join("store");
+        checkpoint_store::init_store(
+            &root,
+            "journey-project",
+            "journey-root",
+            || 1_767_225_600_000, // 2026-01-01T00:00:00Z
+        )
+        .unwrap();
+        Store { root }
+    }
+    fn publisher(&self) -> checkpoint_store::Publisher {
+        checkpoint_store::Publisher::open(&self.root).unwrap()
+    }
+}
+impl Drop for Store {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.root.parent().unwrap());
+    }
+}
+
+/// Seed a tiny project tree with one text file.
+fn seed_project(base: &Path) {
+    std::fs::create_dir_all(base.join("src")).unwrap();
+    std::fs::write(base.join("src/main.rs"), b"fn main() {}\n").unwrap();
+}
+
+#[test]
+fn three_lane_journey_publishes_files_env_and_state() {
+    let project = temp_dir("proj");
+    seed_project(&project);
+    std::fs::write(project.join("notes.txt"), b"hello notes\n").unwrap();
+
+    let store = Store::new("three-lane");
+    let floors_file = temp_dir("floor");
+    std::fs::write(floors_file.join("messages.jsonl"), b"one\ntwo\n").unwrap();
+    let floors = JsonValue::Array(vec![JsonValue::Object(JsonObject::from([
+        ("name", JsonValue::from("messages")),
+        (
+            "path",
+            JsonValue::from(floors_file.join("messages.jsonl").display().to_string()),
+        ),
+    ]))]);
+
+    // Deterministic env: set then read through the process provider.
+    std::env::set_var("JOURNEY_TEST_SECRET", "swordfish-canary");
+
+    let mut journey = SaveJourney {
+        publisher: &store.publisher(),
+        project_id: "journey-project",
+        root_id: "journey-root",
+        producer_app: "checkpoint",
+        producer_version: "0.0.0",
+        now: &clock,
+        files: Some(FilesJourneySpec {
+            root_path: project.clone(),
+            request: CaptureRequest {
+                store_root: Some(store.root.clone()),
+                ..Default::default()
+            },
+        }),
+        env: Some(EnvJourneySpec {
+            key_provider: Some(&key_provider()),
+            key_id: JsonValue::from("conformance-key"),
+            key_version: JsonValue::from("1"),
+            capture_id: "journey-capture-1".to_string(),
+            exclude_names: vec!["JOURNEY_TEST_IGNORED".to_string()],
+            exclude_values: vec!["top-secret-value".to_string()],
+            providers: vec![
+                EnvProviderSpec::unavailable("shell", "shell", "not available in this build"),
+                EnvProviderSpec {
+                    id: "process".to_string(),
+                    scope: "process".to_string(),
+                    writable: true,
+                    available: true,
+                    note: None,
+                    entries: vec![
+                        RawEnvEntry {
+                            name: "JOURNEY_TEST_SECRET".to_string(),
+                            value: "swordfish-canary".to_string(),
+                        },
+                        RawEnvEntry {
+                            name: "JOURNEY_TEST_IGNORED ".to_string(), // trimmed → policy hit
+                            value: "ignored-value".to_string(),
+                        },
+                        RawEnvEntry {
+                            name: "JOURNEY_TEST_LEAK".to_string(),
+                            value: "top-secret-value".to_string(), // value exclusion
+                        },
+                        RawEnvEntry {
+                            name: "JOURNEY_TEST_OK".to_string(),
+                            value: "safe-to-seal".to_string(),
+                        },
+                    ],
+                },
+            ],
+        }),
+        state: Some(StateJourneySpec {
+            floors,
+            transaction: None,
+            read_cursor: None,
+        }),
+        parent: None,
+    };
+
+    let receipt = save_journey(&mut journey).unwrap();
+
+    // All three lanes present on the record.
+    let lanes_obj = receipt.save.record.lanes().expect("record carries lanes");
+    for lane in ["files", "env", "state"] {
+        assert!(lanes_obj.contains_key(lane), "missing lane {lane}");
+    }
+
+    // Manifest hashes resolve to readable blobs; FILES entries match tree.
+    let cas_reader = checkpoint_cas::BlobReader::new(&checkpoint_format::layout(&store.root));
+    for lane in ["files", "env", "state"] {
+        let entry = lanes_obj.get(lane).unwrap();
+        let hash = entry
+            .as_object()
+            .and_then(|o| o.get("manifest_hash"))
+            .and_then(JsonValue::as_str)
+            .unwrap();
+        let bytes = cas_reader
+            .read_bytes(&checkpoint_format::ContentHash::new(hash.to_string()).unwrap())
+            .unwrap();
+        assert_eq!(sha256_hex(&bytes), hash, "{lane} manifest bytes verify");
+    }
+    let files_entry = lanes_obj.get("files").unwrap();
+    let files_hash = files_entry
+        .as_object()
+        .and_then(|o| o.get("manifest_hash"))
+        .and_then(JsonValue::as_str)
+        .unwrap();
+    let files_payload: JsonValue = serde_json_less_parse(
+        &cas_reader
+            .read_bytes(&checkpoint_format::ContentHash::new(files_hash.to_string()).unwrap())
+            .unwrap(),
+    );
+    let entries = files_payload
+        .as_object()
+        .unwrap()
+        .get("payload")
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .get("entries")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert_eq!(entries.len(), 2, "main.rs + notes.txt");
+    assert_eq!(
+        entries[0]
+            .as_object()
+            .unwrap()
+            .get("path")
+            .and_then(JsonValue::as_str),
+        Some("notes.txt")
+    );
+
+    // STATE cursor equals the known floor size; barrier is assemblage
+    // (two... no — ONE source, no transaction).
+    let state_entry = lanes_obj.get("state").unwrap();
+    let state_hash = state_entry
+        .as_object()
+        .and_then(|o| o.get("manifest_hash"))
+        .and_then(JsonValue::as_str)
+        .unwrap();
+    let state_payload: JsonValue = serde_json_less_parse(
+        &cas_reader
+            .read_bytes(&checkpoint_format::ContentHash::new(state_hash.to_string()).unwrap())
+            .unwrap(),
+    );
+    let sp = state_payload
+        .as_object()
+        .unwrap()
+        .get("payload")
+        .unwrap()
+        .as_object()
+        .unwrap();
+    assert_eq!(sp.get("barrier"), Some(&JsonValue::from("assemblage")));
+    let floors_arr = sp.get("floors").unwrap().as_array().unwrap();
+    assert_eq!(
+        floors_arr[0]
+            .as_object()
+            .unwrap()
+            .get("cursor")
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .get("value"),
+        Some(&JsonValue::Int(8)) // "one\ntwo\n"
+    );
+
+    // ENV: open both surviving envelopes back to plaintext via integrity.
+    let env_entry = lanes_obj.get("env").unwrap();
+    let env_hash = env_entry
+        .as_object()
+        .and_then(|o| o.get("manifest_hash"))
+        .and_then(JsonValue::as_str)
+        .unwrap();
+    let env_payload: JsonValue = serde_json_less_parse(
+        &cas_reader
+            .read_bytes(&checkpoint_format::ContentHash::new(env_hash.to_string()).unwrap())
+            .unwrap(),
+    );
+    let ep = env_payload
+        .as_object()
+        .unwrap()
+        .get("payload")
+        .unwrap()
+        .as_object()
+        .unwrap();
+    let providers = ep.get("providers").unwrap().as_array().unwrap();
+    assert_eq!(providers.len(), 2, "process + unavailable shell");
+    // Providers sort by id (UTF-16): "process" < "shell".
+    assert_eq!(
+        providers[0].as_object().unwrap().get("provider"),
+        Some(&JsonValue::from("process"))
+    );
+    assert_eq!(
+        providers[1].as_object().unwrap().get("available"),
+        Some(&JsonValue::Bool(false)),
+        "unavailable provider renders honestly"
+    );
+    let proc_entries = providers[0]
+        .as_object()
+        .unwrap()
+        .get("entries")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert_eq!(proc_entries.len(), 2, "secret + OK (excluded two dropped)");
+    let mut opened = Vec::new();
+    for entry_row in proc_entries {
+        let obj = entry_row.as_object().unwrap();
+        let name = obj
+            .get("name")
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_string();
+        let envelope = obj.get("envelope").unwrap();
+        let plain = open_value(
+            &key_provider(),
+            envelope,
+            &JsonValue::from(name.as_str()),
+            &JsonValue::from("process"),
+            Some(&JsonValue::from("journey-capture-1")),
+        )
+        .unwrap();
+        opened.push((name, String::from_utf8(plain).unwrap()));
+    }
+    opened.sort();
+    assert_eq!(
+        opened,
+        vec![
+            ("JOURNEY_TEST_OK".to_string(), "safe-to-seal".to_string()),
+            (
+                "JOURNEY_TEST_SECRET".to_string(),
+                "swordfish-canary".to_string()
+            ),
+        ]
+    );
+
+    // Exclusions recorded with reasons.
+    let excluded = providers[0]
+        .as_object()
+        .unwrap()
+        .get("excluded")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert_eq!(excluded.len(), 2);
+    let reasons: Vec<_> = excluded
+        .iter()
+        .map(|r| {
+            r.as_object()
+                .unwrap()
+                .get("reason")
+                .and_then(JsonValue::as_str)
+                .unwrap()
+        })
+        .collect();
+    assert!(reasons.contains(&"excluded-by-policy"));
+    assert!(reasons.contains(&"excluded-by-value"));
+
+    // PLAINTEXT LAW: neither secret values nor excluded values exist anywhere
+    // in the store tree as plaintext.
+    let canaries = [
+        "swordfish-canary",
+        "top-secret-value",
+        "ignored-value",
+        "safe-to-seal",
+    ];
+    let mut violations = Vec::new();
+    visit_files(&store.root, &mut |bytes| {
+        for c in canaries {
+            if bytes.windows(c.len()).any(|w| w == c.as_bytes()) {
+                violations.push(c.to_string());
+            }
+        }
+    });
+    assert!(violations.is_empty(), "plaintext leaked: {violations:?}");
+
+    std::env::remove_var("JOURNEY_TEST_SECRET");
+    std::fs::remove_dir_all(&project).unwrap();
+    std::fs::remove_dir_all(&floors_file).unwrap();
+}
+
+#[test]
+fn env_without_key_refuses_with_the_js_sentence_verbatim() {
+    let store = Store::new("no-key");
+    let err = checkpoint_store::lane_env::no_env_key_refusal();
+    assert_eq!(err.code, "cli/no-env-key");
+    assert_eq!(
+        err.message,
+        "--env needs a key: pass --key-file <path> or set CHECKPOINT_ENV_KEY. \
+         Refusing rather than capturing secrets in the clear."
+    );
+    let _ = &store;
+}
+
+#[test]
+fn unknown_parent_lane_is_carried_forward_verbatim() {
+    use checkpoint_store::record::{MintArgs, RecordWriter};
+
+    let store = Store::new("carry-forward");
+    // Mint a parent record carrying an UNKNOWN lane whose manifest blob sits
+    // in the CAS (lanes.mjs:187–194: carried VERBATIM by {codec_version,
+    // manifest_hash} without parsing).
+    let unknown_manifest = br#"{"codec_version":9,"future":"stuff"}"#;
+    let pubr = store.publisher();
+    let published = pubr
+        .publish_bytes("unknown-lane", unknown_manifest)
+        .unwrap();
+    let parent = {
+        let writer = RecordWriter::new(&pubr);
+        writer
+            .mint(&MintArgs {
+                project_id: "journey-project",
+                root_id: "journey-root",
+                producer_app: "checkpoint",
+                producer_version: "0.0.0",
+                ts: "2026-01-05T00:00:00.000Z",
+                parents: vec![],
+                timeline_id: None,
+                lanes: JsonObject::from([(
+                    "future-lane",
+                    JsonValue::Object(JsonObject::from([
+                        ("codec_version", JsonValue::Int(9)),
+                        ("manifest_hash", JsonValue::from(published.hash.as_str())),
+                    ])),
+                )]),
+            })
+            .unwrap()
+    };
+
+    let parent_id = parent.record.id().as_str().to_string();
+    let project = temp_dir("carry-proj");
+    seed_project(&project);
+    let mut journey = SaveJourney {
+        publisher: &pubr,
+        project_id: "journey-project",
+        root_id: "journey-root",
+        producer_app: "checkpoint",
+        producer_version: "0.0.0",
+        now: &clock,
+        files: Some(FilesJourneySpec {
+            root_path: project.clone(),
+            request: CaptureRequest {
+                store_root: Some(store.root.clone()),
+                ..Default::default()
+            },
+        }),
+        env: None,
+        state: None,
+        parent: Some(parent_id.as_str()),
+    };
+    let receipt = save_journey(&mut journey).unwrap();
+    let lanes_obj = receipt.save.record.lanes().expect("record carries lanes");
+    assert!(lanes_obj.contains_key("files"));
+    let carried = lanes_obj
+        .get("future-lane")
+        .expect("unknown lane carried verbatim");
+    assert_eq!(
+        carried.as_object().unwrap().get("codec_version"),
+        Some(&JsonValue::Int(9))
+    );
+    assert_eq!(
+        carried
+            .as_object()
+            .unwrap()
+            .get("manifest_hash")
+            .and_then(JsonValue::as_str),
+        Some(published.hash.as_str())
+    );
+    std::fs::remove_dir_all(&project).unwrap();
+}
+
+#[test]
+fn unknown_explicit_parent_refuses_before_anything_publishes() {
+    let store = Store::new("bad-parent-journey");
+    let project = temp_dir("bad-parent-proj");
+    seed_project(&project);
+    let mut journey = SaveJourney {
+        publisher: &store.publisher(),
+        project_id: "journey-project",
+        root_id: "journey-root",
+        producer_app: "checkpoint",
+        producer_version: "0.0.0",
+        now: &clock,
+        files: Some(FilesJourneySpec {
+            root_path: project.clone(),
+            request: CaptureRequest {
+                store_root: Some(store.root.clone()),
+                ..Default::default()
+            },
+        }),
+        env: None,
+        state: None,
+        parent: Some(&"a".repeat(64)),
+    };
+    let err = match save_journey(&mut journey) {
+        Err(err) => err,
+        Ok(_) => panic!("expected refusal"),
+    };
+    assert_eq!(err.code, "record/missing");
+    // JS parity: the FILES CAPTURE legitimately put blobs into the CAS
+    // before checkpoint() read the parent — but NO record exists and NO lane
+    // manifest was published (the refusal precedes the manifest loop,
+    // store.mjs:177).
+    let records_empty = std::fs::read_dir(store.root.join("records"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .flat_map(|e| std::fs::read_dir(e.path()).ok())
+        .count()
+        == 0;
+    assert!(records_empty, "no record may exist after a parent refusal");
+    std::fs::remove_dir_all(&project).unwrap();
+}
+
+// -- helpers ---------------------------------------------------------------
+
+fn serde_json_less_parse(bytes: &[u8]) -> JsonValue {
+    let text = std::str::from_utf8(bytes).unwrap();
+    checkpoint_format::parse_json(text).unwrap()
+}
+
+fn visit_files(dir: &PathBuf, f: &mut dyn FnMut(&[u8])) {
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            visit_files(&p, f);
+        } else if let Ok(bytes) = std::fs::read(&p) {
+            f(&bytes);
+        }
+    }
+}

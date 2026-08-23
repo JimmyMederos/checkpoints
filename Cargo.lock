@@ -228,10 +228,12 @@ dependencies = [
 name = "checkpoint-store"
 version = "0.0.0"
 dependencies = [
+ "checkpoint-capture",
  "checkpoint-cas",
  "checkpoint-format",
  "checkpoint-fs",
  "checkpoint-history",
+ "checkpoint-integrity",
  "getrandom",
  "sha2",
 ]

@@ -448,3 +448,194 @@ mod tests {
         assert!(objects_empty);
     }
 }
+
+// ===========================================================================
+// Full save journey (Gate 2 Wave 2) — FILES + ENV + STATE captured and
+// sealed, then published through the Gate-2 save prefix. See
+// rust-campaign/GATE2-WAVE2-INTERFACES.md §Full save journey pins.
+// Heads/journal stay unreachable; receipts are lightweight data.
+// ===========================================================================
+
+use checkpoint_capture::payload::{capture_files, CaptureOutcome, CaptureRequest};
+use checkpoint_capture::state::capture_floor_cursors;
+use checkpoint_fs::StdRootedDir;
+use checkpoint_integrity::envelope::KeyProvider;
+
+use crate::lane_env::{no_env_key_refusal, EnvCaptureSpec};
+
+/// A publishing `CaptureSink`: every captured file's bytes flow to the CAS
+/// exactly once (single pass; no whole-capture buffering).
+struct PublishingSink<'a> {
+    publisher: &'a Publisher,
+}
+
+impl<'a> checkpoint_capture::payload::CaptureSink for PublishingSink<'a> {
+    fn blob(&mut self, bytes: &[u8]) -> Result<String, CheckpointError> {
+        Ok(self
+            .publisher
+            .publish_bytes("files", bytes)?
+            .hash
+            .into_string())
+    }
+}
+
+/// A no-op race probe: production captures observe nothing between
+/// observation rounds (the stability protocol itself does the detecting).
+struct NoProbe;
+
+impl checkpoint_capture::stable_read::RaceProbe for NoProbe {}
+
+/// The FILES leg's caller controls.
+pub struct FilesJourneySpec {
+    /// The live project root path (observed through rooted authority;
+    /// OBSERVED only — the diff lane never writes, and capture publishes
+    /// blobs only into the disposable store).
+    pub root_path: std::path::PathBuf,
+    pub request: CaptureRequest,
+}
+
+/// The ENV leg's caller controls. `key_provider` absent = the JS CLI's
+/// "--env without a key" refusal.
+pub struct EnvJourneySpec<'a> {
+    pub key_provider: Option<&'a dyn KeyProvider>,
+    pub key_id: JsonValue,
+    pub key_version: JsonValue,
+    pub capture_id: String,
+    pub exclude_names: Vec<String>,
+    pub exclude_values: Vec<String>,
+    pub providers: Vec<crate::lane_env::EnvProviderSpec>,
+}
+
+/// The STATE leg's caller controls: raw floors JSON (shape-validated by the
+/// state lane), optional transaction token, optional injected reader.
+pub struct StateJourneySpec<'a> {
+    pub floors: JsonValue,
+    pub transaction: Option<&'a str>,
+    pub read_cursor: Option<checkpoint_capture::state::ReadCursor<'a>>,
+}
+
+/// Everything one disposable-save journey needs.
+pub struct SaveJourney<'a> {
+    pub publisher: &'a Publisher,
+    pub project_id: &'a str,
+    pub root_id: &'a str,
+    pub producer_app: &'a str,
+    pub producer_version: &'a str,
+    /// Injected clock — ISO ms UTC strings, deterministic in tests.
+    pub now: &'a dyn Fn() -> String,
+    pub files: Option<FilesJourneySpec>,
+    pub env: Option<EnvJourneySpec<'a>>,
+    pub state: Option<StateJourneySpec<'a>>,
+    pub parent: Option<&'a str>,
+}
+
+/// The journey receipt: the save-prefix receipt PLUS structured capture
+/// notices (FILES special-file skips etc.) for callers to render.
+pub struct JourneyReceipt {
+    pub save: SaveReceipt,
+    pub notices: Vec<Notice>,
+}
+
+/// A structured notice (data, never text): code plus rows, mirroring the
+/// loud/notice split of the JS emit layer.
+#[derive(Debug, Clone)]
+pub struct Notice {
+    pub code: String,
+    pub level: String,
+    /// The real count of skipped entries (rows are capped at 8).
+    pub total_skipped: usize,
+    pub rows: Vec<(String, String)>,
+}
+
+impl<'a> SaveJourney<'a> {
+    fn capture_files_lane(
+        &self,
+        spec: FilesJourneySpec,
+    ) -> Result<(String, JsonValue, Vec<Notice>), CheckpointError> {
+        let root = StdRootedDir::open(&spec.root_path)?;
+        let outcome: CaptureOutcome = capture_files(
+            &spec.root_path,
+            &root,
+            spec.request,
+            &mut PublishingSink {
+                publisher: self.publisher,
+            },
+            &NoProbe,
+        )?;
+        let notices = outcome
+            .notices
+            .into_iter()
+            .map(|n| Notice {
+                code: n.code.to_string(),
+                level: n.level.to_string(),
+                total_skipped: n.total_skipped,
+                rows: n.rows.into_iter().map(|row| (row.path, row.kind)).collect(),
+            })
+            .collect();
+        Ok(("files".to_string(), outcome.payload, notices))
+    }
+}
+
+/// Run one full disposable-save journey: capture FILES (+ENV+STATE when
+/// requested), publish every lane's manifest, carry parent lanes forward,
+/// mint the record. The Gate-2 prefix of `checkpoint()` — nothing after the
+/// record write (heads/journal are Gate 3; GATE2-INTERFACES.md).
+pub fn save_journey(journey: &mut SaveJourney<'_>) -> Result<JourneyReceipt, CheckpointError> {
+    let mut lanes: Vec<(String, JsonValue)> = Vec::new();
+    let mut notices: Vec<Notice> = Vec::new();
+
+    // 1. FILES — stable-capture walk; blobs stream straight into the CAS.
+    if let Some(spec) = journey.files.take() {
+        let (name, payload, file_notices) = journey.capture_files_lane(spec)?;
+        lanes.push((name, payload));
+        notices.extend(file_notices);
+    }
+
+    // 2. ENV — exclusion policy first, then per-entry sealing. Requesting
+    //    env without key material refuses with the JS CLI sentence verbatim.
+    if let Some(env) = journey.env.take() {
+        let Some(key_provider) = env.key_provider else {
+            return Err(no_env_key_refusal());
+        };
+        let spec = EnvCaptureSpec {
+            key_provider,
+            key_id: env.key_id,
+            key_version: env.key_version,
+            capture_id: env.capture_id,
+            captured_at: (journey.now)(),
+            exclude_names: env.exclude_names,
+            exclude_values: env.exclude_values,
+            providers: env.providers,
+        };
+        lanes.push(("env".to_string(), crate::lane_env::capture_env(&spec)?));
+    }
+
+    // 3. STATE — floor cursors with derived barrier strength. The store root
+    //    anchors the state/floor-inside-store refusal.
+    if let Some(state) = journey.state.take() {
+        let payload = capture_floor_cursors(
+            &state.floors,
+            Some(journey.publisher.paths().root.as_path()),
+            state.transaction,
+            journey.now,
+            state.read_cursor,
+        )?;
+        lanes.push(("state".to_string(), payload));
+    }
+
+    // 4.–5. Publish manifests + mint the record via the hardened prefix.
+    let args = SaveArgs {
+        lanes,
+        producer_app: journey.producer_app,
+        producer_version: journey.producer_version,
+        ts: &(journey.now)(),
+        parent: journey.parent,
+    };
+    let save = save_prefix(
+        journey.publisher,
+        journey.project_id,
+        journey.root_id,
+        &args,
+    )?;
+    Ok(JourneyReceipt { save, notices })
+}

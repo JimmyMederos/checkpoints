@@ -21,6 +21,7 @@
 #![forbid(unsafe_code)]
 
 pub mod init;
+pub mod lane_env;
 pub mod manifest;
 pub mod publish;
 pub mod record;
