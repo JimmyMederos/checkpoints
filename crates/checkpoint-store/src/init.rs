@@ -32,7 +32,17 @@
 //! store by planting a symlink at the final path component. The acquisition
 //! now runs entirely through rooted handles:
 //!
-//! 0. MISSING ANCESTOR directories of the parent are NO LONGER created by
+//! 0. the requested store-root path is FIRST lexically normalized into an
+//!    absolute path ([`normalize_absolute_lexical`]): relative inputs are
+//!    absolutized against the working directory; `.` and redundant
+//!    separators are dropped; `..` pops one real component (clamping at
+//!    the filesystem root / Windows prefix root). The normalization is
+//!    deliberately LEXICAL, never symlink-resolving — links on the path
+//!    are refused by the walk below, not followed, so resolving them here
+//!    would silently do the attacker's redirection first. Without this,
+//!    the component filter below silently DROPPED `..`, mis-placing
+//!    `../store` at `./store`;
+//! 1. MISSING ANCESTOR directories of the parent are NO LONGER created by
 //!    an ambient recursive ensure (second adversarial round): the parent
 //!    path is walked from the FILESYSTEM ROOT SIDE with read-only lstats
 //!    down to the deepest existing directory anchor — an existing
@@ -41,10 +51,10 @@
 //!    not) — and every missing component is then created THROUGH the held
 //!    handle one level at a time, each child re-opened as the next
 //!    no-follow, identity-witnessed authority before descending;
-//! 1. the store root's PARENT directory is opened as a [`StdRootedDir`] and
+//! 2. the store root's PARENT directory is opened as a [`StdRootedDir`] and
 //!    its identity witnessed (`FS-THREAT-MODEL §4` — the one ambient
 //!    resolution);
-//! 2. after the [`InitAuthorityProbe`] seam hook, the parent NAME is
+//! 3. after the [`InitAuthorityProbe`] seam hook, the parent NAME is
 //!    re-witnessed against the pinned identity (read-only ambient lstat) —
 //!    a parent swapped in that window is the typed refusal
 //!    `store/parent-swapped`, before ANY effect. Because the pinned
@@ -52,17 +62,17 @@
 //!    handle chain, this witness covers swaps at ANY ancestor position: a
 //!    renamed-and-replaced intermediate changes what the parent path
 //!    resolves to;
-//! 3. the final component is validated WITHOUT following symlinks through
+//! 4. the final component is validated WITHOUT following symlinks through
 //!    the pinned handle (lstat): a symlinked store root — dangling or not —
 //!    is the typed refusal `store/root-symlink`; a non-directory is
 //!    `fs/type-mismatch`;
-//! 4. a missing store root is created THROUGH the parent handle
+//! 5. a missing store root is created THROUGH the parent handle
 //!    (`create_dir`, no-follow reopen on race), then opened as a child-root
 //!    authority (`open_child_root`);
-//! 5. the publisher's own root open must witness the SAME identity as the
+//! 6. the publisher's own root open must witness the SAME identity as the
 //!    child-root authority (`fs/root-identity-changed` otherwise), closing
 //!    the check-to-use window between creation and publication;
-//! 6. ALL layout creation (`objects/ records/ heads/ tmp/`) happens through
+//! 7. ALL layout creation (`objects/ records/ heads/ tmp/`) happens through
 //!    the publisher's pinned store-root handle, as before.
 //!
 //! Parity note (documented divergence, superseded): the JS `ensureDir`
@@ -90,7 +100,7 @@
 //! safety-correction deferred by conductor ruling — disposable single-writer
 //! stores only.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use checkpoint_format::config::{
@@ -202,8 +212,13 @@ pub fn init_store_with_probe(
 ) -> Result<InitOutcome, CheckpointError> {
     // PINNED PARENT AUTHORITY FIRST (wave-1 hardening): no ambient mutation
     // happens before a rooted handle pins the parent of the store root.
-    let store_rooted = acquire_store_root(root, probe)?;
-    let publisher = Publisher::open(root)?;
+    let normalized = normalize_absolute_lexical(root)?;
+    let store_rooted = acquire_store_root(&normalized, probe)?;
+    // The publisher opens the NORMALIZED path: a raw traversal form
+    // ("a/../store") would fail its ambient open on components the
+    // normalization legitimately erased. The identity cross-check below
+    // still proves both opens saw the same directory.
+    let publisher = Publisher::open(&normalized)?;
     // Close the check-to-use window between creating/opening the store root
     // through the parent authority and the publisher's own root open (§4):
     // a name swapped in between must not redirect publication.
@@ -311,6 +326,67 @@ pub fn init_store_with_probe(
     })
 }
 
+/// Lexically normalize a requested store path into a NORMALIZED ABSOLUTE
+/// path, before any authority acquisition (wave-1 hardening REV 3 blocker
+/// correction).
+///
+/// Algorithm:
+///
+/// 1. a RELATIVE input is first absolutized against
+///    [`std::env::current_dir`] (`cwd.join(path)` — an absolute or
+///    prefixed replacement input replaces the cwd wholesale);
+/// 2. the components of that absolute path are then rebuilt left to right:
+///    [`Component::Prefix`] (Windows drive/UNC/verbatim shapes) and
+///    [`Component::RootDir`] are preserved VERBATIM; [`Component::CurDir`]
+///    is skipped; repeated separators collapse naturally because
+///    `components()` never yields them as separate entries;
+/// 3. [`Component::ParentDir`] pops the last pushed NORMAL component via
+///    [`PathBuf::pop`]. Popping past the root keeps the root: POSIX says
+///    `/.. == /`, and on Windows `pop` stops at the prefix+root
+///    (`C:\.. == C:\`) and at the bare prefix (`C:`), never below.
+///
+/// WHY LEXICAL, NOT SYMLINK-RESOLVING normalization: symlinks on the store
+/// path are REFUSED by the anchor walk ([`acquire_parent_authority`] and the
+/// final-component check), never followed. A canonicalize() pass would
+/// RESOLVE those links first — doing the attacker's redirection for them,
+/// and turning the typed `store/parent-symlink` refusal into silent
+/// following. Lexical normalization only removes `.`/`..`/redundant
+/// separators from what the user actually asked for; every remaining
+/// component is still walked, lstat'ed, and refused if it is a link.
+pub(crate) fn normalize_absolute_lexical(path: &Path) -> Result<PathBuf, CheckpointError> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        let cwd = std::env::current_dir().map_err(|e| {
+            checkpoint_fs::error::io(
+                e,
+                "resolve the current directory",
+                &path.display().to_string(),
+            )
+        })?;
+        // A prefix-carrying input ("C:foo" drive-relative on Windows)
+        // replaces the cwd here by push() semantics; such inputs stay
+        // drive-relative lexically (documented unportable edge).
+        cwd.join(path)
+    };
+
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // Clamps at the root: pop() is a no-op returning false on
+                // "/", "C:\", and bare prefixes — never pops below them.
+                normalized.pop();
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    Ok(normalized)
+}
+
 /// Acquire authority over the store root through its PINNED PARENT (see the
 /// module docs, "pinned parent authority"). Returns the child-root authority
 /// on the store root itself; the caller cross-checks it against whatever the
@@ -319,11 +395,19 @@ fn acquire_store_root(
     root: &Path,
     probe: &impl InitAuthorityProbe,
 ) -> Result<StdRootedDir, CheckpointError> {
-    let name = root
+    // BLOCKER CORRECTION (REV 3): normalize the requested store-root path
+    // into a normalized ABSOLUTE LEXICAL path BEFORE anything derives from
+    // it. Without this, `../store` lost its ParentDir component in the
+    // anchor walk and the store silently landed at `./store`; `a/../b`
+    // collapsed to `a/b`. Everything below (name, parent, probe path,
+    // re-witness, anchor walk) consumes the normalized form; user-facing
+    // refusals keep echoing the ORIGINAL `root`.
+    let normalized = normalize_absolute_lexical(root)?;
+    let name = normalized
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| path_invalid_root(root))?;
-    let parent_path = match root.parent() {
+    let parent_path = match normalized.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
         _ => PathBuf::from("."), // a bare relative store name sits in cwd
     };
@@ -408,6 +492,12 @@ fn acquire_store_root(
 ///    the pinned identity is the deepest chain component resolved THROUGH
 ///    this handle chain: a renamed-and-replaced intermediate changes what
 ///    the parent path resolves to.
+///
+/// INPUT INVARIANT (REV 3): `parent_path` arrives already normalized by
+/// [`normalize_absolute_lexical`] — absolute, no CurDir, no ParentDir, no
+/// redundant separators. The Normal-only filter below therefore drops
+/// NOTHING meaningful; it survives only as defense in depth for the
+/// non-UTF-8 refusal.
 fn acquire_parent_authority(parent_path: &Path) -> Result<StdRootedDir, CheckpointError> {
     let mut components: Vec<String> = Vec::new();
     for component in parent_path.components() {
@@ -1261,5 +1351,291 @@ mod tests {
             other => panic!("no machine-readable reason in {err}: {other:?}"),
         }
         assert_eq!(std::fs::read(&final_path).unwrap(), b"attacker bytes");
+    }
+
+    // -----------------------------------------------------------------------
+    // REV 3 blocker correction: lexical normalization of the store path.
+    // -----------------------------------------------------------------------
+
+    /// Serializes tests that change the PROCESS working directory —
+    /// `std::env::set_current_dir` is process-global, and the rest of the
+    /// suite runs on parallel threads (all using absolute temp paths, so
+    /// they are indifferent to cwd as long as it is restored).
+    static CWD_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Scoped cwd switch: restores the previous directory on drop (so the
+    /// `TempRoot` cleanup can remove the tree we chdir'd into).
+    struct ChDir(PathBuf);
+
+    impl ChDir {
+        fn new(path: &Path) -> Self {
+            let old = std::env::current_dir().expect("read cwd");
+            std::env::set_current_dir(path).expect("chdir");
+            ChDir(old)
+        }
+    }
+
+    impl Drop for ChDir {
+        fn drop(&mut self) {
+            std::env::set_current_dir(&self.0).expect("restore cwd");
+        }
+    }
+
+    /// The pure normalization function, for the shape tables below.
+    fn norm(path: &str) -> PathBuf {
+        normalize_absolute_lexical(Path::new(path)).unwrap()
+    }
+
+    /// A store layout landed EXACTLY at the expected absolute location:
+    /// four working dirs plus a stamped store.json.
+    fn assert_store_at(dir: &Path) {
+        assert!(dir.is_dir(), "{} must be a directory", dir.display());
+        assert!(
+            dir.join(STORE_FILE).is_file(),
+            "config at {}",
+            dir.display()
+        );
+        for sub in ["objects", "records", "heads", "tmp"] {
+            assert!(dir.join(sub).is_dir(), "{sub} under {}", dir.display());
+        }
+    }
+
+    /// "../store" from a cwd-relative position: the store must land at the
+    /// LEXICALLY NORMALIZED absolute location (`<base>/store`), and no
+    /// decoy sibling may be created inside the cwd itself.
+    #[test]
+    fn cwd_relative_parent_traversal_lands_at_normalized_location() {
+        let _cwd = CWD_LOCK.lock().unwrap();
+        let base = TempRoot::new("dotdot-cwd");
+        std::fs::create_dir_all(base.path()).unwrap();
+        let deep = base.path().join("deep");
+        std::fs::create_dir(&deep).unwrap();
+
+        let _guard = ChDir::new(&deep);
+        let outcome = init_store(Path::new("../store"), "proj", "root", || FIXED_MS).unwrap();
+        drop(_guard);
+        assert!(outcome.created);
+
+        assert_store_at(&base.path().join("store"));
+        // No decoy: nothing named "store" inside the cwd.
+        assert!(
+            !deep.join("store").exists(),
+            "the old bug placed the store INSIDE the traversal origin"
+        );
+    }
+
+    /// "a/../store": the ParentDir component pops the pushed "a" instead of
+    /// being silently dropped — normalized to `<base>/store`, and NOTHING
+    /// is created at `<base>/a`.
+    #[test]
+    fn inner_dotdot_component_pops_the_pushed_normal() {
+        let _cwd = CWD_LOCK.lock().unwrap();
+        let base = TempRoot::new("dotdot-inner");
+        std::fs::create_dir_all(base.path()).unwrap();
+
+        let _guard = ChDir::new(base.path());
+        let outcome = init_store(Path::new("a/../store"), "proj", "root", || FIXED_MS).unwrap();
+        drop(_guard);
+        assert!(outcome.created);
+
+        assert_store_at(&base.path().join("store"));
+        assert!(
+            !base.path().join("a").exists(),
+            "no intermediate 'a' may be born just to be traversed out of"
+        );
+    }
+
+    /// "./store", ".//store", and repeated/trailing separators all collapse
+    /// to the same plain placement.
+    #[test]
+    fn curdir_and_redundant_separators_collapse() {
+        let _cwd = CWD_LOCK.lock().unwrap();
+        for (tag, requested) in [
+            ("dot", "./store"),
+            ("dotslashslash", ".//store"),
+            ("multi-sep", "a//b///c/store"),
+        ] {
+            let base = TempRoot::new(tag);
+            std::fs::create_dir_all(base.path()).unwrap();
+
+            let _guard = ChDir::new(base.path());
+            let outcome = init_store(Path::new(requested), "proj", "root", || FIXED_MS).unwrap();
+            drop(_guard);
+            assert!(outcome.created, "{requested}");
+
+            let expected = match tag {
+                "multi-sep" => base.path().join("a/b/c/store"),
+                _ => base.path().join("store"),
+            };
+            assert_store_at(&expected);
+        }
+    }
+
+    /// ".."-chains reaching past the filesystem root clamp AT THE ROOT
+    /// without error ("/.. == /"), per POSIX; Windows prefix roots behave
+    /// identically via pop()'s no-op-at-root semantics.
+    #[test]
+    fn dotdot_chain_clamps_at_filesystem_root() {
+        assert_eq!(norm("/.."), PathBuf::from("/"));
+        assert_eq!(norm("/../.."), PathBuf::from("/"));
+        assert_eq!(norm("/a/b/c/../../../.."), PathBuf::from("/"));
+        // And one step short still lands one level deep.
+        assert_eq!(norm("/a/b/c/../.."), PathBuf::from("/a"));
+    }
+
+    /// End-to-end: a long-but-not-root-clamping ".."-chain from a deep cwd
+    /// lands exactly where the arithmetic says, creating only the real
+    /// chain components through the handle walk.
+    #[test]
+    fn long_dotdot_chain_from_deep_cwd_lands_exactly() {
+        let _cwd = CWD_LOCK.lock().unwrap();
+        let base = TempRoot::new("dotdot-long");
+        let deep = base.path().join("a/b/c/d");
+        std::fs::create_dir_all(&deep).unwrap();
+
+        // d → c → b → a, then "store".
+        let _guard = ChDir::new(&deep);
+        let outcome =
+            init_store(Path::new("../../../../store"), "proj", "root", || FIXED_MS).unwrap();
+        drop(_guard);
+        assert!(outcome.created);
+        assert_store_at(&base.path().join("store"));
+        for prefix in ["a/b/c/d", "a"] {
+            assert!(base.path().join(prefix).is_dir(), "{prefix} must remain");
+        }
+        // Nothing extra appeared anywhere along the walked chain: exactly
+        // the traversed 'a' chain plus the store itself.
+        let mut names: Vec<String> = std::fs::read_dir(base.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["a", "store"]);
+    }
+
+    /// A symlink sitting IN THE NORMALIZED parent chain refuses typed
+    /// (`store/parent-symlink`) and its target stays untouched.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_in_normalized_parent_chain_refuses_typed() {
+        use std::os::unix::fs::symlink;
+
+        let base = TempRoot::new("sym-norm-chain");
+        let parent = base.path().join("real");
+        std::fs::create_dir_all(&parent).unwrap();
+        let outside = base.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join(".sentinel"), b"untouched").unwrap();
+        symlink(&outside, parent.join("link")).unwrap();
+
+        let Err(err) = init_store(&parent.join("link/store"), "proj", "root", || FIXED_MS) else {
+            panic!("symlink in the parent chain must refuse");
+        };
+        assert_eq!(err.code, "store/parent-symlink", "{err}");
+        // The link target was never followed or populated.
+        assert_eq!(
+            std::fs::read(outside.join(".sentinel")).unwrap(),
+            b"untouched"
+        );
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
+        assert!(!parent.join("link/store.json").exists());
+    }
+
+    /// WHY LEXICAL IS CORRECT HERE: an UNNORMALIZED input whose `..`
+    /// cancels a symlinked component ("link/../store") normalizes the
+    /// link AWAY without ever resolving it — the store lands at
+    /// `<base>/store` and the link target stays untouched. Resolving
+    /// symlinks during normalization would have followed the link AND
+    /// defeated the typed refusal that protects every remaining link.
+    #[cfg(unix)]
+    #[test]
+    fn lexical_normalization_never_resolves_cancelled_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let _cwd = CWD_LOCK.lock().unwrap();
+        let base = TempRoot::new("sym-cancelled");
+        std::fs::create_dir_all(base.path()).unwrap();
+        let target = base.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        symlink(&target, base.path().join("link")).unwrap();
+        std::fs::write(target.join(".sentinel"), b"untouched").unwrap();
+
+        let _guard = ChDir::new(base.path());
+        let outcome = init_store(Path::new("link/../store"), "proj", "root", || FIXED_MS).unwrap();
+        drop(_guard);
+        assert!(outcome.created);
+        assert_store_at(&base.path().join("store"));
+        // The link's target saw NO traffic through the cancellation.
+        assert_eq!(
+            std::fs::read(target.join(".sentinel")).unwrap(),
+            b"untouched"
+        );
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 1);
+    }
+
+    /// Pure-function table, PORTABLE rows (POSIX shapes; asserted here on
+    /// Linux and anywhere with Unix path semantics).
+    #[cfg(unix)]
+    #[test]
+    fn normalization_shape_table_portable_rows() {
+        assert_eq!(norm("/a/b/../c"), PathBuf::from("/a/c"));
+        assert_eq!(norm("/a/../.."), PathBuf::from("/"));
+        assert_eq!(norm("/."), PathBuf::from("/"));
+        assert_eq!(norm("/a/."), PathBuf::from("/a"));
+        assert_eq!(norm("/a//b///c"), PathBuf::from("/a/b/c"));
+        assert_eq!(norm("//a//b"), PathBuf::from("/a/b")); // POSIX leaves "//" special; Rust components do not
+        assert_eq!(norm("/a/b/./../c/./d"), PathBuf::from("/a/c/d"));
+
+        // Relative rows depend on the cwd — pinned under the lock, and
+        // compared against the OBSERVED cwd (current_dir is canonical, so
+        // this stays honest even when $TMPDIR contains a symlink).
+        let _cwd = CWD_LOCK.lock().unwrap();
+        let base = TempRoot::new("norm-table");
+        std::fs::create_dir_all(base.path()).unwrap();
+        let guard = ChDir::new(base.path());
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(norm("a/../b"), cwd.join("b"));
+        assert_eq!(norm("."), cwd);
+        assert_eq!(norm(".."), cwd.parent().unwrap());
+        assert_eq!(norm("a/./b//c/"), cwd.join("a/b/c"));
+        drop(guard);
+    }
+
+    /// Pure-function table, UNPORTABLE-ON-LINUX rows (Windows prefix
+    /// shapes): DOCUMENTED here, ASSERTED only under cfg(windows).
+    ///
+    /// | input                          | expected output              |
+    /// |--------------------------------|------------------------------|
+    /// | `C:\a\..\b`                    | `C:\b`                       |
+    /// | `C:\..`                        | `C:\` (clamps at drive root) |
+    /// | `C:\`                          | `C:\`                        |
+    /// | `\\?\C:\a\..\`                 | `\\?\C:\`                    |
+    /// | `\\?\UNC\srv\share\a\..\b`     | `\\?\UNC\srv\share\b`        |
+    /// | `C:a\..\b`                     | `C:b` (drive-relative kept)  |
+    #[cfg(windows)]
+    #[test]
+    fn normalization_shape_table_windows_prefix_rows() {
+        assert_eq!(norm(r"C:\a\..\b"), PathBuf::from(r"C:\b"));
+        assert_eq!(norm(r"C:\.."), PathBuf::from(r"C:\"));
+        assert_eq!(norm(r"C:\"), PathBuf::from(r"C:\"));
+        assert_eq!(norm(r"\\?\C:\a\..\"), PathBuf::from(r"\\?\C:\"));
+        assert_eq!(
+            norm(r"\\?\UNC\srv\share\a\..\b"),
+            PathBuf::from(r"\\?\UNC\srv\share\b")
+        );
+        assert_eq!(
+            norm(r"\\?\UNC\srv\share\.."),
+            PathBuf::from(r"\\?\UNC\srv\share\")
+        );
+    }
+
+    /// Relative WINDOWS inputs with a drive prefix are an honestly
+    /// unportable edge: push() semantics replace the process cwd, so such
+    /// inputs stay DRIVE-relative lexically. Documented, not asserted off
+    /// Windows.
+    #[cfg(windows)]
+    #[test]
+    fn windows_drive_relative_inputs_stay_drive_relative() {
+        assert_eq!(norm(r"C:a\..\b"), PathBuf::from(r"C:b"));
     }
 }

@@ -233,6 +233,7 @@ dependencies = [
  "checkpoint-fs",
  "checkpoint-history",
  "getrandom",
+ "sha2",
 ]
 
 [[package]]

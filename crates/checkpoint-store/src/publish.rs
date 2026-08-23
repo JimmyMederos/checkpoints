@@ -66,6 +66,56 @@
 //! size) are byte-identical to the contract, only the corrupt-at-address
 //! case changes from "silently succeed" to a typed refusal.
 //!
+//! # Dedup passes through the SAME receipt discipline as fresh publication
+//! (Gate 2 wave-1 hardening REVISION 3)
+//!
+//! VERIFIED BLOCKER (this revision): the dedup short-circuit returned
+//! `deduped: true` from address-presence + content verification alone, with
+//! NONE of the fresh-publication receipt guards. A root renamed away and
+//! replaced mid-dedup certified hashes of a DETACHED old root while the
+//! operator-visible store did not contain the object; a final-name
+//! replacement after the hash certified stale truth. Correction — dedup is
+//! now guarded end to end, in this exact order:
+//!
+//! 1. **PRE**: [`RootedDir::revalidate_binding`] — the store path must
+//!    still name the witnessed inode before anything is read
+//!    (`fs/root-identity-changed` on swap);
+//! 2. **NO-FOLLOW OPEN** of `objects/<hh>/<hash>` THROUGH the root
+//!    authority; the opened handle is HELD for the whole verification (the
+//!    continuous witness — every later step reads THE SAME inode);
+//! 3. **fstat** via [`checkpoint_fs::backend::file_identity`]: a non-file
+//!    or wrong-size occupant refuses `cas/corrupt-object` with
+//!    `{actual: "size-mismatch"}` exactly as before, zero content read;
+//! 4. **stream-hash THROUGH THE HELD HANDLE** under
+//!    `ByteBudget { role: "cas-object", bytes: expected_len }`; mismatch →
+//!    `cas/corrupt-object` as before;
+//! 5. **FINAL ADDRESS WITNESS**: the name is re-derived through a FRESH
+//!    authority walk (promote's directory-leg discipline) and must STILL
+//!    resolve — no-follow reopen — to THE SAME inode that was just hashed;
+//!    any swap/replacement refuses typed `cas/address-unverified`;
+//! 6. **POST**: [`RootedDir::revalidate_binding`] once more immediately
+//!    BEFORE `deduped: true` is returned.
+//!
+//! ## Classification note: `cas/address-unverified`
+//!
+//! A distinct store-side code (not a reuse of checkpoint-fs'
+//! `fs/promote-unverified`): dedup promotes nothing, so "promote-unverified"
+//! is the wrong vocabulary — the failed proof is that an ADDRESS stopped
+//! naming the bytes just verified. Constructor follows the existing
+//! `integrity_error` pattern with detail `{hash, reason}` where reason is
+//! one of `identity` (fresh-walk reopen saw a different inode),
+//! `absent` (the verified name vanished), or `type` (the name no longer
+//! resolves as a regular file through no-follow — a symlink is refused and
+//! its target NEVER followed). Like `fs/promote-unverified`, it certifies
+//! nothing: no receipt, no overwrite, bytes left exactly as found.
+//!
+//! # Deterministic injection ([`DedupProbe`])
+//!
+//! Following the established probe conventions (`InitAuthorityProbe`,
+//! `EntropySource`), an optional observer fires between the guards so tests
+//! can act inside the verification window deterministically. Production
+//! default is the no-op unit type.
+//!
 //! # Role-derived budgets, not a global ceiling
 //!
 //! There is deliberately NO fixed byte ceiling on dedup rehash or on
@@ -101,7 +151,8 @@ use checkpoint_format::error::integrity_error;
 use checkpoint_format::layout::{layout, StorePaths};
 use checkpoint_format::{sha256_hex, CheckpointError, ContentHash, JsonObject, JsonValue};
 use checkpoint_fs::{
-    ByteBudget, ContentExpectation, EntryKind, PublishOptions, RootedDir, StdRootedDir,
+    backend::file_identity, ByteBudget, ContentExpectation, EntryKind, PublishOptions, RootedDir,
+    StdRootedDir,
 };
 
 use crate::rand::{default_source, try_staging_name, EntropySource};
@@ -112,6 +163,25 @@ use crate::rand::{default_source, try_staging_name, EntropySource};
 fn seam_on_boundary(boundary: &str) {
     crate::seam::crash_point(boundary);
 }
+
+/// Test seam for the DEDUP RECEIPT GUARDS (Gate 2 wave-1 hardening
+/// REVISION 3), mirroring the [`crate::init::InitAuthorityProbe`]
+/// convention: the hooks fire at the two points inside the dedup
+/// verification window where a racing attacker could swap the store root or
+/// the final address, and no boundary observer covers. Production passes
+/// `()` — the no-op default.
+pub trait DedupProbe: Send + Sync {
+    /// Called after the existing object has been OPENED through the root
+    /// authority, fstat-witnessed and its identity recorded, BEFORE the
+    /// content leg hashes the held handle. Fires with the hex address.
+    fn on_object_opened(&self, _hash: &str) {}
+    /// Called after the content leg verified the held handle's bytes
+    /// against their address, BEFORE the final-address witness re-derives
+    /// the name through a fresh authority walk. Fires with the hex address.
+    fn on_content_verified(&self, _hash: &str) {}
+}
+
+impl DedupProbe for () {}
 
 /// [`PublishOptions::DURABLE`] plus the five publication-boundary seams AND
 /// the FRESH-PUBLISH RECEIPT PROOF: `expected_content` carries the content
@@ -158,6 +228,10 @@ pub struct Publisher {
     /// entropy seam). Production carries [`crate::rand::GetrandomSource`];
     /// tests inject a failing source to kill-test the typed refusal.
     entropy: Arc<dyn EntropySource>,
+    /// The dedup-receipt-guard probe (REVISION 3). Production carries the
+    /// no-op unit; tests inject a [`DedupProbe`] to swap the root or the
+    /// final address mid-verification deterministically.
+    dedup_probe: Arc<dyn DedupProbe>,
 }
 
 impl Publisher {
@@ -168,7 +242,7 @@ impl Publisher {
     /// (`fs/root-identity-changed` when the path stops naming the witnessed
     /// inode).
     pub fn open(root: &Path) -> Result<Publisher, CheckpointError> {
-        Publisher::open_with_entropy(root, default_source())
+        Publisher::open_with_entropy_and_probe(root, default_source(), Arc::new(()))
     }
 
     /// [`Publisher::open`] with an INJECTED ENTROPY SOURCE for staging-name
@@ -179,10 +253,30 @@ impl Publisher {
         root: &Path,
         entropy: Arc<dyn EntropySource>,
     ) -> Result<Publisher, CheckpointError> {
+        Publisher::open_with_entropy_and_probe(root, entropy, Arc::new(()))
+    }
+
+    /// [`Publisher::open`] with an INJECTED DEDUP PROBE — the test seam of
+    /// the dedup receipt guards (see [`DedupProbe`]). The public contract is
+    /// identical; production uses [`Publisher::open`] (no-op probe).
+    pub fn open_with_probe(
+        root: &Path,
+        probe: Arc<dyn DedupProbe>,
+    ) -> Result<Publisher, CheckpointError> {
+        Publisher::open_with_entropy_and_probe(root, default_source(), probe)
+    }
+
+    /// The full injection constructor: entropy source AND dedup probe.
+    pub fn open_with_entropy_and_probe(
+        root: &Path,
+        entropy: Arc<dyn EntropySource>,
+        dedup_probe: Arc<dyn DedupProbe>,
+    ) -> Result<Publisher, CheckpointError> {
         Ok(Publisher {
             paths: layout(root),
             root: RootedDir::open(root)?,
             entropy,
+            dedup_probe,
         })
     }
 
@@ -217,46 +311,200 @@ impl Publisher {
         )
     }
 
-    /// `objects/<hh>/<hash>` integrity witness (`BlobStore.has` hardened):
-    /// `Ok(None)` = absent at the address (the rooted walk answers ENOENT as
-    /// absent, C8); `Ok(true)` = present AND its stored bytes re-hash to the
-    /// address they were filed under; `Err(cas/corrupt-object)` = present
-    /// but corrupt — mirrored from the reader's verdict, bytes left in
-    /// place (see the module doc's dedup correction note).
+    /// `objects/<hh>/<hash>` integrity witness (`BlobStore.has` hardened),
+    /// under the FULL RECEIPT DISCIPLINE of fresh publication (REVISION 3 —
+    /// see the module doc's guard chain): PRE root-binding revalidation;
+    /// no-follow open THROUGH the root authority with the handle HELD as the
+    /// continuous witness; fstat type/size gate (zero content read on
+    /// mismatch); stream-hash THROUGH THE HELD HANDLE under the role-derived
+    /// budget; the [`DedupProbe`] seam; FINAL ADDRESS WITNESS (fresh
+    /// authority walk + no-follow reopen + inode identity compare); POST
+    /// root-binding revalidation immediately before `deduped: true`.
+    ///
+    /// `Ok(None)`-shaped `Ok(false)` = absent at the address (the rooted
+    /// walk answers ENOENT as absent, C8) → caller publishes fresh.
+    /// `Err(cas/corrupt-object)` = present but corrupt — mirrored from the
+    /// reader's verdict, bytes left in place. `Err(cas/address-unverified)`
+    /// = content verified but the address changed mid-verification —
+    /// nothing certified. `Err(fs/root-identity-changed)` = the store path
+    /// stopped naming the witnessed inode before/after verification.
     ///
     /// ROLE-DERIVED PROTOCOL (R-10; GOVERNING-DIRECTION §"Streaming and
     /// role-specific budgets"): `expected_len` is `bytes.len()` — the size
-    /// this very call holds — never a global constant. Stat first; a
-    /// wrong-length or non-regular occupant refuses
-    /// `actual: "size-mismatch"` WITHOUT reading a byte; an equal-size
-    /// occupant is stream-hashed under a budget that is exactly
-    /// `expected_len`, so the rehash is bounded by construction at every
-    /// payload size and idempotency holds above any fixed cap.
+    /// this very call holds — never a global constant, so idempotency holds
+    /// at every payload size.
     fn verified_object_at_address(
         &self,
         hash: &ContentHash,
         expected_len: u64,
     ) -> Result<bool, CheckpointError> {
+        // 1. PRE: the store path must still name the witnessed inode before
+        // anything is read — a swapped root refuses typed here instead of
+        // verifying a DETACHED tree.
+        self.root.revalidate_binding()?;
+
         let rel = format!("objects/{}/{}", hash.shard(), hash.as_str());
         let Some(meta) = self.root.metadata(&rel)? else {
             return Ok(false);
         };
+        // 2./3. NO-FOLLOW OPEN through the authority, held for the whole
+        // verification. The lstat classification first keeps today's exact
+        // refusal shape for a non-file occupant (`size-mismatch`, zero
+        // bytes read).
         if meta.kind != EntryKind::File || meta.len != expected_len {
             return Err(self.corrupt_object_error(hash, "size-mismatch"));
         }
+        let mut held = match self.root.open_regular_file(&rel)? {
+            Some(file) => file,
+            // Vanished between stat and open (C8/R3): treat as absent; the
+            // caller proceeds to a fresh publish of the very bytes it holds.
+            None => return Ok(false),
+        };
+        // fstat ON THE HELD HANDLE via file_identity: closes the
+        // lstat→open window and records THE INODE whose bytes are about to
+        // be hashed — the identity the final-address witness compares
+        // against.
+        let stat = held
+            .metadata()
+            .map_err(|e| checkpoint_fs::error::io(e, "fstat", &rel))?;
+        if !stat.is_file() || stat.len() != expected_len {
+            return Err(self.corrupt_object_error(hash, "size-mismatch"));
+        }
+        let hashed_identity = file_identity(&held)
+            .map_err(|e| checkpoint_fs::error::io(e, "witness dedup identity", &rel))?;
+
+        // Injection seam #1: the occupant is opened, witnessed, sized — an
+        // attacker may act before its bytes are hashed.
+        self.dedup_probe.on_object_opened(hash.as_str());
+
+        // 4. stream-hash THROUGH THE HELD HANDLE under the role budget (the
+        // budget IS the expected size — bounded by construction, zero
+        // unbounded memory at every payload size).
         let budget = ByteBudget {
             role: "cas-object",
             bytes: expected_len,
         };
-        match self.root.hash_file_streaming(&rel, budget)? {
-            Some((outcome, actual)) if outcome.bytes == expected_len && actual == hash.as_str() => {
-                Ok(true)
-            }
-            Some((_, actual)) => Err(self.corrupt_object_error(hash, &actual)),
-            // Vanished between stat and read (C8): treat as absent; the
-            // caller proceeds to a fresh publish of the very bytes it holds.
-            None => Ok(false),
+        let actual = Self::stream_hash_held(&mut held, budget, &rel)?;
+        if actual != hash.as_str() {
+            return Err(self.corrupt_object_error(hash, &actual));
         }
+
+        // Injection seam #2: content verified — an attacker may swap the
+        // root or the final name before the witness legs run.
+        self.dedup_probe.on_content_verified(hash.as_str());
+
+        // 5. FINAL ADDRESS WITNESS: re-derive the name through a FRESH
+        // authority walk (promote's directory-leg discipline) and confirm it
+        // STILL resolves — no-follow reopen — to THE SAME inode just hashed.
+        let fresh = match self.root.open_regular_file(&rel) {
+            Ok(Some(file)) => file,
+            Ok(None) => return Err(self.address_unverified_error(hash, "absent")),
+            Err(err) => {
+                // A terminal symlink refuses fs/type-mismatch from the
+                // no-follow reopen WITHOUT following its target (C3); any
+                // other walk failure equally means the name stopped naming
+                // the verified object. Both refuse this typed code.
+                let reason = if err.code == "fs/type-mismatch" {
+                    "type"
+                } else {
+                    "walk"
+                };
+                return Err(self.address_unverified_error(hash, reason));
+            }
+        };
+        if let (Some(witnessed), Some(now)) = (
+            hashed_identity,
+            file_identity(&fresh)
+                .map_err(|e| checkpoint_fs::error::io(e, "witness dedup address", &rel))?,
+        ) {
+            if witnessed != now {
+                return Err(self.address_unverified_error(hash, "identity"));
+            }
+        }
+        drop(fresh);
+        drop(held);
+
+        // 6. POST: one more binding revalidation BEFORE the receipt — a root
+        // swapped during verification means the verified truth is detached
+        // from the operator-visible store path; certify nothing.
+        self.root.revalidate_binding()?;
+        Ok(true)
+    }
+
+    /// The typed `cas/address-unverified` refusal (REVISION 3): content
+    /// verified through the held handle, but the address did not re-resolve
+    /// to THE SAME inode through a fresh authority walk. Certifies nothing.
+    /// Classification: a store-side code distinct from checkpoint-fs'
+    /// `fs/promote-unverified` — dedup promotes nothing; the failed proof is
+    /// that an ADDRESS stopped naming the bytes just verified (see the
+    /// module doc's classification note).
+    fn address_unverified_error(&self, hash: &ContentHash, reason: &str) -> CheckpointError {
+        integrity_error(
+            "cas/address-unverified",
+            format!(
+                "object {hash} matched by content but its address did not re-resolve \
+                 to the same inode through a fresh authority walk ({reason}); \
+                 refusing to certify dedup onto an address that changed \
+                 mid-verification"
+            ),
+            JsonObject::from([
+                ("hash", JsonValue::from(hash.as_str())),
+                ("reason", JsonValue::from(reason)),
+            ]),
+        )
+    }
+
+    /// Stream-hash an OPENED, HELD file handle to lowercase sha256 hex under
+    /// `budget` — the dedup content leg reads THE SAME inode the fstat
+    /// witnessed, never a re-resolved path. Size is measured on the handle
+    /// first (an oversized occupant refuses before a byte is read); growth
+    /// past the budget mid-stream refuses at the breach. Mirrors
+    /// checkpoint-fs' post-promote hashing discipline at the caller side,
+    /// because `RootedDir::hash_file_streaming` would open a FRESH walk and
+    /// break the continuous-witness property this guard exists to prove.
+    fn stream_hash_held(
+        file: &mut std::fs::File,
+        budget: ByteBudget,
+        rel: &str,
+    ) -> Result<String, CheckpointError> {
+        use sha2::Digest;
+        use std::io::Read;
+        let stat = file
+            .metadata()
+            .map_err(|e| checkpoint_fs::error::io(e, "fstat", rel))?;
+        if stat.len() > budget.bytes {
+            return Err(checkpoint_fs::error::budget_exceeded(
+                rel,
+                budget.role,
+                stat.len(),
+                budget.bytes,
+            ));
+        }
+        let mut hasher = sha2::Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut total: u64 = 0;
+        loop {
+            let n = file
+                .read(&mut buf)
+                .map_err(|e| checkpoint_fs::error::io(e, "read", rel))?;
+            if n == 0 {
+                break;
+            }
+            total += n as u64;
+            if total > budget.bytes {
+                return Err(checkpoint_fs::error::budget_exceeded(
+                    rel,
+                    budget.role,
+                    total,
+                    budget.bytes,
+                ));
+            }
+            hasher.update(&buf[..n]);
+        }
+        Ok(hasher.finalize()[..]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect())
     }
 
     /// Store bytes; returns the address. Storing content already present is
