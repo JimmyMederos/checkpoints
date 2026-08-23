@@ -3,15 +3,16 @@
 //! certification_leg patterns).
 //!
 //! A disposable store is written ENTIRELY by the Rust `checkpoint-store`
-//! crate — `init_store`, then a FULL three-lane `save_journey` (FILES capture
-//! + sealed ENV + report-only STATE → manifests → record, the Gate-2 prefix)
-//! over seeded inputs — after which the FROZEN JavaScript engine is driven
-//! through `gen/open-rust-store.mjs` to open and verify it read-only. The leg
-//! asserts `opened:true`, verdict `intact`, verified config stamp, record
-//! id/integrity matching the receipts, all THREE lane manifests present at
-//! their CAS addresses with the registered codec_versions, every sealed ENV
-//! envelope opened BY THE ENGINE to the exact seeded plaintext (compared by
-//! sha256), and the STATE barrier/floors as the engine reads them back.
+//! crate — `init_store`, then a FULL three-lane `save_journey` (FILES
+//! capture, sealed ENV, and report-only STATE through manifests to the
+//! record, the Gate-2 prefix) over seeded inputs — after which the FROZEN
+//! JavaScript engine is driven through `gen/open-rust-store.mjs` to open and
+//! verify it read-only. The leg asserts `opened:true`, verdict `intact`,
+//! verified config stamp, record id/integrity matching the receipts, all
+//! THREE lane manifests present at their CAS addresses with the registered
+//! codec_versions, every sealed ENV envelope opened BY THE ENGINE to the
+//! exact seeded plaintext (compared by sha256), and the STATE barrier/floors
+//! as the engine reads them back.
 //!
 //! Runs in normal `cargo test`; if node itself is unavailable the leg skips
 //! LOUDLY on stderr (an unavailable oracle must never look green silently).

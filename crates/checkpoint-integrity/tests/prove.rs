@@ -259,7 +259,7 @@ fn prove_matches_the_corpus() {
         })
         .collect();
     fixtures.sort();
-    assert_eq!(fixtures.len(), 16, "the corpus pins sixteen fixtures");
+    assert_eq!(fixtures.len(), 17, "the corpus pins seventeen fixtures");
 
     let mut full_results = 0;
     let mut thrown = 0;

@@ -1848,9 +1848,7 @@ fn run_writer_lanes_reconstruction(
     let env_providers: Vec<JsonValue> = field(&env_payload, "providers")
         .and_then(JsonValue::as_array)
         .expect("env providers")
-        .iter()
-        .cloned()
-        .collect();
+        .to_vec();
     let mut shell_entries = None;
     let mut provider_rows = Vec::new();
     for provider in &env_providers {
