@@ -495,11 +495,10 @@ mod announce_tests {
 #[cfg(test)]
 mod describe_tests {
     use super::LiveTreeAuthority;
-    use crate::announce::*;
     use crate::describe::*;
     use crate::resolve::UnlinkResolution;
     use crate::write::WriteResolution;
-    use checkpoint_format::{JsonObject, JsonValue};
+    use checkpoint_format::JsonValue;
 
     #[test]
     fn delete_walker_counts_only_measured_rows() {
