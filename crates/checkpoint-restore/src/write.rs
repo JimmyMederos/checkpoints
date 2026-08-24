@@ -18,13 +18,15 @@
 //! - The caller writes without following a link at the final component
 //!   (staged-write + rename law lives with the executor, Wave 2).
 
+use checkpoint_format::{JsonObject, JsonValue};
+
 use std::path::{Path, PathBuf};
 
 use super::resolve::{boundary_for, is_inside_dir};
 
 /// Why a write at `rel_path` may not proceed, or how it may. `at` names the
 /// guard that spoke (`ancestor` vs `parent`) because the fix differs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum WriteResolution {
     /// The deepest existing ancestor escaped or sat behind a boundary.
     Escaped { resolved: PathBuf, at: &'static str },
@@ -36,8 +38,15 @@ pub enum WriteResolution {
     },
     /// The owned handle's component walk refused (symlink descent,
     /// type mismatch). Per R-G4-1 this SUPERSEDES escaped/protected
-    /// classification: typed refusal, never a raw errno.
-    Refused { detail: String },
+    /// classification: the TYPED checkpoint error is preserved verbatim —
+    /// machine-readable code + detail, never a formatted string, and never
+    /// a raw errno (exit-review finding 4).
+    Refused {
+        error: checkpoint_format::CheckpointError,
+    },
+    /// Observation verdict when the parent is ABSENT: nothing created, the
+    /// ceremony may proceed, execution MUST call create_parents_for first.
+    NeedsCreate { resolved: PathBuf },
     /// Clear to write. `resolved` is the REAL parent joined with the final
     /// component; create parents only through `created_parent`'s contract.
     Ok {
@@ -55,11 +64,71 @@ fn component_boundary(
     boundary_for(resolved, root_real, store_root_real, floor_paths)
 }
 
+/// OBSERVE-ONLY resolution (ceremony/dry-run): identical judgement to
+/// [`resolve_for_write`] but NEVER creates parents — a dry-run cannot have
+/// mkdir side effects before consent (exit-review finding 2).
+pub fn observe_for_write(
+    authority: &crate::LiveTreeAuthority,
+    rel_path: &str,
+    store_root_real: Option<&Path>,
+    floor_paths: &[PathBuf],
+) -> std::io::Result<WriteResolution> {
+    let mut r = resolve_inner(authority, rel_path, store_root_real, floor_paths, false)?;
+    if let WriteResolution::Ok {
+        parent_real: _,
+        resolved,
+    } = r
+    {
+        // Observation cannot promise the parent exists when it did not.
+        r = WriteResolution::NeedsCreate { resolved };
+    }
+    Ok(r)
+}
+
+/// POST-CONSENT parent creation through the owned handle. Re-witnesses every
+/// component on descent; any swap since observation is a TYPED refusal here.
+pub fn create_parents_for(
+    authority: &crate::LiveTreeAuthority,
+    rel_path: &str,
+) -> Result<(), checkpoint_format::CheckpointError> {
+    let full_rel = rel_path.replace('\\', "/");
+    let full_rel = full_rel.trim_matches('/');
+    let parent_rel = match full_rel.rfind('/') {
+        Some(i) => full_rel[..i].to_string(),
+        None => return Ok(()),
+    };
+    authority.rooted().ensure_dir_all(&parent_rel)
+}
+
+/// Observe THEN create (post-consent executor convenience): the full
+/// judgement with creation permitted.
 pub fn resolve_for_write(
     authority: &crate::LiveTreeAuthority,
     rel_path: &str,
     store_root_real: Option<&Path>,
     floor_paths: &[PathBuf],
+) -> std::io::Result<WriteResolution> {
+    let r = resolve_inner(authority, rel_path, store_root_real, floor_paths, true)?;
+    match r {
+        WriteResolution::NeedsCreate { resolved } => Ok(WriteResolution::Ok {
+            parent_real: resolved
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| resolved.clone()),
+            resolved,
+        }),
+        other => Ok(other),
+    }
+}
+
+/// The single judgement. `create` false = observe-only (no mkdir ever);
+/// true = post-consent execution (ensure_dir_all through the handle).
+fn resolve_inner(
+    authority: &crate::LiveTreeAuthority,
+    rel_path: &str,
+    store_root_real: Option<&Path>,
+    floor_paths: &[PathBuf],
+    create: bool,
 ) -> std::io::Result<WriteResolution> {
     let root_real = authority.root_real();
     let rooted = authority.rooted();
@@ -73,9 +142,7 @@ pub fn resolve_for_write(
     // creation goes through the owned rooted handle, whose component walk
     // witnesses identity as it descends. Any walk refusal becomes a typed
     // Refused verdict — raw errnos cannot escape.
-    let refused = |e: checkpoint_format::CheckpointError| WriteResolution::Refused {
-        detail: e.to_string(),
-    };
+    let refused = |e: checkpoint_format::CheckpointError| WriteResolution::Refused { error: e };
 
     let parent_exists = if parent_rel.is_empty() {
         true
@@ -88,10 +155,14 @@ pub fn resolve_for_write(
             Ok(Some(meta)) if meta.kind == checkpoint_fs::backend::EntryKind::Dir => true,
             Ok(Some(meta)) => {
                 return Ok(WriteResolution::Refused {
-                    detail: format!(
-                    "fs/type-mismatch: parent component {parent_rel:?} is {:?}, not a directory",
-                    meta.kind
-                ),
+                    error: checkpoint_format::error::refusal(
+                        "fs/type-mismatch",
+                        format!(
+                            "parent component {parent_rel:?} is {:?}, not a directory",
+                            meta.kind
+                        ),
+                        JsonObject::from([("path", JsonValue::from(parent_rel.as_str()))]),
+                    ),
                 })
             }
             Ok(None) => false,
@@ -134,12 +205,20 @@ pub fn resolve_for_write(
             });
         }
 
+        if !create {
+            // OBSERVE-ONLY: report NeedsCreate, touch nothing.
+            return Ok(WriteResolution::NeedsCreate {
+                resolved: root_real.join(full_rel.replace('/', std::path::MAIN_SEPARATOR_STR)),
+            });
+        }
         // Creation THROUGH THE HANDLE: its ensure_dir_all re-witnesses each
         // component as it descends, closing the validate-then-create window
         // a parent swap would open.
-        rooted
-            .ensure_dir_all(&parent_rel)
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        if let Err(e) = rooted.ensure_dir_all(&parent_rel) {
+            // A swap DURING creation surfaces here as a TYPED refusal,
+            // never an io::Error escape (exit-review finding 4).
+            return Ok(WriteResolution::Refused { error: e });
+        }
     }
 
     let resolved = root_real.join(full_rel.replace('/', std::path::MAIN_SEPARATOR_STR));

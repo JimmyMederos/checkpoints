@@ -320,14 +320,22 @@ mod write_tests {
         std::os::unix::fs::symlink(&outside, t.0.join("inner")).unwrap();
 
         let auth = authority(&t.0);
-        // R-G4-1: the handle's component walk refuses symlink descent with
-        // a typed verdict — superseding the JS raw-ENOENT crash (A3) AND
-        // any escaped classification, and firing BEFORE creation.
-        match resolve_for_write(&auth, "inner/deep/file.txt", None, &[]).unwrap() {
-            WriteResolution::Refused { detail } => {
-                assert!(detail.contains("type-mismatch"), "{detail}");
+        // PHASE 1 — OBSERVE (dry-run safe): reports NeedsCreate, touches
+        // nothing, refuses nothing on absent chains.
+        // R-G4-1: observation REFUSES too — the handle walk sees the
+        // swapped parent immediately; nothing is created, ever.
+        match super::write::observe_for_write(&auth, "inner/deep/file.txt", None, &[]).unwrap() {
+            WriteResolution::Refused { error } => {
+                assert_eq!(error.code, "fs/type-mismatch")
             }
-            other => panic!("expected refused, got {other:?}"),
+            other => panic!("expected refused at observation, got {other:?}"),
+        }
+        // PHASE 2 — CREATE (post-consent): the handle re-witnesses every
+        // component on descent; the link swap is a TYPED refusal here.
+        // Typed-law assertion: CODE EQUALITY, not substring.
+        match super::write::create_parents_for(&auth, "inner/deep/file.txt") {
+            Err(err) => assert_eq!(err.code, "fs/type-mismatch"),
+            Ok(()) => panic!("creation through a swapped parent must refuse"),
         }
         // AND nothing was created through the link.
         assert!(
@@ -367,12 +375,12 @@ mod write_tests {
                 std::env::temp_dir().join(format!("ckpt-restore-wb-out-{}", std::process::id()));
             std::fs::create_dir_all(&outside).unwrap();
             std::os::unix::fs::symlink(&outside, t.0.join("leak")).unwrap();
-            match resolve_for_write(&auth, "leak/x.txt", None, &[]).unwrap() {
+            match super::write::observe_for_write(&auth, "leak/x.txt", None, &[]).unwrap() {
                 // R-G4-1: symlink descent is a TYPED refusal, not an
                 // escaped classification (the handle never reveals where
                 // the link lands; refusing is stronger than classifying).
-                WriteResolution::Refused { detail } => {
-                    assert!(detail.contains("type-mismatch"), "{detail}");
+                WriteResolution::Refused { error } => {
+                    assert_eq!(error.code, "fs/type-mismatch");
                 }
                 other => panic!("expected refused, got {other:?}"),
             }
