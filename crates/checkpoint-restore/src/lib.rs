@@ -18,6 +18,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod announce;
 pub mod resolve;
 pub mod write;
 
@@ -360,5 +361,57 @@ mod write_tests {
             }
             let _ = std::fs::remove_dir_all(&outside);
         }
+    }
+}
+
+#[cfg(test)]
+mod announce_tests {
+    use crate::announce::*;
+
+    fn announcement(count: u64, bytes: u64) -> Announcement {
+        Announcement {
+            root: "/work".to_string(),
+            deletes: (0..count)
+                .map(|i| (format!("f{i}.txt"), if i == 0 { bytes } else { 0 }, false))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn thresholds_escalate_and_blindness_is_not_reassurance() {
+        let t = DEFAULT_DELETE_THRESHOLDS;
+        let small = assess_delete_set(&announcement(2, 10), Some(&CapturedPaths::Enumerated), t);
+        assert!(!small.unusual && !small.cannot_tell);
+
+        let big = assess_delete_set(&announcement(200, 10), Some(&CapturedPaths::Enumerated), t);
+        assert!(big.unusual && !big.cannot_tell);
+        assert_eq!(big.reasons[0].0, "count-over-threshold");
+
+        // THE LAW: cannot-tell escalates exactly like unusual.
+        let blind = assess_delete_set(&announcement(2, 10), None, t);
+        assert!(blind.unusual && blind.cannot_tell);
+        assert_eq!(blind.reasons[0].0, "never-captured-unknowable");
+    }
+
+    #[test]
+    fn empty_delete_set_does_not_escalate_blindness() {
+        // MUTANT analog: empty-delete-set-still-escalates.
+        let a = assess_delete_set(&announcement(0, 0), None, DEFAULT_DELETE_THRESHOLDS);
+        assert!(!a.unusual && !a.cannot_tell);
+    }
+
+    #[test]
+    fn rendering_names_paths_links_and_overflow() {
+        let mut a = announcement(12, 5);
+        a.deletes[0].2 = true;
+        let assessment = assess_delete_set(
+            &a,
+            Some(&CapturedPaths::Enumerated),
+            DEFAULT_DELETE_THRESHOLDS,
+        );
+        let lines = render_announcement(&a, &assessment);
+        assert!(lines[0].starts_with("This restore will DELETE 12 file(s), 5 bytes"));
+        assert!(lines[1].contains("a link — the link only, never its target"));
+        assert!(lines.iter().any(|l| l.contains("...and 2 more")));
     }
 }
