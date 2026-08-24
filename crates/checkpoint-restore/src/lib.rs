@@ -19,6 +19,7 @@
 #![forbid(unsafe_code)]
 
 pub mod resolve;
+pub mod write;
 
 use checkpoint_fs::backend::HandleIdentity;
 use checkpoint_fs::PlatformRootedDir;
@@ -263,5 +264,101 @@ mod resolve_tests {
                 .unwrap(),
             UnlinkResolution::Protected { boundary, .. } if boundary == "checkpoint-store"
         ));
+    }
+}
+
+#[cfg(test)]
+mod write_tests {
+    use super::write::*;
+    use super::*;
+    use std::path::PathBuf;
+
+    struct TempRoot(PathBuf);
+    impl TempRoot {
+        fn new(tag: &str) -> Self {
+            let p = std::env::temp_dir()
+                .join(format!("ckpt-restore-write-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            TempRoot(p)
+        }
+    }
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn authority(root: &Path) -> LiveTreeAuthority {
+        let rooted = checkpoint_fs::PlatformRootedDir::open(root).unwrap();
+        LiveTreeAuthority::from_rooted(rooted, root).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_through_link_to_absent_target_escapes_at_ancestor() {
+        // THE LAW THIS EXISTS FOR: mkdir -p through a link pointing at a
+        // not-yet-existing directory CREATES it outside the root. The
+        // ancestor check must speak BEFORE any mkdir runs.
+        let t = TempRoot::new("ancestor-escape");
+        let outside =
+            std::env::temp_dir().join(format!("ckpt-restore-write-outside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&outside);
+        // inner -> outside (an EXISTING outside directory; the swap IS the
+        // scenario). Parent inner/deep is absent, so creation is needed and
+        // the deepest-existing-ancestor check must speak FIRST.
+        let _ = std::fs::remove_dir_all(t.0.join("inner"));
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, t.0.join("inner")).unwrap();
+
+        let auth = authority(&t.0);
+        match resolve_for_write(&auth, "inner/deep/file.txt", None, &[]).unwrap() {
+            WriteResolution::Escaped { at, .. } => assert_eq!(at, "ancestor"),
+            other => panic!("expected escaped@ancestor, got {other:?}"),
+        }
+        // AND nothing may have been created through the link.
+        assert!(
+            std::fs::read_dir(&outside).unwrap().count() == 0,
+            "the guard must run before mkdir creates through the link"
+        );
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn ordinary_create_inside_root_is_ok_and_creates_parents() {
+        let t = TempRoot::new("create-ok");
+        let auth = authority(&t.0);
+        let resolved = match resolve_for_write(&auth, "a/b/c.txt", None, &[]).unwrap() {
+            WriteResolution::Ok { resolved, .. } => resolved,
+            other => panic!("expected ok, got {other:?}"),
+        };
+        assert_eq!(resolved, t.0.join("a/b/c.txt"));
+        // The parent chain now REALLY exists and resolves inside.
+        assert!(t.0.join("a/b").is_dir());
+        assert!(resolved.starts_with(std::fs::canonicalize(&t.0).unwrap()));
+    }
+
+    #[test]
+    fn boundaries_hold_for_writes() {
+        let t = TempRoot::new("write-boundaries");
+        let auth = authority(&t.0);
+        std::fs::create_dir_all(t.0.join(".git/hooks")).unwrap();
+        assert!(matches!(
+            resolve_for_write(&auth, ".git/hooks/pre-commit", None, &[]).unwrap(),
+            WriteResolution::Protected { boundary, .. } if boundary == ".git"
+        ));
+        // Escaped via an existing sibling link at a parent name.
+        #[cfg(unix)]
+        {
+            let outside =
+                std::env::temp_dir().join(format!("ckpt-restore-wb-out-{}", std::process::id()));
+            std::fs::create_dir_all(&outside).unwrap();
+            std::os::unix::fs::symlink(&outside, t.0.join("leak")).unwrap();
+            match resolve_for_write(&auth, "leak/x.txt", None, &[]).unwrap() {
+                WriteResolution::Escaped { at, .. } => assert_eq!(at, "parent"),
+                other => panic!("expected escaped@parent, got {other:?}"),
+            }
+            let _ = std::fs::remove_dir_all(&outside);
+        }
     }
 }

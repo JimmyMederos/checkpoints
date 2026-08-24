@@ -45,7 +45,7 @@ pub enum UnlinkResolution {
     },
 }
 
-fn boundary_for(
+pub(crate) fn boundary_for(
     resolved: &Path,
     root_real: &Path,
     store_root_real: Option<&Path>,
