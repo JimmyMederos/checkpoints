@@ -1,0 +1,10 @@
+[package]
+name = "checkpoint-restore"
+description = "Gate 4 materializer: plan/announce/execute for live-tree restore, load and take (port of files-restore.mjs)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+checkpoint-fs = { path = "../checkpoint-fs" }
+checkpoint-format = { path = "../checkpoint-format" }
