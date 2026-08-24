@@ -576,6 +576,10 @@ mod describe_tests {
         )
         .unwrap();
         record_intent(&dir, &record).unwrap();
+        // PARITY LAW: two-space JSON + trailing newline.
+        let raw = std::fs::read(dir.join("restore-intent.json")).unwrap();
+        assert!(raw.ends_with(b"\n"));
+        assert!(String::from_utf8_lossy(&raw).contains("\n  \"phase\""));
         let read_back = inspect_intent(&dir).unwrap().unwrap();
         assert_eq!(
             read_back

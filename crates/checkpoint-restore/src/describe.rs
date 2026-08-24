@@ -86,10 +86,14 @@ pub fn record_intent(
     control_dir: &std::path::Path,
     record: &checkpoint_format::JsonValue,
 ) -> std::io::Result<()> {
+    // JS parity (files-restore.mjs durableWriteText call site): the control
+    // directory is created RECURSIVELY, and intent bytes are TWO-SPACE JSON
+    // with a trailing newline — observable evidence, not canonical identity
+    // bytes, so it renders like the frozen engine's.
+    std::fs::create_dir_all(control_dir)?;
     let rooted = checkpoint_fs::PlatformRootedDir::open(control_dir)
         .map_err(|e| std::io::Error::other(e.to_string()))?;
-    let text = checkpoint_format::stringify_json(record)
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    let text = format!("{}\n", render_two_space(record, 0));
     use checkpoint_fs::PublishOptions;
     rooted
         .durable_write(
@@ -99,6 +103,34 @@ pub fn record_intent(
         )
         .map(|_| ())
         .map_err(|e| std::io::Error::other(e.to_string()))
+}
+
+/// Two-space JSON rendering (JS JSON.stringify(value, null, 2) shape).
+fn render_two_space(value: &checkpoint_format::JsonValue, indent: usize) -> String {
+    use checkpoint_format::JsonValue;
+    let pad = "  ".repeat(indent);
+    let inner = "  ".repeat(indent + 1);
+    match value {
+        JsonValue::Object(o) => {
+            let rows: Vec<String> = o
+                .iter()
+                .map(|(k, v)| {
+                    let key =
+                        checkpoint_format::stringify_json(&JsonValue::from(k.to_string())).unwrap();
+                    format!("{inner}{key}: {}", render_two_space(v, indent + 1))
+                })
+                .collect();
+            format!("{{\n{}\n{pad}}}", rows.join(",\n"))
+        }
+        JsonValue::Array(a) => {
+            let rows: Vec<String> = a
+                .iter()
+                .map(|v| format!("{inner}{}", render_two_space(v, indent + 1)))
+                .collect();
+            format!("[\n{}\n{pad}]", rows.join(",\n"))
+        }
+        other => checkpoint_format::stringify_json(other).unwrap_or_else(|_| "null".to_string()),
+    }
 }
 
 /// Read the last recorded intent, if any.
