@@ -170,6 +170,11 @@ impl CommandJournal {
             authority.durable_write(JOURNAL_FILE, &payload, PublishOptions::DURABLE)?;
         }
 
+        // Kill window G3-CONF-D tortures: the heal rewrite LANDED but the new
+        // row is not yet appended. Post-mortem law: the journal is exactly
+        // the intact prefix — parseable, torn line gone, no half state.
+        crate::seam::crash_point("journal:heal-rewritten-append-unwritten");
+
         // SEQ IS A MONOTONE COUNTER, NOT A ROW COUNT (:146): max existing
         // INTEGER seq + 1, seeded explicitly at 1 (JS Math.max over nothing
         // is -Infinity; the 0 seed spells it out). Row removal from the OLD

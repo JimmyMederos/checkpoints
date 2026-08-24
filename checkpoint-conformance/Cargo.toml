@@ -13,3 +13,7 @@ checkpoint-integrity = { path = "../crates/checkpoint-integrity" }
 checkpoint-diff = { path = "../crates/checkpoint-diff" }
 checkpoint-store = { path = "../crates/checkpoint-store" }
 checkpoint-capture = { path = "../crates/checkpoint-capture" }
+
+[[test]]
+name = "g3_crash_heal"
+harness = false

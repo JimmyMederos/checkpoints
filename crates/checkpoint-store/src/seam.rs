@@ -10,6 +10,11 @@ use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Exhaustive declared list; extend only with the capability that fires it.
+/// Now THE one exhaustive register: the Gate-3 verb-owned names
+/// (`crate::verbs::VERB_CRASH_POINTS`) are registered here too — the
+/// [`crate::verbs::crash_point`] wrapper delegates to this function for any
+/// registered name, so arming/announce semantics stay byte-identical across
+/// the whole surface (conductor registration, G3-CONF-D).
 pub const CRASH_POINTS: &[&str] = &[
     "save:manifests-written-record-unwritten",
     "save:record-written-head-unmoved",
@@ -21,6 +26,15 @@ pub const CRASH_POINTS: &[&str] = &[
     "save:parent-created",
     "save:promoted",
     "save:dest-synced",
+    // Gate 3 verbs (VERB_CRASH_POINTS registration) and the journal heal.
+    "rewound-save:rescue-created-head-unmoved",
+    "save:head-moved-journal-unwritten",
+    "fork:head-created-current-unmoved",
+    "fork:head-created-journal-unwritten",
+    "delete:head-removed-journal-unwritten",
+    "overwrite:rescue-created-head-unmoved",
+    "overwrite:head-moved-journal-unwritten",
+    "journal:heal-rewritten-append-unwritten",
 ];
 
 static ARMING_CHECKED: AtomicBool = AtomicBool::new(false);

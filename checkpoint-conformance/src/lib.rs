@@ -37,6 +37,7 @@
 pub mod answers;
 pub mod compare;
 pub mod expected;
+pub mod g3norm;
 pub mod hashgate;
 pub mod inventory;
 pub mod matrix;

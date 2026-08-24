@@ -573,11 +573,15 @@ fn unarmed_production_fires_no_seam() -> Result<(), String> {
 }
 
 /// THE EXHAUSTIVE COVERAGE LAW (mirrors test/checkpoint-torture-gate.mjs:83-97):
-/// the set of seam names covered by proofs in THIS suite equals the declared
-/// list in `checkpoint_store::seam::CRASH_POINTS` — no undeclared name proven,
-/// no declared name unproven.
+/// the set of seam names covered by kill proofs across the DECLARED suites
+/// equals the list in `checkpoint_store::seam::CRASH_POINTS` — no undeclared
+/// name proven, no declared name unproven. Proof locations: the two
+/// save/record seams here; the five publication boundaries here; the seven
+/// Gate-3 verb seams in `crash_seams_verbs.rs`; the journal heal window in
+/// `checkpoint-conformance/tests/g3_crash_heal.rs`.
 fn declared_seams_exactly_covered() -> Result<(), String> {
     let mut covered: Vec<&str> = vec![
+        // Proven in THIS suite (save prefix + publication boundaries).
         "save:manifests-written-record-unwritten",
         "save:record-written-head-unmoved",
         "save:staging-created",
@@ -585,6 +589,16 @@ fn declared_seams_exactly_covered() -> Result<(), String> {
         "save:parent-created",
         "save:promoted",
         "save:dest-synced",
+        // Proven in crash_seams_verbs.rs (Gate-3 verb windows).
+        "rewound-save:rescue-created-head-unmoved",
+        "save:head-moved-journal-unwritten",
+        "fork:head-created-current-unmoved",
+        "fork:head-created-journal-unwritten",
+        "delete:head-removed-journal-unwritten",
+        "overwrite:rescue-created-head-unmoved",
+        "overwrite:head-moved-journal-unwritten",
+        // Proven in checkpoint-conformance/tests/g3_crash_heal.rs.
+        "journal:heal-rewritten-append-unwritten",
     ];
     covered.sort_unstable();
     let mut declared: Vec<&str> = checkpoint_store::seam::CRASH_POINTS.to_vec();
