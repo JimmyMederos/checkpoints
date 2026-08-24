@@ -18,21 +18,33 @@
 
 #![forbid(unsafe_code)]
 
+use checkpoint_fs::PlatformRootedDir;
 use std::path::{Component, Path, PathBuf};
 
-/// The write-authority token for live-tree mutation. Constructed only from a
-/// verified rooted handle; readers cannot mint one (GATE4-INTERFACES.md pin
-/// 7). Deliberately NOT Clone.
+/// The write-authority token for live-tree mutation (GATE4-INTERFACES.md pin
+/// 7). There is NO public constructor over an arbitrary path: acquisition is
+/// WITNESSED — the caller must first hold a rooted filesystem handle from
+/// checkpoint-fs for the SAME root, and the authority binds that handle so
+/// the mutator cannot outlive the verified place. Readers never touch
+/// rooted handles, therefore readers cannot mint one. Deliberately NOT
+/// Clone/Copy.
 pub struct LiveTreeAuthority {
     root_real: PathBuf,
+    _rooted: PlatformRootedDir,
 }
 
 impl LiveTreeAuthority {
-    /// Open the authority over an EXISTING directory, resolving symlinks so
-    /// every later containment judgement compares real places, not strings.
-    pub fn open(root: &Path) -> std::io::Result<Self> {
+    /// Acquire the authority THROUGH a witnessed rooted handle. Both must
+    /// resolve to the same real directory; symlinks are resolved so every
+    /// later containment judgement compares real places, not strings.
+    pub fn acquire(root: &Path) -> std::io::Result<Self> {
+        let rooted =
+            PlatformRootedDir::open(root).map_err(|e| std::io::Error::other(e.to_string()))?;
         let root_real = std::fs::canonicalize(root)?;
-        Ok(LiveTreeAuthority { root_real })
+        Ok(LiveTreeAuthority {
+            root_real,
+            _rooted: rooted,
+        })
     }
 
     /// The REAL root this authority resolves to.
@@ -41,19 +53,32 @@ impl LiveTreeAuthority {
     }
 }
 
-/// `isInsideRoot` (`files-restore.mjs:65`): strict containment of `target`
-/// inside `root`, both normalized. Empty relative path is NOT inside.
+/// `isInsideRoot` (`files-restore.mjs:65`) under JS `path.resolve`
+/// normalization semantics: the target is normalized LEXICALLY FIRST
+/// (`a/../b` collapses; an escape above the root refuses), THEN compared
+/// component-wise against the root. Checking only the first relative
+/// component accepted `/root/a/../../escape` — exit-review P1.
 pub fn is_inside_root(root: &Path, target: &Path) -> bool {
-    let rel = match target.strip_prefix(root) {
-        Ok(rel) => rel,
-        Err(_) => return false,
-    };
-    if rel.as_os_str().is_empty() {
+    let Ok(rel) = target.strip_prefix(root) else {
         return false;
+    };
+    // Lexical normalization of the relative side.
+    let mut depth: usize = 0;
+    for component in rel.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                depth = match depth.checked_sub(1) {
+                    Some(d) => d,
+                    None => return false, // escaped above the root
+                };
+            }
+            Component::Normal(_) => depth += 1,
+            Component::Prefix(_) | Component::RootDir => return false,
+        }
     }
-    // A prefix match can still be a SIBLING (`/roo` vs `/root`); require a
-    // clean component decomposition with no parent escapes.
-    !matches!(rel.components().next(), Some(Component::ParentDir) | None)
+    // Non-empty INSIDE result: at least one normalized component remains.
+    depth > 0
 }
 
 #[cfg(test)]
@@ -70,6 +95,23 @@ mod tests {
     }
 
     #[test]
+    fn containment_normalizes_before_judging() {
+        let root = Path::new("/work/root");
+        // Interior up-and-over NORMALIZES back inside (JS path.resolve law).
+        assert!(is_inside_root(root, Path::new("/work/root/a/../b.txt")));
+        assert!(is_inside_root(root, Path::new("/work/root/a/./b")));
+        // Nested escapes refuse — the exit-review P1 shape.
+        assert!(!is_inside_root(
+            root,
+            Path::new("/work/root/a/../../escape")
+        ));
+        assert!(!is_inside_root(
+            root,
+            Path::new("/work/root/a/b/../../../c")
+        ));
+    }
+
+    #[test]
     fn authority_resolves_symlinks_at_open() {
         let dir = std::env::temp_dir().join(format!("ckpt-restore-auth-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -78,12 +120,12 @@ mod tests {
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(&real, dir.join("link")).unwrap();
-            let auth = LiveTreeAuthority::open(&dir.join("link")).unwrap();
+            let auth = LiveTreeAuthority::acquire(&dir.join("link")).unwrap();
             assert_eq!(auth.root_real(), std::fs::canonicalize(&real).unwrap());
         }
         #[cfg(not(unix))]
         {
-            let auth = LiveTreeAuthority::open(&real).unwrap();
+            let auth = LiveTreeAuthority::acquire(&real).unwrap();
             assert_eq!(auth.root_real(), std::fs::canonicalize(&real).unwrap());
         }
         let _ = std::fs::remove_dir_all(&dir);
