@@ -21,7 +21,6 @@
 use std::path::{Path, PathBuf};
 
 use super::resolve::{boundary_for, is_inside_dir};
-use crate::LiveTreeAuthority as _;
 
 /// Why a write at `rel_path` may not proceed, or how it may. `at` names the
 /// guard that spoke (`ancestor` vs `parent`) because the fix differs.
