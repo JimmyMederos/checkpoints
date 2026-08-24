@@ -152,6 +152,18 @@ pub fn plan_bytes(
     first_op_index: usize,
     ops: &[checkpoint_conformance::g3norm::G3Op],
 ) -> Vec<u8> {
+    plan_bytes_with(root, base_ms, first_op_index, ops, None)
+}
+
+/// [`plan_bytes`] with a contention barrier path (SPEC §Plan schema).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_bytes_with(
+    root: &Path,
+    base_ms: u64,
+    first_op_index: usize,
+    ops: &[checkpoint_conformance::g3norm::G3Op],
+    barrier: Option<&Path>,
+) -> Vec<u8> {
     let mut plan = JsonObject::new();
     plan.set("root", JsonValue::from(root.to_string_lossy().as_ref()));
     plan.set("project_id", JsonValue::from("proj"));
@@ -160,6 +172,12 @@ pub fn plan_bytes(
         "now_epoch_ms",
         JsonValue::Int((base_ms + (first_op_index as u64) * 1000) as i64),
     );
+    if let Some(barrier) = barrier {
+        plan.set(
+            "barrier",
+            JsonValue::from(barrier.to_string_lossy().as_ref()),
+        );
+    }
     plan.set("ops", ops_to_json(ops));
     stringify_json(&JsonValue::Object(plan))
         .unwrap()

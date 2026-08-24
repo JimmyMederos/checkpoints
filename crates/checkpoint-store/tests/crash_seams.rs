@@ -572,40 +572,77 @@ fn unarmed_production_fires_no_seam() -> Result<(), String> {
     Ok(())
 }
 
-/// THE EXHAUSTIVE COVERAGE LAW (mirrors test/checkpoint-torture-gate.mjs:83-97):
-/// the set of seam names covered by kill proofs across the DECLARED suites
-/// equals the list in `checkpoint_store::seam::CRASH_POINTS` — no undeclared
-/// name proven, no declared name unproven. Proof locations: the two
-/// save/record seams here; the five publication boundaries here; the seven
-/// Gate-3 verb seams in `crash_seams_verbs.rs`; the journal heal window in
-/// `checkpoint-conformance/tests/g3_crash_heal.rs`.
+/// THE EXHAUSTIVE COVERAGE LAW (mirrors test/checkpoint-torture-gate.mjs:83-97),
+/// derived MECHANICALLY (exit-review P2 correction): the set of seam names
+/// proven across the DECLARED kill-proof suites — this file, the verb suite,
+/// and the conformance heal lane — must equal `seam::CRASH_POINTS` exactly.
+/// "Proven in a suite" is read off that suite's SOURCE: every kill proof
+/// names its seam as a quoted literal, so coverage is discovered by scanning
+/// the three files for seam-shaped literals (`area/name`, single colon) and
+/// unioning them. A name deleted from any suite's source breaks this law; a
+/// name registered without any proof breaks it too. No hand-maintained list.
 fn declared_seams_exactly_covered() -> Result<(), String> {
-    let mut covered: Vec<&str> = vec![
-        // Proven in THIS suite (save prefix + publication boundaries).
-        "save:manifests-written-record-unwritten",
-        "save:record-written-head-unmoved",
-        "save:staging-created",
-        "save:staged-synced",
-        "save:parent-created",
-        "save:promoted",
-        "save:dest-synced",
-        // Proven in crash_seams_verbs.rs (Gate-3 verb windows).
-        "rewound-save:rescue-created-head-unmoved",
-        "save:head-moved-journal-unwritten",
-        "fork:head-created-current-unmoved",
-        "fork:head-created-journal-unwritten",
-        "delete:head-removed-journal-unwritten",
-        "overwrite:rescue-created-head-unmoved",
-        "overwrite:head-moved-journal-unwritten",
-        // Proven in checkpoint-conformance/tests/g3_crash_heal.rs.
-        "journal:heal-rewritten-append-unwritten",
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let suite_sources = [
+        manifest.join("tests/crash_seams.rs"),
+        manifest.join("tests/crash_seams_verbs.rs"),
+        manifest
+            .parent()
+            .and_then(Path::parent)
+            .map(|root| root.join("checkpoint-conformance/tests/g3_crash_heal.rs"))
+            .ok_or_else(|| "cannot anchor the workspace root".to_string())?,
     ];
+
+    fn seam_shaped(literal: &str) -> bool {
+        let mut parts = literal.split(':');
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some(a), Some(b), None) => {
+                !a.is_empty()
+                    && !b.is_empty()
+                    && a.chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+                    && b.chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+                    && a.chars().any(|c| c.is_ascii_alphabetic())
+            }
+            _ => false,
+        }
+    }
+
+    /// Quoted string literals of one source file (no escapes expected in
+    /// these suites' seam names): every odd-indexed segment between quotes.
+    fn literals(source: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for line in source.lines() {
+            let segments: Vec<&str> = line.split('"').collect();
+            for segment in segments.iter().skip(1).step_by(2) {
+                out.push((*segment).to_string());
+            }
+        }
+        out
+    }
+
+    let mut covered: Vec<String> = Vec::new();
+    for path in &suite_sources {
+        let source = std::fs::read_to_string(path)
+            .unwrap_or_else(|err| panic!("kill-proof suite {:?} unreadable: {err}", path));
+        for literal in literals(&source) {
+            if seam_shaped(&literal) {
+                covered.push(literal);
+            }
+        }
+    }
     covered.sort_unstable();
-    let mut declared: Vec<&str> = checkpoint_store::seam::CRASH_POINTS.to_vec();
+    covered.dedup();
+
+    let mut declared: Vec<String> = checkpoint_store::seam::CRASH_POINTS
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect();
     declared.sort_unstable();
     assert_eq!(
         covered, declared,
-        "kill-proof coverage must equal the declared seam list"
+        "kill-proof coverage (discovered from suite sources) must equal the declared seam list"
     );
     Ok(())
 }

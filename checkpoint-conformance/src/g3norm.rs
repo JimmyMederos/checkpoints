@@ -7,14 +7,21 @@
 //! files in one commit.
 //!
 //! Laws pinned here:
-//! - volatile surfaces (`ts` everywhere, lock stamps) are stripped BEFORE
-//!   comparison; head lists sort by name (CL-9); refusal codes compare
-//!   verbatim;
+//! - ONLY volatile keys (`ts`, `created_at`, `updated_at` — all derived from
+//!   the injected clock) are stripped, recursively, BEFORE comparison.
+//!   Everything else in a head object or journal row is AUTHORITATIVE
+//!   mutable metadata — `previous_checkpoint_id`, `last_move_reason`,
+//!   `summary`, `inverse`, `forward`, undo/redo receipts — and MUST compare
+//!   (exit-review correction P1: the first normalizer projected hand-picked
+//!   fields and could hide divergence inside omitted ones);
+//! - head lists sort by name (CL-9); refusal codes compare verbatim;
 //! - record ids compare byte-for-byte (canonical identity bytes are already
 //!   proven equal by the writer conformance rows; ids derive from pinned
 //!   inputs only);
-//! - after ANY sequence, every record referenced by a head or a journal
-//!   inverse/forward snapshot must exist AND read back intact.
+//! - after ANY sequence, every record REACHABLE from any head tip or any
+//!   journal snapshot target — the full parent chain, not just the roots —
+//!   must exist AND read back intact (exit-review correction P1: tips-only
+//!   checking let a deleted ancestor pass).
 
 #![forbid(unsafe_code)]
 
@@ -23,7 +30,32 @@ use std::path::Path;
 use checkpoint_format::{JsonObject, JsonValue, RecordId};
 use checkpoint_history::heads::HeadStoreReader;
 use checkpoint_history::journal::JournalReader;
-use checkpoint_history::records::RecordStoreReader;
+use checkpoint_history::records::{EntryState, RecordStoreReader};
+
+/// Keys ruled volatile for evidence comparison. Every value under these is
+/// a function of the pinned clock, never of engine behavior.
+pub const VOLATILE_KEYS: &[&str] = &["ts", "created_at", "updated_at"];
+
+/// Deep volatile-strip: returns `value` with every occurrence of a
+/// [`VOLATILE_KEYS`] key removed at ANY depth (objects and arrays). The node
+/// driver implements the identical function inline; the two are changed in
+/// one commit or not at all.
+pub fn strip_volatile(value: &JsonValue) -> JsonValue {
+    match value {
+        JsonValue::Array(items) => JsonValue::Array(items.iter().map(strip_volatile).collect()),
+        JsonValue::Object(object) => {
+            let mut out = JsonObject::new();
+            for (key, item) in object.iter() {
+                if VOLATILE_KEYS.contains(&key) {
+                    continue;
+                }
+                out.set(key.to_string(), strip_volatile(item));
+            }
+            JsonValue::Object(out)
+        }
+        other => other.clone(),
+    }
+}
 
 /// One plan operation (SPEC §Plan schema).
 #[derive(Debug, Clone)]
@@ -55,6 +87,10 @@ pub enum G3Op {
 pub struct G3Plan {
     pub now_epoch_ms: u64,
     pub ops: Vec<G3Op>,
+    /// Optional start barrier (contention rounds): a file path the driver
+    /// spins on until it EXISTS, then proceeds. Lets the harness hold all
+    /// racers at the line and release them against one witnessed pre-state.
+    pub barrier: Option<String>,
 }
 
 fn as_u64(value: &JsonValue, field: &str) -> Result<u64, String> {
@@ -133,7 +169,11 @@ impl G3Plan {
             };
             ops.push(op);
         }
-        Ok(G3Plan { now_epoch_ms, ops })
+        Ok(G3Plan {
+            now_epoch_ms,
+            ops,
+            barrier: obj.get("barrier").and_then(opt_string),
+        })
     }
 
     /// The per-op lane payload — byte-identical on both engines (the node
@@ -207,36 +247,10 @@ pub fn final_observation(store_root: &Path) -> Result<JsonValue, String> {
         }
         name_of(a).cmp(name_of(b))
     });
-    let heads: Vec<JsonValue> = heads
-        .iter()
-        .map(|head| {
-            let mut row = JsonObject::new();
-            row.set(
-                "name",
-                field(head, "name").cloned().unwrap_or(JsonValue::Null),
-            );
-            row.set(
-                "checkpoint_id",
-                field(head, "checkpoint_id")
-                    .cloned()
-                    .unwrap_or(JsonValue::Null),
-            );
-            row.set(
-                "promoted",
-                JsonValue::Bool(matches!(
-                    field(head, "promoted"),
-                    Some(&JsonValue::Bool(true))
-                )),
-            );
-            row.set(
-                "forked_from",
-                field(head, "forked_from")
-                    .cloned()
-                    .unwrap_or(JsonValue::Null),
-            );
-            JsonValue::Object(row)
-        })
-        .collect();
+    // COMPLETE head objects minus volatile keys — `previous_checkpoint_id`
+    // and `last_move_reason` are AUTHORITATIVE and compare (exit-review P1:
+    // a hand-picked projection is how divergence hides in omitted fields).
+    let heads: Vec<JsonValue> = heads.iter().map(strip_volatile).collect();
 
     let current = match heads_reader
         .current()
@@ -249,26 +263,9 @@ pub fn final_observation(store_root: &Path) -> Result<JsonValue, String> {
     let journal_rows = JournalReader::new(store_root)
         .entries()
         .map_err(|e| format!("journal entries: {e}"))?;
-    let journal: Vec<JsonValue> = journal_rows
-        .iter()
-        .map(|row| {
-            let mut out = JsonObject::new();
-            out.set("seq", field(row, "seq").cloned().unwrap_or(JsonValue::Null));
-            out.set(
-                "kind",
-                field(row, "kind").cloned().unwrap_or(JsonValue::Null),
-            );
-            out.set(
-                "command",
-                field(row, "command").cloned().unwrap_or(JsonValue::Null),
-            );
-            out.set(
-                "target_seq",
-                field(row, "target_seq").cloned().unwrap_or(JsonValue::Null),
-            );
-            JsonValue::Object(out)
-        })
-        .collect();
+    // COMPLETE rows minus volatile keys: `summary`, the inverse/forward
+    // snapshots, undo/redo receipts, target_seq all compare (exit-review P1).
+    let journal: Vec<JsonValue> = journal_rows.iter().map(strip_volatile).collect();
 
     let records_reader = RecordStoreReader::new(store_root.join("records"));
     let mut ids = records_reader.list_ids().map_err(|e| e.to_string())?;
@@ -300,43 +297,44 @@ pub fn final_observation(store_root: &Path) -> Result<JsonValue, String> {
     Ok(JsonValue::Object(out))
 }
 
-/// NO REACHABLE CHECKPOINT LOST (G3-CONF item 5): every record referenced by
-/// ANY head tip, head snapshot inside a journal inverse/forward, or journal
-/// row must exist and read back intact. Returns a failure text naming the
-/// first dangling reference, or Ok.
+/// NO REACHABLE CHECKPOINT LOST (G3-CONF item 5): every record REACHABLE
+/// from any head tip or any journal snapshot target — the FULL parent chain,
+/// not just the roots — must exist, read back intact, and be present (never
+/// pruned). An incomplete walk is a failure for this lane, never a pass
+/// (exit-review P1: tips-only checking let a deleted ancestor through).
+///
+/// This is the same question the JS engine's `reachable()` asks of a store,
+/// asked here from the evidence side.
 pub fn reachability_proof(store_root: &Path) -> Result<(), String> {
+    use std::collections::{BTreeSet, VecDeque};
+
     let heads_reader = HeadStoreReader::new(
         store_root.join("heads"),
         store_root.join("current-head.json"),
     );
     let records = RecordStoreReader::new(store_root.join("records"));
 
-    let readable = |id: &str| -> bool {
-        RecordId::new(id.to_string())
-            .map(|rid| records.read(&rid).is_ok())
-            .unwrap_or(false)
-    };
-
+    // A root id enters the walk queue; the walk reads each record and
+    // follows EVERY parent. Any unreadable/absent/pruned node fails the
+    // proof naming how it was reached.
+    let mut roots: Vec<(String, String)> = Vec::new(); // (reached-from label, id)
     for head in heads_reader
         .list()
         .map_err(|e| format!("heads list: {e}"))?
     {
         let name = field(&head, "name")
             .and_then(JsonValue::as_str)
-            .unwrap_or("?");
+            .unwrap_or("?")
+            .to_string();
         if let Some(tip) = field(&head, "checkpoint_id").and_then(JsonValue::as_str) {
-            if !readable(tip) {
-                return Err(format!("head \"{name}\" points at unreadable record {tip}"));
-            }
+            roots.push((format!("head \"{name}\""), tip.to_string()));
         }
     }
-
     for row in JournalReader::new(store_root)
         .entries()
         .map_err(|e| format!("journal entries: {e}"))?
     {
-        // Snapshot halves carry whole head states; every named id inside them
-        // is a reference that must survive.
+        let seq = field(&row, "seq").and_then(JsonValue::as_int).unwrap_or(-1);
         for half in ["inverse", "forward"] {
             let Some(snapshot) = field(&row, half) else {
                 continue;
@@ -345,16 +343,48 @@ pub fn reachability_proof(store_root: &Path) -> Result<(), String> {
                 continue;
             };
             for (head_name, wanted) in heads_map.iter() {
-                let Some(at) = field(wanted, "checkpoint_id").and_then(JsonValue::as_str) else {
-                    continue;
-                };
-                if !readable(at) {
-                    return Err(format!(
-                        "journal seq {} {half} names head \"{head_name}\" at unreadable record {at}",
-                        field(&row, "seq").and_then(JsonValue::as_int).unwrap_or(-1)
+                if let Some(at) = field(wanted, "checkpoint_id").and_then(JsonValue::as_str) {
+                    roots.push((
+                        format!("journal seq {seq} {half} head \"{head_name}\""),
+                        at.to_string(),
                     ));
                 }
             }
+        }
+    }
+
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut queue: VecDeque<(String, String)> = roots.into_iter().collect();
+    while let Some((via, id)) = queue.pop_front() {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let Ok(rid) = RecordId::new(id.clone()) else {
+            return Err(format!("{via} reaches malformed id {id}"));
+        };
+        let entry = match records.read_if_present(&rid) {
+            Ok(entry) => entry,
+            Err(err) => {
+                return Err(format!(
+                    "{via} reaches {id} which does not read back: {}",
+                    err.code_string()
+                ))
+            }
+        };
+        let Some(record) = entry.record.as_ref() else {
+            return Err(format!("{via} reaches absent record {id}"));
+        };
+        if entry.state != EntryState::Present {
+            return Err(format!(
+                "{via} reaches record {id} in state {:?} — reachable but retired",
+                entry.state
+            ));
+        }
+        for parent in record.parents().unwrap_or(&[]) {
+            let Some(pid) = parent.as_str().map(str::to_string) else {
+                continue;
+            };
+            queue.push_back((format!("{via} via {id}"), pid));
         }
     }
     Ok(())

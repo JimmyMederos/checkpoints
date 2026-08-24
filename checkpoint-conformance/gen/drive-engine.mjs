@@ -50,6 +50,37 @@ function errorCode(error) {
   return error?.code ?? error?.name ?? "error";
 }
 
+// THE VOLATILE KEYS — identical to g3norm.rs's strip_volatile (the two are
+// changed in one commit or not at all). Everything else in a head object or
+// journal row is AUTHORITATIVE mutable metadata and compares.
+const VOLATILE_KEYS = new Set(["ts", "created_at", "updated_at"]);
+
+function stripVolatile(value) {
+  if (Array.isArray(value)) return value.map(stripVolatile);
+  if (value !== null && typeof value === "object") {
+    const out = {};
+    for (const key of Object.keys(value)) {
+      if (VOLATILE_KEYS.has(key)) continue;
+      out[key] = stripVolatile(value[key]);
+    }
+    return out;
+  }
+  return value;
+}
+
+function waitForBarrier(path) {
+  // Contention rounds hold racers at the line until the harness creates
+  // this file; then everyone races the SAME witnessed pre-state.
+  const deadline = Date.now() + 30_000;
+  while (!fs.existsSync(path)) {
+    if (Date.now() > deadline) {
+      process.stderr.write(`drive-engine: barrier ${path} never appeared\n`);
+      process.exit(2);
+    }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+  }
+}
+
 const LANE_TAG = "g3conf";
 
 function lanePayload(opIndex) {
@@ -74,6 +105,7 @@ async function main() {
     fail(`unreadable plan ${planPath}: ${error.message}`);
   }
   if (!Array.isArray(plan.ops)) fail("plan.ops must be an array");
+  if (typeof plan.barrier === "string" && plan.barrier.length > 0) waitForBarrier(plan.barrier);
 
   let tick = 0;
   const clock = () => new Date(plan.now_epoch_ms + tick * 1000);
@@ -159,24 +191,16 @@ async function main() {
     }
   }
 
-  // FINAL observation: heads (sorted), current, journal (ts stripped),
-  // records (ids + parents). Read-side only; no lock.
+  // FINAL observation: COMPLETE heads (volatile keys stripped recursively,
+  // sorted by name), current, COMPLETE journal rows (same strip), records
+  // (ids + parents). Read-side only; no lock. The projection is g3norm.rs's
+  // final_observation, spelled in JS — one law, two renderings.
   const heads = (await store.heads.list())
     .slice()
     .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
-    .map((head) => ({
-      name: head.name,
-      checkpoint_id: head.checkpoint_id,
-      promoted: Boolean(head.promoted),
-      forked_from: head.forked_from ?? null,
-    }));
+    .map(stripVolatile);
   const current = (await store.heads.current()) ?? null;
-  const journal = (await store.journal.entries()).map((row) => ({
-    seq: row.seq,
-    kind: row.kind,
-    command: row.command ?? null,
-    target_seq: row.target_seq ?? null,
-  }));
+  const journal = (await store.journal.entries()).map(stripVolatile);
   const records = [];
   for (const id of (await store.records.listIds()).sort()) {
     try {

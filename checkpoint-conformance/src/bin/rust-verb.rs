@@ -44,6 +44,19 @@ fn main() -> ExitCode {
         plan_root(&bytes).unwrap_or_else(|err| fail(&format!("bad plan root: {err}"))),
     );
 
+    // Contention rounds hold racers at the line until the harness creates
+    // the barrier file; then everyone races the SAME witnessed pre-state.
+    if let Some(barrier) = &plan.barrier {
+        let path = std::path::Path::new(barrier);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !path.exists() {
+            if std::time::Instant::now() > deadline {
+                fail(&format!("barrier {barrier} never appeared"));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     // Bootstrap only when the store does not exist yet; otherwise open.
     if !root.join("store.json").exists() {
         let tick = Cell::new(plan.now_epoch_ms);
