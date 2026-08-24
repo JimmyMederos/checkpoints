@@ -367,23 +367,39 @@ mod write_tests {
 #[cfg(test)]
 mod announce_tests {
     use crate::announce::*;
+    use std::collections::BTreeSet;
 
     fn announcement(count: u64, bytes: u64) -> Announcement {
         Announcement {
             root: "/work".to_string(),
             deletes: (0..count)
-                .map(|i| (format!("f{i}.txt"), if i == 0 { bytes } else { 0 }, false))
+                .map(|i| DeleteRow {
+                    path: format!("f{i}.txt"),
+                    size: if i == 0 { bytes } else { 0 },
+                    is_link: false,
+                })
                 .collect(),
+            overwrites: vec![],
         }
+    }
+
+    fn enumerated(paths: &[&str]) -> Option<CapturedPaths> {
+        Some(CapturedPaths::Enumerated(
+            paths.iter().map(|p| p.to_string()).collect(),
+        ))
     }
 
     #[test]
     fn thresholds_escalate_and_blindness_is_not_reassurance() {
         let t = DEFAULT_DELETE_THRESHOLDS;
-        let small = assess_delete_set(&announcement(2, 10), Some(&CapturedPaths::Enumerated), t);
+        let small = assess_delete_set(
+            &announcement(2, 10),
+            enumerated(&["f0.txt", "f1.txt"]).as_ref(),
+            t,
+        );
         assert!(!small.unusual && !small.cannot_tell);
 
-        let big = assess_delete_set(&announcement(200, 10), Some(&CapturedPaths::Enumerated), t);
+        let big = assess_delete_set(&announcement(200, 10), enumerated(&["f0.txt"]).as_ref(), t);
         assert!(big.unusual && !big.cannot_tell);
         assert_eq!(big.reasons[0].0, "count-over-threshold");
 
@@ -394,24 +410,68 @@ mod announce_tests {
     }
 
     #[test]
+    fn never_captured_paths_escalate_by_name() {
+        let a = announcement(2, 10);
+        let assessment = assess_delete_set(
+            &a,
+            enumerated(&["f0.txt"]).as_ref(),
+            DEFAULT_DELETE_THRESHOLDS,
+        );
+        assert!(assessment.unusual && !assessment.cannot_tell);
+        assert_eq!(assessment.never_captured, vec!["f1.txt".to_string()]);
+    }
+
+    #[test]
     fn empty_delete_set_does_not_escalate_blindness() {
-        // MUTANT analog: empty-delete-set-still-escalates.
         let a = assess_delete_set(&announcement(0, 0), None, DEFAULT_DELETE_THRESHOLDS);
         assert!(!a.unusual && !a.cannot_tell);
     }
 
     #[test]
-    fn rendering_names_paths_links_and_overflow() {
+    fn rendering_combines_overwrites_and_shouts_assessment() {
         let mut a = announcement(12, 5);
-        a.deletes[0].2 = true;
+        a.deletes[0].is_link = true;
+        a.overwrites.push(OverwriteRow {
+            path: "kept.txt".to_string(),
+            bytes_at_risk: 40,
+            new_size: 9,
+            is_link: false,
+        });
         let assessment = assess_delete_set(
             &a,
-            Some(&CapturedPaths::Enumerated),
+            Some(&CapturedPaths::CannotTell {
+                reason: "store unreadable".into(),
+            }),
             DEFAULT_DELETE_THRESHOLDS,
         );
         let lines = render_announcement(&a, &assessment);
-        assert!(lines[0].starts_with("This restore will DELETE 12 file(s), 5 bytes"));
-        assert!(lines[1].contains("a link — the link only, never its target"));
+        assert!(lines[0].starts_with("This restore will DESTROY 13 file(s), 45 bytes"));
+        assert!(lines.iter().any(|l| l.starts_with("  DELETE 12")));
+        assert!(lines.iter().any(|l| l.starts_with(
+            "  OVERWRITE 1 file(s), 40 bytes — in the checkpoint, and CHANGED SINCE."
+        )));
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("a link — the link only, never its target")));
         assert!(lines.iter().any(|l| l.contains("...and 2 more")));
+        assert!(lines.iter().any(|l| l.starts_with("!! CANNOT TELL")));
+        assert!(lines
+            .iter()
+            .any(|l| l.starts_with("!! UNUSUAL: never-captured-unknowable")));
+    }
+
+    #[test]
+    fn delete_only_headline_stays_delete_only() {
+        let a = announcement(3, 7);
+        let lines = render_announcement(
+            &a,
+            &assess_delete_set(
+                &a,
+                enumerated(&["f0.txt", "f1.txt", "f2.txt"]).as_ref(),
+                DEFAULT_DELETE_THRESHOLDS,
+            ),
+        );
+        assert!(lines[0].starts_with("This restore will DELETE 3 file(s), 7 bytes"));
+        assert!(!lines.iter().any(|l| l.contains("!! ")));
     }
 }
