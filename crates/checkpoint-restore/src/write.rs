@@ -86,12 +86,14 @@ pub fn resolve_for_write(
             // never reveals where a link lands, so refusing is stronger
             // than classifying.
             Ok(Some(meta)) if meta.kind == checkpoint_fs::backend::EntryKind::Dir => true,
-            Ok(Some(meta)) => return Ok(WriteResolution::Refused {
-                detail: format!(
+            Ok(Some(meta)) => {
+                return Ok(WriteResolution::Refused {
+                    detail: format!(
                     "fs/type-mismatch: parent component {parent_rel:?} is {:?}, not a directory",
                     meta.kind
                 ),
-            }),
+                })
+            }
             Ok(None) => false,
             Err(e) => return Ok(refused(e)),
         }

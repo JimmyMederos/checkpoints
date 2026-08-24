@@ -19,6 +19,7 @@
 #![forbid(unsafe_code)]
 
 pub mod announce;
+pub mod describe;
 pub mod resolve;
 pub mod write;
 
@@ -488,5 +489,105 @@ mod announce_tests {
         );
         assert!(lines[0].starts_with("This restore will DELETE 3 file(s), 7 bytes"));
         assert!(!lines.iter().any(|l| l.contains("!! ")));
+    }
+}
+
+#[cfg(test)]
+mod describe_tests {
+    use super::LiveTreeAuthority;
+    use crate::announce::*;
+    use crate::describe::*;
+    use crate::resolve::UnlinkResolution;
+    use crate::write::WriteResolution;
+    use checkpoint_format::{JsonObject, JsonValue};
+
+    #[test]
+    fn delete_walker_counts_only_measured_rows() {
+        let rows = vec![
+            (
+                "a.txt".to_string(),
+                UnlinkResolution::Ok {
+                    resolved: "/r/a.txt".into(),
+                    is_link: false,
+                    size: 12,
+                },
+            ),
+            ("b.txt".to_string(), UnlinkResolution::Gone),
+            (
+                ".git/x".to_string(),
+                UnlinkResolution::Protected {
+                    resolved: "/r/.git/x".into(),
+                    boundary: ".git".into(),
+                },
+            ),
+        ];
+        let (announcement, blocked) = describe_delete_set("/work", &rows);
+        assert_eq!(announcement.count(), 1);
+        assert_eq!(announcement.total_bytes(), 12);
+        assert_eq!(
+            blocked,
+            vec![
+                ("b.txt".to_string(), "gone".to_string()),
+                (".git/x".to_string(), "protected:.git".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn write_walker_measures_bytes_at_risk_and_skips_fresh_creates() {
+        let dir = std::env::temp_dir().join(format!("ckpt-desc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("exists.txt"), b"12345").unwrap();
+        let auth = {
+            let rooted = checkpoint_fs::PlatformRootedDir::open(&dir).unwrap();
+            LiveTreeAuthority::from_rooted(rooted, &dir).unwrap()
+        };
+        let writes = vec![
+            (
+                "exists.txt".to_string(),
+                WriteResolution::Ok {
+                    resolved: dir.join("exists.txt"),
+                    parent_real: dir.clone(),
+                },
+            ),
+            (
+                "fresh.txt".to_string(),
+                WriteResolution::Ok {
+                    resolved: dir.join("fresh.txt"),
+                    parent_real: dir.clone(),
+                },
+            ),
+        ];
+        let (overwrites, blocked) = describe_write_set(&auth, &writes);
+        assert_eq!(overwrites.len(), 1);
+        assert_eq!(overwrites[0].bytes_at_risk, 5);
+        assert!(blocked.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn intent_roundtrip_is_durable_and_inspectable() {
+        let dir = std::env::temp_dir().join(format!("ckpt-intent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(inspect_intent(&dir).unwrap().is_none());
+        let record = checkpoint_format::parse_json(
+            r#"{"record_type":"checkpoint-restore-intent","phase":"rescued"}"#,
+        )
+        .unwrap();
+        record_intent(&dir, &record).unwrap();
+        let read_back = inspect_intent(&dir).unwrap().unwrap();
+        assert_eq!(
+            read_back
+                .as_object()
+                .and_then(|o| o.get("phase"))
+                .and_then(JsonValue::as_str),
+            Some("rescued")
+        );
+        // Re-record overwrites durably (rename law), still parseable.
+        record_intent(&dir, &record).unwrap();
+        assert!(inspect_intent(&dir).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
