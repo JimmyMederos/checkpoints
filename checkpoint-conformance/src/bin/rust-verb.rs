@@ -44,6 +44,13 @@ fn main() -> ExitCode {
         plan_root(&bytes).unwrap_or_else(|err| fail(&format!("bad plan root: {err}"))),
     );
 
+    // ACKNOWLEDGE READINESS FIRST (before any store access): the harness
+    // holds release until EVERY racer has checked in, so all racers are at
+    // the line when the barrier appears.
+    if let Some(ready) = &plan.ready {
+        std::fs::write(std::path::Path::new(ready), b"ready")
+            .unwrap_or_else(|e| fail(&format!("cannot write ready marker {ready}: {e}")));
+    }
     // Contention rounds hold racers at the line until the harness creates
     // the barrier file; then everyone races the SAME witnessed pre-state.
     if let Some(barrier) = &plan.barrier {

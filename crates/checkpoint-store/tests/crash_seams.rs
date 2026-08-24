@@ -160,6 +160,10 @@ fn run_publish_probe(root: &Path, envs: &[(&str, &str)]) -> (std::process::ExitS
 
 /// Assert the probe died by SIGABRT (a real process death, no unwinding, no
 /// destructors) with the synchronous announce marker as its last stdout.
+/// THE EXECUTED-COVERAGE REGISTRY (exit-review P2 correction): a seam name
+/// enters here ONLY through [`assert_abort_at`] — the point where this suite
+/// has asserted BOTH the child's death AND the synchronous announcement.
+/// Constants, comments, setup code, and unused branches cannot register.
 fn assert_abort_at(seam: &str, status: std::process::ExitStatus, stdout: &str) {
     #[cfg(unix)]
     {
@@ -175,7 +179,21 @@ fn assert_abort_at(seam: &str, status: std::process::ExitStatus, stdout: &str) {
         format!("CRASH-POINT {seam}"),
         "the synchronous announce marker must be the last stdout"
     );
+    PROVEN.lock().unwrap().push(seam.to_string());
 }
+
+static PROVEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// The seams THIS suite kill-proves (its declared slice of CRASH_POINTS).
+const LOCAL_PROVEN_SLICE: &[&str] = &[
+    "save:manifests-written-record-unwritten",
+    "save:record-written-head-unmoved",
+    "save:staging-created",
+    "save:staged-synced",
+    "save:parent-created",
+    "save:promoted",
+    "save:dest-synced",
+];
 
 /// The address PAYLOAD must occupy: `objects/<hh>/<sha256>` (the hex digest
 /// plus its on-disk path).
@@ -240,20 +258,7 @@ fn seam_manifests_written_record_unwritten() -> Result<(), String> {
             ),
         ],
     );
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt;
-        assert_eq!(
-            status.signal(),
-            Some(6), // SIGABRT — a real process death, no unwinding
-            "probe must die by abort, got {status}"
-        );
-    }
-    assert_eq!(
-        stdout.trim(),
-        "CRASH-POINT save:manifests-written-record-unwritten",
-        "the synchronous announce marker must be the last stdout"
-    );
+    assert_abort_at("save:manifests-written-record-unwritten", status, &stdout);
 
     // Complete manifests: exactly the two lane blobs sit in objects/.
     let mut object_files = all_files_under(&root.0.join("objects"));
@@ -294,15 +299,7 @@ fn seam_record_written_head_unmoved() -> Result<(), String> {
             ("CHECKPOINT_CRASH_AT", "save:record-written-head-unmoved"),
         ],
     );
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt;
-        assert_eq!(status.signal(), Some(6), "probe must die by abort");
-    }
-    assert_eq!(
-        stdout.trim(),
-        "CRASH-POINT save:record-written-head-unmoved"
-    );
+    assert_abort_at("save:record-written-head-unmoved", status, &stdout);
 
     // Exactly ONE record was durably written.
     let records_dir = root.0.join("records");
@@ -572,77 +569,55 @@ fn unarmed_production_fires_no_seam() -> Result<(), String> {
     Ok(())
 }
 
-/// THE EXHAUSTIVE COVERAGE LAW (mirrors test/checkpoint-torture-gate.mjs:83-97),
-/// derived MECHANICALLY (exit-review P2 correction): the set of seam names
-/// proven across the DECLARED kill-proof suites — this file, the verb suite,
-/// and the conformance heal lane — must equal `seam::CRASH_POINTS` exactly.
-/// "Proven in a suite" is read off that suite's SOURCE: every kill proof
-/// names its seam as a quoted literal, so coverage is discovered by scanning
-/// the three files for seam-shaped literals (`area/name`, single colon) and
-/// unioning them. A name deleted from any suite's source breaks this law; a
-/// name registered without any proof breaks it too. No hand-maintained list.
+/// THE EXHAUSTIVE COVERAGE LAWS (exit-review P2 correction — no source
+/// scanning, which counted comments/constants/unused branches as proof):
+///
+/// 1. EXECUTED == DECLARED SLICE: every name this suite registered through
+///    `assert_abort_at` must equal LOCAL_PROVEN_SLICE exactly. Deleting a
+///    kill invocation while leaving its constant or comment FAILS HERE.
+/// 2. PARTITION: the three suites' slices are pairwise disjoint and their
+///    union is exactly `seam::CRASH_POINTS` — this suite's slice, the verb
+///    suite's `VERB_CRASH_POINTS` (whose executed registrations are proven
+///    in ITS OWN binary against the same list), and the conformance heal
+///    lane's single seam (executed-registered in g3_crash_heal.rs). A name
+///    registered nowhere breaks the union; a name proven twice breaks
+///    disjointness; the spec's "exactly one suite per seam" is mechanical.
 fn declared_seams_exactly_covered() -> Result<(), String> {
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let suite_sources = [
-        manifest.join("tests/crash_seams.rs"),
-        manifest.join("tests/crash_seams_verbs.rs"),
-        manifest
-            .parent()
-            .and_then(Path::parent)
-            .map(|root| root.join("checkpoint-conformance/tests/g3_crash_heal.rs"))
-            .ok_or_else(|| "cannot anchor the workspace root".to_string())?,
-    ];
+    // Law 1: executed == declared slice.
+    let mut executed = PROVEN.lock().unwrap().clone();
+    executed.sort();
+    let mut local: Vec<String> = LOCAL_PROVEN_SLICE.iter().map(|s| s.to_string()).collect();
+    local.sort();
+    assert_eq!(
+        executed, local,
+        "this suite's EXECUTED kill proofs must equal its declared slice"
+    );
 
-    fn seam_shaped(literal: &str) -> bool {
-        let mut parts = literal.split(':');
-        match (parts.next(), parts.next(), parts.next()) {
-            (Some(a), Some(b), None) => {
-                !a.is_empty()
-                    && !b.is_empty()
-                    && a.chars()
-                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-                    && b.chars()
-                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-                    && a.chars().any(|c| c.is_ascii_alphabetic())
-            }
-            _ => false,
-        }
-    }
-
-    /// Quoted string literals of one source file (no escapes expected in
-    /// these suites' seam names): every odd-indexed segment between quotes.
-    fn literals(source: &str) -> Vec<String> {
-        let mut out = Vec::new();
-        for line in source.lines() {
-            let segments: Vec<&str> = line.split('"').collect();
-            for segment in segments.iter().skip(1).step_by(2) {
-                out.push((*segment).to_string());
-            }
-        }
-        out
-    }
-
-    let mut covered: Vec<String> = Vec::new();
-    for path in &suite_sources {
-        let source = std::fs::read_to_string(path)
-            .unwrap_or_else(|err| panic!("kill-proof suite {:?} unreadable: {err}", path));
-        for literal in literals(&source) {
-            if seam_shaped(&literal) {
-                covered.push(literal);
-            }
-        }
-    }
-    covered.sort_unstable();
-    covered.dedup();
+    // Law 2: partition across suites.
+    let mut all: Vec<String> = LOCAL_PROVEN_SLICE.iter().map(|s| s.to_string()).collect();
+    all.extend(
+        checkpoint_store::VERB_CRASH_POINTS
+            .iter()
+            .map(|s| s.to_string()),
+    );
+    all.push(checkpoint_store::JOURNAL_HEAL_CRASH_POINT.to_string());
+    let total = all.len();
+    all.sort_unstable();
+    all.dedup();
+    assert_eq!(
+        all.len(),
+        total,
+        "suites' seam slices overlap — each seam must be proven in EXACTLY one suite"
+    );
 
     let mut declared: Vec<String> = checkpoint_store::seam::CRASH_POINTS
         .iter()
-        .map(|name| (*name).to_string())
+        .map(|name| name.to_string())
         .collect();
-    declared.sort_unstable();
+    declared.sort();
     assert_eq!(
-        covered, declared,
-        "kill-proof coverage (discovered from suite sources) must equal the declared seam list"
+        all, declared,
+        "suite slices must union to EXACTLY the registered CRASH_POINTS"
     );
     Ok(())
 }

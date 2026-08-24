@@ -322,6 +322,8 @@ fn run_probe(
     )
 }
 
+/// Executed-coverage registry: names enter ONLY here, at the point where
+/// this suite has asserted the child's death AND the announcement (P2).
 fn assert_abort_at(seam: &str, status: std::process::ExitStatus, stdout: &str) {
     #[cfg(unix)]
     {
@@ -333,7 +335,10 @@ fn assert_abort_at(seam: &str, status: std::process::ExitStatus, stdout: &str) {
         );
     }
     assert_eq!(stdout.trim(), format!("CRASH-POINT {seam}"));
+    PROVEN.lock().unwrap().push(seam.to_string());
 }
+
+static PROVEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 /// rewound-save:rescue-created-head-unmoved — the rescue is NAMED at the
 /// displaced tip and the save is simply not taken: head unmoved, journal
@@ -577,21 +582,19 @@ fn unarmed_production_fires_no_verb_seam() -> Result<(), String> {
 
 /// COVERAGE LAW: every verb-owned seam name has exactly one proof above.
 fn declared_verb_seams_exactly_covered() -> Result<(), String> {
-    let mut covered: Vec<&str> = vec![
-        "rewound-save:rescue-created-head-unmoved",
-        "save:head-moved-journal-unwritten",
-        "fork:head-created-current-unmoved",
-        "fork:head-created-journal-unwritten",
-        "delete:head-removed-journal-unwritten",
-        "overwrite:rescue-created-head-unmoved",
-        "overwrite:head-moved-journal-unwritten",
-    ];
-    covered.sort_unstable();
-    let mut declared = VERB_CRASH_POINTS.to_vec();
-    declared.sort_unstable();
+    // EXECUTED registrations (assert_abort_at only) must equal the declared
+    // verb seam list exactly (exit-review P2: constants and comments cannot
+    // register coverage).
+    let mut executed = PROVEN.lock().unwrap().clone();
+    executed.sort();
+    let mut declared = VERB_CRASH_POINTS
+        .iter()
+        .map(|s| s.to_string())
+        .collect::<Vec<_>>();
+    declared.sort();
     assert_eq!(
-        covered, declared,
-        "kill-proof coverage must equal the declared list"
+        executed, declared,
+        "EXECUTED verb kill proofs must equal the declared list"
     );
     Ok(())
 }

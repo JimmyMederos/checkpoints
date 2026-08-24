@@ -27,10 +27,14 @@ use std::process::Command;
 
 use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_history::journal::JournalReader;
-use checkpoint_store::{checkpoint, init_store, CheckpointArgs, Publisher};
+use checkpoint_store::{
+    checkpoint, init_store, CheckpointArgs, Publisher, JOURNAL_HEAL_CRASH_POINT,
+};
 
 const FIXED_MS: u64 = 1_787_000_000_000;
-const HEAL_SEAM: &str = "journal:heal-rewritten-append-unwritten";
+
+use std::sync::Mutex;
+static PROVEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 fn payload(tag: &str) -> JsonValue {
     JsonValue::Object(JsonObject::from([(
@@ -116,7 +120,7 @@ fn harness() {
         .arg("--crash-child")
         .arg(&root)
         .env("CHECKPOINT_ALLOW_CRASH_POINTS", "1")
-        .env("CHECKPOINT_CRASH_AT", HEAL_SEAM)
+        .env("CHECKPOINT_CRASH_AT", JOURNAL_HEAL_CRASH_POINT)
         .output()
         .expect("cannot spawn crash child");
     assert!(
@@ -124,10 +128,17 @@ fn harness() {
         "the armed child must die at the heal seam; stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    let stdout_text = String::from_utf8_lossy(&out.stdout).to_string();
     assert!(
-        String::from_utf8_lossy(&out.stdout).contains(&format!("CRASH-POINT {HEAL_SEAM}")),
+        stdout_text.contains(&format!("CRASH-POINT {JOURNAL_HEAL_CRASH_POINT}")),
         "missing seam announce marker"
     );
+    // EXECUTED-COVERAGE registration (exit-review P2): proof = death AND
+    // announcement asserted together.
+    PROVEN
+        .lock()
+        .unwrap()
+        .push(JOURNAL_HEAL_CRASH_POINT.to_string());
 
     // Post-mortem, INDEPENDENT reopen, read-side only.
     let scan = JournalReader::new(&root)
@@ -184,4 +195,12 @@ fn harness() {
     );
     let rows = JournalReader::new(&root).entries().expect("journal");
     assert_eq!(rows.len(), 3, "unarmed append completed");
+
+    // The executed-coverage law for THIS suite.
+    let proven = PROVEN.lock().unwrap().clone();
+    assert_eq!(
+        proven,
+        vec![JOURNAL_HEAL_CRASH_POINT.to_string()],
+        "exactly one executed kill proof: the journal heal window"
+    );
 }

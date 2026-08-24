@@ -32,3 +32,7 @@ harness = false
 [[test]]
 name = "crash_seams_verbs"
 harness = false
+
+[[test]]
+name = "pause_seams"
+harness = false

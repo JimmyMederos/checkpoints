@@ -39,7 +39,10 @@ pub use init::{
     init_store, init_store_with_probe, iso_ms_utc, new_kdf_settings, InitAuthorityProbe,
     InitOutcome, InitializedStore,
 };
-pub use journal::{assert_reversible, describe_entry, human_age, CommandJournal, JOURNAL_FILE};
+pub use journal::{
+    assert_reversible, describe_entry, human_age, CommandJournal, JOURNAL_FILE,
+    JOURNAL_HEAL_CRASH_POINT,
+};
 pub use lock::{with_lock, LockNotice, LockStamp, StoreLock, UNREADABLE_LOCK_GRACE_MS};
 pub use manifest::{write_manifest, LaneSpec, ManifestPublication};
 pub use publish::{PublishedReceipt, Publisher};

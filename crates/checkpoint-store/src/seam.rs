@@ -39,6 +39,80 @@ pub const CRASH_POINTS: &[&str] = &[
 
 static ARMING_CHECKED: AtomicBool = AtomicBool::new(false);
 
+/// The test-only PAUSE seam — the Rust mirror of the frozen JS protocol
+/// (`packages/checkpoint-engine/src/pause-points.mjs`, same env names, same
+/// bounded file-release rendezvous). An interleaving that matters gets a
+/// NAME and is waited on, exactly as a crash that matters is killed at:
+/// hand-timed sleeps pass when the race happens to go your way and report
+/// coverage they never earned.
+///
+/// THIS SEAM IS ITSELF AN ATTACK SURFACE — a seam that can stop a process
+/// is a hang waiting to happen — so it is inert unless BOTH are set:
+///   CHECKPOINT_PAUSE_AT=<point>          which point to pause at
+///   CHECKPOINT_ALLOW_PAUSE_POINTS=1      explicit opt-in
+/// Release is the CHECKPOINT_PAUSE_RELEASE file; engagement is announced by
+/// writing CHECKPOINT_PAUSE_SIGNAL so a harness knows the subject has
+/// ARRIVED rather than guessing from a sleep. A forgotten release fails
+/// loudly on a deadline instead of hanging a suite forever.
+pub const PAUSE_POINTS: &[&str] = &[
+    // fork holds the store lock and has NOT yet created the head. This is
+    // the window in which every OTHER racer must observe `lock/held`, which
+    // is what pins the lock-loss path deterministically (G3-CONF-C).
+    "fork:under-lock-pre-create",
+];
+
+/// Wait at point `name`, if this process is armed here, until the release
+/// file appears. Unknown names are a HARD ERROR even when unarmed — a
+/// misspelled point would silently never pause and the harness would report
+/// an interleaving it never had (the JS protocol's law, mirrored).
+pub fn pause_point(name: &str) {
+    if !PAUSE_POINTS.contains(&name) {
+        panic!("unknown pause point: {name}");
+    }
+    // An UNARMED process runs untouched — an env value nobody consults is
+    // inert (an ordinary process may carry one its environment restored).
+    if std::env::var("CHECKPOINT_ALLOW_PAUSE_POINTS").as_deref() != Ok("1") {
+        return;
+    }
+    let Ok(target) = std::env::var("CHECKPOINT_PAUSE_AT") else {
+        return;
+    };
+    // But an ARMED process has declared an interleaving it wants named; a
+    // misspelled target would silently never pause anywhere, and the harness
+    // would report an interleaving it never had. Refuse loudly (JS law).
+    if !PAUSE_POINTS.contains(&target.as_str()) {
+        panic!("unknown pause point: {target}");
+    }
+    if target != name {
+        return;
+    }
+    let Ok(release) = std::env::var("CHECKPOINT_PAUSE_RELEASE") else {
+        panic!("pause point {name} is armed but CHECKPOINT_PAUSE_RELEASE is unset; refusing to block with no way to be released");
+    };
+    // ANNOUNCE THAT WE ARE HERE, BEFORE WAITING — the half-rendezvous law
+    // from the JS seam: without this, the harness wins the race against the
+    // subject's arrival and tests an interleaving that never happened. A
+    // failed announce must be LOUD (the JS writeFileSync throws): a seam
+    // that silently skips it hands back a result the test believes was
+    // produced under its interleaving.
+    if let Ok(signal) = std::env::var("CHECKPOINT_PAUSE_SIGNAL") {
+        std::fs::write(
+            &signal,
+            format!("{{\"event\":\"pause-point-engaged\",\"point\":\"{name}\"}}\n"),
+        )
+        .unwrap_or_else(|err| {
+            panic!("pause point {name}: cannot write engagement signal {signal}: {err}")
+        });
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !std::path::Path::new(&release).exists() {
+        if std::time::Instant::now() >= deadline {
+            panic!("pause point {name} waited 30000ms for {release} and was never released");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 /// Fire point `name`: abort the process at this exact boundary when armed.
 /// In production (not armed) this is a no-op.
 pub fn crash_point(name: &str) {

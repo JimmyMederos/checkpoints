@@ -105,6 +105,12 @@ async function main() {
     fail(`unreadable plan ${planPath}: ${error.message}`);
   }
   if (!Array.isArray(plan.ops)) fail("plan.ops must be an array");
+  // ACKNOWLEDGE READINESS FIRST (before any store access): the harness holds
+  // release until EVERY racer has checked in, so all racers are at the line
+  // when the barrier appears.
+  if (typeof plan.ready === "string" && plan.ready.length > 0) {
+    fs.writeFileSync(plan.ready, "ready");
+  }
   if (typeof plan.barrier === "string" && plan.barrier.length > 0) waitForBarrier(plan.barrier);
 
   let tick = 0;

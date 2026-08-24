@@ -71,6 +71,11 @@ use crate::record::flatten;
 /// The journal's file name (`path.join(storeRoot, "journal.jsonl")`).
 pub const JOURNAL_FILE: &str = "journal.jsonl";
 
+/// The kill seam between the durable heal rewrite and the row append
+/// (G3-CONF-D). A named public constant so the coverage law can bind the
+/// proof suite to the product without stringly-tiled duplication.
+pub const JOURNAL_HEAL_CRASH_POINT: &str = "journal:heal-rewritten-append-unwritten";
+
 pub use checkpoint_history::journal::{
     assert_reversible, describe_entry, human_age, JournalKind, JournalScan,
 };
@@ -173,7 +178,7 @@ impl CommandJournal {
         // Kill window G3-CONF-D tortures: the heal rewrite LANDED but the new
         // row is not yet appended. Post-mortem law: the journal is exactly
         // the intact prefix — parseable, torn line gone, no half state.
-        crate::seam::crash_point("journal:heal-rewritten-append-unwritten");
+        crate::seam::crash_point(JOURNAL_HEAL_CRASH_POINT);
 
         // SEQ IS A MONOTONE COUNTER, NOT A ROW COUNT (:146): max existing
         // INTEGER seq + 1, seeded explicitly at 1 (JS Math.max over nothing

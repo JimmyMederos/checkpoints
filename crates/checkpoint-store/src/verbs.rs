@@ -403,6 +403,10 @@ pub fn fork<F: VerbClock>(
 ) -> Result<ForkReceipt, CheckpointError> {
     let root = publisher.paths().root.clone();
     with_lock(&root, "fork", |lock| {
+        // Pause seam: lock HELD, head NOT yet created — the window in which
+        // every other racer must observe `lock/held` (G3-CONF-C pins the
+        // lock-loss path here). Inert without both arming env vars.
+        crate::seam::pause_point("fork:under-lock-pre-create");
         let heads = heads_store(publisher, now.clone());
         let heads_r = heads_reader(publisher);
         let records = records_reader(publisher);

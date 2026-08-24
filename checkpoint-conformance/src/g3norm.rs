@@ -91,6 +91,12 @@ pub struct G3Plan {
     /// spins on until it EXISTS, then proceeds. Lets the harness hold all
     /// racers at the line and release them against one witnessed pre-state.
     pub barrier: Option<String>,
+    /// Optional readiness acknowledgement: the driver creates this file as
+    /// soon as it is live and about to wait at the barrier, so the harness
+    /// can prove every racer was AT THE LINE before release — without it,
+    /// late-starting racers can execute serially and a same-name-fork round
+    /// still passes with exactly one winner (exit-review P1 correction).
+    pub ready: Option<String>,
 }
 
 fn as_u64(value: &JsonValue, field: &str) -> Result<u64, String> {
@@ -173,6 +179,7 @@ impl G3Plan {
             now_epoch_ms,
             ops,
             barrier: obj.get("barrier").and_then(opt_string),
+            ready: obj.get("ready").and_then(opt_string),
         })
     }
 

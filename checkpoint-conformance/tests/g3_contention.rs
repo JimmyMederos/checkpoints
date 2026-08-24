@@ -2,24 +2,27 @@
 //! (rust-campaign/G3-CONF-SPEC.md item 3; GATE3-INTERFACES.md §Evidence:
 //! "Two-process contention probes (real subprocesses racing for the lock)").
 //!
-//! TWO proofs, both over real concurrent processes:
+//! THREE proofs, all over real concurrent processes:
 //!
-//! PART 1 — SYNCHRONIZED ROUNDS, EXACTLY ONE WINNER (exit-review P1
-//! correction: the first version had no per-operation barrier, so a fully
-//! serialized run passed). Each round:
-//!   1. the harness WITNESSES the pre-state (the round head is absent);
-//!   2. four racers (2 rust + 2 frozen-node) are spawned and hold at a
-//!      barrier file that does not exist yet;
-//!   3. the harness releases them; all attempt the SAME mutation against
-//!      that witnessed state;
-//!   4. the harness asserts EXACTLY ONE success per round, every loser on a
-//!      typed refusal (`lock/held` or `head/exists`), exactly ONE new
-//!      journal command row, and one head at the winning record.
+//! PART 1 RACE ROUNDS (even rounds) — readiness-rendezvous contention:
+//! every racer ACKNOWLEDGES READINESS (writes its marker) before it waits
+//! at the barrier; the harness releases only when ALL markers exist, so
+//! late-starting racers cannot serialize the round (exit-review P1
+//! correction). All racers attempt the SAME named fork at the same
+//! witnessed pre-state; exactly ONE succeeds.
 //!
-//! PART 2 — FREE-FOR-ALL RACE: mixed engines race 24 independent mutations
-//! without synchronization; post-mortem laws: successes == command rows,
-//! seqs unique, every head file parses, no torn metadata, reachability of
-//! every parent chain intact.
+//! PART 1 HELD-LOCK ROUNDS (odd rounds) — the lock-loss path PINNED: the
+//! designated winner parks INSIDE the fork's lock window (the
+//! `fork:under-lock-pre-create` pause seam), its engagement SIGNALLED; the
+//! losers are then launched AGAINST the witnessably-held lock and every one
+//! must refuse with the TYPED `lock/held` — a removed lock would surface as
+//! a success or head/exists here. Two-phase by construction: phase 1 parks
+//! the winner, phase 2 launches the losers (a single simultaneous release
+//! let a fast loser win the lock first).
+//!
+//! PART 2 FREE-FOR-ALL — mixed engines race 28 unsynchronized mutations;
+//! post-mortem laws: typed refusals only, successes == journal command rows,
+//! seqs unique, no torn metadata, full-parent-chain reachability intact.
 
 #![forbid(unsafe_code)]
 
@@ -27,22 +30,19 @@
 mod g3;
 
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 
-use checkpoint_conformance::g3norm::{final_observation, reachability_proof};
+use checkpoint_conformance::g3norm::{final_observation, reachability_proof, G3Op};
 use checkpoint_conformance::tempdir::TempDir;
 use checkpoint_format::{parse_json, JsonObject, JsonValue};
-use checkpoint_history::heads::{CurrentHead, HeadStoreReader};
+use checkpoint_history::heads::HeadStoreReader;
 use checkpoint_history::journal::JournalReader;
 
-use checkpoint_conformance::g3norm::G3Op;
-use g3::{plan_bytes, plan_bytes_with, require_node};
+use g3::{plan_bytes, plan_bytes_ready, require_node};
 
 const BASE_MS: u64 = 1_787_000_000_000;
-/// Part 1: rounds × racers all attempting the SAME mutation.
 const ROUNDS: usize = 6;
 const RACERS: usize = 4;
-/// Part 2: unsynchronized mixed race shape.
 const FREE_DRIVERS: usize = 4;
 const FREE_OPS_PER_DRIVER: usize = 6;
 
@@ -54,16 +54,13 @@ fn racer_bin(is_node: bool) -> (PathBuf, bool) {
     }
 }
 
-fn spawn(plan_file: &Path, is_node: bool, log: &Path) -> Child {
-    let (bin, node) = racer_bin(is_node);
+fn driver_command(bin: &Path, is_node: bool, plan_file: &Path) -> Command {
     let mut cmd = Command::new(bin);
-    if node {
+    if is_node {
         cmd.arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("gen/drive-engine.mjs"));
     }
-    cmd.arg(plan_file)
-        .stdout(Stdio::from(std::fs::File::create(log).unwrap()))
-        .stderr(Stdio::piped());
-    cmd.spawn().expect("cannot spawn racer")
+    cmd.arg(plan_file);
+    cmd
 }
 
 fn op_lines(log: &Path) -> Vec<JsonObject> {
@@ -78,15 +75,30 @@ fn op_lines(log: &Path) -> Vec<JsonObject> {
         .collect()
 }
 
-fn wait_all(children: Vec<(usize, Child, bool)>, logs: &[(usize, PathBuf)]) {
-    for (_, mut child, _) in children {
-        let status = child.wait().expect("racer wait");
-        assert!(
-            status.success(),
-            "a racer crashed outside an op line ({status}) — refusals are lines, never exits"
-        );
+fn command_row_count(root: &Path) -> usize {
+    JournalReader::new(root)
+        .entries()
+        .map(|rows| {
+            rows.iter()
+                .filter(|row| {
+                    row.as_object()
+                        .and_then(|o| o.get("kind"))
+                        .and_then(JsonValue::as_str)
+                        == Some("command")
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+fn await_file(path: &Path, what: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !path.exists() {
+        if std::time::Instant::now() > deadline {
+            panic!("{what} never appeared at {path:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    let _ = logs;
 }
 
 #[test]
@@ -96,7 +108,7 @@ fn g3_two_process_contention() {
     let scratch = TempDir::new("g3-contention").expect("scratch dir");
     let root = scratch.path().join("store-raced");
 
-    // ---- PART 0: bootstrap one record so every round forks at it ---------
+    // ---- PART 0: bootstrap one record so every round forks at it ----------
     let bootstrap_plan = scratch.path().join("bootstrap.json");
     std::fs::write(
         &bootstrap_plan,
@@ -111,117 +123,18 @@ fn g3_two_process_contention() {
         ),
     )
     .unwrap();
-    let mut child = spawn(
-        &bootstrap_plan,
-        false,
-        &scratch.path().join("bootstrap-out.jsonl"),
-    );
-    assert!(child.wait().expect("bootstrap wait").success());
+    let (bin, node) = racer_bin(false);
+    let mut cmd = driver_command(&bin, node, &bootstrap_plan);
+    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    assert!(cmd
+        .spawn()
+        .expect("bootstrap")
+        .wait()
+        .expect("wait")
+        .success());
 
-    // ---- PART 1: synchronized rounds, EXACTLY ONE WINNER -----------------
-    // THE ROUND MUTATION IS A NAMED FORK AT THE BOOTSTRAP RECORD: its
-    // `head/exists` guard is STATE-based, so exactly one racer can ever win
-    // no matter how the lock serializes them (a bare `checkpoint` on an
-    // absent head would legitimately succeed twice under serialization —
-    // the second attempt finds the head present and MOVES it). Each round:
     for round in 0..ROUNDS {
-        let head_name = format!("round-{round}");
-        let barrier = scratch.path().join(format!("barrier-{round}"));
-        assert!(
-            !barrier.exists(),
-            "test bug: barrier {round} must not pre-exist"
-        );
-
-        // WITNESS THE PRE-STATE before releasing anyone.
-        {
-            let heads = HeadStoreReader::new(root.join("heads"), root.join("current-head.json"));
-            match heads.current() {
-                Ok(CurrentHead::Name(value)) => {
-                    if value.as_str() == Some(head_name.as_str()) {
-                        panic!("pre-state witness failed: {head_name} already current");
-                    }
-                }
-                Ok(_) => {}
-                Err(err) => panic!("cannot witness pre-state for round {round}: {err}"),
-            }
-            if heads.read(&head_name).is_ok() {
-                panic!("pre-state witness failed: head {head_name} already exists");
-            }
-            let before_rows = JournalReader::new(&root)
-                .entries()
-                .map(|rows| rows.len())
-                .unwrap_or(0);
-
-            // Spawn racers AT THE BARRIER: same mutation, same store,
-            // same witnessed pre-state (head absent, bootstrap tip fixed).
-            let ops = [G3Op::Fork {
-                target: "head:main".to_string(),
-                name: Some(head_name.clone()),
-            }];
-            let mut children = Vec::new();
-            let mut logs = Vec::new();
-            for racer in 0..RACERS {
-                let plan_file = scratch.path().join(format!("r{round}-racer-{racer}.json"));
-                std::fs::write(
-                    &plan_file,
-                    plan_bytes_with(&root, BASE_MS, round, &ops, Some(&barrier)),
-                )
-                .unwrap();
-                let log = scratch.path().join(format!("r{round}-out-{racer}.jsonl"));
-                let is_node = racer % 2 == 1;
-                children.push((racer, spawn(&plan_file, is_node, &log), is_node));
-                logs.push((racer, log));
-            }
-
-            // RELEASE.
-            std::fs::write(&barrier, b"go").unwrap();
-            wait_all(children, &logs);
-
-            // EXACTLY ONE WINNER PER ROUND.
-            let mut winners = 0usize;
-            for (_, log) in &logs {
-                for line in op_lines(log) {
-                    match line.get("ok").and_then(JsonValue::as_bool) {
-                        Some(true) => winners += 1,
-                        Some(false) => {
-                            let code = line
-                                .get("code")
-                                .and_then(JsonValue::as_str)
-                                .unwrap_or("<none>");
-                            assert!(
-                                code == "lock/held" || code == "head/exists",
-                                "round {round}: losing racer refused UNTYPED ({code})"
-                            );
-                        }
-                        None => panic!("round {round}: op line without verdict"),
-                    }
-                }
-            }
-            assert_eq!(
-                winners, 1,
-                "round {round}: exactly one winner required among {RACERS} simultaneous attempts"
-            );
-
-            // Exactly ONE new journal command row; the head exists at the
-            // winning record; no reachable checkpoint lost.
-            let after_rows = JournalReader::new(&root).entries().expect("journal");
-            assert_eq!(
-                after_rows.len(),
-                before_rows + 1,
-                "round {round}: exactly one journaled mutation"
-            );
-            let heads = HeadStoreReader::new(root.join("heads"), root.join("current-head.json"));
-            let winner_head = heads.read(&head_name).expect("winner head must exist");
-            assert!(
-                winner_head
-                    .as_object()
-                    .and_then(|o| o.get("checkpoint_id"))
-                    .and_then(JsonValue::as_str)
-                    .is_some_and(|id| id.len() == 64),
-                "round {round}: winner head must point at a record"
-            );
-            reachability_proof(&root).unwrap_or_else(|e| panic!("round {round}: {e}"));
-        }
+        run_round(&scratch, &root, round);
     }
 
     // ---- PART 2: free-for-all race ----------------------------------------
@@ -246,22 +159,8 @@ fn g3_two_process_contention() {
         ops
     };
 
-    // Baseline BEFORE the free-for-all: part 1 already journaled
-    // (1 bootstrap + ROUNDS forks) command rows.
-    let commands_before = JournalReader::new(&root)
-        .entries()
-        .expect("journal before race")
-        .iter()
-        .filter(|row| {
-            row.as_object()
-                .and_then(|o| o.get("kind"))
-                .and_then(JsonValue::as_str)
-                == Some("command")
-        })
-        .count();
-
+    let commands_before = command_row_count(&root);
     let mut children = Vec::new();
-    let mut logs = Vec::new();
     for driver_index in 0..FREE_DRIVERS {
         let plan_file = scratch
             .path()
@@ -275,21 +174,31 @@ fn g3_two_process_contention() {
             .path()
             .join(format!("race-out-{driver_index}.jsonl"));
         let is_node = driver_index % 2 == 1;
-        children.push((driver_index, spawn(&plan_file, is_node, &log), is_node));
-        logs.push((driver_index, log));
+        let (bin, node) = racer_bin(is_node);
+        let mut cmd = driver_command(&bin, node, &plan_file);
+        cmd.stdout(Stdio::from(std::fs::File::create(&log).unwrap()))
+            .stderr(Stdio::null());
+        children.push((log, cmd.spawn().expect("cannot spawn racer")));
     }
-    wait_all(children, &logs);
+    for (_, mut child) in children {
+        assert!(
+            child.wait().expect("racer wait").success(),
+            "a racer crashed outside an op line — refusals are lines, never exits"
+        );
+    }
 
     let mut successes = 0usize;
     let mut attempts = 0usize;
-    for (_, log) in &logs {
-        for line in op_lines(log) {
+    for driver_index in 0..FREE_DRIVERS {
+        for line in op_lines(
+            &scratch
+                .path()
+                .join(format!("race-out-{driver_index}.jsonl")),
+        ) {
             attempts += 1;
             match line.get("ok").and_then(JsonValue::as_bool) {
                 Some(true) => successes += 1,
                 Some(false) => {
-                    // Typed refusals only; an untyped/OS error would be torn
-                    // metadata evidence.
                     let code = line
                         .get("code")
                         .and_then(JsonValue::as_str)
@@ -313,8 +222,6 @@ fn g3_two_process_contention() {
         }
     }
 
-    // Post-mortem: parseable metadata; exactly-one-winner accounting; no
-    // reachable checkpoint lost.
     let final_obs = final_observation(&root).expect("raced store must fully parse");
     for head in final_obs
         .as_object()
@@ -342,18 +249,9 @@ fn g3_two_process_contention() {
     seqs.sort_unstable();
     seqs.dedup();
     assert_eq!(seqs.len(), journal.len(), "journal seqs must be unique");
-    let command_rows = journal
-        .iter()
-        .filter(|row| {
-            row.as_object()
-                .and_then(|o| o.get("kind"))
-                .and_then(JsonValue::as_str)
-                == Some("command")
-        })
-        .count();
     assert_eq!(
         successes,
-        command_rows - commands_before,
+        command_row_count(&root) - commands_before,
         "exactly-one-winner: every success journaled once, every loss typed"
     );
     assert!(successes > 0, "at least one mutation must win");
@@ -361,8 +259,203 @@ fn g3_two_process_contention() {
     reachability_proof(&root).expect("reachability after contention");
 
     eprintln!(
-        "contention receipt: part 1 = {ROUNDS} synchronized rounds x {RACERS} racers, \
-         exactly one winner each; part 2 = {} attempts, {} winners / {} command rows",
-        attempts, successes, command_rows
+        "contention receipt: part 1 = {ROUNDS} synchronized rounds x {RACERS} racers \
+         (readiness-rendezvous release; held-lock rounds pin 3x lock/held against a \
+         witnessably-held lock), exactly one winner each; part 2 = {} attempts, {} winners",
+        attempts, successes
     );
+}
+
+/// One synchronized round. Even rounds: plain race after the readiness
+/// rendezvous. Odd rounds: HELD-LOCK — two-phase, winner parked first.
+fn run_round(scratch: &TempDir, root: &Path, round: usize) {
+    let held_lock = round % 2 == 1;
+    let head_name = format!("round-{round}");
+    let barrier = scratch.path().join(format!("barrier-{round}"));
+    let release = scratch.path().join(format!("pause-release-{round}"));
+
+    // WITNESS THE PRE-STATE before spawning anyone.
+    {
+        let heads = HeadStoreReader::new(root.join("heads"), root.join("current-head.json"));
+        assert!(
+            heads.read(&head_name).is_err(),
+            "pre-state witness failed: head {head_name} already exists"
+        );
+    }
+    let commands_before = command_row_count(root);
+
+    let fork_round_head = [G3Op::Fork {
+        target: "head:main".to_string(),
+        name: Some(head_name.clone()),
+    }];
+
+    struct Raced {
+        log: PathBuf,
+        child: std::process::Child,
+    }
+
+    // Spawn one racer. `use_barrier` gates release on the shared barrier;
+    // without it the racer executes immediately once spawned.
+    let spawn_racer = |index: usize, use_barrier: bool| -> Raced {
+        let plan_file = scratch.path().join(format!("r{round}-racer-{index}.json"));
+        let ready = scratch.path().join(format!("ready-{round}-{index}"));
+        std::fs::write(
+            &plan_file,
+            plan_bytes_ready(
+                root,
+                BASE_MS,
+                round,
+                &fork_round_head,
+                use_barrier.then_some(barrier.as_path()),
+                Some(ready.as_path()),
+            ),
+        )
+        .unwrap();
+        let log = scratch.path().join(format!("r{round}-out-{index}.jsonl"));
+        let is_node = index % 2 == 1;
+
+        let (bin, node) = racer_bin(is_node);
+        let mut cmd = driver_command(&bin, node, &plan_file);
+        cmd.stdout(Stdio::from(std::fs::File::create(&log).unwrap()))
+            .stderr(Stdio::piped());
+        for name in [
+            "CHECKPOINT_ALLOW_PAUSE_POINTS",
+            "CHECKPOINT_PAUSE_AT",
+            "CHECKPOINT_PAUSE_RELEASE",
+            "CHECKPOINT_PAUSE_SIGNAL",
+        ] {
+            cmd.env_remove(name);
+        }
+        if held_lock && index == 0 {
+            cmd.env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
+                .env("CHECKPOINT_PAUSE_AT", "fork:under-lock-pre-create")
+                .env(
+                    "CHECKPOINT_PAUSE_SIGNAL",
+                    scratch.path().join(format!("pause-signal-{round}")),
+                )
+                .env("CHECKPOINT_PAUSE_RELEASE", &release);
+        }
+        let child = cmd.spawn().expect("cannot spawn racer");
+        Raced { log, child }
+    };
+
+    if !held_lock {
+        // Plain race: everyone at the line, one release, genuine
+        // simultaneous contention.
+        let mut racers: Vec<Raced> = (0..RACERS).map(|i| spawn_racer(i, true)).collect();
+        for index in 0..RACERS {
+            await_file(
+                &scratch.path().join(format!("ready-{round}-{index}")),
+                &format!("round {round} racer {index} readiness marker"),
+            );
+        }
+        std::fs::write(&barrier, b"go").unwrap();
+
+        for racer in racers.iter_mut() {
+            assert!(
+                racer.child.wait().expect("racer wait").success(),
+                "a racer crashed outside an op line"
+            );
+        }
+        drop(racers);
+    } else {
+        // PHASE 1: park the designated winner holding the lock.
+        let mut winner = spawn_racer(0, true);
+        await_file(
+            &scratch.path().join(format!("ready-{round}-0")),
+            &format!("round {round} winner readiness marker"),
+        );
+        std::fs::write(&barrier, b"go").unwrap();
+        await_file(
+            &scratch.path().join(format!("pause-signal-{round}")),
+            &format!("round {round} pause engagement signal"),
+        );
+
+        // PHASE 2: launch the losers AGAINST the witnessably-held lock.
+        let mut losers: Vec<Raced> = (1..RACERS).map(|i| spawn_racer(i, false)).collect();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        for loser in losers.iter_mut() {
+            loop {
+                let lines = op_lines(&loser.log);
+                if let Some(first) = lines.first() {
+                    assert_eq!(
+                        first.get("ok").and_then(JsonValue::as_bool),
+                        Some(false),
+                        "held-lock round {round}: non-winner must LOSE"
+                    );
+                    assert_eq!(
+                        first.get("code").and_then(JsonValue::as_str),
+                        Some("lock/held"),
+                        "held-lock round {round}: loser must refuse lock/held, got {:?}",
+                        first.get("code")
+                    );
+                    break;
+                }
+                if std::time::Instant::now() > deadline {
+                    panic!("held-lock round {round}: a loser never produced its refusal");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        // Release the winner's pause; its fork lands.
+        std::fs::write(&release, b"go").unwrap();
+        assert!(
+            winner.child.wait().expect("winner wait").success(),
+            "the released winner must complete"
+        );
+        for mut loser in losers {
+            assert!(
+                loser.child.wait().expect("loser wait").success(),
+                "a loser crashed outside an op line"
+            );
+        }
+    }
+
+    // EXACTLY ONE WINNER PER ROUND.
+    let mut winners = 0usize;
+    for racer_index in 0..RACERS {
+        for line in op_lines(
+            &scratch
+                .path()
+                .join(format!("r{round}-out-{racer_index}.jsonl")),
+        ) {
+            match line.get("ok").and_then(JsonValue::as_bool) {
+                Some(true) => winners += 1,
+                Some(false) => {
+                    let code = line
+                        .get("code")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("<none>");
+                    assert!(
+                        code == "lock/held" || code == "head/exists",
+                        "round {round}: losing racer refused UNTYPED ({code})"
+                    );
+                }
+                None => panic!("round {round}: op line without verdict"),
+            }
+        }
+    }
+    assert_eq!(
+        winners, 1,
+        "round {round}: exactly one winner required among {RACERS} attempts"
+    );
+
+    // Exactly ONE new journal command row; the head exists at a record; no
+    // reachable checkpoint lost.
+    assert_eq!(
+        command_row_count(root),
+        commands_before + 1,
+        "round {round}: exactly one journaled mutation"
+    );
+    let heads = HeadStoreReader::new(root.join("heads"), root.join("current-head.json"));
+    let winner_head = heads.read(&head_name).expect("winner head must exist");
+    assert!(
+        winner_head
+            .as_object()
+            .and_then(|o| o.get("checkpoint_id"))
+            .and_then(JsonValue::as_str)
+            .is_some_and(|id| id.len() == 64),
+        "round {round}: winner head must point at a record"
+    );
+    reachability_proof(root).unwrap_or_else(|e| panic!("round {round}: {e}"));
 }

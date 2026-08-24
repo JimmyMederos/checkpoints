@@ -164,6 +164,19 @@ pub fn plan_bytes_with(
     ops: &[checkpoint_conformance::g3norm::G3Op],
     barrier: Option<&Path>,
 ) -> Vec<u8> {
+    plan_bytes_ready(root, base_ms, first_op_index, ops, barrier, None)
+}
+
+/// [`plan_bytes`] with barrier AND readiness-marker paths (contention).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_bytes_ready(
+    root: &Path,
+    base_ms: u64,
+    first_op_index: usize,
+    ops: &[checkpoint_conformance::g3norm::G3Op],
+    barrier: Option<&Path>,
+    ready: Option<&Path>,
+) -> Vec<u8> {
     let mut plan = JsonObject::new();
     plan.set("root", JsonValue::from(root.to_string_lossy().as_ref()));
     plan.set("project_id", JsonValue::from("proj"));
@@ -177,6 +190,9 @@ pub fn plan_bytes_with(
             "barrier",
             JsonValue::from(barrier.to_string_lossy().as_ref()),
         );
+    }
+    if let Some(ready) = ready {
+        plan.set("ready", JsonValue::from(ready.to_string_lossy().as_ref()));
     }
     plan.set("ops", ops_to_json(ops));
     stringify_json(&JsonValue::Object(plan))
