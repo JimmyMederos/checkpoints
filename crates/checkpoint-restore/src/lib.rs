@@ -28,15 +28,23 @@ use std::path::{Component, Path, PathBuf};
 /// plus the path it was opened from, and the two are VERIFIED AGAINST EACH
 /// OTHER by device+inode before any token exists. Read-side APIs never hold
 /// rooted handles, so they cannot mint this token. Deliberately NOT
-/// Clone/Copy. (Exit-review round 2: acquire(&Path) still opened its own
-/// handle from an arbitrary path; the handle now arrives from outside.)
+/// Clone/Copy. (Exit-review rounds: acquire(&Path) opened its own handle;
+/// borrowing let the token outlive it; non-Unix now FAILS CLOSED — Gate 4
+/// is cross-platform and unavailable identity verification never accepts.)
 pub struct LiveTreeAuthority {
     root_real: PathBuf,
-    /// The witnessed (device, inode) of the authoritative root. Consumed by
-    /// the Wave-2 mutator paths (re-witness before every destructive phase);
-    /// carried from acquisition so the verification cannot be skipped.
+    /// The witnessed (device, inode) of the authoritative root. Re-witnessed
+    /// by the Wave-2 mutators before every destructive phase. Unread until
+    /// those paths land — carried from acquisition so verification cannot
+    /// be skipped.
     #[allow(dead_code)]
     identity: HandleIdentity,
+    /// The OWNED witnessed handle. Structurally, this token cannot outlive
+    /// the verified place, and every future mutator path runs its rooted
+    /// operations through THIS — no re-opening from a caller-supplied name.
+    /// Unused until the Wave-2 mutators land; its ownership IS the boundary.
+    #[allow(dead_code)]
+    rooted: PlatformRootedDir,
 }
 
 impl LiveTreeAuthority {
@@ -44,7 +52,7 @@ impl LiveTreeAuthority {
     /// path must canonicalize to a directory whose (device, inode) matches
     /// the handle's own identity witness — proving the caller holds the
     /// real place and not just its name.
-    pub fn from_rooted(rooted: &PlatformRootedDir, claimed_root: &Path) -> std::io::Result<Self> {
+    pub fn from_rooted(rooted: PlatformRootedDir, claimed_root: &Path) -> std::io::Result<Self> {
         let identity = rooted.identity();
         let root_real = std::fs::canonicalize(claimed_root)?;
         let meta = std::fs::metadata(&root_real)?;
@@ -59,11 +67,20 @@ impl LiveTreeAuthority {
         }
         #[cfg(not(unix))]
         {
-            let _ = identity; // win32 identity legs arrive with that backend
+            // FAIL CLOSED: platform identity verification is not
+            // implemented yet, so acquisition NEVER accepts. A handle for
+            // directory A plus a claim for directory B must not mint
+            // authority for B (exit-review round 3).
+            let _ = (meta, identity);
+            return Err(std::io::Error::other(
+                "live-tree authority: root identity verification is unimplemented on this platform; refusing to mint (fail closed)",
+            ));
         }
+        #[allow(unreachable_code)]
         Ok(LiveTreeAuthority {
             root_real,
             identity,
+            rooted,
         })
     }
 
@@ -142,14 +159,15 @@ mod tests {
         // The handle arrives WITNESSED from checkpoint-fs; the token mints
         // only against it.
         let rooted = checkpoint_fs::PlatformRootedDir::open(&real).unwrap();
-        let auth = LiveTreeAuthority::from_rooted(&rooted, &real).unwrap();
+        let auth = LiveTreeAuthority::from_rooted(rooted, &real).unwrap();
         assert_eq!(auth.root_real(), std::fs::canonicalize(&real).unwrap());
 
         // A DIFFERENT directory claiming to be the root refuses on the
-        // device+inode comparison.
+        // device+inode comparison (fresh handle: from_rooted consumes).
         let other = dir.join("other");
         std::fs::create_dir_all(&other).unwrap();
-        assert!(LiveTreeAuthority::from_rooted(&rooted, &other).is_err());
+        let rooted2 = checkpoint_fs::PlatformRootedDir::open(&real).unwrap();
+        assert!(LiveTreeAuthority::from_rooted(rooted2, &other).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
