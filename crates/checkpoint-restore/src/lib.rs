@@ -367,7 +367,6 @@ mod write_tests {
 #[cfg(test)]
 mod announce_tests {
     use crate::announce::*;
-    use std::collections::BTreeSet;
 
     fn announcement(count: u64, bytes: u64) -> Announcement {
         Announcement {
