@@ -1,0 +1,464 @@
+//! HeadStore WRITE-half tests (Gate 3, G3-HEADS lane): disposable stores
+//! via `init_store`, deterministic clocks, byte-level assertions against
+//! hand-built canonical JSON. Port targets of the `heads.mjs` laws:
+//! create/move/setPromoted/setCurrent/delete, the ENOENT-only absences,
+//! and the unreadable-head "rescue eats the rescue" protection
+//! (heads.mjs:73–96).
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use checkpoint_format::JsonValue;
+use checkpoint_store::{CreateOptions, HeadStore, MoveOptions};
+
+const FIXED_MS: u64 = 1_787_000_000_000; // 2026-08-17T20:53:20.000Z
+
+fn temp_root(label: &str) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "ckpt-store-heads-{label}-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&path).unwrap();
+    path
+}
+
+struct Store {
+    root: PathBuf,
+}
+
+impl Store {
+    fn new(label: &str) -> Self {
+        let root = temp_root(label).join("store");
+        checkpoint_store::init_store(&root, "proj", "root", || FIXED_MS).unwrap();
+        Store { root }
+    }
+
+    fn with_heads<T>(&self, f: impl FnOnce(HeadStore<'_>) -> T) -> T {
+        let publisher = checkpoint_store::Publisher::open(&self.root).unwrap();
+        f(HeadStore::new(&publisher).with_now_epoch_ms(|| FIXED_MS))
+    }
+
+    fn heads_bytes(&self, name: &str) -> Vec<u8> {
+        let encoded = checkpoint_format::heads::head_filename(name).unwrap();
+        std::fs::read(self.root.join("heads").join(encoded)).unwrap()
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            // Undo any chmod-000 left by fault-injection tests so removal works.
+            let _ = std::fs::set_permissions(
+                self.root.join("heads"),
+                std::fs::Permissions::from_mode(0o755),
+            );
+            let _ = std::fs::set_permissions(
+                self.root.join("current-head.json"),
+                std::fs::Permissions::from_mode(0o644),
+            );
+        }
+        let _ = std::fs::remove_dir_all(self.root.parent().unwrap());
+    }
+}
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+
+/// Skip guard for permission-injection tests: running as root defeats chmod.
+#[cfg(unix)]
+fn permissions_are_enforced() -> bool {
+    // Root (uid 0) can read anything.
+    !nix_free_uid_is_zero()
+}
+
+// No libc dependency: probe rootness by attempting to make a file unreadable
+// and reading it back through plain std — if we can still read it, perms are
+// not enforced in this environment and the test must skip rather than lie.
+#[cfg(unix)]
+fn nix_free_uid_is_zero() -> bool {
+    let probe = temp_root("perm-probe").join("probe");
+    std::fs::write(&probe, b"x").unwrap();
+    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = std::fs::read(&probe).is_ok();
+    let _ = std::fs::remove_file(&probe);
+    readable
+}
+
+const ID_A: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+const ID_B: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+#[test]
+fn create_happy_path_writes_exact_canonical_bytes() {
+    let store = Store::new("create-bytes");
+    store.with_heads(|heads| {
+        let head = heads
+            .create("main", ID_A, &CreateOptions::default())
+            .unwrap();
+        assert_eq!(head.get("name"), Some(&JsonValue::from("main")));
+        assert_eq!(head.get("checkpoint_id"), Some(&JsonValue::from(ID_A)));
+        assert_eq!(head.get("promoted"), Some(&JsonValue::Bool(false)));
+        assert_eq!(head.get("forked_from"), Some(&JsonValue::Null));
+        let at = "2026-08-17T20:53:20.000Z";
+        assert_eq!(head.get("created_at"), Some(&JsonValue::from(at)));
+        assert_eq!(head.get("updated_at"), Some(&JsonValue::from(at)));
+    });
+
+    // Byte-level: canonical sorted keys, exactly the pinned field set.
+    let expected = format!(
+        "{{\"checkpoint_id\":\"{ID_A}\",\"created_at\":\"2026-08-17T20:53:20.000Z\",\
+         \"forked_from\":null,\"name\":\"main\",\"promoted\":false,\
+         \"updated_at\":\"2026-08-17T20:53:20.000Z\"}}"
+    );
+    assert_eq!(store.heads_bytes("main"), expected.as_bytes());
+
+    // exists() answers from the same bytes.
+    store.with_heads(|heads| {
+        assert!(heads.exists("main").unwrap());
+        assert!(!heads.exists("other").unwrap());
+    });
+}
+
+#[test]
+fn double_create_refuses_head_exists_without_touching_bytes() {
+    let store = Store::new("double-create");
+    store.with_heads(|heads| {
+        heads
+            .create("main", ID_A, &CreateOptions::default())
+            .unwrap();
+        let err = heads
+            .create("main", ID_B, &CreateOptions::default())
+            .unwrap_err();
+        assert_eq!(err.code, "head/exists");
+        assert_eq!(err.detail.get("name"), Some(&JsonValue::from("main")));
+    });
+    // The refusal never rewrote the first head.
+    assert!(String::from_utf8(store.heads_bytes("main"))
+        .unwrap()
+        .contains(ID_A));
+}
+
+#[test]
+fn create_carries_promoted_and_forked_from() {
+    let store = Store::new("forked-roundtrip");
+    store.with_heads(|heads| {
+        heads
+            .create(
+                "release",
+                ID_A,
+                &CreateOptions {
+                    promoted: true,
+                    forked_from: Some("main"),
+                },
+            )
+            .unwrap();
+    });
+    let expected = format!(
+        "{{\"checkpoint_id\":\"{ID_A}\",\"created_at\":\"2026-08-17T20:53:20.000Z\",\
+         \"forked_from\":\"main\",\"name\":\"release\",\"promoted\":true,\
+         \"updated_at\":\"2026-08-17T20:53:20.000Z\"}}"
+    );
+    assert_eq!(store.heads_bytes("release"), expected.as_bytes());
+
+    // Strict round-trip through the format crate's decoder.
+    let text = String::from_utf8(store.heads_bytes("release")).unwrap();
+    let head = checkpoint_format::heads::decode_head(&text).unwrap();
+    assert_eq!(head.name, "release");
+    assert!(head.promoted);
+    assert_eq!(head.forked_from.as_deref(), Some("main"));
+}
+
+#[test]
+fn move_records_previous_checkpoint_id_and_reason_exactly() {
+    let store = Store::new("move-bytes");
+    store.with_heads(|heads| {
+        heads
+            .create("main", ID_A, &CreateOptions::default())
+            .unwrap();
+    });
+
+    // A later clock tick pins updated_at deterministically.
+    const MOVE_MS: u64 = FIXED_MS + 5_000;
+    let publisher = checkpoint_store::Publisher::open(&store.root).unwrap();
+    let heads = HeadStore::new(&publisher).with_now_epoch_ms(|| MOVE_MS);
+    let moved = heads
+        .move_head(
+            "main",
+            ID_B,
+            &MoveOptions {
+                reason: "overwrite",
+            },
+        )
+        .unwrap();
+    drop(heads);
+
+    assert_eq!(
+        moved.get("previous_checkpoint_id"),
+        Some(&JsonValue::from(ID_A))
+    );
+    assert_eq!(
+        moved.get("last_move_reason"),
+        Some(&JsonValue::from("overwrite"))
+    );
+
+    let expected = format!(
+        "{{\"checkpoint_id\":\"{ID_B}\",\"created_at\":\"2026-08-17T20:53:20.000Z\",\
+         \"forked_from\":null,\"last_move_reason\":\"overwrite\",\"name\":\"main\",\
+         \"previous_checkpoint_id\":\"{ID_A}\",\"promoted\":false,\
+         \"updated_at\":\"{}\"}}",
+        checkpoint_store::iso_ms_utc(MOVE_MS as i64)
+    );
+    assert_eq!(store.heads_bytes("main"), expected.as_bytes());
+}
+
+#[test]
+fn move_missing_head_refuses_head_missing() {
+    let store = Store::new("move-missing");
+    store.with_heads(|heads| {
+        let err = heads
+            .move_head("ghost", ID_A, &MoveOptions::default())
+            .unwrap_err();
+        assert_eq!(err.code, "head/missing");
+        assert_eq!(err.detail.get("name"), Some(&JsonValue::from("ghost")));
+    });
+}
+
+#[test]
+fn set_promoted_stamps_only() {
+    let store = Store::new("promote");
+    store.with_heads(|heads| {
+        heads
+            .create("main", ID_A, &CreateOptions::default())
+            .unwrap();
+    });
+    const PIN_MS: u64 = FIXED_MS + 1_000;
+    let publisher = checkpoint_store::Publisher::open(&store.root).unwrap();
+    let heads = HeadStore::new(&publisher).with_now_epoch_ms(|| PIN_MS);
+    heads.set_promoted("main", true).unwrap();
+    drop(heads);
+
+    let expected = format!(
+        "{{\"checkpoint_id\":\"{ID_A}\",\"created_at\":\"2026-08-17T20:53:20.000Z\",\
+         \"forked_from\":null,\"name\":\"main\",\"promoted\":true,\
+         \"updated_at\":\"{}\"}}",
+        checkpoint_store::iso_ms_utc(PIN_MS as i64)
+    );
+    assert_eq!(store.heads_bytes("main"), expected.as_bytes());
+}
+
+#[test]
+fn set_current_round_trip_and_missing_refusal() {
+    let store = Store::new("current");
+    store.with_heads(|heads| {
+        // No pointer yet.
+        assert_eq!(heads.current().unwrap(), None);
+
+        heads
+            .create("main", ID_A, &CreateOptions::default())
+            .unwrap();
+        heads.set_current("main").unwrap();
+        assert_eq!(heads.current().unwrap(), Some("main".to_string()));
+
+        // Named head absent → head/missing, pointer unchanged.
+        let err = heads.set_current("ghost").unwrap_err();
+        assert_eq!(err.code, "head/missing");
+    });
+
+    let expected = "{\"name\":\"main\",\"updated_at\":\"2026-08-17T20:53:20.000Z\"}";
+    assert_eq!(
+        std::fs::read(store.root.join("current-head.json")).unwrap(),
+        expected.as_bytes()
+    );
+}
+
+#[test]
+fn current_absent_is_none_but_unreadable_propagates() {
+    let store = Store::new("current-unreadable");
+
+    // Absent file → None ("no pointer yet").
+    store.with_heads(|heads| {
+        assert_eq!(heads.current().unwrap(), None);
+    });
+
+    // Unreadable pointer → error, NEVER None.
+    std::fs::write(store.root.join("current-head.json"), b"{\"name\":\"main\"}").unwrap();
+    #[cfg(unix)]
+    {
+        if !permissions_are_enforced() {
+            return;
+        }
+        std::fs::set_permissions(
+            store.root.join("current-head.json"),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+        store.with_heads(|heads| {
+            let err = heads.current().unwrap_err();
+            assert_ne!(err.code, "head/missing");
+        });
+    }
+}
+
+#[test]
+fn unreadable_head_cannot_be_clobbered_by_create() {
+    let store = Store::new("unreadable-create");
+    let original = {
+        store.with_heads(|heads| {
+            heads
+                .create("main", ID_A, &CreateOptions::default())
+                .unwrap();
+        });
+        store.heads_bytes("main")
+    };
+
+    #[cfg(unix)]
+    {
+        if !permissions_are_enforced() {
+            return;
+        }
+        // Make the heads DIRECTORY unreadable: every read inside it fails
+        // EACCES while durableWrite's rename would still clobber happily.
+        std::fs::set_permissions(
+            store.root.join("heads"),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+
+        store.with_heads(|heads| {
+            // exists must NOT answer false for what it cannot read...
+            assert!(heads.exists("main").is_err(), "unreadable is cannot-tell");
+            // ...so create refuses instead of overwriting the rescue target.
+            let err = heads
+                .create("main", ID_B, &CreateOptions::default())
+                .unwrap_err();
+            assert_ne!(err.code, "ok");
+        });
+
+        // The original head bytes survived untouched.
+        std::fs::set_permissions(
+            store.root.join("heads"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        assert_eq!(store.heads_bytes("main"), original);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = original;
+    }
+}
+
+#[test]
+fn name_law_table_across_entry_points() {
+    let store = Store::new("name-law");
+
+    // VALID names (including dots, dashes, one-level slash) all pass.
+    let valid = [
+        "main",
+        "a",
+        "A0._-",
+        "a/b/c",
+        "release-1.2_x",
+        &"x".repeat(128),
+    ];
+    store.with_heads(|heads| {
+        for name in valid {
+            heads
+                .create(name, ID_A, &CreateOptions::default())
+                .unwrap_or_else(|e| panic!("name {name:?} must be valid: {}", e.message));
+        }
+    });
+
+    // INVALID names refuse `head/bad-name` on every entry point that takes
+    // a name (create shown; the gate lives in #pathFor so all share it).
+    let invalid = [
+        "",
+        ".lead",
+        "/lead",
+        "..",
+        "a//b",
+        "trail/",
+        &"x".repeat(129),
+        "héllo",
+    ];
+    store.with_heads(|heads| {
+        for name in invalid {
+            let err = heads
+                .create(name, ID_A, &CreateOptions::default())
+                .unwrap_err();
+            assert_eq!(err.code, "head/bad-name", "input {name:?}");
+            assert_eq!(
+                err.detail.get("rule"),
+                Some(&JsonValue::from(
+                    "1-128 chars of [A-Za-z0-9._/-], starting alphanumeric, no '..', no '//', \
+                     no trailing '/'"
+                )),
+                "input {name:?}"
+            );
+        }
+        // Same law through exists / move / set_promoted / delete / set_current.
+        assert_eq!(heads.exists("bad name").unwrap_err().code, "head/bad-name");
+        assert_eq!(
+            heads
+                .move_head("bad name", ID_A, &MoveOptions::default())
+                .unwrap_err()
+                .code,
+            "head/bad-name"
+        );
+        assert_eq!(
+            heads.set_promoted("bad name", true).unwrap_err().code,
+            "head/bad-name"
+        );
+        assert_eq!(heads.delete("bad name").unwrap_err().code, "head/bad-name");
+        assert_eq!(
+            heads.set_current("bad name").unwrap_err().code,
+            "head/bad-name"
+        );
+    });
+}
+
+#[test]
+fn delete_removes_only_the_head_file() {
+    let store = Store::new("delete");
+    store.with_heads(|heads| {
+        heads
+            .create("main", ID_A, &CreateOptions::default())
+            .unwrap();
+        heads
+            .create("fork", ID_B, &CreateOptions::default())
+            .unwrap();
+    });
+
+    store.with_heads(|heads| {
+        let deleted = heads.delete("fork").unwrap();
+        assert_eq!(deleted.get("name"), Some(&JsonValue::from("fork")));
+        assert!(!heads.exists("fork").unwrap());
+        // Second delete: the read-back already refused head/missing.
+        assert_eq!(heads.delete("fork").unwrap_err().code, "head/missing");
+    });
+
+    // ONLY the fork's file is gone: main survives byte-identical, the heads
+    // directory itself remains.
+    assert!(store.root.join("heads").is_dir());
+    let main_text = String::from_utf8(store.heads_bytes("main")).unwrap();
+    assert!(main_text.contains(ID_A));
+    assert!(!main_text.contains(ID_B));
+}
+
+#[test]
+fn mutations_compose_with_the_real_store_lock() {
+    // The JS verbs own the lock; HeadStore composes under crate::lock's
+    // with_lock without acquiring anything itself (no re-entrancy).
+    let store = Store::new("locked");
+    let outcome = checkpoint_store::lock::with_lock(&store.root, "checkpoint", |_lock| {
+        store.with_heads(|heads| heads.create("main", ID_A, &CreateOptions::default()))
+    });
+    outcome.unwrap();
+    assert!(store
+        .heads_bytes("main")
+        .starts_with(b"{\"checkpoint_id\":"));
+    // The lock was released by the wrapper even through inner work.
+    assert!(!store.root.join("lock.json").exists());
+}

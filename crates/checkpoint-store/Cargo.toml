@@ -28,3 +28,7 @@ sha2 = { workspace = true }
 [[test]]
 name = "crash_seams"
 harness = false
+
+[[test]]
+name = "crash_seams_verbs"
+harness = false

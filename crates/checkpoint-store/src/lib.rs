@@ -20,22 +20,38 @@
 
 #![forbid(unsafe_code)]
 
+pub mod heads;
 pub mod init;
+pub mod journal;
 pub mod lane_env;
+pub mod lock;
 pub mod manifest;
 pub mod publish;
 pub mod record;
 pub mod save;
 pub mod seam;
+pub mod travel;
 
 mod rand;
 
+pub use heads::{CreateOptions, HeadStore, MoveOptions, DEFAULT_HEAD_NAME};
 pub use init::{
     init_store, init_store_with_probe, iso_ms_utc, new_kdf_settings, InitAuthorityProbe,
     InitOutcome, InitializedStore,
 };
+pub use journal::{assert_reversible, describe_entry, human_age, CommandJournal, JOURNAL_FILE};
+pub use lock::{with_lock, LockNotice, LockStamp, StoreLock, UNREADABLE_LOCK_GRACE_MS};
 pub use manifest::{write_manifest, LaneSpec, ManifestPublication};
 pub use publish::{PublishedReceipt, Publisher};
 pub use rand::{fill_random_from, random_bytes_from, EntropySource, GetrandomSource};
 pub use record::{MintArgs, MintedRecord, RecordWriter};
-pub use save::{save_prefix, SaveArgs, SaveReceipt};
+pub use save::{checkpoint, save_prefix, CheckpointArgs, CheckpointReceipt, SaveArgs, SaveReceipt};
+pub mod verbs;
+pub use travel::{
+    apply_head_state, assert_targets_survive, plan_head_state, redo, undo, ApplyReceipt,
+    RedoReceipt, Step, StepAction, UndoReceipt,
+};
+pub use verbs::{
+    delete_head, fork, overwrite_head, DeleteReceipt, ForkArgs, ForkReceipt, OverwriteArgs,
+    OverwriteReceipt, REWIND_CONFIRM_LIMIT, VERB_CRASH_POINTS,
+};

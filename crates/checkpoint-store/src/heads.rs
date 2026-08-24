@@ -1,0 +1,352 @@
+//! HeadStore — the WRITE half of `heads.mjs` (GATE3-INTERFACES.md §Heads
+//! pins, BINDING). The read-pure nucleus lives in checkpoint-history's
+//! [`checkpoint_history::heads::HeadStoreReader`]; this lane owns every
+//! mutation.
+//!
+//! Ported law (`packages/checkpoint-engine/src/heads.mjs`):
+//!
+//! - A head is a named pointer at a checkpoint (`{name, checkpoint_id,
+//!   promoted, forked_from, created_at, updated_at}`, plus
+//!   `previous_checkpoint_id` + `last_move_reason` after a move); records
+//!   are immutable, NAMES move. Bytes are canonical JSON; filename =
+//!   `encodeURIComponent(name) + ".json"` (the format crate's pinned
+//!   mapping, reused here — never reimplemented).
+//! - Name law on EVERY entry point through
+//!   [`checkpoint_format::heads::head_filename`] (which asserts first):
+//!   `^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$`, no `//`, no `..`, no trailing
+//!   `/`; default head `main`.
+//! - `create` refuses `head/exists`; `move` re-points adding
+//!   `previous_checkpoint_id` + `last_move_reason` + `updated_at`;
+//!   `set_promoted` stamps only; `delete` is a plain force-rm of the ONE
+//!   file (:175–179) — the verbs journal around it, never this store;
+//!   `set_current` refuses `head/missing` when the named head is absent.
+//! - `exists` distinguishes ENOENT from EVERY other error by PROBING THE
+//!   READ (JS `readFile`, not lstat): an unreadable head must answer
+//!   cannot-tell, because `create` proceeds when `exists` says false while
+//!   the durable rename needs no read permission to clobber the target
+//!   (heads.mjs:73–96, "the rescue eats the rescue"). A metadata-only probe
+//!   would answer `false` for a chmod-000 file and destroy it.
+//! - `current`: ENOENT → `Ok(None)` ("no pointer yet"); any other error
+//!   propagates (never reads as "no current head").
+//!
+//! # Composition with the Gate-3 lock
+//!
+//! The JS `HeadStore` takes NO lock inside itself — every mutating VERB
+//! wraps its whole body in `withLock` (`src/lock.mjs`), and HeadStore is a
+//! library the verbs call. This port matches that exactly: callers run
+//! mutations under [`crate::lock::with_lock`] (see the integration tests
+//! for the composed shape). Reads stay lock-free.
+//!
+//! # Durable-write discipline
+//!
+//! Every write flows through
+//! [`crate::record::durable_write_via_tmp_verified`]: staging under the
+//! rooted authority's `tmp/`, exclusive create, file fsync, promote rename,
+//! destination-dir fsync — WITH a content expectation whose sha256 is
+//! computed from the bytes BEFORE staging, so each receipt certifies the
+//! promoted bytes at the final name.
+//!
+//! # Divergences (classified)
+//!
+//! - **delete removal primitive**: checkpoint-fs exposes no unlink on its
+//!   rooted authority (the same fs-lane gap `crate::lock` documented), so
+//!   the force-rm runs through `std::fs::remove_file` on a path INSIDE the
+//!   witnessed store root after the name gate and read-back. Reported to
+//!   the conductor as the same fs-lane follow-up lock.rs opened.
+//! - **read validation**: JS `read()` is a bare `JSON.parse` and `move`/
+//!   `setPromoted` spread whatever came back; here a non-object head file
+//!   refuses typed `head/bad-shape` (the Rust spelling of the downstream
+//!   JS TypeError, ambiguity register #16). Unknown extra fields ARE
+//!   preserved verbatim through moves/promotions, exactly like the JS
+//!   object spread.
+//! - **current() typing**: JS returns `parsed.name` even when it is not a
+//!   string; here [`checkpoint_format::heads::decode_current_head`] refuses
+//!   `head/bad-shape` rather than handing back garbage.
+//!
+//! # Crash seams
+//!
+//! None added. JS has no pause/crash points inside `heads.mjs` itself (the
+//! verb-owned seams `save:head-moved-journal-unwritten` and
+//! `rewound-save:rescue-created-head-unmoved` live around head calls, in
+//! G3-OPS scope); this port introduces none either.
+
+use checkpoint_format::error::refusal;
+use checkpoint_format::heads::{decode_current_head, head_filename};
+use checkpoint_format::layout::CURRENT_HEAD_FILE;
+use checkpoint_format::{canonical_bytes, parse_json, CheckpointError, JsonObject, JsonValue};
+use checkpoint_fs::ByteBudget;
+
+use crate::publish::Publisher;
+
+pub use checkpoint_format::heads::DEFAULT_HEAD as DEFAULT_HEAD_NAME;
+
+/// Read budget for one head file (role policy, §8).
+const HEAD_BUDGET: ByteBudget = ByteBudget::HEAD;
+
+/// Options of [`HeadStore::create`] — the destructured third argument of
+/// the JS `create(name, checkpointId, {promoted = false, forkedFrom = null})`.
+#[derive(Debug, Clone, Default)]
+pub struct CreateOptions<'a> {
+    pub promoted: bool,
+    pub forked_from: Option<&'a str>,
+}
+
+/// Options of [`HeadStore::move_head`] — `{reason = "move"}`.
+#[derive(Debug, Clone)]
+pub struct MoveOptions<'a> {
+    pub reason: &'a str,
+}
+
+impl Default for MoveOptions<'_> {
+    fn default() -> Self {
+        MoveOptions { reason: "move" }
+    }
+}
+
+/// The write side of the head store over the platform-selected rooted
+/// authority held by a [`Publisher`]. Timestamps come from the injected
+/// clock ([`Self::with_now_epoch_ms`]); production keeps the system clock.
+pub struct HeadStore<'a> {
+    publisher: &'a Publisher,
+    now_epoch_ms: Box<dyn Fn() -> u64 + Send>,
+}
+
+impl<'a> HeadStore<'a> {
+    /// `new HeadStore({headsDir, tmpDir, currentFile})` collapsed onto one
+    /// publisher: the paths come from the store layout, staging rides the
+    /// rooted authority's tmp/.
+    pub fn new(publisher: &'a Publisher) -> Self {
+        HeadStore {
+            publisher,
+            now_epoch_ms: Box::new(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or_default()
+            }),
+        }
+    }
+
+    /// Inject the clock (`now = () => new Date()` in JS; deterministic in
+    /// tests).
+    pub fn with_now_epoch_ms(mut self, now: impl Fn() -> u64 + Send + 'static) -> Self {
+        self.now_epoch_ms = Box::new(now);
+        self
+    }
+
+    fn now_iso(&self) -> String {
+        crate::init::iso_ms_utc((self.now_epoch_ms)() as i64)
+    }
+
+    /// `#pathFor`: `heads/<encodeURIComponent(assertHeadName(name))>.json`
+    /// as a root-relative publication path. The name gate runs HERE, so
+    /// every entry point that resolves a name enforces the name law.
+    fn rel_for(&self, name: &str) -> Result<String, CheckpointError> {
+        Ok(format!("heads/{}", head_filename(name)?))
+    }
+
+    /// Probe a head by READ (never lstat — see the module doc): ENOENT is
+    /// the ONE recognized absence, every other error propagates untouched
+    /// (heads.mjs:73–96).
+    pub fn exists(&self, name: &str) -> Result<bool, CheckpointError> {
+        let rel = self.rel_for(name)?;
+        match self
+            .publisher
+            .rooted()
+            .read_file_bounded(&rel, HEAD_BUDGET)?
+        {
+            None => Ok(false),
+            Some(_) => Ok(true),
+        }
+    }
+
+    /// Raw stored head object (JS `read`'s plain parse). Absent →
+    /// `head/missing`; non-object → typed `head/bad-shape` (divergence
+    /// note in the module doc).
+    fn read_raw(&self, name: &str) -> Result<JsonObject, CheckpointError> {
+        let rel = self.rel_for(name)?;
+        let bytes = match self
+            .publisher
+            .rooted()
+            .read_file_bounded(&rel, HEAD_BUDGET)?
+        {
+            Some(bytes) => bytes,
+            None => {
+                return Err(refusal(
+                    "head/missing",
+                    format!("no head named {name}"),
+                    JsonObject::from([("name", JsonValue::from(name))]),
+                ));
+            }
+        };
+        let text = String::from_utf8(bytes).map_err(|_| {
+            refusal(
+                "json/invalid-utf8",
+                "input is not valid UTF-8",
+                JsonObject::new(),
+            )
+        })?;
+        match parse_json(&text)?.into_object() {
+            Some(object) => Ok(object),
+            None => Err(refusal(
+                "head/bad-shape",
+                "a head file must be a JSON object",
+                JsonObject::from([
+                    ("field", JsonValue::from("$")),
+                    ("expected", JsonValue::from("an object")),
+                ]),
+            )),
+        }
+    }
+
+    fn write_head(&self, rel: &str, head: &JsonObject) -> Result<(), CheckpointError> {
+        let bytes = canonical_bytes(&JsonValue::Object(head.clone()))?;
+        crate::record::durable_write_via_tmp_verified(self.publisher, rel, &bytes, HEAD_BUDGET)
+    }
+
+    /// Mint a head at `checkpoint_id`
+    /// (`create`, heads.mjs:129–145). Refuses `head/bad-name` and
+    /// `head/exists`. Both timestamps stamp the same clock reading.
+    pub fn create(
+        &self,
+        name: &str,
+        checkpoint_id: &str,
+        options: &CreateOptions<'_>,
+    ) -> Result<JsonObject, CheckpointError> {
+        let rel = self.rel_for(name)?;
+        // THE WRITE-PERMISSION ANSWER (heads.mjs:80-92): proceed only when
+        // absence was genuinely observed; any unreadable state propagates.
+        if self.exists(name)? {
+            return Err(refusal(
+                "head/exists",
+                format!("head {name} already exists"),
+                JsonObject::from([("name", JsonValue::from(name))]),
+            ));
+        }
+        let at = self.now_iso();
+        let head = JsonObject::from([
+            ("name", JsonValue::from(name)),
+            ("checkpoint_id", JsonValue::from(checkpoint_id)),
+            ("promoted", JsonValue::Bool(options.promoted)),
+            (
+                "forked_from",
+                match options.forked_from {
+                    Some(from) => JsonValue::from(from),
+                    None => JsonValue::Null,
+                },
+            ),
+            ("created_at", JsonValue::from(at.as_str())),
+            ("updated_at", JsonValue::from(at.as_str())),
+        ]);
+        self.write_head(&rel, &head)?;
+        Ok(head)
+    }
+
+    /// Re-point a head — what "overwrite" means, never a record rewrite
+    /// (`move`, heads.mjs:147–159): adds `previous_checkpoint_id`,
+    /// `last_move_reason`, `updated_at`; unknown fields ride along like
+    /// the JS spread.
+    pub fn move_head(
+        &self,
+        name: &str,
+        checkpoint_id: &str,
+        options: &MoveOptions<'_>,
+    ) -> Result<JsonObject, CheckpointError> {
+        let rel = self.rel_for(name)?;
+        let mut head = self.read_raw(name)?;
+        let previous = head
+            .get("checkpoint_id")
+            .cloned()
+            .unwrap_or(JsonValue::Null);
+        head.set("checkpoint_id", JsonValue::from(checkpoint_id));
+        head.set("previous_checkpoint_id", previous);
+        head.set("last_move_reason", JsonValue::from(options.reason));
+        head.set("updated_at", JsonValue::from(self.now_iso().as_str()));
+        self.write_head(&rel, &head)?;
+        Ok(head)
+    }
+
+    /// Promotion is a durable pin ON THE HEAD RECORD (`setPromoted`,
+    /// heads.mjs:161–166): stamps `promoted` and nothing else but
+    /// `updated_at`.
+    pub fn set_promoted(&self, name: &str, promoted: bool) -> Result<JsonObject, CheckpointError> {
+        let rel = self.rel_for(name)?;
+        let mut head = self.read_raw(name)?;
+        head.set("promoted", JsonValue::Bool(promoted));
+        head.set("updated_at", JsonValue::from(self.now_iso().as_str()));
+        self.write_head(&rel, &head)?;
+        Ok(head)
+    }
+
+    /// Delete ONE NAME and nothing else (`delete`, heads.mjs:168–179):
+    /// plain force-remove of the file after the `head/missing` read-back.
+    /// Every checkpoint the head reached stays reachable by id until GC;
+    /// the verbs journal around this, never inside it.
+    pub fn delete(&self, name: &str) -> Result<JsonObject, CheckpointError> {
+        let head = self.read_raw(name)?;
+        // Name gate already ran inside read_raw; resolve the witnessed path
+        // (fs-lane divergence: std remove_file, see module doc — the same
+        // precedent lock.rs set for hard_link/remove_file effects).
+        let target = self.publisher.paths().heads_dir.join(head_filename(name)?);
+        match std::fs::remove_file(&target) {
+            Ok(()) => {}
+            // rm(..., {force: true}): a vanished name is success.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(checkpoint_fs::error::io(
+                    e,
+                    "remove head",
+                    &target.display().to_string(),
+                ));
+            }
+        }
+        Ok(head)
+    }
+
+    /// The current-head name (`current`, heads.mjs:181–190): absent file →
+    /// `Ok(None)`; ANY other error propagates rather than ever reading as
+    /// "no current head".
+    pub fn current(&self) -> Result<Option<String>, CheckpointError> {
+        let bytes = match self
+            .publisher
+            .rooted()
+            .read_file_bounded(CURRENT_HEAD_FILE, ByteBudget::CURRENT_HEAD)?
+        {
+            Some(bytes) => bytes,
+            None => return Ok(None),
+        };
+        let text = String::from_utf8(bytes).map_err(|_| {
+            refusal(
+                "json/invalid-utf8",
+                "input is not valid UTF-8",
+                JsonObject::new(),
+            )
+        })?;
+        Ok(Some(decode_current_head(&text)?))
+    }
+
+    /// Point `current-head.json` at a named head (`setCurrent`,
+    /// heads.mjs:192–196): refuses `head/missing` when the named head is
+    /// absent; writes canonical `{name, updated_at}`.
+    pub fn set_current(&self, name: &str) -> Result<String, CheckpointError> {
+        if !self.exists(name)? {
+            return Err(refusal(
+                "head/missing",
+                format!("no head named {name}"),
+                JsonObject::from([("name", JsonValue::from(name))]),
+            ));
+        }
+        let row = JsonObject::from([
+            ("name", JsonValue::from(name)),
+            ("updated_at", JsonValue::from(self.now_iso().as_str())),
+        ]);
+        let bytes = canonical_bytes(&JsonValue::Object(row))?;
+        crate::record::durable_write_via_tmp_verified(
+            self.publisher,
+            CURRENT_HEAD_FILE,
+            &bytes,
+            ByteBudget::CURRENT_HEAD,
+        )?;
+        Ok(name.to_string())
+    }
+}

@@ -89,19 +89,20 @@
 //! promote rename remains publish.rs's documented divergence, owned by the
 //! publish lane.
 //!
-//! # Gate-3 divergence (documented)
+//! # Gate-3 locking (real cross-platform lock)
 //!
 //! JS bootstrap takes the per-project FILE lock and waits out contention,
-//! re-reading under the lock (`store.mjs:1420-1432, 1477-1480`). File locking
-//! is Gate-3 scope. This port keeps the same RE-READ-UNDER-GUARD discipline
-//! against a process-wide mutex: concurrent inits inside ONE process are
-//! serialized and the loser re-reads the winner's bytes; cross-process
-//! contention is NOT guarded until Gate 3 lands the real lock. Classification:
-//! safety-correction deferred by conductor ruling — disposable single-writer
-//! stores only.
+//! re-reading under the lock (`store.mjs:1420-1432, 1477-1480`). The
+//! in-process `writer_guard` stand-in is RETIRED: bootstrap now wraps its
+//! write in the real [`crate::lock`] protocol (`lock.json` link claim), and
+//! the JS deadline semantics are preserved verbatim — a bounded wait (5 s),
+//! retry ONLY on `lock/held`, a 25 ms backoff, and a config RE-READ between
+//! attempts so the loser adopts the winner's bytes rather than minting a
+//! second identity. The pre-lock-read window keeps its NAME through the
+//! `open-store:pre-lock-read` pause point ([`crate::lock::pause_point`]).
 
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use checkpoint_format::config::{
     assert_store_ownership, decode_config, stamp_config, StoreConfig, STORE_FILE,
@@ -119,18 +120,6 @@ use crate::record::flatten;
 
 /// `DEFAULT_SCRYPT.N` (`envelope.mjs:172`: `{N: 1 << 15, r: 8, p: 1}`).
 pub const DEFAULT_SCRYPT_N: i64 = 32_768;
-
-/// The process-wide stand-in for the JS file lock (see module docs).
-static STORE_WRITE_GUARD: Mutex<()> = Mutex::new(());
-
-/// Serialize mutating verbs within this process until Gate 3 brings the real
-/// file lock. Poisoned-guard recovery matches "the lock protects ordering,
-/// not memory": a panicked holder leaves no broken invariant behind.
-pub(crate) fn writer_guard() -> MutexGuard<'static, ()> {
-    STORE_WRITE_GUARD
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
 
 /// A freshly opened (or reopened) store.
 pub struct InitializedStore {
@@ -256,60 +245,94 @@ pub fn init_store_with_probe(
 
     let mut current = load(&publisher)?;
     let mut created = false;
+
+    // THE PRE-LOCK READ IS DONE. Everything that can go wrong with bootstrap
+    // goes wrong in the window that opens here, so the window has a NAME
+    // (`store.mjs:1408`, ported in crate::lock::pause_point; seam name
+    // reported to the conductor for registration).
+    crate::lock::pause_point("open-store:pre-lock-read");
+
     if needs_bootstrap(current.as_ref()) {
-        // BOOTSTRAP IS A WRITE, SO IT TAKES THE LOCK LIKE EVERY OTHER WRITE
-        // (store.mjs:1475). In-process guard; see module docs for the
-        // Gate-3 divergence.
-        let _guard = writer_guard();
-        // RE-READ UNDER THE GUARD. Whoever held it before us may have just
-        // created this store, and THEIR config is the authoritative one
-        // (store.mjs:1477-1480, MUTANT:bootstrap-stale-read).
-        current = load(&publisher)?;
-        if needs_bootstrap(current.as_ref()) {
-            let has_records = {
-                let reader =
-                    checkpoint_history::records::RecordStoreReader::new(&paths.records_dir);
-                !reader.list_ids().map_err(flatten)?.is_empty()
-            };
-            match current.take() {
-                None => {
-                    current = Some(write_config(
-                        &publisher,
-                        &fresh_config(project_id, root_id, now_epoch_ms())?,
-                    )?);
-                    created = true;
+        // THE LOSER WAITS FOR THE WINNER RATHER THAN FAILING
+        // (store.mjs:1410-1440): bounded deadline, retry ONLY lock/held,
+        // 25 ms backoff, config re-read between attempts.
+        let deadline =
+            Instant::now() + Duration::from_millis(crate::lock::DEFAULT_BOOTSTRAP_WAIT_MS);
+        while needs_bootstrap(current.as_ref()) {
+            // BOOTSTRAP IS A WRITE, SO IT TAKES THE LOCK LIKE EVERY OTHER
+            // WRITE (store.mjs:1475) — the real cross-platform lock now.
+            let outcome = crate::lock::with_lock(&paths.root, "open-store", |_lock| {
+                // RE-READ UNDER THE LOCK. Whoever held it before us may have
+                // just created this store, and THEIR config is the
+                // authoritative one (store.mjs:1477-1480,
+                // MUTANT:bootstrap-stale-read).
+                let mut current = load(&publisher)?;
+                let mut wrote = false;
+                if needs_bootstrap(current.as_ref()) {
+                    let has_records = {
+                        let reader =
+                            checkpoint_history::records::RecordStoreReader::new(&paths.records_dir);
+                        !reader.list_ids().map_err(flatten)?.is_empty()
+                    };
+                    match current.take() {
+                        None => {
+                            current = Some(write_config(
+                                &publisher,
+                                &fresh_config(project_id, root_id, now_epoch_ms())?,
+                            )?);
+                            wrote = true;
+                        }
+                        Some(mut config) => {
+                            // A missing KDF salt is only safe to mint on a store that
+                            // has never written a checkpoint (store.mjs:1484-1496).
+                            let salt_missing = !config
+                                .get("settings")
+                                .and_then(JsonValue::as_object)
+                                .is_some_and(|settings| settings.contains_key("env_key_kdf"));
+                            if salt_missing {
+                                if has_records {
+                                    return Err(kdf_salt_missing(&root_str));
+                                }
+                                let mut settings = config
+                                    .get("settings")
+                                    .and_then(JsonValue::as_object)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                settings.set("env_key_kdf", JsonValue::Object(new_kdf_settings()?));
+                                config.set("settings", JsonValue::Object(settings));
+                                config = write_config(&publisher, &config)?;
+                                wrote = true;
+                            }
+                            // Bring a pre-integrity store under the hash — but ONLY if
+                            // it has no records yet (store.mjs:1500-1519).
+                            if !matches!(config.get("integrity"), Some(JsonValue::Str(_))) {
+                                if has_records {
+                                    return Err(config_unstamped(&root_str));
+                                }
+                                config = write_config(&publisher, &config)?;
+                                wrote = true;
+                            }
+                            current = Some(config);
+                        }
+                    }
                 }
-                Some(mut config) => {
-                    // A missing KDF salt is only safe to mint on a store that
-                    // has never written a checkpoint (store.mjs:1484-1496).
-                    let salt_missing = !config
-                        .get("settings")
-                        .and_then(JsonValue::as_object)
-                        .is_some_and(|settings| settings.contains_key("env_key_kdf"));
-                    if salt_missing {
-                        if has_records {
-                            return Err(kdf_salt_missing(&root_str));
-                        }
-                        let mut settings = config
-                            .get("settings")
-                            .and_then(JsonValue::as_object)
-                            .cloned()
-                            .unwrap_or_default();
-                        settings.set("env_key_kdf", JsonValue::Object(new_kdf_settings()?));
-                        config.set("settings", JsonValue::Object(settings));
-                        config = write_config(&publisher, &config)?;
-                        created = true;
+                Ok((current, wrote))
+            });
+            match outcome {
+                Ok((config, wrote)) => {
+                    current = config;
+                    created |= wrote;
+                    break;
+                }
+                Err(err) => {
+                    // HANDLER: rethrows — only lock/held inside the deadline is
+                    // retried; every other error, and a timeout, propagates the
+                    // real lock failure (store.mjs:1425-1432).
+                    if err.code != "lock/held" || Instant::now() >= deadline {
+                        return Err(err);
                     }
-                    // Bring a pre-integrity store under the hash — but ONLY if
-                    // it has no records yet (store.mjs:1500-1519).
-                    if !matches!(config.get("integrity"), Some(JsonValue::Str(_))) {
-                        if has_records {
-                            return Err(config_unstamped(&root_str));
-                        }
-                        config = write_config(&publisher, &config)?;
-                        created = true;
-                    }
-                    current = Some(config);
+                    std::thread::sleep(Duration::from_millis(25));
+                    current = load(&publisher)?;
                 }
             }
         }
@@ -870,6 +893,8 @@ mod tests {
     use checkpoint_fs::{ContentExpectation, PublishOptions};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
+    // (was re-exported through the retired writer_guard's imports)
+    use std::sync::Mutex;
 
     struct TempRoot(PathBuf);
 
