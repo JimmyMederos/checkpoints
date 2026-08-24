@@ -92,6 +92,12 @@ impl LiveTreeAuthority {
     pub fn root_real(&self) -> &Path {
         &self.root_real
     }
+
+    /// The OWNED rooted handle — the ONLY route to mutation. Crate-internal:
+    /// readers outside never see it, so they cannot route through it.
+    pub(crate) fn rooted(&self) -> &PlatformRootedDir {
+        &self.rooted
+    }
 }
 
 /// `isInsideRoot` (`files-restore.mjs:65`) under JS `path.resolve`
@@ -313,11 +319,16 @@ mod write_tests {
         std::os::unix::fs::symlink(&outside, t.0.join("inner")).unwrap();
 
         let auth = authority(&t.0);
+        // R-G4-1: the handle's component walk refuses symlink descent with
+        // a typed verdict — superseding the JS raw-ENOENT crash (A3) AND
+        // any escaped classification, and firing BEFORE creation.
         match resolve_for_write(&auth, "inner/deep/file.txt", None, &[]).unwrap() {
-            WriteResolution::Escaped { at, .. } => assert_eq!(at, "ancestor"),
-            other => panic!("expected escaped@ancestor, got {other:?}"),
+            WriteResolution::Refused { detail } => {
+                assert!(detail.contains("type-mismatch"), "{detail}");
+            }
+            other => panic!("expected refused, got {other:?}"),
         }
-        // AND nothing may have been created through the link.
+        // AND nothing was created through the link.
         assert!(
             std::fs::read_dir(&outside).unwrap().count() == 0,
             "the guard must run before mkdir creates through the link"
@@ -356,8 +367,13 @@ mod write_tests {
             std::fs::create_dir_all(&outside).unwrap();
             std::os::unix::fs::symlink(&outside, t.0.join("leak")).unwrap();
             match resolve_for_write(&auth, "leak/x.txt", None, &[]).unwrap() {
-                WriteResolution::Escaped { at, .. } => assert_eq!(at, "parent"),
-                other => panic!("expected escaped@parent, got {other:?}"),
+                // R-G4-1: symlink descent is a TYPED refusal, not an
+                // escaped classification (the handle never reveals where
+                // the link lands; refusing is stronger than classifying).
+                WriteResolution::Refused { detail } => {
+                    assert!(detail.contains("type-mismatch"), "{detail}");
+                }
+                other => panic!("expected refused, got {other:?}"),
             }
             let _ = std::fs::remove_dir_all(&outside);
         }

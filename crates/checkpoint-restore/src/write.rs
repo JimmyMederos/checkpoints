@@ -34,6 +34,10 @@ pub enum WriteResolution {
         boundary: String,
         at: &'static str,
     },
+    /// The owned handle's component walk refused (symlink descent,
+    /// type mismatch). Per R-G4-1 this SUPERSEDES escaped/protected
+    /// classification: typed refusal, never a raw errno.
+    Refused { detail: String },
     /// Clear to write. `resolved` is the REAL parent joined with the final
     /// component; create parents only through `created_parent`'s contract.
     Ok {
@@ -58,64 +62,85 @@ pub fn resolve_for_write(
     floor_paths: &[PathBuf],
 ) -> std::io::Result<WriteResolution> {
     let root_real = authority.root_real();
-    let full = root_real.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
-    let parent = full
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| root_real.to_path_buf());
-
-    // Where the parent really is; ENOENT is the ordinary create.
-    let mut parent_real = match std::fs::canonicalize(&parent) {
-        Ok(p) => Some(p),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => return Err(err),
+    let rooted = authority.rooted();
+    let norm = rel_path.replace('\\', "/");
+    let full_rel = norm.trim_matches('/');
+    let parent_rel = match full_rel.rfind('/') {
+        Some(i) => full_rel[..i].to_string(),
+        None => String::new(),
+    };
+    // HANDLE-RELATIVE ONLY (R-G4-1): every existence question and every
+    // creation goes through the owned rooted handle, whose component walk
+    // witnesses identity as it descends. Any walk refusal becomes a typed
+    // Refused verdict — raw errnos cannot escape.
+    let refused = |e: checkpoint_format::CheckpointError| WriteResolution::Refused {
+        detail: e.to_string(),
     };
 
-    // ONLY WHEN SOMETHING WILL BE CREATED (see module doc).
-    if parent_real.is_none() {
-        // Deepest ancestor that EXISTS, walking up (the create case is
-        // ordinary; most of this chain may legitimately be absent).
-        let mut ancestor = parent
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| root_real.to_path_buf());
+    let parent_exists = if parent_rel.is_empty() {
+        true
+    } else {
+        match rooted.metadata(&parent_rel) {
+            // R-G4-1: an existing parent that is NOT a real directory (a
+            // symlink, file, or special) is a TYPED refusal — the handle
+            // never reveals where a link lands, so refusing is stronger
+            // than classifying.
+            Ok(Some(meta)) if meta.kind == checkpoint_fs::backend::EntryKind::Dir => true,
+            Ok(Some(meta)) => return Ok(WriteResolution::Refused {
+                detail: format!(
+                    "fs/type-mismatch: parent component {parent_rel:?} is {:?}, not a directory",
+                    meta.kind
+                ),
+            }),
+            Ok(None) => false,
+            Err(e) => return Ok(refused(e)),
+        }
+    };
+
+    if !parent_exists {
+        let mut ancestor = parent_rel.clone();
         loop {
-            if ancestor.exists() || ancestor == root_real {
+            let exists = if ancestor.is_empty() {
+                true
+            } else {
+                match rooted.metadata(&ancestor) {
+                    Ok(Some(_)) => true,
+                    Ok(None) => false,
+                    Err(e) => return Ok(refused(e)),
+                }
+            };
+            if exists || !ancestor.contains('/') {
                 break;
             }
-            match ancestor.parent() {
-                Some(up) if up != ancestor => ancestor = up.to_path_buf(),
-                _ => break,
-            }
+            ancestor = ancestor[..ancestor.rfind('/').unwrap()].to_string();
         }
-        let ancestor_real = std::fs::canonicalize(&ancestor)?;
-        if ancestor_real != root_real && !is_inside_dir(root_real, &ancestor_real) {
+
+        let ancestor_abs = root_real.join(ancestor.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if !is_inside_dir(root_real, &ancestor_abs) {
             return Ok(WriteResolution::Escaped {
-                resolved: ancestor_real,
+                resolved: ancestor_abs,
                 at: "ancestor",
             });
         }
         if let Some(boundary) =
-            component_boundary(&ancestor_real, root_real, store_root_real, floor_paths)
+            component_boundary(&ancestor_abs, root_real, store_root_real, floor_paths)
         {
             return Ok(WriteResolution::Protected {
-                resolved: ancestor_real,
+                resolved: ancestor_abs,
                 boundary,
                 at: "ancestor",
             });
         }
 
-        std::fs::create_dir_all(&parent)?;
-        // The place the write actually lands: resolved by the FILESYSTEM
-        // after the create made it exist, never spelled by a join.
-        parent_real = Some(std::fs::canonicalize(&parent)?);
+        // Creation THROUGH THE HANDLE: its ensure_dir_all re-witnesses each
+        // component as it descends, closing the validate-then-create window
+        // a parent swap would open.
+        rooted
+            .ensure_dir_all(&parent_rel)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
     }
-    let parent_real = parent_real.expect("parent resolved above");
 
-    let resolved = full
-        .file_name()
-        .map(|name| parent_real.join(name))
-        .unwrap_or_else(|| parent_real.clone());
+    let resolved = root_real.join(full_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
     if !is_inside_dir(root_real, &resolved) {
         return Ok(WriteResolution::Escaped {
             resolved,
@@ -130,7 +155,11 @@ pub fn resolve_for_write(
         });
     }
     Ok(WriteResolution::Ok {
+        parent_real: root_real.join(if parent_rel.is_empty() {
+            String::new()
+        } else {
+            parent_rel.replace('/', std::path::MAIN_SEPARATOR_STR)
+        }),
         resolved,
-        parent_real,
     })
 }
