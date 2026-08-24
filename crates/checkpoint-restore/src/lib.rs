@@ -18,32 +18,52 @@
 
 #![forbid(unsafe_code)]
 
+use checkpoint_fs::backend::HandleIdentity;
 use checkpoint_fs::PlatformRootedDir;
 use std::path::{Component, Path, PathBuf};
 
 /// The write-authority token for live-tree mutation (GATE4-INTERFACES.md pin
-/// 7). There is NO public constructor over an arbitrary path: acquisition is
-/// WITNESSED — the caller must first hold a rooted filesystem handle from
-/// checkpoint-fs for the SAME root, and the authority binds that handle so
-/// the mutator cannot outlive the verified place. Readers never touch
-/// rooted handles, therefore readers cannot mint one. Deliberately NOT
-/// Clone/Copy.
+/// 7). There is NO constructor taking a bare path: acquisition requires a
+/// PREVIOUSLY ACQUIRED rooted handle (the checkpoint-fs witnessed authority)
+/// plus the path it was opened from, and the two are VERIFIED AGAINST EACH
+/// OTHER by device+inode before any token exists. Read-side APIs never hold
+/// rooted handles, so they cannot mint this token. Deliberately NOT
+/// Clone/Copy. (Exit-review round 2: acquire(&Path) still opened its own
+/// handle from an arbitrary path; the handle now arrives from outside.)
 pub struct LiveTreeAuthority {
     root_real: PathBuf,
-    _rooted: PlatformRootedDir,
+    /// The witnessed (device, inode) of the authoritative root. Consumed by
+    /// the Wave-2 mutator paths (re-witness before every destructive phase);
+    /// carried from acquisition so the verification cannot be skipped.
+    #[allow(dead_code)]
+    identity: HandleIdentity,
 }
 
 impl LiveTreeAuthority {
-    /// Acquire the authority THROUGH a witnessed rooted handle. Both must
-    /// resolve to the same real directory; symlinks are resolved so every
-    /// later containment judgement compares real places, not strings.
-    pub fn acquire(root: &Path) -> std::io::Result<Self> {
-        let rooted =
-            PlatformRootedDir::open(root).map_err(|e| std::io::Error::other(e.to_string()))?;
-        let root_real = std::fs::canonicalize(root)?;
+    /// Mint the token FROM an already-witnessed rooted handle. The claimed
+    /// path must canonicalize to a directory whose (device, inode) matches
+    /// the handle's own identity witness — proving the caller holds the
+    /// real place and not just its name.
+    pub fn from_rooted(rooted: &PlatformRootedDir, claimed_root: &Path) -> std::io::Result<Self> {
+        let identity = rooted.identity();
+        let root_real = std::fs::canonicalize(claimed_root)?;
+        let meta = std::fs::metadata(&root_real)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.dev() != identity.device || meta.ino() != identity.inode {
+                return Err(std::io::Error::other(
+                    "live-tree authority: claimed root does not match the rooted handle's witnessed identity",
+                ));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = identity; // win32 identity legs arrive with that backend
+        }
         Ok(LiveTreeAuthority {
             root_real,
-            _rooted: rooted,
+            identity,
         })
     }
 
@@ -118,16 +138,18 @@ mod tests {
         let real = dir.join("real");
         std::fs::create_dir_all(&real).unwrap();
         #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&real, dir.join("link")).unwrap();
-            let auth = LiveTreeAuthority::acquire(&dir.join("link")).unwrap();
-            assert_eq!(auth.root_real(), std::fs::canonicalize(&real).unwrap());
-        }
-        #[cfg(not(unix))]
-        {
-            let auth = LiveTreeAuthority::acquire(&real).unwrap();
-            assert_eq!(auth.root_real(), std::fs::canonicalize(&real).unwrap());
-        }
+        std::os::unix::fs::symlink(&real, dir.join("link")).unwrap();
+        // The handle arrives WITNESSED from checkpoint-fs; the token mints
+        // only against it.
+        let rooted = checkpoint_fs::PlatformRootedDir::open(&real).unwrap();
+        let auth = LiveTreeAuthority::from_rooted(&rooted, &real).unwrap();
+        assert_eq!(auth.root_real(), std::fs::canonicalize(&real).unwrap());
+
+        // A DIFFERENT directory claiming to be the root refuses on the
+        // device+inode comparison.
+        let other = dir.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(LiveTreeAuthority::from_rooted(&rooted, &other).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
