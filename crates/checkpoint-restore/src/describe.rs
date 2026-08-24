@@ -9,12 +9,26 @@ use super::announce::{Announcement, DeleteRow};
 use super::resolve::UnlinkResolution;
 use super::write::WriteResolution;
 
-/// Walk the unlink resolutions into a measured announcement. Non-ok rows
-/// are NOT counted — a size that could not be measured cannot be promised
-/// as destroyed.
+// EVIDENCE LAW (exit-review finding 3): describe APIs take the AUTHORITY
+// plus RELATIVE plan entries and perform their own handle-relative
+// observations. Callers cannot hand us pre-measured facts; every size,
+// kind, and verdict in an Announcement was observed through the owned
+// rooted handle at describe time.
+
+use std::path::{Path, PathBuf};
+
+use super::resolve::resolve_for_unlink;
+use super::write::observe_for_write;
+
+/// Walk RELATIVE plan paths into a measured announcement. Each path is
+/// resolved immediately-before-description through the owned handle;
+/// non-ok rows are blocked, never counted.
 pub fn describe_delete_set(
+    authority: &crate::LiveTreeAuthority,
     root: &str,
-    rows: &[(String, UnlinkResolution)],
+    rel_paths: &[String],
+    store_root_real: Option<&Path>,
+    floor_paths: &[PathBuf],
 ) -> (Announcement, Vec<(String, String)>) {
     let mut announcement = Announcement {
         root: root.to_string(),
@@ -22,14 +36,16 @@ pub fn describe_delete_set(
         overwrites: vec![],
     };
     let mut blocked = vec![];
-    for (path, resolution) in rows {
-        match resolution {
-            UnlinkResolution::Ok { size, is_link, .. } => announcement.deletes.push(DeleteRow {
-                path: path.clone(),
-                size: *size,
-                is_link: *is_link,
-            }),
-            other => blocked.push((
+    for path in rel_paths {
+        match resolve_for_unlink(authority, path, store_root_real, floor_paths) {
+            Ok(UnlinkResolution::Ok { size, is_link, .. }) => {
+                announcement.deletes.push(DeleteRow {
+                    path: path.clone(),
+                    size,
+                    is_link,
+                })
+            }
+            Ok(other) => blocked.push((
                 path.clone(),
                 match other {
                     UnlinkResolution::Gone => "gone".to_string(),
@@ -41,37 +57,34 @@ pub fn describe_delete_set(
                     UnlinkResolution::Ok { .. } => unreachable!(),
                 },
             )),
+            Err(err) => blocked.push((path.clone(), err.to_string())),
         }
     }
     (announcement, blocked)
 }
 
-/// Walk the write resolutions into overwrite rows (bytes_at_risk from the
-/// CURRENT file's lstat where one exists).
+/// Overwrite facts measured THROUGH THE HANDLE (never ambient fs): an
+/// existing parent-validated target contributes bytes_at_risk from its own
+/// entry metadata; absent targets are fresh creates with nothing at risk.
 pub fn describe_write_set(
     authority: &crate::LiveTreeAuthority,
-    writes: &[(String, WriteResolution)],
+    rel_paths: &[String],
 ) -> (Vec<super::announce::OverwriteRow>, Vec<(String, String)>) {
     use super::announce::OverwriteRow;
     let mut overwrites = vec![];
     let mut blocked = vec![];
-    for (path, resolution) in writes {
-        if let WriteResolution::Ok { resolved, .. } = resolution {
-            match std::fs::symlink_metadata(resolved) {
-                Ok(meta) => overwrites.push(OverwriteRow {
-                    path: path.clone(),
-                    bytes_at_risk: meta.len(),
-                    new_size: 0,
-                    is_link: meta.file_type().is_symlink(),
-                }),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {} // fresh create
-                Err(err) => blocked.push((path.clone(), err.to_string())),
-            }
-        } else {
-            blocked.push((path.clone(), "unresolved".to_string()));
+    for path in rel_paths {
+        match authority.rooted().metadata(path) {
+            Ok(Some(meta)) => overwrites.push(OverwriteRow {
+                path: path.clone(),
+                bytes_at_risk: meta.len,
+                new_size: 0,
+                is_link: meta.kind == checkpoint_fs::backend::EntryKind::Symlink,
+            }),
+            Ok(None) => {} // fresh create: nothing at risk
+            Err(e) => blocked.push((path.clone(), e.to_string())),
         }
     }
-    let _ = authority;
     (overwrites, blocked)
 }
 

@@ -509,40 +509,31 @@ mod describe_tests {
     use checkpoint_format::JsonValue;
 
     #[test]
-    fn delete_walker_counts_only_measured_rows() {
-        let rows = vec![
-            (
-                "a.txt".to_string(),
-                UnlinkResolution::Ok {
-                    resolved: "/r/a.txt".into(),
-                    is_link: false,
-                    size: 12,
-                },
-            ),
-            ("b.txt".to_string(), UnlinkResolution::Gone),
-            (
-                ".git/x".to_string(),
-                UnlinkResolution::Protected {
-                    resolved: "/r/.git/x".into(),
-                    boundary: ".git".into(),
-                },
-            ),
-        ];
-        let (announcement, blocked) = describe_delete_set("/work", &rows);
+    fn delete_walker_measures_through_the_handle() {
+        let dir = std::env::temp_dir().join(format!("ckpt-desc-del-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".git/hooks")).unwrap();
+        std::fs::write(dir.join("a.txt"), b"12345").unwrap();
+        let auth = {
+            let rooted = checkpoint_fs::PlatformRootedDir::open(&dir).unwrap();
+            LiveTreeAuthority::from_rooted(rooted, &dir).unwrap()
+        };
+        let paths = vec!["a.txt".to_string(), "gone.txt".to_string()];
+        let (announcement, blocked) = describe_delete_set(&auth, "/work", &paths, None, &[]);
         assert_eq!(announcement.count(), 1);
-        assert_eq!(announcement.total_bytes(), 12);
-        assert_eq!(
-            blocked,
-            vec![
-                ("b.txt".to_string(), "gone".to_string()),
-                (".git/x".to_string(), "protected:.git".to_string())
-            ]
-        );
+        assert_eq!(announcement.total_bytes(), 5);
+        assert_eq!(blocked, vec![("gone.txt".to_string(), "gone".to_string())]);
+        // Boundary row: .git refuses through the handle walk too.
+        let (announcement, blocked) =
+            describe_delete_set(&auth, "/work", &[".git/hooks/x".to_string()], None, &[]);
+        assert_eq!(announcement.count(), 0);
+        assert!(blocked[0].1.starts_with("protected:"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn write_walker_measures_bytes_at_risk_and_skips_fresh_creates() {
-        let dir = std::env::temp_dir().join(format!("ckpt-desc-{}", std::process::id()));
+    fn write_walker_measures_bytes_at_risk_through_the_handle() {
+        let dir = std::env::temp_dir().join(format!("ckpt-desc-wr-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("exists.txt"), b"12345").unwrap();
@@ -550,24 +541,10 @@ mod describe_tests {
             let rooted = checkpoint_fs::PlatformRootedDir::open(&dir).unwrap();
             LiveTreeAuthority::from_rooted(rooted, &dir).unwrap()
         };
-        let writes = vec![
-            (
-                "exists.txt".to_string(),
-                WriteResolution::Ok {
-                    resolved: dir.join("exists.txt"),
-                    parent_real: dir.clone(),
-                },
-            ),
-            (
-                "fresh.txt".to_string(),
-                WriteResolution::Ok {
-                    resolved: dir.join("fresh.txt"),
-                    parent_real: dir.clone(),
-                },
-            ),
-        ];
-        let (overwrites, blocked) = describe_write_set(&auth, &writes);
+        let paths = vec!["exists.txt".to_string(), "fresh.txt".to_string()];
+        let (overwrites, blocked) = describe_write_set(&auth, &paths);
         assert_eq!(overwrites.len(), 1);
+        assert_eq!(overwrites[0].path, "exists.txt");
         assert_eq!(overwrites[0].bytes_at_risk, 5);
         assert!(blocked.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
