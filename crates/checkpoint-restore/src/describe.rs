@@ -7,7 +7,6 @@
 
 use super::announce::{Announcement, DeleteRow};
 use super::resolve::UnlinkResolution;
-use super::write::WriteResolution;
 
 // EVIDENCE LAW (exit-review finding 3): describe APIs take the AUTHORITY
 // plus RELATIVE plan entries and perform their own handle-relative
@@ -18,7 +17,6 @@ use super::write::WriteResolution;
 use std::path::{Path, PathBuf};
 
 use super::resolve::resolve_for_unlink;
-use super::write::observe_for_write;
 
 /// Walk RELATIVE plan paths into a measured announcement. Each path is
 /// resolved immediately-before-description through the owned handle;

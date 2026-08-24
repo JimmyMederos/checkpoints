@@ -504,8 +504,6 @@ mod announce_tests {
 mod describe_tests {
     use super::LiveTreeAuthority;
     use crate::describe::*;
-    use crate::resolve::UnlinkResolution;
-    use crate::write::WriteResolution;
     use checkpoint_format::JsonValue;
 
     #[test]
