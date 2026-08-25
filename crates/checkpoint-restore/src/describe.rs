@@ -660,19 +660,37 @@ impl RestoreInspection {
 /// internally inconsistent evidence (re-review #4): the strict reader must
 /// never be the only line of defense against a caller constructing
 /// Complete-without-finished_at or Rescued-with-finished_at.
-pub fn record_intent(control_dir: &std::path::Path, intent: &RestoreIntent) -> std::io::Result<()> {
+/// TYPED FAILURE (re-review Wave-2 #6): the recorded refusal keeps its
+/// checkpoint code (e.g. restore/consequence-out-of-range) — never
+/// flattened into an opaque io error.
+pub fn record_intent(
+    control_dir: &std::path::Path,
+    intent: &RestoreIntent,
+) -> Result<(), checkpoint_format::CheckpointError> {
+    use checkpoint_format::error::refusal as fmt_refusal;
     if let Err(why) = intent.validate() {
-        return Err(std::io::Error::other(format!(
-            "refusing to record inconsistent restore intent: {why}"
-        )));
+        return Err(fmt_refusal(
+            "restore/intent-inconsistent",
+            format!("refusing to record inconsistent restore intent: {why}"),
+            checkpoint_format::JsonObject::new(),
+        ));
     }
-    std::fs::create_dir_all(control_dir)?;
-    let rooted = checkpoint_fs::PlatformRootedDir::open(control_dir)
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
-    let text = format!(
-        "{}\n",
-        render_two_space(&intent.to_json().map_err(io_err_intent)?, 0)
-    );
+    std::fs::create_dir_all(control_dir).map_err(|e| {
+        fmt_refusal(
+            "restore/intent-record-failed",
+            e.to_string(),
+            checkpoint_format::JsonObject::new(),
+        )
+    })?;
+    let rooted = checkpoint_fs::PlatformRootedDir::open(control_dir).map_err(|e| {
+        fmt_refusal(
+            "restore/intent-record-failed",
+            e.to_string(),
+            checkpoint_format::JsonObject::new(),
+        )
+    })?;
+    let rendered = intent.to_json()?;
+    let text = format!("{}\n", render_two_space(&rendered, 0));
     use checkpoint_fs::PublishOptions;
     rooted
         .durable_write(
@@ -681,11 +699,13 @@ pub fn record_intent(control_dir: &std::path::Path, intent: &RestoreIntent) -> s
             PublishOptions::DURABLE,
         )
         .map(|_| ())
-        .map_err(|e| std::io::Error::other(e.to_string()))
-}
-
-fn io_err_intent(e: checkpoint_format::CheckpointError) -> std::io::Error {
-    std::io::Error::other(e.to_string())
+        .map_err(|e| {
+            fmt_refusal(
+                "restore/intent-record-failed",
+                e.to_string(),
+                checkpoint_format::JsonObject::new(),
+            )
+        })
 }
 
 /// Inspect the control directory's intent state. ENOENT reads as none; a

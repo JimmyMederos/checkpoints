@@ -242,11 +242,20 @@ impl RestorePlan {
                 ("is_link", JsonValue::Bool(d.is_link)),
             ])));
         }
-        deletes.sort_by(|a, b| {
-            checkpoint_format::stringify_json(a)
-                .unwrap_or_default()
-                .cmp(&checkpoint_format::stringify_json(b).unwrap_or_default())
-        });
+        // NO SENTINEL: canonicalization failure refuses.
+        let mut delete_keys: Vec<(String, JsonValue)> = Vec::new();
+        for row in deletes {
+            let k = checkpoint_format::stringify_json(&row).map_err(|e| {
+                refusal(
+                    "restore/consequence-unserializable",
+                    e.to_string(),
+                    JsonObject::new(),
+                )
+            })?;
+            delete_keys.push((k, row));
+        }
+        delete_keys.sort_by(|a, b| a.0.cmp(&b.0));
+        let deletes: Vec<JsonValue> = delete_keys.into_iter().map(|(_, v)| v).collect();
         let mut overwrites: Vec<JsonValue> = Vec::new();
         for o in &announcement.overwrites {
             overwrites.push(JsonValue::Object(JsonObject::from([
@@ -262,11 +271,19 @@ impl RestorePlan {
                 ("is_link", JsonValue::Bool(o.is_link)),
             ])));
         }
-        overwrites.sort_by(|a, b| {
-            checkpoint_format::stringify_json(a)
-                .unwrap_or_default()
-                .cmp(&checkpoint_format::stringify_json(b).unwrap_or_default())
-        });
+        let mut overwrite_keys: Vec<(String, JsonValue)> = Vec::new();
+        for row in overwrites {
+            let k = checkpoint_format::stringify_json(&row).map_err(|e| {
+                refusal(
+                    "restore/consequence-unserializable",
+                    e.to_string(),
+                    JsonObject::new(),
+                )
+            })?;
+            overwrite_keys.push((k, row));
+        }
+        overwrite_keys.sort_by(|a, b| a.0.cmp(&b.0));
+        let overwrites: Vec<JsonValue> = overwrite_keys.into_iter().map(|(_, v)| v).collect();
         let mut kept: Vec<(String, String)> = announcement
             .kept_dirs
             .iter()
@@ -354,33 +371,23 @@ impl RestorePlan {
                 "directory_collisions",
                 sorted_strs(announcement.directory_collisions.clone())?,
             );
-            o.set(
-                "cannot_tell_deletes",
-                path_detail_rows(
-                    &announcement
-                        .cannot_tell_deletes
-                        .iter()
-                        .map(|(p, e)| {
-                            // LOSSLESS: canonical CheckpointError
-                            // projection — code + message + canonical
-                            // detail — same as write refusals.
-                            let detail = checkpoint_format::canonical_bytes(&JsonValue::Object(
-                                e.detail.clone(),
-                            ))
-                            .unwrap_or_default();
-                            (
-                                p.clone(),
-                                format!(
-                                    "{}|{}|{}",
-                                    e.code,
-                                    e.message,
-                                    String::from_utf8_lossy(&detail)
-                                ),
-                            )
-                        })
-                        .collect::<Vec<_>>(),
-                )?,
-            );
+            let mut cannot_tell_rows: Vec<(String, String)> = Vec::new();
+            for (p, e) in &announcement.cannot_tell_deletes {
+                // LOSSLESS: canonical CheckpointError projection — code +
+                // message + canonical detail — same as write refusals.
+                let detail =
+                    checkpoint_format::canonical_bytes(&JsonValue::Object(e.detail.clone()))?;
+                cannot_tell_rows.push((
+                    p.clone(),
+                    format!(
+                        "{}|{}|{}",
+                        e.code,
+                        e.message,
+                        String::from_utf8_lossy(&detail)
+                    ),
+                ));
+            }
+            o.set("cannot_tell_deletes", path_detail_rows(&cannot_tell_rows)?);
             o.set(
                 "orphan_staging",
                 sorted_strs(announcement.orphan_staging.clone())?,
@@ -825,7 +832,7 @@ pub fn execute_restore<S: RescueSink>(
         }
     };
     // THE INTENT EXISTS AND NAMES THE RESCUE, AND STILL NOTHING IS UNLINKED.
-    record_intent(&args.control_dir, &intent).map_err(io_to_refusal)?;
+    record_intent(&args.control_dir, &intent)?;
     crash_point("restore:rescued-nothing-deleted");
 
     // ---- 2. DELETE PASS: re-checked one unlink away, not at plan time.
@@ -837,7 +844,7 @@ pub fn execute_restore<S: RescueSink>(
         )
     })?;
     intent.phase = RestorePhase::Deleting;
-    record_intent(&args.control_dir, &intent).map_err(io_to_refusal)?;
+    record_intent(&args.control_dir, &intent)?;
     let mut deleted = Vec::new();
     let mut skipped = Vec::new();
     for path in &plan.delete_paths {
@@ -900,7 +907,7 @@ pub fn execute_restore<S: RescueSink>(
         )
     })?;
     intent.phase = RestorePhase::Writing;
-    record_intent(&args.control_dir, &intent).map_err(io_to_refusal)?;
+    record_intent(&args.control_dir, &intent)?;
     crash_point("restore:deletes-done-writes-pending");
 
     let mut written = Vec::new();
@@ -1060,7 +1067,7 @@ pub fn execute_restore<S: RescueSink>(
     // ---- 4. DONE
     intent.phase = RestorePhase::Complete;
     intent.finished_at = Some(now_iso());
-    record_intent(&args.control_dir, &intent).map_err(io_to_refusal)?;
+    record_intent(&args.control_dir, &intent)?;
 
     let lines = render_announcement(&announcement, &assessment);
     Ok(ExecuteOutcome {

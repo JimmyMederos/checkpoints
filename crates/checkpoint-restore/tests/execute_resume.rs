@@ -1332,3 +1332,39 @@ fn cannot_tell_error_detail_changes_the_consequence_receipt() {
         "detail must participate in the receipt"
     );
 }
+
+#[test]
+fn out_of_range_announced_total_refuses_with_typed_code() {
+    // PUBLIC RESULT PIN (Wave-2 review #6): the numeric refusal code
+    // survives record_intent — it is NOT flattened into an opaque error.
+    use checkpoint_format::JsonObject;
+    let dir = std::env::temp_dir().join(format!("ckpt-oob-intent-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let auth_root = dir.join("root");
+    std::fs::create_dir_all(&auth_root).unwrap();
+    let auth = authority(&auth_root);
+    let intent = RestoreIntent {
+        phase: RestorePhase::Rescued,
+        root: auth_root.to_string_lossy().to_string(),
+        root_id: auth.identity_summary(),
+        rescue_ref: "r".into(),
+        rescue_head: None,
+        announced: checkpoint_restore::describe::AnnouncedTotals {
+            count: 0,
+            total_bytes: u64::MAX, // <- wraps i64 if cast unchecked
+            overwrite_count: 0,
+            overwrite_bytes: 0,
+        },
+        confirmed_unusual: false,
+        unusual_reasons: vec![],
+        planned_deletes: vec![],
+        planned_writes: vec![],
+        plan_digest: None,
+        started_at: "t".into(),
+        finished_at: None,
+    };
+    let err = record_intent(&dir, &intent).unwrap_err();
+    assert_eq!(err.code, "restore/consequence-out-of-range");
+    assert!(!dir.join("restore-intent.json").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
