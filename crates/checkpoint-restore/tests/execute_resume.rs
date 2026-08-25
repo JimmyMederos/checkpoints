@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use checkpoint_format::CheckpointError;
-use checkpoint_restore::announce::{CapturedPaths, ManifestEntry};
+use checkpoint_restore::announce::{Announcement, CapturedPaths, ManifestEntry};
 use checkpoint_restore::describe::{
     inspect_intent, record_intent, RestoreInspection, RestoreIntent, RestorePhase,
 };
@@ -1208,5 +1208,121 @@ fn consent_matrix_every_binding_field_stales_independently() {
     assert!(
         result.is_err(),
         "base plan must reach rescue capture (sentinel panic)"
+    );
+}
+
+#[test]
+fn root_override_renders_in_dry_run_and_real_run_lines() {
+    // OUTCOME-LEVEL PROOF (Wave-2 review #5): the confirmed different-root
+    // fact is VISIBLE in both the dry run and the destructive run.
+    let t = TempRoot::new("override");
+    std::fs::write(t.0.join("f.txt"), b"x").unwrap();
+    let plan = RestorePlan {
+        source_tip: None,
+        delete_paths: vec!["f.txt".into()],
+        entries: vec![],
+        store_root_real: None,
+        floor_paths: vec![],
+        protected_by_boundary: vec![],
+        inert_by_boundary: vec![],
+        root_override: Some(checkpoint_restore::execute::RootOverrideEvidence {
+            expected_root_id: "captured-root-identity-1234".into(),
+            actual_root_id: "live-root-identity-5678".into(),
+        }),
+    };
+    let auth = authority(&t.0);
+    let control = t.0.join("control");
+    std::fs::create_dir_all(&control).unwrap();
+
+    // Dry run renders it.
+    let dry = checkpoint_restore::execute::execute_restore::<FakeRescue>(
+        &auth,
+        &plan,
+        &ExecuteArgs {
+            control_dir: control.clone(),
+            resume: false,
+            dry_run: true,
+        },
+        None,
+        Some(&FakeRescue {
+            panic_if_called: true,
+        }),
+        None,
+        None,
+        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+    )
+    .unwrap();
+    let diff_root = dry
+        .lines
+        .iter()
+        .find(|l| l.contains("!! DIFFERENT ROOT"))
+        .expect("dry run must render DIFFERENT ROOT");
+    // The frozen renderer shows 12-char identity prefixes.
+    assert!(diff_root.contains(&"captured-root-identity-1234"[..12]));
+    assert!(diff_root.contains(&"live-root-identity-5678"[..12]));
+
+    // Real run renders it too (before any consent refusal we confirm).
+    let token = checkpoint_restore::execute::confirm_plan(
+        &auth,
+        &plan,
+        None,
+        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        true,
+    )
+    .unwrap();
+    let outcome = checkpoint_restore::execute::execute_restore::<FakeRescue>(
+        &auth,
+        &plan,
+        &args(&control, false),
+        Some(&token),
+        Some(&FakeRescue {
+            panic_if_called: false,
+        }),
+        None,
+        None,
+        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+    )
+    .unwrap();
+    assert!(outcome
+        .lines
+        .iter()
+        .any(|l| l.contains("!! DIFFERENT ROOT")));
+}
+
+#[test]
+fn cannot_tell_error_detail_changes_the_consequence_receipt() {
+    // DIRECT PROJECTION TEST: two cannot-tell deletes with identical
+    // path/code/message but DIFFERENT canonical detail must produce
+    // different consequence digests — and a receipt minted for one must
+    // stale when only the detail changes.
+    use checkpoint_format::{error::refusal, JsonObject, JsonValue};
+    let err_a = refusal(
+        "fs/type-mismatch",
+        "ancestor is a symlink",
+        JsonObject::from([("path", JsonValue::from("swap/deep.txt"))]),
+    );
+    let err_b = refusal(
+        "fs/type-mismatch",
+        "ancestor is a symlink",
+        JsonObject::from([("path", JsonValue::from("swap/OTHER.txt"))]),
+    );
+    let mk = |e: &checkpoint_format::CheckpointError| {
+        let mut a = Announcement {
+            root: "/w".into(),
+            ..Announcement::default()
+        };
+        a.cannot_tell_deletes
+            .push(("swap/deep.txt".into(), e.clone()));
+        let assessment = checkpoint_restore::announce::assess_delete_set(
+            &a,
+            None,
+            checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        );
+        RestorePlan::consequence_digest(&a, &assessment).unwrap()
+    };
+    assert_ne!(
+        mk(&err_a),
+        mk(&err_b),
+        "detail must participate in the receipt"
     );
 }

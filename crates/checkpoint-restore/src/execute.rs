@@ -188,9 +188,7 @@ impl RestorePlan {
             })
         };
         let usize_int = |v: usize| -> Result<JsonValue, CheckpointError> {
-            u64::try_from(v)
-                .map_err(|_| unreachable!())
-                .and_then(&int)
+            u64::try_from(v).map_err(|_| unreachable!()).and_then(&int)
         };
         // CANONICAL CheckpointError projection: code + message + canonical
         // detail — two errors differing only in message/detail never share
@@ -362,7 +360,24 @@ impl RestorePlan {
                     &announcement
                         .cannot_tell_deletes
                         .iter()
-                        .map(|(p, e)| (p.clone(), format!("{}|{}", e.code, e.message)))
+                        .map(|(p, e)| {
+                            // LOSSLESS: canonical CheckpointError
+                            // projection — code + message + canonical
+                            // detail — same as write refusals.
+                            let detail = checkpoint_format::canonical_bytes(&JsonValue::Object(
+                                e.detail.clone(),
+                            ))
+                            .unwrap_or_default();
+                            (
+                                p.clone(),
+                                format!(
+                                    "{}|{}|{}",
+                                    e.code,
+                                    e.message,
+                                    String::from_utf8_lossy(&detail)
+                                ),
+                            )
+                        })
                         .collect::<Vec<_>>(),
                 )?,
             );
@@ -1141,6 +1156,15 @@ fn build_announcement(
         )
     })?;
     apply_emptied_report(&report, &mut announcement);
+    // THE DIFFERENT-ROOT FACT rides every announcement — dry run and real
+    // run alike — so the operator sees the field they confirmed.
+    announcement.root_override =
+        plan.root_override
+            .as_ref()
+            .map(|ro| crate::announce::RootOverride {
+                expected_root_id: ro.expected_root_id.clone(),
+                actual_root_id: ro.actual_root_id.clone(),
+            });
     Ok(announcement)
 }
 
