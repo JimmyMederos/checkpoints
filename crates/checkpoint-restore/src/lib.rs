@@ -396,6 +396,10 @@ mod announce_tests {
     fn announcement(count: u64, bytes: u64) -> Announcement {
         Announcement {
             root: "/work".to_string(),
+            creates: vec![],
+            verified: 0,
+            emptied_dirs: vec![],
+            kept_dirs: vec![],
             deletes: (0..count)
                 .map(|i| DeleteRow {
                     path: format!("f{i}.txt"),
@@ -633,6 +637,45 @@ mod describe_tests {
             inspect_intent(&dir).unwrap(),
             RestoreInspection::Unreadable { .. }
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod emptied_tests {
+    use crate::describe::derive_emptied_directories;
+    use crate::LiveTreeAuthority;
+
+    #[test]
+    fn emptied_dirs_derive_from_real_reads_not_plan_guesses() {
+        let dir = std::env::temp_dir().join(format!("ckpt-emptied-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // root/inner/leaf with only leaf's file doomed; inner keeps a keeper.
+        std::fs::create_dir_all(dir.join("inner/leaf")).unwrap();
+        std::fs::write(dir.join("inner/leaf/doomed.txt"), b"x").unwrap();
+        std::fs::write(dir.join("inner/keeper.txt"), b"y").unwrap();
+        std::fs::create_dir_all(dir.join("emptyline/leaf")).unwrap();
+        std::fs::write(dir.join("emptyline/leaf/gone.txt"), b"z").unwrap();
+        let auth = {
+            let rooted = checkpoint_fs::PlatformRootedDir::open(&dir).unwrap();
+            LiveTreeAuthority::from_rooted(rooted, &dir).unwrap()
+        };
+        let doomed = vec![
+            "inner/leaf/doomed.txt".to_string(),
+            "emptyline/leaf/gone.txt".to_string(),
+        ];
+        let (emptied, kept) = derive_emptied_directories(&auth, &doomed).unwrap();
+        assert!(
+            emptied.contains(&"inner/leaf".to_string()),
+            "leaf empties: {emptied:?}"
+        );
+        assert!(
+            emptied.contains(&"emptyline/leaf".to_string()),
+            "emptyline/leaf empties: {emptied:?}"
+        );
+        // inner KEEPS keeper.txt — named with the count, never silently removed.
+        let kept_inner = kept.iter().find(|(d, _)| d == "inner").expect("inner kept");
+        assert_eq!(kept_inner.1, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

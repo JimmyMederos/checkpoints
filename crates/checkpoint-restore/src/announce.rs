@@ -41,6 +41,37 @@ pub struct OverwriteRow {
     pub is_link: bool,
 }
 
+/// Typed manifest entry (files-lane payload shape, files-lane.mjs).
+#[derive(Debug, Clone)]
+pub struct ManifestEntry {
+    pub path: String,
+    pub digest: String,
+    pub size: u64,
+}
+
+/// How a WRITE target relates to the destination (fileMatchesManifest).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteClass {
+    /// Destination absent: nothing at risk.
+    FreshCreate,
+    /// Dest file matches digest: rewrite harmless, nothing destroyed.
+    Verified,
+    /// Dest is a link whose target differs from the manifest entry.
+    Relink,
+    /// Dest exists and DIFFERS: bytes_at_risk are destroyed.
+    Divergent,
+}
+
+/// A classified write row.
+#[derive(Debug, Clone)]
+pub struct ClassifiedWrite {
+    pub path: String,
+    pub class: WriteClass,
+    pub bytes_at_risk: u64,
+    pub new_size: u64,
+    pub is_link: bool,
+}
+
 /// The measured consequence. Every number comes from RESOLVED lstats
 /// (see resolve.rs) — never from plan rows.
 #[derive(Debug, Clone, Default)]
@@ -48,6 +79,14 @@ pub struct Announcement {
     pub root: String,
     pub deletes: Vec<DeleteRow>,
     pub overwrites: Vec<OverwriteRow>,
+    /// Destinations that will exist after the restore that did not before.
+    pub creates: Vec<String>,
+    /// Count of destinations already byte-identical to the checkpoint.
+    pub verified: usize,
+    /// Directories that become empty once deletes land.
+    pub emptied_dirs: Vec<String>,
+    /// Directories that keep children (named with remaining count).
+    pub kept_dirs: Vec<(String, usize)>,
 }
 
 impl Announcement {
@@ -290,4 +329,27 @@ pub fn render_announcement(announcement: &Announcement, assessment: &Assessment)
         }
     }
     lines
+}
+
+/// Classify one write target against the manifest entry and the REAL
+/// destination (handle observation happens in describe; this is the pure
+/// mapping from observed facts to a class).
+pub fn classify_write(
+    entry: &ManifestEntry,
+    dest_exists: bool,
+    dest_is_link: bool,
+    dest_size: u64,
+    dest_digest_matches: bool,
+) -> WriteClass {
+    if !dest_exists {
+        return WriteClass::FreshCreate;
+    }
+    if dest_is_link {
+        // A link at the destination is replaced by a real file: relink.
+        return WriteClass::Relink;
+    }
+    if dest_digest_matches && dest_size == entry.size {
+        return WriteClass::Verified;
+    }
+    WriteClass::Divergent
 }

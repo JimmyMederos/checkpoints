@@ -32,6 +32,10 @@ pub fn describe_delete_set(
         root: root.to_string(),
         deletes: vec![],
         overwrites: vec![],
+        creates: vec![],
+        verified: 0,
+        emptied_dirs: vec![],
+        kept_dirs: vec![],
     };
     let mut blocked = vec![];
     for path in rel_paths {
@@ -273,4 +277,79 @@ fn render_two_space(value: &checkpoint_format::JsonValue, indent: usize) -> Stri
         }
         other => checkpoint_format::stringify_json(other).unwrap_or_else(|_| "null".to_string()),
     }
+}
+
+/// EMPTIED-DIRECTORY DERIVATION (files-restore.mjs:567-645): for every
+/// parent directory of the doomed set, READ the real directory through the
+/// handle and keep those whose remaining children are all doomed (or
+/// already-emptied subdirs). Deepest-first ordering for rmdir; dirs keeping
+/// children are named with the count. Never guesses from plan scope.
+/// Emptied dirs (deepest-first) and kept dirs with remaining-child counts.
+pub type EmptiedReport = (Vec<String>, Vec<(String, usize)>);
+
+pub fn derive_emptied_directories(
+    authority: &crate::LiveTreeAuthority,
+    doomed: &[String],
+) -> std::io::Result<EmptiedReport> {
+    let rooted = authority.rooted();
+    let mut parents: Vec<String> = doomed
+        .iter()
+        .filter_map(|d| d.rsplit_once('/').map(|(p, _)| p.to_string()))
+        .collect();
+    parents.sort();
+    parents.dedup();
+    let mut emptied: Vec<String> = Vec::new();
+    let mut kept: Vec<(String, usize)> = Vec::new();
+    // Deepest first so nested empties collapse upward.
+    parents.sort_by_key(|d| std::cmp::Reverse(d.split('/').count()));
+    for dir in &parents {
+        let Some(children) = rooted
+            .read_dir(dir)
+            .map_err(|e| std::io::Error::other(e.to_string()))?
+        else {
+            continue;
+        };
+        let remaining: usize = children
+            .iter()
+            .filter(|c| {
+                let child_rel = format!("{dir}/{}", c.name.to_string_lossy());
+                !doomed.iter().any(|d| d == &child_rel) && !emptied.iter().any(|e| e == &child_rel)
+            })
+            .count();
+        if remaining == 0 {
+            emptied.push(dir.clone());
+            // Walk UP: an ancestor whose every child is an emptied subdir
+            // empties too; one keeping real children is NAMED with the
+            // count (consent must see what survives).
+            let mut up = dir.rsplit_once('/').map(|(p, _)| p.to_string());
+            while let Some(anc) = up {
+                if anc.is_empty() || emptied.iter().any(|e| e == &anc) {
+                    break;
+                }
+                let Some(children) = rooted
+                    .read_dir(&anc)
+                    .map_err(|e| std::io::Error::other(e.to_string()))?
+                else {
+                    break;
+                };
+                let remaining = children
+                    .iter()
+                    .filter(|c| {
+                        let rel = format!("{anc}/{}", c.name.to_string_lossy());
+                        !doomed.contains(&rel) && !emptied.contains(&rel)
+                    })
+                    .count();
+                if remaining == 0 {
+                    emptied.push(anc.clone());
+                    up = anc.rsplit_once('/').map(|(p, _)| p.to_string());
+                } else {
+                    kept.push((anc, remaining));
+                    break;
+                }
+            }
+        } else {
+            kept.push((dir.clone(), remaining));
+        }
+    }
+    Ok((emptied, kept))
 }
