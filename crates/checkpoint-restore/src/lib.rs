@@ -446,6 +446,46 @@ mod announce_tests {
     }
 
     #[test]
+    fn orphan_staging_is_named_but_not_escalated_as_user_data() {
+        let mut a = announcement(2, 10);
+        a.deletes.push(DeleteRow {
+            path: "write-1234-abcd.tmp".to_string(),
+            size: 999,
+            is_link: false,
+        });
+        let assessment = assess_delete_set(
+            &a,
+            enumerated(&["f0.txt", "f1.txt"]).as_ref(),
+            DEFAULT_DELETE_THRESHOLDS,
+        );
+        assert_eq!(assessment.never_captured, Vec::<String>::new());
+        assert_eq!(
+            assessment.orphan_staging,
+            vec!["write-1234-abcd.tmp".to_string()]
+        );
+    }
+
+    #[test]
+    fn top_paths_rank_by_bytes_desc_then_path() {
+        let mut a = announcement(3, 1);
+        a.deletes[0].size = 100;
+        a.deletes[1].size = 300;
+        a.deletes[2].size = 200;
+        let lines = render_announcement(
+            &a,
+            &assess_delete_set(
+                &a,
+                enumerated(&["f0.txt", "f1.txt", "f2.txt"]).as_ref(),
+                DEFAULT_DELETE_THRESHOLDS,
+            ),
+        );
+        // bytes DESC then path: f1(300), f2(200), f0(100)
+        assert!(lines[1].contains("f1.txt (300 bytes"));
+        assert!(lines[2].contains("f2.txt (200 bytes"));
+        assert!(lines[3].contains("f0.txt (100 bytes"));
+    }
+
+    #[test]
     fn empty_delete_set_does_not_escalate_blindness() {
         let a = assess_delete_set(&announcement(0, 0), None, DEFAULT_DELETE_THRESHOLDS);
         assert!(!a.unusual && !a.cannot_tell);

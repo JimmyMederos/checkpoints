@@ -87,6 +87,9 @@ pub struct Assessment {
     /// Measured targets absent from the enumerated set (empty unless
     /// enumerated AND some deletes were never captured).
     pub never_captured: Vec<String>,
+    /// Our own killed-write staging leftovers (write-<pid>-<rand>.tmp):
+    /// tool litter, excluded from never-captured escalation but NAMED.
+    pub orphan_staging: Vec<String>,
 }
 
 pub fn assess_delete_set(
@@ -95,6 +98,7 @@ pub fn assess_delete_set(
     thresholds: DeleteThresholds,
 ) -> Assessment {
     let mut reasons: Vec<(String, String)> = Vec::new();
+    let mut orphan_staging: Vec<String> = Vec::new();
 
     if announcement.count() > thresholds.max_deletes {
         reasons.push((
@@ -124,18 +128,35 @@ pub fn assess_delete_set(
             cannot_tell: false,
             reasons,
             never_captured: vec![],
+            orphan_staging,
         };
     }
 
     match captured_paths {
         Some(CapturedPaths::Enumerated(set)) => {
             // EVERY measured target is compared; absence escalates BY PATH.
-            let mut never: Vec<String> = announcement
+            // ORPHAN-STAGING EXCEPTION: our own killed-write leftovers
+            // (write-<pid>-<random>.tmp) are tool litter, never the user's
+            // only copy — excluded from escalation but still NAMED.
+            let orphan = |p: &str| -> bool { p.starts_with("write-") && p.ends_with(".tmp") };
+            let (never, orphans): (Vec<String>, Vec<String>) = announcement
                 .deletes
                 .iter()
                 .filter(|d| !set.contains(&d.path))
                 .map(|d| d.path.clone())
-                .collect();
+                .partition(|p| !orphan(p));
+            if !orphans.is_empty() {
+                reasons.push((
+                    "orphan-staging".to_string(),
+                    format!(
+                        "{} leftover restore staging file(s) will be removed (tool-created, not your work): {}",
+                        orphans.len(),
+                        orphans.join(", ")
+                    ),
+                ));
+                orphan_staging.extend(orphans);
+            }
+            let mut never = never;
             never.sort();
             let mut unusual = !reasons.is_empty();
             if !never.is_empty() {
@@ -150,10 +171,11 @@ pub fn assess_delete_set(
                 ));
             }
             Assessment {
-                unusual,
+                unusual: unusual || !orphan_staging.is_empty(),
                 cannot_tell: false,
                 reasons,
                 never_captured: never,
+                orphan_staging,
             }
         }
         other => {
@@ -171,6 +193,7 @@ pub fn assess_delete_set(
                 cannot_tell: true,
                 reasons,
                 never_captured: vec![],
+                orphan_staging,
             }
         }
     }
@@ -209,7 +232,9 @@ pub fn render_announcement(announcement: &Announcement, assessment: &Assessment)
             announcement.root,
         ));
     }
-    for d in announcement.deletes.iter().take(10) {
+    let mut ranked: Vec<&DeleteRow> = announcement.deletes.iter().collect();
+    ranked.sort_by(|a, b| b.size.cmp(&a.size).then(a.path.cmp(&b.path)));
+    for d in ranked.into_iter().take(10) {
         lines.push(format!(
             "  delete {} ({} bytes{})",
             d.path,
@@ -225,7 +250,13 @@ pub fn render_announcement(announcement: &Announcement, assessment: &Assessment)
     if announcement.count() > named {
         lines.push(format!("  ...and {} more", announcement.count() - named));
     }
-    for o in announcement.overwrites.iter().take(10) {
+    let mut oranked: Vec<&OverwriteRow> = announcement.overwrites.iter().collect();
+    oranked.sort_by(|a, b| {
+        b.bytes_at_risk
+            .cmp(&a.bytes_at_risk)
+            .then(a.path.cmp(&b.path))
+    });
+    for o in oranked.into_iter().take(10) {
         lines.push(format!(
             "  overwrite {} ({} bytes lost{}, {} bytes restored)",
             o.path,
@@ -242,6 +273,11 @@ pub fn render_announcement(announcement: &Announcement, assessment: &Assessment)
         lines.push(format!(
             "  ...and {} more overwritten",
             overwrite_count - announcement.overwrites.iter().take(10).count() as u64
+        ));
+    }
+    for orphan in &assessment.orphan_staging {
+        lines.push(format!(
+            "-- {orphan} is a leftover from an interrupted restore (this tool's own staging file), not your work"
         ));
     }
     // THE CEREMONY'S PROMINENCE LAW: blindness is shouted, not footnoted.
