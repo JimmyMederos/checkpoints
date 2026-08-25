@@ -1108,6 +1108,20 @@ fn consent_matrix_every_binding_field_stales_independently() {
             }),
         ),
         (
+            "link target",
+            Box::new(|p| {
+                // Mutate the EXISTING manifest link's target (entries[1]).
+                match &mut p.entries[1] {
+                    ManifestEntry::Link { target, .. } => {
+                        *target = "../SOMEWHERE-ELSE".into();
+                    }
+                    other => {
+                        panic!("matrix base entries[1] must be the link, got {other:?}")
+                    }
+                }
+            }),
+        ),
+        (
             "entry kind file->link",
             Box::new(|p| {
                 p.entries[0] = ManifestEntry::Link {
@@ -1337,7 +1351,6 @@ fn cannot_tell_error_detail_changes_the_consequence_receipt() {
 fn out_of_range_announced_total_refuses_with_typed_code() {
     // PUBLIC RESULT PIN (Wave-2 review #6): the numeric refusal code
     // survives record_intent — it is NOT flattened into an opaque error.
-    use checkpoint_format::JsonObject;
     let dir = std::env::temp_dir().join(format!("ckpt-oob-intent-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let auth_root = dir.join("root");

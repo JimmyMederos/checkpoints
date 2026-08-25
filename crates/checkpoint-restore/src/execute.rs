@@ -1174,11 +1174,3 @@ fn build_announcement(
             });
     Ok(announcement)
 }
-
-fn io_to_refusal(e: std::io::Error) -> CheckpointError {
-    refusal(
-        "restore/intent-record-failed",
-        e.to_string(),
-        JsonObject::new(),
-    )
-}
