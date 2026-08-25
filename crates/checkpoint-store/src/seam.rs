@@ -35,6 +35,24 @@ pub const CRASH_POINTS: &[&str] = &[
     "overwrite:rescue-created-head-unmoved",
     "overwrite:head-moved-journal-unwritten",
     "journal:heal-rewritten-append-unwritten",
+    // Gate 4 materializer (GATE4-INTERFACES.md Wave 2): one seam per
+    // restore phase, mirroring the frozen oracle's crashPoint calls.
+    // PROVEN in checkpoint-restore's kill suite (crash_seams_restore.rs),
+    // not in this crate's verb suite — see RESTORE_CRASH_POINTS.
+    "restore:rescued-nothing-deleted",
+    "restore:mid-delete",
+    "restore:deletes-done-writes-pending",
+];
+
+/// The materializer's phase-seam slice of [`CRASH_POINTS`]: each name is
+/// proven recoverable in EXACTLY one suite, and these belong to
+/// checkpoint-restore's kill suite (`crash_seams_restore.rs`), which
+/// asserts its EXECUTED proofs equal this slice — the same law the verb
+/// suite enforces for [`crate::VERB_CRASH_POINTS`].
+pub const RESTORE_CRASH_POINTS: &[&str] = &[
+    "restore:rescued-nothing-deleted",
+    "restore:mid-delete",
+    "restore:deletes-done-writes-pending",
 ];
 
 static ARMING_CHECKED: AtomicBool = AtomicBool::new(false);

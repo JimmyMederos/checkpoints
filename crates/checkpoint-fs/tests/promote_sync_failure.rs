@@ -70,6 +70,9 @@ impl DirHandle for FailSyncDir {
     fn remove_file(&self, name: &OsStr) -> io::Result<()> {
         self.0.remove_file(name)
     }
+    fn remove_dir(&self, name: &OsStr) -> io::Result<()> {
+        self.0.remove_dir(name)
+    }
     fn create_symlink(&self, target: &OsStr, name: &OsStr) -> io::Result<()> {
         self.0.create_symlink(target, name)
     }

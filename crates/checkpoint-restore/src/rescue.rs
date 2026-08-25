@@ -1,0 +1,172 @@
+//! The §2a RESCUE (`files-restore.mjs:1252-1330`): an automatic checkpoint
+//! ON A RESCUE HEAD, minted the same way `overwrite` mints
+//! `pre-<incoming>-<MMDD>`.
+//!
+//! WHY A HEAD AND NOT A REF: a durable reference a user cannot DISCOVER is
+//! a backup they will not reach for at the moment they need it. The rescue
+//! is found by the same gesture as every other checkpoint — heads — rather
+//! than by knowing to look for a string somebody wrote down.
+//!
+//! IT FORKS RATHER THAN CHECKPOINTING ONTO THE CURRENT HEAD. Advancing the
+//! line the user is standing on, as a side effect of asking to restore
+//! files, is a surprise — and a safety net that moves main is not a safety
+//! net.
+//!
+//! THE RESCUE INHERITS THE BOUNDARY TOO (storeRoot + floorPaths): it
+//! captures the CURRENT tree, so without them the safety net would pull
+//! the store into itself at the exact moment the store is most
+//! load-bearing.
+
+use checkpoint_capture::{payload::capture_files, CaptureRequest, CaptureSink};
+use checkpoint_format::error::refusal as fmt_refusal;
+use checkpoint_format::CheckpointError;
+use checkpoint_fs::PlatformRootedDir;
+use checkpoint_history::records::RecordStoreReader;
+use checkpoint_store::{fork, rescue_head_name, CheckpointArgs, ForkArgs, Publisher};
+use std::path::{Path, PathBuf};
+
+/// What a rescue capture produced. `head` names the discoverable rescue
+/// head when the sink mints one; `ref_` is always carried into the intent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RescueRef {
+    pub ref_: String,
+    pub head: Option<String>,
+}
+
+/// The shape `rescue.capture({ root })` must satisfy — the only door a
+/// destructive restore takes to its safety net.
+pub trait RescueSink {
+    fn capture(&self, root: &Path) -> Result<RescueRef, CheckpointError>;
+}
+
+struct FilesPublishingSink<'a> {
+    publisher: &'a Publisher,
+}
+
+impl CaptureSink for FilesPublishingSink<'_> {
+    fn blob(&mut self, bytes: &[u8]) -> Result<String, CheckpointError> {
+        Ok(self
+            .publisher
+            .publish_bytes("files", bytes)?
+            .hash
+            .into_string())
+    }
+}
+
+/// THE STORE RESCUE (`storeRescue`, files-restore.mjs:1290): capture the
+/// live tree through the SAME capture lane checkpoints use, fork a rescue
+/// head off the CURRENT tip (main never moves), land the capture there.
+pub struct StoreRescue {
+    pub store_root: PathBuf,
+    /// `basis` names WHY (`restore`); the MMDD stamp plus `-2..-999`
+    /// collision suffixes come from the shared `rescue_head_name` law — two
+    /// implementations of "mint a rescue head" are how they drift.
+    pub basis: String,
+    pub floor_paths: Vec<PathBuf>,
+    /// Explicit ignore set; None reads `.secodeignore` at the root.
+    pub ignore: Option<checkpoint_capture::ignore::IgnoreSet>,
+}
+
+impl RescueSink for StoreRescue {
+    fn capture(&self, root: &Path) -> Result<RescueRef, CheckpointError> {
+        let publisher = Publisher::open(&self.store_root)?;
+        // The rescue captures the CURRENT tree with its own rooted handle.
+        let rooted = PlatformRootedDir::open(root)?;
+        let request = CaptureRequest {
+            store_root: Some(self.store_root.clone()),
+            floor_paths: self.floor_paths.clone(),
+            ignore: self.ignore.clone(),
+            ..CaptureRequest::default()
+        };
+        let outcome = capture_files(
+            root,
+            &rooted,
+            request,
+            &mut FilesPublishingSink {
+                publisher: &publisher,
+            },
+            &(),
+        )?;
+
+        let now_ms = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or_default()
+        };
+        // Mint the rescue head name under the REAL store lock (naming law).
+        let name = checkpoint_store::with_lock(&self.store_root, "restore-rescue", |_lock| {
+            let heads = checkpoint_store::HeadStore::new(&publisher).with_now_epoch_ms(now_ms);
+            rescue_head_name(&heads, &self.basis, now_ms)
+        })?;
+
+        // Fork at the CURRENT tip so the rescue starts where the user is;
+        // set_current stays false because main never moves.
+        let reader = RecordStoreReader::new(&publisher.paths().records_dir);
+        let current_name = {
+            let heads_reader = checkpoint_history::heads::HeadStoreReader::new(
+                &publisher.paths().heads_dir,
+                &publisher.paths().current_file,
+            );
+            match heads_reader.current().map_err(|e| {
+                fmt_refusal(
+                    "restore/rescue-head-read-failed",
+                    e.to_string(),
+                    checkpoint_format::JsonObject::new(),
+                )
+            })? {
+                checkpoint_history::heads::CurrentHead::Name(n) => n.as_str().map(str::to_string),
+                _ => None,
+            }
+        };
+        let at_record = match &current_name {
+            Some(name) => reader
+                .resolve(name)
+                .map_err(|e| {
+                    fmt_refusal(
+                        "restore/rescue-tip-resolve-failed",
+                        e.to_string(),
+                        checkpoint_format::JsonObject::new(),
+                    )
+                })?
+                .to_string(),
+            None => {
+                return Err(fmt_refusal(
+                    "restore/rescue-no-current-head",
+                    "cannot fork a rescue head: the store has no current tip",
+                    checkpoint_format::JsonObject::new(),
+                ))
+            }
+        };
+        fork(
+            &publisher,
+            now_ms,
+            &ForkArgs {
+                at_record: &at_record,
+                new_name: Some(&name),
+                set_current: false,
+                confirm: true,
+            },
+        )?;
+        let rescued = checkpoint_store::checkpoint(
+            &publisher,
+            "rescue",
+            "rescue",
+            now_ms,
+            &CheckpointArgs {
+                lanes: vec![("files".to_string(), outcome.payload)],
+                producer_app: "checkpoint-restore",
+                producer_version: env!("CARGO_PKG_VERSION"),
+                ts: &checkpoint_store::init::iso_ms_utc(now_ms() as i64),
+                parent: None,
+                head: Some(&name),
+                promote: false,
+            },
+        )?;
+        let serial = rescued.record.short_serial().unwrap_or_default();
+        Ok(RescueRef {
+            ref_: format!("{name}@{serial}"),
+            head: Some(name),
+        })
+    }
+}

@@ -575,6 +575,35 @@ impl DirHandle for WinDir {
         Ok(())
     }
 
+    fn remove_dir(&self, name: &OsStr) -> io::Result<()> {
+        // NT rmdir: open the directory ITSELF (no-follow) with DELETE and
+        // mark it delete-on-close. A NON-EMPTY directory fails at open or
+        // disposition time with a directory-not-empty status — that kernel
+        // refusal IS the husk-pass guard, never a recursive removal.
+        let file = nt_open_reparse(
+            self.raw(),
+            name,
+            DELETE | SYNCHRONIZE,
+            FILE_OPEN,
+            FILE_DIRECTORY_FILE,
+            Reparse::NoFollow,
+        )?;
+        let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+        // Safety: `info` is a live struct of the declared size.
+        if unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle() as HANDLE,
+                FileDispositionInfo,
+                &info as *const FILE_DISPOSITION_INFO as *const core::ffi::c_void,
+                size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     fn remove_file(&self, name: &OsStr) -> io::Result<()> {
         // Open the entry ITSELF (no-follow: a link is unlinked as a link)
         // and mark it delete-on-close — the win32 unlink. A directory fails

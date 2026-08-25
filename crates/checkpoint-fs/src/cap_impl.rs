@@ -155,6 +155,11 @@ impl DirHandle for CapDir {
         self.dir.remove_file(Path::new(name))
     }
 
+    fn remove_dir(&self, name: &OsStr) -> io::Result<()> {
+        // cap-std `Dir::remove_dir` is rmdir(2): refuses non-empty trees.
+        self.dir.remove_dir(Path::new(name))
+    }
+
     fn create_symlink(&self, target: &OsStr, name: &OsStr) -> io::Result<()> {
         // NOT `Dir::symlink`: cap-std containment-checks the TARGET of a
         // symlink it creates, which conflicts with the A5 law this crate

@@ -220,7 +220,7 @@ pub(crate) fn append_command(
 /// `-2`, `-3`, … up to the shared bound, refusing `head/name-exhausted`
 /// when every candidate is taken (`rescueHeadName`, :653–661). Basis is the
 /// incoming line's head name.
-pub(crate) fn rescue_head_name<F: VerbClock>(
+pub fn rescue_head_name<F: VerbClock>(
     heads: &Heads<'_>,
     basis: &str,
     now: F,

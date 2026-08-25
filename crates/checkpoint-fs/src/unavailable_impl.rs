@@ -79,6 +79,11 @@ impl DirHandle for UnavailableDir {
         Err(unavailable("remove_file"))
     }
 
+    fn remove_dir(&self, name: &OsStr) -> io::Result<()> {
+        let _ = name;
+        Err(unavailable("remove_dir"))
+    }
+
     fn create_symlink(&self, target: &OsStr, name: &OsStr) -> io::Result<()> {
         let _ = (target, name);
         Err(unavailable("create_symlink"))

@@ -1,0 +1,541 @@
+//! THE DESTRUCTIVE RESTORE (`executeRestoreFiles`, files-restore.mjs:839).
+//!
+//! Laws carried from the oracle, each load-bearing:
+//! - RESCUE IS REQUIRED and there is no flag beside it.
+//! - The durable intent is written BEFORE anything is unlinked, and again
+//!   at every phase boundary — a kill anywhere leaves a record naming the
+//!   phase it never got past and the rescue that recovers it.
+//! - Every delete and write is RE-CHECKED one syscall away, never trusted
+//!   from the description moment (the dry-run-then-confirm gap IS that
+//!   window). R-G4-1: handle refusals supersede classification.
+//! - A link is unlinked AS A LINK; a manifest link is rewritten as a link;
+//!   content lands through staged-write + rename that never follows a
+//!   final-component link (`durable_write` through the authority).
+//! - Husks go LAST: `rmdir` is asked its question about the FINAL tree,
+//!   and its inability to remove a non-empty directory IS the guard.
+
+use std::path::PathBuf;
+
+use checkpoint_cas::BlobReader;
+use checkpoint_format::error::refusal;
+use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
+
+use crate::announce::{
+    assess_delete_set, render_announcement, Announcement, CapturedPaths, DeleteThresholds,
+    ManifestEntry,
+};
+use crate::describe::{
+    apply_emptied_report, derive_emptied_directories, describe_delete_set, describe_write_set,
+    inspect_intent, measure_content, record_intent, RestoreInspection, RestoreIntent, RestorePhase,
+};
+use crate::rescue::RescueSink;
+
+/// Everything a destructive restore acts on. Assembled by composition above
+/// the planning surfaces; `prove` will feed the SAME core.
+pub struct RestorePlan {
+    pub delete_paths: Vec<String>,
+    pub entries: Vec<ManifestEntry>,
+    /// Real-resolved store root (boundary `"checkpoint-store"`), if any.
+    pub store_root_real: Option<PathBuf>,
+    pub floor_paths: Vec<PathBuf>,
+    /// Plan-known boundary facts (distinct from runtime discoveries).
+    pub protected_by_boundary: Vec<(String, String)>,
+    pub inert_by_boundary: Vec<(String, String)>,
+}
+
+/// Executor inputs beyond the plan.
+pub struct ExecuteArgs {
+    pub control_dir: PathBuf,
+    pub resume: bool,
+    pub dry_run: bool,
+    pub confirm_unusual: bool,
+}
+
+pub struct ExecuteOutcome {
+    pub announcement: Announcement,
+    pub lines: Vec<String>,
+    pub deleted: Vec<String>,
+    pub skipped: Vec<String>,
+    pub written: Vec<String>,
+    pub verified: Vec<String>,
+    pub mode_repaired: Vec<String>,
+    pub removed_dirs: Vec<String>,
+    pub kept_dirs: Vec<(String, String)>,
+    pub rescue_ref: Option<String>,
+    pub resumed: bool,
+}
+
+fn refuse(code: &'static str, message: impl Into<String>, detail: JsonObject) -> CheckpointError {
+    refusal(code, message, detail)
+}
+
+/// Registration law: names live in checkpoint-store's CRASH_POINTS; firing
+/// requires both env arms, then abort()s like SIGKILL.
+fn crash_point(name: &str) {
+    checkpoint_store::seam::crash_point(name);
+}
+
+fn now_iso() -> String {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or_default();
+    checkpoint_store::init::iso_ms_utc(ms)
+}
+
+#[cfg(unix)]
+const MODE_OBSERVABLE: bool = true;
+#[cfg(not(unix))]
+const MODE_OBSERVABLE: bool = false;
+
+/// Perform the destructive restore.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_restore<S: RescueSink>(
+    authority: &crate::LiveTreeAuthority,
+    plan: &RestorePlan,
+    args: &ExecuteArgs,
+    rescue: Option<&S>,
+    blobs: Option<&BlobReader>,
+    captured_paths: Option<&CapturedPaths>,
+    thresholds: DeleteThresholds,
+) -> Result<ExecuteOutcome, CheckpointError> {
+    let root_real = authority.root_real().to_path_buf();
+    let rooted = authority.rooted();
+
+    // ---- 0. DRY RUN: what is about to happen, WITHOUT it happening.
+    // Returns before any requirement only a destructive run has — no
+    // rescue, no control dir. It touches nothing.
+    if args.dry_run {
+        let announcement = build_announcement(authority, plan)?;
+        let assessment = assess_delete_set(&announcement, captured_paths, thresholds);
+        return Ok(ExecuteOutcome {
+            lines: render_announcement(&announcement, &assessment),
+            announcement,
+            deleted: vec![],
+            skipped: vec![],
+            written: vec![],
+            verified: vec![],
+            mode_repaired: vec![],
+            removed_dirs: vec![],
+            kept_dirs: vec![],
+            rescue_ref: None,
+            resumed: false,
+        });
+    }
+
+    if args.control_dir.as_os_str().is_empty() {
+        return Err(refuse(
+            "restore/no-control-dir",
+            "execute needs the control directory the intent was written to",
+            JsonObject::new(),
+        ));
+    }
+    let Some(rescue) = rescue else {
+        // THE RESCUE RULE, enforced at the only door into this module:
+        // there is deliberately no flag to skip it.
+        return Err(refuse(
+            "restore/no-rescue",
+            "a destructive restore requires a rescue sink; the pre-restore tree is captured before anything is unlinked and that is not optional",
+            JsonObject::from([(
+                "recover",
+                JsonValue::from("pass a RescueSink — there is no flag to skip it"),
+            )]),
+        ));
+    };
+
+    // What does a FRESH PROCESS see about this control dir?
+    let existing = inspect_intent(&args.control_dir).map_err(|e| {
+        refusal(
+            "restore/intent-inspect-failed",
+            e.to_string(),
+            JsonObject::new(),
+        )
+    })?;
+    // STRENGTHENED over frozen JS (recorded ruling): an UNREADABLE record
+    // blocks too — starting fresh could overwrite the only recovery evidence.
+    if existing.blocks_fresh_restore() && !args.resume {
+        let phase = existing.phase().map(|p| p.as_str()).unwrap_or("unreadable");
+        return Err(refuse(
+            "restore/incomplete-restore-present",
+            format!(
+                "an earlier restore into this tree stopped at phase \"{phase}\" and was never completed"
+            ),
+            JsonObject::from([(
+                "recover",
+                JsonValue::from("re-run with resume: true, or recover from the recorded rescue ref"),
+            )]),
+        ));
+    }
+
+    // ---- 0b. ANNOUNCEMENT + SECOND CONFIRMATION, from the SAME derivation
+    // the dry-run uses. Skipped on resume: the decision was made and
+    // recorded before the crash.
+    let announcement = build_announcement(authority, plan)?;
+    let assessment = assess_delete_set(&announcement, captured_paths, thresholds);
+    if !args.resume && (assessment.unusual || assessment.cannot_tell) && !args.confirm_unusual {
+        return Err(refuse(
+            if assessment.cannot_tell {
+                "restore/cannot-assess-delete-set"
+            } else {
+                "restore/unusual-delete-set"
+            },
+            "refusing without a second confirmation: this delete set is unusual or cannot be assessed",
+            JsonObject::new(),
+        ));
+    }
+
+    // ---- 1. RESCUE FIRST. Nothing below this line may run before it. On a
+    // resume the rescue already happened; re-capturing now would overwrite
+    // a good rescue with a damaged one.
+    let carried = match (&existing, args.resume) {
+        (RestoreInspection::Incomplete(intent), true) => intent.rescue_ref.clone(),
+        _ => String::new(),
+    };
+    let (rescue_ref, rescue_head) = if !carried.is_empty() {
+        (carried, None)
+    } else {
+        let r = rescue.capture(&root_real)?;
+        (r.ref_, r.head)
+    };
+    if rescue_ref.is_empty() {
+        return Err(refuse(
+            "restore/rescue-failed",
+            "the rescue capture produced no reference; refusing to delete anything without one",
+            JsonObject::new(),
+        ));
+    }
+
+    let mut intent = RestoreIntent {
+        phase: RestorePhase::Rescued,
+        root: root_real.to_string_lossy().to_string(),
+        root_id: authority.identity_summary(),
+        rescue_ref: rescue_ref.clone(),
+        rescue_head: rescue_head.clone(),
+        announced: crate::describe::AnnouncedTotals {
+            count: announcement.count(),
+            total_bytes: announcement.total_bytes(),
+            overwrite_count: announcement.overwrite_count(),
+            overwrite_bytes: announcement.overwrite_bytes(),
+        },
+        confirmed_unusual: args.confirm_unusual,
+        unusual_reasons: assessment.reasons.iter().map(|(c, _)| c.clone()).collect(),
+        planned_deletes: plan.delete_paths.clone(),
+        planned_writes: plan.entries.iter().map(|e| e.path().to_string()).collect(),
+        started_at: now_iso(),
+        finished_at: None,
+    };
+    // THE INTENT EXISTS AND NAMES THE RESCUE, AND STILL NOTHING IS UNLINKED.
+    record_intent(&args.control_dir, &intent).map_err(io_to_refusal)?;
+    crash_point("restore:rescued-nothing-deleted");
+
+    // ---- 2. DELETE PASS: re-checked one unlink away, not at plan time.
+    intent.phase = RestorePhase::Deleting;
+    record_intent(&args.control_dir, &intent).map_err(io_to_refusal)?;
+    let mut deleted = Vec::new();
+    let mut skipped = Vec::new();
+    for path in &plan.delete_paths {
+        use crate::resolve::UnlinkResolution;
+        match crate::resolve::resolve_for_unlink(
+            authority,
+            path,
+            plan.store_root_real.as_deref(),
+            &plan.floor_paths,
+        ) {
+            UnlinkResolution::Protected { boundary, .. } => {
+                return Err(refuse(
+                    "restore/boundary-escape",
+                    format!(
+                        "refusing to unlink {path}: it now resolves inside a protected boundary ({boundary})"
+                    ),
+                    JsonObject::from([
+                        ("path", JsonValue::from(path.as_str())),
+                        ("rescue_ref", JsonValue::from(rescue_ref.as_str())),
+                    ]),
+                ))
+            }
+            UnlinkResolution::Escaped { .. } => {
+                return Err(refuse(
+                    "restore/link-escape",
+                    format!("refusing to unlink {path}: it resolves outside the restore root"),
+                    JsonObject::from([("rescue_ref", JsonValue::from(rescue_ref.as_str()))]),
+                ))
+            }
+            UnlinkResolution::Directory { .. } => {
+                return Err(refuse(
+                    "restore/unexpected-directory",
+                    format!(
+                        "refusing to unlink {path}: it is a directory and this executor never removes trees recursively"
+                    ),
+                    JsonObject::new(),
+                ))
+            }
+            UnlinkResolution::CannotTell { error } => return Err(error),
+            UnlinkResolution::Gone => {
+                skipped.push(path.clone());
+                continue;
+            }
+            // A LINK IS UNLINKED AS A LINK: the name goes, never the thing
+            // at the other end.
+            UnlinkResolution::Ok { .. } => rooted.remove_entry(path).map_err(|e| {
+                refusal("restore/unlink-failed", e.to_string(), JsonObject::new())
+            })?,
+        }
+        deleted.push(path.clone());
+        crash_point("restore:mid-delete");
+    }
+
+    // ---- 3. WRITE PASS
+    intent.phase = RestorePhase::Writing;
+    record_intent(&args.control_dir, &intent).map_err(io_to_refusal)?;
+    crash_point("restore:deletes-done-writes-pending");
+
+    let mut written = Vec::new();
+    let mut verified = Vec::new();
+    let mut mode_repaired = Vec::new();
+    for entry in &plan.entries {
+        let rel = entry.path();
+        if plan.inert_by_boundary.iter().any(|(p, _)| p == rel)
+            || plan.protected_by_boundary.iter().any(|(p, _)| p == rel)
+        {
+            continue;
+        }
+        // The FILESYSTEM'S OWN ANSWER, one write away from the syscall.
+        match crate::write::resolve_for_write(
+            authority,
+            rel,
+            plan.store_root_real.as_deref(),
+            &plan.floor_paths,
+        )
+        .map_err(|e| {
+            refusal(
+                "restore/write-resolve-failed",
+                e.to_string(),
+                JsonObject::new(),
+            )
+        })? {
+            crate::write::WriteResolution::Escaped { .. } => {
+                return Err(refuse(
+                    "restore/write-link-escape",
+                    format!("refusing to write {rel}: it resolves outside the restore root"),
+                    JsonObject::new(),
+                ))
+            }
+            crate::write::WriteResolution::Protected { boundary, .. } => {
+                return Err(refuse(
+                    "restore/write-boundary-escape",
+                    format!(
+                    "refusing to write {rel}: it resolves inside a protected boundary ({boundary})"
+                ),
+                    JsonObject::new(),
+                ))
+            }
+            crate::write::WriteResolution::Refused { error } => return Err(error),
+            other => {
+                let _ = other; // Ok / NeedsCreate (post-consent creation already ran)
+            }
+        }
+
+        if let ManifestEntry::Link { target, .. } = entry {
+            // create_symlink unlinks-for-replace AS THE THING IT IS; a
+            // DIRECTORY in the way is a typed refusal, never a removal.
+            rooted.create_symlink(rel, target).map_err(|e| {
+                refusal("restore/link-unwritable", e.to_string(), JsonObject::new())
+            })?;
+            written.push(rel.to_string());
+            continue;
+        }
+
+        let digest_size_mode = match entry {
+            ManifestEntry::File {
+                digest, size, mode, ..
+            } => (digest, *size, *mode),
+            ManifestEntry::Link { .. } => unreachable!(),
+        };
+
+        // INDEPENDENT of any plan: verify by digest at this site too.
+        if let Ok(matches) = measure_content(rooted, rel, digest_size_mode.0) {
+            if matches {
+                // THE BYTES AGREE AND THE FILE MAY STILL BE WRONG (mode).
+                let meta = rooted.metadata(rel).map_err(|e| {
+                    refusal(
+                        "restore/mode-observe-failed",
+                        e.to_string(),
+                        JsonObject::new(),
+                    )
+                })?;
+                match mode_verdict(digest_size_mode.2, meta) {
+                    ModeVerdict::Differs => {
+                        rooted
+                            .chmod(rel, digest_size_mode.2.unwrap_or(0o644))
+                            .map_err(|e| {
+                                refusal("restore/chmod-failed", e.to_string(), JsonObject::new())
+                            })?;
+                        mode_repaired.push(rel.to_string());
+                    }
+                    v @ (ModeVerdict::NoClaim | ModeVerdict::Unenforceable) => {
+                        let _ = v; // counted implicitly via verified bucket
+                    }
+                    ModeVerdict::Match => {}
+                }
+                verified.push(rel.to_string());
+                continue;
+            }
+        }
+
+        let Some(blob_reader) = blobs else {
+            return Err(refuse(
+                "restore/no-blobs",
+                "restoring content needs a blob store",
+                JsonObject::new(),
+            ));
+        };
+        let hash = checkpoint_format::ContentHash::new(digest_size_mode.0.clone())?;
+        let bytes = blob_reader.read_bytes(&hash)?;
+        // Staged-write + rename THROUGH AUTHORITY: never follows a final-
+        // component link; a directory in the way is a typed refusal.
+        let write = match digest_size_mode.2 {
+            // A FRESH FILE IS BORN WITH THE UMASK'S MODE, NOT THE
+            // CHECKPOINT'S — fchmod on the STAGING fd before the rename.
+            Some(mode) if MODE_OBSERVABLE => rooted.durable_write_with_mode(
+                rel,
+                &bytes,
+                mode,
+                checkpoint_fs::PublishOptions::ATOMIC_ONLY,
+            ),
+            _ => rooted.durable_write(rel, &bytes, checkpoint_fs::PublishOptions::ATOMIC_ONLY),
+        };
+        write.map_err(|e| refusal("restore/write-failed", e.to_string(), JsonObject::new()))?;
+        written.push(rel.to_string());
+    }
+
+    // ---- 3b. THE HUSKS: after writes, never before; `rmdir` cannot remove
+    // a non-empty directory, so the kernel refusal IS the guard.
+    let mut removed_dirs = Vec::new();
+    let mut kept_dirs: Vec<(String, String)> = Vec::new();
+    for dir in &announcement.emptied_dirs {
+        // RE-RESOLVED here: containment via the walk itself; boundaries by name.
+        let display = root_real.join(dir.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if crate::resolve::boundary_for(
+            &display,
+            &root_real,
+            plan.store_root_real.as_deref(),
+            &plan.floor_paths,
+        )
+        .is_some()
+        {
+            kept_dirs.push((dir.clone(), "protected boundary".to_string()));
+            continue;
+        }
+        match rooted.remove_empty_dir(dir) {
+            Ok(()) => removed_dirs.push(dir.clone()),
+            Err(e) => kept_dirs.push((dir.clone(), e.code.to_string())),
+        }
+    }
+
+    // ---- 4. DONE
+    intent.phase = RestorePhase::Complete;
+    intent.finished_at = Some(now_iso());
+    record_intent(&args.control_dir, &intent).map_err(io_to_refusal)?;
+
+    let lines = render_announcement(&announcement, &assessment);
+    Ok(ExecuteOutcome {
+        announcement,
+        lines,
+        deleted,
+        skipped,
+        written,
+        verified,
+        mode_repaired,
+        removed_dirs,
+        kept_dirs,
+        rescue_ref: Some(rescue_ref),
+        resumed: matches!(existing, RestoreInspection::Incomplete(_)),
+    })
+}
+
+enum ModeVerdict {
+    Match,
+    Differs,
+    NoClaim,
+    Unenforceable,
+}
+
+/// `modeVerdict` (files-lane.mjs:388): three meanings, never collapsed —
+/// repaired / never-recorded / platform-cannot-ask.
+fn mode_verdict(
+    entry_mode: Option<u32>,
+    meta: Option<checkpoint_fs::backend::EntryMeta>,
+) -> ModeVerdict {
+    if !MODE_OBSERVABLE {
+        return ModeVerdict::Unenforceable;
+    }
+    if entry_mode.is_none() {
+        return ModeVerdict::NoClaim;
+    }
+    match meta {
+        Some(meta) => {
+            // EntryMeta carries mode as Option<u32> (None on platforms or
+            // filesystems that cannot observe it).
+            let observed = meta.mode.unwrap_or(0);
+            let claimed = entry_mode.unwrap_or(0);
+            if (observed & 0o7777) == (claimed & 0o7777) {
+                ModeVerdict::Match
+            } else {
+                ModeVerdict::Differs
+            }
+        }
+        // Cannot observe the mode here: the question was not answered
+        // either way — never folded into Match or Differs.
+        None => ModeVerdict::Unenforceable,
+    }
+}
+
+/// One derivation for dry run AND real run: what the user was shown and
+/// what will be refused-or-done are the same object.
+fn build_announcement(
+    authority: &crate::LiveTreeAuthority,
+    plan: &RestorePlan,
+) -> Result<Announcement, CheckpointError> {
+    let root_label = authority.root_real().to_string_lossy().to_string();
+    let mut announcement = describe_delete_set(
+        authority,
+        &root_label,
+        &plan.delete_paths,
+        plan.store_root_real.as_deref(),
+        &plan.floor_paths,
+    );
+    let wd = describe_write_set(
+        authority,
+        &plan.entries,
+        plan.store_root_real.as_deref(),
+        &plan.floor_paths,
+        &plan.protected_by_boundary,
+        &plan.inert_by_boundary,
+    )
+    .map_err(|e| {
+        refusal(
+            "restore/describe-write-failed",
+            e.to_string(),
+            JsonObject::new(),
+        )
+    })?;
+    wd.apply_to(&mut announcement);
+    let doomed = announcement.delete_paths();
+    let report = derive_emptied_directories(authority, &doomed, &plan.entries).map_err(|e| {
+        refusal(
+            "restore/emptied-derive-failed",
+            e.to_string(),
+            JsonObject::new(),
+        )
+    })?;
+    apply_emptied_report(&report, &mut announcement);
+    Ok(announcement)
+}
+
+fn io_to_refusal(e: std::io::Error) -> CheckpointError {
+    refusal(
+        "restore/intent-record-failed",
+        e.to_string(),
+        JsonObject::new(),
+    )
+}

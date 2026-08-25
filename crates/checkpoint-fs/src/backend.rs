@@ -223,6 +223,11 @@ pub trait DirHandle: Sized {
     /// (EISDIR-shaped), never a recursive removal.
     fn remove_file(&self, name: &OsStr) -> io::Result<()>;
 
+    /// Remove an EMPTY direct child directory (rmdir semantics). A
+    /// non-empty directory is an error (ENOTEMPTY-shaped), never a
+    /// recursive removal — the kernel refusal IS the husk-pass guard.
+    fn remove_dir(&self, name: &OsStr) -> io::Result<()>;
+
     /// Create a symlink at direct child `name` pointing at `target`
     /// VERBATIM. The target is data, never a path the engine resolves: it is
     /// not validated, not required to exist, and may point anywhere — inside

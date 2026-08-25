@@ -201,6 +201,10 @@ impl DirHandle for StdDir {
         std::fs::remove_file(self.child_path(name))
     }
 
+    fn remove_dir(&self, name: &OsStr) -> io::Result<()> {
+        std::fs::remove_dir(self.child_path(name))
+    }
+
     fn create_symlink(&self, target: &OsStr, name: &OsStr) -> io::Result<()> {
         // symlink(2) creates the link AT the handle-relative path and never
         // resolves `target`; an existing entry at `name` fails EEXIST, so

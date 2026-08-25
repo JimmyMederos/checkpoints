@@ -601,6 +601,14 @@ fn declared_seams_exactly_covered() -> Result<(), String> {
             .map(|s| s.to_string()),
     );
     all.push(checkpoint_store::JOURNAL_HEAL_CRASH_POINT.to_string());
+    // The materializer's phase seams are proven in checkpoint-restore's
+    // own kill suite; their names are declared here so the union over
+    // suites still equals the registry exactly.
+    all.extend(
+        checkpoint_store::seam::RESTORE_CRASH_POINTS
+            .iter()
+            .map(|s| s.to_string()),
+    );
     let total = all.len();
     all.sort_unstable();
     all.dedup();

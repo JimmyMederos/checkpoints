@@ -20,8 +20,12 @@
 
 pub mod announce;
 pub mod describe;
+pub mod execute;
+pub mod rescue;
 pub mod resolve;
 pub mod write;
+
+pub use execute::{execute_restore, ExecuteArgs, ExecuteOutcome, RestorePlan};
 
 use checkpoint_fs::backend::HandleIdentity;
 use checkpoint_fs::PlatformRootedDir;
@@ -90,6 +94,12 @@ impl LiveTreeAuthority {
     }
 
     /// The REAL root this authority resolves to.
+    /// The witnessed identity as a stable string for intent records.
+    pub fn identity_summary(&self) -> String {
+        let id = self.rooted.identity();
+        format!("{}:{}", id.device, id.inode)
+    }
+
     pub fn root_real(&self) -> &Path {
         &self.root_real
     }

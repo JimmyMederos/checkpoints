@@ -1293,6 +1293,52 @@ impl<D: DirHandle> RootedDir<D> {
         Ok(Some(dir))
     }
 
+    /// THE UNLINK EFFECT (the materializer's `Effect::Unlink`, mirroring
+    /// files-restore.mjs:1041-1043): remove the entry at `rel` AS THE THING
+    /// IT IS. A link is unlinked as a link — the name goes, the target
+    /// stays; a special is removed as a special. A DIRECTORY is a typed
+    /// refusal: this executor never removes trees recursively. The parent
+    /// chain is walked no-follow through authority, so an ancestor swapped
+    /// for a link refuses instead of unlinking somewhere else.
+    pub fn remove_entry(&self, rel: &str) -> Result<(), CheckpointError> {
+        let components = validate_rel_path(rel)?;
+        let (dir, last) = self.walk_parent(&components, rel)?.ok_or_else(|| {
+            io_err(
+                io::Error::from(io::ErrorKind::NotFound),
+                "unlink parent",
+                rel,
+            )
+        })?;
+        let name = OsStr::new(last);
+        match dir.symlink_metadata(name) {
+            Ok(meta) => {
+                if meta.kind == EntryKind::Dir {
+                    return Err(type_mismatch(rel, "file or symlink to unlink", "directory"));
+                }
+                dir.remove_file(name).map_err(|e| io_err(e, "unlink", rel))
+            }
+            Err(e) if is_absent(&e) => Ok(()), // gone since verdict (R3)
+            Err(e) => Err(io_err(e, "inspect", rel)),
+        }
+    }
+
+    /// THE RMDIR EFFECT (files-restore.mjs husk pass): remove an EMPTY
+    /// directory at `rel`. `remove_dir` cannot remove a non-empty tree —
+    /// that kernel refusal IS the guard, so any unexpected survivor leaves
+    /// the directory standing and surfaces here as its typed error.
+    pub fn remove_empty_dir(&self, rel: &str) -> Result<(), CheckpointError> {
+        let components = validate_rel_path(rel)?;
+        let (dir, last) = self.walk_parent(&components, rel)?.ok_or_else(|| {
+            io_err(
+                io::Error::from(io::ErrorKind::NotFound),
+                "rmdir parent",
+                rel,
+            )
+        })?;
+        dir.remove_dir(OsStr::new(last))
+            .map_err(|e| io_err(e, "rmdir", rel))
+    }
+
     /// Walk to the parent of the last component, returning it and the final
     /// component name.
     fn walk_parent<'a>(
