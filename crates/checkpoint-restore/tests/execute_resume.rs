@@ -678,11 +678,37 @@ fn source_tip_movement_stales_the_token() {
     let t = TempRoot::new("stale-tip");
     std::fs::write(t.0.join("f.txt"), b"x").unwrap();
     let auth = authority(&t.0);
+    // Two real heads on a real store: both stay resolvable, so this proof
+    // isolates PLAN-DIGEST staleness (the receipt binds WHICH source).
+    let store = t.0.join("store");
+    let now = || 1_760_000_000_000_u64;
+    checkpoint_store::init_store(&store, "proj", "rootid", now).unwrap();
+    let publisher = checkpoint_store::Publisher::open(store.as_path()).unwrap();
+    for i in 0..2_i64 {
+        let _ = checkpoint_store::checkpoint(
+            &publisher,
+            "proj",
+            "rootid",
+            now,
+            &checkpoint_store::CheckpointArgs {
+                lanes: vec![("state".into(), checkpoint_format::JsonValue::Int(i))],
+                producer_app: "test",
+                producer_version: "0",
+                ts: "t",
+                parent: None,
+                head: Some(if i == 0 { "h1" } else { "h2" }),
+                promote: false,
+            },
+        )
+        .unwrap();
+    }
+    let w1 = checkpoint_restore::rescue::witness_source(&store, "h1").unwrap();
+    let w2 = checkpoint_restore::rescue::witness_source(&store, "h2").unwrap();
     let mut plan = RestorePlan {
-        source_tip: Some("checkpoint-a".into()),
+        source_tip: Some(w1),
         delete_paths: vec!["f.txt".into()],
         entries: vec![],
-        store_root_real: None,
+        store_root_real: Some(store.clone()),
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
@@ -695,7 +721,7 @@ fn source_tip_movement_stales_the_token() {
         true,
     )
     .unwrap();
-    plan.source_tip = Some("checkpoint-b".into());
+    plan.source_tip = Some(w2);
     let control = t.0.join("control");
     std::fs::create_dir_all(&control).unwrap();
     let err = checkpoint_restore::execute::execute_restore::<FakeRescue>(
@@ -781,4 +807,181 @@ fn boundary_policy_is_part_of_the_plan_identity() {
         .unwrap_err();
         assert_eq!(err.code, "restore/stale-confirmation");
     }
+}
+
+#[test]
+fn equal_total_delete_substitution_stales_the_token() {
+    // THE RECEIPT BINDS ROW IDENTITIES, NOT TOTALS (Wave-2 review #3):
+    // a.txt and b.txt swap their 100/50-byte contents — every aggregate
+    // (count 2, bytes 150) is unchanged while WHICH user file gets
+    // destroyed changes. The full-projection receipt must go stale.
+    let t = TempRoot::new("stale-substitution");
+    std::fs::write(t.0.join("a.txt"), vec![b'a'; 100]).unwrap();
+    std::fs::write(t.0.join("b.txt"), vec![b'b'; 50]).unwrap();
+    let plan = RestorePlan {
+        source_tip: None,
+        delete_paths: vec!["a.txt".into(), "b.txt".into()],
+        entries: vec![],
+        store_root_real: None,
+        floor_paths: vec![],
+        protected_by_boundary: vec![],
+        inert_by_boundary: vec![],
+    };
+    let auth = authority(&t.0);
+    let token = checkpoint_restore::execute::confirm_plan(
+        &auth,
+        &plan,
+        None,
+        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        true,
+    )
+    .unwrap();
+    // THE SUBSTITUTION: equal total bytes, different per-path rows.
+    std::fs::write(t.0.join("a.txt"), vec![b'A'; 50]).unwrap();
+    std::fs::write(t.0.join("b.txt"), vec![b'B'; 100]).unwrap();
+    let control = t.0.join("control");
+    std::fs::create_dir_all(&control).unwrap();
+    let err = checkpoint_restore::execute::execute_restore::<FakeRescue>(
+        &auth,
+        &plan,
+        &args(&control, false),
+        Some(&token),
+        Some(&FakeRescue {
+            panic_if_called: true,
+        }),
+        None,
+        None,
+        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "restore/stale-confirmation");
+}
+
+#[test]
+fn moved_source_head_refuses_with_old_token() {
+    // THE SOURCE WITNESS IS RE-READ AT EXECUTION TIME against the REAL
+    // store: confirm against main's resolved record id, MOVE main, execute
+    // with the old token -> typed stale-source refusal BEFORE rescue.
+    let t = TempRoot::new("stale-source");
+    std::fs::write(t.0.join("f.txt"), b"x").unwrap();
+    let now = || 1_760_000_000_000_u64;
+    checkpoint_store::init_store(&t.0.join("store"), "proj", "rootid", now).unwrap();
+    let mint = |i: i64| {
+        let publisher = checkpoint_store::Publisher::open(t.0.join("store").as_path()).unwrap();
+        checkpoint_store::checkpoint(
+            &publisher,
+            "proj",
+            "rootid",
+            now,
+            &checkpoint_store::CheckpointArgs {
+                lanes: vec![("state".into(), checkpoint_format::JsonValue::Int(i))],
+                producer_app: "test",
+                producer_version: "0",
+                ts: "t",
+                parent: None,
+                head: None,    // current tip
+                promote: true, // moves MAIN
+            },
+        )
+        .unwrap()
+    };
+    mint(1);
+    let store_root = t.0.join("store");
+    // The plan carries the WITNESSED record id of the CURRENT tip...
+    let source_tip = checkpoint_restore::rescue::witness_source(&store_root, "main").unwrap();
+    let mut plan = RestorePlan {
+        source_tip: Some(source_tip),
+        delete_paths: vec!["f.txt".into()],
+        entries: vec![],
+        store_root_real: Some(store_root.clone()),
+        floor_paths: vec![],
+        protected_by_boundary: vec![],
+        inert_by_boundary: vec![],
+    };
+    let auth = authority(&t.0);
+    let token = checkpoint_restore::execute::confirm_plan(
+        &auth,
+        &plan,
+        None,
+        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        true,
+    )
+    .unwrap();
+    // ...then MAIN MOVES without touching the supplied plan string.
+    mint(2);
+    // The supplied plan STILL presents the original witnessed value; only
+    // the store's actual state moved.
+    let control = t.0.join("control");
+    std::fs::create_dir_all(&control).unwrap();
+    let err = checkpoint_restore::execute::execute_restore::<FakeRescue>(
+        &auth,
+        &plan,
+        &args(&control, false),
+        Some(&token),
+        Some(&FakeRescue {
+            panic_if_called: true,
+        }),
+        None,
+        None,
+        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "restore/source-tip-moved");
+    assert!(t.0.join("f.txt").exists(), "refusal preceded all mutation");
+    let _ = &mut plan;
+}
+
+#[test]
+fn legacy_js_intent_is_inspectable_but_not_rust_resumable() {
+    // P2: a frozen-JS intent carries no plan_digest. It reads fine, but
+    // Rust REFUSES to resume it with a DEDICATED code rather than failing
+    // an opaque mismatch.
+    let t = TempRoot::new("legacy");
+    std::fs::write(t.0.join("f.txt"), b"x").unwrap();
+    let auth = authority(&t.0);
+    let control = t.0.join("control");
+    std::fs::create_dir_all(&control).unwrap();
+    let prior = RestoreIntent {
+        phase: RestorePhase::Rescued,
+        root: t.0.to_string_lossy().to_string(),
+        root_id: auth.identity_summary(),
+        rescue_ref: "js@rescue".into(),
+        rescue_head: None,
+        announced: Default::default(),
+        confirmed_unusual: true,
+        unusual_reasons: vec![],
+        planned_deletes: vec!["f.txt".into()],
+        planned_writes: vec![],
+        plan_digest: None, // <- frozen JS never wrote one
+        started_at: "t0".into(),
+        finished_at: None,
+    };
+    record_intent(&control, &prior).unwrap();
+    // It INSPECTS cleanly...
+    match inspect_intent(&control).unwrap() {
+        RestoreInspection::Incomplete(_) => {}
+        other => panic!("legacy intent should inspect incomplete, got {other:?}"),
+    }
+    // ...and resume gets the DEDICATED refusal with a recovery path.
+    let plan = RestorePlan {
+        source_tip: None,
+        delete_paths: vec!["f.txt".into()],
+        entries: vec![],
+        store_root_real: None,
+        floor_paths: vec![],
+        protected_by_boundary: vec![],
+        inert_by_boundary: vec![],
+    };
+    let err = run(
+        &t,
+        &plan,
+        &args(&control, true),
+        &FakeRescue {
+            panic_if_called: true,
+        },
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "restore/resume-legacy-intent");
+    assert!(t.0.join("f.txt").exists());
 }

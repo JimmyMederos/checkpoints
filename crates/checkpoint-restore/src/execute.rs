@@ -146,85 +146,165 @@ impl RestorePlan {
         Ok(checkpoint_format::sha256_hex(&bytes))
     }
 
-    /// The MEASURED CONSEQUENCE identity (re-review Wave-2 P1): binds the
-    /// exact announcement numbers and assessment verdicts observed at
-    /// confirmation time. Execution recomputes this fresh and refuses a
-    /// mismatch — a file changed after consent stales the token even when
-    /// the inode and static plan did not.
+    /// The MEASURED CONSEQUENCE identity (re-review #3): a canonical
+    /// projection of the COMPLETE typed Announcement + Assessment — every
+    /// safety-relevant row participates (identities AND details); only
+    /// presentation ordering is normalized. Two materially different
+    /// consequences can never share a receipt.
     pub fn consequence_digest(
         announcement: &Announcement,
         assessment: &crate::announce::Assessment,
     ) -> Result<String, CheckpointError> {
-        let mut reasons: Vec<String> = assessment.reasons.iter().map(|(c, _)| c.clone()).collect();
-        reasons.sort();
+        use checkpoint_format::JsonObject;
+        let j = |v: u64| JsonValue::Int(v as i64);
+        let rows = |items: &[(String, String)]| {
+            let mut v: Vec<(String, String)> = items.to_vec();
+            v.sort();
+            JsonValue::Array(
+                v.into_iter()
+                    .map(|(a, b)| {
+                        JsonValue::Object(JsonObject::from([
+                            ("path", JsonValue::from(a.as_str())),
+                            ("detail", JsonValue::from(b.as_str())),
+                        ]))
+                    })
+                    .collect(),
+            )
+        };
+        let strs = |items: &[String]| {
+            let mut v: Vec<String> = items.to_vec();
+            v.sort();
+            JsonValue::Array(v.iter().map(|s| JsonValue::from(s.as_str())).collect())
+        };
+        let deletes: Vec<JsonValue> = announcement
+            .deletes
+            .iter()
+            .map(|d| {
+                JsonValue::Object(JsonObject::from([
+                    ("path", JsonValue::from(d.path.as_str())),
+                    ("size", j(d.size)),
+                    ("is_link", JsonValue::Bool(d.is_link)),
+                ]))
+            })
+            .collect();
+        let overwrites: Vec<JsonValue> = announcement
+            .overwrites
+            .iter()
+            .map(|o| {
+                JsonValue::Object(JsonObject::from([
+                    ("path", JsonValue::from(o.path.as_str())),
+                    ("bytes_at_risk", j(o.bytes_at_risk)),
+                    ("new_size", o.new_size.map(j).unwrap_or(JsonValue::Null)),
+                    ("is_link", JsonValue::Bool(o.is_link)),
+                ]))
+            })
+            .collect();
+        let kept: Vec<JsonValue> = announcement
+            .kept_dirs
+            .iter()
+            .map(|(dir, n)| {
+                JsonValue::Object(JsonObject::from([
+                    ("path", JsonValue::from(dir.as_str())),
+                    ("remaining", j(*n as u64)),
+                ]))
+            })
+            .collect();
+        let refused: Vec<JsonValue> = announcement
+            .write_refused
+            .iter()
+            .map(|r| {
+                let kind = match &r.kind {
+                    crate::announce::RefusalKind::OutsideRoot(resolved) => JsonObject::from([
+                        ("kind", JsonValue::from("outside-root")),
+                        ("resolved", JsonValue::from(resolved.display().to_string())),
+                    ]),
+                    crate::announce::RefusalKind::Boundary { boundary, resolved } => {
+                        JsonObject::from([
+                            ("kind", JsonValue::from("boundary")),
+                            ("boundary", JsonValue::from(boundary.as_str())),
+                            ("resolved", JsonValue::from(resolved.display().to_string())),
+                        ])
+                    }
+                    crate::announce::RefusalKind::ContentUnmeasurableButWritable(e) => {
+                        JsonObject::from([
+                            ("kind", JsonValue::from("content-unmeasurable")),
+                            ("code", JsonValue::from(e.code)),
+                        ])
+                    }
+                    crate::announce::RefusalKind::StructuralRefusal(e) => JsonObject::from([
+                        ("kind", JsonValue::from("structural")),
+                        ("code", JsonValue::from(e.code)),
+                    ]),
+                };
+                let mut all = JsonObject::from([("path", JsonValue::from(r.path.as_str()))]);
+                for (k, v) in kind.iter() {
+                    all.set(k, v.clone());
+                }
+                JsonValue::Object(all)
+            })
+            .collect();
+        let cannot_tell_deletes: Vec<(String, String)> = announcement
+            .cannot_tell_deletes
+            .iter()
+            .map(|(p, e)| (p.clone(), e.code.to_string()))
+            .collect();
+        let reasons = assessment.reasons.clone();
         let value = JsonValue::Object(JsonObject::from([
+            ("root", JsonValue::from(announcement.root.as_str())),
+            ("deletes", JsonValue::Array(deletes)),
+            ("overwrites", JsonValue::Array(overwrites)),
+            ("creates", strs(&announcement.creates)),
+            ("relinks", strs(&announcement.relinks)),
+            ("verified_count", j(announcement.verified_count as u64)),
+            ("emptied_dirs", strs(&announcement.emptied_dirs)),
+            ("kept_dirs", JsonValue::Array(kept)),
+            ("gone", strs(&announcement.gone_deletes)),
             (
-                "deletes",
-                JsonValue::Int(i64::try_from(announcement.count()).map_err(|_| {
-                    refusal(
-                        "restore/consequence-out-of-range",
-                        "delete count out of range",
-                        JsonObject::new(),
-                    )
-                })?),
-            ),
-            (
-                "total_bytes",
-                JsonValue::Int(i64::try_from(announcement.total_bytes()).map_err(|_| {
-                    refusal(
-                        "restore/consequence-out-of-range",
-                        "byte total out of range",
-                        JsonObject::new(),
-                    )
-                })?),
-            ),
-            (
-                "overwrites",
-                JsonValue::Int(i64::try_from(announcement.overwrite_count()).map_err(|_| {
-                    refusal(
-                        "restore/consequence-out-of-range",
-                        "overwrite count out of range",
-                        JsonObject::new(),
-                    )
-                })?),
-            ),
-            (
-                "overwrite_bytes",
-                JsonValue::Int(i64::try_from(announcement.overwrite_bytes()).map_err(|_| {
-                    refusal(
-                        "restore/consequence-out-of-range",
-                        "byte total out of range",
-                        JsonObject::new(),
-                    )
-                })?),
-            ),
-            (
-                "creates",
-                JsonValue::Int(i64::try_from(announcement.creates.len()).unwrap_or(i64::MAX)),
-            ),
-            (
-                "relinks",
-                JsonValue::Int(i64::try_from(announcement.relinks.len()).unwrap_or(i64::MAX)),
-            ),
-            (
-                "verified",
-                JsonValue::Int(i64::try_from(announcement.verified_count).unwrap_or(i64::MAX)),
-            ),
-            (
-                "emptied_dirs",
-                JsonValue::Int(i64::try_from(announcement.emptied_dirs.len()).unwrap_or(i64::MAX)),
-            ),
-            ("unusual", JsonValue::Bool(assessment.unusual)),
-            ("cannot_tell", JsonValue::Bool(assessment.cannot_tell)),
-            (
-                "reasons",
-                JsonValue::Array(
-                    reasons
+                "escaped",
+                rows(
+                    &announcement
+                        .escaped_deletes
                         .iter()
-                        .map(|r| JsonValue::from(r.as_str()))
-                        .collect(),
+                        .map(|(p, r)| (p.clone(), r.display().to_string()))
+                        .collect::<Vec<_>>(),
                 ),
             ),
+            (
+                "boundary_escaped",
+                rows(
+                    &announcement
+                        .boundary_escaped_deletes
+                        .iter()
+                        .map(|(p, b, _)| (p.clone(), b.clone()))
+                        .collect::<Vec<_>>(),
+                ),
+            ),
+            (
+                "directory_collisions",
+                strs(&announcement.directory_collisions),
+            ),
+            ("cannot_tell_deletes", rows(&cannot_tell_deletes)),
+            ("orphan_staging", strs(&announcement.orphan_staging)),
+            (
+                "protected_by_boundary",
+                rows(&announcement.protected_by_boundary),
+            ),
+            ("inert_by_boundary", rows(&announcement.inert_by_boundary)),
+            (
+                "blocked_writes",
+                strs(
+                    &announcement
+                        .blocked_writes
+                        .iter()
+                        .map(|b| b.path.clone())
+                        .collect::<Vec<_>>(),
+                ),
+            ),
+            ("write_refusals", JsonValue::Array(refused)),
+            ("never_captured", strs(&assessment.never_captured)),
+            ("unusual", JsonValue::Bool(assessment.unusual)),
+            ("cannot_tell", JsonValue::Bool(assessment.cannot_tell)),
+            ("reasons", rows(&reasons)),
         ]));
         Ok(checkpoint_format::sha256_hex(
             &checkpoint_format::canonical_bytes(&value)?,
@@ -455,8 +535,19 @@ pub fn execute_restore<S: RescueSink>(
         let RestoreInspection::Incomplete(prior) = &existing else {
             unreachable!("resuming implies an incomplete intent");
         };
-        let recorded_digest = prior.plan_digest.clone().unwrap_or_default();
-        if prior.root_id != root_id || recorded_digest != plan.digest(&root_id)? {
+        // LEGACY CLASSIFICATION (re-review Wave-2 #3): a frozen-JS intent
+        // carries no plan_digest. It is INSPECTABLE but NOT
+        // Rust-resumable — Rust cannot prove the supplied plan is the one
+        // the JS run recorded. Recovery path: recover from the recorded
+        // rescue ref, or let the JS engine drive its own resume.
+        let Some(recorded_digest) = &prior.plan_digest else {
+            return Err(refuse(
+                "restore/resume-legacy-intent",
+                "this intent was written by the frozen JavaScript engine and carries no plan binding; Rust cannot prove a supplied plan matches it. Recover from the recorded rescue ref, or resume with the original engine",
+                JsonObject::new(),
+            ));
+        };
+        if prior.root_id != root_id || *recorded_digest != plan.digest(&root_id)? {
             return Err(refuse(
                 "restore/resume-plan-mismatch",
                 "the supplied plan or live root does not match the recorded intent; recover from the rescue instead of resuming a different plan",
@@ -492,6 +583,40 @@ pub fn execute_restore<S: RescueSink>(
         };
         let root_id = authority.identity_summary();
         let fresh_consequence = RestorePlan::consequence_digest(&announcement, &assessment)?;
+        // THE SOURCE WITNESS IS RE-READ HERE (re-review Wave-2 #3): a
+        // moved source head stales the receipt even when the caller keeps
+        // presenting the original string.
+        if let Some(tip) = &plan.source_tip {
+            let Some(store) = plan.store_root_real.as_deref() else {
+                return Err(refuse(
+                    "restore/source-unwitnessable",
+                    "the plan names a source tip but no source store root to verify it against",
+                    JsonObject::new(),
+                ));
+            };
+            // WITNESSED SHAPE: <head-name>@<immutable-record-id>. The HEAD
+            // FILE IS RE-READ NOW; a moved tip refuses even though the
+            // caller kept presenting the original string.
+            let Some((head_name, recorded_id)) = tip.rsplit_once('@') else {
+                return Err(refuse(
+                    "restore/source-witness-shape",
+                    format!(
+                        "source tip {tip:?} is not a witnessed <head-name>@<record-id> value; build it through rescue::witness_source"
+                    ),
+                    JsonObject::new(),
+                ));
+            };
+            let live = crate::rescue::resolve_head_record_id(store, head_name)?;
+            if live != recorded_id {
+                return Err(refuse(
+                    "restore/source-tip-moved",
+                    format!(
+                        "the source checkpoint moved since confirmation (head {head_name:?} recorded {recorded_id}, now {live}); re-plan against the new tip"
+                    ),
+                    JsonObject::from([("recorded", JsonValue::from(tip.as_str()))]),
+                ));
+            }
+        }
         if token.plan_digest != plan.digest(&root_id)?
             || token.root_identity != root_id
             || token.consequence_digest != fresh_consequence

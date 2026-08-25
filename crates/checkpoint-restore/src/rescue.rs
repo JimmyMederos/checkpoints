@@ -197,3 +197,66 @@ impl RescueSink for StoreRescue {
         })
     }
 }
+
+/// THE SOURCE WITNESS (re-review Wave-2 #2): the checkpoint tip restored
+/// FROM, read from the store's own head files — never caller-supplied
+/// data. Composition resolves the mutable head name to its immutable
+/// record id through this reader when building a plan; execution re-reads
+/// it immediately before acceptance.
+pub fn resolve_head_record_id(
+    store_root: &Path,
+    head_name: &str,
+) -> Result<String, CheckpointError> {
+    let layout = checkpoint_format::layout(store_root);
+    let heads_reader =
+        checkpoint_history::heads::HeadStoreReader::new(&layout.heads_dir, &layout.current_file);
+    let value = heads_reader.read(head_name).map_err(|e| {
+        fmt_refusal(
+            "restore/source-head-read-failed",
+            e.to_string(),
+            checkpoint_format::JsonObject::new(),
+        )
+    })?;
+    value
+        .as_object()
+        .and_then(|o| o.get("checkpoint_id"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            fmt_refusal(
+                "restore/source-head-shape",
+                format!("head {head_name:?} carries no checkpoint_id"),
+                checkpoint_format::JsonObject::new(),
+            )
+        })
+}
+
+/// Build the witnessed `<head-name>@<record-id>` source-tip value for a
+/// named head (composition convenience when constructing RestorePlan).
+pub fn witness_source(store_root: &Path, head_name: &str) -> Result<String, CheckpointError> {
+    Ok(format!(
+        "{head_name}@{}",
+        resolve_head_record_id(store_root, head_name)?
+    ))
+}
+
+/// Resolve the CURRENT tip's immutable record id (composition convenience).
+pub fn resolve_current_record_id(store_root: &Path) -> Result<Option<String>, CheckpointError> {
+    let layout = checkpoint_format::layout(store_root);
+    let heads_reader =
+        checkpoint_history::heads::HeadStoreReader::new(&layout.heads_dir, &layout.current_file);
+    match heads_reader.current().map_err(|e| {
+        fmt_refusal(
+            "restore/source-head-read-failed",
+            e.to_string(),
+            checkpoint_format::JsonObject::new(),
+        )
+    })? {
+        checkpoint_history::heads::CurrentHead::Name(n) => n
+            .as_str()
+            .map(str::to_string)
+            .map(|name| resolve_head_record_id(store_root, &name))
+            .transpose(),
+        _ => Ok(None),
+    }
+}
