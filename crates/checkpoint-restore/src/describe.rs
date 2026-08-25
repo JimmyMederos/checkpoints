@@ -35,7 +35,7 @@ pub fn describe_delete_set(
     };
     for path in rel_paths {
         match resolve_for_unlink(authority, path, store_root_real, floor_paths) {
-            Ok(UnlinkResolution::Ok { size, is_link, .. }) => {
+            UnlinkResolution::Ok { size, is_link, .. } => {
                 if super::announce::is_orphan_staging(path) {
                     announcement.orphan_staging.push(path.clone());
                 }
@@ -45,19 +45,20 @@ pub fn describe_delete_set(
                     is_link,
                 });
             }
-            Ok(UnlinkResolution::Gone) => announcement.gone_deletes.push(path.clone()),
-            Ok(UnlinkResolution::Escaped { resolved }) => {
+            UnlinkResolution::Gone => announcement.gone_deletes.push(path.clone()),
+            UnlinkResolution::Escaped { resolved } => {
                 announcement.escaped_deletes.push((path.clone(), resolved))
             }
-            Ok(UnlinkResolution::Protected { resolved, boundary }) => announcement
+            UnlinkResolution::Protected { resolved, boundary } => announcement
                 .boundary_escaped_deletes
                 .push((path.clone(), boundary, resolved)),
-            Ok(UnlinkResolution::Directory { .. }) => {
+            UnlinkResolution::Directory { .. } => {
                 announcement.directory_collisions.push(path.clone())
             }
-            Err(_) => { /* resolver errors are typed refusals upstream; a
-                 description cannot classify what it cannot see —
-                 surfaced by resolve_for_unlink's Refused verdicts */
+            // NO SILENT DROPS (re-review #3): an unmeasurable target is a
+            // named typed row; the ceremony never loses a delete target.
+            UnlinkResolution::CannotTell { error } => {
+                announcement.cannot_tell_deletes.push((path.clone(), error))
             }
         }
     }
@@ -76,6 +77,9 @@ pub struct WriteDescription {
     pub verified_count: usize,
     pub blocked_writes: Vec<BlockedWrite>,
     pub write_refused: Vec<RefusedWrite>,
+    /// Plan-known boundary facts carried through verbatim.
+    pub protected_by_boundary: Vec<(String, String)>,
+    pub inert_by_boundary: Vec<(String, String)>,
 }
 
 impl WriteDescription {
@@ -95,6 +99,8 @@ impl WriteDescription {
         announcement
             .write_refused
             .extend(self.write_refused.iter().cloned());
+        announcement.protected_by_boundary = self.protected_by_boundary.clone();
+        announcement.inert_by_boundary = self.inert_by_boundary.clone();
     }
 }
 
@@ -115,13 +121,44 @@ pub fn apply_emptied_report(report: &EmptiedReport, announcement: &mut Announcem
 pub fn describe_write_set(
     authority: &crate::LiveTreeAuthority,
     entries: &[ManifestEntry],
+    store_root_real: Option<&std::path::Path>,
+    floor_paths: &[PathBuf],
+    plan_protected_by_boundary: &[(String, String)],
+    plan_inert_by_boundary: &[(String, String)],
 ) -> std::io::Result<WriteDescription> {
     use checkpoint_fs::backend::EntryKind;
     let rooted = authority.rooted();
-    let mut out = WriteDescription::default();
+    let root_real = authority.root_real();
+    // BOUNDARY CONTEXT (re-review #3): plan-known rows are PLAN FACTS,
+    // carried verbatim and rendered as their own skipped lines; runtime
+    // boundary hits below become structural write refusals. A manifest
+    // entry behind a boundary is never classified as a write.
+    let mut out = WriteDescription {
+        protected_by_boundary: plan_protected_by_boundary.to_vec(),
+        inert_by_boundary: plan_inert_by_boundary.to_vec(),
+        ..WriteDescription::default()
+    };
 
     for entry in entries {
         let path = entry.path().to_string();
+        if plan_inert_by_boundary.iter().any(|(p, _)| p == &path)
+            || plan_protected_by_boundary.iter().any(|(p, _)| p == &path)
+        {
+            continue;
+        }
+        let display = root_real.join(path.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if let Some(boundary) =
+            super::resolve::boundary_for(&display, root_real, store_root_real, floor_paths)
+        {
+            out.write_refused.push(RefusedWrite {
+                path: path.clone(),
+                kind: RefusalKind::Boundary {
+                    boundary,
+                    resolved: display,
+                },
+            });
+            continue;
+        }
         match rooted.metadata(&path) {
             // Nothing on disk. A create destroys nothing and is SAID so.
             Ok(None) => {
@@ -141,9 +178,7 @@ pub fn describe_write_set(
             Ok(Some(meta)) if meta.kind == EntryKind::Dir => {
                 out.blocked_writes.push(BlockedWrite {
                     path: path.clone(),
-                    resolved: authority
-                        .root_real()
-                        .join(path.replace('/', std::path::MAIN_SEPARATOR_STR)),
+                    resolved: display,
                 });
             }
             Ok(Some(meta)) => {
@@ -235,17 +270,19 @@ pub fn describe_write_set(
                         });
                         out.write_refused.push(RefusedWrite {
                             path: path.clone(),
-                            kind: RefusalKind::CannotTell(err),
+                            kind: RefusalKind::ContentUnmeasurableButWritable(err),
                         });
                     }
                 }
             }
             Err(e) => {
-                // Metadata refusal through the handle (R-G4-1): typed error
-                // preserved verbatim; other entries keep describing.
+                // STRUCTURAL REFUSAL (re-review #3): handle-walk refusals
+                // mean rooted execution will NOT write here — symlinked
+                // parent, invalid path, forbidden identity, type mismatch.
+                // Never an overwrite, never "treated as CHANGED".
                 out.write_refused.push(RefusedWrite {
                     path: path.clone(),
-                    kind: RefusalKind::CannotTell(e),
+                    kind: RefusalKind::StructuralRefusal(e),
                 });
             }
         }
@@ -299,12 +336,11 @@ pub fn derive_emptied_directories(
         if survives(&dir) {
             continue;
         }
-        // Fail-safe-by-design: absent/unreadable/refused -> not removed.
-        let Some(children) = rooted
-            .read_dir(&dir)
-            .map_err(|e| std::io::Error::other(e.to_string()))?
-        else {
-            continue;
+        // Fail-safe-by-design (re-review #3): absent/unreadable/refused ->
+        // NOT removed, per directory. One bad husk never aborts the report.
+        let children = match rooted.read_dir(&dir) {
+            Ok(Some(c)) => c,
+            Ok(None) | Err(_) => continue,
         };
         let left_behind = children
             .iter()
@@ -464,51 +500,84 @@ impl RestoreIntent {
                 .map(str::to_string)
                 .ok_or_else(|| format!("intent.{name} missing"))
         };
-        let str_vec = |name: &str| -> Vec<String> {
-            obj.get(name)
+        let str_vec = |name: &str| -> Result<Vec<String>, String> {
+            let arr = obj
+                .get(name)
                 .and_then(JsonValue::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect()
+                .ok_or_else(|| format!("intent.{name} missing or not an array"))?;
+            arr.iter()
+                .map(|v| {
+                    v.as_str()
+                        .map(str::to_string)
+                        .ok_or_else(|| format!("intent.{name} holds a non-string member"))
                 })
-                .unwrap_or_default()
+                .collect()
         };
-        let announced = obj.get("announced").and_then(JsonValue::as_object);
-        let announced_of = |name: &str| {
-            announced
-                .and_then(|a| a.get(name))
-                .and_then(JsonValue::as_int)
-                .unwrap_or(0)
-                .max(0) as u64
+        // STRICT EVIDENCE (re-review #3): a syntactically valid record with
+        // missing or damaged safety facts is UNREADABLE — never a valid
+        // intent with invented zeros, empty arrays, or false consent.
+        let announced_obj = obj
+            .get("announced")
+            .and_then(JsonValue::as_object)
+            .ok_or_else(|| "intent.announced missing or not an object".to_string())?;
+        let total_of = |name: &str| -> Result<u64, String> {
+            match announced_obj.get(name) {
+                Some(v) => match v.as_int() {
+                    Some(n) if n >= 0 => Ok(n as u64),
+                    _ => Err(format!(
+                        "intent.announced.{name} is not a non-negative integer"
+                    )),
+                },
+                None => Err(format!("intent.announced.{name} absent")),
+            }
+        };
+        let confirmed_unusual = obj
+            .get("confirmed_unusual")
+            .and_then(JsonValue::as_bool)
+            .ok_or_else(|| "intent.confirmed_unusual missing or not a boolean".to_string())?;
+        // PHASE-CONSISTENT TIMESTAMPS: complete intents carry finished_at;
+        // non-complete intents must not.
+        let finished_at = match phase {
+            RestorePhase::Complete => Some(
+                obj.get("finished_at")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_string)
+                    .ok_or_else(|| "complete intent has no finished_at".to_string())?,
+            ),
+            _ => match obj.get("finished_at") {
+                None | Some(JsonValue::Null) => None,
+                Some(other) => {
+                    return Err(format!("non-complete intent carries finished_at {other:?}"))
+                }
+            },
         };
         Ok(RestoreIntent {
             phase,
             root: str_field("root")?,
             root_id: str_field("root_id")?,
             rescue_ref: str_field("rescue_ref")?,
-            rescue_head: obj
-                .get("rescue_head")
-                .and_then(JsonValue::as_str)
-                .map(str::to_string),
-            announced: AnnouncedTotals {
-                count: announced_of("count"),
-                total_bytes: announced_of("total_bytes"),
-                overwrite_count: announced_of("overwrite_count"),
-                overwrite_bytes: announced_of("overwrite_bytes"),
+            // rescue_head is string-or-null, but must be PRESENT.
+            rescue_head: match obj.get("rescue_head") {
+                Some(JsonValue::Null) => None,
+                Some(v) => {
+                    Some(v.as_str().map(str::to_string).ok_or_else(|| {
+                        "intent.rescue_head is neither string nor null".to_string()
+                    })?)
+                }
+                None => return Err("intent.rescue_head absent".to_string()),
             },
-            confirmed_unusual: obj
-                .get("confirmed_unusual")
-                .and_then(JsonValue::as_bool)
-                .unwrap_or(false),
-            unusual_reasons: str_vec("unusual_reasons"),
-            planned_deletes: str_vec("planned_deletes"),
-            planned_writes: str_vec("planned_writes"),
+            announced: AnnouncedTotals {
+                count: total_of("count")?,
+                total_bytes: total_of("total_bytes")?,
+                overwrite_count: total_of("overwrite_count")?,
+                overwrite_bytes: total_of("overwrite_bytes")?,
+            },
+            confirmed_unusual,
+            unusual_reasons: str_vec("unusual_reasons")?,
+            planned_deletes: str_vec("planned_deletes")?,
+            planned_writes: str_vec("planned_writes")?,
             started_at: str_field("started_at")?,
-            finished_at: obj
-                .get("finished_at")
-                .and_then(JsonValue::as_str)
-                .map(str::to_string),
+            finished_at,
         })
     }
 }
@@ -526,9 +595,17 @@ pub enum RestoreInspection {
 }
 
 impl RestoreInspection {
-    /// A fresh restore may start ONLY when no incomplete restore is present.
+    /// A fresh restore may start ONLY from a clean slate. STRENGTHENED over
+    /// the frozen JS (re-review #3, deliberate divergence): an UNREADABLE
+    /// record blocks too — a corrupt intent may be an interrupted
+    /// destructive restore whose rescue ref is the only recovery evidence,
+    /// and starting fresh could overwrite it. Repair or recover explicitly
+    /// before proceeding.
     pub fn blocks_fresh_restore(&self) -> bool {
-        matches!(self, RestoreInspection::Incomplete(_))
+        matches!(
+            self,
+            RestoreInspection::Incomplete(_) | RestoreInspection::Unreadable { .. }
+        )
     }
 
     pub fn phase(&self) -> Option<RestorePhase> {

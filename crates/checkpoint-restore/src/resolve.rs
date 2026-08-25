@@ -12,6 +12,8 @@
 //! sit inside the root in ordinary layouts, so either alone was a real
 //! escape (JS 5D, 2026-08-09).
 
+use checkpoint_format::JsonValue;
+
 use std::path::{Component, Path, PathBuf};
 
 use checkpoint_fs::backend::HandleIdentity;
@@ -22,7 +24,7 @@ use checkpoint_fs::backend::HandleIdentity;
 pub const PROTECTED_DIR_NAMES: &[&str] = &[".git"];
 
 /// Why an unlink at `rel_path` may not proceed, or how it may.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum UnlinkResolution {
     /// Parent chain already gone — the entry is gone with it. Not an error:
     /// a resumed restore re-walks its own delete list.
@@ -35,6 +37,12 @@ pub enum UnlinkResolution {
     /// The plan never lists directories; reaching here means the tree
     /// changed shape underneath us. Refuse rather than invent recursion.
     Directory { resolved: PathBuf },
+    /// Observation itself failed THROUGH THE HANDLE (unreadable chain,
+    /// raced removal mid-walk): the ceremony must NAME what it could not
+    /// measure — never silently drop the target (re-review #3 correction).
+    CannotTell {
+        error: checkpoint_format::CheckpointError,
+    },
     /// Clear to unlink. Size comes from THIS lstat and nowhere else — the
     /// ceremony's byte totals are measurable only from the real filesystem,
     /// structurally impossible to fake from plan rows.
@@ -82,57 +90,91 @@ pub fn is_inside_dir(dir: &Path, candidate: &Path) -> bool {
 /// relative to its REAL root; `store_root_real`/`floor_paths` must arrive
 /// ALREADY RESOLVED by the same realpath the targets use (a store reached
 /// through a link compares unequal to where the unlink lands).
+///
+/// HANDLE-RELATIVE OBSERVATION (re-review #3 correction): every existence
+/// and type question is asked of the OWNED rooted handle's component walk —
+/// never ambient std::fs on the root's NAME. A renamed/replaced root after
+/// authority acquisition cannot leak a different tree into the measurement,
+/// because the handle holds the witnessed inode, not a path.
 pub fn resolve_for_unlink(
     authority: &crate::LiveTreeAuthority,
     rel_path: &str,
     store_root_real: Option<&Path>,
     floor_paths: &[PathBuf],
-) -> std::io::Result<UnlinkResolution> {
+) -> UnlinkResolution {
+    use checkpoint_fs::backend::EntryKind;
     let root_real = authority.root_real();
-    let full = root_real.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
-    let parent = full
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| root_real.to_path_buf());
+    let rooted = authority.rooted();
+    let norm = rel_path.replace('\\', "/");
+    let full_rel = norm.trim_matches('/');
+    // Display path for refusal rows (the handle itself never needs it).
+    let display = |rel: &str| root_real.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let cannot_tell =
+        |e: checkpoint_format::CheckpointError| UnlinkResolution::CannotTell { error: e };
 
-    // Realpath the PARENT (follow links on purpose); ENOENT means gone.
-    let parent_real = match std::fs::canonicalize(&parent) {
-        Ok(p) => p,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(UnlinkResolution::Gone);
-        }
-        Err(err) => return Err(err),
-    };
-
-    // Final component appended WITHOUT resolution.
-    let resolved = match full.file_name() {
-        Some(name) => parent_real.join(name),
-        None => parent_real,
-    };
-
-    if !crate::is_inside_root(root_real, &resolved) {
-        return Ok(UnlinkResolution::Escaped { resolved });
+    let parts: Vec<&str> = full_rel.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.is_empty() {
+        return cannot_tell(checkpoint_format::error::refusal(
+            "restore/invalid-delete-path",
+            "delete path resolves to the restore root itself",
+            checkpoint_format::JsonObject::from([("path", JsonValue::from(rel_path))]),
+        ));
     }
+
+    // PARENT CHAIN through the handle, component by component: absence at
+    // any depth means Gone; anything that is not a real directory means the
+    // target cannot exist as described (Gone-with-parent); a walk REFUSAL
+    // (symlink descent etc.) is CannotTell carrying the typed error.
+    for i in 1..parts.len() {
+        let prefix = parts[..i].join("/");
+        match rooted.metadata(&prefix) {
+            Ok(Some(meta)) if meta.kind == EntryKind::Dir => {}
+            // R-G4-1: a symlinked ancestor means the target may live
+            // OUTSIDE the root and the handle will not reveal where it
+            // lands. Refusing beats classifying — and beats the LIE of
+            // "gone", which would let an outside file vanish from the
+            // ceremony entirely.
+            Ok(Some(meta)) if meta.kind == EntryKind::Symlink => {
+                return cannot_tell(checkpoint_format::error::refusal(
+                    "fs/type-mismatch",
+                    format!("ancestor component {prefix:?} is a symlink; the owned handle will not reveal where it lands"),
+                    checkpoint_format::JsonObject::from([(
+                        "path",
+                        JsonValue::from(prefix.as_str()),
+                    )]),
+                ));
+            }
+            // A FILE where a directory should be: children cannot exist.
+            Ok(Some(_)) => return UnlinkResolution::Gone,
+            Ok(None) => return UnlinkResolution::Gone,
+            Err(e) => return cannot_tell(e),
+        }
+    }
+
+    // Boundaries are asked BEFORE existence: a gone file behind a
+    // boundary is still a boundary fact (parity with the frozen resolver).
+    let resolved = display(full_rel);
     if let Some(boundary) = boundary_for(&resolved, root_real, store_root_real, floor_paths) {
-        return Ok(UnlinkResolution::Protected { resolved, boundary });
+        return UnlinkResolution::Protected { resolved, boundary };
     }
 
-    // lstat, never stat: a link is a thing, not its target.
-    let meta = match std::fs::symlink_metadata(&resolved) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(UnlinkResolution::Gone);
+    // FINAL component WITHOUT resolution: the handle's metadata lstats the
+    // leaf — a link is a thing, never its target.
+    match rooted.metadata(full_rel) {
+        Ok(None) => UnlinkResolution::Gone,
+        Ok(Some(meta)) => {
+            if meta.kind == EntryKind::Dir {
+                return UnlinkResolution::Directory { resolved };
+            }
+            // Containment is guaranteed by the walk itself.
+            UnlinkResolution::Ok {
+                is_link: meta.kind == EntryKind::Symlink,
+                size: meta.len,
+                resolved,
+            }
         }
-        Err(err) => return Err(err),
-    };
-    if meta.is_dir() {
-        return Ok(UnlinkResolution::Directory { resolved });
+        Err(e) => cannot_tell(e),
     }
-    Ok(UnlinkResolution::Ok {
-        is_link: meta.file_type().is_symlink(),
-        size: meta.len(),
-        resolved,
-    })
 }
 
 /// Identity witness helper for callers that need to prove their store root

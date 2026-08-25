@@ -119,11 +119,22 @@ impl ManifestEntry {
                         "manifest file entry {path:?} has negative size {size_int}"
                     ));
                 }
+                let mode = match o.get("mode") {
+                    Some(m) => match m.as_int() {
+                        // STRICT (re-review #3): a malformed mode claim
+                        // refuses — it never wraps i64 -> u32.
+                        Some(v) if (0..=0o7777).contains(&v) => Some(v as u32),
+                        _ => {
+                            return refuse(format!("manifest file entry {path:?} has invalid mode"))
+                        }
+                    },
+                    None => None,
+                };
                 Ok(ManifestEntry::File {
                     path: path.to_string(),
                     digest: digest.to_string(),
                     size: size_int as u64,
-                    mode: o.get("mode").and_then(JsonValue::as_int).map(|m| m as u32),
+                    mode,
                 })
             }
             "link" => {
@@ -188,10 +199,13 @@ pub enum RefusalKind {
         boundary: String,
         resolved: std::path::PathBuf,
     },
-    /// Could not be measured through the handle. UNKNOWN IS NEVER "SAME":
-    /// per oracle law it will still be written (classified divergent), but
-    /// the ceremony names the failure instead of guessing.
-    CannotTell(checkpoint_format::CheckpointError),
+    /// Content uncertainty ONLY: an unreadable regular FILE's bytes could
+    /// not be hashed. UNKNOWN IS NEVER "SAME" — it classifies divergent
+    /// and WILL be written; the ceremony names the failure.
+    ContentUnmeasurableButWritable(checkpoint_format::CheckpointError),
+    /// Rooted execution must REFUSE: symlinked parent, invalid path,
+    /// forbidden identity, type mismatch. Never written.
+    StructuralRefusal(checkpoint_format::CheckpointError),
 }
 
 #[derive(Debug, Clone)]
@@ -253,9 +267,17 @@ pub struct Announcement {
     pub escaped_deletes: Vec<(String, std::path::PathBuf)>,
     pub boundary_escaped_deletes: Vec<(String, String, std::path::PathBuf)>,
     pub directory_collisions: Vec<String>,
+    /// Targets observation could not measure THROUGH THE HANDLE — named,
+    /// never silently dropped (re-review #3).
+    pub cannot_tell_deletes: Vec<(String, checkpoint_format::CheckpointError)>,
     /// Our own killed-write staging leftovers, NAMED AS OURS: excluded from
     /// never-captured escalation but announced (files-restore.mjs:355).
     pub orphan_staging: Vec<String>,
+    /// PLAN-KNOWN boundary facts (re-review #3): distinct from runtime
+    /// escapes. protected = delete side refused; inert = manifest side
+    /// refused. Both render as their own skipped lines.
+    pub protected_by_boundary: Vec<(String, String)>,
+    pub inert_by_boundary: Vec<(String, String)>,
     // --- WRITE-side refusals ---
     pub blocked_writes: Vec<BlockedWrite>,
     pub write_refused: Vec<RefusedWrite>,
@@ -507,9 +529,13 @@ pub fn render_announcement(announcement: &Announcement, assessment: &Assessment)
                 boundary,
                 resolved.display()
             )),
-            RefusalKind::CannotTell(err) => lines.push(format!(
+            RefusalKind::ContentUnmeasurableButWritable(err) => lines.push(format!(
                 "!! {} could not be measured ({}) and is treated as CHANGED — it will be written",
                 row.path, err.message
+            )),
+            RefusalKind::StructuralRefusal(err) => lines.push(format!(
+                "!! {} will NOT be written — rooted execution refuses here ({}: {})",
+                row.path, err.code, err.message
             )),
         }
     }
@@ -532,6 +558,24 @@ pub fn render_announcement(announcement: &Announcement, assessment: &Assessment)
     }
     for path in &announcement.gone_deletes {
         lines.push(format!("-- {path} is already gone"));
+    }
+    for (path, err) in &announcement.cannot_tell_deletes {
+        lines.push(format!(
+            "!! {path} could not be measured ({}) — this restore will REFUSE rather than guess whether to delete it",
+            err.message
+        ));
+    }
+    // PROTECTED BOUNDARIES, STATED: plan-time facts are different from
+    // runtime discoveries, and both sides are named separately.
+    for (path, boundary) in &announcement.protected_by_boundary {
+        lines.push(format!(
+            "-- skipped: protected boundary — {path} will NOT be deleted ({boundary})"
+        ));
+    }
+    for (path, reason) in &announcement.inert_by_boundary {
+        lines.push(format!(
+            "-- skipped: protected boundary — {path} is in the manifest but will NOT be written ({reason})"
+        ));
     }
 
     // THE LOUDEST LINE AMONG THE WARNINGS: restoring outside the captured

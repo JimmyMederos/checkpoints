@@ -224,13 +224,18 @@ mod resolve_tests {
         std::fs::remove_dir_all(t.0.join("inner")).unwrap();
         std::os::unix::fs::symlink(&outside, t.0.join("inner")).unwrap();
         let auth = authority(&t.0);
-        match resolve_for_unlink(&auth, "inner/secret.txt", None, &[]).unwrap() {
-            UnlinkResolution::Escaped { .. } => {}
-            other => panic!("expected escaped, got {other:?}"),
+        // R-G4-1: a symlinked ANCESTOR is a typed CannotTell — the owned
+        // handle will not reveal where the link lands, so refusing beats
+        // both classifying AND the lie of "gone".
+        match resolve_for_unlink(&auth, "inner/secret.txt", None, &[]) {
+            UnlinkResolution::CannotTell { error } => {
+                assert_eq!(error.code, "fs/type-mismatch");
+            }
+            other => panic!("expected cannot-tell, got {other:?}"),
         }
         // The link AT the target itself is unlinked AS A LINK (ok, is_link).
         std::os::unix::fs::symlink("/definitely/elsewhere", t.0.join("inner2-link")).unwrap();
-        match resolve_for_unlink(&auth, "inner2-link", None, &[]).unwrap() {
+        match resolve_for_unlink(&auth, "inner2-link", None, &[]) {
             UnlinkResolution::Ok { is_link, .. } => assert!(is_link),
             other => panic!("expected ok link, got {other:?}"),
         }
@@ -243,14 +248,14 @@ mod resolve_tests {
         let auth = authority(&t.0);
         std::fs::write(t.0.join("f.txt"), b"hello").unwrap();
         assert!(matches!(
-            resolve_for_unlink(&auth, "missing.txt", None, &[]).unwrap(),
+            resolve_for_unlink(&auth, "missing.txt", None, &[]),
             UnlinkResolution::Gone
         ));
         assert!(matches!(
-            resolve_for_unlink(&auth, "inner", None, &[]).unwrap(),
+            resolve_for_unlink(&auth, "inner", None, &[]),
             UnlinkResolution::Directory { .. }
         ));
-        match resolve_for_unlink(&auth, "f.txt", None, &[]).unwrap() {
+        match resolve_for_unlink(&auth, "f.txt", None, &[]) {
             UnlinkResolution::Ok { size, is_link, .. } => {
                 assert_eq!(size, 5);
                 assert!(!is_link);
@@ -260,7 +265,7 @@ mod resolve_tests {
         // Protected: .git segment anywhere under the root.
         std::fs::create_dir_all(t.0.join(".git/hooks")).unwrap();
         assert!(matches!(
-            resolve_for_unlink(&auth, ".git/hooks/pre-commit", None, &[]).unwrap(),
+            resolve_for_unlink(&auth, ".git/hooks/pre-commit", None, &[]),
             UnlinkResolution::Protected { boundary, .. } if boundary == ".git"
         ));
         // Protected: store root boundary (real-resolved).
@@ -268,8 +273,7 @@ mod resolve_tests {
         std::fs::create_dir_all(&store).unwrap();
         let store_real = std::fs::canonicalize(&store).unwrap();
         assert!(matches!(
-            resolve_for_unlink(&auth, "mystore/x", Some(store_real.as_path()), &[])
-                .unwrap(),
+            resolve_for_unlink(&auth, "mystore/x", Some(store_real.as_path()), &[]),
             UnlinkResolution::Protected { boundary, .. } if boundary == "checkpoint-store"
         ));
     }
@@ -755,6 +759,9 @@ mod describe_tests {
             r#"{"path":"h","kind":"file","size":1,"hash":"0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef"}"#,
             r#"{"path":"l","kind":"link"}"#,
             r#"{"path":"l","kind":"file","hash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#,
+            // STRICT MODE: negative or oversized claims refuse, never wrap.
+            r#"{"path":"m","kind":"file","size":1,"mode":-7,"hash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#,
+            r#"{"path":"m","kind":"file","size":1,"mode":100000,"hash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#,
         ] {
             let v = parse_json(bad).unwrap();
             assert!(ManifestEntry::parse(&v).is_err(), "must refuse: {bad}");
@@ -809,7 +816,7 @@ mod describe_tests {
                 mode: None,
             },
         ];
-        let desc = describe_write_set(&auth, &entries).unwrap();
+        let desc = describe_write_set(&auth, &entries, None, &[], &[], &[]).unwrap();
         assert_eq!(desc.creates, vec!["fresh.txt".to_string()]);
         assert_eq!(desc.verified_count, 1);
         assert_eq!(desc.blocked_writes.len(), 1);
@@ -877,16 +884,16 @@ mod describe_tests {
                     mode: None,
                 },
             ];
-            let desc = describe_write_set(&auth, &entries).unwrap();
+            let desc = describe_write_set(&auth, &entries, None, &[], &[], &[]).unwrap();
             assert_eq!(desc.creates.len(), 0);
             // good.txt verified BESIDE the refused one.
             assert_eq!(desc.verified_count, 1);
             assert_eq!(desc.write_refused.len(), 1);
             match &desc.write_refused[0].kind {
-                RefusalKind::CannotTell(err) => {
+                RefusalKind::StructuralRefusal(err) => {
                     assert_eq!(err.code, "fs/type-mismatch");
                 }
-                other => panic!("expected cannot-tell, got {other:?}"),
+                other => panic!("expected structural refusal, got {other:?}"),
             }
             let _ = std::fs::remove_dir_all(&dir);
             let _ = std::fs::remove_dir_all(&outside);
@@ -1021,6 +1028,202 @@ mod describe_tests {
     }
 
     #[test]
+    fn unmeasurable_delete_target_is_named_never_dropped() {
+        // RE-REVIEW #3: a symlinked ANCESTOR is CannotTell through the
+        // handle — the ceremony must NAME it, never silently drop it.
+        #[cfg(unix)]
+        {
+            let dir = temp("cantell-del");
+            std::fs::create_dir_all(&dir).unwrap();
+            let outside =
+                std::env::temp_dir().join(format!("ckpt-cantell-out-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&outside);
+            std::fs::create_dir_all(&outside).unwrap();
+            std::os::unix::fs::symlink(&outside, dir.join("swap")).unwrap();
+            let auth = authority(&dir);
+            let a = describe_delete_set(
+                &auth,
+                "/work",
+                &["swap/deep.txt".to_string(), "real.txt".to_string()],
+                None,
+                &[],
+            );
+            assert_eq!(a.cannot_tell_deletes.len(), 1);
+            let (path, err) = &a.cannot_tell_deletes[0];
+            assert_eq!(path, "swap/deep.txt");
+            assert_eq!(err.code, "fs/type-mismatch");
+            assert!(a.deletes.is_empty());
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&outside);
+        }
+    }
+
+    #[test]
+    fn write_description_enforces_boundaries_and_plan_known_rows() {
+        use crate::announce::*;
+        let dir = temp("bounds");
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(dir.join(".git/config"), b"x").unwrap();
+        std::fs::write(dir.join("plain.txt"), b"y").unwrap();
+        let auth = authority(&dir);
+        let entries = vec![
+            ManifestEntry::File {
+                path: ".git/config".into(),
+                digest: sha(b"x"),
+                size: 1,
+                mode: None,
+            },
+            ManifestEntry::File {
+                path: "store-file".into(),
+                digest: sha(b"y"),
+                size: 1,
+                mode: None,
+            },
+        ];
+        // Plan-KNOWN inert row is carried through as a plan fact; the .git
+        // entry hits the RUNTIME boundary check as a structural refusal.
+        let desc = describe_write_set(&auth, &entries, None, &[], &[], &[]).unwrap();
+        assert_eq!(desc.write_refused.len(), 1);
+        match &desc.write_refused[0].kind {
+            RefusalKind::Boundary { boundary, .. } => assert_eq!(boundary, ".git"),
+            other => panic!("expected boundary refusal, got {other:?}"),
+        }
+        // The plain file beside it still classifies normally.
+        assert_eq!(
+            desc.relinks.len() + desc.verified_count + desc.overwrites.len() + desc.creates.len(),
+            1
+        );
+
+        // PLAN rows: protected/inert are distinct facts, rendered separately.
+        let protected = vec![("gone-prot.txt".to_string(), ".git".to_string())];
+        let inert = vec![(
+            "inert.txt".to_string(),
+            "boundary now covers it".to_string(),
+        )];
+        let entries2 = vec![
+            ManifestEntry::File {
+                path: "inert.txt".into(),
+                digest: sha(b"z"),
+                size: 1,
+                mode: None,
+            },
+            ManifestEntry::File {
+                path: "plain2.txt".into(),
+                digest: sha(b"w"),
+                size: 1,
+                mode: None,
+            },
+        ];
+        let mut a = Announcement::default();
+        let d2 = describe_write_set(&auth, &entries2, None, &[], &protected, &inert).unwrap();
+        d2.apply_to(&mut a);
+        assert_eq!(a.inert_by_boundary, inert);
+        assert_eq!(a.protected_by_boundary, protected);
+        // Inert entry was NOT classified as a write.
+        assert!(!a.creates.iter().any(|p| p == "inert.txt"));
+        assert!(!a.overwrites.iter().any(|o| o.path == "inert.txt"));
+        // Renderer speaks both facts in their frozen voices.
+        let lines =
+            render_announcement(&a, &assess_delete_set(&a, None, DEFAULT_DELETE_THRESHOLDS));
+        assert!(lines.iter().any(|l| l.contains(
+            "-- skipped: protected boundary — gone-prot.txt will NOT be deleted (.git)"
+        )));
+        assert!(lines.iter().any(|l| l.contains(
+            "-- skipped: protected boundary — inert.txt is in the manifest but will NOT be written"
+        )));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn damaged_intent_evidence_reads_unreadable_not_invented() {
+        // RE-REVIEW #3: missing totals/arrays/booleans or phase-
+        // inconsistent timestamps must NEVER become a valid intent with
+        // invented safety facts.
+        let base = |body: String| -> String { format!("{{\n{}\n}}\n", body) };
+        let record_field = "\"record_type\": \"checkpoint-restore-intent\"";
+        let full_ok = [
+            record_field.to_string(),
+            "\"root\": \"/w\"".into(),
+            "\"root_id\": \"rid\"".into(),
+            "\"rescue_ref\": \"r1\"".into(),
+            "\"rescue_head\": null".into(),
+            "\"phase\": \"deleting\"".into(),
+            "\"announced\": {\"count\":1,\"total_bytes\":2,\"overwrite_count\":0,\"overwrite_bytes\":0}".into(),
+            "\"confirmed_unusual\": true".into(),
+            "\"unusual_reasons\": [\"count-over-threshold\"]".into(),
+            "\"planned_deletes\": [\"a\"]".into(),
+            "\"planned_writes\": []".into(),
+            "\"started_at\": \"t\"".into(),
+        ];
+        let write = |body: &str| {
+            let dir = temp("intent-dmg");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("restore-intent.json"), body.as_bytes()).unwrap();
+            let out = inspect_intent(&dir).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            out
+        };
+
+        // The well-formed baseline reads INCOMPLETE and BLOCKS fresh restores.
+        let ok_body = full_ok.join(",\n");
+        match write(&base(ok_body.clone())) {
+            RestoreInspection::Incomplete(_) => {}
+            other => panic!("baseline should be incomplete, got {other:?}"),
+        }
+
+        // Absent announced totals -> Unreadable.
+        let no_announced: Vec<String> = full_ok
+            .iter()
+            .filter(|l| !l.starts_with("\"announced\""))
+            .cloned()
+            .collect();
+        assert!(matches!(
+            write(&base(no_announced.join(",\n"))),
+            RestoreInspection::Unreadable { .. }
+        ));
+        // Negative total -> Unreadable.
+        let neg = base(format!(
+            "{}, \"announced\": {{\"count\":-1,\"total_bytes\":2,\"overwrite_count\":0,\"overwrite_bytes\":0}}",
+            ok_body.replace(",\"planned_writes\": []", "")
+        ));
+        assert!(matches!(write(&neg), RestoreInspection::Unreadable { .. }));
+        // Non-string array member -> Unreadable.
+        let bad_arr =
+            base(ok_body.replace("\"planned_deletes\": [\"a\"]", "\"planned_deletes\": [3]"));
+        assert!(matches!(
+            write(&bad_arr),
+            RestoreInspection::Unreadable { .. }
+        ));
+        // Missing confirmed_unusual -> Unreadable.
+        let no_confirmed: Vec<String> = full_ok
+            .iter()
+            .filter(|l| !l.starts_with("\"confirmed_unusual\""))
+            .cloned()
+            .collect();
+        assert!(matches!(
+            write(&base(no_confirmed.join(",\n"))),
+            RestoreInspection::Unreadable { .. }
+        ));
+        // Complete WITHOUT finished_at -> Unreadable.
+        let complete_no_finish =
+            base(ok_body.replace("\"phase\": \"deleting\"", "\"phase\": \"complete\""));
+        assert!(matches!(
+            write(&complete_no_finish),
+            RestoreInspection::Unreadable { .. }
+        ));
+        // Non-complete WITH finished_at -> Unreadable.
+        let with_finish = base(format!("{ok_body}, \"finished_at\": \"t2\""));
+        assert!(matches!(
+            write(&with_finish),
+            RestoreInspection::Unreadable { .. }
+        ));
+        // AND: an UNREADABLE record blocks a fresh restore too (strengthened
+        // over frozen JS): starting fresh could overwrite the only recovery
+        // evidence.
+        assert!(RestoreInspection::Unreadable { reason: "x".into() }.blocks_fresh_restore());
+    }
+
+    #[test]
     fn composition_transfers_every_measurement_into_the_announcement() {
         let dir = temp("compose");
         std::fs::create_dir_all(&dir).unwrap();
@@ -1045,7 +1248,7 @@ mod describe_tests {
             size: 15,
             mode: None,
         }];
-        let wd = describe_write_set(&auth, &entries).unwrap();
+        let wd = describe_write_set(&auth, &entries, None, &[], &[], &[]).unwrap();
         wd.apply_to(&mut announcement);
         let report =
             derive_emptied_directories(&auth, &announcement.delete_paths(), &entries).unwrap();
