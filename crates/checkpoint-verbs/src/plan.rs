@@ -84,18 +84,21 @@ pub fn in_selection(selectors: &[String], rel_path: &str) -> bool {
 /// equal to it case-insensitively, or living directly beneath it. At most 5,
 /// sorted.
 pub fn near_misses(entries_paths: &[String], selector: &str) -> Vec<String> {
+    // CASE-FOLD BOTH ARMS and keep MANIFEST order, first 5
+    // (take-verb.mjs:328-337): the Windows answer compares lowercased
+    // entry paths against the lowercased selector for equality AND the
+    // dir-prefix arm alike.
     let folded = selector.to_lowercase();
-    let dir_prefix = format!("{selector}/");
-    let mut hits: Vec<String> = entries_paths
+    let dir_prefix = format!("{folded}/");
+    entries_paths
         .iter()
         .filter(|candidate| {
-            candidate.to_lowercase() == folded || candidate.starts_with(&dir_prefix)
+            let lower = candidate.to_lowercase();
+            lower == folded || lower.starts_with(&dir_prefix)
         })
+        .take(5)
         .cloned()
-        .collect();
-    hits.sort();
-    hits.truncate(5);
-    hits
+        .collect()
 }
 
 /// Every path any checkpoint ever held in the named lane

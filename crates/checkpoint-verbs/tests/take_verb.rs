@@ -383,3 +383,44 @@ fn corrupt_one_blob(w: &TwoLineWorld) {
     }
     panic!("none of {hashes:?} existed under the cas");
 }
+
+#[test]
+fn an_unfinished_restore_blocks_a_take_before_any_rescue() {
+    let w = two_line_world();
+    // Record an INCOMPLETE restore intent in the SHARED control dir.
+    let control = w.store.store_root.join("restore");
+    std::fs::create_dir_all(&control).unwrap();
+    let intent = checkpoint_restore::describe::RestoreIntent {
+        phase: checkpoint_restore::describe::RestorePhase::Rescued,
+        root: w.project_main.display().to_string(),
+        root_id: "whatever".to_string(),
+        rescue_ref: "pre-load-x".to_string(),
+        rescue_head: None,
+        announced: checkpoint_restore::describe::AnnouncedTotals {
+            count: 0,
+            total_bytes: 0,
+            overwrite_count: 0,
+            overwrite_bytes: 0,
+        },
+        confirmed_unusual: false,
+        unusual_reasons: vec![],
+        planned_deletes: vec![],
+        planned_writes: vec![],
+        plan_digest: None,
+        started_at: "t".into(),
+        finished_at: None,
+    };
+    checkpoint_restore::describe::record_intent(&control, &intent).unwrap();
+    let before = rescue_heads_public(&w);
+    let err = take(&w, &["src/c.mjs"], true, false).unwrap_err();
+    assert_eq!(err.code, "restore/incomplete-restore-present");
+    assert_eq!(
+        rescue_heads_public(&w),
+        before,
+        "no rescue may be minted over an unfinished restore"
+    );
+}
+
+fn rescue_heads_public(w: &TwoLineWorld) -> Vec<String> {
+    common::rescue_heads(&w.store, "take")
+}

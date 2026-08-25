@@ -433,9 +433,14 @@ fn lexical_boundary(
             return Some("state-lane-floor".to_string());
         }
     }
-    for component in resolved.components() {
-        if component.as_os_str().to_string_lossy() == ".git" {
-            return Some(".git".to_string());
+    // Scan RELATIVE segments only (JS scans path.relative(root, resolved)):
+    // an ancestor directory literally named .git above the project must
+    // never make every selector refuse.
+    if let Ok(rel) = resolved.strip_prefix(root) {
+        for component in rel.components() {
+            if component.as_os_str().to_string_lossy() == ".git" {
+                return Some(".git".to_string());
+            }
         }
     }
     None
@@ -682,13 +687,13 @@ pub fn take_sentence(
 ) -> String {
     let overwrites = announcement.overwrite_count();
     let overwrite_bytes = announcement.overwrite_bytes();
-    let creates = announcement.creates.len() as u64;
-    let relinks = announcement.relinks.len() as u64;
+    let writes = (announcement.creates.len() + announcement.relinks.len()) as u64;
+    // BYTE-EXACT against take-verb.mjs:382-386 — one clause for both
+    // create and relink counts, exactly as the oracle prints them.
     format!(
         "Taking {taking} file(s) out of \"{reference}\" into {}. \
-         {creates} will be written where nothing is now and {relinks} link(s) rewritten, and \
-         {overwrites} will OVERWRITE {overwrite_bytes} bytes of content that is there today. \
-         NOTHING IS DELETED by a take. \
+         {writes} will be written where nothing is now and {overwrites} will OVERWRITE \
+         {overwrite_bytes} bytes of content that is there today. NOTHING IS DELETED by a take. \
          The tree you have right now is rescued onto its own head BEFORE anything is written.",
         root.display()
     )
