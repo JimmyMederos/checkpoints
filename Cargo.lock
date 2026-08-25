@@ -257,6 +257,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "checkpoint-verbs"
+version = "0.0.0"
+dependencies = [
+ "checkpoint-capture",
+ "checkpoint-cas",
+ "checkpoint-format",
+ "checkpoint-fs",
+ "checkpoint-history",
+ "checkpoint-reconcile",
+ "checkpoint-restore",
+ "checkpoint-store",
+]
+
+[[package]]
 name = "cipher"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

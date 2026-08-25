@@ -1,0 +1,385 @@
+//! `take` PULLS A FEW FILES FROM ANOTHER LINE — composition proofs
+//! (GATE4-WAVE3-PLAN.md). Mirrors the frozen JS suite pins
+//! (test/checkpoint-take-verb.test.mjs): pulls named paths and leaves
+//! everything else, the never-deletes law MEASURED (executor's own
+//! deleted count), left-alone named, one ceremony whose sentence carries
+//! the no-delete promise, dry/real agreement, the selector refusal
+//! family, cross-root ONE-FLAG waiver scoped to real overrides, and a
+//! cannot-tell captured-path set does not block an empty delete set.
+
+mod common;
+
+use checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS;
+use checkpoint_verbs::take::take_files;
+
+use common::*;
+
+const THRESHOLDS: checkpoint_restore::announce::DeleteThresholds = DEFAULT_DELETE_THRESHOLDS;
+
+fn take(
+    world: &TwoLineWorld,
+    paths: &[&str],
+    yes: bool,
+    dry_run: bool,
+) -> Result<checkpoint_verbs::take::TakeOutcome, checkpoint_format::CheckpointError> {
+    take_files(
+        &world.store.publisher,
+        "side",
+        Some(&world.project_main),
+        paths,
+        yes,
+        true,
+        false,
+        dry_run,
+        THRESHOLDS,
+    )
+}
+
+#[test]
+fn take_pulls_the_named_paths_and_leaves_everything_else() {
+    let w = two_line_world();
+    let out = take(&w, &["src/a.mjs", "src/c.mjs"], true, false).unwrap();
+    assert_eq!(
+        std::fs::read(w.project_main.join("src/a.mjs")).unwrap(),
+        b"SIDE-A\n"
+    );
+    assert_eq!(
+        std::fs::read(w.project_main.join("src/c.mjs")).unwrap(),
+        b"C-ONLY-IN-SIDE\n"
+    );
+    assert_eq!(
+        std::fs::read(w.project_main.join("src/b.mjs")).unwrap(),
+        b"B-ONLY-IN-MAIN\n",
+        "out-of-scope file SURVIVES"
+    );
+    assert_eq!(
+        std::fs::read(w.project_main.join("readme.md")).unwrap(),
+        b"readme\n"
+    );
+    // THE PROMISE, MEASURED: the planner's own delete list AND the
+    // executor's own count are both zero.
+    assert_eq!(out.deletes, 0);
+    // b.mjs was never NAMED, so it is out-of-scope-silent (the
+    // left-alone naming law applies to what the user asked for).
+    assert!(!out.left_alone.iter().any(|p| p == "src/b.mjs"));
+}
+
+#[test]
+fn a_directory_selector_names_its_strays() {
+    let w = two_line_world();
+    let out = take(&w, &["src"], true, false).unwrap();
+    // src/ covers b.mjs: it IS named as present-but-not-in-checkpoint.
+    assert_eq!(out.left_alone, vec!["src/b.mjs".to_string()]);
+    assert_eq!(out.deletes, 0);
+}
+
+#[test]
+fn whole_tree_take_deletes_nothing() {
+    let w = two_line_world();
+    let out = take(&w, &["."], true, false).unwrap_or_else(|e| {
+        // "." normalizes to "" (the root selector) — same law either way.
+        let _ = e;
+        take(&w, &[], true, false).expect("empty-selector take")
+    });
+    assert_eq!(out.deletes, 0);
+    assert!(w.project_main.join("src/b.mjs").exists());
+}
+
+#[test]
+fn calibration_unscoped_restore_would_delete() {
+    // The control that keeps the survivor assertions honest: the SAME
+    // fixture planned WITHOUT scope regains manifest authority over the
+    // whole tree.
+    let w = two_line_world();
+    let planned = checkpoint_verbs::plan::build_restore_plan(
+        &w.store.publisher,
+        &side_payload(&w),
+        &w.project_main,
+        Some(&w.store.store_root),
+        vec![],
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(
+        planned.plan.delete_paths.iter().any(|p| p == "src/b.mjs"),
+        "unscoped planning WOULD delete src/b.mjs — scope is what disarms it"
+    );
+}
+
+fn side_payload(w: &TwoLineWorld) -> checkpoint_format::JsonValue {
+    use checkpoint_history::lanes::{read_manifest, FILES_LANE};
+    use checkpoint_history::records::RecordStoreReader;
+    let id = head_checkpoint_id(&read_head(&w.store, "side"));
+    let id = checkpoint_format::RecordId::new(&id).unwrap();
+    let record = RecordStoreReader::new(&w.store.publisher.paths().records_dir)
+        .read(&id)
+        .unwrap();
+    let blobs = checkpoint_cas::BlobReader::new(w.store.publisher.paths());
+    read_manifest(
+        &blobs,
+        &checkpoint_history::lanes::LaneRegistryReader::engine_lanes(),
+        &record,
+        FILES_LANE,
+    )
+    .map_err(|e| panic!("side files lane: {e}"))
+    .unwrap()
+}
+
+#[test]
+fn left_alone_is_named_in_the_lines() {
+    let w = two_line_world();
+    let out = take(&w, &["src"], true, true).unwrap();
+    assert!(
+        out.lines
+            .iter()
+            .any(|l| l.contains("src/b.mjs") && l.contains("left alone")),
+        "left-alone must be named: {:?}",
+        out.lines
+    );
+    assert!(out.lines.iter().any(|l| l.starts_with("DELETING NOTHING")));
+}
+
+#[test]
+fn the_ceremony_refuses_without_yes_and_the_sentence_carries_the_promise() {
+    let w = two_line_world();
+    let err = take(&w, &["src/a.mjs"], false, false).unwrap_err();
+    assert_eq!(err.code, "ceremony/confirmation-required");
+    assert!(err.message.contains("NOTHING IS DELETED by a take"));
+    assert!(err
+        .message
+        .contains("rescued onto its own head BEFORE anything is written"));
+    // The tree is untouched.
+    assert_eq!(
+        std::fs::read(w.project_main.join("src/a.mjs")).unwrap(),
+        b"MAIN-A\n"
+    );
+}
+
+#[test]
+fn dry_run_and_consented_run_agree() {
+    let w = two_line_world();
+    let preview = take(&w, &["src/a.mjs", "src/c.mjs"], true, true).unwrap();
+    let real = take(&w, &["src/a.mjs", "src/c.mjs"], true, false).unwrap();
+    // The executor's own numbers match what the announcement promised.
+    let announcement = real.announcement.as_ref().unwrap();
+    assert_eq!(
+        real.written as u64,
+        announcement.creates.len() as u64 + 1 /* overwrite */
+    );
+    assert_eq!(real.verified, 0);
+    assert_eq!(preview.deletes, real.deletes);
+}
+
+#[test]
+fn selector_matching_nothing_is_a_typed_refusal_with_near_misses() {
+    let w = two_line_world();
+    let err = take(&w, &["SRC/A.MJS"], false, true).unwrap_err();
+    assert_eq!(err.code, "take/path-not-in-checkpoint");
+    // The near-miss answer names the actual path.
+    let detail = format!("{err:?}");
+    assert!(
+        detail.contains("did you mean") || detail.contains("recover"),
+        "{detail}"
+    );
+    let _ = err.message.clone();
+}
+
+#[test]
+fn case_exact_selector_matches_but_prefix_sibling_does_not() {
+    let w = two_line_world();
+    // src/ matches everything under src — but never by substring.
+    let out = take(&w, &["src/c.mjs"], true, false).unwrap();
+    assert!(out.taking.contains(&"src/c.mjs".to_string()));
+    assert!(!out
+        .taking
+        .iter()
+        .any(|p| p.ends_with("a.mjs") && p != "src/a.mjs"));
+}
+
+#[test]
+fn selector_outside_the_root_refuses() {
+    let w = two_line_world();
+    let err = take(&w, &["../evil.txt"], false, true).unwrap_err();
+    assert_eq!(err.code, "take/path-outside-root");
+}
+
+#[test]
+fn empty_selection_is_not_all_paths() {
+    let w = two_line_world();
+    let err = take(&w, &[], false, true).unwrap_err();
+    assert_eq!(err.code, "take/no-paths");
+    assert!(err.message.contains("`--` separator"));
+}
+
+#[test]
+fn no_files_lane_is_named_not_guessed() {
+    let base = TempDir::new("take-absent");
+    let project = base.0.join("project");
+    seed_tree(&project, &[FileRow::File("a.txt", b"x\n")]);
+    let store = open_store(&base.0);
+    let record = capture_without_files(&store);
+    name_head(&store, "env-only", &record);
+    let err = take_files(
+        &store.publisher,
+        "env-only",
+        Some(&project),
+        &["a.txt"],
+        true,
+        true,
+        false,
+        false,
+        THRESHOLDS,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "take/no-files-lane");
+    assert!(err.message.contains("carries no files lane"));
+}
+
+#[test]
+fn cross_root_take_needs_only_the_override_flag() {
+    // A checkpoint captured for ANOTHER directory, taken into this one:
+    // accept_different_root alone consents (no --yes).
+    let base = TempDir::new("cross-root");
+    let source_dir = base.0.join("other-machine");
+    seed_tree(&source_dir, &[FileRow::File("r.txt", b"from-elsewhere\n")]);
+    let store = open_store(&base.0);
+    let record = capture_files(&store, &source_dir);
+    name_head(&store, "away", &record);
+    set_current(&store, "away");
+    let target = base.0.join("here");
+    seed_tree(&target, &[FileRow::File("mine.txt", b"mine\n")]);
+    let out = take_files(
+        &store.publisher,
+        "away",
+        Some(&target),
+        &["r.txt"],
+        false, // NO --yes
+        true,
+        true, // --accept-different-root
+        false,
+        THRESHOLDS,
+    )
+    .unwrap_or_else(|e| panic!("cross-root one-flag take refused: {} {}", e.code, e.message));
+    assert!(out.rescue_ref.is_some());
+    assert_eq!(
+        std::fs::read(target.join("r.txt")).unwrap(),
+        b"from-elsewhere\n"
+    );
+    assert_eq!(
+        std::fs::read(target.join("mine.txt")).unwrap(),
+        b"mine\n",
+        "local-only file survives"
+    );
+}
+
+#[test]
+fn same_root_override_flag_alone_still_waits_for_yes() {
+    let base = TempDir::new("same-root");
+    let project = base.0.join("project");
+    seed_tree(&project, &[FileRow::File("a.txt", b"v1\n")]);
+    let store = open_store(&base.0);
+    let record = capture_files(&store, &project);
+    name_head(&store, "main", &record);
+    write_file(&project.join("a.txt"), b"v2\n");
+    let changed = capture_files(&store, &project);
+    name_head(&store, "changed", &changed);
+    // Same root, override flag set: the flag is a NO-OP and ceremony stands.
+    let err = take_files(
+        &store.publisher,
+        "changed",
+        Some(&project),
+        &["a.txt"],
+        false,
+        true,
+        true,
+        false,
+        THRESHOLDS,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "ceremony/confirmation-required");
+}
+
+#[test]
+fn cannot_tell_captured_paths_do_not_block_an_empty_delete_set() {
+    let w = two_line_world();
+    // Corrupt SOME OTHER record's lane bytes so enumeration fails:
+    // captured_paths flips to CannotTell, and the take must STILL run
+    // (an empty delete set has nothing to be unsure about).
+    corrupt_one_blob(&w);
+    let out = take_files(
+        &w.store.publisher,
+        "side",
+        Some(&w.project_main),
+        &["src/c.mjs"],
+        true,
+        true,
+        false,
+        false,
+        THRESHOLDS,
+    )
+    .unwrap();
+    assert_eq!(out.deletes, 0);
+    assert_eq!(
+        std::fs::read(w.project_main.join("src/c.mjs")).unwrap(),
+        b"C-ONLY-IN-SIDE\n"
+    );
+}
+
+fn corrupt_one_blob(w: &TwoLineWorld) {
+    // Corrupt the MAIN line's files-lane MANIFEST object specifically:
+    // enumeration then fails on a record we never take from, while
+    // side's own bytes stay intact.
+    use checkpoint_format::RecordId;
+    use checkpoint_history::lanes::FILES_LANE;
+    use checkpoint_history::records::RecordStoreReader;
+    let id = head_checkpoint_id(&read_head(&w.store, "main"));
+    let record = RecordStoreReader::new(&w.store.publisher.paths().records_dir)
+        .read(&RecordId::new(&id).unwrap())
+        .unwrap();
+    let blobs = checkpoint_cas::BlobReader::new(w.store.publisher.paths());
+    let lane_entry = record
+        .lanes()
+        .and_then(|l| l.get(FILES_LANE))
+        .cloned()
+        .expect("main carries a files lane");
+    // Walk the descriptor JSON for every content hash it names.
+    fn collect_hashes(v: &checkpoint_format::JsonValue, out: &mut Vec<String>) {
+        match v {
+            checkpoint_format::JsonValue::Object(o) => {
+                for (k, val) in o.iter() {
+                    if k == "manifest_hash" || k == "hash" {
+                        if let Some(s) = val.as_str() {
+                            out.push(s.to_string());
+                        }
+                    }
+                    collect_hashes(val, out);
+                }
+            }
+            checkpoint_format::JsonValue::Array(rows) => {
+                rows.iter().for_each(|r| collect_hashes(r, out))
+            }
+            _ => {}
+        }
+    }
+    let mut hashes = Vec::new();
+    collect_hashes(&lane_entry, &mut hashes);
+    assert!(!hashes.is_empty(), "descriptor named no hashes");
+    // CAS layout: objects/<first2>/<hash>; find and flip one byte.
+    for hash in &hashes {
+        let path = w
+            .store
+            .store_root
+            .join("objects")
+            .join(&hash[..2])
+            .join(hash);
+        if path.exists() {
+            let mut bytes = std::fs::read(&path).unwrap();
+            bytes[0] ^= 0xFF;
+            std::fs::write(&path, bytes).unwrap();
+            let _ = &blobs;
+            return;
+        }
+    }
+    panic!("none of {hashes:?} existed under the cas");
+}

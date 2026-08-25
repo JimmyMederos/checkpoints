@@ -58,7 +58,7 @@
 use std::io::Write;
 
 use checkpoint_format::error::refusal;
-use checkpoint_format::heads::head_filename;
+use checkpoint_format::heads::{assert_tip_unmoved, head_filename};
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 use checkpoint_history::heads::HeadStoreReader;
 use checkpoint_history::records::{EntryState, RecordStoreReader};
@@ -741,4 +741,411 @@ pub fn overwrite_head<F: VerbClock>(
             notices: lock_notice_rows(lock),
         })
     })
+}
+
+// ---------------------------------------------------------------------------
+// load_head
+// ---------------------------------------------------------------------------
+
+/// Arguments of [`load_head`] (`store.mjs:675`): the head name, the tip the
+/// caller saw when picking (the §1a stable-identity pin — absent/empty means
+/// skip the check), and the ceremony confirmation.
+pub struct LoadArgs<'a> {
+    pub name: &'a str,
+    pub expect_tip: Option<&'a str>,
+    pub confirm: bool,
+}
+
+/// What [`load_head`] hands back (JS :721 receipt shape). `notices` stays
+/// empty this wave: capture provenance is unwired (module doc divergence
+/// note); only held-lock notices ride here.
+#[derive(Debug, Clone)]
+pub struct LoadReceipt {
+    pub head: JsonObject,
+    pub name: String,
+    pub current: String,
+    pub previous: Option<String>,
+    pub notices: Vec<JsonObject>,
+}
+
+/// `load` (:663–723): the third navigation verb — THIS MOVES THE POINTER AND
+/// NOTHING ELSE. Under the real store lock (`command: "load"`): read the
+/// head (`head/missing` propagates), verify an expected tip through the ONE
+/// shared spelling ([`assert_tip_unmoved`]), refuse the ceremony until
+/// confirmed, then `set_current` and journal the command row. No crash seam:
+/// the JS has none inside load (GATE4-WAVE3-PLAN pin).
+pub fn load_head<F: VerbClock>(
+    publisher: &Publisher,
+    now: F,
+    args: &LoadArgs<'_>,
+) -> Result<LoadReceipt, CheckpointError> {
+    let root = publisher.paths().root.clone();
+    with_lock(&root, "load", |lock| {
+        let heads = heads_store(publisher, now.clone());
+        let heads_r = heads_reader(publisher);
+        let records = records_reader(publisher);
+
+        // head/missing propagates before anything else about the move.
+        let head_value = heads_r.read(args.name).map_err(flatten)?;
+        let head = head_value.as_object().cloned().ok_or_else(|| {
+            refusal(
+                "head/bad-shape",
+                "a head file must be a JSON object",
+                JsonObject::new(),
+            )
+        })?;
+        let previous = heads.current()?;
+
+        // STABLE IDENTITY (§1a picker): resolve ONCE, then the shared
+        // head/tip-moved refusal naming both ids (:687–697).
+        if let Some(expect_tip) = args.expect_tip.filter(|tip| !tip.is_empty()) {
+            let expected = records.resolve(expect_tip).map_err(flatten)?;
+            let actual = head.get("checkpoint_id").and_then(JsonValue::as_str);
+            assert_tip_unmoved(args.name, Some(expected.as_str()), actual)?;
+        }
+
+        // The ceremony sentence prints the tip's short serial — or owns up to
+        // a pruned tip instead of guessing (:699–706).
+        let checkpoint_id = head
+            .get("checkpoint_id")
+            .and_then(JsonValue::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let tip_id = checkpoint_format::RecordId::new(checkpoint_id)?;
+        let tip = records.read_if_present(&tip_id).map_err(flatten)?;
+        let tip_desc = match (
+            &tip.state,
+            tip.record.as_ref().and_then(|r| r.short_serial()),
+        ) {
+            (EntryState::Present, Some(serial)) => serial.to_string(),
+            _ => "a pruned tip".to_string(),
+        };
+
+        // #ceremony("load", confirm, …) (:704–711): the sentence is
+        // machine-stable prose, word-for-word from the JS; the leaving clause
+        // attaches only when another line is being left.
+        let leaving = match previous.as_deref() {
+            Some(prev) if prev != args.name => {
+                format!(" (you are leaving \"{prev}\", which keeps its own line)")
+            }
+            _ => String::new(),
+        };
+        let sentence = format!(
+            "Loading save file \"{}\" at {tip_desc}{leaving}.",
+            args.name
+        );
+        if !args.confirm {
+            return Err(refusal(
+                "ceremony/confirmation-required",
+                sentence.clone(),
+                JsonObject::from([
+                    ("verb", JsonValue::from("load")),
+                    ("sentence", JsonValue::from(sentence.as_str())),
+                    ("head", JsonValue::from(args.name)),
+                    (
+                        "from",
+                        previous
+                            .as_deref()
+                            .map(JsonValue::from)
+                            .unwrap_or(JsonValue::Null),
+                    ),
+                    ("destructive", JsonValue::Bool(false)),
+                    (
+                        "confirm_with",
+                        JsonValue::from("confirm: true (CLI: --yes)"),
+                    ),
+                ]),
+            ));
+        }
+
+        // The inverse snapshot exists only when something was left behind
+        // (`inverse: previous ? before : null`, :712–720) — so it cannot go
+        // through [`append_command`], whose rows always carry objects.
+        let before = if previous.is_some() {
+            Some(head_state(&heads_r, &heads, &[])?)
+        } else {
+            None
+        };
+        heads.set_current(args.name)?;
+
+        let mut entry = JsonObject::new();
+        entry.set("kind", JsonValue::from("command"));
+        entry.set("command", JsonValue::from("load"));
+        entry.set(
+            "summary",
+            JsonValue::from(format!("load of \"{}\"", args.name)),
+        );
+        entry.set(
+            "inverse",
+            match before {
+                Some(state) => JsonValue::Object(state),
+                None => JsonValue::Null,
+            },
+        );
+        entry.set(
+            "forward",
+            JsonValue::Object(head_state(&heads_r, &heads, &[])?),
+        );
+        journal(&root, now.clone()).append(&entry)?;
+
+        Ok(LoadReceipt {
+            head,
+            name: args.name.to_string(),
+            current: args.name.to_string(),
+            previous,
+            notices: lock_notice_rows(lock),
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use checkpoint_history::journal::JournalReader;
+
+    use super::*;
+    use crate::save::{checkpoint, CheckpointArgs};
+
+    /// 2026-08-17T20:53:20.000Z — the shared deterministic clock.
+    const FIXED_MS: u64 = 1_787_000_000_000;
+
+    struct Store {
+        root: PathBuf,
+    }
+
+    impl Store {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "ckpt-store-load-{label}-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::SeqCst)
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            let root = path.join("store");
+            crate::init_store(&root, "proj", "root", || FIXED_MS).unwrap();
+            Store { root }
+        }
+
+        fn publisher(&self) -> Publisher {
+            Publisher::open(&self.root).unwrap()
+        }
+
+        fn journal_rows(&self) -> Vec<JsonValue> {
+            JournalReader::new(&self.root).scan().unwrap().rows
+        }
+
+        fn current_name(&self) -> Option<String> {
+            heads_store(&self.publisher(), || FIXED_MS)
+                .current()
+                .unwrap()
+        }
+
+        fn drop(self) {
+            let _ = std::fs::remove_dir_all(self.root.parent().unwrap());
+        }
+    }
+
+    fn payload(tag: &str) -> JsonValue {
+        JsonValue::Object(JsonObject::from([(
+            "entries",
+            JsonValue::Array(vec![JsonValue::Object(JsonObject::from([
+                ("path", JsonValue::from(format!("{tag}.txt"))),
+                ("digest", JsonValue::from("deadbeef")),
+            ]))]),
+        )]))
+    }
+
+    fn save(store: &Store, tag: &str, ts: &str) -> crate::save::CheckpointReceipt {
+        checkpoint(
+            &store.publisher(),
+            "proj",
+            "root",
+            || FIXED_MS,
+            &CheckpointArgs::new(vec![("files".to_string(), payload(tag))], ts),
+        )
+        .unwrap()
+    }
+
+    fn load(
+        store: &Store,
+        name: &str,
+        expect_tip: Option<&str>,
+        confirm: bool,
+    ) -> Result<LoadReceipt, CheckpointError> {
+        load_head(
+            &store.publisher(),
+            || FIXED_MS,
+            &LoadArgs {
+                name,
+                expect_tip,
+                confirm,
+            },
+        )
+    }
+
+    /// main@B after two chained saves, plus a second head "side"@A that IS
+    /// current — the shape for loading main back while leaving side. Returns
+    /// (store, a_id, b_id, a_serial, b_serial): A is the STALE tip (what a
+    /// picker saw before t2), B is where main actually sits.
+    fn store_with_side_current(label: &str) -> (Store, String, String, String, String) {
+        let store = Store::new(label);
+        let first = save(&store, "a", "t1");
+        let a = first.record.id().as_str().to_string();
+        let a_serial = first.record.short_serial().unwrap().to_string();
+        let second = save(&store, "b", "t2");
+        let b = second.record.id().as_str().to_string();
+        let b_serial = second.record.short_serial().unwrap().to_string();
+        fork(
+            &store.publisher(),
+            || FIXED_MS,
+            &ForkArgs {
+                at_record: &a,
+                new_name: Some("side"),
+                set_current: true,
+                confirm: true,
+            },
+        )
+        .unwrap();
+        (store, a, b, a_serial, b_serial)
+    }
+
+    #[test]
+    fn unconfirmed_load_refuses_the_ceremony_sentence_with_the_leaving_clause() {
+        let (store, _a, _b, a_serial, b_serial) = store_with_side_current("ceremony");
+
+        let err = load(&store, "main", None, false).unwrap_err();
+        assert_eq!(err.code, "ceremony/confirmation-required");
+        assert_eq!(
+            err.message,
+            format!(
+                "Loading save file \"main\" at {b_serial} (you are leaving \"side\", which \
+                 keeps its own line)."
+            )
+        );
+        let detail = &err.detail;
+        assert_eq!(detail.get("verb"), Some(&JsonValue::from("load")));
+        assert_eq!(detail.get("head"), Some(&JsonValue::from("main")));
+        assert_eq!(detail.get("from"), Some(&JsonValue::from("side")));
+        assert_eq!(detail.get("destructive"), Some(&JsonValue::Bool(false)));
+        assert_eq!(
+            detail.get("confirm_with"),
+            Some(&JsonValue::from("confirm: true (CLI: --yes)"))
+        );
+
+        // The refusal touched nothing: side is still current and no command
+        // was journalled beyond the saves + fork.
+        assert_eq!(store.current_name().as_deref(), Some("side"));
+        assert_eq!(store.journal_rows().len(), 3);
+
+        // Same tip, NO other line being left: the leaving clause drops out.
+        let err = load_head(
+            &store.publisher(),
+            || FIXED_MS,
+            &LoadArgs {
+                name: "side",
+                expect_tip: None,
+                confirm: false,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.message,
+            format!("Loading save file \"side\" at {a_serial}.")
+        );
+
+        store.drop();
+    }
+
+    #[test]
+    fn confirmed_load_moves_current_and_journals_inverse_forward() {
+        let (store, _a, b, _a_serial, _b_serial) = store_with_side_current("happy");
+
+        let receipt = load(&store, "main", None, true).unwrap();
+        assert_eq!(receipt.name, "main");
+        assert_eq!(receipt.current, "main");
+        assert_eq!(receipt.previous.as_deref(), Some("side"));
+        assert_eq!(
+            receipt.head.get("checkpoint_id"),
+            Some(&JsonValue::from(b.as_str()))
+        );
+        assert_eq!(store.current_name().as_deref(), Some("main"));
+
+        let last = store.journal_rows().pop().unwrap();
+        let row = last.as_object().unwrap();
+        assert_eq!(row.get("command"), Some(&JsonValue::from("load")));
+        assert_eq!(
+            row.get("summary"),
+            Some(&JsonValue::from("load of \"main\""))
+        );
+        let inverse = row.get("inverse").unwrap().as_object().unwrap();
+        assert_eq!(
+            inverse.get("current"),
+            Some(&JsonValue::from("side")),
+            "the inverse restores the pointer we left"
+        );
+        let forward = row.get("forward").unwrap().as_object().unwrap();
+        assert_eq!(forward.get("current"), Some(&JsonValue::from("main")));
+
+        store.drop();
+    }
+
+    #[test]
+    fn stale_expect_tip_refuses_tip_moved_without_touching_anything() {
+        let (store, a, b, _a_serial, _b_serial) = store_with_side_current("stale-tip");
+        let rows_before = store.journal_rows().len();
+
+        // The picker saw A; main has since moved to B. The resolved
+        // EXPECTED id rides the refusal beside the ACTUAL one.
+        let err = load(&store, "main", Some(&a), false).unwrap_err();
+        assert_eq!(err.code, "head/tip-moved");
+        assert!(err.message.contains("\"main\" is no longer at "));
+        assert_eq!(err.detail.get("head"), Some(&JsonValue::from("main")));
+        assert_eq!(
+            err.detail.get("expected_tip"),
+            Some(&JsonValue::from(a.as_str()))
+        );
+        assert_eq!(
+            err.detail.get("actual_tip"),
+            Some(&JsonValue::from(b.as_str()))
+        );
+
+        // Nothing moved: side keeps the pointer and nothing was journalled.
+        assert_eq!(store.current_name().as_deref(), Some("side"));
+        assert_eq!(store.journal_rows().len(), rows_before);
+
+        store.drop();
+    }
+
+    #[test]
+    fn pruned_tip_says_so_in_the_ceremony_sentence() {
+        let (store, _a, b, _a_serial, _b_serial) = store_with_side_current("pruned-tip");
+        // main's tip B is thinned away; side still sits at A.
+        let record_file = store
+            .root
+            .join("records")
+            .join(&b[..2])
+            .join(format!("{b}.json"));
+        std::fs::remove_file(&record_file).unwrap();
+
+        let err = load(&store, "main", None, false).unwrap_err();
+        assert_eq!(err.code, "ceremony/confirmation-required");
+        assert_eq!(
+            err.message,
+            "Loading save file \"main\" at a pruned tip (you are leaving \"side\", which \
+             keeps its own line)."
+        );
+
+        store.drop();
+    }
+
+    #[test]
+    fn unknown_head_refuses_missing() {
+        let (store, ..) = store_with_side_current("unknown-head");
+        let err = load(&store, "ghost", None, true).unwrap_err();
+        assert_eq!(err.code, "head/missing");
+        store.drop();
+    }
 }

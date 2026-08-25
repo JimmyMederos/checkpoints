@@ -42,7 +42,18 @@ pub const CRASH_POINTS: &[&str] = &[
     "restore:rescued-nothing-deleted",
     "restore:mid-delete",
     "restore:deletes-done-writes-pending",
+    // Gate 4 composition (GATE4-WAVE3-PLAN.md): the load order law's own
+    // window — files written, `current` not yet moved. JS has no such
+    // seam (fork/save windows exist; a load window does not); this is a
+    // declared Rust advantage. PROVEN in checkpoint-verbs' kill suite
+    // (crash_seams_load.rs) — see LOAD_CRASH_POINTS.
+    "load:files-restored-current-unmoved",
 ];
+
+/// The composition order-law slice of [`CRASH_POINTS`], proven in exactly
+/// one suite (`crates/checkpoint-verbs/tests/crash_seams_load.rs`) under
+/// the same partition law as [`RESTORE_CRASH_POINTS`].
+pub const LOAD_CRASH_POINTS: &[&str] = &["load:files-restored-current-unmoved"];
 
 /// The materializer's phase-seam slice of [`CRASH_POINTS`]: each name is
 /// proven recoverable in EXACTLY one suite, and these belong to

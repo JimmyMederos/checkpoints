@@ -19,6 +19,7 @@ members = [
     "crates/checkpoint-capture",
     "crates/checkpoint-restore",
     "crates/checkpoint-diff",
+    "crates/checkpoint-verbs",
     "checkpoint-conformance",
 ]
 

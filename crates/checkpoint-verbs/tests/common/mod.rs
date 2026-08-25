@@ -1,0 +1,278 @@
+//! Shared disposable fixtures for the composition-verb suites: a real
+//! store (disposable temp dir) plus real project roots captured through
+//! the Gate-3 publication path. Mirrors the fixtures the other lanes'
+//! suites build (checkpoint-store verbs_ops, checkpoint-diff tree_form).
+
+#![allow(dead_code)]
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use checkpoint_capture::payload::CaptureRequest;
+use checkpoint_format::JsonValue;
+use checkpoint_store::save::{save_journey, FilesJourneySpec, SaveJourney};
+use checkpoint_store::{init_store, Publisher};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+pub fn unique_temp(label: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "ckpt-verbtest-{label}-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_dir_all(&path);
+    std::fs::create_dir_all(&path).unwrap();
+    path
+}
+
+pub struct TempDir(pub PathBuf);
+
+impl TempDir {
+    pub fn new(label: &str) -> Self {
+        TempDir(unique_temp(label))
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+pub fn clock() -> String {
+    "2026-08-25T12:00:00.000Z".to_string()
+}
+
+pub fn epoch_ms() -> u64 {
+    1_767_225_600_000
+}
+
+pub struct StoreFixture {
+    pub store_root: PathBuf,
+    pub publisher: Publisher,
+}
+
+/// A disposable store at `<base>/store`.
+pub fn open_store(base: &Path) -> StoreFixture {
+    let store_root = base.join("store");
+    init_store(&store_root, "verbs-project", "verbs-root", epoch_ms).unwrap();
+    let publisher = Publisher::open(&store_root).unwrap();
+    StoreFixture {
+        store_root,
+        publisher,
+    }
+}
+
+/// Capture `root_path` as a files lane into a record; returns the record id.
+/// Moves NO head (Gate-3 scope law).
+pub fn capture_files(fixture: &StoreFixture, root_path: &Path) -> String {
+    let mut journey = SaveJourney {
+        publisher: &fixture.publisher,
+        project_id: "verbs-project",
+        root_id: "verbs-root",
+        producer_app: "checkpoint",
+        producer_version: "0.0.0",
+        now: &clock,
+        files: Some(FilesJourneySpec {
+            root_path: root_path.to_path_buf(),
+            request: CaptureRequest {
+                store_root: Some(fixture.store_root.clone()),
+                ..Default::default()
+            },
+        }),
+        env: None,
+        state: None,
+        parent: None,
+    };
+    let receipt = save_journey(&mut journey).unwrap();
+    receipt.save.record.id().as_str().to_string()
+}
+
+/// Capture with NO files lane (env-only shape is enough for the absent /
+/// no-files-lane laws).
+pub fn capture_without_files(fixture: &StoreFixture) -> String {
+    let mut journey = SaveJourney {
+        publisher: &fixture.publisher,
+        project_id: "verbs-project",
+        root_id: "verbs-root",
+        producer_app: "checkpoint",
+        producer_version: "0.0.0",
+        now: &clock,
+        files: None,
+        env: None,
+        state: None,
+        parent: None,
+    };
+    let receipt = save_journey(&mut journey).unwrap();
+    receipt.save.record.id().as_str().to_string()
+}
+
+/// Name a head at `record_id` (the JS `createHead` door the verbs use).
+pub fn name_head(fixture: &StoreFixture, name: &str, record_id: &str) {
+    use checkpoint_store::heads::{CreateOptions, HeadStore};
+    let heads = HeadStore::new(&fixture.publisher).with_now_epoch_ms(epoch_ms);
+    if !heads.exists(name).unwrap() {
+        heads
+            .create(
+                name,
+                record_id,
+                &CreateOptions {
+                    promoted: false,
+                    forked_from: None,
+                },
+            )
+            .unwrap();
+    } else {
+        heads
+            .move_head(name, record_id, &Default::default())
+            .unwrap();
+    }
+}
+
+pub fn set_current(fixture: &StoreFixture, name: &str) {
+    use checkpoint_store::heads::HeadStore;
+    let heads = HeadStore::new(&fixture.publisher).with_now_epoch_ms(epoch_ms);
+    heads.set_current(name).unwrap();
+}
+
+pub fn current_name_of(paths: &checkpoint_format::layout::StorePaths) -> Option<String> {
+    use checkpoint_history::heads::{CurrentHead, HeadStoreReader};
+    let reader = HeadStoreReader::new(&paths.heads_dir, &paths.current_file);
+    match reader.current().unwrap() {
+        CurrentHead::Name(v) => v.as_str().map(str::to_string),
+        _ => None,
+    }
+}
+
+pub fn current_name(fixture: &StoreFixture) -> Option<String> {
+    use checkpoint_history::heads::HeadStoreReader;
+    let reader = HeadStoreReader::new(
+        &fixture.publisher.paths().heads_dir,
+        &fixture.publisher.paths().current_file,
+    );
+    match reader.current().unwrap() {
+        checkpoint_history::heads::CurrentHead::Name(v) => v.as_str().map(str::to_string),
+        _ => None,
+    }
+}
+
+/// The named head's full JSON (checkpoint_id lives here).
+pub fn read_head(fixture: &StoreFixture, name: &str) -> JsonValue {
+    use checkpoint_history::heads::HeadStoreReader;
+    let reader = HeadStoreReader::new(
+        &fixture.publisher.paths().heads_dir,
+        &fixture.publisher.paths().current_file,
+    );
+    reader.read(name).unwrap()
+}
+
+pub fn head_checkpoint_id(head: &JsonValue) -> String {
+    match head.as_object().and_then(|o| o.get("checkpoint_id")) {
+        Some(JsonValue::Str(s)) => s.clone(),
+        _ => panic!("head carries no checkpoint_id"),
+    }
+}
+
+/// List rescue heads (basis prefix) currently in the store.
+pub fn rescue_heads(fixture: &StoreFixture, basis: &str) -> Vec<String> {
+    use checkpoint_history::heads::HeadStoreReader;
+    let reader = HeadStoreReader::new(
+        &fixture.publisher.paths().heads_dir,
+        &fixture.publisher.paths().current_file,
+    );
+    reader
+        .list()
+        .unwrap()
+        .into_iter()
+        .filter_map(|h| match h.as_object().and_then(|o| o.get("name")) {
+            Some(JsonValue::Str(n)) if n.starts_with(&format!("pre-{basis}-")) => Some(n.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+pub fn write_file(path: &Path, bytes: &[u8]) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(path, bytes).unwrap();
+}
+
+pub type TestResult = Result<(), String>;
+
+/// Standard two-snapshot world used by take tests:
+/// - head "main" captured from `project_a`: src/a.mjs = MAIN, src/b.mjs exists only here.
+/// - head "side" captured from `project_b`: src/a.mjs = SIDE, src/c.mjs only there.
+pub struct TwoLineWorld {
+    pub base: TempDir,
+    pub store: StoreFixture,
+    pub project_main: PathBuf,
+    pub project_side: PathBuf,
+}
+
+pub enum FileRow {
+    /// (relpath, bytes)
+    File(&'static str, &'static [u8]),
+}
+
+pub fn seed_tree(root: &Path, rows: &[FileRow]) {
+    for row in rows {
+        match row {
+            FileRow::File(rel, bytes) => write_file(&root.join(rel), bytes),
+        }
+    }
+}
+
+/// The JS fixture shape: BOTH lines are captured from the SAME working
+/// directory (same root identity), because two lines of one project share
+/// one root. Line "side" is what the directory looked like when a.mjs had
+/// its other content, c.mjs existed, and b.mjs did not.
+pub fn two_line_world() -> TwoLineWorld {
+    let base = TempDir::new("two-line");
+    let main_root = base.0.join("project-main");
+    seed_tree(
+        &main_root,
+        &[
+            FileRow::File("src/a.mjs", b"MAIN-A\n"),
+            FileRow::File("src/b.mjs", b"B-ONLY-IN-MAIN\n"),
+            FileRow::File("readme.md", b"readme\n"),
+        ],
+    );
+    let store = open_store(&base.0);
+    let main_record = capture_files(&store, &main_root);
+    // Evolve the SAME directory into the "side" state and capture again.
+    std::fs::remove_file(main_root.join("src/b.mjs")).unwrap();
+    seed_tree(
+        &main_root,
+        &[
+            FileRow::File("src/a.mjs", b"SIDE-A\n"),
+            FileRow::File("src/c.mjs", b"C-ONLY-IN-SIDE\n"),
+        ],
+    );
+    let side_record = capture_files(&store, &main_root);
+    name_head(&store, "main", &main_record);
+    name_head(&store, "side", &side_record);
+    set_current(&store, "main");
+    // Put the working tree back on the MAIN state so take assertions read
+    // honestly (a=MAIN, b present, c absent).
+    std::fs::remove_file(main_root.join("src/c.mjs")).unwrap();
+    seed_tree(
+        &main_root,
+        &[
+            FileRow::File("src/a.mjs", b"MAIN-A\n"),
+            FileRow::File("src/b.mjs", b"B-ONLY-IN-MAIN\n"),
+        ],
+    );
+    let project_side = base.0.join("unused-side-root");
+    TwoLineWorld {
+        base,
+        store,
+        project_main: main_root,
+        project_side,
+    }
+}
+
+pub fn ok(result: Result<(), checkpoint_format::CheckpointError>) -> TestResult {
+    result.map_err(|e| format!("refused {}: {}", e.code, e.message))
+}

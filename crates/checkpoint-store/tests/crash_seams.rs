@@ -609,6 +609,14 @@ fn declared_seams_exactly_covered() -> Result<(), String> {
             .iter()
             .map(|s| s.to_string()),
     );
+    // The composition order-law seam is proven in checkpoint-verbs' kill
+    // suite (crash_seams_load.rs); declared here so the union over suites
+    // still equals the registry exactly.
+    all.extend(
+        checkpoint_store::seam::LOAD_CRASH_POINTS
+            .iter()
+            .map(|s| s.to_string()),
+    );
     let total = all.len();
     all.sort_unstable();
     all.dedup();

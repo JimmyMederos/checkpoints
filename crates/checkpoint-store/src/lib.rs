@@ -55,6 +55,7 @@ pub use travel::{
     RedoReceipt, Step, StepAction, UndoReceipt,
 };
 pub use verbs::{
-    delete_head, fork, overwrite_head, rescue_head_name, DeleteReceipt, ForkArgs, ForkReceipt,
-    OverwriteArgs, OverwriteReceipt, REWIND_CONFIRM_LIMIT, VERB_CRASH_POINTS,
+    delete_head, fork, load_head, overwrite_head, rescue_head_name, DeleteReceipt, ForkArgs,
+    ForkReceipt, LoadArgs, LoadReceipt, OverwriteArgs, OverwriteReceipt, REWIND_CONFIRM_LIMIT,
+    VERB_CRASH_POINTS,
 };
