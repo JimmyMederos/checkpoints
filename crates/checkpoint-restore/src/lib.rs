@@ -1309,6 +1309,40 @@ mod describe_tests {
     }
 
     #[test]
+    fn leaf_vanishing_between_metadata_and_hash_is_not_content() {
+        use crate::describe::{measure_content, MeasurementFailure};
+        // RE-REVIEW #5, deterministic: metadata sees a regular file, the
+        // leaf is removed before hashing -> measure_content must NOT
+        // return Content (no stale bytes-at-risk, no "will be written").
+        // Vanished reclassifies as FreshCreate semantics.
+        let dir = temp("race-vanish");
+        std::fs::create_dir_all(&dir).unwrap();
+        let bytes = b"about-to-vanish";
+        let digest = sha(bytes);
+        std::fs::write(dir.join("leaf.bin"), bytes).unwrap();
+        let rooted = checkpoint_fs::PlatformRootedDir::open(&dir).unwrap();
+        // Step 1: observation sees a regular file.
+        let meta = rooted.metadata("leaf.bin").unwrap().unwrap();
+        assert!(matches!(meta.kind, checkpoint_fs::backend::EntryKind::File));
+        // Step 2: the leaf disappears before hashing.
+        std::fs::remove_file(dir.join("leaf.bin")).unwrap();
+        // Step 3: measurement must speak the truth about what stands there.
+        match measure_content(&rooted, "leaf.bin", &digest) {
+            Err(MeasurementFailure::Vanished) => {}
+            other => panic!("expected vanished, got {other:?}"),
+        }
+        // And the whole parent chain gone reads Vanished too.
+        std::fs::create_dir_all(dir.join("d")).unwrap();
+        std::fs::write(dir.join("d/x"), b"y").unwrap();
+        std::fs::remove_dir_all(dir.join("d")).unwrap();
+        assert!(matches!(
+            measure_content(&rooted, "d/x", &sha(b"y")),
+            Err(MeasurementFailure::Vanished)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn inconsistent_intent_construction_never_reaches_disk() {
         // RE-REVIEW #4: the WRITE side validates too — Complete without
         // finished_at, or Rescued with one, is refused before any bytes
