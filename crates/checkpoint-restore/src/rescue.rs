@@ -21,7 +21,6 @@ use checkpoint_capture::{payload::capture_files, CaptureRequest, CaptureSink};
 use checkpoint_format::error::refusal as fmt_refusal;
 use checkpoint_format::CheckpointError;
 use checkpoint_fs::PlatformRootedDir;
-use checkpoint_history::records::RecordStoreReader;
 use checkpoint_store::{fork, rescue_head_name, CheckpointArgs, ForkArgs, Publisher};
 use std::path::{Path, PathBuf};
 
@@ -102,12 +101,11 @@ impl RescueSink for StoreRescue {
 
         // Fork at the CURRENT tip so the rescue starts where the user is;
         // set_current stays false because main never moves.
-        let reader = RecordStoreReader::new(&publisher.paths().records_dir);
+        let heads_reader = checkpoint_history::heads::HeadStoreReader::new(
+            &publisher.paths().heads_dir,
+            &publisher.paths().current_file,
+        );
         let current_name = {
-            let heads_reader = checkpoint_history::heads::HeadStoreReader::new(
-                &publisher.paths().heads_dir,
-                &publisher.paths().current_file,
-            );
             match heads_reader.current().map_err(|e| {
                 fmt_refusal(
                     "restore/rescue-head-read-failed",
@@ -120,16 +118,31 @@ impl RescueSink for StoreRescue {
             }
         };
         let at_record = match &current_name {
-            Some(name) => reader
-                .resolve(name)
-                .map_err(|e| {
+            // Fork targets are AT-RECORD ids only (Gate-3 divergence): take
+            // the current tip's checkpoint_id straight out of its HEAD FILE.
+            Some(name) => {
+                let head_value = heads_reader.read(name).map_err(|e| {
                     fmt_refusal(
-                        "restore/rescue-tip-resolve-failed",
+                        "restore/rescue-head-read-failed",
                         e.to_string(),
                         checkpoint_format::JsonObject::new(),
                     )
-                })?
-                .to_string(),
+                })?;
+                head_value
+                    .as_object()
+                    .and_then(|o| {
+                        o.get("checkpoint_id")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                    })
+                    .ok_or_else(|| {
+                        fmt_refusal(
+                            "restore/rescue-head-shape",
+                            format!("head {name:?} carries no checkpoint_id"),
+                            checkpoint_format::JsonObject::new(),
+                        )
+                    })?
+            }
             None => {
                 return Err(fmt_refusal(
                     "restore/rescue-no-current-head",

@@ -51,6 +51,7 @@ pub struct ExecuteArgs {
     pub confirm_unusual: bool,
 }
 
+#[derive(Debug)]
 pub struct ExecuteOutcome {
     pub announcement: Announcement,
     pub lines: Vec<String>,
@@ -188,11 +189,15 @@ pub fn execute_restore<S: RescueSink>(
     // resume the rescue already happened; re-capturing now would overwrite
     // a good rescue with a damaged one.
     let carried = match (&existing, args.resume) {
-        (RestoreInspection::Incomplete(intent), true) => intent.rescue_ref.clone(),
-        _ => String::new(),
+        // The ORIGINAL ref AND head are carried forward: re-capturing now
+        // would overwrite a good rescue with a damaged one.
+        (RestoreInspection::Incomplete(intent), true) => {
+            (intent.rescue_ref.clone(), intent.rescue_head.clone())
+        }
+        _ => (String::new(), None),
     };
-    let (rescue_ref, rescue_head) = if !carried.is_empty() {
-        (carried, None)
+    let (rescue_ref, rescue_head) = if !carried.0.is_empty() {
+        carried
     } else {
         let r = rescue.capture(&root_real)?;
         (r.ref_, r.head)
