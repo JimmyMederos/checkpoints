@@ -46,6 +46,18 @@ pub struct RestorePlan {
     /// Plan-known boundary facts (distinct from runtime discoveries).
     pub protected_by_boundary: Vec<(String, String)>,
     pub inert_by_boundary: Vec<(String, String)>,
+    /// THE DIFFERENT-ROOT FACT (Wave-2 review #4): planned acceptance of
+    /// restoring outside the captured root. Part of consent identity and
+    /// copied into every announcement — the loudest renderer line must be
+    /// bound by the receipt like everything else.
+    pub root_override: Option<RootOverrideEvidence>,
+}
+
+/// Typed expected/actual root identities for an accepted override.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootOverrideEvidence {
+    pub expected_root_id: String,
+    pub actual_root_id: String,
 }
 
 impl RestorePlan {
@@ -141,26 +153,70 @@ impl RestorePlan {
             ),
             ("protected_by_boundary", pairs(&self.protected_by_boundary)),
             ("inert_by_boundary", pairs(&self.inert_by_boundary)),
+            (
+                "root_override",
+                match &self.root_override {
+                    None => JsonValue::Null,
+                    Some(ro) => JsonValue::Object(JsonObject::from([
+                        ("expected", JsonValue::from(ro.expected_root_id.as_str())),
+                        ("actual", JsonValue::from(ro.actual_root_id.as_str())),
+                    ])),
+                },
+            ),
         ]));
         let bytes = checkpoint_format::canonical_bytes(&value)?;
         Ok(checkpoint_format::sha256_hex(&bytes))
     }
 
-    /// The MEASURED CONSEQUENCE identity (re-review #3): a canonical
-    /// projection of the COMPLETE typed Announcement + Assessment — every
-    /// safety-relevant row participates (identities AND details); only
-    /// presentation ordering is normalized. Two materially different
-    /// consequences can never share a receipt.
+    /// The MEASURED CONSEQUENCE identity: a LOSSLESS canonical projection
+    /// of the complete typed Announcement + Assessment. Canonical
+    /// serialization for CheckpointError = {code, message, detail} with the
+    /// detail canonicalized; every collection is order-normalized; no
+    /// safety-relevant row or field is omitted.
     pub fn consequence_digest(
         announcement: &Announcement,
         assessment: &crate::announce::Assessment,
     ) -> Result<String, CheckpointError> {
         use checkpoint_format::JsonObject;
-        let j = |v: u64| JsonValue::Int(v as i64);
-        let rows = |items: &[(String, String)]| {
+        let int = |v: u64| -> Result<JsonValue, CheckpointError> {
+            i64::try_from(v).map(JsonValue::Int).map_err(|_| {
+                refusal(
+                    "restore/consequence-out-of-range",
+                    format!("measured value {v} exceeds the safe integer range"),
+                    JsonObject::new(),
+                )
+            })
+        };
+        let usize_int = |v: usize| -> Result<JsonValue, CheckpointError> {
+            u64::try_from(v)
+                .map_err(|_| unreachable!())
+                .and_then(&int)
+        };
+        // CANONICAL CheckpointError projection: code + message + canonical
+        // detail — two errors differing only in message/detail never share
+        // a receipt.
+        let err_obj = |e: &CheckpointError| -> Result<JsonValue, CheckpointError> {
+            let detail_canonical =
+                checkpoint_format::canonical_bytes(&JsonValue::Object(e.detail.clone()))?;
+            Ok(JsonValue::Object(JsonObject::from([
+                ("code", JsonValue::from(e.code)),
+                ("message", JsonValue::from(e.message.as_str())),
+                (
+                    "detail",
+                    JsonValue::from(String::from_utf8(detail_canonical).map_err(|_| {
+                        refusal(
+                            "restore/detail-not-utf8",
+                            "error detail bytes are not UTF-8",
+                            JsonObject::new(),
+                        )
+                    })?),
+                ),
+            ])))
+        };
+        let path_detail_rows = |items: &[(String, String)]| -> Result<JsonValue, CheckpointError> {
             let mut v: Vec<(String, String)> = items.to_vec();
             v.sort();
-            JsonValue::Array(
+            Ok(JsonValue::Array(
                 v.into_iter()
                     .map(|(a, b)| {
                         JsonValue::Object(JsonObject::from([
@@ -169,143 +225,190 @@ impl RestorePlan {
                         ]))
                     })
                     .collect(),
-            )
+            ))
         };
-        let strs = |items: &[String]| {
-            let mut v: Vec<String> = items.to_vec();
+        let sorted_strs = |items: Vec<String>| -> Result<JsonValue, CheckpointError> {
+            let mut v = items;
             v.sort();
-            JsonValue::Array(v.iter().map(|s| JsonValue::from(s.as_str())).collect())
+            Ok(JsonValue::Array(
+                v.iter().map(|s| JsonValue::from(s.as_str())).collect(),
+            ))
         };
-        let deletes: Vec<JsonValue> = announcement
-            .deletes
-            .iter()
-            .map(|d| {
-                JsonValue::Object(JsonObject::from([
-                    ("path", JsonValue::from(d.path.as_str())),
-                    ("size", j(d.size)),
-                    ("is_link", JsonValue::Bool(d.is_link)),
-                ]))
-            })
-            .collect();
-        let overwrites: Vec<JsonValue> = announcement
-            .overwrites
-            .iter()
-            .map(|o| {
-                JsonValue::Object(JsonObject::from([
-                    ("path", JsonValue::from(o.path.as_str())),
-                    ("bytes_at_risk", j(o.bytes_at_risk)),
-                    ("new_size", o.new_size.map(j).unwrap_or(JsonValue::Null)),
-                    ("is_link", JsonValue::Bool(o.is_link)),
-                ]))
-            })
-            .collect();
-        let kept: Vec<JsonValue> = announcement
+        let display = |p: &std::path::PathBuf| p.display().to_string();
+
+        let mut deletes: Vec<JsonValue> = Vec::new();
+        for d in &announcement.deletes {
+            deletes.push(JsonValue::Object(JsonObject::from([
+                ("path", JsonValue::from(d.path.as_str())),
+                ("size", int(d.size)?),
+                ("is_link", JsonValue::Bool(d.is_link)),
+            ])));
+        }
+        deletes.sort_by(|a, b| {
+            checkpoint_format::stringify_json(a)
+                .unwrap_or_default()
+                .cmp(&checkpoint_format::stringify_json(b).unwrap_or_default())
+        });
+        let mut overwrites: Vec<JsonValue> = Vec::new();
+        for o in &announcement.overwrites {
+            overwrites.push(JsonValue::Object(JsonObject::from([
+                ("path", JsonValue::from(o.path.as_str())),
+                ("bytes_at_risk", int(o.bytes_at_risk)?),
+                (
+                    "new_size",
+                    match o.new_size {
+                        Some(n) => int(n)?,
+                        None => JsonValue::Null,
+                    },
+                ),
+                ("is_link", JsonValue::Bool(o.is_link)),
+            ])));
+        }
+        overwrites.sort_by(|a, b| {
+            checkpoint_format::stringify_json(a)
+                .unwrap_or_default()
+                .cmp(&checkpoint_format::stringify_json(b).unwrap_or_default())
+        });
+        let mut kept: Vec<(String, String)> = announcement
             .kept_dirs
             .iter()
-            .map(|(dir, n)| {
-                JsonValue::Object(JsonObject::from([
-                    ("path", JsonValue::from(dir.as_str())),
-                    ("remaining", j(*n as u64)),
-                ]))
-            })
+            .map(|(d, n)| (d.clone(), n.to_string()))
             .collect();
-        let refused: Vec<JsonValue> = announcement
-            .write_refused
-            .iter()
-            .map(|r| {
-                let kind = match &r.kind {
-                    crate::announce::RefusalKind::OutsideRoot(resolved) => JsonObject::from([
-                        ("kind", JsonValue::from("outside-root")),
-                        ("resolved", JsonValue::from(resolved.display().to_string())),
-                    ]),
-                    crate::announce::RefusalKind::Boundary { boundary, resolved } => {
-                        JsonObject::from([
-                            ("kind", JsonValue::from("boundary")),
-                            ("boundary", JsonValue::from(boundary.as_str())),
-                            ("resolved", JsonValue::from(resolved.display().to_string())),
-                        ])
-                    }
-                    crate::announce::RefusalKind::ContentUnmeasurableButWritable(e) => {
-                        JsonObject::from([
-                            ("kind", JsonValue::from("content-unmeasurable")),
-                            ("code", JsonValue::from(e.code)),
-                        ])
-                    }
-                    crate::announce::RefusalKind::StructuralRefusal(e) => JsonObject::from([
-                        ("kind", JsonValue::from("structural")),
-                        ("code", JsonValue::from(e.code)),
-                    ]),
-                };
-                let mut all = JsonObject::from([("path", JsonValue::from(r.path.as_str()))]);
-                for (k, v) in kind.iter() {
-                    all.set(k, v.clone());
+        kept.sort();
+        let mut refused: Vec<JsonObject> = Vec::new();
+        for r in &announcement.write_refused {
+            let mut all = JsonObject::from([("path", JsonValue::from(r.path.as_str()))]);
+            match &r.kind {
+                crate::announce::RefusalKind::OutsideRoot(resolved) => {
+                    all.set("kind", JsonValue::from("outside-root"));
+                    all.set("resolved", JsonValue::from(display(resolved)));
                 }
-                JsonValue::Object(all)
-            })
-            .collect();
-        let cannot_tell_deletes: Vec<(String, String)> = announcement
-            .cannot_tell_deletes
+                crate::announce::RefusalKind::Boundary { boundary, resolved } => {
+                    all.set("kind", JsonValue::from("boundary"));
+                    all.set("boundary", JsonValue::from(boundary.as_str()));
+                    all.set("resolved", JsonValue::from(display(resolved)));
+                }
+                crate::announce::RefusalKind::ContentUnmeasurableButWritable(e) => {
+                    all.set("kind", JsonValue::from("content-unmeasurable"));
+                    if let JsonValue::Object(o) = err_obj(e)? {
+                        for (k, v) in o.iter() {
+                            all.set(format!("error.{k}").as_str(), v.clone());
+                        }
+                    }
+                }
+                crate::announce::RefusalKind::StructuralRefusal(e) => {
+                    all.set("kind", JsonValue::from("structural"));
+                    if let JsonValue::Object(o) = err_obj(e)? {
+                        for (k, v) in o.iter() {
+                            all.set(format!("error.{k}").as_str(), v.clone());
+                        }
+                    }
+                }
+            }
+            refused.push(all);
+        }
+        refused.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+        let mut blocked: Vec<(String, String)> = announcement
+            .blocked_writes
             .iter()
-            .map(|(p, e)| (p.clone(), e.code.to_string()))
+            .map(|b| (b.path.clone(), display(&b.resolved)))
             .collect();
-        let reasons = assessment.reasons.clone();
-        let value = JsonValue::Object(JsonObject::from([
-            ("root", JsonValue::from(announcement.root.as_str())),
-            ("deletes", JsonValue::Array(deletes)),
-            ("overwrites", JsonValue::Array(overwrites)),
-            ("creates", strs(&announcement.creates)),
-            ("relinks", strs(&announcement.relinks)),
-            ("verified_count", j(announcement.verified_count as u64)),
-            ("emptied_dirs", strs(&announcement.emptied_dirs)),
-            ("kept_dirs", JsonValue::Array(kept)),
-            ("gone", strs(&announcement.gone_deletes)),
-            (
-                "escaped",
-                rows(
+        blocked.sort();
+
+        let value = JsonValue::Object({
+            let mut o = JsonObject::new();
+            o.set("root", JsonValue::from(announcement.root.as_str()));
+            o.set("deletes", JsonValue::Array(deletes));
+            o.set("overwrites", JsonValue::Array(overwrites));
+            o.set("creates", sorted_strs(announcement.creates.clone())?);
+            o.set("relinks", sorted_strs(announcement.relinks.clone())?);
+            o.set("verified_count", usize_int(announcement.verified_count)?);
+            o.set(
+                "emptied_dirs",
+                sorted_strs(announcement.emptied_dirs.clone())?,
+            );
+            o.set("kept_dirs", path_detail_rows(&kept)?);
+            o.set(
+                "gone_deletes",
+                sorted_strs(announcement.gone_deletes.clone())?,
+            );
+            o.set(
+                "escaped_deletes",
+                path_detail_rows(
                     &announcement
                         .escaped_deletes
                         .iter()
-                        .map(|(p, r)| (p.clone(), r.display().to_string()))
+                        .map(|(p, r)| (p.clone(), display(r)))
                         .collect::<Vec<_>>(),
-                ),
-            ),
-            (
-                "boundary_escaped",
-                rows(
+                )?,
+            );
+            o.set(
+                "boundary_escaped_deletes",
+                path_detail_rows(
                     &announcement
                         .boundary_escaped_deletes
                         .iter()
-                        .map(|(p, b, _)| (p.clone(), b.clone()))
+                        .map(|(p, b, r)| (p.clone(), format!("{b}|{}", display(r))))
                         .collect::<Vec<_>>(),
-                ),
-            ),
-            (
+                )?,
+            );
+            o.set(
                 "directory_collisions",
-                strs(&announcement.directory_collisions),
-            ),
-            ("cannot_tell_deletes", rows(&cannot_tell_deletes)),
-            ("orphan_staging", strs(&announcement.orphan_staging)),
-            (
-                "protected_by_boundary",
-                rows(&announcement.protected_by_boundary),
-            ),
-            ("inert_by_boundary", rows(&announcement.inert_by_boundary)),
-            (
-                "blocked_writes",
-                strs(
+                sorted_strs(announcement.directory_collisions.clone())?,
+            );
+            o.set(
+                "cannot_tell_deletes",
+                path_detail_rows(
                     &announcement
-                        .blocked_writes
+                        .cannot_tell_deletes
                         .iter()
-                        .map(|b| b.path.clone())
+                        .map(|(p, e)| (p.clone(), format!("{}|{}", e.code, e.message)))
                         .collect::<Vec<_>>(),
-                ),
-            ),
-            ("write_refusals", JsonValue::Array(refused)),
-            ("never_captured", strs(&assessment.never_captured)),
-            ("unusual", JsonValue::Bool(assessment.unusual)),
-            ("cannot_tell", JsonValue::Bool(assessment.cannot_tell)),
-            ("reasons", rows(&reasons)),
-        ]));
+                )?,
+            );
+            o.set(
+                "orphan_staging",
+                sorted_strs(announcement.orphan_staging.clone())?,
+            );
+            o.set(
+                "protected_by_boundary",
+                path_detail_rows(&announcement.protected_by_boundary)?,
+            );
+            o.set(
+                "inert_by_boundary",
+                path_detail_rows(&announcement.inert_by_boundary)?,
+            );
+            o.set("blocked_writes", path_detail_rows(&blocked)?);
+            let mut refused_sorted = refused;
+            refused_sorted.sort_by_key(|o| {
+                o.get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string()
+            });
+            o.set(
+                "write_refusals",
+                JsonValue::Array(refused_sorted.into_iter().map(JsonValue::Object).collect()),
+            );
+            o.set(
+                "never_captured",
+                sorted_strs(assessment.never_captured.clone())?,
+            );
+            o.set("unusual", JsonValue::Bool(assessment.unusual));
+            o.set("cannot_tell", JsonValue::Bool(assessment.cannot_tell));
+            o.set("reasons", path_detail_rows(&assessment.reasons)?);
+            o.set(
+                "root_override",
+                match &announcement.root_override {
+                    None => JsonValue::Null,
+                    Some(ro) => JsonValue::Object(JsonObject::from([
+                        ("expected", JsonValue::from(ro.expected_root_id.as_str())),
+                        ("actual", JsonValue::from(ro.actual_root_id.as_str())),
+                    ])),
+                },
+            );
+            o
+        });
         Ok(checkpoint_format::sha256_hex(
             &checkpoint_format::canonical_bytes(&value)?,
         ))

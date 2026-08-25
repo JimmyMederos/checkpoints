@@ -106,6 +106,7 @@ fn happy_path_deletes_writes_husks_and_completes() {
 
     let plan = RestorePlan {
         source_tip: None,
+        root_override: None,
         delete_paths: vec!["doomed.txt".into(), "husk/gone.txt".into()],
         entries: vec![
             ManifestEntry::File {
@@ -171,6 +172,7 @@ fn consent_gate_refuses_unusual_without_confirmation() {
     }
     let plan = RestorePlan {
         source_tip: None,
+        root_override: None,
         delete_paths: vec!["u0.txt".into(), "u1.txt".into(), "u2.txt".into()],
         entries: vec![],
         store_root_real: None,
@@ -232,6 +234,7 @@ fn incomplete_intent_refuses_fresh_and_resume_carries_the_rescue() {
     std::fs::write(t.0.join("f.txt"), b"data").unwrap();
     let plan = RestorePlan {
         source_tip: None,
+        root_override: None,
         delete_paths: vec!["f.txt".into()],
         entries: vec![],
         store_root_real: None,
@@ -438,6 +441,7 @@ fn stale_or_missing_confirmation_refuses() {
     std::fs::write(t.0.join("f.txt"), b"x").unwrap();
     let plan = RestorePlan {
         source_tip: None,
+        root_override: None,
         delete_paths: vec!["f.txt".into()],
         entries: vec![],
         store_root_real: None,
@@ -529,6 +533,7 @@ fn renamed_root_after_acquisition_blocks_rescue_and_mutation() {
     std::fs::write(t.0.join("f.txt"), b"x").unwrap();
     let plan = RestorePlan {
         source_tip: None,
+        root_override: None,
         delete_paths: vec!["f.txt".into()],
         entries: vec![],
         store_root_real: None,
@@ -580,6 +585,7 @@ fn destination_change_after_confirmation_stales_the_token() {
     let digest = sha(b"x-content");
     let plan = RestorePlan {
         source_tip: None,
+        root_override: None,
         delete_paths: vec!["doomed.txt".into()],
         entries: vec![ManifestEntry::File {
             path: "x.txt".into(),
@@ -631,6 +637,7 @@ fn new_uncaptured_file_in_plan_scope_stales_the_token() {
     let t = TempRoot::new("stale-newfile");
     let plan = RestorePlan {
         source_tip: None,
+        root_override: None,
         delete_paths: vec![],
         entries: vec![ManifestEntry::File {
             path: "y.txt".into(),
@@ -706,6 +713,7 @@ fn source_tip_movement_stales_the_token() {
     let w2 = checkpoint_restore::rescue::witness_source(&store, "h2").unwrap();
     let mut plan = RestorePlan {
         source_tip: Some(w1),
+        root_override: None,
         delete_paths: vec!["f.txt".into()],
         entries: vec![],
         store_root_real: Some(store.clone()),
@@ -749,6 +757,7 @@ fn boundary_policy_is_part_of_the_plan_identity() {
     let auth = authority(&t.0);
     let base = |inert: Vec<(String, String)>| RestorePlan {
         source_tip: None,
+        root_override: None,
         delete_paths: vec!["f.txt".into()],
         entries: vec![],
         store_root_real: Some(PathBuf::from("/somewhere/store")),
@@ -774,6 +783,7 @@ fn boundary_policy_is_part_of_the_plan_identity() {
         // Different floor path.
         RestorePlan {
             source_tip: None,
+            root_override: None,
             delete_paths: vec!["f.txt".into()],
             entries: vec![],
             store_root_real: Some(PathBuf::from("/somewhere/store")),
@@ -784,6 +794,7 @@ fn boundary_policy_is_part_of_the_plan_identity() {
         // Different store boundary.
         RestorePlan {
             source_tip: None,
+            root_override: None,
             delete_paths: vec!["f.txt".into()],
             entries: vec![],
             store_root_real: Some(PathBuf::from("/elsewhere/store")),
@@ -820,6 +831,7 @@ fn equal_total_delete_substitution_stales_the_token() {
     std::fs::write(t.0.join("b.txt"), vec![b'b'; 50]).unwrap();
     let plan = RestorePlan {
         source_tip: None,
+        root_override: None,
         delete_paths: vec!["a.txt".into(), "b.txt".into()],
         entries: vec![],
         store_root_real: None,
@@ -891,6 +903,7 @@ fn moved_source_head_refuses_with_old_token() {
     let source_tip = checkpoint_restore::rescue::witness_source(&store_root, "main").unwrap();
     let mut plan = RestorePlan {
         source_tip: Some(source_tip),
+        root_override: None,
         delete_paths: vec!["f.txt".into()],
         entries: vec![],
         store_root_real: Some(store_root.clone()),
@@ -965,6 +978,7 @@ fn legacy_js_intent_is_inspectable_but_not_rust_resumable() {
     // ...and resume gets the DEDICATED refusal with a recovery path.
     let plan = RestorePlan {
         source_tip: None,
+        root_override: None,
         delete_paths: vec!["f.txt".into()],
         entries: vec![],
         store_root_real: None,
@@ -984,4 +998,215 @@ fn legacy_js_intent_is_inspectable_but_not_rust_resumable() {
     .unwrap_err();
     assert_eq!(err.code, "restore/resume-legacy-intent");
     assert!(t.0.join("f.txt").exists());
+}
+
+#[test]
+fn consent_matrix_every_binding_field_stales_independently() {
+    // TABLE-DRIVEN IDENTITY PROOF (Wave-2 review #4): each entry mutates
+    // exactly ONE binding field of the confirmed base scenario; execution
+    // with the base token MUST refuse restore/stale-confirmation. The
+    // matrix is the mechanical counterpart of
+    // rust-campaign/G4-WAVE2-CONSENT-MATRIX.md.
+    let t = TempRoot::new("matrix");
+    std::fs::write(t.0.join("doomed.txt"), vec![b'd'; 100]).unwrap();
+    let store = t.0.join("store");
+    let now = || 1_760_000_000_000_u64;
+    checkpoint_store::init_store(&store, "proj", "rootid", now).unwrap();
+    checkpoint_store::checkpoint(
+        &checkpoint_store::Publisher::open(store.as_path()).unwrap(),
+        "proj",
+        "rootid",
+        now,
+        &checkpoint_store::CheckpointArgs {
+            lanes: vec![("state".into(), checkpoint_format::JsonValue::Int(0))],
+            producer_app: "test",
+            producer_version: "0",
+            ts: "t",
+            parent: None,
+            head: None,
+            promote: true,
+        },
+    )
+    .unwrap();
+    let witnessed_tip = checkpoint_restore::rescue::witness_source(&store, "main").unwrap();
+
+    let base_plan = || RestorePlan {
+        source_tip: Some(witnessed_tip.clone()),
+        delete_paths: vec!["doomed.txt".into()],
+        entries: vec![ManifestEntry::File {
+            path: "new.txt".into(),
+            digest: sha(b"payload"),
+            size: 7,
+            mode: Some(0o644),
+        }],
+        store_root_real: Some(store.clone()),
+        floor_paths: vec![PathBuf::from("/somewhere/floor")],
+        protected_by_boundary: vec![("p.txt".into(), ".git".into())],
+        inert_by_boundary: vec![("i.txt".into(), "boundary now covers it".into())],
+        root_override: None,
+    };
+    let auth = authority(&t.0);
+    let token = checkpoint_restore::execute::confirm_plan(
+        &auth,
+        &base_plan(),
+        None,
+        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        true,
+    )
+    .unwrap();
+
+    type Mutation<'a> = (&'a str, Box<dyn Fn(&mut RestorePlan) + 'a>);
+    let mutations: Vec<Mutation> = vec![
+        (
+            "source tip witness",
+            Box::new(|p: &mut RestorePlan| {
+                p.source_tip = Some(format!("{}x", p.source_tip.as_deref().unwrap_or_default()));
+            }),
+        ),
+        (
+            "delete path",
+            Box::new(|p| {
+                p.delete_paths = vec!["other-doomed.txt".into()];
+            }),
+        ),
+        (
+            "write path",
+            Box::new(|p| {
+                if let ManifestEntry::File { path, .. } = &mut p.entries[0] {
+                    *path = "renamed-new.txt".into();
+                }
+            }),
+        ),
+        (
+            "write digest",
+            Box::new(|p| {
+                if let ManifestEntry::File { digest, .. } = &mut p.entries[0] {
+                    *digest = sha(b"OTHER-PAYLOAD");
+                }
+            }),
+        ),
+        (
+            "write size",
+            Box::new(|p| {
+                if let ManifestEntry::File { size, .. } = &mut p.entries[0] {
+                    *size = 9;
+                }
+            }),
+        ),
+        (
+            "write mode",
+            Box::new(|p| {
+                if let ManifestEntry::File { mode, .. } = &mut p.entries[0] {
+                    *mode = Some(0o755);
+                }
+            }),
+        ),
+        (
+            "entry kind file->link",
+            Box::new(|p| {
+                p.entries[0] = ManifestEntry::Link {
+                    path: "new.txt".into(),
+                    target: "../elsewhere".into(),
+                };
+            }),
+        ),
+        (
+            "store boundary",
+            Box::new(|p| {
+                p.store_root_real = Some(PathBuf::from("/somewhere/OTHER-store"));
+            }),
+        ),
+        (
+            "floor path",
+            Box::new(|p| {
+                p.floor_paths = vec![PathBuf::from("/somewhere/OTHER-floor")];
+            }),
+        ),
+        (
+            "protected row",
+            Box::new(|p| {
+                p.protected_by_boundary = vec![("q.txt".into(), ".git".into())];
+            }),
+        ),
+        (
+            "inert row removed",
+            Box::new(|p| {
+                p.inert_by_boundary = vec![];
+            }),
+        ),
+        (
+            "root override added",
+            Box::new(|p| {
+                p.root_override = Some(checkpoint_restore::execute::RootOverrideEvidence {
+                    expected_root_id: "aaa".into(),
+                    actual_root_id: "bbb".into(),
+                });
+            }),
+        ),
+    ];
+
+    for (name, mutate) in &mutations {
+        let mut mutated = base_plan();
+        mutate(&mut mutated);
+        let control = t.0.join(format!("control-{name}").replace('/', "_"));
+        std::fs::create_dir_all(&control).unwrap();
+        let err = checkpoint_restore::execute::execute_restore::<FakeRescue>(
+            &auth,
+            &mutated,
+            &args(&control, false),
+            Some(&token),
+            Some(&FakeRescue {
+                panic_if_called: true,
+            }),
+            None,
+            None,
+            checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        )
+        .unwrap_err();
+        // Source-tip mutations may surface as EITHER a digest staleness or
+        // the dedicated moved-source refusal — both refuse before effects.
+        // Every binding-field mutation must produce a TYPED PRE-EFFECT
+        // REFUSAL: digest staleness, a moved/unreadable source witness, or
+        // an unwitnessable plan (the mutated field changed WHERE the
+        // witness is verified). What is forbidden is success.
+        let staled = matches!(
+            err.code,
+            "restore/stale-confirmation"
+                | "restore/source-tip-moved"
+                | "restore/source-head-read-failed"
+                | "restore/source-unwitnessable"
+        );
+        assert!(
+            staled,
+            "mutation [{name}] did not refuse before effects ({})",
+            err.code
+        );
+        assert!(
+            !control.join("restore-intent.json").exists(),
+            "mutation [{name}] wrote evidence"
+        );
+    }
+
+    // AND THE BASE ITSELF STILL PASSES token validation (reaches the
+    // rescue gate — the sink panics there, which is our sentinel).
+    let control = t.0.join("control-base-ok");
+    std::fs::create_dir_all(&control).unwrap();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        checkpoint_restore::execute::execute_restore::<FakeRescue>(
+            &auth,
+            &base_plan(),
+            &args(&control, false),
+            Some(&token),
+            Some(&FakeRescue {
+                panic_if_called: true,
+            }),
+            None,
+            None,
+            checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        )
+    }));
+    assert!(
+        result.is_err(),
+        "base plan must reach rescue capture (sentinel panic)"
+    );
 }

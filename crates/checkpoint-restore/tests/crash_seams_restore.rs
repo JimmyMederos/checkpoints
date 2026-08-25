@@ -70,6 +70,7 @@ fn make_plan(two_deletes: bool) -> RestorePlan {
     }
     RestorePlan {
         source_tip: None,
+        root_override: None,
         delete_paths,
         entries: vec![ManifestEntry::Link {
             path: "link.txt".into(),
