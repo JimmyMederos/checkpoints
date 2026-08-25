@@ -32,6 +32,7 @@ use crate::rescue::RescueSink;
 
 /// Everything a destructive restore acts on. Assembled by composition above
 /// the planning surfaces; `prove` will feed the SAME core.
+#[derive(Clone)]
 pub struct RestorePlan {
     pub delete_paths: Vec<String>,
     pub entries: Vec<ManifestEntry>,
@@ -43,12 +44,91 @@ pub struct RestorePlan {
     pub inert_by_boundary: Vec<(String, String)>,
 }
 
+impl RestorePlan {
+    /// THE STABLE PLAN IDENTITY (re-review Wave-2 P1): a canonical digest
+    /// over the root witness and the exact planned effects. Confirmation
+    /// and resume bind to THIS; a stale plan refuses after any change.
+    pub fn digest(&self, root_id: &str) -> String {
+        use checkpoint_format::JsonObject;
+        let writes: Vec<JsonValue> = self
+            .entries
+            .iter()
+            .map(|e| match e {
+                ManifestEntry::File {
+                    path,
+                    digest,
+                    size,
+                    mode,
+                } => JsonValue::Object(JsonObject::from([
+                    ("kind", JsonValue::from("file")),
+                    ("path", JsonValue::from(path.as_str())),
+                    ("digest", JsonValue::from(digest.as_str())),
+                    ("size", JsonValue::Int(*size as i64)),
+                    (
+                        "mode",
+                        mode.map(|m| JsonValue::Int(m as i64))
+                            .unwrap_or(JsonValue::Null),
+                    ),
+                ])),
+                ManifestEntry::Link { path, target } => JsonValue::Object(JsonObject::from([
+                    ("kind", JsonValue::from("link")),
+                    ("path", JsonValue::from(path.as_str())),
+                    ("target", JsonValue::from(target.as_str())),
+                ])),
+            })
+            .collect();
+        let mut deletes: Vec<&String> = self.delete_paths.iter().collect();
+        deletes.sort();
+        let value = JsonValue::Object(JsonObject::from([
+            ("root_id", JsonValue::from(root_id)),
+            (
+                "deletes",
+                JsonValue::Array(
+                    deletes
+                        .into_iter()
+                        .map(|d| JsonValue::from(d.as_str()))
+                        .collect(),
+                ),
+            ),
+            ("writes", JsonValue::Array(writes)),
+        ]));
+        let bytes = checkpoint_format::canonical_bytes(&value)
+            .unwrap_or_else(|_| b"uncanonicalizable-plan".to_vec());
+        checkpoint_format::sha256_hex(&bytes)
+    }
+}
+
+/// A TYPED CONFIRMATION RECEIPT (re-review Wave-2 P1): bound to the exact
+/// plan identity and root witness. A plain boolean authorizes whatever is
+/// recomputed later; this token refuses stale plans by construction.
+/// Constructed only through [`confirm_plan`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsentToken {
+    pub(crate) plan_digest: String,
+    pub(crate) root_identity: String,
+    pub(crate) confirmed_unusual: bool,
+}
+
+/// Mint a confirmation token for THIS plan against THIS live authority.
+/// `accept_unusual` records the explicit second confirmation demanded by
+/// the ceremony when the assessment escalates.
+pub fn confirm_plan(
+    authority: &crate::LiveTreeAuthority,
+    plan: &RestorePlan,
+    accept_unusual: bool,
+) -> ConsentToken {
+    ConsentToken {
+        plan_digest: plan.digest(&authority.identity_summary()),
+        root_identity: authority.identity_summary(),
+        confirmed_unusual: accept_unusual,
+    }
+}
+
 /// Executor inputs beyond the plan.
 pub struct ExecuteArgs {
     pub control_dir: PathBuf,
     pub resume: bool,
     pub dry_run: bool,
-    pub confirm_unusual: bool,
 }
 
 #[derive(Debug)]
@@ -60,6 +140,10 @@ pub struct ExecuteOutcome {
     pub written: Vec<String>,
     pub verified: Vec<String>,
     pub mode_repaired: Vec<String>,
+    /// THREE MODE NUMBERS, NOT ONE (frozen executor): a path the platform
+    /// could not ask about is NEVER reported as verified.
+    pub mode_unclaimed: Vec<String>,
+    pub mode_unenforceable: Vec<String>,
     pub removed_dirs: Vec<String>,
     pub kept_dirs: Vec<(String, String)>,
     pub rescue_ref: Option<String>,
@@ -95,6 +179,7 @@ pub fn execute_restore<S: RescueSink>(
     authority: &crate::LiveTreeAuthority,
     plan: &RestorePlan,
     args: &ExecuteArgs,
+    confirmation: Option<&ConsentToken>,
     rescue: Option<&S>,
     blobs: Option<&BlobReader>,
     captured_paths: Option<&CapturedPaths>,
@@ -117,6 +202,8 @@ pub fn execute_restore<S: RescueSink>(
             written: vec![],
             verified: vec![],
             mode_repaired: vec![],
+            mode_unclaimed: vec![],
+            mode_unenforceable: vec![],
             removed_dirs: vec![],
             kept_dirs: vec![],
             rescue_ref: None,
@@ -152,28 +239,96 @@ pub fn execute_restore<S: RescueSink>(
             JsonObject::new(),
         )
     })?;
-    // STRENGTHENED over frozen JS (recorded ruling): an UNREADABLE record
-    // blocks too — starting fresh could overwrite the only recovery evidence.
-    if existing.blocks_fresh_restore() && !args.resume {
-        let phase = existing.phase().map(|p| p.as_str()).unwrap_or("unreadable");
+
+    // RESUME IS NOT A CONSENT BYPASS (re-review Wave-2 P1): only a
+    // RESUMABLE (incomplete) intent admits resume. None / Complete /
+    // Unreadable get typed refusals — resume over corrupt evidence would
+    // capture a new rescue on top of it.
+    let resuming = match (&existing, args.resume) {
+        // A fresh run over an incomplete restore refuses (the original law).
+                (RestoreInspection::Incomplete(_), true) => true,
+        (RestoreInspection::None, true) => {
+            return Err(refuse(
+                "restore/resume-nothing-to-resume",
+                "resume was requested but no restore intent exists for this control directory",
+                JsonObject::new(),
+            ))
+        }
+        (RestoreInspection::Complete(_), true) => {
+            return Err(refuse(
+                "restore/resume-already-complete",
+                "the recorded restore already completed; run a fresh restore instead",
+                JsonObject::new(),
+            ))
+        }
+        (RestoreInspection::Unreadable { reason }, true) => {
+            return Err(refuse(
+                "restore/resume-intent-unreadable",
+                format!(
+                    "the recorded intent is unreadable ({reason}); recover from the rescue explicitly instead of resuming over corrupt evidence"
+                ),
+                JsonObject::new(),
+            ))
+        }
+        (RestoreInspection::Incomplete(_), false) => {
+            let phase = existing.phase().map(|p| p.as_str()).unwrap_or("?");
+            return Err(refuse(
+                "restore/incomplete-restore-present",
+                format!(
+                    "an earlier restore into this tree stopped at phase \"{phase}\" and was never completed"
+                ),
+                JsonObject::from([(
+                    "recover",
+                    JsonValue::from("re-run with resume, or recover from the recorded rescue ref"),
+                )]),
+            ));
+        }
+        // A fresh run with a clean (or absent) record: consent required.
+        _ => false,
+    };
+
+    // THE CONFIRMATION TOKEN IS LOAD-BEARING: it must exist and bind the
+    // EXACT plan identity and root witness now being executed. A stale
+    // plan (head or tree changed since consent) refuses here by digest.
+    let Some(token) = confirmation else {
         return Err(refuse(
-            "restore/incomplete-restore-present",
-            format!(
-                "an earlier restore into this tree stopped at phase \"{phase}\" and was never completed"
-            ),
-            JsonObject::from([(
-                "recover",
-                JsonValue::from("re-run with resume: true, or recover from the recorded rescue ref"),
-            )]),
+            "restore/no-confirmation",
+            "a destructive restore needs a ConsentToken minted by confirm_plan against this exact plan and root",
+            JsonObject::new(),
+        ));
+    };
+    let root_id = authority.identity_summary();
+    if token.plan_digest != plan.digest(&root_id) || token.root_identity != root_id {
+        return Err(refuse(
+            "restore/stale-confirmation",
+            "this plan or root changed since it was confirmed; re-plan and confirm again",
+            JsonObject::new(),
         ));
     }
 
+    // RESUME BINDING (re-review Wave-2 P1): a resumed execution must be
+    // bound to the RECORDED root and plan, not merely to the supplied one.
+    if resuming {
+        let RestoreInspection::Incomplete(prior) = &existing else {
+            unreachable!("resuming implies an incomplete intent");
+        };
+        let recorded_root = prior.root_id.clone();
+        let recorded_digest = prior.plan_digest.clone().unwrap_or_default();
+        if recorded_root != root_id || recorded_digest != token.plan_digest {
+            return Err(refuse(
+                "restore/resume-plan-mismatch",
+                "the supplied plan or live root does not match the recorded intent; recover from the rescue instead of resuming a different plan",
+                JsonObject::new(),
+            ));
+        }
+    }
+
     // ---- 0b. ANNOUNCEMENT + SECOND CONFIRMATION, from the SAME derivation
-    // the dry-run uses. Skipped on resume: the decision was made and
-    // recorded before the crash.
+    // the dry-run uses. Skipped ONLY on a genuine resume: the decision was
+    // made and recorded before the crash, bound by the token check above.
     let announcement = build_announcement(authority, plan)?;
     let assessment = assess_delete_set(&announcement, captured_paths, thresholds);
-    if !args.resume && (assessment.unusual || assessment.cannot_tell) && !args.confirm_unusual {
+    if !resuming && (assessment.unusual || assessment.cannot_tell) && !token.confirmed_unusual {
         return Err(refuse(
             if assessment.cannot_tell {
                 "restore/cannot-assess-delete-set"
@@ -199,6 +354,15 @@ pub fn execute_restore<S: RescueSink>(
     let (rescue_ref, rescue_head) = if !carried.0.is_empty() {
         carried
     } else {
+        // RE-WITNESS THE ROOT before handing its NAME to the rescue: the
+        // safety net must capture the SAME directory the handle pins.
+        authority.revalidate_binding().map_err(|e| {
+            refusal(
+                "restore/root-identity-changed",
+                e.to_string(),
+                JsonObject::new(),
+            )
+        })?;
         let r = rescue.capture(&root_real)?;
         (r.ref_, r.head)
     };
@@ -222,10 +386,11 @@ pub fn execute_restore<S: RescueSink>(
             overwrite_count: announcement.overwrite_count(),
             overwrite_bytes: announcement.overwrite_bytes(),
         },
-        confirmed_unusual: args.confirm_unusual,
+        confirmed_unusual: token.confirmed_unusual,
         unusual_reasons: assessment.reasons.iter().map(|(c, _)| c.clone()).collect(),
         planned_deletes: plan.delete_paths.clone(),
         planned_writes: plan.entries.iter().map(|e| e.path().to_string()).collect(),
+        plan_digest: Some(token.plan_digest.clone()),
         started_at: now_iso(),
         finished_at: None,
     };
@@ -234,6 +399,13 @@ pub fn execute_restore<S: RescueSink>(
     crash_point("restore:rescued-nothing-deleted");
 
     // ---- 2. DELETE PASS: re-checked one unlink away, not at plan time.
+    authority.revalidate_binding().map_err(|e| {
+        refusal(
+            "restore/root-identity-changed",
+            e.to_string(),
+            JsonObject::new(),
+        )
+    })?;
     intent.phase = RestorePhase::Deleting;
     record_intent(&args.control_dir, &intent).map_err(io_to_refusal)?;
     let mut deleted = Vec::new();
@@ -290,6 +462,13 @@ pub fn execute_restore<S: RescueSink>(
     }
 
     // ---- 3. WRITE PASS
+    authority.revalidate_binding().map_err(|e| {
+        refusal(
+            "restore/root-identity-changed",
+            e.to_string(),
+            JsonObject::new(),
+        )
+    })?;
     intent.phase = RestorePhase::Writing;
     record_intent(&args.control_dir, &intent).map_err(io_to_refusal)?;
     crash_point("restore:deletes-done-writes-pending");
@@ -297,6 +476,8 @@ pub fn execute_restore<S: RescueSink>(
     let mut written = Vec::new();
     let mut verified = Vec::new();
     let mut mode_repaired = Vec::new();
+    let mut mode_unclaimed = Vec::new();
+    let mut mode_unenforceable = Vec::new();
     for entry in &plan.entries {
         let rel = entry.path();
         if plan.inert_by_boundary.iter().any(|(p, _)| p == rel)
@@ -368,6 +549,9 @@ pub fn execute_restore<S: RescueSink>(
                         JsonObject::new(),
                     )
                 })?;
+                // THREE MODE NUMBERS, NOT ONE: repaired / never-recorded /
+                // platform-cannot-ask. Unenforceable must NEVER read as
+                // verified — the question was not answered either way.
                 match mode_verdict(digest_size_mode.2, meta) {
                     ModeVerdict::Differs => {
                         rooted
@@ -377,9 +561,8 @@ pub fn execute_restore<S: RescueSink>(
                             })?;
                         mode_repaired.push(rel.to_string());
                     }
-                    v @ (ModeVerdict::NoClaim | ModeVerdict::Unenforceable) => {
-                        let _ = v; // counted implicitly via verified bucket
-                    }
+                    ModeVerdict::NoClaim => mode_unclaimed.push(rel.to_string()),
+                    ModeVerdict::Unenforceable => mode_unenforceable.push(rel.to_string()),
                     ModeVerdict::Match => {}
                 }
                 verified.push(rel.to_string());
@@ -415,6 +598,13 @@ pub fn execute_restore<S: RescueSink>(
 
     // ---- 3b. THE HUSKS: after writes, never before; `rmdir` cannot remove
     // a non-empty directory, so the kernel refusal IS the guard.
+    authority.revalidate_binding().map_err(|e| {
+        refusal(
+            "restore/root-identity-changed",
+            e.to_string(),
+            JsonObject::new(),
+        )
+    })?;
     let mut removed_dirs = Vec::new();
     let mut kept_dirs: Vec<(String, String)> = Vec::new();
     for dir in &announcement.emptied_dirs {
@@ -451,10 +641,12 @@ pub fn execute_restore<S: RescueSink>(
         written,
         verified,
         mode_repaired,
+        mode_unclaimed,
+        mode_unenforceable,
         removed_dirs,
         kept_dirs,
         rescue_ref: Some(rescue_ref),
-        resumed: matches!(existing, RestoreInspection::Incomplete(_)),
+        resumed: resuming,
     })
 }
 

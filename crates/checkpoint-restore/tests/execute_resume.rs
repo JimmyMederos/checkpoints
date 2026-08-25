@@ -60,7 +60,6 @@ fn args(control: &Path, resume: bool) -> ExecuteArgs {
         control_dir: control.to_path_buf(),
         resume,
         dry_run: false,
-        confirm_unusual: true,
     }
 }
 
@@ -71,10 +70,14 @@ fn run(
     rescue: &FakeRescue,
     captured: Option<&CapturedPaths>,
 ) -> Result<checkpoint_restore::execute::ExecuteOutcome, checkpoint_format::CheckpointError> {
+    let auth = authority(&root.0);
+    // CONFIRM FIRST: the typed token binds this exact plan + root.
+    let token = checkpoint_restore::execute::confirm_plan(&auth, plan, true);
     execute_restore::<FakeRescue>(
-        &authority(&root.0),
+        &auth,
         plan,
         a,
+        Some(&token),
         Some(rescue),
         None,
         captured,
@@ -170,16 +173,21 @@ fn consent_gate_refuses_unusual_without_confirmation() {
     std::fs::create_dir_all(&control).unwrap();
     let enumerated =
         CapturedPaths::Enumerated(["u0.txt", "u1.txt"].iter().map(|s| s.to_string()).collect());
-    let mut a = args(&control, false);
-    a.confirm_unusual = false;
-    let err = run(
-        &t,
+    // CONFIRMED-FALSE token: the ceremony's second confirmation was
+    // explicitly withheld, so the unusual delete set refuses.
+    let auth = authority(&t.0);
+    let declined = checkpoint_restore::execute::confirm_plan(&auth, &plan, false);
+    let err = checkpoint_restore::execute::execute_restore::<FakeRescue>(
+        &auth,
         &plan,
-        &a,
-        &FakeRescue {
+        &args(&control, false),
+        Some(&declined),
+        Some(&FakeRescue {
             panic_if_called: true,
-        },
+        }),
+        None,
         Some(&enumerated),
+        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
     )
     .unwrap_err();
     assert_eq!(err.code, "restore/unusual-delete-set");
@@ -187,12 +195,10 @@ fn consent_gate_refuses_unusual_without_confirmation() {
     assert!(t.0.join("u0.txt").exists());
     assert!(!control.join("restore-intent.json").exists());
     // Confirmed, it proceeds.
-    let mut a_confirmed = args(&control, false);
-    a_confirmed.confirm_unusual = true;
     let outcome = run(
         &t,
         &plan,
-        &a_confirmed,
+        &args(&control, false),
         &FakeRescue {
             panic_if_called: false,
         },
@@ -217,11 +223,13 @@ fn incomplete_intent_refuses_fresh_and_resume_carries_the_rescue() {
     let control = t.0.join("control");
     std::fs::create_dir_all(&control).unwrap();
 
-    // A previous run died after the rescue: durable evidence says rescued.
+    // A previous run died after the rescue: durable evidence says rescued,
+    // bound to THIS plan and THIS root witness (as a real run records).
+    let auth = authority(&t.0);
     let prior = RestoreIntent {
         phase: RestorePhase::Rescued,
         root: t.0.to_string_lossy().to_string(),
-        root_id: "rid".into(),
+        root_id: auth.identity_summary(),
         rescue_ref: "carried@rescue".into(),
         rescue_head: Some("carried".into()),
         announced: Default::default(),
@@ -229,6 +237,7 @@ fn incomplete_intent_refuses_fresh_and_resume_carries_the_rescue() {
         unusual_reasons: vec![],
         planned_deletes: vec!["f.txt".into()],
         planned_writes: vec![],
+        plan_digest: Some(plan.digest(&auth.identity_summary())),
         started_at: "t0".into(),
         finished_at: None,
     };
@@ -312,10 +321,9 @@ fn store_rescue_mints_a_discoverable_head_and_main_never_moves() {
     assert_eq!(r.head.as_deref(), Some(r.ref_.split('@').next().unwrap()));
 
     // The rescue head exists in the store...
-    let heads_reader = checkpoint_history::heads::HeadStoreReader::new(
-        &checkpoint_format::layout(&store.0).heads_dir,
-        &checkpoint_format::layout(&store.0).current_file,
-    );
+    let layout = checkpoint_format::layout(&store.0);
+    let heads_reader =
+        checkpoint_history::heads::HeadStoreReader::new(&layout.heads_dir, &layout.current_file);
     let name = r.head.clone().unwrap();
     assert!(heads_reader.exists(&name).unwrap());
     // ...and MAIN NEVER MOVED.
@@ -329,4 +337,194 @@ fn store_rescue_mints_a_discoverable_head_and_main_never_moves() {
         }
         other => panic!("expected current main, got {other:?}"),
     }
+
+    // OWNERSHIP + RECOVERABILITY PROOF (Wave-2 review): resolve the head to
+    // its record, verify the CONFIGURED ownership, read the files lane, and
+    // recover the captured bytes through the CAS.
+    let head_value = heads_reader.read(&name).unwrap();
+    let checkpoint_id = head_value
+        .as_object()
+        .and_then(|o| o.get("checkpoint_id"))
+        .and_then(|v| v.as_str())
+        .expect("head carries checkpoint_id");
+    let reader = checkpoint_history::records::RecordStoreReader::new(&layout.records_dir);
+    let record = reader
+        .read(&checkpoint_format::RecordId::new(checkpoint_id.to_string()).unwrap())
+        .unwrap();
+    // The record carries the STORE's configured project/root ids — not the
+    // literals "rescue"/"rescue".
+    let config_text =
+        std::fs::read_to_string(store.0.join(checkpoint_format::config::STORE_FILE)).unwrap();
+    let config =
+        checkpoint_format::decode_config(&config_text, &store.0.to_string_lossy()).unwrap();
+    let record_value = record.value();
+    assert_eq!(
+        record_value.get("project_id").and_then(|v| v.as_str()),
+        config.project_id(),
+        "rescue record must carry the store's project_id"
+    );
+    assert_eq!(
+        record_value.get("root_id").and_then(|v| v.as_str()),
+        config.root_id(),
+        "rescue record must carry the store's root_id"
+    );
+    // FILES LANE: manifest hash -> manifest JSON -> entry hash -> blob.
+    let lanes = record.lanes().expect("record has lanes");
+    let files_entry = lanes.get("files").expect("files lane present");
+    let manifest_hash = files_entry
+        .as_object()
+        .and_then(|o| o.get("manifest_hash"))
+        .and_then(|v| v.as_str())
+        .expect("files lane carries manifest_hash")
+        .to_string();
+    let blobs = checkpoint_cas::BlobReader::new(&layout);
+    let manifest_bytes = blobs
+        .read_bytes(&checkpoint_format::ContentHash::new(manifest_hash).unwrap())
+        .unwrap();
+    let manifest =
+        checkpoint_format::parse_json(&String::from_utf8(manifest_bytes).unwrap()).unwrap();
+    let entries = manifest
+        .as_object()
+        .and_then(|o| o.get("payload"))
+        .and_then(|v| v.as_object())
+        .and_then(|o| o.get("entries"))
+        .and_then(|v| v.as_array())
+        .expect("files manifest payload entries");
+    let tree_entry = entries
+        .iter()
+        .find(|e| {
+            e.as_object()
+                .and_then(|o| o.get("path"))
+                .and_then(|v| v.as_str())
+                == Some("tree.txt")
+        })
+        .expect("captured tree.txt is in the rescue manifest");
+    let captured_hash = tree_entry
+        .as_object()
+        .and_then(|o| o.get("hash"))
+        .and_then(|v| v.as_str())
+        .expect("entry hash")
+        .to_string();
+    let recovered = blobs
+        .read_bytes(&checkpoint_format::ContentHash::new(captured_hash).unwrap())
+        .unwrap();
+    assert_eq!(
+        recovered, b"live-tree-bytes",
+        "the rescue bytes are RECOVERABLE"
+    );
+}
+#[test]
+fn stale_or_missing_confirmation_refuses() {
+    let t = TempRoot::new("stale");
+    std::fs::write(t.0.join("f.txt"), b"x").unwrap();
+    let plan = RestorePlan {
+        delete_paths: vec!["f.txt".into()],
+        entries: vec![],
+        store_root_real: None,
+        floor_paths: vec![],
+        protected_by_boundary: vec![],
+        inert_by_boundary: vec![],
+    };
+    let auth = authority(&t.0);
+    let control = t.0.join("control");
+    std::fs::create_dir_all(&control).unwrap();
+    let a = args(&control, false);
+
+    // NO token at all refuses.
+    let err = checkpoint_restore::execute::execute_restore::<FakeRescue>(
+        &auth,
+        &plan,
+        &a,
+        None,
+        Some(&FakeRescue {
+            panic_if_called: false,
+        }),
+        None,
+        None,
+        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "restore/no-confirmation");
+
+    // A token minted against a DIFFERENT root is stale here.
+    let other = TempRoot::new("stale-other");
+    let foreign = checkpoint_restore::execute::confirm_plan(&authority(&other.0), &plan, true);
+    let err = checkpoint_restore::execute::execute_restore::<FakeRescue>(
+        &auth,
+        &plan,
+        &a,
+        Some(&foreign),
+        Some(&FakeRescue {
+            panic_if_called: false,
+        }),
+        None,
+        None,
+        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "restore/stale-confirmation");
+    assert!(t.0.join("f.txt").exists(), "refusal touched nothing");
+
+    // Changing the PLAN after confirmation is the same staleness.
+    let token = checkpoint_restore::execute::confirm_plan(&auth, &plan, true);
+    let mut changed = plan.clone();
+    changed.delete_paths.push("g.txt".into());
+    let err = checkpoint_restore::execute::execute_restore::<FakeRescue>(
+        &auth,
+        &changed,
+        &a,
+        Some(&token),
+        Some(&FakeRescue {
+            panic_if_called: false,
+        }),
+        None,
+        None,
+        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "restore/stale-confirmation");
+}
+
+#[test]
+fn renamed_root_after_acquisition_blocks_rescue_and_mutation() {
+    // DETERMINISTIC SPLIT-IDENTITY PROOF: acquire authority, then rename
+    // the root's NAME. Revalidation refuses before ANY rescue capture or
+    // mutation — the safety net can never capture one tree while the
+    // executor mutates another.
+    let t = TempRoot::new("rename");
+    std::fs::write(t.0.join("f.txt"), b"x").unwrap();
+    let plan = RestorePlan {
+        delete_paths: vec!["f.txt".into()],
+        entries: vec![],
+        store_root_real: None,
+        floor_paths: vec![],
+        protected_by_boundary: vec![],
+        inert_by_boundary: vec![],
+    };
+    let auth = authority(&t.0);
+    let token = checkpoint_restore::execute::confirm_plan(&auth, &plan, true);
+    let moved =
+        t.0.parent()
+            .unwrap()
+            .join(format!("ckpt-exec-renamed-target-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&moved);
+    std::fs::rename(&t.0, &moved).unwrap();
+    let control = moved.join("control");
+    let a = args(&control, false);
+    let err = checkpoint_restore::execute::execute_restore::<FakeRescue>(
+        &auth,
+        &plan,
+        &a,
+        Some(&token),
+        Some(&FakeRescue {
+            panic_if_called: true,
+        }),
+        None,
+        None,
+        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "restore/root-identity-changed");
+    // The sink would have panicked: it was never called.
+    let _ = std::fs::remove_dir_all(&moved);
 }

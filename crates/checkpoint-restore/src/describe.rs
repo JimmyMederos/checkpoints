@@ -438,6 +438,10 @@ pub struct RestoreIntent {
     pub unusual_reasons: Vec<String>,
     pub planned_deletes: Vec<String>,
     pub planned_writes: Vec<String>,
+    /// STRENGTHENING over the frozen record (Wave-2 review): binds the
+    /// durable evidence to the exact plan identity. Absent on intents
+    /// minted by the frozen JS (optional on read; always written here).
+    pub plan_digest: Option<String>,
     pub started_at: String,
     pub finished_at: Option<String>,
 }
@@ -476,6 +480,7 @@ impl RestoreIntent {
         o.set("unusual_reasons", arr(&self.unusual_reasons));
         o.set("planned_deletes", arr(&self.planned_deletes));
         o.set("planned_writes", arr(&self.planned_writes));
+        o.set("plan_digest", opt(&self.plan_digest));
         o.set("started_at", jstr(&self.started_at));
         if self.phase == RestorePhase::Complete {
             o.set(
@@ -585,6 +590,16 @@ impl RestoreIntent {
             planned_deletes: str_vec("planned_deletes")?,
             planned_writes: str_vec("planned_writes")?,
             started_at: str_field("started_at")?,
+            // Optional on read for frozen-JS interop; the Rust writer
+            // always records it.
+            plan_digest: match obj.get("plan_digest") {
+                None | Some(JsonValue::Null) => None,
+                Some(v) => {
+                    Some(v.as_str().map(str::to_string).ok_or_else(|| {
+                        "intent.plan_digest is neither string nor null".to_string()
+                    })?)
+                }
+            },
             finished_at,
         })
     }

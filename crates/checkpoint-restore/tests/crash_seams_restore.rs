@@ -1,32 +1,40 @@
 //! Kill-seam proofs for the RESTORE PHASES (GATE4-INTERFACES.md Wave 2:
 //! "kill during EVERY phase recovers"). Same protocol as the store's
-//! crash_seams suite: the test binary is its own crash child; the parent
-//! arms exactly one seam via env, the child runs ONE destructive restore
-//! and dies mid-phase; the parent then asserts post-mortem invariants by
-//! reopening through reads only.
+//! crash_seams suite: this binary is its own crash child; the parent arms
+//! exactly one seam via env, the child runs ONE destructive restore and
+//! dies mid-phase.
 //!
-//! Coverage law: EXECUTED proofs must equal
+//! KILL => RECOVER (Wave-2 review): each killed scenario is then REOPENED
+//! by a fresh child process, RESUMED without re-capture or re-consent, and
+//! proven to reach the intended final tree while RETAINING THE ORIGINAL
+//! RESCUE REFERENCE.
+//!
+//! Coverage law: EXECUTED proofs equal
 //! `checkpoint_store::seam::RESTORE_CRASH_POINTS` exactly.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use checkpoint_format::JsonObject;
-use checkpoint_restore::announce::{Announcement, CapturedPaths, ManifestEntry};
-use checkpoint_restore::describe::inspect_intent;
-use checkpoint_restore::describe::RestoreInspection;
-use checkpoint_restore::execute::{execute_restore, ExecuteArgs, RestorePlan};
+use checkpoint_restore::announce::{ManifestEntry, DEFAULT_DELETE_THRESHOLDS};
+use checkpoint_restore::describe::{inspect_intent, RestoreInspection};
+use checkpoint_restore::execute::{
+    confirm_plan, execute_restore, ConsentToken, ExecuteArgs, RestorePlan,
+};
 use checkpoint_restore::rescue::{RescueRef, RescueSink};
 use checkpoint_restore::LiveTreeAuthority;
 
-/// A rescue sink that "succeeds" without touching a store: the kill proofs
-/// exercise the MATERIALIZER's phases, not the rescue mint.
-struct FakeRescue;
+const RESCUE_REF: &str = "restore-rescue@deadbeef";
 
+struct FakeRescue {
+    panic_if_called: bool,
+}
 impl RescueSink for FakeRescue {
     fn capture(&self, _root: &Path) -> Result<RescueRef, checkpoint_format::CheckpointError> {
+        if self.panic_if_called {
+            panic!("resume/recovery must NOT re-capture the rescue");
+        }
         Ok(RescueRef {
-            ref_: "restore-rescue@deadbeef".to_string(),
+            ref_: RESCUE_REF.to_string(),
             head: Some("restore-rescue".to_string()),
         })
     }
@@ -47,25 +55,30 @@ impl Drop for TempRoot {
     }
 }
 
-fn plan_with_one_delete() -> RestorePlan {
+fn authority(root: &Path) -> LiveTreeAuthority {
+    let rooted = checkpoint_fs::PlatformRootedDir::open(root).unwrap();
+    LiveTreeAuthority::from_rooted(rooted, root).unwrap()
+}
+
+/// The scenario plan: one doomed file (two in the two-delete variant) and
+/// a manifest LINK to write — links need no blob store, so the recovery
+/// children can complete without one.
+fn make_plan(two_deletes: bool) -> RestorePlan {
+    let mut delete_paths = vec!["doomed.txt".to_string()];
+    if two_deletes {
+        delete_paths.push("doomed2.txt".to_string());
+    }
     RestorePlan {
-        delete_paths: vec!["doomed.txt".to_string()],
-        entries: vec![ManifestEntry::File {
-            path: "kept.txt".into(),
-            digest: "0".repeat(64),
-            size: 2,
-            mode: None,
+        delete_paths,
+        entries: vec![ManifestEntry::Link {
+            path: "link.txt".into(),
+            target: "../elsewhere".into(),
         }],
         store_root_real: None,
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
     }
-}
-
-fn authority(root: &Path) -> LiveTreeAuthority {
-    let rooted = checkpoint_fs::PlatformRootedDir::open(root).unwrap();
-    LiveTreeAuthority::from_rooted(rooted, root).unwrap()
 }
 
 fn scenario(tag: &str) -> (TempRoot, PathBuf) {
@@ -76,53 +89,70 @@ fn scenario(tag: &str) -> (TempRoot, PathBuf) {
     (t, control)
 }
 
-fn run_child(seam: &str, root: &Path, control: &Path) -> i32 {
+fn spawn(mode: &str, root: &Path, control: &Path, seam: Option<&str>) -> i32 {
     let exe = std::env::current_exe().unwrap();
-    let status = Command::new(exe)
-        .args([
-            "--restore-crash-probe",
-            root.to_str().unwrap(),
-            control.to_str().unwrap(),
-        ])
-        .env("CHECKPOINT_ALLOW_CRASH_POINTS", "1")
-        .env("CHECKPOINT_CRASH_AT", seam)
-        .status()
-        .expect("spawn crash child");
-    status.code().unwrap_or(-1)
+    let mut cmd = Command::new(exe);
+    cmd.args([mode, root.to_str().unwrap(), control.to_str().unwrap()]);
+    if let Some(seam) = seam {
+        cmd.env("CHECKPOINT_ALLOW_CRASH_POINTS", "1")
+            .env("CHECKPOINT_CRASH_AT", seam);
+    }
+    cmd.status()
+        .expect("spawn restore child")
+        .code()
+        .unwrap_or(-1)
 }
 
-// ---- post-mortem invariants ------------------------------------------------
+// ---- kill + recover proofs --------------------------------------------------
 
 fn seam_rescued_nothing_deleted() -> Result<(), String> {
+    // A kill at rescued-nothing-deleted leaves the durable intent naming
+    // the rescue while NOTHING was unlinked...
     let (t, control) = scenario("rescued");
     assert_eq!(
-        run_child("restore:rescued-nothing-deleted", &t.0, &control),
+        spawn(
+            "--restore-crash-probe",
+            &t.0,
+            &control,
+            Some("restore:rescued-nothing-deleted")
+        ),
         -1
     );
-    // The intent EXISTS and names the rescue...
     match inspect_intent(&control).unwrap() {
         RestoreInspection::Incomplete(intent) => {
-            // The seam fires BEFORE the deleting transition is recorded:
-            // the durable record still says rescued — and that is the
-            // recovery truth (nothing was unlinked).
-            assert_eq!(intent.phase.as_str(), "rescued");
-            assert_eq!(intent.rescue_ref, "restore-rescue@deadbeef");
+            if intent.phase.as_str() != "rescued" {
+                return Err(format!(
+                    "durable phase was {}, expected rescued",
+                    intent.phase.as_str()
+                ));
+            }
+            if intent.rescue_ref != RESCUE_REF {
+                return Err(format!("rescue ref {} not retained", intent.rescue_ref));
+            }
         }
         other => return Err(format!("expected incomplete intent, got {other:?}")),
     }
-    // ...and STILL NOTHING WAS UNLINKED: a kill at this seam must leave the
-    // tree untouched (the record exists before any destruction).
-    Ok(())
+    if !t.0.join("doomed.txt").exists() {
+        return Err("tree was touched before any unlink may run".into());
+    }
+    // ...AND IT RECOVERS: a fresh process resumes to completion, retaining
+    // the ORIGINAL rescue reference (re-capture would panic the sink).
+    assert_eq!(spawn("--restore-resume-probe", &t.0, &control, None), 0);
+    recovered_final_tree(&t.0, &control)
 }
 
 fn seam_mid_delete_stops_between_unlinks() -> Result<(), String> {
     let (t, control) = scenario("middelete");
-    // Two doomed files: the seam fires after the FIRST unlink, so the
-    // second must still exist while the first is gone.
     std::fs::write(t.0.join("doomed2.txt"), b"bye2").unwrap();
-    let mut plan = plan_with_one_delete();
-    plan.delete_paths.push("doomed2.txt".to_string());
-    run_two_delete_child(&t.0, &control, &plan);
+    assert_eq!(
+        spawn(
+            "--restore-crash-probe-two",
+            &t.0,
+            &control,
+            Some("restore:mid-delete")
+        ),
+        -1
+    );
     if t.0.join("doomed.txt").exists() {
         return Err("first target should be unlinked".into());
     }
@@ -131,76 +161,100 @@ fn seam_mid_delete_stops_between_unlinks() -> Result<(), String> {
     }
     match inspect_intent(&control).unwrap() {
         RestoreInspection::Incomplete(intent) => {
-            assert_eq!(intent.phase.as_str(), "deleting");
+            if intent.phase.as_str() != "deleting" {
+                return Err("expected deleting phase".into());
+            }
         }
         other => return Err(format!("expected deleting intent, got {other:?}")),
     }
-    // And the recovery door refuses a fresh restore over it.
     if !inspect_intent(&control).unwrap().blocks_fresh_restore() {
         return Err("incomplete intent must block fresh restore".into());
     }
-    Ok(())
-}
-
-fn run_two_delete_child(root: &Path, control: &Path, plan: &RestorePlan) -> i32 {
-    let _ = plan;
-    let exe = std::env::current_exe().unwrap();
-    let status = Command::new(exe)
-        .args([
-            "--restore-crash-probe-two",
-            root.to_str().unwrap(),
-            control.to_str().unwrap(),
-        ])
-        .env("CHECKPOINT_ALLOW_CRASH_POINTS", "1")
-        .env("CHECKPOINT_CRASH_AT", "restore:mid-delete")
-        .status()
-        .expect("spawn crash child");
-    status.code().unwrap_or(-1)
+    // RECOVERY: the resume finishes the SECOND delete too.
+    assert_eq!(spawn("--restore-resume-probe-two", &t.0, &control, None), 0);
+    if t.0.join("doomed2.txt").exists() {
+        return Err("resume must finish the interrupted delete pass".into());
+    }
+    recovered_final_tree(&t.0, &control)
 }
 
 fn seam_deletes_done_writes_pending() -> Result<(), String> {
     let (t, control) = scenario("writespending");
-    let exe = std::env::current_exe().unwrap();
-    let status = Command::new(exe)
-        .args([
+    assert_eq!(
+        spawn(
             "--restore-crash-probe",
-            t.0.to_str().unwrap(),
-            control.to_str().unwrap(),
-        ])
-        .env("CHECKPOINT_ALLOW_CRASH_POINTS", "1")
-        .env("CHECKPOINT_CRASH_AT", "restore:deletes-done-writes-pending")
-        .status()
-        .expect("spawn crash child");
-    assert_eq!(status.code().unwrap_or(-1), -1);
-    // The delete LANDED (the pass completed), the write did NOT start, and
-    // the durable record says writing — so a resume knows exactly where to
-    // pick up.
+            &t.0,
+            &control,
+            Some("restore:deletes-done-writes-pending")
+        ),
+        -1
+    );
     if t.0.join("doomed.txt").exists() {
         return Err("delete pass should have completed".into());
     }
     match inspect_intent(&control).unwrap() {
         RestoreInspection::Incomplete(intent) => {
-            assert_eq!(intent.phase.as_str(), "writing");
+            if intent.phase.as_str() != "writing" {
+                return Err(format!(
+                    "expected writing phase, got {}",
+                    intent.phase.as_str()
+                ));
+            }
         }
         other => return Err(format!("expected writing intent, got {other:?}")),
+    }
+    // RECOVERY: the resume drives the write pass to completion.
+    assert_eq!(spawn("--restore-resume-probe", &t.0, &control, None), 0);
+    recovered_final_tree(&t.0, &control)
+}
+
+/// The shared post-recovery end state: every planned effect landed, the
+/// intent reads COMPLETE with the ORIGINAL rescue ref, and it no longer
+/// blocks a future restore.
+fn recovered_final_tree(root: &Path, control: &Path) -> Result<(), String> {
+    if root.join("doomed.txt").exists() || root.join("doomed2.txt").exists() {
+        return Err("final tree still holds doomed files".into());
+    }
+    match std::fs::read_link(root.join("link.txt")) {
+        Ok(target) => {
+            if target.to_str() != Some("../elsewhere") {
+                return Err("link target wrong".into());
+            }
+        }
+        Err(e) => return Err(format!("link written: {e}")),
+    }
+    match inspect_intent(control).unwrap() {
+        RestoreInspection::Complete(intent) => {
+            if intent.rescue_ref != RESCUE_REF {
+                return Err(format!("original rescue ref lost: {}", intent.rescue_ref));
+            }
+            if intent.finished_at.is_none() {
+                return Err("complete intent has no finished_at".into());
+            }
+        }
+        other => {
+            return Err(format!(
+                "expected complete intent after recovery, got {other:?}"
+            ))
+        }
     }
     Ok(())
 }
 
 fn coverage_executed_equals_declared() -> Result<(), String> {
-    // Law: this suite's EXECUTED proofs equal its declared slice exactly.
     let executed_vec = [
         "restore:rescued-nothing-deleted",
         "restore:mid-delete",
         "restore:deletes-done-writes-pending",
     ];
-    let mut executed: Vec<String> = executed_vec.iter().map(|s| s.to_string()).collect();
-    let mut declared: Vec<String> = checkpoint_store::seam::RESTORE_CRASH_POINTS
+    let declared: Vec<String> = checkpoint_store::seam::RESTORE_CRASH_POINTS
         .iter()
         .map(|s| s.to_string())
         .collect();
-    declared.sort();
+    let mut executed: Vec<String> = executed_vec.iter().map(|s| s.to_string()).collect();
     executed.sort();
+    let mut declared = declared;
+    declared.sort();
     if executed != declared {
         return Err(format!("executed {executed:?} != declared {declared:?}"));
     }
@@ -210,57 +264,74 @@ fn coverage_executed_equals_declared() -> Result<(), String> {
 /// Run one proof; failures are strings so the mini-runner can report all.
 type CrashCase = (&'static str, fn() -> Result<(), String>);
 
-// ---- crash-child entry point -----------------------------------------------
+// ---- crash-child entry points ----------------------------------------------
 
-fn run_executor(root: &Path, control: &Path, two_deletes: bool) {
-    let auth = authority(root);
-    let mut plan = plan_with_one_delete();
-    if two_deletes {
-        plan.delete_paths.push("doomed2.txt".to_string());
-    }
-    let args = ExecuteArgs {
+fn build_args(control: &Path, resume: bool) -> ExecuteArgs {
+    ExecuteArgs {
         control_dir: control.to_path_buf(),
-        resume: false,
+        resume,
         dry_run: false,
-        confirm_unusual: true,
-    };
-    let captured: Option<CapturedPaths> = None;
-    let _ = execute_restore::<FakeRescue>(
+    }
+}
+
+fn run_executor(root: &Path, control: &Path, two_deletes: bool, resume: bool) {
+    let auth = authority(root);
+    let plan = make_plan(two_deletes);
+    // The SAME plan is rebuilt deterministically here, so the token binds
+    // identically across processes — exactly what resume binding demands.
+    let token: ConsentToken = confirm_plan(&auth, &plan, true);
+    let args = build_args(control, resume);
+    match execute_restore::<FakeRescue>(
         &auth,
         &plan,
         &args,
-        Some(&FakeRescue),
+        Some(&token),
+        Some(&FakeRescue {
+            panic_if_called: resume,
+        }),
         None,
-        captured.as_ref(),
-        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
-    );
+        None,
+        DEFAULT_DELETE_THRESHOLDS,
+    ) {
+        Ok(outcome) => {
+            if resume && outcome.rescue_ref.as_deref() != Some(RESCUE_REF) {
+                eprintln!("FAILED: original rescue ref not retained");
+                std::process::exit(3);
+            }
+        }
+        Err(e) => {
+            eprintln!("child executor refused: {} ({})", e.code, e.message);
+            std::process::exit(4);
+        }
+    }
 }
-
-#[allow(dead_code)]
-fn unused(_: Announcement, _: JsonObject) {}
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() >= 4 && args[1] == "--restore-crash-probe" {
-        run_executor(Path::new(&args[2]), Path::new(&args[3]), false);
-        return;
-    }
-    if args.len() >= 4 && args[1] == "--restore-crash-probe-two" {
-        run_executor(Path::new(&args[2]), Path::new(&args[3]), true);
+    if args.len() >= 4 {
+        let root = Path::new(&args[2]);
+        let control = Path::new(&args[3]);
+        match args[1].as_str() {
+            "--restore-crash-probe" => run_executor(root, control, false, false),
+            "--restore-crash-probe-two" => run_executor(root, control, true, false),
+            "--restore-resume-probe" => run_executor(root, control, false, true),
+            "--restore-resume-probe-two" => run_executor(root, control, true, true),
+            _ => {}
+        }
         return;
     }
 
     let cases: Vec<CrashCase> = vec![
         (
-            "seam rescued-nothing-deleted (intent durable, tree untouched)",
+            "seam rescued-nothing-deleted kills AND recovers",
             seam_rescued_nothing_deleted,
         ),
         (
-            "seam mid-delete (stops between unlinks)",
+            "seam mid-delete kills AND recovers",
             seam_mid_delete_stops_between_unlinks,
         ),
         (
-            "seam deletes-done-writes-pending (phase=writing on disk)",
+            "seam deletes-done-writes-pending kills AND recovers",
             seam_deletes_done_writes_pending,
         ),
         (

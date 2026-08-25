@@ -95,6 +95,13 @@ impl LiveTreeAuthority {
 
     /// The REAL root this authority resolves to.
     /// The witnessed identity as a stable string for intent records.
+    /// Re-witness the root binding: the named path must STILL resolve to
+    /// the directory witnessed at acquisition. Wave-2 mutators call this
+    /// before every destructive step.
+    pub fn revalidate_binding(&self) -> Result<(), checkpoint_format::CheckpointError> {
+        self.rooted.revalidate_binding()
+    }
+
     pub fn identity_summary(&self) -> String {
         let id = self.rooted.identity();
         format!("{}:{}", id.device, id.inode)
@@ -958,6 +965,7 @@ mod describe_tests {
             unusual_reasons: vec![],
             planned_deletes: vec!["a.txt".into(), "b.txt".into()],
             planned_writes: vec!["c.txt".into()],
+            plan_digest: Some("0".repeat(64)),
             started_at: "2026-08-24T00:00:00Z".into(),
             finished_at: None,
         };
@@ -987,6 +995,7 @@ mod describe_tests {
             "  \"planned_writes\": [\n",
             "    \"c.txt\"\n",
             "  ],\n",
+            "  \"plan_digest\": \"0000000000000000000000000000000000000000000000000000000000000000\",\n",
             "  \"started_at\": \"2026-08-24T00:00:00Z\"\n",
             "}\n",
         );
@@ -1030,6 +1039,7 @@ mod describe_tests {
                 "  \"planned_writes\": [\n",
                 "    \"c.txt\"\n",
                 "  ],\n",
+                "  \"plan_digest\": \"0000000000000000000000000000000000000000000000000000000000000000\",\n",
                 "  \"started_at\": \"2026-08-24T00:00:00Z\",\n",
                 "  \"finished_at\": \"2026-08-24T01:00:00Z\"\n",
                 "}\n",
@@ -1369,6 +1379,7 @@ mod describe_tests {
             unusual_reasons: vec![],
             planned_deletes: vec![],
             planned_writes: vec![],
+            plan_digest: None,
             started_at: "t".into(),
             finished_at: None,
         };
