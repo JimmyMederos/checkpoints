@@ -544,7 +544,6 @@ mod announce_tests {
 mod describe_tests {
     use super::LiveTreeAuthority;
     use crate::describe::*;
-    use checkpoint_format::JsonValue;
 
     #[test]
     fn delete_walker_measures_through_the_handle() {
@@ -589,31 +588,51 @@ mod describe_tests {
     }
 
     #[test]
-    fn intent_roundtrip_is_durable_and_inspectable() {
+    fn typed_intent_state_machine() {
+        use crate::describe::*;
         let dir = std::env::temp_dir().join(format!("ckpt-intent-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        assert!(inspect_intent(&dir).unwrap().is_none());
-        let record = checkpoint_format::parse_json(
-            r#"{"record_type":"checkpoint-restore-intent","phase":"rescued"}"#,
+        assert_eq!(inspect_intent(&dir).unwrap(), RestoreInspection::None);
+
+        // PARITY LAW: two-space JSON + trailing newline.
+        record_intent(
+            &dir,
+            &RestoreIntent {
+                phase: RestorePhase::Rescued,
+                rescue_ref: Some("pre-main-0817".into()),
+                plan_digest: None,
+            },
         )
         .unwrap();
-        record_intent(&dir, &record).unwrap();
-        // PARITY LAW: two-space JSON + trailing newline.
         let raw = std::fs::read(dir.join("restore-intent.json")).unwrap();
         assert!(raw.ends_with(b"\n"));
         assert!(String::from_utf8_lossy(&raw).contains("\n  \"phase\""));
-        let read_back = inspect_intent(&dir).unwrap().unwrap();
-        assert_eq!(
-            read_back
-                .as_object()
-                .and_then(|o| o.get("phase"))
-                .and_then(JsonValue::as_str),
-            Some("rescued")
-        );
-        // Re-record overwrites durably (rename law), still parseable.
-        record_intent(&dir, &record).unwrap();
-        assert!(inspect_intent(&dir).unwrap().is_some());
+
+        match inspect_intent(&dir).unwrap() {
+            RestoreInspection::Readable(intent) => {
+                assert_eq!(intent.phase, RestorePhase::Rescued);
+                assert_eq!(intent.rescue_ref.as_deref(), Some("pre-main-0817"));
+            }
+            other => panic!("expected readable, got {other:?}"),
+        }
+
+        // Malformed bytes are an EXPLICIT unreadable diagnosis.
+        std::fs::write(dir.join("restore-intent.json"), br#"{"phase":"#).unwrap();
+        assert!(matches!(
+            inspect_intent(&dir).unwrap(),
+            RestoreInspection::Unreadable { .. }
+        ));
+
+        // An unknown phase refuses to become an intent.
+        std::fs::write(
+            dir.join("restore-intent.json"),
+            b"{\"record_type\":\"checkpoint-restore-intent\",\"phase\":\"halfway\"}",
+        )
+        .unwrap();
+        assert!(matches!(
+            inspect_intent(&dir).unwrap(),
+            RestoreInspection::Unreadable { .. }
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
