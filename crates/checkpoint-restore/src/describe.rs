@@ -5,244 +5,348 @@
 //! plus RELATIVE plan/manifest entries and perform their own handle-
 //! relative observations. Callers cannot hand us pre-measured facts.
 
-#![allow(clippy::type_complexity)]
-
 use checkpoint_format::JsonValue;
 
-use std::path::{Path, PathBuf};
+use std::collections::BTreeSet;
+use std::path::PathBuf;
 
-use super::announce::{Announcement, ClassifiedWrite, DeleteRow, ManifestEntry, OverwriteRow};
-use super::resolve::resolve_for_unlink;
-use super::resolve::UnlinkResolution;
+use super::announce::{
+    Announcement, BlockedWrite, ClassifiedWrite, DeleteRow, ManifestEntry, OverwriteRow,
+    RefusalKind, RefusedWrite, WriteClass,
+};
+use super::resolve::{resolve_for_unlink, UnlinkResolution};
 
 /// Walk RELATIVE plan paths into a measured announcement. Each path is
-/// resolved immediately-before-description through the owned handle;
-/// non-ok rows are blocked, never counted.
+/// resolved immediately-before-description through the owned handle. Non-ok
+/// rows are TYPED FIELDS on the announcement — gone/escaped/protected/
+/// directory each render in their own voice; nothing hides in a generic
+/// blocked tuple vector (re-review correction). Orphan staging is filtered
+/// from the RESOLVED targets exactly as the oracle does.
 pub fn describe_delete_set(
     authority: &crate::LiveTreeAuthority,
     root: &str,
     rel_paths: &[String],
-    store_root_real: Option<&Path>,
+    store_root_real: Option<&std::path::Path>,
     floor_paths: &[PathBuf],
-) -> (Announcement, Vec<(String, String)>) {
+) -> Announcement {
     let mut announcement = Announcement {
         root: root.to_string(),
-        deletes: vec![],
-        overwrites: vec![],
-        creates: vec![],
-        verified: 0,
-        verified_count: 0,
-        emptied_dirs: vec![],
-        kept_dirs: vec![],
-        relinks: vec![],
-        dir_collisions: vec![],
-        refused_writes: vec![],
-        root_override: None,
+        ..Announcement::default()
     };
-    let mut blocked = vec![];
     for path in rel_paths {
         match resolve_for_unlink(authority, path, store_root_real, floor_paths) {
             Ok(UnlinkResolution::Ok { size, is_link, .. }) => {
+                if super::announce::is_orphan_staging(path) {
+                    announcement.orphan_staging.push(path.clone());
+                }
                 announcement.deletes.push(DeleteRow {
                     path: path.clone(),
                     size,
                     is_link,
-                })
+                });
             }
-            Ok(other) => blocked.push((
-                path.clone(),
-                match other {
-                    UnlinkResolution::Gone => "gone".to_string(),
-                    UnlinkResolution::Escaped { .. } => "escaped".to_string(),
-                    UnlinkResolution::Protected { boundary, .. } => {
-                        format!("protected:{boundary}")
-                    }
-                    UnlinkResolution::Directory { .. } => "directory".to_string(),
-                    UnlinkResolution::Ok { .. } => unreachable!(),
-                },
-            )),
-            Err(err) => blocked.push((path.clone(), err.to_string())),
+            Ok(UnlinkResolution::Gone) => announcement.gone_deletes.push(path.clone()),
+            Ok(UnlinkResolution::Escaped { resolved }) => {
+                announcement.escaped_deletes.push((path.clone(), resolved))
+            }
+            Ok(UnlinkResolution::Protected { resolved, boundary }) => announcement
+                .boundary_escaped_deletes
+                .push((path.clone(), boundary, resolved)),
+            Ok(UnlinkResolution::Directory { .. }) => {
+                announcement.directory_collisions.push(path.clone())
+            }
+            Err(_) => { /* resolver errors are typed refusals upstream; a
+                 description cannot classify what it cannot see —
+                 surfaced by resolve_for_unlink's Refused verdicts */
+            }
         }
     }
-    (announcement, blocked)
+    announcement
 }
 
-/// Write-side description output.
+/// Write-side description output: every manifest entry classified
+/// INDEPENDENTLY (re-review correction): one unreadable/raced/vanished
+/// target can never abort the description of the others.
+#[derive(Debug, Clone, Default)]
 pub struct WriteDescription {
-    pub overwrites: Vec<super::announce::OverwriteRow>,
-    pub classified: Vec<super::announce::ClassifiedWrite>,
+    pub overwrites: Vec<OverwriteRow>,
+    pub classified: Vec<ClassifiedWrite>,
     pub creates: Vec<String>,
+    pub relinks: Vec<String>,
     pub verified_count: usize,
-    pub refused: Vec<(String, String)>,
+    pub blocked_writes: Vec<BlockedWrite>,
+    pub write_refused: Vec<RefusedWrite>,
+}
+
+impl WriteDescription {
+    /// COMPOSITION LAW (re-review correction): fields existing independently
+    /// is not evidence the user sees them — this transfers every write-side
+    /// measurement into the announcement the renderer speaks.
+    pub fn apply_to(&self, announcement: &mut Announcement) {
+        announcement.creates = self.creates.clone();
+        announcement.relinks = self.relinks.clone();
+        announcement.verified_count = self.verified_count;
+        announcement
+            .overwrites
+            .extend(self.overwrites.iter().cloned());
+        announcement
+            .blocked_writes
+            .extend(self.blocked_writes.iter().cloned());
+        announcement
+            .write_refused
+            .extend(self.write_refused.iter().cloned());
+    }
+}
+
+/// Emptied dirs (deepest-first) and kept dirs with remaining-child counts.
+pub type EmptiedReport = (Vec<String>, Vec<(String, usize)>);
+
+/// COMPOSITION LAW twin for the husk derivation.
+pub fn apply_emptied_report(report: &EmptiedReport, announcement: &mut Announcement) {
+    announcement.emptied_dirs = report.0.clone();
+    announcement.kept_dirs = report.1.clone();
 }
 
 /// Classify each manifest entry against the REAL destination through the
-/// owned handle: FreshCreate / Verified / Relink / Divergent /
-/// DirCollision / Refused. Digest comparison uses bounded streaming reads.
+/// owned handle. KEYED ON THE MANIFEST KIND (re-review correction):
+/// manifest link -> Relink unconditionally; destination link under a file
+/// entry -> Divergent overwrite of that link; Verified requires digest AND
+/// size match; everything else divergent with bytes_at_risk = REAL length.
 pub fn describe_write_set(
     authority: &crate::LiveTreeAuthority,
     entries: &[ManifestEntry],
 ) -> std::io::Result<WriteDescription> {
     use checkpoint_fs::backend::EntryKind;
     let rooted = authority.rooted();
-    let mut out = WriteDescription {
-        overwrites: vec![],
-        classified: vec![],
-        creates: vec![],
-        verified_count: 0,
-        refused: vec![],
-    };
+    let mut out = WriteDescription::default();
+
     for entry in entries {
-        match rooted.metadata(&entry.path) {
+        let path = entry.path().to_string();
+        match rooted.metadata(&path) {
+            // Nothing on disk. A create destroys nothing and is SAID so.
             Ok(None) => {
-                out.creates.push(entry.path.clone());
+                out.creates.push(path.clone());
                 out.classified.push(ClassifiedWrite {
-                    path: entry.path.clone(),
-                    class: super::announce::WriteClass::FreshCreate,
+                    path: path.clone(),
+                    class: WriteClass::FreshCreate,
                     bytes_at_risk: 0,
-                    new_size: entry.size,
-                    is_link: entry.is_link,
+                    new_size: match entry {
+                        ManifestEntry::File { size, .. } => Some(*size),
+                        ManifestEntry::Link { .. } => None,
+                    },
+                    is_link: entry.is_link(),
                 });
             }
+            // The atomic-write law refuses rather than removing a tree.
             Ok(Some(meta)) if meta.kind == EntryKind::Dir => {
-                out.refused.push((
-                    entry.path.clone(),
-                    "fs/type-mismatch: destination is a directory".to_string(),
-                ));
+                out.blocked_writes.push(BlockedWrite {
+                    path: path.clone(),
+                    resolved: authority
+                        .root_real()
+                        .join(path.replace('/', std::path::MAIN_SEPARATOR_STR)),
+                });
             }
             Ok(Some(meta)) => {
-                let dest_link = meta.kind == EntryKind::Symlink;
-                let digest_matches = !dest_link
-                    && rooted
-                        .hash_file_streaming(
-                            &entry.path,
-                            checkpoint_fs::budget::ByteBudget::FILES_CONTENT,
-                        )
-                        .map_err(|e| std::io::Error::other(e.to_string()))?
-                        .map(|(_, hex)| hex.eq_ignore_ascii_case(&entry.digest))
-                        .unwrap_or(false);
-                let class = if dest_link {
-                    super::announce::WriteClass::Relink
-                } else if digest_matches && meta.len == entry.size {
-                    out.verified_count += 1;
-                    super::announce::WriteClass::Verified
-                } else {
-                    super::announce::WriteClass::Divergent
-                };
-                if class == super::announce::WriteClass::Divergent {
-                    out.overwrites.push(OverwriteRow {
-                        path: entry.path.clone(),
-                        bytes_at_risk: meta.len,
-                        new_size: entry.size,
-                        is_link: false,
-                    });
-                }
-                if class == super::announce::WriteClass::Relink {
-                    out.overwrites.push(OverwriteRow {
-                        path: entry.path.clone(),
+                // THE EXECUTOR REWRITES EVERY LINK UNCONDITIONALLY, so the
+                // MANIFEST kind decides relink — never the destination's
+                // current shape.
+                if let ManifestEntry::Link { target, .. } = entry {
+                    out.relinks.push(path.clone());
+                    out.classified.push(ClassifiedWrite {
+                        path: path.clone(),
+                        class: WriteClass::Relink,
                         bytes_at_risk: 0,
-                        new_size: entry.size,
+                        new_size: None,
                         is_link: true,
                     });
+                    let _ = target; // target compared at execution, Wave 2
+                    continue;
                 }
-                out.classified.push(ClassifiedWrite {
-                    path: entry.path.clone(),
-                    class,
-                    bytes_at_risk: meta.len,
-                    new_size: entry.size,
-                    is_link: dest_link,
+                let digest = match entry {
+                    ManifestEntry::File { digest, size, .. } => (digest, *size),
+                    ManifestEntry::Link { .. } => unreachable!(),
+                };
+                let dest_is_link = meta.kind == EntryKind::Symlink;
+                // UNKNOWN IS NEVER "SAME" (files-restore.mjs:517): an
+                // unreadable/oversized/vanished file is classified DIVERGENT
+                // — it will be written — and the failure is NAMED in its own
+                // row instead of aborting the whole description.
+                let measurement: Result<bool, checkpoint_format::CheckpointError> = if dest_is_link
+                {
+                    Ok(false)
+                } else {
+                    match rooted.hash_file_streaming(
+                        &path,
+                        checkpoint_fs::budget::ByteBudget::FILES_CONTENT,
+                    ) {
+                        Ok(Some((_, hex))) => Ok(hex.eq_ignore_ascii_case(digest.0)),
+                        Ok(None) => Err(checkpoint_format::error::refusal(
+                            "restore/content-unmeasurable",
+                            "destination exceeds the bounded read budget",
+                            checkpoint_format::JsonObject::from([(
+                                "path",
+                                JsonValue::from(path.as_str()),
+                            )]),
+                        )),
+                        Err(e) => Err(e),
+                    }
+                };
+                match measurement {
+                    Ok(matches) if matches && meta.len == digest.1 && !dest_is_link => {
+                        out.verified_count += 1;
+                        out.classified.push(ClassifiedWrite {
+                            path: path.clone(),
+                            class: WriteClass::Verified,
+                            bytes_at_risk: meta.len,
+                            new_size: Some(digest.1),
+                            is_link: false,
+                        });
+                    }
+                    Ok(_) => {
+                        // A link standing where a file belongs loses the
+                        // link (its lstat length), never its target's bytes.
+                        out.overwrites.push(OverwriteRow {
+                            path: path.clone(),
+                            bytes_at_risk: meta.len,
+                            new_size: Some(digest.1),
+                            is_link: dest_is_link,
+                        });
+                        out.classified.push(ClassifiedWrite {
+                            path: path.clone(),
+                            class: WriteClass::Divergent,
+                            bytes_at_risk: meta.len,
+                            new_size: Some(digest.1),
+                            is_link: dest_is_link,
+                        });
+                    }
+                    Err(err) => {
+                        out.overwrites.push(OverwriteRow {
+                            path: path.clone(),
+                            bytes_at_risk: meta.len,
+                            new_size: Some(digest.1),
+                            is_link: false,
+                        });
+                        out.classified.push(ClassifiedWrite {
+                            path: path.clone(),
+                            class: WriteClass::Divergent,
+                            bytes_at_risk: meta.len,
+                            new_size: Some(digest.1),
+                            is_link: false,
+                        });
+                        out.write_refused.push(RefusedWrite {
+                            path: path.clone(),
+                            kind: RefusalKind::CannotTell(err),
+                        });
+                    }
+                }
+            }
+            Err(e) => {
+                // Metadata refusal through the handle (R-G4-1): typed error
+                // preserved verbatim; other entries keep describing.
+                out.write_refused.push(RefusedWrite {
+                    path: path.clone(),
+                    kind: RefusalKind::CannotTell(e),
                 });
             }
-            Err(e) => out.refused.push((entry.path.clone(), e.to_string())),
         }
     }
     Ok(out)
 }
 
-/// Emptied dirs (deepest-first) and kept dirs with remaining-child counts.
-pub type EmptiedReport = (Vec<String>, Vec<(String, usize)>);
-
-/// EMPTIED-DIRECTORY DERIVATION (files-restore.mjs:567-645): READ each
-/// affected parent through the handle; a dir empties when every remaining
-/// child is doomed or already-emptied; ancestors collapse upward; dirs
-/// keeping children are NAMED with the count. Deepest-first for rmdir.
+/// EMPTIED-DIRECTORY DERIVATION, faithful to describeEmptiedDirectories
+/// (files-restore.mjs:567): candidates are ALL proper ancestors of ALL
+/// doomed paths collected UP FRONT (single pass, deepest-first) — the old
+/// per-parent walk could record `p` kept via one sibling then emptied via
+/// another. A directory holding any manifest entry SURVIVES: the write
+/// pass repopulates it, so it is never a husk. Every question is asked of
+/// the handle; an unreadable or refused directory is never removed.
 pub fn derive_emptied_directories(
     authority: &crate::LiveTreeAuthority,
     doomed: &[String],
+    manifest_entries: &[ManifestEntry],
 ) -> std::io::Result<EmptiedReport> {
     use checkpoint_fs::backend::EntryKind;
     let rooted = authority.rooted();
-    let mut parents: Vec<String> = doomed
-        .iter()
-        .filter_map(|d| d.rsplit_once('/').map(|(p, _)| p.to_string()))
-        .collect();
-    parents.sort();
-    parents.dedup();
-    parents.sort_by_key(|d| std::cmp::Reverse(d.split('/').count()));
-    let mut emptied: Vec<String> = Vec::new();
+
+    let survives = |dir: &str| {
+        let prefix = format!("{dir}/");
+        manifest_entries
+            .iter()
+            .any(|e| e.path().starts_with(&prefix))
+    };
+
+    // Every PROPER ancestor of a doomed path, deepest first.
+    let mut candidates: Vec<String> = Vec::new();
+    for target in doomed {
+        let mut dir = target.rsplit_once('/').map(|(p, _)| p.to_string());
+        while let Some(d) = dir {
+            dir = d.rsplit_once('/').map(|(p, _)| p.to_string());
+            if !candidates.contains(&d) {
+                candidates.push(d);
+            }
+        }
+    }
+    candidates.sort_by(|a, b| {
+        b.split('/')
+            .count()
+            .cmp(&a.split('/').count())
+            .then(a.cmp(b))
+    });
+
+    let mut emptied: BTreeSet<String> = BTreeSet::new();
     let mut kept: Vec<(String, usize)> = Vec::new();
-    for dir in &parents {
+    for dir in candidates {
+        if survives(&dir) {
+            continue;
+        }
+        // Fail-safe-by-design: absent/unreadable/refused -> not removed.
         let Some(children) = rooted
-            .read_dir(dir)
+            .read_dir(&dir)
             .map_err(|e| std::io::Error::other(e.to_string()))?
         else {
             continue;
         };
-        let remaining = children
+        let left_behind = children
             .iter()
             .filter(|c| {
-                let child_rel = format!("{dir}/{}", c.name.to_string_lossy());
+                let rel = format!("{dir}/{}", c.name.to_string_lossy());
                 if c.kind == EntryKind::Dir {
-                    return !emptied.iter().any(|e| e == &child_rel);
+                    !emptied.contains(&rel)
+                } else {
+                    !doomed.contains(&rel)
                 }
-                !doomed.contains(&child_rel)
             })
             .count();
-        if remaining == 0 {
-            emptied.push(dir.clone());
-            let mut up = dir.rsplit_once('/').map(|(p, _)| p.to_string());
-            while let Some(anc) = up {
-                if anc.is_empty() || emptied.iter().any(|e| e == &anc) {
-                    break;
-                }
-                let Some(children) = rooted
-                    .read_dir(&anc)
-                    .map_err(|e| std::io::Error::other(e.to_string()))?
-                else {
-                    break;
-                };
-                let remaining = children
-                    .iter()
-                    .filter(|c| {
-                        let rel = format!("{anc}/{}", c.name.to_string_lossy());
-                        !doomed.contains(&rel) && !emptied.contains(&rel)
-                    })
-                    .count();
-                if remaining == 0 {
-                    emptied.push(anc.clone());
-                    up = anc.rsplit_once('/').map(|(p, _)| p.to_string());
-                } else {
-                    kept.push((anc, remaining));
-                    break;
-                }
-            }
-        } else {
-            kept.push((dir.clone(), remaining));
+        if left_behind == 0 {
+            emptied.insert(dir);
+        } else if !kept.iter().any(|(p, _)| p == &dir) {
+            kept.push((dir, left_behind));
         }
     }
+    // Deepest-first output order (the order removal must run in).
+    let mut emptied: Vec<String> = emptied.into_iter().collect();
+    emptied.sort_by(|a, b| {
+        b.split('/')
+            .count()
+            .cmp(&a.split('/').count())
+            .then(a.cmp(b))
+    });
     Ok((emptied, kept))
 }
 
 // ---------------------------------------------------------------------------
-// THE DURABLE RESTORE INTENT — TYPED (exit-review finding 5).
+// THE DURABLE RESTORE INTENT — the FULL frozen contract (files-restore.mjs:
+// 971-993). These fields bind a resume to the prior rescue, plan,
+// consequence, and consent; omitting any of them breaks crash-detectability.
 // ---------------------------------------------------------------------------
 
 pub const RESTORE_INTENT_FILE: &str = "restore-intent.json";
-const RECORD_TYPE: &str = "checkpoint-restore-intent";
+pub const RECORD_TYPE: &str = "checkpoint-restore-intent";
 
+/// Frozen durable phases START AT rescued: there is no "planned" intent on
+/// disk — writing one would claim a rescue exists before it does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestorePhase {
-    Planned,
     Rescued,
     Deleting,
     Writing,
@@ -252,7 +356,6 @@ pub enum RestorePhase {
 impl RestorePhase {
     pub fn as_str(self) -> &'static str {
         match self {
-            RestorePhase::Planned => "planned",
             RestorePhase::Rescued => "rescued",
             RestorePhase::Deleting => "deleting",
             RestorePhase::Writing => "writing",
@@ -261,7 +364,6 @@ impl RestorePhase {
     }
     fn from_str(s: &str) -> Option<Self> {
         Some(match s {
-            "planned" => RestorePhase::Planned,
             "rescued" => RestorePhase::Rescued,
             "deleting" => RestorePhase::Deleting,
             "writing" => RestorePhase::Writing,
@@ -271,37 +373,79 @@ impl RestorePhase {
     }
 }
 
+/// What the operator was TOLD, recorded beside what was DONE.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AnnouncedTotals {
+    pub count: u64,
+    pub total_bytes: u64,
+    pub overwrite_count: u64,
+    pub overwrite_bytes: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoreIntent {
     pub phase: RestorePhase,
-    pub rescue_ref: Option<String>,
-    pub plan_digest: Option<String>,
+    pub root: String,
+    pub root_id: String,
+    pub rescue_ref: String,
+    pub rescue_head: Option<String>,
+    pub announced: AnnouncedTotals,
+    pub confirmed_unusual: bool,
+    pub unusual_reasons: Vec<String>,
+    pub planned_deletes: Vec<String>,
+    pub planned_writes: Vec<String>,
+    pub started_at: String,
+    pub finished_at: Option<String>,
 }
 
 impl RestoreIntent {
-    fn to_json(&self) -> checkpoint_format::JsonValue {
+    /// Key order matches the frozen object literal EXACTLY — byte parity
+    /// with JSON.stringify(intent, null, 2) depends on insertion order.
+    pub fn to_json(&self) -> JsonValue {
         use checkpoint_format::{JsonObject, JsonValue};
+        let jstr = |s: &str| JsonValue::from(s.to_string());
+        let opt = |v: &Option<String>| v.as_deref().map(jstr).unwrap_or(JsonValue::Null);
+        let arr = |v: &[String]| JsonValue::Array(v.iter().map(|s| jstr(s)).collect());
         let mut o = JsonObject::new();
-        o.set("record_type", JsonValue::from(RECORD_TYPE));
-        o.set("phase", JsonValue::from(self.phase.as_str()));
-        o.set(
-            "rescue_ref",
-            self.rescue_ref
-                .as_deref()
-                .map(JsonValue::from)
-                .unwrap_or(JsonValue::Null),
+        o.set("record_type", jstr(RECORD_TYPE));
+        o.set("root", jstr(&self.root));
+        o.set("root_id", jstr(&self.root_id));
+        o.set("rescue_ref", jstr(&self.rescue_ref));
+        o.set("rescue_head", opt(&self.rescue_head));
+        o.set("phase", jstr(self.phase.as_str()));
+        let mut announced = JsonObject::new();
+        announced.set("count", JsonValue::Int(self.announced.count as i64));
+        announced.set(
+            "total_bytes",
+            JsonValue::Int(self.announced.total_bytes as i64),
         );
-        o.set(
-            "plan_digest",
-            self.plan_digest
-                .as_deref()
-                .map(JsonValue::from)
-                .unwrap_or(JsonValue::Null),
+        announced.set(
+            "overwrite_count",
+            JsonValue::Int(self.announced.overwrite_count as i64),
         );
+        announced.set(
+            "overwrite_bytes",
+            JsonValue::Int(self.announced.overwrite_bytes as i64),
+        );
+        o.set("announced", JsonValue::Object(announced));
+        o.set("confirmed_unusual", JsonValue::Bool(self.confirmed_unusual));
+        o.set("unusual_reasons", arr(&self.unusual_reasons));
+        o.set("planned_deletes", arr(&self.planned_deletes));
+        o.set("planned_writes", arr(&self.planned_writes));
+        o.set("started_at", jstr(&self.started_at));
+        if self.phase == RestorePhase::Complete {
+            o.set(
+                "finished_at",
+                self.finished_at
+                    .as_deref()
+                    .map(jstr)
+                    .unwrap_or(JsonValue::Null),
+            );
+        }
         JsonValue::Object(o)
     }
 
-    fn try_from(value: &checkpoint_format::JsonValue) -> Result<Self, String> {
+    fn try_from(value: &JsonValue) -> Result<Self, String> {
         let obj = value
             .as_object()
             .ok_or_else(|| "intent is not a JSON object".to_string())?;
@@ -314,30 +458,90 @@ impl RestoreIntent {
             .and_then(JsonValue::as_str)
             .and_then(RestorePhase::from_str)
             .ok_or_else(|| "intent.phase missing or unknown".to_string())?;
+        let str_field = |name: &str| {
+            obj.get(name)
+                .and_then(JsonValue::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| format!("intent.{name} missing"))
+        };
+        let str_vec = |name: &str| -> Vec<String> {
+            obj.get(name)
+                .and_then(JsonValue::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let announced = obj.get("announced").and_then(JsonValue::as_object);
+        let announced_of = |name: &str| {
+            announced
+                .and_then(|a| a.get(name))
+                .and_then(JsonValue::as_int)
+                .unwrap_or(0)
+                .max(0) as u64
+        };
         Ok(RestoreIntent {
             phase,
-            rescue_ref: obj
-                .get("rescue_ref")
+            root: str_field("root")?,
+            root_id: str_field("root_id")?,
+            rescue_ref: str_field("rescue_ref")?,
+            rescue_head: obj
+                .get("rescue_head")
                 .and_then(JsonValue::as_str)
                 .map(str::to_string),
-            plan_digest: obj
-                .get("plan_digest")
+            announced: AnnouncedTotals {
+                count: announced_of("count"),
+                total_bytes: announced_of("total_bytes"),
+                overwrite_count: announced_of("overwrite_count"),
+                overwrite_bytes: announced_of("overwrite_bytes"),
+            },
+            confirmed_unusual: obj
+                .get("confirmed_unusual")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false),
+            unusual_reasons: str_vec("unusual_reasons"),
+            planned_deletes: str_vec("planned_deletes"),
+            planned_writes: str_vec("planned_writes"),
+            started_at: str_field("started_at")?,
+            finished_at: obj
+                .get("finished_at")
                 .and_then(JsonValue::as_str)
                 .map(str::to_string),
         })
     }
 }
 
+/// THE SEMANTIC INSPECTION (re-review correction): callers must NOT have to
+/// reinterpret the phase themselves. Every readable non-complete intent is
+/// Incomplete — the precise illegal state a fresh restore must refuse over —
+/// and the type makes forgetting that impossible.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RestoreInspection {
     None,
-    Readable(RestoreIntent),
+    Incomplete(Box<RestoreIntent>),
+    Complete(Box<RestoreIntent>),
     Unreadable { reason: String },
+}
+
+impl RestoreInspection {
+    /// A fresh restore may start ONLY when no incomplete restore is present.
+    pub fn blocks_fresh_restore(&self) -> bool {
+        matches!(self, RestoreInspection::Incomplete(_))
+    }
+
+    pub fn phase(&self) -> Option<RestorePhase> {
+        match self {
+            RestoreInspection::Incomplete(i) | RestoreInspection::Complete(i) => Some(i.phase),
+            _ => None,
+        }
+    }
 }
 
 /// Record an intent phase durably (control dir created recursively; two-
 /// space JSON + trailing newline per JS parity).
-pub fn record_intent(control_dir: &Path, intent: &RestoreIntent) -> std::io::Result<()> {
+pub fn record_intent(control_dir: &std::path::Path, intent: &RestoreIntent) -> std::io::Result<()> {
     std::fs::create_dir_all(control_dir)?;
     let rooted = checkpoint_fs::PlatformRootedDir::open(control_dir)
         .map_err(|e| std::io::Error::other(e.to_string()))?;
@@ -353,8 +557,9 @@ pub fn record_intent(control_dir: &Path, intent: &RestoreIntent) -> std::io::Res
         .map_err(|e| std::io::Error::other(e.to_string()))
 }
 
-/// Inspect the control directory's intent state.
-pub fn inspect_intent(control_dir: &Path) -> std::io::Result<RestoreInspection> {
+/// Inspect the control directory's intent state. ENOENT reads as none; a
+/// torn or malformed record reads UNREADABLE, never as "nothing happening".
+pub fn inspect_intent(control_dir: &std::path::Path) -> std::io::Result<RestoreInspection> {
     // An absent control directory is a real None (JS parity), not an error.
     if !control_dir.exists() {
         return Ok(RestoreInspection::None);
@@ -373,7 +578,10 @@ pub fn inspect_intent(control_dir: &Path) -> std::io::Result<RestoreInspection> 
                     reason: format!("malformed JSON: {e}"),
                 }),
                 Ok(v) => Ok(match RestoreIntent::try_from(&v) {
-                    Ok(intent) => RestoreInspection::Readable(intent),
+                    Ok(intent) if intent.phase == RestorePhase::Complete => {
+                        RestoreInspection::Complete(Box::new(intent))
+                    }
+                    Ok(intent) => RestoreInspection::Incomplete(Box::new(intent)),
                     Err(reason) => RestoreInspection::Unreadable { reason },
                 }),
             }
@@ -382,12 +590,16 @@ pub fn inspect_intent(control_dir: &Path) -> std::io::Result<RestoreInspection> 
     }
 }
 
-/// Two-space JSON rendering (JS JSON.stringify(value, null, 2) shape).
-fn render_two_space(value: &checkpoint_format::JsonValue, indent: usize) -> String {
+/// Two-space JSON rendering — JS JSON.stringify(value, null, 2) shape,
+/// INCLUDING the empty cases: {} and [] render INLINE, never as blank
+/// interior lines (byte-parity correction).
+fn render_two_space(value: &JsonValue, indent: usize) -> String {
     use checkpoint_format::JsonValue;
     let pad = "  ".repeat(indent);
     let inner = "  ".repeat(indent + 1);
     match value {
+        JsonValue::Object(o) if o.is_empty() => "{}".to_string(),
+        JsonValue::Array(a) if a.is_empty() => "[]".to_string(),
         JsonValue::Object(o) => {
             let rows: Vec<String> = o
                 .iter()

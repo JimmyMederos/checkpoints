@@ -390,21 +390,46 @@ mod write_tests {
 }
 
 #[cfg(test)]
+mod write_observe_tests {
+    use super::*;
+    use crate::write::{observe_for_write, WriteResolution};
+
+    #[test]
+    fn existing_parent_observation_is_ok_not_needs_create() {
+        // RE-REVIEW CORRECTION: converting every Ok to NeedsCreate
+        // misreported ordinary writes as creations. Existing-parent
+        // observations stay Ok; only the absent-parent branch speaks
+        // NeedsCreate — and observation never creates anything either way.
+        let dir = std::env::temp_dir().join(format!("ckpt-observe-ok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        let auth = {
+            let rooted = checkpoint_fs::PlatformRootedDir::open(&dir).unwrap();
+            LiveTreeAuthority::from_rooted(rooted, &dir).unwrap()
+        };
+        match observe_for_write(&auth, "a/f.txt", None, &[]).unwrap() {
+            WriteResolution::Ok { resolved, .. } => {
+                assert_eq!(resolved, dir.join("a/f.txt"))
+            }
+            other => panic!("existing parent must observe Ok, got {other:?}"),
+        }
+        // Absent parent: NeedsCreate, and NOTHING created on disk.
+        match observe_for_write(&auth, "missing/f.txt", None, &[]).unwrap() {
+            WriteResolution::NeedsCreate { .. } => {}
+            other => panic!("expected needs-create, got {other:?}"),
+        }
+        assert!(!dir.join("missing").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
 mod announce_tests {
     use crate::announce::*;
 
     fn announcement(count: u64, bytes: u64) -> Announcement {
         Announcement {
             root: "/work".to_string(),
-            creates: vec![],
-            verified: 0,
-            verified_count: 0,
-            emptied_dirs: vec![],
-            kept_dirs: vec![],
-            relinks: vec![],
-            dir_collisions: vec![],
-            refused_writes: vec![],
-            root_override: None,
             deletes: (0..count)
                 .map(|i| DeleteRow {
                     path: format!("f{i}.txt"),
@@ -412,7 +437,7 @@ mod announce_tests {
                     is_link: false,
                 })
                 .collect(),
-            overwrites: vec![],
+            ..Announcement::default()
         }
     }
 
@@ -455,10 +480,27 @@ mod announce_tests {
     }
 
     #[test]
-    fn orphan_staging_is_named_but_not_escalated_as_user_data() {
+    fn orphan_matcher_is_the_exact_frozen_shape_in_any_segment() {
+        // The generated shape: write-<hex>-<16 lowercase hex>.tmp
+        assert!(is_orphan_staging("write-deadbeef-0123456789abcdef.tmp"));
+        assert!(is_orphan_staging(
+            "sub/dir/write-cafe1234-abcdef0123456789.tmp"
+        ));
+        // NOT a substring test: a user's own files are their own.
+        assert!(!is_orphan_staging("write-notes.tmp"));
+        assert!(!is_orphan_staging("write-1-short.tmp"));
+        assert!(!is_orphan_staging("notes/write-x.tmp"));
+        assert!(!is_orphan_staging("write-abc-0123456789ABCDEF.tmp"));
+        assert!(!is_orphan_staging("write-abc-0123456789abcdef.txt"));
+    }
+
+    #[test]
+    fn orphan_staging_excluded_from_escalation_and_alone_not_unusual() {
+        // Genuine litter: named, but NEVER a reason on its own — naming our
+        // own leftovers must not make the next restore louder (oracle law).
         let mut a = announcement(2, 10);
         a.deletes.push(DeleteRow {
-            path: "write-1234-abcd.tmp".to_string(),
+            path: "write-1234-abcd0123456789ef.tmp".to_string(),
             size: 999,
             is_link: false,
         });
@@ -467,10 +509,25 @@ mod announce_tests {
             enumerated(&["f0.txt", "f1.txt"]).as_ref(),
             DEFAULT_DELETE_THRESHOLDS,
         );
+        assert!(!assessment.unusual, "litter alone must not be unusual");
         assert_eq!(assessment.never_captured, Vec::<String>::new());
+
+        // A USER file that merely resembles litter escalates by name.
+        let mut b = announcement(2, 10);
+        b.deletes.push(DeleteRow {
+            path: "write-notes.tmp".to_string(),
+            size: 999,
+            is_link: false,
+        });
+        let assessment_b = assess_delete_set(
+            &b,
+            enumerated(&["f0.txt", "f1.txt"]).as_ref(),
+            DEFAULT_DELETE_THRESHOLDS,
+        );
+        assert!(assessment_b.unusual);
         assert_eq!(
-            assessment.orphan_staging,
-            vec!["write-1234-abcd.tmp".to_string()]
+            assessment_b.never_captured,
+            vec!["write-notes.tmp".to_string()]
         );
     }
 
@@ -507,7 +564,7 @@ mod announce_tests {
         a.overwrites.push(OverwriteRow {
             path: "kept.txt".to_string(),
             bytes_at_risk: 40,
-            new_size: 9,
+            new_size: Some(9),
             is_link: false,
         });
         let assessment = assess_delete_set(
@@ -530,7 +587,11 @@ mod announce_tests {
         assert!(lines.iter().any(|l| l.starts_with("!! CANNOT TELL")));
         assert!(lines
             .iter()
-            .any(|l| l.starts_with("!! UNUSUAL: never-captured-unknowable")));
+            .any(|l| l.starts_with("!! UNUSUAL: cannot determine whether any of these 12")));
+        // THE NON-DESTRUCTIVE REMAINDER renders too.
+        assert!(lines
+            .iter()
+            .any(|l| l.starts_with("Restoring 0 new file(s)")));
     }
 
     #[test]
@@ -547,131 +608,396 @@ mod announce_tests {
         assert!(lines[0].starts_with("This restore will DELETE 3 file(s), 7 bytes"));
         assert!(!lines.iter().any(|l| l.contains("!! ")));
     }
+
+    #[test]
+    fn every_safety_field_renders_never_silent() {
+        let mut a = announcement(1, 3);
+        a.relinks.push("link.txt".to_string());
+        a.emptied_dirs.push("husk".to_string());
+        a.kept_dirs.push(("keptdir".to_string(), 2));
+        a.gone_deletes.push("vanished.txt".to_string());
+        a.escaped_deletes
+            .push(("out.txt".into(), "/elsewhere/out.txt".into()));
+        a.boundary_escaped_deletes.push((
+            "inb.txt".into(),
+            ".git".into(),
+            "/work/.git/inb.txt".into(),
+        ));
+        a.directory_collisions.push("nowdir.txt".to_string());
+        a.orphan_staging
+            .push("write-beef-0123456789abcdef.tmp".to_string());
+        a.blocked_writes.push(BlockedWrite {
+            path: "collide.txt".into(),
+            resolved: "/work/collide.txt".into(),
+        });
+        a.write_refused.push(crate::announce::RefusedWrite {
+            path: "protected.txt".into(),
+            kind: crate::announce::RefusalKind::Boundary {
+                boundary: ".git".into(),
+                resolved: "/work/.git/protected.txt".into(),
+            },
+        });
+        a.root_override = Some(RootOverride {
+            expected_root_id: "0123456789abcdef0123456789abcdef".into(),
+            actual_root_id: "fedcba9876543210fedcba9876543210".into(),
+        });
+        let assessment = assess_delete_set(
+            &a,
+            enumerated(&["f0.txt"]).as_ref(),
+            DEFAULT_DELETE_THRESHOLDS,
+        );
+        let lines = render_announcement(&a, &assessment);
+        for needle in [
+            "Restoring 0 new file(s), 1 link(s)",
+            "  remove husk/",
+            "  keep keptdir/ — 2 entries not part of this checkpoint remain",
+            "-- vanished.txt is already gone",
+            "!! out.txt now resolves OUTSIDE the root",
+            "!! inb.txt now resolves INSIDE a protected boundary (.git:",
+            "!! nowdir.txt is now a DIRECTORY",
+            "-- write-beef-0123456789abcdef.tmp is a leftover",
+            "is a DIRECTORY where the checkpoint records a file",
+            "!! protected.txt now resolves INSIDE a protected boundary (.git)",
+            "!! DIFFERENT ROOT: this checkpoint was captured for another directory (0123456789ab",
+        ] {
+            assert!(
+                lines.iter().any(|l| l.contains(needle)),
+                "never silent — missing {needle:?} in {lines:?}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
 mod describe_tests {
     use super::LiveTreeAuthority;
+    use crate::announce::*;
     use crate::describe::*;
 
-    #[test]
-    fn delete_walker_measures_through_the_handle() {
-        let dir = std::env::temp_dir().join(format!("ckpt-desc-del-{}", std::process::id()));
+    fn authority(root: &std::path::Path) -> LiveTreeAuthority {
+        let rooted = checkpoint_fs::PlatformRootedDir::open(root).unwrap();
+        LiveTreeAuthority::from_rooted(rooted, root).unwrap()
+    }
+
+    fn temp(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("ckpt-desc-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn sha(bytes: &[u8]) -> String {
+        use sha2::Digest;
+        let mut h = sha2::Sha256::new();
+        sha2::Digest::update(&mut h, bytes);
+        format!("{:x}", sha2::Digest::finalize(h))
+    }
+
+    #[test]
+    fn delete_walker_types_every_non_ok_row_on_the_announcement() {
+        let dir = temp("del");
         std::fs::create_dir_all(dir.join(".git/hooks")).unwrap();
         std::fs::write(dir.join("a.txt"), b"12345").unwrap();
-        let auth = {
-            let rooted = checkpoint_fs::PlatformRootedDir::open(&dir).unwrap();
-            LiveTreeAuthority::from_rooted(rooted, &dir).unwrap()
-        };
-        let paths = vec!["a.txt".to_string(), "gone.txt".to_string()];
-        let (announcement, blocked) = describe_delete_set(&auth, "/work", &paths, None, &[]);
-        assert_eq!(announcement.count(), 1);
-        assert_eq!(announcement.total_bytes(), 5);
-        assert_eq!(blocked, vec![("gone.txt".to_string(), "gone".to_string())]);
-        // Boundary row: .git refuses through the handle walk too.
-        let (announcement, blocked) =
-            describe_delete_set(&auth, "/work", &[".git/hooks/x".to_string()], None, &[]);
-        assert_eq!(announcement.count(), 0);
-        assert!(blocked[0].1.starts_with("protected:"));
+        std::fs::write(dir.join("write-1-fedcba9876543210.tmp"), b"litter").unwrap();
+        let auth = authority(&dir);
+        let paths = vec![
+            "a.txt".to_string(),
+            "gone.txt".to_string(),
+            ".git/hooks/x".to_string(),
+            "write-1-fedcba9876543210.tmp".to_string(),
+        ];
+        let a = describe_delete_set(&auth, "/work", &paths, None, &[]);
+        // Orphans ARE resolved targets (they get deleted) AND named as ours.
+        assert_eq!(a.count(), 2);
+        assert_eq!(a.total_bytes(), 5 + 6);
+        // Typed rows, each in its OWN field — nothing hides in a generic
+        // blocked vector the renderer cannot speak.
+        assert_eq!(a.gone_deletes, vec!["gone.txt".to_string()]);
+        assert_eq!(
+            a.boundary_escaped_deletes[0].1, ".git",
+            "boundary row names its boundary"
+        );
+        // Orphan staging filtered from RESOLVED targets, named as ours.
+        assert_eq!(
+            a.orphan_staging,
+            vec!["write-1-fedcba9876543210.tmp".to_string()]
+        );
+        assert!(a.deletes.iter().any(|d| d.path.ends_with(".tmp")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn write_classifier_distinguishes_verified_divergent_create() {
-        use crate::announce::*;
-        use crate::describe::describe_write_set;
-        let dir = std::env::temp_dir().join(format!("ckpt-desc-wr2-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        // exists.txt holds bytes hashing to H; fresh.txt does not exist;
-        // blocker is a DIRECTORY (collision).
-        let content = b"hello";
-        use sha2_digest_helper::digest;
-        let h = digest(content);
-        std::fs::write(dir.join("exists.txt"), content).unwrap();
-        std::fs::create_dir_all(dir.join("blocker")).unwrap();
-        let auth = {
-            let rooted = checkpoint_fs::PlatformRootedDir::open(&dir).unwrap();
-            LiveTreeAuthority::from_rooted(rooted, &dir).unwrap()
-        };
-        let entries = vec![
-            ManifestEntry {
-                path: "exists.txt".into(),
-                is_link: false,
-                digest: h,
-                size: 5,
-            },
-            ManifestEntry {
-                path: "fresh.txt".into(),
-                is_link: false,
-                digest: "0".repeat(64),
-                size: 1,
-            },
-            ManifestEntry {
-                path: "blocker".into(),
-                is_link: false,
-                digest: "0".repeat(64),
-                size: 0,
-            },
-        ];
-        let desc = describe_write_set(&auth, &entries).unwrap();
-        let (refused, classified, creates, verified, overwrites) = (
-            desc.refused,
-            &desc.classified,
-            &desc.creates,
-            desc.verified_count,
-            &desc.overwrites,
-        );
-        assert_eq!(*creates, vec!["fresh.txt".to_string()]);
-        assert_eq!(verified, 1);
-        assert_eq!(refused.len(), 1);
-        assert!(refused[0].1.contains("directory"));
-        let divergent: Vec<_> = classified
-            .iter()
-            .filter(|c| c.class == WriteClass::Divergent)
-            .collect();
-        assert_eq!(divergent.len(), 0); // exists.txt matched exactly
-        assert_eq!(overwrites.len(), 0);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    mod sha2_digest_helper {
-        pub fn digest(bytes: &[u8]) -> String {
-            use sha2::Digest;
-            let mut h = sha2::Sha256::new();
-            sha2::Digest::update(&mut h, bytes);
-            format!("{:x}", sha2::Digest::finalize(h))
+    fn manifest_entry_parse_typed_and_strict() {
+        use checkpoint_format::parse_json;
+        // Frozen link shape: NO hash, NO size (files-lane.mjs:220).
+        let v = parse_json(r#"{"path":"lnk","kind":"link","target":"../real"}"#).unwrap();
+        match ManifestEntry::parse(&v).unwrap() {
+            ManifestEntry::Link { path, target } => {
+                assert_eq!((path.as_str(), target.as_str()), ("lnk", "../real"));
+            }
+            other => panic!("expected link, got {other:?}"),
+        }
+        // File shape carries hash/size/mode.
+        let v = parse_json(
+            r#"{"path":"f","kind":"file","size":3,"hash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","mode":420}"#,
+        )
+        .unwrap();
+        match ManifestEntry::parse(&v).unwrap() {
+            ManifestEntry::File { size, mode, .. } => {
+                assert_eq!((size, mode), (3, Some(420)));
+            }
+            other => panic!("expected file, got {other:?}"),
+        }
+        // INVALID ENTRIES REFUSE — they never vanish through Option.
+        for bad in [
+            r#"{"path":"u","kind":"socket"}"#,
+            r#"{"path":"n","kind":"file","size":-5,"hash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#,
+            r#"{"path":"h","kind":"file","size":1,"hash":"XYZ"}"#,
+            r#"{"path":"h","kind":"file","size":1,"hash":"0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef"}"#,
+            r#"{"path":"l","kind":"link"}"#,
+            r#"{"path":"l","kind":"file","hash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#,
+        ] {
+            let v = parse_json(bad).unwrap();
+            assert!(ManifestEntry::parse(&v).is_err(), "must refuse: {bad}");
         }
     }
 
     #[test]
-    fn typed_intent_state_machine() {
-        use crate::describe::*;
-        let dir = std::env::temp_dir().join(format!("ckpt-intent-{}", std::process::id()));
+    fn write_classifier_keys_relink_on_manifest_kind() {
+        let dir = temp("wr2");
+        std::fs::create_dir_all(&dir).unwrap();
+        let content = b"hello";
+        let h = sha(content);
+        std::fs::write(dir.join("exists.txt"), content).unwrap();
+        std::fs::create_dir_all(dir.join("blocker")).unwrap();
+        #[cfg(unix)]
+        {
+            // A destination LINK where the checkpoint records a FILE:
+            // an overwrite of the link (bytes at risk = its lstat len),
+            // NOT a relink.
+            std::os::unix::fs::symlink("/etc/hostname", dir.join("over-link")).unwrap();
+        }
+        let auth = authority(&dir);
+        let mut entries = vec![
+            ManifestEntry::File {
+                path: "exists.txt".into(),
+                digest: h.clone(),
+                size: 5,
+                mode: None,
+            },
+            ManifestEntry::File {
+                path: "fresh.txt".into(),
+                digest: "0".repeat(64),
+                size: 1,
+                mode: None,
+            },
+            ManifestEntry::File {
+                path: "blocker".into(),
+                digest: "0".repeat(64),
+                size: 0,
+                mode: None,
+            },
+            // MANIFEST link standing where a real file exists: Relink.
+            ManifestEntry::Link {
+                path: "exists.txt".into(),
+                target: "../real".into(),
+            },
+            #[cfg(unix)]
+            ManifestEntry::File {
+                path: "over-link".into(),
+                digest: "0".repeat(64),
+                size: 7,
+                mode: None,
+            },
+        ];
+        let desc = describe_write_set(&auth, &entries).unwrap();
+        assert_eq!(desc.creates, vec!["fresh.txt".to_string()]);
+        assert_eq!(desc.verified_count, 1);
+        assert_eq!(desc.blocked_writes.len(), 1);
+        assert_eq!(desc.blocked_writes[0].path, "blocker");
+        // Relink comes from the MANIFEST kind, unconditionally.
+        assert_eq!(desc.relinks.len(), 1);
+        let classes: Vec<_> = desc
+            .classified
+            .iter()
+            .map(|c| (&c.class, c.is_link))
+            .collect();
+        assert!(classes.contains(&(&WriteClass::Relink, true)));
+        #[cfg(unix)]
+        {
+            let link_overwrite = desc
+                .overwrites
+                .iter()
+                .find(|o| o.path == "over-link")
+                .expect("dest link under file entry is an OVERWRITE");
+            assert!(link_overwrite.is_link);
+            assert!(
+                link_overwrite.bytes_at_risk < 100,
+                "link lstat len, not target bytes"
+            );
+            let _ = &mut entries;
+        }
+        let divergent: Vec<_> = desc
+            .classified
+            .iter()
+            .filter(|c| c.class == WriteClass::Divergent)
+            .collect();
+        assert_eq!(divergent.len(), if cfg!(unix) { 1 } else { 0 });
+        assert!(desc.write_refused.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_refused_target_never_aborts_the_description() {
+        // RE-REVIEW CORRECTION: errors used to abort the whole description
+        // with `?`. Each target classifies INDEPENDENTLY; the failure keeps
+        // its TYPED checkpoint error in a cannot-tell row while the other
+        // entries are still described and verified beside it.
+        #[cfg(unix)]
+        {
+            let dir = temp("abort");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("good.txt"), b"ok").unwrap();
+            let outside =
+                std::env::temp_dir().join(format!("ckpt-abort-out-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&outside);
+            std::fs::create_dir_all(&outside).unwrap();
+            std::os::unix::fs::symlink(&outside, dir.join("swap")).unwrap();
+            let auth = authority(&dir);
+            let entries = vec![
+                ManifestEntry::File {
+                    path: "swap/deep.txt".into(),
+                    digest: sha(b"x"),
+                    size: 1,
+                    mode: None,
+                },
+                ManifestEntry::File {
+                    path: "good.txt".into(),
+                    digest: sha(b"ok"),
+                    size: 2,
+                    mode: None,
+                },
+            ];
+            let desc = describe_write_set(&auth, &entries).unwrap();
+            assert_eq!(desc.creates.len(), 0);
+            // good.txt verified BESIDE the refused one.
+            assert_eq!(desc.verified_count, 1);
+            assert_eq!(desc.write_refused.len(), 1);
+            match &desc.write_refused[0].kind {
+                RefusalKind::CannotTell(err) => {
+                    assert_eq!(err.code, "fs/type-mismatch");
+                }
+                other => panic!("expected cannot-tell, got {other:?}"),
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&outside);
+        }
+    }
+
+    #[test]
+    fn typed_intent_state_machine_and_byte_parity() {
+        let dir = temp("intent");
         assert_eq!(inspect_intent(&dir).unwrap(), RestoreInspection::None);
 
-        // PARITY LAW: two-space JSON + trailing newline.
-        record_intent(
-            &dir,
-            &RestoreIntent {
-                phase: RestorePhase::Rescued,
-                rescue_ref: Some("pre-main-0817".into()),
-                plan_digest: None,
+        let intent = RestoreIntent {
+            phase: RestorePhase::Rescued,
+            root: "/work/tree".into(),
+            root_id: "rootid-123456".into(),
+            rescue_ref: "pre-main-0817".into(),
+            rescue_head: None,
+            announced: AnnouncedTotals {
+                count: 2,
+                total_bytes: 10,
+                overwrite_count: 1,
+                overwrite_bytes: 40,
             },
+            confirmed_unusual: false,
+            unusual_reasons: vec![],
+            planned_deletes: vec!["a.txt".into(), "b.txt".into()],
+            planned_writes: vec!["c.txt".into()],
+            started_at: "2026-08-24T00:00:00Z".into(),
+            finished_at: None,
+        };
+        record_intent(&dir, &intent).unwrap();
+
+        // BYTE PARITY WITH THE FROZEN ORACLE: JSON.stringify(intent,null,2)+"\n".
+        let expected = concat!(
+            "{\n",
+            "  \"record_type\": \"checkpoint-restore-intent\",\n",
+            "  \"root\": \"/work/tree\",\n",
+            "  \"root_id\": \"rootid-123456\",\n",
+            "  \"rescue_ref\": \"pre-main-0817\",\n",
+            "  \"rescue_head\": null,\n",
+            "  \"phase\": \"rescued\",\n",
+            "  \"announced\": {\n",
+            "    \"count\": 2,\n",
+            "    \"total_bytes\": 10,\n",
+            "    \"overwrite_count\": 1,\n",
+            "    \"overwrite_bytes\": 40\n",
+            "  },\n",
+            "  \"confirmed_unusual\": false,\n",
+            "  \"unusual_reasons\": [],\n",
+            "  \"planned_deletes\": [\n",
+            "    \"a.txt\",\n",
+            "    \"b.txt\"\n",
+            "  ],\n",
+            "  \"planned_writes\": [\n",
+            "    \"c.txt\"\n",
+            "  ],\n",
+            "  \"started_at\": \"2026-08-24T00:00:00Z\"\n",
+            "}\n",
+        );
+        let raw = std::fs::read(dir.join("restore-intent.json")).unwrap();
+        assert_eq!(String::from_utf8_lossy(&raw), expected, "byte parity");
+
+        // Readable non-complete = INCOMPLETE: blocks a fresh restore.
+        match inspect_intent(&dir).unwrap() {
+            RestoreInspection::Incomplete(i) => {
+                assert_eq!(i.phase, RestorePhase::Rescued);
+                assert_eq!(i.rescue_ref, "pre-main-0817");
+                assert_eq!(i.announced.overwrite_bytes, 40);
+                assert!(RestoreInspection::Incomplete(i.clone()).blocks_fresh_restore());
+            }
+            other => panic!("expected incomplete, got {other:?}"),
+        }
+
+        // Complete reads as Complete (finished_at appended last).
+        std::fs::write(
+            dir.join("restore-intent.json"),
+            concat!(
+                "{\n",
+                "  \"record_type\": \"checkpoint-restore-intent\",\n",
+                "  \"root\": \"/work/tree\",\n",
+                "  \"root_id\": \"rootid-123456\",\n",
+                "  \"rescue_ref\": \"pre-main-0817\",\n",
+                "  \"rescue_head\": null,\n",
+                "  \"phase\": \"complete\",\n",
+                "  \"announced\": {\n",
+                "    \"count\": 2,\n",
+                "    \"total_bytes\": 10,\n",
+                "    \"overwrite_count\": 1,\n",
+                "    \"overwrite_bytes\": 40\n",
+                "  },\n",
+                "  \"confirmed_unusual\": false,\n",
+                "  \"unusual_reasons\": [],\n",
+                "  \"planned_deletes\": [\n",
+                "    \"a.txt\",\n",
+                "    \"b.txt\"\n",
+                "  ],\n",
+                "  \"planned_writes\": [\n",
+                "    \"c.txt\"\n",
+                "  ],\n",
+                "  \"started_at\": \"2026-08-24T00:00:00Z\",\n",
+                "  \"finished_at\": \"2026-08-24T01:00:00Z\"\n",
+                "}\n",
+            ),
         )
         .unwrap();
-        let raw = std::fs::read(dir.join("restore-intent.json")).unwrap();
-        assert!(raw.ends_with(b"\n"));
-        assert!(String::from_utf8_lossy(&raw).contains("\n  \"phase\""));
-
         match inspect_intent(&dir).unwrap() {
-            RestoreInspection::Readable(intent) => {
-                assert_eq!(intent.phase, RestorePhase::Rescued);
-                assert_eq!(intent.rescue_ref.as_deref(), Some("pre-main-0817"));
+            RestoreInspection::Complete(i) => {
+                assert_eq!(i.finished_at.as_deref(), Some("2026-08-24T01:00:00Z"));
+                assert!(!RestoreInspection::Complete(i).blocks_fresh_restore());
             }
-            other => panic!("expected readable, got {other:?}"),
+            other => panic!("expected complete, got {other:?}"),
         }
 
         // Malformed bytes are an EXPLICIT unreadable diagnosis.
@@ -693,43 +1019,131 @@ mod describe_tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn composition_transfers_every_measurement_into_the_announcement() {
+        let dir = temp("compose");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("kept.txt"), b"same-bytes-here").unwrap();
+        std::fs::create_dir_all(dir.join("husk")).unwrap();
+        std::fs::write(dir.join("husk/doomed.txt"), b"x").unwrap();
+        std::fs::write(dir.join("husk/also-gone.txt"), b"y").unwrap();
+        let auth = authority(&dir);
+        let mut announcement = describe_delete_set(
+            &auth,
+            "/work",
+            &[
+                "husk/doomed.txt".to_string(),
+                "husk/also-gone.txt".to_string(),
+            ],
+            None,
+            &[],
+        );
+        let entries = vec![ManifestEntry::File {
+            path: "kept.txt".into(),
+            digest: sha(b"same-bytes-here"),
+            size: 15,
+            mode: None,
+        }];
+        let wd = describe_write_set(&auth, &entries).unwrap();
+        wd.apply_to(&mut announcement);
+        let report =
+            derive_emptied_directories(&auth, &announcement.delete_paths(), &entries).unwrap();
+        apply_emptied_report(&report, &mut announcement);
+        assert_eq!(announcement.verified_count, 1);
+        assert_eq!(announcement.emptied_dirs, vec!["husk".to_string()]);
+        let lines = render_announcement(
+            &announcement,
+            &assess_delete_set(&announcement, None, DEFAULT_DELETE_THRESHOLDS),
+        );
+        // The renderer can speak every field because composition moved them in.
+        assert!(lines.iter().any(|l| l.contains("1 already match")));
+        assert!(lines.iter().any(|l| l.contains("remove husk/")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
 mod emptied_tests {
+    use super::LiveTreeAuthority;
+    use crate::announce::ManifestEntry;
     use crate::describe::derive_emptied_directories;
-    use crate::LiveTreeAuthority;
+
+    fn authority(root: &std::path::Path) -> LiveTreeAuthority {
+        let rooted = checkpoint_fs::PlatformRootedDir::open(root).unwrap();
+        LiveTreeAuthority::from_rooted(rooted, root).unwrap()
+    }
 
     #[test]
     fn emptied_dirs_derive_from_real_reads_not_plan_guesses() {
         let dir = std::env::temp_dir().join(format!("ckpt-emptied-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        // root/inner/leaf with only leaf's file doomed; inner keeps a keeper.
         std::fs::create_dir_all(dir.join("inner/leaf")).unwrap();
         std::fs::write(dir.join("inner/leaf/doomed.txt"), b"x").unwrap();
         std::fs::write(dir.join("inner/keeper.txt"), b"y").unwrap();
         std::fs::create_dir_all(dir.join("emptyline/leaf")).unwrap();
         std::fs::write(dir.join("emptyline/leaf/gone.txt"), b"z").unwrap();
-        let auth = {
-            let rooted = checkpoint_fs::PlatformRootedDir::open(&dir).unwrap();
-            LiveTreeAuthority::from_rooted(rooted, &dir).unwrap()
-        };
+        let auth = authority(&dir);
         let doomed = vec![
             "inner/leaf/doomed.txt".to_string(),
             "emptyline/leaf/gone.txt".to_string(),
         ];
-        let (emptied, kept) = derive_emptied_directories(&auth, &doomed).unwrap();
+        let (emptied, kept) = derive_emptied_directories(&auth, &doomed, &[]).unwrap();
         assert!(
             emptied.contains(&"inner/leaf".to_string()),
             "leaf empties: {emptied:?}"
         );
-        assert!(
-            emptied.contains(&"emptyline/leaf".to_string()),
-            "emptyline/leaf empties: {emptied:?}"
-        );
-        // inner KEEPS keeper.txt — named with the count, never silently removed.
+        assert!(emptied.contains(&"emptyline/leaf".to_string()));
+        // inner KEEPS keeper.txt — named with the count.
         let kept_inner = kept.iter().find(|(d, _)| d == "inner").expect("inner kept");
         assert_eq!(kept_inner.1, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manifest_survivor_prevents_husk_announcement() {
+        // ORACLE LAW: a directory holding a manifest entry is never a husk —
+        // the restore writes it back underneath the deletes.
+        let dir = std::env::temp_dir().join(format!("ckpt-survives-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/old.txt"), b"x").unwrap();
+        let auth = authority(&dir);
+        let doomed = vec!["sub/old.txt".to_string()];
+        let survivors = vec![ManifestEntry::File {
+            path: "sub/new.txt".into(),
+            digest: "0".repeat(64),
+            size: 1,
+            mode: None,
+        }];
+        let (emptied, _) = derive_emptied_directories(&auth, &doomed, &survivors).unwrap();
+        assert!(emptied.is_empty(), "survivor keeps sub alive: {emptied:?}");
+        // And without the survivor it empties again.
+        let (emptied, _) = derive_emptied_directories(&auth, &doomed, &[]).unwrap();
+        assert_eq!(emptied, vec!["sub".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_sibling_parent_is_disjoint_kept_or_emptied_never_both() {
+        // p/a/file and p/b/file both doomed: ONE pass over pre-collected
+        // candidates decides p exactly once.
+        let dir = std::env::temp_dir().join(format!("ckpt-sibs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("p/a")).unwrap();
+        std::fs::create_dir_all(dir.join("p/b")).unwrap();
+        std::fs::write(dir.join("p/a/file"), b"x").unwrap();
+        std::fs::write(dir.join("p/b/file"), b"y").unwrap();
+        std::fs::write(dir.join("p/keeper"), b"z").unwrap();
+        let auth = authority(&dir);
+        let doomed = vec!["p/a/file".to_string(), "p/b/file".to_string()];
+        let (emptied, kept) = derive_emptied_directories(&auth, &doomed, &[]).unwrap();
+        assert!(emptied.iter().all(|e| e != "p"), "p keeps a child");
+        assert_eq!(
+            kept.iter().filter(|(d, _)| d == "p").count(),
+            1,
+            "p appears exactly once among kept: {kept:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

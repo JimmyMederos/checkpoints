@@ -73,16 +73,11 @@ pub fn observe_for_write(
     store_root_real: Option<&Path>,
     floor_paths: &[PathBuf],
 ) -> std::io::Result<WriteResolution> {
-    let mut r = resolve_inner(authority, rel_path, store_root_real, floor_paths, false)?;
-    if let WriteResolution::Ok {
-        parent_real: _,
-        resolved,
-    } = r
-    {
-        // Observation cannot promise the parent exists when it did not.
-        r = WriteResolution::NeedsCreate { resolved };
-    }
-    Ok(r)
+    // OBSERVE-ONLY, NO CONVERSION (exit-review correction): resolve_inner's
+    // absent-parent branch already returns NeedsCreate; an existing-parent
+    // observation is a real Ok and must stay one. Converting every Ok to
+    // NeedsCreate misreported ordinary writes as creations.
+    resolve_inner(authority, rel_path, store_root_real, floor_paths, false)
 }
 
 /// POST-CONSENT parent creation through the owned handle. Re-witnesses every

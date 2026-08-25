@@ -5,8 +5,12 @@
 //! "nothing unusual" when it could not look is worse than no check — it
 //! converts ignorance into reassurance. An unenumerable captured-path set
 //! yields `cannot_tell`, and cannot_tell escalates exactly like unusual.
-//! (Wave-1 exit correction: Enumerated CARRIES THE SET — every measured
-//! target is compared against it and never-captured paths are returned.)
+//!
+//! MANIFEST CONTRACT (re-review correction): frozen files-lane entries are
+//! `{path, kind:"file", size, hash, mode}` OR `{path, kind:"link", target}`
+//! (files-lane.mjs:220) — links carry NO hash and NO size. The typed parser
+//! returns Result and refuses malformed entries; an invalid entry must never
+//! silently disappear through Option, and never parse as the wrong kind.
 
 use checkpoint_format::JsonValue;
 use std::collections::BTreeSet;
@@ -32,35 +36,127 @@ pub struct DeleteRow {
     pub is_link: bool,
 }
 
-/// One measured overwrite: an in-checkpoint path CHANGED SINCE capture.
-/// Overwriting an uncaptured edit is destructive too.
+/// One measured overwrite: an in-checkpoint FILE whose bytes have diverged
+/// — or a link standing where the checkpoint records a file (its own
+/// bytes-at-risk is the link's lstat length; the NAME is what is replaced).
 #[derive(Debug, Clone)]
 pub struct OverwriteRow {
     pub path: String,
     pub bytes_at_risk: u64,
-    pub new_size: u64,
+    pub new_size: Option<u64>,
     pub is_link: bool,
 }
 
-/// Typed manifest entry (files-lane payload shape, files-lane.mjs).
-#[derive(Debug, Clone)]
-pub struct ManifestEntry {
-    pub path: String,
-    pub is_link: bool,
-    pub digest: String,
-    pub size: u64,
+/// A typed manifest entry. Links and files are DIFFERENT KINDS, not a flag:
+/// a link has a target and no digest; a file has a digest, a size, and an
+/// observed mode. Parsing refuses anything else.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ManifestEntry {
+    File {
+        path: String,
+        digest: String,
+        size: u64,
+        mode: Option<u32>,
+    },
+    Link {
+        path: String,
+        target: String,
+    },
 }
 
-/// How a WRITE target relates to the destination (fileMatchesManifest).
+impl ManifestEntry {
+    pub fn path(&self) -> &str {
+        match self {
+            ManifestEntry::File { path, .. } => path,
+            ManifestEntry::Link { path, .. } => path,
+        }
+    }
+
+    pub fn is_link(&self) -> bool {
+        matches!(self, ManifestEntry::Link { .. })
+    }
+
+    /// Parse one files-lane payload entry (files-lane.mjs walkTree output).
+    /// Malformed entries REFUSE with a typed error; they never vanish into
+    /// Option and never parse as the wrong kind.
+    pub fn parse(value: &JsonValue) -> Result<ManifestEntry, checkpoint_format::CheckpointError> {
+        let refuse = |msg: String| {
+            Err(checkpoint_format::error::refusal(
+                "restore/manifest-entry-invalid",
+                msg,
+                checkpoint_format::JsonObject::new(),
+            ))
+        };
+        let Some(o) = value.as_object() else {
+            return refuse("manifest entry is not a JSON object".to_string());
+        };
+        let Some(path) = o.get("path").and_then(JsonValue::as_str) else {
+            return refuse("manifest entry has no string path".to_string());
+        };
+        let Some(kind) = o.get("kind").and_then(JsonValue::as_str) else {
+            return refuse(format!("manifest entry {path:?} has no string kind"));
+        };
+        match kind {
+            "file" => {
+                let Some(digest) = o.get("hash").and_then(JsonValue::as_str) else {
+                    return refuse(format!("manifest file entry {path:?} has no hash"));
+                };
+                // 64 LOWERCASE hex — anything else is not our capture format.
+                let hex_ok = digest.len() == 64
+                    && digest
+                        .bytes()
+                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+                if !hex_ok {
+                    return refuse(format!(
+                        "manifest file entry {path:?} hash is not 64 lowercase hex digits"
+                    ));
+                }
+                let Some(size_int) = o.get("size").and_then(JsonValue::as_int) else {
+                    return refuse(format!("manifest file entry {path:?} has no integer size"));
+                };
+                if size_int < 0 {
+                    return refuse(format!(
+                        "manifest file entry {path:?} has negative size {size_int}"
+                    ));
+                }
+                Ok(ManifestEntry::File {
+                    path: path.to_string(),
+                    digest: digest.to_string(),
+                    size: size_int as u64,
+                    mode: o.get("mode").and_then(JsonValue::as_int).map(|m| m as u32),
+                })
+            }
+            "link" => {
+                let Some(target) = o.get("target").and_then(JsonValue::as_str) else {
+                    return refuse(format!("manifest link entry {path:?} has no string target"));
+                };
+                Ok(ManifestEntry::Link {
+                    path: path.to_string(),
+                    target: target.to_string(),
+                })
+            }
+            other => refuse(format!(
+                "manifest entry {path:?} has unknown kind {other:?}"
+            )),
+        }
+    }
+}
+
+/// How a WRITE target relates to the destination. KEYED ON THE MANIFEST
+/// (re-review correction): the executor rewrites every link unconditionally,
+/// so a manifest LINK is always a relink; a destination symlink where the
+/// checkpoint records a FILE is an overwrite of that link, not a relink.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriteClass {
     /// Destination absent: nothing at risk.
     FreshCreate,
-    /// Dest file matches digest: rewrite harmless, nothing destroyed.
+    /// Dest file matches digest AND size: rewrite harmless, nothing lost.
     Verified,
-    /// Dest is a link whose target differs from the manifest entry.
+    /// Manifest entry is a link: the executor rewrites it unconditionally;
+    /// no user bytes at risk either way.
     Relink,
-    /// Dest exists and DIFFERS: bytes_at_risk are destroyed.
+    /// Dest exists and differs from the manifest file (diverged file, or a
+    /// link standing where a file belongs): bytes_at_risk are destroyed.
     Divergent,
 }
 
@@ -70,25 +166,66 @@ pub struct ClassifiedWrite {
     pub path: String,
     pub class: WriteClass,
     pub bytes_at_risk: u64,
-    pub new_size: u64,
+    pub new_size: Option<u64>,
     pub is_link: bool,
 }
 
-impl ManifestEntry {
-    /// Parse from a files-lane payload entry object (kind/hash/size keys).
-    pub fn parse(value: &checkpoint_format::JsonValue) -> Option<ManifestEntry> {
-        let o = value.as_object()?;
-        let path = o.get("path").and_then(JsonValue::as_str)?.to_string();
-        let kind = o.get("kind").and_then(JsonValue::as_str)?;
-        let hash = o.get("hash").and_then(JsonValue::as_str)?.to_string();
-        let size = o.get("size").and_then(JsonValue::as_int)? as u64;
-        Some(ManifestEntry {
-            is_link: kind == "link",
-            digest: hash,
-            size,
-            path,
-        })
-    }
+/// A write target standing where the checkpoint records a file, but the
+/// destination is a DIRECTORY: refused, never removed (files-restore.mjs:322).
+#[derive(Debug, Clone)]
+pub struct BlockedWrite {
+    pub path: String,
+    pub resolved: std::path::PathBuf,
+}
+
+/// Why a manifest write was refused outright.
+#[derive(Debug, Clone)]
+pub enum RefusalKind {
+    /// Resolves outside the restore root.
+    OutsideRoot(std::path::PathBuf),
+    /// Resolves inside a protected boundary.
+    Boundary {
+        boundary: String,
+        resolved: std::path::PathBuf,
+    },
+    /// Could not be measured through the handle. UNKNOWN IS NEVER "SAME":
+    /// per oracle law it will still be written (classified divergent), but
+    /// the ceremony names the failure instead of guessing.
+    CannotTell(checkpoint_format::CheckpointError),
+}
+
+#[derive(Debug, Clone)]
+pub struct RefusedWrite {
+    pub path: String,
+    pub kind: RefusalKind,
+}
+
+/// The plan's root-override fact, carried to the loudest renderer line.
+#[derive(Debug, Clone)]
+pub struct RootOverride {
+    pub expected_root_id: String,
+    pub actual_root_id: String,
+}
+
+/// THE FROZEN ORPHAN-STAGING MATCHER (files-restore.mjs:357), NOT a substring
+/// test: `(?:^|\/)write-[0-9a-f]+-[0-9a-f]{16}\.tmp$` in ANY path segment.
+/// A user file named `write-notes.tmp` is the user's, not litter.
+pub fn is_orphan_staging(path: &str) -> bool {
+    let Some(rest) = path.strip_suffix(".tmp") else {
+        return false;
+    };
+    let segment = rest.rsplit('/').next().unwrap_or(rest);
+    let Some(hex_all) = segment.strip_prefix("write-") else {
+        return false;
+    };
+    let Some((id, rand)) = hex_all.split_once('-') else {
+        return false;
+    };
+    let lower_hex = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    !id.is_empty() && lower_hex(id) && rand.len() == 16 && lower_hex(rand)
 }
 
 /// The measured consequence. Every number comes from RESOLVED lstats
@@ -98,20 +235,31 @@ pub struct Announcement {
     pub root: String,
     pub deletes: Vec<DeleteRow>,
     pub overwrites: Vec<OverwriteRow>,
-    /// Destinations that will exist after the restore that did not before.
+    /// Destinations absent on disk that the write pass will create.
     pub creates: Vec<String>,
-    /// Count of destinations already byte-identical to the checkpoint.
-    pub verified: usize,
-    /// Directories that become empty once deletes land.
+    /// Manifest links rewritten unconditionally (counted separately — a
+    /// link carries no user bytes, folding it into DESTROY would inflate
+    /// the one number that has to be trustworthy).
+    pub relinks: Vec<String>,
+    /// Files already byte-identical: untouched by the write pass.
+    pub verified_count: usize,
+    /// Directories this restore empties (deepest-first removal order).
     pub emptied_dirs: Vec<String>,
     /// Directories that keep children (named with remaining count).
     pub kept_dirs: Vec<(String, usize)>,
-    // --- write-side classification (finding 1/7) ---
-    pub verified_count: usize,
-    pub relinks: Vec<String>,
-    pub dir_collisions: Vec<String>,
-    pub refused_writes: Vec<(String, String)>,
-    pub root_override: Option<String>,
+    // --- DELETE-SIDE non-ok rows, TYPED and renderable (never a generic
+    // blocked tuple vector the renderer cannot speak) ---
+    pub gone_deletes: Vec<String>,
+    pub escaped_deletes: Vec<(String, std::path::PathBuf)>,
+    pub boundary_escaped_deletes: Vec<(String, String, std::path::PathBuf)>,
+    pub directory_collisions: Vec<String>,
+    /// Our own killed-write staging leftovers, NAMED AS OURS: excluded from
+    /// never-captured escalation but announced (files-restore.mjs:355).
+    pub orphan_staging: Vec<String>,
+    // --- WRITE-side refusals ---
+    pub blocked_writes: Vec<BlockedWrite>,
+    pub write_refused: Vec<RefusedWrite>,
+    pub root_override: Option<RootOverride>,
 }
 
 impl Announcement {
@@ -130,6 +278,11 @@ impl Announcement {
     pub fn overwrite_bytes(&self) -> u64 {
         self.overwrites.iter().map(|o| o.bytes_at_risk).sum()
     }
+
+    /// The RESOLVED delete set as plain relative paths.
+    pub fn delete_paths(&self) -> Vec<String> {
+        self.deletes.iter().map(|d| d.path.clone()).collect()
+    }
 }
 
 /// The store's answer to "has any checkpoint ever held this path".
@@ -143,6 +296,9 @@ pub enum CapturedPaths {
 }
 
 /// Nothing unusual / unusual / could-not-look — never "fine" when blind.
+/// Orphan staging is NOT an assessment reason: naming our own litter must
+/// not alone make a restore unusual (oracle law); it renders from the
+/// announcement instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Assessment {
     pub unusual: bool,
@@ -151,9 +307,6 @@ pub struct Assessment {
     /// Measured targets absent from the enumerated set (empty unless
     /// enumerated AND some deletes were never captured).
     pub never_captured: Vec<String>,
-    /// Our own killed-write staging leftovers (write-<pid>-<rand>.tmp):
-    /// tool litter, excluded from never-captured escalation but NAMED.
-    pub orphan_staging: Vec<String>,
 }
 
 pub fn assess_delete_set(
@@ -162,7 +315,6 @@ pub fn assess_delete_set(
     thresholds: DeleteThresholds,
 ) -> Assessment {
     let mut reasons: Vec<(String, String)> = Vec::new();
-    let mut orphan_staging: Vec<String> = Vec::new();
 
     if announcement.count() > thresholds.max_deletes {
         reasons.push((
@@ -192,54 +344,37 @@ pub fn assess_delete_set(
             cannot_tell: false,
             reasons,
             never_captured: vec![],
-            orphan_staging,
         };
     }
 
     match captured_paths {
         Some(CapturedPaths::Enumerated(set)) => {
             // EVERY measured target is compared; absence escalates BY PATH.
-            // ORPHAN-STAGING EXCEPTION: our own killed-write leftovers
-            // (write-<pid>-<random>.tmp) are tool litter, never the user's
-            // only copy — excluded from escalation but still NAMED.
-            let orphan = |p: &str| -> bool { p.starts_with("write-") && p.ends_with(".tmp") };
-            let (never, orphans): (Vec<String>, Vec<String>) = announcement
+            // OUR OWN STAGING LITTER IS NOT "the only copy" OF ANYTHING — a
+            // crash mid-write must not make the NEXT restore louder, so the
+            // exact generated shape is excluded from escalation (still named
+            // via announcement.orphan_staging).
+            let mut never: Vec<String> = announcement
                 .deletes
                 .iter()
-                .filter(|d| !set.contains(&d.path))
+                .filter(|d| !set.contains(&d.path) && !is_orphan_staging(&d.path))
                 .map(|d| d.path.clone())
-                .partition(|p| !orphan(p));
-            if !orphans.is_empty() {
-                reasons.push((
-                    "orphan-staging".to_string(),
-                    format!(
-                        "{} leftover restore staging file(s) will be removed (tool-created, not your work): {}",
-                        orphans.len(),
-                        orphans.join(", ")
-                    ),
-                ));
-                orphan_staging.extend(orphans);
-            }
-            let mut never = never;
+                .collect();
             never.sort();
-            let mut unusual = !reasons.is_empty();
             if !never.is_empty() {
-                unusual = true;
                 reasons.push((
                     "never-captured".to_string(),
                     format!(
-                        "{} deleted path(s) appear in no checkpoint: {}",
-                        never.len(),
-                        never.join(", ")
+                        "{} path(s) were never captured by ANY checkpoint in this store; deleting them destroys the only copy",
+                        never.len()
                     ),
                 ));
             }
             Assessment {
-                unusual: unusual || !orphan_staging.is_empty(),
+                unusual: !reasons.is_empty(),
                 cannot_tell: false,
                 reasons,
                 never_captured: never,
-                orphan_staging,
             }
         }
         other => {
@@ -257,21 +392,24 @@ pub fn assess_delete_set(
                 cannot_tell: true,
                 reasons,
                 never_captured: vec![],
-                orphan_staging,
             }
         }
     }
 }
 
+fn first_twelve(s: &str) -> String {
+    s.chars().take(12).collect()
+}
+
 /// One human sentence per line — §1a heavy-verb style: consequence before
-/// consent. The first sentence COMBINES deletes and overwrites when both
-/// exist: overwriting an uncaptured edit destroys bytes too, so a delete-
-/// only headline would materially understate an ordinary restore.
+/// consent. Faithful port of renderAnnouncement (files-restore.mjs:695):
+/// EVERY safety-relevant field renders or the model is lying.
 pub fn render_announcement(announcement: &Announcement, assessment: &Assessment) -> Vec<String> {
     let overwrite_count = announcement.overwrite_count();
     let overwrite_bytes = announcement.overwrite_bytes();
     let mut lines = Vec::new();
 
+    // BOTH WAYS THIS DESTROYS BYTES, IN ONE SENTENCE, FIRST.
     if overwrite_count > 0 {
         lines.push(format!(
             "This restore will DESTROY {} file(s), {} bytes, in {}:",
@@ -296,9 +434,10 @@ pub fn render_announcement(announcement: &Announcement, assessment: &Assessment)
             announcement.root,
         ));
     }
+
     let mut ranked: Vec<&DeleteRow> = announcement.deletes.iter().collect();
     ranked.sort_by(|a, b| b.size.cmp(&a.size).then(a.path.cmp(&b.path)));
-    for d in ranked.into_iter().take(10) {
+    for d in ranked.iter().take(10) {
         lines.push(format!(
             "  delete {} ({} bytes{})",
             d.path,
@@ -310,17 +449,17 @@ pub fn render_announcement(announcement: &Announcement, assessment: &Assessment)
             }
         ));
     }
-    let named = announcement.deletes.iter().take(10).count() as u64;
-    if announcement.count() > named {
-        lines.push(format!("  ...and {} more", announcement.count() - named));
+    if announcement.count() > 10 {
+        lines.push(format!("  ...and {} more", announcement.count() - 10));
     }
+
     let mut oranked: Vec<&OverwriteRow> = announcement.overwrites.iter().collect();
     oranked.sort_by(|a, b| {
         b.bytes_at_risk
             .cmp(&a.bytes_at_risk)
             .then(a.path.cmp(&b.path))
     });
-    for o in oranked.into_iter().take(10) {
+    for o in oranked.iter().take(10) {
         lines.push(format!(
             "  overwrite {} ({} bytes lost{}, {} bytes restored)",
             o.path,
@@ -331,71 +470,109 @@ pub fn render_announcement(announcement: &Announcement, assessment: &Assessment)
                 ""
             },
             o.new_size
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "?".to_string()),
         ));
     }
-    if overwrite_count > announcement.overwrites.iter().take(10).count() as u64 {
+    if overwrite_count > 10 {
         lines.push(format!(
             "  ...and {} more overwritten",
-            overwrite_count - announcement.overwrites.iter().take(10).count() as u64
+            overwrite_count - 10
         ));
     }
-    for orphan in &assessment.orphan_staging {
+
+    // NAMED AS OURS: tool litter is announced, never counted beside user work.
+    for orphan in &announcement.orphan_staging {
         lines.push(format!(
             "-- {orphan} is a leftover from an interrupted restore (this tool's own staging file), not your work"
         ));
     }
-    // NEVER SILENT (finding 7): every safety-relevant field renders.
-    for c in &announcement.creates {
-        lines.push(format!("  create {c}"));
-    }
-    if announcement.verified_count > 0 {
+
+    for row in &announcement.blocked_writes {
         lines.push(format!(
-            "  {} file(s) already match — left untouched",
-            announcement.verified_count
+            "!! {} is a DIRECTORY where the checkpoint records a file — this restore will REFUSE rather than remove a tree",
+            row.path
         ));
     }
-    if let Some(override_root) = &announcement.root_override {
-        lines.push(format!("!! ROOT OVERRIDE: writing into {override_root}"));
-    }
-    for (path, detail) in &announcement.refused_writes {
-        lines.push(format!("!! REFUSED: {path}: {detail}"));
-    }
-    for path in &announcement.dir_collisions {
-        lines.push(format!(
-            "!! DIRECTORY COLLISION: {path} is a directory; refused"
-        ));
-    }
-    // THE CEREMONY'S PROMINENCE LAW: blindness is shouted, not footnoted.
-    if assessment.cannot_tell {
-        lines.push("!! CANNOT TELL whether the tree outside the checkpoint survives this — treat as destructive".to_string());
-    }
-    if assessment.unusual {
-        for (code, detail) in &assessment.reasons {
-            lines.push(format!("!! UNUSUAL: {code}: {detail}"));
+    for row in &announcement.write_refused {
+        match &row.kind {
+            RefusalKind::OutsideRoot(resolved) => lines.push(format!(
+                "!! {} now resolves OUTSIDE the root ({}) and will NOT be written",
+                row.path,
+                resolved.display()
+            )),
+            RefusalKind::Boundary { boundary, resolved } => lines.push(format!(
+                "!! {} now resolves INSIDE a protected boundary ({}) ({}) and will NOT be written",
+                row.path,
+                boundary,
+                resolved.display()
+            )),
+            RefusalKind::CannotTell(err) => lines.push(format!(
+                "!! {} could not be measured ({}) and is treated as CHANGED — it will be written",
+                row.path, err.message
+            )),
         }
     }
-    lines
-}
+    for (path, resolved) in &announcement.escaped_deletes {
+        lines.push(format!(
+            "!! {path} now resolves OUTSIDE the root ({}) and will be refused",
+            resolved.display()
+        ));
+    }
+    for (path, boundary, resolved) in &announcement.boundary_escaped_deletes {
+        lines.push(format!(
+            "!! {path} now resolves INSIDE a protected boundary ({boundary}: {}) and will be refused",
+            resolved.display()
+        ));
+    }
+    for path in &announcement.directory_collisions {
+        lines.push(format!(
+            "!! {path} is now a DIRECTORY where the delete pass expects a file — refused"
+        ));
+    }
+    for path in &announcement.gone_deletes {
+        lines.push(format!("-- {path} is already gone"));
+    }
 
-/// Classify one write target against the manifest entry and the REAL
-/// destination (handle observation happens in describe; this is the pure
-/// mapping from observed facts to a class).
-pub fn classify_write(
-    entry: &ManifestEntry,
-    dest_exists: bool,
-    dest_is_link: bool,
-    dest_size: u64,
-    dest_digest_matches: bool,
-) -> WriteClass {
-    if !dest_exists {
-        return WriteClass::FreshCreate;
+    // THE LOUDEST LINE AMONG THE WARNINGS: restoring outside the captured
+    // root sets aside the engine's usual identity guarantee.
+    if let Some(ro) = &announcement.root_override {
+        lines.push(format!(
+            "!! DIFFERENT ROOT: this checkpoint was captured for another directory ({}) and you have accepted restoring it into {} ({}). Nothing here was ever captured by that checkpoint except by coincidence of path.",
+            first_twelve(&ro.expected_root_id),
+            announcement.root,
+            first_twelve(&ro.actual_root_id),
+        ));
     }
-    if dest_is_link {
-        // A link at the destination is replaced by a real file: relink.
-        return WriteClass::Relink;
+
+    // THE CEREMONY'S PROMINENCE LAW: blindness is shouted, not footnoted.
+    if assessment.cannot_tell {
+        lines.push(
+            "!! CANNOT TELL whether these paths were ever captured — this restore will REFUSE rather than guess"
+                .to_string(),
+        );
     }
-    if dest_digest_matches && dest_size == entry.size {
-        return WriteClass::Verified;
+    for (_code, detail) in &assessment.reasons {
+        lines.push(format!("!! UNUSUAL: {detail}"));
     }
-    WriteClass::Divergent
+
+    // THE NON-DESTRUCTIVE REMAINDER, stated last and stated plainly.
+    for dir in &announcement.emptied_dirs {
+        lines.push(format!(
+            "  remove {dir}/ — left empty by these deletes (removed as an empty directory; never as a tree)"
+        ));
+    }
+    for (dir, remaining) in &announcement.kept_dirs {
+        lines.push(format!(
+            "  keep {dir}/ — {remaining} entr{} not part of this checkpoint remain",
+            if *remaining == 1 { "y" } else { "ies" }
+        ));
+    }
+    lines.push(format!(
+        "Restoring {} new file(s), {} link(s); {} already match and will not be touched.",
+        announcement.creates.len(),
+        announcement.relinks.len(),
+        announcement.verified_count,
+    ));
+    lines
 }
