@@ -398,8 +398,13 @@ mod announce_tests {
             root: "/work".to_string(),
             creates: vec![],
             verified: 0,
+            verified_count: 0,
             emptied_dirs: vec![],
             kept_dirs: vec![],
+            relinks: vec![],
+            dir_collisions: vec![],
+            refused_writes: vec![],
+            root_override: None,
             deletes: (0..count)
                 .map(|i| DeleteRow {
                     path: format!("f{i}.txt"),
@@ -573,22 +578,71 @@ mod describe_tests {
     }
 
     #[test]
-    fn write_walker_measures_bytes_at_risk_through_the_handle() {
-        let dir = std::env::temp_dir().join(format!("ckpt-desc-wr-{}", std::process::id()));
+    fn write_classifier_distinguishes_verified_divergent_create() {
+        use crate::announce::*;
+        use crate::describe::describe_write_set;
+        let dir = std::env::temp_dir().join(format!("ckpt-desc-wr2-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("exists.txt"), b"12345").unwrap();
+        // exists.txt holds bytes hashing to H; fresh.txt does not exist;
+        // blocker is a DIRECTORY (collision).
+        let content = b"hello";
+        use sha2_digest_helper::digest;
+        let h = digest(content);
+        std::fs::write(dir.join("exists.txt"), content).unwrap();
+        std::fs::create_dir_all(dir.join("blocker")).unwrap();
         let auth = {
             let rooted = checkpoint_fs::PlatformRootedDir::open(&dir).unwrap();
             LiveTreeAuthority::from_rooted(rooted, &dir).unwrap()
         };
-        let paths = vec!["exists.txt".to_string(), "fresh.txt".to_string()];
-        let (overwrites, blocked) = describe_write_set(&auth, &paths);
-        assert_eq!(overwrites.len(), 1);
-        assert_eq!(overwrites[0].path, "exists.txt");
-        assert_eq!(overwrites[0].bytes_at_risk, 5);
-        assert!(blocked.is_empty());
+        let entries = vec![
+            ManifestEntry {
+                path: "exists.txt".into(),
+                is_link: false,
+                digest: h,
+                size: 5,
+            },
+            ManifestEntry {
+                path: "fresh.txt".into(),
+                is_link: false,
+                digest: "0".repeat(64),
+                size: 1,
+            },
+            ManifestEntry {
+                path: "blocker".into(),
+                is_link: false,
+                digest: "0".repeat(64),
+                size: 0,
+            },
+        ];
+        let desc = describe_write_set(&auth, &entries).unwrap();
+        let (refused, classified, creates, verified, overwrites) = (
+            desc.refused,
+            &desc.classified,
+            &desc.creates,
+            desc.verified_count,
+            &desc.overwrites,
+        );
+        assert_eq!(*creates, vec!["fresh.txt".to_string()]);
+        assert_eq!(verified, 1);
+        assert_eq!(refused.len(), 1);
+        assert!(refused[0].1.contains("directory"));
+        let divergent: Vec<_> = classified
+            .iter()
+            .filter(|c| c.class == WriteClass::Divergent)
+            .collect();
+        assert_eq!(divergent.len(), 0); // exists.txt matched exactly
+        assert_eq!(overwrites.len(), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    mod sha2_digest_helper {
+        pub fn digest(bytes: &[u8]) -> String {
+            use sha2::Digest;
+            let mut h = sha2::Sha256::new();
+            sha2::Digest::update(&mut h, bytes);
+            format!("{:x}", sha2::Digest::finalize(h))
+        }
     }
 
     #[test]

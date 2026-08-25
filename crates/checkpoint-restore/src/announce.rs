@@ -8,6 +8,7 @@
 //! (Wave-1 exit correction: Enumerated CARRIES THE SET — every measured
 //! target is compared against it and never-captured paths are returned.)
 
+use checkpoint_format::JsonValue;
 use std::collections::BTreeSet;
 
 /// Frozen JS defaults (`files-restore.mjs:339`).
@@ -45,6 +46,7 @@ pub struct OverwriteRow {
 #[derive(Debug, Clone)]
 pub struct ManifestEntry {
     pub path: String,
+    pub is_link: bool,
     pub digest: String,
     pub size: u64,
 }
@@ -72,6 +74,23 @@ pub struct ClassifiedWrite {
     pub is_link: bool,
 }
 
+impl ManifestEntry {
+    /// Parse from a files-lane payload entry object (kind/hash/size keys).
+    pub fn parse(value: &checkpoint_format::JsonValue) -> Option<ManifestEntry> {
+        let o = value.as_object()?;
+        let path = o.get("path").and_then(JsonValue::as_str)?.to_string();
+        let kind = o.get("kind").and_then(JsonValue::as_str)?;
+        let hash = o.get("hash").and_then(JsonValue::as_str)?.to_string();
+        let size = o.get("size").and_then(JsonValue::as_int)? as u64;
+        Some(ManifestEntry {
+            is_link: kind == "link",
+            digest: hash,
+            size,
+            path,
+        })
+    }
+}
+
 /// The measured consequence. Every number comes from RESOLVED lstats
 /// (see resolve.rs) — never from plan rows.
 #[derive(Debug, Clone, Default)]
@@ -87,6 +106,12 @@ pub struct Announcement {
     pub emptied_dirs: Vec<String>,
     /// Directories that keep children (named with remaining count).
     pub kept_dirs: Vec<(String, usize)>,
+    // --- write-side classification (finding 1/7) ---
+    pub verified_count: usize,
+    pub relinks: Vec<String>,
+    pub dir_collisions: Vec<String>,
+    pub refused_writes: Vec<(String, String)>,
+    pub root_override: Option<String>,
 }
 
 impl Announcement {
@@ -317,6 +342,27 @@ pub fn render_announcement(announcement: &Announcement, assessment: &Assessment)
     for orphan in &assessment.orphan_staging {
         lines.push(format!(
             "-- {orphan} is a leftover from an interrupted restore (this tool's own staging file), not your work"
+        ));
+    }
+    // NEVER SILENT (finding 7): every safety-relevant field renders.
+    for c in &announcement.creates {
+        lines.push(format!("  create {c}"));
+    }
+    if announcement.verified_count > 0 {
+        lines.push(format!(
+            "  {} file(s) already match — left untouched",
+            announcement.verified_count
+        ));
+    }
+    if let Some(override_root) = &announcement.root_override {
+        lines.push(format!("!! ROOT OVERRIDE: writing into {override_root}"));
+    }
+    for (path, detail) in &announcement.refused_writes {
+        lines.push(format!("!! REFUSED: {path}: {detail}"));
+    }
+    for path in &announcement.dir_collisions {
+        lines.push(format!(
+            "!! DIRECTORY COLLISION: {path} is a directory; refused"
         ));
     }
     // THE CEREMONY'S PROMINENCE LAW: blindness is shouted, not footnoted.

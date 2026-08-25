@@ -7,4 +7,5 @@ publish.workspace = true
 
 [dependencies]
 checkpoint-fs = { path = "../checkpoint-fs" }
+sha2.workspace = true
 checkpoint-format = { path = "../checkpoint-format" }
