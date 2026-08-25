@@ -484,6 +484,33 @@ mod announce_tests {
     }
 
     #[test]
+    fn unmeasurable_deletes_make_the_assessment_refuse() {
+        // RE-REVIEW #4: cannot_tell_deletes is LOAD-BEARING. Enumerated
+        // captured set, ZERO measured deletes — the unmeasurable target
+        // alone must yield cannot_tell with a typed reason, so the
+        // execution door refuses instead of the line being ceremonial.
+        let mut a = Announcement {
+            root: "/work".to_string(),
+            ..Announcement::default()
+        };
+        a.cannot_tell_deletes.push((
+            "swap/deep.txt".to_string(),
+            checkpoint_format::error::refusal(
+                "fs/type-mismatch",
+                "ancestor is a symlink",
+                checkpoint_format::JsonObject::new(),
+            ),
+        ));
+        let assessment = assess_delete_set(
+            &a,
+            enumerated(&["f0.txt"]).as_ref(),
+            DEFAULT_DELETE_THRESHOLDS,
+        );
+        assert!(assessment.cannot_tell && assessment.unusual);
+        assert_eq!(assessment.reasons[0].0, "delete-cannot-tell");
+    }
+
+    #[test]
     fn orphan_matcher_is_the_exact_frozen_shape_in_any_segment() {
         // The generated shape: write-<hex>-<16 lowercase hex>.tmp
         assert!(is_orphan_staging("write-deadbeef-0123456789abcdef.tmp"));
@@ -1221,6 +1248,120 @@ mod describe_tests {
         // over frozen JS): starting fresh could overwrite the only recovery
         // evidence.
         assert!(RestoreInspection::Unreadable { reason: "x".into() }.blocks_fresh_restore());
+    }
+
+    #[test]
+    fn parent_swap_between_metadata_and_hash_is_structural_not_content() {
+        use crate::describe::measure_content;
+        #[cfg(unix)]
+        {
+            let dir = temp("race");
+            std::fs::create_dir_all(dir.join("sub")).unwrap();
+            let bytes = b"stable-bytes";
+            std::fs::write(dir.join("sub/file.txt"), bytes).unwrap();
+            let outside =
+                std::env::temp_dir().join(format!("ckpt-race-out-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&outside);
+            std::fs::create_dir_all(&outside).unwrap();
+
+            // Deterministic race: observe FIRST (metadata sees a regular
+            // file), THEN swap the parent to a symlink, THEN measure.
+            let rooted = checkpoint_fs::PlatformRootedDir::open(&dir).unwrap();
+            let meta = rooted.metadata("sub/file.txt").unwrap().unwrap();
+            assert!(matches!(meta.kind, checkpoint_fs::backend::EntryKind::File));
+
+            std::fs::remove_dir_all(dir.join("sub")).unwrap();
+            std::os::unix::fs::symlink(&outside, dir.join("sub")).unwrap();
+
+            match measure_content(&rooted, "sub/file.txt", &sha(bytes)) {
+                Err(crate::describe::MeasurementFailure::Structural(err)) => {
+                    assert_eq!(err.code, "fs/type-mismatch");
+                }
+                other => panic!("expected structural refusal after swap, got {other:?}"),
+            }
+
+            // Control: an unreadable REGULAR file stays CONTENT uncertainty.
+            let dir2 = temp("race-content");
+            std::fs::create_dir_all(&dir2).unwrap();
+            std::fs::write(dir2.join("locked.bin"), b"secret").unwrap();
+            let rooted2 = checkpoint_fs::PlatformRootedDir::open(&dir2).unwrap();
+            let mut perms = std::fs::metadata(dir2.join("locked.bin"))
+                .unwrap()
+                .permissions();
+            use std::os::unix::fs::PermissionsExt;
+            perms.set_mode(0o000);
+            std::fs::set_permissions(dir2.join("locked.bin"), perms).unwrap();
+            match measure_content(&rooted2, "locked.bin", &sha(b"secret")) {
+                Err(crate::describe::MeasurementFailure::Content(_)) => {}
+                other => panic!("expected content uncertainty, got {other:?}"),
+            }
+            // restore permissions so cleanup works
+            let mut perms = std::fs::metadata(dir2.join("locked.bin"))
+                .unwrap()
+                .permissions();
+            perms.set_mode(0o644);
+            std::fs::set_permissions(dir2.join("locked.bin"), perms).ok();
+
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&dir2);
+            let _ = std::fs::remove_dir_all(&outside);
+        }
+    }
+
+    #[test]
+    fn inconsistent_intent_construction_never_reaches_disk() {
+        // RE-REVIEW #4: the WRITE side validates too — Complete without
+        // finished_at, or Rescued with one, is refused before any bytes
+        // land.
+        let dir = temp("intent-write");
+        let base = RestoreIntent {
+            phase: RestorePhase::Rescued,
+            root: "/w".into(),
+            root_id: "rid".into(),
+            rescue_ref: "r1".into(),
+            rescue_head: None,
+            announced: AnnouncedTotals::default(),
+            confirmed_unusual: false,
+            unusual_reasons: vec![],
+            planned_deletes: vec![],
+            planned_writes: vec![],
+            started_at: "t".into(),
+            finished_at: None,
+        };
+        let mut complete_none = base.clone();
+        complete_none.phase = RestorePhase::Complete;
+        assert!(record_intent(&dir, &complete_none).is_err());
+        assert!(!dir.join("restore-intent.json").exists());
+
+        let mut rescued_some = base.clone();
+        rescued_some.finished_at = Some("t2".into());
+        assert!(record_intent(&dir, &rescued_some).is_err());
+        assert!(!dir.join("restore-intent.json").exists());
+
+        // Consistent states still record fine.
+        record_intent(&dir, &base).unwrap();
+        assert!(dir.join("restore-intent.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_utf8_intent_bytes_read_unreadable() {
+        // RE-REVIEW #4: from_utf8_lossy could smuggle U+FFFD through
+        // parsing and validation. Strict decoding makes it Unreadable.
+        let dir = temp("intent-utf8");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut raw = br#"{"record_type":"checkpoint-restore-intent","root":"/work/""#.to_vec();
+        raw.extend([0xFF, 0xFE]); // invalid UTF-8 inside the root string
+        raw.extend(b"tree\",\"root_id\":\"rid\"}");
+        std::fs::write(dir.join("restore-intent.json"), raw).unwrap();
+        match inspect_intent(&dir).unwrap() {
+            RestoreInspection::Unreadable { reason } => {
+                assert!(reason.contains("UTF-8"), "{reason}");
+            }
+            other => panic!("expected unreadable, got {other:?}"),
+        }
+        assert!(inspect_intent(&dir).unwrap().blocks_fresh_restore());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

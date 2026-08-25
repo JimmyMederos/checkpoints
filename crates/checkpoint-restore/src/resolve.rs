@@ -144,7 +144,12 @@ pub fn resolve_for_unlink(
                     )]),
                 ));
             }
-            // A FILE where a directory should be: children cannot exist.
+            // RULING (re-review #4, recorded in the receipt): a REGULAR
+            // FILE or special where an ancestor directory should be makes
+            // every deeper child PROVABLY absent under this name — the
+            // frozen realpath(parent) answers ENOTDIR ("no such directory
+            // here"), which is absence, not "cannot inspect". Nothing can
+            // hide outside the root behind a plain file. Gone is deliberate.
             Ok(Some(_)) => return UnlinkResolution::Gone,
             Ok(None) => return UnlinkResolution::Gone,
             Err(e) => return cannot_tell(e),

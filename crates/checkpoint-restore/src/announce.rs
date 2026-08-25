@@ -338,6 +338,33 @@ pub fn assess_delete_set(
 ) -> Assessment {
     let mut reasons: Vec<(String, String)> = Vec::new();
 
+    // LOAD-BEARING CANNOT-TELL (re-review #4): any PROPOSED delete we could
+    // not measure through the owned handle makes the whole assessment
+    // cannot_tell — the renderer's "will REFUSE" line must be backed by the
+    // execution door actually refusing. Checked BEFORE the empty-set early
+    // return: zero measured deletes plus unmeasurable ones still escalates.
+    if !announcement.cannot_tell_deletes.is_empty() {
+        let names: Vec<String> = announcement
+            .cannot_tell_deletes
+            .iter()
+            .map(|(p, _)| p.clone())
+            .collect();
+        reasons.push((
+            "delete-cannot-tell".to_string(),
+            format!(
+                "{} proposed delete(s) could not be measured through the owned handle: {}",
+                names.len(),
+                names.join(", ")
+            ),
+        ));
+        return Assessment {
+            unusual: true,
+            cannot_tell: true,
+            reasons,
+            never_captured: vec![],
+        };
+    }
+
     if announcement.count() > thresholds.max_deletes {
         reasons.push((
             "count-over-threshold".to_string(),
