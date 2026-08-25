@@ -449,9 +449,19 @@ pub struct RestoreIntent {
 impl RestoreIntent {
     /// Key order matches the frozen object literal EXACTLY — byte parity
     /// with JSON.stringify(intent, null, 2) depends on insertion order.
-    pub fn to_json(&self) -> JsonValue {
-        use checkpoint_format::{JsonObject, JsonValue};
+    /// FALLIBLE NUMERICS: out-of-range totals refuse rather than wrap.
+    pub fn to_json(&self) -> Result<JsonValue, checkpoint_format::CheckpointError> {
+        use checkpoint_format::{error::refusal as fmt_refusal, JsonObject, JsonValue};
         let jstr = |s: &str| JsonValue::from(s.to_string());
+        let int = |v: u64| -> Result<JsonValue, checkpoint_format::CheckpointError> {
+            i64::try_from(v).map(JsonValue::Int).map_err(|_| {
+                fmt_refusal(
+                    "restore/consequence-out-of-range",
+                    format!("announced total {v} exceeds the safe integer range"),
+                    JsonObject::new(),
+                )
+            })
+        };
         let opt = |v: &Option<String>| v.as_deref().map(jstr).unwrap_or(JsonValue::Null);
         let arr = |v: &[String]| JsonValue::Array(v.iter().map(|s| jstr(s)).collect());
         let mut o = JsonObject::new();
@@ -462,19 +472,10 @@ impl RestoreIntent {
         o.set("rescue_head", opt(&self.rescue_head));
         o.set("phase", jstr(self.phase.as_str()));
         let mut announced = JsonObject::new();
-        announced.set("count", JsonValue::Int(self.announced.count as i64));
-        announced.set(
-            "total_bytes",
-            JsonValue::Int(self.announced.total_bytes as i64),
-        );
-        announced.set(
-            "overwrite_count",
-            JsonValue::Int(self.announced.overwrite_count as i64),
-        );
-        announced.set(
-            "overwrite_bytes",
-            JsonValue::Int(self.announced.overwrite_bytes as i64),
-        );
+        announced.set("count", int(self.announced.count)?);
+        announced.set("total_bytes", int(self.announced.total_bytes)?);
+        announced.set("overwrite_count", int(self.announced.overwrite_count)?);
+        announced.set("overwrite_bytes", int(self.announced.overwrite_bytes)?);
         o.set("announced", JsonValue::Object(announced));
         o.set("confirmed_unusual", JsonValue::Bool(self.confirmed_unusual));
         o.set("unusual_reasons", arr(&self.unusual_reasons));
@@ -491,7 +492,7 @@ impl RestoreIntent {
                     .unwrap_or(JsonValue::Null),
             );
         }
-        JsonValue::Object(o)
+        Ok(JsonValue::Object(o))
     }
 
     fn try_from(value: &JsonValue) -> Result<Self, String> {
@@ -668,7 +669,10 @@ pub fn record_intent(control_dir: &std::path::Path, intent: &RestoreIntent) -> s
     std::fs::create_dir_all(control_dir)?;
     let rooted = checkpoint_fs::PlatformRootedDir::open(control_dir)
         .map_err(|e| std::io::Error::other(e.to_string()))?;
-    let text = format!("{}\n", render_two_space(&intent.to_json(), 0));
+    let text = format!(
+        "{}\n",
+        render_two_space(&intent.to_json().map_err(io_err_intent)?, 0)
+    );
     use checkpoint_fs::PublishOptions;
     rooted
         .durable_write(
@@ -678,6 +682,10 @@ pub fn record_intent(control_dir: &std::path::Path, intent: &RestoreIntent) -> s
         )
         .map(|_| ())
         .map_err(|e| std::io::Error::other(e.to_string()))
+}
+
+fn io_err_intent(e: checkpoint_format::CheckpointError) -> std::io::Error {
+    std::io::Error::other(e.to_string())
 }
 
 /// Inspect the control directory's intent state. ENOENT reads as none; a

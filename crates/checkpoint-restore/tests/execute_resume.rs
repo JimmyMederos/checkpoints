@@ -1033,12 +1033,18 @@ fn consent_matrix_every_binding_field_stales_independently() {
     let base_plan = || RestorePlan {
         source_tip: Some(witnessed_tip.clone()),
         delete_paths: vec!["doomed.txt".into()],
-        entries: vec![ManifestEntry::File {
-            path: "new.txt".into(),
-            digest: sha(b"payload"),
-            size: 7,
-            mode: Some(0o644),
-        }],
+        entries: vec![
+            ManifestEntry::File {
+                path: "new.txt".into(),
+                digest: sha(b"payload"),
+                size: 7,
+                mode: Some(0o644),
+            },
+            ManifestEntry::Link {
+                path: "l.txt".into(),
+                target: "../elsewhere".into(),
+            },
+        ],
         store_root_real: Some(store.clone()),
         floor_paths: vec![PathBuf::from("/somewhere/floor")],
         protected_by_boundary: vec![("p.txt".into(), ".git".into())],
