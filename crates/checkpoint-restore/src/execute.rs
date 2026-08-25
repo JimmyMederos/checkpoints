@@ -35,6 +35,10 @@ use crate::rescue::RescueSink;
 #[derive(Clone)]
 pub struct RestorePlan {
     pub delete_paths: Vec<String>,
+    /// THE SOURCE WITNESS (re-review Wave-2 P1): the checkpoint tip being
+    /// restored from. Part of the plan identity — a moved tip stales every
+    /// outstanding token.
+    pub source_tip: Option<String>,
     pub entries: Vec<ManifestEntry>,
     /// Real-resolved store root (boundary `"checkpoint-store"`), if any.
     pub store_root_real: Option<PathBuf>,
@@ -46,41 +50,80 @@ pub struct RestorePlan {
 
 impl RestorePlan {
     /// THE STABLE PLAN IDENTITY (re-review Wave-2 P1): a canonical digest
-    /// over the root witness and the exact planned effects. Confirmation
-    /// and resume bind to THIS; a stale plan refuses after any change.
-    pub fn digest(&self, root_id: &str) -> String {
+    /// over the root witness, the exact planned effects, AND every
+    /// effect-bearing boundary policy — store/floor boundaries and plan-
+    /// known protected/inert rows decide what executes, so they are part
+    /// of the identity. Confirmation and resume bind to THIS.
+    pub fn digest(&self, root_id: &str) -> Result<String, CheckpointError> {
+        let int = |v: u64| -> Result<JsonValue, CheckpointError> {
+            i64::try_from(v).map(JsonValue::Int).map_err(|_| {
+                refusal(
+                    "restore/plan-out-of-range",
+                    format!("plan size {v} exceeds the safe integer range"),
+                    JsonObject::new(),
+                )
+            })
+        };
         use checkpoint_format::JsonObject;
-        let writes: Vec<JsonValue> = self
-            .entries
-            .iter()
-            .map(|e| match e {
+        let mut writes: Vec<JsonValue> = Vec::new();
+        for e in &self.entries {
+            match e {
                 ManifestEntry::File {
                     path,
                     digest,
                     size,
                     mode,
-                } => JsonValue::Object(JsonObject::from([
+                } => writes.push(JsonValue::Object(JsonObject::from([
                     ("kind", JsonValue::from("file")),
                     ("path", JsonValue::from(path.as_str())),
                     ("digest", JsonValue::from(digest.as_str())),
-                    ("size", JsonValue::Int(*size as i64)),
+                    ("size", int(*size)?),
                     (
                         "mode",
-                        mode.map(|m| JsonValue::Int(m as i64))
+                        mode.map(|m| JsonValue::Int(i64::from(m)))
                             .unwrap_or(JsonValue::Null),
                     ),
-                ])),
-                ManifestEntry::Link { path, target } => JsonValue::Object(JsonObject::from([
-                    ("kind", JsonValue::from("link")),
-                    ("path", JsonValue::from(path.as_str())),
-                    ("target", JsonValue::from(target.as_str())),
-                ])),
-            })
-            .collect();
+                ]))),
+                ManifestEntry::Link { path, target } => {
+                    writes.push(JsonValue::Object(JsonObject::from([
+                        ("kind", JsonValue::from("link")),
+                        ("path", JsonValue::from(path.as_str())),
+                        ("target", JsonValue::from(target.as_str())),
+                    ])));
+                }
+            }
+        }
         let mut deletes: Vec<&String> = self.delete_paths.iter().collect();
         deletes.sort();
+        // EFFECT-BEARING POLICY IS IDENTITY TOO (re-review #2): removing an
+        // inert row or moving a floor must stale every outstanding token.
+        let opt_path = |p: &Option<PathBuf>| {
+            p.as_deref()
+                .map(|p| JsonValue::from(p.to_string_lossy().to_string()))
+                .unwrap_or(JsonValue::Null)
+        };
+        let pairs = |rows: &[(String, String)]| {
+            let mut v: Vec<(String, String)> = rows.to_vec();
+            v.sort();
+            JsonValue::Array(
+                v.into_iter()
+                    .map(|(a, b)| {
+                        JsonValue::Object(JsonObject::from([
+                            ("path", JsonValue::from(a.as_str())),
+                            ("why", JsonValue::from(b.as_str())),
+                        ]))
+                    })
+                    .collect(),
+            )
+        };
+        let floors: Vec<String> = self
+            .floor_paths
+            .iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
         let value = JsonValue::Object(JsonObject::from([
             ("root_id", JsonValue::from(root_id)),
+            ("source_tip", opt_path_src(&self.source_tip)),
             (
                 "deletes",
                 JsonValue::Array(
@@ -91,11 +134,106 @@ impl RestorePlan {
                 ),
             ),
             ("writes", JsonValue::Array(writes)),
+            ("store_root", opt_path(&self.store_root_real)),
+            (
+                "floor_paths",
+                JsonValue::Array(floors.iter().map(|f| JsonValue::from(f.as_str())).collect()),
+            ),
+            ("protected_by_boundary", pairs(&self.protected_by_boundary)),
+            ("inert_by_boundary", pairs(&self.inert_by_boundary)),
         ]));
-        let bytes = checkpoint_format::canonical_bytes(&value)
-            .unwrap_or_else(|_| b"uncanonicalizable-plan".to_vec());
-        checkpoint_format::sha256_hex(&bytes)
+        let bytes = checkpoint_format::canonical_bytes(&value)?;
+        Ok(checkpoint_format::sha256_hex(&bytes))
     }
+
+    /// The MEASURED CONSEQUENCE identity (re-review Wave-2 P1): binds the
+    /// exact announcement numbers and assessment verdicts observed at
+    /// confirmation time. Execution recomputes this fresh and refuses a
+    /// mismatch — a file changed after consent stales the token even when
+    /// the inode and static plan did not.
+    pub fn consequence_digest(
+        announcement: &Announcement,
+        assessment: &crate::announce::Assessment,
+    ) -> Result<String, CheckpointError> {
+        let mut reasons: Vec<String> = assessment.reasons.iter().map(|(c, _)| c.clone()).collect();
+        reasons.sort();
+        let value = JsonValue::Object(JsonObject::from([
+            (
+                "deletes",
+                JsonValue::Int(i64::try_from(announcement.count()).map_err(|_| {
+                    refusal(
+                        "restore/consequence-out-of-range",
+                        "delete count out of range",
+                        JsonObject::new(),
+                    )
+                })?),
+            ),
+            (
+                "total_bytes",
+                JsonValue::Int(i64::try_from(announcement.total_bytes()).map_err(|_| {
+                    refusal(
+                        "restore/consequence-out-of-range",
+                        "byte total out of range",
+                        JsonObject::new(),
+                    )
+                })?),
+            ),
+            (
+                "overwrites",
+                JsonValue::Int(i64::try_from(announcement.overwrite_count()).map_err(|_| {
+                    refusal(
+                        "restore/consequence-out-of-range",
+                        "overwrite count out of range",
+                        JsonObject::new(),
+                    )
+                })?),
+            ),
+            (
+                "overwrite_bytes",
+                JsonValue::Int(i64::try_from(announcement.overwrite_bytes()).map_err(|_| {
+                    refusal(
+                        "restore/consequence-out-of-range",
+                        "byte total out of range",
+                        JsonObject::new(),
+                    )
+                })?),
+            ),
+            (
+                "creates",
+                JsonValue::Int(i64::try_from(announcement.creates.len()).unwrap_or(i64::MAX)),
+            ),
+            (
+                "relinks",
+                JsonValue::Int(i64::try_from(announcement.relinks.len()).unwrap_or(i64::MAX)),
+            ),
+            (
+                "verified",
+                JsonValue::Int(i64::try_from(announcement.verified_count).unwrap_or(i64::MAX)),
+            ),
+            (
+                "emptied_dirs",
+                JsonValue::Int(i64::try_from(announcement.emptied_dirs.len()).unwrap_or(i64::MAX)),
+            ),
+            ("unusual", JsonValue::Bool(assessment.unusual)),
+            ("cannot_tell", JsonValue::Bool(assessment.cannot_tell)),
+            (
+                "reasons",
+                JsonValue::Array(
+                    reasons
+                        .iter()
+                        .map(|r| JsonValue::from(r.as_str()))
+                        .collect(),
+                ),
+            ),
+        ]));
+        Ok(checkpoint_format::sha256_hex(
+            &checkpoint_format::canonical_bytes(&value)?,
+        ))
+    }
+}
+
+fn opt_path_src(v: &Option<String>) -> JsonValue {
+    v.as_deref().map(JsonValue::from).unwrap_or(JsonValue::Null)
 }
 
 /// A TYPED CONFIRMATION RECEIPT (re-review Wave-2 P1): bound to the exact
@@ -106,22 +244,45 @@ impl RestorePlan {
 pub struct ConsentToken {
     pub(crate) plan_digest: String,
     pub(crate) root_identity: String,
+    pub(crate) consequence_digest: String,
     pub(crate) confirmed_unusual: bool,
 }
 
-/// Mint a confirmation token for THIS plan against THIS live authority.
-/// `accept_unusual` records the explicit second confirmation demanded by
-/// the ceremony when the assessment escalates.
+/// Mint a confirmation receipt for THIS OBSERVED CONSEQUENCE against THIS
+/// live authority (re-review Wave-2 P1): the announcement and assessment
+/// are DERIVED HERE and their digest is bound into the token. A receipt is
+/// for what was measured, never for whatever gets recomputed later.
+#[allow(clippy::too_many_arguments)]
 pub fn confirm_plan(
     authority: &crate::LiveTreeAuthority,
     plan: &RestorePlan,
+    captured_paths: Option<&CapturedPaths>,
+    thresholds: DeleteThresholds,
     accept_unusual: bool,
-) -> ConsentToken {
-    ConsentToken {
-        plan_digest: plan.digest(&authority.identity_summary()),
-        root_identity: authority.identity_summary(),
-        confirmed_unusual: accept_unusual,
+) -> Result<ConsentToken, CheckpointError> {
+    let root_id = authority.identity_summary();
+    let plan_digest = plan.digest(&root_id)?;
+    let announcement = build_announcement(authority, plan)?;
+    let assessment = assess_delete_set(&announcement, captured_paths, thresholds);
+    // THE CEREMONY'S DOOR: an unusual or unanswerable set refuses right
+    // here unless the explicit second confirmation was given.
+    if (assessment.unusual || assessment.cannot_tell) && !accept_unusual {
+        return Err(refuse(
+            if assessment.cannot_tell {
+                "restore/cannot-assess-delete-set"
+            } else {
+                "restore/unusual-delete-set"
+            },
+            "refusing to confirm without a second confirmation: this delete set is unusual or cannot be assessed",
+            JsonObject::new(),
+        ));
     }
+    Ok(ConsentToken {
+        plan_digest,
+        root_identity: root_id,
+        consequence_digest: RestorePlan::consequence_digest(&announcement, &assessment)?,
+        confirmed_unusual: accept_unusual,
+    })
 }
 
 /// Executor inputs beyond the plan.
@@ -287,34 +448,15 @@ pub fn execute_restore<S: RescueSink>(
         _ => false,
     };
 
-    // THE CONFIRMATION TOKEN IS LOAD-BEARING: it must exist and bind the
-    // EXACT plan identity and root witness now being executed. A stale
-    // plan (head or tree changed since consent) refuses here by digest.
-    let Some(token) = confirmation else {
-        return Err(refuse(
-            "restore/no-confirmation",
-            "a destructive restore needs a ConsentToken minted by confirm_plan against this exact plan and root",
-            JsonObject::new(),
-        ));
-    };
-    let root_id = authority.identity_summary();
-    if token.plan_digest != plan.digest(&root_id) || token.root_identity != root_id {
-        return Err(refuse(
-            "restore/stale-confirmation",
-            "this plan or root changed since it was confirmed; re-plan and confirm again",
-            JsonObject::new(),
-        ));
-    }
-
     // RESUME BINDING (re-review Wave-2 P1): a resumed execution must be
-    // bound to the RECORDED root and plan, not merely to the supplied one.
+    // bound to the RECORDED root and plan before anything is derived.
+    let root_id = authority.identity_summary();
     if resuming {
         let RestoreInspection::Incomplete(prior) = &existing else {
             unreachable!("resuming implies an incomplete intent");
         };
-        let recorded_root = prior.root_id.clone();
         let recorded_digest = prior.plan_digest.clone().unwrap_or_default();
-        if recorded_root != root_id || recorded_digest != token.plan_digest {
+        if prior.root_id != root_id || recorded_digest != plan.digest(&root_id)? {
             return Err(refuse(
                 "restore/resume-plan-mismatch",
                 "the supplied plan or live root does not match the recorded intent; recover from the rescue instead of resuming a different plan",
@@ -323,21 +465,54 @@ pub fn execute_restore<S: RescueSink>(
         }
     }
 
-    // ---- 0b. ANNOUNCEMENT + SECOND CONFIRMATION, from the SAME derivation
-    // the dry-run uses. Skipped ONLY on a genuine resume: the decision was
-    // made and recorded before the crash, bound by the token check above.
+    // RESUME BINDING (re-review Wave-2 P1): a resumed execution must be
+    // bound to the RECORDED root and plan, not merely to the supplied one.
+    // ---- 0b. ANNOUNCEMENT + ASSESSMENT, from the SAME derivation the
+    // dry-run uses — computed BEFORE any consent comparison, so the token
+    // is judged against what is about to happen, not what once was.
     let announcement = build_announcement(authority, plan)?;
     let assessment = assess_delete_set(&announcement, captured_paths, thresholds);
-    if !resuming && (assessment.unusual || assessment.cannot_tell) && !token.confirmed_unusual {
-        return Err(refuse(
-            if assessment.cannot_tell {
-                "restore/cannot-assess-delete-set"
-            } else {
-                "restore/unusual-delete-set"
-            },
-            "refusing without a second confirmation: this delete set is unusual or cannot be assessed",
-            JsonObject::new(),
-        ));
+
+    if resuming {
+        // AUTHORITY COMES FROM THE READABLE INTENT (re-review Wave-2 P1):
+        // binding was already validated above (root witness + plan digest);
+        // no new confirmation input exists on a resume, and the ORIGINAL
+        // consent evidence, announced totals, reasons, start time, and
+        // rescue identity are PRESERVED verbatim below.
+    } else {
+        // THE CONFIRMATION RECEIPT IS LOAD-BEARING and binds the exact plan,
+        // root, AND measured consequence. A file changed after consent
+        // stales the token even when inode and static plan did not.
+        let Some(token) = confirmation else {
+            return Err(refuse(
+                "restore/no-confirmation",
+                "a destructive restore needs a ConsentToken minted by confirm_plan against this exact observed consequence",
+                JsonObject::new(),
+            ));
+        };
+        let root_id = authority.identity_summary();
+        let fresh_consequence = RestorePlan::consequence_digest(&announcement, &assessment)?;
+        if token.plan_digest != plan.digest(&root_id)?
+            || token.root_identity != root_id
+            || token.consequence_digest != fresh_consequence
+        {
+            return Err(refuse(
+                "restore/stale-confirmation",
+                "the plan, root, or measured consequence changed since confirmation; re-plan and confirm again",
+                JsonObject::new(),
+            ));
+        }
+        if (assessment.unusual || assessment.cannot_tell) && !token.confirmed_unusual {
+            return Err(refuse(
+                if assessment.cannot_tell {
+                    "restore/cannot-assess-delete-set"
+                } else {
+                    "restore/unusual-delete-set"
+                },
+                "refusing without a second confirmation: this delete set is unusual or cannot be assessed",
+                JsonObject::new(),
+            ));
+        }
     }
 
     // ---- 1. RESCUE FIRST. Nothing below this line may run before it. On a
@@ -374,25 +549,37 @@ pub fn execute_restore<S: RescueSink>(
         ));
     }
 
-    let mut intent = RestoreIntent {
-        phase: RestorePhase::Rescued,
-        root: root_real.to_string_lossy().to_string(),
-        root_id: authority.identity_summary(),
-        rescue_ref: rescue_ref.clone(),
-        rescue_head: rescue_head.clone(),
-        announced: crate::describe::AnnouncedTotals {
-            count: announcement.count(),
-            total_bytes: announcement.total_bytes(),
-            overwrite_count: announcement.overwrite_count(),
-            overwrite_bytes: announcement.overwrite_bytes(),
-        },
-        confirmed_unusual: token.confirmed_unusual,
-        unusual_reasons: assessment.reasons.iter().map(|(c, _)| c.clone()).collect(),
-        planned_deletes: plan.delete_paths.clone(),
-        planned_writes: plan.entries.iter().map(|e| e.path().to_string()).collect(),
-        plan_digest: Some(token.plan_digest.clone()),
-        started_at: now_iso(),
-        finished_at: None,
+    // On a resume the ORIGINAL durable evidence is PRESERVED verbatim —
+    // consent decision, announced totals, unusual reasons, start time,
+    // rescue identity — and only the phase advances. A fresh run mints new
+    // evidence bound to its own confirmation receipt.
+    let mut intent = if resuming {
+        match &existing {
+            RestoreInspection::Incomplete(prior) => (**prior).clone(),
+            _ => unreachable!("resuming implies an incomplete intent"),
+        }
+    } else {
+        let token = confirmation.expect("fresh runs require a confirmation receipt");
+        RestoreIntent {
+            phase: RestorePhase::Rescued,
+            root: root_real.to_string_lossy().to_string(),
+            root_id: root_id.clone(),
+            rescue_ref: rescue_ref.clone(),
+            rescue_head: rescue_head.clone(),
+            announced: crate::describe::AnnouncedTotals {
+                count: announcement.count(),
+                total_bytes: announcement.total_bytes(),
+                overwrite_count: announcement.overwrite_count(),
+                overwrite_bytes: announcement.overwrite_bytes(),
+            },
+            confirmed_unusual: token.confirmed_unusual,
+            unusual_reasons: assessment.reasons.iter().map(|(c, _)| c.clone()).collect(),
+            planned_deletes: plan.delete_paths.clone(),
+            planned_writes: plan.entries.iter().map(|e| e.path().to_string()).collect(),
+            plan_digest: Some(token.plan_digest.clone()),
+            started_at: now_iso(),
+            finished_at: None,
+        }
     };
     // THE INTENT EXISTS AND NAMES THE RESCUE, AND STILL NOTHING IS UNLINKED.
     record_intent(&args.control_dir, &intent).map_err(io_to_refusal)?;

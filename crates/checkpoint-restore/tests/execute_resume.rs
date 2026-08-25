@@ -72,7 +72,14 @@ fn run(
 ) -> Result<checkpoint_restore::execute::ExecuteOutcome, checkpoint_format::CheckpointError> {
     let auth = authority(&root.0);
     // CONFIRM FIRST: the typed token binds this exact plan + root.
-    let token = checkpoint_restore::execute::confirm_plan(&auth, plan, true);
+    let token = checkpoint_restore::execute::confirm_plan(
+        &auth,
+        plan,
+        captured,
+        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        true,
+    )
+    .unwrap();
     execute_restore::<FakeRescue>(
         &auth,
         plan,
@@ -98,6 +105,7 @@ fn happy_path_deletes_writes_husks_and_completes() {
     std::fs::write(t.0.join("kept-verified.txt"), stable).unwrap();
 
     let plan = RestorePlan {
+        source_tip: None,
         delete_paths: vec!["doomed.txt".into(), "husk/gone.txt".into()],
         entries: vec![
             ManifestEntry::File {
@@ -162,6 +170,7 @@ fn consent_gate_refuses_unusual_without_confirmation() {
         std::fs::write(t.0.join(format!("u{i}.txt")), b"x").unwrap();
     }
     let plan = RestorePlan {
+        source_tip: None,
         delete_paths: vec!["u0.txt".into(), "u1.txt".into(), "u2.txt".into()],
         entries: vec![],
         store_root_real: None,
@@ -176,12 +185,21 @@ fn consent_gate_refuses_unusual_without_confirmation() {
     // CONFIRMED-FALSE token: the ceremony's second confirmation was
     // explicitly withheld, so the unusual delete set refuses.
     let auth = authority(&t.0);
-    let declined = checkpoint_restore::execute::confirm_plan(&auth, &plan, false);
-    let err = checkpoint_restore::execute::execute_restore::<FakeRescue>(
+    let declined = checkpoint_restore::execute::confirm_plan(
+        &auth,
+        &plan,
+        Some(&enumerated),
+        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        false,
+    )
+    .unwrap_err();
+    // The refusal happened at confirmation time; execution is never reached
+    // with a receipt that was never minted.
+    let _unused = checkpoint_restore::execute::execute_restore::<FakeRescue>(
         &auth,
         &plan,
         &args(&control, false),
-        Some(&declined),
+        None, // confirmation itself refused; nothing reaches execution
         Some(&FakeRescue {
             panic_if_called: true,
         }),
@@ -190,7 +208,7 @@ fn consent_gate_refuses_unusual_without_confirmation() {
         checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
     )
     .unwrap_err();
-    assert_eq!(err.code, "restore/unusual-delete-set");
+    assert_eq!(declined.code, "restore/unusual-delete-set");
     // Nothing was touched by the refusal.
     assert!(t.0.join("u0.txt").exists());
     assert!(!control.join("restore-intent.json").exists());
@@ -213,6 +231,7 @@ fn incomplete_intent_refuses_fresh_and_resume_carries_the_rescue() {
     let t = TempRoot::new("resume");
     std::fs::write(t.0.join("f.txt"), b"data").unwrap();
     let plan = RestorePlan {
+        source_tip: None,
         delete_paths: vec!["f.txt".into()],
         entries: vec![],
         store_root_real: None,
@@ -237,7 +256,7 @@ fn incomplete_intent_refuses_fresh_and_resume_carries_the_rescue() {
         unusual_reasons: vec![],
         planned_deletes: vec!["f.txt".into()],
         planned_writes: vec![],
-        plan_digest: Some(plan.digest(&auth.identity_summary())),
+        plan_digest: Some(plan.digest(&auth.identity_summary()).unwrap()),
         started_at: "t0".into(),
         finished_at: None,
     };
@@ -418,6 +437,7 @@ fn stale_or_missing_confirmation_refuses() {
     let t = TempRoot::new("stale");
     std::fs::write(t.0.join("f.txt"), b"x").unwrap();
     let plan = RestorePlan {
+        source_tip: None,
         delete_paths: vec!["f.txt".into()],
         entries: vec![],
         store_root_real: None,
@@ -448,7 +468,14 @@ fn stale_or_missing_confirmation_refuses() {
 
     // A token minted against a DIFFERENT root is stale here.
     let other = TempRoot::new("stale-other");
-    let foreign = checkpoint_restore::execute::confirm_plan(&authority(&other.0), &plan, true);
+    let foreign = checkpoint_restore::execute::confirm_plan(
+        &authority(&other.0),
+        &plan,
+        None,
+        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        true,
+    )
+    .unwrap();
     let err = checkpoint_restore::execute::execute_restore::<FakeRescue>(
         &auth,
         &plan,
@@ -466,7 +493,14 @@ fn stale_or_missing_confirmation_refuses() {
     assert!(t.0.join("f.txt").exists(), "refusal touched nothing");
 
     // Changing the PLAN after confirmation is the same staleness.
-    let token = checkpoint_restore::execute::confirm_plan(&auth, &plan, true);
+    let token = checkpoint_restore::execute::confirm_plan(
+        &auth,
+        &plan,
+        None,
+        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        true,
+    )
+    .unwrap();
     let mut changed = plan.clone();
     changed.delete_paths.push("g.txt".into());
     let err = checkpoint_restore::execute::execute_restore::<FakeRescue>(
@@ -494,6 +528,7 @@ fn renamed_root_after_acquisition_blocks_rescue_and_mutation() {
     let t = TempRoot::new("rename");
     std::fs::write(t.0.join("f.txt"), b"x").unwrap();
     let plan = RestorePlan {
+        source_tip: None,
         delete_paths: vec!["f.txt".into()],
         entries: vec![],
         store_root_real: None,
@@ -502,7 +537,14 @@ fn renamed_root_after_acquisition_blocks_rescue_and_mutation() {
         inert_by_boundary: vec![],
     };
     let auth = authority(&t.0);
-    let token = checkpoint_restore::execute::confirm_plan(&auth, &plan, true);
+    let token = checkpoint_restore::execute::confirm_plan(
+        &auth,
+        &plan,
+        None,
+        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        true,
+    )
+    .unwrap();
     let moved =
         t.0.parent()
             .unwrap()
@@ -527,4 +569,216 @@ fn renamed_root_after_acquisition_blocks_rescue_and_mutation() {
     assert_eq!(err.code, "restore/root-identity-changed");
     // The sink would have panicked: it was never called.
     let _ = std::fs::remove_dir_all(&moved);
+}
+
+#[test]
+fn destination_change_after_confirmation_stales_the_token() {
+    // THE RECEIPT IS FOR WHAT WAS MEASURED (Wave-2 review #2): confirm
+    // while x.txt is ABSENT (a plain create)...
+    let t = TempRoot::new("stale-consequence");
+    std::fs::write(t.0.join("doomed.txt"), b"bye").unwrap();
+    let digest = sha(b"x-content");
+    let plan = RestorePlan {
+        source_tip: None,
+        delete_paths: vec!["doomed.txt".into()],
+        entries: vec![ManifestEntry::File {
+            path: "x.txt".into(),
+            digest,
+            size: 10,
+            mode: None,
+        }],
+        store_root_real: None,
+        floor_paths: vec![],
+        protected_by_boundary: vec![],
+        inert_by_boundary: vec![],
+    };
+    let auth = authority(&t.0);
+    let token = checkpoint_restore::execute::confirm_plan(
+        &auth,
+        &plan,
+        None,
+        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        true,
+    )
+    .unwrap();
+    // ...then x.txt APPEARS before execution. Same inode identity? Even
+    // the whole root unchanged — but the MEASURED CONSEQUENCE changed:
+    // what was a create is now an overwrite of real bytes.
+    std::fs::write(t.0.join("x.txt"), b"different-and-longer").unwrap();
+    let control = t.0.join("control");
+    std::fs::create_dir_all(&control).unwrap();
+    let err = checkpoint_restore::execute::execute_restore::<FakeRescue>(
+        &auth,
+        &plan,
+        &args(&control, false),
+        Some(&token),
+        Some(&FakeRescue {
+            panic_if_called: true,
+        }),
+        None,
+        None,
+        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "restore/stale-confirmation");
+    assert!(!control.join("restore-intent.json").exists());
+}
+
+#[test]
+fn new_uncaptured_file_in_plan_scope_stales_the_token() {
+    // A file the manifest WRITES appears after consent: verified becomes
+    // divergent-bytes-at-risk — the consequence moved under the receipt.
+    let t = TempRoot::new("stale-newfile");
+    let plan = RestorePlan {
+        source_tip: None,
+        delete_paths: vec![],
+        entries: vec![ManifestEntry::File {
+            path: "y.txt".into(),
+            digest: sha(b"expected"),
+            size: 8,
+            mode: None,
+        }],
+        store_root_real: None,
+        floor_paths: vec![],
+        protected_by_boundary: vec![],
+        inert_by_boundary: vec![],
+    };
+    let auth = authority(&t.0);
+    let token = checkpoint_restore::execute::confirm_plan(
+        &auth,
+        &plan,
+        None,
+        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        true,
+    )
+    .unwrap();
+    std::fs::write(t.0.join("y.txt"), b"changed-after-consent").unwrap();
+    let control = t.0.join("control");
+    std::fs::create_dir_all(&control).unwrap();
+    let err = checkpoint_restore::execute::execute_restore::<FakeRescue>(
+        &auth,
+        &plan,
+        &args(&control, false),
+        Some(&token),
+        Some(&FakeRescue {
+            panic_if_called: true,
+        }),
+        None,
+        None,
+        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "restore/stale-confirmation");
+}
+
+#[test]
+fn source_tip_movement_stales_the_token() {
+    // The SOURCE WITNESS is part of the plan identity: restoring from a
+    // different tip is a different restore, whatever else stayed put.
+    let t = TempRoot::new("stale-tip");
+    std::fs::write(t.0.join("f.txt"), b"x").unwrap();
+    let auth = authority(&t.0);
+    let mut plan = RestorePlan {
+        source_tip: Some("checkpoint-a".into()),
+        delete_paths: vec!["f.txt".into()],
+        entries: vec![],
+        store_root_real: None,
+        floor_paths: vec![],
+        protected_by_boundary: vec![],
+        inert_by_boundary: vec![],
+    };
+    let token = checkpoint_restore::execute::confirm_plan(
+        &auth,
+        &plan,
+        None,
+        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        true,
+    )
+    .unwrap();
+    plan.source_tip = Some("checkpoint-b".into());
+    let control = t.0.join("control");
+    std::fs::create_dir_all(&control).unwrap();
+    let err = checkpoint_restore::execute::execute_restore::<FakeRescue>(
+        &auth,
+        &plan,
+        &args(&control, false),
+        Some(&token),
+        Some(&FakeRescue {
+            panic_if_called: true,
+        }),
+        None,
+        None,
+        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "restore/stale-confirmation");
+}
+
+#[test]
+fn boundary_policy_is_part_of_the_plan_identity() {
+    // EFFECT-BEARING POLICY IS IDENTITY: dropping an inert row, moving a
+    // floor, or changing the store root each stale every outstanding token.
+    let t = TempRoot::new("stale-policy");
+    std::fs::write(t.0.join("f.txt"), b"x").unwrap();
+    let auth = authority(&t.0);
+    let base = |inert: Vec<(String, String)>| RestorePlan {
+        source_tip: None,
+        delete_paths: vec!["f.txt".into()],
+        entries: vec![],
+        store_root_real: Some(PathBuf::from("/somewhere/store")),
+        floor_paths: vec![PathBuf::from("/somewhere/floor")],
+        protected_by_boundary: vec![],
+        inert_by_boundary: inert,
+    };
+    let control = t.0.join("control");
+    std::fs::create_dir_all(&control).unwrap();
+
+    let confirmed_with_inert = checkpoint_restore::execute::confirm_plan(
+        &auth,
+        &base(vec![("skip.txt".into(), "boundary".into())]),
+        None,
+        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        true,
+    )
+    .unwrap();
+    // Inert row removed: the previously skipped write becomes executable —
+    // that policy change must refuse to ride on the old receipt.
+    for mutated in [
+        base(vec![]),
+        // Different floor path.
+        RestorePlan {
+            source_tip: None,
+            delete_paths: vec!["f.txt".into()],
+            entries: vec![],
+            store_root_real: Some(PathBuf::from("/somewhere/store")),
+            floor_paths: vec![PathBuf::from("/elsewhere/floor")],
+            protected_by_boundary: vec![],
+            inert_by_boundary: vec![("skip.txt".into(), "boundary".into())],
+        },
+        // Different store boundary.
+        RestorePlan {
+            source_tip: None,
+            delete_paths: vec!["f.txt".into()],
+            entries: vec![],
+            store_root_real: Some(PathBuf::from("/elsewhere/store")),
+            floor_paths: vec![PathBuf::from("/somewhere/floor")],
+            protected_by_boundary: vec![],
+            inert_by_boundary: vec![("skip.txt".into(), "boundary".into())],
+        },
+    ] {
+        let err = checkpoint_restore::execute::execute_restore::<FakeRescue>(
+            &auth,
+            &mutated,
+            &args(&control, false),
+            Some(&confirmed_with_inert),
+            Some(&FakeRescue {
+                panic_if_called: true,
+            }),
+            None,
+            None,
+            checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "restore/stale-confirmation");
+    }
 }

@@ -69,6 +69,7 @@ fn make_plan(two_deletes: bool) -> RestorePlan {
         delete_paths.push("doomed2.txt".to_string());
     }
     RestorePlan {
+        source_tip: None,
         delete_paths,
         entries: vec![ManifestEntry::Link {
             path: "link.txt".into(),
@@ -279,13 +280,21 @@ fn run_executor(root: &Path, control: &Path, two_deletes: bool, resume: bool) {
     let plan = make_plan(two_deletes);
     // The SAME plan is rebuilt deterministically here, so the token binds
     // identically across processes — exactly what resume binding demands.
-    let token: ConsentToken = confirm_plan(&auth, &plan, true);
+    // On a RESUME no new confirmation input is reachable: the receipt comes
+    // from the recorded intent. Fresh children DO mint one.
+    // On a RESUME no new confirmation input exists or is reachable: the
+    // receipt lives in the recorded intent. Fresh children mint one.
+    let token: Option<ConsentToken> = if resume {
+        None
+    } else {
+        Some(confirm_plan(&auth, &plan, None, DEFAULT_DELETE_THRESHOLDS, true).unwrap())
+    };
     let args = build_args(control, resume);
     match execute_restore::<FakeRescue>(
         &auth,
         &plan,
         &args,
-        Some(&token),
+        token.as_ref(),
         Some(&FakeRescue {
             panic_if_called: resume,
         }),
