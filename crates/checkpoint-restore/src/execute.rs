@@ -309,33 +309,159 @@ pub fn execute_restore<S: RescueSink>(
     captured_paths: Option<&CapturedPaths>,
     thresholds: DeleteThresholds,
 ) -> Result<ExecuteOutcome, CheckpointError> {
+    // THE ORCHESTRATOR IS A SEQUENCER (Gate 4 Wave 4): every phase body
+    // lives in a typed `phase_*` function below, moved verbatim — the
+    // order of effects, refusals, intent states, consent digests, rescue
+    // identity, and crash seams is unchanged. See GATE4-WAVE4-MAP.md.
+
+    // ---- 0. DRY RUN: what is about to happen, WITHOUT it happening.
+    if args.dry_run {
+        return phase_dry_run(authority, plan, captured_paths, thresholds);
+    }
+
+    preflight_guard(args, rescue)?;
+
+    let existing = inspect_intent(&args.control_dir).map_err(|e| {
+        refusal(
+            "restore/intent-inspect-failed",
+            e.to_string(),
+            JsonObject::new(),
+        )
+    })?;
+    let resuming = classify_resume(&existing, args.resume)?;
+    if resuming {
+        verify_resume_binding(authority, &existing, plan)?;
+    }
+
+    // ---- 0b. ANNOUNCEMENT + ASSESSMENT, from the SAME derivation the
+    // dry-run uses — computed BEFORE any consent comparison, so the token
+    // is judged against what is about to happen, not what once was.
+    let announcement = build_announcement(authority, plan)?;
+    let assessment = assess_delete_set(&announcement, captured_paths, thresholds);
+
+    if !resuming {
+        verify_consent(authority, plan, confirmation, &announcement, &assessment)?;
+    }
+    // On a resume, authority comes from the readable intent: binding was
+    // validated by verify_resume_binding; the ORIGINAL evidence below is
+    // preserved verbatim.
+
     let root_real = authority.root_real().to_path_buf();
     let rooted = authority.rooted();
 
+    // ---- 1. RESCUE FIRST. Nothing below this line may run before it.
+    let (rescue_ref, rescue_head) =
+        phase_rescue(authority, rescue, &existing, args.resume, &root_real)?;
+
+    // ---- 2. DURABLE INTENT: minted fresh (bound to this receipt) or
+    // carried verbatim from the interrupted run.
+    let mut intent = mint_or_carry_intent(
+        &existing,
+        resuming,
+        confirmation,
+        &root_real,
+        authority,
+        plan,
+        &rescue_ref,
+        &rescue_head,
+        &announcement,
+        &assessment,
+    )?;
+
+    // THE INTENT EXISTS AND NAMES THE RESCUE, AND STILL NOTHING IS UNLINKED.
+    record_intent(&args.control_dir, &intent)?;
+    crash_point("restore:rescued-nothing-deleted");
+
+    // ---- 3. DELETE PASS
+    let (deleted, skipped) = phase_delete_pass(
+        authority,
+        rooted,
+        plan,
+        &args.control_dir,
+        &mut intent,
+        &rescue_ref,
+    )?;
+
+    // ---- 4. WRITE PASS
+    let (written, verified, mode_repaired, mode_unclaimed, mode_unenforceable) = phase_write_pass(
+        authority,
+        rooted,
+        plan,
+        &args.control_dir,
+        &mut intent,
+        blobs,
+    )?;
+
+    // ---- 5. THE HUSKS: after writes, never before.
+    let (removed_dirs, kept_dirs) = phase_husk_pass(
+        authority,
+        rooted,
+        plan,
+        &root_real,
+        &announcement.emptied_dirs,
+    )?;
+
+    // ---- 6. DONE
+    finalize_intent(&args.control_dir, &mut intent)?;
+
+    let lines = render_announcement(&announcement, &assessment);
+    Ok(ExecuteOutcome {
+        announcement,
+        lines,
+        deleted,
+        skipped,
+        written,
+        verified,
+        mode_repaired,
+        mode_unclaimed,
+        mode_unenforceable,
+        removed_dirs,
+        kept_dirs,
+        rescue_ref: Some(rescue_ref),
+        rescue_head: rescue_head.filter(|h| !h.is_empty()),
+        resumed: resuming,
+    })
+}
+
+/// Phase 0 — the rehearsal. Touches nothing; returns before any
+/// requirement only a destructive run has (no rescue, no control dir).
+fn phase_dry_run(
+    authority: &crate::LiveTreeAuthority,
+    plan: &RestorePlan,
+    captured_paths: Option<&CapturedPaths>,
+    thresholds: DeleteThresholds,
+) -> Result<ExecuteOutcome, CheckpointError> {
     // ---- 0. DRY RUN: what is about to happen, WITHOUT it happening.
     // Returns before any requirement only a destructive run has — no
-    // rescue, no control dir. It touches nothing.
-    if args.dry_run {
-        let announcement = build_announcement(authority, plan)?;
-        let assessment = assess_delete_set(&announcement, captured_paths, thresholds);
-        return Ok(ExecuteOutcome {
-            rescue_head: None,
-            lines: render_announcement(&announcement, &assessment),
-            announcement,
-            deleted: vec![],
-            skipped: vec![],
-            written: vec![],
-            verified: vec![],
-            mode_repaired: vec![],
-            mode_unclaimed: vec![],
-            mode_unenforceable: vec![],
-            removed_dirs: vec![],
-            kept_dirs: vec![],
-            rescue_ref: None,
-            resumed: false,
-        });
-    }
+    // rescue, no control dir. It touches nothing. (The caller checked
+    // args.dry_run.)
+    let announcement = build_announcement(authority, plan)?;
+    let assessment = assess_delete_set(&announcement, captured_paths, thresholds);
+    Ok(ExecuteOutcome {
+        rescue_head: None,
+        lines: render_announcement(&announcement, &assessment),
+        announcement,
+        deleted: vec![],
+        skipped: vec![],
+        written: vec![],
+        verified: vec![],
+        mode_repaired: vec![],
+        mode_unclaimed: vec![],
+        mode_unenforceable: vec![],
+        removed_dirs: vec![],
+        kept_dirs: vec![],
+        rescue_ref: None,
+        resumed: false,
+    })
+}
 
+/// Phase preflight — the doors a destructive run cannot pass without:
+/// a control directory to record into, and A RESCUE SINK — there is
+/// deliberately no flag to skip it.
+fn preflight_guard<S: RescueSink>(
+    args: &ExecuteArgs,
+    rescue: Option<&S>,
+) -> Result<(), CheckpointError> {
     if args.control_dir.as_os_str().is_empty() {
         return Err(refuse(
             "restore/no-control-dir",
@@ -343,7 +469,7 @@ pub fn execute_restore<S: RescueSink>(
             JsonObject::new(),
         ));
     }
-    let Some(rescue) = rescue else {
+    if rescue.is_none() {
         // THE RESCUE RULE, enforced at the only door into this module:
         // there is deliberately no flag to skip it.
         return Err(refuse(
@@ -354,22 +480,21 @@ pub fn execute_restore<S: RescueSink>(
                 JsonValue::from("pass a RescueSink — there is no flag to skip it"),
             )]),
         ));
-    };
+    }
+    Ok(())
+}
 
-    // What does a FRESH PROCESS see about this control dir?
-    let existing = inspect_intent(&args.control_dir).map_err(|e| {
-        refusal(
-            "restore/intent-inspect-failed",
-            e.to_string(),
-            JsonObject::new(),
-        )
-    })?;
-
+/// Phase 1 — resume classification. RESUME IS NOT A CONSENT BYPASS:
+/// only a RESUMABLE (incomplete) intent admits resume. None / Complete /
+/// Unreadable get typed refusals — resume over corrupt evidence would
+/// capture a new rescue on top of it.
+fn classify_resume(existing: &RestoreInspection, resume: bool) -> Result<bool, CheckpointError> {
+    // (The caller inspected the intent; classification is pure.)
     // RESUME IS NOT A CONSENT BYPASS (re-review Wave-2 P1): only a
     // RESUMABLE (incomplete) intent admits resume. None / Complete /
     // Unreadable get typed refusals — resume over corrupt evidence would
     // capture a new rescue on top of it.
-    let resuming = match (&existing, args.resume) {
+    let resuming = match (&existing, resume) {
         // A fresh run over an incomplete restore refuses (the original law).
                 (RestoreInspection::Incomplete(_), true) => true,
         (RestoreInspection::None, true) => {
@@ -411,13 +536,22 @@ pub fn execute_restore<S: RescueSink>(
         // A fresh run with a clean (or absent) record: consent required.
         _ => false,
     };
+    Ok(resuming)
+}
 
+/// Phase 1b — RESUME BINDING: a resumed execution must be bound to the
+/// RECORDED root and plan before anything is derived.
+fn verify_resume_binding(
+    authority: &crate::LiveTreeAuthority,
+    existing: &RestoreInspection,
+    plan: &RestorePlan,
+) -> Result<(), CheckpointError> {
     // RESUME BINDING (re-review Wave-2 P1): a resumed execution must be
     // bound to the RECORDED root and plan before anything is derived.
     let root_id = authority.identity_summary();
-    if resuming {
+    {
         let RestoreInspection::Incomplete(prior) = &existing else {
-            unreachable!("resuming implies an incomplete intent");
+            unreachable!("the caller classified this as resumable");
         };
         // LEGACY CLASSIFICATION (re-review Wave-2 #3): a frozen-JS intent
         // carries no plan_digest. It is INSPECTABLE but NOT
@@ -439,34 +573,35 @@ pub fn execute_restore<S: RescueSink>(
             ));
         }
     }
+    Ok(())
+}
 
-    // RESUME BINDING (re-review Wave-2 P1): a resumed execution must be
-    // bound to the RECORDED root and plan, not merely to the supplied one.
-    // ---- 0b. ANNOUNCEMENT + ASSESSMENT, from the SAME derivation the
-    // dry-run uses — computed BEFORE any consent comparison, so the token
-    // is judged against what is about to happen, not what once was.
-    let announcement = build_announcement(authority, plan)?;
-    let assessment = assess_delete_set(&announcement, captured_paths, thresholds);
-
-    if resuming {
-        // AUTHORITY COMES FROM THE READABLE INTENT (re-review Wave-2 P1):
-        // binding was already validated above (root witness + plan digest);
-        // no new confirmation input exists on a resume, and the ORIGINAL
-        // consent evidence, announced totals, reasons, start time, and
-        // rescue identity are PRESERVED verbatim below.
-    } else {
-        // THE CONFIRMATION RECEIPT IS LOAD-BEARING and binds the exact plan,
-        // root, AND measured consequence. A file changed after consent
-        // stales the token even when inode and static plan did not.
-        let Some(token) = confirmation else {
-            return Err(refuse(
-                "restore/no-confirmation",
-                "a destructive restore needs a ConsentToken minted by confirm_plan against this exact observed consequence",
-                JsonObject::new(),
-            ));
-        };
+/// Phase 1d — THE CONFIRMATION RECEIPT IS LOAD-BEARING and binds the
+/// exact plan, root, AND measured consequence. A file changed after
+/// consent stales the token even when inode and static plan did not.
+fn verify_consent(
+    authority: &crate::LiveTreeAuthority,
+    plan: &RestorePlan,
+    confirmation: Option<&ConsentToken>,
+    announcement: &Announcement,
+    assessment: &crate::announce::Assessment,
+) -> Result<(), CheckpointError> {
+    // AUTHORITY ON A RESUME COMES FROM THE READABLE INTENT: binding was
+    // validated by verify_resume_binding; this function runs on FRESH
+    // runs only.
+    // THE CONFIRMATION RECEIPT IS LOAD-BEARING and binds the exact plan,
+    // root, AND measured consequence. A file changed after consent
+    // stales the token even when inode and static plan did not.
+    let Some(token) = confirmation else {
+        return Err(refuse(
+            "restore/no-confirmation",
+            "a destructive restore needs a ConsentToken minted by confirm_plan against this exact observed consequence",
+            JsonObject::new(),
+        ));
+    };
+    {
         let root_id = authority.identity_summary();
-        let fresh_consequence = RestorePlan::consequence_digest(&announcement, &assessment)?;
+        let fresh_consequence = RestorePlan::consequence_digest(announcement, assessment)?;
         // THE SOURCE WITNESS IS RE-READ HERE (re-review Wave-2 #3): a
         // moved source head stales the receipt even when the caller keeps
         // presenting the original string.
@@ -523,11 +658,31 @@ pub fn execute_restore<S: RescueSink>(
             ));
         }
     }
+    Ok(())
+}
 
+/// Phase 2 — RESCUE FIRST. Nothing below this line may run before it. On
+/// a resume the ORIGINAL ref AND head are carried forward.
+fn phase_rescue<S: RescueSink>(
+    authority: &crate::LiveTreeAuthority,
+    rescue: Option<&S>,
+    existing: &RestoreInspection,
+    resume: bool,
+    root_real: &std::path::Path,
+) -> Result<(String, Option<String>), CheckpointError> {
+    // Preflight already refused a rescue-less destructive run; restated
+    // for the type system (never unreachable! in a safety path).
+    let Some(rescue) = rescue else {
+        return Err(refuse(
+            "restore/no-rescue",
+            "a destructive restore requires a rescue sink; the pre-restore tree is captured before anything is unlinked and that is not optional",
+            JsonObject::new(),
+        ));
+    };
     // ---- 1. RESCUE FIRST. Nothing below this line may run before it. On a
     // resume the rescue already happened; re-capturing now would overwrite
     // a good rescue with a damaged one.
-    let carried = match (&existing, args.resume) {
+    let carried = match (&existing, resume) {
         // The ORIGINAL ref AND head are carried forward: re-capturing now
         // would overwrite a good rescue with a damaged one.
         (RestoreInspection::Incomplete(intent), true) => {
@@ -547,7 +702,7 @@ pub fn execute_restore<S: RescueSink>(
                 JsonObject::new(),
             )
         })?;
-        let r = rescue.capture(&root_real)?;
+        let r = rescue.capture(root_real)?;
         (r.ref_, r.head)
     };
     if rescue_ref.is_empty() {
@@ -557,13 +712,34 @@ pub fn execute_restore<S: RescueSink>(
             JsonObject::new(),
         ));
     }
+    Ok((rescue_ref, rescue_head))
+}
 
+/// Phase 3 — durable evidence: on a resume the ORIGINAL evidence is
+/// PRESERVED verbatim — consent decision, announced totals, unusual
+/// reasons, start time, rescue identity — and only the phase advances. A
+/// fresh run mints new evidence bound to its own confirmation receipt.
+#[allow(clippy::too_many_arguments)]
+fn mint_or_carry_intent(
+    existing: &RestoreInspection,
+    resuming: bool,
+    confirmation: Option<&ConsentToken>,
+    root_real: &std::path::Path,
+    authority: &crate::LiveTreeAuthority,
+    plan: &RestorePlan,
+    rescue_ref: &str,
+    rescue_head: &Option<String>,
+    announcement: &Announcement,
+    assessment: &crate::announce::Assessment,
+) -> Result<RestoreIntent, CheckpointError> {
     // On a resume the ORIGINAL durable evidence is PRESERVED verbatim —
     // consent decision, announced totals, unusual reasons, start time,
     // rescue identity — and only the phase advances. A fresh run mints new
-    // evidence bound to its own confirmation receipt.
-    let mut intent = if resuming {
-        match &existing {
+    // evidence bound to its own confirmation receipt. (Recording the
+    // intent and firing rescued-nothing-deleted stay in the orchestrator.)
+    let root_id = authority.identity_summary();
+    let intent = if resuming {
+        match existing {
             RestoreInspection::Incomplete(prior) => (**prior).clone(),
             _ => unreachable!("resuming implies an incomplete intent"),
         }
@@ -573,7 +749,7 @@ pub fn execute_restore<S: RescueSink>(
             phase: RestorePhase::Rescued,
             root: root_real.to_string_lossy().to_string(),
             root_id: root_id.clone(),
-            rescue_ref: rescue_ref.clone(),
+            rescue_ref: rescue_ref.to_string(),
             rescue_head: rescue_head.clone(),
             announced: crate::describe::AnnouncedTotals {
                 count: announcement.count(),
@@ -590,10 +766,18 @@ pub fn execute_restore<S: RescueSink>(
             finished_at: None,
         }
     };
-    // THE INTENT EXISTS AND NAMES THE RESCUE, AND STILL NOTHING IS UNLINKED.
-    record_intent(&args.control_dir, &intent)?;
-    crash_point("restore:rescued-nothing-deleted");
+    Ok(intent)
+}
 
+/// Phase 4 — DELETE PASS: re-checked one unlink away, not at plan time.
+fn phase_delete_pass(
+    authority: &crate::LiveTreeAuthority,
+    rooted: &checkpoint_fs::PlatformRootedDir,
+    plan: &RestorePlan,
+    control_dir: &std::path::Path,
+    intent: &mut RestoreIntent,
+    rescue_ref: &str,
+) -> Result<(Vec<String>, Vec<String>), CheckpointError> {
     // ---- 2. DELETE PASS: re-checked one unlink away, not at plan time.
     authority.revalidate_binding().map_err(|e| {
         refusal(
@@ -603,7 +787,7 @@ pub fn execute_restore<S: RescueSink>(
         )
     })?;
     intent.phase = RestorePhase::Deleting;
-    record_intent(&args.control_dir, &intent)?;
+    record_intent(control_dir, intent)?;
     let mut deleted = Vec::new();
     let mut skipped = Vec::new();
     for path in &plan.delete_paths {
@@ -622,7 +806,7 @@ pub fn execute_restore<S: RescueSink>(
                     ),
                     JsonObject::from([
                         ("path", JsonValue::from(path.as_str())),
-                        ("rescue_ref", JsonValue::from(rescue_ref.as_str())),
+                        ("rescue_ref", JsonValue::from(rescue_ref)),
                     ]),
                 ))
             }
@@ -630,7 +814,7 @@ pub fn execute_restore<S: RescueSink>(
                 return Err(refuse(
                     "restore/link-escape",
                     format!("refusing to unlink {path}: it resolves outside the restore root"),
-                    JsonObject::from([("rescue_ref", JsonValue::from(rescue_ref.as_str()))]),
+                    JsonObject::from([("rescue_ref", JsonValue::from(rescue_ref))]),
                 ))
             }
             UnlinkResolution::Directory { .. } => {
@@ -656,7 +840,27 @@ pub fn execute_restore<S: RescueSink>(
         deleted.push(path.clone());
         crash_point("restore:mid-delete");
     }
+    Ok((deleted, skipped))
+}
 
+/// The write pass's five outcome buckets.
+type WritePassBuckets = (
+    Vec<String>,
+    Vec<String>,
+    Vec<String>,
+    Vec<String>,
+    Vec<String>,
+);
+
+/// Phase 5 — WRITE PASS.
+fn phase_write_pass(
+    authority: &crate::LiveTreeAuthority,
+    rooted: &checkpoint_fs::PlatformRootedDir,
+    plan: &RestorePlan,
+    control_dir: &std::path::Path,
+    intent: &mut RestoreIntent,
+    blobs: Option<&BlobReader>,
+) -> Result<WritePassBuckets, CheckpointError> {
     // ---- 3. WRITE PASS
     authority.revalidate_binding().map_err(|e| {
         refusal(
@@ -666,7 +870,7 @@ pub fn execute_restore<S: RescueSink>(
         )
     })?;
     intent.phase = RestorePhase::Writing;
-    record_intent(&args.control_dir, &intent)?;
+    record_intent(control_dir, intent)?;
     crash_point("restore:deletes-done-writes-pending");
 
     let mut written = Vec::new();
@@ -791,7 +995,28 @@ pub fn execute_restore<S: RescueSink>(
         write.map_err(|e| refusal("restore/write-failed", e.to_string(), JsonObject::new()))?;
         written.push(rel.to_string());
     }
+    Ok((
+        written,
+        verified,
+        mode_repaired,
+        mode_unclaimed,
+        mode_unenforceable,
+    ))
+}
 
+/// The husk pass's outcome: removed dirs, and dirs kept WITH THE REASON.
+type HuskBuckets = (Vec<String>, Vec<(String, String)>);
+
+/// Phase 6 — HUSKS: after writes, never before; `rmdir` cannot remove a
+/// non-empty directory, so the kernel refusal IS the guard; failures land
+/// in kept_dirs, named and never silent.
+fn phase_husk_pass(
+    authority: &crate::LiveTreeAuthority,
+    rooted: &checkpoint_fs::PlatformRootedDir,
+    plan: &RestorePlan,
+    root_real: &std::path::Path,
+    emptied_dirs: &[String],
+) -> Result<HuskBuckets, CheckpointError> {
     // ---- 3b. THE HUSKS: after writes, never before; `rmdir` cannot remove
     // a non-empty directory, so the kernel refusal IS the guard.
     authority.revalidate_binding().map_err(|e| {
@@ -803,12 +1028,12 @@ pub fn execute_restore<S: RescueSink>(
     })?;
     let mut removed_dirs = Vec::new();
     let mut kept_dirs: Vec<(String, String)> = Vec::new();
-    for dir in &announcement.emptied_dirs {
+    for dir in emptied_dirs {
         // RE-RESOLVED here: containment via the walk itself; boundaries by name.
         let display = root_real.join(dir.replace('/', std::path::MAIN_SEPARATOR_STR));
         if crate::resolve::boundary_for(
             &display,
-            &root_real,
+            root_real,
             plan.store_root_real.as_deref(),
             &plan.floor_paths,
         )
@@ -822,29 +1047,17 @@ pub fn execute_restore<S: RescueSink>(
             Err(e) => kept_dirs.push((dir.clone(), e.code.to_string())),
         }
     }
+    Ok((removed_dirs, kept_dirs))
+}
 
-    // ---- 4. DONE
+/// Phase 7 — FINALIZE: the intent reaches Complete with its finish time.
+fn finalize_intent(
+    control_dir: &std::path::Path,
+    intent: &mut RestoreIntent,
+) -> Result<(), CheckpointError> {
     intent.phase = RestorePhase::Complete;
     intent.finished_at = Some(now_iso());
-    record_intent(&args.control_dir, &intent)?;
-
-    let lines = render_announcement(&announcement, &assessment);
-    Ok(ExecuteOutcome {
-        announcement,
-        lines,
-        deleted,
-        skipped,
-        written,
-        verified,
-        mode_repaired,
-        mode_unclaimed,
-        mode_unenforceable,
-        removed_dirs,
-        kept_dirs,
-        rescue_ref: Some(rescue_ref),
-        rescue_head: rescue_head.clone().filter(|h| !h.is_empty()),
-        resumed: resuming,
-    })
+    record_intent(control_dir, intent)
 }
 
 enum ModeVerdict {
