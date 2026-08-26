@@ -8,12 +8,14 @@
 //! whose three `#![cfg(windows)]` tests are executed on a Windows host and
 //! receipted in rust-campaign/GATE1.md "windows_leg 3/3").
 //!
-//! HONEST STATUS: these tests are WRITTEN and Windows-COMPILING, but they
-//! are NOT claimed green anywhere — execution requires a Windows host
-//! (developer mode or privilege for directory-link fixtures, as in the
-//! GATE1 precedent, which prints a LOUD skip line rather than passing
-//! silently). Do not cite this lane as rust-green until a Windows-host
-//! receipt exists.
+//! HONEST STATUS (Finding-4 correction): these tests are WRITTEN and
+//! CROSS-COMPILING to x86_64-pc-windows-msvc, with warnings-denied receipts
+//! recorded (`cargo check --workspace --target x86_64-pc-windows-msvc` and
+//! `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc
+//! -- -D warnings` — zero warnings, see the session receipt). They are
+//! still NOT EXECUTED: execution requires a real Windows host per Finding
+//! 5, so do not cite this lane as rust-green until a Windows-host receipt
+//! exists.
 //!
 //! What each leg pins (mirroring the Linux lanes in g4_conf.rs):
 //! - junction_parent_swap_refuses: the delete side's swapped-ancestor law

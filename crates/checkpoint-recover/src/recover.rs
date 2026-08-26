@@ -149,7 +149,13 @@ pub fn recover(
     let mut links: u64 = 0;
     let mut bytes: u64 = 0;
     let mut bad: Vec<BadEntry> = Vec::new();
+    // The strip counter only ever moves on mode-observable platforms
+    // (`cfg(not(windows))` governs the mode arm below); on Windows the
+    // count is a constant zero in the receipt.
+    #[cfg(not(windows))]
     let mut privileged_modes_stripped: u64 = 0;
+    #[cfg(windows)]
+    let privileged_modes_stripped: u64 = 0;
 
     // The output authority is acquired LAZILY on the first write attempt:
     // the script only ever creates `--out` through a per-entry `mkdir -p`,

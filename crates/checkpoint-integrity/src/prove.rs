@@ -744,16 +744,24 @@ fn read_back(
         // The mode half of the JS lstat (see the module docs for why this
         // one read leaves the handle layer). Done BEFORE the hash so a
         // vanished file lands exactly where the JS lstat failure lands.
+        #[cfg(unix)]
         let mut observed_mode: Option<u32> = None;
+        // Off-Unix the mode read answers nothing, so there is nothing to
+        // assign: a constant None keeps the later verdict code uniform.
+        #[cfg(not(unix))]
+        let observed_mode: Option<u32> = None;
         if mode.is_some() && mode_observable {
             match std::fs::symlink_metadata(target.path.join(path)) {
+                #[cfg(unix)]
                 Ok(metadata) => {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        observed_mode = Some(metadata.permissions().mode() & MODE_MASK);
-                    }
+                    use std::os::unix::fs::PermissionsExt;
+                    observed_mode = Some(metadata.permissions().mode() & MODE_MASK);
                 }
+                // Mode observability is a POSIX affordance: off-Unix this
+                // read answers nothing and the file counts as unenforceable
+                // (same verdict checkpoint-fs carries for its mode legs).
+                #[cfg(not(unix))]
+                Ok(_) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     rows.push(row(&[
                         ("path", JsonValue::from(path.as_str())),

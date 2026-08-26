@@ -722,7 +722,11 @@ fn store_root_symlink(root: &Path) -> CheckpointError {
 /// The parent directory's NAME stopped resolving to the identity pinned at
 /// authority acquisition (renamed/replaced in the check-to-use window).
 /// Refused before ANY effect, so nothing is ever written through the
-/// redirected path. ADDITIVE Rust-only code (wave-1 hardening).
+/// redirected path. ADDITIVE Rust-only code (wave-1 hardening). Unix-only
+/// by construction: the dev/ino re-witness it answers is acquired in the
+/// `cfg(unix)` arm of `acquire_store_root`; other platforms have no pinned
+/// identity to compare against yet.
+#[cfg(unix)]
 fn parent_swapped(root: &Path, parent: &Path) -> CheckpointError {
     checkpoint_format::error::refusal(
         "store/parent-swapped",
