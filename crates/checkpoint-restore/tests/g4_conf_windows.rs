@@ -12,7 +12,8 @@
 //! CROSS-COMPILING to x86_64-pc-windows-msvc, with warnings-denied receipts
 //! recorded (`cargo check --workspace --target x86_64-pc-windows-msvc` and
 //! `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc
-//! -- -D warnings` — zero warnings, see the session receipt). They are
+//! -- -D warnings` — zero warnings; the FULL command outputs are committed
+//! at rust-campaign/board/receipts/windows-msvc-20260826.txt). They are
 //! still NOT EXECUTED: execution requires a real Windows host per Finding
 //! 5, so do not cite this lane as rust-green until a Windows-host receipt
 //! exists.
@@ -505,7 +506,8 @@ fn case_insensitive_collision_on_real_fs() {
 /// held OPEN without FILE_SHARE_DELETE while the restore runs. Win32 then
 /// either blocks the final rename — a typed refusal whose normalized
 /// os_code spelling is pinned EXACTLY (`restore/write-failed` carrying
-/// EPIPE/EACCES, the deterministic normalizations of raw Win32 32/5) — or
+/// EPIPE/EIO, the committed os_code normalizations of raw Win32 32/5 —
+// see the correction note at the locked-file leg) — or
 /// permits an atomic swap onto a fresh inode. EITHER WAY, in BOTH branches
 /// this test binds: no partial byte state anywhere on disk (the file reads
 /// ENTIRELY old or ENTIRELY new, never mixed), and NO staged litter
@@ -581,8 +583,14 @@ fn locked_file_replacement_semantics() {
             // The NT-level conflict behind FileRenameInfo/ReplaceIfExists
             // against a handle opened WITHOUT FILE_SHARE_DELETE surfaces
             // only two raw Win32 codes, each mapped deterministically:
-            //   32 (ERROR_SHARING_VIOLATION) -> "EPIPE"
-            //    5 (ERROR_ACCESS_DENIED)     -> "EACCES"
+            // The committed os_code table is a LINUX ERRNO NUMBER table
+            // applied to `raw_os_error()` (adversarial-review F1), so on
+            // Windows it normalizes:
+            //   32 (ERROR_SHARING_VIOLATION)  -> "EPIPE"
+            //    5 (ERROR_ACCESS_DENIED)      -> "EIO"
+            // EACCES (13) is UNREACHABLE from an OS-sourced rename error;
+            // asserting it would mask a surprise spelling when the Windows
+            // receipt is actually sought.
             // so exactly those two spellings are accepted, nothing else.
             assert_eq!(
                 e.code, "restore/write-failed",
@@ -590,9 +598,10 @@ fn locked_file_replacement_semantics() {
                 e.code, e.message
             );
             assert!(
-                e.message.starts_with("EPIPE") || e.message.starts_with("EACCES"),
-                "sharing violation must normalize to the documented os_code \
-                 spelling (EPIPE for raw 32 / EACCES for raw 5), got {:?}",
+                e.message.starts_with("EPIPE") || e.message.starts_with("EIO"),
+                "sharing violation must normalize to the committed os_code \
+                 spelling (EPIPE for raw 32 / EIO for raw 5; EACCES would mean \
+                 errno 13, never an OS-sourced rename), got {:?}",
                 e.message
             );
             assert!(

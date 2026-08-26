@@ -346,7 +346,14 @@ fn rescued_bytes_are_independently_recoverable() {
     let rescue_head = rescue_ref.split('@').next().unwrap();
 
     // INDEPENDENTLY RECOVERABLE: name that head back into a FRESH directory
-    // through the public composition verb and read the bytes off disk.
+    // and read the bytes off disk.
+    //
+    // DECLARED DEFERRAL (adversarial-review F5, accepted): this leg drives
+    // the library composition (`load_save_file`) rather than product argv,
+    // because `checkpoint-rs` does not yet ship a `load` verb. The rung
+    // proves rescued-byte recoverability today; its ARGV-level twin becomes
+    // mandatory the moment the load verb lands in the CLI (Gate 5 scope) —
+    // recorded here so the deferral cannot silently outlive that landing.
     let fresh = w.dir.0.join("fresh-recovery");
     std::fs::create_dir_all(&fresh).unwrap();
     let publisher = checkpoint_store::Publisher::open(&w.box_.join(".checkpoints")).unwrap();

@@ -377,8 +377,15 @@ fn scenario_link_publish_plain_file_control(base: &Temp) {
 
 /// `materialize:pre-mode-set` — the target VANISHES during the window:
 /// reported absence (C8), never a fake repair, nothing resurrected.
+///
+/// PARTITION LAW (adversarial-review F3): on platforms that cannot observe
+/// modes this seam is unreachable BY CONSTRUCTION, so it is registered
+/// NOT-RUNNABLE HERE and excluded from the declared comparison below —
+/// exactly how RESTORE_CRASH_POINTS partitions platform-gated slices. The
+/// closing law compares like-for-like; silence was never an option.
 fn scenario_mode_set_vanish(base: &Temp) {
     if !checkpoint_reconcile::MODE_OBSERVABLE {
+        PROVEN.lock().unwrap().push(EXCLUDED_NON_OBSERVABLE);
         return;
     }
     let seam = "materialize:pre-mode-set";
@@ -496,6 +503,9 @@ fn child_main(_mode: &str, root_parent_for_scratch: &str, seam: &str) {
     std::fs::write(scratch.join(".report"), text).unwrap();
 }
 
+const EXCLUDED_NON_OBSERVABLE: &str =
+    "materialize:pre-mode-set [excluded: mode-unobservable-platform]";
+
 fn parent_main() {
     let _dir = unique("parent");
     let base = Temp(_dir.clone());
@@ -510,9 +520,32 @@ fn parent_main() {
     scenario_mode_set_vanish(&base);
 
     let mut executed = PROVEN.lock().unwrap().clone();
+    // Platform-excluded entries are named, never silent — and removed from
+    // BOTH sides of the comparison so the law stays exact where the platform
+    // can actually run every window.
+    let excluded: Vec<&str> = executed
+        .iter()
+        .filter(|t| t.ends_with("[excluded: mode-unobservable-platform]"))
+        .map(|t| t.split(' ').next().unwrap())
+        .collect();
+    executed.retain(|t| !t.ends_with("[excluded: mode-unobservable-platform]"));
+    if !excluded.is_empty() {
+        println!(
+            "coverage note: {} seam(s) excluded on this platform (modes unobservable): {:?}",
+            excluded.len(),
+            excluded
+        );
+    }
     executed.sort_unstable();
     executed.dedup();
-    let mut declared: Vec<&str> = checkpoint_format::seam::MATERIALIZE_PAUSE_POINTS.to_vec();
+    let mut declared: Vec<&str> = checkpoint_format::seam::MATERIALIZE_PAUSE_POINTS
+        .iter()
+        .copied()
+        .filter(|name| {
+            !(name.starts_with("materialize:pre-mode-set")
+                && !checkpoint_reconcile::MODE_OBSERVABLE)
+        })
+        .collect();
     declared.sort_unstable();
     assert_eq!(
         executed, declared,

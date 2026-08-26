@@ -23,10 +23,10 @@ use super::{crash_point, refuse, Site};
 use crate::announce::ManifestEntry;
 use crate::describe::{measure_content, RestoreIntent, RestorePhase};
 
-#[cfg(unix)]
-const MODE_OBSERVABLE: bool = true;
-#[cfg(not(unix))]
-const MODE_OBSERVABLE: bool = false;
+// THE ONE CONSOLIDATED CONSTANT (engine.rs:53-56): the live pass derives
+// its mode observability from the same definition prove's engine uses — no
+// second cfg spelling left anywhere on the constructive path.
+use checkpoint_reconcile::MODE_OBSERVABLE;
 
 /// The blob port for effects that provably never read bytes (link
 /// publishes, mode sets). A file effect can NEVER reach this port: the

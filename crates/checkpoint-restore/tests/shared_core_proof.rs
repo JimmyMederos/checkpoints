@@ -12,8 +12,16 @@
 //!   links, and modes through both paths; corrupt objects surface the same
 //!   typed `cas/corrupt-object` failure from both.
 #![forbid(unsafe_code)]
+//!
+//! DETERMINISM NOTE (adversarial-review F2): every test shares the ONE
+//! process-global engine counter, so the whole suite runs under a single
+//! static mutex — a slow sibling can never advance the counter inside a
+//! sibling's read window and turn the negative control into a flake.
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+static EVIDENCE_LOCK: Mutex<()> = Mutex::new(());
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use checkpoint_capture::payload::{root_identity, CaptureRequest};
@@ -287,6 +295,9 @@ fn hashes(root: &Path) -> Vec<(String, String)> {
 
 #[test]
 fn prove_and_live_restore_enter_the_same_effect_engine() {
+    let _serial = EVIDENCE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let fx = fixture();
     let before_prove = engine_effect_applications();
 
@@ -385,6 +396,9 @@ fn prove_and_live_restore_enter_the_same_effect_engine() {
 #[test]
 #[cfg(unix)]
 fn equivalent_constructive_plans_publish_equivalent_trees() {
+    let _serial = EVIDENCE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let fx = fixture();
     let a = unique_temp("equiv-scratch");
     let report = scratch_leg(&fx, &a);
@@ -476,6 +490,9 @@ fn equivalent_constructive_plans_publish_equivalent_trees() {
 
 #[test]
 fn corrupt_object_refuses_with_the_same_typed_code_from_both_paths() {
+    let _serial = EVIDENCE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let fx = fixture();
 
     // Corrupt ONE object in the store: flip a byte inside the file backing

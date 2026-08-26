@@ -11,8 +11,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Exhaustive declared list; extend only with the capability that fires it.
 /// Now THE one exhaustive register: the Gate-3 verb-owned names
-/// (`crate::verbs::VERB_CRASH_POINTS`) are registered here too — the
-/// [`crate::verbs::crash_point`] wrapper delegates to this function for any
+/// (`checkpoint_store::verbs::VERB_CRASH_POINTS`, whose wrapper delegates
+/// to this leaf) are registered here too — the
+/// `checkpoint_store::verbs::crash_point` wrapper delegates to this function for any
 /// registered name, so arming/announce semantics stay byte-identical across
 /// the whole surface (conductor registration, G3-CONF-D).
 pub const CRASH_POINTS: &[&str] = &[
