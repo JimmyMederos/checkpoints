@@ -312,8 +312,8 @@ pub(crate) struct Site<'a> {
     pub(crate) root_real: std::path::PathBuf,
 }
 
-/// Perform the destructive restore.
-#[allow(clippy::too_many_arguments)]
+/// Perform the destructive restore. (The public signature is pinned by
+/// callers; its eight parameters are the API, not an internal smell.)
 pub fn execute_restore<S: RescueSink>(
     authority: &crate::LiveTreeAuthority,
     plan: &RestorePlan,
