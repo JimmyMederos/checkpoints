@@ -91,10 +91,12 @@ fn calibration_unscoped_restore_would_delete() {
     // fixture planned WITHOUT scope regains manifest authority over the
     // whole tree.
     let w = two_line_world();
+    let handle = checkpoint_fs::PlatformRootedDir::open(&w.project_main).unwrap();
     let planned = checkpoint_verbs::plan::build_restore_plan(
         &w.store.publisher,
         &side_payload(&w),
         &w.project_main,
+        &handle,
         Some(&w.store.store_root),
         vec![],
         None,
@@ -202,6 +204,75 @@ fn selector_outside_the_root_refuses() {
     let w = two_line_world();
     let err = take(&w, &["../evil.txt"], false, true).unwrap_err();
     assert_eq!(err.code, "take/path-outside-root");
+}
+
+#[test]
+fn an_absolute_selector_is_outside_the_root_not_rerooted() {
+    // JS path.resolve(targetRoot, text): an absolute input REPLACES the
+    // base. It must refuse as outside-the-root — never silently re-root
+    // into the tree and fall through to a misleading not-in-checkpoint.
+    let w = two_line_world();
+    let absolute = format!("{}/src/a.mjs", w.project_side.display());
+    let err = take(&w, &[Box::leak(absolute.into_boxed_str())], false, true).unwrap_err();
+    assert_eq!(err.code, "take/path-outside-root");
+}
+
+#[test]
+fn never_deletes_is_measured_by_the_executor_too() {
+    let w = two_line_world();
+    let preview = take(&w, &["src/a.mjs", "src/c.mjs"], true, true).unwrap();
+    let real = take(&w, &["src/a.mjs", "src/c.mjs"], true, false).unwrap();
+    // BOTH measurements, planner AND executor, on the consented run.
+    assert_eq!(real.deletes, 0, "planner delete list");
+    assert_eq!(real.executed_deleted, 0, "executor's own deleted count");
+    // Dry run and real run agree on the same measurement.
+    assert_eq!(preview.deletes, real.executed_deleted);
+}
+
+#[test]
+fn the_ceremony_consequence_carries_the_full_measured_contract() {
+    let w = two_line_world();
+    // An overwrite makes the refusal carry a REAL measured consequence.
+    std::fs::write(w.project_main.join("src/a.mjs"), b"EDITED-LOCALLY\n").unwrap();
+    let err = take(&w, &["src/a.mjs"], false, false).unwrap_err();
+    assert_eq!(err.code, "ceremony/confirmation-required");
+    let consequence = match err.detail.get("consequence") {
+        Some(checkpoint_format::JsonValue::Object(c)) => c.clone(),
+        other => panic!("no consequence object: {other:?}"),
+    };
+    // Sentence, identity fields, destructive INSIDE the consequence.
+    for key in [
+        "verb",
+        "sentence",
+        "from",
+        "root",
+        "destructive",
+        "taking",
+        "announcement",
+        "assessment",
+        "capture_notices",
+    ] {
+        assert!(consequence.get(key).is_some(), "consequence missing {key}");
+    }
+    assert_eq!(
+        consequence.get("destructive"),
+        Some(&checkpoint_format::JsonValue::Bool(true)),
+        "an overwrite IS destruction"
+    );
+    // The announcement is the FULL typed object, not counts.
+    let announcement = match consequence.get("announcement") {
+        Some(checkpoint_format::JsonValue::Object(a)) => a.clone(),
+        other => panic!("no announcement object: {other:?}"),
+    };
+    let overwrites = match announcement.get("overwrites") {
+        Some(checkpoint_format::JsonValue::Array(rows)) => rows.clone(),
+        other => panic!("no overwrites array: {other:?}"),
+    };
+    assert_eq!(overwrites.len(), 1);
+    assert!(
+        format!("{overwrites:?}").contains("bytes_at_risk"),
+        "overwrite rows must be field-complete"
+    );
 }
 
 #[test]

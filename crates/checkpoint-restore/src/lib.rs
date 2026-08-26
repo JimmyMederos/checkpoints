@@ -116,6 +116,17 @@ impl LiveTreeAuthority {
     pub(crate) fn rooted(&self) -> &PlatformRootedDir {
         &self.rooted
     }
+
+    /// READ-ONLY observation door (Wave-3 review P1: planning must be
+    /// authority-bound). Hands out the owned handle for WALKING/HASHING so
+    /// a composition verb plans against the SAME witnessed directory this
+    /// authority pins — acquired BEFORE planning, revalidated before every
+    /// destructive phase. Mutation never flows through the returned
+    /// reference from outside this crate; acquisition still requires
+    /// [`Self::from_rooted`]'s device+inode proof.
+    pub fn observe_handle(&self) -> &PlatformRootedDir {
+        &self.rooted
+    }
 }
 
 /// `isInsideRoot` (`files-restore.mjs:65`) under JS `path.resolve`

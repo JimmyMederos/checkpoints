@@ -513,6 +513,9 @@ pub struct ExecuteOutcome {
     pub removed_dirs: Vec<String>,
     pub kept_dirs: Vec<(String, String)>,
     pub rescue_ref: Option<String>,
+    /// The rescue HEAD's name (discoverable identity): a caller can name
+    /// it back to the store without scanning every head.
+    pub rescue_head: Option<String>,
     pub resumed: bool,
 }
 
@@ -561,6 +564,7 @@ pub fn execute_restore<S: RescueSink>(
         let announcement = build_announcement(authority, plan)?;
         let assessment = assess_delete_set(&announcement, captured_paths, thresholds);
         return Ok(ExecuteOutcome {
+            rescue_head: None,
             lines: render_announcement(&announcement, &assessment),
             announcement,
             deleted: vec![],
@@ -1083,6 +1087,7 @@ pub fn execute_restore<S: RescueSink>(
         removed_dirs,
         kept_dirs,
         rescue_ref: Some(rescue_ref),
+        rescue_head: rescue_head.clone().filter(|h| !h.is_empty()),
         resumed: resuming,
     })
 }

@@ -170,6 +170,231 @@ fn without_yes_load_refuses_with_the_full_sentence_and_touches_nothing() {
     );
     assert!(w.project.join("extra.txt").exists());
     assert!(rescue_heads(&w.store, "load").is_empty());
+    // The consequence is the FULL machine contract (load-verb.mjs:168-183).
+    let consequence = match err.detail.get("consequence") {
+        Some(checkpoint_format::JsonValue::Object(c)) => c.clone(),
+        other => panic!("no consequence object: {other:?}"),
+    };
+    for key in [
+        "verb",
+        "sentence",
+        "head",
+        "from",
+        "destructive",
+        "root",
+        "announcement",
+        "assessment",
+        "capture_notices",
+    ] {
+        assert!(consequence.get(key).is_some(), "consequence missing {key}");
+    }
+    assert_eq!(
+        consequence.get("head"),
+        Some(&checkpoint_format::JsonValue::Str("main".to_string()))
+    );
+    let announcement = match consequence.get("announcement") {
+        Some(checkpoint_format::JsonValue::Object(a)) => a.clone(),
+        other => panic!("no announcement object: {other:?}"),
+    };
+    let deletes = match announcement.get("deletes") {
+        Some(checkpoint_format::JsonValue::Array(rows)) => rows.clone(),
+        other => panic!("no deletes array: {other:?}"),
+    };
+    assert_eq!(deletes.len(), 1);
+    assert!(format!("{deletes:?}").contains("extra.txt"));
+}
+
+#[test]
+fn the_returned_rescue_head_is_the_independently_loadable_one() {
+    let w = load_world();
+    let out = load(&w, "main", true, false).unwrap();
+    // The outcome NAMES the rescue head — no scanning.
+    let rescue_head = out
+        .rescue_head
+        .expect("executor returns the rescue head name");
+    assert!(rescue_head.starts_with("pre-load-"), "{rescue_head}");
+    // And THAT EXACT HEAD restores the displaced tree byte-for-byte.
+    let back_root = w.base.0.join("recovered");
+    std::fs::create_dir_all(&back_root).unwrap();
+    let back = load_save_file(
+        &w.store.publisher,
+        epoch_ms,
+        &rescue_head,
+        Some(&back_root),
+        None,
+        true,
+        true,
+        true,
+        false,
+        THRESHOLDS,
+    )
+    .unwrap_or_else(|e| {
+        panic!(
+            "loading returned head {rescue_head} failed: {} {}",
+            e.code, e.message
+        )
+    });
+    assert_eq!(back.files_state, "restored");
+    assert_eq!(
+        std::fs::read(back_root.join("a.txt")).unwrap(),
+        b"CHANGED\n"
+    );
+    assert_eq!(
+        std::fs::read(back_root.join("extra.txt")).unwrap(),
+        b"extra\n"
+    );
+}
+
+#[test]
+fn an_unfinished_restore_blocks_a_load_before_any_rescue() {
+    let w = load_world();
+    let control = w.store.store_root.join("restore");
+    std::fs::create_dir_all(&control).unwrap();
+    let intent = checkpoint_restore::describe::RestoreIntent {
+        phase: checkpoint_restore::describe::RestorePhase::Writing,
+        root: w.project.display().to_string(),
+        root_id: "whatever".to_string(),
+        rescue_ref: "pre-load-x".to_string(),
+        rescue_head: None,
+        announced: checkpoint_restore::describe::AnnouncedTotals {
+            count: 0,
+            total_bytes: 0,
+            overwrite_count: 0,
+            overwrite_bytes: 0,
+        },
+        confirmed_unusual: false,
+        unusual_reasons: vec![],
+        planned_deletes: vec![],
+        planned_writes: vec![],
+        plan_digest: None,
+        started_at: "t".into(),
+        finished_at: None,
+    };
+    checkpoint_restore::describe::record_intent(&control, &intent).unwrap();
+    let before = rescue_heads(&w.store, "load");
+    let err = load(&w, "main", true, false).unwrap_err();
+    assert_eq!(err.code, "restore/incomplete-restore-present");
+    assert_eq!(
+        rescue_heads(&w.store, "load"),
+        before,
+        "no rescue over an unfinished restore"
+    );
+}
+
+#[test]
+fn a_swapped_root_after_acquisition_refuses_before_any_effect() {
+    // THE DETERMINISTIC SWAP PIN (Wave-3 review P1): the authority is
+    // acquired FIRST, the tree is REPLACED under the same NAME, and
+    // confirmation/execution must refuse on revalidation — never run
+    // plan-A against tree B.
+    use checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS;
+    use checkpoint_restore::execute::{confirm_plan, execute_restore, ExecuteArgs};
+    let base = TempDir::new("swap");
+    let project = base.0.join("project");
+    seed_tree(
+        &project,
+        &[
+            FileRow::File("a.txt", b"alpha\n"),
+            FileRow::File("doomed.txt", b"bye\n"),
+        ],
+    );
+    let store = open_store(&base.0);
+    let record = capture_files(&store, &project);
+    name_head(&store, "main", &record);
+    set_current(&store, "main");
+
+    // Acquire BEFORE planning; observe through ITS handle.
+    let resolved = checkpoint_capture::walk::lexical_resolve(&project);
+    let authority = open_authority_pub(&resolved);
+    write_file(&project.join("extra.txt"), b"extra\n");
+    let payload = files_lane_payload(&store, &record);
+    let planned = checkpoint_verbs::plan::build_restore_plan(
+        &store.publisher,
+        &payload,
+        &resolved,
+        authority.observe_handle(),
+        Some(&store.store_root),
+        vec![],
+        None,
+        false,
+    )
+    .unwrap();
+
+    // REPLACE the directory under the SAME NAME.
+    let displaced = base.0.join("displaced-tree");
+    std::fs::rename(&project, &displaced).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    seed_tree(
+        &project,
+        &[
+            FileRow::File("a.txt", b"alpha\n"),
+            FileRow::File("doomed.txt", b"bye\n"),
+        ],
+    );
+
+    // confirm_plan mints consent from the PLAN's identity; the BINDING
+    // check happens at effects — the rescue capture RE-WITNESSES the root
+    // before handing its name to the sink.
+    let captured = checkpoint_verbs::plan::captured_paths(&store.publisher);
+    let rescue = checkpoint_restore::rescue::StoreRescue {
+        store_root: store.store_root.clone(),
+        basis: "load".into(),
+        floor_paths: vec![],
+        ignore: None,
+    };
+    let token = confirm_plan(
+        &authority,
+        &planned.plan,
+        Some(&captured),
+        DEFAULT_DELETE_THRESHOLDS,
+        true,
+    )
+    .expect("consent binds plan identity; binding is checked at effects");
+    let err = execute_restore(
+        &authority,
+        &planned.plan,
+        &ExecuteArgs {
+            control_dir: store.store_root.join("restore"),
+            resume: false,
+            dry_run: false,
+        },
+        Some(&token),
+        Some(&rescue),
+        None,
+        Some(&captured),
+        DEFAULT_DELETE_THRESHOLDS,
+    )
+    .err();
+    let err = err.expect("a swapped root MUST refuse");
+    assert!(
+        err.code == "restore/root-identity-changed" || err.code == "verbs/open-failed",
+        "unexpected refusal: {} {}",
+        err.code,
+        err.message
+    );
+}
+
+pub fn open_authority_pub(root: &Path) -> checkpoint_restore::LiveTreeAuthority {
+    let rooted = checkpoint_fs::PlatformRootedDir::open(root).unwrap();
+    checkpoint_restore::LiveTreeAuthority::from_rooted(rooted, root).unwrap()
+}
+
+pub fn files_lane_payload(store: &StoreFixture, record_id: &str) -> checkpoint_format::JsonValue {
+    use checkpoint_history::lanes::{read_manifest, FILES_LANE};
+    use checkpoint_history::records::RecordStoreReader;
+    let id = checkpoint_format::RecordId::new(record_id).unwrap();
+    let record = RecordStoreReader::new(&store.publisher.paths().records_dir)
+        .read(&id)
+        .unwrap();
+    let blobs = checkpoint_cas::BlobReader::new(store.publisher.paths());
+    read_manifest(
+        &blobs,
+        &checkpoint_history::lanes::LaneRegistryReader::engine_lanes(),
+        &record,
+        FILES_LANE,
+    )
+    .map_err(|e| panic!("files lane: {e}"))
+    .unwrap()
 }
 
 #[test]

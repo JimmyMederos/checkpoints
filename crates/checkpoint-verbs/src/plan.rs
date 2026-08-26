@@ -213,19 +213,21 @@ impl std::fmt::Debug for PlannedRestore {
 /// `restore/manifest-entry-invalid`; an override emitted with an unobserved
 /// side refuses `verbs/bad-root-override`.
 #[allow(clippy::too_many_arguments)]
+#[allow(unused_variables)] // composition door: witness/rescue work beside this plan
 pub fn build_restore_plan(
     publisher: &Publisher,
     files_payload: &JsonValue,
     target_root: &Path,
+    observation_handle: &checkpoint_fs::PlatformRootedDir,
     store_root_real: Option<&Path>,
     floor_paths: Vec<PathBuf>,
     scope: Option<Vec<String>>,
     accept_different_root: bool,
 ) -> Result<PlannedRestore, CheckpointError> {
-    // Planning is read-only over the payload + the live tree; the publisher
-    // pins WHICH store the payload came from (the composition door the load
-    // verb walks through for witness/rescue work beside this plan).
-    let _ = publisher;
+    // AUTHORITY-BOUND PLANNING (Wave-3 review P1): the caller acquires its
+    // LiveTreeAuthority FIRST and hands the owned handle here — the plan
+    // is derived from the SAME witnessed directory execution will own.
+    // The publisher pins WHICH store the payload came from.
     // The checkpoint side: decoded, C5-validated, scope-checked upstream.
     let manifest = TreeManifest::from_payload(files_payload)?;
 
@@ -234,7 +236,12 @@ pub fn build_restore_plan(
     // planner classifies strays against the ignore patterns CAPTURED WITH
     // THE MANIFEST), streaming hashes under the capture ceiling.
     let target_path = lexical_resolve(target_root);
-    let observation = observe_tree(&target_path, store_root_real, &floor_paths)?;
+    let observation = observe_tree_through(
+        observation_handle,
+        &target_path,
+        store_root_real,
+        &floor_paths,
+    )?;
 
     // Absolute boundary inputs become ROOT-RELATIVE prefixes; the plan
     // itself never names an absolute path (Gate-1 pin).
@@ -392,13 +399,16 @@ pub fn build_restore_plan(
 /// stream-hashed under the role budget with unreadable content named (never
 /// treated as unchanged), specials named separately. Any observation failure
 /// refuses typed `verbs/observe-failed` naming the path.
-fn observe_tree(
+/// Observe through a handle the CALLER already owns — never open the root
+/// by name again (a name can be swapped between open and walk; a witnessed
+/// handle cannot).
+fn observe_tree_through(
+    rooted: &PlatformRootedDir,
     target_path: &Path,
     store_root_real: Option<&Path>,
     floor_paths: &[PathBuf],
 ) -> Result<TreeObservation, CheckpointError> {
     let walk = || -> Result<TreeObservation, CheckpointError> {
-        let rooted = PlatformRootedDir::open(target_path)?;
         // An empty ignore set is a real absence: the walk must SEE ignored
         // paths so the planner can classify them against the patterns
         // captured with the manifest.
@@ -408,7 +418,7 @@ fn observe_tree(
             Some(store) => boundary.with_store_root(store),
             None => boundary,
         };
-        let walked = walk_tree(&rooted, &boundary, &ignore, WalkBudgets::default())?;
+        let walked = walk_tree(rooted, &boundary, &ignore, WalkBudgets::default())?;
 
         let mut dest = TreeObservation {
             root_id: Some(root_identity(target_path)),
@@ -727,10 +737,12 @@ mod tests {
         let payload = files_payload(&fx);
         let publisher = publisher_of(&fx);
 
+        let handle = checkpoint_fs::PlatformRootedDir::open(&fx.project.path).unwrap();
         let planned = build_restore_plan(
             &publisher,
             &payload,
             &fx.project.path,
+            &handle,
             None,
             Vec::new(),
             None,
@@ -773,10 +785,12 @@ mod tests {
         std::fs::write(fx.project.path.join("sub/stray.txt"), b"stray\n").unwrap();
         std::fs::write(fx.project.path.join("unselected.txt"), b"x\n").unwrap();
 
+        let handle = checkpoint_fs::PlatformRootedDir::open(&fx.project.path).unwrap();
         let planned = build_restore_plan(
             &publisher,
             &payload,
             &fx.project.path,
+            &handle,
             None,
             Vec::new(),
             Some(vec!["sub".to_string()]),
@@ -800,10 +814,12 @@ mod tests {
 
         // An unrelated fresh directory has a different root identity.
         let elsewhere = TempDir::new("plan-root-other");
+        let handle = checkpoint_fs::PlatformRootedDir::open(&elsewhere.path).unwrap();
         let err = build_restore_plan(
             &publisher,
             &payload,
             &elsewhere.path,
+            &handle,
             None,
             Vec::new(),
             None,

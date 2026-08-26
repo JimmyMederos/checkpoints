@@ -69,12 +69,17 @@ pub struct TakeOutcome {
     /// STATED AS A NUMBER on every result: "a take never deletes" is the
     /// sentence; this is the measurement (planner's own delete list).
     pub deletes: usize,
+    /// THE EXECUTOR'S OWN COUNT (Wave-3 review P1): what the write pass
+    /// ACTUALLY deleted. Zero on dry runs. A non-zero here means the
+    /// never-deletes law broke upstream — printed, not hidden.
+    pub executed_deleted: usize,
     pub left_alone: Vec<String>,
     pub sentence: String,
     pub lines: Vec<String>,
     pub announcement: Option<Announcement>,
     pub assessment: Option<Assessment>,
     pub rescue_ref: Option<String>,
+    pub rescue_head: Option<String>,
     pub written: usize,
     pub verified: usize,
 }
@@ -162,10 +167,14 @@ pub fn take_files(
     // THE SCOPED PAYLOAD IS THE ONE THE PLANNER SEES — an entry that is
     // not selected is not written by any code path, and the scope also
     // disarms the delete branch by construction.
+    // ACQUIRE FIRST (Wave-3 review P1): the plan is derived from the SAME
+    // witnessed directory execution will own.
+    let authority = open_authority(&target_root)?;
     let mut planned = build_restore_plan(
         publisher,
         &payload,
         &target_root,
+        authority.observe_handle(),
         Some(&store_root),
         floor_paths.clone(),
         Some(selectors.clone()),
@@ -180,7 +189,6 @@ pub fn take_files(
     let plan: &RestorePlan = &planned.plan;
 
     // The consequence, measured by the same derivation the dry run prints.
-    let authority = open_authority(&target_root)?;
     let captured = captured_paths(publisher);
     let args = ExecuteArgs {
         control_dir: store_root.join("restore"),
@@ -229,12 +237,14 @@ pub fn take_files(
             per_selector: selection.per_selector,
             taking: selection.taking,
             deletes: plan.delete_paths.len(),
+            executed_deleted: 0,
             left_alone: planned.left_alone,
             sentence,
             lines,
             announcement: Some(announcement),
             assessment: Some(assessment),
             rescue_ref: None,
+            rescue_head: None,
             written: 0,
             verified: 0,
         });
@@ -245,13 +255,24 @@ pub fn take_files(
     // — on a same-root take the flag is a no-op and the ceremony STANDS.
     let cross_root_intent_stated = plan.root_override.is_some() && accept_different_root;
     if !yes && !cross_root_intent_stated {
-        let destructive = announcement.overwrite_count() > 0;
-        let mut detail =
-            ceremony_detail("take", reference, &target_root, &announcement, &assessment);
         // destructive is a property of THIS tree at THIS instant, not of
-        // the verb: a take with nothing to overwrite still asks.
-        detail.set("destructive", JsonValue::Bool(destructive));
-        return Err(refuse("ceremony/confirmation-required", sentence, detail));
+        // the verb: a take with nothing to overwrite still asks — and the
+        // flag rides INSIDE the consequence, as the oracle shapes it.
+        let destructive = announcement.overwrite_count() > 0;
+        return Err(refuse(
+            "ceremony/confirmation-required",
+            sentence.clone(),
+            ceremony_detail(
+                "take",
+                &sentence,
+                reference,
+                &target_root,
+                &selection.taking,
+                destructive,
+                &announcement,
+                &assessment,
+            ),
+        ));
     }
 
     // THE RESCUE COVERS EVERYTHING AT RISK, and its ignore set is the
@@ -328,12 +349,14 @@ pub fn take_files(
         per_selector: selection.per_selector,
         taking: selection.taking,
         deletes: plan.delete_paths.len(),
+        executed_deleted: taken.deleted.len(),
         left_alone: planned.left_alone,
         sentence,
         lines,
         announcement: Some(announcement),
         assessment: Some(assessment),
         rescue_ref: taken.rescue_ref,
+        rescue_head: taken.rescue_head,
         written: taken.written.len(),
         verified: taken.verified.len(),
     })
@@ -363,8 +386,14 @@ fn normalize_selectors(
         if text.is_empty() {
             continue;
         }
-        let joined = format!("{}/{}", target_root.display(), text);
-        let resolved = checkpoint_capture::walk::lexical_resolve(Path::new(&joined));
+        // JS path.resolve(targetRoot, text): an ABSOLUTE input REPLACES
+        // the base, so it lands wherever it points — outside this take.
+        let resolved: PathBuf = if Path::new(text).is_absolute() {
+            PathBuf::from(text)
+        } else {
+            let joined = format!("{}/{}", target_root.display(), text);
+            checkpoint_capture::walk::lexical_resolve(Path::new(&joined))
+        };
         let rel = match resolved.strip_prefix(target_root) {
             Ok(rel) => rel.to_string_lossy().to_string(),
             Err(_) => return Err(refuse(
@@ -838,43 +867,51 @@ pub fn render_take(
     lines
 }
 
+/// The FULL machine contract (take-verb.mjs:151-168): sentence, from,
+/// root, destructive INSIDE the consequence, the taking list, and the
+/// complete measured announcement + assessment.
+#[allow(clippy::too_many_arguments)]
 fn ceremony_detail(
     verb: &str,
+    sentence: &str,
     reference: &str,
     root: &Path,
+    taking: &[String],
+    destructive: bool,
     announcement: &Announcement,
     assessment: &Assessment,
 ) -> JsonObject {
+    use crate::consequence::{announcement_json, assessment_json};
+    let str = |v: &str| JsonValue::Str(v.to_string());
     JsonObject::from([
-        ("verb", JsonValue::from(verb)),
+        ("verb", str(verb)),
         (
             "consequence",
             JsonValue::Object(JsonObject::from([
-                ("verb", JsonValue::from(verb)),
-                ("sentence_from", JsonValue::from(reference)),
-                ("root", JsonValue::from(root.display().to_string())),
-                ("deletes", JsonValue::Int(announcement.count() as i64)),
+                ("verb", str(verb)),
+                ("sentence", str(sentence)),
+                ("from", str(reference)),
+                ("root", str(&root.display().to_string())),
+                // A take with nothing to overwrite destroys nothing — and
+                // it still asks: "harmless right now" is a property of
+                // THIS tree at THIS instant, not of the verb.
+                ("destructive", JsonValue::Bool(destructive)),
                 (
-                    "overwrites",
-                    JsonValue::Int(announcement.overwrite_count() as i64),
+                    "taking",
+                    JsonValue::Array(taking.iter().map(|p| str(p)).collect()),
                 ),
-                (
-                    "overwrite_bytes",
-                    JsonValue::Int(announcement.overwrite_bytes() as i64),
-                ),
-                ("unusual", JsonValue::Bool(assessment.unusual)),
-                ("cannot_tell", JsonValue::Bool(assessment.cannot_tell)),
+                ("announcement", announcement_json(announcement)),
+                ("assessment", assessment_json(assessment)),
+                // Capture provenance is unwired this wave (declared pin).
+                ("capture_notices", JsonValue::Array(vec![])),
             ])),
         ),
-        (
-            "confirm_with",
-            JsonValue::from("confirm: true (CLI: --yes)"),
-        ),
+        ("confirm_with", str("confirm: true (CLI: --yes)")),
         (
             "recover",
-            JsonValue::from(
-                "run with dry_run first — it prints the whole plan and touches nothing",
-            ),
+            str(&format!(
+                "run `checkpoint take {reference} --dry-run -- <paths>` first — it prints the whole plan and touches nothing"
+            )),
         ),
     ])
 }

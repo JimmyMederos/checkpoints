@@ -102,6 +102,7 @@ pub struct LoadOutcome {
     pub announcement: Option<Announcement>,
     pub assessment: Option<Assessment>,
     pub rescue_ref: Option<String>,
+    pub rescue_head: Option<String>,
     /// Executor's own numbers on the real run (empty on dry runs).
     pub deleted: Vec<String>,
     pub written: Vec<String>,
@@ -218,7 +219,21 @@ where
         )?;
     }
 
-    let files = prepare_files(publisher, name, &record_id, root, accept_different_root)?;
+    // ACQUIRE FIRST (Wave-3 review P1): planning observes through THIS
+    // handle, so the plan belongs to the directory execution will own.
+    let target_root_for_open = root.map(checkpoint_capture::walk::lexical_resolve);
+    let authority = match &target_root_for_open {
+        Some(r) => Some(open_authority(r)?),
+        None => None,
+    };
+    let files = prepare_files(
+        publisher,
+        name,
+        &record_id,
+        root,
+        authority.as_ref(),
+        accept_different_root,
+    )?;
 
     if !matches!(files, FilesHalf::Restored(_)) {
         // POINTER-ONLY, AND IT SAYS SO. The pointer verb owns the ceremony
@@ -249,6 +264,7 @@ where
                 announcement: None,
                 assessment: None,
                 rescue_ref: None,
+                rescue_head: None,
                 deleted: vec![],
                 written: vec![],
                 verified: vec![],
@@ -276,6 +292,7 @@ where
             announcement: None,
             assessment: None,
             rescue_ref: None,
+            rescue_head: None,
             deleted: vec![],
             written: vec![],
             verified: vec![],
@@ -334,6 +351,7 @@ where
             announcement: Some(announcement),
             assessment: Some(assessment),
             rescue_ref: None,
+            rescue_head: None,
             deleted: vec![],
             written: vec![],
             verified: vec![],
@@ -343,10 +361,19 @@ where
     if !yes {
         // ONE refusal code on both paths of this verb: a verb must not
         // have two vocabularies for "you have not said yes yet".
+        let previous = previous.clone();
         return Err(refuse(
             "ceremony/confirmation-required",
-            sentence,
-            ceremony_detail("load", target_root, &announcement, &assessment),
+            sentence.clone(),
+            ceremony_detail(
+                "load",
+                &sentence,
+                name,
+                previous.as_deref(),
+                target_root,
+                &announcement,
+                &assessment,
+            ),
         ));
     }
 
@@ -414,6 +441,7 @@ where
         announcement: Some(announcement),
         assessment: Some(assessment),
         rescue_ref: executed.rescue_ref,
+        rescue_head: executed.rescue_head,
         deleted: executed.deleted,
         written: executed.written,
         verified: executed.verified,
@@ -423,11 +451,13 @@ where
 /// Read the files half of the checkpoint a head names, without touching a
 /// thing. A pruned tip is answered as cannot-tell rather than "no files
 /// lane": the record's bytes are what would say which lanes it carried.
+#[allow(clippy::too_many_arguments)]
 fn prepare_files(
     publisher: &Publisher,
     head_name: &str,
     record_id: &RecordId,
     root: Option<&Path>,
+    authority: Option<&LiveTreeAuthority>,
     accept_different_root: bool,
 ) -> Result<FilesHalf, checkpoint_format::CheckpointError> {
     let records = records_reader(publisher);
@@ -502,10 +532,23 @@ fn prepare_files(
         Err(_) => Vec::new(),
     };
 
+    // The caller acquired the authority BEFORE this function ran; observe
+    // through ITS handle so plan and execution share one witness.
+    let observation_handle = match authority {
+        Some(a) => a.observe_handle(),
+        None => {
+            return Err(refuse(
+                "load/no-root",
+                "loading a save file that carries files needs an acquired live-tree authority",
+                JsonObject::new(),
+            ))
+        }
+    };
     let mut planned = build_restore_plan(
         publisher,
         &payload,
         &root_resolved,
+        observation_handle,
         Some(&store_root_real),
         floor_paths,
         None,
@@ -634,42 +677,50 @@ fn leaving_clause(previous: Option<&str>, name: &str) -> String {
     }
 }
 
+/// The FULL machine contract (load-verb.mjs:168-183): the refusal detail
+/// carries the sentence, both identity fields, and the complete measured
+/// announcement + assessment — never a reduced summary of itself.
+#[allow(clippy::too_many_arguments)]
 fn ceremony_detail(
     verb: &str,
+    sentence: &str,
+    head_name: &str,
+    previous: Option<&str>,
     root: &Path,
     announcement: &Announcement,
     assessment: &Assessment,
 ) -> JsonObject {
+    use crate::consequence::{announcement_json, assessment_json};
+    let str = |v: &str| JsonValue::Str(v.to_string());
     JsonObject::from([
-        ("verb", JsonValue::from(verb)),
+        ("verb", str(verb)),
         (
             "consequence",
             JsonValue::Object(JsonObject::from([
-                ("verb", JsonValue::from(verb)),
+                ("verb", str(verb)),
+                ("sentence", str(sentence)),
+                ("head", str(head_name)),
+                (
+                    "from",
+                    match previous {
+                        Some(p) => str(p),
+                        None => JsonValue::Null,
+                    },
+                ),
                 ("destructive", JsonValue::Bool(true)),
-                ("root", JsonValue::from(root.display().to_string())),
-                ("deletes", JsonValue::Int(announcement.count() as i64)),
-                (
-                    "delete_bytes",
-                    JsonValue::Int(announcement.total_bytes() as i64),
-                ),
-                (
-                    "overwrites",
-                    JsonValue::Int(announcement.overwrite_count() as i64),
-                ),
-                ("unusual", JsonValue::Bool(assessment.unusual)),
-                ("cannot_tell", JsonValue::Bool(assessment.cannot_tell)),
+                ("root", str(&root.display().to_string())),
+                ("announcement", announcement_json(announcement)),
+                ("assessment", assessment_json(assessment)),
+                // Capture provenance is unwired this wave (declared pin).
+                ("capture_notices", JsonValue::Array(vec![])),
             ])),
         ),
-        (
-            "confirm_with",
-            JsonValue::from("confirm: true (CLI: --yes)"),
-        ),
+        ("confirm_with", str("confirm: true (CLI: --yes)")),
         (
             "recover",
-            JsonValue::from(
-                "run with dry_run first — it prints the whole plan and touches nothing",
-            ),
+            str(&format!(
+                "run `checkpoint load {head_name} --dry-run` first — it prints the whole plan and touches nothing"
+            )),
         ),
     ])
 }

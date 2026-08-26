@@ -9,6 +9,7 @@
 //! (`checkpoint_reconcile::plan_reconcile`). No new tree-write mechanics are
 //! introduced here.
 
+pub mod consequence;
 pub mod load;
 pub mod plan;
 pub mod take;
