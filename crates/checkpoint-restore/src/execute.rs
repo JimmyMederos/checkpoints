@@ -176,6 +176,7 @@ impl RestorePlan {
     pub fn consequence_digest(
         announcement: &Announcement,
         assessment: &crate::announce::Assessment,
+        captured: Option<&CapturedPaths>,
     ) -> Result<String, CheckpointError> {
         use checkpoint_format::JsonObject;
         let int = |v: u64| -> Result<JsonValue, CheckpointError> {
@@ -233,6 +234,11 @@ impl RestorePlan {
             ))
         };
         let display = |p: &std::path::PathBuf| p.display().to_string();
+        // ONE SERIALIZATION (Wave-3 re-review P1): the receipt embeds the
+        // canonical announcement/assessment objects from the SHARED
+        // fallible serializer — ceremony and consent cannot drift.
+        let announcement_canonical = crate::consequence_json::announcement_json(announcement)?;
+        let assessment_canonical = crate::consequence_json::assessment_json(assessment, captured)?;
 
         let mut deletes: Vec<JsonValue> = Vec::new();
         for d in &announcement.deletes {
@@ -429,6 +435,11 @@ impl RestorePlan {
                     ])),
                 },
             );
+            // ONE SERIALIZATION (Wave-3 re-review P1): the receipt embeds
+            // the canonical objects from the SHARED fallible serializer —
+            // ceremony and consent cannot drift.
+            o.set("announcement_canonical", announcement_canonical);
+            o.set("assessment_canonical", assessment_canonical);
             o
         });
         Ok(checkpoint_format::sha256_hex(
@@ -485,7 +496,11 @@ pub fn confirm_plan(
     Ok(ConsentToken {
         plan_digest,
         root_identity: root_id,
-        consequence_digest: RestorePlan::consequence_digest(&announcement, &assessment)?,
+        consequence_digest: RestorePlan::consequence_digest(
+            &announcement,
+            &assessment,
+            captured_paths,
+        )?,
         confirmed_unusual: accept_unusual,
     })
 }
@@ -711,7 +726,8 @@ pub fn execute_restore<S: RescueSink>(
             ));
         };
         let root_id = authority.identity_summary();
-        let fresh_consequence = RestorePlan::consequence_digest(&announcement, &assessment)?;
+        let fresh_consequence =
+            RestorePlan::consequence_digest(&announcement, &assessment, captured_paths)?;
         // THE SOURCE WITNESS IS RE-READ HERE (re-review Wave-2 #3): a
         // moved source head stales the receipt even when the caller keeps
         // presenting the original string.

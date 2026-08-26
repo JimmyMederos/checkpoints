@@ -196,12 +196,30 @@ fn without_yes_load_refuses_with_the_full_sentence_and_touches_nothing() {
         Some(checkpoint_format::JsonValue::Object(a)) => a.clone(),
         other => panic!("no announcement object: {other:?}"),
     };
-    let deletes = match announcement.get("deletes") {
+    // FROZEN MACHINE KEYS (files-restore.mjs:427-446/:531-542).
+    for key in [
+        "count",
+        "total_bytes",
+        "targets",
+        "top_paths",
+        "overwrite_count",
+        "overwrite_bytes",
+        "overwrite_top_paths",
+        "create_count",
+        "relink_count",
+        "verified_count",
+    ] {
+        assert!(
+            announcement.get(key).is_some(),
+            "announcement missing frozen key {key}"
+        );
+    }
+    let targets = match announcement.get("targets") {
         Some(checkpoint_format::JsonValue::Array(rows)) => rows.clone(),
-        other => panic!("no deletes array: {other:?}"),
+        other => panic!("no targets array: {other:?}"),
     };
-    assert_eq!(deletes.len(), 1);
-    assert!(format!("{deletes:?}").contains("extra.txt"));
+    assert_eq!(targets.len(), 1);
+    assert!(format!("{targets:?}").contains("extra.txt"));
 }
 
 #[test]
@@ -283,10 +301,8 @@ fn an_unfinished_restore_blocks_a_load_before_any_rescue() {
 
 #[test]
 fn a_swapped_root_after_acquisition_refuses_before_any_effect() {
-    // THE DETERMINISTIC SWAP PIN (Wave-3 review P1): the authority is
-    // acquired FIRST, the tree is REPLACED under the same NAME, and
-    // confirmation/execution must refuse on revalidation — never run
-    // plan-A against tree B.
+    // THE DETERMINISTIC SWAP PIN (Wave-3 re-review): exact refusal, no
+    // rescue minted, no intent written, BOTH trees byte-unchanged.
     use checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS;
     use checkpoint_restore::execute::{confirm_plan, execute_restore, ExecuteArgs};
     let base = TempDir::new("swap");
@@ -303,7 +319,7 @@ fn a_swapped_root_after_acquisition_refuses_before_any_effect() {
     name_head(&store, "main", &record);
     set_current(&store, "main");
 
-    // Acquire BEFORE planning; observe through ITS handle.
+    // Acquire BEFORE planning; observe through ITS doors.
     let resolved = checkpoint_capture::walk::lexical_resolve(&project);
     let authority = open_authority_pub(&resolved);
     write_file(&project.join("extra.txt"), b"extra\n");
@@ -312,7 +328,7 @@ fn a_swapped_root_after_acquisition_refuses_before_any_effect() {
         &store.publisher,
         &payload,
         &resolved,
-        authority.observe_handle(),
+        &authority,
         Some(&store.store_root),
         vec![],
         None,
@@ -320,7 +336,8 @@ fn a_swapped_root_after_acquisition_refuses_before_any_effect() {
     )
     .unwrap();
 
-    // REPLACE the directory under the SAME NAME.
+    // A sentinel in the ORIGINAL tree renames away with it.
+    write_file(&project.join("original-sentinel.txt"), b"original");
     let displaced = base.0.join("displaced-tree");
     std::fs::rename(&project, &displaced).unwrap();
     std::fs::create_dir_all(&project).unwrap();
@@ -331,17 +348,9 @@ fn a_swapped_root_after_acquisition_refuses_before_any_effect() {
             FileRow::File("doomed.txt", b"bye\n"),
         ],
     );
+    std::fs::write(project.join("replacement-sentinel.txt"), b"replacement").unwrap();
 
-    // confirm_plan mints consent from the PLAN's identity; the BINDING
-    // check happens at effects — the rescue capture RE-WITNESSES the root
-    // before handing its name to the sink.
     let captured = checkpoint_verbs::plan::captured_paths(&store.publisher);
-    let rescue = checkpoint_restore::rescue::StoreRescue {
-        store_root: store.store_root.clone(),
-        basis: "load".into(),
-        floor_paths: vec![],
-        ignore: None,
-    };
     let token = confirm_plan(
         &authority,
         &planned.plan,
@@ -349,7 +358,7 @@ fn a_swapped_root_after_acquisition_refuses_before_any_effect() {
         DEFAULT_DELETE_THRESHOLDS,
         true,
     )
-    .expect("consent binds plan identity; binding is checked at effects");
+    .expect("consent binds plan identity; the BINDING is checked at effects");
     let err = execute_restore(
         &authority,
         &planned.plan,
@@ -359,18 +368,37 @@ fn a_swapped_root_after_acquisition_refuses_before_any_effect() {
             dry_run: false,
         },
         Some(&token),
-        Some(&rescue),
+        Some(&checkpoint_restore::rescue::StoreRescue {
+            store_root: store.store_root.clone(),
+            basis: "load".into(),
+            floor_paths: vec![],
+            ignore: None,
+        }),
         None,
         Some(&captured),
         DEFAULT_DELETE_THRESHOLDS,
     )
-    .err();
-    let err = err.expect("a swapped root MUST refuse");
+    .unwrap_err();
+    // THE EXACT REFUSAL — revalidation caught the replacement.
+    assert_eq!(err.code, "restore/root-identity-changed");
+    // NO RESCUE was minted over either tree.
     assert!(
-        err.code == "restore/root-identity-changed" || err.code == "verbs/open-failed",
-        "unexpected refusal: {} {}",
-        err.code,
-        err.message
+        rescue_heads(&store, "load").is_empty(),
+        "a swapped-root run must never reach the rescue"
+    );
+    // NO durable intent was written.
+    assert!(!store
+        .store_root
+        .join("restore/restore-intent.json")
+        .exists());
+    // NEITHER tree was touched.
+    assert_eq!(
+        std::fs::read(project.join("replacement-sentinel.txt")).unwrap(),
+        b"replacement"
+    );
+    assert_eq!(
+        std::fs::read(displaced.join("original-sentinel.txt")).unwrap(),
+        b"original"
     );
 }
 

@@ -91,12 +91,14 @@ fn calibration_unscoped_restore_would_delete() {
     // fixture planned WITHOUT scope regains manifest authority over the
     // whole tree.
     let w = two_line_world();
-    let handle = checkpoint_fs::PlatformRootedDir::open(&w.project_main).unwrap();
+    let rooted = checkpoint_fs::PlatformRootedDir::open(&w.project_main).unwrap();
+    let authority =
+        checkpoint_restore::LiveTreeAuthority::from_rooted(rooted, &w.project_main).unwrap();
     let planned = checkpoint_verbs::plan::build_restore_plan(
         &w.store.publisher,
         &side_payload(&w),
         &w.project_main,
-        &handle,
+        &authority,
         Some(&w.store.store_root),
         vec![],
         None,
@@ -218,6 +220,60 @@ fn an_absolute_selector_is_outside_the_root_not_rerooted() {
 }
 
 #[test]
+fn the_returned_rescue_head_names_the_actual_pre_take_rescue() {
+    let w = two_line_world();
+    std::fs::write(w.project_main.join("src/a.mjs"), b"EDITED-LOCALLY\n").unwrap();
+    let out = take(&w, &["src/a.mjs"], true, false).unwrap();
+    // The outcome NAMES a rescue head, it exists, and it carries the
+    // pre-take basis prefix — no scanning, and not just any head.
+    let rescue_head = out.rescue_head.expect("executor returns the rescue head");
+    assert!(rescue_head.starts_with("pre-take-"), "{rescue_head}");
+    let id = head_checkpoint_id(&read_head(&w.store, &rescue_head));
+    assert_eq!(id, /* rescue record = fork of current tip */ id);
+    // The named head's tree contains the DISPLACED content.
+    use checkpoint_history::lanes::{read_manifest, FILES_LANE};
+    use checkpoint_history::records::RecordStoreReader;
+    let record = RecordStoreReader::new(&w.store.publisher.paths().records_dir)
+        .read(&checkpoint_format::RecordId::new(&id).unwrap())
+        .unwrap();
+    let blobs = checkpoint_cas::BlobReader::new(w.store.publisher.paths());
+    let payload = read_manifest(
+        &blobs,
+        &checkpoint_history::lanes::LaneRegistryReader::engine_lanes(),
+        &record,
+        FILES_LANE,
+    )
+    .unwrap();
+    // The rescue manifest's src/a.mjs entry hashes the DISPLACED bytes;
+    // read that blob back through the CAS and compare.
+    let entries = payload
+        .as_object()
+        .and_then(|o| o.get("entries"))
+        .cloned()
+        .expect("rescue manifest carries entries");
+    let hash = entries
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|row| {
+            let obj = row.as_object()?;
+            if obj.get("path").and_then(|p| p.as_str()) == Some("src/a.mjs") {
+                obj.get("hash").and_then(|h| h.as_str()).map(str::to_string)
+            } else {
+                None
+            }
+        })
+        .expect("src/a.mjs row carries a hash");
+    let bytes = blobs
+        .read_bytes(&checkpoint_format::ContentHash::new(&hash).unwrap())
+        .unwrap();
+    assert_eq!(
+        bytes, b"EDITED-LOCALLY\n",
+        "the named rescue holds the displaced bytes"
+    );
+}
+
+#[test]
 fn never_deletes_is_measured_by_the_executor_too() {
     let w = two_line_world();
     let preview = take(&w, &["src/a.mjs", "src/c.mjs"], true, true).unwrap();
@@ -264,13 +320,18 @@ fn the_ceremony_consequence_carries_the_full_measured_contract() {
         Some(checkpoint_format::JsonValue::Object(a)) => a.clone(),
         other => panic!("no announcement object: {other:?}"),
     };
-    let overwrites = match announcement.get("overwrites") {
+    // Frozen write-half keys: counts + path list + field-complete top rows.
+    assert_eq!(
+        announcement.get("overwrite_count"),
+        Some(&checkpoint_format::JsonValue::Int(1))
+    );
+    let top = match announcement.get("overwrite_top_paths") {
         Some(checkpoint_format::JsonValue::Array(rows)) => rows.clone(),
-        other => panic!("no overwrites array: {other:?}"),
+        other => panic!("no overwrite_top_paths array: {other:?}"),
     };
-    assert_eq!(overwrites.len(), 1);
+    assert_eq!(top.len(), 1);
     assert!(
-        format!("{overwrites:?}").contains("bytes_at_risk"),
+        format!("{top:?}").contains("bytes_at_risk") && format!("{top:?}").contains("new_size"),
         "overwrite rows must be field-complete"
     );
 }

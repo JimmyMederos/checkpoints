@@ -25,8 +25,10 @@ pub mod rescue;
 pub mod resolve;
 pub mod write;
 
+pub mod consequence_json;
 pub use execute::{execute_restore, ExecuteArgs, ExecuteOutcome, RestorePlan};
 
+use checkpoint_format::CheckpointError;
 use checkpoint_fs::backend::HandleIdentity;
 use checkpoint_fs::PlatformRootedDir;
 use std::path::{Component, Path, PathBuf};
@@ -117,15 +119,41 @@ impl LiveTreeAuthority {
         &self.rooted
     }
 
-    /// READ-ONLY observation door (Wave-3 review P1: planning must be
-    /// authority-bound). Hands out the owned handle for WALKING/HASHING so
-    /// a composition verb plans against the SAME witnessed directory this
-    /// authority pins — acquired BEFORE planning, revalidated before every
-    /// destructive phase. Mutation never flows through the returned
-    /// reference from outside this crate; acquisition still requires
+    /// READ-ONLY observation doors (Wave-3 re-review P1: a method named
+    /// "observe" is not read-only when it returns the mutating type).
+    /// These expose ONLY walking and hashing, each executing through the
+    /// owned handle so composition verbs plan against the SAME witnessed
+    /// directory execution pins. No write/metadata-mutation operation is
+    /// reachable from outside this crate; acquisition still requires
     /// [`Self::from_rooted`]'s device+inode proof.
-    pub fn observe_handle(&self) -> &PlatformRootedDir {
-        &self.rooted
+    /// Walk the tree through the owned handle.
+    pub fn walk_observed(
+        &self,
+        boundary: &checkpoint_capture::walk::Boundary,
+        ignore: &checkpoint_capture::ignore::IgnoreSet,
+    ) -> Result<checkpoint_capture::walk::WalkOutput, CheckpointError> {
+        checkpoint_capture::walk::walk_tree(
+            self.rooted(),
+            boundary,
+            ignore,
+            checkpoint_capture::walk::WalkBudgets::default(),
+        )
+        .map_err(|e| {
+            checkpoint_format::error::refusal(
+                "verbs/observe-failed",
+                e.to_string(),
+                checkpoint_format::JsonObject::new(),
+            )
+        })
+    }
+
+    /// Stream-hash one file through the owned handle.
+    pub fn hash_file_observed(&self, rel: &str) -> Result<Option<String>, CheckpointError> {
+        use checkpoint_fs::ByteBudget;
+        Ok(self
+            .rooted()
+            .hash_file_streaming(rel, ByteBudget::FILES_CONTENT)?
+            .map(|(_, hex)| hex))
     }
 }
 

@@ -22,13 +22,11 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use checkpoint_capture::payload::root_identity;
-use checkpoint_capture::walk::{
-    lexical_resolve, walk_tree, Boundary as WalkBoundary, WalkBudgets, WalkEntryKind,
-};
+use checkpoint_capture::walk::{lexical_resolve, Boundary as WalkBoundary, WalkEntryKind};
 use checkpoint_capture::IgnoreSet;
 use checkpoint_cas::BlobReader;
 use checkpoint_format::{error, CheckpointError, ContentHash, JsonObject, JsonValue, RecordId};
-use checkpoint_fs::{ByteBudget, PlatformRootedDir};
+
 use checkpoint_history::lanes::{read_manifest, LaneRegistryReader, FILES_LANE};
 use checkpoint_history::records::RecordStoreReader;
 use checkpoint_history::Error as HistoryError;
@@ -218,7 +216,7 @@ pub fn build_restore_plan(
     publisher: &Publisher,
     files_payload: &JsonValue,
     target_root: &Path,
-    observation_handle: &checkpoint_fs::PlatformRootedDir,
+    authority: &checkpoint_restore::LiveTreeAuthority,
     store_root_real: Option<&Path>,
     floor_paths: Vec<PathBuf>,
     scope: Option<Vec<String>>,
@@ -236,12 +234,7 @@ pub fn build_restore_plan(
     // planner classifies strays against the ignore patterns CAPTURED WITH
     // THE MANIFEST), streaming hashes under the capture ceiling.
     let target_path = lexical_resolve(target_root);
-    let observation = observe_tree_through(
-        observation_handle,
-        &target_path,
-        store_root_real,
-        &floor_paths,
-    )?;
+    let observation = observe_tree_through(authority, &target_path, store_root_real, &floor_paths)?;
 
     // Absolute boundary inputs become ROOT-RELATIVE prefixes; the plan
     // itself never names an absolute path (Gate-1 pin).
@@ -403,7 +396,7 @@ pub fn build_restore_plan(
 /// by name again (a name can be swapped between open and walk; a witnessed
 /// handle cannot).
 fn observe_tree_through(
-    rooted: &PlatformRootedDir,
+    authority: &checkpoint_restore::LiveTreeAuthority,
     target_path: &Path,
     store_root_real: Option<&Path>,
     floor_paths: &[PathBuf],
@@ -411,14 +404,15 @@ fn observe_tree_through(
     let walk = || -> Result<TreeObservation, CheckpointError> {
         // An empty ignore set is a real absence: the walk must SEE ignored
         // paths so the planner can classify them against the patterns
-        // captured with the manifest.
+        // captured with the manifest. The walk and every hash go THROUGH
+        // the owned authority's read-only doors — the root is never
+        // re-opened by name.
         let ignore = IgnoreSet::none();
-        let boundary = WalkBoundary::new(target_path).with_floor_paths(floor_paths.to_vec());
-        let boundary = match store_root_real {
-            Some(store) => boundary.with_store_root(store),
-            None => boundary,
-        };
-        let walked = walk_tree(rooted, &boundary, &ignore, WalkBudgets::default())?;
+        let mut boundary = WalkBoundary::new(target_path).with_floor_paths(floor_paths.to_vec());
+        if let Some(store) = store_root_real {
+            boundary = boundary.with_store_root(store);
+        }
+        let walked = authority.walk_observed(&boundary, &ignore)?;
 
         let mut dest = TreeObservation {
             root_id: Some(root_identity(target_path)),
@@ -433,14 +427,13 @@ fn observe_tree_through(
                 }),
                 WalkEntryKind::File { size, mode } => {
                     // Stream-hash under the capture ceiling; bytes discarded.
-                    let hash =
-                        match rooted.hash_file_streaming(&entry.path, ByteBudget::FILES_CONTENT) {
-                            Ok(Some((_, hex))) => ContentHash::new(hex).ok(),
-                            // Existed at listing time, gone by read time: NOT
-                            // PROVEN — the planner fails closed to "write it".
-                            Ok(None) => None,
-                            Err(_) => None,
-                        };
+                    let hash = match authority.hash_file_observed(&entry.path) {
+                        // Existed at listing time, gone by read time: NOT
+                        // PROVEN — the planner fails closed to "write it".
+                        Ok(Some(hex)) => ContentHash::new(hex).ok(),
+                        Ok(None) => None,
+                        Err(_) => None,
+                    };
                     dest.entries.push(ObservedEntry::File {
                         path: entry.path,
                         size,
@@ -523,6 +516,12 @@ fn nullable_str(value: Option<&str>) -> JsonValue {
         Some(v) => JsonValue::Str(v.to_string()),
         None => JsonValue::Null,
     }
+}
+
+#[cfg(test)]
+fn test_authority(root: &Path) -> checkpoint_restore::LiveTreeAuthority {
+    let rooted = checkpoint_fs::PlatformRootedDir::open(root).unwrap();
+    checkpoint_restore::LiveTreeAuthority::from_rooted(rooted, root).unwrap()
 }
 
 #[cfg(test)]
@@ -737,12 +736,12 @@ mod tests {
         let payload = files_payload(&fx);
         let publisher = publisher_of(&fx);
 
-        let handle = checkpoint_fs::PlatformRootedDir::open(&fx.project.path).unwrap();
+        let authority = test_authority(&fx.project.path);
         let planned = build_restore_plan(
             &publisher,
             &payload,
             &fx.project.path,
-            &handle,
+            &authority,
             None,
             Vec::new(),
             None,
@@ -785,12 +784,12 @@ mod tests {
         std::fs::write(fx.project.path.join("sub/stray.txt"), b"stray\n").unwrap();
         std::fs::write(fx.project.path.join("unselected.txt"), b"x\n").unwrap();
 
-        let handle = checkpoint_fs::PlatformRootedDir::open(&fx.project.path).unwrap();
+        let authority = test_authority(&fx.project.path);
         let planned = build_restore_plan(
             &publisher,
             &payload,
             &fx.project.path,
-            &handle,
+            &authority,
             None,
             Vec::new(),
             Some(vec!["sub".to_string()]),
@@ -814,12 +813,12 @@ mod tests {
 
         // An unrelated fresh directory has a different root identity.
         let elsewhere = TempDir::new("plan-root-other");
-        let handle = checkpoint_fs::PlatformRootedDir::open(&elsewhere.path).unwrap();
+        let authority = test_authority(&elsewhere.path);
         let err = build_restore_plan(
             &publisher,
             &payload,
             &elsewhere.path,
-            &handle,
+            &authority,
             None,
             Vec::new(),
             None,

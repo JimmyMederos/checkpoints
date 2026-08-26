@@ -21,7 +21,9 @@ use checkpoint_capture::ignore::IgnoreSet;
 use checkpoint_format::{error, CheckpointError, JsonObject, JsonValue};
 use checkpoint_history::lanes::{read_manifest, FILES_LANE};
 use checkpoint_history::records::RecordStoreReader;
-use checkpoint_restore::announce::{assess_delete_set, Announcement, Assessment, DeleteThresholds};
+use checkpoint_restore::announce::{
+    assess_delete_set, Announcement, Assessment, CapturedPaths, DeleteThresholds,
+};
 use checkpoint_restore::execute::{confirm_plan, execute_restore, ExecuteArgs, RestorePlan};
 use checkpoint_restore::rescue::{witness_source, StoreRescue};
 use checkpoint_restore::LiveTreeAuthority;
@@ -174,7 +176,7 @@ pub fn take_files(
         publisher,
         &payload,
         &target_root,
-        authority.observe_handle(),
+        &authority,
         Some(&store_root),
         floor_paths.clone(),
         Some(selectors.clone()),
@@ -271,7 +273,8 @@ pub fn take_files(
                 destructive,
                 &announcement,
                 &assessment,
-            ),
+                Some(&captured),
+            )?,
         ));
     }
 
@@ -880,10 +883,12 @@ fn ceremony_detail(
     destructive: bool,
     announcement: &Announcement,
     assessment: &Assessment,
-) -> JsonObject {
-    use crate::consequence::{announcement_json, assessment_json};
+    captured: Option<&CapturedPaths>,
+) -> Result<JsonObject, checkpoint_format::CheckpointError> {
+    let announcement_obj = crate::consequence_wrap::announcement(announcement)?;
+    let assessment_obj = crate::consequence_wrap::assessment(assessment, captured)?;
     let str = |v: &str| JsonValue::Str(v.to_string());
-    JsonObject::from([
+    Ok(JsonObject::from([
         ("verb", str(verb)),
         (
             "consequence",
@@ -900,8 +905,8 @@ fn ceremony_detail(
                     "taking",
                     JsonValue::Array(taking.iter().map(|p| str(p)).collect()),
                 ),
-                ("announcement", announcement_json(announcement)),
-                ("assessment", assessment_json(assessment)),
+                ("announcement", announcement_obj),
+                ("assessment", assessment_obj),
                 // Capture provenance is unwired this wave (declared pin).
                 ("capture_notices", JsonValue::Array(vec![])),
             ])),
@@ -913,5 +918,5 @@ fn ceremony_detail(
                 "run `checkpoint take {reference} --dry-run -- <paths>` first — it prints the whole plan and touches nothing"
             )),
         ),
-    ])
+    ]))
 }

@@ -20,7 +20,8 @@ use checkpoint_history::heads::{CurrentHead, HeadStoreReader};
 use checkpoint_history::lanes::{read_manifest, FILES_LANE, STATE_LANE};
 use checkpoint_history::records::{EntryState, RecordStoreReader};
 use checkpoint_restore::announce::{
-    assess_delete_set, render_announcement, Announcement, Assessment, DeleteThresholds,
+    assess_delete_set, render_announcement, Announcement, Assessment, CapturedPaths,
+    DeleteThresholds,
 };
 use checkpoint_restore::execute::{confirm_plan, execute_restore, ExecuteArgs};
 use checkpoint_restore::rescue::{witness_source, StoreRescue};
@@ -373,7 +374,8 @@ where
                 target_root,
                 &announcement,
                 &assessment,
-            ),
+                Some(&captured),
+            )?,
         ));
     }
 
@@ -534,8 +536,8 @@ fn prepare_files(
 
     // The caller acquired the authority BEFORE this function ran; observe
     // through ITS handle so plan and execution share one witness.
-    let observation_handle = match authority {
-        Some(a) => a.observe_handle(),
+    let authority = match authority {
+        Some(a) => a,
         None => {
             return Err(refuse(
                 "load/no-root",
@@ -548,7 +550,7 @@ fn prepare_files(
         publisher,
         &payload,
         &root_resolved,
-        observation_handle,
+        authority,
         Some(&store_root_real),
         floor_paths,
         None,
@@ -689,10 +691,12 @@ fn ceremony_detail(
     root: &Path,
     announcement: &Announcement,
     assessment: &Assessment,
-) -> JsonObject {
-    use crate::consequence::{announcement_json, assessment_json};
+    captured: Option<&CapturedPaths>,
+) -> Result<JsonObject, checkpoint_format::CheckpointError> {
+    let announcement_obj = crate::consequence_wrap::announcement(announcement)?;
+    let assessment_obj = crate::consequence_wrap::assessment(assessment, captured)?;
     let str = |v: &str| JsonValue::Str(v.to_string());
-    JsonObject::from([
+    Ok(JsonObject::from([
         ("verb", str(verb)),
         (
             "consequence",
@@ -709,8 +713,8 @@ fn ceremony_detail(
                 ),
                 ("destructive", JsonValue::Bool(true)),
                 ("root", str(&root.display().to_string())),
-                ("announcement", announcement_json(announcement)),
-                ("assessment", assessment_json(assessment)),
+                ("announcement", announcement_obj),
+                ("assessment", assessment_obj),
                 // Capture provenance is unwired this wave (declared pin).
                 ("capture_notices", JsonValue::Array(vec![])),
             ])),
@@ -722,5 +726,5 @@ fn ceremony_detail(
                 "run `checkpoint load {head_name} --dry-run` first — it prints the whole plan and touches nothing"
             )),
         ),
-    ])
+    ]))
 }

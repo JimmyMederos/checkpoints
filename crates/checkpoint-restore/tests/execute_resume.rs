@@ -4,12 +4,12 @@
 
 use std::path::{Path, PathBuf};
 
-use checkpoint_format::CheckpointError;
+use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 use checkpoint_restore::announce::{Announcement, CapturedPaths, ManifestEntry};
 use checkpoint_restore::describe::{
     inspect_intent, record_intent, RestoreInspection, RestoreIntent, RestorePhase,
 };
-use checkpoint_restore::execute::{execute_restore, ExecuteArgs, RestorePlan};
+use checkpoint_restore::execute::{confirm_plan, execute_restore, ExecuteArgs, RestorePlan};
 use checkpoint_restore::rescue::{RescueRef, RescueSink};
 use checkpoint_restore::LiveTreeAuthority;
 
@@ -1338,7 +1338,7 @@ fn cannot_tell_error_detail_changes_the_consequence_receipt() {
             None,
             checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
         );
-        RestorePlan::consequence_digest(&a, &assessment).unwrap()
+        RestorePlan::consequence_digest(&a, &assessment, None).unwrap()
     };
     assert_ne!(
         mk(&err_a),
@@ -1380,4 +1380,336 @@ fn out_of_range_announced_total_refuses_with_typed_code() {
     assert_eq!(err.code, "restore/consequence-out-of-range");
     assert!(!dir.join("restore-intent.json").exists());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn canonical_announcement_serialization_is_mutation_complete() {
+    // FIELD-ENUMERATION EVIDENCE (Wave-3 re-review P1): mutating ANY
+    // typed field of the announcement changes the canonical JSON. A
+    // second projection that drops a field would show up here as an
+    // unchanged digest.
+    use checkpoint_restore::announce::{
+        Announcement, BlockedWrite, DeleteRow, OverwriteRow, RefusalKind, RefusedWrite,
+        RootOverride,
+    };
+    let err = || {
+        checkpoint_format::error::refusal(
+            "restore/probe",
+            "probe message",
+            JsonObject::from([("k", JsonValue::from("v"))]),
+        )
+    };
+    let base = || Announcement {
+        root: "/r".into(),
+        deletes: vec![DeleteRow {
+            path: "d".into(),
+            size: 5,
+            is_link: false,
+        }],
+        overwrites: vec![OverwriteRow {
+            path: "o".into(),
+            bytes_at_risk: 7,
+            new_size: Some(9),
+            is_link: false,
+        }],
+        creates: vec!["c".into()],
+        relinks: vec!["l".into()],
+        verified_count: 1,
+        emptied_dirs: vec!["e".into()],
+        kept_dirs: vec![("k".into(), 2)],
+        gone_deletes: vec!["g".into()],
+        escaped_deletes: vec![("x".into(), PathBuf::from("/esc"))],
+        boundary_escaped_deletes: vec![("b".into(), ".git".into(), PathBuf::from("/bg"))],
+        directory_collisions: vec!["dc".into()],
+        cannot_tell_deletes: vec![("u".into(), err())],
+        orphan_staging: vec!["tmp/ours".into()],
+        protected_by_boundary: vec![("p".into(), ".git".into())],
+        inert_by_boundary: vec![("i".into(), "floor".into())],
+        blocked_writes: vec![BlockedWrite {
+            path: "bw".into(),
+            resolved: PathBuf::from("/bw"),
+        }],
+        write_refused: vec![RefusedWrite {
+            path: "wr".into(),
+            kind: RefusalKind::OutsideRoot(PathBuf::from("/out")),
+        }],
+        root_override: Some(RootOverride {
+            expected_root_id: "e1".into(),
+            actual_root_id: "a1".into(),
+        }),
+    };
+    let json_of = |a: &Announcement| {
+        checkpoint_format::stringify_json(
+            &checkpoint_restore::consequence_json::announcement_json(a).unwrap(),
+        )
+        .unwrap()
+    };
+    let baseline = json_of(&base());
+    let mut mutated = base();
+    mutated.root = "/OTHER".into();
+    assert_ne!(baseline, json_of(&mutated), "root");
+    for case in [
+        ("deletes", {
+            let mut m = base();
+            m.deletes[0].size = 6;
+            m
+        }),
+        ("overwrites", {
+            let mut m = base();
+            m.overwrites[0].bytes_at_risk = 8;
+            m
+        }),
+        ("creates", {
+            let mut m = base();
+            m.creates.push("c2".into());
+            m
+        }),
+        ("relinks", {
+            let mut m = base();
+            m.relinks.clear();
+            m
+        }),
+        ("verified_count", {
+            let mut m = base();
+            m.verified_count = 2;
+            m
+        }),
+        ("emptied_dirs", {
+            let mut m = base();
+            m.emptied_dirs.push("e2".into());
+            m
+        }),
+        ("kept_dirs", {
+            let mut m = base();
+            m.kept_dirs[0].1 = 3;
+            m
+        }),
+        ("gone_deletes", {
+            let mut m = base();
+            m.gone_deletes.push("g2".into());
+            m
+        }),
+        ("escaped_deletes", {
+            let mut m = base();
+            m.escaped_deletes[0].1 = PathBuf::from("/esc2");
+            m
+        }),
+        ("boundary_escaped_deletes", {
+            let mut m = base();
+            m.boundary_escaped_deletes[0].1 = "store".into();
+            m
+        }),
+        ("directory_collisions", {
+            let mut m = base();
+            m.directory_collisions.push("dc2".into());
+            m
+        }),
+        ("cannot_tell_message", {
+            let mut m = base();
+            m.cannot_tell_deletes[0].1.message = "DIFFERENT".into();
+            m
+        }),
+        ("cannot_tell_detail", {
+            let mut m = base();
+            m.cannot_tell_deletes[0]
+                .1
+                .detail
+                .set("k", JsonValue::from("v2"));
+            m
+        }),
+        ("orphan_staging", {
+            let mut m = base();
+            m.orphan_staging.push("tmp/more".into());
+            m
+        }),
+        ("protected_by_boundary", {
+            let mut m = base();
+            m.protected_by_boundary[0].1 = "floor".into();
+            m
+        }),
+        ("inert_by_boundary", {
+            let mut m = base();
+            m.inert_by_boundary[0].0 = "i2".into();
+            m
+        }),
+        ("blocked_writes", {
+            let mut m = base();
+            m.blocked_writes[0].resolved = PathBuf::from("/bw2");
+            m
+        }),
+        ("write_refused", {
+            let mut m = base();
+            m.write_refused[0].kind = RefusalKind::StructuralRefusal(err());
+            m
+        }),
+        ("write_refused_error_message", {
+            let mut m = base();
+            m.write_refused[0].kind = RefusalKind::ContentUnmeasurableButWritable({
+                let e = err();
+                checkpoint_format::error::refusal(
+                    e.code,
+                    format!("{}!", e.message),
+                    e.detail.clone(),
+                )
+            });
+            m
+        }),
+        ("root_override", {
+            let mut m = base();
+            m.root_override = None;
+            m
+        }),
+    ] {
+        assert_ne!(
+            baseline,
+            json_of(&case.1),
+            "field {} must mutate the canonical JSON",
+            case.0
+        );
+    }
+}
+
+#[test]
+fn canonical_assessment_serialization_preserves_the_null_law() {
+    use checkpoint_restore::announce::{
+        assess_delete_set, Announcement, CapturedPaths, DeleteThresholds,
+    };
+    let announcement = Announcement {
+        root: String::new(),
+        deletes: vec![checkpoint_restore::announce::DeleteRow {
+            path: "d".into(),
+            size: 1,
+            is_link: false,
+        }],
+        overwrites: vec![],
+        creates: vec![],
+        relinks: vec![],
+        verified_count: 0,
+        emptied_dirs: vec![],
+        kept_dirs: vec![],
+        gone_deletes: vec![],
+        escaped_deletes: vec![],
+        boundary_escaped_deletes: vec![],
+        directory_collisions: vec![],
+        cannot_tell_deletes: vec![],
+        orphan_staging: vec![],
+        protected_by_boundary: vec![],
+        inert_by_boundary: vec![],
+        blocked_writes: vec![],
+        write_refused: vec![],
+        root_override: None,
+    };
+    let thresholds = DeleteThresholds {
+        max_deletes: 100,
+        max_bytes: 50 * 1024 * 1024,
+    };
+    let enumerated = CapturedPaths::Enumerated(["d".to_string()].into_iter().collect());
+    let cannot_tell = CapturedPaths::CannotTell {
+        reason: "boom: no".into(),
+    };
+    let assessed_enum = assess_delete_set(&announcement, Some(&enumerated), thresholds);
+    let assessed_ct = assess_delete_set(&announcement, Some(&cannot_tell), thresholds);
+    let js_enum =
+        checkpoint_restore::consequence_json::assessment_json(&assessed_enum, Some(&enumerated))
+            .unwrap();
+    let js_ct =
+        checkpoint_restore::consequence_json::assessment_json(&assessed_ct, Some(&cannot_tell))
+            .unwrap();
+    match js_enum.as_object().and_then(|o| o.get("never_captured")) {
+        Some(JsonValue::Array(rows)) => assert_eq!(rows.len(), 1),
+        other => panic!("enumerated never_captured must be the array: {other:?}"),
+    }
+    assert_eq!(
+        js_ct.as_object().and_then(|o| o.get("never_captured")),
+        Some(&JsonValue::Null),
+        "cannot-tell is NULL, never an empty array"
+    );
+}
+
+#[test]
+fn execute_outcome_carries_the_durable_intents_rescue_head() {
+    // READ-BACK (Wave-3 re-review P2): ExecuteOutcome.rescue_head equals
+    // the rescue identity durably recorded in the intent — one rescue,
+    // two discoverable spellings.
+    let dir = std::env::temp_dir().join(format!("ckpt-outcome-head-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let control = dir.join("control");
+    std::fs::create_dir_all(&control).unwrap();
+    std::fs::write(dir.join("doomed.txt"), b"bye").unwrap();
+    let t = TempDirGuard(dir);
+    let plan = RestorePlan {
+        source_tip: None,
+        root_override: None,
+        delete_paths: vec!["doomed.txt".into()],
+        entries: vec![checkpoint_restore::announce::ManifestEntry::Link {
+            path: "link.txt".into(),
+            target: "../elsewhere".into(),
+        }],
+        store_root_real: None,
+        floor_paths: vec![],
+        protected_by_boundary: vec![],
+        inert_by_boundary: vec![],
+    };
+    let authority = authority(&t.0);
+    let token = confirm_plan(
+        &authority,
+        &plan,
+        None,
+        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        true,
+    )
+    .unwrap();
+    let outcome = execute_restore(
+        &authority,
+        &plan,
+        &ExecuteArgs {
+            control_dir: control.clone(),
+            resume: false,
+            dry_run: false,
+        },
+        Some(&token),
+        Some(&RescueProbe {
+            head: Some("pre-load-0801".to_string()),
+        }),
+        None,
+        None,
+        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+    )
+    .unwrap();
+    match inspect_intent(&control).unwrap() {
+        RestoreInspection::Complete(intent) => {
+            assert_eq!(
+                outcome.rescue_ref.as_deref(),
+                Some(intent.rescue_ref.as_str())
+            );
+            assert_eq!(
+                outcome.rescue_head.as_deref(),
+                intent.rescue_head.as_deref()
+            );
+        }
+        other => panic!("expected complete intent, got {other:?}"),
+    }
+}
+
+struct TempDirGuard(std::path::PathBuf);
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct RescueProbe {
+    head: Option<String>,
+}
+impl checkpoint_restore::rescue::RescueSink for RescueProbe {
+    fn capture(
+        &self,
+        _root: &Path,
+    ) -> Result<checkpoint_restore::rescue::RescueRef, CheckpointError> {
+        Ok(checkpoint_restore::rescue::RescueRef {
+            ref_: "outcome-head-rescue".to_string(),
+            head: self.head.clone(),
+        })
+    }
 }
