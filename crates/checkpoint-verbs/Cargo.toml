@@ -18,3 +18,6 @@ checkpoint-store = { path = "../checkpoint-store" }
 [[test]]
 name = "crash_seams_load"
 harness = false
+
+[dev-dependencies]
+sha2.workspace = true

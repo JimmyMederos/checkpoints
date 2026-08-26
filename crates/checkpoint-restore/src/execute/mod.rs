@@ -349,10 +349,12 @@ pub fn execute_restore<S: RescueSink>(
             JsonObject::new(),
         )
     })?;
-    // ---- 1 + 1b. ADMISSION: resume classification AND binding checks in
-    // one typed constructor — Admission::Resumed exists ONLY if the
-    // recorded root witness and plan digest validated against this run.
-    let admission = admission::admit(authority, &existing, args.resume, plan, confirmation)?;
+    // ---- 1 + 1b. ADMISSION, first pass: resume classification AND
+    // binding checks in one typed constructor — PendingAdmission::Resumed
+    // exists ONLY if the recorded root witness and plan digest validated
+    // against this run. A fresh run stays pending: its consent is judged
+    // after measurement, exactly where the ceremony always fired.
+    let pending = admission::admit(authority, &existing, args.resume, plan)?;
 
     // ---- 0b. ANNOUNCEMENT + ASSESSMENT, from the SAME derivation the
     // dry-run uses — computed BEFORE any consent comparison, so the token
@@ -362,13 +364,15 @@ pub fn execute_restore<S: RescueSink>(
 
     // AUTHORITY ON A RESUME COMES FROM THE READABLE INTENT: binding was
     // validated inside admit; the ORIGINAL evidence below is preserved
-    // verbatim. Only a FRESH run re-judges its confirmation receipt.
-    match &admission {
-        admission::Admission::Fresh { .. } => {
-            admission::verify_consent(authority, plan, confirmation, &announcement, &assessment)?
-        }
-        admission::Admission::Resumed { .. } => {}
-    }
+    // verbatim. Only a FRESH run re-judges its confirmation receipt — and
+    // verification hands back the VERIFIED receipt, so no phase below ever
+    // re-checks for a missing token.
+    let admission = match pending {
+        admission::PendingAdmission::Fresh => admission::Admission::Fresh(
+            admission::verify_consent(authority, plan, confirmation, &announcement, &assessment)?,
+        ),
+        admission::PendingAdmission::Resumed { prior } => admission::Admission::Resumed { prior },
+    };
 
     let site = Site {
         authority,
@@ -403,7 +407,24 @@ pub fn execute_restore<S: RescueSink>(
 
     // ---- 6. THE HUSKS: after writes, never before.
     crash_point("restore:writes-done-husks-pending");
-    let husks = husk_finalize::phase_husk_pass(&site, &announcement.emptied_dirs)?;
+    // THE HUSK LIST IS ASKED OF THE PLAN, NOT THE MEASUREMENT (adversarial-
+    // review correction): a resumed run's delete targets are ALREADY GONE,
+    // so the measured announcement names no delete rows and could never
+    // re-derive the remaining husks — an interrupted husk pass would leak
+    // empty directories forever. The binding law guarantees the supplied
+    // plan IS the recorded one, so the planned deletes are exactly what the
+    // interrupted run measured; the derivation's own guards (surviving
+    // manifest entries, unreadable directories, boundaries) are unchanged.
+    let (emptied_for_husks, _kept_derive) =
+        crate::describe::derive_emptied_directories(authority, &plan.delete_paths, &plan.entries)
+            .map_err(|e| {
+            refusal(
+                "restore/emptied-derive-failed",
+                e.to_string(),
+                JsonObject::new(),
+            )
+        })?;
+    let husks = husk_finalize::phase_husk_pass(&site, &emptied_for_husks)?;
     crash_point("restore:husks-done-complete-pending");
 
     // ---- 7. DONE

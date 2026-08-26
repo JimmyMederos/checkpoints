@@ -9,11 +9,15 @@
 //! proven to reach the intended final tree while RETAINING THE ORIGINAL
 //! RESCUE REFERENCE.
 //!
-//! Coverage law: EXECUTED proofs equal
-//! `checkpoint_store::seam::RESTORE_CRASH_POINTS` exactly.
+//! Coverage law: RUNTIME-REGISTERED — every scenario pushes its seam name
+//! into the proven set ONLY AFTER its kill AND recovery assertions have
+//! succeeded, and the closing check asserts that executed set equals
+//! `checkpoint_store::seam::RESTORE_CRASH_POINTS` exactly. A scenario that
+//! stops asserting can no longer silently keep the register "covered".
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 
 use checkpoint_restore::announce::{ManifestEntry, DEFAULT_DELETE_THRESHOLDS};
 use checkpoint_restore::describe::{inspect_intent, RestoreInspection};
@@ -62,7 +66,9 @@ fn authority(root: &Path) -> LiveTreeAuthority {
 
 /// The scenario plan shapes. Links need no blob store, so the recovery
 /// children can complete without one; the TWO-LINK variant gives the
-/// mid-write seam two written entries to be killed between.
+/// mid-write seam two written entries to be killed between; the TWO-HUSKS
+/// variant gives the husk-pass seams two GENUINE emptied directories to be
+/// killed between.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PlanKind {
     /// one doomed file + one manifest link
@@ -71,11 +77,15 @@ enum PlanKind {
     TwoDeletes,
     /// one doomed file + two manifest links
     TwoLinks,
+    /// two doomed files under REAL directories (emptied at effect time) +
+    /// one manifest link — the husk-pass fixture
+    TwoHusks,
 }
 
 fn make_plan(kind: PlanKind) -> RestorePlan {
     let delete_paths = match kind {
         PlanKind::TwoDeletes => vec!["doomed.txt".to_string(), "doomed2.txt".to_string()],
+        PlanKind::TwoHusks => vec!["empty-a/f.txt".to_string(), "empty-b/f.txt".to_string()],
         _ => vec!["doomed.txt".to_string()],
     };
     let entries = match kind {
@@ -109,6 +119,22 @@ fn make_plan(kind: PlanKind) -> RestorePlan {
 fn scenario(tag: &str) -> (TempRoot, PathBuf) {
     let t = TempRoot::new(tag);
     std::fs::write(t.0.join("doomed.txt"), b"bye").unwrap();
+    std::fs::create_dir_all(t.0.join("control")).unwrap();
+    let control = t.0.join("control");
+    (t, control)
+}
+
+/// The HUSK-PASS fixture (adversarial-review correction): two GENUINE
+/// directories that the delete pass truly empties, so the announcement's
+/// emptied_dirs derivation names both and the husk pass has TWO real
+/// rmdirs to be killed between. The manifest link survives (it lives at
+/// the root), so `empty-a` and `empty-b` hold no manifest entry.
+fn husk_scenario(tag: &str) -> (TempRoot, PathBuf) {
+    let t = TempRoot::new(tag);
+    for dir in ["empty-a", "empty-b"] {
+        std::fs::create_dir_all(t.0.join(dir)).unwrap();
+        std::fs::write(t.0.join(dir).join("f.txt"), b"bye").unwrap();
+    }
     std::fs::create_dir_all(t.0.join("control")).unwrap();
     let control = t.0.join("control");
     (t, control)
@@ -163,7 +189,12 @@ fn seam_rescued_nothing_deleted() -> Result<(), String> {
     // ...AND IT RECOVERS: a fresh process resumes to completion, retaining
     // the ORIGINAL rescue reference (re-capture would panic the sink).
     assert_eq!(spawn("--restore-resume-probe", &t.0, &control, None), 0);
-    recovered_final_tree(&t.0, &control, PlanKind::Single)
+    recovered_final_tree(&t.0, &control, PlanKind::Single)?;
+    proven()
+        .lock()
+        .unwrap()
+        .push("restore:rescued-nothing-deleted".to_string());
+    Ok(())
 }
 
 fn seam_mid_delete_stops_between_unlinks() -> Result<(), String> {
@@ -200,7 +231,12 @@ fn seam_mid_delete_stops_between_unlinks() -> Result<(), String> {
     if t.0.join("doomed2.txt").exists() {
         return Err("resume must finish the interrupted delete pass".into());
     }
-    recovered_final_tree(&t.0, &control, PlanKind::Single)
+    recovered_final_tree(&t.0, &control, PlanKind::Single)?;
+    proven()
+        .lock()
+        .unwrap()
+        .push("restore:mid-delete".to_string());
+    Ok(())
 }
 
 fn seam_deletes_done_writes_pending() -> Result<(), String> {
@@ -230,7 +266,12 @@ fn seam_deletes_done_writes_pending() -> Result<(), String> {
     }
     // RECOVERY: the resume drives the write pass to completion.
     assert_eq!(spawn("--restore-resume-probe", &t.0, &control, None), 0);
-    recovered_final_tree(&t.0, &control, PlanKind::Single)
+    recovered_final_tree(&t.0, &control, PlanKind::Single)?;
+    proven()
+        .lock()
+        .unwrap()
+        .push("restore:deletes-done-writes-pending".to_string());
+    Ok(())
 }
 
 fn seam_mid_write_stops_between_writes() -> Result<(), String> {
@@ -272,7 +313,12 @@ fn seam_mid_write_stops_between_writes() -> Result<(), String> {
         spawn("--restore-resume-probe-links", &t.0, &control, None),
         0
     );
-    recovered_final_tree(&t.0, &control, PlanKind::TwoLinks)
+    recovered_final_tree(&t.0, &control, PlanKind::TwoLinks)?;
+    proven()
+        .lock()
+        .unwrap()
+        .push("restore:mid-write".to_string());
+    Ok(())
 }
 
 fn seam_writes_done_husks_pending() -> Result<(), String> {
@@ -307,24 +353,30 @@ fn seam_writes_done_husks_pending() -> Result<(), String> {
     }
     // RECOVERY: the resume runs husks + finalize to completion.
     assert_eq!(spawn("--restore-resume-probe", &t.0, &control, None), 0);
-    recovered_final_tree(&t.0, &control, PlanKind::Single)
+    recovered_final_tree(&t.0, &control, PlanKind::Single)?;
+    proven()
+        .lock()
+        .unwrap()
+        .push("restore:writes-done-husks-pending".to_string());
+    Ok(())
 }
 
 fn seam_husks_done_complete_pending() -> Result<(), String> {
     // A kill AFTER the husk pass but BEFORE finalize: everything is on
-    // disk, yet the intent still reads WRITING — never complete.
-    let (t, control) = scenario("completepending");
+    // disk — including BOTH emptied directories removed — yet the intent
+    // still reads WRITING — never complete.
+    let (t, control) = husk_scenario("completepending");
     assert_eq!(
         spawn(
-            "--restore-crash-probe",
+            "--restore-crash-probe-husks",
             &t.0,
             &control,
             Some("restore:husks-done-complete-pending")
         ),
         -1
     );
-    if t.0.join("doomed.txt").exists() {
-        return Err("deletes should have completed".into());
+    if t.0.join("empty-a").exists() || t.0.join("empty-b").exists() {
+        return Err("the husk pass should have completed before the seam".into());
     }
     match std::fs::read_link(t.0.join("link.txt")) {
         Ok(target) if target.to_str() == Some("../elsewhere") => {}
@@ -343,8 +395,63 @@ fn seam_husks_done_complete_pending() -> Result<(), String> {
         other => return Err(format!("expected an intent, got {other:?}")),
     }
     // RECOVERY: the resume only marks Complete — nothing else to redo.
-    assert_eq!(spawn("--restore-resume-probe", &t.0, &control, None), 0);
-    recovered_final_tree(&t.0, &control, PlanKind::Single)
+    assert_eq!(
+        spawn("--restore-resume-probe-husks", &t.0, &control, None),
+        0
+    );
+    recovered_final_tree(&t.0, &control, PlanKind::TwoHusks)?;
+    proven()
+        .lock()
+        .unwrap()
+        .push("restore:husks-done-complete-pending".to_string());
+    Ok(())
+}
+
+fn seam_mid_husk_stops_between_rmdirs() -> Result<(), String> {
+    // A kill between two HUSK REMOVALS (same fixture shape): the first
+    // emptied directory is GONE, the second is STILL PRESENT, and the
+    // durable intent reads WRITING.
+    let (t, control) = husk_scenario("midhusk");
+    assert_eq!(
+        spawn(
+            "--restore-crash-probe-husks",
+            &t.0,
+            &control,
+            Some("restore:mid-husk")
+        ),
+        -1
+    );
+    if t.0.join("empty-a").exists() {
+        return Err("first husk should be removed".into());
+    }
+    if !t.0.join("empty-b").exists() {
+        return Err("second husk must survive the kill".into());
+    }
+    match inspect_intent(&control).unwrap() {
+        RestoreInspection::Incomplete(intent) => {
+            if intent.phase.as_str() != "writing" {
+                return Err(format!(
+                    "expected writing phase, got {}",
+                    intent.phase.as_str()
+                ));
+            }
+        }
+        other => return Err(format!("expected writing intent, got {other:?}")),
+    }
+    // RECOVERY: the resume removes the SECOND husk too and completes.
+    assert_eq!(
+        spawn("--restore-resume-probe-husks", &t.0, &control, None),
+        0
+    );
+    if t.0.join("empty-b").exists() {
+        return Err("resume must finish the interrupted husk pass".into());
+    }
+    recovered_final_tree(&t.0, &control, PlanKind::TwoHusks)?;
+    proven()
+        .lock()
+        .unwrap()
+        .push("restore:mid-husk".to_string());
+    Ok(())
 }
 
 /// The shared post-recovery end state: every planned effect landed, the
@@ -353,6 +460,11 @@ fn seam_husks_done_complete_pending() -> Result<(), String> {
 fn recovered_final_tree(root: &Path, control: &Path, kind: PlanKind) -> Result<(), String> {
     if root.join("doomed.txt").exists() || root.join("doomed2.txt").exists() {
         return Err("final tree still holds doomed files".into());
+    }
+    if kind == PlanKind::TwoHusks
+        && (root.join("empty-a").exists() || root.join("empty-b").exists())
+    {
+        return Err("final tree still holds emptied husk directories".into());
     }
     let links = match kind {
         PlanKind::TwoLinks => vec!["link1.txt", "link2.txt"],
@@ -386,22 +498,22 @@ fn recovered_final_tree(root: &Path, control: &Path, kind: PlanKind) -> Result<(
     Ok(())
 }
 
+/// The RUNTIME-REGISTERED proven set (adversarial-review correction): a
+/// scenario's seam counts as covered ONLY when the scenario actually ran
+/// its kill AND recovery assertions to completion — registration happens
+/// at the end of each scenario function, never up front.
+fn proven() -> &'static Mutex<Vec<String>> {
+    static P: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+    P.get_or_init(|| Mutex::new(Vec::new()))
+}
+
 fn coverage_executed_equals_declared() -> Result<(), String> {
-    let executed_vec = [
-        "restore:rescued-nothing-deleted",
-        "restore:mid-delete",
-        "restore:deletes-done-writes-pending",
-        "restore:mid-write",
-        "restore:writes-done-husks-pending",
-        "restore:husks-done-complete-pending",
-    ];
-    let declared: Vec<String> = checkpoint_store::seam::RESTORE_CRASH_POINTS
+    let mut executed: Vec<String> = proven().lock().unwrap().clone();
+    executed.sort();
+    let mut declared: Vec<String> = checkpoint_store::seam::RESTORE_CRASH_POINTS
         .iter()
         .map(|s| s.to_string())
         .collect();
-    let mut executed: Vec<String> = executed_vec.iter().map(|s| s.to_string()).collect();
-    executed.sort();
-    let mut declared = declared;
     declared.sort();
     if executed != declared {
         return Err(format!("executed {executed:?} != declared {declared:?}"));
@@ -471,9 +583,11 @@ fn main() {
             "--restore-crash-probe" => run_executor(root, control, PlanKind::Single, false),
             "--restore-crash-probe-two" => run_executor(root, control, PlanKind::TwoDeletes, false),
             "--restore-crash-probe-links" => run_executor(root, control, PlanKind::TwoLinks, false),
+            "--restore-crash-probe-husks" => run_executor(root, control, PlanKind::TwoHusks, false),
             "--restore-resume-probe" => run_executor(root, control, PlanKind::Single, true),
             "--restore-resume-probe-two" => run_executor(root, control, PlanKind::TwoDeletes, true),
             "--restore-resume-probe-links" => run_executor(root, control, PlanKind::TwoLinks, true),
+            "--restore-resume-probe-husks" => run_executor(root, control, PlanKind::TwoHusks, true),
             _ => {}
         }
         return;
@@ -499,6 +613,10 @@ fn main() {
         (
             "seam writes-done-husks-pending kills AND recovers",
             seam_writes_done_husks_pending,
+        ),
+        (
+            "seam mid-husk kills AND recovers",
+            seam_mid_husk_stops_between_rmdirs,
         ),
         (
             "seam husks-done-complete-pending kills AND recovers",

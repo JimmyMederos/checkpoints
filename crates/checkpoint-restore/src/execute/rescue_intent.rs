@@ -4,7 +4,7 @@
 
 use checkpoint_format::{CheckpointError, JsonObject};
 
-use super::admission::{no_confirmation_error, Admission, WitnessedRescue};
+use super::admission::{Admission, WitnessedRescue};
 use super::{now_iso, refuse, Site};
 use crate::announce::Announcement;
 use crate::describe::{RestoreIntent, RestorePhase};
@@ -33,7 +33,7 @@ pub(crate) fn phase_rescue<S: RescueSink>(
         // The ORIGINAL ref AND head are carried forward: re-capturing now
         // would overwrite a good rescue with a damaged one.
         Admission::Resumed { prior } => (prior.rescue_ref.clone(), prior.rescue_head.clone()),
-        Admission::Fresh { .. } => (String::new(), None),
+        Admission::Fresh(_) => (String::new(), None),
     };
     let (rescue_ref, rescue_head) = if !carried.0.is_empty() {
         carried
@@ -82,11 +82,8 @@ pub(crate) fn mint_or_carry_intent(
     let root_id = site.authority.identity_summary();
     let intent = match admission {
         Admission::Resumed { prior } => (**prior).clone(),
-        Admission::Fresh { token } => {
-            // Verification already refused a receipt-less fresh run; the
-            // typed restatement shares its exact refusal (never expect! in
-            // a safety path).
-            let token = token.ok_or_else(no_confirmation_error)?;
+        Admission::Fresh(vf) => {
+            let token = vf.token;
             RestoreIntent {
                 phase: RestorePhase::Rescued,
                 root: site.root_real.to_string_lossy().to_string(),

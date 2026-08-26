@@ -45,7 +45,14 @@ pub(crate) fn phase_husk_pass(
             continue;
         }
         match site.rooted.remove_empty_dir(dir) {
-            Ok(()) => removed_dirs.push(dir.clone()),
+            Ok(()) => {
+                removed_dirs.push(dir.clone());
+                // PER-EFFECT GRANULARITY (adversarial-review correction):
+                // the same law mid-delete carries — a kill between two
+                // rmdirs leaves a resumable writing-phase intent, and the
+                // resume re-runs the remaining husks.
+                super::crash_point("restore:mid-husk");
+            }
             Err(e) => kept_dirs.push((dir.clone(), e.code.to_string())),
         }
     }

@@ -54,6 +54,9 @@ pub const CRASH_POINTS: &[&str] = &[
     // execute loop and PROVEN kill-and-resume recoverable in its kill
     // suite (crash_seams_restore.rs) — see RESTORE_CRASH_POINTS.
     "restore:mid-write",
+    // Adversarial-review correction: per-effect husk granularity, mirroring
+    // mid-delete — fired after EACH successful rmdir in the husk pass.
+    "restore:mid-husk",
     "restore:writes-done-husks-pending",
     "restore:husks-done-complete-pending",
 ];
@@ -75,7 +78,12 @@ pub const RESTORE_CRASH_POINTS: &[&str] = &[
     // Gate-4 Wave-4 mandate: mid-write (after EACH successful file/link
     // write in the write loop), husks-pending (before the husk pass), and
     // complete-pending (before finalize) — each proven recoverable below.
+    // Adversarial-review correction: the husk pass gets the same per-effect
+    // granularity mid-delete and mid-write already had — restore:mid-husk
+    // fires after EACH successful rmdir and is proven recoverable in
+    // checkpoint-restore's kill suite.
     "restore:mid-write",
+    "restore:mid-husk",
     "restore:writes-done-husks-pending",
     "restore:husks-done-complete-pending",
 ];

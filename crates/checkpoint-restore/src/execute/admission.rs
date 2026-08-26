@@ -10,17 +10,37 @@ use super::{ConsentToken, RestorePlan};
 use crate::describe::{RestoreInspection, RestoreIntent};
 use crate::LiveTreeAuthority;
 
-/// THE TYPED VERDICT of admission: a fresh destructive run rides its
-/// caller's confirmation receipt (its presence or absence — verified in
-/// [`verify_consent`], AFTER measurement, exactly where it always fired);
-/// a resumed run carries the recorded intent verbatim, admitted ONLY
-/// after the root witness and plan digest validated.
+/// THE TYPED VERDICT of admission, AFTER measurement and (for fresh runs)
+/// consent verification: a fresh destructive run rides its VERIFIED
+/// confirmation receipt; a resumed run carries the recorded intent
+/// verbatim, admitted ONLY after the root witness and plan digest
+/// validated.
 pub(crate) enum Admission<'a> {
-    /// Fresh destructive run: consent already verified against this exact
+    /// Fresh destructive run whose receipt was verified against this exact
     /// measured consequence.
-    Fresh { token: Option<&'a ConsentToken> },
+    Fresh(VerifiedFresh<'a>),
     /// Resumed run: binding (root witness + plan digest) ALREADY validated;
     /// carries the recorded intent verbatim.
+    Resumed { prior: Box<RestoreIntent> },
+}
+
+/// A fresh run whose confirmation receipt has been judged against THIS
+/// announcement and assessment. `token` is present by construction —
+/// verification refuses a receipt-less fresh run itself — so no phase
+/// below ever re-checks for it (and no `Option` survives).
+pub(crate) struct VerifiedFresh<'a> {
+    pub(crate) token: &'a ConsentToken,
+}
+
+/// The INTERMEDIATE verdict of [`admit`]: classification only. A fresh
+/// run is not yet admitted — its receipt is judged AFTER measurement,
+/// exactly where the ceremony always fired; a resumed run already carries
+/// its validated prior intent.
+///
+/// (No lifetime parameter: it carries no borrowed data — the resumed
+/// prior intent is owned.)
+pub(crate) enum PendingAdmission {
+    Fresh,
     Resumed { prior: Box<RestoreIntent> },
 }
 
@@ -43,16 +63,17 @@ pub(crate) fn no_confirmation_error() -> CheckpointError {
 }
 
 /// Phase 1 + 1b — classification AND binding, the ONLY constructor of
-/// [`Admission::Resumed`]. RESUME IS NOT A CONSENT BYPASS: only a
-/// RESUMABLE (incomplete) intent admits resume, and only after the RECORDED
-/// root and plan validated against this run.
-pub(crate) fn admit<'a>(
+/// [`PendingAdmission::Resumed`]. RESUME IS NOT A CONSENT BYPASS: only a
+/// RESUMABLE (incomplete) intent admits resume, and only after the
+/// RECORDED root and plan validated against this run. A fresh run stays
+/// PENDING here — its consent is judged after measurement, by
+/// [`verify_consent`].
+pub(crate) fn admit(
     authority: &LiveTreeAuthority,
     existing: &RestoreInspection,
     resume: bool,
     plan: &RestorePlan,
-    confirmation: Option<&'a ConsentToken>,
-) -> Result<Admission<'a>, CheckpointError> {
+) -> Result<PendingAdmission, CheckpointError> {
     // RESUME IS NOT A CONSENT BYPASS (re-review Wave-2 P1): only a
     // RESUMABLE (incomplete) intent admits resume. None / Complete /
     // Unreadable get typed refusals — resume over corrupt evidence would
@@ -84,7 +105,7 @@ pub(crate) fn admit<'a>(
                     JsonObject::new(),
                 ));
             }
-            Ok(Admission::Resumed {
+            Ok(PendingAdmission::Resumed {
                 prior: prior.clone(),
             })
         }
@@ -118,8 +139,9 @@ pub(crate) fn admit<'a>(
                 )]),
             ))
         }
-        // A fresh run with a clean (or absent) record: consent required.
-        _ => Ok(Admission::Fresh { token: confirmation }),
+        // A fresh run with a clean (or absent) record: consent required —
+        // judged AFTER measurement, by verify_consent.
+        _ => Ok(PendingAdmission::Fresh),
     }
 }
 
@@ -127,14 +149,17 @@ pub(crate) fn admit<'a>(
 /// exact plan, root, AND measured consequence. A file changed after
 /// consent stales the token even when inode and static plan did not.
 /// Reachable only for FRESH runs: the orchestrator matches on
-/// [`Admission`], so a resume can never re-judge consent here.
-pub(crate) fn verify_consent(
+/// [`PendingAdmission`], so a resume can never re-judge consent here.
+/// Returns the VERIFIED receipt — the only constructor of
+/// [`VerifiedFresh`] — or refuses; a receipt-less fresh run keeps its
+/// verbatim refusal right here.
+pub(crate) fn verify_consent<'a>(
     authority: &LiveTreeAuthority,
     plan: &RestorePlan,
-    confirmation: Option<&ConsentToken>,
+    confirmation: Option<&'a ConsentToken>,
     announcement: &crate::announce::Announcement,
     assessment: &crate::announce::Assessment,
-) -> Result<(), CheckpointError> {
+) -> Result<VerifiedFresh<'a>, CheckpointError> {
     // AUTHORITY ON A RESUME COMES FROM THE READABLE INTENT: binding was
     // validated inside admit; this function runs on FRESH runs only.
     // THE CONFIRMATION RECEIPT IS LOAD-BEARING and binds the exact plan,
@@ -202,5 +227,5 @@ pub(crate) fn verify_consent(
             ));
         }
     }
-    Ok(())
+    Ok(VerifiedFresh { token })
 }
