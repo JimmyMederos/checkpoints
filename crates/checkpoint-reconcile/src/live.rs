@@ -110,8 +110,11 @@ impl<'a, D: DirHandle> AdmittedRestore<'a, D> {
         #[cfg(windows)]
         {
             use checkpoint_fs::backend::DirHandle as _;
-            let claimed = checkpoint_fs::backend::windows_impl::WinDir::open_root(&root_real)?;
-            let claimed_identity = claimed.identity()?;
+            let to_checkpoint =
+                |e: std::io::Error| CheckpointError::io(e, "witness windows identity", JsonObject::new());
+            let claimed = checkpoint_fs::backend::windows_impl::WinDir::open_root(&root_real)
+                .map_err(to_checkpoint)?;
+            let claimed_identity = claimed.identity().map_err(to_checkpoint)?;
             if claimed_identity.device != identity.device
                 || claimed_identity.inode != identity.inode
             {
