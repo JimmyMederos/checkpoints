@@ -18,8 +18,8 @@ use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 
 use checkpoint_capture::payload::{root_identity, CaptureRequest};
-use checkpoint_store::save::{save_journey, FilesJourneySpec, SaveJourney};
-use checkpoint_store::{CreateOptions, HeadStore, MoveOptions, Publisher};
+use checkpoint_store::save::{captured_files_lane_with_notices, checkpoint, CheckpointArgs};
+use checkpoint_store::Publisher;
 
 use crate::args::ParsedArgs;
 use crate::emit::emit;
@@ -109,12 +109,14 @@ pub fn cmd_init(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
 // save
 // ---------------------------------------------------------------------------
 
-/// `save --files --root <dir>`: capture a files lane through the full save
-/// journey (publish manifests → mint record), then create-or-move head
-/// `main` onto the new record and fall back to pointing `current` at it
-/// when the store tracks no current yet (exactly what checkpoint_locked
-/// does after its record write). `save_journey` itself moves no head
-/// (Gate-2 scope law), so the CLI owns that half here.
+/// `save --files --root <dir>`: capture a files lane THE SAME WAY the
+/// journey pipeline captures it, then run it through the FULL production
+/// save verb [`checkpoint`] (adversarial-review Finding 3). Everything the
+/// old hand-rolled head wiring bypassed now happens INSIDE the verb: parent
+/// derivation from the head's tip (the derive-from-head law), displaced-tip
+/// rescue on a rewound head, the crash seams, the command journal row, and
+/// the current-head fallback. The verb takes its own real store lock — this
+/// CLI layer holds NO outer lock, because a nested lock is refused by design.
 pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
     if !parsed.flag_bool("files") {
         return Err(refusal(
@@ -133,52 +135,61 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
     let project_id = opened.config.project_id().unwrap_or("").to_string();
     let root_id = opened.config.root_id().unwrap_or("").to_string();
 
-    let mut journey = SaveJourney {
-        publisher: &publisher,
-        project_id: &project_id,
-        root_id: &root_id,
-        producer_app: "checkpoint",
-        producer_version: env!("CARGO_PKG_VERSION"),
-        now: &now_iso,
-        files: Some(FilesJourneySpec {
-            // THE CALLER NAMED THE CAPTURE ROOT; nothing is inferred.
-            root_path: lexical_root(&raw_root),
-            request: CaptureRequest {
-                store_root: Some(opened.root.clone()),
-                ..CaptureRequest::default()
-            },
-        }),
-        env: None,
-        state: None,
-        parent: None,
+    // THE CALLER NAMED THE CAPTURE ROOT; nothing is inferred. The lane value
+    // comes from the SAME capture implementation the full journey uses
+    // (Finding 3: one shared helper in checkpoint-store).
+    let request = CaptureRequest {
+        store_root: Some(opened.root.clone()),
+        ..CaptureRequest::default()
     };
-    let receipt = save_journey(&mut journey)?;
-    let record = receipt.save.record.clone();
+    let (files_payload, file_notices) =
+        captured_files_lane_with_notices(&publisher, &lexical_root(&raw_root), &request)?;
+
+    // parent/head/promote: None/None/false — derivation, target selection,
+    // and rescue all live inside checkpoint().
+    let ts = now_iso();
+    let receipt = checkpoint(
+        &publisher,
+        &project_id,
+        &root_id,
+        now_epoch_ms,
+        &CheckpointArgs {
+            lanes: vec![("files".to_string(), files_payload)],
+            producer_app: "checkpoint-rs",
+            producer_version: env!("CARGO_PKG_VERSION"),
+            ts: &ts,
+            parent: None,
+            head: None,
+            promote: false,
+        },
+    )?;
+
+    let record = receipt.record;
     let record_id = record.id().as_str().to_string();
     let serial = record.short_serial().unwrap_or_default();
+    let head_name = receipt
+        .head
+        .get("name")
+        .and_then(JsonValue::as_str)
+        .unwrap_or(DEFAULT_HEAD)
+        .to_string();
 
-    checkpoint_store::with_lock(&opened.root, "save", |_lock| {
-        let heads = HeadStore::new(&publisher);
-        if heads.exists(DEFAULT_HEAD)? {
-            heads.move_head(DEFAULT_HEAD, &record_id, &MoveOptions { reason: "save" })?;
-        } else {
-            heads.create(DEFAULT_HEAD, &record_id, &CreateOptions::default())?;
-        }
-        // Make `current` point at main IF THE STORE TRACKS ONE AT ALL: an
-        // existing current stays exactly where it stands; only an absent one
-        // falls to main.
-        if heads.current()?.is_none() {
-            heads.set_current(DEFAULT_HEAD)?;
-        }
-        Ok(())
-    })?;
+    let mut lines = vec![format!("saved {serial} onto head {head_name}")];
+    if let Some(rescue) = &receipt.rescue_head {
+        // A rewound-head overwrite displaced an earlier line; name BOTH the
+        // tip that was displaced and the fork that preserves it.
+        lines.push(format!(
+            "displaced tip {} rescued onto fork \"{}\"",
+            receipt.displaced_tip.clone().unwrap_or_default(),
+            rescue
+        ));
+    }
 
     // Capture notices ride out as their own quiet lines (data → text here,
-    // structured in the --json payload).
-    let mut extra_lines: Vec<String> = Vec::new();
+    // structured in the --json payload) — unchanged rendering.
     let mut notice_rows: Vec<JsonValue> = Vec::new();
-    for n in &receipt.notices {
-        extra_lines.push(format!(
+    for n in &file_notices {
+        lines.push(format!(
             "!! {}: skipped {} entr{}",
             n.code,
             n.total_skipped,
@@ -207,14 +218,18 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
 
     let mut payload = JsonObject::from([
         ("record", JsonValue::Object(record.value().clone())),
-        ("head", JsonValue::from(DEFAULT_HEAD)),
+        ("head", JsonValue::Object(receipt.head.clone())),
         ("checkpoint_id", JsonValue::from(record_id.as_str())),
     ]);
+    if let Some(rescue) = &receipt.rescue_head {
+        payload.set("rescue_head", JsonValue::from(rescue.as_str()));
+    }
+    if let Some(displaced) = &receipt.displaced_tip {
+        payload.set("displaced_tip", JsonValue::from(displaced.as_str()));
+    }
     if !notice_rows.is_empty() {
         payload.set("notices", JsonValue::Array(notice_rows));
     }
-    let mut lines = vec![format!("checkpoint {serial} ({record_id})")];
-    lines.append(&mut extra_lines);
     emit(parsed, &JsonValue::Object(payload), &lines, stdout)?;
     Ok(0)
 }

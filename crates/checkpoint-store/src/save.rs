@@ -561,32 +561,81 @@ pub struct Notice {
     pub rows: Vec<(String, String)>,
 }
 
+/// THE SHARED FILES CAPTURE (adversarial-review Finding 3, P1): the
+/// journey's files-lane capture moved here so that every consumer — the full
+/// [`save_journey`] AND a prebuilt-lanes caller feeding [`checkpoint`] —
+/// performs byte-identical capture into the publisher's CAS through one
+/// implementation. Returns the lane name ("files"), the payload, and the
+/// structured capture notices.
+fn capture_files_into_publisher(
+    publisher: &Publisher,
+    root_path: &std::path::Path,
+    request: &CaptureRequest,
+) -> Result<(String, JsonValue, Vec<Notice>), CheckpointError> {
+    let root = PlatformRootedDir::open(root_path)?;
+    let outcome: CaptureOutcome = capture_files(
+        root_path,
+        &root,
+        // The pinned public signature borrows the request; capture_files
+        // owns one. Field-for-field reconstruction preserves byte behavior
+        // exactly (the request types are clone-shaped but CaptureRequest is
+        // not derive(Clone) in checkpoint-capture).
+        CaptureRequest {
+            store_root: request.store_root.clone(),
+            floor_paths: request.floor_paths.clone(),
+            ignore: request.ignore.clone(),
+            scope_selectors: request.scope_selectors.clone(),
+            root_id: request.root_id.clone(),
+            max_file_bytes: request.max_file_bytes,
+            budgets: request.budgets,
+            captured_at: request.captured_at.clone(),
+        },
+        &mut PublishingSink { publisher },
+        &NoProbe,
+    )?;
+    let notices = outcome
+        .notices
+        .into_iter()
+        .map(|n| Notice {
+            code: n.code.to_string(),
+            level: n.level.to_string(),
+            total_skipped: n.total_skipped,
+            rows: n.rows.into_iter().map(|row| (row.path, row.kind)).collect(),
+        })
+        .collect();
+    Ok(("files".to_string(), outcome.payload, notices))
+}
+
+/// The files lane VALUE as the journey pipeline produces it (adversarial-
+/// review Finding 3, P1): a caller building prebuilt lanes for the FULL
+/// [`checkpoint`] verb passes this straight in as `("files", payload)` and
+/// gets byte-identical behavior with every other files capture.
+pub fn captured_files_lane(
+    publisher: &Publisher,
+    root_path: &std::path::Path,
+    request: &CaptureRequest,
+) -> Result<JsonValue, CheckpointError> {
+    Ok(capture_files_into_publisher(publisher, root_path, request)?.1)
+}
+
+/// The same capture WITH its structured capture notices (Finding 3, P1):
+/// callers that render capture skips preserve that rendering without a
+/// second walk of the tree.
+pub fn captured_files_lane_with_notices(
+    publisher: &Publisher,
+    root_path: &std::path::Path,
+    request: &CaptureRequest,
+) -> Result<(JsonValue, Vec<Notice>), CheckpointError> {
+    let (_, payload, notices) = capture_files_into_publisher(publisher, root_path, request)?;
+    Ok((payload, notices))
+}
+
 impl<'a> SaveJourney<'a> {
     fn capture_files_lane(
         &self,
         spec: FilesJourneySpec,
     ) -> Result<(String, JsonValue, Vec<Notice>), CheckpointError> {
-        let root = PlatformRootedDir::open(&spec.root_path)?;
-        let outcome: CaptureOutcome = capture_files(
-            &spec.root_path,
-            &root,
-            spec.request,
-            &mut PublishingSink {
-                publisher: self.publisher,
-            },
-            &NoProbe,
-        )?;
-        let notices = outcome
-            .notices
-            .into_iter()
-            .map(|n| Notice {
-                code: n.code.to_string(),
-                level: n.level.to_string(),
-                total_skipped: n.total_skipped,
-                rows: n.rows.into_iter().map(|row| (row.path, row.kind)).collect(),
-            })
-            .collect();
-        Ok(("files".to_string(), outcome.payload, notices))
+        capture_files_into_publisher(self.publisher, &spec.root_path, &spec.request)
     }
 }
 
