@@ -228,8 +228,14 @@ fn the_returned_rescue_head_names_the_actual_pre_take_rescue() {
     // pre-take basis prefix — no scanning, and not just any head.
     let rescue_head = out.rescue_head.expect("executor returns the rescue head");
     assert!(rescue_head.starts_with("pre-take-"), "{rescue_head}");
+    // THE INTENDED RELATIONSHIP: the rescue is a FORK OFF the current tip
+    // — its record is NOT the taken-from checkpoint's record.
     let id = head_checkpoint_id(&read_head(&w.store, &rescue_head));
-    assert_eq!(id, /* rescue record = fork of current tip */ id);
+    let taken_from_id = head_checkpoint_id(&read_head(&w.store, "side"));
+    assert_ne!(
+        id, taken_from_id,
+        "the pre-take rescue must be a NEW checkpoint, not the taken-from one"
+    );
     // The named head's tree contains the DISPLACED content.
     use checkpoint_history::lanes::{read_manifest, FILES_LANE};
     use checkpoint_history::records::RecordStoreReader;

@@ -1338,7 +1338,7 @@ fn cannot_tell_error_detail_changes_the_consequence_receipt() {
             None,
             checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
         );
-        RestorePlan::consequence_digest(&a, &assessment, None).unwrap()
+        RestorePlan::consequence_digest(&a, &assessment).unwrap()
     };
     assert_ne!(
         mk(&err_a),
@@ -1402,6 +1402,7 @@ fn canonical_announcement_serialization_is_mutation_complete() {
     let base = || Announcement {
         root: "/r".into(),
         deletes: vec![DeleteRow {
+            resolved: PathBuf::from("/r/d"),
             path: "d".into(),
             size: 5,
             is_link: false,
@@ -1570,59 +1571,75 @@ fn canonical_announcement_serialization_is_mutation_complete() {
 }
 
 #[test]
-fn canonical_assessment_serialization_preserves_the_null_law() {
+fn assessment_serialization_matches_frozen_never_captured_semantics() {
+    // ORACLE-VALUE PARITY (Wave-3 re-review round 3): never_captured is
+    // the delete targets ABSENT from the captured set — never the whole
+    // set, and [] whenever there are no delete targets even when the set
+    // could not be read.
     use checkpoint_restore::announce::{
-        assess_delete_set, Announcement, CapturedPaths, DeleteThresholds,
-    };
-    let announcement = Announcement {
-        root: String::new(),
-        deletes: vec![checkpoint_restore::announce::DeleteRow {
-            path: "d".into(),
-            size: 1,
-            is_link: false,
-        }],
-        overwrites: vec![],
-        creates: vec![],
-        relinks: vec![],
-        verified_count: 0,
-        emptied_dirs: vec![],
-        kept_dirs: vec![],
-        gone_deletes: vec![],
-        escaped_deletes: vec![],
-        boundary_escaped_deletes: vec![],
-        directory_collisions: vec![],
-        cannot_tell_deletes: vec![],
-        orphan_staging: vec![],
-        protected_by_boundary: vec![],
-        inert_by_boundary: vec![],
-        blocked_writes: vec![],
-        write_refused: vec![],
-        root_override: None,
+        assess_delete_set, Announcement, CapturedPaths, DeleteRow, DeleteThresholds,
     };
     let thresholds = DeleteThresholds {
         max_deletes: 100,
         max_bytes: 50 * 1024 * 1024,
     };
-    let enumerated = CapturedPaths::Enumerated(["d".to_string()].into_iter().collect());
-    let cannot_tell = CapturedPaths::CannotTell {
-        reason: "boom: no".into(),
+    let row = |path: &str| DeleteRow {
+        path: path.into(),
+        resolved: PathBuf::from(format!("/r/{path}")),
+        size: 1,
+        is_link: false,
     };
-    let assessed_enum = assess_delete_set(&announcement, Some(&enumerated), thresholds);
-    let assessed_ct = assess_delete_set(&announcement, Some(&cannot_tell), thresholds);
-    let js_enum =
-        checkpoint_restore::consequence_json::assessment_json(&assessed_enum, Some(&enumerated))
-            .unwrap();
-    let js_ct =
-        checkpoint_restore::consequence_json::assessment_json(&assessed_ct, Some(&cannot_tell))
-            .unwrap();
-    match js_enum.as_object().and_then(|o| o.get("never_captured")) {
-        Some(JsonValue::Array(rows)) => assert_eq!(rows.len(), 1),
-        other => panic!("enumerated never_captured must be the array: {other:?}"),
-    }
+    let announcement = |paths: &[&str]| Announcement {
+        root: String::new(),
+        deletes: paths.iter().map(|p| row(p)).collect(),
+        ..Announcement::default()
+    };
+    let enumerated =
+        |paths: &[&str]| CapturedPaths::Enumerated(paths.iter().map(|p| p.to_string()).collect());
+    let js = |a: &Announcement, c: Option<&CapturedPaths>| {
+        let assessed = assess_delete_set(a, c, thresholds);
+        checkpoint_restore::consequence_json::assessment_json(&assessed).unwrap()
+    };
+    let never = |v: &JsonValue| -> Vec<String> {
+        match v.as_object().and_then(|o| o.get("never_captured")) {
+            Some(JsonValue::Array(rows)) => rows
+                .iter()
+                .filter_map(|r| r.as_str().map(str::to_string))
+                .collect(),
+            _ => panic!("never_captured must be an array here"),
+        }
+    };
+
+    // captured "d", deleting "d" -> []  (the case my old test pinned WRONG)
+    let out = js(&announcement(&["d"]), Some(&enumerated(&["d"])));
+    assert_eq!(never(&out), Vec::<String>::new());
+    // deleting "d", captured only "other" -> ["d"]
+    let out = js(&announcement(&["d"]), Some(&enumerated(&["other"])));
+    assert_eq!(never(&out), vec!["d".to_string()]);
+    // deleting two, neither captured -> both named
+    let out = js(&announcement(&["a", "b"]), Some(&enumerated(&[])));
+    assert_eq!(never(&out), vec!["a".to_string(), "b".to_string()]);
+    // EMPTY DELETE SET + cannot-enumerate -> [] (take's law), NOT null
+    let cannot = CapturedPaths::CannotTell {
+        reason: "boom".into(),
+    };
+    let out = js(&announcement(&[]), Some(&cannot));
+    assert_eq!(never(&out), Vec::<String>::new());
     assert_eq!(
-        js_ct.as_object().and_then(|o| o.get("never_captured")),
-        Some(&JsonValue::Null),
-        "cannot-tell is NULL, never an empty array"
+        out.as_object().unwrap().get("cannot_tell"),
+        Some(&JsonValue::Bool(false)),
+        "an empty delete set has nothing to be unsure about"
+    );
+    // NON-EMPTY deletes + cannot-enumerate -> null (an absent answer is
+    // not an empty one)
+    let out = js(&announcement(&["d"]), Some(&cannot));
+    assert_eq!(
+        out.as_object().unwrap().get("never_captured"),
+        Some(&JsonValue::Null)
+    );
+    assert_eq!(
+        out.as_object().unwrap().get("cannot_tell"),
+        Some(&JsonValue::Bool(true))
     );
 }
 

@@ -35,12 +35,18 @@ pub fn describe_delete_set(
     };
     for path in rel_paths {
         match resolve_for_unlink(authority, path, store_root_real, floor_paths) {
-            UnlinkResolution::Ok { size, is_link, .. } => {
+            UnlinkResolution::Ok {
+                size,
+                is_link,
+                resolved,
+                ..
+            } => {
                 if super::announce::is_orphan_staging(path) {
                     announcement.orphan_staging.push(path.clone());
                 }
                 announcement.deletes.push(DeleteRow {
                     path: path.clone(),
+                    resolved,
                     size,
                     is_link,
                 });

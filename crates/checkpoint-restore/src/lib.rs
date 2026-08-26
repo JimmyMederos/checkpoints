@@ -243,7 +243,6 @@ mod tests {
 mod resolve_tests {
     use super::resolve::*;
     use super::*;
-    use std::path::PathBuf;
 
     struct TempRoot(PathBuf);
     impl TempRoot {
@@ -339,7 +338,6 @@ mod resolve_tests {
 mod write_tests {
     use super::write::*;
     use super::*;
-    use std::path::PathBuf;
 
     struct TempRoot(PathBuf);
     impl TempRoot {
@@ -493,6 +491,7 @@ mod announce_tests {
             deletes: (0..count)
                 .map(|i| DeleteRow {
                     path: format!("f{i}.txt"),
+                    resolved: std::path::PathBuf::from(format!("/work/f{i}.txt")),
                     size: if i == 0 { bytes } else { 0 },
                     is_link: false,
                 })
@@ -588,6 +587,7 @@ mod announce_tests {
         let mut a = announcement(2, 10);
         a.deletes.push(DeleteRow {
             path: "write-1234-abcd0123456789ef.tmp".to_string(),
+            resolved: std::path::PathBuf::from("/work/write-1234-abcd0123456789ef.tmp"),
             size: 999,
             is_link: false,
         });
@@ -603,6 +603,7 @@ mod announce_tests {
         let mut b = announcement(2, 10);
         b.deletes.push(DeleteRow {
             path: "write-notes.tmp".to_string(),
+            resolved: std::path::PathBuf::from("/work/write-notes.tmp"),
             size: 999,
             is_link: false,
         });

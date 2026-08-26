@@ -21,9 +21,7 @@ use checkpoint_capture::ignore::IgnoreSet;
 use checkpoint_format::{error, CheckpointError, JsonObject, JsonValue};
 use checkpoint_history::lanes::{read_manifest, FILES_LANE};
 use checkpoint_history::records::RecordStoreReader;
-use checkpoint_restore::announce::{
-    assess_delete_set, Announcement, Assessment, CapturedPaths, DeleteThresholds,
-};
+use checkpoint_restore::announce::{assess_delete_set, Announcement, Assessment, DeleteThresholds};
 use checkpoint_restore::execute::{confirm_plan, execute_restore, ExecuteArgs, RestorePlan};
 use checkpoint_restore::rescue::{witness_source, StoreRescue};
 use checkpoint_restore::LiveTreeAuthority;
@@ -273,7 +271,6 @@ pub fn take_files(
                 destructive,
                 &announcement,
                 &assessment,
-                Some(&captured),
             )?,
         ));
     }
@@ -883,10 +880,9 @@ fn ceremony_detail(
     destructive: bool,
     announcement: &Announcement,
     assessment: &Assessment,
-    captured: Option<&CapturedPaths>,
 ) -> Result<JsonObject, checkpoint_format::CheckpointError> {
     let announcement_obj = crate::consequence_wrap::announcement(announcement)?;
-    let assessment_obj = crate::consequence_wrap::assessment(assessment, captured)?;
+    let assessment_obj = crate::consequence_wrap::assessment(assessment)?;
     let str = |v: &str| JsonValue::Str(v.to_string());
     Ok(JsonObject::from([
         ("verb", str(verb)),

@@ -32,6 +32,10 @@ pub const DEFAULT_DELETE_THRESHOLDS: DeleteThresholds = DeleteThresholds {
 #[derive(Debug, Clone)]
 pub struct DeleteRow {
     pub path: String,
+    /// The handle-observed landing place from resolveForUnlink — the
+    /// frozen `targets[].resolved` machine field (files-restore.mjs:416):
+    /// what object was measured.
+    pub resolved: std::path::PathBuf,
     pub size: u64,
     pub is_link: bool,
 }

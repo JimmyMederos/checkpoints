@@ -20,8 +20,7 @@ use checkpoint_history::heads::{CurrentHead, HeadStoreReader};
 use checkpoint_history::lanes::{read_manifest, FILES_LANE, STATE_LANE};
 use checkpoint_history::records::{EntryState, RecordStoreReader};
 use checkpoint_restore::announce::{
-    assess_delete_set, render_announcement, Announcement, Assessment, CapturedPaths,
-    DeleteThresholds,
+    assess_delete_set, render_announcement, Announcement, Assessment, DeleteThresholds,
 };
 use checkpoint_restore::execute::{confirm_plan, execute_restore, ExecuteArgs};
 use checkpoint_restore::rescue::{witness_source, StoreRescue};
@@ -374,7 +373,6 @@ where
                 target_root,
                 &announcement,
                 &assessment,
-                Some(&captured),
             )?,
         ));
     }
@@ -691,10 +689,9 @@ fn ceremony_detail(
     root: &Path,
     announcement: &Announcement,
     assessment: &Assessment,
-    captured: Option<&CapturedPaths>,
 ) -> Result<JsonObject, checkpoint_format::CheckpointError> {
     let announcement_obj = crate::consequence_wrap::announcement(announcement)?;
-    let assessment_obj = crate::consequence_wrap::assessment(assessment, captured)?;
+    let assessment_obj = crate::consequence_wrap::assessment(assessment)?;
     let str = |v: &str| JsonValue::Str(v.to_string());
     Ok(JsonObject::from([
         ("verb", str(verb)),

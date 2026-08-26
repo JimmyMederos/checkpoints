@@ -8,7 +8,7 @@
 //! drift. Fallible by the numeric law: any measured value outside the
 //! JS safe-integer range refuses `restore/consequence-out-of-range`.
 
-use crate::announce::{Announcement, Assessment, CapturedPaths, RefusalKind};
+use crate::announce::{Announcement, Assessment, RefusalKind};
 use checkpoint_format::{error, JsonObject, JsonValue};
 
 /// JS Number.MAX_SAFE_INTEGER — the canonical safe-integer ceiling.
@@ -69,7 +69,12 @@ pub fn announcement_json(a: &Announcement) -> Result<JsonValue, CheckpointError>
         total_bytes = total_bytes.saturating_add(d.size);
         targets.push(JsonValue::Object(JsonObject::from([
             ("path", JsonValue::from(d.path.as_str())),
-            ("resolved", JsonValue::Null),
+            // THE FROZEN FIELD (files-restore.mjs:416): the
+            // handle-observed landing place resolveForUnlink measured.
+            (
+                "resolved",
+                JsonValue::from(d.resolved.display().to_string()),
+            ),
             ("size", int(d.size)?),
             ("is_link", JsonValue::Bool(d.is_link)),
         ])));
@@ -262,13 +267,12 @@ fn pairs(items: &[(String, String)]) -> JsonValue {
     )
 }
 
-/// The typed unusual/cannot-tell verdict. THE NULL LAW: when the store
-/// could not enumerate captured paths, `never_captured` is NULL — an
-/// absent answer is not an empty one.
-pub fn assessment_json(
-    a: &Assessment,
-    captured: Option<&CapturedPaths>,
-) -> Result<JsonValue, CheckpointError> {
+/// The typed unusual/cannot-tell verdict, serialized with the ASSESSMENT'S
+/// OWN semantics (frozen assessDeleteSet): never_captured lists delete
+/// targets ABSENT from the captured set; it is NULL only when the set
+/// could not be read AND it mattered (cannot_tell). An empty delete set
+/// always yields [] — absence of targets is never an unreadable answer.
+pub fn assessment_json(a: &Assessment) -> Result<JsonValue, CheckpointError> {
     let reasons = JsonValue::Array(
         a.reasons
             .iter()
@@ -280,11 +284,15 @@ pub fn assessment_json(
             })
             .collect(),
     );
-    let never_captured = match captured {
-        Some(CapturedPaths::Enumerated(set)) => {
-            JsonValue::Array(set.iter().map(|p| JsonValue::from(p.as_str())).collect())
-        }
-        Some(CapturedPaths::CannotTell { .. }) | None => JsonValue::Null,
+    let never_captured = if a.cannot_tell {
+        JsonValue::Null
+    } else {
+        JsonValue::Array(
+            a.never_captured
+                .iter()
+                .map(|p| JsonValue::from(p.as_str()))
+                .collect(),
+        )
     };
     Ok(JsonValue::Object(JsonObject::from([
         ("unusual", JsonValue::Bool(a.unusual)),

@@ -4,17 +4,14 @@
 //! pin). No second projection may live here.
 
 use checkpoint_format::JsonValue;
-use checkpoint_restore::announce::{Announcement, Assessment, CapturedPaths};
+use checkpoint_restore::announce::{Announcement, Assessment};
 
 pub fn announcement(a: &Announcement) -> Result<JsonValue, CheckpointError> {
     checkpoint_restore::consequence_json::announcement_json(a)
 }
 
-pub fn assessment(
-    a: &Assessment,
-    captured: Option<&CapturedPaths>,
-) -> Result<JsonValue, CheckpointError> {
-    checkpoint_restore::consequence_json::assessment_json(a, captured)
+pub fn assessment(a: &Assessment) -> Result<JsonValue, CheckpointError> {
+    checkpoint_restore::consequence_json::assessment_json(a)
 }
 
 use checkpoint_format::CheckpointError;
