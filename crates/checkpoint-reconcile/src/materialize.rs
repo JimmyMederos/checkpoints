@@ -375,7 +375,7 @@ pub fn scratch_materialize_with_options<D: DirHandle>(
     }
 
     // THE ONE EFFECT ENGINE: every constructive effect below applies through
-    // `crate::engine::apply_effect` — the same implementation the live
+    // `crate::engine::apply_site_effect` at THIS sealed site — the same implementation the live
     // restore's write pass runs (Gate 4 conductor instruction; the mechanical
     // same-symbol proof lives in checkpoint-restore's shared_core_proof
     // suite). Scratch-only policy stays HERE: acquisition re-validation and

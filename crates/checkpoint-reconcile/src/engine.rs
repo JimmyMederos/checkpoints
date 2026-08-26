@@ -161,8 +161,17 @@ pub mod __conductor_seal {
 /// A place effects may land. Implemented ONLY by the two authorities named
 /// in the module docs; the engine reads the rooted handle and prefix FROM
 /// the site, so no public constructor of any raw handle-view exists.
+///
+/// ENFORCEMENT MODEL, stated honestly (verification round 5): Rust cannot
+/// express exclusive cross-crate implementorship of a public trait; the seal
+/// here is review-enforced — grep law says exactly two implementors exist,
+/// and adding a third is conductor-level API breakage requiring an owner
+/// decision. The engine side carries no unattested door regardless.
 pub trait EffectSite<D: DirHandle>: __conductor_seal::EffectHostSeal {
-    /// The handle effects execute through.
+    /// The handle effects execute through. ENGINE-INTERNAL DOOR: exists so
+    /// the engine can reach the primitives; hosts and their callers must
+    /// never route observation or DELETION through this view — deletion
+    /// authority stays exclusively behind checkpoint-restore's own modules.
     fn site_root(&self) -> &RootedDir<D>;
     /// Subdirectory prefix inside that handle (scratch discipline scopes
     /// beneath its own name through the SAME witnessed parent handle; the

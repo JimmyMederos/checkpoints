@@ -307,16 +307,25 @@ fn main() {
         );
     }
 
-    // -- 6. EXECUTED COVERAGE over the whole PAUSE_POINTS registry ----------
+    // -- 6. EXECUTED COVERAGE over THIS SUITE'S SLICE of the registry ------
+    // PARTITION LAW (restored after the materializer's seams joined the
+    // register in the Gate-4 shared-core wave): every name is proven
+    // recoverable in EXACTLY one suite. fork:under-lock-pre-create belongs
+    // HERE; the materialize:* windows are proven by checkpoint-reconcile's
+    // pause_seams_materialize harness (engaged/mutated/released/asserted),
+    // so this suite compares against its own slice — comparing against the
+    // WHOLE registry made this suite unrunnable for seams it never exercises.
     let mut executed = PROVEN.lock().unwrap().clone();
     executed.sort();
     let mut declared: Vec<String> = checkpoint_store::seam::PAUSE_POINTS
         .iter()
         .map(|s| s.to_string())
+        .filter(|name| !name.starts_with("materialize:"))
         .collect();
     declared.sort();
     assert_eq!(
         executed, declared,
-        "every registered pause point needs an ENGAGED proof in this suite"
+        "every pause point in THIS suite's slice needs an ENGAGED proof here; \
+         materialize:* names belong to checkpoint-reconcile's dedicated harness"
     );
 }

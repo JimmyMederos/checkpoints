@@ -5,7 +5,8 @@
 //! link creation/replacement, content publication (bounded read → digest
 //! revalidation → staged atomic rename-over with pre-rename fchmod), and
 //! mode repairs — go through `checkpoint_reconcile::engine::apply_effect`,
-//! the EXACT implementation prove's scratch rehearsal runs. Everything else
+//! live site minted by this run's authority — the EXACT implementation
+//! prove's scratch rehearsal runs. Everything else
 //! here is live-only policy per the shared-core responsibility map
 //! (rust-campaign/G4-SHARED-CORE-RESPONSIBILITY-MAP.md): containment
 //! resolution before each write, verify-first measurement, mode-verdict
