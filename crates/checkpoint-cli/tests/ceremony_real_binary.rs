@@ -1,0 +1,419 @@
+//! Gate 4 Finding 2 — THE REAL PRODUCT CEREMONY
+//! (`test/probes/restore-ceremony.mjs`, every rung).
+//!
+//! This drives the REAL product binary `checkpoint-rs` exactly the way the
+//! frozen probe drives the real JS binary: through argv, out-of-process,
+//! from a working directory, never through library calls a bespoke runner
+//! could fake the wiring of. Every rung is named after the row it proves:
+//!
+//!   capture works          -> capture_works_through_the_real_binary
+//!   measured consequence   -> dry_run_states_...
+//!   ordering               -> ...largest_loss_named_first
+//!   touches nothing        -> dry_run_touched_nothing
+//!   documented first step  -> help_documents_always_first
+//!   refusal ladder         -> bare_run_refuses_cli_no_confirmation_...
+//!                             yes_alone_refuses_restore_unusual_delete_set_
+//!   announcement == truth  -> fully_confirmed_run_deletes_exactly_...
+//!   rescue reported        -> (same)
+//!   main never moves       -> (same) + rescued_bytes_are_independently_...
+//!   root is never invented -> omitted/empty --root refusals
+//!
+//! Fixture law carried from the oracle: KNOWN, DISTINCT sizes (4096 and 11
+//! bytes) so a byte total cannot be right by accident and the top-paths
+//! ordering is checkable.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const BIN: &str = env!("CARGO_BIN_EXE_checkpoint-rs");
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "ckpt-cli-ceremony-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("tempdir");
+        TempDir(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn big_bytes() -> Vec<u8> {
+    vec![b'x'; 4096]
+}
+
+fn small_bytes() -> Vec<u8> {
+    vec![b'y'; 11]
+}
+
+struct Outcome {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+/// Run the binary FROM `cwd` — the way a user types it. The harness pins
+/// everything environmental it means to pin.
+fn run_cli_in(cwd: &Path, args: &[&str]) -> Outcome {
+    let output = Command::new(BIN)
+        .args(args)
+        .current_dir(cwd)
+        .env_remove("CHECKPOINT_ENV_KEY")
+        .env_remove("CHECKPOINT_RS_NOW_MS")
+        .env_remove("CHECKPOINT_RS_BUDGET_OVERRIDES")
+        .output()
+        .expect("spawn checkpoint-rs");
+    Outcome {
+        code: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+/// The world the oracle builds: box/work/{keep.md}, a store at
+/// box/.checkpoints, one captured files lane on head `main`, and then TWO
+/// UNCAPTURED files of known size planted inside ./work.
+struct CeremonyWorld {
+    dir: TempDir,
+    /// where the user stands (the cwd of every invocation below)
+    box_: PathBuf,
+    work: PathBuf,
+}
+
+impl CeremonyWorld {
+    fn new(tag: &str) -> Self {
+        let dir = TempDir::new(tag);
+        let box_ = dir.0.join("box");
+        let work = box_.join("work");
+        std::fs::create_dir_all(work.join("notes")).expect("work tree");
+        std::fs::write(work.join("keep.md"), "# captured\n").expect("captured file");
+
+        // init + save THROUGH THE REAL BINARY — if the wiring is broken,
+        // this world fails to build and no rung can pass by accident.
+        let init = run_cli_in(&box_, &["init", "--project", "ceremony"]);
+        assert_eq!(init.code, 0, "init failed: {}", init.stderr);
+        let save = run_cli_in(&box_, &["save", "--files", "--root", "./work"]);
+        assert_eq!(save.code, 0, "save failed: {}", save.stderr);
+
+        // THE PLANTS: never captured by any checkpoint.
+        std::fs::write(work.join("notes/big.txt"), big_bytes()).expect("big");
+        std::fs::write(work.join("SMALL.md"), small_bytes()).expect("small");
+
+        CeremonyWorld { dir, box_, work }
+    }
+
+    fn main_head(&self) -> Option<String> {
+        let heads = run_cli_in(&self.box_, &["heads", "--json"]);
+        assert_eq!(heads.code, 0, "heads --json failed: {}", heads.stderr);
+        let value =
+            checkpoint_format::parse_json(heads.stdout.trim()).expect("heads payload parses");
+        value
+            .as_object()
+            .and_then(|v| v.get("heads"))
+            .and_then(checkpoint_format::JsonValue::as_array)
+            .and_then(|rows| {
+                rows.iter()
+                    .find(|h| {
+                        h.as_object()
+                            .and_then(|o| o.get("name"))
+                            .and_then(|n| n.as_str())
+                            == Some("main")
+                    })
+                    .cloned()
+            })
+            .map(|main| {
+                main.as_object()
+                    .and_then(|o| o.get("checkpoint_id"))
+                    .and_then(|i| i.as_str())
+                    .expect("head carries checkpoint_id")
+                    .to_string()
+            })
+    }
+}
+
+/// /--dry-run\s+#\s*ALWAYS FIRST/u — without pulling in a regex crate.
+fn matches_always_first(help_text: &str) -> bool {
+    let mut cursor = 0;
+    while let Some(found) = help_text[cursor..].find("--dry-run") {
+        let rest = &help_text[cursor + found + "--dry-run".len()..];
+        let after_ws = rest.trim_start();
+        let ws_len = rest.len() - after_ws.len();
+        if ws_len > 0 && after_ws.starts_with('#') {
+            let tail = after_ws[1..].trim_start(); // \s* between # and ALWAYS
+            if tail.starts_with("ALWAYS FIRST") {
+                return true;
+            }
+        }
+        cursor += found + "--dry-run".len();
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// RUNGS
+// ---------------------------------------------------------------------------
+
+#[test]
+fn capture_works_through_the_real_binary() {
+    let w = CeremonyWorld::new("rung-init-save");
+    // init/save exited 0 inside the world builder; here we prove the store
+    // really holds what they claim: head main pinned at a record id.
+    let main = w.main_head().expect("head main exists after save");
+    assert_eq!(main.len(), 64, "a record id is 64 hex chars: {main}");
+}
+
+#[test]
+fn dry_run_states_the_count_and_the_measured_byte_total() {
+    let w = CeremonyWorld::new("rung-dry-measure");
+    let total = big_bytes().len() + small_bytes().len(); // 4096 + 11
+    let out = run_cli_in(&w.box_, &["restore-files", "--root", "./work", "--dry-run"]);
+    assert_eq!(out.code, 0, "dry run failed: {}{}", out.stderr, out.stdout);
+    assert!(
+        out.stdout.contains("DELETE 2 file(s)"),
+        "count stated:\n{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.contains(&format!("{total} bytes")),
+        "{total} bytes stated:\n{}",
+        out.stdout
+    );
+}
+
+#[test]
+fn the_largest_loss_is_named_first() {
+    let w = CeremonyWorld::new("rung-dry-ordering");
+    let out = run_cli_in(&w.box_, &["restore-files", "--root", "./work", "--dry-run"]);
+    assert_eq!(out.code, 0, "{}{}", out.stderr, out.stdout);
+    let big_at = out.stdout.find("notes/big.txt").expect("big path named");
+    let small_at = out.stdout.find("SMALL.md").expect("small path named");
+    assert!(
+        big_at < small_at,
+        "top paths must be ordered by size, worst FIRST"
+    );
+}
+
+#[test]
+fn dry_run_touched_nothing() {
+    let w = CeremonyWorld::new("rung-dry-no-touch");
+    let out = run_cli_in(&w.box_, &["restore-files", "--root", "./work", "--dry-run"]);
+    assert_eq!(out.code, 0, "{}{}", out.stderr, out.stdout);
+    // BOTH DOOMED FILES survive the preview — and the captured one too.
+    assert!(w.work.join("notes/big.txt").is_file());
+    assert!(w.work.join("SMALL.md").is_file());
+    assert!(w.work.join("keep.md").is_file());
+}
+
+#[test]
+fn help_documents_always_first() {
+    let help = run_cli_in(&TempDir::new("rung-help").0, &["help"]);
+    assert_eq!(help.code, 0);
+    assert!(
+        matches_always_first(&help.stdout),
+        "--dry-run must be DOCUMENTED as the first step for the destructive \
+         verb (--dry-run\\s+#\\s*ALWAYS FIRST):\n{}",
+        help.stdout
+    );
+}
+
+#[test]
+fn bare_run_refuses_cli_no_confirmation_and_touches_nothing() {
+    let w = CeremonyWorld::new("rung-refuse-noyes");
+    let out = run_cli_in(&w.box_, &["restore-files", "--root", "./work"]);
+    assert_ne!(out.code, 0, "no --yes ran destructive code: {}", out.stdout);
+    assert!(
+        out.stderr.contains("cli/no-confirmation"),
+        "consequence before consent:\n{}",
+        out.stderr
+    );
+    // And the MEASURED consequence rides in the refusal detail itself.
+    assert!(
+        out.stderr.contains("announcement") && out.stderr.contains("\"count\": 2"),
+        "the already-measured announcement was carried:\n{}",
+        out.stderr
+    );
+    assert!(w.work.join("notes/big.txt").is_file());
+    assert!(w.work.join("SMALL.md").is_file());
+}
+
+#[test]
+fn yes_alone_refuses_the_never_captured_trigger_and_touches_nothing() {
+    let w = CeremonyWorld::new("rung-refuse-yessolo");
+    let out = run_cli_in(&w.box_, &["restore-files", "--root", "./work", "--yes"]);
+    assert_ne!(
+        out.code, 0,
+        "IT DELETED NEVER-CAPTURED WORK: {}",
+        out.stdout
+    );
+    assert!(
+        out.stderr.contains("restore/unusual-delete-set"),
+        "the second confirmation was demanded:\n{}",
+        out.stderr
+    );
+    assert!(w.work.join("notes/big.txt").is_file());
+}
+
+#[test]
+fn fully_confirmed_run_deletes_exactly_the_announced_set() {
+    let w = CeremonyWorld::new("rung-confirmed");
+    let before_main = w.main_head().expect("main before");
+
+    let out = run_cli_in(
+        &w.box_,
+        &[
+            "restore-files",
+            "--root",
+            "./work",
+            "--yes",
+            "--confirm-unusual",
+        ],
+    );
+    assert_eq!(out.code, 0, "{}{}", out.stderr, out.stdout);
+    // WHAT WAS ANNOUNCED MATCHES WHAT WAS DONE (byte-exact summary line).
+    assert!(
+        out.stdout.contains("deleted 2 file(s)") && out.stdout.contains("announced 2"),
+        "\n{}",
+        out.stdout
+    );
+    // THE RESCUE IS REPORTED BEFORE THE DELETION, IN THE SAME BREATH.
+    assert!(
+        out.stdout
+            .contains("rescued the pre-restore tree as checkpoint "),
+        "rescue line present:\n{}",
+        out.stdout
+    );
+
+    // The uncaptured work is gone (with its emptied directory removed as an
+    // EMPTY directory), the captured work survives byte-exact.
+    assert!(!w.work.join("notes/big.txt").exists());
+    assert!(!w.work.join("SMALL.md").exists());
+    assert_eq!(
+        std::fs::read(w.work.join("keep.md")).unwrap(),
+        b"# captured\n"
+    );
+
+    // RESTORING FILES DID NOT MOVE THE USER'S MAIN HEAD.
+    let after_main = w.main_head().expect("main after");
+    assert_eq!(
+        before_main, after_main,
+        "main MOVED: the rescue must land on its own head, not advance the \
+         line the user is standing on"
+    );
+}
+
+#[test]
+fn rescued_bytes_are_independently_recoverable() {
+    let w = CeremonyWorld::new("rung-rescue-recoverable");
+    let out = run_cli_in(
+        &w.box_,
+        &[
+            "restore-files",
+            "--root",
+            "./work",
+            "--yes",
+            "--confirm-unusual",
+        ],
+    );
+    assert_eq!(out.code, 0, "{}{}", out.stderr, out.stdout);
+
+    // Pull the rescue ref straight out of the reported success line, the
+    // only way a user could: "... as checkpoint <ref> BEFORE deleting ..."
+    let ref_line = out
+        .stdout
+        .lines()
+        .find(|l| l.contains("rescued the pre-restore tree as checkpoint "))
+        .expect("rescue line");
+    let rescue_ref = ref_line
+        .split(" as checkpoint ")
+        .nth(1)
+        .unwrap()
+        .split(" BEFORE")
+        .next()
+        .unwrap();
+    let rescue_head = rescue_ref.split('@').next().unwrap();
+
+    // INDEPENDENTLY RECOVERABLE: name that head back into a FRESH directory
+    // through the public composition verb and read the bytes off disk.
+    let fresh = w.dir.0.join("fresh-recovery");
+    std::fs::create_dir_all(&fresh).unwrap();
+    let publisher = checkpoint_store::Publisher::open(&w.box_.join(".checkpoints")).unwrap();
+    checkpoint_verbs::load::load_save_file(
+        &publisher,
+        || 1_767_225_600_000,
+        rescue_head,
+        Some(&fresh),
+        None,
+        true, // yes
+        true, // confirm_unusual
+        true, // accept_different_root: the fresh dir is not the captured root
+        false,
+        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+    )
+    .unwrap_or_else(|e| panic!("rescue head refused to load back: {}", e.message));
+
+    assert_eq!(
+        std::fs::read(fresh.join("notes/big.txt")).unwrap(),
+        big_bytes(),
+        "BIG bytes came back exact"
+    );
+    assert_eq!(
+        std::fs::read(fresh.join("SMALL.md")).unwrap(),
+        small_bytes(),
+        "SMALL bytes came back exact"
+    );
+    assert_eq!(
+        std::fs::read(fresh.join("keep.md")).unwrap(),
+        b"# captured\n"
+    );
+}
+
+#[test]
+fn omitted_root_refuses_typed_and_never_falls_back_to_cwd() {
+    // STAND INSIDE THE VERY TREE THAT WOULD BE DESTROYED: a cwd fallback is
+    // the bug this rung exists to catch (cwd ./work would be a valid target).
+    let w = CeremonyWorld::new("rung-no-root-omitted");
+    let out = run_cli_in(&w.work, &["restore-files"]);
+    assert_ne!(out.code, 0);
+    assert!(
+        out.stderr.contains("REFUSED [restore-files/no-root]"),
+        "typed refusal naming the missing root:\n{}",
+        out.stderr
+    );
+    // NOTHING happened to the tree we were standing in.
+    assert!(w.work.join("notes/big.txt").is_file());
+    assert!(w.work.join("SMALL.md").is_file());
+}
+
+#[test]
+fn empty_string_root_refuses_typed_and_never_falls_back_to_cwd() {
+    let w = CeremonyWorld::new("rung-no-root-empty");
+    let out = run_cli_in(&w.work, &["restore-files", "--root="]);
+    assert_ne!(out.code, 0);
+    assert!(
+        out.stderr.starts_with("REFUSED [cli/"),
+        "an empty --root refuses TYPED (parser gate): {}",
+        out.stderr
+    );
+    // Never-fallback proof again: we are standing in the doomed tree.
+    assert!(w.work.join("notes/big.txt").is_file());
+
+    // Bare empty token after --root refuses typed as well, never as a
+    // silent cwd inference.
+    let out2 = run_cli_in(&w.work, &["restore-files", "--root", ""]);
+    assert_ne!(out2.code, 0);
+    assert!(out2.stderr.starts_with("REFUSED [cli/"), "{}", out2.stderr);
+    assert!(w.work.join("notes/big.txt").is_file());
+}
