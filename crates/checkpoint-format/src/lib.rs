@@ -85,6 +85,7 @@ pub mod layout;
 pub mod os_code;
 pub mod parse;
 pub mod records;
+pub mod seam;
 pub mod value;
 
 pub use canonical::{

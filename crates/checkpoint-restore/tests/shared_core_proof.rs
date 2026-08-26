@@ -523,7 +523,9 @@ fn corrupt_object_refuses_with_the_same_typed_code_from_both_paths() {
         .outcomes
         .iter()
         .find_map(|o| match o {
-            checkpoint_reconcile::EntryOutcome::Failed { error, .. } => Some(error.code.clone()),
+            checkpoint_reconcile::EntryOutcome::Failed { error, .. } => {
+                Some(error.code.to_string())
+            }
             _ => None,
         })
         .expect("scratch leg must fail on a corrupt object");
@@ -577,8 +579,7 @@ fn corrupt_object_refuses_with_the_same_typed_code_from_both_paths() {
         Option::<&CapturedPaths>::None,
         DEFAULT_DELETE_THRESHOLDS,
     )
-    .err()
-    .expect("live leg must refuse on a corrupt object");
+    .expect_err("live leg must refuse on a corrupt object");
     assert_eq!(err.code, "cas/corrupt-object", "live refusal code drifted");
 
     // NO PARTIAL TRUTH (behavior-preservation law): whatever landed before

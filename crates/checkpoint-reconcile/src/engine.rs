@@ -270,6 +270,8 @@ pub fn apply_effect<D: DirHandle, S: BlobSource>(
     let full = |rel: &str| target.full(rel);
     match effect {
         MaterializeEffect::SetMode { path, mode } => {
+            // PAUSE WINDOW: inputs validated/observed, no fs mutation yet.
+            checkpoint_format::seam::pause_point("materialize:pre-mode-set");
             // No-follow end to end; the fs layer masks with MODE_MASK.
             // Ok(None) = absent at apply time (C8): reported, not failed.
             match root.chmod(&full(path), *mode) {
@@ -292,6 +294,9 @@ pub fn apply_effect<D: DirHandle, S: BlobSource>(
             path,
             target: link_target,
         } => {
+            // PAUSE WINDOW: observed, unmutated — hostile state planted
+            // here meets create_symlink's own guard rails on release.
+            checkpoint_format::seam::pause_point("materialize:pre-link-publish");
             // rm force + symlink(target, resolved) as ONE typed fs call: the
             // layer unlinks an existing file/link/special AS THE THING IT
             // IS, refuses a directory typed, stores the target verbatim,
@@ -384,6 +389,10 @@ pub fn apply_effect<D: DirHandle, S: BlobSource>(
             // the claim — fchmod'd onto the STAGING fd BEFORE the publish
             // rename (no post-rename chmod window), skipped entirely where
             // modes are unobservable. Outcomes report what happened.
+            // PAUSE WINDOW: bytes bounded-validated AND re-hashed against
+            // their address, destination untouched — the classic
+            // observation-to-effect window a hostile actor gets.
+            checkpoint_format::seam::pause_point("materialize:before-file-publish");
             let published = match (claimed_mode, options.mode_observable) {
                 (Some(mode), true) => {
                     root.durable_write_with_mode(

@@ -13,3 +13,7 @@ checkpoint-format = { path = "../checkpoint-format" }
 checkpoint-cas = { path = "../checkpoint-cas" }
 checkpoint-history = { path = "../checkpoint-history" }
 checkpoint-fs = { path = "../checkpoint-fs" }
+
+[[test]]
+name = "pause_seams_materialize"
+harness = false
