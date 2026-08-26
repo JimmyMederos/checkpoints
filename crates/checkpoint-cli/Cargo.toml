@@ -10,6 +10,27 @@ name = "checkpoint-rs"
 path = "src/main.rs"
 
 [dependencies]
+# Dependency policy: internal workspace crates only, wired by relative path
+# — no registry dependencies for the mutation verbs below.
 checkpoint-format = { path = "../checkpoint-format" }
 checkpoint-history = { path = "../checkpoint-history" }
 checkpoint-integrity = { path = "../checkpoint-integrity" }
+
+# --- the mutating verbs (Gate 4 Finding 2, restore-ceremony gesture) ---
+# checkpoint-store: init/save publication, head writes, the real store lock
+checkpoint-store = { path = "../checkpoint-store" }
+# checkpoint-capture: deterministic root identity (init) and capture requests
+checkpoint-capture = { path = "../checkpoint-capture" }
+# checkpoint-fs: PlatformRootedDir acquisition of the live-tree authority
+checkpoint-fs = { path = "../checkpoint-fs" }
+# checkpoint-cas: BlobReader over lane payloads during restore planning
+checkpoint-cas = { path = "../checkpoint-cas" }
+# checkpoint-reconcile: the shared reconciliation planner build_restore_plan
+# routes through
+checkpoint-reconcile = { path = "../checkpoint-reconcile" }
+# checkpoint-restore: the materializer core — ceremony, confirmation,
+# rescue, execution
+checkpoint-restore = { path = "../checkpoint-restore" }
+# checkpoint-verbs: the composition bridge (build_restore_plan,
+# captured_paths) shared with load/take
+checkpoint-verbs = { path = "../checkpoint-verbs" }

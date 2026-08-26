@@ -120,9 +120,16 @@ dependencies = [
 name = "checkpoint-cli"
 version = "0.0.0"
 dependencies = [
+ "checkpoint-capture",
+ "checkpoint-cas",
  "checkpoint-format",
+ "checkpoint-fs",
  "checkpoint-history",
  "checkpoint-integrity",
+ "checkpoint-reconcile",
+ "checkpoint-restore",
+ "checkpoint-store",
+ "checkpoint-verbs",
 ]
 
 [[package]]

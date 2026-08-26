@@ -33,6 +33,7 @@
 pub mod answers;
 pub mod args;
 pub mod emit;
+pub mod mutations;
 pub mod render;
 pub mod store;
 
@@ -144,6 +145,8 @@ fn dispatch(
     }
 
     match parsed.command.as_str() {
+        "init" => mutations::cmd_init(&parsed, stdout),
+        "save" => mutations::cmd_save(&parsed, stdout),
         "heads" => {
             let (opened, _) = open(&parsed)?;
             let against = parsed.flag("against").unwrap_or("main");
