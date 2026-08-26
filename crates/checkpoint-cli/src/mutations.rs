@@ -229,7 +229,9 @@ use checkpoint_fs::PlatformRootedDir;
 use checkpoint_history::heads::{CurrentHead, HeadStoreReader};
 use checkpoint_history::lanes::{read_manifest, LaneRegistryReader, FILES_LANE, STATE_LANE};
 use checkpoint_history::records::{EntryState, RecordStoreReader};
-use checkpoint_restore::announce::{DeleteThresholds, DEFAULT_DELETE_THRESHOLDS};
+use checkpoint_restore::announce::{
+    render_announcement, DeleteThresholds, DEFAULT_DELETE_THRESHOLDS,
+};
 use checkpoint_restore::consequence_json::{announcement_json, assessment_json};
 use checkpoint_restore::execute::{confirm_plan, execute_restore, ExecuteArgs};
 use checkpoint_restore::rescue::{witness_source, StoreRescue};
@@ -426,6 +428,11 @@ pub fn cmd_restore_files(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
         Ok(state_payload) => floors_inside_root(&target_root, &state_lane_floors(&state_payload)),
         Err(_) => Vec::new(),
     };
+    // --accept-different-root is a consent the caller states ONCE here: the
+    // planner refuses a root-identity mismatch without it and renders the
+    // DIFFERENT ROOT announcement with it (bin/checkpoint.mjs:1072 forwards
+    // the same flag; the literal `false` was the review's Finding 4).
+    let accept_override = parsed.flag_bool("accept-different-root");
     let store_real = lexical_root(store_root.display().to_string().as_str());
     let mut planned = build_restore_plan(
         &publisher,
@@ -435,7 +442,7 @@ pub fn cmd_restore_files(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
         Some(&store_real),
         floor_paths,
         None,
-        false,
+        accept_override,
     )?;
     planned.plan.source_tip = Some(witness_source(&store_root, &head_name)?);
 
@@ -557,7 +564,19 @@ pub fn cmd_restore_files(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
         "rescued the pre-restore tree as checkpoint {} BEFORE deleting anything",
         executed.rescue_ref.clone().unwrap_or_default()
     );
-    let lines = vec![rescue_line, summary_line];
+    // THE CONSENT ECHO (review Finding 4): the frozen JS renders the
+    // announcement for a dry run only, but a cross-root restore has accepted
+    // something out of the ordinary — so the renderer's own DIFFERENT ROOT
+    // announcement rides the result screen here rather than being reduced
+    // to silence once --yes is given. Ordinary same-root runs stay at
+    // byte-parity with bin/checkpoint.mjs:1110-1117.
+    let mut lines = Vec::new();
+    if planned.plan.root_override.is_some() {
+        lines.extend(render_announcement(&executed.announcement, &assessment));
+        lines.push(String::new());
+    }
+    lines.push(rescue_line);
+    lines.push(summary_line);
     emit(
         parsed,
         &consequence_payload(

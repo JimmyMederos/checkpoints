@@ -424,3 +424,76 @@ fn empty_string_root_refuses_typed_and_never_falls_back_to_cwd() {
     assert!(out2.stderr.starts_with("REFUSED [cli/"), "{}", out2.stderr);
     assert!(w.work.join("notes/big.txt").is_file());
 }
+
+// ---------------------------------------------------------------------------
+// CROSS-ROOT RUNGS (adversarial-review Finding 4, P1): --accept-different-root
+// is forwarded from restore-files into the planner — a cross-root restore
+// REFUSES without it and runs LOUDLY with it.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cross_root_restore_refuses_files_root_mismatch_without_the_flag() {
+    let w = CeremonyWorld::new("rung-cross-root-refusal");
+    // A DIFFERENT fresh destination: never the captured root.
+    let dest_b = w.dir.0.join("dest-b");
+    std::fs::create_dir_all(&dest_b).expect("empty dir B");
+    assert!(
+        std::fs::read_dir(&dest_b).unwrap().next().is_none(),
+        "B starts empty"
+    );
+
+    let out = run_cli_in(
+        &w.box_,
+        &["restore-files", "--root", dest_b.to_str().unwrap()],
+    );
+    assert_ne!(out.code, 0, "the planner must refuse first: {}", out.stdout);
+    assert!(
+        out.stderr.contains("REFUSED [files/root-mismatch]"),
+        "typed refusal naming the root mismatch:\n{}",
+        out.stderr
+    );
+    // TREE B UNTOUCHED: still exactly as empty as before the attempt.
+    assert!(
+        std::fs::read_dir(&dest_b).unwrap().next().is_none(),
+        "the refusal ran BEFORE any file landed in B"
+    );
+}
+
+#[test]
+fn cross_root_restore_with_accept_different_root_runs_loudly_into_b() {
+    let w = CeremonyWorld::new("rung-cross-root-consent");
+    let before_main = w.main_head().expect("main before");
+    let dest_b = w.dir.0.join("dest-b");
+    std::fs::create_dir_all(&dest_b).expect("empty dir B");
+
+    let out = run_cli_in(
+        &w.box_,
+        &[
+            "restore-files",
+            "--root",
+            dest_b.to_str().unwrap(),
+            "--accept-different-root",
+            "--yes",
+            "--confirm-unusual",
+        ],
+    );
+    assert_eq!(out.code, 0, "{}{}", out.stderr, out.stdout);
+    // LOUD CONSENT BOUND: the renderer announces the different root.
+    assert!(
+        out.stdout.contains("!! DIFFERENT ROOT:"),
+        "the DIFFERENT ROOT announcement is on stdout:\n{}",
+        out.stdout
+    );
+    // THE FILES LANDED IN B under their captured paths (the capture root WAS
+    // ./work, so its contents are the manifest's top-level paths).
+    assert_eq!(
+        std::fs::read(dest_b.join("keep.md")).unwrap(),
+        b"# captured\n"
+    );
+    // AND THE USER'S LINE STANDS STILL: restoring never moves main.
+    let after_main = w.main_head().expect("main after");
+    assert_eq!(
+        before_main, after_main,
+        "main MOVED on a cross-root restore"
+    );
+}
