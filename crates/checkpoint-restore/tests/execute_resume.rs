@@ -1399,6 +1399,21 @@ fn canonical_announcement_serialization_is_mutation_complete() {
             JsonObject::from([("k", JsonValue::from("v"))]),
         )
     };
+    // Variant builders for the discriminator subfield mutants.
+    let refusal_with = |code: &'static str| {
+        checkpoint_format::error::refusal(
+            code,
+            "probe message",
+            JsonObject::from([("k", JsonValue::from("v"))]),
+        )
+    };
+    let refusal_with_msg = |msg: &str| {
+        checkpoint_format::error::refusal(
+            "restore/probe",
+            msg,
+            JsonObject::from([("k", JsonValue::from("v"))]),
+        )
+    };
     let base = || Announcement {
         root: "/r".into(),
         deletes: vec![DeleteRow {
@@ -1591,6 +1606,57 @@ fn canonical_announcement_serialization_is_mutation_complete() {
         ("write_refused", {
             let mut m = base();
             m.write_refused[0].kind = RefusalKind::StructuralRefusal(err());
+            m
+        }),
+        // EVERY DISCRIMINATOR SUBFIELD, independently (round-5 review):
+        ("refusal row path", {
+            let mut m = base();
+            m.write_refused[0].path = "wr2".into();
+            m
+        }),
+        ("outside-root resolved", {
+            let mut m = base();
+            m.write_refused[0].kind = RefusalKind::OutsideRoot(PathBuf::from("/out2"));
+            m
+        }),
+        ("boundary name", {
+            let mut m = base();
+            m.write_refused[0].kind = RefusalKind::Boundary {
+                boundary: "store".into(),
+                resolved: PathBuf::from("/bg"),
+            };
+            m
+        }),
+        ("boundary resolved", {
+            let mut m = base();
+            m.write_refused[0].kind = RefusalKind::Boundary {
+                boundary: ".git".into(),
+                resolved: PathBuf::from("/bg2"),
+            };
+            m
+        }),
+        ("structural error code", {
+            let mut m = base();
+            m.write_refused[0].kind =
+                RefusalKind::StructuralRefusal(refusal_with("restore/other-code"));
+            m
+        }),
+        ("structural error message", {
+            let mut m = base();
+            m.write_refused[0].kind = RefusalKind::StructuralRefusal(refusal_with_msg("DIFFERENT"));
+            m
+        }),
+        ("structural error detail", {
+            let mut m = base();
+            let mut e = err();
+            e.detail.set("k", JsonValue::from("v2"));
+            m.write_refused[0].kind = RefusalKind::StructuralRefusal(e);
+            m
+        }),
+        ("content-unmeasurable error code", {
+            let mut m = base();
+            m.write_refused[0].kind =
+                RefusalKind::ContentUnmeasurableButWritable(refusal_with("restore/cu-code"));
             m
         }),
         ("write_refused_error_message", {
