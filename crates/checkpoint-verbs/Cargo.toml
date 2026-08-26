@@ -4,6 +4,9 @@ description = "Gate 4 wave-3 composition verbs: planning above the store (shared
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+# Declared explicitly below: g4_conf.rs is claimed by TWO targets, and the
+# auto-discovery warning for that overlap would print on every build.
+autotests = false
 
 [dependencies]
 checkpoint-capture = { path = "../checkpoint-capture" }
@@ -17,6 +20,29 @@ checkpoint-store = { path = "../checkpoint-store" }
 
 [[test]]
 name = "crash_seams_load"
+harness = false
+
+# g4_conf compiles TWICE from one source (same pattern as crash_seams_restore):
+#  - "g4_conf": the standard libtest lane (every #[test] rung, board-derived);
+#  - "g4_conf_runner" (harness = false): the SAME file as a mini-runner whose
+#    `main` self-spawns the out-of-process ceremony probe (`--ceremony-probe`)
+#    and otherwise drives ceremony_real_binary_rungs end-to-end. Both lanes
+#    prove the same parent rungs; the runner binary is also what the lane
+#    spawns as its ceremony child.
+[[test]]
+name = "load_verb"
+
+[[test]]
+name = "take_verb"
+
+[[test]]
+name = "g4_conf"
+
+# The runner wraps tests/g4_conf.rs as a module (`#[path]`) so this
+# harness=false target can carry the ceremony-dispatch `main` without two
+# targets sharing one path.
+[[test]]
+name = "g4_conf_runner"
 harness = false
 
 [dev-dependencies]

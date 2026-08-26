@@ -1,0 +1,318 @@
+//! G4-CONF WINDOWS EXECUTION LEG (Wave-4 correction, host-gated).
+//!
+//! The three Windows-only restore behaviors — junction/junction-parent
+//! swaps, case-insensitive collisions ON THE REAL FILESYSTEM, and locked-
+//! file replacement semantics — have no Linux-executable equivalent, so
+//! this lane compiles ONLY on Windows (`#![cfg(windows)]`, the exact
+//! precedent of `crates/checkpoint-fs/tests/windows_leg.rs` from GATE1,
+//! whose three `#![cfg(windows)]` tests are executed on a Windows host and
+//! receipted in rust-campaign/GATE1.md "windows_leg 3/3").
+//!
+//! HONEST STATUS: these tests are WRITTEN and Windows-COMPILING, but they
+//! are NOT claimed green anywhere — execution requires a Windows host
+//! (developer mode or privilege for directory-link fixtures, as in the
+//! GATE1 precedent, which prints a LOUD skip line rather than passing
+//! silently). Do not cite this lane as rust-green until a Windows-host
+//! receipt exists.
+//!
+//! What each leg pins (mirroring the Linux lanes in g4_conf.rs):
+//! - junction_parent_swap_refuses: the delete side's swapped-ancestor law
+//!   (R-G4-1). A directory reparse point (junction / dir symlink) where
+//!   the plan saw a real directory must refuse typed (`fs/type-mismatch`)
+//!   instead of being followed outside the root; an outside sentinel stays
+//!   byte-intact.
+//! - case_insensitive_collision_on_real_fs: on a real NTFS volume two
+//!   manifest names differing only in case fold onto ONE file; the staged
+//!   write replaces it exactly once and no second name appears.
+//! - locked_file_replacement_semantics: a target held open without
+//!   FILE_SHARE_DELETE either blocks the replacement TYPED (io family) or
+//!   allows it atomically — never a half-written file, and the original
+//!   bytes stay readable until the moment of replacement.
+
+#![cfg(windows)]
+
+use std::path::{Path, PathBuf};
+
+use checkpoint_restore::announce::{ManifestEntry, DEFAULT_DELETE_THRESHOLDS};
+use checkpoint_restore::execute::{confirm_plan, execute_restore, ExecuteArgs, RestorePlan};
+use checkpoint_restore::rescue::{RescueRef, RescueSink};
+
+struct TempDir(PathBuf);
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let p = std::env::temp_dir().join(format!("ckpt-g4win-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        TempDir(p)
+    }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn authority(root: &Path) -> checkpoint_restore::LiveTreeAuthority {
+    let rooted = checkpoint_fs::PlatformRootedDir::open(root).unwrap();
+    checkpoint_restore::LiveTreeAuthority::from_rooted(rooted, root).unwrap()
+}
+
+struct FakeRescue;
+impl RescueSink for FakeRescue {
+    fn capture(&self, _root: &Path) -> Result<RescueRef, checkpoint_format::CheckpointError> {
+        Ok(RescueRef {
+            ref_: "g4-win-rescue@cafe".to_string(),
+            head: Some("g4-win-rescue".to_string()),
+        })
+    }
+}
+
+fn args(control: &Path) -> ExecuteArgs {
+    ExecuteArgs {
+        control_dir: control.to_path_buf(),
+        resume: false,
+        dry_run: false,
+    }
+}
+
+/// Store one blob at layout shape objects/<hh>/<hash>; returns its digest.
+fn put_blob(store: &Path, bytes: &[u8]) -> String {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    sha2::Digest::update(&mut h, bytes);
+    let hash = format!("{:x}", sha2::Digest::finalize(h));
+    let shard = checkpoint_format::layout(store)
+        .objects_dir
+        .join(&hash[..2]);
+    std::fs::create_dir_all(&shard).unwrap();
+    std::fs::write(shard.join(&hash), bytes).unwrap();
+    hash
+}
+
+/// Plant a directory reparse point (the junction-shaped fixture), or
+/// report the win32 privilege limit LOUDLY (GATE1 windows_leg precedent):
+/// raw OS error 1314 is ERROR_PRIVILEGE_NOT_HELD — no developer mode /
+/// SeCreateSymbolicLinkPrivilege on this machine; any other failure is a
+/// broken fixture, not a skip.
+fn plant_dir_link(target: &Path, link: &Path) -> bool {
+    match std::os::windows::fs::symlink_dir(target, link) {
+        Ok(()) => true,
+        Err(e) if e.raw_os_error() == Some(1314) => {
+            eprintln!(
+                "SKIP-LOUD: ERROR_PRIVILEGE_NOT_HELD - directory-link fixtures unavailable on \
+                 this machine; the swap leg needs a Windows host with developer mode"
+            );
+            false
+        }
+        Err(e) => panic!("fixture dir link failed for {link:?}: {e:?}"),
+    }
+}
+
+/// JUNCTION PARENT SWAP REFUSES (delete side, R-G4-1): the plan deletes
+/// "sub/doomed.txt" under a REAL directory; before execution "sub" becomes
+/// a directory reparse point aimed OUTSIDE the root. The executor refuses
+/// AT EFFECT TIME with the typed shape refusal naming the swapped
+/// ancestor, and nothing outside the root is touched.
+#[test]
+fn junction_parent_swap_refuses() {
+    let t = TempDir::new("junction-swap");
+    let outside = TempDir::new("junction-outside");
+    std::fs::write(outside.0.join("sentinel.txt"), b"untouched").unwrap();
+
+    // Plan-time world: sub/doomed.txt under a real directory.
+    std::fs::create_dir_all(t.0.join("sub")).unwrap();
+    std::fs::write(t.0.join("sub").join("doomed.txt"), b"doomed").unwrap();
+    let plan = RestorePlan {
+        source_tip: None,
+        root_override: None,
+        delete_paths: vec!["sub/doomed.txt".into()],
+        entries: vec![],
+        store_root_real: None,
+        floor_paths: vec![],
+        protected_by_boundary: vec![],
+        inert_by_boundary: vec![],
+    };
+
+    // THE SWAP, between planning and effect.
+    std::fs::remove_dir_all(t.0.join("sub")).unwrap();
+    if !plant_dir_link(&outside.0, &t.0.join("sub")) {
+        return; // skip-loud already printed
+    }
+
+    let auth = authority(&t.0);
+    let control = t.0.join("control");
+    std::fs::create_dir_all(&control).unwrap();
+    // Confirm AFTER the swap, so the receipt binds the CURRENT measured
+    // consequence and only the effect-time escape guard is under test.
+    let token = confirm_plan(&auth, &plan, None, DEFAULT_DELETE_THRESHOLDS, true).unwrap();
+    let err = execute_restore::<FakeRescue>(
+        &auth,
+        &plan,
+        &args(&control),
+        Some(&token),
+        Some(&FakeRescue),
+        None,
+        None,
+        DEFAULT_DELETE_THRESHOLDS,
+    )
+    .unwrap_err();
+
+    assert_eq!(err.code, "fs/type-mismatch", "got {:?}", err.message);
+    assert!(
+        err.message.contains("sub"),
+        "refusal must name the swapped ancestor: {}",
+        err.message
+    );
+    // NOTHING touched outside the root.
+    let mut names: Vec<String> = std::fs::read_dir(&outside.0)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["sentinel.txt".to_string()]);
+}
+
+/// CASE-INSENSITIVE COLLISION ON A REAL FILESYSTEM: Flag.txt exists; the
+/// plan writes flag.txt (the same folded name on NTFS). Exactly ONE real
+/// file results, carrying the checkpoint's NEW bytes — never two names,
+/// never a partial mix of old and new content.
+#[test]
+fn case_insensitive_collision_on_real_fs() {
+    let upper = b"FLAG UPPER BYTES";
+    let lower = b"flag lower bytes";
+    let store = TempDir::new("casecoll-win-store");
+    let upper_hash = put_blob(&store.0, upper);
+    let lower_hash = put_blob(&store.0, lower);
+
+    let t = TempDir::new("casecoll-win");
+    std::fs::write(t.0.join("Flag.txt"), upper).unwrap();
+    let plan = RestorePlan {
+        source_tip: None,
+        root_override: None,
+        delete_paths: vec![],
+        entries: vec![ManifestEntry::File {
+            path: "flag.txt".into(),
+            digest: lower_hash.clone(),
+            size: lower.len() as u64,
+            mode: None,
+        }],
+        store_root_real: None,
+        floor_paths: vec![],
+        protected_by_boundary: vec![],
+        inert_by_boundary: vec![],
+    };
+    let auth = authority(&t.0);
+    let control = t.0.join("control");
+    std::fs::create_dir_all(&control).unwrap();
+    let token = confirm_plan(&auth, &plan, None, DEFAULT_DELETE_THRESHOLDS, true).unwrap();
+    let blobs = checkpoint_cas::BlobReader::new(&checkpoint_format::layout(&store.0));
+    let outcome = execute_restore::<FakeRescue>(
+        &auth,
+        &plan,
+        &args(&control),
+        Some(&token),
+        Some(&FakeRescue),
+        Some(&blobs),
+        None,
+        DEFAULT_DELETE_THRESHOLDS,
+    )
+    .unwrap();
+
+    // EXACTLY ONE real file results...
+    let names: Vec<String> = std::fs::read_dir(&t.0)
+        .unwrap()
+        .filter(|e| e.as_ref().unwrap().file_type().unwrap().is_file())
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names.len(), 1, "one folded file, not two: {names:?}");
+    // ...and it carries the NEW bytes (whichever name the volume kept).
+    assert_eq!(
+        std::fs::read(t.0.join(&names[0])).unwrap(),
+        lower,
+        "the folded replacement must be all-new bytes"
+    );
+    assert_eq!(outcome.written.len(), 1);
+}
+
+/// LOCKED-FILE REPLACEMENT SEMANTICS: the target is held OPEN without
+/// FILE_SHARE_DELETE while the restore runs. Win32 then either blocks the
+/// final rename (a typed io-family refusal naming nothing corrupted) or
+/// permits an atomic swap. EITHER WAY the invariant pinned here holds: the
+/// on-disk file is ALWAYS all-old or all-new bytes, never partial, and a
+/// blocked run leaves the original bytes intact behind the open handle.
+#[test]
+fn locked_file_replacement_semantics() {
+    let original = b"ORIGINAL-BYTES";
+    let fresh = b"REPLACED-BYTES-FROM-THE-CHECKPOINT";
+    let store = TempDir::new("locked-win-store");
+    let digest = put_blob(&store.0, fresh);
+
+    let t = TempDir::new("locked-win");
+    std::fs::write(t.0.join("target.txt"), original).unwrap();
+    // std opens WITHOUT FILE_SHARE_DELETE on Windows: the staged rename
+    // cannot land while this handle lives.
+    let mut handle = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(t.0.join("target.txt"))
+        .unwrap();
+
+    let plan = RestorePlan {
+        source_tip: None,
+        root_override: None,
+        delete_paths: vec![],
+        entries: vec![ManifestEntry::File {
+            path: "target.txt".into(),
+            digest,
+            size: fresh.len() as u64,
+            mode: None,
+        }],
+        store_root_real: None,
+        floor_paths: vec![],
+        protected_by_boundary: vec![],
+        inert_by_boundary: vec![],
+    };
+    let auth = authority(&t.0);
+    let control = t.0.join("control");
+    std::fs::create_dir_all(&control).unwrap();
+    let token = confirm_plan(&auth, &plan, None, DEFAULT_DELETE_THRESHOLDS, true).unwrap();
+    let blobs = checkpoint_cas::BlobReader::new(&checkpoint_format::layout(&store.0));
+    let result = execute_restore::<FakeRescue>(
+        &auth,
+        &plan,
+        &args(&control),
+        Some(&token),
+        Some(&FakeRescue),
+        Some(&blobs),
+        None,
+        DEFAULT_DELETE_THRESHOLDS,
+    );
+
+    match result {
+        Ok(outcome) => {
+            // Atomic swap path: disk reads NEW bytes while the retained
+            // handle still reads the OLD inode's bytes.
+            assert_eq!(std::fs::read(t.0.join("target.txt")).unwrap(), fresh);
+            use std::io::{Read as _, Seek as _, SeekFrom};
+            handle.seek(SeekFrom::Start(0)).unwrap();
+            let mut old = Vec::new();
+            handle.read_to_end(&mut old).unwrap();
+            assert_eq!(old, original);
+            assert_eq!(outcome.written, vec!["target.txt".to_string()]);
+        }
+        Err(e) => {
+            // Blocked path: a TYPED failure, the original bytes intact, and
+            // nothing half-written left behind.
+            assert!(
+                !e.code.is_empty() && e.code != "restore/intent-inspect-failed",
+                "blocked replacement must fail typed, got {:?}",
+                e.message
+            );
+            assert_eq!(
+                std::fs::read(t.0.join("target.txt")).unwrap(),
+                original,
+                "a blocked replacement must leave the original bytes intact"
+            );
+        }
+    }
+}

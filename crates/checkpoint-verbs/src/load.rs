@@ -147,8 +147,9 @@ fn json_field_str(value: &JsonValue, key: &str) -> Option<String> {
 }
 
 fn current_name(current: &CurrentHead) -> Option<String> {
+    // The reader hands back the `name` VALUE itself (heads.mjs parity).
     match current {
-        CurrentHead::Name(value) => json_field_str(value, "name"),
+        CurrentHead::Name(value) => value.as_str().map(str::to_string),
         _ => None,
     }
 }
