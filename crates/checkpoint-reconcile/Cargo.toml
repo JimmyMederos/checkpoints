@@ -17,3 +17,7 @@ checkpoint-fs = { path = "../checkpoint-fs" }
 [[test]]
 name = "pause_seams_materialize"
 harness = false
+
+[[test]]
+name = "seal_boundary_compile_fail"
+harness = false

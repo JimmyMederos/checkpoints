@@ -30,9 +30,9 @@ pub use execute::{execute_restore, ExecuteArgs, ExecuteOutcome, RestorePlan};
 
 use checkpoint_format::CheckpointError;
 use checkpoint_fs::PlatformRootedDir;
-use std::path::{Component, Path};
 #[cfg(test)]
 use std::path::PathBuf;
+use std::path::{Component, Path};
 
 /// The write-authority token for live-tree mutation (GATE4-INTERFACES.md pin
 /// 7). There is NO constructor taking a bare path: acquisition requires a
