@@ -34,6 +34,7 @@
 
 use std::path::{Path, PathBuf};
 
+use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_restore::announce::{ManifestEntry, DEFAULT_DELETE_THRESHOLDS};
 use checkpoint_restore::execute::{confirm_plan, execute_restore, ExecuteArgs, RestorePlan};
 use checkpoint_restore::rescue::{RescueRef, RescueSink};
@@ -206,6 +207,237 @@ fn junction_parent_swap_refuses() {
     assert_eq!(names, vec!["sentinel.txt".to_string()]);
 }
 
+// ---------------------------------------------------------------------------
+// PLANNER-LEVEL CASE-COLLISION RUNGS (restore-case-collision.mjs §2a law 5,
+// the multi-entry evidence the Finding-4 review demanded): hand-built
+// manifest payloads WITH colliding entries fed through THE REAL PLANNER
+// (`checkpoint_reconcile::plan_reconcile`, the same door the Linux lane in
+// crates/checkpoint-verbs/tests/g4_conf.rs drives). The refusal must land
+// BEFORE any effect (it is emitted before per-entry planning ever runs) and
+// detail.collisions must name the EXACT original manifest paths of every
+// folded group.
+// ---------------------------------------------------------------------------
+
+/// A minimal files payload holding the given entry paths — entries that
+/// fold together on a case-insensitive destination (same shape as the
+/// Linux planner-rung fixtures).
+fn collision_payload(paths: &[&str]) -> JsonValue {
+    let entry = |path: &str| {
+        JsonValue::Object(JsonObject::from([
+            ("path", JsonValue::from(path)),
+            ("kind", JsonValue::from("file")),
+            (
+                "hash",
+                JsonValue::from("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"),
+            ),
+            ("size", JsonValue::Int(3)),
+        ]))
+    };
+    JsonValue::Object(JsonObject::from([
+        (
+            "ignore",
+            JsonValue::Object(JsonObject::from([("patterns", JsonValue::Array(vec![]))])),
+        ),
+        (
+            "entries",
+            JsonValue::Array(paths.iter().map(|p| entry(p)).collect()),
+        ),
+    ]))
+}
+
+/// Parse `err.detail["collisions"]` into (folded, paths) rows.
+fn collision_rows(err: &checkpoint_format::CheckpointError) -> Vec<(String, Vec<String>)> {
+    err.detail
+        .get("collisions")
+        .and_then(|c| c.as_array())
+        .unwrap_or_else(|| panic!("detail carries no collisions array: {:?}", err.detail))
+        .iter()
+        .map(|g| {
+            let o = g.as_object().expect("group is an object");
+            (
+                o.get("folded")
+                    .and_then(|f| f.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                o.get("paths")
+                    .and_then(|p| p.as_array())
+                    .expect("group names its paths")
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect::<Vec<String>>(),
+            )
+        })
+        .collect()
+}
+
+/// ONE PAIR: Flag.txt + flag.txt under a case-INSENSITIVE policy refuses
+/// typed `files/case-collision` BEFORE any effect, naming BOTH original
+/// manifest paths exactly.
+#[test]
+fn case_collision_planner_refuses_one_pair_exact_paths() {
+    use checkpoint_reconcile::manifest::TreeManifest;
+    use checkpoint_reconcile::plan::plan_reconcile;
+    use checkpoint_reconcile::policy::ReconcilePolicy;
+
+    let manifest =
+        TreeManifest::from_payload(&collision_payload(&["Flag.txt", "flag.txt"])).unwrap();
+    // Minimal observation: nothing on the dest side can change the folded
+    // collision verdict, which fires before per-entry planning.
+    let observation = checkpoint_reconcile::manifest::TreeObservation::empty();
+    let policy = ReconcilePolicy {
+        case_insensitive: true,
+        ..ReconcilePolicy::default()
+    };
+    let err = plan_reconcile(&manifest, &observation, &policy).unwrap_err();
+    assert_eq!(err.code, "files/case-collision", "got {}", err.message);
+    assert_eq!(
+        collision_rows(&err),
+        vec![(
+            "flag.txt".to_string(),
+            vec!["Flag.txt".to_string(), "flag.txt".to_string()]
+        )],
+        "exactly one group naming both original paths"
+    );
+}
+
+/// TWO PAIRS: A.txt/a.txt and B.txt/b.txt — BOTH groups named, each with
+/// its full pair of ORIGINAL spellings.
+#[test]
+fn case_collision_planner_refuses_two_pairs_both_named() {
+    use checkpoint_reconcile::manifest::TreeManifest;
+    use checkpoint_reconcile::plan::plan_reconcile;
+    use checkpoint_reconcile::policy::ReconcilePolicy;
+
+    let manifest =
+        TreeManifest::from_payload(&collision_payload(&["A.txt", "a.txt", "B.txt", "b.txt"]))
+            .unwrap();
+    let observation = checkpoint_reconcile::manifest::TreeObservation::empty();
+    let policy = ReconcilePolicy {
+        case_insensitive: true,
+        ..ReconcilePolicy::default()
+    };
+    let err = plan_reconcile(&manifest, &observation, &policy).unwrap_err();
+    assert_eq!(err.code, "files/case-collision", "got {}", err.message);
+    // The planner sorts by folded name, so the a-group row precedes the
+    // b-group row; each adjacent pair lists its own two members.
+    assert_eq!(
+        collision_rows(&err),
+        vec![
+            (
+                "a.txt".to_string(),
+                vec!["A.txt".to_string(), "a.txt".to_string()]
+            ),
+            (
+                "b.txt".to_string(),
+                vec!["B.txt".to_string(), "b.txt".to_string()]
+            ),
+        ],
+        "both folded groups must be named with all four original paths"
+    );
+}
+
+/// THREE-WAY GROUP: README.md / readme.md / ReadMe.md all fold to ONE
+/// name. The emitted shape reports one row per ADJACENT equal pair, so
+/// two rows appear and every ORIGINAL path is named across them.
+#[test]
+fn case_collision_planner_refuses_three_way_group_all_named() {
+    use checkpoint_reconcile::manifest::TreeManifest;
+    use checkpoint_reconcile::plan::plan_reconcile;
+    use checkpoint_reconcile::policy::ReconcilePolicy;
+
+    let manifest =
+        TreeManifest::from_payload(&collision_payload(&["README.md", "readme.md", "ReadMe.md"]))
+            .unwrap();
+    let observation = checkpoint_reconcile::manifest::TreeObservation::empty();
+    let policy = ReconcilePolicy {
+        case_insensitive: true,
+        ..ReconcilePolicy::default()
+    };
+    let err = plan_reconcile(&manifest, &observation, &policy).unwrap_err();
+    assert_eq!(err.code, "files/case-collision", "got {}", err.message);
+    let rows = collision_rows(&err);
+    assert_eq!(
+        rows,
+        vec![
+            (
+                "readme.md".to_string(),
+                vec!["README.md".to_string(), "ReadMe.md".to_string()]
+            ),
+            (
+                "readme.md".to_string(),
+                vec!["ReadMe.md".to_string(), "readme.md".to_string()]
+            ),
+        ],
+        "the three-way group emits both adjacent-pair rows"
+    );
+    // EVERY original spelling is named somewhere in the detail...
+    let mut originals: Vec<&String> = rows.iter().flat_map(|(_, ps)| ps.iter()).collect();
+    originals.sort();
+    originals.dedup();
+    assert_eq!(
+        originals,
+        vec![
+            &"README.md".to_string(),
+            &"ReadMe.md".to_string(),
+            &"readme.md".to_string()
+        ],
+        "all three original manifest names must appear exactly as written"
+    );
+}
+
+/// CONTROL, CASE-SENSITIVE POLICY: the SAME colliding manifest plans CLEAN
+/// when case_insensitive=false — the two entries stay distinct creates.
+#[test]
+fn case_collision_control_case_sensitive_policy_plans_clean() {
+    use checkpoint_reconcile::manifest::TreeManifest;
+    use checkpoint_reconcile::plan::{plan_reconcile, Effect};
+    use checkpoint_reconcile::policy::ReconcilePolicy;
+
+    let manifest =
+        TreeManifest::from_payload(&collision_payload(&["Flag.txt", "flag.txt"])).unwrap();
+    let observation = checkpoint_reconcile::manifest::TreeObservation::empty();
+    let policy = ReconcilePolicy {
+        case_insensitive: false,
+        ..ReconcilePolicy::default()
+    };
+    let rp = plan_reconcile(&manifest, &observation, &policy).unwrap();
+    let mut created: Vec<String> = rp
+        .effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::CreateFile { path, .. } => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    created.sort();
+    assert_eq!(
+        created,
+        vec!["Flag.txt".to_string(), "flag.txt".to_string()],
+        "case-sensitive destinations hold both spellings"
+    );
+}
+
+/// CONTROL, DISTINCT NAMES: non-folding entries NEVER refuse even under
+/// the case-insensitive policy.
+#[test]
+fn case_collision_control_distinct_names_plan_clean() {
+    use checkpoint_reconcile::manifest::TreeManifest;
+    use checkpoint_reconcile::plan::plan_reconcile;
+    use checkpoint_reconcile::policy::ReconcilePolicy;
+
+    let manifest =
+        TreeManifest::from_payload(&collision_payload(&["README.md", "notes.txt"])).unwrap();
+    let observation = checkpoint_reconcile::manifest::TreeObservation::empty();
+    let policy = ReconcilePolicy {
+        case_insensitive: true,
+        ..ReconcilePolicy::default()
+    };
+    assert!(
+        plan_reconcile(&manifest, &observation, &policy).is_ok(),
+        "distinct folded names are not collisions"
+    );
+}
+
 /// CASE-INSENSITIVE COLLISION ON A REAL FILESYSTEM: Flag.txt exists; the
 /// plan writes flag.txt (the same folded name on NTFS). Exactly ONE real
 /// file results, carrying the checkpoint's NEW bytes — never two names,
@@ -215,7 +447,6 @@ fn case_insensitive_collision_on_real_fs() {
     let upper = b"FLAG UPPER BYTES";
     let lower = b"flag lower bytes";
     let store = TempDir::new("casecoll-win-store");
-    let upper_hash = put_blob(&store.0, upper);
     let lower_hash = put_blob(&store.0, lower);
 
     let t = TempDir::new("casecoll-win");
