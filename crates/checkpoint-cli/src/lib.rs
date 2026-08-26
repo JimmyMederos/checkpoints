@@ -1,12 +1,15 @@
-//! `checkpoint-rs` — the typed, READ-ONLY CLI over the checkpoint nucleus
-//! (Lane G of the Rust rebuild).
+//! `checkpoint-rs` — the CLI over the checkpoint nucleus (Lane G of the
+//! Rust rebuild), now carrying both the read-only views AND the mutating
+//! verbs behind Gate 4 Finding 2's real product ceremony.
 //!
-//! Verbs: `heads`, `log`, `journal`, `show`, `graph`, `verify`, `prove`, plus
-//! the two Rust-added diagnostics `ids` and `reachability` (the lane C
+//! Verbs: `heads`, `log`, `journal`, `show`, `graph`, `verify`, `prove`,
+//! plus the two Rust-added diagnostics `ids` and `reachability` (the lane C
 //! `records` / `reachability` answer shapes — they have no JS CLI
-//! counterpart). The mutation surface (`init`, `save`, `fork`, `load`,
-//! `restore`, `take`, `gc`, ...) is deliberately ABSENT: this binary never
-//! writes to a store. `prove` writes only the scratch directory it rehearses
+//! counterpart). The mutation surface is deliberately MINIMAL: exactly the
+//! verbs the frozen restore-ceremony gesture needs (`init`, `save --files`,
+//! `restore-files`) run through the real store, capture, and materializer
+//! lanes; everything else (`fork`, `load`, `restore`, `take`, `gc`, ...) is
+//! still absent. `prove` writes only the scratch directory it rehearses
 //! into (operator-named via `--into`, or a temporary one it removes).
 //!
 //! Ported from `packages/checkpoint-engine/bin/checkpoint.mjs` (frozen
@@ -53,11 +56,12 @@ use crate::args::{parse_args, ParsedArgs};
 use crate::emit::{emit, pretty, summarize_detail};
 use crate::store::{load_key_provider, now_ms, resolve_store, CliError};
 
-/// The verbs this binary carries. Everything else the JS CLI prints is a
-/// mutation verb and lands here as `unknown command` (exit 2), exactly as an
-/// unrecognized verb does in the JS.
+/// The verbs this binary carries — read-only views over the nucleus PLUS
+/// the mutation verbs the restore-ceremony gesture needs (see the MUTATION
+/// VERBS section). Everything else the JS CLI prints lands here as
+/// `unknown command` (exit 2), exactly as an unrecognized verb does in JS.
 const USAGE: &str =
-    "checkpoint-rs — read-only views over a checkpoint store (immutable records, movable heads)
+    "checkpoint-rs — views over a checkpoint store (immutable records, movable heads)
 
   checkpoint-rs heads     [--against <name>]
   checkpoint-rs log       [<ref>] [--limit <n>] [--all]
@@ -72,8 +76,20 @@ const USAGE: &str =
   checkpoint-rs ids           every record, read — a torn record's refusal IS its row
   checkpoint-rs reachability  the collector's roots + reachability walk
 
-  READ-ONLY. Nothing here writes to the store. The mutation verbs (init,
-  save, fork, load, restore, take, gc, ...) live in the JS engine CLI.
+  MUTATION VERBS — exactly the ones the restore-ceremony gesture needs; each
+  takes --root explicitly and NEVER infers it from your working directory:
+  checkpoint-rs init          [--store <dir>] --project <id>
+  checkpoint-rs save          [--store <dir>] --files --root <dir>
+  checkpoint-rs restore-files [<ref>] --root <dir> --dry-run   # ALWAYS FIRST
+  then, once you have READ the plan:  ... --yes [--confirm-unusual]
+
+  DESTRUCTIVE PATHS SAY SO FIRST. restore-files deletes every file not in
+  the checkpoint (the files lane is manifest-authoritative). --dry-run
+  prints the measured delete set and touches nothing; without --yes the run
+  refuses with the same measured consequence in hand; even with --yes a
+  delete of work no checkpoint ever captured demands --confirm-unusual on
+  top. The pre-restore tree is rescued onto its own head BEFORE anything
+  is deleted, and restoring never moves your current line.
 
   IS MY STORE INTACT — verify reads every record, every head, and every
   object referenced by either, RE-HASHES the bytes, and reports what it

@@ -549,8 +549,9 @@ fn unknown_command_is_a_two_with_usage() {
         "stderr:\n{}",
         outcome.stderr
     );
-    // The mutation verbs are unknown here, deliberately.
-    let outcome = run_cli(&["save"]);
+    // The rest of the JS mutation surface stays unknown here: only the
+    // restore-ceremony verbs (init/save --files/restore-files) were wired.
+    let outcome = run_cli(&["fork"]);
     assert_eq!(outcome.code, 2);
 }
 
