@@ -57,9 +57,9 @@ fn strs(items: &[String]) -> JsonValue {
 /// the frozen oracle (`count`/`total_bytes`/`targets`/`top_paths`, the
 /// write half's counts and top rows) plus the Rust strengthenings
 /// (cannot_tell_deletes with FULL error objects; declared in
-/// GATE4-WAVE3-PLAN.md). `targets[].resolved` is null by declaration:
-/// Wave-2's handle-relative rework dropped plan-time absolute resolution;
-/// the effect-time resolution is what executes.
+/// GATE4-WAVE3-PLAN.md). Every `targets[].resolved` carries the
+/// handle-observed landing place `resolveForUnlink` measured — the
+/// frozen files-restore.mjs:416 field, populated by describe_delete_set.
 pub fn announcement_json(a: &Announcement) -> Result<JsonValue, CheckpointError> {
     // Delete half.
     let count = usize_int(a.deletes.len())?;
