@@ -147,6 +147,7 @@ fn dispatch(
     match parsed.command.as_str() {
         "init" => mutations::cmd_init(&parsed, stdout),
         "save" => mutations::cmd_save(&parsed, stdout),
+        "restore-files" => mutations::cmd_restore_files(&parsed, stdout),
         "heads" => {
             let (opened, _) = open(&parsed)?;
             let against = parsed.flag("against").unwrap_or("main");

@@ -218,3 +218,438 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
     emit(parsed, &JsonValue::Object(payload), &lines, stdout)?;
     Ok(0)
 }
+
+// ---------------------------------------------------------------------------
+// restore-files — THE DESTRUCTIVE ONE
+// ---------------------------------------------------------------------------
+
+use checkpoint_capture::ignore::IgnoreSet;
+use checkpoint_cas::BlobReader;
+use checkpoint_fs::PlatformRootedDir;
+use checkpoint_history::heads::{CurrentHead, HeadStoreReader};
+use checkpoint_history::lanes::{read_manifest, LaneRegistryReader, FILES_LANE, STATE_LANE};
+use checkpoint_history::records::{EntryState, RecordStoreReader};
+use checkpoint_restore::announce::{DeleteThresholds, DEFAULT_DELETE_THRESHOLDS};
+use checkpoint_restore::consequence_json::{announcement_json, assessment_json};
+use checkpoint_restore::execute::{confirm_plan, execute_restore, ExecuteArgs};
+use checkpoint_restore::rescue::{witness_source, StoreRescue};
+use checkpoint_restore::LiveTreeAuthority;
+use checkpoint_verbs::plan::{build_restore_plan, captured_paths, floors_inside_root};
+
+const RESTORE_THRESHOLDS: DeleteThresholds = DEFAULT_DELETE_THRESHOLDS;
+
+fn flatten(err: checkpoint_history::error::Error) -> CheckpointError {
+    match err {
+        checkpoint_history::error::Error::Checkpoint(e) => e,
+        checkpoint_history::error::Error::Io(io_err) => {
+            CheckpointError::io(io_err, "store read", JsonObject::new())
+        }
+    }
+}
+
+/// The state-lane floor rows (load.rs's own derivation): rows with a
+/// non-empty string `path`, ABSOLUTE-resolved by floors_inside_root below.
+fn state_lane_floors(state_payload: &JsonValue) -> Vec<JsonValue> {
+    match state_payload {
+        JsonValue::Object(obj) => match obj.get("floors") {
+            Some(JsonValue::Array(rows)) => rows
+                .iter()
+                .filter(|row| {
+                    matches!(row,
+                        JsonValue::Object(o)
+                            if matches!(o.get("path"), Some(JsonValue::Str(p)) if !p.is_empty()))
+                })
+                .cloned()
+                .collect(),
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+/// Rebuild the typed ignore set from the lane payload's `{source, patterns}`
+/// shape (the codec refuses payloads without an ignore set). Same reading
+/// load.rs performs for its rescue.
+fn payload_ignore_set(payload: &JsonValue) -> Result<IgnoreSet, CheckpointError> {
+    let obj = payload.as_object().ok_or_else(|| {
+        refusal(
+            "restore-files/bad-payload",
+            "files lane payload is not an object",
+            JsonObject::new(),
+        )
+    })?;
+    let ignore = obj
+        .get("ignore")
+        .and_then(JsonValue::as_object)
+        .ok_or_else(|| {
+            refusal(
+                "restore-files/no-ignore-set",
+                "files lane carries no ignore set",
+                JsonObject::new(),
+            )
+        })?;
+    let source = match ignore.get("source") {
+        Some(JsonValue::Str(s)) => Some(s.clone()),
+        _ => None,
+    };
+    let patterns = match ignore.get("patterns") {
+        Some(JsonValue::Array(rows)) => rows
+            .iter()
+            .filter_map(|row| match row {
+                JsonValue::Str(p) => Some(p.clone()),
+                _ => None,
+            })
+            .collect(),
+        _ => {
+            return Err(refusal(
+                "restore-files/no-ignore-set",
+                "ignore set carries no patterns array",
+                JsonObject::new(),
+            ))
+        }
+    };
+    Ok(IgnoreSet { source, patterns })
+}
+
+/// `restore-files [<ref>] --root <dir> [--dry-run] [--yes] [--confirm-unusual]`
+///
+/// The composition order is the law (GATE4-INTERFACES.md pin 6), mirrored on
+/// load.rs and bin/checkpoint.mjs:1049-1120:
+///
+/// 1. root first — an omitted `--root` refuses `restore-files/no-root`
+///    BEFORE anything is touched (never a cwd fallback);
+/// 2. tip pinned (positional ref or the store's current head);
+/// 3. LiveTreeAuthority acquired FIRST over the named root;
+/// 4. build_restore_plan through the shared bridge; witnessed source_tip;
+/// 5. measured consequence via the SAME dry derivation everywhere — printed
+///    by --dry-run unchanged, refused with (`cli/no-confirmation`) when no
+///    --yes, executed only behind a consent token whose unusual gate falls
+///    out of assess_delete_set.
+pub fn cmd_restore_files(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
+    // ---- 1. THE ROOT IS NOT INVENTED. Decide before touching anything.
+    let root_raw = match parsed.flag("root") {
+        Some(root) if !root.trim().is_empty() => root.to_string(),
+        _ => return Err(no_root_refusal("restore-files/no-root").into()),
+    };
+    let positional_ref = parsed.positional.first().map(String::as_str);
+
+    let opened = resolve_store(parsed)?;
+    let store_root = opened.root.clone();
+    let publisher = Publisher::open(&store_root)?;
+
+    // ---- 2. THE TIP IS PINNED. A positional ref names a head directly;
+    // otherwise the store's current head answers, exactly like readLane(null).
+    let heads_reader = HeadStoreReader::new(
+        &publisher.paths().heads_dir,
+        &publisher.paths().current_file,
+    );
+    let head_name = match positional_ref.filter(|r| !r.is_empty()) {
+        Some(r) => r.to_string(),
+        None => match heads_reader.current().map_err(flatten)? {
+            CurrentHead::Name(value) => match value.as_str() {
+                Some(name) => name.to_string(),
+                None => {
+                    return Err(refusal(
+                        "restore-files/no-ref",
+                        "current-head.json carried no name; pass <ref> explicitly",
+                        JsonObject::new(),
+                    )
+                    .into())
+                }
+            },
+            _ => {
+                return Err(refusal(
+                    "restore-files/no-ref",
+                    "no ref given and the store has no current head — name one \
+                     (`checkpoint-rs restore-files <ref> --root <dir>`)",
+                    JsonObject::new(),
+                )
+                .into())
+            }
+        },
+    };
+    let head_value = heads_reader.read(&head_name).map_err(flatten)?;
+    let tip_id = head_value
+        .as_object()
+        .and_then(|o| o.get("checkpoint_id"))
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| {
+            refusal(
+                "restore-files/bad-head",
+                format!("ref \"{head_name}\" carries no checkpoint_id"),
+                JsonObject::new(),
+            )
+        })?
+        .to_string();
+
+    // ---- 3. AUTHORITY ACQUIRED FIRST (Wave-3 review P1): planning observes
+    // through THIS handle so the plan belongs to the directory execution
+    // will own.
+    let target_root = lexical_root(&root_raw);
+    let rooted = PlatformRootedDir::open(&target_root)
+        .map_err(|e| refusal("verbs/open-failed", e.to_string(), JsonObject::new()))?;
+    let authority = LiveTreeAuthority::from_rooted(rooted, &target_root)
+        .map_err(|e| refusal("verbs/open-failed", e.to_string(), JsonObject::new()))?;
+
+    // ---- 4. PLAN THROUGH THE SHARED BRIDGE. `store_root_real` travels the
+    // way load.rs and bin/checkpoint.mjs:1064-1073 carry it — ALWAYS, real-
+    // resolved (the planner turns it into a root-relative prefix, which is
+    // None when the store lives outside the planned tree). Floors come from
+    // the checkpoint's own state lane or nowhere at all.
+    let registry = LaneRegistryReader::engine_lanes();
+    let blobs = BlobReader::new(publisher.paths());
+    let records = RecordStoreReader::new(&publisher.paths().records_dir);
+    let record_id = checkpoint_format::RecordId::new(&tip_id)
+        .map_err(|e| refusal("restore-files/bad-head", e.to_string(), JsonObject::new()))?;
+    let tip = records.read_if_present(&record_id).map_err(flatten)?;
+    if tip.state != EntryState::Present {
+        let short: String = record_id.as_str().chars().take(8).collect();
+        return Err(refusal(
+            "restore-files/files-cannot-tell",
+            format!(
+                "the record for {short} has been collected, so whether this \
+                 checkpoint held any files is UNKNOWABLE — your working tree was NOT touched"
+            ),
+            JsonObject::new(),
+        )
+        .into());
+    }
+    let record = tip.record.ok_or_else(|| {
+        refusal(
+            "restore-files/files-cannot-tell",
+            "present tip carried no readable record",
+            JsonObject::new(),
+        )
+    })?;
+    let files_payload = read_manifest(&blobs, &registry, &record, FILES_LANE).map_err(flatten)?;
+    let floor_paths = match read_manifest(&blobs, &registry, &record, STATE_LANE) {
+        Ok(state_payload) => floors_inside_root(&target_root, &state_lane_floors(&state_payload)),
+        Err(_) => Vec::new(),
+    };
+    let store_real = lexical_root(store_root.display().to_string().as_str());
+    let mut planned = build_restore_plan(
+        &publisher,
+        &files_payload,
+        &target_root,
+        &authority,
+        Some(&store_real),
+        floor_paths,
+        None,
+        false,
+    )?;
+    planned.plan.source_tip = Some(witness_source(&store_root, &head_name)?);
+
+    // ---- 5a. MEASURED CONSEQUENCE — one derivation for every branch. A
+    // dry run prints it, a bare run REFUSES WITH it, a confirmed run binds
+    // it. Computed BEFORE refusing, exactly like the JS handler.
+    let captured = captured_paths(&publisher);
+    let control_dir = store_root.join("restore");
+    let preview = execute_restore::<StoreRescue>(
+        &authority,
+        &planned.plan,
+        &ExecuteArgs {
+            control_dir: control_dir.clone(),
+            resume: false,
+            dry_run: true,
+        },
+        None,
+        None::<&StoreRescue>,
+        Some(&blobs),
+        Some(&captured),
+        RESTORE_THRESHOLDS,
+    )?;
+    let announcement = preview.announcement;
+    let rendered = preview.lines;
+    let assessment = checkpoint_restore::announce::assess_delete_set(
+        &announcement,
+        Some(&captured),
+        RESTORE_THRESHOLDS,
+    );
+
+    if parsed.flag_bool("dry-run") {
+        // PRINT IT UNCHANGED + the two trailing JS lines; touch nothing.
+        let mut lines = rendered;
+        lines.push(String::new());
+        lines.push("nothing was changed — this was a dry run".to_string());
+        emit(
+            parsed,
+            &consequence_payload(&announcement, &assessment, None, &target_root, true)?,
+            &lines,
+            stdout,
+        )?;
+        return Ok(0);
+    }
+
+    if !parsed.flag_bool("yes") {
+        // CONSEQUENCE BEFORE CONSENT: the already-measured objects ride in
+        // the detail itself — never a reduced summary of them.
+        let detail = JsonObject::from([
+            (
+                "consequence",
+                JsonValue::Object(JsonObject::from([
+                    ("announcement", announcement_json(&announcement)?),
+                    ("assessment", assessment_json(&assessment)?),
+                ])),
+            ),
+            (
+                "recover",
+                JsonValue::from(format!(
+                    "run `checkpoint-rs restore-files {} --root {} --dry-run` first",
+                    positional_ref.unwrap_or(""),
+                    target_root.display()
+                )),
+            ),
+        ]);
+        return Err(refusal(
+            "cli/no-confirmation",
+            "restore-files DELETES files not in the checkpoint; re-run with --yes once you have read the plan",
+            detail,
+        )
+        .into());
+    }
+
+    // ---- 5b. CONFIRMED RUN. The unusual gate (restore/unusual-delete-set)
+    // falls out of the assessment verbatim; the rescue inherits the
+    // boundary + the source capture's own ignore set.
+    let token = confirm_plan(
+        &authority,
+        &planned.plan,
+        Some(&captured),
+        RESTORE_THRESHOLDS,
+        parsed.flag_bool("confirm-unusual"),
+    )?;
+    let rescue = StoreRescue {
+        store_root: store_root.clone(),
+        basis: "restore".to_string(),
+        floor_paths: planned.plan.floor_paths.clone(),
+        ignore: Some(payload_ignore_set(&files_payload)?),
+    };
+    let executed = execute_restore(
+        &authority,
+        &planned.plan,
+        &ExecuteArgs {
+            control_dir,
+            resume: false,
+            dry_run: false,
+        },
+        Some(&token),
+        Some(&rescue),
+        Some(&blobs),
+        Some(&captured),
+        RESTORE_THRESHOLDS,
+    )?;
+
+    // THE TWO SUCCESS LINES, BYTE-EXACT against bin/checkpoint.mjs:1110/1117.
+    // Both destructive numbers: `wrote` merges creates with replacements and
+    // only one of those cost the user anything. The parenthetical prints
+    // ALWAYS (the JS template interpolates unconditionally), 0/0 included.
+    let post = &executed.announcement;
+    let summary_line = format!(
+        "deleted {} file(s), wrote {} ({} of them OVERWRITING {} bytes of changed content), verified {} already correct, announced {} delete(s)",
+        executed.deleted.len(),
+        executed.written.len(),
+        post.overwrite_count(),
+        post.overwrite_bytes(),
+        executed.verified.len(),
+        post.count(),
+    );
+    let rescue_line = format!(
+        "rescued the pre-restore tree as checkpoint {} BEFORE deleting anything",
+        executed.rescue_ref.clone().unwrap_or_default()
+    );
+    let lines = vec![rescue_line, summary_line];
+    emit(
+        parsed,
+        &consequence_payload(
+            &executed.announcement,
+            &assessment,
+            Some(&executed),
+            &target_root,
+            false,
+        )?,
+        &lines,
+        stdout,
+    )?;
+    Ok(0)
+}
+
+/// The machine payload (--json): announcement + assessment always; the
+/// executed numbers when this was a real run — never a fabricated one.
+fn consequence_payload(
+    announcement: &checkpoint_restore::announce::Announcement,
+    assessment: &checkpoint_restore::announce::Assessment,
+    executed: Option<&checkpoint_restore::execute::ExecuteOutcome>,
+    target_root: &Path,
+    dry_run: bool,
+) -> Result<JsonValue, CheckpointError> {
+    let mut o = JsonObject::from([
+        ("root", JsonValue::from(target_root.display().to_string())),
+        ("dry_run", JsonValue::Bool(dry_run)),
+        ("announcement", announcement_json(announcement)?),
+        ("assessment", assessment_json(assessment)?),
+    ]);
+    if let Some(executed) = executed {
+        o.set(
+            "deleted",
+            JsonValue::Array(
+                executed
+                    .deleted
+                    .iter()
+                    .map(|p| JsonValue::from(p.as_str()))
+                    .collect(),
+            ),
+        );
+        o.set(
+            "written",
+            JsonValue::Array(
+                executed
+                    .written
+                    .iter()
+                    .map(|p| JsonValue::from(p.as_str()))
+                    .collect(),
+            ),
+        );
+        o.set(
+            "verified",
+            JsonValue::Array(
+                executed
+                    .verified
+                    .iter()
+                    .map(|p| JsonValue::from(p.as_str()))
+                    .collect(),
+            ),
+        );
+        o.set(
+            "rescue_ref",
+            match &executed.rescue_ref {
+                Some(r) => JsonValue::from(r.as_str()),
+                None => JsonValue::Null,
+            },
+        );
+        o.set(
+            "rescue_head",
+            match &executed.rescue_head {
+                Some(h) => JsonValue::from(h.as_str()),
+                None => JsonValue::Null,
+            },
+        );
+        o.set(
+            "summary",
+            JsonValue::Object(JsonObject::from([
+                ("deleted", JsonValue::Int(executed.deleted.len() as i64)),
+                ("written", JsonValue::Int(executed.written.len() as i64)),
+                (
+                    "announced_overwrites",
+                    JsonValue::Int(announcement.overwrite_count() as i64),
+                ),
+                (
+                    "announced_overwrite_bytes",
+                    JsonValue::Int(announcement.overwrite_bytes() as i64),
+                ),
+                ("verified", JsonValue::Int(executed.verified.len() as i64)),
+                ("announced", JsonValue::Int(announcement.count() as i64)),
+            ])),
+        );
+    }
+    Ok(JsonValue::Object(o))
+}
