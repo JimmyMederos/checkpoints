@@ -499,12 +499,15 @@ fn case_insensitive_collision_on_real_fs() {
     assert_eq!(outcome.written.len(), 1);
 }
 
-/// LOCKED-FILE REPLACEMENT SEMANTICS: the target is held OPEN without
-/// FILE_SHARE_DELETE while the restore runs. Win32 then either blocks the
-/// final rename (a typed io-family refusal naming nothing corrupted) or
-/// permits an atomic swap. EITHER WAY the invariant pinned here holds: the
-/// on-disk file is ALWAYS all-old or all-new bytes, never partial, and a
-/// blocked run leaves the original bytes intact behind the open handle.
+/// LOCKED-FILE REPLACEMENT SEMANTICS (bindable either way): the target is
+/// held OPEN without FILE_SHARE_DELETE while the restore runs. Win32 then
+/// either blocks the final rename — a typed refusal whose normalized
+/// os_code spelling is pinned EXACTLY (`restore/write-failed` carrying
+/// EPIPE/EACCES, the deterministic normalizations of raw Win32 32/5) — or
+/// permits an atomic swap onto a fresh inode. EITHER WAY, in BOTH branches
+/// this test binds: no partial byte state anywhere on disk (the file reads
+/// ENTIRELY old or ENTIRELY new, never mixed), and NO staged litter
+/// (`write-*.tmp`) survives in the destination directory.
 #[test]
 fn locked_file_replacement_semantics() {
     let original = b"ORIGINAL-BYTES";
@@ -553,7 +556,7 @@ fn locked_file_replacement_semantics() {
         DEFAULT_DELETE_THRESHOLDS,
     );
 
-    match result {
+    match &result {
         Ok(outcome) => {
             // Atomic swap path: disk reads NEW bytes while the retained
             // handle still reads the OLD inode's bytes.
@@ -566,18 +569,54 @@ fn locked_file_replacement_semantics() {
             assert_eq!(outcome.written, vec!["target.txt".to_string()]);
         }
         Err(e) => {
-            // Blocked path: a TYPED failure, the original bytes intact, and
-            // nothing half-written left behind.
+            // BLOCKED PATH, TYPED ALL THE WAY DOWN: publish failures leave
+            // the write pass under `restore/write-failed`
+            // (execute/write_pass.rs converts every non-blob-read engine
+            // failure to that family; the blob legs propagate cas/*). The
+            // SPECIFIC spelling inside is not arbitrary: it is the raw OS
+            // code of the sharing-conflict rename run through
+            // checkpoint-format's os_code table (the ONE normalization).
+            // The NT-level conflict behind FileRenameInfo/ReplaceIfExists
+            // against a handle opened WITHOUT FILE_SHARE_DELETE surfaces
+            // only two raw Win32 codes, each mapped deterministically:
+            //   32 (ERROR_SHARING_VIOLATION) -> "EPIPE"
+            //    5 (ERROR_ACCESS_DENIED)     -> "EACCES"
+            // so exactly those two spellings are accepted, nothing else.
+            assert_eq!(
+                e.code, "restore/write-failed",
+                "blocked replacement must fail through the typed write-pass family, got {:?} ({:?})",
+                e.code, e.message
+            );
             assert!(
-                !e.code.is_empty() && e.code != "restore/intent-inspect-failed",
-                "blocked replacement must fail typed, got {:?}",
+                e.message.starts_with("EPIPE") || e.message.starts_with("EACCES"),
+                "sharing violation must normalize to the documented os_code \
+                 spelling (EPIPE for raw 32 / EACCES for raw 5), got {:?}",
+                e.message
+            );
+            assert!(
+                e.message.contains("rename failed"),
+                "the refusal must name the staging-rename leg, got {:?}",
                 e.message
             );
             assert_eq!(
                 std::fs::read(t.0.join("target.txt")).unwrap(),
                 original,
-                "a blocked replacement must leave the original bytes intact"
+                "a blocked replacement must leave the original bytes ENTIRELY intact"
             );
         }
     }
+
+    // NEITHER BRANCH MAY LEAVE STAGED LITTER: enumerate the destination
+    // directory and reject any leftover staging name (`write-...-.tmp` —
+    // durable_write_inner sweeps the staging file when its own result was
+    // an error, and a successful publish consumes it by renaming).
+    let tmp_litter: Vec<String> = std::fs::read_dir(&t.0)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("write-") && name.ends_with(".tmp"))
+        .collect();
+    assert!(
+        tmp_litter.is_empty(),
+        "staged litter left in the destination: {tmp_litter:?}"
+    );
 }
