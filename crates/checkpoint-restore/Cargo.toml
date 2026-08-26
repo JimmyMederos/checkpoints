@@ -21,6 +21,12 @@ checkpoint-format = { path = "../checkpoint-format" }
 # cycle-free direction restore→reconcile mirrors planning→execution.
 checkpoint-reconcile = { path = "../checkpoint-reconcile" }
 
+[dev-dependencies]
+# The same-core proof drives the REAL prove verb beside the destructive
+# executor in one process (dev-only edge; the runtime graph stays
+# integrity-free).
+checkpoint-integrity = { path = "../checkpoint-integrity" }
+
 [[test]]
 name = "crash_seams_restore"
 harness = false
