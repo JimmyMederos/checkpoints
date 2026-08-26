@@ -76,29 +76,17 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use checkpoint_format::{error, sha256_hex, CheckpointError, ContentHash, JsonObject, JsonValue};
+use checkpoint_format::{error, CheckpointError, JsonObject, JsonValue};
 use checkpoint_fs::backend::DirHandle;
-use checkpoint_fs::{HandleIdentity, PublishOptions, RootedDir, SymlinkOutcome, MODE_MASK};
+use checkpoint_fs::{HandleIdentity, RootedDir, SymlinkOutcome};
 
+use crate::engine::{
+    apply_effect, CoreOptions, CoreTarget, EngineFailure, EngineOutcome as AppliedOutcome,
+    MaterializeEffect, MODE_OBSERVABLE,
+};
 use crate::plan::{Effect, ReconcilePlan};
 
-/// Default per-blob read cap, equal to `checkpoint_cas::MAX_READ_BYTES`
-/// (256 MiB — `rust-campaign/archaeology/laws.md` bounds #1).
-const DEFAULT_MAX_BLOB_BYTES: u64 = 256 * 1024 * 1024;
-
-/// Read access to the blob store the plan's hashes address.
-///
-/// Implemented for `&checkpoint_cas::BlobReader`; tests implement it over
-/// in-memory maps.
-pub trait BlobSource {
-    fn read_blob(&self, hash: &ContentHash) -> Result<Vec<u8>, CheckpointError>;
-}
-
-impl BlobSource for &checkpoint_cas::BlobReader {
-    fn read_blob(&self, hash: &ContentHash) -> Result<Vec<u8>, CheckpointError> {
-        checkpoint_cas::BlobReader::read_bytes(self, hash)
-    }
-}
+pub use crate::engine::{BlobSource, DEFAULT_MAX_BLOB_BYTES};
 
 /// Knobs on scratch materialization. `scratch_materialize` uses
 /// `MaterializeOptions::default()`; the `_with_options` variant exists so
@@ -111,7 +99,8 @@ pub struct MaterializeOptions {
     /// entirely — the JS executor's `if (Number.isInteger(entry.mode) &&
     /// MODE_OBSERVABLE)` gate (`files-restore.mjs:1145`) — and
     /// `Written::mode_applied` stays `None`, so the report says what
-    /// actually happened. Defaults to `!cfg!(windows)`.
+    /// actually happened. Defaults to the engine's consolidated
+    /// [`MODE_OBSERVABLE`] (`!cfg!(windows)`).
     pub mode_observable: bool,
 }
 
@@ -119,7 +108,7 @@ impl Default for MaterializeOptions {
     fn default() -> Self {
         Self {
             max_blob_bytes: DEFAULT_MAX_BLOB_BYTES,
-            mode_observable: !cfg!(windows),
+            mode_observable: MODE_OBSERVABLE,
         }
     }
 }
@@ -368,6 +357,20 @@ pub fn scratch_materialize_with_options<D: DirHandle>(
         Some(_) => {}
     }
 
+    // THE ONE EFFECT ENGINE: every constructive effect below applies through
+    // `crate::engine::apply_effect` — the same implementation the live
+    // restore's write pass runs (Gate 4 conductor instruction; the mechanical
+    // same-symbol proof lives in checkpoint-restore's shared_core_proof
+    // suite). Scratch-only policy stays HERE: acquisition re-validation and
+    // witnessed emptiness above, scratch delete prohibition below, three-pass
+    // ordering and stop-on-first-failure semantics around the loop.
+    let core_options = CoreOptions {
+        max_blob_bytes: options.max_blob_bytes,
+        mode_observable: options.mode_observable,
+    };
+    let scratch_prefix = authority.name.clone();
+    let core_target = CoreTarget::scoped(&authority.parent, &scratch_prefix);
+
     let mut outcomes: Vec<Option<EntryOutcome>> = (0..plan.effects.len()).map(|_| None).collect();
     let mut stopped = false;
 
@@ -397,7 +400,7 @@ pub fn scratch_materialize_with_options<D: DirHandle>(
         let effect = &plan.effects[index];
         let outcome = match effect {
             Effect::Delete { path, .. } => {
-                match authority.parent.metadata(&join(&authority.name, path))? {
+                match authority.parent.metadata(&join(&scratch_prefix, path))? {
                     None => EntryOutcome::AlreadyAbsent { path: path.clone() },
                     Some(_) => {
                         stopped = true;
@@ -413,52 +416,31 @@ pub fn scratch_materialize_with_options<D: DirHandle>(
                     }
                 }
             }
-            Effect::Chmod { path, mode } => {
-                // No-follow end to end; the fs layer masks with MODE_MASK
-                // (files-restore.mjs:1130 chmod(resolved, entry.mode &
-                // MODE_MASK)). Ok(None) = absent (C8) — skipped, not failed.
-                match authority.parent.chmod(&join(&authority.name, path), *mode) {
-                    Ok(Some(())) => EntryOutcome::Chmodded {
+            Effect::Chmod { path, mode } => into_entry_outcome(
+                path.clone(),
+                apply_effect(
+                    &core_target,
+                    &blob_source,
+                    &core_options,
+                    &MaterializeEffect::SetMode {
                         path: path.clone(),
-                        mode: mode & MODE_MASK,
+                        mode: *mode,
                     },
-                    Ok(None) => EntryOutcome::ChmodSkipped {
-                        path: path.clone(),
-                        reason: "absent at materialize time",
-                    },
-                    Err(error) => {
-                        stopped = true;
-                        EntryOutcome::Failed {
-                            path: path.clone(),
-                            error,
-                        }
-                    }
-                }
-            }
+                ),
+            ),
             Effect::CreateLink { path, target } | Effect::RewriteLink { path, target, .. } => {
-                // rm force + symlink(target, resolved), one typed call
-                // (files-restore.mjs:1102-1104): the fs layer unlinks an
-                // existing file/link/special AS THE THING IT IS
-                // (:1041-1043), refuses a directory typed, stores the target
-                // verbatim, and never creates parents. A failure stops the
-                // run, as restore/link-unwritable stops the JS restore.
-                match authority
-                    .parent
-                    .create_symlink(&join(&authority.name, path), target)
-                {
-                    Ok(outcome) => EntryOutcome::Linked {
-                        path: path.clone(),
-                        target: target.clone(),
-                        outcome,
-                    },
-                    Err(error) => {
-                        stopped = true;
-                        EntryOutcome::Failed {
+                into_entry_outcome(
+                    path.clone(),
+                    apply_effect(
+                        &core_target,
+                        &blob_source,
+                        &core_options,
+                        &MaterializeEffect::PublishLink {
                             path: path.clone(),
-                            error,
-                        }
-                    }
-                }
+                            target: target.clone(),
+                        },
+                    ),
+                )
             }
             Effect::CreateFile {
                 path,
@@ -472,23 +454,24 @@ pub fn scratch_materialize_with_options<D: DirHandle>(
                 size,
                 mode,
                 ..
-            } => match write_file(
-                &authority.parent,
-                &authority.name,
-                path,
-                hash.as_deref(),
-                *size,
-                *mode,
-                &blob_source,
-                options,
-            ) {
-                Ok(outcome) => outcome,
-                Err((path, error)) => {
-                    stopped = true;
-                    EntryOutcome::Failed { path, error }
-                }
-            },
+            } => into_entry_outcome(
+                path.clone(),
+                apply_effect(
+                    &core_target,
+                    &blob_source,
+                    &core_options,
+                    &MaterializeEffect::PublishFile {
+                        path: path.clone(),
+                        hash: hash.clone(),
+                        claimed_size: *size,
+                        claimed_mode: *mode,
+                    },
+                ),
+            ),
         };
+        if matches!(outcome, EntryOutcome::Failed { .. }) {
+            stopped = true;
+        }
         outcomes[index] = Some(outcome);
     }
 
@@ -514,90 +497,42 @@ fn join(scratch: &str, rel: &str) -> String {
     format!("{scratch}/{rel}")
 }
 
-#[allow(clippy::too_many_arguments)]
-fn write_file<D: DirHandle>(
-    root: &RootedDir<D>,
-    scratch: &str,
-    path: &str,
-    hash: Option<&str>,
-    size: Option<u64>,
-    mode: Option<u32>,
-    blob_source: &impl BlobSource,
-    options: MaterializeOptions,
-) -> Result<EntryOutcome, (String, CheckpointError)> {
-    let fail = |error: CheckpointError| (path.to_string(), error);
-
-    // A file effect without a well-formed hash can never be written; the JS
-    // executor discovers the same when `cas.read` is handed `undefined`
-    // (files-restore.mjs write pass). Keep the cas/bad-hash spelling.
-    let Some(hash) = hash else {
-        return Err(fail(error::refusal(
-            "cas/bad-hash",
-            "not a sha256 hex address: undefined",
-            JsonObject::from([("path", JsonValue::Str(path.to_string()))]),
-        )));
-    };
-    let hash = ContentHash::new(hash).map_err(|mut e| {
-        e.detail.set("path", JsonValue::Str(path.to_string()));
-        (path.to_string(), e)
-    })?;
-
-    let bytes = blob_source.read_blob(&hash).map_err(fail)?;
-    if bytes.len() as u64 > options.max_blob_bytes {
-        return Err(fail(error::refusal(
-            "reconcile/blob-too-large",
-            "blob exceeds the materialization read cap",
-            JsonObject::from([
-                ("hash", JsonValue::Str(hash.as_str().to_string())),
-                ("size", JsonValue::Int(bytes.len() as i64)),
-                ("limit", JsonValue::Int(options.max_blob_bytes as i64)),
-            ]),
-        )));
+/// Map one engine outcome/failure onto the scratch report's own vocabulary.
+/// Every field and refusal travels verbatim — the engine publishes; this
+/// driver reports (Written carries `expected_*` from the plan's claims, and
+/// a Failed keeps the engine's typed error untouched).
+fn into_entry_outcome(
+    path: String,
+    applied: Result<AppliedOutcome, EngineFailure>,
+) -> EntryOutcome {
+    match applied {
+        Ok(AppliedOutcome::PublishedFile {
+            bytes,
+            sha256,
+            expected_size,
+            expected_mode,
+            mode_applied,
+        }) => EntryOutcome::Written {
+            path,
+            bytes,
+            sha256,
+            expected_size,
+            expected_mode,
+            mode_applied,
+        },
+        Ok(AppliedOutcome::LinkApplied { target, outcome }) => EntryOutcome::Linked {
+            path,
+            target,
+            outcome,
+        },
+        Ok(AppliedOutcome::ModeApplied { masked_mode }) => EntryOutcome::Chmodded {
+            path,
+            mode: masked_mode,
+        },
+        Ok(AppliedOutcome::ModeAbsent { reason }) => EntryOutcome::ChmodSkipped { path, reason },
+        Err(failure) => EntryOutcome::Failed {
+            path: failure.path,
+            error: failure.error,
+        },
     }
-    // Never-serve-corrupt, applied at the scratch boundary: re-hash the bytes
-    // and refuse before a single byte is staged.
-    let actual = sha256_hex(&bytes);
-    if actual != hash.as_str() {
-        return Err(fail(error::integrity_error(
-            "cas/corrupt-object",
-            "object bytes do not hash to their content address",
-            JsonObject::from([
-                ("hash", JsonValue::Str(hash.as_str().to_string())),
-                ("actual", JsonValue::Str(actual)),
-                ("quarantined", JsonValue::Null),
-            ]),
-        )));
-    }
-
-    let rel = join(scratch, path);
-    // A FRESH FILE IS BORN WITH THE UMASK'S MODE, NOT THE CHECKPOINT'S
-    // (files-restore.mjs:1142-1146): when the manifest claims a mode and
-    // this platform observes modes, the write is not finished until the
-    // file carries the claim. The mode is fchmod'd onto the STAGING fd
-    // before the publish rename (`durable_write_with_mode`) — there is NO
-    // post-rename chmod window for a hardlink swap onto the published name
-    // to swing onto a store blob's inode (Gate 1 seventh-audit seam 1; the
-    // same fix recover took at d27867e6). Skipped entirely where modes are
-    // unobservable, exactly as the JS `MODE_OBSERVABLE` gate.
-    let mode_applied = match (mode, options.mode_observable) {
-        (Some(mode), true) => {
-            root.durable_write_with_mode(&rel, &bytes, mode, PublishOptions::ATOMIC_ONLY)
-                .map_err(fail)?;
-            Some(mode & MODE_MASK)
-        }
-        _ => {
-            root.durable_write(&rel, &bytes, PublishOptions::ATOMIC_ONLY)
-                .map_err(fail)?;
-            None
-        }
-    };
-
-    Ok(EntryOutcome::Written {
-        path: path.to_string(),
-        bytes: bytes.len() as u64,
-        sha256: hash.as_str().to_string(),
-        expected_size: size,
-        expected_mode: mode,
-        mode_applied,
-    })
 }

@@ -47,6 +47,7 @@
 //!   restore-intent records (Gate 4 live restore), no rescue (Gate 4).
 #![forbid(unsafe_code)]
 
+pub mod engine;
 mod glob;
 pub mod manifest;
 pub mod materialize;
@@ -55,13 +56,17 @@ pub mod policy;
 mod text;
 
 pub use checkpoint_fs::SymlinkOutcome;
+pub use engine::{
+    apply_effect, engine_effect_applications, BlobSource, CoreOptions, CoreTarget, EngineFailure,
+    EngineOutcome, MaterializeEffect, Origin as EffectOrigin, MODE_OBSERVABLE,
+};
 pub use manifest::{
     ManifestEntry, ObservedEntry, SpecialEntry, SpecialKind, TreeManifest, TreeObservation,
     MODE_MASK,
 };
 pub use materialize::{
-    scratch_materialize, scratch_materialize_with_options, BlobSource, EntryOutcome,
-    MaterializeOptions, MaterializeReport, ScratchMaterializeAuthority,
+    scratch_materialize, scratch_materialize_with_options, EntryOutcome, MaterializeOptions,
+    MaterializeReport, ScratchMaterializeAuthority,
 };
 pub use plan::{
     plan_reconcile, Boundary, Conflict, Effect, ObservedKind, PlanSummary, ReconcilePlan,
