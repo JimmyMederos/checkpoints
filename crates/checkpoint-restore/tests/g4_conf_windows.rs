@@ -17,9 +17,10 @@
 //!
 //! What each leg pins (mirroring the Linux lanes in g4_conf.rs):
 //! - junction_parent_swap_refuses: the delete side's swapped-ancestor law
-//!   (R-G4-1). A directory reparse point (junction / dir symlink) where
-//!   the plan saw a real directory must refuse typed (`fs/type-mismatch`)
-//!   instead of being followed outside the root; an outside sentinel stays
+//!   (R-G4-1). A TRUE junction (`cmd /c mklink /J` — a real mount-point
+//!   reparse point, no privilege required) planted where the plan saw a
+//!   real directory must refuse typed (`fs/type-mismatch`) instead of
+//!   being followed outside the root; an outside sentinel stays
 //!   byte-intact.
 //! - case_insensitive_collision_on_real_fs: on a real NTFS volume two
 //!   manifest names differing only in case fold onto ONE file; the staged
@@ -89,23 +90,57 @@ fn put_blob(store: &Path, bytes: &[u8]) -> String {
     hash
 }
 
-/// Plant a directory reparse point (the junction-shaped fixture), or
-/// report the win32 privilege limit LOUDLY (GATE1 windows_leg precedent):
-/// raw OS error 1314 is ERROR_PRIVILEGE_NOT_HELD — no developer mode /
-/// SeCreateSymbolicLinkPrivilege on this machine; any other failure is a
-/// broken fixture, not a skip.
-fn plant_dir_link(target: &Path, link: &Path) -> bool {
-    match std::os::windows::fs::symlink_dir(target, link) {
-        Ok(()) => true,
-        Err(e) if e.raw_os_error() == Some(1314) => {
-            eprintln!(
-                "SKIP-LOUD: ERROR_PRIVILEGE_NOT_HELD - directory-link fixtures unavailable on \
-                 this machine; the swap leg needs a Windows host with developer mode"
-            );
-            false
-        }
-        Err(e) => panic!("fixture dir link failed for {link:?}: {e:?}"),
+/// Plant a TRUE junction (a real mount-point reparse point) through
+/// `cmd /c mklink /J` — zero-dependency, and junction creation needs NO
+/// privilege on any supported Windows (no developer mode, no
+/// SeCreateSymbolicLinkPrivilege). There is therefore NO legitimate skip:
+/// every failure here is a broken fixture or a broken host, and the test
+/// FAILS loudly naming the OS error. The printed-skip-return pattern
+/// (unmeasured evidence counted green) is forbidden by the Finding-4
+/// correction.
+///
+/// After creation the link is verified AS A REPARSE POINT: its
+/// `symlink_metadata` must report a symlink/reparse-point file type, it
+/// must report SOMETHING through `std::fs::read_link`, and its canonical
+/// form must resolve to the intended outside target directory.
+fn plant_junction(target: &Path, link: &Path) {
+    let target_abs = std::fs::canonicalize(target)
+        .unwrap_or_else(|e| panic!("junction target {target:?} did not exist: {e}"));
+    let out = std::process::Command::new("cmd")
+        .arg("/c")
+        .arg("mklink")
+        .arg("/J")
+        .arg(link)
+        .arg(&target_abs)
+        .output()
+        .unwrap_or_else(|e| panic!("failed to spawn cmd /c mklink /J for {link:?}: {e}"));
+    if !out.status.success() {
+        panic!(
+            "mklink /J {:?} -> {:?} failed (ERROR/os): status {:?}, stdout {:?}, stderr {:?}",
+            link,
+            target_abs,
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
+
+    // VERIFY THE LINK IS REAL: a mount-point reparse point that reports
+    // its target through the std doors and actually resolves there.
+    let meta = std::fs::symlink_metadata(link)
+        .unwrap_or_else(|e| panic!("no file at junction name {link:?} after mklink /J: {e}"));
+    assert!(
+        meta.file_type().is_symlink(),
+        "mklink /J produced a NON-reparse-point entry at {link:?}"
+    );
+    std::fs::read_link(link)
+        .unwrap_or_else(|e| panic!("junction {link:?} does not report its target: {e}"));
+    let resolved = std::fs::canonicalize(link)
+        .unwrap_or_else(|e| panic!("junction {link:?} did not canonicalize: {e}"));
+    assert_eq!(
+        resolved, target_abs,
+        "junction {link:?} does not land on its target {target_abs:?}"
+    );
 }
 
 /// JUNCTION PARENT SWAP REFUSES (delete side, R-G4-1): the plan deletes
@@ -133,11 +168,10 @@ fn junction_parent_swap_refuses() {
         inert_by_boundary: vec![],
     };
 
-    // THE SWAP, between planning and effect.
+    // THE SWAP, between planning and effect: a TRUE junction (mount-point
+    // reparse point) aimed OUTSIDE the root.
     std::fs::remove_dir_all(t.0.join("sub")).unwrap();
-    if !plant_dir_link(&outside.0, &t.0.join("sub")) {
-        return; // skip-loud already printed
-    }
+    plant_junction(&outside.0, &t.0.join("sub"));
 
     let auth = authority(&t.0);
     let control = t.0.join("control");
