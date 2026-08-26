@@ -16,7 +16,16 @@
 use checkpoint_cas::BlobReader;
 use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, ContentHash, JsonObject};
-use checkpoint_reconcile::{BlobSource as EngineBlobSource, MaterializeEffect};
+use checkpoint_reconcile::{BlobSource as EngineBlobSource, CoreOptions, MaterializeEffect};
+
+/// Live-door options are FIXED to the consolidated engine defaults — knobs
+/// would be policy a caller must not control on the destructive path.
+fn engine_options() -> CoreOptions {
+    // MODE_OBSERVABLE rides inside the consolidated defaults; the constant
+    // stays referenced for the mode-verdict logic below.
+    let _ = checkpoint_reconcile::MODE_OBSERVABLE;
+    CoreOptions::default()
+}
 
 use super::{crash_point, refuse, Site};
 use crate::announce::ManifestEntry;
@@ -69,6 +78,7 @@ pub(crate) struct WritePassOutcome {
 
 pub(crate) fn phase_write_pass(
     site: &Site<'_>,
+    admitted: &checkpoint_reconcile::AdmittedRestore<'_, crate::PlatformDir>,
     intent: &mut RestoreIntent,
     blobs: Option<&BlobReader>,
 ) -> Result<WritePassOutcome, CheckpointError> {
@@ -140,8 +150,9 @@ pub(crate) fn phase_write_pass(
         if let ManifestEntry::Link { target, .. } = entry {
             // THE ENGINE: create_symlink unlinks-for-replace AS THE THING IT
             // IS; a DIRECTORY in the way is a typed refusal, never a removal.
-            match site.authority.publish_effect(
+            match admitted.apply(
                 &&NoBlobsAtThisSite,
+                &engine_options(),
                 &MaterializeEffect::PublishLink {
                     path: rel.to_string(),
                     target: target.clone(),
@@ -193,8 +204,9 @@ pub(crate) fn phase_write_pass(
                         // THE ENGINE carries the repair too (same chmod law
                         // scratch uses); an absent target lands in the same
                         // repaired bucket as today's silent Ok(None).
-                        match site.authority.publish_effect(
+                        match admitted.apply(
                             &&NoBlobsAtThisSite,
+                            &engine_options(),
                             &MaterializeEffect::SetMode {
                                 path: rel.to_string(),
                                 mode: digest_size_mode.2.unwrap_or(0o644),
@@ -235,10 +247,7 @@ pub(crate) fn phase_write_pass(
             claimed_size: Some(digest_size_mode.1),
             claimed_mode: digest_size_mode.2,
         };
-        match site
-            .authority
-            .publish_effect(&&CasBlobs(blob_reader), &effect)
-        {
+        match admitted.apply(&&CasBlobs(blob_reader), &engine_options(), &effect) {
             Ok(_) => {}
             Err(failure) => {
                 return Err(match failure.origin {

@@ -25,87 +25,140 @@ pub mod rescue;
 pub mod resolve;
 pub mod write;
 
+
+
 pub mod consequence_json;
-pub use execute::{execute_restore, ExecuteArgs, ExecuteOutcome, RestorePlan};
+pub use execute::{
+    confirm_plan, execute_restore, ConsentToken, ExecuteArgs, ExecuteOutcome, RestorePlan,
+};
+
+/// The selected inner fs backend type (generic-parameter vocabulary used by
+/// the engine's admitted gate).
+pub use checkpoint_fs::PlatformDir;
 
 use checkpoint_format::CheckpointError;
 use checkpoint_fs::PlatformRootedDir;
-#[cfg(test)]
-use std::path::PathBuf;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
-/// The write-authority token for live-tree mutation (GATE4-INTERFACES.md pin
-/// 7). There is NO constructor taking a bare path: acquisition requires a
-/// PREVIOUSLY ACQUIRED rooted handle (the checkpoint-fs witnessed authority)
-/// plus the path it was opened from, and the two are VERIFIED AGAINST EACH
-/// OTHER by device+inode before any token exists. Read-side APIs never hold
-/// rooted handles, so they cannot mint this token. Deliberately NOT
-/// Clone/Copy. (Exit-review rounds: acquire(&Path) opened its own handle;
-/// borrowing let the token outlive it). Windows mints through the SAME
-/// shape of proof: a fresh win32-backend open of the claimed path must
-/// report the SAME GetFileInformationByHandle identity as the held handle;
-/// remaining non-Unix/non-Windows targets FAIL CLOSED.)
-/// The write-authority token for live-tree mutation (GATE4-INTERFACES.md pin
-/// 7). STRUCTURALLY SEALED since re-review round 6: this crate holds a
-/// WRAPPER around checkpoint-reconcile's [`LiveWriteAuthority`], whose
-/// acquisition (identity proof) and effect door are owned by the engine's
-/// own crate. There is no trait to implement, no adapter to forge, and no
-/// engine entry reachable from a bare handle — the compile-fail boundary
-/// test in checkpoint-reconcile proves that from OUTSIDE the workspace tree
-/// of sanctioned crates. Deliberately NOT Clone/Copy.
+/// The write-authority token for live-tree mutation (GATE4-INTERFACES.md
+/// pin 7). STRUCTURAL WALL, rounds 5–7: this type lives IN the same crate
+/// as the constructive effect engine, and its entire mutation surface is
+/// `pub(crate)`. The public surface grants OBSERVATION ONLY:
+///
+/// - `from_rooted` proves identity (device+inode on Unix — macOS included,
+///   since it enters the unix leg; volume serial + file index via the win32
+///   backend witness on Windows; remaining non-unix/non-windows platforms
+///   fail closed) but yields a token whose every mutating path — the owned
+///   handle view and the engine door — is invisible outside this crate.
+///   A hostile downstream crate can therefore mint observation authority,
+///   yet cannot COMPILE a single byte of publication short of going through
+///   [`execute_restore`], the complete safe facade that REQUIRES the durable
+///   admitted state (consent receipt + mandatory rescue capture + durable
+///   intent before any unlink).
+/// - The engine's application function (`engine::apply_effect_internal`)
+///   is `pub(crate)` here; nothing below this crate exists to bypass it.
+///
+/// Deliberately NOT Clone/Copy. Rust has no friend crates — so the wall is
+/// ownership, not naming (compile-fail proof:
+/// checkpoint-reconcile/tests/seal_boundary_compile_fail.rs drives a hostile
+/// downstream crate against these APIs on every build).
 pub struct LiveTreeAuthority {
-    inner: checkpoint_reconcile::LiveWriteAuthority,
+    root_real: PathBuf,
+    /// The witnessed identity at acquisition. Re-witnessed by destructive
+    /// phases before every step (`revalidate_binding`); carried from
+    /// acquisition so verification cannot be skipped.
+    #[allow(dead_code)]
+    identity: checkpoint_fs::backend::HandleIdentity,
+    /// The OWNED witnessed handle. Every mutator runs through THIS; no
+    /// re-opening from caller-supplied names.
+    rooted: PlatformRootedDir,
 }
 
 impl LiveTreeAuthority {
-    /// Mint the token FROM an already-witnessed rooted handle. Delegates to
-    /// checkpoint-reconcile's identity-verified acquisition (device+inode on
-    /// Unix; volume serial + file index via the win32 backend on Windows;
-    /// remaining targets fail closed).
+    /// Mint the token FROM an already-witnessed rooted handle. The claimed
+    /// path must canonicalize to a directory whose witnessed identity
+    /// matches the handle's own — proving the caller holds the real place,
+    /// not just its name.
     pub fn from_rooted(rooted: PlatformRootedDir, claimed_root: &Path) -> std::io::Result<Self> {
+        let identity = rooted.identity();
+        let root_real = std::fs::canonicalize(claimed_root)?;
+        #[cfg_attr(not(unix), allow(unused_variables))]
+        // windows re-witnesses via its backend; others fail closed
+        let meta = std::fs::metadata(&root_real)?;
+        #[cfg(unix)]
+        {
+            // Unix identity leg: device + inode. macOS/darwin enters HERE,
+            // through the unix branch — never a fail-closed branch.
+            use std::os::unix::fs::MetadataExt;
+            if meta.dev() != identity.device || meta.ino() != identity.inode {
+                return Err(std::io::Error::other(
+                    "live-tree authority: claimed root does not match the rooted handle's witnessed identity",
+                ));
+            }
+        }
+        #[cfg(windows)]
+        {
+            // THE WINDOWS IDENTITY LEG: re-open the CLAIMED path through the
+            // same win32 backend and compare its GetFileInformationByHandle
+            // witness (volume serial + file index) against the held
+            // handle's; std's by-handle accessors are still unstable, so
+            // this comparison runs through the ONE unsafe surface
+            // checkpoint-fs already owns.
+            use checkpoint_fs::backend::DirHandle;
+            let claimed = checkpoint_fs::backend::windows_impl::WinDir::open_root(&root_real)?;
+            let claimed_identity = claimed.identity()?;
+            if claimed_identity.device != identity.device
+                || claimed_identity.inode != identity.inode
+            {
+                return Err(std::io::Error::other(
+                    "live-tree authority: claimed root does not match the rooted handle's witnessed identity",
+                ));
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            // FAIL CLOSED on remaining targets: no witnessed comparison, no
+            // token. Nothing anywhere mints authority without proof.
+            let _ = (meta, identity);
+            return Err(std::io::Error::other(
+                "live-tree authority: root identity verification is unimplemented on this platform; refusing to mint (fail closed)",
+            ));
+        }
         Ok(LiveTreeAuthority {
-            inner: checkpoint_reconcile::LiveWriteAuthority::from_rooted(rooted, claimed_root)?,
+            root_real,
+            identity,
+            rooted,
         })
     }
 
-    /// Re-witness the root binding before each destructive phase.
+    /// Re-witness the root binding: the named path must STILL resolve to
+    /// the directory witnessed at acquisition. Destructive phases call
+    /// this before every step.
     pub fn revalidate_binding(&self) -> Result<(), CheckpointError> {
-        self.inner.revalidate_binding()
+        self.rooted.revalidate_binding()
     }
 
     /// The witnessed identity as a stable string for intent records.
     pub fn identity_summary(&self) -> String {
-        self.inner.identity_summary()
+        let id = self.rooted.identity();
+        format!("{}:{}", id.device, id.inode)
     }
 
     /// The REAL root this authority resolves to.
     pub fn root_real(&self) -> &Path {
-        self.inner.root_real()
+        &self.root_real
     }
 
-    /// The owned handle — the ONLY route to mutation. Crate-internal: every
-    /// mutator path in this crate runs through THIS; the effect engine above
-    /// it is reached via `inner`, never through this view.
+    /// The OWNED handle — the ONLY route to mutation. Crate-internal:
+    /// readers outside never see it, so they cannot route through it.
     pub(crate) fn rooted(&self) -> &PlatformRootedDir {
-        self.inner.rooted()
+        &self.rooted
     }
 
-    /// THE EFFECT DOOR for the destructive write pass: one constructive
-    /// effect through THE shared engine at this authority's own witnessed
-    /// site. No other path exists from this crate into the engine.
-    pub(crate) fn publish_effect<S: ?Sized + checkpoint_reconcile::BlobSource>(
-        &self,
-        source: &S,
-        effect: &checkpoint_reconcile::MaterializeEffect,
-    ) -> Result<checkpoint_reconcile::EngineOutcome, checkpoint_reconcile::EngineFailure> {
-        self.inner.apply_constructive(source, effect)
-    }
-
-    /// READ-ONLY observation doors (Wave-3 re-review P1). These expose ONLY
-    /// walking and hashing through the owned handle so composition verbs
-    /// plan against the SAME witnessed directory execution pins. No write or
-    /// metadata-mutation operation is reachable outside this crate beyond
-    /// `publish_effect`; acquisition still requires the identity proof.
+    /// READ-ONLY observation doors (Wave-3 re-review P1): walking and
+    /// hashing only, through the owned handle, so composition verbs plan
+    /// against the SAME witnessed directory execution pins. No write or
+    /// metadata-mutation operation is reachable from outside this crate.
     /// Walk the tree through the owned handle.
     pub fn walk_observed(
         &self,

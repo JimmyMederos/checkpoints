@@ -304,12 +304,37 @@ pub(crate) fn now_iso() -> String {
 /// THE SHARED RUN SITE: the per-run data every destructive phase reads.
 /// Phases take `(&Site, &mut RestoreIntent, ...)` with ONLY the extras
 /// they need — no argument lists grow with the protocol.
+///
+/// THE ADMITTED GATE (re-review round 7): publication effects flow through
+/// `checkpoint_reconcile::AdmittedRestore`, constructed here ONLY after the
+/// durable intent exists on disk (phase ≥ rescued), verified against this
+/// crate's root identity and scoped to the plan's own planned_writes by
+/// reconcile itself. No raw-handle publication path exists anywhere.
 pub(crate) struct Site<'a> {
     pub(crate) authority: &'a crate::LiveTreeAuthority,
     pub(crate) rooted: &'a checkpoint_fs::PlatformRootedDir,
     pub(crate) plan: &'a RestorePlan,
     pub(crate) control_dir: &'a std::path::Path,
     pub(crate) root_real: std::path::PathBuf,
+}
+
+impl<'a> Site<'a> {
+    /// Admit the effect session against the NOW-DURABLE intent. Called once
+    /// per destructive run, immediately before the delete pass. The
+    /// acquisition lives in reconcile and re-verifies root identity + the
+    /// durable record + planned-write scoping there.
+    pub(crate) fn admit_effects(
+        &self,
+    ) -> Result<checkpoint_reconcile::AdmittedRestore<'a, crate::PlatformDir>, CheckpointError>
+    {
+        let expected_root_id = self.authority.identity_summary();
+        checkpoint_reconcile::AdmittedRestore::acquire(
+            self.rooted,
+            &self.root_real,
+            self.control_dir,
+            &expected_root_id,
+        )
+    }
 }
 
 /// Perform the destructive restore.
@@ -399,11 +424,16 @@ pub fn execute_restore<S: RescueSink>(
     record_intent(site.control_dir, &intent)?;
     crash_point("restore:rescued-nothing-deleted");
 
+    // THE ADMITTED GATE — the ONLY route to the constructive engine from
+    // anywhere: acquired against the durable evidence that NOW exists
+    // (round-7 wall; acquisition re-verifies identity + intent + scoping).
+    let admitted = site.admit_effects()?;
+
     // ---- 4. DELETE PASS
     let deletes = delete_pass::phase_delete_pass(&site, &mut intent, &witnessed.ref_)?;
 
-    // ---- 5. WRITE PASS
-    let writes = write_pass::phase_write_pass(&site, &mut intent, blobs)?;
+    // ---- 5. WRITE PASS (effects flow through the admitted gate)
+    let writes = write_pass::phase_write_pass(&site, &admitted, &mut intent, blobs)?;
 
     // ---- 6. THE HUSKS: after writes, never before.
     crash_point("restore:writes-done-husks-pending");

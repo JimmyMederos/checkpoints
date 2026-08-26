@@ -61,7 +61,7 @@ pub use engine::{
     engine_effect_applications, BlobSource, CoreOptions, EngineFailure, EngineOutcome,
     MaterializeEffect, Origin as EffectOrigin, DEFAULT_MAX_BLOB_BYTES, MODE_OBSERVABLE,
 };
-pub use live::LiveWriteAuthority;
+pub use live::{AdmittedRestore, DurableIntentEvidence};
 pub use manifest::{
     ManifestEntry, ObservedEntry, SpecialEntry, SpecialKind, TreeManifest, TreeObservation,
     MODE_MASK,

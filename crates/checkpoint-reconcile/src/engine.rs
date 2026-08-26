@@ -3,26 +3,39 @@
 //! publish bytes, links, and modes through THIS module — one implementation,
 //! not a shared trait over two independent executors.
 //!
-//! # Authority wall (re-review rounds 5+6): STRUCTURAL, by co-location
+//! # Authority wall (re-reviews rounds 5–7): STRUCTURAL, by co-location
 //!
-//! The engine has no public entry accepting a bare handle and no public
-//! trait to implement. The single application function
-//! ([`apply_effect_internal`]) is `pub(crate)`; its ONLY public callers are
-//! inherent methods on the two authority types that live in THIS crate —
+//! THE ENTIRE constructive engine — application function, effect model,
+//! outcomes, and BOTH authority types — lives in THIS ONE CRATE
+//! (checkpoint-restore), whose dependency direction nothing upstream can
+//! invert (checkpoint-restore sits below reconcile/verbs/integrity/cli and
+//! depends on none of them). The single application function
+//! ([`apply_effect_internal`]) is `pub(crate)`: NO external crate can name
+//! it, and there is no public trait to implement. Every route to mutation
+//! runs through:
 //!
-//! - [`crate::materialize::ScratchMaterializeAuthority`] (witnessed-empty
-//!   acquisition), via scratch materialization;
-//! - [`crate::live::LiveWriteAuthority::apply_constructive`] (the live
-//!   token, minted solely through `from_rooted`'s device/inode /
-//!   volume-file-index identity proof).
+//! - [`crate::materialize::ScratchMaterializeAuthority`] — public type
+//!   whose ONLY constructors witness emptiness (publishing into a
+//!   witnessed-empty directory grants nothing dangerous);
+//! - [`crate::LiveTreeAuthority`] — its public surface is READ-ONLY doors
+//!   only (`walk_observed`, `hash_file_observed`); acquisition mints no
+//!   capability beyond observation, and every mutator + the engine door are
+//!   `pub(crate)`.
 //!
-//! A downstream crate therefore cannot express a bypass: there is nothing
-//! to implement (`tests/seal_boundary_compile_fail.rs` compiles a hostile
-//! downstream crate against this one every build and requires it to FAIL),
-//! and no exported symbol routes an unattested `RootedDir` into effects.
-//! Consent, rescue, and intent remain the live CALLER's duty above the door;
-//! what changed in round 6 is that the ENGINE side now structurally owns the
-//! wall instead of asking review to guard it.
+//! Therefore a hostile downstream crate cannot COMPILE a bypass: it can
+//! mint neither authority into mutation power nor reach the engine door
+//! from a bare handle. The compile-fail boundary test
+//! (`tests/seal_boundary_compile_fail.rs`) proves this EVERY build by
+//! compiling a hostile downstream crate against this one and requiring the
+//! attacks to fail with unresolved/private-symbol errors while the
+//! sanctioned facade builds.
+//!
+//! Consent, rescue, durable intent, and resume sequencing remain the
+//! orchestration's duty ABOVE the engine: the only public destructive
+//! operations (`execute_restore` and the verb compositions above it)
+//! REQUIRE the durable admitted state — a consent receipt bound to the
+//! measured consequence, a mandatory rescue sink, and a durable intent
+//! record written before any unlink.
 //!
 //! # What lives here (and nowhere else)
 //!

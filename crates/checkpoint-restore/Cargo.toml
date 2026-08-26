@@ -13,14 +13,11 @@ checkpoint-capture = { path = "../checkpoint-capture" }
 checkpoint-history = { path = "../checkpoint-history" }
 checkpoint-cas = { path = "../checkpoint-cas" }
 checkpoint-format = { path = "../checkpoint-format" }
-# THE ONE EFFECT ENGINE (Gate 4): the destructive write pass publishes every
-# constructive effect through checkpoint-reconcile's single application core,
-# the exact engine prove's scratch rehearsal runs (GOVERNING-DIRECTION
-# §"Shared reconciliation and materialization" — prove exercises the same
-# materializer core as exit evidence). Internal path dependency only; the
-# cycle-free direction restore→reconcile mirrors planning→execution.
+# THE SHARED ENGINE'S HOME (Gate 4 conductor instruction): the destructive
+# write pass publishes every constructive effect through the single
+# application core here, gated by reconcile's own durable-admission door
+# (see reconcile::live) so no bare-handle path to publication exists.
 checkpoint-reconcile = { path = "../checkpoint-reconcile" }
-
 [dev-dependencies]
 # The same-core proof drives the REAL prove verb beside the destructive
 # executor in one process (dev-only edge; the runtime graph stays
