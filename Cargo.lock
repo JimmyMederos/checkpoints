@@ -228,6 +228,7 @@ dependencies = [
  "checkpoint-format",
  "checkpoint-fs",
  "checkpoint-history",
+ "checkpoint-reconcile",
  "checkpoint-store",
  "sha2",
 ]

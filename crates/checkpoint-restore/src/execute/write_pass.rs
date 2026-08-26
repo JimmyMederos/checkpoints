@@ -1,9 +1,23 @@
 //! Phase 5 — the WRITE PASS: resolve-before-touch, links written as links,
 //! content through staged-write + rename, modes never silently collapsed.
+//!
+//! THE ONE EFFECT ENGINE (Gate 4): the constructive applications below —
+//! link creation/replacement, content publication (bounded read → digest
+//! revalidation → staged atomic rename-over with pre-rename fchmod), and
+//! mode repairs — go through `checkpoint_reconcile::engine::apply_effect`,
+//! the EXACT implementation prove's scratch rehearsal runs. Everything else
+//! here is live-only policy per the shared-core responsibility map
+//! (rust-campaign/G4-SHARED-CORE-RESPONSIBILITY-MAP.md): containment
+//! resolution before each write, verify-first measurement, mode-verdict
+//! classification, refusal-code wrapping by failure origin, and the crash
+//! seam at its frozen position after each publishing effect.
 
 use checkpoint_cas::BlobReader;
 use checkpoint_format::error::refusal;
-use checkpoint_format::{CheckpointError, JsonObject};
+use checkpoint_format::{CheckpointError, ContentHash, JsonObject};
+use checkpoint_reconcile::{
+    apply_effect, BlobSource as EngineBlobSource, CoreOptions, CoreTarget, MaterializeEffect,
+};
 
 use super::{crash_point, refuse, Site};
 use crate::announce::ManifestEntry;
@@ -13,6 +27,40 @@ use crate::describe::{measure_content, RestoreIntent, RestorePhase};
 const MODE_OBSERVABLE: bool = true;
 #[cfg(not(unix))]
 const MODE_OBSERVABLE: bool = false;
+
+/// The blob port for effects that provably never read bytes (link
+/// publishes, mode sets). A file effect can NEVER reach this port: the
+/// `restore/no-blobs` refusal fires first on the file path, preserving the
+/// frozen position of that check. If a future bug routed a file here, the
+/// typed refusal below fails loudly instead of inventing bytes.
+struct NoBlobsAtThisSite;
+
+impl EngineBlobSource for &NoBlobsAtThisSite {
+    fn read_blob(&self, _hash: &ContentHash) -> Result<Vec<u8>, CheckpointError> {
+        Err(refusal(
+            "restore/no-blobs",
+            "restoring content needs a blob store",
+            JsonObject::new(),
+        ))
+    }
+}
+
+/// Newtype over the CAS reader so the certified-port trait impl stays in
+/// this crate (`BlobReader` is foreign; a bare `&&BlobReader` impl would be
+/// an orphan violation).
+struct CertifiedBlobs<'a>(&'a BlobReader);
+
+impl EngineBlobSource for &CertifiedBlobs<'_> {
+    // THE CAS PORT IS CERTIFIED (`cas.read_bytes` refuses oversized objects
+    // and re-hashes before serving): the engine skips its duplicate
+    // cap/re-hash and every refusal reaches the caller byte-exact from the
+    // CAS itself.
+    const READS_CERTIFIED: bool = true;
+
+    fn read_blob(&self, hash: &ContentHash) -> Result<Vec<u8>, CheckpointError> {
+        self.0.read_bytes(hash)
+    }
+}
 
 /// The write pass's five outcome buckets.
 pub(crate) struct WritePassOutcome {
@@ -47,6 +95,12 @@ pub(crate) fn phase_write_pass(
     let mut mode_repaired = Vec::new();
     let mut mode_unclaimed = Vec::new();
     let mut mode_unenforceable = Vec::new();
+
+    let engine_target = CoreTarget::new(site.rooted);
+    let engine_options = CoreOptions {
+        max_blob_bytes: u64::MAX, // unused by certified reads; see module docs
+        mode_observable: MODE_OBSERVABLE,
+    };
     for entry in &site.plan.entries {
         let rel = entry.path();
         if site.plan.inert_by_boundary.iter().any(|(p, _)| p == rel)
@@ -95,11 +149,29 @@ pub(crate) fn phase_write_pass(
         }
 
         if let ManifestEntry::Link { target, .. } = entry {
-            // create_symlink unlinks-for-replace AS THE THING IT IS; a
-            // DIRECTORY in the way is a typed refusal, never a removal.
-            site.rooted.create_symlink(rel, target).map_err(|e| {
-                refusal("restore/link-unwritable", e.to_string(), JsonObject::new())
-            })?;
+            // THE ENGINE: create_symlink unlinks-for-replace AS THE THING IT
+            // IS; a DIRECTORY in the way is a typed refusal, never a removal.
+            match apply_effect(
+                &engine_target,
+                &&NoBlobsAtThisSite,
+                &engine_options,
+                &MaterializeEffect::PublishLink {
+                    path: rel.to_string(),
+                    target: target.clone(),
+                },
+            ) {
+                Ok(_) => {}
+                Err(failure) => {
+                    return Err(match failure.origin {
+                        checkpoint_reconcile::EffectOrigin::LinkCreate => refusal(
+                            "restore/link-unwritable",
+                            failure.error.to_string(),
+                            JsonObject::new(),
+                        ),
+                        _ => failure.error,
+                    })
+                }
+            }
             written.push(rel.to_string());
             crash_point("restore:mid-write");
             continue;
@@ -131,12 +203,27 @@ pub(crate) fn phase_write_pass(
                 // verified — the question was not answered either way.
                 match mode_verdict(digest_size_mode.2, meta) {
                     ModeVerdict::Differs => {
-                        site.rooted
-                            .chmod(rel, digest_size_mode.2.unwrap_or(0o644))
-                            .map_err(|e| {
-                                refusal("restore/chmod-failed", e.to_string(), JsonObject::new())
-                            })?;
-                        mode_repaired.push(rel.to_string());
+                        // THE ENGINE carries the repair too (same chmod law
+                        // scratch uses); an absent target lands in the same
+                        // repaired bucket as today's silent Ok(None).
+                        match apply_effect(
+                            &engine_target,
+                            &&NoBlobsAtThisSite,
+                            &engine_options,
+                            &MaterializeEffect::SetMode {
+                                path: rel.to_string(),
+                                mode: digest_size_mode.2.unwrap_or(0o644),
+                            },
+                        ) {
+                            Ok(_) => mode_repaired.push(rel.to_string()),
+                            Err(failure) => {
+                                return Err(refuse(
+                                    "restore/chmod-failed",
+                                    failure.error.to_string(),
+                                    JsonObject::new(),
+                                ))
+                            }
+                        }
                     }
                     ModeVerdict::NoClaim => mode_unclaimed.push(rel.to_string()),
                     ModeVerdict::Unenforceable => mode_unenforceable.push(rel.to_string()),
@@ -154,24 +241,34 @@ pub(crate) fn phase_write_pass(
                 JsonObject::new(),
             ));
         };
-        let hash = checkpoint_format::ContentHash::new(digest_size_mode.0.clone())?;
-        let bytes = blob_reader.read_bytes(&hash)?;
-        // Staged-write + rename THROUGH AUTHORITY: never follows a final-
+        // THE ENGINE publishes: bounded validated read (CAS-certified port),
+        // staged-write + rename THROUGH AUTHORITY that never follows a final-
         // component link; a directory in the way is a typed refusal.
-        let write = match digest_size_mode.2 {
-            // A FRESH FILE IS BORN WITH THE UMASK'S MODE, NOT THE
-            // CHECKPOINT'S — fchmod on the STAGING fd before the rename.
-            Some(mode) if MODE_OBSERVABLE => site.rooted.durable_write_with_mode(
-                rel,
-                &bytes,
-                mode,
-                checkpoint_fs::PublishOptions::ATOMIC_ONLY,
-            ),
-            _ => site
-                .rooted
-                .durable_write(rel, &bytes, checkpoint_fs::PublishOptions::ATOMIC_ONLY),
+        let effect = MaterializeEffect::PublishFile {
+            path: rel.to_string(),
+            hash: Some(digest_size_mode.0.clone()),
+            claimed_size: Some(digest_size_mode.1),
+            claimed_mode: digest_size_mode.2,
         };
-        write.map_err(|e| refusal("restore/write-failed", e.to_string(), JsonObject::new()))?;
+        match apply_effect(
+            &engine_target,
+            &&CertifiedBlobs(blob_reader),
+            &engine_options,
+            &effect,
+        ) {
+            Ok(_) => {}
+            Err(failure) => {
+                return Err(match failure.origin {
+                    // Blob-read refusals propagate verbatim (cas/* codes).
+                    checkpoint_reconcile::EffectOrigin::BlobRead => failure.error,
+                    _ => refusal(
+                        "restore/write-failed",
+                        failure.error.to_string(),
+                        JsonObject::new(),
+                    ),
+                });
+            }
+        }
         written.push(rel.to_string());
         crash_point("restore:mid-write");
     }

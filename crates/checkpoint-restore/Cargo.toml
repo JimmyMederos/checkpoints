@@ -13,6 +13,13 @@ checkpoint-capture = { path = "../checkpoint-capture" }
 checkpoint-history = { path = "../checkpoint-history" }
 checkpoint-cas = { path = "../checkpoint-cas" }
 checkpoint-format = { path = "../checkpoint-format" }
+# THE ONE EFFECT ENGINE (Gate 4): the destructive write pass publishes every
+# constructive effect through checkpoint-reconcile's single application core,
+# the exact engine prove's scratch rehearsal runs (GOVERNING-DIRECTION
+# §"Shared reconciliation and materialization" — prove exercises the same
+# materializer core as exit evidence). Internal path dependency only; the
+# cycle-free direction restore→reconcile mirrors planning→execution.
+checkpoint-reconcile = { path = "../checkpoint-reconcile" }
 
 [[test]]
 name = "crash_seams_restore"
