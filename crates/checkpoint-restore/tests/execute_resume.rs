@@ -1450,9 +1450,44 @@ fn canonical_announcement_serialization_is_mutation_complete() {
     mutated.root = "/OTHER".into();
     assert_ne!(baseline, json_of(&mutated), "root");
     for case in [
-        ("deletes", {
+        ("delete path", {
+            let mut m = base();
+            m.deletes[0].path = "d2".into();
+            m
+        }),
+        ("delete resolved", {
+            let mut m = base();
+            m.deletes[0].resolved = PathBuf::from("/r/d2");
+            m
+        }),
+        ("delete size", {
             let mut m = base();
             m.deletes[0].size = 6;
+            m
+        }),
+        ("delete is_link", {
+            let mut m = base();
+            m.deletes[0].is_link = true;
+            m
+        }),
+        ("overwrite path", {
+            let mut m = base();
+            m.overwrites[0].path = "o2".into();
+            m
+        }),
+        ("overwrite new_size", {
+            let mut m = base();
+            m.overwrites[0].new_size = Some(11);
+            m
+        }),
+        ("overwrite new_size null", {
+            let mut m = base();
+            m.overwrites[0].new_size = None;
+            m
+        }),
+        ("overwrite is_link", {
+            let mut m = base();
+            m.overwrites[0].is_link = true;
             m
         }),
         ("overwrites", {
@@ -1495,14 +1530,29 @@ fn canonical_announcement_serialization_is_mutation_complete() {
             m.escaped_deletes[0].1 = PathBuf::from("/esc2");
             m
         }),
-        ("boundary_escaped_deletes", {
+        ("boundary_escaped path", {
+            let mut m = base();
+            m.boundary_escaped_deletes[0].0 = "b2".into();
+            m
+        }),
+        ("boundary_escaped boundary", {
             let mut m = base();
             m.boundary_escaped_deletes[0].1 = "store".into();
+            m
+        }),
+        ("boundary_escaped resolved", {
+            let mut m = base();
+            m.boundary_escaped_deletes[0].2 = PathBuf::from("/bg2");
             m
         }),
         ("directory_collisions", {
             let mut m = base();
             m.directory_collisions.push("dc2".into());
+            m
+        }),
+        ("cannot_tell_code", {
+            let mut m = base();
+            m.cannot_tell_deletes[0].1.code = "restore/other";
             m
         }),
         ("cannot_tell_message", {
@@ -1729,4 +1779,32 @@ impl checkpoint_restore::rescue::RescueSink for RescueProbe {
             head: self.head.clone(),
         })
     }
+}
+
+#[test]
+fn describe_delete_set_measures_the_real_resolved_landing_place() {
+    // END-TO-END ORACLE VALUE (Wave-3 re-review round 4): the resolved
+    // path in targets[] must be the ABSOLUTE handle-observed landing
+    // place of a real file, not a hand-built literal.
+    use checkpoint_restore::describe::describe_delete_set;
+    let dir = std::env::temp_dir().join(format!("ckpt-resolved-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("doomed.txt"), b"bye").unwrap();
+    let authority = authority(&dir);
+    let announcement = describe_delete_set(
+        &authority,
+        &dir.display().to_string(),
+        &["doomed.txt".to_string()],
+        None,
+        &[],
+    );
+    assert_eq!(announcement.deletes.len(), 1);
+    let row = &announcement.deletes[0];
+    assert_eq!(row.path, "doomed.txt");
+    assert_eq!(
+        row.resolved,
+        dir.join("doomed.txt"),
+        "resolved must be the real absolute landing place"
+    );
 }

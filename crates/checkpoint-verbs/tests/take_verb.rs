@@ -228,14 +228,22 @@ fn the_returned_rescue_head_names_the_actual_pre_take_rescue() {
     // pre-take basis prefix — no scanning, and not just any head.
     let rescue_head = out.rescue_head.expect("executor returns the rescue head");
     assert!(rescue_head.starts_with("pre-take-"), "{rescue_head}");
-    // THE INTENDED RELATIONSHIP: the rescue is a FORK OFF the current tip
-    // — its record is NOT the taken-from checkpoint's record.
-    let id = head_checkpoint_id(&read_head(&w.store, &rescue_head));
-    let taken_from_id = head_checkpoint_id(&read_head(&w.store, "side"));
-    assert_ne!(
-        id, taken_from_id,
-        "the pre-take rescue must be a NEW checkpoint, not the taken-from one"
+    // THE FORK RELATIONSHIP: the rescue head's `forked_from` names the
+    // PRE-TAKE CURRENT tip's record — it forked off where the user was
+    // standing, which is what makes it the displaced tree.
+    let pre_take_current_id = head_checkpoint_id(&read_head(&w.store, "main"));
+    let rescue_json = read_head(&w.store, &rescue_head);
+    let forked_from = match rescue_json.as_object().and_then(|o| o.get("forked_from")) {
+        Some(checkpoint_format::JsonValue::Str(f)) => f.clone(),
+        other => panic!("rescue head carries no forked_from: {other:?}"),
+    };
+    assert_eq!(
+        forked_from, pre_take_current_id,
+        "the rescue must be forked off the CURRENT tip, not anywhere else"
     );
+    let id = head_checkpoint_id(&rescue_json);
+    let taken_from_id = head_checkpoint_id(&read_head(&w.store, "side"));
+    assert_ne!(id, taken_from_id);
     // The named head's tree contains the DISPLACED content.
     use checkpoint_history::lanes::{read_manifest, FILES_LANE};
     use checkpoint_history::records::RecordStoreReader;
