@@ -324,7 +324,12 @@ fn run_probe(
 
 /// Executed-coverage registry: names enter ONLY here, at the point where
 /// this suite has asserted the child's death AND the announcement (P2).
-fn assert_abort_at(seam: &str, status: std::process::ExitStatus, stdout: &str) {
+fn assert_abort_at(
+    seam: &str,
+    #[cfg_attr(windows, allow(unused_variables))] // signal evidence is unix-only (review F6)
+    status: std::process::ExitStatus,
+    stdout: &str,
+) {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;

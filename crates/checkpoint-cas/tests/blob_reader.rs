@@ -90,6 +90,10 @@ fn absent_hash() -> ContentHash {
 }
 
 /// Effective uid from /proc (Linux); None when undeterminable.
+// Windows-target builds compile this file but never link the Linux-only
+// helpers it defines beside their only callers — dead-code is expected
+// there, not a defect (cross-target warnings discipline, review F6).
+#[cfg_attr(windows, allow(dead_code))]
 fn effective_uid() -> Option<u32> {
     let status = fs::read_to_string("/proc/self/status").ok()?;
     let line = status.lines().find(|line| line.starts_with("Uid:"))?;

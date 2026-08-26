@@ -18,6 +18,9 @@ use checkpoint_history::{HeadStoreReader, JournalReader, RecordStoreReader};
 use common::{mint_record, paths_of, temp_store, write_head};
 
 /// A directory OUTSIDE the store root (a sibling in the temp dir).
+// Windows-target builds compile this Linux-focused hostile suite but
+// never reach its unix-only helper — dead-code there is expected (review F6).
+#[cfg_attr(windows, allow(dead_code))]
 fn outside_dir(root: &Path, tag: &str) -> PathBuf {
     let dir = root.parent().unwrap().join(format!(
         "ckpt-history-hostile-{tag}-{}-{}",

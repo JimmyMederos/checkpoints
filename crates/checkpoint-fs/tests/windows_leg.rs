@@ -64,7 +64,7 @@ fn windows_backend_roundtrip_and_publication() {
     let outcome = rooted
         .durable_write("a/b/c.txt", b"content", PublishOptions::DURABLE)
         .unwrap();
-    assert_eq!(outcome.dir_synced, false);
+    assert!(!outcome.dir_synced);
     let bytes = rooted
         .read_file_bounded("a/b/c.txt", ByteBudget::FILES_CONTENT)
         .unwrap()
@@ -217,13 +217,13 @@ fn windows_backend_replacement_race_never_follows() {
         let attacker = s.spawn(move || {
             let mut flip = false;
             while !stop.load(Ordering::Relaxed) {
-                let _ = std::fs::remove_file(&victim);
+                let _ = std::fs::remove_file(victim);
                 if flip {
-                    if std::os::windows::fs::symlink_file(&outside, &victim).is_err() {
-                        let _ = std::fs::write(&victim, b"plain");
+                    if std::os::windows::fs::symlink_file(outside, victim).is_err() {
+                        let _ = std::fs::write(victim, b"plain");
                     }
                 } else {
-                    let _ = std::fs::write(&victim, b"plain");
+                    let _ = std::fs::write(victim, b"plain");
                 }
                 flip = !flip;
             }

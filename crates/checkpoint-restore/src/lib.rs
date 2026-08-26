@@ -40,8 +40,10 @@ use std::path::{Component, Path, PathBuf};
 /// OTHER by device+inode before any token exists. Read-side APIs never hold
 /// rooted handles, so they cannot mint this token. Deliberately NOT
 /// Clone/Copy. (Exit-review rounds: acquire(&Path) opened its own handle;
-/// borrowing let the token outlive it; non-Unix now FAILS CLOSED — Gate 4
-/// is cross-platform and unavailable identity verification never accepts.)
+/// borrowing let the token outlive it). Windows mints through the SAME
+/// shape of proof: a fresh win32-backend open of the claimed path must
+/// report the SAME GetFileInformationByHandle identity as the held handle;
+/// remaining non-Unix/non-Windows targets FAIL CLOSED.)
 pub struct LiveTreeAuthority {
     root_real: PathBuf,
     /// The witnessed (device, inode) of the authoritative root. Re-witnessed
@@ -66,6 +68,8 @@ impl LiveTreeAuthority {
     pub fn from_rooted(rooted: PlatformRootedDir, claimed_root: &Path) -> std::io::Result<Self> {
         let identity = rooted.identity();
         let root_real = std::fs::canonicalize(claimed_root)?;
+        #[cfg_attr(not(unix), allow(unused_variables))]
+        // windows re-opens the claim through the backend; other targets fail closed
         let meta = std::fs::metadata(&root_real)?;
         #[cfg(unix)]
         {
@@ -76,18 +80,37 @@ impl LiveTreeAuthority {
                 ));
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            // THE WINDOWS IDENTITY LEG (Gate-4 review round 5, F5): re-open
+            // the CLAIMED path through the same win32 backend and compare
+            // its GetFileInformationByHandle witness (volume serial + file
+            // index) against the held handle's — std's by-handle metadata
+            // accessors are still unstable, so this comparison runs through
+            // the ONE unsafe surface fs already owns. A mismatch refuses
+            // exactly like the Unix arm.
+            use checkpoint_fs::backend::DirHandle;
+            let claimed = checkpoint_fs::backend::windows_impl::WinDir::open_root(&root_real)?;
+            let claimed_identity = claimed.identity()?;
+            if claimed_identity.device != identity.device
+                || claimed_identity.inode != identity.inode
+            {
+                return Err(std::io::Error::other(
+                    "live-tree authority: claimed root does not match the rooted handle's witnessed identity",
+                ));
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             // FAIL CLOSED: platform identity verification is not
-            // implemented yet, so acquisition NEVER accepts. A handle for
-            // directory A plus a claim for directory B must not mint
-            // authority for B (exit-review round 3).
+            // implemented on remaining targets, so acquisition NEVER
+            // accepts. A handle for directory A plus a claim for directory
+            // B must not mint authority for B (exit-review round 3).
             let _ = (meta, identity);
             return Err(std::io::Error::other(
                 "live-tree authority: root identity verification is unimplemented on this platform; refusing to mint (fail closed)",
             ));
         }
-        #[allow(unreachable_code)]
         Ok(LiveTreeAuthority {
             root_real,
             identity,
@@ -898,6 +921,8 @@ mod describe_tests {
             std::os::unix::fs::symlink("/etc/hostname", dir.join("over-link")).unwrap();
         }
         let auth = authority(&dir);
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        // the mutation arm is unix-only (over-link rewrite)
         let mut entries = vec![
             ManifestEntry::File {
                 path: "exists.txt".into(),
@@ -1342,6 +1367,7 @@ mod describe_tests {
 
     #[test]
     fn parent_swap_between_metadata_and_hash_is_structural_not_content() {
+        #[cfg(unix)]
         use crate::describe::measure_content;
         #[cfg(unix)]
         {

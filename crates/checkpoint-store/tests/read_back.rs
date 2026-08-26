@@ -4,6 +4,7 @@
 //! record/serial resolution. Ids are verified against independently
 //! hand-written canonical forms, not against this crate's own helpers.
 
+#![cfg_attr(windows, allow(dead_code, unused_imports, unused_variables))] // unix-only fixtures; Windows targets compile partially-unreachable helpers (review F6 baseline)
 #![forbid(unsafe_code)]
 
 use std::path::PathBuf;

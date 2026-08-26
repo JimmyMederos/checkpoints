@@ -1277,6 +1277,9 @@ mod tests {
     /// handles, so renaming an intermediate away and planting a decoy chain
     /// changes what the parent path resolves to. Nothing is written through
     /// either path.
+    // Windows-target builds compile this unix-only race fixture but never
+    // run it (acquisition proof is cfg(unix)) — dead-code expected (review F6).
+    #[cfg_attr(windows, allow(dead_code))]
     struct SwapAncestorRace {
         base: PathBuf,
     }

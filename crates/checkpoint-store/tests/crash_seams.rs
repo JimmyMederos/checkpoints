@@ -164,7 +164,12 @@ fn run_publish_probe(root: &Path, envs: &[(&str, &str)]) -> (std::process::ExitS
 /// enters here ONLY through [`assert_abort_at`] — the point where this suite
 /// has asserted BOTH the child's death AND the synchronous announcement.
 /// Constants, comments, setup code, and unused branches cannot register.
-fn assert_abort_at(seam: &str, status: std::process::ExitStatus, stdout: &str) {
+fn assert_abort_at(
+    seam: &str,
+    #[cfg_attr(windows, allow(unused_variables))] // signal evidence is unix-only (review F6)
+    status: std::process::ExitStatus,
+    stdout: &str,
+) {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;

@@ -24,62 +24,21 @@ pub fn os_code(err: &std::io::Error) -> String {
 /// The static spelling table, so [`crate::CheckpointError::io`] can use the
 /// spelling as its `&'static str` code.
 pub(crate) fn errno_spelling(err: &std::io::Error) -> &'static str {
-    if let Some(errno) = err.raw_os_error() {
-        // Linux errno numbers.
-        return match errno {
-            1 => "EPERM",
-            2 => "ENOENT",
-            4 => "EINTR",
-            5 => "EIO",
-            6 => "ENXIO",
-            7 => "E2BIG",
-            9 => "EBADF",
-            11 => "EAGAIN",
-            12 => "ENOMEM",
-            13 => "EACCES",
-            14 => "EFAULT",
-            16 => "EBUSY",
-            17 => "EEXIST",
-            18 => "EXDEV",
-            19 => "ENODEV",
-            20 => "ENOTDIR",
-            21 => "EISDIR",
-            22 => "EINVAL",
-            23 => "ENFILE",
-            24 => "EMFILE",
-            26 => "ETXTBSY",
-            27 => "EFBIG",
-            28 => "ENOSPC",
-            29 => "ESPIPE",
-            30 => "EROFS",
-            31 => "EMLINK",
-            32 => "EPIPE",
-            34 => "ERANGE",
-            35 => "EDEADLK",
-            36 => "ENAMETOOLONG",
-            39 => "ENOTEMPTY",
-            40 => "ELOOP",
-            98 => "EADDRINUSE",
-            99 => "EADDRNOTAVAIL",
-            100 => "ENETDOWN",
-            101 => "ENETUNREACH",
-            103 => "ECONNABORTED",
-            104 => "ECONNRESET",
-            107 => "ENOTCONN",
-            110 => "ETIMEDOUT",
-            111 => "ECONNREFUSED",
-            113 => "EHOSTUNREACH",
-            115 => "EINPROGRESS",
-            116 => "ESTALE",
-            122 => "EDQUOT",
-            _ => "UNKNOWN",
-        };
+    if let Some(code) = err.raw_os_error() {
+        // PLATFORM-AWARE (Gate-4 review round 5, F5): raw_os_error numbers
+        // are NOT cross-platform — 32 is POSIX EPIPE on Linux but
+        // ERROR_SHARING_VIOLATION on Windows. Each platform carries its own
+        // table; colliding numeric values must never silently swap meanings.
+        #[cfg(windows)]
+        return win32_spelling(code);
+        #[cfg(not(windows))]
+        return unix_spelling(code);
     }
     // No OS source (a hand-constructed io::Error): fall back to the kind.
     // Only STABLE ErrorKind variants are matched here; the newer ones
     // (IsADirectory, ReadOnlyFilesystem, StorageFull, …) are unstable on
-    // this toolchain — and on Linux those kinds only ever arise WITH an OS
-    // source, so real errors reach them through the errno table above.
+    // this toolchain — and real OS-sourced errors reach their platform's
+    // raw-code table above.
     #[allow(unreachable_patterns)]
     match err.kind() {
         ErrorKind::NotFound => "ENOENT",
@@ -101,6 +60,82 @@ pub(crate) fn errno_spelling(err: &std::io::Error) -> &'static str {
         // NetworkUnreachable, NetworkDown, and anything Rust adds later: no
         // honest errno spelling exists here, and UNKNOWN is in the
         // cannot-tell vocabulary by design.
+        _ => "UNKNOWN",
+    }
+}
+
+/// Linux/POSIX errno-number table — the historical mapping, unchanged.
+#[cfg(not(windows))]
+fn unix_spelling(errno: i32) -> &'static str {
+    match errno {
+        1 => "EPERM",
+        2 => "ENOENT",
+        4 => "EINTR",
+        5 => "EIO",
+        6 => "ENXIO",
+        7 => "E2BIG",
+        9 => "EBADF",
+        11 => "EAGAIN",
+        12 => "ENOMEM",
+        13 => "EACCES",
+        14 => "EFAULT",
+        16 => "EBUSY",
+        17 => "EEXIST",
+        18 => "EXDEV",
+        19 => "ENODEV",
+        20 => "ENOTDIR",
+        21 => "EISDIR",
+        22 => "EINVAL",
+        23 => "ENFILE",
+        24 => "EMFILE",
+        26 => "ETXTBSY",
+        27 => "EFBIG",
+        28 => "ENOSPC",
+        29 => "ESPIPE",
+        30 => "EROFS",
+        31 => "EMLINK",
+        32 => "EPIPE",
+        34 => "ERANGE",
+        35 => "EDEADLK",
+        36 => "ENAMETOOLONG",
+        39 => "ENOTEMPTY",
+        40 => "ELOOP",
+        98 => "EADDRINUSE",
+        99 => "EADDRNOTAVAIL",
+        100 => "ENETDOWN",
+        101 => "ENETUNREACH",
+        103 => "ECONNABORTED",
+        104 => "ECONNRESET",
+        107 => "ENOTCONN",
+        110 => "ETIMEDOUT",
+        111 => "ECONNREFUSED",
+        113 => "EHOSTUNREACH",
+        115 => "EINPROGRESS",
+        116 => "ESTALE",
+        122 => "EDQUOT",
+        _ => "UNKNOWN",
+    }
+}
+
+/// Win32 code spellings (cfg(windows) only). Follows the Microsoft CRT
+/// `dosmaperr` doctrine where the C runtime defines an errno equivalence:
+/// ERROR_ACCESS_DENIED(5) AND ERROR_SHARING_VIOLATION(32) both map to
+/// EACCES (the access family they ARE), ERROR_FILE_EXISTS(80)/
+/// ERROR_ALREADY_EXISTS(183) to EEXIST. POSIX names are therefore reached
+/// by DOCUMENTED EQUIVALENCE, never by numeric collision — a sharing
+/// conflict can no longer read as EPIPE merely because Win32 reuses 32.
+#[cfg(windows)]
+fn win32_spelling(code: i32) -> &'static str {
+    match code {
+        2 | 3 => "ENOENT",     // ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND
+        5 => "EACCES",         // ERROR_ACCESS_DENIED (dosmaperr)
+        32 => "EACCES",        // ERROR_SHARING_VIOLATION (dosmaperr)
+        33 => "EACCES",        // ERROR_LOCK_VIOLATION (dosmaperr)
+        80 => "EEXIST",        // ERROR_FILE_EXISTS (dosmaperr)
+        87 => "EINVAL",        // ERROR_INVALID_PARAMETER
+        145 => "ENOTEMPTY",    // ERROR_DIR_NOT_EMPTY (dosmaperr)
+        183 => "EEXIST",       // ERROR_ALREADY_EXISTS (dosmaperr)
+        206 => "ENAMETOOLONG", // ERROR_FILENAME_EXCED_RANGE
         _ => "UNKNOWN",
     }
 }

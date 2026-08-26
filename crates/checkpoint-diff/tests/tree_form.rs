@@ -4,6 +4,7 @@
 //! Golden structural equality uses the conformance comparator's semantics:
 //! object key order ignored, everything else exact.
 
+#![cfg_attr(windows, allow(dead_code, unused_imports, unused_variables))] // unix-only structural fixtures; Windows targets compile partially-unreachable helpers (review F6 baseline)
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 

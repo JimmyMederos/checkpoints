@@ -163,6 +163,7 @@ fn unreadable_object_is_cannot_tell_never_damage() {
         return;
     }
     let (_hash, blob) = first_blob(&store_copy);
+    #[cfg_attr(windows, allow(unused_mut))] // the mode mutation is unix-only (review F6)
     let mut perms = std::fs::metadata(&blob).expect("meta").permissions();
     #[cfg(unix)]
     {
@@ -186,6 +187,7 @@ fn unreadable_object_is_cannot_tell_never_damage() {
         "an EACCES cannot-tell row naming the object: {rows:?}"
     );
     // Restore permissions so the tempdir can be cleaned.
+    #[cfg_attr(windows, allow(unused_mut))] // the mode mutation is unix-only (review F6)
     let mut perms = std::fs::metadata(&blob).expect("meta").permissions();
     #[cfg(unix)]
     {
@@ -380,6 +382,7 @@ fn unreadable_receipts_are_cannot_tell_not_damage() {
     std::fs::remove_file(&blob).expect("remove blob");
     let gc = store_copy.join("gc");
     std::fs::create_dir_all(&gc).expect("gc dir");
+    #[cfg_attr(windows, allow(unused_mut))] // the mode mutation is unix-only (review F6)
     let mut perms = std::fs::metadata(&gc).expect("meta").permissions();
     #[cfg(unix)]
     {
@@ -422,6 +425,7 @@ fn unreadable_receipts_are_cannot_tell_not_damage() {
         "the honest sentence: {detail}"
     );
     // Restore permissions so the tempdir can be cleaned.
+    #[cfg_attr(windows, allow(unused_mut))] // the mode mutation is unix-only (review F6)
     let mut perms = std::fs::metadata(&gc).expect("meta").permissions();
     #[cfg(unix)]
     {
@@ -631,6 +635,7 @@ fn an_unreadable_lane_manifest_is_cannot_tell_on_both_legs() {
     // I/O condition into a damage verdict.
     let store_copy = fixture_copy("single-files", "manifest-eacces");
     let (_hash, manifest) = manifest_blob(&store_copy);
+    #[cfg_attr(windows, allow(unused_mut))] // the mode mutation is unix-only (review F6)
     let mut perms = std::fs::metadata(&manifest).expect("meta").permissions();
     #[cfg(unix)]
     {
@@ -674,6 +679,7 @@ fn an_unreadable_lane_manifest_is_cannot_tell_on_both_legs() {
         "the re-hash leg names the manifest blob itself: {rows:?}"
     );
     // Restore permissions so the tempdir can be cleaned.
+    #[cfg_attr(windows, allow(unused_mut))] // the mode mutation is unix-only (review F6)
     let mut perms = std::fs::metadata(&manifest).expect("meta").permissions();
     #[cfg(unix)]
     {

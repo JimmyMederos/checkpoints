@@ -30,7 +30,9 @@ use checkpoint_fs::PlatformRootedDir;
 use checkpoint_history::lanes::{read_manifest, FILES_LANE};
 use checkpoint_history::records::RecordStoreReader;
 use checkpoint_history::store::StoreReader;
-use checkpoint_reconcile::engine::{engine_effect_applications, MODE_OBSERVABLE};
+use checkpoint_reconcile::engine::engine_effect_applications;
+#[cfg(unix)]
+use checkpoint_reconcile::MODE_OBSERVABLE;
 use checkpoint_reconcile::{
     plan_reconcile, scratch_materialize, ManifestEntry as PlanEntry, ReconcilePolicy,
     ScratchMaterializeAuthority, TreeManifest, TreeObservation,
@@ -156,6 +158,8 @@ fn empty_observation(root: &Path) -> TreeObservation {
 }
 
 /// Run prove's actual scratch materialization for the payload onto `into`.
+// Used by the unix-only equivalence leg; compiled-but-unused elsewhere.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn scratch_leg(fx: &Fixture, into: &Path) -> checkpoint_reconcile::MaterializeReport {
     let manifest = TreeManifest::from_payload(&fx.payload).unwrap();
     let policy = ReconcilePolicy {
@@ -277,6 +281,7 @@ fn inventory(root: &Path) -> Vec<(String, u8, u64, Option<u32>)> {
 }
 
 /// byte-truth hash per file, off the disk
+#[cfg_attr(not(unix), allow(dead_code))]
 fn hashes(root: &Path) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for (rel, kind, _, _) in inventory(root) {
