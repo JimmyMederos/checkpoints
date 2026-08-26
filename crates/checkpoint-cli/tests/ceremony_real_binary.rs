@@ -497,3 +497,216 @@ fn cross_root_restore_with_accept_different_root_runs_loudly_into_b() {
         "main MOVED on a cross-root restore"
     );
 }
+
+// ---------------------------------------------------------------------------
+// SAVE RUNGS (adversarial-review Finding 3, P1): cmd_save runs the FULL
+// production checkpoint verb — parent derivation, journal evidence, the
+// rewound-head rescue. Every save goes through the REAL BINARY.
+// ---------------------------------------------------------------------------
+
+/// A minimal save world: box/work/a.txt captured once onto head `main`.
+struct SaveWorld {
+    /// Read nowhere — held ONLY so the temp root lives until the Drop.
+    #[expect(dead_code)]
+    dir: TempDir,
+    box_: PathBuf,
+    work: PathBuf,
+}
+
+impl SaveWorld {
+    fn new(tag: &str) -> Self {
+        let dir = TempDir::new(tag);
+        let box_ = dir.0.join("box");
+        let work = box_.join("work");
+        std::fs::create_dir_all(&work).expect("work tree");
+        std::fs::write(work.join("a.txt"), "v1\n").expect("seed file");
+
+        // init + first save THROUGH THE REAL BINARY: every save below rides
+        // the full production verb.
+        let init = run_cli_in(&box_, &["init", "--project", "save-lane"]);
+        assert_eq!(init.code, 0, "init failed: {}", init.stderr);
+        let save = run_cli_in(&box_, &["save", "--files", "--root", "./work"]);
+        assert_eq!(save.code, 0, "save failed: {}", save.stderr);
+
+        SaveWorld { dir, box_, work }
+    }
+
+    fn store_root(&self) -> PathBuf {
+        self.box_.join(".checkpoints")
+    }
+
+    fn main_head(&self) -> Option<String> {
+        let heads = run_cli_in(&self.box_, &["heads", "--json"]);
+        assert_eq!(heads.code, 0, "heads --json failed: {}", heads.stderr);
+        let value =
+            checkpoint_format::parse_json(heads.stdout.trim()).expect("heads payload parses");
+        value
+            .as_object()
+            .and_then(|v| v.get("heads"))
+            .and_then(checkpoint_format::JsonValue::as_array)
+            .and_then(|rows| {
+                rows.iter()
+                    .find(|h| {
+                        h.as_object()
+                            .and_then(|o| o.get("name"))
+                            .and_then(|n| n.as_str())
+                            == Some("main")
+                    })
+                    .cloned()
+            })
+            .map(|main| {
+                main.as_object()
+                    .and_then(|o| o.get("checkpoint_id"))
+                    .and_then(|i| i.as_str())
+                    .expect("head carries checkpoint_id")
+                    .to_string()
+            })
+    }
+
+    /// The parent ids of a stored record, read IN PROCESS with the real
+    /// record-store reader (allowed to a test harness).
+    fn record_parents_of(&self, id: &str) -> Vec<String> {
+        let publisher =
+            checkpoint_store::Publisher::open(self.store_root().as_path()).expect("store opens");
+        let records =
+            checkpoint_history::records::RecordStoreReader::new(&publisher.paths().records_dir);
+        let record = records
+            .read(
+                &checkpoint_format::RecordId::new(id)
+                    .expect("a stored head id is a valid record id"),
+            )
+            .expect("the head's record exists");
+        record
+            .parents()
+            .unwrap_or(&[])
+            .iter()
+            .map(|p| p.as_str().expect("parent ids are strings").to_string())
+            .collect()
+    }
+}
+
+/// T1: consecutive saves build a REAL parent chain (no refusal, no orphan).
+#[test]
+fn repeated_save_derives_each_new_record_from_the_previous_tip() {
+    let w = SaveWorld::new("rung-save-parent-chain");
+    let record1 = w.main_head().expect("record1 after world seed");
+
+    std::fs::write(w.work.join("a.txt"), "v2\n").expect("modify tree");
+    let second = run_cli_in(&w.box_, &["save", "--files", "--root", "./work"]);
+    assert_eq!(second.code, 0, "{}{}", second.stderr, second.stdout);
+    let record2 = w.main_head().expect("record2 after second save");
+    assert_ne!(record1, record2, "a changed tree mints a new record");
+
+    // PROOF WITHOUT NEW APIS: the in-process reader shows record2 hangs off
+    // record1 — parentage came from the verb, not manual wiring.
+    assert_eq!(
+        w.record_parents_of(&record2),
+        vec![record1],
+        "the second save derives from the previous tip"
+    );
+}
+
+/// T2: each completed save leaves a command-journal row behind.
+#[test]
+fn repeated_saves_leave_command_journal_evidence() {
+    let w = SaveWorld::new("rung-save-journal-evidence");
+    std::fs::write(w.work.join("a.txt"), "v2\n").expect("modify tree");
+    let second = run_cli_in(&w.box_, &["save", "--files", "--root", "./work"]);
+    assert_eq!(second.code, 0, "{}{}", second.stderr, second.stdout);
+
+    let journal = checkpoint_store::journal::CommandJournal::new(w.store_root());
+    let entries = journal.entries().expect("journal scans");
+    let commands = entries
+        .iter()
+        .filter(|row| {
+            row.as_object()
+                .and_then(|o| o.get("command"))
+                .and_then(checkpoint_format::JsonValue::as_str)
+                == Some("checkpoint")
+        })
+        .count();
+    assert!(
+        commands >= 2,
+        "two saves must leave >=2 'checkpoint' command rows; got {commands} of {}",
+        entries.len()
+    );
+}
+
+/// T3: saving onto a rewound main OVERWRITES — the displaced tip is rescued
+/// onto its own fork named in stdout, and the new record continues from the
+/// rewound tip.
+#[test]
+fn save_on_a_rewound_head_rescues_the_displaced_tip() {
+    let w = SaveWorld::new("rung-save-rewound-rescue");
+    let record1 = w.main_head().expect("record1");
+
+    std::fs::write(w.work.join("a.txt"), "v2\n").expect("modify tree");
+    let second = run_cli_in(&w.box_, &["save", "--files", "--root", "./work"]);
+    assert_eq!(second.code, 0, "{}{}", second.stderr, second.stdout);
+    let record2 = w.main_head().expect("record2");
+
+    // EXTERNALLY REWIND main back onto record1, exactly like an operator
+    // would reach for another line, using the REAL head store.
+    let publisher =
+        checkpoint_store::Publisher::open(w.store_root().as_path()).expect("store opens");
+    let heads = checkpoint_store::HeadStore::new(&publisher);
+    heads
+        .move_head(
+            "main",
+            &record1,
+            &checkpoint_store::MoveOptions {
+                reason: "rewind-sim",
+            },
+        )
+        .expect("external rewind moves main");
+
+    let third = run_cli_in(&w.box_, &["save", "--files", "--root", "./work"]);
+    assert_eq!(third.code, 0, "{}{}", third.stderr, third.stdout);
+    // THE RESCUE IS NAMED: the displaced tip AND the fork keeping it alive.
+    assert!(
+        third.stdout.contains(&format!("displaced tip {record2}")),
+        "the displaced tip is named:\n{}",
+        third.stdout
+    );
+    assert!(
+        third.stdout.contains("rescued onto fork \"pre-main-"),
+        "the rescue fork is named:\n{}",
+        third.stdout
+    );
+
+    let record3 = w.main_head().expect("main advanced past the rewound tip");
+    assert_ne!(record3, record1, "three distinct ids: record3 != record1");
+    assert_ne!(record3, record2, "three distinct ids: record3 != record2");
+    assert_ne!(record1, record2, "three distinct ids: record1 != record2");
+    assert_eq!(
+        w.record_parents_of(&record3),
+        vec![record1],
+        "the new line CONTINUES FROM THE REWOUND TIP"
+    );
+}
+
+/// T4: three consecutive saves over an UNCHANGED tree never refuse and
+/// produce three DISTINCT records hanging off each other.
+#[test]
+fn three_unchanged_saves_yield_three_distinct_records_with_valid_parents() {
+    let w = SaveWorld::new("rung-save-no-change-distinct"); // seed already saved once
+    let s1 = w.main_head().expect("first record");
+
+    let second = run_cli_in(&w.box_, &["save", "--files", "--root", "./work"]);
+    assert_eq!(
+        second.code, 0,
+        "an unchanged re-save must not refuse: {}{}",
+        second.stderr, second.stdout
+    );
+    let s2 = w.main_head().expect("second record");
+
+    let third = run_cli_in(&w.box_, &["save", "--files", "--root", "./work"]);
+    assert_eq!(third.code, 0, "{}{}", third.stderr, third.stdout);
+    let s3 = w.main_head().expect("third record");
+
+    assert_ne!(s1, s2, "distinct: s1 vs s2");
+    assert_ne!(s2, s3, "distinct: s2 vs s3");
+    assert_ne!(s1, s3, "distinct: s1 vs s3");
+    assert_eq!(w.record_parents_of(&s2), vec![s1.clone()]);
+    assert_eq!(w.record_parents_of(&s3), vec![s2]);
+}
