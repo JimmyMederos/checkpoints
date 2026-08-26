@@ -16,7 +16,7 @@ use checkpoint_cas::BlobReader;
 use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, ContentHash, JsonObject};
 use checkpoint_reconcile::{
-    apply_effect, BlobSource as EngineBlobSource, CoreOptions, CoreTarget, MaterializeEffect,
+    apply_site_effect, BlobSource as EngineBlobSource, CoreOptions, MaterializeEffect,
 };
 
 use super::{crash_point, refuse, Site};
@@ -45,18 +45,13 @@ impl EngineBlobSource for &NoBlobsAtThisSite {
     }
 }
 
-/// Newtype over the CAS reader so the certified-port trait impl stays in
-/// this crate (`BlobReader` is foreign; a bare `&&BlobReader` impl would be
-/// an orphan violation).
-struct CertifiedBlobs<'a>(&'a BlobReader);
+/// THE CAS PORT (review F2: no certification flags exist — the engine
+/// validates EVERY publication unconditionally; this port's own internal
+/// re-hash simply makes the engine's second pass a cheap no-op in practice
+/// while keeping cas/* refusal spellings byte-exact on its failures).
+struct CasBlobs<'a>(&'a BlobReader);
 
-impl EngineBlobSource for &CertifiedBlobs<'_> {
-    // THE CAS PORT IS CERTIFIED (`cas.read_bytes` refuses oversized objects
-    // and re-hashes before serving): the engine skips its duplicate
-    // cap/re-hash and every refusal reaches the caller byte-exact from the
-    // CAS itself.
-    const READS_CERTIFIED: bool = true;
-
+impl EngineBlobSource for &CasBlobs<'_> {
     fn read_blob(&self, hash: &ContentHash) -> Result<Vec<u8>, CheckpointError> {
         self.0.read_bytes(hash)
     }
@@ -96,9 +91,12 @@ pub(crate) fn phase_write_pass(
     let mut mode_unclaimed = Vec::new();
     let mut mode_unenforceable = Vec::new();
 
-    let engine_target = CoreTarget::new(site.rooted);
+    // THE SEALED LIVE SITE: minted by the authority itself — the effects
+    // adapter exists only as a view of the token whose acquisition already
+    // proved root identity. No bare handle can reach the engine.
+    let live_effects = site.authority.effects();
     let engine_options = CoreOptions {
-        max_blob_bytes: u64::MAX, // unused by certified reads; see module docs
+        max_blob_bytes: checkpoint_reconcile::DEFAULT_MAX_BLOB_BYTES,
         mode_observable: MODE_OBSERVABLE,
     };
     for entry in &site.plan.entries {
@@ -151,8 +149,8 @@ pub(crate) fn phase_write_pass(
         if let ManifestEntry::Link { target, .. } = entry {
             // THE ENGINE: create_symlink unlinks-for-replace AS THE THING IT
             // IS; a DIRECTORY in the way is a typed refusal, never a removal.
-            match apply_effect(
-                &engine_target,
+            match apply_site_effect(
+                &live_effects,
                 &&NoBlobsAtThisSite,
                 &engine_options,
                 &MaterializeEffect::PublishLink {
@@ -206,8 +204,8 @@ pub(crate) fn phase_write_pass(
                         // THE ENGINE carries the repair too (same chmod law
                         // scratch uses); an absent target lands in the same
                         // repaired bucket as today's silent Ok(None).
-                        match apply_effect(
-                            &engine_target,
+                        match apply_site_effect(
+                            &live_effects,
                             &&NoBlobsAtThisSite,
                             &engine_options,
                             &MaterializeEffect::SetMode {
@@ -250,9 +248,9 @@ pub(crate) fn phase_write_pass(
             claimed_size: Some(digest_size_mode.1),
             claimed_mode: digest_size_mode.2,
         };
-        match apply_effect(
-            &engine_target,
-            &&CertifiedBlobs(blob_reader),
+        match apply_site_effect(
+            &live_effects,
+            &&CasBlobs(blob_reader),
             &engine_options,
             &effect,
         ) {

@@ -155,6 +155,36 @@ impl LiveTreeAuthority {
             .hash_file_streaming(rel, ByteBudget::FILES_CONTENT)?
             .map(|(_, hex)| hex))
     }
+
+    /// THE SEALED LIVE EFFECT SITE (Gate-4 review round 5, F1): the only
+    /// constructive-effect adapter this crate exposes, minted solely by an
+    /// OWNED [`LiveTreeAuthority`] — the token whose existence already
+    /// proves the device/inode identity test passed at acquisition. No bare
+    /// `RootedDir` can reach it; read-only APIs never hold one.
+    pub fn effects(&self) -> LiveEffects<'_> {
+        LiveEffects {
+            rooted: self.rooted(),
+        }
+    }
+}
+
+/// The live adapter implementing checkpoint-reconcile's sealed
+/// [`checkpoint_reconcile::EffectSite`]: constructible ONLY through
+/// [`LiveTreeAuthority::effects`]. Its fields are private to this crate and
+/// the seal supertrait is implemented here and nowhere else.
+pub struct LiveEffects<'a> {
+    rooted: &'a PlatformRootedDir,
+}
+
+impl checkpoint_reconcile::__conductor_seal::EffectHostSeal for LiveEffects<'_> {}
+
+impl checkpoint_reconcile::EffectSite<checkpoint_fs::PlatformDir> for LiveEffects<'_> {
+    fn site_root(&self) -> &PlatformRootedDir {
+        self.rooted
+    }
+    fn site_prefix(&self) -> String {
+        String::new()
+    }
 }
 
 /// `isInsideRoot` (`files-restore.mjs:65`) under JS `path.resolve`

@@ -3,78 +3,74 @@
 //! publish bytes, links, and modes through THIS module — one implementation,
 //! not a shared trait over two independent executors.
 //!
+//! # Authority wall (Gate-4 review round 5, F1): sealed effect sites
+//!
+//! This engine is NOT publicly callable against an arbitrary rooted handle —
+//! private fields do not seal public constructors, so there are none. The
+//! ONLY way to apply an effect is [`apply_site_effect`], and it accepts only
+//! types implementing [`EffectSite`] — a trait sealed by
+//! `__conductor_seal::EffectHostSeal`, implemented for exactly two owners:
+//!
+//! - [`crate::ScratchMaterializeAuthority`] (this crate): the
+//!   witnessed-empty scratch adapter, minted by acquisition itself;
+//! - checkpoint-restore's `LiveTreeAuthority::effects()` view: the live
+//!   adapter exists ONLY as a borrow of an owned write-authority token, and
+//!   that token mints itself solely through `from_rooted`'s device/inode
+//!   (Windows: volume/file-index) identity proof. Read-only APIs can never
+//!   construct one (GATE4-INTERFACES pin 7).
+//!
+//! No caller can therefore publish a file, link, or mode without holding an
+//! authority whose acquisition law (witnessed emptiness / identity proof)
+//! already ran. Consent, rescue, and intent remain the live CALLER's duty —
+//! the wall this module enforces is that the ENGINE side has no unattested
+//! door at all.
+//!
 //! # What lives here (and nowhere else)
 //!
-//! - the typed desired-effect model both paths speak:
-//!   [`MaterializeEffect`] (`PublishFile` / `PublishLink` / `SetMode`);
+//! - the typed desired-effect model both paths speak: [`MaterializeEffect`];
 //! - the validation pipeline in its binding order: hash-shape check →
 //!   bounded blob read → size-cap check → **digest revalidation BEFORE
 //!   publication** → staged atomic publication (mode fchmod'd onto the
 //!   staging fd BEFORE the rename where modes are observable);
-//! - the application primitives: `durable_write(_with_mode)` rename-over
-//!   that never follows a final-component link, `create_symlink`
-//!   (unlink-as-the-thing-it-is inside the fs layer), `chmod` (no-follow);
-//! - typed per-effect outcomes ([`EngineOutcome`]) that each consumer maps
-//!   onto its own reporting shapes;
-//! - a process-global application counter ([`engine_effect_applications`])
-//!   used ONLY as mechanical evidence that both consumers enter this exact
-//!   symbol (integration-test proof, Gate 4 receipt).
+//! - the application primitives via the site's rooted handle:
+//!   `durable_write(_with_mode)` rename-over that never follows a final-
+//!   component link, `create_symlink` (unlink-as-the-thing-it-is), `chmod`;
+//! - typed per-effect outcomes ([`EngineOutcome`]) each consumer maps onto
+//!   its own reporting shapes;
+//! - the process-global application counter ([`engine_effect_applications`])
+//!   used ONLY as mechanical same-symbol evidence in the shared-core proof.
 //!
-//! # What deliberately does NOT live here
+//! # Bounded reads and digest revalidation — UNCONDITIONAL (review F2)
 //!
-//! Deletion authority of any kind. [`CoreTarget`] wraps the rooted handle
-//! privately and exposes only constructive primitives; there is no unlink,
-//! remove, or traversal method reachable from this module, so neither the
-//! scratch authority nor any future caller can hand the core a delete
-//! capability. Sequencing (the scratch three-pass order vs the live
-//! manifest-order contract) stays with the drivers: order IS per-path
-//! contract ("preserve effect ordering"), determinism comes from the
-//! planner's sorted plans on the scratch side and the frozen manifest order
-//! on the live side, and stop-on-first-failure semantics differ by consumer
-//! law. The engine guarantees ONE effect applies identically wherever it is
-//! asked to.
-//!
-//! # Bounded reads and digest revalidation across trust levels
-//!
-//! The [`EffectSource::READS_CERTIFIED`] flag states whether the port itself
-//! refuses oversized objects and never serves bytes failing re-hash. The
-//! production CAS port sets it (`cas.read_bytes` enforces the 256 MiB read
-//! cap and re-hashes before serving, `crates/checkpoint-cas/src/lib.rs`),
-//! so no second hash pass runs in production and every refusal spelling is
-//! byte-exact with today's behavior. For ports that do not certify (the
-//! in-memory test maps), THE ENGINE performs the identical cap check and
-//! re-hash itself before staging — one implementation, applied per trust
-//! level, never a second executor.
+//! EVERY byte publication is capped AND re-hashed HERE, before staging — no
+//! implementor of [`BlobSource`] can vouch its way past validation (a
+//! former certification constant was forgeable by any trait impl and is
+//! GONE). A port may additionally verify internally (the CAS read does),
+//! which costs a second hash pass on the live path; correctness outranks
+//! that micro-cost, and refusals stay byte-exact from whichever layer sees
+//! the fault first.
 
 use checkpoint_format::{error, CheckpointError, ContentHash, JsonObject, JsonValue};
 use checkpoint_fs::backend::DirHandle;
 use checkpoint_fs::{PublishOptions, RootedDir, SymlinkOutcome, MODE_MASK};
 
 /// Whether this platform observes POSIX modes (`files-lane.mjs:366`
-/// `MODE_OBSERVABLE`). Consolidated here as THE single constant: the scratch
-/// `MaterializeOptions::default()` and the restore write pass derive from
-/// this instead of carrying two spellings.
+/// `MODE_OBSERVABLE`). THE single consolidated constant: scratch defaults
+/// and the live write pass derive from this definition.
 pub const MODE_OBSERVABLE: bool = !cfg!(windows);
 
 /// Default per-blob read cap, equal to `checkpoint_cas::MAX_READ_BYTES`
-/// (256 MiB). Applied by the engine against NON-certifying sources; a
-/// certified CAS source enforces the same cap itself.
+/// (256 MiB). Enforced by the engine unconditionally.
 pub const DEFAULT_MAX_BLOB_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Read access to the bytes a content address names.
-///
-/// This is the ONE blob port both consumers share. Implementations are raw
-/// maps (tests) or the CAS reader (`certified`, below).
+/// Read access to the bytes a content address names. Deliberately a PLAIN
+/// data port (review F2): implementations carry NO trust flags — every
+/// consumer of their bytes goes through the engine's own cap + re-hash.
 pub trait BlobSource {
     fn read_blob(&self, hash: &ContentHash) -> Result<Vec<u8>, CheckpointError>;
-    /// TRUE when this port refuses oversized objects and re-hashes before
-    /// serving bytes (`cas.read_bytes` law). Certified sources let the
-    /// engine skip duplicate cap/re-hash work without weakening either law.
-    const READS_CERTIFIED: bool = false;
 }
 
 impl BlobSource for &checkpoint_cas::BlobReader {
-    const READS_CERTIFIED: bool = true;
     fn read_blob(&self, hash: &ContentHash) -> Result<Vec<u8>, CheckpointError> {
         checkpoint_cas::BlobReader::read_bytes(self, hash)
     }
@@ -110,8 +106,8 @@ impl MaterializeEffect {
         }
     }
 
-    /// Which fs primitive this effect drives, carried on failures so the
-    /// LIVE driver can wrap its frozen refusal codes while the SCRATCH
+    /// Which primitive a failure came from (error-code routing aid): the
+    /// LIVE driver wraps `restore/*` codes by origin while the SCRATCH
     /// driver passes errors through verbatim — exactly as each does today.
     pub fn origin(&self) -> Origin {
         match self {
@@ -122,10 +118,10 @@ impl MaterializeEffect {
     }
 }
 
-/// Which primitive a failure came from (error-code routing aid, see above).
+/// Which stage produced a failure (driver-side wrapping aid).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
-    /// Reading/validating bytes, or staging/publishing the file.
+    /// Reading/validating bytes.
     BlobRead,
     ContentWrite,
     LinkCreate,
@@ -148,47 +144,30 @@ impl Default for CoreOptions {
     }
 }
 
-/// The constructive-only capability the engine needs. Wraps the rooted
-/// handle PRIVATELY: no caller can extract it, and the type exposes no
-/// delete/removal primitive at all — deletion authority cannot reach the
-/// core from either side (sealed capability, not a policy flag).
-///
-/// An optional `prefix` scopes every fs call beneath one subdirectory of the
-/// handle WITHOUT re-opening anything by name (the scratch materializer's
-/// single-handle containment law: effects land under `{scratch}/rel` through
-/// the SAME witnessed parent handle). The live restore uses the unprefixed
-/// form over its own project-root handle. The prefix never leaks into
-/// outcomes or failures — those carry the plan's own relative paths.
-pub struct CoreTarget<'a, D: DirHandle> {
-    root: &'a RootedDir<D>,
-    prefix: String,
+// ---------------------------------------------------------------------------
+// The sealed effect-site wall (review F1)
+// ---------------------------------------------------------------------------
+
+/// CONDUCTOR-OWNED SEAL. Doc-hidden BY DESIGN but left nameable so the two
+/// sanctioned crates compile against it; implementing this outside the
+/// conductor-owned pair is treated as a conductor-level API breakage, not a
+/// supported extension point. Nothing else implements it anywhere in the
+/// workspace (enforced by review).
+#[doc(hidden)]
+pub mod __conductor_seal {
+    pub trait EffectHostSeal {}
 }
 
-impl<'a, D: DirHandle> CoreTarget<'a, D> {
-    /// Effects apply against `root` itself (live tree).
-    pub fn new(root: &'a RootedDir<D>) -> Self {
-        Self {
-            root,
-            prefix: String::new(),
-        }
-    }
-
-    /// Effects apply against `{prefix}/{path}` beneath the SAME handle
-    /// (scratch discipline).
-    pub fn scoped(root: &'a RootedDir<D>, prefix: &str) -> Self {
-        Self {
-            root,
-            prefix: prefix.to_string(),
-        }
-    }
-
-    fn full(&self, rel: &str) -> String {
-        if self.prefix.is_empty() {
-            rel.to_string()
-        } else {
-            format!("{}/{}", self.prefix, rel)
-        }
-    }
+/// A place effects may land. Implemented ONLY by the two authorities named
+/// in the module docs; the engine reads the rooted handle and prefix FROM
+/// the site, so no public constructor of any raw handle-view exists.
+pub trait EffectSite<D: DirHandle>: __conductor_seal::EffectHostSeal {
+    /// The handle effects execute through.
+    fn site_root(&self) -> &RootedDir<D>;
+    /// Subdirectory prefix inside that handle (scratch discipline scopes
+    /// beneath its own name through the SAME witnessed parent handle; the
+    /// live site uses the unprefixed root).
+    fn site_prefix(&self) -> String;
 }
 
 /// Typed outcome of one successful effect application.
@@ -241,36 +220,44 @@ fn fail(path: &str, origin: Origin, error: CheckpointError) -> EngineFailure {
 use std::sync::atomic::{AtomicU64, Ordering};
 static ENGINE_APPLICATIONS: AtomicU64 = AtomicU64::new(0);
 
-/// Successful effect applications through [`apply_effect`] in this process.
-/// Test-only mechanical evidence: a proof test asserts BOTH the prove
-/// rehearsal and a live destructive restore advance THIS counter, i.e. both
-/// enter the same compiled engine — a shared helper name could not do that.
+/// Successful effect applications through [`apply_site_effect`] in this
+/// process. Test-only mechanical evidence: a proof test asserts BOTH the
+/// prove rehearsal and a live destructive restore advance THIS counter, i.e.
+/// both enter the same compiled engine.
 #[doc(hidden)]
 pub fn engine_effect_applications() -> u64 {
     ENGINE_APPLICATIONS.load(Ordering::SeqCst)
 }
 
 // ---------------------------------------------------------------------------
-// The engine
+// The engine — ONE door, validated sites only
 // ---------------------------------------------------------------------------
 
-/// Apply one constructive effect through THE shared pipeline.
+/// Apply one constructive effect through THE shared pipeline at the given
+/// SEALED site. See module docs: this is the only application entry.
 ///
 /// Validation order (binding): hash shape → bounded read → size cap →
 /// digest revalidation BEFORE publication → stage (+fchmod where modes are
-/// observable) → atomic rename-over. Every later effect sees none of this
-/// if any step refuses.
-pub fn apply_effect<D: DirHandle, S: BlobSource>(
-    target: &CoreTarget<'_, D>,
+/// observable) → atomic rename-over. Every later step sees nothing if any
+/// earlier one refuses.
+pub fn apply_site_effect<D: DirHandle, S: ?Sized + BlobSource>(
+    site: &impl EffectSite<D>,
     source: &S,
     options: &CoreOptions,
     effect: &MaterializeEffect,
 ) -> Result<EngineOutcome, EngineFailure> {
-    let root = target.root;
-    let full = |rel: &str| target.full(rel);
+    let root = site.site_root();
+    let full = |rel: &str| -> String {
+        let prefix = site.site_prefix();
+        if prefix.is_empty() {
+            rel.to_string()
+        } else {
+            format!("{prefix}/{rel}")
+        }
+    };
     match effect {
         MaterializeEffect::SetMode { path, mode } => {
-            // PAUSE WINDOW: inputs validated/observed, no fs mutation yet.
+            // PAUSE WINDOW (Finding 3): inputs observed, no fs mutation yet.
             checkpoint_format::seam::pause_point("materialize:pre-mode-set");
             // No-follow end to end; the fs layer masks with MODE_MASK.
             // Ok(None) = absent at apply time (C8): reported, not failed.
@@ -294,16 +281,15 @@ pub fn apply_effect<D: DirHandle, S: BlobSource>(
             path,
             target: link_target,
         } => {
-            // PAUSE WINDOW: observed, unmutated — hostile state planted
-            // here meets create_symlink's own guard rails on release.
+            // PAUSE WINDOW: observed, unmutated — hostile state planted here
+            // meets create_symlink's own guard rails on release.
             checkpoint_format::seam::pause_point("materialize:pre-link-publish");
             // rm force + symlink(target, resolved) as ONE typed fs call: the
-            // layer unlinks an existing file/link/special AS THE THING IT
-            // IS, refuses a directory typed, stores the target verbatim,
-            // never creates parents. An absent parent is a typed refusal —
-            // the driver sequencing decides whether a parent effect creates
-            // it first (scratch three-pass) or post-consent creation already
-            // ran (live).
+            // layer unlinks an existing file/link/special AS THE THING IT IS,
+            // refuses a directory typed, stores the target verbatim, never
+            // creates parents. Driver sequencing decides whether a parent
+            // effect creates it first (scratch three-pass) or post-consent
+            // creation already ran (live).
             match root.create_symlink(&full(path), link_target) {
                 Ok(outcome) => {
                     ENGINE_APPLICATIONS.fetch_add(1, Ordering::SeqCst);
@@ -323,7 +309,7 @@ pub fn apply_effect<D: DirHandle, S: BlobSource>(
         } => {
             // A file effect without a well-formed hash can never be written;
             // the JS executor discovers the same when `cas.read` is handed
-            // `undefined` (files-restore.mjs write pass). Exact spelling.
+            // `undefined`. Exact frozen spelling.
             let Some(hash) = hash else {
                 return Err(fail(
                     path,
@@ -343,10 +329,9 @@ pub fn apply_effect<D: DirHandle, S: BlobSource>(
             let bytes = source
                 .read_blob(&hash)
                 .map_err(|e| fail(path, Origin::BlobRead, e))?;
-            // Bound check for non-certifying ports (certified CAS sources
-            // enforce the same ceiling inside their own read; see module
-            // docs — one law, applied at the trust boundary of the port).
-            if !S::READS_CERTIFIED && bytes.len() as u64 > options.max_blob_bytes {
+            // SIZE CAP — UNCONDITIONAL (review F2): no source can vouch past
+            // the materialization read ceiling.
+            if bytes.len() as u64 > options.max_blob_bytes {
                 return Err(fail(
                     path,
                     Origin::BlobRead,
@@ -361,38 +346,35 @@ pub fn apply_effect<D: DirHandle, S: BlobSource>(
                     ),
                 ));
             }
-            // Never-serve-corrupt, applied AT THE ENGINE BOUNDARY for
-            // non-certifying ports: re-hash the bytes and refuse before a
-            // single byte is staged.
-            if !S::READS_CERTIFIED {
-                let actual = checkpoint_format::sha256_hex(&bytes);
-                if actual != hash.as_str() {
-                    return Err(fail(
-                        path,
-                        Origin::BlobRead,
-                        error::integrity_error(
-                            "cas/corrupt-object",
-                            "object bytes do not hash to their content address",
-                            JsonObject::from([
-                                ("hash", JsonValue::Str(hash.as_str().to_string())),
-                                ("actual", JsonValue::Str(actual)),
-                                ("quarantined", JsonValue::Null),
-                            ]),
-                        ),
-                    ));
-                }
+            // DIGEST REVALIDATION BEFORE PUBLICATION — UNCONDITIONAL (review
+            // F2): re-hash the bytes against their content address and refuse
+            // before a single byte is staged, no matter how trustworthy the
+            // port claims to be.
+            let actual = checkpoint_format::sha256_hex(&bytes);
+            if actual != hash.as_str() {
+                return Err(fail(
+                    path,
+                    Origin::BlobRead,
+                    error::integrity_error(
+                        "cas/corrupt-object",
+                        "object bytes do not hash to their content address",
+                        JsonObject::from([
+                            ("hash", JsonValue::Str(hash.as_str().to_string())),
+                            ("actual", JsonValue::Str(actual)),
+                            ("quarantined", JsonValue::Null),
+                        ]),
+                    ),
+                ));
             }
 
-            // A FRESH FILE IS BORN WITH THE UMASK'S MODE, NOT THE
-            // CHECKPOINT'S: when the manifest claims a mode and this platform
-            // observes modes, the write is not finished until the file carries
-            // the claim — fchmod'd onto the STAGING fd BEFORE the publish
-            // rename (no post-rename chmod window), skipped entirely where
-            // modes are unobservable. Outcomes report what happened.
-            // PAUSE WINDOW: bytes bounded-validated AND re-hashed against
-            // their address, destination untouched — the classic
-            // observation-to-effect window a hostile actor gets.
+            // PAUSE WINDOW: bytes bounded-validated AND re-hashed, destination
+            // untouched — the classic observation-to-effect window.
             checkpoint_format::seam::pause_point("materialize:before-file-publish");
+            // A FRESH FILE IS BORN WITH THE UMASK'S MODE, NOT THE CHECKPOINT'S:
+            // when the manifest claims a mode and this platform observes
+            // modes, the mode is fchmod'd onto the STAGING fd BEFORE the
+            // publish rename (no post-rename chmod window), skipped entirely
+            // where modes are unobservable. Outcomes report what happened.
             let published = match (claimed_mode, options.mode_observable) {
                 (Some(mode), true) => {
                     root.durable_write_with_mode(
