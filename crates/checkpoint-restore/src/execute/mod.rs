@@ -312,8 +312,13 @@ pub(crate) struct Site<'a> {
     pub(crate) root_real: std::path::PathBuf,
 }
 
-/// Perform the destructive restore. (The public signature is pinned by
-/// callers; its eight parameters are the API, not an internal smell.)
+/// Perform the destructive restore.
+///
+/// The eight-parameter signature is the PUBLIC API (pinned by every
+/// caller and the Wave-2/3 review record); the allow applies to this
+/// entry point only — every INTERNAL phase function takes a Site or a
+/// typed outcome struct.
+#[allow(clippy::too_many_arguments)]
 pub fn execute_restore<S: RescueSink>(
     authority: &crate::LiveTreeAuthority,
     plan: &RestorePlan,
