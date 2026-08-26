@@ -1,0 +1,82 @@
+//! Phase 4 — the DELETE PASS: re-checked one unlink away, not at plan time.
+
+use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
+
+use super::{crash_point, refuse, Site};
+use crate::describe::{RestoreIntent, RestorePhase};
+
+/// The delete pass's outcome buckets.
+pub(crate) struct DeletePassOutcome {
+    pub(crate) deleted: Vec<String>,
+    pub(crate) skipped: Vec<String>,
+}
+
+pub(crate) fn phase_delete_pass(
+    site: &Site<'_>,
+    intent: &mut RestoreIntent,
+    rescue_ref: &str,
+) -> Result<DeletePassOutcome, CheckpointError> {
+    // ---- 2. DELETE PASS: re-checked one unlink away, not at plan time.
+    site.authority.revalidate_binding().map_err(|e| {
+        refuse(
+            "restore/root-identity-changed",
+            e.to_string(),
+            JsonObject::new(),
+        )
+    })?;
+    intent.phase = RestorePhase::Deleting;
+    crate::describe::record_intent(site.control_dir, intent)?;
+    let mut deleted = Vec::new();
+    let mut skipped = Vec::new();
+    for path in &site.plan.delete_paths {
+        use crate::resolve::UnlinkResolution;
+        match crate::resolve::resolve_for_unlink(
+            site.authority,
+            path,
+            site.plan.store_root_real.as_deref(),
+            &site.plan.floor_paths,
+        ) {
+            UnlinkResolution::Protected { boundary, .. } => {
+                return Err(refuse(
+                    "restore/boundary-escape",
+                    format!(
+                        "refusing to unlink {path}: it now resolves inside a protected boundary ({boundary})"
+                    ),
+                    JsonObject::from([
+                        ("path", JsonValue::from(path.as_str())),
+                        ("rescue_ref", JsonValue::from(rescue_ref)),
+                    ]),
+                ))
+            }
+            UnlinkResolution::Escaped { .. } => {
+                return Err(refuse(
+                    "restore/link-escape",
+                    format!("refusing to unlink {path}: it resolves outside the restore root"),
+                    JsonObject::from([("rescue_ref", JsonValue::from(rescue_ref))]),
+                ))
+            }
+            UnlinkResolution::Directory { .. } => {
+                return Err(refuse(
+                    "restore/unexpected-directory",
+                    format!(
+                        "refusing to unlink {path}: it is a directory and this executor never removes trees recursively"
+                    ),
+                    JsonObject::new(),
+                ))
+            }
+            UnlinkResolution::CannotTell { error } => return Err(error),
+            UnlinkResolution::Gone => {
+                skipped.push(path.clone());
+                continue;
+            }
+            // A LINK IS UNLINKED AS A LINK: the name goes, never the thing
+            // at the other end.
+            UnlinkResolution::Ok { .. } => site.rooted.remove_entry(path).map_err(|e| {
+                refuse("restore/unlink-failed", e.to_string(), JsonObject::new())
+            })?,
+        }
+        deleted.push(path.clone());
+        crash_point("restore:mid-delete");
+    }
+    Ok(DeletePassOutcome { deleted, skipped })
+}

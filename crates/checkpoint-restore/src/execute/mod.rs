@@ -1,0 +1,536 @@
+//! THE DESTRUCTIVE RESTORE (`executeRestoreFiles`, files-restore.mjs:839).
+//!
+//! Laws carried from the oracle, each load-bearing:
+//! - RESCUE IS REQUIRED and there is no flag beside it.
+//! - The durable intent is written BEFORE anything is unlinked, and again
+//!   at every phase boundary — a kill anywhere leaves a record naming the
+//!   phase it never got past and the rescue that recovers it.
+//! - Every delete and write is RE-CHECKED one syscall away, never trusted
+//!   from the description moment (the dry-run-then-confirm gap IS that
+//!   window). R-G4-1: handle refusals supersede classification.
+//! - A link is unlinked AS A LINK; a manifest link is rewritten as a link;
+//!   content lands through staged-write + rename that never follows a
+//!   final-component link (`durable_write` through the authority).
+//! - Husks go LAST: `rmdir` is asked its question about the FINAL tree,
+//!   and its inability to remove a non-empty directory IS the guard.
+
+mod admission;
+mod delete_pass;
+mod husk_finalize;
+mod rescue_intent;
+mod write_pass;
+
+use std::path::PathBuf;
+
+use checkpoint_cas::BlobReader;
+use checkpoint_format::error::refusal;
+use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
+
+use crate::announce::{
+    assess_delete_set, render_announcement, Announcement, CapturedPaths, DeleteThresholds,
+    ManifestEntry,
+};
+use crate::describe::{
+    apply_emptied_report, derive_emptied_directories, describe_delete_set, describe_write_set,
+    inspect_intent, record_intent,
+};
+use crate::rescue::RescueSink;
+
+/// Everything a destructive restore acts on. Assembled by composition above
+/// the planning surfaces; `prove` will feed the SAME core.
+#[derive(Clone)]
+pub struct RestorePlan {
+    pub delete_paths: Vec<String>,
+    /// THE SOURCE WITNESS (re-review Wave-2 P1): the checkpoint tip being
+    /// restored from. Part of the plan identity — a moved tip stales every
+    /// outstanding token.
+    pub source_tip: Option<String>,
+    pub entries: Vec<ManifestEntry>,
+    /// Real-resolved store root (boundary `"checkpoint-store"`), if any.
+    pub store_root_real: Option<PathBuf>,
+    pub floor_paths: Vec<PathBuf>,
+    /// Plan-known boundary facts (distinct from runtime discoveries).
+    pub protected_by_boundary: Vec<(String, String)>,
+    pub inert_by_boundary: Vec<(String, String)>,
+    /// THE DIFFERENT-ROOT FACT (Wave-2 review #4): planned acceptance of
+    /// restoring outside the captured root. Part of consent identity and
+    /// copied into every announcement — the loudest renderer line must be
+    /// bound by the receipt like everything else.
+    pub root_override: Option<RootOverrideEvidence>,
+}
+
+/// Typed expected/actual root identities for an accepted override.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootOverrideEvidence {
+    pub expected_root_id: String,
+    pub actual_root_id: String,
+}
+
+impl RestorePlan {
+    /// THE STABLE PLAN IDENTITY (re-review Wave-2 P1): a canonical digest
+    /// over the root witness, the exact planned effects, AND every
+    /// effect-bearing boundary policy — store/floor boundaries and plan-
+    /// known protected/inert rows decide what executes, so they are part
+    /// of the identity. Confirmation and resume bind to THIS.
+    pub fn digest(&self, root_id: &str) -> Result<String, CheckpointError> {
+        let int = |v: u64| -> Result<JsonValue, CheckpointError> {
+            i64::try_from(v).map(JsonValue::Int).map_err(|_| {
+                refusal(
+                    "restore/plan-out-of-range",
+                    format!("plan size {v} exceeds the safe integer range"),
+                    JsonObject::new(),
+                )
+            })
+        };
+        use checkpoint_format::JsonObject;
+        let mut writes: Vec<JsonValue> = Vec::new();
+        for e in &self.entries {
+            match e {
+                ManifestEntry::File {
+                    path,
+                    digest,
+                    size,
+                    mode,
+                } => writes.push(JsonValue::Object(JsonObject::from([
+                    ("kind", JsonValue::from("file")),
+                    ("path", JsonValue::from(path.as_str())),
+                    ("digest", JsonValue::from(digest.as_str())),
+                    ("size", int(*size)?),
+                    (
+                        "mode",
+                        mode.map(|m| JsonValue::Int(i64::from(m)))
+                            .unwrap_or(JsonValue::Null),
+                    ),
+                ]))),
+                ManifestEntry::Link { path, target } => {
+                    writes.push(JsonValue::Object(JsonObject::from([
+                        ("kind", JsonValue::from("link")),
+                        ("path", JsonValue::from(path.as_str())),
+                        ("target", JsonValue::from(target.as_str())),
+                    ])));
+                }
+            }
+        }
+        let mut deletes: Vec<&String> = self.delete_paths.iter().collect();
+        deletes.sort();
+        // EFFECT-BEARING POLICY IS IDENTITY TOO (re-review #2): removing an
+        // inert row or moving a floor must stale every outstanding token.
+        let opt_path = |p: &Option<PathBuf>| {
+            p.as_deref()
+                .map(|p| JsonValue::from(p.to_string_lossy().to_string()))
+                .unwrap_or(JsonValue::Null)
+        };
+        let pairs = |rows: &[(String, String)]| {
+            let mut v: Vec<(String, String)> = rows.to_vec();
+            v.sort();
+            JsonValue::Array(
+                v.into_iter()
+                    .map(|(a, b)| {
+                        JsonValue::Object(JsonObject::from([
+                            ("path", JsonValue::from(a.as_str())),
+                            ("why", JsonValue::from(b.as_str())),
+                        ]))
+                    })
+                    .collect(),
+            )
+        };
+        let floors: Vec<String> = self
+            .floor_paths
+            .iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
+        let value = JsonValue::Object(JsonObject::from([
+            ("root_id", JsonValue::from(root_id)),
+            ("source_tip", opt_path_src(&self.source_tip)),
+            (
+                "deletes",
+                JsonValue::Array(
+                    deletes
+                        .into_iter()
+                        .map(|d| JsonValue::from(d.as_str()))
+                        .collect(),
+                ),
+            ),
+            ("writes", JsonValue::Array(writes)),
+            ("store_root", opt_path(&self.store_root_real)),
+            (
+                "floor_paths",
+                JsonValue::Array(floors.iter().map(|f| JsonValue::from(f.as_str())).collect()),
+            ),
+            ("protected_by_boundary", pairs(&self.protected_by_boundary)),
+            ("inert_by_boundary", pairs(&self.inert_by_boundary)),
+            (
+                "root_override",
+                match &self.root_override {
+                    None => JsonValue::Null,
+                    Some(ro) => JsonValue::Object(JsonObject::from([
+                        ("expected", JsonValue::from(ro.expected_root_id.as_str())),
+                        ("actual", JsonValue::from(ro.actual_root_id.as_str())),
+                    ])),
+                },
+            ),
+        ]));
+        let bytes = checkpoint_format::canonical_bytes(&value)?;
+        Ok(checkpoint_format::sha256_hex(&bytes))
+    }
+
+    /// The MEASURED CONSEQUENCE identity: a LOSSLESS canonical projection
+    /// of the complete typed Announcement + Assessment. Canonical
+    /// serialization for CheckpointError = {code, message, detail} with the
+    /// detail canonicalized; every collection is order-normalized; no
+    /// safety-relevant row or field is omitted.
+    pub fn consequence_digest(
+        announcement: &Announcement,
+        assessment: &crate::announce::Assessment,
+    ) -> Result<String, CheckpointError> {
+        // ONE TRUE SERIALIZATION (Wave-3 re-review round 3): the receipt
+        // is EXACTLY the shared canonical objects — no second projection
+        // exists to drift. Policy/witness identity is bound separately by
+        // plan_digest and root_identity on the token.
+        let announcement_canonical = crate::consequence_json::announcement_json(announcement)?;
+        let assessment_canonical = crate::consequence_json::assessment_json(assessment)?;
+        Ok(checkpoint_format::sha256_hex(
+            &checkpoint_format::canonical_bytes(&JsonValue::Object(JsonObject::from([
+                ("announcement", announcement_canonical),
+                ("assessment", assessment_canonical),
+            ])))?,
+        ))
+    }
+}
+
+fn opt_path_src(v: &Option<String>) -> JsonValue {
+    v.as_deref().map(JsonValue::from).unwrap_or(JsonValue::Null)
+}
+
+/// A TYPED CONFIRMATION RECEIPT (re-review Wave-2 P1): bound to the exact
+/// plan identity and root witness. A plain boolean authorizes whatever is
+/// recomputed later; this token refuses stale plans by construction.
+/// Constructed only through [`confirm_plan`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsentToken {
+    pub(crate) plan_digest: String,
+    pub(crate) root_identity: String,
+    pub(crate) consequence_digest: String,
+    pub(crate) confirmed_unusual: bool,
+}
+
+/// Mint a confirmation receipt for THIS OBSERVED CONSEQUENCE against THIS
+/// live authority (re-review Wave-2 P1): the announcement and assessment
+/// are DERIVED HERE and their digest is bound into the token. A receipt is
+/// for what was measured, never for whatever gets recomputed later.
+pub fn confirm_plan(
+    authority: &crate::LiveTreeAuthority,
+    plan: &RestorePlan,
+    captured_paths: Option<&CapturedPaths>,
+    thresholds: DeleteThresholds,
+    accept_unusual: bool,
+) -> Result<ConsentToken, CheckpointError> {
+    let root_id = authority.identity_summary();
+    let plan_digest = plan.digest(&root_id)?;
+    let announcement = build_announcement(authority, plan)?;
+    let assessment = assess_delete_set(&announcement, captured_paths, thresholds);
+    // THE CEREMONY'S DOOR: an unusual or unanswerable set refuses right
+    // here unless the explicit second confirmation was given.
+    if (assessment.unusual || assessment.cannot_tell) && !accept_unusual {
+        return Err(refuse(
+            if assessment.cannot_tell {
+                "restore/cannot-assess-delete-set"
+            } else {
+                "restore/unusual-delete-set"
+            },
+            "refusing to confirm without a second confirmation: this delete set is unusual or cannot be assessed",
+            JsonObject::new(),
+        ));
+    }
+    Ok(ConsentToken {
+        plan_digest,
+        root_identity: root_id,
+        consequence_digest: RestorePlan::consequence_digest(&announcement, &assessment)?,
+        confirmed_unusual: accept_unusual,
+    })
+}
+
+/// Executor inputs beyond the plan.
+pub struct ExecuteArgs {
+    pub control_dir: PathBuf,
+    pub resume: bool,
+    pub dry_run: bool,
+}
+
+#[derive(Debug)]
+pub struct ExecuteOutcome {
+    pub announcement: Announcement,
+    pub lines: Vec<String>,
+    pub deleted: Vec<String>,
+    pub skipped: Vec<String>,
+    pub written: Vec<String>,
+    pub verified: Vec<String>,
+    pub mode_repaired: Vec<String>,
+    /// THREE MODE NUMBERS, NOT ONE (frozen executor): a path the platform
+    /// could not ask about is NEVER reported as verified.
+    pub mode_unclaimed: Vec<String>,
+    pub mode_unenforceable: Vec<String>,
+    pub removed_dirs: Vec<String>,
+    pub kept_dirs: Vec<(String, String)>,
+    pub rescue_ref: Option<String>,
+    /// The rescue HEAD's name (discoverable identity): a caller can name
+    /// it back to the store without scanning every head.
+    pub rescue_head: Option<String>,
+    pub resumed: bool,
+}
+
+pub(crate) fn refuse(
+    code: &'static str,
+    message: impl Into<String>,
+    detail: JsonObject,
+) -> CheckpointError {
+    refusal(code, message, detail)
+}
+
+/// Registration law: names live in checkpoint-store's CRASH_POINTS; firing
+/// requires both env arms, then abort()s like SIGKILL.
+pub(crate) fn crash_point(name: &str) {
+    checkpoint_store::seam::crash_point(name);
+}
+
+pub(crate) fn now_iso() -> String {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or_default();
+    checkpoint_store::init::iso_ms_utc(ms)
+}
+
+/// THE SHARED RUN SITE: the per-run data every destructive phase reads.
+/// Phases take `(&Site, &mut RestoreIntent, ...)` with ONLY the extras
+/// they need — no argument lists grow with the protocol.
+pub(crate) struct Site<'a> {
+    pub(crate) authority: &'a crate::LiveTreeAuthority,
+    pub(crate) rooted: &'a checkpoint_fs::PlatformRootedDir,
+    pub(crate) plan: &'a RestorePlan,
+    pub(crate) control_dir: &'a std::path::Path,
+    pub(crate) root_real: std::path::PathBuf,
+}
+
+/// Perform the destructive restore.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_restore<S: RescueSink>(
+    authority: &crate::LiveTreeAuthority,
+    plan: &RestorePlan,
+    args: &ExecuteArgs,
+    confirmation: Option<&ConsentToken>,
+    rescue: Option<&S>,
+    blobs: Option<&BlobReader>,
+    captured_paths: Option<&CapturedPaths>,
+    thresholds: DeleteThresholds,
+) -> Result<ExecuteOutcome, CheckpointError> {
+    // THE ORCHESTRATOR IS A SEQUENCER (Gate 4 Wave 4): every phase body
+    // lives in a typed `phase_*` function in a sibling module, moved
+    // verbatim — the order of effects, refusals, intent states, consent
+    // digests, rescue identity, and crash seams is unchanged. See
+    // GATE4-WAVE4-MAP.md.
+
+    // ---- 0. DRY RUN: what is about to happen, WITHOUT it happening.
+    if args.dry_run {
+        return phase_dry_run(authority, plan, captured_paths, thresholds);
+    }
+
+    preflight_guard(args, rescue)?;
+
+    let existing = inspect_intent(&args.control_dir).map_err(|e| {
+        refusal(
+            "restore/intent-inspect-failed",
+            e.to_string(),
+            JsonObject::new(),
+        )
+    })?;
+    // ---- 1 + 1b. ADMISSION: resume classification AND binding checks in
+    // one typed constructor — Admission::Resumed exists ONLY if the
+    // recorded root witness and plan digest validated against this run.
+    let admission = admission::admit(authority, &existing, args.resume, plan, confirmation)?;
+
+    // ---- 0b. ANNOUNCEMENT + ASSESSMENT, from the SAME derivation the
+    // dry-run uses — computed BEFORE any consent comparison, so the token
+    // is judged against what is about to happen, not what once was.
+    let announcement = build_announcement(authority, plan)?;
+    let assessment = assess_delete_set(&announcement, captured_paths, thresholds);
+
+    // AUTHORITY ON A RESUME COMES FROM THE READABLE INTENT: binding was
+    // validated inside admit; the ORIGINAL evidence below is preserved
+    // verbatim. Only a FRESH run re-judges its confirmation receipt.
+    match &admission {
+        admission::Admission::Fresh { .. } => {
+            admission::verify_consent(authority, plan, confirmation, &announcement, &assessment)?
+        }
+        admission::Admission::Resumed { .. } => {}
+    }
+
+    let site = Site {
+        authority,
+        rooted: authority.rooted(),
+        plan,
+        control_dir: &args.control_dir,
+        root_real: authority.root_real().to_path_buf(),
+    };
+
+    // ---- 2. RESCUE FIRST. Nothing below this line may run before it.
+    let witnessed = rescue_intent::phase_rescue(&site, rescue, &admission)?;
+
+    // ---- 3. DURABLE INTENT: minted fresh (bound to this receipt) or
+    // carried verbatim from the interrupted run.
+    let mut intent = rescue_intent::mint_or_carry_intent(
+        &admission,
+        &site,
+        &witnessed,
+        &announcement,
+        &assessment,
+    )?;
+
+    // THE INTENT EXISTS AND NAMES THE RESCUE, AND STILL NOTHING IS UNLINKED.
+    record_intent(site.control_dir, &intent)?;
+    crash_point("restore:rescued-nothing-deleted");
+
+    // ---- 4. DELETE PASS
+    let deletes = delete_pass::phase_delete_pass(&site, &mut intent, &witnessed.ref_)?;
+
+    // ---- 5. WRITE PASS
+    let writes = write_pass::phase_write_pass(&site, &mut intent, blobs)?;
+
+    // ---- 6. THE HUSKS: after writes, never before.
+    crash_point("restore:writes-done-husks-pending");
+    let husks = husk_finalize::phase_husk_pass(&site, &announcement.emptied_dirs)?;
+    crash_point("restore:husks-done-complete-pending");
+
+    // ---- 7. DONE
+    husk_finalize::finalize_intent(site.control_dir, &mut intent)?;
+
+    let lines = render_announcement(&announcement, &assessment);
+    Ok(ExecuteOutcome {
+        announcement,
+        lines,
+        deleted: deletes.deleted,
+        skipped: deletes.skipped,
+        written: writes.written,
+        verified: writes.verified,
+        mode_repaired: writes.mode_repaired,
+        mode_unclaimed: writes.mode_unclaimed,
+        mode_unenforceable: writes.mode_unenforceable,
+        removed_dirs: husks.removed_dirs,
+        kept_dirs: husks.kept_dirs,
+        rescue_ref: Some(witnessed.ref_),
+        rescue_head: witnessed.head.filter(|h| !h.is_empty()),
+        resumed: matches!(admission, admission::Admission::Resumed { .. }),
+    })
+}
+
+/// Phase 0 — the rehearsal. Touches nothing; returns before any
+/// requirement only a destructive run has (no rescue, no control dir).
+fn phase_dry_run(
+    authority: &crate::LiveTreeAuthority,
+    plan: &RestorePlan,
+    captured_paths: Option<&CapturedPaths>,
+    thresholds: DeleteThresholds,
+) -> Result<ExecuteOutcome, CheckpointError> {
+    // ---- 0. DRY RUN: what is about to happen, WITHOUT it happening.
+    // Returns before any requirement only a destructive run has — no
+    // rescue, no control dir. It touches nothing. (The caller checked
+    // args.dry_run.)
+    let announcement = build_announcement(authority, plan)?;
+    let assessment = assess_delete_set(&announcement, captured_paths, thresholds);
+    Ok(ExecuteOutcome {
+        rescue_head: None,
+        lines: render_announcement(&announcement, &assessment),
+        announcement,
+        deleted: vec![],
+        skipped: vec![],
+        written: vec![],
+        verified: vec![],
+        mode_repaired: vec![],
+        mode_unclaimed: vec![],
+        mode_unenforceable: vec![],
+        removed_dirs: vec![],
+        kept_dirs: vec![],
+        rescue_ref: None,
+        resumed: false,
+    })
+}
+
+/// Phase preflight — the doors a destructive run cannot pass without:
+/// a control directory to record into, and A RESCUE SINK — there is
+/// deliberately no flag to skip it.
+fn preflight_guard<S: RescueSink>(
+    args: &ExecuteArgs,
+    rescue: Option<&S>,
+) -> Result<(), CheckpointError> {
+    if args.control_dir.as_os_str().is_empty() {
+        return Err(refuse(
+            "restore/no-control-dir",
+            "execute needs the control directory the intent was written to",
+            JsonObject::new(),
+        ));
+    }
+    if rescue.is_none() {
+        // THE RESCUE RULE, enforced at the only door into this module:
+        // there is deliberately no flag to skip it.
+        return Err(refuse(
+            "restore/no-rescue",
+            "a destructive restore requires a rescue sink; the pre-restore tree is captured before anything is unlinked and that is not optional",
+            JsonObject::from([(
+                "recover",
+                JsonValue::from("pass a RescueSink — there is no flag to skip it"),
+            )]),
+        ));
+    }
+    Ok(())
+}
+
+/// One derivation for dry run AND real run: what the user was shown and
+/// what will be refused-or-done are the same object.
+fn build_announcement(
+    authority: &crate::LiveTreeAuthority,
+    plan: &RestorePlan,
+) -> Result<Announcement, CheckpointError> {
+    let root_label = authority.root_real().to_string_lossy().to_string();
+    let mut announcement = describe_delete_set(
+        authority,
+        &root_label,
+        &plan.delete_paths,
+        plan.store_root_real.as_deref(),
+        &plan.floor_paths,
+    );
+    let wd = describe_write_set(
+        authority,
+        &plan.entries,
+        plan.store_root_real.as_deref(),
+        &plan.floor_paths,
+        &plan.protected_by_boundary,
+        &plan.inert_by_boundary,
+    )
+    .map_err(|e| {
+        refusal(
+            "restore/describe-write-failed",
+            e.to_string(),
+            JsonObject::new(),
+        )
+    })?;
+    wd.apply_to(&mut announcement);
+    let doomed = announcement.delete_paths();
+    let report = derive_emptied_directories(authority, &doomed, &plan.entries).map_err(|e| {
+        refusal(
+            "restore/emptied-derive-failed",
+            e.to_string(),
+            JsonObject::new(),
+        )
+    })?;
+    apply_emptied_report(&report, &mut announcement);
+    // THE DIFFERENT-ROOT FACT rides every announcement — dry run and real
+    // run alike — so the operator sees the field they confirmed.
+    announcement.root_override =
+        plan.root_override
+            .as_ref()
+            .map(|ro| crate::announce::RootOverride {
+                expected_root_id: ro.expected_root_id.clone(),
+                actual_root_id: ro.actual_root_id.clone(),
+            });
+    Ok(announcement)
+}

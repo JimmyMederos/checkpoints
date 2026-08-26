@@ -48,6 +48,14 @@ pub const CRASH_POINTS: &[&str] = &[
     // declared Rust advantage. PROVEN in checkpoint-verbs' kill suite
     // (crash_seams_load.rs) — see LOAD_CRASH_POINTS.
     "load:files-restored-current-unmoved",
+    // Gate-4 Wave-4 mandate: the three missing materializer windows INSIDE
+    // the write pass (between two entry writes), between writes and husks,
+    // and between husks and completion — fired by checkpoint-restore's
+    // execute loop and PROVEN kill-and-resume recoverable in its kill
+    // suite (crash_seams_restore.rs) — see RESTORE_CRASH_POINTS.
+    "restore:mid-write",
+    "restore:writes-done-husks-pending",
+    "restore:husks-done-complete-pending",
 ];
 
 /// The composition order-law slice of [`CRASH_POINTS`], proven in exactly
@@ -64,6 +72,12 @@ pub const RESTORE_CRASH_POINTS: &[&str] = &[
     "restore:rescued-nothing-deleted",
     "restore:mid-delete",
     "restore:deletes-done-writes-pending",
+    // Gate-4 Wave-4 mandate: mid-write (after EACH successful file/link
+    // write in the write loop), husks-pending (before the husk pass), and
+    // complete-pending (before finalize) — each proven recoverable below.
+    "restore:mid-write",
+    "restore:writes-done-husks-pending",
+    "restore:husks-done-complete-pending",
 ];
 
 static ARMING_CHECKED: AtomicBool = AtomicBool::new(false);

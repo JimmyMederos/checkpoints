@@ -60,22 +60,45 @@ fn authority(root: &Path) -> LiveTreeAuthority {
     LiveTreeAuthority::from_rooted(rooted, root).unwrap()
 }
 
-/// The scenario plan: one doomed file (two in the two-delete variant) and
-/// a manifest LINK to write — links need no blob store, so the recovery
-/// children can complete without one.
-fn make_plan(two_deletes: bool) -> RestorePlan {
-    let mut delete_paths = vec!["doomed.txt".to_string()];
-    if two_deletes {
-        delete_paths.push("doomed2.txt".to_string());
-    }
+/// The scenario plan shapes. Links need no blob store, so the recovery
+/// children can complete without one; the TWO-LINK variant gives the
+/// mid-write seam two written entries to be killed between.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlanKind {
+    /// one doomed file + one manifest link
+    Single,
+    /// two doomed files + one manifest link
+    TwoDeletes,
+    /// one doomed file + two manifest links
+    TwoLinks,
+}
+
+fn make_plan(kind: PlanKind) -> RestorePlan {
+    let delete_paths = match kind {
+        PlanKind::TwoDeletes => vec!["doomed.txt".to_string(), "doomed2.txt".to_string()],
+        _ => vec!["doomed.txt".to_string()],
+    };
+    let entries = match kind {
+        PlanKind::TwoLinks => vec![
+            ManifestEntry::Link {
+                path: "link1.txt".into(),
+                target: "../elsewhere".into(),
+            },
+            ManifestEntry::Link {
+                path: "link2.txt".into(),
+                target: "../elsewhere".into(),
+            },
+        ],
+        _ => vec![ManifestEntry::Link {
+            path: "link.txt".into(),
+            target: "../elsewhere".into(),
+        }],
+    };
     RestorePlan {
         source_tip: None,
         root_override: None,
         delete_paths,
-        entries: vec![ManifestEntry::Link {
-            path: "link.txt".into(),
-            target: "../elsewhere".into(),
-        }],
+        entries,
         store_root_real: None,
         floor_paths: vec![],
         protected_by_boundary: vec![],
@@ -140,7 +163,7 @@ fn seam_rescued_nothing_deleted() -> Result<(), String> {
     // ...AND IT RECOVERS: a fresh process resumes to completion, retaining
     // the ORIGINAL rescue reference (re-capture would panic the sink).
     assert_eq!(spawn("--restore-resume-probe", &t.0, &control, None), 0);
-    recovered_final_tree(&t.0, &control)
+    recovered_final_tree(&t.0, &control, PlanKind::Single)
 }
 
 fn seam_mid_delete_stops_between_unlinks() -> Result<(), String> {
@@ -177,7 +200,7 @@ fn seam_mid_delete_stops_between_unlinks() -> Result<(), String> {
     if t.0.join("doomed2.txt").exists() {
         return Err("resume must finish the interrupted delete pass".into());
     }
-    recovered_final_tree(&t.0, &control)
+    recovered_final_tree(&t.0, &control, PlanKind::Single)
 }
 
 fn seam_deletes_done_writes_pending() -> Result<(), String> {
@@ -207,23 +230,143 @@ fn seam_deletes_done_writes_pending() -> Result<(), String> {
     }
     // RECOVERY: the resume drives the write pass to completion.
     assert_eq!(spawn("--restore-resume-probe", &t.0, &control, None), 0);
-    recovered_final_tree(&t.0, &control)
+    recovered_final_tree(&t.0, &control, PlanKind::Single)
+}
+
+fn seam_mid_write_stops_between_writes() -> Result<(), String> {
+    // A kill between two entry writes: deletes precede writes (the doomed
+    // file is already gone), link#1 has landed, link#2 has NOT.
+    let (t, control) = scenario("midwrite");
+    assert_eq!(
+        spawn(
+            "--restore-crash-probe-links",
+            &t.0,
+            &control,
+            Some("restore:mid-write")
+        ),
+        -1
+    );
+    if t.0.join("doomed.txt").exists() {
+        return Err("delete pass should have completed before writes".into());
+    }
+    match std::fs::read_link(t.0.join("link1.txt")) {
+        Ok(target) if target.to_str() == Some("../elsewhere") => {}
+        other => return Err(format!("first link should be written, got {other:?}")),
+    }
+    if t.0.join("link2.txt").symlink_metadata().is_ok() {
+        return Err("second link must be absent — killed between writes".into());
+    }
+    match inspect_intent(&control).unwrap() {
+        RestoreInspection::Incomplete(intent) => {
+            if intent.phase.as_str() != "writing" {
+                return Err(format!(
+                    "expected writing phase, got {}",
+                    intent.phase.as_str()
+                ));
+            }
+        }
+        other => return Err(format!("expected writing intent, got {other:?}")),
+    }
+    // RECOVERY: the resume finishes the SECOND write too — no re-capture.
+    assert_eq!(
+        spawn("--restore-resume-probe-links", &t.0, &control, None),
+        0
+    );
+    recovered_final_tree(&t.0, &control, PlanKind::TwoLinks)
+}
+
+fn seam_writes_done_husks_pending() -> Result<(), String> {
+    // A kill AFTER every write landed but BEFORE the husk pass runs.
+    let (t, control) = scenario("huskspending");
+    assert_eq!(
+        spawn(
+            "--restore-crash-probe",
+            &t.0,
+            &control,
+            Some("restore:writes-done-husks-pending")
+        ),
+        -1
+    );
+    if t.0.join("doomed.txt").exists() {
+        return Err("deletes should have completed".into());
+    }
+    match std::fs::read_link(t.0.join("link.txt")) {
+        Ok(target) if target.to_str() == Some("../elsewhere") => {}
+        other => return Err(format!("all writes should have landed, got {other:?}")),
+    }
+    match inspect_intent(&control).unwrap() {
+        RestoreInspection::Incomplete(intent) => {
+            if intent.phase.as_str() != "writing" {
+                return Err(format!(
+                    "expected writing phase, got {}",
+                    intent.phase.as_str()
+                ));
+            }
+        }
+        other => return Err(format!("expected writing intent, got {other:?}")),
+    }
+    // RECOVERY: the resume runs husks + finalize to completion.
+    assert_eq!(spawn("--restore-resume-probe", &t.0, &control, None), 0);
+    recovered_final_tree(&t.0, &control, PlanKind::Single)
+}
+
+fn seam_husks_done_complete_pending() -> Result<(), String> {
+    // A kill AFTER the husk pass but BEFORE finalize: everything is on
+    // disk, yet the intent still reads WRITING — never complete.
+    let (t, control) = scenario("completepending");
+    assert_eq!(
+        spawn(
+            "--restore-crash-probe",
+            &t.0,
+            &control,
+            Some("restore:husks-done-complete-pending")
+        ),
+        -1
+    );
+    if t.0.join("doomed.txt").exists() {
+        return Err("deletes should have completed".into());
+    }
+    match std::fs::read_link(t.0.join("link.txt")) {
+        Ok(target) if target.to_str() == Some("../elsewhere") => {}
+        other => return Err(format!("writes should have landed, got {other:?}")),
+    }
+    match inspect_intent(&control).unwrap() {
+        RestoreInspection::Incomplete(intent) => {
+            if intent.phase.as_str() != "writing" {
+                return Err(format!(
+                    "intent must still say writing before finalize, got {}",
+                    intent.phase.as_str()
+                ));
+            }
+        }
+        RestoreInspection::Complete(_) => return Err("intent must NOT be complete yet".into()),
+        other => return Err(format!("expected an intent, got {other:?}")),
+    }
+    // RECOVERY: the resume only marks Complete — nothing else to redo.
+    assert_eq!(spawn("--restore-resume-probe", &t.0, &control, None), 0);
+    recovered_final_tree(&t.0, &control, PlanKind::Single)
 }
 
 /// The shared post-recovery end state: every planned effect landed, the
 /// intent reads COMPLETE with the ORIGINAL rescue ref, and it no longer
 /// blocks a future restore.
-fn recovered_final_tree(root: &Path, control: &Path) -> Result<(), String> {
+fn recovered_final_tree(root: &Path, control: &Path, kind: PlanKind) -> Result<(), String> {
     if root.join("doomed.txt").exists() || root.join("doomed2.txt").exists() {
         return Err("final tree still holds doomed files".into());
     }
-    match std::fs::read_link(root.join("link.txt")) {
-        Ok(target) => {
-            if target.to_str() != Some("../elsewhere") {
-                return Err("link target wrong".into());
+    let links = match kind {
+        PlanKind::TwoLinks => vec!["link1.txt", "link2.txt"],
+        _ => vec!["link.txt"],
+    };
+    for link in links {
+        match std::fs::read_link(root.join(link)) {
+            Ok(target) => {
+                if target.to_str() != Some("../elsewhere") {
+                    return Err(format!("{link} target wrong"));
+                }
             }
+            Err(e) => return Err(format!("{link} written: {e}")),
         }
-        Err(e) => return Err(format!("link written: {e}")),
     }
     match inspect_intent(control).unwrap() {
         RestoreInspection::Complete(intent) => {
@@ -248,6 +391,9 @@ fn coverage_executed_equals_declared() -> Result<(), String> {
         "restore:rescued-nothing-deleted",
         "restore:mid-delete",
         "restore:deletes-done-writes-pending",
+        "restore:mid-write",
+        "restore:writes-done-husks-pending",
+        "restore:husks-done-complete-pending",
     ];
     let declared: Vec<String> = checkpoint_store::seam::RESTORE_CRASH_POINTS
         .iter()
@@ -276,9 +422,9 @@ fn build_args(control: &Path, resume: bool) -> ExecuteArgs {
     }
 }
 
-fn run_executor(root: &Path, control: &Path, two_deletes: bool, resume: bool) {
+fn run_executor(root: &Path, control: &Path, kind: PlanKind, resume: bool) {
     let auth = authority(root);
-    let plan = make_plan(two_deletes);
+    let plan = make_plan(kind);
     // The SAME plan is rebuilt deterministically here, so the token binds
     // identically across processes — exactly what resume binding demands.
     // On a RESUME no new confirmation input is reachable: the receipt comes
@@ -322,10 +468,12 @@ fn main() {
         let root = Path::new(&args[2]);
         let control = Path::new(&args[3]);
         match args[1].as_str() {
-            "--restore-crash-probe" => run_executor(root, control, false, false),
-            "--restore-crash-probe-two" => run_executor(root, control, true, false),
-            "--restore-resume-probe" => run_executor(root, control, false, true),
-            "--restore-resume-probe-two" => run_executor(root, control, true, true),
+            "--restore-crash-probe" => run_executor(root, control, PlanKind::Single, false),
+            "--restore-crash-probe-two" => run_executor(root, control, PlanKind::TwoDeletes, false),
+            "--restore-crash-probe-links" => run_executor(root, control, PlanKind::TwoLinks, false),
+            "--restore-resume-probe" => run_executor(root, control, PlanKind::Single, true),
+            "--restore-resume-probe-two" => run_executor(root, control, PlanKind::TwoDeletes, true),
+            "--restore-resume-probe-links" => run_executor(root, control, PlanKind::TwoLinks, true),
             _ => {}
         }
         return;
@@ -343,6 +491,18 @@ fn main() {
         (
             "seam deletes-done-writes-pending kills AND recovers",
             seam_deletes_done_writes_pending,
+        ),
+        (
+            "seam mid-write kills AND recovers",
+            seam_mid_write_stops_between_writes,
+        ),
+        (
+            "seam writes-done-husks-pending kills AND recovers",
+            seam_writes_done_husks_pending,
+        ),
+        (
+            "seam husks-done-complete-pending kills AND recovers",
+            seam_husks_done_complete_pending,
         ),
         (
             "coverage: executed proofs equal RESTORE_CRASH_POINTS",
