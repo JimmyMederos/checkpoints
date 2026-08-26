@@ -16,9 +16,7 @@
 use checkpoint_cas::BlobReader;
 use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, ContentHash, JsonObject};
-use checkpoint_reconcile::{
-    apply_site_effect, BlobSource as EngineBlobSource, CoreOptions, MaterializeEffect,
-};
+use checkpoint_reconcile::{BlobSource as EngineBlobSource, MaterializeEffect};
 
 use super::{crash_point, refuse, Site};
 use crate::announce::ManifestEntry;
@@ -92,14 +90,6 @@ pub(crate) fn phase_write_pass(
     let mut mode_unclaimed = Vec::new();
     let mut mode_unenforceable = Vec::new();
 
-    // THE SEALED LIVE SITE: minted by the authority itself — the effects
-    // adapter exists only as a view of the token whose acquisition already
-    // proved root identity. No bare handle can reach the engine.
-    let live_effects = site.authority.effects();
-    let engine_options = CoreOptions {
-        max_blob_bytes: checkpoint_reconcile::DEFAULT_MAX_BLOB_BYTES,
-        mode_observable: MODE_OBSERVABLE,
-    };
     for entry in &site.plan.entries {
         let rel = entry.path();
         if site.plan.inert_by_boundary.iter().any(|(p, _)| p == rel)
@@ -150,10 +140,8 @@ pub(crate) fn phase_write_pass(
         if let ManifestEntry::Link { target, .. } = entry {
             // THE ENGINE: create_symlink unlinks-for-replace AS THE THING IT
             // IS; a DIRECTORY in the way is a typed refusal, never a removal.
-            match apply_site_effect(
-                &live_effects,
+            match site.authority.publish_effect(
                 &&NoBlobsAtThisSite,
-                &engine_options,
                 &MaterializeEffect::PublishLink {
                     path: rel.to_string(),
                     target: target.clone(),
@@ -205,10 +193,8 @@ pub(crate) fn phase_write_pass(
                         // THE ENGINE carries the repair too (same chmod law
                         // scratch uses); an absent target lands in the same
                         // repaired bucket as today's silent Ok(None).
-                        match apply_site_effect(
-                            &live_effects,
+                        match site.authority.publish_effect(
                             &&NoBlobsAtThisSite,
-                            &engine_options,
                             &MaterializeEffect::SetMode {
                                 path: rel.to_string(),
                                 mode: digest_size_mode.2.unwrap_or(0o644),
@@ -249,12 +235,10 @@ pub(crate) fn phase_write_pass(
             claimed_size: Some(digest_size_mode.1),
             claimed_mode: digest_size_mode.2,
         };
-        match apply_site_effect(
-            &live_effects,
-            &&CasBlobs(blob_reader),
-            &engine_options,
-            &effect,
-        ) {
+        match site
+            .authority
+            .publish_effect(&&CasBlobs(blob_reader), &effect)
+        {
             Ok(_) => {}
             Err(failure) => {
                 return Err(match failure.origin {

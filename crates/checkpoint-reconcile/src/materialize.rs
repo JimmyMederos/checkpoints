@@ -81,7 +81,7 @@ use checkpoint_fs::backend::DirHandle;
 use checkpoint_fs::{HandleIdentity, RootedDir, SymlinkOutcome};
 
 use crate::engine::{
-    apply_site_effect, CoreOptions, EffectSite, EngineFailure, EngineOutcome as AppliedOutcome,
+    apply_effect_internal, CoreOptions, EngineFailure, EngineOutcome as AppliedOutcome,
     MaterializeEffect, MODE_OBSERVABLE,
 };
 use crate::plan::{Effect, ReconcilePlan};
@@ -192,23 +192,6 @@ impl<D: DirHandle> ScratchMaterializeAuthority<D> {
     /// The scratch directory name (relative to the parent root).
     pub fn name(&self) -> &str {
         &self.name
-    }
-}
-
-// THE SEALED SCRATCH SITE (review F1): the ONLY effect-site adapter on the
-// scratch side, and it exists solely as a view of an acquired
-// ScratchMaterializeAuthority — nobody can mint it around an arbitrary
-// handle because the type's constructors are private to this crate.
-impl<D: DirHandle> crate::engine::__conductor_seal::EffectHostSeal
-    for ScratchMaterializeAuthority<D>
-{
-}
-impl<D: DirHandle> EffectSite<D> for ScratchMaterializeAuthority<D> {
-    fn site_root(&self) -> &RootedDir<D> {
-        &self.parent
-    }
-    fn site_prefix(&self) -> String {
-        self.name.clone()
     }
 }
 
@@ -433,8 +416,9 @@ pub fn scratch_materialize_with_options<D: DirHandle>(
             }
             Effect::Chmod { path, mode } => into_entry_outcome(
                 path.clone(),
-                apply_site_effect(
-                    authority,
+                apply_effect_internal(
+                    &authority.parent,
+                    authority.name.as_str(),
                     &blob_source,
                     &core_options,
                     &MaterializeEffect::SetMode {
@@ -446,8 +430,9 @@ pub fn scratch_materialize_with_options<D: DirHandle>(
             Effect::CreateLink { path, target } | Effect::RewriteLink { path, target, .. } => {
                 into_entry_outcome(
                     path.clone(),
-                    apply_site_effect(
-                        authority,
+                    apply_effect_internal(
+                        &authority.parent,
+                        authority.name.as_str(),
                         &blob_source,
                         &core_options,
                         &MaterializeEffect::PublishLink {
@@ -471,8 +456,9 @@ pub fn scratch_materialize_with_options<D: DirHandle>(
                 ..
             } => into_entry_outcome(
                 path.clone(),
-                apply_site_effect(
-                    authority,
+                apply_effect_internal(
+                    &authority.parent,
+                    authority.name.as_str(),
                     &blob_source,
                     &core_options,
                     &MaterializeEffect::PublishFile {

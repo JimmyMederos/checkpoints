@@ -251,19 +251,13 @@ mod tests {
 
     #[test]
     #[cfg(windows)] // PLATFORM-AWARE twin (review F5): Win32 codes resolve
-    // through dosmaperr doctrine, never by numeric collision with POSIX.
+                    // through dosmaperr doctrine, never by numeric collision with POSIX.
     fn win32_raw_codes_resolve_through_the_dosmaperr_doctrine() {
-        use super::{os_code};
+        use super::os_code;
         // ERROR_SHARING_VIOLATION(32) -> EACCES (NOT POSIX EPIPE).
-        assert_eq!(
-            os_code(&std::io::Error::from_raw_os_error(32)),
-            "EACCES"
-        );
+        assert_eq!(os_code(&std::io::Error::from_raw_os_error(32)), "EACCES");
         // ERROR_ACCESS_DENIED(5) -> EACCES (the access family it IS).
-        assert_eq!(
-            os_code(&std::io::Error::from_raw_os_error(5)),
-            "EACCES"
-        );
+        assert_eq!(os_code(&std::io::Error::from_raw_os_error(5)), "EACCES");
         // ERROR_FILE_EXISTS(80) / ERROR_ALREADY_EXISTS(183) -> EEXIST.
         for code in [80, 183] {
             assert_eq!(
@@ -273,9 +267,6 @@ mod tests {
             );
         }
         // Nothing mapping: honest UNKNOWN, never a borrowed POSIX word.
-        assert_eq!(
-            os_code(&std::io::Error::from_raw_os_error(4999)),
-            "UNKNOWN"
-        );
+        assert_eq!(os_code(&std::io::Error::from_raw_os_error(4999)), "UNKNOWN");
     }
 }

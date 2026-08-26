@@ -3,27 +3,26 @@
 //! publish bytes, links, and modes through THIS module — one implementation,
 //! not a shared trait over two independent executors.
 //!
-//! # Authority wall (Gate-4 review round 5, F1): sealed effect sites
+//! # Authority wall (re-review rounds 5+6): STRUCTURAL, by co-location
 //!
-//! This engine is NOT publicly callable against an arbitrary rooted handle —
-//! private fields do not seal public constructors, so there are none. The
-//! ONLY way to apply an effect is [`apply_site_effect`], and it accepts only
-//! types implementing [`EffectSite`] — a trait sealed by
-//! `__conductor_seal::EffectHostSeal`, implemented for exactly two owners:
+//! The engine has no public entry accepting a bare handle and no public
+//! trait to implement. The single application function
+//! ([`apply_effect_internal`]) is `pub(crate)`; its ONLY public callers are
+//! inherent methods on the two authority types that live in THIS crate —
 //!
-//! - [`crate::ScratchMaterializeAuthority`] (this crate): the
-//!   witnessed-empty scratch adapter, minted by acquisition itself;
-//! - checkpoint-restore's `LiveTreeAuthority::effects()` view: the live
-//!   adapter exists ONLY as a borrow of an owned write-authority token, and
-//!   that token mints itself solely through `from_rooted`'s device/inode
-//!   (Windows: volume/file-index) identity proof. Read-only APIs can never
-//!   construct one (GATE4-INTERFACES pin 7).
+//! - [`crate::materialize::ScratchMaterializeAuthority`] (witnessed-empty
+//!   acquisition), via scratch materialization;
+//! - [`crate::live::LiveWriteAuthority::apply_constructive`] (the live
+//!   token, minted solely through `from_rooted`'s device/inode /
+//!   volume-file-index identity proof).
 //!
-//! No caller can therefore publish a file, link, or mode without holding an
-//! authority whose acquisition law (witnessed emptiness / identity proof)
-//! already ran. Consent, rescue, and intent remain the live CALLER's duty —
-//! the wall this module enforces is that the ENGINE side has no unattested
-//! door at all.
+//! A downstream crate therefore cannot express a bypass: there is nothing
+//! to implement (`tests/seal_boundary_compile_fail.rs` compiles a hostile
+//! downstream crate against this one every build and requires it to FAIL),
+//! and no exported symbol routes an unattested `RootedDir` into effects.
+//! Consent, rescue, and intent remain the live CALLER's duty above the door;
+//! what changed in round 6 is that the ENGINE side now structurally owns the
+//! wall instead of asking review to guard it.
 //!
 //! # What lives here (and nowhere else)
 //!
@@ -32,23 +31,20 @@
 //!   bounded blob read → size-cap check → **digest revalidation BEFORE
 //!   publication** → staged atomic publication (mode fchmod'd onto the
 //!   staging fd BEFORE the rename where modes are observable);
-//! - the application primitives via the site's rooted handle:
-//!   `durable_write(_with_mode)` rename-over that never follows a final-
+//! - application primitives over the site's rooted handle:
+//!   `durable_write(_with_mode)` rename-over never following a final-
 //!   component link, `create_symlink` (unlink-as-the-thing-it-is), `chmod`;
 //! - typed per-effect outcomes ([`EngineOutcome`]) each consumer maps onto
 //!   its own reporting shapes;
 //! - the process-global application counter ([`engine_effect_applications`])
-//!   used ONLY as mechanical same-symbol evidence in the shared-core proof.
+//!   used ONLY as mechanical same-symbol evidence.
 //!
-//! # Bounded reads and digest revalidation — UNCONDITIONAL (review F2)
+//! # Bounded reads and digest revalidation — UNCONDITIONAL (round-5 F2)
 //!
 //! EVERY byte publication is capped AND re-hashed HERE, before staging — no
-//! implementor of [`BlobSource`] can vouch its way past validation (a
-//! former certification constant was forgeable by any trait impl and is
-//! GONE). A port may additionally verify internally (the CAS read does),
-//! which costs a second hash pass on the live path; correctness outranks
-//! that micro-cost, and refusals stay byte-exact from whichever layer sees
-//! the fault first.
+//! source can vouch past validation. The CAS port verifies internally too,
+//! making the second pass cheap in production while refusals stay byte-exact
+//! from whichever layer sees the fault first.
 
 use checkpoint_format::{error, CheckpointError, ContentHash, JsonObject, JsonValue};
 use checkpoint_fs::backend::DirHandle;
@@ -144,41 +140,6 @@ impl Default for CoreOptions {
     }
 }
 
-// ---------------------------------------------------------------------------
-// The sealed effect-site wall (review F1)
-// ---------------------------------------------------------------------------
-
-/// CONDUCTOR-OWNED SEAL. Doc-hidden BY DESIGN but left nameable so the two
-/// sanctioned crates compile against it; implementing this outside the
-/// conductor-owned pair is treated as a conductor-level API breakage, not a
-/// supported extension point. Nothing else implements it anywhere in the
-/// workspace (enforced by review).
-#[doc(hidden)]
-pub mod __conductor_seal {
-    pub trait EffectHostSeal {}
-}
-
-/// A place effects may land. Implemented ONLY by the two authorities named
-/// in the module docs; the engine reads the rooted handle and prefix FROM
-/// the site, so no public constructor of any raw handle-view exists.
-///
-/// ENFORCEMENT MODEL, stated honestly (verification round 5): Rust cannot
-/// express exclusive cross-crate implementorship of a public trait; the seal
-/// here is review-enforced — grep law says exactly two implementors exist,
-/// and adding a third is conductor-level API breakage requiring an owner
-/// decision. The engine side carries no unattested door regardless.
-pub trait EffectSite<D: DirHandle>: __conductor_seal::EffectHostSeal {
-    /// The handle effects execute through. ENGINE-INTERNAL DOOR: exists so
-    /// the engine can reach the primitives; hosts and their callers must
-    /// never route observation or DELETION through this view — deletion
-    /// authority stays exclusively behind checkpoint-restore's own modules.
-    fn site_root(&self) -> &RootedDir<D>;
-    /// Subdirectory prefix inside that handle (scratch discipline scopes
-    /// beneath its own name through the SAME witnessed parent handle; the
-    /// live site uses the unprefixed root).
-    fn site_prefix(&self) -> String;
-}
-
 /// Typed outcome of one successful effect application.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineOutcome {
@@ -229,7 +190,7 @@ fn fail(path: &str, origin: Origin, error: CheckpointError) -> EngineFailure {
 use std::sync::atomic::{AtomicU64, Ordering};
 static ENGINE_APPLICATIONS: AtomicU64 = AtomicU64::new(0);
 
-/// Successful effect applications through [`apply_site_effect`] in this
+/// Successful effect applications through [`apply_effect_internal`] in this
 /// process. Test-only mechanical evidence: a proof test asserts BOTH the
 /// prove rehearsal and a live destructive restore advance THIS counter, i.e.
 /// both enter the same compiled engine.
@@ -242,22 +203,18 @@ pub fn engine_effect_applications() -> u64 {
 // The engine — ONE door, validated sites only
 // ---------------------------------------------------------------------------
 
-/// Apply one constructive effect through THE shared pipeline at the given
-/// SEALED site. See module docs: this is the only application entry.
-///
-/// Validation order (binding): hash shape → bounded read → size cap →
-/// digest revalidation BEFORE publication → stage (+fchmod where modes are
-/// observable) → atomic rename-over. Every later step sees nothing if any
-/// earlier one refuses.
-pub fn apply_site_effect<D: DirHandle, S: ?Sized + BlobSource>(
-    site: &impl EffectSite<D>,
+/// THE ONE APPLICATION FUNCTION — crate-internal by design (see module
+/// docs): no external crate can name it, so no unattested handle reaches it.
+/// The two sanctioned callers are the authorities of this crate, which call
+/// it with their OWN witnessed handles and prefixes.
+pub(crate) fn apply_effect_internal<D: DirHandle, S: ?Sized + BlobSource>(
+    root: &RootedDir<D>,
+    prefix: &str,
     source: &S,
     options: &CoreOptions,
     effect: &MaterializeEffect,
 ) -> Result<EngineOutcome, EngineFailure> {
-    let root = site.site_root();
     let full = |rel: &str| -> String {
-        let prefix = site.site_prefix();
         if prefix.is_empty() {
             rel.to_string()
         } else {

@@ -49,6 +49,7 @@
 
 pub mod engine;
 mod glob;
+pub mod live;
 pub mod manifest;
 pub mod materialize;
 pub mod plan;
@@ -56,13 +57,11 @@ pub mod policy;
 mod text;
 
 pub use checkpoint_fs::SymlinkOutcome;
-// The conductor-owned seal re-exported at the crate root (see engine docs).
-pub use engine::__conductor_seal;
 pub use engine::{
-    apply_site_effect, engine_effect_applications, BlobSource, CoreOptions, EffectSite,
-    EngineFailure, EngineOutcome, MaterializeEffect, Origin as EffectOrigin,
-    DEFAULT_MAX_BLOB_BYTES, MODE_OBSERVABLE,
+    engine_effect_applications, BlobSource, CoreOptions, EngineFailure, EngineOutcome,
+    MaterializeEffect, Origin as EffectOrigin, DEFAULT_MAX_BLOB_BYTES, MODE_OBSERVABLE,
 };
+pub use live::LiveWriteAuthority;
 pub use manifest::{
     ManifestEntry, ObservedEntry, SpecialEntry, SpecialKind, TreeManifest, TreeObservation,
     MODE_MASK,
