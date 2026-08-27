@@ -282,7 +282,7 @@ pub mod std_impl;
 /// The cap-std backend (under evaluation — `rust-campaign/DEPENDENCY_POLICY.md`).
 /// Linux-only: it exists as the spike's comparison backend against the std
 /// `/proc/self/fd` implementation, and its raw-flag escapes below assume the
-/// Linux ABI. The Windows containment backend is [`windows_impl`].
+/// Linux ABI. The Windows containment backend is `windows_impl`.
 #[cfg(target_os = "linux")]
 #[path = "cap_impl.rs"]
 pub mod cap_impl;

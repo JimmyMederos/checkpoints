@@ -25,7 +25,7 @@ pub struct ParsedArgs {
 impl ParsedArgs {
     /// `flags.get(name)`: the value, `Some("")`-never (the parser refuses an
     /// empty value), or None when the flag was not passed. A bare flag reads
-    /// as present-but-valueless; use [`flag_bool`] for those.
+    /// as present-but-valueless; use `flag_bool` for those.
     pub fn flag(&self, name: &str) -> Option<&str> {
         self.flags.iter().rev().find_map(|(n, v)| {
             if n == name {

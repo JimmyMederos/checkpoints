@@ -18,7 +18,7 @@ use super::plan::js_truthy;
 /// `resurrection_tips` slot (provenance wiring pending; module doc).
 #[derive(Debug, Clone)]
 pub struct UndoReceipt {
-    /// `describeEntry(target)` rendering — "<summary> (<age>) ago".
+    /// `describeEntry(target)` rendering — `<summary> (<age>) ago`.
     pub reversed: String,
     pub target_seq: i64,
     pub command: String,

@@ -46,7 +46,7 @@ impl AgeVerdict {
 ///
 /// The boundary is STRICT (`>`): a row exactly at the window edge is WITHIN.
 /// `ts` is parsed with the strict-ISO port of `Date.parse` (see
-/// [`parse_iso_ms`] — the register-#24 fail-closed ruling); anything else is
+/// `parse_iso_ms` — the register-#24 fail-closed ruling); anything else is
 /// undated, and undated is always shown.
 pub fn classify_age(ts: Option<&JsonValue>, now: f64, window_ms: Option<f64>) -> AgeVerdict {
     let window_ms = window_ms.unwrap_or(HISTORY_HIDE_WINDOW_MS);

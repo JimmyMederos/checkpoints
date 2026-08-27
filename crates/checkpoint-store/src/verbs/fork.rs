@@ -13,7 +13,7 @@ use super::mutation::{
 };
 
 /// Arguments of [`fork`]: the at-record reference (full id or short serial),
-/// an optional explicit new head name (absent → [`default_fork_name`]), and
+/// an optional explicit new head name (absent → `default_fork_name`), and
 /// whether the new head also becomes current (the JS `loadAfter`; only that
 /// flag opens the `fork:head-created-current-unmoved` window).
 pub struct ForkArgs<'a> {

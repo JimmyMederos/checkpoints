@@ -69,7 +69,7 @@
 //! - [`stringify_json`] is the one insertion-order JS `JSON.stringify`
 //!   serializer (budget byte-measurement). One escaping table, one owner —
 //!   lanes must not duplicate it.
-//! - [`os_code`] is the one Node-errno-spelling mapping for raw OS errors;
+//! - [`os_code()`] is the one Node-errno-spelling mapping for raw OS errors;
 //!   [`ErrorKind::Io`] + [`CheckpointError::io`] model "the JS threw a raw
 //!   `Error` here" with the spelling in `code`/`detail.code`, which is what
 //!   the INTERFACES.md cannot-tell vocabulary matches on.

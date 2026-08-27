@@ -64,7 +64,7 @@ impl<D: DirHandle> StagedPublication<'_, D> {
     ///   2. "identity" — the final name is opened NO-FOLLOW (a symlink
     ///      refuses ELOOP-shaped, its target never followed) and fstat'd;
     ///      where both sides are available it must BE the staged inode;
-    ///   3. "content" — with a [`ContentExpectation`] present, the opened
+    ///   3. "content" — with a `ContentExpectation` present, the opened
     ///      handle is stream-hashed under the expectation's budget and
     ///      compared case-insensitively against the expected hex digest.
     ///

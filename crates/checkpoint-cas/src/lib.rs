@@ -63,7 +63,7 @@
 //!   propagates the raw OS error here (`src/cas.mjs:129-131`, `has()` at
 //!   `:80-81`) whose `.code` is the Node errno spelling (`"EACCES"`, …) and
 //!   cannot-tell surfaces read exactly that from `detail.code` — so the
-//!   detail carries `code` via [`os_code`], plus `io_kind` (the
+//!   detail carries `code` via [`os_code()`], plus `io_kind` (the
 //!   `std::io::ErrorKind` debug name, or `"Symlink"`) and `cause` (the OS
 //!   message or the symlink explanation) as diagnostics.
 //!

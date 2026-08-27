@@ -71,7 +71,7 @@ pub const LOAD_CRASH_POINTS: &[&str] = &["load:files-restored-current-unmoved"];
 /// proven recoverable in EXACTLY one suite, and these belong to
 /// checkpoint-restore's kill suite (`crash_seams_restore.rs`), which
 /// asserts its EXECUTED proofs equal this slice — the same law the verb
-/// suite enforces for [`crate::VERB_CRASH_POINTS`].
+/// suite enforces for `VERB_CRASH_POINTS` in the verbs crate.
 pub const RESTORE_CRASH_POINTS: &[&str] = &[
     "restore:rescued-nothing-deleted",
     "restore:mid-delete",
@@ -100,7 +100,7 @@ static ARMING_CHECKED: AtomicBool = AtomicBool::new(false);
 ///
 /// THIS SEAM IS ITSELF AN ATTACK SURFACE — a seam that can stop a process
 /// is a hang waiting to happen — so it is inert unless BOTH are set:
-///   CHECKPOINT_PAUSE_AT=<point>          which point to pause at
+///   CHECKPOINT_PAUSE_AT=POINT            which point to pause at
 ///   CHECKPOINT_ALLOW_PAUSE_POINTS=1      explicit opt-in
 /// Release is the CHECKPOINT_PAUSE_RELEASE file; engagement is announced by
 /// writing CHECKPOINT_PAUSE_SIGNAL so a harness knows the subject has

@@ -33,7 +33,7 @@
 //! now runs entirely through rooted handles:
 //!
 //! 0. the requested store-root path is FIRST lexically normalized into an
-//!    absolute path ([`normalize_absolute_lexical`]): relative inputs are
+//!    absolute path (`normalize_absolute_lexical`): relative inputs are
 //!    absolutized against the working directory; `.` and redundant
 //!    separators are dropped; `..` pops one real component (clamping at
 //!    the filesystem root / Windows prefix root). The normalization is
@@ -51,7 +51,7 @@
 //!    not) — and every missing component is then created THROUGH the held
 //!    handle one level at a time, each child re-opened as the next
 //!    no-follow, identity-witnessed authority before descending;
-//! 2. the store root's PARENT directory is opened as a [`PlatformRootedDir`] and
+//! 2. the store root's PARENT directory is opened as a `PlatformRootedDir` and
 //!    its identity witnessed (`FS-THREAT-MODEL §4` — the one ambient
 //!    resolution);
 //! 3. after the [`InitAuthorityProbe`] seam hook, the parent NAME is

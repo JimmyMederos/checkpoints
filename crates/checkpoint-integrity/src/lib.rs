@@ -18,7 +18,7 @@
 //! ENV crypto primitives are carried by the established crates admitted
 //! under `rust-campaign/DEPENDENCY_POLICY.md` (ruling R-4): the Gate-1
 //! hand-rolled implementations retired to test-only cross-check vectors
-//! inside [`crypto::legacy`].
+//! inside the private `crypto::legacy` module.
 //!
 //! ## The three-answers law
 //!

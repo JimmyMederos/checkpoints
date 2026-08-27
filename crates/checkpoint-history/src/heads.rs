@@ -8,7 +8,7 @@
 //!   `head/missing` for `read`, `false` for `exists`, `None` for `current`;
 //!   every other I/O error propagates;
 //! - `list`: every `*.json` file parsed, sorted by
-//!   `name.localeCompare(name)` — ported as [`locale_compare_ascii`] (ICU
+//!   `name.localeCompare(name)` — ported as `locale_compare_ascii` (ICU
 //!   root collation over ASCII; see the ambiguity register #1/#8 note in the
 //!   crate docs). A head file whose `name` is not a string crashes the JS
 //!   sort with a raw `TypeError`; here it is the typed `head/bad-shape`

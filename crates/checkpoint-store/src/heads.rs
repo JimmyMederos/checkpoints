@@ -40,7 +40,7 @@
 //! # Durable-write discipline
 //!
 //! Every write flows through
-//! [`crate::record::durable_write_via_tmp_verified`]: staging under the
+//! `crate::record::durable_write_via_tmp_verified`: staging under the
 //! rooted authority's `tmp/`, exclusive create, file fsync, promote rename,
 //! destination-dir fsync — WITH a content expectation whose sha256 is
 //! computed from the bytes BEFORE staging, so each receipt certifies the

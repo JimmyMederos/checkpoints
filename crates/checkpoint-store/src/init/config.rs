@@ -75,7 +75,7 @@ pub(super) fn fresh_config(
 /// `newKdfSettings` (`store.mjs:69-71`) over `DEFAULT_SCRYPT`
 /// (`envelope.mjs:172`): scrypt with a fresh public 16-byte salt.
 ///
-/// The salt is OS entropy via [`crate::rand`] — getrandom exclusively, no
+/// The salt is OS entropy via `crate::rand` — getrandom exclusively, no
 /// deterministic fallback (wave-1 hardening: the old fallback was ALWAYS
 /// used on Windows, making salts predictable). An unavailable entropy source
 /// refuses typed `random/entropy-unavailable`; a store is never bootstrapped

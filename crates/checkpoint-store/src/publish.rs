@@ -279,7 +279,7 @@ impl Publisher {
     /// [`Publisher::open`] with an INJECTED ENTROPY SOURCE for staging-name
     /// minting — the test seam of the fail-closed entropy law. The public
     /// contract is identical; production uses [`Publisher::open`], which
-    /// supplies the OS-entropy [`GetrandomSource`].
+    /// supplies the OS-entropy `GetrandomSource`.
     pub fn open_with_entropy(
         root: &Path,
         entropy: Arc<dyn EntropySource>,

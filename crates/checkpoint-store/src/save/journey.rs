@@ -143,7 +143,7 @@ fn capture_files_into_publisher(
 
 /// The files lane VALUE as the journey pipeline produces it (adversarial-
 /// review Finding 3, P1): a caller building prebuilt lanes for the FULL
-/// [`checkpoint`] verb passes this straight in as `("files", payload)` and
+/// The `checkpoint` verb passes this straight in as `("files", payload)` and
 /// gets byte-identical behavior with every other files capture.
 pub fn captured_files_lane(
     publisher: &Publisher,

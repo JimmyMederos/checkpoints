@@ -4,7 +4,7 @@
 //! [`redo`] (:793–824), [`apply_head_state`] (#applyHeadState :854–884),
 //! [`plan_head_state`] (:898–915), [`assert_targets_survive`]
 //! (:917–985), and the snapshot shape (`#headState` :843–849, reused from
-//! the shared G3-OPS helper [`crate::verbs::head_state`] — one
+//! the shared G3-OPS helper `crate::verbs::head_state` — one
 //! implementation, never two).
 //!
 //! # Snapshots over operations (store.mjs:826–842, BINDING rationale)

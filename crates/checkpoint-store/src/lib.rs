@@ -8,7 +8,7 @@
 //!
 //! Crash/pause seams ([`seam`]) mirror the JS env protocol so the existing
 //! torture harness carries over. Randomness and staging names live in the
-//! private [`rand`] module: OS entropy via the workspace's `getrandom`
+//! private `rand` module: OS entropy via the workspace's `getrandom`
 //! dependency exclusively through the injectable [`EntropySource`] seam,
 //! failing closed as the typed `random/entropy-unavailable` refusal
 //! (wave-1 hardening removed both the deterministic fallback and the

@@ -46,7 +46,7 @@ pub enum WriteResolution {
     },
     /// Observation verdict when the parent is ABSENT: nothing created, the
     /// ceremony may proceed. Parent creation belongs to the crate-private
-    /// mutating twin ([`resolve_for_write`]), which reaches the executor's
+    /// mutating twin (`resolve_for_write`), which reaches the executor's
     /// ensure_dir_all through its post-consent arm — never through any
     /// public surface.
     NeedsCreate { resolved: PathBuf },
@@ -66,7 +66,7 @@ fn component_boundary(
 }
 
 /// OBSERVE-ONLY resolution (ceremony/dry-run): identical judgement to
-/// [`resolve_for_write`] but NEVER creates parents — a dry-run cannot have
+/// `resolve_for_write` but NEVER creates parents — a dry-run cannot have
 /// mkdir side effects before consent (exit-review finding 2).
 pub fn observe_for_write(
     authority: &crate::LiveTreeAuthority,

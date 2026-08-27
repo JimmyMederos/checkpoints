@@ -6,7 +6,7 @@
 //! `scrypt`, `getrandom`; `base64` behind [`crate::b64`]; `zeroize` and
 //! `subtle` at the seal/open surface in [`crate::envelope`]). The old
 //! in-crate AES/GCM/scrypt/HMAC code survives ONLY under `#[cfg(test)]`
-//! ([`legacy`]) as an independent cross-check oracle against the crates —
+//! (`legacy`) as an independent cross-check oracle against the crates —
 //! it is compiled nowhere else and is reachable from no production path.
 //!
 //! Wire law (frozen oracle `packages/checkpoint-engine/src/envelope.mjs`):

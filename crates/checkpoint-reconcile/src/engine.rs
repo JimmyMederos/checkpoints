@@ -10,7 +10,7 @@
 //! (checkpoint-restore), whose dependency direction nothing upstream can
 //! invert (checkpoint-restore sits below reconcile/verbs/integrity/cli and
 //! depends on none of them). The single application function
-//! ([`apply_effect_internal`]) is `pub(crate)`: NO external crate can name
+//! (`apply_effect_internal`) is `pub(crate)`: NO external crate can name
 //! it, and there is no public trait to implement. Every route to mutation
 //! runs through:
 //!

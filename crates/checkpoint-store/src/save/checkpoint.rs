@@ -65,7 +65,7 @@ pub struct CheckpointReceipt {
 ///
 /// Order is the safety property and is pinned:
 /// 1. resolve + name-gate the target head; read its prior state;
-/// 2. detect a displaced tip ([`displaced_tip`]) and mint the rescue NAME;
+/// 2. detect a displaced tip (`displaced_tip`) and mint the rescue NAME;
 /// 3. snapshot BOTH heads BEFORE anything moves;
 /// 4. manifests → record (the hardened prefix above, same seams);
 /// 5. create the rescue HEAD at the displaced tip — before the move;

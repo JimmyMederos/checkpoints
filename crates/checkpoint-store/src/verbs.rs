@@ -11,7 +11,7 @@
 //!   family for an unknown at-record.
 //! - **deleteHead** (:317–346): guards IN ORDER `head/delete-current`,
 //!   `head/delete-promoted`, `head/delete-last` BEFORE any removal; then a
-//!   plain force-rm through [`HeadStore::delete`]; the verbs journal around
+//!   plain force-rm through `HeadStore::delete`; the verbs journal around
 //!   it, never the head store.
 //! - **overwriteHead** (:541–597): the §1a heavy verb. Ceremony FIRST — it
 //!   refuses `ceremony/confirmation-required` carrying the consequence until
@@ -19,7 +19,7 @@
 //!   Two head effects (rescue mint, then the move), each with its own seam.
 //!
 //! Snapshots over operations: every journal entry carries
-//! [`head_state`] inverse/forward rows (`{heads: {name: full-head-json |
+//! `head_state` inverse/forward rows (`{heads: {name: full-head-json |
 //! null}, current}`) so undo/redo apply STATE, never hand-written ops
 //! (store.mjs:826–849).
 //!
@@ -27,7 +27,7 @@
 //!
 //! - **record-only targets**: JS `resolve()` prefers a HEAD named like the
 //!   reference before falling back to records. The Gate-3 pins scope these
-//!   verbs to at-RECORD resolution ([`RecordStoreReader::resolve`]); the
+//!   verbs to at-RECORD resolution (`RecordStoreReader::resolve`); the
 //!   composite resolver is a later-lane surface.
 //! - **ceremony/provenance**: fork's `#ceremony` and both heavy verbs'
 //!   `captureProvenance` notices are not in the Gate-3 slice (provenance is

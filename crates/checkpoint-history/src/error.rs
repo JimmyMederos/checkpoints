@@ -10,7 +10,7 @@
 //! `error?.code` discriminates here on the variant.
 //!
 //! Where the JS surfaces an error code STRING into structured output (the
-//! cannot-tell `detail.code` fields in `reachability.mjs`), [`os_code`] — the
+//! cannot-tell `detail.code` fields in `reachability.mjs`), [`os_code()`] — the
 //! format crate's one mapping — maps `std::io::Error` back to the Node errno
 //! spelling (`ENOENT`, `EACCES`, ...).
 
