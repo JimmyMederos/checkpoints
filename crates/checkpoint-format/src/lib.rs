@@ -87,6 +87,7 @@ pub mod os_code;
 pub mod parse;
 pub mod records;
 pub mod seam;
+mod time;
 pub mod value;
 
 pub use canonical::{
@@ -109,4 +110,5 @@ pub use records::{
     assert_supported_schema, compute_id, compute_integrity, decode_record, schema_major,
     verify_record, CheckpointRecord,
 };
+pub use time::{iso_ms_utc, iso_utc_parts};
 pub use value::{JsonObject, JsonValue};
