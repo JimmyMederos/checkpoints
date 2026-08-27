@@ -165,7 +165,6 @@ pub fn prove_checkpoint_for_testing(
     orchestration::prove_inner(store, reference, into, keep, root, &now, sabotage)
 }
 
-#[allow(clippy::too_many_arguments)]
 mod compare;
 mod orchestration;
 mod readback;

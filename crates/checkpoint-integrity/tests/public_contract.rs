@@ -4,6 +4,14 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use checkpoint_format::{CheckpointError, JsonValue};
+use checkpoint_fs::{ByteBudget, DirEntryInfo, EntryMeta};
+use checkpoint_history::error::Error;
+use checkpoint_history::store::StoreReader;
+use checkpoint_integrity::envelope::{KeyDerivation, KeyProvider, SealedEntry, StaticKeyProvider};
+use checkpoint_integrity::receipts::{GoneExplanation, StoreFs};
+use zeroize::Zeroizing;
+
 #[test]
 fn frozen_root_and_module_surfaces_compile() {
     {
@@ -56,12 +64,136 @@ fn frozen_root_and_module_surfaces_compile() {
 }
 
 #[test]
+fn frozen_function_signatures_and_data_shapes_compile() {
+    use checkpoint_integrity::{b64, crypto, envelope, prove, receipts, verify};
+
+    let _: fn(&str) -> Vec<u8> = b64::decode_lenient;
+    let _: fn(&[u8]) -> String = b64::encode_standard;
+
+    let _: fn(&[u8], &[u8], &[u8], usize) -> Vec<u8> = crypto::hkdf_sha256;
+    let _: fn(&[u8], &[u8], u64, u32, u32, usize) -> Vec<u8> = crypto::scrypt;
+    let _: fn(usize) -> Vec<u8> = crypto::random_bytes;
+    let _: fn(&[u8; 32], &[u8; 12], &[u8], &[u8]) -> (Vec<u8>, [u8; 16]) = crypto::gcm256_seal;
+    let _: fn(&[u8; 32], &[u8; 12], &[u8], &[u8], &[u8; 16]) -> Option<Vec<u8>> =
+        crypto::gcm256_open;
+    let _: fn(&[u8], &[u8]) -> bool = crypto::same_secret;
+
+    let _: fn() -> StaticKeyProvider = StaticKeyProvider::new;
+    let _: fn(StaticKeyProvider, &str, &str, &[u8]) -> StaticKeyProvider =
+        StaticKeyProvider::insert;
+    let _: fn(&str, &[u8], u64, u32, u32) -> Result<Vec<u8>, CheckpointError> =
+        envelope::key_from_passphrase;
+    let _: fn(
+        &dyn KeyProvider,
+        &JsonValue,
+        &JsonValue,
+        &JsonValue,
+        &JsonValue,
+        Option<&JsonValue>,
+        &str,
+    ) -> Result<JsonValue, CheckpointError> = envelope::seal_value;
+    let _: fn(&str, &str) -> bool = envelope::same_secret;
+    let _: fn(
+        &[u8],
+        &[u8],
+        u64,
+        u32,
+        u32,
+    ) -> Result<(Zeroizing<Vec<u8>>, KeyDerivation), CheckpointError> =
+        envelope::key_material_from_input;
+    let _: fn(
+        &dyn KeyProvider,
+        &JsonValue,
+        &JsonValue,
+        &JsonValue,
+        Option<&JsonValue>,
+    ) -> Result<Vec<u8>, CheckpointError> = envelope::open_value;
+    let _: fn(
+        &dyn KeyProvider,
+        &[SealedEntry],
+        Option<&JsonValue>,
+    ) -> Result<Vec<JsonValue>, CheckpointError> = envelope::open_all;
+    let _ = SealedEntry {
+        name: JsonValue::Null,
+        scope: JsonValue::Null,
+        envelope: JsonValue::Null,
+    };
+    let _: fn(
+        &dyn KeyProvider,
+        &JsonValue,
+        &JsonValue,
+    ) -> Result<Option<Vec<u8>>, CheckpointError> = KeyProvider::get_key;
+
+    type ProveFn = fn(
+        &StoreReader,
+        Option<&str>,
+        Option<&Path>,
+        bool,
+        Option<&Path>,
+        fn() -> f64,
+    ) -> Result<JsonValue, Error>;
+    let _: ProveFn = prove::prove_checkpoint::<fn() -> f64>;
+    type ProveTestingFn = fn(
+        &StoreReader,
+        Option<&str>,
+        Option<&Path>,
+        bool,
+        Option<&Path>,
+        fn() -> f64,
+        Option<&dyn Fn(&Path)>,
+    ) -> Result<JsonValue, Error>;
+    let _: ProveTestingFn = prove::prove_checkpoint_for_testing::<fn() -> f64>;
+    let _: fn(&JsonValue) -> Vec<String> = prove::render_prove;
+
+    let _: fn(&Path) -> StoreFs = StoreFs::open;
+    let _: fn(&StoreFs, &str) -> Result<Option<Vec<DirEntryInfo>>, CheckpointError> =
+        StoreFs::read_dir;
+    let _: fn(&StoreFs, &str, ByteBudget) -> Result<Option<Vec<u8>>, CheckpointError> =
+        StoreFs::read_file;
+    let _: fn(&StoreFs, &str) -> Result<Option<EntryMeta>, CheckpointError> = StoreFs::metadata;
+    let _: fn(&StoreFs, &str, ByteBudget) -> Result<Option<(u64, String)>, CheckpointError> =
+        StoreFs::hash_file;
+    let _: fn(&StoreFs, &Path, &str) -> Option<PathBuf> = receipts::quarantine_copy;
+    let _: fn(&StoreFs, &Path, &str, &str) -> GoneExplanation = receipts::explain_missing_object;
+    let _: fn(&GoneExplanation) -> String = receipts::why_it_is_gone;
+    let _ = GoneExplanation {
+        state: receipts::GONE_UNEXPLAINED,
+        run: None,
+        at: JsonValue::Null,
+        reason: JsonValue::Null,
+        detail: None,
+    };
+
+    let _: fn(&str) -> &'static str = verify::classify_error_code;
+    type VerifyFn =
+        fn(&StoreReader, Option<&dyn KeyProvider>, bool, fn() -> f64) -> Result<JsonValue, Error>;
+    let _: VerifyFn = verify::verify_store::<fn() -> f64>;
+    let _: fn(i64) -> String = verify::format_bytes;
+    let _: fn(&JsonValue) -> Vec<String> = verify::render_verify;
+
+    assert_eq!(crypto::KEY_BYTES, 32);
+    assert_eq!(crypto::SALT_BYTES, 16);
+    assert_eq!(crypto::NONCE_BYTES, 12);
+    assert_eq!(crypto::TAG_BYTES, 16);
+    assert_eq!(
+        (
+            crypto::DEFAULT_SCRYPT_N,
+            crypto::DEFAULT_SCRYPT_R,
+            crypto::DEFAULT_SCRYPT_P
+        ),
+        (1 << 15, 8, 1)
+    );
+    assert_eq!((prove::PROVE_SCHEMA_VERSION, prove::ENTRY_SAMPLE), (1, 10));
+    assert_eq!(
+        (verify::VERIFY_SCHEMA_VERSION, verify::FINDING_SAMPLE),
+        (1, 12)
+    );
+}
+
+#[test]
 fn cleanup_modules_are_exactly_private() {
     for (owner, modules) in [
-        (
-            "verify.rs",
-            &["evidence", "render", "scan"][..],
-        ),
+        ("verify.rs", &["evidence", "render", "scan"][..]),
         (
             "prove.rs",
             &["compare", "orchestration", "readback", "render", "target"][..],
