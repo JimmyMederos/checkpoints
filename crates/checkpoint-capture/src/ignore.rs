@@ -130,16 +130,15 @@ pub fn ignore_matches(rel_path: &str, pattern: &str) -> bool {
             .filter(|&j| j == 0 || subject[j - 1] == '/')
             .collect()
     };
-    for start in start_offsets {
-        for end in match_ends(&tokens, &subject, start) {
-            // `(?:/.*)?`: every match covers the named thing and everything
-            // below it, so it may stop only at the end or a segment boundary.
-            if end == subject.len()
-                || (subject[end] == '/'
-                    && subject[end + 1..].iter().all(|&c| !is_line_terminator(c)))
-            {
-                return true;
-            }
+    // The union of all legal starts is one NFA initial state. Running a
+    // separate NFA per segment would add an unnecessary path-length factor.
+    for end in match_ends(&tokens, &subject, &start_offsets) {
+        // `(?:/.*)?`: every match covers the named thing and everything
+        // below it, so it may stop only at the end or a segment boundary.
+        if end == subject.len()
+            || (subject[end] == '/' && subject[end + 1..].iter().all(|&c| !is_line_terminator(c)))
+        {
+            return true;
         }
     }
     false
@@ -205,10 +204,12 @@ fn compile_body(body: &str) -> Vec<Tok> {
     toks
 }
 
-fn match_ends(toks: &[Tok], text: &[char], start: usize) -> Vec<usize> {
+fn match_ends(toks: &[Tok], text: &[char], starts: &[usize]) -> Vec<usize> {
     let len = text.len();
     let mut current = vec![false; len + 1];
-    current[start] = true;
+    for &start in starts {
+        current[start] = true;
+    }
     for token in toks {
         let mut next = vec![false; len + 1];
         match token {
@@ -400,9 +401,11 @@ mod tests {
         let all_stars = "*".repeat(1024 * 1024 - 1);
         let deep_nonmatch = "a/".repeat(2048);
         let too_many_segments = "**/".repeat((1024 * 1024 - 1) / 3);
+        let viable_many_starts = "*/".repeat(2048);
         let start = std::time::Instant::now();
         assert!(ignore_matches(&deep_nonmatch, &all_stars));
         assert!(!ignore_matches(&deep_nonmatch, &too_many_segments));
+        assert!(ignore_matches(&deep_nonmatch, &viable_many_starts));
         assert!(
             start.elapsed() < std::time::Duration::from_secs(5),
             "near-limit patterns exceeded their work bound: {:?}",
