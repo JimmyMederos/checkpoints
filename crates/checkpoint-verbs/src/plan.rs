@@ -211,9 +211,8 @@ impl std::fmt::Debug for PlannedRestore {
 /// `restore/manifest-entry-invalid`; an override emitted with an unobserved
 /// side refuses `verbs/bad-root-override`.
 #[allow(clippy::too_many_arguments)]
-#[allow(unused_variables)] // composition door: witness/rescue work beside this plan
 pub fn build_restore_plan(
-    publisher: &Publisher,
+    _publisher: &Publisher,
     files_payload: &JsonValue,
     target_root: &Path,
     authority: &checkpoint_restore::LiveTreeAuthority,

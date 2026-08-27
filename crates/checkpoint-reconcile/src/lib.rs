@@ -132,9 +132,6 @@ pub trait RescueSink {
 /// `tests/seal_boundary_compile_fail.rs`).
 pub struct LiveTreeAuthority {
     root_real: PathBuf,
-    /// Witnessed identity from acquisition; re-witnessed before each phase.
-    #[allow(dead_code)]
-    identity: checkpoint_fs::backend::HandleIdentity,
     /// The OWNED witnessed handle. Every mutator runs through THIS.
     rooted: PlatformRootedDir,
 }
@@ -181,11 +178,7 @@ impl LiveTreeAuthority {
                 "live-tree authority: root identity verification is unimplemented on this platform; refusing to mint (fail closed)",
             ));
         }
-        Ok(LiveTreeAuthority {
-            root_real,
-            identity,
-            rooted,
-        })
+        Ok(LiveTreeAuthority { root_real, rooted })
     }
 
     /// Re-witness the root binding before each destructive phase.
