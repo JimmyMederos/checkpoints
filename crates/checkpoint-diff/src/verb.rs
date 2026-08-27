@@ -24,7 +24,7 @@
 //! frozen verb constructs it.
 
 use checkpoint_format::value::{JsonObject, JsonValue};
-use checkpoint_history::error::Error;
+use checkpoint_history::error::{refusal, Error};
 use checkpoint_history::store::StoreReader;
 
 use crate::compare::{against_checkpoint, against_fork, display_label};
@@ -62,7 +62,7 @@ pub fn diff_checkpoints(
     options: &DiffOptions,
 ) -> Result<JsonValue, Error> {
     validate(options)?;
-    run(store, from, Request::Checkpoint(to), options)
+    run(store, from, Some(to), false, options)
 }
 
 /// What EACH LINE did since they parted (`--since-fork`): the three-way
@@ -75,18 +75,14 @@ pub fn diff_since_fork(
     options: &DiffOptions,
 ) -> Result<JsonValue, Error> {
     validate(options)?;
-    run(store, from, Request::Fork(to), options)
-}
-
-enum Request<'a> {
-    Checkpoint(&'a str),
-    Fork(Option<&'a str>),
+    run(store, from, to, true, options)
 }
 
 fn run(
     store: &StoreReader,
     from: Option<&str>,
-    request: Request<'_>,
+    to: Option<&str>,
+    since_fork: bool,
     options: &DiffOptions,
 ) -> Result<JsonValue, Error> {
     // RESOLVED ONCE (diff-verb.mjs:213-215): a ref resolved twice can name two
@@ -99,22 +95,34 @@ fn run(
 
     let mut notices: Vec<JsonObject> = Vec::new();
 
-    let (sides, form) = match request {
-        Request::Fork(to) => (
-            against_fork(
-                store,
-                &from_ref,
-                &from_label,
-                &from_payload,
-                to,
-                &mut notices,
-            )?,
-            DIFF_FORM_FORK,
-        ),
-        Request::Checkpoint(to) => (
-            against_checkpoint(store, &from_ref, &from_payload, to)?,
-            DIFF_FORM_CHECKPOINT,
-        ),
+    let sides = if since_fork {
+        against_fork(
+            store,
+            &from_ref,
+            &from_label,
+            &from_payload,
+            to,
+            &mut notices,
+        )?
+    } else {
+        match to {
+            Some(to) => against_checkpoint(store, &from_ref, &from_payload, to)?,
+            None => {
+                return Err(refusal(
+                    "diff/no-root",
+                    "diff against your working tree needs the root to compare with; it is never inferred here",
+                    JsonObject::from([
+                        ("ref", JsonValue::from(from_ref.id.as_str())),
+                        (
+                            "recover",
+                            JsonValue::from(
+                                "pass --root <dir>, or name a second checkpoint to compare two save files instead",
+                            ),
+                        ),
+                    ]),
+                ))
+            }
+        }
     };
 
     // Selector filter then sort by UTF-16 code-unit order (the conductor pin;
@@ -157,7 +165,7 @@ fn run(
     // THE COUNTS, taken from the MATCHED rows rather than the view
     // (diff-verb.mjs:314-318): "how many files changed" must not change
     // because a budget dropped some hunks or a ceiling dropped some rows.
-    let mut summary = if form == DIFF_FORM_FORK {
+    let mut summary = if since_fork {
         summarize_fork(&matched, &sides.from_paths, &selectors)
     } else {
         summarize(&matched, &sides.from_paths, &selectors)
@@ -202,6 +210,11 @@ fn run(
     // fit_to_budget appends `budget` last, after `notices`.
     let mut payload = JsonObject::new();
     payload.set("schema", JsonValue::Int(DIFF_SCHEMA_VERSION));
+    let form = if since_fork {
+        DIFF_FORM_FORK
+    } else {
+        DIFF_FORM_CHECKPOINT
+    };
     payload.set("form", JsonValue::from(form));
 
     let mut from_descriptor = JsonObject::new();
