@@ -1,6 +1,6 @@
 //! Executable Wave 6 take public API and private ownership snapshot.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use checkpoint_format::CheckpointError;
 use checkpoint_restore::announce::{Announcement, Assessment, DeleteThresholds};
