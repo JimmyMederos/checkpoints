@@ -3,9 +3,7 @@ use checkpoint_format::{CheckpointError, JsonObject, JsonValue, RecordId};
 use checkpoint_history::lanes::LaneRegistryReader;
 use checkpoint_history::records::RecordStoreReader;
 
-// `crash_point` here is crate::verbs::crash_point: it delegates to
-// crate::seam::crash_point for names that lane has registered and runs the
-// identical local protocol for the verb-owned names pending registration.
+// `crash_point` delegates to the exhaustive shared seam authority.
 
 use crate::manifest::{write_manifest, LaneSpec};
 use crate::publish::Publisher;

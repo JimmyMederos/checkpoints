@@ -1,5 +1,3 @@
-use std::io::Write;
-
 use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 use checkpoint_history::heads::HeadStoreReader;
@@ -18,9 +16,8 @@ use crate::record::flatten;
 pub const REWIND_CONFIRM_LIMIT: usize = 1000;
 
 /// The verb-scoped crash seams this module and [`crate::save`] fire — see
-/// the module doc. PENDING conductor registration in
-/// [`crate::seam::CRASH_POINTS`]; registered names delegate to the seam
-/// module automatically (see [`crash_point`]).
+/// the module doc. Every name is registered in the shared
+/// [`crate::seam::CRASH_POINTS`] authority.
 pub const VERB_CRASH_POINTS: &[&str] = &[
     "rewound-save:rescue-created-head-unmoved",
     "save:head-moved-journal-unwritten",
@@ -31,30 +28,9 @@ pub const VERB_CRASH_POINTS: &[&str] = &[
     "overwrite:head-moved-journal-unwritten",
 ];
 
-/// Fire a verb-owned seam. Delegates to [`crate::seam::crash_point`] when
-/// the conductor has registered `name` there; otherwise runs the identical
-/// env-gated announce-and-abort protocol locally (same env vars, same
-/// stdout marker) so kill tests work before the registration lands.
+/// Fire a verb-owned seam through the single shared seam protocol.
 pub(crate) fn crash_point(name: &str) {
-    if crate::seam::CRASH_POINTS.contains(&name) {
-        return crate::seam::crash_point(name);
-    }
-    if !VERB_CRASH_POINTS.contains(&name) {
-        panic!("unknown crash point: {name}");
-    }
-    if std::env::var("CHECKPOINT_ALLOW_CRASH_POINTS").as_deref() != Ok("1") {
-        return;
-    }
-    let Ok(target) = std::env::var("CHECKPOINT_CRASH_AT") else {
-        return;
-    };
-    if target != name {
-        return;
-    }
-    let mut out = std::io::stdout().lock();
-    let _ = writeln!(out, "CRASH-POINT {name}");
-    let _ = out.flush();
-    std::process::abort();
+    crate::seam::crash_point(name);
 }
 
 // ---------------------------------------------------------------------------
