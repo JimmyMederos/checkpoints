@@ -100,9 +100,9 @@ impl EffectHostSeal for Forge {}
 impl<D> EffectSite<D> for Forge {}
 "#;
 
-/// ATTACK 5 (round-9 P1 #1 — the round-8 proven bypass, now structurally
-/// closed): call the formerly-public MUTATING write helpers straight through
-/// a minted authority. `create_parents_for` no longer exists at all and
+/// ATTACK 5 (round-9 P1 — direct-crate shape): call the formerly-public
+/// MUTATING write helpers straight through a minted authority FROM RECONCILE
+/// (the facade twin of this attack is A6). `create_parents_for` no longer exists at all and
 /// `resolve_for_write` is pub(crate) inside checkpoint-reconcile — neither
 /// symbol resolves downstream. The surviving public `observe_for_write` is
 /// observation-only by construction.
@@ -123,11 +123,28 @@ pub fn bypass(root: &std::path::Path) -> std::io::Result<()> {
 
 /// ATTACK 6 — the facade must NOT resurrect the helpers: re-importing the
 /// crate-internal mutators through `checkpoint_restore` must stay impossible.
+/// ATTACK 6 (round-10 P2 #1): THE FACADE ITSELF must not resurrect the
+/// helpers. checkpoint-restore publicly re-exports `write`; if its
+/// re-export leaked the crate-private mutators, this would compile. It may
+/// only resolve observation-only names — both mutating imports below are
+/// unresolvable.
 const A6_FACADE_RESCUE: &str = r##"
-use checkpoint_reconcile::write::{create_parents_for as cp};
+use checkpoint_restore::write::{create_parents_for, resolve_for_write};
 
-pub fn bypass() {
-    let _ = cp;
+pub fn bypass(a: &checkpoint_restore::LiveTreeAuthority) -> std::io::Result<()> {
+    cp_create(a, "created/without/restore/file.txt")?;
+    Ok(())
+}
+
+fn cp_create(
+    a: &checkpoint_restore::LiveTreeAuthority,
+    rel: &str,
+) -> std::io::Result<()> {
+    create_parents_for(a, rel)?;
+    match resolve_for_write(a, rel, None, &[])?
+    {
+        _ => Ok(()),
+    }
 }
 "##;
 
@@ -217,11 +234,11 @@ fn run_full_scratch_facade(scratch_parent: &std::path::Path) -> Result<usize, St
 
 /// THE DURABLE-ADMISSION DOOR compiles and REFUSES without evidence at
 /// runtime — proving no capability exists ahead of the ceremony's record.
-/// THE ONLY LIVE MUTATION DOOR downstream: execute_restore. Compilation of
-/// its full ceremony types IS the sanctioned surface; calling it without the
-/// required typed evidence is refused at RUNTIME before any effect
-/// (restore/no-confirmation / restore/no-rescue), proven in reconcile's own
-/// battery.
+/// THE ONLY LIVE MUTATION DOOR downstream: execute_restore. This function
+/// exists so the control compiles the door's FULL ceremony signature
+/// downstream; it is intentionally NOT EXECUTED here (COMPILE-ONLY — see
+/// the SCOPE comment at the build site, which names the suites that execute
+/// the refusal law: execute_resume.rs + ceremony_real_binary.rs).
 #[allow(dead_code)]
 fn only_live_door_requires_typed_evidence(
     authority: &checkpoint_reconcile::LiveTreeAuthority,
@@ -388,20 +405,22 @@ fn main() {
                 "POSITIVE CONTROL FAILED — the sanctioned surface does not \
                  compile downstream, so negative results are meaningless:\n{stderr}"
             );
-            // HONESTY NOTE (round-9 P2): this control proves COMPILE-time
-            // accessibility of the sanctioned surface downstream. Its
-            // RUNTIME law — execute_restore refusing without typed evidence
-            // before any rescue/effect — is executed in reconcile's own
-            // suites (execute_resume.rs: ceremony/confirmation/stale-token/
-            // unusual gates) and cli's real-binary suite; this harness does
-            // not duplicate process-level execution.
-            let bin_dir = dir.join("target-check").join("bin");
-            drop(bin_dir);
-            // Execute the refusal leg through a tiny test binary? Instead we
-            // expose it as compiled dead-code + run via cargo test-free art:
-            // keep runtime proof in reconcile's own unit tests (live.rs)
-            // where the identical semantics run on every battery; here the
-            // COMPILE presence of acquire() against real types is the gate.
+            // SCOPE OF THIS CONTROL, STATED PRECISELY (review round-10):
+            // COMPILE-ONLY. `cargo build` proves the sanctioned surface is
+            // reachable downstream; it does NOT execute anything. The
+            // RUNTIME refusal law of the only live door — execute_restore
+            // refusing without typed evidence before any rescue/effect — is
+            // executed elsewhere, by name:
+            //   crates/checkpoint-reconcile: lib tests
+            //     admission::tests::admission_refuses_an_evidence_less_control_directory? NO —
+            //   the executor-level law lives in:
+            //   crates/checkpoint-restore/tests/execute_resume.rs ::
+            //     confirmation/stale-token/unusual-gate refusals
+            //   crates/checkpoint-cli/tests/ceremony_real_binary.rs ::
+            //     bare-run refuses cli/no-confirmation with tree untouched;
+            //     --yes-alone refuses restore/unusual-delete-set
+            // This harness deliberately does not duplicate process-level
+            // execution; it would add no resolving power over those suites.
         }
 
         let attacks: &[(&str, &str)] = &[

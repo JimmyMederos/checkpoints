@@ -21,43 +21,25 @@ const MUTATION_PRIMITIVES: &[&str] = &[
     "remove_empty_dir",
 ];
 
-/// Functions ALLOWED to reach mutation primitives through rooted(). Each is
-/// either crate-private (`pub(crate)` — invisible downstream) or THE
-/// sanctioned public executor path whose callers must present the full
-/// ceremony. Everything else in the live-chain modules must be read-only.
-const SANCTIONED_FN_NAMES: &[&str] = &[
-    // reconcile/src/lib.rs — LiveTreeAuthority impl (pub(crate) mutators)
-    "publish_effect",
-    "from_rooted",        // identity proof; no tree effect
-    "revalidate_binding", // witness re-read
-    // execute/* — every phase fn is pub(crate); execute_restore is the ONE
-    // public live operation by design.
-    "execute_restore",
-    "phase_dry_run",
-    "preflight_guard",
-    "build_announcement",
-    "admit",
-    "verify_consent",
-    "no_confirmation_error",
-    "phase_rescue",
-    "mint_or_carry_intent",
-    "phase_delete_pass",
-    "phase_write_pass",
-    "phase_husk_pass",
-    "finalize_intent",
-    "confirm_plan",
-    // resolve.rs write-side judgement — mutating twin is pub(crate)
-    "resolve_for_write",
-    "resolve_inner",
-    // materialize scratch path — publishes into a witnessed-EMPTY dir only
-    "scratch_materialize",
-    "scratch_materialize_with_options",
-    "apply_effect_internal",
-    // describe.rs control-dir bookkeeping (handle over the CONTROL dir, one
-    // pinned file; documented capability note in source)
-    "record_intent",
-    // moved lib tests exercise the private surface from inside the crate
-    "authority",
+/// EXEMPTIONS ARE EXACT (file, function) SITES (round-10 P2 #3): a name in
+/// another file earns no exemption — a future `publish_effect` or
+/// `resolve_for_write` in an unrelated module fails the audit like anything
+/// else. NOTE: the scanner only examines `pub` functions; pub(crate)/private
+/// helpers need no entry here at all. Each exemption below is a judged
+/// exception with its capability note in source.
+const SANCTIONED_SITES: &[(&str, &str)] = &[
+    // lib.rs — LiveTreeAuthority impl: the engine door is pub(crate), the
+    // identity-proof/witness fns have no tree effect.
+    ("lib.rs", "from_rooted"),
+    ("lib.rs", "revalidate_binding"),
+    // execute/execute_restore — THE one sanctioned public live operation.
+    ("execute/mod.rs", "execute_restore"),
+    // execute/* phase internals are pub(crate): no entry needed. confirm_plan
+    // is public but observation-only (derives announcement/assessment).
+    ("execute/mod.rs", "confirm_plan"),
+    // describe.rs — control-dir bookkeeping (handle over the CONTROL dir,
+    // one pinned file; capability note in source).
+    ("describe.rs", "record_intent"),
 ];
 
 #[test]
@@ -79,7 +61,7 @@ fn no_public_function_reaches_a_mutation_primitive_unsanctioned() {
             entry,
             &text,
             MUTATION_PRIMITIVES,
-            SANCTIONED_FN_NAMES,
+            SANCTIONED_SITES,
             &mut offenders,
         );
     }
@@ -93,7 +75,7 @@ fn no_public_function_reaches_a_mutation_primitive_unsanctioned() {
             &format!("execute/{}", path.file_name().unwrap().to_string_lossy()),
             &text,
             MUTATION_PRIMITIVES,
-            SANCTIONED_FN_NAMES,
+            SANCTIONED_SITES,
             &mut offenders,
         );
     }
@@ -111,7 +93,7 @@ fn audit_text(
     file: &str,
     text: &str,
     primitives: &[&str],
-    sanctioned: &[&str],
+    sanctioned_sites: &[(&str, &str)],
     offenders: &mut Vec<String>,
 ) {
     // Strip comments so doc mentions never trip the scan.
@@ -171,10 +153,14 @@ fn audit_text(
         let touches_handle = body.contains("rooted(") || body.contains(".rooted()");
         if touches_handle {
             for prim in primitives {
-                if body.contains(prim) && !sanctioned.contains(&name.as_str()) {
+                let exempt = sanctioned_sites
+                    .iter()
+                    .any(|(f, n)| *f == file && *n == name);
+                if body.contains(prim) && !exempt {
                     offenders.push(format!(
                         "{file}:{name} -> uses {prim} but is publicly visible \
-                         (make it pub(crate) or add to the sanctioned executor list)"
+                         (make it pub(crate) or add an exact (file, fn) entry \
+                         to SANCTIONED_SITES)"
                     ));
                 }
             }
@@ -245,7 +231,7 @@ pub fn sneaky(authority: &crate::LiveTreeAuthority) {
         "selfcheck",
         text,
         &["ensure_dir_all"],
-        &["other_fn"],
+        &[("selfcheck", "other_fn")], // no exemption for `sneaky`
         &mut offenders,
     );
     assert_eq!(offenders.len(), 1, "auditor must catch the offender");
@@ -253,7 +239,7 @@ pub fn sneaky(authority: &crate::LiveTreeAuthority) {
 }
 
 #[test]
-fn auditor_ignores_pubcrate_and_sanctioned_names() {
+fn auditor_ignores_pubcrate_and_exact_site_exemptions() {
     let text = r#"
 pub(crate) fn fine_but_private(a: &LiveTreeAuthority) {
     a.rooted().ensure_dir_all("x");
@@ -266,11 +252,32 @@ pub fn sanctioned_executor(p: &Plan) {
 "#;
     let mut offenders = Vec::new();
     audit_text(
-        "selfcheck2",
+        "selfcheck2.rs",
         text,
         &["ensure_dir_all"],
-        &["sanctioned_executor"],
+        &[("selfcheck2.rs", "sanctioned_executor")],
         &mut offenders,
     );
     assert!(offenders.is_empty(), "{offenders:?}");
+}
+
+/// EXACT-SITE law self-check: the same NAME in a DIFFERENT file gains
+/// nothing from another file's exemption.
+#[test]
+fn auditor_does_not_exempt_by_name_alone() {
+    let text = r#"
+pub fn publish_effect(p: &Plan) {
+    p.authority.rooted().ensure_dir_all("z");
+}
+"#;
+    let mut offenders = Vec::new();
+    audit_text(
+        "elsewhere.rs",
+        text,
+        &["ensure_dir_all"],
+        &[("lib.rs", "publish_effect")], // exemption names a DIFFERENT file
+        &mut offenders,
+    );
+    assert_eq!(offenders.len(), 1, "name-only reuse must be caught");
+    assert!(offenders[0].contains("elsewhere.rs:publish_effect"));
 }
