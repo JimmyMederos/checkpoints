@@ -1,0 +1,152 @@
+//! Executable snapshot for the Wave 2 public surface and refusal vocabulary.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[test]
+fn frozen_root_surface_still_compiles() {
+    #[allow(unused_imports)]
+    use checkpoint_store::{
+        apply_head_state, assert_reversible, assert_targets_survive, checkpoint, delete_head,
+        describe_entry, fill_random_from, fork, human_age, init_store, init_store_with_probe,
+        iso_ms_utc, load_head, new_kdf_settings, overwrite_head, plan_head_state,
+        random_bytes_from, redo, rescue_head_name, save_prefix, undo, with_lock, write_manifest,
+        ApplyReceipt, CheckpointArgs, CheckpointReceipt, CommandJournal, CreateOptions,
+        DeleteReceipt, EntropySource, ForkArgs, ForkReceipt, GetrandomSource, HeadStore,
+        InitAuthorityProbe, InitOutcome, InitializedStore, LaneSpec, LoadArgs, LoadReceipt,
+        LockNotice, LockStamp, ManifestPublication, MintArgs, MintedRecord, MoveOptions,
+        OverwriteArgs, OverwriteReceipt, PublishedReceipt, Publisher, RecordWriter, RedoReceipt,
+        SaveArgs, SaveReceipt, Step, StepAction, StoreLock, UndoReceipt, DEFAULT_HEAD_NAME,
+        JOURNAL_FILE, JOURNAL_HEAL_CRASH_POINT, REWIND_CONFIRM_LIMIT, UNREADABLE_LOCK_GRACE_MS,
+        VERB_CRASH_POINTS,
+    };
+
+    let _ = (
+        DEFAULT_HEAD_NAME,
+        JOURNAL_FILE,
+        JOURNAL_HEAL_CRASH_POINT,
+        REWIND_CONFIRM_LIMIT,
+        UNREADABLE_LOCK_GRACE_MS,
+        VERB_CRASH_POINTS,
+    );
+
+    // These module paths are part of the published crate surface too.
+    let _ = checkpoint_store::heads::DEFAULT_HEAD_NAME;
+    let _ = checkpoint_store::init::DEFAULT_SCRYPT_N;
+    let _ = checkpoint_store::journal::JOURNAL_FILE;
+    let _ = checkpoint_store::lock::UNREADABLE_LOCK_GRACE_MS;
+    let _ = checkpoint_store::verbs::REWIND_CONFIRM_LIMIT;
+}
+
+#[test]
+fn cleanup_modules_remain_private() {
+    let source = source_root();
+    let lib = fs::read_to_string(source.join("lib.rs")).expect("read lib.rs");
+    assert_private_module(&lib, "time");
+
+    let init = fs::read_to_string(source.join("init.rs")).expect("read init.rs");
+    for module in ["authority", "config", "errors"] {
+        assert_private_module(&init, module);
+    }
+}
+
+#[test]
+fn store_owned_refusal_snapshot_is_exact() {
+    let mut files = Vec::new();
+    rust_files(&source_root(), &mut files);
+    let mut found = BTreeSet::new();
+    for file in files {
+        let source = fs::read_to_string(file).expect("read Rust source");
+        for quoted in source.split('"').skip(1).step_by(2) {
+            if refusal_shape(quoted) {
+                found.insert(quoted.to_string());
+            }
+        }
+    }
+
+    let expected = BTreeSet::from([
+        "cas/address-unverified",
+        "cas/corrupt-object",
+        "ceremony/confirmation-required",
+        "cli/no-env-key",
+        "env/bad-payload",
+        "env/entry-not-unicode",
+        "fs/root-identity-changed",
+        "fs/type-mismatch",
+        "head/bad-shape",
+        "head/delete-current",
+        "head/delete-last",
+        "head/delete-promoted",
+        "head/exists",
+        "head/missing",
+        "head/name-exhausted",
+        "head/rewound-save-overwrites",
+        "journal/bad-row",
+        "json/invalid-utf8",
+        "lane/bad-codec-version",
+        "lane/bad-name",
+        "lock/contended",
+        "lock/held",
+        "lock/host-unavailable",
+        "random/entropy-unavailable",
+        "record/multi-parent-unsupported",
+        "record/timeline-reserved",
+        "record/unknown-parent",
+        "redo/not-replayable",
+        "redo/nothing-to-redo",
+        "redo/stale",
+        "rewind/retired-checkpoint",
+        "store/config-unstamped",
+        "store/kdf-salt-missing",
+        "store/parent-swapped",
+        "store/parent-symlink",
+        "store/root-symlink",
+        "undo/escalate-to-journal",
+        "undo/nothing-to-undo",
+    ])
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    assert_eq!(found, expected);
+}
+
+fn assert_private_module(source: &str, module: &str) {
+    assert!(source
+        .lines()
+        .any(|line| line.trim() == format!("mod {module};")));
+    assert!(!source
+        .lines()
+        .any(|line| line.trim() == format!("pub mod {module};")));
+}
+
+fn refusal_shape(value: &str) -> bool {
+    let Some((family, code)) = value.split_once('/') else {
+        return false;
+    };
+    !family.is_empty()
+        && !code.is_empty()
+        && family
+            .chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch == '-')
+        && code
+            .chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+}
+
+fn source_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
+}
+
+fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).expect("read source directory") {
+        let path = entry.expect("directory entry").path();
+        if path.is_dir() {
+            rust_files(&path, out);
+        } else if path.file_name().is_some_and(|name| name != "tests.rs")
+            && path.extension().is_some_and(|extension| extension == "rs")
+        {
+            out.push(path);
+        }
+    }
+}
