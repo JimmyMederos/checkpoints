@@ -42,6 +42,7 @@ use checkpoint_integrity::receipts::StoreFs;
 use checkpoint_integrity::receipts::{explain_missing_object, why_it_is_gone};
 
 use crate::budget::seal_budget;
+use crate::selection::{in_selection, normalize_selectors, utf16_cmp};
 use crate::text_diff::{diff_file_content, DEFAULT_CONTEXT_LINES, MAX_ROWS_PER_FILE};
 
 pub use crate::text_diff::{
@@ -767,11 +768,6 @@ fn short_ref(resolved: &Resolution, label: &str) -> String {
         "{label} ({})",
         resolved.id.get(..8).unwrap_or(resolved.id.as_str())
     )
-}
-
-/// UTF-16 code-unit order — the JS default string comparator.
-pub(crate) fn utf16_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    a.encode_utf16().cmp(b.encode_utf16())
 }
 
 fn run(
@@ -1608,41 +1604,6 @@ fn read_fork_base(
 }
 
 // ---------------------------------------------------------------------------
-// Selectors (diff-verb.mjs:824-833, files-lane.mjs:1000-1007)
-// ---------------------------------------------------------------------------
-
-/// Selector text normalized to manifest shape. A bare `.` is the whole tree.
-pub(crate) fn normalize_selectors(paths: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for raw in paths {
-        let text = raw.trim().replace('\\', "/");
-        let text = text.trim_end_matches('/');
-        let normalized = if text == "." || text.is_empty() {
-            ""
-        } else {
-            text
-        };
-        if !out.iter().any(|existing| existing == normalized) {
-            out.push(normalized.to_string());
-        }
-    }
-    out
-}
-
-/// `inSelection` (files-lane.mjs:1000-1007): the whole-tree selector, exact
-/// match, or subtree under `<selector>/`.
-/// MUTANT:selector-matches-by-substring
-pub(crate) fn in_selection(selectors: &[String], rel_path: &str) -> bool {
-    selectors.iter().any(|selector| {
-        selector.is_empty()
-            || rel_path == selector
-            || rel_path
-                .strip_prefix(selector.as_str())
-                .is_some_and(|rest| rest.starts_with('/'))
-    })
-}
-
-// ---------------------------------------------------------------------------
 // Summaries (diff-verb.mjs:842-885)
 // ---------------------------------------------------------------------------
 
@@ -1930,45 +1891,6 @@ fn budget_actual(result: &JsonObject) -> i64 {
 mod tests {
     use super::*;
     use checkpoint_format::stringify_json;
-
-    #[test]
-    fn selector_normalization_table() {
-        // Backslashes -> slashes, trailing slashes stripped, bare "."/empty =
-        // whole tree, deduped in first-seen order (diff-verb.mjs:825-833).
-        let table: &[(&[&str], Vec<&str>)] = &[
-            (&[], vec![]),
-            (&["src/foo.rs"], vec!["src/foo.rs"]),
-            (&["src\\foo.rs"], vec!["src/foo.rs"]),
-            (&["src/"], vec!["src"]),
-            (&["src///"], vec!["src"]),
-            (&["."], vec![""]),
-            (&["./"], vec![""]),
-            (&[""], vec![""]),
-            (&["  spaced  "], vec!["spaced"]),
-            (&["x", "x"], vec!["x"]),
-            (&["a/b", "a\\b"], vec!["a/b"]),
-        ];
-        for (input, expected) in table {
-            let input: Vec<String> = input.iter().map(|s| s.to_string()).collect();
-            let got = normalize_selectors(&input);
-            let want: Vec<String> = expected.iter().map(|s| s.to_string()).collect();
-            assert_eq!(got, want, "selectors {input:?}");
-        }
-    }
-
-    #[test]
-    fn selection_matches_whole_tree_exact_and_subtree_never_substring() {
-        // MUTANT:selector-matches-by-substring
-        let selectors = vec!["src".to_string()];
-        assert!(in_selection(&selectors, "src"));
-        assert!(in_selection(&selectors, "src/main.rs"));
-        assert!(in_selection(&selectors, "src/main.rs.bak")); // subtree, not extension match
-        assert!(!in_selection(&selectors, "srcward")); // prefix, not substring
-        assert!(!in_selection(&selectors, "other/src"));
-        // The bare "." normalizes to "" which selects everything.
-        let whole = vec![String::new()];
-        assert!(in_selection(&whole, "anything/at/all"));
-    }
 
     #[test]
     fn same_outcome_treats_two_deletions_as_identical() {
