@@ -17,7 +17,7 @@ pub fn classify_error_code(code: &str) -> &'static str {
 /// - A self-chosen budget or depth refusal (`fs/budget-exceeded`,
 ///   `cas/object-too-large`, `json/too-deep`) is honesty about our own
 ///   limit, never corruption, and must not make a store unopenable.
-fn classify_checkpoint_error(error: &CheckpointError) -> &'static str {
+pub(super) fn classify_checkpoint_error(error: &CheckpointError) -> &'static str {
     if let Some(errno) = error.detail.get("code").and_then(JsonValue::as_str) {
         if CANNOT_TELL_CODES.contains(&errno) {
             return VERIFY_CANNOT_TELL;
@@ -32,7 +32,7 @@ fn classify_checkpoint_error(error: &CheckpointError) -> &'static str {
     classify_error_code(error.code)
 }
 
-fn classify_error(error: &Error) -> &'static str {
+pub(super) fn classify_error(error: &Error) -> &'static str {
     match error {
         Error::Checkpoint(error) => classify_checkpoint_error(error),
         Error::Io(_) => classify_error_code(&error.code_string()),
@@ -42,11 +42,11 @@ fn classify_error(error: &Error) -> &'static str {
 /// `reason(error)`: `{code}: {message}`. For raw OS errors the message is
 /// Rust's `io::Error` text, not Node's — see the crate's compat notes; the
 /// code (which classification reads) is the exact Node errno spelling.
-fn reason_checkpoint(error: &CheckpointError) -> String {
+pub(super) fn reason_checkpoint(error: &CheckpointError) -> String {
     format!("{}: {}", error.code, error.message)
 }
 
-fn reason(error: &Error) -> String {
+pub(super) fn reason(error: &Error) -> String {
     match error {
         Error::Checkpoint(err) => reason_checkpoint(err),
         Error::Io(err) => format!("{}: {}", checkpoint_format::os_code(err), err),
@@ -54,15 +54,20 @@ fn reason(error: &Error) -> String {
 }
 
 /// The accounting for one missing object: verdict + `gone` + sentence.
-struct MissingAccount {
-    state: &'static str,
-    gone: JsonValue,
-    detail: String,
+pub(super) struct MissingAccount {
+    pub(super) state: &'static str,
+    pub(super) gone: JsonValue,
+    pub(super) detail: String,
 }
 
 /// `accountForMissing(store, kind, id)` — quarantine FIRST (physical
 /// evidence about THESE bytes), then the sweep's receipts.
-fn account_for_missing(fs: &StoreFs, store: &StoreReader, kind: &str, id: &str) -> MissingAccount {
+pub(super) fn account_for_missing(
+    fs: &StoreFs,
+    store: &StoreReader,
+    kind: &str,
+    id: &str,
+) -> MissingAccount {
     if kind == OBJECT_BLOB {
         if let Some(file) = quarantine_copy(fs, &store.paths.root, id) {
             return MissingAccount {
@@ -106,17 +111,17 @@ fn account_for_missing(fs: &StoreFs, store: &StoreReader, kind: &str, id: &str) 
 
 /// The walk's recorder: counts and states always move together; `listed:
 /// false` suppresses the ROW (the --quick case), never the arithmetic.
-struct Recorder {
-    findings: Vec<JsonValue>,
-    states: BTreeSet<&'static str>,
-    intact: u64,
-    damaged: u64,
-    cannot_tell: u64,
-    retired: u64,
+pub(super) struct Recorder {
+    pub(super) findings: Vec<JsonValue>,
+    pub(super) states: BTreeSet<&'static str>,
+    pub(super) intact: u64,
+    pub(super) damaged: u64,
+    pub(super) cannot_tell: u64,
+    pub(super) retired: u64,
 }
 
 impl Recorder {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Recorder {
             findings: Vec::new(),
             states: BTreeSet::new(),
@@ -127,7 +132,7 @@ impl Recorder {
         }
     }
 
-    fn record(&mut self, state: &'static str, row: JsonObject, listed: bool) {
+    pub(super) fn record(&mut self, state: &'static str, row: JsonObject, listed: bool) {
         match state {
             VERIFY_INTACT => self.intact += 1,
             VERIFY_DAMAGED => self.damaged += 1,
@@ -147,7 +152,7 @@ impl Recorder {
 
     /// `worst(states)`: damaged > cannot-tell > intact; RETIRED IS NOT A
     /// VERDICT ABOUT THE STORE — counted and announced, never degrading.
-    fn worst(&self) -> &'static str {
+    pub(super) fn worst(&self) -> &'static str {
         if self.states.contains(VERIFY_DAMAGED) {
             VERIFY_DAMAGED
         } else if self.states.contains(VERIFY_CANNOT_TELL) {
@@ -160,13 +165,13 @@ impl Recorder {
 
 /// Insertion-ordered `hash -> sites` map (JS `Map`).
 #[derive(Default)]
-struct Referenced {
-    order: Vec<String>,
-    map: std::collections::HashMap<String, Vec<JsonObject>>,
+pub(super) struct Referenced {
+    pub(super) order: Vec<String>,
+    pub(super) map: std::collections::HashMap<String, Vec<JsonObject>>,
 }
 
 impl Referenced {
-    fn note(&mut self, hash: &str, site: JsonObject) {
+    pub(super) fn note(&mut self, hash: &str, site: JsonObject) {
         match self.map.get_mut(hash) {
             Some(sites) => sites.push(site),
             None => {
@@ -176,13 +181,13 @@ impl Referenced {
         }
     }
 
-    fn contains(&self, name: &str) -> bool {
+    pub(super) fn contains(&self, name: &str) -> bool {
         self.map.contains_key(name)
     }
 
     /// `digestOf(keys)`: sorted, newline-joined, sha256 — a constant-cost
     /// fingerprint of the exact object SET.
-    fn digest(&self) -> String {
+    pub(super) fn digest(&self) -> String {
         let mut sorted = self.order.clone();
         sorted.sort();
         checkpoint_format::sha256_hex(sorted.join("\n").as_bytes())
@@ -191,7 +196,7 @@ impl Referenced {
 
 /// Entry paths by content address, where the decoded payload carries them
 /// (FIRST NAME WINS; the reference count is reported separately).
-fn paths_by_hash(payload: &JsonValue) -> std::collections::HashMap<String, String> {
+pub(super) fn paths_by_hash(payload: &JsonValue) -> std::collections::HashMap<String, String> {
     let mut map = std::collections::HashMap::new();
     let entries = match field(payload, "entries").and_then(JsonValue::as_array) {
         Some(entries) => entries,
@@ -214,7 +219,7 @@ fn paths_by_hash(payload: &JsonValue) -> std::collections::HashMap<String, Strin
 /// are OPENED, exactly as a restore opens them. A key we were not given is
 /// NOT damage — cannot-tell, because nothing was learned about whether the
 /// values survived.
-fn verify_sealed(
+pub(super) fn verify_sealed(
     record_id: &str,
     lane: &str,
     payload: &JsonValue,
@@ -320,7 +325,7 @@ fn verify_sealed(
 /// `countOrphans(objectsDir, referenced)` — objects on disk that nothing
 /// references: counted with their bytes, never called damage. Returns
 /// (objects, bytes, unreadable sentence or None).
-fn count_orphans(
+pub(super) fn count_orphans(
     fs: &StoreFs,
     store: &StoreReader,
     referenced: &Referenced,
