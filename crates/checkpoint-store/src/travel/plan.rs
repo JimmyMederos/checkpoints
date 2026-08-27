@@ -1,0 +1,264 @@
+use std::path::Path;
+
+use checkpoint_format::error::refusal;
+use checkpoint_format::{CheckpointError, JsonObject, JsonValue, RecordId};
+use checkpoint_history::heads::HeadStoreReader;
+use checkpoint_history::records::RecordStoreReader;
+use checkpoint_integrity::receipts::{explain_missing_object, why_it_is_gone, StoreFs};
+
+use crate::heads::HeadStore;
+use crate::record::flatten;
+
+/// The `kind` [`explain_missing_object`] matches against for checkpoint
+/// records (the JS `OBJECT_RECORD` value).
+const RECORD_KIND: &str = "record";
+
+// ---------------------------------------------------------------------------
+// Planning (DECIDE): store.mjs:898–915
+// ---------------------------------------------------------------------------
+
+/// What one planned write would do (`step.action`). Names are the JS
+/// strings — they surface verbatim in refusal details and receipt rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StepAction {
+    /// Head absent now, present in the snapshot: recreate it.
+    Created,
+    /// Head live at another tip: re-point it (`reason: "undo"`).
+    Moved,
+    /// Promotion flag flips on.
+    Promoted,
+    /// Promotion flag flips off.
+    Unpromoted,
+    /// Snapshot says null, head exists now: delete the name.
+    Deleted,
+}
+
+impl StepAction {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            StepAction::Created => "created",
+            StepAction::Moved => "moved",
+            StepAction::Promoted => "promoted",
+            StepAction::Unpromoted => "unpromoted",
+            StepAction::Deleted => "deleted",
+        }
+    }
+}
+
+/// One intended write, decided ONCE so preflight and execution read the same
+/// decisions (:898–902). `at` is the checkpoint the write would point at;
+/// its PRESENCE is meaningful — a delete and a promotion name no checkpoint,
+/// so there is nothing about them retention can have taken away (:911–913).
+#[derive(Debug, Clone)]
+pub struct Step {
+    pub head: String,
+    pub action: StepAction,
+    pub at: Option<String>,
+    /// The wanted head object for created/moved/promoted/unpromoted.
+    pub wanted: Option<JsonObject>,
+}
+
+/// JS `Boolean(x)`: Null/false/0/"" falsy, everything else truthy
+/// (including arrays and objects). Missing keys are `undefined` → false.
+pub(super) fn js_truthy(value: Option<&JsonValue>) -> bool {
+    match value {
+        None | Some(JsonValue::Null) => false,
+        Some(JsonValue::Bool(b)) => *b,
+        Some(JsonValue::Int(n)) => *n != 0,
+        Some(JsonValue::Str(s)) => !s.is_empty(),
+        Some(JsonValue::Array(_) | JsonValue::Object(_)) => true,
+    }
+}
+
+/// WHAT RESTORING THIS SNAPSHOT WOULD DO, DECIDED ONCE (:898–915). Iterates
+/// the snapshot's `heads` map deciding from CURRENT on-disk state:
+///
+/// - wanted `null` and the name exists now → [`StepAction::Deleted`];
+/// - wanted an object and the name is missing → [`StepAction::Created`]
+///   carrying the stored `checkpoint_id` as its target;
+/// - wanted an object and the name is live: a differing `checkpoint_id`
+///   plans a [`StepAction::Moved`]; a flipped promotion plans
+///   [`StepAction::Promoted`]/[`StepAction::Unpromoted`] — BOTH checks run,
+///   a move and a promotion can coexist for one head.
+///
+/// Only `checkpoint_id` and `promoted` are acted on; volatile metadata
+/// (`created_at`/`updated_at`) never drives a step (conductor ruling).
+pub fn plan_head_state(
+    heads: &HeadStore<'_>,
+    heads_reader: &HeadStoreReader,
+    state: &JsonObject,
+) -> Result<Vec<Step>, CheckpointError> {
+    let mut steps = Vec::new();
+    let empty = JsonObject::new();
+    let wanted_heads = state
+        .get("heads")
+        .and_then(JsonValue::as_object)
+        .unwrap_or(&empty);
+    for (name, wanted) in wanted_heads.iter() {
+        let exists = heads.exists(name)?;
+        match wanted {
+            JsonValue::Null => {
+                if exists {
+                    steps.push(Step {
+                        head: name.to_string(),
+                        action: StepAction::Deleted,
+                        at: None,
+                        wanted: None,
+                    });
+                }
+            }
+            wanted_obj @ JsonValue::Object(_) => {
+                let wanted = wanted_obj.as_object().expect("matched above");
+                if !exists {
+                    steps.push(Step {
+                        head: name.to_string(),
+                        action: StepAction::Created,
+                        at: wanted.get("checkpoint_id").and_then(js_string_owned),
+                        wanted: Some(wanted.clone()),
+                    });
+                    continue;
+                }
+                let live = heads_reader.read(name).map_err(flatten)?;
+                let live = live.as_object().ok_or_else(|| {
+                    refusal(
+                        "head/bad-shape",
+                        "a head file must be a JSON object",
+                        JsonObject::new(),
+                    )
+                })?;
+                if live.get("checkpoint_id") != wanted.get("checkpoint_id") {
+                    steps.push(Step {
+                        head: name.to_string(),
+                        action: StepAction::Moved,
+                        at: wanted.get("checkpoint_id").and_then(js_string_owned),
+                        wanted: Some(wanted.clone()),
+                    });
+                }
+                if js_truthy(live.get("promoted")) != js_truthy(wanted.get("promoted")) {
+                    steps.push(Step {
+                        head: name.to_string(),
+                        action: if js_truthy(wanted.get("promoted")) {
+                            StepAction::Promoted
+                        } else {
+                            StepAction::Unpromoted
+                        },
+                        at: None,
+                        wanted: Some(wanted.clone()),
+                    });
+                }
+            }
+            // A non-object, non-null wanted value is not producible by any
+            // verb's snapshot; skip it exactly like the JS loop would treat
+            // it as truthy-but-unusable... it would actually try to read
+            // properties off it. Typed refusal instead (ambiguity register
+            // posture: refuse rather than hand back garbage).
+            _ => {
+                return Err(refusal(
+                    "head/bad-shape",
+                    "a head-state snapshot's entries must be objects or null",
+                    JsonObject::from([("head", JsonValue::from(name))]),
+                ));
+            }
+        }
+    }
+    Ok(steps)
+}
+
+fn js_string_owned(value: &JsonValue) -> Option<String> {
+    value.as_str().map(str::to_string)
+}
+
+// ---------------------------------------------------------------------------
+// Preflight (CHECK): store.mjs:917–985
+// ---------------------------------------------------------------------------
+
+/// A REWIND NEVER POINTS A NAME AT BYTES THAT ARE GONE (:917–985). Runs
+/// BEFORE any write: a step whose `at` checkpoint is absent from the records
+/// refuses `rewind/retired-checkpoint`, naming {head, action, checkpoint,
+/// retirement} and ending the sentence with "Nothing was changed."
+///
+/// Deliberately NOT guarded (see module doc §scope notes): `state.current`,
+/// and corrupt-but-PRESENT records — the guard asks existence only
+/// ([`RecordStoreReader::has`], which rethrows unreadable rather than
+/// reporting absent), never integrity.
+pub fn assert_targets_survive(
+    steps: &[Step],
+    records: &RecordStoreReader,
+    store_root: &Path,
+) -> Result<(), CheckpointError> {
+    for step in steps {
+        // A delete and a promotion name no checkpoint; nothing about them
+        // retention can have taken away (:951).
+        let Some(at) = &step.at else {
+            continue;
+        };
+        let id = RecordId::new(at.clone())?;
+        if records.has(&id).map_err(flatten)? {
+            continue;
+        }
+        let gone = explain_missing_object(&StoreFs::open(store_root), store_root, RECORD_KIND, at);
+        let recreated = step.action == StepAction::Created;
+        return Err(refusal(
+            "rewind/retired-checkpoint",
+            format!(
+                "\"{}\" would be {} checkpoint {} and that checkpoint is no longer in this \
+                 store, so the reversal would leave \"{}\" pointing at nothing. {} Nothing \
+                 was changed.",
+                step.head,
+                if recreated {
+                    "re-created at"
+                } else {
+                    "moved to"
+                },
+                at.get(..12).unwrap_or(at),
+                step.head,
+                why_it_is_gone(&gone),
+            ),
+            JsonObject::from([
+                ("head", JsonValue::from(step.head.as_str())),
+                ("action", JsonValue::from(step.action.as_str())),
+                ("checkpoint_id", JsonValue::from(at.as_str())),
+                ("retirement", gone_value(&gone)),
+                (
+                    "why",
+                    JsonValue::from(
+                        "undo and redo restore a snapshot of head names; a name restored onto \
+                         collected bytes is a save file that lists, opens at nothing, and roots \
+                         the collector from a hole",
+                    ),
+                ),
+                (
+                    "recover",
+                    JsonValue::from(
+                        "the heavy surface is the one that navigates: `checkpoint heads` lists \
+                         every save file that still exists and `checkpoint journal --all` shows \
+                         the whole history. Retired undo history cannot be re-entered — what a \
+                         head still names is kept forever, and that is what is left to choose \
+                         from.",
+                    ),
+                ),
+            ]),
+        ));
+    }
+    Ok(())
+}
+
+/// The `retirement` detail row: the sweep receipt's own fields (JS passes
+/// the explanation object through).
+fn gone_value(gone: &checkpoint_integrity::receipts::GoneExplanation) -> JsonValue {
+    let mut row = JsonObject::new();
+    row.set("state", JsonValue::from(gone.state));
+    row.set(
+        "run",
+        match &gone.run {
+            Some(run) => JsonValue::from(run.as_str()),
+            None => JsonValue::Null,
+        },
+    );
+    row.set("at", gone.at.clone());
+    row.set("reason", gone.reason.clone());
+    if let Some(detail) = &gone.detail {
+        row.set("detail", JsonValue::from(detail.as_str()));
+    }
+    JsonValue::Object(row)
+}
