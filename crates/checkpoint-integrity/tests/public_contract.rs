@@ -6,40 +6,53 @@ use std::path::{Path, PathBuf};
 
 #[test]
 fn frozen_root_and_module_surfaces_compile() {
-    #[allow(unused_imports)]
-    use checkpoint_integrity::crypto::{
-        gcm256_open, gcm256_seal, hkdf_sha256, random_bytes, same_secret, scrypt, DEFAULT_SCRYPT_N,
-        DEFAULT_SCRYPT_P, DEFAULT_SCRYPT_R, KEY_BYTES, NONCE_BYTES, SALT_BYTES, TAG_BYTES,
-    };
-    #[allow(unused_imports)]
-    use checkpoint_integrity::envelope::{
-        key_from_passphrase, key_material_from_input, open_all, open_value, same_secret,
-        seal_value, KeyDerivation, KeyProvider, SealedEntry, StaticKeyProvider, DEFAULT_SCRYPT_N,
-        DEFAULT_SCRYPT_P, DEFAULT_SCRYPT_R,
-    };
-    #[allow(unused_imports)]
-    use checkpoint_integrity::prove::{
-        prove_checkpoint, prove_checkpoint_for_testing, render_prove, ENTRY_CANNOT_TELL,
-        ENTRY_MATCHED, ENTRY_MISSING, ENTRY_SAMPLE, ENTRY_WRONG_BYTES, NOT_PROVED, PROVED,
-        PROVE_CANNOT_TELL, PROVE_SCHEMA_VERSION,
-    };
-    #[allow(unused_imports)]
-    use checkpoint_integrity::receipts::{
-        explain_missing_object, quarantine_copy, why_it_is_gone, GoneExplanation, StoreFs,
-        GONE_PLANNED, GONE_RETIRED, GONE_UNEXPLAINED, GONE_UNREADABLE,
-    };
-    #[allow(unused_imports)]
-    use checkpoint_integrity::verify::{
-        classify_error_code, format_bytes, render_verify, verify_store, CANNOT_TELL_CODES,
-        FINDING_SAMPLE, VERIFY_CANNOT_TELL, VERIFY_DAMAGED, VERIFY_INTACT, VERIFY_RETIRED,
-        VERIFY_SCHEMA_VERSION,
-    };
-    #[allow(unused_imports)]
-    use checkpoint_integrity::{
-        key_from_passphrase, prove_checkpoint, render_prove, render_verify, verify_store,
-        KeyProvider, StaticKeyProvider, CANNOT_TELL_CODES, NOT_PROVED, PROVED, PROVE_CANNOT_TELL,
-        VERIFY_SCHEMA_VERSION,
-    };
+    {
+        #[allow(unused_imports)]
+        use checkpoint_integrity::crypto::{
+            gcm256_open, gcm256_seal, hkdf_sha256, random_bytes, same_secret, scrypt,
+            DEFAULT_SCRYPT_N, DEFAULT_SCRYPT_P, DEFAULT_SCRYPT_R, KEY_BYTES, NONCE_BYTES,
+            SALT_BYTES, TAG_BYTES,
+        };
+    }
+    {
+        #[allow(unused_imports)]
+        use checkpoint_integrity::envelope::{
+            key_from_passphrase, key_material_from_input, open_all, open_value, same_secret,
+            seal_value, KeyDerivation, KeyProvider, SealedEntry, StaticKeyProvider,
+            DEFAULT_SCRYPT_N, DEFAULT_SCRYPT_P, DEFAULT_SCRYPT_R,
+        };
+    }
+    {
+        #[allow(unused_imports)]
+        use checkpoint_integrity::prove::{
+            prove_checkpoint, prove_checkpoint_for_testing, render_prove, ENTRY_CANNOT_TELL,
+            ENTRY_MATCHED, ENTRY_MISSING, ENTRY_SAMPLE, ENTRY_WRONG_BYTES, NOT_PROVED, PROVED,
+            PROVE_CANNOT_TELL, PROVE_SCHEMA_VERSION,
+        };
+    }
+    {
+        #[allow(unused_imports)]
+        use checkpoint_integrity::receipts::{
+            explain_missing_object, quarantine_copy, why_it_is_gone, GoneExplanation, StoreFs,
+            GONE_PLANNED, GONE_RETIRED, GONE_UNEXPLAINED, GONE_UNREADABLE,
+        };
+    }
+    {
+        #[allow(unused_imports)]
+        use checkpoint_integrity::verify::{
+            classify_error_code, format_bytes, render_verify, verify_store, CANNOT_TELL_CODES,
+            FINDING_SAMPLE, VERIFY_CANNOT_TELL, VERIFY_DAMAGED, VERIFY_INTACT, VERIFY_RETIRED,
+            VERIFY_SCHEMA_VERSION,
+        };
+    }
+    {
+        #[allow(unused_imports)]
+        use checkpoint_integrity::{
+            key_from_passphrase, prove_checkpoint, render_prove, render_verify, verify_store,
+            KeyProvider, StaticKeyProvider, CANNOT_TELL_CODES, NOT_PROVED, PROVED,
+            PROVE_CANNOT_TELL, VERIFY_SCHEMA_VERSION,
+        };
+    }
 }
 
 #[test]
