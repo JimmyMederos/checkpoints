@@ -1,14 +1,17 @@
 //! Executable Wave 7 freeze for the public `describe` surface.
 
+use checkpoint_reconcile::announce::ManifestEntry;
 use checkpoint_reconcile::describe::{
     self, AnnouncedTotals, EmptiedReport, MeasurementFailure, RestoreInspection, RestoreIntent,
     RestorePhase, WriteDescription,
 };
-use checkpoint_reconcile::announce::ManifestEntry;
 use checkpoint_reconcile::{Announcement, LiveTreeAuthority};
 use std::path::{Path, PathBuf};
 
 #[test]
+// The complexity is the contract: aliases would stop pinning the exported
+// functions' complete argument and return shapes at this call site.
+#[allow(clippy::type_complexity)]
 fn frozen_describe_callable_surface_compiles() {
     let _: fn(&LiveTreeAuthority, &str, &[String], Option<&Path>, &[PathBuf]) -> Announcement =
         checkpoint_reconcile::describe_delete_set;
@@ -27,17 +30,16 @@ fn frozen_describe_callable_surface_compiles() {
     let _: fn(&Path, &RestoreIntent) -> Result<(), checkpoint_format::CheckpointError> =
         checkpoint_reconcile::record_intent;
     let _: fn(&Path) -> std::io::Result<RestoreInspection> = checkpoint_reconcile::inspect_intent;
-    let _: fn(&RestoreIntent) -> Result<checkpoint_format::JsonValue, checkpoint_format::CheckpointError> =
+    let _: fn(
+        &RestoreIntent,
+    ) -> Result<checkpoint_format::JsonValue, checkpoint_format::CheckpointError> =
         RestoreIntent::to_json;
     let _: fn(&RestoreIntent) -> Result<(), String> = RestoreIntent::validate;
     let _: fn(&RestoreInspection) -> bool = RestoreInspection::blocks_fresh_restore;
     let _: fn(&RestoreInspection) -> Option<RestorePhase> = RestoreInspection::phase;
     let _: fn(RestorePhase) -> &'static str = RestorePhase::as_str;
-    let _: fn(
-        &checkpoint_fs::PlatformRootedDir,
-        &str,
-        &str,
-    ) -> Result<bool, MeasurementFailure> = describe::measure_content;
+    let _: fn(&checkpoint_fs::PlatformRootedDir, &str, &str) -> Result<bool, MeasurementFailure> =
+        describe::measure_content;
 
     assert_eq!(describe::RESTORE_INTENT_FILE, "restore-intent.json");
     assert_eq!(describe::RECORD_TYPE, "checkpoint-restore-intent");
@@ -117,10 +119,15 @@ fn cleanup_children_cannot_be_public_modules() {
     let source = include_str!("../src/describe.rs");
     for owner in ["observation", "husks", "intent", "measurement"] {
         assert!(
+            source
+                .lines()
+                .any(|line| line.trim() == format!("mod {owner};")),
+            "cleanup owner {owner} must have an exact private declaration"
+        );
+        assert!(
             !source.lines().any(|line| {
                 let line = line.trim();
-                line == format!("pub mod {owner};")
-                    || line == format!("pub(crate) mod {owner};")
+                line == format!("pub mod {owner};") || line == format!("pub(crate) mod {owner};")
             }),
             "cleanup owner {owner} must remain private"
         );
