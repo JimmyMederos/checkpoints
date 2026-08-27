@@ -50,15 +50,6 @@ pub struct StoreFs {
     open_error: Option<CheckpointError>,
 }
 
-fn clone_error(error: &CheckpointError) -> CheckpointError {
-    CheckpointError::new(
-        error.kind,
-        error.code,
-        error.message.clone(),
-        error.detail.clone(),
-    )
-}
-
 impl StoreFs {
     /// Acquire the store root handle (the one ambient path resolution, per
     /// FS-THREAT-MODEL §4). Acquisition failure is recorded, not thrown:
@@ -81,7 +72,7 @@ impl StoreFs {
         match (&self.rooted, &self.open_error) {
             (Some(rooted), _) => rooted.read_dir(rel),
             (None, Some(error)) if error.code == "ENOENT" => Ok(None),
-            (None, Some(error)) => Err(clone_error(error)),
+            (None, Some(error)) => Err(error.clone()),
             (None, None) => unreachable!("open records one or the other"),
         }
     }
@@ -95,7 +86,7 @@ impl StoreFs {
         match (&self.rooted, &self.open_error) {
             (Some(rooted), _) => rooted.read_file_bounded(rel, budget),
             (None, Some(error)) if error.code == "ENOENT" => Ok(None),
-            (None, Some(error)) => Err(clone_error(error)),
+            (None, Some(error)) => Err(error.clone()),
             (None, None) => unreachable!("open records one or the other"),
         }
     }
@@ -105,7 +96,7 @@ impl StoreFs {
         match (&self.rooted, &self.open_error) {
             (Some(rooted), _) => rooted.metadata(rel),
             (None, Some(error)) if error.code == "ENOENT" => Ok(None),
-            (None, Some(error)) => Err(clone_error(error)),
+            (None, Some(error)) => Err(error.clone()),
             (None, None) => unreachable!("open records one or the other"),
         }
     }
@@ -122,7 +113,7 @@ impl StoreFs {
                 .hash_file_streaming(rel, budget)?
                 .map(|(outcome, hex)| (outcome.bytes, hex))),
             (None, Some(error)) if error.code == "ENOENT" => Ok(None),
-            (None, Some(error)) => Err(clone_error(error)),
+            (None, Some(error)) => Err(error.clone()),
             (None, None) => unreachable!("open records one or the other"),
         }
     }

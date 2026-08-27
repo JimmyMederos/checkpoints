@@ -22,7 +22,7 @@
 //!   breach refuses `files/walk-budget-exceeded`. Valid small trees are
 //!   unaffected.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
@@ -133,29 +133,7 @@ impl Boundary {
 /// against cwd, collapse `.`/`..`/duplicate separators. NEVER touches the
 /// filesystem (no symlink resolution) — mirroring the JS boundary math
 /// exactly (`isInsideDir`, `files-lane.mjs:669-672`).
-pub fn lexical_resolve(path: &Path) -> PathBuf {
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("/"))
-            .join(path)
-    };
-    let mut out = PathBuf::new();
-    for component in absolute.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    if out.as_os_str().is_empty() {
-        out.push("/");
-    }
-    out
-}
+pub use checkpoint_fs::lexical_resolve;
 
 /// Lexical containment (`isInsideDir`): answers true for the path ITSELF,
 /// which is the ordinary case — a floor is usually a file.

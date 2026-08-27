@@ -1,13 +1,12 @@
 use std::path::{Path, PathBuf};
 
-use checkpoint_capture::ignore::IgnoreSet;
 use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_history::lanes::read_manifest;
 use checkpoint_history::records::RecordStoreReader;
 use checkpoint_restore::LiveTreeAuthority;
 use checkpoint_store::Publisher;
 
-use crate::plan::{floors_inside_root, in_selection, near_misses};
+use crate::plan::{floors_inside_root, in_selection, near_misses, state_floor_rows};
 use crate::rescue_core::witness_source;
 
 use super::{flatten, refuse};
@@ -286,64 +285,9 @@ pub(super) fn state_floors(
         record,
         checkpoint_history::lanes::STATE_LANE,
     ) {
-        Ok(state_payload) => {
-            let rows = match &state_payload {
-                JsonValue::Object(o) => match o.get("floors") {
-                    Some(JsonValue::Array(a)) => a.clone(),
-                    _ => Vec::new(),
-                },
-                _ => Vec::new(),
-            };
-            floors_inside_root(target_root, &rows)
-        }
+        Ok(state_payload) => floors_inside_root(target_root, &state_floor_rows(&state_payload)),
         Err(_) => Vec::new(),
     }
-}
-
-pub(super) fn payload_ignore_set(
-    payload: &JsonValue,
-) -> Result<IgnoreSet, checkpoint_format::CheckpointError> {
-    let obj = match payload.as_object() {
-        Some(o) => o,
-        _ => {
-            return Err(refuse(
-                "take/bad-payload",
-                "files lane payload is not an object",
-                JsonObject::new(),
-            ))
-        }
-    };
-    let ignore = match obj.get("ignore") {
-        Some(JsonValue::Object(i)) => i,
-        _ => {
-            return Err(refuse(
-                "take/no-ignore-set",
-                "files lane carries no ignore set",
-                JsonObject::new(),
-            ))
-        }
-    };
-    let source = match ignore.get("source") {
-        Some(JsonValue::Str(s)) => Some(s.clone()),
-        _ => None,
-    };
-    let patterns = match ignore.get("patterns") {
-        Some(JsonValue::Array(rows)) => rows
-            .iter()
-            .filter_map(|row| match row {
-                JsonValue::Str(p) => Some(p.clone()),
-                _ => None,
-            })
-            .collect(),
-        _ => {
-            return Err(refuse(
-                "take/no-ignore-set",
-                "ignore set carries no patterns array",
-                JsonObject::new(),
-            ))
-        }
-    };
-    Ok(IgnoreSet { source, patterns })
 }
 
 fn json_field_str(value: &JsonValue, key: &str) -> Option<String> {

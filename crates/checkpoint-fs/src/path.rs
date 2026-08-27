@@ -9,6 +9,7 @@
 //! when the same store is later opened on Windows (FS-THREAT-MODEL A7).
 
 use checkpoint_format::CheckpointError;
+use std::path::{Component, Path, PathBuf};
 
 use crate::error::path_invalid;
 
@@ -18,6 +19,47 @@ use crate::error::path_invalid;
 /// 512 components is deeper than any layout this engine mints (CAS shards are
 /// 2 levels) while keeping hostile recursion bounded.
 pub const MAX_PATH_COMPONENTS: usize = 512;
+
+/// Lexically absolutize and collapse `.`/`..` without touching the
+/// filesystem, matching JavaScript `path.resolve` boundary math.
+pub fn lexical_resolve(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(path)
+    };
+    let mut out = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        out.push("/");
+    }
+    out
+}
+
+/// POSIX-spelled lexical path of `candidate` beneath `root`; `None` when
+/// outside and `Some("")` when equal to the root.
+pub fn relative_posix_prefix(root: &Path, candidate: &Path) -> Option<String> {
+    let rel = lexical_resolve(candidate)
+        .strip_prefix(lexical_resolve(root))
+        .ok()?
+        .to_path_buf();
+    Some(
+        rel.components()
+            .map(|component| component.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/"),
+    )
+}
 
 /// Windows reserved device base names (A7). Matched case-insensitively,
 /// before any `.` extension, mirroring win32 name resolution.

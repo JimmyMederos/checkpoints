@@ -113,6 +113,18 @@ pub enum SpecialKind {
 }
 
 impl SpecialKind {
+    /// Convert capture's pinned skipped-kind label into the planner's typed
+    /// vocabulary.
+    pub fn from_capture_label(kind: &str) -> Self {
+        match kind {
+            "fifo" => Self::Fifo,
+            "socket" => Self::Socket,
+            "block-device" => Self::BlockDevice,
+            "character-device" => Self::CharacterDevice,
+            _ => Self::Unknown,
+        }
+    }
+
     /// The pinned strings of `specialKind` (`src/files-lane.mjs:248-254`).
     pub fn as_str(self) -> &'static str {
         match self {
@@ -364,14 +376,7 @@ fn parse_entry(raw: &JsonValue) -> Result<ManifestEntry, CheckpointError> {
 /// crate speaks. Decode failures are always the checkpoint family; an `Io`
 /// arm is handled for completeness.
 fn history_err(err: checkpoint_history::Error) -> CheckpointError {
-    match err {
-        checkpoint_history::Error::Checkpoint(err) => err,
-        checkpoint_history::Error::Io(err) => CheckpointError::io(
-            err,
-            "lane payload decode hit a raw OS error",
-            JsonObject::new(),
-        ),
-    }
+    err.into_checkpoint("lane payload decode hit a raw OS error")
 }
 
 /// `reconcile/duplicate-path` — Rust-only. The JS folds duplicates into a

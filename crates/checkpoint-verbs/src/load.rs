@@ -16,7 +16,7 @@ use std::path::Path;
 
 use crate::rescue_core::{witness_source, StoreRescue};
 use checkpoint_capture::ignore::IgnoreSet;
-use checkpoint_format::{error, CheckpointError, JsonObject, JsonValue, RecordId};
+use checkpoint_format::{error, JsonObject, JsonValue, RecordId};
 use checkpoint_history::heads::{CurrentHead, HeadStoreReader};
 use checkpoint_history::lanes::{read_manifest, FILES_LANE, STATE_LANE};
 use checkpoint_history::records::{EntryState, RecordStoreReader};
@@ -28,7 +28,9 @@ use checkpoint_restore::LiveTreeAuthority;
 use checkpoint_store::verbs::{load_head, LoadArgs};
 use checkpoint_store::Publisher;
 
-use crate::plan::{build_restore_plan, captured_paths, floors_inside_root, PlannedRestore};
+use crate::plan::{
+    build_restore_plan, captured_paths, floors_inside_root, state_floor_rows, PlannedRestore,
+};
 
 /// The rescue head's basis, so a pre-load rescue is named for what displaced it.
 const RESCUE_BASIS: &str = "load";
@@ -119,14 +121,7 @@ fn refuse(
 
 /// Flatten a history-crate error into the typed surface (same shape the
 /// store's own verbs use): codes and messages are preserved verbatim.
-fn flatten(err: checkpoint_history::error::Error) -> checkpoint_format::CheckpointError {
-    match err {
-        checkpoint_history::error::Error::Checkpoint(e) => e,
-        checkpoint_history::error::Error::Io(io_err) => {
-            CheckpointError::io(io_err, "store read", JsonObject::new())
-        }
-    }
-}
+use crate::history_error::flatten;
 
 fn heads_reader(publisher: &Publisher) -> HeadStoreReader {
     HeadStoreReader::new(
@@ -529,7 +524,7 @@ fn prepare_files(
     // Floors come from the checkpoint itself, never from a flag; a state
     // lane read failure declares no floors (fails safe-by-design handler).
     let floor_paths = match read_manifest(&blobs, &registry, &record, STATE_LANE) {
-        Ok(state_payload) => floors_inside_root(&root_resolved, &state_lane_floors(&state_payload)),
+        Ok(state_payload) => floors_inside_root(&root_resolved, &state_floor_rows(&state_payload)),
         Err(_) => Vec::new(),
     };
 
@@ -560,79 +555,12 @@ fn prepare_files(
     // The rescue uses the SOURCE capture's ignore set: paths the capture
     // ignored were never in the manifest, so they are not at risk from
     // restoring it.
-    let ignore = payload_ignore_set(&payload)?;
+    let ignore = crate::payload::ignore_set(&payload, crate::payload::IgnoreContext::Load)?;
 
     Ok(FilesHalf::Restored(Box::new(RestoredFiles {
         planned,
         ignore,
     })))
-}
-
-/// Rebuild the typed ignore set from the lane payload's `{source,
-/// patterns}` shape (the codec refuses payloads without an ignore set, so
-/// this cannot silently become "no ignore").
-fn payload_ignore_set(
-    payload: &JsonValue,
-) -> Result<IgnoreSet, checkpoint_format::CheckpointError> {
-    let obj = match payload.as_object() {
-        Some(o) => o,
-        _ => {
-            return Err(refuse(
-                "load/bad-payload",
-                "files lane payload is not an object",
-                JsonObject::new(),
-            ))
-        }
-    };
-    let ignore = match obj.get("ignore") {
-        Some(JsonValue::Object(i)) => i,
-        _ => {
-            return Err(refuse(
-                "load/no-ignore-set",
-                "files lane carries no ignore set",
-                JsonObject::new(),
-            ))
-        }
-    };
-    let source = match ignore.get("source") {
-        Some(JsonValue::Str(s)) => Some(s.clone()),
-        _ => None,
-    };
-    let patterns = match ignore.get("patterns") {
-        Some(JsonValue::Array(rows)) => rows
-            .iter()
-            .filter_map(|row| match row {
-                JsonValue::Str(p) => Some(p.clone()),
-                _ => None,
-            })
-            .collect(),
-        _ => {
-            return Err(refuse(
-                "load/no-ignore-set",
-                "ignore set carries no patterns array",
-                JsonObject::new(),
-            ))
-        }
-    };
-    Ok(IgnoreSet { source, patterns })
-}
-
-fn state_lane_floors(state_payload: &JsonValue) -> Vec<JsonValue> {
-    match state_payload {
-        JsonValue::Object(obj) => match obj.get("floors") {
-            Some(JsonValue::Array(rows)) => rows
-                .iter()
-                .filter(|row| {
-                    matches!(row,
-                        JsonValue::Object(o)
-                            if matches!(o.get("path"), Some(JsonValue::Str(p)) if !p.is_empty()))
-                })
-                .cloned()
-                .collect(),
-            _ => Vec::new(),
-        },
-        _ => Vec::new(),
-    }
 }
 
 fn publisher_registry() -> checkpoint_history::lanes::LaneRegistryReader {

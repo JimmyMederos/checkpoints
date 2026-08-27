@@ -44,6 +44,16 @@ impl Error {
     pub fn is_not_found(&self) -> bool {
         matches!(self, Error::Io(err) if err.kind() == std::io::ErrorKind::NotFound)
     }
+
+    /// Losslessly flatten this lane error for a caller that speaks only the
+    /// shared checkpoint error surface. Typed errors pass through; raw I/O
+    /// retains its errno detail under the caller's explicit operation name.
+    pub fn into_checkpoint(self, io_operation: &'static str) -> CheckpointError {
+        match self {
+            Error::Checkpoint(error) => error,
+            Error::Io(error) => CheckpointError::io(error, io_operation, JsonObject::new()),
+        }
+    }
 }
 
 impl fmt::Display for Error {

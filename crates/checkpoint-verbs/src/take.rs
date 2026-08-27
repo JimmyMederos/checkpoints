@@ -18,7 +18,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::rescue_core::StoreRescue;
-use checkpoint_format::{error, CheckpointError, JsonObject, JsonValue};
+use checkpoint_format::{error, JsonObject, JsonValue};
 use checkpoint_history::lanes::{read_manifest, FILES_LANE};
 use checkpoint_history::records::RecordStoreReader;
 use checkpoint_restore::announce::{assess_delete_set, Announcement, Assessment, DeleteThresholds};
@@ -40,14 +40,7 @@ fn refuse(
 
 /// Flatten a history-crate error into the typed surface (same shape the
 /// store's own verbs use): codes and messages are preserved verbatim.
-fn flatten(err: checkpoint_history::error::Error) -> checkpoint_format::CheckpointError {
-    match err {
-        checkpoint_history::error::Error::Checkpoint(e) => e,
-        checkpoint_history::error::Error::Io(io_err) => {
-            CheckpointError::io(io_err, "store read", JsonObject::new())
-        }
-    }
-}
+use crate::history_error::flatten;
 
 /// What one `take_files` run did.
 #[derive(Debug)]
@@ -286,7 +279,10 @@ pub fn take_files(
         store_root: store_root.clone(),
         basis: RESCUE_BASIS.to_string(),
         floor_paths: plan.floor_paths.clone(),
-        ignore: Some(payload_ignore_set(&payload)?),
+        ignore: Some(crate::payload::ignore_set(
+            &payload,
+            crate::payload::IgnoreContext::Take,
+        )?),
     };
     let real_args = ExecuteArgs {
         control_dir: store_root.join("restore"),
@@ -363,8 +359,8 @@ mod selection;
 
 use render::{ceremony_detail, short_id};
 use selection::{
-    head_witness, normalize_selectors, open_authority, payload_ignore_set, resolve_reference,
-    select_entries, state_floors,
+    head_witness, normalize_selectors, open_authority, resolve_reference, select_entries,
+    state_floors,
 };
 
 /// One sentence carrying the full measured take consequence.

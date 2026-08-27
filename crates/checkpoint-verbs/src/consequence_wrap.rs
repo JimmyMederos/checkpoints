@@ -1,17 +1,5 @@
-//! Thin wrappers over checkpoint-restore's ONE fallible serializer
-//! (`consequence_json`) — the ceremony carries the canonical objects
-//! plus `capture_notices` (empty until provenance is wired; declared
-//! pin). No second projection may live here.
+//! Compatibility names for reconcile-owned consequence serialization.
 
-use checkpoint_format::JsonValue;
-use checkpoint_restore::announce::{Announcement, Assessment};
-
-pub fn announcement(a: &Announcement) -> Result<JsonValue, CheckpointError> {
-    checkpoint_restore::consequence_json::announcement_json(a)
-}
-
-pub fn assessment(a: &Assessment) -> Result<JsonValue, CheckpointError> {
-    checkpoint_restore::consequence_json::assessment_json(a)
-}
-
-use checkpoint_format::CheckpointError;
+pub use checkpoint_reconcile::consequence_json::{
+    announcement_json as announcement, assessment_json as assessment,
+};

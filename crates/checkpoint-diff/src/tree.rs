@@ -459,7 +459,7 @@ fn observe_tree(store: &StoreReader, record_id: &str, root_path: &Path) -> Resul
     for skipped in walked.skipped {
         dest.specials.push(SpecialEntry {
             path: skipped.path,
-            kind: special_kind(&skipped.kind),
+            kind: SpecialKind::from_capture_label(&skipped.kind),
         });
     }
     Ok(TreeView {
@@ -492,16 +492,6 @@ fn state_floor_paths(store: &StoreReader, record_id: &str) -> Vec<PathBuf> {
             .collect::<Option<Vec<PathBuf>>>()
     });
     state_lane.unwrap_or_default()
-}
-
-fn special_kind(kind: &str) -> SpecialKind {
-    match kind {
-        "fifo" => SpecialKind::Fifo,
-        "socket" => SpecialKind::Socket,
-        "block-device" => SpecialKind::BlockDevice,
-        "character-device" => SpecialKind::CharacterDevice,
-        _ => SpecialKind::Unknown,
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -685,15 +675,7 @@ fn unreadable_envelope(detail: &str) -> Envelope {
 /// it lives outside the planned tree. `Some("")` means the candidate IS the
 /// root (everything beneath is protected — the policy's own reading).
 fn relative_prefix(root: &Path, candidate: &Path) -> Option<String> {
-    let root = lexical_resolve(root);
-    let candidate = lexical_resolve(candidate);
-    let rel = candidate.strip_prefix(&root).ok()?;
-    Some(
-        rel.components()
-            .map(|component| component.as_os_str().to_string_lossy().to_string())
-            .collect::<Vec<_>>()
-            .join("/"),
-    )
+    checkpoint_fs::relative_posix_prefix(root, candidate)
 }
 
 fn relative_prefixes(root: &Path, candidates: &[PathBuf]) -> Vec<String> {

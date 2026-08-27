@@ -256,12 +256,7 @@ use checkpoint_verbs::rescue_core::{witness_source, StoreRescue};
 const RESTORE_THRESHOLDS: DeleteThresholds = DEFAULT_DELETE_THRESHOLDS;
 
 fn flatten(err: checkpoint_history::error::Error) -> CheckpointError {
-    match err {
-        checkpoint_history::error::Error::Checkpoint(e) => e,
-        checkpoint_history::error::Error::Io(io_err) => {
-            CheckpointError::io(io_err, "store read", JsonObject::new())
-        }
-    }
+    err.into_checkpoint("store read")
 }
 
 /// The state-lane floor rows (load.rs's own derivation): rows with a

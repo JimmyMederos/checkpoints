@@ -83,6 +83,7 @@ pub mod heads;
 pub mod ids;
 pub mod js;
 pub mod layout;
+mod measure;
 pub mod os_code;
 pub mod parse;
 pub mod records;
@@ -104,6 +105,7 @@ pub use js::{
     js_string_via_number, js_truthy, js_truthy_or_undefined,
 };
 pub use layout::{layout, StorePaths};
+pub use measure::exact_bytes;
 pub use os_code::os_code;
 pub use parse::{parse_json, parse_json_bytes};
 pub use records::{

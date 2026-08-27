@@ -39,15 +39,6 @@ pub struct StoreFs {
     policy_error: Option<CheckpointError>,
 }
 
-fn clone_error(error: &CheckpointError) -> CheckpointError {
-    CheckpointError::new(
-        error.kind,
-        error.code,
-        error.message.clone(),
-        error.detail.clone(),
-    )
-}
-
 /// A budget refusal names its own override path (F-6): the operator reading
 /// `fs/budget-exceeded` learns exactly how to admit the member. The role
 /// comes from the refusal's own detail; the calibrated limit stays in place
@@ -119,7 +110,7 @@ impl StoreFs {
     /// unreadable-policy process cannot pretend it read under defaults.
     fn policy_check(&self) -> Result<(), CheckpointError> {
         match &self.policy_error {
-            Some(error) => Err(clone_error(error)),
+            Some(error) => Err(error.clone()),
             None => Ok(()),
         }
     }
@@ -129,7 +120,7 @@ impl StoreFs {
         match (&self.rooted, &self.open_error) {
             (Some(rooted), _) => rooted.read_dir(rel),
             (None, Some(error)) if error.code == "ENOENT" => Ok(None),
-            (None, Some(error)) => Err(clone_error(error)),
+            (None, Some(error)) => Err(error.clone()),
             (None, None) => unreachable!("open records one or the other"),
         }
     }
@@ -150,7 +141,7 @@ impl StoreFs {
                 .read_file_bounded(rel, self.policy.apply(budget))
                 .map_err(with_override_hint),
             (None, Some(error)) if error.code == "ENOENT" => Ok(None),
-            (None, Some(error)) => Err(clone_error(error)),
+            (None, Some(error)) => Err(error.clone()),
             (None, None) => unreachable!("open records one or the other"),
         }
     }
@@ -161,7 +152,7 @@ impl StoreFs {
         match (&self.rooted, &self.open_error) {
             (Some(rooted), _) => rooted.metadata(rel),
             (None, Some(error)) if error.code == "ENOENT" => Ok(None),
-            (None, Some(error)) => Err(clone_error(error)),
+            (None, Some(error)) => Err(error.clone()),
             (None, None) => unreachable!("open records one or the other"),
         }
     }
@@ -206,7 +197,7 @@ impl StoreFs {
                 Ok(Some(sink.finish()))
             }
             (None, Some(error)) if error.code == "ENOENT" => Ok(None),
-            (None, Some(error)) => Err(clone_error(error)),
+            (None, Some(error)) => Err(error.clone()),
             (None, None) => unreachable!("open records one or the other"),
         }
     }

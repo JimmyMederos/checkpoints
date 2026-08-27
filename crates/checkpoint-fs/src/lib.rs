@@ -37,7 +37,7 @@ pub mod rooted;
 
 pub use backend::{DirEntryInfo, EntryKind, EntryMeta, HandleIdentity, SpecialKind};
 pub use budget::ByteBudget;
-pub use path::{validate_rel_path, MAX_PATH_COMPONENTS};
+pub use path::{lexical_resolve, relative_posix_prefix, validate_rel_path, MAX_PATH_COMPONENTS};
 pub use rooted::{
     ContentExpectation, PublishOptions, PublishOutcome, RootedDir, StagedPublication,
     StreamOutcome, SymlinkOutcome, MODE_MASK,

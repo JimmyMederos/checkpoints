@@ -68,6 +68,23 @@ pub fn floors_inside_root(root: &Path, floors: &[JsonValue]) -> Vec<PathBuf> {
         .collect()
 }
 
+pub(crate) fn state_floor_rows(payload: &JsonValue) -> Vec<JsonValue> {
+    payload
+        .as_object()
+        .and_then(|object| object.get("floors"))
+        .and_then(JsonValue::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|row| {
+            row.as_object()
+                .and_then(|object| object.get("path"))
+                .and_then(JsonValue::as_str)
+                .is_some_and(|path| !path.is_empty())
+        })
+        .cloned()
+        .collect()
+}
+
 /// Compatibility path for capture-owned exact/subtree selection policy.
 pub use checkpoint_capture::in_selection;
 
@@ -438,7 +455,7 @@ fn observe_tree_through(
         for skipped in walked.skipped {
             dest.specials.push(SpecialEntry {
                 path: skipped.path,
-                kind: special_kind(&skipped.kind),
+                kind: SpecialKind::from_capture_label(&skipped.kind),
             });
         }
         Ok(dest)
@@ -458,16 +475,6 @@ fn observe_tree_through(
     })
 }
 
-fn special_kind(kind: &str) -> SpecialKind {
-    match kind {
-        "fifo" => SpecialKind::Fifo,
-        "socket" => SpecialKind::Socket,
-        "block-device" => SpecialKind::BlockDevice,
-        "character-device" => SpecialKind::CharacterDevice,
-        _ => SpecialKind::Unknown,
-    }
-}
-
 /// The pinned boundary spellings the executor and announcement renderer
 /// already speak (`checkpoint-restore::resolve::boundary_for`):
 /// `checkpoint-store`, `state-lane-floor`, or the protected name itself.
@@ -484,16 +491,7 @@ fn boundary_string(boundary: &Boundary) -> String {
 /// candidate IS the root (everything beneath protected — the policy's own
 /// reading). Mirrors diff/tree.rs.
 fn relative_prefix(root: &Path, candidate: Option<&Path>) -> Option<String> {
-    let candidate = candidate?;
-    let root = lexical_resolve(root);
-    let candidate = lexical_resolve(candidate);
-    let rel = candidate.strip_prefix(&root).ok()?;
-    Some(
-        rel.components()
-            .map(|component| component.as_os_str().to_string_lossy().to_string())
-            .collect::<Vec<_>>()
-            .join("/"),
-    )
+    checkpoint_fs::relative_posix_prefix(root, candidate?)
 }
 
 fn relative_prefixes(root: &Path, candidates: &[PathBuf]) -> Vec<String> {

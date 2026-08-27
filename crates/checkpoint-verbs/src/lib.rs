@@ -10,7 +10,9 @@
 //! introduced here.
 
 pub mod consequence_wrap;
+mod history_error;
 pub mod load;
+mod payload;
 pub mod plan;
 pub mod rescue_core;
 

@@ -1,7 +1,7 @@
 use super::model::is_protected;
 use super::{GraphDetail, Rung, CORRECTION_LIMIT};
 
-use checkpoint_format::{stringify_json, JsonObject, JsonValue};
+use checkpoint_format::{exact_bytes, stringify_json, JsonObject, JsonValue};
 
 use crate::error::{refusal, Error};
 use crate::js::js_field;
@@ -9,22 +9,6 @@ use crate::js::js_field;
 // ---------------------------------------------------------------------------
 // budget.mjs
 // ---------------------------------------------------------------------------
-
-/// The fixed point of "how many bytes is the thing that contains this
-/// number" (`exactBytes`). Four rounds is a backstop; two settle every real
-/// payload. The serializer's own refusals (depth/unsafe-integer — reachable
-/// only on hand-built values) propagate.
-fn exact_bytes(build: impl Fn(i64) -> JsonValue) -> Result<i64, Error> {
-    let mut guess: i64 = 0;
-    for _ in 0..4 {
-        let size = stringify_json(&build(guess))?.len() as i64;
-        if size == guess {
-            return Ok(guess);
-        }
-        guess = size;
-    }
-    Ok(guess)
-}
 
 /// Stamp the exact byte length of the payload onto the payload
 /// (`sealBudget`). `result.budget` must already exist with `actual_bytes`

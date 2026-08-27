@@ -105,12 +105,7 @@ pub(crate) fn durable_write_via_tmp_verified(
 /// A failure from the read-pure history helpers this mint reuses, flattened
 /// into the one error type this crate speaks.
 pub(crate) fn flatten(err: checkpoint_history::error::Error) -> CheckpointError {
-    match err {
-        checkpoint_history::error::Error::Checkpoint(err) => err,
-        checkpoint_history::error::Error::Io(err) => {
-            CheckpointError::io(err, "store read", JsonObject::new())
-        }
-    }
+    err.into_checkpoint("store read")
 }
 
 /// Everything `mint` needs, mirroring its destructured argument

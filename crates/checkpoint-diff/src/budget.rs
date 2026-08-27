@@ -15,26 +15,13 @@
 //! (`actual_bytes === byte length of the serialized answer`), checkable with
 //! one stringify.
 
-use checkpoint_format::stringify_json;
 use checkpoint_format::value::{JsonObject, JsonValue};
 
 /// The fixed point of "how many bytes is the thing that contains this number"
 /// (`exactBytes`, budget.mjs:37-45). The serializer's own refusals
 /// (`canonical/unsafe-integer` — reachable only on hand-built values)
 /// propagate; every value this crate builds is in range by construction.
-pub fn exact_bytes(
-    build: impl Fn(i64) -> JsonValue,
-) -> Result<i64, checkpoint_format::CheckpointError> {
-    let mut guess: i64 = 0;
-    for _ in 0..4 {
-        let size = stringify_json(&build(guess))?.len() as i64;
-        if size == guess {
-            return Ok(guess);
-        }
-        guess = size;
-    }
-    Ok(guess)
-}
+pub use checkpoint_format::exact_bytes;
 
 /// Stamp the exact byte length of the payload onto the payload
 /// (`sealBudget`, budget.mjs:25-28). `result.budget` must already exist with
