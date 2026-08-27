@@ -47,6 +47,11 @@ fn frozen_describe_callable_surface_compiles() {
 
 #[test]
 fn frozen_describe_data_shapes_compile() {
+    let _: Option<checkpoint_reconcile::AnnouncedTotals> = None;
+    let _: Option<checkpoint_reconcile::RestoreInspection> = None;
+    let _: Option<checkpoint_reconcile::RestoreIntent> = None;
+    let _: Option<checkpoint_reconcile::RestorePhase> = None;
+
     let totals = AnnouncedTotals {
         count: 1,
         total_bytes: 2,
@@ -112,6 +117,28 @@ fn frozen_describe_data_shapes_compile() {
         }
     }
     let _ = consume_failure as fn(MeasurementFailure);
+
+    fn consume_phase(value: RestorePhase) {
+        match value {
+            RestorePhase::Rescued
+            | RestorePhase::Deleting
+            | RestorePhase::Writing
+            | RestorePhase::Complete => {}
+        }
+    }
+    fn consume_inspection(value: RestoreInspection) {
+        match value {
+            RestoreInspection::None => {}
+            RestoreInspection::Incomplete(intent) | RestoreInspection::Complete(intent) => {
+                let _ = intent;
+            }
+            RestoreInspection::Unreadable { reason } => {
+                let _ = reason;
+            }
+        }
+    }
+    let _ = consume_phase as fn(RestorePhase);
+    let _ = consume_inspection as fn(RestoreInspection);
 }
 
 #[test]
