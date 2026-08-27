@@ -85,6 +85,17 @@ pub(crate) fn state_floor_rows(payload: &JsonValue) -> Vec<JsonValue> {
         .collect()
 }
 
+/// Open and witness the live tree through the single verbs-level authority
+/// refusal policy shared by load and take.
+pub(crate) fn open_authority(
+    root: &Path,
+) -> Result<checkpoint_restore::LiveTreeAuthority, CheckpointError> {
+    let rooted = checkpoint_fs::PlatformRootedDir::open(root)
+        .map_err(|e| error::refusal("verbs/open-failed", e.to_string(), JsonObject::new()))?;
+    checkpoint_restore::LiveTreeAuthority::from_rooted(rooted, root)
+        .map_err(|e| error::refusal("verbs/open-failed", e.to_string(), JsonObject::new()))
+}
+
 /// Compatibility path for capture-owned exact/subtree selection policy.
 pub use checkpoint_capture::in_selection;
 

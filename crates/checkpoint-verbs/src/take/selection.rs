@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_history::lanes::read_manifest;
 use checkpoint_history::records::RecordStoreReader;
-use checkpoint_restore::LiveTreeAuthority;
 use checkpoint_store::Publisher;
 
 use crate::plan::{floors_inside_root, in_selection, near_misses, state_floor_rows};
@@ -208,15 +207,6 @@ pub(super) fn select_entries(
         per_selector,
         taking,
     })
-}
-
-pub(super) fn open_authority(
-    root: &Path,
-) -> Result<LiveTreeAuthority, checkpoint_format::CheckpointError> {
-    let rooted = checkpoint_fs::PlatformRootedDir::open(root)
-        .map_err(|e| refuse("verbs/open-failed", e.to_string(), JsonObject::new()))?;
-    LiveTreeAuthority::from_rooted(rooted, root)
-        .map_err(|e| refuse("verbs/open-failed", e.to_string(), JsonObject::new()))
 }
 
 /// JS store.resolve parity: a HEAD NAME first, then a record id / hex

@@ -25,7 +25,7 @@ use checkpoint_restore::announce::{assess_delete_set, Announcement, Assessment, 
 use checkpoint_restore::execute::{confirm_plan, execute_restore, ExecuteArgs, RestorePlan};
 use checkpoint_store::Publisher;
 
-use crate::plan::{build_restore_plan, captured_paths};
+use crate::plan::{build_restore_plan, captured_paths, open_authority};
 
 /// The rescue head's basis, so a pre-take rescue is named for what displaced it.
 const RESCUE_BASIS: &str = "take";
@@ -359,8 +359,7 @@ mod selection;
 
 use render::{ceremony_detail, short_id};
 use selection::{
-    head_witness, normalize_selectors, open_authority, resolve_reference, select_entries,
-    state_floors,
+    head_witness, normalize_selectors, resolve_reference, select_entries, state_floors,
 };
 
 /// One sentence carrying the full measured take consequence.

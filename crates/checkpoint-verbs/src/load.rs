@@ -29,7 +29,8 @@ use checkpoint_store::verbs::{load_head, LoadArgs};
 use checkpoint_store::Publisher;
 
 use crate::plan::{
-    build_restore_plan, captured_paths, floors_inside_root, state_floor_rows, PlannedRestore,
+    build_restore_plan, captured_paths, floors_inside_root, open_authority, state_floor_rows,
+    PlannedRestore,
 };
 
 /// The rescue head's basis, so a pre-load rescue is named for what displaced it.
@@ -147,13 +148,6 @@ fn current_name(current: &CurrentHead) -> Option<String> {
         CurrentHead::Name(value) => value.as_str().map(str::to_string),
         _ => None,
     }
-}
-
-fn open_authority(root: &Path) -> Result<LiveTreeAuthority, checkpoint_format::CheckpointError> {
-    let rooted = checkpoint_fs::PlatformRootedDir::open(root)
-        .map_err(|e| refuse("verbs/open-failed", e.to_string(), JsonObject::new()))?;
-    LiveTreeAuthority::from_rooted(rooted, root)
-        .map_err(|e| refuse("verbs/open-failed", e.to_string(), JsonObject::new()))
 }
 
 /// Load a save file: restore its files, THEN move `current` onto it.
