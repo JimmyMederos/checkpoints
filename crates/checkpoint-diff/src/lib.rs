@@ -20,6 +20,7 @@
 #![forbid(unsafe_code)]
 
 pub mod budget;
+mod compare;
 mod config;
 mod content;
 mod model;
