@@ -315,9 +315,6 @@ impl<D: DirHandle> StagedPublication<'_, D> {
     }
 }
 
-/// A directory tree rooted at an opened handle, with its identity witnessed
-/// at open time (R2).
-
 impl<D: DirHandle> RootedDir<D> {
     /// Atomic destination-local staging + publication, mirroring
     /// `durableWrite` (`src/durable.mjs:68-91`): stage beside the

@@ -170,6 +170,8 @@ impl PublishOptions<'_> {
 /// staging name THROUGH the pinned tmp handle. A successful promote marks
 /// the name consumed first, so the sweep can never touch the published
 /// inode.
+/// A directory tree rooted at an opened handle, with its identity witnessed
+/// at open time (R2).
 pub struct RootedDir<D: DirHandle> {
     root: D,
     identity: HandleIdentity,
