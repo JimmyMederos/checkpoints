@@ -1,0 +1,289 @@
+use super::*;
+
+impl<D: DirHandle> RootedDir<D> {
+    /// lstat-style metadata for `rel` without following a terminal symlink
+    /// (C3). `Ok(None)` = absent.
+    pub fn metadata(&self, rel: &str) -> Result<Option<EntryMeta>, CheckpointError> {
+        let components = validate_rel_path(rel)?;
+        let (dir, last) = match self.walk_parent(&components, rel)? {
+            Some(pair) => pair,
+            None => return Ok(None),
+        };
+        match dir.symlink_metadata(OsStr::new(last)) {
+            Ok(meta) => Ok(Some(meta)),
+            Err(e) if is_absent(&e) => Ok(None),
+            Err(e) => Err(io_err(e, "metadata", rel)),
+        }
+    }
+
+    /// Enumerate the directory at `rel`. `Ok(None)` = absent. Streaming-safe
+    /// under concurrent mutation (R3): entries may name files that vanish
+    /// before a later open, which then answers absent.
+    pub fn read_dir(&self, rel: &str) -> Result<Option<Vec<DirEntryInfo>>, CheckpointError> {
+        let components = validate_rel_path(rel)?;
+        let dir = match self.walk(&components, rel)? {
+            Some(dir) => dir,
+            None => return Ok(None),
+        };
+        dir.entries()
+            .map(Some)
+            .map_err(|e| io_err(e, "read_dir", rel))
+    }
+
+    /// Read the target of the symlink at `rel`, VERBATIM and never resolved
+    /// (the JS `readlink` arm, `src/files-lane.mjs:219-221`: links are
+    /// recorded AS LINKS; a target escaping the root is data, not a path
+    /// this authority follows — A5). Non-UTF-8 targets are decoded lossily
+    /// (the JS string model has no lossy case to mirror). `Ok(None)` =
+    /// absent. ADDITIVE for the Gate 2 CAPTURE lane.
+    pub fn symlink_target(&self, rel: &str) -> Result<Option<String>, CheckpointError> {
+        let components = validate_rel_path(rel)?;
+        let (dir, last) = match self.walk_parent(&components, rel)? {
+            Some(pair) => pair,
+            None => return Ok(None),
+        };
+        match dir.read_link(OsStr::new(last)) {
+            Ok(target) => Ok(Some(posix_slashed(&target))),
+            Err(e) if is_absent(&e) => Ok(None), // vanished since classification (R3)
+            Err(e) => Err(io_err(e, "readlink", rel)),
+        }
+    }
+
+    /// Open the regular file at `rel` through the rooted authority and
+    /// hand back the std handle itself. This is the acquisition primitive
+    /// for the Gate 2 stable-capture protocol (GATE2-INTERFACES §FILES
+    /// capture pins): capture must inspect the handle's identity/type/size,
+    /// stream-hash, RE-inspect THE SAME HANDLE, and retry on divergence —
+    /// which requires the handle, not a one-shot read. The type check
+    /// happens twice (lstat before open, fstat on the returned handle,
+    /// closing the check-to-use window, C4/A3); every component is opened
+    /// no-follow (C3). `Ok(None)` = absent.
+    ///
+    /// ADDITIVE for the Gate 2 CAPTURE lane.
+    pub fn open_regular_file(&self, rel: &str) -> Result<Option<std::fs::File>, CheckpointError> {
+        let components = validate_rel_path(rel)?;
+        let (dir, last) = match self.walk_parent(&components, rel)? {
+            Some(pair) => pair,
+            None => return Ok(None),
+        };
+        match dir.symlink_metadata(OsStr::new(last)) {
+            Ok(meta) => {
+                if meta.kind != EntryKind::File {
+                    return Err(type_mismatch(rel, "regular file", meta.kind.describe()));
+                }
+            }
+            Err(e) if is_absent(&e) => return Ok(None),
+            Err(e) => return Err(io_err(e, "inspect", rel)),
+        }
+        let file = match dir.open_file(OsStr::new(last)) {
+            Ok(file) => file,
+            Err(e) if is_absent(&e) => return Ok(None), // vanished since lstat (R3)
+            Err(e) if nofollow_refused(&e) => {
+                // Swapped to a symlink between lstat and open (A3).
+                return Err(type_mismatch(rel, "regular file", "symlink"));
+            }
+            Err(e) => return Err(io_err(e, "open", rel)),
+        };
+        let stat = file.metadata().map_err(|e| io_err(e, "fstat", rel))?;
+        if !stat.is_file() {
+            return Err(type_mismatch(rel, "regular file", "special file"));
+        }
+        Ok(Some(file))
+    }
+
+    /// [`Self::read_dir`] under a cardinality budget (§8, the `dir-entries`
+    /// role: the budget's `bytes` is an entry COUNT here). The enumeration
+    /// itself is INCREMENTAL (sixth-audit BLOCKER 2): the backend stops
+    /// reading the moment a `(limit + 1)`-th entry shows up, so a hostile
+    /// directory can never make the caller materialize a listing beyond the
+    /// limit — the memory bound is real, not a check on an already-slurped
+    /// vector. A listing past the limit is a typed `fs/budget-exceeded`
+    /// refusal naming path/role/count/limit (B1). Enumerating past the
+    /// limit reads no member bytes; the refusal is on the listing alone.
+    pub fn read_dir_bounded(
+        &self,
+        rel: &str,
+        budget: ByteBudget,
+    ) -> Result<Option<Vec<DirEntryInfo>>, CheckpointError> {
+        let components = validate_rel_path(rel)?;
+        let dir = match self.walk(&components, rel)? {
+            Some(dir) => dir,
+            None => return Ok(None),
+        };
+        dir.entries_limited(budget.bytes).map(Some).map_err(|e| {
+            if e.kind() == io::ErrorKind::QuotaExceeded {
+                // The walk stopped AT the boundary: `limit + 1` is the
+                // count actually observed, not the directory's true
+                // (unknown) cardinality.
+                budget_exceeded(rel, budget.role, budget.bytes + 1, budget.bytes)
+            } else {
+                io_err(e, "read_dir", rel)
+            }
+        })
+    }
+
+    /// Stream the regular file at `rel` into `sink` under `budget`.
+    ///
+    /// The type check and the size check happen on the opened handle
+    /// (C4; `files-lane.mjs:427-434` measures the size from the handle).
+    /// A file over budget refuses BEFORE a single byte is read — a sparse
+    /// oversized file never allocates or reads its nominal size. A file
+    /// that grows past the budget mid-stream refuses at the breach.
+    /// `Ok(None)` = absent; `Err(fs/type-mismatch)` = not a regular file.
+    pub fn stream_file(
+        &self,
+        rel: &str,
+        budget: ByteBudget,
+        sink: &mut dyn Write,
+    ) -> Result<Option<StreamOutcome>, CheckpointError> {
+        self.stream(rel, budget, sink)
+    }
+
+    /// Stream the regular file at `rel`, hashing as it goes, under `budget`.
+    /// Returns the sha256 hex of exactly the bytes streamed.
+    pub fn hash_file_streaming(
+        &self,
+        rel: &str,
+        budget: ByteBudget,
+    ) -> Result<Option<(StreamOutcome, String)>, CheckpointError> {
+        use sha2::Digest;
+        let mut hasher = sha2::Sha256::new();
+        let outcome = match self.stream(rel, budget, &mut HashSink(&mut hasher))? {
+            Some(outcome) => outcome,
+            None => return Ok(None),
+        };
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(64);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{byte:02x}");
+        }
+        Ok(Some((outcome, hex)))
+    }
+
+    /// Bounded whole-file read for small roles (config/head/record). The
+    /// budget is explicit, so this can never allocate beyond the role's
+    /// ceiling — the §8 law is about UNBOUNDED `Vec<u8>` returns, not
+    /// bounded ones.
+    pub fn read_file_bounded(
+        &self,
+        rel: &str,
+        budget: ByteBudget,
+    ) -> Result<Option<Vec<u8>>, CheckpointError> {
+        let mut buf = Vec::new();
+        match self.stream_file(rel, budget, &mut buf)? {
+            Some(_) => Ok(Some(buf)),
+            None => Ok(None),
+        }
+    }
+
+    /// The shared streaming core: validate, walk, type-check, budget-check,
+    /// stream.
+    fn stream(
+        &self,
+        rel: &str,
+        budget: ByteBudget,
+        sink: &mut dyn Write,
+    ) -> Result<Option<StreamOutcome>, CheckpointError> {
+        let components = validate_rel_path(rel)?;
+        let (dir, last) = match self.walk_parent(&components, rel)? {
+            Some(pair) => pair,
+            None => return Ok(None),
+        };
+        // Classify from lstat first so a FIFO/socket gets `fs/type-mismatch`
+        // instead of a raw ENXIO; the open below re-verifies on the handle,
+        // closing the check-to-use window (A3).
+        match dir.symlink_metadata(OsStr::new(last)) {
+            Ok(meta) => {
+                if meta.kind != EntryKind::File {
+                    return Err(type_mismatch(rel, "regular file", meta.kind.describe()));
+                }
+            }
+            Err(e) if is_absent(&e) => return Ok(None),
+            Err(e) => return Err(io_err(e, "inspect", rel)),
+        }
+        let mut file = match dir.open_file(OsStr::new(last)) {
+            Ok(file) => file,
+            Err(e) if is_absent(&e) => return Ok(None), // vanished since lstat (R3)
+            Err(e) if nofollow_refused(&e) => {
+                // Swapped to a symlink between lstat and open (A3): contained
+                // by no-follow, reported typed.
+                return Err(type_mismatch(rel, "regular file", "symlink"));
+            }
+            Err(e) => return Err(io_err(e, "open", rel)),
+        };
+        let stat = file.metadata().map_err(|e| io_err(e, "fstat", rel))?;
+        if !stat.is_file() {
+            return Err(type_mismatch(rel, "regular file", "special file"));
+        }
+        if stat.len() > budget.bytes {
+            return Err(budget_exceeded(rel, budget.role, stat.len(), budget.bytes));
+        }
+        let mut buf = [0u8; STREAM_CHUNK];
+        let mut total: u64 = 0;
+        loop {
+            let n = file.read(&mut buf).map_err(|e| io_err(e, "read", rel))?;
+            if n == 0 {
+                break;
+            }
+            total += n as u64;
+            if total > budget.bytes {
+                // Grew past the budget between fstat and read (A3).
+                return Err(budget_exceeded(rel, budget.role, total, budget.bytes));
+            }
+            sink.write_all(&buf[..n])
+                .map_err(|e| io_err(e, "consume", rel))?;
+        }
+        Ok(Some(StreamOutcome { bytes: total }))
+    }
+}
+
+/// Stream-hash an OPENED file handle to sha256 hex under `budget` (the
+/// post-promote verification's content leg): the size is measured on the
+/// handle first, so an oversized file refuses `fs/budget-exceeded` BEFORE a
+/// single byte is read; a file grown past the budget mid-stream refuses at
+/// the breach. Returns the lowercase hex digest of exactly the bytes
+/// streamed.
+pub(super) fn stream_hash_under_budget(
+    file: &mut std::fs::File,
+    budget: ByteBudget,
+    rel: &str,
+) -> Result<String, CheckpointError> {
+    use sha2::Digest;
+    let stat = file.metadata().map_err(|e| io_err(e, "fstat", rel))?;
+    if stat.len() > budget.bytes {
+        return Err(budget_exceeded(rel, budget.role, stat.len(), budget.bytes));
+    }
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = [0u8; STREAM_CHUNK];
+    let mut total: u64 = 0;
+    loop {
+        let n = file.read(&mut buf).map_err(|e| io_err(e, "read", rel))?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > budget.bytes {
+            return Err(budget_exceeded(rel, budget.role, total, budget.bytes));
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    Ok(digest[..]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>())
+}
+
+/// A sink that feeds streamed bytes into a sha2 hasher.
+struct HashSink<'a>(&'a mut sha2::Sha256);
+impl Write for HashSink<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        use sha2::Digest;
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}

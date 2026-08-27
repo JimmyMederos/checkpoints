@@ -1,0 +1,161 @@
+use super::*;
+
+impl<D: DirHandle> RootedDir<D> {
+    pub fn open(path: &Path) -> Result<Self, CheckpointError> {
+        let root =
+            D::open_root(path).map_err(|e| io_err(e, "open root", &path.display().to_string()))?;
+        let identity = root
+            .identity()
+            .map_err(|e| io_err(e, "witness root identity", &path.display().to_string()))?;
+        Ok(RootedDir {
+            root,
+            identity,
+            forbidden: Vec::new(),
+            acquired_from: Some(path.to_path_buf()),
+        })
+    }
+
+    /// The identity witnessed at open time (R2).
+    pub fn identity(&self) -> HandleIdentity {
+        self.identity
+    }
+
+    /// Register a forbidden identity (sixth-audit BLOCKER 1): from now on,
+    /// every component walk this authority performs (`durable_write`,
+    /// `ensure_dir_all`, `create_symlink`, `chmod`, `metadata`, reads)
+    /// re-witnesses each opened directory handle's identity and refuses
+    /// typed (`fs/forbidden-identity`) the moment the walk ENTERS a
+    /// forbidden inode — before any effect. Enforcement lives in the
+    /// effect's own traversal, so a directory RENAMED beneath this root
+    /// mid-operation is still caught: the walk enters the inode regardless
+    /// of what it is named now. Cost: one identity witness (fstat) per
+    /// opened component, only while the set is non-empty.
+    pub fn forbid_identity(&mut self, identity: HandleIdentity) {
+        self.forbidden.push(identity);
+    }
+
+    /// Refuse when `dir`'s witnessed identity is forbidden (see
+    /// [`Self::forbid_identity`]). Cheap path: an empty set costs one
+    /// branch, no syscall.
+    pub(super) fn check_not_forbidden(&self, dir: &D, rel: &str) -> Result<(), CheckpointError> {
+        if self.forbidden.is_empty() {
+            return Ok(());
+        }
+        let identity = dir
+            .identity()
+            .map_err(|e| io_err(e, "witness component identity", rel))?;
+        if self.forbidden.contains(&identity) {
+            return Err(checkpoint_format::error::refusal(
+                "fs/forbidden-identity",
+                format!(
+                    "refusing to act through {rel:?}: the walk entered a directory \
+                     whose identity is forbidden for this authority"
+                ),
+                JsonObject::from([("path", JsonValue::from(rel))]),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Acquire a DIRECT child directory as a new rooted authority, entirely
+    /// handle-relative: the named component is opened through
+    /// [`DirHandle::open_subdir`] (no-follow on the name — a symlink swapped
+    /// in at the name fails typed, never followed, C3/A3) and the child
+    /// handle's identity is witnessed exactly as at [`RootedDir::open`]
+    /// (R2). The returned `RootedDir` is bound to the child HANDLE, so it
+    /// pins the witnessed inode: renaming or replacing the NAME afterwards
+    /// cannot redirect anything the child authority does. This is the
+    /// acquisition primitive for witnessed-empty destination authorities
+    /// (FS-THREAT-MODEL §4.3) that must not re-resolve a path string between
+    /// witness and use. `name` must be a single component. Absence surfaces
+    /// as an `ENOENT`-coded error (C8), for callers that distinguish
+    /// vanished from hostile.
+    pub fn open_child_root(&self, name: &str) -> Result<RootedDir<D>, CheckpointError> {
+        let components = validate_rel_path(name)?;
+        if components.len() != 1 {
+            return Err(checkpoint_format::error::refusal(
+                "fs/path-invalid",
+                format!("child root name {name:?} must be a single component"),
+                JsonObject::from([("path", JsonValue::from(name))]),
+            ));
+        }
+        let root = self
+            .root
+            .open_subdir(OsStr::new(&components[0]))
+            .map_err(|e| open_subdir_err(e, name))?;
+        let identity = root
+            .identity()
+            .map_err(|e| io_err(e, "witness child root identity", name))?;
+        Ok(RootedDir {
+            root,
+            identity,
+            forbidden: Vec::new(),
+            acquired_from: None,
+        })
+    }
+
+    /// Enumerate the root handle itself (the `read_dir(".")` a relative-path
+    /// API cannot spell). Runs on the very handle this `RootedDir` is bound
+    /// to, so an emptiness witness through it is a statement about the
+    /// pinned inode, not about whatever a path would resolve to now (§4.3).
+    pub fn root_entries(&self) -> Result<Vec<DirEntryInfo>, CheckpointError> {
+        self.root
+            .entries()
+            .map_err(|e| io_err(e, "enumerate root", "<root>"))
+    }
+
+    /// Re-witness the root handle. The handle pins the directory, so a
+    /// mismatch is impossible without fd misuse; this exists so authority
+    /// types can make revalidation explicit (§4).
+    pub fn revalidate(&self) -> Result<(), CheckpointError> {
+        let now = self
+            .root
+            .identity()
+            .map_err(|e| io_err(e, "revalidate root", "<root>"))?;
+        if now != self.identity {
+            return Err(checkpoint_format::error::refusal(
+                "fs/root-identity-changed",
+                "the root handle no longer has the identity witnessed at open",
+                JsonObject::new(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Revalidate the root's NAME BINDING (R2, the real §4 witness): re-open
+    /// the acquisition path — the one ambient resolution this type still
+    /// performs, and a pure READ (the reopened handle witnesses and is
+    /// dropped; no effect ever runs through it) — and compare its identity
+    /// with the one witnessed at [`RootedDir::open`]. A store root renamed
+    /// away, replaced with a fresh directory, or re-linked to some OTHER
+    /// inode after open refuses typed `fs/root-identity-changed`: without
+    /// this, a writer holding only the pinned handle would keep issuing
+    /// receipts for a tree its name no longer names. A re-open FAILURE is
+    /// not silently read as "changed" — it propagates honestly (C8:
+    /// cannot-tell is never collapsed), which still refuses any writer that
+    /// calls this before its effects. Child-root authorities (no independent
+    /// binding) are trivially continuous.
+    pub fn revalidate_binding(&self) -> Result<(), CheckpointError> {
+        let Some(path) = &self.acquired_from else {
+            return Ok(());
+        };
+        let fresh = D::open_root(path)
+            .map_err(|e| io_err(e, "revalidate root binding", &path.display().to_string()))?;
+        let now = fresh
+            .identity()
+            .map_err(|e| io_err(e, "re-witness root binding", &path.display().to_string()))?;
+        drop(fresh);
+        if now != self.identity {
+            return Err(checkpoint_format::error::refusal(
+                "fs/root-identity-changed",
+                format!(
+                    "the path {:?} no longer names the directory witnessed at open \
+                     (the store root was renamed, replaced, or re-linked)",
+                    path.display().to_string()
+                ),
+                JsonObject::from([("path", JsonValue::from(path.display().to_string()))]),
+            ));
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,304 @@
+#![cfg(all(test, target_os = "linux"))]
+
+//! Sixth-audit BLOCKER tests at the shared-abstraction level:
+//! forbidden-identity enforcement in the effect own walk, and
+//! genuinely incremental bounded enumeration.
+
+use super::*;
+use crate::StdRootedDir;
+use std::path::PathBuf;
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "ckpt-fs-rooted-test-{label}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&path).unwrap();
+        TempDir(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A directory standing in for "the source store": real bytes that must
+/// never be touched through the output authority.
+fn victim_dir(parent: &Path, name: &str) -> PathBuf {
+    let dir = parent.join(name);
+    std::fs::create_dir_all(dir.join("objects")).unwrap();
+    std::fs::write(dir.join("objects/blob"), b"source bytes").unwrap();
+    dir
+}
+
+#[test]
+fn forbidden_identity_refuses_every_effect_by_inode_after_a_rename() {
+    let base = TempDir::new("forbidden");
+    let out_path = base.path().join("out");
+    std::fs::create_dir(&out_path).unwrap();
+    // The "store" starts OUTSIDE the output root.
+    let store_path = victim_dir(base.path(), "store");
+    let store_id = StdRootedDir::open(&store_path).unwrap().identity();
+
+    let mut out = StdRootedDir::open(&out_path).unwrap();
+    out.forbid_identity(store_id);
+
+    // Mid-operation, the store is RENAMED beneath the output root at a
+    // name a pending effect is about to use. No name-derived state can
+    // know this; the walk must catch the INODE.
+    let moved = out_path.join("victim");
+    std::fs::rename(&store_path, &moved).unwrap();
+
+    // File effect: durable_write funnels through ensure_dir_all + walk.
+    let err = out
+        .durable_write("victim/pwned.txt", b"x", PublishOptions::ATOMIC_ONLY)
+        .unwrap_err();
+    assert_eq!(err.code, "fs/forbidden-identity", "{err}");
+    // Link effect: create_symlink funnels through walk_parent.
+    let err = out.create_symlink("victim/link", "target").unwrap_err();
+    assert_eq!(err.code, "fs/forbidden-identity", "{err}");
+    // Directory creation: ensure_dir_all checks each opened component.
+    let err = out.ensure_dir_all("victim/sub").unwrap_err();
+    assert_eq!(err.code, "fs/forbidden-identity", "{err}");
+    // Mode effect: chmod funnels through walk_parent.
+    let err = out.chmod("victim/objects/blob", 0o644).unwrap_err();
+    assert_eq!(err.code, "fs/forbidden-identity", "{err}");
+    // Metadata/read walks refuse too.
+    let err = out.metadata("victim/objects/blob").unwrap_err();
+    assert_eq!(err.code, "fs/forbidden-identity", "{err}");
+
+    // The store's bytes are untouched, and ordinary paths still work.
+    assert_eq!(
+        std::fs::read(moved.join("objects/blob")).unwrap(),
+        b"source bytes"
+    );
+    out.durable_write("good/file.txt", b"ok", PublishOptions::ATOMIC_ONLY)
+        .unwrap();
+    assert_eq!(
+        std::fs::read(out_path.join("good/file.txt")).unwrap(),
+        b"ok"
+    );
+}
+
+#[test]
+fn forbidden_identity_catches_a_deeper_component_not_just_the_first() {
+    // The forbidden inode sits two components deep: the walk must check
+    // EVERY opened directory handle, not only the first.
+    let base = TempDir::new("forbidden-deep");
+    let out_path = base.path().join("out");
+    std::fs::create_dir_all(out_path.join("a")).unwrap();
+    let store_path = victim_dir(base.path(), "store");
+    let store_id = StdRootedDir::open(&store_path).unwrap().identity();
+    std::fs::rename(&store_path, out_path.join("a/b")).unwrap();
+
+    let mut out = StdRootedDir::open(&out_path).unwrap();
+    out.forbid_identity(store_id);
+    let err = out
+        .durable_write("a/b/pwned.txt", b"x", PublishOptions::ATOMIC_ONLY)
+        .unwrap_err();
+    assert_eq!(err.code, "fs/forbidden-identity", "{err}");
+}
+
+#[test]
+fn bounded_enumeration_stops_reading_at_the_limit() {
+    let base = TempDir::new("incremental");
+    let dir = base.path().join("wide");
+    std::fs::create_dir(&dir).unwrap();
+    const TOTAL: u64 = 100;
+    const LIMIT: u64 = 10;
+    for index in 0..TOTAL {
+        std::fs::write(dir.join(format!("f{index:03}")), b"x").unwrap();
+    }
+    let root = StdRootedDir::open(base.path()).unwrap();
+    let budget = ByteBudget::custom("dir-entries", LIMIT);
+    let before =
+        crate::backend::std_impl::ENTRIES_LIMITED_READ.load(std::sync::atomic::Ordering::Relaxed);
+    let err = root.read_dir_bounded("wide", budget).unwrap_err();
+    let after =
+        crate::backend::std_impl::ENTRIES_LIMITED_READ.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(err.code, "fs/budget-exceeded", "{err}");
+    // The incremental walk consumed AT MOST limit + 1 dirents — not the
+    // directory's true 100. This is the memory-bound proof: the full
+    // listing was never materialized.
+    assert!(
+        after - before <= LIMIT + 1,
+        "read {} dirents for a limit of {LIMIT}",
+        after - before
+    );
+    // At and below the limit, enumeration succeeds.
+    let budget = ByteBudget::custom("dir-entries", TOTAL);
+    let entries = root.read_dir_bounded("wide", budget).unwrap().unwrap();
+    assert_eq!(entries.len() as u64, TOTAL);
+}
+
+#[test]
+fn write_with_mode_publishes_the_masked_mode_on_the_fresh_inode() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = TempDir::new("write-with-mode");
+    let root = StdRootedDir::open(base.path()).unwrap();
+    // Bits outside MODE_MASK (here the 0o120000 file-type vocabulary) are
+    // masked inside the fs layer; the published file carries 0o4755.
+    root.durable_write_with_mode("a/b.txt", b"moded\n", 0o124755, PublishOptions::ATOMIC_ONLY)
+        .unwrap();
+    let published = base.path().join("a/b.txt");
+    assert_eq!(std::fs::read(&published).unwrap(), b"moded\n");
+    assert_eq!(
+        std::fs::metadata(&published).unwrap().permissions().mode() & 0o7777,
+        0o4755
+    );
+    // No mode: the file keeps the umask's mode (JS: mode arm skipped).
+    root.durable_write("plain.txt", b"p", PublishOptions::ATOMIC_ONLY)
+        .unwrap();
+    let plain = std::fs::metadata(base.path().join("plain.txt"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o7777;
+    assert_ne!(plain, 0o4755, "a modeless write picked up the mode");
+}
+
+/// The full publication lifecycle at the primitive level: stage into a
+/// nested tmp/, promote across directories into objects/<hh>, dir-synced,
+/// nothing left behind.
+#[test]
+fn staged_publication_round_trips_across_directories() {
+    let base = TempDir::new("stage-roundtrip");
+    let root = StdRootedDir::open(base.path()).unwrap();
+    let staged = root
+        .stage_publication("tmp", "blob", b"published bytes", PublishOptions::DURABLE)
+        .unwrap();
+    assert!(staged.staging_name().ends_with(".tmp"));
+    let outcome = staged
+        .promote("objects/2c", "deadbeef", PublishOptions::DURABLE)
+        .unwrap();
+    assert!(outcome.dir_synced);
+    assert_eq!(
+        std::fs::read(base.path().join("objects/2c/deadbeef")).unwrap(),
+        b"published bytes"
+    );
+    let tmp_leftovers: Vec<_> = std::fs::read_dir(base.path().join("tmp"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert!(tmp_leftovers.is_empty(), "{tmp_leftovers:?}");
+}
+
+/// Root swapped BETWEEN staging and promotion: the promotion refuses
+/// typed and the already-staged file is still swept THROUGH AUTHORITY
+/// (the pinned tmp handle of the ORIGINAL tree), leaving tmp/ empty.
+#[test]
+fn root_swapped_after_staging_refuses_promotion_and_sweeps() {
+    let base = TempDir::new("stage-root-swap");
+    let root_path = base.path().join("store");
+    std::fs::create_dir(&root_path).unwrap();
+    let root = StdRootedDir::open(&root_path).unwrap();
+
+    let staged = root
+        .stage_publication("tmp", "blob", b"in flight", PublishOptions::DURABLE)
+        .unwrap();
+
+    // Swap the root name for a fresh directory after staging.
+    let moved = base.path().join("store-old");
+    std::fs::rename(&root_path, &moved).unwrap();
+    std::fs::create_dir(&root_path).unwrap();
+
+    let err = staged
+        .promote("objects/2c", "deadbeef", PublishOptions::DURABLE)
+        .unwrap_err();
+    assert_eq!(err.code, "fs/root-identity-changed", "{err}");
+
+    // Swept THROUGH AUTHORITY: the DETACHED original tree's tmp/ is
+    // empty even though its name no longer resolves there.
+    let leftovers: Vec<_> = std::fs::read_dir(moved.join("tmp"))
+        .expect("original tree's tmp exists")
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+    // The replacement tree never saw anything either.
+    assert!(!root_path.join("tmp").exists());
+    assert!(!root_path.join("objects").exists());
+}
+
+/// An explicit [`StagedPublication::discard`] unlinks through authority.
+#[test]
+fn discard_sweeps_the_staged_file_through_authority() {
+    let base = TempDir::new("stage-discard");
+    let root = StdRootedDir::open(base.path()).unwrap();
+    let staged = root
+        .stage_publication("tmp", "blob", b"doomed", PublishOptions::DURABLE)
+        .unwrap();
+    staged.discard();
+    let leftovers: Vec<_> = std::fs::read_dir(base.path().join("tmp"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+/// Dropping an unconsumed holder on an error path sweeps too (the
+/// panic/`?`-safety guarantee), including when tmp/ was renamed mid-flight:
+/// the sweep follows the PINNED inode, not the name.
+#[test]
+fn drop_on_error_path_sweeps_even_when_tmp_was_renamed() {
+    let base = TempDir::new("stage-drop-rename");
+    let root_path = base.path().join("store");
+    std::fs::create_dir(&root_path).unwrap();
+    let root = StdRootedDir::open(&root_path).unwrap();
+    {
+        let _staged = root
+            .stage_publication("tmp", "blob", b"abandoned", PublishOptions::DURABLE)
+            .unwrap();
+        // Adversary renames tmp/ aside mid-flight; the holder keeps the
+        // pinned handle.
+        std::fs::rename(root_path.join("tmp"), root_path.join("tmp-moved")).unwrap();
+    }
+    let leftovers: Vec<_> = std::fs::read_dir(root_path.join("tmp-moved"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "sweep followed the pinned inode: {leftovers:?}"
+    );
+}
+
+/// A destination parent swapped for a symlink before promotion refuses
+/// typed at the child-root walk — the promotion never follows it.
+#[cfg(target_os = "linux")]
+#[test]
+fn promotion_refuses_a_symlinked_destination_parent() {
+    use std::os::unix::fs::symlink;
+
+    let base = TempDir::new("stage-shard-link");
+    let root = StdRootedDir::open(base.path()).unwrap();
+    std::fs::create_dir(base.path().join("objects")).unwrap();
+    let decoy = base.path().join("decoy");
+    std::fs::create_dir(&decoy).unwrap();
+    symlink(&decoy, base.path().join("objects/2c")).unwrap();
+
+    let staged = root
+        .stage_publication("tmp", "blob", b"never lands", PublishOptions::DURABLE)
+        .unwrap();
+    let err = staged
+        .promote("objects/2c", "deadbeef", PublishOptions::DURABLE)
+        .unwrap_err();
+    assert_eq!(err.code, "fs/type-mismatch", "{err}");
+    assert!(std::fs::read_dir(&decoy).unwrap().next().is_none());
+    // And the refused staging file was swept.
+    let leftovers: Vec<_> = std::fs::read_dir(base.path().join("tmp"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
