@@ -36,6 +36,9 @@ name = "load_verb"
 name = "take_verb"
 
 [[test]]
+name = "public_contract"
+
+[[test]]
 name = "g4_conf"
 
 # The runner wraps tests/g4_conf.rs as a module (`#[path]`) so this
