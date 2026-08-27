@@ -1,10 +1,10 @@
 use super::*;
 use crate::record::{MintArgs, RecordWriter};
-use checkpoint_format::{hash_canonical, omit};
+use checkpoint_format::config::stamp_config;
+use checkpoint_format::{canonical_bytes, hash_canonical, omit};
 use checkpoint_fs::{ContentExpectation, PublishOptions};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-// (was re-exported through the retired writer_guard's imports)
 use std::sync::Mutex;
 
 struct TempRoot(PathBuf);
