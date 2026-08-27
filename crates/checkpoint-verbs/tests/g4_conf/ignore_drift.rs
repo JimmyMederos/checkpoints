@@ -1,17 +1,12 @@
-use std::io::{Read as _, Seek as _, SeekFrom};
-use std::path::Path;
-
-use checkpoint_format::{ContentHash, JsonObject, JsonValue, RecordId};
-use checkpoint_restore::announce::{CapturedPaths, ManifestEntry, DEFAULT_DELETE_THRESHOLDS};
-use checkpoint_restore::execute::{confirm_plan, execute_restore, ExecuteArgs, RestorePlan};
-use checkpoint_restore::rescue::{RescueRef, RescueSink};
-use checkpoint_restore::LiveTreeAuthority;
+use checkpoint_format::{JsonObject, JsonValue};
+use checkpoint_restore::announce::CapturedPaths;
+use checkpoint_restore::execute::{confirm_plan, execute_restore, RestorePlan};
 
 use super::common::{
-    capture_files, current_name, epoch_ms, name_head, open_store, read_head, rescue_heads,
-    seed_tree, set_current, write_file, FileRow, StoreFixture, TempDir,
+    capture_files, epoch_ms, name_head, open_store, rescue_heads, seed_tree, set_current,
+    write_file, FileRow, TempDir,
 };
-use super::support::{args, authority, files_payload, put_blob, sha, FakeRescue, THRESHOLDS};
+use super::support::{args, authority, files_payload, FakeRescue, THRESHOLDS};
 
 // ---------------------------------------------------------------------------
 // restore-ignore-set-drift.mjs — §2a law 1, split into its honest halves.

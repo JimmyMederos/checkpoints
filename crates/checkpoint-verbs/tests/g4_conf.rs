@@ -1,7 +1,5 @@
 //! G4 restore torture probes, partitioned by conformance responsibility.
 
-#![allow(dead_code, unused_imports)]
-
 #[path = "g4_conf/case_collision.rs"]
 mod case_collision;
 #[path = "g4_conf/ceremony_library.rs"]

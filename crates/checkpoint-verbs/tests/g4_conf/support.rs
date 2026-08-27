@@ -1,13 +1,13 @@
 use std::path::Path;
 
-use checkpoint_format::{ContentHash, JsonObject, JsonValue, RecordId};
+use checkpoint_format::{JsonValue, RecordId};
 
-use checkpoint_restore::announce::{CapturedPaths, ManifestEntry, DEFAULT_DELETE_THRESHOLDS};
-use checkpoint_restore::execute::{confirm_plan, execute_restore, ExecuteArgs, RestorePlan};
+use checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS;
+use checkpoint_restore::execute::ExecuteArgs;
 use checkpoint_restore::rescue::{RescueRef, RescueSink};
 use checkpoint_restore::LiveTreeAuthority;
 
-use super::common::{epoch_ms, StoreFixture};
+use super::common::StoreFixture;
 
 pub(super) const THRESHOLDS: checkpoint_restore::announce::DeleteThresholds =
     DEFAULT_DELETE_THRESHOLDS;

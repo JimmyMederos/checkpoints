@@ -5,6 +5,10 @@
 //! two build targets sharing one path (which cargo cannot express without
 //! a warning on every build).
 
+// This harness-free wrapper mounts the complete libtest lane but invokes only
+// its process-ceremony entry point. Dead test families are suppressed here,
+// while the ordinary g4_conf target remains fully linted.
+#[allow(dead_code, unused_imports)]
 #[path = "g4_conf.rs"]
 mod lane;
 
