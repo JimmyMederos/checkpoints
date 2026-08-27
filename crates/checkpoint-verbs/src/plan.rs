@@ -68,15 +68,8 @@ pub fn floors_inside_root(root: &Path, floors: &[JsonValue]) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Does a selector name this manifest path? Port of `inSelection`
-/// (`src/files-lane.mjs:1000-1007`): `""` selects the whole root; otherwise
-/// the path itself or a directory prefix carrying its own separator — never
-/// a substring test (`src/app` must NOT match `src/apple.txt`).
-pub fn in_selection(selectors: &[String], rel_path: &str) -> bool {
-    selectors.iter().any(|selector| {
-        selector.is_empty() || rel_path == selector || rel_path.starts_with(&format!("{selector}/"))
-    })
-}
+/// Compatibility path for capture-owned exact/subtree selection policy.
+pub use checkpoint_capture::in_selection;
 
 /// Case-folded "did you mean" candidates for an unmatched selector: entries
 /// equal to it case-insensitively, or living directly beneath it. At most 5,

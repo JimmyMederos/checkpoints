@@ -4,6 +4,8 @@
 //! manifest shape, decide exact/subtree membership, and order paths as the
 //! JavaScript authority does.
 
+pub(crate) use checkpoint_capture::in_selection;
+
 /// UTF-16 code-unit order — the JavaScript string ordering used by diff.
 pub(crate) fn utf16_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     a.encode_utf16().cmp(b.encode_utf16())
@@ -25,19 +27,6 @@ pub(crate) fn normalize_selectors(paths: &[String]) -> Vec<String> {
         }
     }
     out
-}
-
-/// The whole-tree selector, an exact match, or a subtree under
-/// `<selector>/`. A prefix or substring alone is never a match.
-/// MUTANT:selector-matches-by-substring
-pub(crate) fn in_selection(selectors: &[String], rel_path: &str) -> bool {
-    selectors.iter().any(|selector| {
-        selector.is_empty()
-            || rel_path == selector
-            || rel_path
-                .strip_prefix(selector.as_str())
-                .is_some_and(|rest| rest.starts_with('/'))
-    })
 }
 
 #[cfg(test)]

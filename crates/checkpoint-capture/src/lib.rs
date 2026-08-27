@@ -50,10 +50,13 @@ pub use state::{
 };
 pub mod walk;
 
-pub use ignore::{ignore_matches, is_ignored, parse_ignore, read_ignore, IgnoreSet, IGNORE_FILE};
+pub use ignore::{
+    ignore_matches, in_selection, is_ignored, matches_any_pattern, parse_ignore, read_ignore,
+    IgnoreSet, IGNORE_FILE,
+};
 pub use payload::{
-    capture_files, capture_notices, in_selection, iso8601_utc, normalize_scope_selectors,
-    root_identity, CaptureOutcome, CaptureRequest, CaptureSink, MemorySink, Notice, NoticeRow,
+    capture_files, capture_notices, iso8601_utc, normalize_scope_selectors, root_identity,
+    CaptureOutcome, CaptureRequest, CaptureSink, MemorySink, Notice, NoticeRow,
 };
 pub use stable_read::{
     read_for_capture, RaceProbe, MAX_CAPTURE_FILE_BYTES, MAX_STABILITY_ATTEMPTS,

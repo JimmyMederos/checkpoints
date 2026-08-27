@@ -104,18 +104,10 @@ pub fn ignore_matches(rel_path: &str, pattern: &str) -> bool {
         return false;
     }
 
-    let main = compile_body(body);
-    // The `(?:/.*)?` tail: any pattern covers the named thing AND everything
-    // beneath it, whether or not it was written with a trailing slash.
-    let mut with_tail = main.clone();
-    with_tail.push(Tok::Slash);
-    with_tail.push(Tok::Globstar);
-
+    let tokens = compile_body(body);
     let subject: Vec<char> = rel_path.chars().collect();
     // Unanchored patterns get the `(?:.*/)?` prefix: they may start after any
-    // `/`. Anchored ones must match from the root. ONE shared step budget
-    // spans every start offset and both tail variants — a hostile pattern is
-    // bounded by total work, not by work-per-attempt.
+    // `/`. Anchored ones must match from the root.
     let start_offsets: Vec<usize> = if anchored {
         vec![0]
     } else {
@@ -123,16 +115,13 @@ pub fn ignore_matches(rel_path: &str, pattern: &str) -> bool {
             .filter(|&j| j == 0 || subject[j - 1] == '/')
             .collect()
     };
-    let mut steps = MATCH_STEP_BUDGET;
-    for &j in &start_offsets {
-        if steps == 0 {
-            break;
-        }
-        if match_tokens(&main, &subject[j..], &mut steps) {
-            return true;
-        }
-        if match_tokens(&with_tail, &subject[j..], &mut steps) {
-            return true;
+    for start in start_offsets {
+        for end in match_ends(&tokens, &subject, start) {
+            // `(?:/.*)?`: every match covers the named thing and everything
+            // below it, so it may stop only at the end or a segment boundary.
+            if end == subject.len() || subject[end] == '/' {
+                return true;
+            }
         }
     }
     false
@@ -141,93 +130,98 @@ pub fn ignore_matches(rel_path: &str, pattern: &str) -> bool {
 /// Is this path covered by the given ignore set? (`isIgnored`,
 /// `files-lane.mjs:135-137`.)
 pub fn is_ignored(rel_path: &str, ignore: &IgnoreSet) -> bool {
-    ignore.patterns.iter().any(|p| ignore_matches(rel_path, p))
+    matches_any_pattern(rel_path, &ignore.patterns)
 }
 
-/// Backtracking step ceiling per attempt. The matcher explores splits
-/// exponentially in pathological `**`-heavy patterns against long paths;
-/// patterns come from a user-editable file, so a hostile ignore file must
-/// not be able to hang a capture. Exhaustion answers NO-match (an ignored
-/// path lost to a DoS guard is a far smaller wrong than a hung capture).
-const MATCH_STEP_BUDGET: u32 = 1_000_000;
+/// Is `rel_path` covered by any frozen ignore pattern?
+pub fn matches_any_pattern(rel_path: &str, patterns: &[String]) -> bool {
+    patterns
+        .iter()
+        .any(|pattern| ignore_matches(rel_path, pattern))
+}
+
+/// Does a selector name this manifest path? `""` is the whole root; a
+/// selector otherwise matches itself or a subtree separated by `/`.
+pub fn in_selection(selectors: &[String], rel_path: &str) -> bool {
+    selectors.iter().any(|selector| {
+        selector.is_empty()
+            || rel_path == selector
+            || rel_path
+                .strip_prefix(selector.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tok {
-    /// One literal character (everything non-`*`; JS escapes `[.+^${}()|[\]\\]`
-    /// into the regex, which is a no-op for a token matcher).
     Lit(char),
-    /// `*` → `[^/]*`
     Star,
-    /// `**` (or any run ≥ 2 stars) → `.*`, which crosses `/`.
     Globstar,
-    Slash,
 }
 
-/// Compile a pattern BODY (anchors already stripped) into tokens. Segment
-/// splitting mirrors the JS join-over-`/`: star runs collapse so that ≥2
-/// consecutive stars are one cross-segment globstar — which is exactly what
-/// the JS alternation `\*\*|\*` produces (`***` → `.*[^/]*` ≡ `.*`).
+fn is_line_terminator(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+}
+
 fn compile_body(body: &str) -> Vec<Tok> {
     let mut toks = Vec::new();
-    for (index, segment) in body.split('/').enumerate() {
-        if index > 0 {
-            toks.push(Tok::Slash);
-        }
-        let mut stars = 0usize;
-        for c in segment.chars() {
-            if c == '*' {
-                stars += 1;
+    let mut chars = body.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '*' {
+            if chars.peek() == Some(&'*') {
+                chars.next();
+                toks.push(Tok::Globstar);
             } else {
-                push_star_run(&mut toks, stars);
-                stars = 0;
-                toks.push(Tok::Lit(c));
+                toks.push(Tok::Star);
             }
+        } else {
+            toks.push(Tok::Lit(c));
         }
-        push_star_run(&mut toks, stars);
     }
     toks
 }
 
-fn push_star_run(toks: &mut Vec<Tok>, stars: usize) {
-    if stars >= 2 {
-        toks.push(Tok::Globstar);
-    } else if stars == 1 {
-        toks.push(Tok::Star);
-    }
-}
-
-fn match_tokens(toks: &[Tok], s: &[char], steps: &mut u32) -> bool {
-    if *steps == 0 {
-        return false;
-    }
-    *steps -= 1;
-    match toks.split_first() {
-        None => s.is_empty(),
-        Some((Tok::Lit(c), rest)) => s.first() == Some(c) && match_tokens(rest, &s[1..], steps),
-        Some((Tok::Slash, rest)) => s.first() == Some(&'/') && match_tokens(rest, &s[1..], steps),
-        Some((Tok::Star, rest)) => {
-            // Consume a run of NON-slash characters, shortest first.
-            let mut consumed = 0usize;
-            loop {
-                if match_tokens(rest, &s[consumed..], steps) {
-                    return true;
-                }
-                if consumed >= s.len() || s[consumed] == '/' {
-                    return false;
-                }
-                consumed += 1;
-            }
-        }
-        Some((Tok::Globstar, rest)) => {
-            // Consume anything, including `/`.
-            for split in 0..=s.len() {
-                if match_tokens(rest, &s[split..], steps) {
-                    return true;
+fn match_ends(toks: &[Tok], text: &[char], start: usize) -> Vec<usize> {
+    let len = text.len();
+    let mut current = vec![false; len + 1];
+    current[start] = true;
+    for token in toks {
+        let mut next = vec![false; len + 1];
+        match token {
+            Tok::Lit(want) => {
+                for (index, &reachable) in current.iter().enumerate().take(len) {
+                    if reachable && text[index] == *want {
+                        next[index + 1] = true;
+                    }
                 }
             }
-            false
+            Tok::Star | Tok::Globstar => {
+                let blocked = |c: char| match token {
+                    Tok::Star => c == '/',
+                    Tok::Globstar => is_line_terminator(c),
+                    Tok::Lit(_) => unreachable!(),
+                };
+                let mut open = false;
+                for index in 0..=len {
+                    if current[index] {
+                        open = true;
+                    }
+                    if open {
+                        next[index] = true;
+                    }
+                    if index < len && blocked(text[index]) {
+                        open = false;
+                    }
+                }
+            }
         }
+        current = next;
     }
+    current
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &reachable)| reachable.then_some(index))
+        .collect()
 }
 
 #[cfg(test)]
@@ -329,6 +323,25 @@ mod tests {
         assert!(is_ignored("secrets.pem", &ignore));
         assert!(!is_ignored("src/main.rs", &ignore));
         assert!(!is_ignored("src/main.rs", &IgnoreSet::none()));
+    }
+
+    #[test]
+    fn selection_is_exact_or_subtree_never_substring() {
+        let selectors = vec!["src".to_string(), "one.txt".to_string()];
+        assert!(in_selection(&selectors, "src"));
+        assert!(in_selection(&selectors, "src/lib.rs"));
+        assert!(in_selection(&selectors, "one.txt"));
+        assert!(!in_selection(&selectors, "srcward"));
+        assert!(!in_selection(&selectors, "one.txt.bak"));
+        assert!(in_selection(&[String::new()], "anything/at/all"));
+    }
+
+    #[test]
+    fn star_and_globstar_keep_the_frozen_line_terminator_distinction() {
+        assert!(ignore_matches("a\nb", "*"));
+        assert!(!ignore_matches("a\nb", "**"));
+        assert!(!ignore_matches("a\u{2028}b", "**/b"));
+        assert!(ignore_matches("a/b", "***"));
     }
 
     #[test]

@@ -24,6 +24,7 @@ use checkpoint_fs::backend::DirHandle;
 use checkpoint_fs::RootedDir;
 use sha2::Digest;
 
+pub use crate::ignore::in_selection;
 use crate::ignore::{read_ignore, IgnoreSet};
 use crate::stable_read::{read_for_capture, RaceProbe, MAX_CAPTURE_FILE_BYTES};
 use crate::utf16_code_unit_cmp;
@@ -149,15 +150,6 @@ pub fn normalize_scope_selectors(
         selectors.push(normalized);
     }
     Ok(Some(selectors))
-}
-
-/// Does this manifest-shaped path fall inside one of the selectors? NEVER a
-/// substring test — `src/app` must not match `src/apple.txt` (`inSelection`,
-/// `files-lane.mjs:1000-1007`).
-pub fn in_selection(selectors: &[String], rel_path: &str) -> bool {
-    selectors.iter().any(|selector| {
-        selector.is_empty() || rel_path == selector || rel_path.starts_with(&format!("{selector}/"))
-    })
 }
 
 /// One structured row of a notice: WHAT was skipped, by name.
