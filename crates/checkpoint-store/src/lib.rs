@@ -30,6 +30,7 @@ pub mod publish;
 pub mod record;
 pub mod save;
 pub mod seam;
+mod time;
 pub mod travel;
 
 mod rand;

@@ -118,6 +118,14 @@ use crate::publish::Publisher;
 use crate::rand::{base64, random_bytes};
 use crate::record::flatten;
 
+mod errors;
+#[cfg(unix)]
+use errors::parent_swapped;
+use errors::{
+    config_unstamped, json_invalid_utf8, kdf_salt_missing, path_invalid_component,
+    path_invalid_root, root_identity_changed, store_parent_symlink, store_root_symlink,
+};
+
 /// `DEFAULT_SCRYPT.N` (`envelope.mjs:172`: `{N: 1 << 15, r: 8, p: 1}`).
 pub const DEFAULT_SCRYPT_N: i64 = 32_768;
 
@@ -693,201 +701,7 @@ fn registry_snapshot() -> JsonValue {
     )
 }
 
-/// The store root's final path component is a symlink (dangling or not):
-/// refused, never followed — an attacker controlling the parent directory
-/// must not be able to redirect the store onto a directory of their
-/// choosing. ADDITIVE Rust-only code (wave-1 hardening; the JS engine never
-/// defended its own bootstrap).
-fn store_root_symlink(root: &Path) -> CheckpointError {
-    checkpoint_format::error::refusal(
-        "store/root-symlink",
-        format!(
-            "refusing to open store root {}: the final path component is a symlink and the \
-             parent directory is not trusted to resolve it",
-            root.display()
-        ),
-        JsonObject::from([
-            ("root", JsonValue::from(root.display().to_string())),
-            (
-                "recover",
-                JsonValue::from(
-                    "create the store at a real directory path; remove the symlink at the \
-                     store-root name",
-                ),
-            ),
-        ]),
-    )
-}
-
-/// The parent directory's NAME stopped resolving to the identity pinned at
-/// authority acquisition (renamed/replaced in the check-to-use window).
-/// Refused before ANY effect, so nothing is ever written through the
-/// redirected path. ADDITIVE Rust-only code (wave-1 hardening). Unix-only
-/// by construction: the dev/ino re-witness it answers is acquired in the
-/// `cfg(unix)` arm of `acquire_store_root`; other platforms have no pinned
-/// identity to compare against yet.
-#[cfg(unix)]
-fn parent_swapped(root: &Path, parent: &Path) -> CheckpointError {
-    checkpoint_format::error::refusal(
-        "store/parent-swapped",
-        format!(
-            "the parent {} of store root {} was replaced after its authority was pinned; \
-             refusing to create or open the store through a redirected path",
-            parent.display(),
-            root.display()
-        ),
-        JsonObject::from([
-            ("root", JsonValue::from(root.display().to_string())),
-            ("parent", JsonValue::from(parent.display().to_string())),
-            (
-                "recover",
-                JsonValue::from("retry the init on a stable parent directory"),
-            ),
-        ]),
-    )
-}
-
-/// The publisher's root open witnessed a different identity than the
-/// child-root authority acquired through the pinned parent: the store-root
-/// name was swapped in between. Reuses the fs vocabulary of `RootedDir`'s
-/// revalidation arm.
-fn root_identity_changed(root: &Path) -> CheckpointError {
-    checkpoint_format::error::refusal(
-        "fs/root-identity-changed",
-        format!(
-            "store root {} changed identity between authority acquisition and publisher open",
-            root.display()
-        ),
-        JsonObject::from([("root", JsonValue::from(root.display().to_string()))]),
-    )
-}
-
-/// A component ON THE PARENT PATH (not the store-root name itself) is a
-/// symlink — dangling or not: refused, never followed. An attacker able to
-/// plant a link anywhere above the store root must not be able to redirect
-/// where the store (or its freshly created ancestors) come to life.
-/// ADDITIVE Rust-only code (wave-1 hardening, second adversarial round).
-fn store_parent_symlink(root: &Path) -> CheckpointError {
-    checkpoint_format::error::refusal(
-        "store/parent-symlink",
-        format!(
-            "refusing to open store root {}: a component on the parent path is a symlink and \
-             the path above the store root is not trusted to resolve it",
-            root.display()
-        ),
-        JsonObject::from([
-            ("root", JsonValue::from(root.display().to_string())),
-            (
-                "recover",
-                JsonValue::from(
-                    "create the store under real directories; remove the symlink on the \
-                     parent path",
-                ),
-            ),
-        ]),
-    )
-}
-
-/// The path cannot yield a store-root component at all (`/`, `.`, `..`,
-/// non-UTF-8 tails): there is nothing to pin a name onto.
-fn path_invalid_root(root: &Path) -> CheckpointError {
-    checkpoint_fs::error::path_invalid(
-        &root.display().to_string(),
-        "the store root needs a final path component that names the store directory",
-    )
-}
-
-/// An ANCESTOR component of the store path is not usable as a directory
-/// name at all (non-UTF-8): there is nothing to pin or create through.
-fn path_invalid_component(path: &Path) -> CheckpointError {
-    checkpoint_fs::error::path_invalid(
-        &path.display().to_string(),
-        "the store path contains a component that is not valid UTF-8",
-    )
-}
-
-fn kdf_salt_missing(root: &str) -> CheckpointError {
-    let store_file = Path::new(root).join(STORE_FILE);
-    checkpoint_format::error::refusal(
-        "store/kdf-salt-missing",
-        format!(
-            "store config at {} has lost settings.env_key_kdf; minting a new salt would make \
-             every passphrase-sealed value permanently unopenable",
-            store_file.display()
-        ),
-        JsonObject::from([
-            ("root", JsonValue::from(root)),
-            (
-                "recover",
-                JsonValue::from(
-                    "restore the original store.json (the salt is not secret, but it is not regenerable)",
-                ),
-            ),
-        ]),
-    )
-}
-
-fn config_unstamped(root: &str) -> CheckpointError {
-    let store_file = Path::new(root).join(STORE_FILE);
-    checkpoint_format::error::refusal(
-        "store/config-unstamped",
-        format!(
-            "store config at {} carries no integrity hash but the store has history; refusing \
-             rather than stamping whatever it now says",
-            store_file.display()
-        ),
-        JsonObject::from([
-            ("root", JsonValue::from(root)),
-            (
-                "recover",
-                JsonValue::from(
-                    "restore the original store.json, or stamp it deliberately with a tool that knows what it is vouching for",
-                ),
-            ),
-        ]),
-    )
-}
-
-fn json_invalid_utf8() -> CheckpointError {
-    checkpoint_format::error::refusal(
-        "json/invalid-utf8",
-        "input is not valid UTF-8",
-        JsonObject::new(),
-    )
-}
-
-/// JS `new Date(epoch_ms).toISOString()` — always UTC, always four-digit
-/// year (for the years this engine will ever write), exactly three fraction
-/// digits and a `Z`. Zero dependencies: Howard Hinnant's civil-from-days.
-pub fn iso_ms_utc(epoch_ms: i64) -> String {
-    let days = epoch_ms.div_euclid(86_400_000);
-    let ms_of_day = epoch_ms.rem_euclid(86_400_000);
-    let (year, month, day) = civil_from_days(days);
-    let second_of_day = ms_of_day / 1000;
-    let millis = ms_of_day % 1000;
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{millis:03}Z",
-        second_of_day / 3600,
-        (second_of_day % 3600) / 60,
-        second_of_day % 60
-    )
-}
-
-/// Days since 1970-01-01 → (year, month, day) in the proleptic Gregorian
-/// calendar (Hinnant 2017; exact for negative days too).
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let day_of_era = z.rem_euclid(146_097); // [0, 146096]
-    let year_of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let year = year_of_era + era * 400;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let mp = (5 * day_of_year + 2) / 153;
-    let day = (day_of_year - (153 * mp + 2) / 5 + 1) as u32;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if month <= 2 { year + 1 } else { year }, month, day)
-}
+pub use crate::time::iso_ms_utc;
 
 #[cfg(test)]
 #[path = "init/tests.rs"]

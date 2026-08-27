@@ -1,4 +1,3 @@
-
 use super::*;
 use checkpoint_format::{hash_canonical, sha256_hex};
 use std::path::PathBuf;
