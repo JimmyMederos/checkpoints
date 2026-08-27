@@ -1,5 +1,11 @@
-use super::*;
 use super::evidence::*;
+use super::*;
+/// `verifyStore({store, registry, keyProvider, readData, now})`.
+///
+/// The registry is the store's own (`LaneRegistryReader::engine_lanes()`);
+/// the JS takes it as a parameter only because the engine object carries
+/// it. `now` is a millisecond clock (the conformance corpus pins it, which
+/// is why `elapsed_ms` is 0 there).
 pub(super) fn verify_store(
     store: &StoreReader,
     key_provider: Option<&dyn KeyProvider>,
@@ -636,4 +642,3 @@ pub(super) fn verify_store(
 }
 
 // ---- text render (renderVerify) ----------------------------------------------
-

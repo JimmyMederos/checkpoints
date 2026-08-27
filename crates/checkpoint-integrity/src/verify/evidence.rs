@@ -386,10 +386,3 @@ fn count_orphans(
     );
     (objects, bytes, unreadable)
 }
-
-/// `verifyStore({store, registry, keyProvider, readData, now})`.
-///
-/// The registry is the store's own (`LaneRegistryReader::engine_lanes()`);
-/// the JS takes it as a parameter only because the engine object carries
-/// it. `now` is a millisecond clock (the conformance corpus pins it, which
-/// is why `elapsed_ms` is 0 there).
