@@ -60,7 +60,7 @@ fn cleanup_modules_are_exactly_private() {
     for (owner, modules) in [
         (
             "verify.rs",
-            &["classify", "orphans", "render", "scan", "sealed"][..],
+            &["evidence", "render", "scan"][..],
         ),
         (
             "prove.rs",
@@ -69,14 +69,17 @@ fn cleanup_modules_are_exactly_private() {
     ] {
         let text = fs::read_to_string(source_root().join(owner)).expect("read owner");
         for module in modules {
-            if text
-                .lines()
-                .any(|line| line.trim() == format!("mod {module};"))
-            {
-                assert!(!text
+            assert!(
+                text.lines()
+                    .any(|line| line.trim() == format!("mod {module};")),
+                "{owner} must privately own {module}"
+            );
+            assert!(
+                !text
                     .lines()
-                    .any(|line| line.trim() == format!("pub mod {module};")));
-            }
+                    .any(|line| line.trim() == format!("pub mod {module};")),
+                "{owner} must not publish {module}"
+            );
         }
     }
 }
