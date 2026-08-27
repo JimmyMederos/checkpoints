@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use super::*;
 
 /// THE hardening pin: the mapped entropy refusal carries the typed code,

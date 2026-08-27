@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use super::*;
 use crate::init::{init_store, InitializedStore};
 use checkpoint_format::{JsonObject, JsonValue};

@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use super::*;
 use crate::record::{MintArgs, RecordWriter};
 use checkpoint_format::config::stamp_config;
