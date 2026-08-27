@@ -90,7 +90,11 @@ fn frozen_module_surface_still_compiles() {
 
     let _ = checkpoint_store::seam::CRASH_POINTS;
     let _ = checkpoint_store::seam::LOAD_CRASH_POINTS;
+    let _ = checkpoint_store::seam::MATERIALIZE_PAUSE_POINTS;
+    let _ = checkpoint_store::seam::PAUSE_POINTS;
     let _ = checkpoint_store::seam::RESTORE_CRASH_POINTS;
+    let _ = checkpoint_store::seam::crash_point;
+    let _ = checkpoint_store::seam::pause_point;
 }
 
 #[test]
