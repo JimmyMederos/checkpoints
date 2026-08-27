@@ -12,4 +12,9 @@
 pub mod consequence_wrap;
 pub mod load;
 pub mod plan;
+pub mod rescue_core;
+
+/// StoreRescue + witness_source live HERE (they need checkpoint-store, which
+/// the sealed reconcile crate must sit below).
+pub use rescue_core::{witness_source, RescueRef, RescueSink, StoreRescue};
 pub mod take;

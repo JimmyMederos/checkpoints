@@ -211,10 +211,12 @@ dependencies = [
 name = "checkpoint-reconcile"
 version = "0.0.0"
 dependencies = [
+ "checkpoint-capture",
  "checkpoint-cas",
  "checkpoint-format",
  "checkpoint-fs",
  "checkpoint-history",
+ "sha2",
 ]
 
 [[package]]
@@ -238,6 +240,7 @@ dependencies = [
  "checkpoint-integrity",
  "checkpoint-reconcile",
  "checkpoint-store",
+ "checkpoint-verbs",
  "sha2",
 ]
 

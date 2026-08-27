@@ -40,7 +40,7 @@ use std::path::{Path, PathBuf};
 use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_restore::announce::{ManifestEntry, DEFAULT_DELETE_THRESHOLDS};
 use checkpoint_restore::execute::{confirm_plan, execute_restore, ExecuteArgs, RestorePlan};
-use checkpoint_restore::rescue::{RescueRef, RescueSink};
+use checkpoint_verbs::{RescueRef, RescueSink};
 
 struct TempDir(PathBuf);
 impl TempDir {

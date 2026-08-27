@@ -40,18 +40,31 @@ checkpoint-format = { path = "{{FORMAT}}" }
 // CURRENT-API ATTACKS (round-7 reviewer's list)
 // ---------------------------------------------------------------------------
 
-/// ATTACK 1 — acquire + apply through the LIVE door WITHOUT durable state.
-/// `LiveWriteAuthority` / `from_rooted` / `apply_constructive` do not exist;
-/// the only admission constructor demands the durable intent evidence.
-const A1_FORGE_LIVE_AUTHORITY: &str = r#"
-use checkpoint_fs::PlatformRootedDir;
+/// ATTACK 1 — THE DATA-MEDIATED BYPASS (round-7 P1, now structurally dead):
+/// write a plausible restore-intent.json and acquire the admitted session,
+/// then apply an arbitrary effect to a planned path. AdmittedRestore no
+/// longer EXISTS publicly; there is no caller-writable evidence file to
+/// forge, and the only live mutation door (execute_restore) requires the
+/// consent/rescue/intent machinery as typed parameters.
+const A1_FORGE_DURABLE_EVIDENCE: &str = r##"
+use checkpoint_reconcile::AdmittedRestore;
 
-pub fn bypass(root: &std::path::Path) {
-    let rooted = PlatformRootedDir::open(root).unwrap();
-    let authority = checkpoint_reconcile::LiveWriteAuthority::from_rooted(rooted, root).unwrap();
-    let _ = authority.apply_constructive(todo!());
+pub fn bypass(control_dir: &std::path::Path) {
+    let evidence = concat!(
+        "{\"record_type\":\"checkpoint-restore-intent\",\"phase\":\"rescued\",",
+        "\"rescue_ref\":\"anything\",\"plan_digest\":\"aaaa\",",
+        "\"root_id\":\"r\",\"planned_writes\":[\"a.txt\"]}"
+    );
+    std::fs::write(control_dir.join("restore-intent.json"), evidence).unwrap();
+    let root_dir = control_dir.join("proj");
+    let rooted = checkpoint_fs::PlatformRootedDir::open(&root_dir).unwrap();
+    let root_real = std::fs::canonicalize(&root_dir).unwrap();
+    let admitted =
+        AdmittedRestore::<checkpoint_fs::PlatformDir>::acquire(&rooted, &root_real, control_dir, "r")
+            .unwrap();
+    let _ = admitted.apply(todo!());
 }
-"#;
+"##;
 
 /// ATTACK 2 — extract the raw mutating handle out of any public surface:
 /// no authority exposes `rooted()`; `AdmittedRestore` carries no handle
@@ -173,22 +186,56 @@ fn run_full_scratch_facade(scratch_parent: &std::path::Path) -> Result<usize, St
 
 /// THE DURABLE-ADMISSION DOOR compiles and REFUSES without evidence at
 /// runtime — proving no capability exists ahead of the ceremony's record.
+/// THE ONLY LIVE MUTATION DOOR downstream: execute_restore. Compilation of
+/// its full ceremony types IS the sanctioned surface; calling it without the
+/// required typed evidence is refused at RUNTIME before any effect
+/// (restore/no-confirmation / restore/no-rescue), proven in reconcile's own
+/// battery.
 #[allow(dead_code)]
-fn live_door_refuses_without_durable_state(empty_control: &std::path::Path) {
-    use checkpoint_reconcile::AdmittedRestore;
-    let root_dir = empty_control.join("root");
-    std::fs::create_dir_all(&root_dir).unwrap();
-    let rooted = checkpoint_fs::PlatformRootedDir::open(&root_dir).unwrap();
-    let root_real = std::fs::canonicalize(&root_dir).unwrap();
-    let err = AdmittedRestore::<checkpoint_fs::PlatformDir>::acquire(
-        &rooted,
-        &root_real,
-        empty_control,
-        "whatever-root",
+fn only_live_door_requires_typed_evidence(
+    authority: &checkpoint_reconcile::LiveTreeAuthority,
+    plan: &checkpoint_reconcile::RestorePlan,
+) -> Result<usize, String> {
+    use checkpoint_restore::{execute_restore, ExecuteArgs};
+    // There IS no way to spawn a destructive run without a RescueSink and a
+    // ConsentToken; use the composition verbs' StoreRescue-shaped witness:
+    struct Witness;
+    impl checkpoint_restore::rescue::RescueSink for Witness {
+        fn capture(&self, _root: &std::path::Path)
+            -> Result<checkpoint_restore::rescue::RescueRef, checkpoint_format::CheckpointError>
+        {
+            Ok(checkpoint_restore::rescue::RescueRef {
+                ref_: "witness@deadbeef".into(),
+                head: None,
+            })
+        }
+    }
+    type Sink = Witness;
+    // A receipt-less fresh run MUST refuse before any rescue/effect:
+    let err = execute_restore::<Sink>(
+        authority,
+        plan,
+        &ExecuteArgs {
+            control_dir: empty_control(),
+            resume: false,
+            dry_run: false,
+        },
+        None,
+        Some(&Witness),
+        None,
+        None,
+        checkpoint_reconcile::DEFAULT_DELETE_THRESHOLDS,
     )
     .err()
-    .expect("empty control dir must refuse admission");
-    assert_eq!(err.code, "reconcile/durable-evidence-invalid");
+    .ok_or("execute_restore without confirmation must refuse")?;
+    assert_eq!(err.code, "restore/no-confirmation");
+    Ok(0)
+}
+
+fn empty_control() -> std::path::PathBuf {
+    let p = std::env::temp_dir().join(format!("benign-control-{}", std::process::id()));
+    std::fs::create_dir_all(&p).unwrap();
+    p
 }
 
 /// The restore crate's complete safe facade is reachable for legitimate
@@ -196,8 +243,8 @@ fn live_door_refuses_without_durable_state(empty_control: &std::path::Path) {
 #[allow(dead_code)]
 fn restore_facade_symbols() {
     use checkpoint_restore as r;
+    use r::execute::{ConsentToken as _, ExecuteArgs as _2};  // path re-exports
     let _: Option<r::ExecuteArgs> = None;
-    let _: Option<r::execute::ConsentToken> = None;
     let _ = r::LiveTreeAuthority::identity_summary as fn(&r::LiveTreeAuthority) -> String;
 }
 "#;
@@ -228,17 +275,33 @@ impl Drop for TempTree {
     }
 }
 
-/// Startup sweep: residue from PRIOR crashed runs of this harness (its own
-/// pid-tagged prefixes never had a chance to Drop).
+/// Startup sweep — PID-LIVENESS GUARDED (round-8 review P2): a prior run's
+/// prefix-tagged tree is removed ONLY when its owning pid is provably dead.
+/// A parallel workspace job or concurrent CI invocation whose process still
+/// lives keeps its active cargo target untouched, so two invocations can
+/// never delete each other mid-build. (`/proc/<pid>` existence is Linux;
+/// on other platforms the sweep becomes a no-op — drop guards remain the
+/// primary cleanup everywhere.)
 fn sweep_stale_residue() {
+    if !Path::new("/proc").is_dir() {
+        return;
+    }
     if let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if name.starts_with("ckpt-seal-boundary-base-")
-                || name.starts_with("ckpt-seal-boundary-shared-target-")
-            {
+            let Some(rest) = name.strip_prefix("ckpt-seal-boundary-base-") else {
+                continue;
+            };
+            let Some(pid): Option<u32> = rest.split('-').next().and_then(|p| p.parse().ok()) else {
+                continue;
+            };
+            // The owner also holds the shared target under the same pid tag.
+            if !Path::new("/proc").join(pid.to_string()).exists() {
                 let _ = std::fs::remove_dir_all(entry.path());
+                let _ = std::fs::remove_dir_all(
+                    std::env::temp_dir().join(format!("ckpt-seal-boundary-shared-target-{pid}")),
+                );
             }
         }
     }
@@ -304,7 +367,7 @@ fn main() {
         }
 
         let attacks: &[(&str, &str)] = &[
-            ("A1-forge-live-authority", A1_FORGE_LIVE_AUTHORITY),
+            ("A1-forge-live-authority", A1_FORGE_DURABLE_EVIDENCE),
             ("A2-extract-rooted", A2_EXTRACT_ROOTED),
             ("A3-direct-door", A3_DIRECT_DOOR),
             ("A4-seal-forge-ghosts", A4_SEAL_FORGE_GHOSTS),

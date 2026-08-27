@@ -13,19 +13,10 @@
 //! classification, refusal-code wrapping by failure origin, and the crash
 //! seam at its frozen position after each publishing effect.
 
+use crate::engine::{BlobSource as EngineBlobSource, MaterializeEffect};
 use checkpoint_cas::BlobReader;
 use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, ContentHash, JsonObject};
-use checkpoint_reconcile::{BlobSource as EngineBlobSource, CoreOptions, MaterializeEffect};
-
-/// Live-door options are FIXED to the consolidated engine defaults — knobs
-/// would be policy a caller must not control on the destructive path.
-fn engine_options() -> CoreOptions {
-    // MODE_OBSERVABLE rides inside the consolidated defaults; the constant
-    // stays referenced for the mode-verdict logic below.
-    let _ = checkpoint_reconcile::MODE_OBSERVABLE;
-    CoreOptions::default()
-}
 
 use super::{crash_point, refuse, Site};
 use crate::announce::ManifestEntry;
@@ -34,7 +25,7 @@ use crate::describe::{measure_content, RestoreIntent, RestorePhase};
 // THE ONE CONSOLIDATED CONSTANT (engine.rs:53-56): the live pass derives
 // its mode observability from the same definition prove's engine uses — no
 // second cfg spelling left anywhere on the constructive path.
-use checkpoint_reconcile::MODE_OBSERVABLE;
+use crate::engine::MODE_OBSERVABLE;
 
 /// The blob port for effects that provably never read bytes (link
 /// publishes, mode sets). A file effect can NEVER reach this port: the
@@ -78,7 +69,6 @@ pub(crate) struct WritePassOutcome {
 
 pub(crate) fn phase_write_pass(
     site: &Site<'_>,
-    admitted: &checkpoint_reconcile::AdmittedRestore<'_, crate::PlatformDir>,
     intent: &mut RestoreIntent,
     blobs: Option<&BlobReader>,
 ) -> Result<WritePassOutcome, CheckpointError> {
@@ -150,9 +140,8 @@ pub(crate) fn phase_write_pass(
         if let ManifestEntry::Link { target, .. } = entry {
             // THE ENGINE: create_symlink unlinks-for-replace AS THE THING IT
             // IS; a DIRECTORY in the way is a typed refusal, never a removal.
-            match admitted.apply(
+            match site.authority.publish_effect(
                 &&NoBlobsAtThisSite,
-                &engine_options(),
                 &MaterializeEffect::PublishLink {
                     path: rel.to_string(),
                     target: target.clone(),
@@ -161,7 +150,7 @@ pub(crate) fn phase_write_pass(
                 Ok(_) => {}
                 Err(failure) => {
                     return Err(match failure.origin {
-                        checkpoint_reconcile::EffectOrigin::LinkCreate => refusal(
+                        crate::engine::Origin::LinkCreate => refusal(
                             "restore/link-unwritable",
                             failure.error.to_string(),
                             JsonObject::new(),
@@ -204,9 +193,8 @@ pub(crate) fn phase_write_pass(
                         // THE ENGINE carries the repair too (same chmod law
                         // scratch uses); an absent target lands in the same
                         // repaired bucket as today's silent Ok(None).
-                        match admitted.apply(
+                        match site.authority.publish_effect(
                             &&NoBlobsAtThisSite,
-                            &engine_options(),
                             &MaterializeEffect::SetMode {
                                 path: rel.to_string(),
                                 mode: digest_size_mode.2.unwrap_or(0o644),
@@ -247,12 +235,15 @@ pub(crate) fn phase_write_pass(
             claimed_size: Some(digest_size_mode.1),
             claimed_mode: digest_size_mode.2,
         };
-        match admitted.apply(&&CasBlobs(blob_reader), &engine_options(), &effect) {
+        match site
+            .authority
+            .publish_effect(&&CasBlobs(blob_reader), &effect)
+        {
             Ok(_) => {}
             Err(failure) => {
                 return Err(match failure.origin {
                     // Blob-read refusals propagate verbatim (cas/* codes).
-                    checkpoint_reconcile::EffectOrigin::BlobRead => failure.error,
+                    crate::engine::Origin::BlobRead => failure.error,
                     _ => refusal(
                         "restore/write-failed",
                         failure.error.to_string(),

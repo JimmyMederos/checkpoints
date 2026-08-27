@@ -21,22 +21,16 @@ use checkpoint_capture::{payload::capture_files, CaptureRequest, CaptureSink};
 use checkpoint_format::error::refusal as fmt_refusal;
 use checkpoint_format::CheckpointError;
 use checkpoint_fs::PlatformRootedDir;
-use checkpoint_store::{fork, rescue_head_name, CheckpointArgs, ForkArgs, Publisher};
+use checkpoint_store::{
+    fork, rescue_head_name,
+    CheckpointArgs, ForkArgs, Publisher,
+};
 use std::path::{Path, PathBuf};
 
-/// What a rescue capture produced. `head` names the discoverable rescue
-/// head when the sink mints one; `ref_` is always carried into the intent.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RescueRef {
-    pub ref_: String,
-    pub head: Option<String>,
-}
-
-/// The shape `rescue.capture({ root })` must satisfy — the only door a
-/// destructive restore takes to its safety net.
-pub trait RescueSink {
-    fn capture(&self, root: &Path) -> Result<RescueRef, CheckpointError>;
-}
+// THE RESCUE CONTRACT (trait + reference) lives in checkpoint-reconcile —
+// the crate that executes against it — and is re-exported here beside the
+// store-backed implementation.
+pub use checkpoint_reconcile::{RescueRef, RescueSink};
 
 struct FilesPublishingSink<'a> {
     publisher: &'a Publisher,
@@ -66,7 +60,7 @@ pub struct StoreRescue {
     pub ignore: Option<checkpoint_capture::ignore::IgnoreSet>,
 }
 
-impl RescueSink for StoreRescue {
+impl checkpoint_reconcile::RescueSink for StoreRescue {
     fn capture(&self, root: &Path) -> Result<RescueRef, CheckpointError> {
         let publisher = Publisher::open(&self.store_root)?;
         // The rescue captures the CURRENT tree with its own rooted handle.

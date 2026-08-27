@@ -1002,7 +1002,7 @@ fn rescue_rule_real_bytes_captured_and_independently_recoverable() {
     let control = base.0.join("control");
     std::fs::create_dir_all(&control).unwrap();
 
-    let rescue = checkpoint_restore::rescue::StoreRescue {
+    let rescue = checkpoint_verbs::StoreRescue {
         store_root: store.store_root.clone(),
         basis: "conf".to_string(),
         floor_paths: vec![],
@@ -1010,7 +1010,7 @@ fn rescue_rule_real_bytes_captured_and_independently_recoverable() {
     };
     let blobs = checkpoint_cas::BlobReader::new(&checkpoint_format::layout(&store.store_root));
     let token = confirm_plan(&auth, &plan, None, THRESHOLDS, true).unwrap();
-    let outcome = execute_restore::<checkpoint_restore::rescue::StoreRescue>(
+    let outcome = execute_restore::<checkpoint_verbs::StoreRescue>(
         &auth,
         &plan,
         &args(&control),
@@ -1255,7 +1255,7 @@ fn ignore_capture_authority_is_checkpoint_captures_own_type() {
     // Type-checks ONLY because StoreRescue.ignore is
     // checkpoint_capture::ignore::IgnoreSet — the same authority capture
     // itself walks with.
-    let rescue = checkpoint_restore::rescue::StoreRescue {
+    let rescue = checkpoint_verbs::StoreRescue {
         store_root: std::env::temp_dir().join("ckpt-g4conf-ignore-proof-unused"),
         basis: "conf".to_string(),
         floor_paths: vec![],

@@ -8,7 +8,7 @@ use super::admission::{Admission, WitnessedRescue};
 use super::{now_iso, refuse, Site};
 use crate::announce::Announcement;
 use crate::describe::{RestoreIntent, RestorePhase};
-use crate::rescue::RescueSink;
+use crate::RescueSink;
 
 /// Phase 2 — RESCUE FIRST. Nothing below this line may run before it. On
 /// a resume the ORIGINAL ref AND head are carried forward.

@@ -17,13 +17,13 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::rescue_core::{witness_source, StoreRescue};
 use checkpoint_capture::ignore::IgnoreSet;
 use checkpoint_format::{error, CheckpointError, JsonObject, JsonValue};
 use checkpoint_history::lanes::{read_manifest, FILES_LANE};
 use checkpoint_history::records::RecordStoreReader;
 use checkpoint_restore::announce::{assess_delete_set, Announcement, Assessment, DeleteThresholds};
 use checkpoint_restore::execute::{confirm_plan, execute_restore, ExecuteArgs, RestorePlan};
-use checkpoint_restore::rescue::{witness_source, StoreRescue};
 use checkpoint_restore::LiveTreeAuthority;
 use checkpoint_store::Publisher;
 

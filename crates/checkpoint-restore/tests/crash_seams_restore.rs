@@ -24,8 +24,8 @@ use checkpoint_restore::describe::{inspect_intent, RestoreInspection};
 use checkpoint_restore::execute::{
     confirm_plan, execute_restore, ConsentToken, ExecuteArgs, RestorePlan,
 };
-use checkpoint_restore::rescue::{RescueRef, RescueSink};
 use checkpoint_restore::LiveTreeAuthority;
+use checkpoint_verbs::{RescueRef, RescueSink};
 
 const RESCUE_REF: &str = "restore-rescue@deadbeef";
 

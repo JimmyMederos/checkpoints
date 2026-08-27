@@ -10,8 +10,8 @@ use checkpoint_restore::describe::{
     inspect_intent, record_intent, RestoreInspection, RestoreIntent, RestorePhase,
 };
 use checkpoint_restore::execute::{confirm_plan, execute_restore, ExecuteArgs, RestorePlan};
-use checkpoint_restore::rescue::{RescueRef, RescueSink};
 use checkpoint_restore::LiveTreeAuthority;
+use checkpoint_verbs::{RescueRef, RescueSink};
 
 struct TempRoot(PathBuf);
 impl TempRoot {
@@ -330,7 +330,7 @@ fn store_rescue_mints_a_discoverable_head_and_main_never_moves() {
     .unwrap();
     std::fs::write(project.0.join("tree.txt"), b"live-tree-bytes").unwrap();
 
-    let rescue = checkpoint_restore::rescue::StoreRescue {
+    let rescue = checkpoint_verbs::StoreRescue {
         store_root: store.0.clone(),
         basis: "restore".into(),
         floor_paths: vec![],
@@ -709,8 +709,8 @@ fn source_tip_movement_stales_the_token() {
         )
         .unwrap();
     }
-    let w1 = checkpoint_restore::rescue::witness_source(&store, "h1").unwrap();
-    let w2 = checkpoint_restore::rescue::witness_source(&store, "h2").unwrap();
+    let w1 = checkpoint_verbs::witness_source(&store, "h1").unwrap();
+    let w2 = checkpoint_verbs::witness_source(&store, "h2").unwrap();
     let mut plan = RestorePlan {
         source_tip: Some(w1),
         root_override: None,
@@ -900,7 +900,7 @@ fn moved_source_head_refuses_with_old_token() {
     mint(1);
     let store_root = t.0.join("store");
     // The plan carries the WITNESSED record id of the CURRENT tip...
-    let source_tip = checkpoint_restore::rescue::witness_source(&store_root, "main").unwrap();
+    let source_tip = checkpoint_verbs::witness_source(&store_root, "main").unwrap();
     let mut plan = RestorePlan {
         source_tip: Some(source_tip),
         root_override: None,
@@ -1028,7 +1028,7 @@ fn consent_matrix_every_binding_field_stales_independently() {
         },
     )
     .unwrap();
-    let witnessed_tip = checkpoint_restore::rescue::witness_source(&store, "main").unwrap();
+    let witnessed_tip = checkpoint_verbs::witness_source(&store, "main").unwrap();
 
     let base_plan = || RestorePlan {
         source_tip: Some(witnessed_tip.clone()),

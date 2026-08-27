@@ -368,7 +368,7 @@ fn a_swapped_root_after_acquisition_refuses_before_any_effect() {
             dry_run: false,
         },
         Some(&token),
-        Some(&checkpoint_restore::rescue::StoreRescue {
+        Some(&checkpoint_verbs::StoreRescue {
             store_root: store.store_root.clone(),
             basis: "load".into(),
             floor_paths: vec![],

@@ -34,7 +34,7 @@ use crate::describe::{
     apply_emptied_report, derive_emptied_directories, describe_delete_set, describe_write_set,
     inspect_intent, record_intent,
 };
-use crate::rescue::RescueSink;
+use crate::RescueSink;
 
 /// Everything a destructive restore acts on. Assembled by composition above
 /// the planning surfaces; `prove` will feed the SAME core.
@@ -290,7 +290,38 @@ pub(crate) fn refuse(
 /// Registration law: names live in checkpoint-store's CRASH_POINTS; firing
 /// requires both env arms, then abort()s like SIGKILL.
 pub(crate) fn crash_point(name: &str) {
-    checkpoint_store::seam::crash_point(name);
+    checkpoint_format::seam::crash_point(name);
+}
+
+/// JS `new Date(epoch_ms).toISOString()` — Hinnant civil-from-days, byte
+/// identical to checkpoint_store's `iso_ms_utc` (which cannot be imported:
+/// the wall requires reconcile to sit BELOW the {store,integrity} knot).
+pub(crate) fn reconcile_now_iso(epoch_ms: i64) -> String {
+    let days = epoch_ms.div_euclid(86_400_000);
+    let ms_of_day = epoch_ms.rem_euclid(86_400_000);
+    let (year, month, day) = civil_from_days(days);
+    let second_of_day = ms_of_day / 1000;
+    let millis = ms_of_day % 1000;
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{millis:03}Z",
+        second_of_day / 3600,
+        (second_of_day % 3600) / 60,
+        second_of_day % 60
+    )
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+(y + i64::from(m <= 2), m as u32, d as u32)
 }
 
 pub(crate) fn now_iso() -> String {
@@ -298,7 +329,7 @@ pub(crate) fn now_iso() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or_default();
-    checkpoint_store::init::iso_ms_utc(ms)
+    reconcile_now_iso(ms)
 }
 
 /// THE SHARED RUN SITE: the per-run data every destructive phase reads.
@@ -316,25 +347,6 @@ pub(crate) struct Site<'a> {
     pub(crate) plan: &'a RestorePlan,
     pub(crate) control_dir: &'a std::path::Path,
     pub(crate) root_real: std::path::PathBuf,
-}
-
-impl<'a> Site<'a> {
-    /// Admit the effect session against the NOW-DURABLE intent. Called once
-    /// per destructive run, immediately before the delete pass. The
-    /// acquisition lives in reconcile and re-verifies root identity + the
-    /// durable record + planned-write scoping there.
-    pub(crate) fn admit_effects(
-        &self,
-    ) -> Result<checkpoint_reconcile::AdmittedRestore<'a, crate::PlatformDir>, CheckpointError>
-    {
-        let expected_root_id = self.authority.identity_summary();
-        checkpoint_reconcile::AdmittedRestore::acquire(
-            self.rooted,
-            &self.root_real,
-            self.control_dir,
-            &expected_root_id,
-        )
-    }
 }
 
 /// Perform the destructive restore.
@@ -424,16 +436,12 @@ pub fn execute_restore<S: RescueSink>(
     record_intent(site.control_dir, &intent)?;
     crash_point("restore:rescued-nothing-deleted");
 
-    // THE ADMITTED GATE — the ONLY route to the constructive engine from
-    // anywhere: acquired against the durable evidence that NOW exists
-    // (round-7 wall; acquisition re-verifies identity + intent + scoping).
-    let admitted = site.admit_effects()?;
-
     // ---- 4. DELETE PASS
     let deletes = delete_pass::phase_delete_pass(&site, &mut intent, &witnessed.ref_)?;
 
-    // ---- 5. WRITE PASS (effects flow through the admitted gate)
-    let writes = write_pass::phase_write_pass(&site, &admitted, &mut intent, blobs)?;
+    // ---- 5. WRITE PASS (every effect through site.authority.publish_effect
+    // — the crate-private door; round-8 co-location makes that unforgeable)
+    let writes = write_pass::phase_write_pass(&site, &mut intent, blobs)?;
 
     // ---- 6. THE HUSKS: after writes, never before.
     crash_point("restore:writes-done-husks-pending");

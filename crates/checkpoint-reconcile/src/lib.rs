@@ -43,25 +43,48 @@
 //!   `Chmodded` / `ChmodSkipped` — Gate-1 exit-audit correction 4
 //!   (rust-campaign/GATE1.md): prove must rehearse the same effects real
 //!   FILES recovery performs.
-//! - No ignore-file parsing (`parseIgnore` is capture-side, Gate 2), no
-//!   restore-intent records (Gate 4 live restore), no rescue (Gate 4).
+//! - Ignore-file PARSING stays capture-side; rescue CAPTURE's store-backed
+//!   impl (`StoreRescue`) lives in checkpoint-verbs so this crate stays
+//!   below the {store,integrity} knot.
 #![forbid(unsafe_code)]
 
+pub mod announce;
+pub mod consequence_json;
+pub mod describe;
 pub mod engine;
+pub mod execute;
 mod glob;
-pub mod live;
 pub mod manifest;
 pub mod materialize;
 pub mod plan;
 pub mod policy;
+pub mod resolve;
 mod text;
+pub mod write;
 
-pub use checkpoint_fs::SymlinkOutcome;
-pub use engine::{
-    engine_effect_applications, BlobSource, CoreOptions, EngineFailure, EngineOutcome,
-    MaterializeEffect, Origin as EffectOrigin, DEFAULT_MAX_BLOB_BYTES, MODE_OBSERVABLE,
+pub use crate::engine::{BlobSource, MODE_OBSERVABLE};
+use crate::engine::{CoreOptions, EngineFailure, EngineOutcome, MaterializeEffect};
+use checkpoint_format::CheckpointError;
+use checkpoint_fs::PlatformRootedDir;
+use std::path::{Component, Path, PathBuf};
+
+pub use announce::{
+    assess_delete_set, render_announcement, Announcement, CapturedPaths, DeleteThresholds,
+    DEFAULT_DELETE_THRESHOLDS,
 };
-pub use live::{AdmittedRestore, DurableIntentEvidence};
+pub use checkpoint_fs::SymlinkOutcome;
+pub use consequence_json::{announcement_json, assessment_json};
+#[doc(hidden)]
+/// Mechanical same-symbol evidence for the shared-core proofs.
+pub use engine::engine_effect_applications;
+pub use describe::{
+    describe_delete_set, describe_write_set, inspect_intent, record_intent, AnnouncedTotals,
+    RestoreInspection, RestoreIntent, RestorePhase,
+};
+pub use execute::{
+    confirm_plan, execute_restore, ConsentToken, ExecuteArgs, ExecuteOutcome, RestorePlan,
+    RootOverrideEvidence,
+};
 pub use manifest::{
     ManifestEntry, ObservedEntry, SpecialEntry, SpecialKind, TreeManifest, TreeObservation,
     MODE_MASK,
@@ -75,3 +98,237 @@ pub use plan::{
     RootOverride,
 };
 pub use policy::ReconcilePolicy;
+
+// THE RESCUE SINK CONTRACT (no store dependency): destructive execution is
+// generic over WHO captures the pre-restore tree. The store-backed impl
+// (`StoreRescue`) lives in checkpoint-verbs because it needs checkpoint-store,
+// which this crate must sit below (structural wall).
+/// A rescue reference: what execute hands back as the recoverable identity.
+#[derive(Debug, Clone)]
+pub struct RescueRef {
+    pub ref_: String,
+    pub head: Option<String>,
+}
+
+/// THE RESCUE RULE, as a type: there is deliberately no flag to skip it.
+pub trait RescueSink {
+    fn capture(&self, root: &Path) -> Result<RescueRef, CheckpointError>;
+}
+
+/// The write-authority token for live-tree mutation (GATE4-INTERFACES.md
+/// pin 7). STRUCTURAL WALL, rounds 5–8: this type lives in the SAME crate
+/// as the constructive effect engine AND the complete destructive facade.
+/// Its public surface grants OBSERVATION ONLY (`walk_observed`,
+/// `hash_file_observed`); every mutator and the engine door are
+/// `pub(crate)` here, unreachable from any other crate — Rust has no friend
+/// crates, so the wall is ownership, not naming. The ONLY public live
+/// mutation operation anywhere in the workspace is [`execute_restore`], the
+/// complete safe transaction: consent receipt bound to the measured
+/// consequence, mandatory rescue capture before the first unlink, durable
+/// intent at every phase boundary, per-effect plan verification, typed
+/// refusals end to end (compile-fail proof:
+/// `tests/seal_boundary_compile_fail.rs`).
+pub struct LiveTreeAuthority {
+    root_real: PathBuf,
+    /// Witnessed identity from acquisition; re-witnessed before each phase.
+    #[allow(dead_code)]
+    identity: checkpoint_fs::backend::HandleIdentity,
+    /// The OWNED witnessed handle. Every mutator runs through THIS.
+    rooted: PlatformRootedDir,
+}
+
+impl LiveTreeAuthority {
+    /// Mint the token FROM an already-witnessed rooted handle. The claimed
+    /// path must canonicalize to a directory whose witnessed identity
+    /// matches the handle's own. Unix (macOS/darwin enters this same leg):
+    /// device+inode. Windows: volume serial + file index through the win32
+    /// backend witness. Remaining targets fail closed.
+    pub fn from_rooted(rooted: PlatformRootedDir, claimed_root: &Path) -> std::io::Result<Self> {
+        let identity = rooted.identity();
+        let root_real = std::fs::canonicalize(claimed_root)?;
+        #[cfg_attr(not(unix), allow(unused_variables))] // windows re-witnesses via backend
+        let meta = std::fs::metadata(&root_real)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.dev() != identity.device || meta.ino() != identity.inode {
+                return Err(std::io::Error::other(
+                    "live-tree authority: claimed root does not match the rooted handle's witnessed identity",
+                ));
+            }
+        }
+        #[cfg(windows)]
+        {
+            use checkpoint_fs::backend::DirHandle as _;
+            let to_checkpoint = |e: std::io::Error| {
+                checkpoint_format::CheckpointError::io(
+                    e,
+                    "witness windows identity",
+                    checkpoint_format::JsonObject::new(),
+                )
+            };
+            let claimed = checkpoint_fs::backend::windows_impl::WinDir::open_root(&root_real)
+                .map_err(to_checkpoint)?;
+            let claimed_identity = claimed.identity().map_err(to_checkpoint)?;
+            if claimed_identity.device != identity.device
+                || claimed_identity.inode != identity.inode
+            {
+                return Err(std::io::Error::other(
+                    "live-tree authority: claimed root does not match the rooted handle's witnessed identity",
+                ));
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            // FAIL CLOSED on remaining targets: no witnessed comparison, no
+            // token. Nothing anywhere mints authority without proof.
+            let _ = (meta, identity);
+            return Err(std::io::Error::other(
+                "live-tree authority: root identity verification is unimplemented on this platform; refusing to mint (fail closed)",
+            ));
+        }
+        Ok(LiveTreeAuthority {
+            root_real,
+            identity,
+            rooted,
+        })
+    }
+
+    /// Re-witness the root binding before each destructive phase.
+    pub fn revalidate_binding(&self) -> Result<(), CheckpointError> {
+        self.rooted.revalidate_binding()
+    }
+
+    /// The witnessed identity as a stable string for intent records.
+    pub fn identity_summary(&self) -> String {
+        let id = self.rooted.identity();
+        format!("{}:{}", id.device, id.inode)
+    }
+
+    /// The REAL root this authority resolves to.
+    pub fn root_real(&self) -> &Path {
+        &self.root_real
+    }
+
+    /// The OWNED handle — the ONLY route to mutation. Crate-internal.
+    pub(crate) fn rooted(&self) -> &PlatformRootedDir {
+        &self.rooted
+    }
+
+    /// THE EFFECT DOOR (crate-private): one constructive effect through THE
+    /// shared engine at this authority's own witnessed site. Only this
+    /// crate's orchestration can call it.
+    pub(crate) fn publish_effect<S: ?Sized + BlobSource>(
+        &self,
+        source: &S,
+        effect: &MaterializeEffect,
+    ) -> Result<EngineOutcome, EngineFailure> {
+        crate::engine::apply_effect_internal(
+            &self.rooted,
+            "",
+            source,
+            &CoreOptions::default(),
+            effect,
+        )
+    }
+
+    /// READ-ONLY observation doors: walking and hashing only, through the
+    /// owned handle, so composition verbs plan against the SAME witnessed
+    /// directory execution pins. No write or metadata-mutation operation is
+    /// reachable outside this crate. Walk the tree through the owned handle.
+    pub fn walk_observed(
+        &self,
+        boundary: &checkpoint_capture::walk::Boundary,
+        ignore: &checkpoint_capture::ignore::IgnoreSet,
+    ) -> Result<checkpoint_capture::walk::WalkOutput, CheckpointError> {
+        checkpoint_capture::walk::walk_tree(
+            self.rooted(),
+            boundary,
+            ignore,
+            checkpoint_capture::walk::WalkBudgets::default(),
+        )
+        .map_err(|e| {
+            checkpoint_format::error::refusal(
+                "verbs/observe-failed",
+                e.to_string(),
+                checkpoint_format::JsonObject::new(),
+            )
+        })
+    }
+
+    /// Stream-hash one file through the owned handle.
+    pub fn hash_file_observed(&self, rel: &str) -> Result<Option<String>, CheckpointError> {
+        use checkpoint_fs::ByteBudget;
+        Ok(self
+            .rooted()
+            .hash_file_streaming(rel, ByteBudget::FILES_CONTENT)?
+            .map(|(_, hex)| hex))
+    }
+}
+
+/// `isInsideRoot` (`files-restore.mjs:65`) under JS `path.resolve`
+/// normalization semantics: lexical normalization first, then component-wise
+/// comparison against the root (a sibling-prefix trap refuses).
+pub fn is_inside_root(root: &Path, target: &Path) -> bool {
+    let Ok(rel) = target.strip_prefix(root) else {
+        return false;
+    };
+    let mut depth: usize = 0;
+    for component in rel.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                depth = match depth.checked_sub(1) {
+                    Some(d) => d,
+                    None => return false, // escaped above the root
+                };
+            }
+            Component::Normal(_) => depth += 1,
+            Component::Prefix(_) | Component::RootDir => return false,
+        }
+    }
+    depth > 0
+}
+
+#[cfg(test)]
+mod authority_tests {
+    use super::*;
+
+    #[test]
+    fn containment_is_strict_and_component_wise() {
+        let root = Path::new("/work/root");
+        assert!(is_inside_root(root, Path::new("/work/root/a/b.txt")));
+        assert!(!is_inside_root(root, Path::new("/work/root"))); // itself
+        assert!(!is_inside_root(root, Path::new("/work/rooted"))); // sibling prefix
+        assert!(!is_inside_root(root, Path::new("/elsewhere/x")));
+        assert!(!is_inside_root(
+            root,
+            Path::new("/work/root/a/../../escape")
+        ));
+        assert!(!is_inside_root(
+            root,
+            Path::new("/work/root/a/b/../../../c")
+        ));
+    }
+
+    #[test]
+    fn authority_resolves_symlinks_at_open() {
+        let dir = std::env::temp_dir().join(format!("ckpt-restore-auth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, dir.join("link")).unwrap();
+        let rooted = checkpoint_fs::PlatformRootedDir::open(&real).unwrap();
+        let auth = LiveTreeAuthority::from_rooted(rooted, &real).unwrap();
+        assert_eq!(auth.root_real(), std::fs::canonicalize(&real).unwrap());
+
+        let other = dir.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let rooted2 = checkpoint_fs::PlatformRootedDir::open(&real).unwrap();
+        assert!(LiveTreeAuthority::from_rooted(rooted2, &other).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+

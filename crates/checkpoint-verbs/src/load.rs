@@ -14,6 +14,7 @@
 
 use std::path::Path;
 
+use crate::rescue_core::{witness_source, StoreRescue};
 use checkpoint_capture::ignore::IgnoreSet;
 use checkpoint_format::{error, CheckpointError, JsonObject, JsonValue, RecordId};
 use checkpoint_history::heads::{CurrentHead, HeadStoreReader};
@@ -23,7 +24,6 @@ use checkpoint_restore::announce::{
     assess_delete_set, render_announcement, Announcement, Assessment, DeleteThresholds,
 };
 use checkpoint_restore::execute::{confirm_plan, execute_restore, ExecuteArgs};
-use checkpoint_restore::rescue::{witness_source, StoreRescue};
 use checkpoint_restore::LiveTreeAuthority;
 use checkpoint_store::verbs::{load_head, LoadArgs};
 use checkpoint_store::Publisher;

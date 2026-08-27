@@ -249,9 +249,9 @@ use checkpoint_restore::announce::{
 };
 use checkpoint_restore::consequence_json::{announcement_json, assessment_json};
 use checkpoint_restore::execute::{confirm_plan, execute_restore, ExecuteArgs};
-use checkpoint_restore::rescue::{witness_source, StoreRescue};
 use checkpoint_restore::LiveTreeAuthority;
 use checkpoint_verbs::plan::{build_restore_plan, captured_paths, floors_inside_root};
+use checkpoint_verbs::rescue_core::{witness_source, StoreRescue};
 
 const RESTORE_THRESHOLDS: DeleteThresholds = DEFAULT_DELETE_THRESHOLDS;
 
