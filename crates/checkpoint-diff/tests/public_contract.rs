@@ -1,0 +1,122 @@
+//! Executable snapshot for the Wave 1 public surface and refusal vocabulary.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[test]
+fn frozen_public_surface_still_compiles_at_its_published_paths() {
+    use checkpoint_diff as api;
+
+    let _ = api::classify_content;
+    let _ = api::diff_file_content;
+    let _ = api::diff_lines;
+    let _ = api::split_lines;
+    let _ = api::diff_tree;
+    let _ = api::diff_checkpoints;
+    let _ = api::diff_since_fork;
+    let _ = api::Detail::Files;
+    let _ = api::DiffOptions::default();
+
+    let _ = (
+        api::BINARY_SNIFF_BYTES,
+        api::DEFAULT_CONTEXT_LINES,
+        api::MAX_DIFF_FILE_BYTES,
+        api::MAX_DIFF_LINES,
+        api::MAX_EDIT_DISTANCE,
+        api::MAX_ROWS_PER_FILE,
+        api::DEFAULT_DIFF_BUDGET_BYTES,
+        api::DIFF_DETAIL_FILES,
+        api::DIFF_DETAIL_HUNKS,
+        api::DIFF_FORM_TREE,
+        api::DIFF_FORM_CHECKPOINT,
+        api::DIFF_FORM_FORK,
+        api::DIFF_SCHEMA_VERSION,
+        api::MAX_FILE_ROWS,
+        api::STATUS_ADDED,
+        api::STATUS_CHANGED,
+        api::STATUS_MODE_ONLY,
+        api::STATUS_REMOVED,
+        api::HUNKS_CONTENT_GONE,
+        api::HUNKS_DROPPED_BY_BUDGET,
+        api::HUNKS_NOT_REQUESTED,
+        api::HUNKS_NO_CONTENT_CHANGE,
+        api::HUNKS_UNREADABLE,
+    );
+
+    let _ = api::budget::exact_bytes(|_| checkpoint_format::value::JsonValue::Null)
+        .expect("public exact_bytes remains callable");
+    let _ = api::budget::seal_budget;
+    let _ = api::text_diff::diff_lines_bounded;
+    let _ = api::text_diff::build_hunks;
+    let _: Option<api::text_diff::Classified> = None;
+    let _: Option<api::text_diff::Run> = None;
+    let _: Option<api::text_diff::LineScript> = None;
+    let _: Option<api::text_diff::BuiltHunks> = None;
+    let _: Option<api::text_diff::FileDiff> = None;
+}
+
+#[test]
+fn private_cleanup_modules_do_not_become_public_facades() {
+    let lib = fs::read_to_string(source_root().join("lib.rs")).expect("read lib.rs");
+    for module in [
+        "compare",
+        "config",
+        "content",
+        "model",
+        "response",
+        "selection",
+    ] {
+        assert!(lib
+            .lines()
+            .any(|line| line.trim() == format!("mod {module};")));
+        assert!(!lib
+            .lines()
+            .any(|line| line.trim() == format!("pub mod {module};")));
+    }
+}
+
+#[test]
+fn diff_refusal_snapshot_is_exact() {
+    let mut files = Vec::new();
+    rust_files(&source_root(), &mut files);
+    let mut found = BTreeSet::new();
+    for file in files {
+        let source = fs::read_to_string(&file).expect("read Rust source");
+        for quoted in source.split('"').skip(1).step_by(2) {
+            if quoted.starts_with("diff/")
+                && quoted[5..]
+                    .chars()
+                    .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+            {
+                found.insert(quoted.to_string());
+            }
+        }
+    }
+    let expected = BTreeSet::from([
+        "diff/bad-budget".to_string(),
+        "diff/bad-context".to_string(),
+        "diff/bad-detail".to_string(),
+        "diff/fork-point-gone".to_string(),
+        "diff/fork-point-has-no-files".to_string(),
+        "diff/fork-point-unreadable".to_string(),
+        "diff/no-files-lane".to_string(),
+        "diff/no-fork-point".to_string(),
+    ]);
+    assert_eq!(found, expected);
+}
+
+fn source_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
+}
+
+fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).expect("read source directory") {
+        let path = entry.expect("directory entry").path();
+        if path.is_dir() {
+            rust_files(&path, out);
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            out.push(path);
+        }
+    }
+}
