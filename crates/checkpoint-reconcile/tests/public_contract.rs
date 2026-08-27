@@ -1,0 +1,128 @@
+//! Executable Wave 7 freeze for the public `describe` surface.
+
+use checkpoint_reconcile::describe::{
+    self, AnnouncedTotals, EmptiedReport, MeasurementFailure, RestoreInspection, RestoreIntent,
+    RestorePhase, WriteDescription,
+};
+use checkpoint_reconcile::announce::ManifestEntry;
+use checkpoint_reconcile::{Announcement, LiveTreeAuthority};
+use std::path::{Path, PathBuf};
+
+#[test]
+fn frozen_describe_callable_surface_compiles() {
+    let _: fn(&LiveTreeAuthority, &str, &[String], Option<&Path>, &[PathBuf]) -> Announcement =
+        checkpoint_reconcile::describe_delete_set;
+    let _: fn(
+        &LiveTreeAuthority,
+        &[ManifestEntry],
+        Option<&Path>,
+        &[PathBuf],
+        &[(String, String)],
+        &[(String, String)],
+    ) -> std::io::Result<WriteDescription> = checkpoint_reconcile::describe_write_set;
+    let _: fn(&LiveTreeAuthority, &[String], &[ManifestEntry]) -> std::io::Result<EmptiedReport> =
+        describe::derive_emptied_directories;
+    let _: fn(&EmptiedReport, &mut Announcement) = describe::apply_emptied_report;
+    let _: fn(&WriteDescription, &mut Announcement) = WriteDescription::apply_to;
+    let _: fn(&Path, &RestoreIntent) -> Result<(), checkpoint_format::CheckpointError> =
+        checkpoint_reconcile::record_intent;
+    let _: fn(&Path) -> std::io::Result<RestoreInspection> = checkpoint_reconcile::inspect_intent;
+    let _: fn(&RestoreIntent) -> Result<checkpoint_format::JsonValue, checkpoint_format::CheckpointError> =
+        RestoreIntent::to_json;
+    let _: fn(&RestoreIntent) -> Result<(), String> = RestoreIntent::validate;
+    let _: fn(&RestoreInspection) -> bool = RestoreInspection::blocks_fresh_restore;
+    let _: fn(&RestoreInspection) -> Option<RestorePhase> = RestoreInspection::phase;
+    let _: fn(RestorePhase) -> &'static str = RestorePhase::as_str;
+    let _: fn(
+        &checkpoint_fs::PlatformRootedDir,
+        &str,
+        &str,
+    ) -> Result<bool, MeasurementFailure> = describe::measure_content;
+
+    assert_eq!(describe::RESTORE_INTENT_FILE, "restore-intent.json");
+    assert_eq!(describe::RECORD_TYPE, "checkpoint-restore-intent");
+}
+
+#[test]
+fn frozen_describe_data_shapes_compile() {
+    let totals = AnnouncedTotals {
+        count: 1,
+        total_bytes: 2,
+        overwrite_count: 3,
+        overwrite_bytes: 4,
+    };
+    let intent = RestoreIntent {
+        phase: RestorePhase::Rescued,
+        root: String::new(),
+        root_id: String::new(),
+        rescue_ref: String::new(),
+        rescue_head: None,
+        announced: totals,
+        confirmed_unusual: false,
+        unusual_reasons: Vec::new(),
+        planned_deletes: Vec::new(),
+        planned_writes: Vec::new(),
+        plan_digest: None,
+        started_at: String::new(),
+        finished_at: None,
+    };
+    let _ = RestorePhase::Deleting;
+    let _ = RestorePhase::Writing;
+    let complete = RestorePhase::Complete;
+    let _ = RestoreInspection::None;
+    let _ = RestoreInspection::Incomplete(Box::new(intent.clone()));
+    let _ = RestoreInspection::Complete(Box::new(intent));
+    let _ = RestoreInspection::Unreadable {
+        reason: String::new(),
+    };
+
+    let description = WriteDescription::default();
+    let WriteDescription {
+        overwrites,
+        classified,
+        creates,
+        relinks,
+        verified_count,
+        blocked_writes,
+        write_refused,
+        protected_by_boundary,
+        inert_by_boundary,
+    } = description;
+    let _ = (
+        overwrites,
+        classified,
+        creates,
+        relinks,
+        verified_count,
+        blocked_writes,
+        write_refused,
+        protected_by_boundary,
+        inert_by_boundary,
+        complete,
+    );
+
+    fn consume_failure(value: MeasurementFailure) {
+        match value {
+            MeasurementFailure::Content(error) | MeasurementFailure::Structural(error) => {
+                let _ = error;
+            }
+            MeasurementFailure::Vanished => {}
+        }
+    }
+    let _ = consume_failure as fn(MeasurementFailure);
+}
+
+#[test]
+fn cleanup_children_cannot_be_public_modules() {
+    let source = include_str!("../src/describe.rs");
+    for owner in ["observation", "husks", "intent", "measurement"] {
+        assert!(
+            !source.lines().any(|line| {
+                let line = line.trim();
+                line == format!("pub mod {owner};")
+                    || line == format!("pub(crate) mod {owner};")
+            }),
+            "cleanup owner {owner} must remain private"
+        );
+    }
+}
