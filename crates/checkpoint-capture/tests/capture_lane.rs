@@ -9,6 +9,7 @@ use std::cell::Cell;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, UNIX_EPOCH};
 
 use checkpoint_capture::{
     capture_files, normalize_scope_selectors, CaptureRequest, MemorySink, RaceProbe,
@@ -928,4 +929,26 @@ fn root_identity_matches_the_js_recipe() {
     // Recompute the JS recipe by hand over the same lexical input.
     let lowered = base.path().to_string_lossy().to_lowercase();
     assert_eq!(identity, sha256_hex(lowered.as_bytes())[..32].to_string());
+}
+
+#[test]
+fn timestamp_public_paths_preserve_milliseconds_and_pre_epoch_clamp() {
+    let after = UNIX_EPOCH + Duration::from_millis(951_782_400_007);
+    assert_eq!(
+        checkpoint_capture::iso8601_utc(after),
+        "2000-02-29T00:00:00.007Z"
+    );
+    assert_eq!(
+        checkpoint_capture::payload::iso8601_utc(after),
+        "2000-02-29T00:00:00.007Z"
+    );
+    let before = UNIX_EPOCH - Duration::from_millis(1);
+    assert_eq!(
+        checkpoint_capture::iso8601_utc(before),
+        "1970-01-01T00:00:00.000Z"
+    );
+    assert_eq!(
+        checkpoint_capture::payload::iso8601_utc(before),
+        "1970-01-01T00:00:00.000Z"
+    );
 }

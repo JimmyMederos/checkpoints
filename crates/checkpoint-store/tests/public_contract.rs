@@ -5,6 +5,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 #[test]
+fn timestamp_compatibility_paths_are_byte_identical() {
+    for (epoch_ms, expected) in [
+        (-1, "1969-12-31T23:59:59.999Z"),
+        (951_782_400_007, "2000-02-29T00:00:00.007Z"),
+    ] {
+        assert_eq!(checkpoint_store::iso_ms_utc(epoch_ms), expected);
+        assert_eq!(checkpoint_store::init::iso_ms_utc(epoch_ms), expected);
+    }
+}
+
+#[test]
 fn frozen_root_surface_still_compiles() {
     #[allow(unused_imports)]
     use checkpoint_store::{
