@@ -111,7 +111,10 @@ pub fn ignore_matches(rel_path: &str, pattern: &str) -> bool {
     let start_offsets: Vec<usize> = if anchored {
         vec![0]
     } else {
+        // The frozen prefix is `(?:.*/)?`, and JavaScript `.` without
+        // dotAll cannot cross any of its four line terminators.
         (0..=subject.len())
+            .take_while(|&j| j == 0 || !is_line_terminator(subject[j - 1]))
             .filter(|&j| j == 0 || subject[j - 1] == '/')
             .collect()
     };
@@ -119,7 +122,10 @@ pub fn ignore_matches(rel_path: &str, pattern: &str) -> bool {
         for end in match_ends(&tokens, &subject, start) {
             // `(?:/.*)?`: every match covers the named thing and everything
             // below it, so it may stop only at the end or a segment boundary.
-            if end == subject.len() || subject[end] == '/' {
+            if end == subject.len()
+                || (subject[end] == '/'
+                    && subject[end + 1..].iter().all(|&c| !is_line_terminator(c)))
+            {
                 return true;
             }
         }
@@ -342,6 +348,13 @@ mod tests {
         assert!(!ignore_matches("a\nb", "**"));
         assert!(!ignore_matches("a\u{2028}b", "**/b"));
         assert!(ignore_matches("a/b", "***"));
+    }
+
+    #[test]
+    fn implicit_prefix_and_descendant_tail_do_not_cross_line_terminators() {
+        assert!(!ignore_matches("build/a\nb", "build"));
+        assert!(!ignore_matches("a\n/b", "b"));
+        assert!(ignore_matches("safe/build/child", "build"));
     }
 
     #[test]
