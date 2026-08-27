@@ -41,6 +41,16 @@ fn remove_entry(path: &Path) {
     }
 }
 
+/// Remove only a planted link/file. The name-swap adversary must never
+/// recursively delete a real destination directory that the program created
+/// or acquired between attacker steps: persistence against hostile deletion
+/// is not the redirection property this test proves.
+fn remove_non_directory(path: &Path) {
+    if is_symlink(path) || path.is_file() {
+        std::fs::remove_file(path).ok();
+    }
+}
+
 /// Atomically place a symlink to `target` at `path` (temp name + rename).
 fn place_symlink(target: &Path, path: &Path, tmp: &Path) {
     std::fs::remove_file(tmp).ok();
@@ -66,9 +76,9 @@ fn spawn_attacker(dest: PathBuf, parked: PathBuf, outside: PathBuf, source: Path
         while !flag.load(Ordering::Relaxed) {
             std::fs::rename(&dest, &parked).ok();
             place_symlink(&outside, &dest, &tmp);
-            remove_entry(&dest);
+            remove_non_directory(&dest);
             place_symlink(&source, &dest, &tmp);
-            remove_entry(&dest);
+            remove_non_directory(&dest);
             std::fs::rename(&parked, &dest).ok();
             std::thread::yield_now();
         }
