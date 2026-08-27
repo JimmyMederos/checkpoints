@@ -1,7 +1,9 @@
 #![cfg(all(test, windows))]
 
 use std::ffi::OsStr;
+use std::io;
 
+use super::DirHandle;
 use super::{WinDir, ENTRIES_LIMITED_READ};
 
 /// The seam-3 leg proof: `entries_limited` is incremental on this

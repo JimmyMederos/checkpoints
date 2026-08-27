@@ -4,8 +4,10 @@ use checkpoint_format::{JsonValue, RecordId};
 use checkpoint_history::error::Error;
 use checkpoint_history::lanes::{read_manifest, FILES_LANE};
 use checkpoint_history::store::StoreReader;
+#[cfg(unix)]
+use checkpoint_integrity::prove::PROVED;
 use checkpoint_integrity::prove::{
-    prove_checkpoint, prove_checkpoint_for_testing, NOT_PROVED, PROVED, PROVE_CANNOT_TELL,
+    prove_checkpoint, prove_checkpoint_for_testing, NOT_PROVED, PROVE_CANNOT_TELL,
 };
 
 use super::support::{copy_dir, corpus_dir, field, plant_symlink, tempdir};
