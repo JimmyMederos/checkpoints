@@ -2,32 +2,9 @@
 
 use checkpoint_format::JsonValue;
 
-pub(super) fn field<'a>(value: &'a JsonValue, key: &str) -> Option<&'a JsonValue> {
-    value.as_object().and_then(|object| object.get(key))
-}
-
-/// JS truthiness (`Boolean(x)`).
-pub(super) fn truthy(value: &JsonValue) -> bool {
-    match value {
-        JsonValue::Null => false,
-        JsonValue::Bool(b) => *b,
-        JsonValue::Int(n) => *n != 0,
-        JsonValue::Str(s) => !s.is_empty(),
-        JsonValue::Array(_) | JsonValue::Object(_) => true,
-    }
-}
-
-/// JS `===` for the values this gate compares (primitives compare by value;
-/// arrays/objects are reference-distinct across parses, hence never equal).
-pub(super) fn strict_eq(a: &JsonValue, b: &JsonValue) -> bool {
-    match (a, b) {
-        (JsonValue::Null, JsonValue::Null) => true,
-        (JsonValue::Bool(x), JsonValue::Bool(y)) => x == y,
-        (JsonValue::Int(x), JsonValue::Int(y)) => x == y,
-        (JsonValue::Str(x), JsonValue::Str(y)) => x == y,
-        _ => false,
-    }
-}
+pub(super) use checkpoint_format::js::{
+    js_field as field, js_strict_eq as strict_eq, js_truthy as truthy,
+};
 
 /// UTF-16 code-unit order (the JS default string comparator).
 pub(super) fn utf16_cmp(a: &str, b: &str) -> std::cmp::Ordering {

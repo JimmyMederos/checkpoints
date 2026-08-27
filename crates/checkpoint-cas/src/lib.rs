@@ -314,7 +314,10 @@ fn too_large(hash: &ContentHash, size: u64) -> CheckpointError {
 fn coerced_bad_hash(value: Option<&JsonValue>) -> CheckpointError {
     refusal(
         "cas/bad-hash",
-        format!("not a sha256 hex address: {}", js_string_coercion(value)),
+        format!(
+            "not a sha256 hex address: {}",
+            checkpoint_format::js_string_or_undefined(value)
+        ),
         JsonObject::from([(
             "hash",
             // `undefined` (absent key) is unrepresentable in JsonValue;
@@ -322,29 +325,6 @@ fn coerced_bad_hash(value: Option<&JsonValue>) -> CheckpointError {
             value.cloned().unwrap_or(JsonValue::Null),
         )]),
     )
-}
-
-/// JS `String(x)` for the values a descriptor can carry, so the
-/// `cas/bad-hash` message matches the JS byte-for-byte.
-fn js_string_coercion(value: Option<&JsonValue>) -> String {
-    match value {
-        None => "undefined".to_string(),
-        Some(JsonValue::Null) => "null".to_string(),
-        Some(JsonValue::Bool(b)) => b.to_string(),
-        Some(JsonValue::Int(n)) => n.to_string(),
-        Some(JsonValue::Str(s)) => s.clone(),
-        // JS Array.prototype.toString: elements String()-coerced, joined
-        // with ","; null (and undefined) elements stringify as "".
-        Some(JsonValue::Array(items)) => items
-            .iter()
-            .map(|item| match item {
-                JsonValue::Null => String::new(),
-                other => js_string_coercion(Some(other)),
-            })
-            .collect::<Vec<_>>()
-            .join(","),
-        Some(JsonValue::Object(_)) => "[object Object]".to_string(),
-    }
 }
 
 /// Sizes above i64::MAX cannot be a JsonValue::Int; clamp for the detail.

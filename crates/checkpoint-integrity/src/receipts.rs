@@ -330,16 +330,6 @@ pub fn explain_missing_object(
     decision.unwrap_or_else(|| GoneExplanation::simple(GONE_UNEXPLAINED))
 }
 
-fn truthy(value: &JsonValue) -> bool {
-    match value {
-        JsonValue::Null => false,
-        JsonValue::Bool(b) => *b,
-        JsonValue::Int(n) => *n != 0,
-        JsonValue::Str(s) => !s.is_empty(),
-        JsonValue::Array(_) | JsonValue::Object(_) => true,
-    }
-}
-
 /// `String(at).slice(0, 10)` — `at` is an ISO timestamp string in every
 /// store the sweep wrote; take the first ten chars without splitting a
 /// codepoint (a hostile non-ASCII `at` degrades the date hint, never the
@@ -353,12 +343,12 @@ fn date_hint(at: &JsonValue) -> String {
 pub fn why_it_is_gone(gone: &GoneExplanation) -> String {
     match gone.state {
         GONE_RETIRED => {
-            let on = if truthy(&gone.at) {
+            let on = if checkpoint_format::js_truthy(&gone.at) {
                 format!(" on {}", date_hint(&gone.at))
             } else {
                 String::new()
             };
-            let reason = if truthy(&gone.reason) {
+            let reason = if checkpoint_format::js_truthy(&gone.reason) {
                 format!(" ({})", crate::jsval::js_string(&gone.reason))
             } else {
                 String::new()

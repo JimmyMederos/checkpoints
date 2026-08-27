@@ -9,61 +9,18 @@
 //! directly (its `n == k` plain-integer case is fixed; lane D owns it).
 
 use checkpoint_format::error::refusal;
-use checkpoint_format::parse::js_number_to_string;
 use checkpoint_format::{JsonObject, JsonValue};
+
+pub(crate) use checkpoint_format::js::{js_field, js_strict_eq, js_string, js_truthy};
+use checkpoint_format::parse::js_number_to_string;
 
 use crate::error::Error;
 use crate::text::utf16_cmp;
-
-/// JS `String(v)` / template-literal `${v}` for the persisted value model.
-pub(crate) fn js_string(value: &JsonValue) -> String {
-    match value {
-        JsonValue::Null => "null".to_string(),
-        JsonValue::Bool(b) => b.to_string(),
-        JsonValue::Int(n) => js_number_to_string(*n as f64),
-        JsonValue::Str(s) => s.clone(),
-        // String([a, b]) === "a,b"; null/undefined elements render "".
-        JsonValue::Array(entries) => entries
-            .iter()
-            .map(|entry| match entry {
-                JsonValue::Null => String::new(),
-                other => js_string(other),
-            })
-            .collect::<Vec<_>>()
-            .join(","),
-        JsonValue::Object(_) => "[object Object]".to_string(),
-    }
-}
 
 /// Sort exactly like JS default `.sort()`: every element is first converted
 /// with `String(v)`, then compared by UTF-16 code unit.
 pub(crate) fn js_default_sort(values: &mut [JsonValue]) {
     values.sort_by(|a, b| utf16_cmp(&js_string(a), &js_string(b)));
-}
-
-/// JS truthiness (`Boolean(v)`).
-pub(crate) fn js_truthy(value: &JsonValue) -> bool {
-    match value {
-        JsonValue::Null => false,
-        JsonValue::Bool(b) => *b,
-        JsonValue::Int(n) => *n != 0,
-        JsonValue::Str(s) => !s.is_empty(),
-        JsonValue::Array(_) | JsonValue::Object(_) => true,
-    }
-}
-
-/// JS strict equality `===` for the persisted value model. Arrays/objects
-/// compare by identity in JS; two separately-parsed equal documents are NOT
-/// `===`, and none of the ported algorithms compare containers, so containers
-/// are always unequal here.
-pub(crate) fn js_strict_eq(a: &JsonValue, b: &JsonValue) -> bool {
-    match (a, b) {
-        (JsonValue::Null, JsonValue::Null) => true,
-        (JsonValue::Bool(x), JsonValue::Bool(y)) => x == y,
-        (JsonValue::Int(x), JsonValue::Int(y)) => x == y,
-        (JsonValue::Str(x), JsonValue::Str(y)) => x == y,
-        _ => false,
-    }
 }
 
 /// JS `Object.keys(v)`: own enumerable keys of an object; a STRING's indices
@@ -77,12 +34,6 @@ pub(crate) fn js_object_keys(value: &JsonValue) -> Vec<String> {
             .collect(),
         _ => Vec::new(),
     }
-}
-
-/// `value?.field` with JS semantics: field access on a non-object primitive
-/// yields `undefined` (here `None`), never throws.
-pub(crate) fn js_field<'v>(value: &'v JsonValue, key: &str) -> Option<&'v JsonValue> {
-    value.as_object().and_then(|object| object.get(key))
 }
 
 /// The key under which a JS `Map`/`Set` would store this value

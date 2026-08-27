@@ -10,12 +10,10 @@
 
 use checkpoint_format::JsonValue;
 
+pub use checkpoint_format::js::js_field as field;
+
 /// `obj[key]` for the plain-object case: `None` when absent or not an
 /// object (the JS `undefined`).
-pub fn field<'a>(value: &'a JsonValue, key: &str) -> Option<&'a JsonValue> {
-    value.as_object().and_then(|object| object.get(key))
-}
-
 /// JS `String(x)` for the values that can reach this crate's coercions:
 /// envelope labels (`${captureId}|${scope}|${name}`) and `String(at)` in
 /// receipt sentences. `undefined` (absent) is spelled by

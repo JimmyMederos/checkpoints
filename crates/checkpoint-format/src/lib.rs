@@ -81,6 +81,7 @@ pub mod config;
 pub mod error;
 pub mod heads;
 pub mod ids;
+pub mod js;
 pub mod layout;
 pub mod os_code;
 pub mod parse;
@@ -97,6 +98,9 @@ pub use heads::{
     assert_head_name, assert_tip_unmoved, decode_head, encode_uri_component, head_filename, Head,
 };
 pub use ids::{ContentHash, RecordId};
+pub use js::{
+    js_field, js_strict_eq, js_string, js_string_or_undefined, js_truthy, js_truthy_or_undefined,
+};
 pub use layout::{layout, StorePaths};
 pub use os_code::os_code;
 pub use parse::{parse_json, parse_json_bytes};

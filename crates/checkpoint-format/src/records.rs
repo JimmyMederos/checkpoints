@@ -32,23 +32,10 @@ pub fn schema_major(version: Option<&JsonValue>) -> Option<i64> {
 
 /// JS `String(x)` for JSON values, as far as `schemaMajor` can observe it.
 fn js_string_for_schema(value: &JsonValue) -> String {
+    // `version ?? ""`: a top-level null becomes "" before String().
     match value {
-        // `version ?? ""`: null/undefined both become "".
         JsonValue::Null => String::new(),
-        JsonValue::Bool(true) => "true".to_string(),
-        JsonValue::Bool(false) => "false".to_string(),
-        JsonValue::Int(n) => n.to_string(),
-        JsonValue::Str(s) => s.clone(),
-        // String([1]) === "1"; String([null]) === ""; join with ",".
-        JsonValue::Array(entries) => entries
-            .iter()
-            .map(|entry| match entry {
-                JsonValue::Null => String::new(),
-                other => js_string_for_schema(other),
-            })
-            .collect::<Vec<_>>()
-            .join(","),
-        JsonValue::Object(_) => "[object Object]".to_string(),
+        other => crate::js::js_string(other),
     }
 }
 
@@ -167,10 +154,9 @@ pub fn verify_record(record: &JsonObject) -> Result<(), CheckpointError> {
 /// "null", strings raw.
 fn js_value_display(value: &JsonValue) -> String {
     match value {
-        JsonValue::Null => "null".to_string(),
-        JsonValue::Bool(b) => b.to_string(),
-        JsonValue::Int(n) => n.to_string(),
-        JsonValue::Str(s) => s.clone(),
+        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Int(_) | JsonValue::Str(_) => {
+            crate::js::js_string(value)
+        }
         other => crate::canonical::canonicalize(other).unwrap_or_else(|_| "?".to_string()),
     }
 }

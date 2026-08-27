@@ -61,13 +61,7 @@ pub struct Step {
 /// JS `Boolean(x)`: Null/false/0/"" falsy, everything else truthy
 /// (including arrays and objects). Missing keys are `undefined` → false.
 pub(super) fn js_truthy(value: Option<&JsonValue>) -> bool {
-    match value {
-        None | Some(JsonValue::Null) => false,
-        Some(JsonValue::Bool(b)) => *b,
-        Some(JsonValue::Int(n)) => *n != 0,
-        Some(JsonValue::Str(s)) => !s.is_empty(),
-        Some(JsonValue::Array(_) | JsonValue::Object(_)) => true,
-    }
+    checkpoint_format::js_truthy_or_undefined(value)
 }
 
 /// WHAT RESTORING THIS SNAPSHOT WOULD DO, DECIDED ONCE (:898–915). Iterates
