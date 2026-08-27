@@ -49,6 +49,11 @@ fn cleanup_modules_remain_private() {
     for module in ["authority", "config", "errors"] {
         assert_private_module(&init, module);
     }
+
+    let save = fs::read_to_string(source.join("save.rs")).expect("read save.rs");
+    for module in ["checkpoint", "journey", "prefix"] {
+        assert_private_module(&save, module);
+    }
 }
 
 #[test]

@@ -1,5 +1,7 @@
 use super::*;
 use crate::init::{init_store, InitializedStore};
+use checkpoint_format::{JsonObject, JsonValue};
+use checkpoint_history::lanes::LaneRegistryReader;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
