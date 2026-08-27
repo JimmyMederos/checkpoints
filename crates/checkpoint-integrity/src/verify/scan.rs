@@ -1,0 +1,639 @@
+use super::*;
+use super::evidence::*;
+pub(super) fn verify_store(
+    store: &StoreReader,
+    key_provider: Option<&dyn KeyProvider>,
+    read_data: bool,
+    now: impl Fn() -> f64,
+) -> Result<JsonValue, Error> {
+    let started = now();
+    let fs = StoreFs::open(&store.paths.root);
+    let mut recorder = Recorder::new();
+    let mut referenced = Referenced::default();
+    let mut bytes_read: u64 = 0;
+
+    // ===== Q1. EVERY RECORD, AND WHAT IT CLAIMS TO REFERENCE. =====
+    let mut ids: Vec<String> = Vec::new();
+    match store.records.list_ids() {
+        Ok(listed) => ids = listed,
+        Err(error) => recorder.record(
+            classify_error(&error),
+            JsonObject::from([
+                ("q", JsonValue::from("records-enumerable")),
+                ("kind", JsonValue::from("store")),
+                (
+                    "id",
+                    JsonValue::from(store.paths.records_dir.display().to_string()),
+                ),
+                ("detail", JsonValue::from(reason(&error))),
+            ]),
+            true,
+        ),
+    }
+
+    for id in &ids {
+        let record_id = match RecordId::new(id.as_str()) {
+            Ok(record_id) => record_id,
+            Err(error) => {
+                // The JS `read(id)` hits the same id gate (`record/bad-id`).
+                recorder.record(
+                    classify_checkpoint_error(&error),
+                    JsonObject::from([
+                        ("q", JsonValue::from("record-verifies")),
+                        ("kind", JsonValue::from(OBJECT_RECORD)),
+                        ("id", JsonValue::from(id.as_str())),
+                        ("detail", JsonValue::from(reason_checkpoint(&error))),
+                    ]),
+                    true,
+                );
+                continue;
+            }
+        };
+        let entry = match store.records.read(&record_id) {
+            Ok(entry) => entry,
+            Err(error) => {
+                recorder.record(
+                    classify_error(&error),
+                    JsonObject::from([
+                        ("q", JsonValue::from("record-verifies")),
+                        ("kind", JsonValue::from(OBJECT_RECORD)),
+                        ("id", JsonValue::from(id.as_str())),
+                        ("detail", JsonValue::from(reason(&error))),
+                    ]),
+                    true,
+                );
+                continue;
+            }
+        };
+        recorder.record(
+            VERIFY_INTACT,
+            JsonObject::from([
+                ("q", JsonValue::from("record-verifies")),
+                ("kind", JsonValue::from(OBJECT_RECORD)),
+                ("id", JsonValue::from(id.as_str())),
+            ]),
+            true,
+        );
+
+        // ===== Q1b. DOES THE ANCESTRY STILL EXIST? =====
+        let parents: Vec<JsonValue> = entry
+            .parents()
+            .map(|parents| parents.to_vec())
+            .unwrap_or_default();
+        for parent in &parents {
+            let parent_id = parent.as_str().unwrap_or("");
+            if parent_id.is_empty() {
+                recorder.record(
+                    VERIFY_DAMAGED,
+                    JsonObject::from([
+                        ("q", JsonValue::from("ancestry-well-formed")),
+                        ("kind", JsonValue::from(OBJECT_RECORD)),
+                        ("id", JsonValue::from(id.as_str())),
+                        (
+                            "detail",
+                            JsonValue::from(format!(
+                                "this record names a parent that is not a checkpoint id: {}",
+                                checkpoint_format::stringify_json(parent)
+                                    .unwrap_or_else(|_| "?".to_string())
+                            )),
+                        ),
+                    ]),
+                    true,
+                );
+                continue;
+            }
+            let parent_rid = match RecordId::new(parent_id) {
+                Ok(parent_rid) => parent_rid,
+                Err(error) => {
+                    // `has(parent)` hits the id gate in the JS too.
+                    recorder.record(
+                        classify_checkpoint_error(&error),
+                        JsonObject::from([
+                            ("q", JsonValue::from("ancestry-complete")),
+                            ("kind", JsonValue::from(OBJECT_RECORD)),
+                            ("id", JsonValue::from(parent_id)),
+                            ("child", JsonValue::from(id.as_str())),
+                            ("detail", JsonValue::from(reason_checkpoint(&error))),
+                        ]),
+                        true,
+                    );
+                    continue;
+                }
+            };
+            match store.records.has(&parent_rid) {
+                // Present is NOT counted here: that record gets its own
+                // verdict from the walk above.
+                Ok(true) => continue,
+                Err(error) => {
+                    recorder.record(
+                        classify_error(&error),
+                        JsonObject::from([
+                            ("q", JsonValue::from("ancestry-complete")),
+                            ("kind", JsonValue::from(OBJECT_RECORD)),
+                            ("id", JsonValue::from(parent_id)),
+                            ("child", JsonValue::from(id.as_str())),
+                            ("detail", JsonValue::from(reason(&error))),
+                        ]),
+                        true,
+                    );
+                    continue;
+                }
+                Ok(false) => {}
+            }
+            let missing = account_for_missing(&fs, store, OBJECT_RECORD, parent_id);
+            recorder.record(
+                missing.state,
+                JsonObject::from([
+                    ("q", JsonValue::from("ancestry-complete")),
+                    ("kind", JsonValue::from(OBJECT_RECORD)),
+                    ("id", JsonValue::from(parent_id)),
+                    ("child", JsonValue::from(id.as_str())),
+                    ("gone", missing.gone),
+                    ("detail", JsonValue::from(missing.detail)),
+                ]),
+                true,
+            );
+        }
+
+        // ===== Q1c. LANES: MANIFESTS, CONTENT REFERENCES, SEALED VALUES. =====
+        let lanes: Vec<(String, JsonValue)> = entry
+            .lanes()
+            .map(|lanes| {
+                lanes
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), value.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (lane, lane_entry) in &lanes {
+            let manifest_hash = field(lane_entry, "manifest_hash").and_then(JsonValue::as_str);
+            let Some(manifest_hash) = manifest_hash.filter(|hash| !hash.is_empty()) else {
+                recorder.record(
+                    VERIFY_DAMAGED,
+                    JsonObject::from([
+                        ("q", JsonValue::from("lane-entry-well-formed")),
+                        ("kind", JsonValue::from(OBJECT_RECORD)),
+                        ("id", JsonValue::from(id.as_str())),
+                        ("lane", JsonValue::from(lane.as_str())),
+                        (
+                            "detail",
+                            JsonValue::from("the lane entry carries no manifest_hash"),
+                        ),
+                    ]),
+                    true,
+                );
+                continue;
+            };
+            referenced.note(
+                manifest_hash,
+                JsonObject::from([
+                    ("record", JsonValue::from(id.as_str())),
+                    ("lane", JsonValue::from(lane.as_str())),
+                    ("role", JsonValue::from("manifest")),
+                ]),
+            );
+
+            // AN UNKNOWN LANE IS AN UNKNOWN OBJECT GRAPH.
+            if !store.registry.has(lane) {
+                recorder.record(
+                    VERIFY_CANNOT_TELL,
+                    JsonObject::from([
+                        ("q", JsonValue::from("lane-known")),
+                        ("kind", JsonValue::from(OBJECT_RECORD)),
+                        ("id", JsonValue::from(id.as_str())),
+                        ("lane", JsonValue::from(lane.as_str())),
+                        (
+                            "detail",
+                            JsonValue::from(format!(
+                                "this build has no codec for the {lane} lane, so its content objects cannot be enumerated"
+                            )),
+                        ),
+                    ]),
+                    true,
+                );
+                continue;
+            }
+
+            let payload = match read_manifest(&store.blobs, &store.registry, &entry, lane) {
+                Ok(payload) => payload,
+                Err(error) => {
+                    recorder.record(
+                        classify_error(&error),
+                        JsonObject::from([
+                            ("q", JsonValue::from("lane-manifest-decodes")),
+                            ("kind", JsonValue::from(OBJECT_RECORD)),
+                            ("id", JsonValue::from(id.as_str())),
+                            ("lane", JsonValue::from(lane.as_str())),
+                            ("detail", JsonValue::from(reason(&error))),
+                        ]),
+                        true,
+                    );
+                    continue;
+                }
+            };
+
+            let refs = lane_blob_refs(lane, &payload)?;
+            let Some(refs) = refs else {
+                recorder.record(
+                    VERIFY_CANNOT_TELL,
+                    JsonObject::from([
+                        ("q", JsonValue::from("lane-enumerates-its-blobs")),
+                        ("kind", JsonValue::from(OBJECT_RECORD)),
+                        ("id", JsonValue::from(id.as_str())),
+                        ("lane", JsonValue::from(lane.as_str())),
+                        (
+                            "detail",
+                            JsonValue::from(
+                                "the lane could not enumerate its content objects from this payload",
+                            ),
+                        ),
+                    ]),
+                    true,
+                );
+                continue;
+            };
+            let named = paths_by_hash(&payload);
+            for hash in &refs {
+                referenced.note(
+                    hash,
+                    JsonObject::from([
+                        ("record", JsonValue::from(id.as_str())),
+                        ("lane", JsonValue::from(lane.as_str())),
+                        ("role", JsonValue::from("content")),
+                        (
+                            "path",
+                            named
+                                .get(hash)
+                                .map(|path| JsonValue::from(path.as_str()))
+                                .unwrap_or(JsonValue::Null),
+                        ),
+                    ]),
+                );
+            }
+
+            if lane == "env" {
+                verify_sealed(id, lane, &payload, key_provider, &mut recorder);
+            }
+        }
+    }
+
+    // ===== Q2. EVERY HEAD FILE, ONE AT A TIME. =====
+    let mut head_files: Vec<String> = Vec::new();
+    match fs.read_dir("heads") {
+        Ok(Some(entries)) => {
+            head_files = entries
+                .iter()
+                .map(|entry| entry.name.to_string_lossy().into_owned())
+                .filter(|name| name.ends_with(".json"))
+                .collect();
+        }
+        // ENOENT is a store with no heads yet — a real answer.
+        Ok(None) => {}
+        Err(error) => recorder.record(
+            classify_checkpoint_error(&error),
+            JsonObject::from([
+                ("q", JsonValue::from("heads-enumerable")),
+                ("kind", JsonValue::from("store")),
+                (
+                    "id",
+                    JsonValue::from(store.paths.heads_dir.display().to_string()),
+                ),
+                ("detail", JsonValue::from(reason_checkpoint(&error))),
+            ]),
+            true,
+        ),
+    }
+
+    for file in &head_files {
+        let name = file.strip_suffix(".json").unwrap_or(file);
+        let rel = format!("heads/{file}");
+        let head = match fs.read_file(&rel, HEAD_BUDGET) {
+            Ok(Some(bytes)) => match checkpoint_format::parse_json_bytes(&bytes) {
+                Ok(head) => head,
+                Err(error) => {
+                    recorder.record(
+                        classify_checkpoint_error(&error),
+                        JsonObject::from([
+                            ("q", JsonValue::from("head-file-readable")),
+                            ("kind", JsonValue::from("head")),
+                            ("id", JsonValue::from(name)),
+                            ("detail", JsonValue::from(reason_checkpoint(&error))),
+                        ]),
+                        true,
+                    );
+                    continue;
+                }
+            },
+            Ok(None) => {
+                // Vanished between readdir and read (R3): ENOENT is not in
+                // the cannot-tell set, so this is damaged, as in the JS.
+                recorder.record(
+                    VERIFY_DAMAGED,
+                    JsonObject::from([
+                        ("q", JsonValue::from("head-file-readable")),
+                        ("kind", JsonValue::from("head")),
+                        ("id", JsonValue::from(name)),
+                        (
+                            "detail",
+                            JsonValue::from(
+                                "ENOENT: no such file or directory (the head file vanished during the walk)",
+                            ),
+                        ),
+                    ]),
+                    true,
+                );
+                continue;
+            }
+            Err(error) => {
+                recorder.record(
+                    classify_checkpoint_error(&error),
+                    JsonObject::from([
+                        ("q", JsonValue::from("head-file-readable")),
+                        ("kind", JsonValue::from("head")),
+                        ("id", JsonValue::from(name)),
+                        ("detail", JsonValue::from(reason_checkpoint(&error))),
+                    ]),
+                    true,
+                );
+                continue;
+            }
+        };
+        let at = field(&head, "checkpoint_id").and_then(JsonValue::as_str);
+        let Some(at) = at.filter(|at| !at.is_empty()) else {
+            recorder.record(
+                VERIFY_DAMAGED,
+                JsonObject::from([
+                    ("q", JsonValue::from("head-names-a-checkpoint")),
+                    ("kind", JsonValue::from("head")),
+                    ("id", JsonValue::from(name)),
+                    (
+                        "detail",
+                        JsonValue::from("this head file names no checkpoint"),
+                    ),
+                ]),
+                true,
+            );
+            continue;
+        };
+        let resolved = match RecordId::new(at) {
+            Ok(rid) => store.records.read(&rid).map(|_| ()),
+            Err(error) => Err(Error::Checkpoint(error)),
+        };
+        match resolved {
+            Ok(()) => recorder.record(
+                VERIFY_INTACT,
+                JsonObject::from([
+                    ("q", JsonValue::from("head-resolves")),
+                    ("kind", JsonValue::from("head")),
+                    ("id", JsonValue::from(name)),
+                ]),
+                true,
+            ),
+            Err(error) => {
+                if error.code_string() == "record/missing" {
+                    let missing = account_for_missing(&fs, store, OBJECT_RECORD, at);
+                    recorder.record(
+                        missing.state,
+                        JsonObject::from([
+                            ("q", JsonValue::from("head-resolves")),
+                            ("kind", JsonValue::from("head")),
+                            ("id", JsonValue::from(name)),
+                            ("at", JsonValue::from(at)),
+                            ("gone", missing.gone),
+                            ("detail", JsonValue::from(missing.detail)),
+                        ]),
+                        true,
+                    );
+                    continue;
+                }
+                recorder.record(
+                    classify_error(&error),
+                    JsonObject::from([
+                        ("q", JsonValue::from("head-resolves")),
+                        ("kind", JsonValue::from("head")),
+                        ("id", JsonValue::from(name)),
+                        ("at", JsonValue::from(at)),
+                        ("detail", JsonValue::from(reason(&error))),
+                    ]),
+                    true,
+                );
+            }
+        }
+    }
+
+    // ===== Q3. THE JOURNAL. =====
+    let mut journal_entries: JsonValue = JsonValue::Null;
+    let mut journal_state = VERIFY_INTACT;
+    match store.journal.entries() {
+        Ok(entries) => {
+            journal_entries = JsonValue::Int(entries.len() as i64);
+            recorder.record(
+                VERIFY_INTACT,
+                JsonObject::from([
+                    ("q", JsonValue::from("journal-readable")),
+                    ("kind", JsonValue::from("journal")),
+                    ("id", JsonValue::from("journal")),
+                ]),
+                true,
+            );
+        }
+        Err(error) => {
+            journal_state = classify_error(&error);
+            recorder.record(
+                journal_state,
+                JsonObject::from([
+                    ("q", JsonValue::from("journal-readable")),
+                    ("kind", JsonValue::from("journal")),
+                    ("id", JsonValue::from("journal")),
+                    ("detail", JsonValue::from(reason(&error))),
+                ]),
+                true,
+            );
+        }
+    }
+
+    // ===== Q4. EVERY REFERENCED OBJECT, RE-HASHED. =====
+    let object_order = referenced.order.clone();
+    for hash in &object_order {
+        let refs = referenced.map.get(hash).expect("order and map agree");
+        let mut where_row = refs[0].clone();
+        where_row.set("references", JsonValue::Int(refs.len() as i64));
+        // `blobs.pathFor(hash)`: objects/<hh>/<hash>. A hostile hash that is
+        // not a store-shaped name fails RootedDir path validation
+        // (`fs/path-invalid`) instead of escaping the tree (hardening; the
+        // JS path.join would follow it) — classify: damaged.
+        let rel = match ContentHash::new(hash.as_str()) {
+            Ok(valid) => format!("objects/{}/{}", &valid.as_str()[..2], valid.as_str()),
+            Err(_) => match hash.len() >= 2 {
+                true => format!("objects/{}/{}", &hash[..2], hash),
+                false => format!("objects/{hash}/{hash}"),
+            },
+        };
+        let base = |q: &str| -> JsonObject {
+            let mut row = JsonObject::from([
+                ("q", JsonValue::from(q)),
+                ("kind", JsonValue::from(OBJECT_BLOB)),
+                ("id", JsonValue::from(hash.as_str())),
+            ]);
+            for (key, value) in where_row.iter() {
+                row.set(key, value.clone());
+            }
+            row
+        };
+        if !read_data {
+            // --quick: PRESENCE ONLY, and presence is not integrity.
+            match fs.metadata(&rel) {
+                Ok(Some(_)) => recorder.record(
+                    VERIFY_CANNOT_TELL,
+                    {
+                        let mut row = base("object-verifies");
+                        row.set(
+                            "detail",
+                            JsonValue::from("present, contents NOT read (--quick)"),
+                        );
+                        row
+                    },
+                    false,
+                ),
+                Ok(None) => {
+                    let missing = account_for_missing(&fs, store, OBJECT_BLOB, hash);
+                    let mut row = base("object-present");
+                    row.set("gone", missing.gone);
+                    row.set("detail", JsonValue::from(missing.detail));
+                    recorder.record(missing.state, row, true);
+                }
+                Err(error) => {
+                    let mut row = base("object-present");
+                    row.set("detail", JsonValue::from(reason_checkpoint(&error)));
+                    recorder.record(classify_checkpoint_error(&error), row, true);
+                }
+            }
+            continue;
+        }
+
+        match fs.hash_file(&rel, OBJECT_BUDGET) {
+            Ok(Some((bytes, actual))) => {
+                bytes_read += bytes;
+                if actual != *hash {
+                    let mut row = base("object-verifies");
+                    row.set("actual", JsonValue::from(actual.as_str()));
+                    row.set("bytes", JsonValue::Int(bytes as i64));
+                    row.set(
+                        "detail",
+                        JsonValue::from(format!("the bytes at this address hash to {actual}")),
+                    );
+                    recorder.record(VERIFY_DAMAGED, row, true);
+                    continue;
+                }
+                let mut row = JsonObject::from([
+                    ("q", JsonValue::from("object-verifies")),
+                    ("kind", JsonValue::from(OBJECT_BLOB)),
+                    ("id", JsonValue::from(hash.as_str())),
+                ]);
+                row.set("bytes", JsonValue::Int(bytes as i64));
+                recorder.record(VERIFY_INTACT, row, true);
+            }
+            Ok(None) => {
+                let missing = account_for_missing(&fs, store, OBJECT_BLOB, hash);
+                let mut row = base("object-present");
+                row.set("gone", missing.gone);
+                row.set("detail", JsonValue::from(missing.detail));
+                recorder.record(missing.state, row, true);
+            }
+            Err(error)
+                if error.code == "fs/type-mismatch"
+                    && error.detail.get("actual") == Some(&JsonValue::from("directory")) =>
+            {
+                // JS: open() of a directory succeeds, the READ fails EISDIR —
+                // cannot-tell. RootedDir refuses earlier and typed; the
+                // verdict is mapped back onto the errno fact (crate docs).
+                let mut row = base("object-verifies");
+                row.set(
+                    "detail",
+                    JsonValue::from("EISDIR: illegal operation on a directory, read"),
+                );
+                recorder.record(VERIFY_CANNOT_TELL, row, true);
+            }
+            Err(error) => {
+                let mut row = base("object-verifies");
+                row.set("detail", JsonValue::from(reason_checkpoint(&error)));
+                recorder.record(classify_checkpoint_error(&error), row, true);
+            }
+        }
+    }
+
+    // ===== Q5. ORPHANS — COUNTED, NEVER JUDGED. =====
+    let (orphan_objects, orphan_bytes, orphan_unreadable) = count_orphans(&fs, store, &referenced);
+    if let Some(unreadable) = &orphan_unreadable {
+        recorder.record(
+            VERIFY_CANNOT_TELL,
+            JsonObject::from([
+                ("q", JsonValue::from("objects-enumerable")),
+                ("kind", JsonValue::from("store")),
+                (
+                    "id",
+                    JsonValue::from(store.paths.objects_dir.display().to_string()),
+                ),
+                ("detail", JsonValue::from(unreadable.as_str())),
+            ]),
+            true,
+        );
+    }
+
+    let state = recorder.worst();
+    let elapsed = now() - started;
+    Ok(JsonValue::Object(JsonObject::from([
+        ("schema_version", JsonValue::Int(VERIFY_SCHEMA_VERSION)),
+        (
+            "store",
+            JsonValue::from(store.paths.root.display().to_string()),
+        ),
+        ("state", JsonValue::from(state)),
+        ("read_data", JsonValue::Bool(read_data)),
+        ("key_supplied", JsonValue::Bool(key_provider.is_some())),
+        (
+            "checked",
+            JsonValue::Object(JsonObject::from([
+                ("records", JsonValue::Int(ids.len() as i64)),
+                ("heads", JsonValue::Int(head_files.len() as i64)),
+                ("objects", JsonValue::Int(referenced.order.len() as i64)),
+                ("objects_digest", JsonValue::from(referenced.digest())),
+                ("bytes_read", JsonValue::Int(bytes_read as i64)),
+            ])),
+        ),
+        (
+            "counts",
+            JsonValue::Object(JsonObject::from([
+                ("intact", JsonValue::Int(recorder.intact as i64)),
+                ("damaged", JsonValue::Int(recorder.damaged as i64)),
+                ("cannot-tell", JsonValue::Int(recorder.cannot_tell as i64)),
+                ("retired", JsonValue::Int(recorder.retired as i64)),
+            ])),
+        ),
+        (
+            "journal",
+            JsonValue::Object(JsonObject::from([
+                ("state", JsonValue::from(journal_state)),
+                ("entries", journal_entries),
+            ])),
+        ),
+        (
+            "orphans",
+            JsonValue::Object(JsonObject::from([
+                ("objects", JsonValue::Int(orphan_objects as i64)),
+                ("bytes", JsonValue::Int(orphan_bytes as i64)),
+                (
+                    "unreadable",
+                    orphan_unreadable
+                        .map(JsonValue::from)
+                        .unwrap_or(JsonValue::Null),
+                ),
+            ])),
+        ),
+        ("findings", JsonValue::Array(recorder.findings)),
+        ("elapsed_ms", JsonValue::Int(elapsed as i64)),
+    ])))
+}
+
+// ---- text render (renderVerify) ----------------------------------------------
+
