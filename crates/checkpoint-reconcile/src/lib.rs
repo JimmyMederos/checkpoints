@@ -160,16 +160,9 @@ impl LiveTreeAuthority {
         #[cfg(windows)]
         {
             use checkpoint_fs::backend::DirHandle as _;
-            let to_checkpoint = |e: std::io::Error| {
-                checkpoint_format::CheckpointError::io(
-                    e,
-                    "witness windows identity",
-                    checkpoint_format::JsonObject::new(),
-                )
-            };
-            let claimed = checkpoint_fs::backend::windows_impl::WinDir::open_root(&root_real)
-                .map_err(to_checkpoint)?;
-            let claimed_identity = claimed.identity().map_err(to_checkpoint)?;
+            let claimed =
+                checkpoint_fs::backend::windows_impl::WinDir::open_root(&root_real)?;
+            let claimed_identity = claimed.identity()?;
             if claimed_identity.device != identity.device
                 || claimed_identity.inode != identity.inode
             {
