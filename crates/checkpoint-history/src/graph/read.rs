@@ -1,11 +1,14 @@
+use std::collections::HashMap;
+
 use checkpoint_format::records::CheckpointRecord;
 use checkpoint_format::{JsonObject, JsonValue, RecordId};
 
 use crate::error::{refusal, Error};
 use crate::heads::{name_is_current, CurrentHead, HeadStoreReader};
-use crate::js::{first_parent_js, js_default_sort, js_field, js_map_key, js_string, js_truthy};
+use crate::js::{js_default_sort, js_field, js_map_key, js_string, js_truthy};
 use crate::records::RecordStoreReader;
-use crate::window::classify_age;
+use crate::text::{locale_compare_ascii, utf16_cmp};
+use crate::window::{classify_age, AgeVerdict};
 
 use super::budget::fit_to_budget;
 use super::model::{compare_nodes, emit_node, order_heads, Node, NodeMap};

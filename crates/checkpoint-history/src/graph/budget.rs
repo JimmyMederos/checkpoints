@@ -3,7 +3,7 @@ use super::{GraphDetail, Rung, CORRECTION_LIMIT};
 
 use checkpoint_format::{stringify_json, JsonObject, JsonValue};
 
-use crate::error::Error;
+use crate::error::{refusal, Error};
 use crate::js::js_field;
 
 // ---------------------------------------------------------------------------

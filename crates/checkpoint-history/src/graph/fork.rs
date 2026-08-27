@@ -1,8 +1,8 @@
-use checkpoint_format::{JsonObject, JsonValue, RecordId};
+use checkpoint_format::{JsonObject, JsonValue};
 
 use crate::error::{refusal, Error};
-use crate::js::{first_parent_js, js_map_key, js_string, js_truthy};
-use crate::records::{EntryState, RecordStoreReader};
+use crate::js::{js_map_key, js_strict_eq, js_truthy};
+use crate::records::RecordStoreReader;
 
 use super::{ForkRelationship, FORK_WALK_LIMIT};
 
