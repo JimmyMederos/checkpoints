@@ -1,11 +1,11 @@
 use super::*;
 /// The read-back tally: rows plus the JS `files`/`links`/`bytes` counters
 /// with their exact increment points (`prove-verb.mjs:241-300`).
-struct ReadBack {
-    rows: Vec<JsonValue>,
-    files: u64,
-    links: u64,
-    bytes: u64,
+pub(super) struct ReadBack {
+    pub(super) rows: Vec<JsonValue>,
+    pub(super) files: u64,
+    pub(super) links: u64,
+    pub(super) bytes: u64,
 }
 
 /// READ THE DISK. Not the materializer's report — that is the claim being
@@ -14,7 +14,7 @@ struct ReadBack {
 /// materializer's per-path account, consulted ONLY to name an effect the
 /// rehearsal could not exercise (an `Unsupported` outcome) instead of
 /// guessing at the disk.
-fn read_back(
+pub(super) fn read_back(
     manifest: &TreeManifest,
     target: &ResolvedTarget,
     accounts: &std::collections::HashMap<&str, &EntryOutcome>,
@@ -382,7 +382,7 @@ fn row(fields: &[(&'static str, JsonValue)]) -> JsonValue {
 }
 
 /// The worst-per-entry tally (`prove-verb.mjs:387-391`), keys in JS order.
-fn tally(rows: &[JsonValue]) -> JsonValue {
+pub(super) fn tally(rows: &[JsonValue]) -> JsonValue {
     let mut matched = 0i64;
     let mut wrong_bytes = 0i64;
     let mut missing = 0i64;
@@ -407,7 +407,7 @@ fn tally(rows: &[JsonValue]) -> JsonValue {
     ]))
 }
 
-fn count_of(counts: &JsonValue, key: &str) -> i64 {
+pub(super) fn count_of(counts: &JsonValue, key: &str) -> i64 {
     counts
         .as_object()
         .and_then(|counts| counts.get(key))

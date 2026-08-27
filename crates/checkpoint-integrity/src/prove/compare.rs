@@ -1,3 +1,4 @@
+use super::target::lexical_resolve;
 use super::*;
 /// AND HOW DOES THIS DIFFER FROM WHAT I HAVE NOW (`compareTree`,
 /// `prove-verb.mjs:365-385`): hash the live tree's copy of each entry. A
@@ -10,7 +11,7 @@ use super::*;
 /// symlink at a manifest path is unreadable here where the JS follows it
 /// and hashes the target (possibly outside the tree) — hardening per
 /// FS-THREAT-MODEL C3, and only ever a count, never a verdict input.
-fn compare_tree(manifest: &TreeManifest, root: &Path) -> Result<JsonValue, Error> {
+pub(super) fn compare_tree(manifest: &TreeManifest, root: &Path) -> Result<JsonValue, Error> {
     let root_path = lexical_resolve(root)?;
     let display = root_path.display().to_string();
     let file_entries = manifest

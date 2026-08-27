@@ -6,7 +6,10 @@ use super::*;
 /// CANONICALIZED paths, not the lexical spelling: a symlinked alias of the
 /// store is still the store. The reported `target` keeps the operator's
 /// spelling; only the refusal consults the canonical form.
-fn resolve_target(into: Option<&Path>, store_root: &Path) -> Result<ResolvedTarget, Error> {
+pub(super) fn resolve_target(
+    into: Option<&Path>,
+    store_root: &Path,
+) -> Result<ResolvedTarget, Error> {
     let Some(into) = into else {
         // mkdtemp("checkpoint-prove-"): a fresh temporary directory nobody
         // else can be using. The name is minted here (not by the authority)
@@ -118,7 +121,7 @@ fn assert_not_inside_store(path: &Path, store_root: &Path) -> Result<(), Error> 
 
 /// `path.resolve(p)`: lexical only (no symlink resolution), relative to the
 /// process cwd. Same normalization the CLI's `resolve_store_root` applies.
-fn lexical_resolve(path: &Path) -> Result<PathBuf, Error> {
+pub(super) fn lexical_resolve(path: &Path) -> Result<PathBuf, Error> {
     let joined = if path.is_absolute() {
         path.to_path_buf()
     } else {

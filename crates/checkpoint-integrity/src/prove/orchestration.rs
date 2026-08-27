@@ -1,5 +1,8 @@
+use super::compare::compare_tree;
+use super::readback::{count_of, read_back, tally};
+use super::target::resolve_target;
 use super::*;
-fn prove_inner(
+pub(super) fn prove_inner(
     store: &StoreReader,
     reference: Option<&str>,
     into: Option<&Path>,
