@@ -1,0 +1,288 @@
+use std::path::Path;
+
+use checkpoint_format::{JsonValue, RecordId};
+use checkpoint_history::error::Error;
+use checkpoint_history::lanes::{read_manifest, FILES_LANE};
+use checkpoint_history::store::StoreReader;
+use checkpoint_integrity::prove::{
+    prove_checkpoint, prove_checkpoint_for_testing, NOT_PROVED, PROVED, PROVE_CANNOT_TELL,
+};
+
+use super::support::{
+    copy_dir, corpus_dir,
+    field, plant_symlink, tempdir,
+};
+
+#[test]
+fn prove_refuses_a_non_empty_into() {
+    let corpus = corpus_dir();
+    let work = tempdir("non-empty-into");
+    let store_copy = work.join("store");
+    copy_dir(&corpus.join("fixtures").join("single-files"), &store_copy);
+    let into = work.join("occupied");
+    std::fs::create_dir_all(&into).expect("mkdir");
+    std::fs::write(into.join("already-here.txt"), b"mine").expect("plant");
+
+    let store = StoreReader::new(&store_copy);
+    let error =
+        prove_checkpoint(&store, None, Some(&into), false, None, || 0.0).expect_err("must refuse");
+    let Error::Checkpoint(error) = error else {
+        panic!("a typed refusal, not raw I/O");
+    };
+    assert_eq!(error.code, "prove/target-not-empty");
+    assert_eq!(
+        error.message,
+        format!(
+            "refusing to rehearse into {}: it holds 1 entry already",
+            into.display()
+        )
+    );
+    assert_eq!(
+        error.detail.get("holds"),
+        Some(&JsonValue::Array(vec![JsonValue::from("already-here.txt")]))
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn prove_refuses_a_target_inside_the_store() {
+    let corpus = corpus_dir();
+    let work = tempdir("inside-store");
+    let store_copy = work.join("store");
+    copy_dir(&corpus.join("fixtures").join("single-files"), &store_copy);
+
+    let store = StoreReader::new(&store_copy);
+    for into in [store_copy.clone(), store_copy.join("objects")] {
+        let error = prove_checkpoint(&store, None, Some(&into), false, None, || 0.0)
+            .expect_err("must refuse");
+        let Error::Checkpoint(error) = error else {
+            panic!("a typed refusal, not raw I/O");
+        };
+        assert_eq!(error.code, "prove/target-inside-store");
+        assert!(error.message.ends_with("that is inside the store itself"));
+    }
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn prove_refuses_a_symlinked_alias_of_the_store() {
+    // F-8 regression: the inside-store check must see through a symlinked
+    // alias — `--into alias/scratch` is lexically OUTSIDE the store and
+    // physically INSIDE it, and a rehearsal there would write into the
+    // store being proved.
+    let corpus = corpus_dir();
+    let work = tempdir("alias-into");
+    let store_copy = work.join("store");
+    copy_dir(&corpus.join("fixtures").join("single-files"), &store_copy);
+    let alias = work.join("alias");
+    plant_symlink(&store_copy, &alias);
+
+    let store = StoreReader::new(&store_copy);
+    let into = alias.join("scratch");
+    let error =
+        prove_checkpoint(&store, None, Some(&into), false, None, || 0.0).expect_err("must refuse");
+    let Error::Checkpoint(error) = error else {
+        panic!("a typed refusal, not raw I/O");
+    };
+    assert_eq!(error.code, "prove/target-inside-store");
+    assert!(error.message.ends_with("that is inside the store itself"));
+    assert!(
+        !store_copy.join("scratch").exists(),
+        "nothing was written into the store"
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn prove_temporary_scratch_goes_unless_kept() {
+    let corpus = corpus_dir();
+    let work = tempdir("temporary-scratch");
+    let store_copy = work.join("store");
+    copy_dir(&corpus.join("fixtures").join("single-files"), &store_copy);
+    let store = StoreReader::new(&store_copy);
+
+    // Default: minted under the OS temp dir and removed after the run.
+    let result = prove_checkpoint(&store, None, None, false, None, || 0.0).expect("prove");
+    assert_eq!(field(&result, "temporary"), Some(&JsonValue::Bool(true)));
+    let target = field(&result, "target")
+        .and_then(JsonValue::as_str)
+        .expect("target")
+        .to_string();
+    assert!(
+        !Path::new(&target).exists(),
+        "a temporary scratch is removed after the run"
+    );
+
+    // --keep: the scratch stays, and it is a clean copy of the checkpoint.
+    let result = prove_checkpoint(&store, None, None, true, None, || 0.0).expect("prove");
+    assert_eq!(field(&result, "kept"), Some(&JsonValue::Bool(true)));
+    let target = field(&result, "target")
+        .and_then(JsonValue::as_str)
+        .expect("target")
+        .to_string();
+    assert!(Path::new(&target).is_dir(), "--keep keeps the scratch");
+    let _ = std::fs::remove_dir_all(&target);
+
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// The first manifest file path of a fixture store (for sabotage).
+fn first_file_path(store: &StoreReader) -> String {
+    let head = store.heads.read("main").expect("head");
+    let id = field(&head, "checkpoint_id")
+        .and_then(JsonValue::as_str)
+        .expect("checkpoint_id")
+        .to_string();
+    let record = store
+        .records
+        .read(&RecordId::new(&id).expect("record id"))
+        .expect("record");
+    let payload =
+        read_manifest(&store.blobs, &store.registry, &record, FILES_LANE).expect("files manifest");
+    field(&payload, "entries")
+        .and_then(JsonValue::as_array)
+        .expect("entries")
+        .iter()
+        .filter(|entry| field(entry, "kind").and_then(JsonValue::as_str) == Some("file"))
+        .filter_map(|entry| field(entry, "path").and_then(JsonValue::as_str))
+        .next()
+        .expect("a file entry")
+        .to_string()
+}
+
+#[test]
+fn prove_sabotage_deleted_file_is_not_proved() {
+    let corpus = corpus_dir();
+    let work = tempdir("sabotage-delete");
+    let store_copy = work.join("store");
+    copy_dir(&corpus.join("fixtures").join("single-files"), &store_copy);
+    let store = StoreReader::new(&store_copy);
+    let path = first_file_path(&store);
+    let into = work.join("into");
+
+    let result = prove_checkpoint_for_testing(
+        &store,
+        None,
+        Some(&into),
+        false,
+        None,
+        || 0.0,
+        Some(&|scratch: &Path| {
+            std::fs::remove_file(scratch.join(&path)).expect("sabotage delete");
+        }),
+    )
+    .expect("sabotage is a verdict, never a crash");
+    assert_eq!(
+        field(&result, "state").and_then(JsonValue::as_str),
+        Some(NOT_PROVED)
+    );
+    let findings = field(&result, "findings")
+        .and_then(JsonValue::as_array)
+        .expect("findings");
+    assert!(
+        findings.iter().any(|finding| {
+            field(finding, "state").and_then(JsonValue::as_str) == Some("missing")
+                && field(finding, "detail").and_then(JsonValue::as_str)
+                    == Some("the restore did not produce this file")
+        }),
+        "the deleted file is the missing row: {findings:?}"
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+// POSIX-only: manufactures EACCES via mode 0o000 permission bits.
+#[cfg(unix)]
+#[test]
+fn prove_sabotage_unreadable_file_is_cannot_tell() {
+    let corpus = corpus_dir();
+    let work = tempdir("sabotage-chmod");
+    let store_copy = work.join("store");
+    copy_dir(&corpus.join("fixtures").join("single-files"), &store_copy);
+    let store = StoreReader::new(&store_copy);
+    let path = first_file_path(&store);
+    let into = work.join("into");
+
+    let result = prove_checkpoint_for_testing(
+        &store,
+        None,
+        Some(&into),
+        false,
+        None,
+        || 0.0,
+        Some(&|scratch: &Path| {
+            use std::os::unix::fs::PermissionsExt;
+            let file = scratch.join(&path);
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000))
+                .expect("sabotage chmod");
+        }),
+    )
+    .expect("sabotage is a verdict, never a crash");
+    // Root reads straight through a 000 file; then this environment cannot
+    // express the sabotage and the test says so rather than passing vacuously.
+    if field(&result, "state").and_then(JsonValue::as_str) == Some(PROVED) {
+        eprintln!(
+            "SKIP-LOUD: running with a uid that ignores file modes; cannot-tell row not exercised"
+        );
+        let _ = std::fs::remove_dir_all(&work);
+        return;
+    }
+    assert_eq!(
+        field(&result, "state").and_then(JsonValue::as_str),
+        Some(PROVE_CANNOT_TELL)
+    );
+    let findings = field(&result, "findings")
+        .and_then(JsonValue::as_array)
+        .expect("findings");
+    assert!(
+        findings.iter().any(|finding| {
+            field(finding, "state").and_then(JsonValue::as_str) == Some("cannot-tell")
+                && field(finding, "detail")
+                    .and_then(JsonValue::as_str)
+                    .is_some_and(|d| d == "EACCES reading the restored file")
+        }),
+        "the unreadable file is the cannot-tell row: {findings:?}"
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn prove_sabotage_directory_at_a_files_path_is_cannot_tell_eisdir() {
+    let corpus = corpus_dir();
+    let work = tempdir("sabotage-dir");
+    let store_copy = work.join("store");
+    copy_dir(&corpus.join("fixtures").join("single-files"), &store_copy);
+    let store = StoreReader::new(&store_copy);
+    let path = first_file_path(&store);
+    let into = work.join("into");
+
+    let result = prove_checkpoint_for_testing(
+        &store,
+        None,
+        Some(&into),
+        false,
+        None,
+        || 0.0,
+        Some(&|scratch: &Path| {
+            let file = scratch.join(&path);
+            std::fs::remove_file(&file).expect("sabotage delete");
+            std::fs::create_dir(&file).expect("sabotage mkdir");
+        }),
+    )
+    .expect("sabotage is a verdict, never a crash");
+    assert_eq!(
+        field(&result, "state").and_then(JsonValue::as_str),
+        Some(PROVE_CANNOT_TELL)
+    );
+    let findings = field(&result, "findings")
+        .and_then(JsonValue::as_array)
+        .expect("findings");
+    assert!(
+        findings.iter().any(|finding| {
+            field(finding, "state").and_then(JsonValue::as_str) == Some("cannot-tell")
+                && field(finding, "detail").and_then(JsonValue::as_str)
+                    == Some("EISDIR reading the restored file")
+        }),
+        "the planted directory is the JS EISDIR row: {findings:?}"
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
