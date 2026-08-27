@@ -64,6 +64,9 @@ fn frozen_root_and_module_surfaces_compile() {
 }
 
 #[test]
+// The explicit types are the contract under test; hiding them behind inferred
+// calls would stop this snapshot from detecting signature drift.
+#[allow(clippy::type_complexity)]
 fn frozen_function_signatures_and_data_shapes_compile() {
     use checkpoint_integrity::{b64, crypto, envelope, prove, receipts, verify};
 
