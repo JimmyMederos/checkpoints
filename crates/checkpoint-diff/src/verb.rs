@@ -42,143 +42,21 @@ use checkpoint_integrity::receipts::StoreFs;
 use checkpoint_integrity::receipts::{explain_missing_object, why_it_is_gone};
 
 use crate::budget::seal_budget;
+pub(crate) use crate::config::validate;
+pub use crate::config::{
+    Detail, DiffOptions, DEFAULT_DIFF_BUDGET_BYTES, DIFF_DETAIL_FILES, DIFF_DETAIL_HUNKS,
+    DIFF_FORM_CHECKPOINT, DIFF_FORM_FORK, DIFF_SCHEMA_VERSION, HUNKS_CONTENT_GONE,
+    HUNKS_DROPPED_BY_BUDGET, HUNKS_NOT_REQUESTED, HUNKS_NO_CONTENT_CHANGE, HUNKS_UNREADABLE,
+    MAX_FILE_ROWS, STATUS_ADDED, STATUS_CHANGED, STATUS_MODE_ONLY, STATUS_REMOVED,
+};
 use crate::selection::{in_selection, normalize_selectors, utf16_cmp};
-use crate::text_diff::{diff_file_content, DEFAULT_CONTEXT_LINES, MAX_ROWS_PER_FILE};
+use crate::text_diff::{diff_file_content, DEFAULT_CONTEXT_LINES};
 
 pub use crate::text_diff::{
     BINARY_SNIFF_BYTES, CONTENT_BINARY, CONTENT_TEXT, HUNKS_BINARY, HUNKS_COMPLETE,
     HUNKS_TOO_LARGE, HUNKS_TOO_MANY_LINES, HUNKS_TRUNCATED, MAX_DIFF_FILE_BYTES, MAX_DIFF_LINES,
     MAX_EDIT_DISTANCE,
 };
-
-// ---------------------------------------------------------------------------
-// Public vocabulary (diff-verb.mjs:108-171)
-// ---------------------------------------------------------------------------
-
-/// The zoomed-OUT picture: one row per changed file, no content read for hunks.
-pub const DIFF_DETAIL_FILES: &str = "files";
-/// The zoomed-IN picture, and the DEFAULT: the same rows with their changed lines.
-pub const DIFF_DETAIL_HUNKS: &str = "hunks";
-
-/// The default byte budget (`DEFAULT_DIFF_BUDGET_BYTES`, diff-verb.mjs:120);
-/// the caller may override.
-pub const DEFAULT_DIFF_BUDGET_BYTES: i64 = 256 * 1024;
-
-/// Which question was asked (`DIFF_FORM_CHECKPOINT`, diff-verb.mjs:124).
-pub const DIFF_FORM_CHECKPOINT: &str = "checkpoint";
-/// Which question was asked (`DIFF_FORM_FORK`, diff-verb.mjs:125).
-pub const DIFF_FORM_FORK: &str = "fork";
-
-/// Four statuses, and each is a different fact about a path (diff-verb.mjs:128-131).
-pub const STATUS_ADDED: &str = "added";
-pub const STATUS_REMOVED: &str = "removed";
-pub const STATUS_CHANGED: &str = "changed";
-pub const STATUS_MODE_ONLY: &str = "mode-only";
-
-/// Why a row carries no hunks even though hunks were asked for
-/// (diff-verb.mjs:134-154).
-pub const HUNKS_NOT_REQUESTED: &str = "not-requested";
-pub const HUNKS_DROPPED_BY_BUDGET: &str = "dropped-by-budget";
-pub const HUNKS_UNREADABLE: &str = "unreadable";
-/// A checkpoint side whose bytes are not in this store any more
-/// (`HUNKS_CONTENT_GONE`, diff-verb.mjs:152).
-pub const HUNKS_CONTENT_GONE: &str = "content-gone";
-/// A mode-only row has no content difference — its own verdict, not an absence
-/// (`HUNKS_COMPLETE_MODE_ONLY`, diff-verb.mjs:154).
-pub const HUNKS_NO_CONTENT_CHANGE: &str = "no-content-change";
-
-/// The wire shape's version (`DIFF_SCHEMA_VERSION`, diff-verb.mjs:157).
-pub const DIFF_SCHEMA_VERSION: i64 = 1;
-
-/// The most file rows one answer may carry (`MAX_FILE_ROWS`,
-/// diff-verb.mjs:171). Applied BEFORE any content read; overflow counted +
-/// loud notice, never silent trim.
-pub const MAX_FILE_ROWS: usize = 5000;
-
-// ---------------------------------------------------------------------------
-// Options / detail level
-// ---------------------------------------------------------------------------
-
-/// Which zoom level was asked for (`DIFF_DETAILS`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Detail {
-    Files,
-    Hunks,
-}
-
-impl Detail {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Detail::Files => DIFF_DETAIL_FILES,
-            Detail::Hunks => DIFF_DETAIL_HUNKS,
-        }
-    }
-
-    /// Refuses `diff/bad-detail` for anything but the two known levels
-    /// (diff-verb.mjs:203-205).
-    pub fn parse(text: &str) -> Result<Self, Error> {
-        match text {
-            DIFF_DETAIL_FILES => Ok(Detail::Files),
-            DIFF_DETAIL_HUNKS => Ok(Detail::Hunks),
-            other => Err(refusal(
-                "diff/bad-detail",
-                format!("detail must be one of {DIFF_DETAIL_FILES}, {DIFF_DETAIL_HUNKS}"),
-                JsonObject::from([
-                    ("detail", JsonValue::from(other)),
-                    (
-                        "allowed",
-                        JsonValue::Array(vec![
-                            JsonValue::from(DIFF_DETAIL_FILES),
-                            JsonValue::from(DIFF_DETAIL_HUNKS),
-                        ]),
-                    ),
-                ]),
-            )),
-        }
-    }
-}
-
-/// Everything the two shipped forms share beyond their refs. Defaults match
-/// the frozen verb's parameter defaults (diff-verb.mjs:180-191).
-pub struct DiffOptions {
-    pub paths: Vec<String>,
-    pub detail: Detail,
-    pub budget_bytes: i64,
-    pub context: i64,
-    pub max_rows: usize,
-}
-
-impl Default for DiffOptions {
-    fn default() -> Self {
-        DiffOptions {
-            paths: Vec::new(),
-            detail: Detail::Hunks,
-            budget_bytes: DEFAULT_DIFF_BUDGET_BYTES,
-            context: DEFAULT_CONTEXT_LINES,
-            max_rows: MAX_ROWS_PER_FILE,
-        }
-    }
-}
-
-pub(crate) fn validate(options: &DiffOptions) -> Result<(), Error> {
-    // diff/bad-detail fires at Detail::parse; budget/context here
-    // (diff-verb.mjs:206-211).
-    if options.budget_bytes <= 0 {
-        return Err(refusal(
-            "diff/bad-budget",
-            "budget_bytes must be a positive number of bytes",
-            JsonObject::from([("budget_bytes", JsonValue::Int(options.budget_bytes))]),
-        ));
-    }
-    if options.context < 0 {
-        return Err(refusal(
-            "diff/bad-context",
-            "context must be a whole number of lines, zero or more",
-            JsonObject::from([("context", JsonValue::Int(options.context))]),
-        ));
-    }
-    Ok(())
-}
 
 // ---------------------------------------------------------------------------
 // Manifest model

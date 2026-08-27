@@ -20,6 +20,7 @@
 #![forbid(unsafe_code)]
 
 pub mod budget;
+mod config;
 mod selection;
 pub mod text_diff;
 pub mod tree;
