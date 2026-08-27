@@ -15,6 +15,8 @@
 //! (`actual_bytes === byte length of the serialized answer`), checkable with
 //! one stringify.
 
+#[cfg(test)]
+use checkpoint_format::stringify_json;
 use checkpoint_format::value::{JsonObject, JsonValue};
 
 /// The fixed point of "how many bytes is the thing that contains this number"
