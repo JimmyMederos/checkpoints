@@ -1,30 +1,6 @@
 use super::read::stream_hash_under_budget;
 use super::*;
 
-pub struct StagedPublication<'r, D: DirHandle> {
-    /// The root authority this staging was derived from; promotion
-    /// re-derives the destination parent THROUGH it, so a caller cannot
-    /// promote across authorities.
-    root: &'r RootedDir<D>,
-    /// The pinned directory holding the staging name (the walked tmp/
-    /// inode, NOT the possibly-replaced `<root>/tmp` name).
-    tmp_dir: D,
-    /// The staging file's single-component name inside `tmp_dir`.
-    staging: String,
-    /// True while the staging name still exists in `tmp_dir`. Cleared by a
-    /// successful promote (name consumed by the rename) and by the sweep.
-    live: bool,
-    /// The staged INODE's identity, witnessed by fstat on the staging fd at
-    /// staging creation (Gate 2 writer-hardening BLOCKER 1) via
-    /// [`crate::backend::file_identity`]. The post-promote verification's
-    /// identity leg compares this against an fstat of the file AT THE
-    /// PROMOTED NAME through a fresh authority walk: only when they match
-    /// is the promoted name provably the staged inode and not a swapped-in
-    /// impostor. `None` where the platform cannot witness an open file's
-    /// identity (win32) — the visibility/directory legs still run there.
-    staged_identity: Option<HandleIdentity>,
-}
-
 impl<D: DirHandle> Drop for StagedPublication<'_, D> {
     fn drop(&mut self) {
         if self.live {

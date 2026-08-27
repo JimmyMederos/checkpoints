@@ -87,20 +87,90 @@ fn frozen_module_surface_still_compiles() {
     }
 }
 
+#[allow(dead_code)]
+fn frozen_rooted_methods_still_compile<D: checkpoint_fs::backend::DirHandle>(
+    root: &mut checkpoint_fs::RootedDir<D>,
+) {
+    use checkpoint_fs::{
+        ByteBudget, ContentExpectation, PublishOptions, PublishOutcome, RootedDir,
+        StagedPublication, StreamOutcome, SymlinkOutcome,
+    };
+
+    let _ = RootedDir::<D>::open;
+    let _ = RootedDir::<D>::identity;
+    let _ = RootedDir::<D>::forbid_identity;
+    let _ = RootedDir::<D>::open_child_root;
+    let _ = RootedDir::<D>::root_entries;
+    let _ = RootedDir::<D>::revalidate;
+    let _ = RootedDir::<D>::revalidate_binding;
+    let _ = RootedDir::<D>::metadata;
+    let _ = RootedDir::<D>::read_dir;
+    let _ = RootedDir::<D>::symlink_target;
+    let _ = RootedDir::<D>::open_regular_file;
+    let _ = RootedDir::<D>::read_dir_bounded;
+    let _ = RootedDir::<D>::stream_file;
+    let _ = RootedDir::<D>::hash_file_streaming;
+    let _ = RootedDir::<D>::read_file_bounded;
+    let _ = RootedDir::<D>::ensure_dir_all;
+    let _ = RootedDir::<D>::durable_write;
+    let _ = RootedDir::<D>::durable_write_with_mode;
+    let _ = RootedDir::<D>::durable_promote;
+    let _ = RootedDir::<D>::stage_publication;
+    let _ = RootedDir::<D>::stage_named_publication;
+    let _ = RootedDir::<D>::create_symlink;
+    let _ = RootedDir::<D>::chmod;
+    let _ = RootedDir::<D>::remove_entry;
+    let _ = RootedDir::<D>::remove_empty_dir;
+    let _ = StagedPublication::<D>::staging_name;
+    let _ = StagedPublication::<D>::promote;
+    let _ = StagedPublication::<D>::discard;
+
+    let expectation = ContentExpectation {
+        sha256_hex: "",
+        budget: ByteBudget::custom("contract", 0),
+    };
+    let options = PublishOptions {
+        fsync: false,
+        on_boundary: None,
+        on_pre_promote: None,
+        expected_content: Some(expectation),
+    };
+    let stream = StreamOutcome { bytes: 0 };
+    let publish = PublishOutcome { dir_synced: false };
+    let link = SymlinkOutcome::Created;
+    let replaced = SymlinkOutcome::Replaced {
+        replaced: checkpoint_fs::EntryKind::File,
+    };
+    let _ = (
+        root,
+        options.fsync,
+        options.on_boundary,
+        options.on_pre_promote,
+        options.expected_content,
+        expectation.sha256_hex,
+        expectation.budget,
+        stream.bytes,
+        publish.dir_synced,
+        link,
+        replaced,
+    );
+}
+
 #[test]
 fn cleanup_modules_remain_private() {
     let rooted = fs::read_to_string(source_root().join("rooted.rs")).expect("read rooted.rs");
     for module in ["identity", "publication", "read", "tree"] {
-        // The modules are introduced during this wave. Until then their
-        // absence is valid; once present, they must never become public.
-        if rooted
-            .lines()
-            .any(|line| line.trim() == format!("mod {module};"))
-        {
-            assert!(!rooted
+        assert_eq!(
+            rooted
                 .lines()
-                .any(|line| line.trim() == format!("pub mod {module};")));
-        }
+                .filter(|line| line.trim() == format!("mod {module};"))
+                .count(),
+            1,
+            "{module} must exist exactly once as a private module"
+        );
+        assert!(!rooted
+            .lines()
+            .any(|line| line.trim() == format!("pub mod {module};")));
     }
 }
 
