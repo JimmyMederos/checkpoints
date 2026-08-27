@@ -170,11 +170,21 @@ fn compile_body(body: &str) -> Vec<Tok> {
     let mut chars = body.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '*' {
-            if chars.peek() == Some(&'*') {
+            let mut run = 1usize;
+            while chars.peek() == Some(&'*') {
                 chars.next();
-                toks.push(Tok::Globstar);
-            } else {
+                run += 1;
+            }
+            if run == 1 {
                 toks.push(Tok::Star);
+            } else {
+                // JS tokenizes pairs as `.*`; adjacent `.*` pieces are
+                // identical to one. An odd run leaves one final `[^/]*`,
+                // whose line-terminator behavior remains significant.
+                toks.push(Tok::Globstar);
+                if run % 2 == 1 {
+                    toks.push(Tok::Star);
+                }
             }
         } else {
             toks.push(Tok::Lit(c));
@@ -218,6 +228,9 @@ fn match_ends(toks: &[Tok], text: &[char], start: usize) -> Vec<usize> {
             }
         }
         current = next;
+        if !current.iter().any(|&reachable| reachable) {
+            break;
+        }
     }
     current
         .iter()
@@ -366,6 +379,21 @@ mod tests {
         assert!(
             start.elapsed() < std::time::Duration::from_secs(5),
             "polynomial matcher exceeded its wall-clock bound: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn near_limit_wildcard_patterns_have_a_small_reachable_work_bound() {
+        let all_stars = "*".repeat(1024 * 1024 - 1);
+        let deep_nonmatch = "a/".repeat(2048);
+        let too_many_segments = "**/".repeat((1024 * 1024 - 1) / 3);
+        let start = std::time::Instant::now();
+        assert!(ignore_matches(&deep_nonmatch, &all_stars));
+        assert!(!ignore_matches(&deep_nonmatch, &too_many_segments));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "near-limit patterns exceeded their work bound: {:?}",
             start.elapsed()
         );
     }
