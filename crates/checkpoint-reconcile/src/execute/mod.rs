@@ -321,7 +321,7 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
-(y + i64::from(m <= 2), m as u32, d as u32)
+    (y + i64::from(m <= 2), m as u32, d as u32)
 }
 
 pub(crate) fn now_iso() -> String {
@@ -336,11 +336,11 @@ pub(crate) fn now_iso() -> String {
 /// Phases take `(&Site, &mut RestoreIntent, ...)` with ONLY the extras
 /// they need — no argument lists grow with the protocol.
 ///
-/// THE ADMITTED GATE (re-review round 7): publication effects flow through
-/// `checkpoint_reconcile::AdmittedRestore`, constructed here ONLY after the
-/// durable intent exists on disk (phase ≥ rescued), verified against this
-/// crate's root identity and scoped to the plan's own planned_writes by
-/// reconcile itself. No raw-handle publication path exists anywhere.
+/// THE ADMITTED GATE (rounds 5–8; superseded round 9 by co-location):
+/// publication effects flow through `crate::LiveTreeAuthority::publish_effect`,
+/// which is pub(crate) in THIS crate — the only live mutation route that
+/// exists, reachable exclusively by this executor's phases after the durable
+/// intent exists on disk. No raw-handle publication path exists anywhere.
 pub(crate) struct Site<'a> {
     pub(crate) authority: &'a crate::LiveTreeAuthority,
     pub(crate) rooted: &'a checkpoint_fs::PlatformRootedDir,

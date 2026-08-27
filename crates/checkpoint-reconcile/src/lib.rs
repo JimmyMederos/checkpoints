@@ -56,6 +56,8 @@ pub mod execute;
 mod glob;
 pub mod manifest;
 pub mod materialize;
+#[cfg(test)]
+mod moved_restore_tests;
 pub mod plan;
 pub mod policy;
 pub mod resolve;
@@ -74,13 +76,13 @@ pub use announce::{
 };
 pub use checkpoint_fs::SymlinkOutcome;
 pub use consequence_json::{announcement_json, assessment_json};
-#[doc(hidden)]
-/// Mechanical same-symbol evidence for the shared-core proofs.
-pub use engine::engine_effect_applications;
 pub use describe::{
     describe_delete_set, describe_write_set, inspect_intent, record_intent, AnnouncedTotals,
     RestoreInspection, RestoreIntent, RestorePhase,
 };
+#[doc(hidden)]
+/// Mechanical same-symbol evidence for the shared-core proofs.
+pub use engine::engine_effect_applications;
 pub use execute::{
     confirm_plan, execute_restore, ConsentToken, ExecuteArgs, ExecuteOutcome, RestorePlan,
     RootOverrideEvidence,
@@ -160,8 +162,7 @@ impl LiveTreeAuthority {
         #[cfg(windows)]
         {
             use checkpoint_fs::backend::DirHandle as _;
-            let claimed =
-                checkpoint_fs::backend::windows_impl::WinDir::open_root(&root_real)?;
+            let claimed = checkpoint_fs::backend::windows_impl::WinDir::open_root(&root_real)?;
             let claimed_identity = claimed.identity()?;
             if claimed_identity.device != identity.device
                 || claimed_identity.inode != identity.inode
@@ -323,5 +324,3 @@ mod authority_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
-
-

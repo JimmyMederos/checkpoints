@@ -21,10 +21,7 @@ use checkpoint_capture::{payload::capture_files, CaptureRequest, CaptureSink};
 use checkpoint_format::error::refusal as fmt_refusal;
 use checkpoint_format::CheckpointError;
 use checkpoint_fs::PlatformRootedDir;
-use checkpoint_store::{
-    fork, rescue_head_name,
-    CheckpointArgs, ForkArgs, Publisher,
-};
+use checkpoint_store::{fork, rescue_head_name, CheckpointArgs, ForkArgs, Publisher};
 use std::path::{Path, PathBuf};
 
 // THE RESCUE CONTRACT (trait + reference) lives in checkpoint-reconcile —

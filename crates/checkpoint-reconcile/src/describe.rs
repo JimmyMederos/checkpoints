@@ -669,6 +669,12 @@ impl RestoreInspection {
 /// TYPED FAILURE (re-review Wave-2 #6): the recorded refusal keeps its
 /// checkpoint code (e.g. restore/consequence-out-of-range) — never
 /// flattened into an opaque io error.
+///
+/// CAPABILITY NOTE (round-9 public-surface audit): this is NOT a live-tree
+/// mutation door — the handle opened here is over the CONTROL DIRECTORY
+/// (store-adjacent bookkeeping, path supplied by the executor), never the
+/// witnessed project root, and it writes exactly one pinned file
+/// (`restore-intent.json`). It grants nothing against any LiveTreeAuthority.
 pub fn record_intent(
     control_dir: &std::path::Path,
     intent: &RestoreIntent,

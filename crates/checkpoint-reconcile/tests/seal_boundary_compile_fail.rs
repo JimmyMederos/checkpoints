@@ -100,6 +100,37 @@ impl EffectHostSeal for Forge {}
 impl<D> EffectSite<D> for Forge {}
 "#;
 
+/// ATTACK 5 (round-9 P1 #1 — the round-8 proven bypass, now structurally
+/// closed): call the formerly-public MUTATING write helpers straight through
+/// a minted authority. `create_parents_for` no longer exists at all and
+/// `resolve_for_write` is pub(crate) inside checkpoint-reconcile — neither
+/// symbol resolves downstream. The surviving public `observe_for_write` is
+/// observation-only by construction.
+const A5_WRITE_HELPERS: &str = r##"
+use checkpoint_fs::PlatformRootedDir;
+use checkpoint_reconcile::LiveTreeAuthority;
+
+pub fn bypass(root: &std::path::Path) -> std::io::Result<()> {
+    let rooted = PlatformRootedDir::open(root)?;
+    let authority = LiveTreeAuthority::from_rooted(rooted, root)?;
+    // deleted entirely:
+    checkpoint_reconcile::write::create_parents_for(&authority, "created/without/restore/file.txt")?;
+    // pub(crate): unnameable:
+    checkpoint_reconcile::write::resolve_for_write(&authority, "a/b/c.txt", None, &[])?;
+    Ok(())
+}
+"##;
+
+/// ATTACK 6 — the facade must NOT resurrect the helpers: re-importing the
+/// crate-internal mutators through `checkpoint_restore` must stay impossible.
+const A6_FACADE_RESCUE: &str = r##"
+use checkpoint_reconcile::write::{create_parents_for as cp};
+
+pub fn bypass() {
+    let _ = cp;
+}
+"##;
+
 /// POSITIVE CONTROL — the SANCTIONED surface compiles downstream: full
 /// scratch materialization vocabulary, pure planning, and the ENTIRE
 /// durable-admission door with its evidence-refusal semantics.
@@ -357,6 +388,13 @@ fn main() {
                 "POSITIVE CONTROL FAILED — the sanctioned surface does not \
                  compile downstream, so negative results are meaningless:\n{stderr}"
             );
+            // HONESTY NOTE (round-9 P2): this control proves COMPILE-time
+            // accessibility of the sanctioned surface downstream. Its
+            // RUNTIME law — execute_restore refusing without typed evidence
+            // before any rescue/effect — is executed in reconcile's own
+            // suites (execute_resume.rs: ceremony/confirmation/stale-token/
+            // unusual gates) and cli's real-binary suite; this harness does
+            // not duplicate process-level execution.
             let bin_dir = dir.join("target-check").join("bin");
             drop(bin_dir);
             // Execute the refusal leg through a tiny test binary? Instead we
@@ -371,6 +409,8 @@ fn main() {
             ("A2-extract-rooted", A2_EXTRACT_ROOTED),
             ("A3-direct-door", A3_DIRECT_DOOR),
             ("A4-seal-forge-ghosts", A4_SEAL_FORGE_GHOSTS),
+            ("A5-mutating-write-helpers", A5_WRITE_HELPERS),
+            ("A6-facade-helper-rescue", A6_FACADE_RESCUE),
         ];
         for (name, body) in attacks {
             let dir = fixture_dir(base, &format!("attack-{name}"), body);
@@ -394,7 +434,7 @@ fn main() {
             );
         }
         println!(
-            "ok - structural wall: 4 current-API attacks refuse to compile; benign facade builds"
+            "ok - structural wall: 6 current-API attacks refuse to compile; benign facade builds"
         );
     }));
 

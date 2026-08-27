@@ -96,6 +96,8 @@ pub fn is_inside_dir(dir: &Path, candidate: &Path) -> bool {
 /// never ambient std::fs on the root's NAME. A renamed/replaced root after
 /// authority acquisition cannot leak a different tree into the measurement,
 /// because the handle holds the witnessed inode, not a path.
+/// OBSERVATION-ONLY (round-9 audit): pure metadata reads through the owned
+/// handle — no mkdir/unlink/chmod exists on this path.
 pub fn resolve_for_unlink(
     authority: &crate::LiveTreeAuthority,
     rel_path: &str,

@@ -231,44 +231,18 @@ pub(crate) fn verify_consent<'a>(
     Ok(VerifiedFresh { token })
 }
 
-/// Re-read the CURRENT record id of `head_name` from the store's heads dir
-/// (`<heads>/<head-name>` file carrying checkpoint_id). Local port of the
-/// former rescue::resolve_head_record_id — rescue.rs itself moved above the
-/// wall because it needs checkpoint-store.
+/// Re-read the CURRENT record id of `head_name` through THE established
+/// history reader (round-9 P2: byte-identical to the pre-move
+/// `rescue::resolve_head_record_id` — same types, same refusal family:
+/// source-head-read-failed / source-head-shape; no second parser, no drift).
 fn resolve_head_record_id(store_root: &Path, head_name: &str) -> Result<String, CheckpointError> {
-    use checkpoint_format::layout;
-    let paths = layout(store_root);
-    // The head FILE re-read here is the same evidence the store writes;
-    // opened through the format-pinned layout paths.
-    let head_path = paths.heads_dir.join(format!("{head_name}.json"));
-    let raw = match std::fs::read(&head_path) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(super::refuse(
-                "restore/source-tip-moved",
-                format!("head {head_name:?} no longer exists in the store"),
-                JsonObject::new(),
-            ))
-        }
-        Err(e) => {
-            return Err(CheckpointError::io(
-                e,
-                "re-read source head witness",
-                JsonObject::new(),
-            ))
-        }
-    };
-    let text = std::str::from_utf8(&raw).map_err(|_| {
+    let layout = checkpoint_format::layout(store_root);
+    let heads_reader =
+        checkpoint_history::heads::HeadStoreReader::new(&layout.heads_dir, &layout.current_file);
+    let value = heads_reader.read(head_name).map_err(|e| {
         super::refuse(
-            "restore/source-unwitnessable",
-            format!("head {head_name:?} file is not valid UTF-8"),
-            JsonObject::new(),
-        )
-    })?;
-    let value = checkpoint_format::parse::parse_json(text).map_err(|e| {
-        CheckpointError::io(
-            std::io::Error::other(history_reason_plain(e)),
-            "parse head witness",
+            "restore/source-head-read-failed",
+            e.to_string(),
             JsonObject::new(),
         )
     })?;
@@ -279,15 +253,9 @@ fn resolve_head_record_id(store_root: &Path, head_name: &str) -> Result<String, 
         .map(str::to_string)
         .ok_or_else(|| {
             super::refuse(
-                "restore/source-unwitnessable",
+                "restore/source-head-shape",
                 format!("head {head_name:?} carries no checkpoint_id"),
                 JsonObject::new(),
             )
         })
-}
-
-
-
-fn history_reason_plain(err: CheckpointError) -> String {
-    format!("{}: {}", err.code, err.message)
 }

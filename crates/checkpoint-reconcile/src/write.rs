@@ -82,22 +82,13 @@ pub fn observe_for_write(
 
 /// POST-CONSENT parent creation through the owned handle. Re-witnesses every
 /// component on descent; any swap since observation is a TYPED refusal here.
-pub fn create_parents_for(
-    authority: &crate::LiveTreeAuthority,
-    rel_path: &str,
-) -> Result<(), checkpoint_format::CheckpointError> {
-    let full_rel = rel_path.replace('\\', "/");
-    let full_rel = full_rel.trim_matches('/');
-    let parent_rel = match full_rel.rfind('/') {
-        Some(i) => full_rel[..i].to_string(),
-        None => return Ok(()),
-    };
-    authority.rooted().ensure_dir_all(&parent_rel)
-}
-
+/// CRATE-PRIVATE (round-9 P1): this MUTATES through the rooted handle, so it
+/// is reachable only from this crate's own executor phases — never downstream.
 /// Observe THEN create (post-consent executor convenience): the full
-/// judgement with creation permitted.
-pub fn resolve_for_write(
+/// judgement with creation permitted. CRATE-PRIVATE (round-9 P1): the
+/// mutating twin of [`observe_for_write`]; creation is an effect and stays
+/// behind `execute_restore`.
+pub(crate) fn resolve_for_write(
     authority: &crate::LiveTreeAuthority,
     rel_path: &str,
     store_root_real: Option<&Path>,
