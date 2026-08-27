@@ -1,10 +1,14 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 use checkpoint_history::journal::JournalReader;
 
 use super::*;
+use crate::publish::Publisher;
 use crate::save::{checkpoint, CheckpointArgs};
+use crate::verbs::mutation::heads_store;
+use crate::verbs::{fork, ForkArgs};
 
 /// 2026-08-17T20:53:20.000Z — the shared deterministic clock.
 const FIXED_MS: u64 = 1_787_000_000_000;

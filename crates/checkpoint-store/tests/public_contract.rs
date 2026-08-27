@@ -54,6 +54,11 @@ fn cleanup_modules_remain_private() {
     for module in ["checkpoint", "journey", "prefix"] {
         assert_private_module(&save, module);
     }
+
+    let verbs = fs::read_to_string(source.join("verbs.rs")).expect("read verbs.rs");
+    for module in ["delete", "fork", "load", "mutation", "overwrite"] {
+        assert_private_module(&verbs, module);
+    }
 }
 
 #[test]
