@@ -57,6 +57,75 @@ fn frozen_public_surface_still_compiles_at_its_published_paths() {
 }
 
 #[test]
+// The explicit complex pointer is the API-shape assertion; hiding it behind
+// an alias would weaken the contract this test exists to enforce.
+#[allow(clippy::type_complexity)]
+fn frozen_text_diff_signatures_and_data_shapes_compile() {
+    use checkpoint_diff::text_diff as api;
+    use checkpoint_format::JsonValue;
+
+    let _: fn(&[u8]) -> api::Classified = api::classify_content;
+    let _: fn(&str) -> (Vec<String>, bool) = api::split_lines;
+    let _: fn(&[String], &[String]) -> api::LineScript = api::diff_lines;
+    let _: fn(&[String], &[String], usize, usize) -> api::LineScript = api::diff_lines_bounded;
+    let _: fn(&[String], &[String], &[api::Run], usize, usize) -> api::BuiltHunks =
+        api::build_hunks;
+    let _: fn(&[u8], &[u8], usize, usize) -> api::FileDiff = api::diff_file_content;
+
+    let api::Classified {
+        content,
+        reason,
+        text,
+    } = api::classify_content(b"");
+    let _ = (content, reason, text);
+    let api::Run { t, a, b, count } = api::Run {
+        t: "ctx",
+        a: None,
+        b: None,
+        count: 0,
+    };
+    let _ = (t, a, b, count);
+    let api::LineScript {
+        runs,
+        complete,
+        reason,
+        distance,
+        changed_lines,
+    } = api::diff_lines(&[], &[]);
+    let _ = (runs, complete, reason, distance, changed_lines);
+    let api::BuiltHunks {
+        hunks,
+        state,
+        more_changes,
+        rows,
+    } = api::build_hunks(&[], &[], &[], 0, 0);
+    let _ = (hunks, state, more_changes, rows);
+    let api::FileDiff {
+        hunks,
+        state,
+        more_changes,
+        detail,
+        content,
+        final_newline,
+    } = api::diff_file_content(&[], &[], 0, 0);
+    let _: Vec<JsonValue> = hunks;
+    let _ = (state, more_changes, detail, content, final_newline);
+}
+
+#[test]
+fn text_diff_cleanup_modules_are_exactly_private() {
+    let source = fs::read_to_string(source_root().join("text_diff.rs")).expect("read facade");
+    for module in ["classification", "config", "file", "hunks", "script"] {
+        assert!(source
+            .lines()
+            .any(|line| line.trim() == format!("mod {module};")));
+        assert!(!source
+            .lines()
+            .any(|line| line.trim() == format!("pub mod {module};")));
+    }
+}
+
+#[test]
 fn private_cleanup_modules_do_not_become_public_facades() {
     let lib = fs::read_to_string(source_root().join("lib.rs")).expect("read lib.rs");
     for module in [
