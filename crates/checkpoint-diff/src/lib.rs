@@ -21,6 +21,7 @@
 
 pub mod budget;
 mod config;
+mod content;
 mod model;
 mod selection;
 pub mod text_diff;
