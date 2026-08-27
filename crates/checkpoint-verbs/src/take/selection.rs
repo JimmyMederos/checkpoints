@@ -1,9 +1,9 @@
 use super::*;
 
-struct Selection {
-    per_selector: Vec<(String, usize)>,
+pub(super) struct Selection {
+    pub(super) per_selector: Vec<(String, usize)>,
     /// The manifest paths being taken (sorted).
-    taking: Vec<String>,
+    pub(super) taking: Vec<String>,
 }
 
 /// Turn what the user typed into manifest-shaped relative paths.
