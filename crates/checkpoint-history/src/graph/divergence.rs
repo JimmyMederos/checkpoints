@@ -1,4 +1,10 @@
-use super::*;
+use checkpoint_format::{JsonValue, RecordId};
+
+use crate::error::Error;
+use crate::js::{first_parent_js, js_map_key, js_truthy};
+use crate::records::{EntryState, RecordStoreReader};
+
+use super::{Divergence, DIVERGENCE_LIMIT};
 
 /// `divergence(records, aId, bId, { limit = 1000 })` — see the struct docs.
 pub(super) fn divergence(

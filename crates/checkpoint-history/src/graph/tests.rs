@@ -1,6 +1,10 @@
 #![cfg(test)]
 
-use super::*;
+use checkpoint_format::JsonValue;
+
+use crate::records::RecordStoreReader;
+
+use super::divergence;
 
 #[test]
 fn identical_ids_diverge_by_zero() {

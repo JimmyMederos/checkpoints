@@ -30,19 +30,11 @@
 //!   refuses `graph/fork-walk-limit`; a chain cut by a missing record is
 //!   `cannot-tell`, never `unrelated`.
 
-use std::collections::HashMap;
-
-use checkpoint_format::records::CheckpointRecord;
-use checkpoint_format::{stringify_json, JsonObject, JsonValue, RecordId};
+use checkpoint_format::{JsonObject, JsonValue};
 
 use crate::error::{refusal, Error};
-use crate::heads::{name_is_current, CurrentHead, HeadStoreReader};
-use crate::js::{
-    first_parent_js, js_default_sort, js_field, js_map_key, js_strict_eq, js_string, js_truthy,
-};
-use crate::records::{EntryState, RecordStoreReader};
-use crate::text::{locale_compare_ascii, utf16_cmp};
-use crate::window::{classify_age, AgeVerdict};
+use crate::heads::HeadStoreReader;
+use crate::records::RecordStoreReader;
 
 /// Every node the store holds, with its own row. The zoom-IN picture.
 /// The `detail` selector for `read_graph` — the zoom level.

@@ -1,4 +1,13 @@
-use super::*;
+use std::collections::HashMap;
+
+use checkpoint_format::{JsonObject, JsonValue};
+
+use crate::error::Error;
+use crate::js::{js_field, js_map_key, js_strict_eq, js_string, js_truthy};
+use crate::text::{locale_compare_ascii, utf16_cmp};
+use crate::window::AgeVerdict;
+
+use super::NodeState;
 
 /// A graph node, internal bookkeeping shape (see `emitNode` for the wire
 /// shape — `children` is internal and does not ship).
