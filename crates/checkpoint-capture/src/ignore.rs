@@ -106,6 +106,18 @@ pub fn ignore_matches(rel_path: &str, pattern: &str) -> bool {
 
     let tokens = compile_body(body);
     let subject: Vec<char> = rel_path.chars().collect();
+    // Every literal consumes one character. This also makes the operational
+    // bound explicit: after star-run canonicalization, any viable token
+    // stream has at most two wildcards between at most `subject.len()`
+    // literals, independent of the accepted ignore-file byte ceiling.
+    if tokens
+        .iter()
+        .filter(|token| matches!(token, Tok::Lit(_)))
+        .count()
+        > subject.len()
+    {
+        return false;
+    }
     // Unanchored patterns get the `(?:.*/)?` prefix: they may start after any
     // `/`. Anchored ones must match from the root.
     let start_offsets: Vec<usize> = if anchored {
