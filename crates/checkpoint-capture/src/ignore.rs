@@ -17,7 +17,7 @@
 //! The matcher below reproduces the JS regex construction
 //! (`files-lane.mjs:104-132`) without pulling in a regex engine: the
 //! generated grammar is only literals, `[^/]*`, `.*` and `/`, so a small
-//! backtracking matcher over parsed tokens is exact.
+//! NFA over parsed tokens is exact and polynomially bounded.
 
 use checkpoint_fs::backend::DirHandle;
 use checkpoint_fs::{ByteBudget, RootedDir};
@@ -136,12 +136,8 @@ pub fn ignore_matches(rel_path: &str, pattern: &str) -> bool {
 /// Is this path covered by the given ignore set? (`isIgnored`,
 /// `files-lane.mjs:135-137`.)
 pub fn is_ignored(rel_path: &str, ignore: &IgnoreSet) -> bool {
-    matches_any_pattern(rel_path, &ignore.patterns)
-}
-
-/// Is `rel_path` covered by any frozen ignore pattern?
-pub fn matches_any_pattern(rel_path: &str, patterns: &[String]) -> bool {
-    patterns
+    ignore
+        .patterns
         .iter()
         .any(|pattern| ignore_matches(rel_path, pattern))
 }
@@ -352,22 +348,24 @@ mod tests {
 
     #[test]
     fn implicit_prefix_and_descendant_tail_do_not_cross_line_terminators() {
-        assert!(!ignore_matches("build/a\nb", "build"));
-        assert!(!ignore_matches("a\n/b", "b"));
+        for terminator in ['\n', '\r', '\u{2028}', '\u{2029}'] {
+            assert!(!ignore_matches(&format!("build/a{terminator}b"), "build"));
+            assert!(!ignore_matches(&format!("a{terminator}/b"), "b"));
+        }
         assert!(ignore_matches("safe/build/child", "build"));
     }
 
     #[test]
     fn hostile_star_pattern_cannot_hang_the_matcher() {
-        // Exponential backtracking bait: many globstars against a long
-        // non-matching path. Must answer false promptly via the step budget.
+        // Former exponential-backtracking bait: many globstars against a
+        // long non-match must remain promptly polynomial under the NFA.
         let pattern = "**/**/**/**/**/**/**/**/**/**/zzz";
         let path = "a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/u/v/w/x/y/z".repeat(8);
         let start = std::time::Instant::now();
         assert!(!ignore_matches(&path, pattern));
         assert!(
             start.elapsed() < std::time::Duration::from_secs(5),
-            "matcher exceeded its step budget wall clock: {:?}",
+            "polynomial matcher exceeded its wall-clock bound: {:?}",
             start.elapsed()
         );
     }

@@ -51,8 +51,7 @@ pub use state::{
 pub mod walk;
 
 pub use ignore::{
-    ignore_matches, in_selection, is_ignored, matches_any_pattern, parse_ignore, read_ignore,
-    IgnoreSet, IGNORE_FILE,
+    ignore_matches, in_selection, is_ignored, parse_ignore, read_ignore, IgnoreSet, IGNORE_FILE,
 };
 pub use payload::{
     capture_files, capture_notices, iso8601_utc, normalize_scope_selectors, root_identity,
