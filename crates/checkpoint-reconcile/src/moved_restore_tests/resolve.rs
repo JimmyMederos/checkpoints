@@ -1,9 +1,10 @@
 #![cfg(test)]
 
-#[cfg(test)]
 mod resolve_tests {
-    use crate::resolve::*;
-    use crate::*;
+    use std::path::{Path, PathBuf};
+
+    use crate::resolve::{resolve_for_unlink, UnlinkResolution};
+    use crate::LiveTreeAuthority;
 
     struct TempRoot(PathBuf);
     impl TempRoot {

@@ -1,6 +1,5 @@
 #![cfg(test)]
 
-#[cfg(test)]
 mod emptied_tests {
     use crate::announce::ManifestEntry;
     use crate::describe::derive_emptied_directories;

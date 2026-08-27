@@ -1,6 +1,8 @@
 #![cfg(test)]
 
-use super::*;
+use crate::value::{JsonObject, JsonValue};
+
+use super::{js_number_to_string, parse_json, parse_json_bytes, MAX_DEPTH};
 
 fn parse(text: &str) -> JsonValue {
     parse_json(text).unwrap_or_else(|e| panic!("parse failed for {text:?}: {e}"))

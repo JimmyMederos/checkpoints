@@ -1,8 +1,9 @@
 #![cfg(test)]
 
-#[cfg(test)]
 mod tests {
-    use crate::*;
+    use std::path::Path;
+
+    use crate::{is_inside_root, LiveTreeAuthority};
 
     #[test]
     fn containment_is_strict_and_component_wise() {

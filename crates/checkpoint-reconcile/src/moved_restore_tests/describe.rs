@@ -1,9 +1,15 @@
 #![cfg(test)]
 
-#[cfg(test)]
 mod describe_tests {
-    use crate::announce::*;
-    use crate::describe::*;
+    use crate::announce::{
+        assess_delete_set, render_announcement, Announcement, ManifestEntry, RefusalKind,
+        WriteClass, DEFAULT_DELETE_THRESHOLDS,
+    };
+    use crate::describe::{
+        apply_emptied_report, derive_emptied_directories, describe_delete_set, describe_write_set,
+        inspect_intent, record_intent, AnnouncedTotals, RestoreInspection, RestoreIntent,
+        RestorePhase,
+    };
     use crate::LiveTreeAuthority;
 
     fn authority(root: &std::path::Path) -> LiveTreeAuthority {
@@ -393,7 +399,6 @@ mod describe_tests {
 
     #[test]
     fn write_description_enforces_boundaries_and_plan_known_rows() {
-        use crate::announce::*;
         let dir = temp("bounds");
         std::fs::create_dir_all(dir.join(".git")).unwrap();
         std::fs::write(dir.join(".git/config"), b"x").unwrap();

@@ -9,9 +9,7 @@ use checkpoint_integrity::prove::{
     prove_checkpoint, prove_checkpoint_for_testing, NOT_PROVED, PROVED,
 };
 
-use super::support::{
-    field, plant_symlink, tempdir,
-};
+use super::support::{field, plant_symlink, tempdir};
 
 // ---------------------------------------------------------------------------
 // Store minting for link/mode rehearsals (the conformance corpus captures

@@ -9,10 +9,7 @@ use checkpoint_recover::recover::recover;
 use checkpoint_recover::store::StoreRoot;
 
 use super::common::{self, put_manifest, put_record, record_json, TempDir};
-use super::support::{
-    build_store, sentinel_record_json,
-    ID, SENTINEL,
-};
+use super::support::{build_store, sentinel_record_json, ID, SENTINEL};
 
 // ---------------------------------------------------------------------------
 // Replacement races: a store component swapped for a symlink between

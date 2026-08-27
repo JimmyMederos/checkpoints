@@ -1,4 +1,3 @@
-
 use checkpoint_format::{JsonValue, RecordId};
 use checkpoint_history::lanes::{read_manifest, FILES_LANE};
 use checkpoint_history::store::StoreReader;

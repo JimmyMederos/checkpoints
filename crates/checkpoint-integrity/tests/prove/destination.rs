@@ -8,10 +8,7 @@ use checkpoint_integrity::prove::{
     prove_checkpoint, prove_checkpoint_for_testing, NOT_PROVED, PROVED, PROVE_CANNOT_TELL,
 };
 
-use super::support::{
-    copy_dir, corpus_dir,
-    field, plant_symlink, tempdir,
-};
+use super::support::{copy_dir, corpus_dir, field, plant_symlink, tempdir};
 
 #[test]
 fn prove_refuses_a_non_empty_into() {

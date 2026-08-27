@@ -1,6 +1,8 @@
 #![cfg(all(test, windows))]
 
-use super::*;
+use std::ffi::OsStr;
+
+use super::{WinDir, ENTRIES_LIMITED_READ};
 
 /// The seam-3 leg proof: `entries_limited` is incremental on this
 /// backend — the FindNextFile walk STOPS at the (limit + 1)-th entry

@@ -6,10 +6,7 @@ use checkpoint_recover::recover::recover;
 use checkpoint_recover::store::StoreRoot;
 
 use super::common::{put_blob, put_manifest, put_record, record_json, TempDir};
-use super::support::{
-    run_bin, store_args, CONTENT_BUDGET,
-    ID, MANIFEST_BUDGET, RECORD_BUDGET,
-};
+use super::support::{run_bin, store_args, CONTENT_BUDGET, ID, MANIFEST_BUDGET, RECORD_BUDGET};
 
 // ---------------------------------------------------------------------------
 // Calibrated role budgets: below and AT pass, ABOVE refuses typed and names

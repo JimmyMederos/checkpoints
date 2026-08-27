@@ -2,18 +2,24 @@
 
 use std::path::Path;
 
-#[cfg(test)]
 fn test_authority(root: &Path) -> checkpoint_restore::LiveTreeAuthority {
     let rooted = checkpoint_fs::PlatformRootedDir::open(root).unwrap();
     checkpoint_restore::LiveTreeAuthority::from_rooted(rooted, root).unwrap()
 }
 
-#[cfg(test)]
 mod cases {
     use super::test_authority;
-    use crate::plan::*;
+    use std::path::{Path, PathBuf};
+
+    use crate::plan::{
+        build_restore_plan, captured_paths, floors_inside_root, in_selection, near_misses,
+    };
     use checkpoint_capture::payload::CaptureRequest;
+    use checkpoint_format::{JsonObject, JsonValue, RecordId};
+    use checkpoint_history::lanes::{read_manifest, FILES_LANE};
+    use checkpoint_restore::announce::CapturedPaths;
     use checkpoint_store::save::{save_journey, FilesJourneySpec, SaveJourney};
+    use checkpoint_store::Publisher;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     // ---------------------------------------------------------------------

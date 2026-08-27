@@ -8,10 +8,7 @@ use checkpoint_recover::recover::recover;
 
 use super::common::{self, put_blob, put_manifest, put_record, record_json, TempDir};
 use super::races::spawn_swap_attacker;
-use super::support::{
-    build_store, run_bin,
-    ID,
-};
+use super::support::{build_store, run_bin, ID};
 
 // ---------------------------------------------------------------------------
 // Gate 1 fifth-audit corrections: CL-17 (privileged modes), CL-18 (`--out`

@@ -1,6 +1,17 @@
 #![cfg(test)]
 
-use super::*;
+use checkpoint_format::{ErrorKind, JsonObject, JsonValue};
+
+use crate::b64;
+use crate::crypto;
+use crate::jsval::field;
+use checkpoint_format::error::refusal;
+
+use super::{
+    key_material_from_input, open_all, open_value, same_secret, seal_value, KeyDerivation,
+    SealedEntry, StaticKeyProvider, DEFAULT_SCRYPT_N, DEFAULT_SCRYPT_P, DEFAULT_SCRYPT_R,
+    KEY_BYTES, NONCE_BYTES, SALT_BYTES, TAG_BYTES,
+};
 
 fn json(s: &str) -> JsonValue {
     checkpoint_format::parse_json(s).expect("test json")

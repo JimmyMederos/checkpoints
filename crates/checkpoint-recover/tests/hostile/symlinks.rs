@@ -1,10 +1,8 @@
 use std::os::unix::fs::symlink;
 
-
 use super::common::{put_manifest, put_record, record_json, TempDir};
 use super::support::{
-    assert_never_served, build_store, run_bin, sentinel_record_json, store_args,
-    ID,
+    assert_never_served, build_store, run_bin, sentinel_record_json, store_args, ID,
 };
 
 // ---------------------------------------------------------------------------

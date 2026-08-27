@@ -1,9 +1,8 @@
 #![cfg(test)]
 
-#[cfg(test)]
 mod write_observe_tests {
     use crate::write::{observe_for_write, WriteResolution};
-    use crate::*;
+    use crate::LiveTreeAuthority;
 
     #[test]
     fn existing_parent_observation_is_ok_not_needs_create() {

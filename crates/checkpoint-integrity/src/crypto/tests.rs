@@ -1,6 +1,5 @@
 #![cfg(test)]
 
-#[cfg(test)]
 pub(crate) mod legacy {
     use sha2::Digest;
 
@@ -440,10 +439,12 @@ pub(crate) mod legacy {
     }
 }
 
-#[cfg(test)]
 mod vectors {
     use super::legacy;
-    use crate::crypto::*;
+    use crate::crypto::{
+        gcm256_open, gcm256_seal, hkdf_sha256, same_secret, scrypt, DEFAULT_SCRYPT_N,
+        DEFAULT_SCRYPT_P, DEFAULT_SCRYPT_R, KEY_BYTES, NONCE_BYTES,
+    };
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()

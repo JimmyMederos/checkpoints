@@ -1,8 +1,11 @@
 #![cfg(test)]
 
-#[cfg(test)]
 mod announce_tests {
-    use crate::announce::*;
+
+    use crate::announce::{
+        assess_delete_set, is_orphan_staging, render_announcement, Announcement, BlockedWrite,
+        CapturedPaths, DeleteRow, OverwriteRow, RootOverride, DEFAULT_DELETE_THRESHOLDS,
+    };
 
     fn announcement(count: u64, bytes: u64) -> Announcement {
         Announcement {

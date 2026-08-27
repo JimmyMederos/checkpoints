@@ -1,9 +1,10 @@
 #![cfg(test)]
 
-#[cfg(test)]
 mod write_tests {
-    use crate::write::*;
-    use crate::*;
+    use std::path::{Path, PathBuf};
+
+    use crate::write::WriteResolution;
+    use crate::LiveTreeAuthority;
 
     struct TempRoot(PathBuf);
     impl TempRoot {

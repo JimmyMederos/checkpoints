@@ -1,9 +1,6 @@
-
-
 use super::common::{put_blob, put_manifest, put_record, record_json, TempDir};
 use super::support::{
-    assert_never_served, run_bin, sentinel_record_json, store_args,
-    ID, SENTINEL,
+    assert_never_served, run_bin, sentinel_record_json, store_args, ID, SENTINEL,
 };
 
 // ---------------------------------------------------------------------------

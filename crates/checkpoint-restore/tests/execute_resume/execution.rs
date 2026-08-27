@@ -1,4 +1,3 @@
-
 use checkpoint_restore::announce::{CapturedPaths, ManifestEntry};
 use checkpoint_restore::describe::{
     inspect_intent, record_intent, RestoreInspection, RestoreIntent, RestorePhase,
