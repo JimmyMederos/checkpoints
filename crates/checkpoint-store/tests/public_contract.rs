@@ -40,6 +40,60 @@ fn frozen_root_surface_still_compiles() {
 }
 
 #[test]
+fn frozen_module_surface_still_compiles() {
+    #[allow(unused_imports)]
+    use checkpoint_store::heads::{CreateOptions, HeadStore, MoveOptions, DEFAULT_HEAD_NAME};
+    #[allow(unused_imports)]
+    use checkpoint_store::init::{
+        init_store, init_store_with_probe, iso_ms_utc, new_kdf_settings, InitAuthorityProbe,
+        InitOutcome, InitializedStore, DEFAULT_SCRYPT_N,
+    };
+    #[allow(unused_imports)]
+    use checkpoint_store::journal::{
+        assert_reversible, describe_entry, human_age, CommandJournal, JournalKind, JournalScan,
+        JOURNAL_FILE, JOURNAL_HEAL_CRASH_POINT,
+    };
+    #[allow(unused_imports)]
+    use checkpoint_store::lane_env::{
+        capture_env, no_env_key_refusal, EnvCaptureSpec, EnvProviderSpec, RawEnvEntry,
+    };
+    #[allow(unused_imports)]
+    use checkpoint_store::lock::{
+        pause_point, with_lock, LockNotice, LockStamp, StoreLock, LOCK_FILE, PAUSE_POINTS,
+        UNREADABLE_LOCK_GRACE_MS,
+    };
+    #[allow(unused_imports)]
+    use checkpoint_store::manifest::{write_manifest, LaneSpec, ManifestPublication};
+    #[allow(unused_imports)]
+    use checkpoint_store::publish::{
+        DedupProbe, IdentityPolicy, PlatformIdentity, PublishedReceipt, Publisher,
+    };
+    #[allow(unused_imports)]
+    use checkpoint_store::record::{MintArgs, MintedRecord, RecordWriter};
+    #[allow(unused_imports)]
+    use checkpoint_store::save::{
+        captured_files_lane, captured_files_lane_with_notices, checkpoint, save_journey,
+        save_prefix, CheckpointArgs, CheckpointReceipt, EnvJourneySpec, FilesJourneySpec,
+        JourneyReceipt, Notice, SaveArgs, SaveJourney, SaveReceipt, StateJourneySpec,
+    };
+    #[allow(unused_imports)]
+    use checkpoint_store::travel::{
+        apply_head_state, assert_targets_survive, head_state_snapshot, plan_head_state, redo, undo,
+        AppliedStep, ApplyReceipt, RedoReceipt, Step, StepAction, UndoReceipt,
+    };
+    #[allow(unused_imports)]
+    use checkpoint_store::verbs::{
+        delete_head, fork, load_head, overwrite_head, rescue_head_name, DeleteReceipt, ForkArgs,
+        ForkReceipt, LoadArgs, LoadReceipt, OverwriteArgs, OverwriteReceipt, VerbClock,
+        REWIND_CONFIRM_LIMIT, VERB_CRASH_POINTS,
+    };
+
+    let _ = checkpoint_store::seam::CRASH_POINTS;
+    let _ = checkpoint_store::seam::LOAD_CRASH_POINTS;
+    let _ = checkpoint_store::seam::RESTORE_CRASH_POINTS;
+}
+
+#[test]
 fn cleanup_modules_remain_private() {
     let source = source_root();
     let lib = fs::read_to_string(source.join("lib.rs")).expect("read lib.rs");

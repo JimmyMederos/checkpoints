@@ -68,9 +68,8 @@
 //!
 //! # Scope notes
 //!
-//! - `load`'s `inverse: null` irreversibility is moot until Gate 4's load
-//!   verb exists; `load` is deliberately NOT implemented here. The
-//!   irreversible-entry path (`undo/irreversible`) is still reachable via
+//! - `load` writes `inverse: null`, so it is deliberately not reversible by
+//!   this state machine. The irreversible-entry path is also reachable via
 //!   any journal row without an `inverse`, and tested that way.
 //! - Deliberately NOT guarded by [`assert_targets_survive`]: the
 //!   snapshot's `current` pointer (:943–948) — making a head current cannot

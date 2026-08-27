@@ -15,8 +15,10 @@
 //! panicking staging-name shim; see DEPENDENCY_POLICY.md's getrandom
 //! record).
 //!
-//! Status: Gate 2. The save prefix ends at record publication; heads and
-//! journal are Gate 3 (rust-campaign/GATE2-INTERFACES.md).
+//! The crate now owns the complete store-side mutation path: initialization,
+//! publication, save/checkpoint, heads, journal, mutation verbs, and
+//! undo/redo travel. Higher-level restore composition remains in its owning
+//! crates.
 
 #![forbid(unsafe_code)]
 
