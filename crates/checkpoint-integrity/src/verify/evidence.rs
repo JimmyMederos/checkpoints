@@ -1,5 +1,5 @@
 use super::*;
-pub fn classify_error_code(code: &str) -> &'static str {
+pub(super) fn classify_error_code(code: &str) -> &'static str {
     if CANNOT_TELL_CODES.contains(&code) {
         VERIFY_CANNOT_TELL
     } else {

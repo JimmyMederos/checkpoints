@@ -80,10 +80,13 @@ const HEAD_BUDGET: checkpoint_fs::ByteBudget = checkpoint_fs::ByteBudget::HEAD;
 /// past is cannot-tell; anything else is a statement about the bytes. Typed
 /// (`area/code`) errors go through [`classify_checkpoint_error`], which also
 /// consults the errno a wrapper carries in `detail.code`.
-
 mod evidence;
 mod render;
 mod scan;
+
+pub fn classify_error_code(code: &str) -> &'static str {
+    evidence::classify_error_code(code)
+}
 
 pub fn verify_store(
     store: &StoreReader,
