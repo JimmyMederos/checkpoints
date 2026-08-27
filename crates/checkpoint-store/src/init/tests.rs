@@ -1,4 +1,3 @@
-
 use super::*;
 use crate::record::{MintArgs, RecordWriter};
 use checkpoint_format::{hash_canonical, omit};
