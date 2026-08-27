@@ -10,16 +10,32 @@ use crate::JsonValue;
 
 /// JavaScript `String(value)` and template interpolation for a present value.
 pub fn js_string(value: &JsonValue) -> String {
+    js_string_with(value, false)
+}
+
+/// JavaScript `String(value)` after an integer has passed through the frozen
+/// engine's Number-valued JSON boundary.
+///
+/// This differs from [`js_string`] only for directly constructed integers
+/// outside JavaScript's safe range. History and CLI previously modeled that
+/// boundary through `f64`; public format/CAS APIs preserved exact Rust `i64`
+/// diagnostic text. Both observable contracts remain explicit.
+pub fn js_string_via_number(value: &JsonValue) -> String {
+    js_string_with(value, true)
+}
+
+fn js_string_with(value: &JsonValue, via_number: bool) -> String {
     match value {
         JsonValue::Null => "null".to_string(),
         JsonValue::Bool(value) => value.to_string(),
-        JsonValue::Int(value) => js_number_to_string(*value as f64),
+        JsonValue::Int(value) if via_number => js_number_to_string(*value as f64),
+        JsonValue::Int(value) => value.to_string(),
         JsonValue::Str(value) => value.clone(),
         JsonValue::Array(entries) => entries
             .iter()
             .map(|entry| match entry {
                 JsonValue::Null => String::new(),
-                other => js_string(other),
+                other => js_string_with(other, via_number),
             })
             .collect::<Vec<_>>()
             .join(","),
@@ -50,16 +66,18 @@ pub fn js_truthy_or_undefined(value: Option<&JsonValue>) -> bool {
     value.is_some_and(js_truthy)
 }
 
-/// JavaScript strict equality for the persisted scalar model.
+/// JavaScript strict equality for the persisted value model.
 ///
-/// Containers are reference values in JavaScript. Separately parsed
-/// containers therefore never compare equal through this value-only seam.
+/// Containers compare by reference identity: the same borrowed value equals
+/// itself, while separately parsed or constructed containers do not.
 pub fn js_strict_eq(left: &JsonValue, right: &JsonValue) -> bool {
     match (left, right) {
         (JsonValue::Null, JsonValue::Null) => true,
         (JsonValue::Bool(left), JsonValue::Bool(right)) => left == right,
         (JsonValue::Int(left), JsonValue::Int(right)) => left == right,
         (JsonValue::Str(left), JsonValue::Str(right)) => left == right,
+        (JsonValue::Array(_), JsonValue::Array(_))
+        | (JsonValue::Object(_), JsonValue::Object(_)) => std::ptr::eq(left, right),
         _ => false,
     }
 }
@@ -93,6 +111,14 @@ mod tests {
             "[object Object]"
         );
         assert_eq!(js_string_or_undefined(None), "undefined");
+        assert_eq!(
+            js_string(&JsonValue::Int(9_007_199_254_740_993)),
+            "9007199254740993"
+        );
+        assert_eq!(
+            js_string_via_number(&JsonValue::Int(9_007_199_254_740_993)),
+            "9007199254740992"
+        );
     }
 
     #[test]
@@ -103,6 +129,8 @@ mod tests {
         assert!(!js_truthy_or_undefined(None));
         assert!(js_strict_eq(&JsonValue::Int(1), &JsonValue::Int(1)));
         assert!(!js_strict_eq(&JsonValue::Int(1), &JsonValue::from("1")));
+        let same = JsonValue::Array(Vec::new());
+        assert!(js_strict_eq(&same, &same));
         assert!(!js_strict_eq(
             &JsonValue::Array(Vec::new()),
             &JsonValue::Array(Vec::new())

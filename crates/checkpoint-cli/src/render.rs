@@ -2,7 +2,7 @@
 //! never disagree about what an answer says. Each function reads the SAME
 //! payload `--json` would print.
 
-use checkpoint_format::{js_string, js_string_or_undefined, JsonValue};
+use checkpoint_format::{js_string_via_number as tpl, JsonValue};
 use checkpoint_history::graph::GraphDetail;
 use checkpoint_history::window::{render_hide_window, WindowReceipt};
 
@@ -14,14 +14,9 @@ fn field<'a>(value: &'a JsonValue, key: &str) -> Option<&'a JsonValue> {
     value.as_object().and_then(|object| object.get(key))
 }
 
-/// JS template-literal `${v}` for the persisted value model.
-fn tpl(value: &JsonValue) -> String {
-    js_string(value)
-}
-
 /// `${v}` where the key may be absent (JS `undefined`).
 fn tpl_undefined(value: Option<&JsonValue>) -> String {
-    js_string_or_undefined(value)
+    value.map(tpl).unwrap_or_else(|| "undefined".to_string())
 }
 
 /// `String.prototype.padEnd`, measured in UTF-16 code units like the JS.

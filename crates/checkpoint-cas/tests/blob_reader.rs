@@ -249,6 +249,7 @@ fn descriptors_of_any_other_shape_are_refused_by_name() {
         (JsonValue::Null, "null"),
         (JsonValue::Bool(true), "true"),
         (JsonValue::Int(42), "42"),
+        (JsonValue::Int(9_007_199_254_740_993), "9007199254740993"),
         (
             JsonValue::Array(vec![JsonValue::Int(1), JsonValue::Null, JsonValue::Int(2)]),
             "1,,2",

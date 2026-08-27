@@ -11,7 +11,9 @@
 use checkpoint_format::error::refusal;
 use checkpoint_format::{JsonObject, JsonValue};
 
-pub(crate) use checkpoint_format::js::{js_field, js_strict_eq, js_string, js_truthy};
+pub(crate) use checkpoint_format::js::{
+    js_field, js_strict_eq, js_string_via_number as js_string, js_truthy,
+};
 
 use crate::error::Error;
 use crate::text::utf16_cmp;

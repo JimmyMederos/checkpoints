@@ -290,6 +290,10 @@ mod tests {
         assert_eq!(major_of(Some(JsonValue::from("1abc"))), Some(1));
         assert_eq!(major_of(Some(JsonValue::from(" 1 "))), Some(1));
         assert_eq!(major_of(Some(JsonValue::Int(1))), Some(1));
+        assert_eq!(
+            major_of(Some(JsonValue::Int(9_007_199_254_740_993))),
+            Some(9_007_199_254_740_993)
+        );
         // String([1]) === "1" — the absurd-but-real JS corner.
         assert_eq!(
             major_of(Some(JsonValue::Array(vec![JsonValue::Int(1)]))),

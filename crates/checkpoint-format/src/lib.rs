@@ -99,7 +99,8 @@ pub use heads::{
 };
 pub use ids::{ContentHash, RecordId};
 pub use js::{
-    js_field, js_strict_eq, js_string, js_string_or_undefined, js_truthy, js_truthy_or_undefined,
+    js_field, js_strict_eq, js_string, js_string_or_undefined, js_string_via_number, js_truthy,
+    js_truthy_or_undefined,
 };
 pub use layout::{layout, StorePaths};
 pub use os_code::os_code;
