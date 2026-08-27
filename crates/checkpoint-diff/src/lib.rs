@@ -24,6 +24,7 @@ mod compare;
 mod config;
 mod content;
 mod model;
+mod response;
 mod selection;
 pub mod text_diff;
 pub mod tree;
