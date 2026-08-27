@@ -120,4 +120,3 @@ pub(super) fn render_prove(result: &JsonValue) -> Vec<String> {
     );
     lines
 }
-

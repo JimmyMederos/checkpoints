@@ -305,11 +305,3 @@ fn restore_refused(
         ]),
     )
 }
-
-/// Where to rehearse (`prove-verb.mjs:207-233`). A non-empty target is
-/// REFUSED — the executor deletes what the manifest lacks, so pointing this
-/// verb at a directory with anything in it would hand a rehearsal the
-/// authority of the real thing. The inside-store refusal is decided on
-/// CANONICALIZED paths, not the lexical spelling: a symlinked alias of the
-/// store is still the store. The reported `target` keeps the operator's
-/// spelling; only the refusal consults the canonical form.
