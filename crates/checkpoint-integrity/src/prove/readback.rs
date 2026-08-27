@@ -324,7 +324,7 @@ fn prove_link(
 /// A mode this platform cannot observe is not a mode that matched
 /// (`modeVerdictFor`, `prove-verb.mjs:309-314`). The mode verdict never
 /// changes the entry's state.
-fn mode_verdict(
+pub(super) fn mode_verdict(
     entry_mode: Option<u32>,
     observed_mode: Option<u32>,
     mode_observable: bool,
@@ -352,7 +352,7 @@ fn mode_verdict(
 /// handle layer's typed refusals map onto the errno the equivalent JS
 /// `lstat`/`open` would have hit (the same mapping verify makes for a
 /// directory at an object path).
-fn readback_code(error: &CheckpointError) -> String {
+pub(super) fn readback_code(error: &CheckpointError) -> String {
     if error.code == "fs/type-mismatch" {
         return match error.detail.get("actual").and_then(JsonValue::as_str) {
             Some("directory") => "EISDIR".to_string(),
@@ -365,7 +365,7 @@ fn readback_code(error: &CheckpointError) -> String {
 
 /// `hash.slice(0, 12)` — UTF-16 unit slicing; hashes are ASCII, and an
 /// absent claim is JS `String(undefined)`.
-fn slice12(hash: Option<&str>) -> String {
+pub(super) fn slice12(hash: Option<&str>) -> String {
     match hash {
         Some(hash) => hash.chars().take(12).collect(),
         None => "undefined".to_string(),
@@ -373,7 +373,7 @@ fn slice12(hash: Option<&str>) -> String {
 }
 
 /// One read-back row from (key, value) pairs in JS insertion order.
-fn row(fields: &[(&'static str, JsonValue)]) -> JsonValue {
+pub(super) fn row(fields: &[(&'static str, JsonValue)]) -> JsonValue {
     let mut object = JsonObject::new();
     for (key, value) in fields {
         object.set(*key, value.clone());

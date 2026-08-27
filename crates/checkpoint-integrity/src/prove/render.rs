@@ -1,6 +1,6 @@
 use super::readback::count_of;
 use super::*;
-const HEADLINE_PROVED: &str = "PROVED — every file came back byte-for-byte";
+pub(super) const HEADLINE_PROVED: &str = "PROVED — every file came back byte-for-byte";
 const HEADLINE_NOT_PROVED: &str = "NOT PROVED — the restore did not reproduce this checkpoint";
 const HEADLINE_CANNOT_TELL: &str =
     "CANNOT TELL — some entries could not be checked, so nothing is being claimed";

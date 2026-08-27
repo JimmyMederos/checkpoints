@@ -1,6 +1,9 @@
 #![cfg(test)]
 
 use super::*;
+use super::readback::{count_of, mode_verdict, readback_code, row, slice12, tally};
+use super::render::HEADLINE_PROVED;
+
 fn finding(path: &str, state: &str) -> JsonValue {
     row(&[
         ("path", JsonValue::from(path)),

@@ -166,7 +166,6 @@ pub fn prove_checkpoint_for_testing(
 }
 
 #[allow(clippy::too_many_arguments)]
-
 mod compare;
 mod orchestration;
 mod readback;
