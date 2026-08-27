@@ -1,5 +1,6 @@
 //! Executable Wave 6 take public API and private ownership snapshot.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use checkpoint_format::CheckpointError;
@@ -54,4 +55,22 @@ fn frozen_take_signatures_and_outcome_shape_compile() {
         let _: usize = outcome.verified;
     }
     let _: fn(TakeOutcome) = outcome_fields;
+}
+
+#[test]
+fn take_cleanup_modules_are_exactly_private() {
+    let source = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("take.rs"),
+    )
+    .expect("read take owner");
+    for module in ["render", "selection"] {
+        assert!(source
+            .lines()
+            .any(|line| line.trim() == format!("mod {module};")));
+        assert!(!source
+            .lines()
+            .any(|line| line.trim() == format!("pub mod {module};")));
+    }
 }
