@@ -122,6 +122,25 @@ fn history_protocol_code_vocabulary_is_exact() {
     assert_eq!(found, expected);
 }
 
+#[test]
+fn graph_cleanup_modules_are_exactly_private() {
+    let source = fs::read_to_string(source_root().join("graph.rs")).expect("read graph owner");
+    for module in ["budget", "divergence", "fork", "model", "read"] {
+        assert!(
+            source
+                .lines()
+                .any(|line| line.trim() == format!("mod {module};")),
+            "graph.rs must privately own {module}"
+        );
+        assert!(
+            !source
+                .lines()
+                .any(|line| line.trim() == format!("pub mod {module};")),
+            "graph.rs must not publish {module}"
+        );
+    }
+}
+
 fn protocol_code_shape(value: &str) -> bool {
     let Some((family, code)) = value.split_once('/') else {
         return false;
