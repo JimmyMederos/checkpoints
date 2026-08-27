@@ -1,5 +1,11 @@
 use super::target::lexical_resolve;
-use super::*;
+use std::path::Path;
+
+use checkpoint_format::value::{JsonObject, JsonValue};
+use checkpoint_fs::{ByteBudget, PlatformRootedDir};
+use checkpoint_history::error::Error;
+use checkpoint_reconcile::{ManifestEntry, TreeManifest};
+
 /// AND HOW DOES THIS DIFFER FROM WHAT I HAVE NOW (`compareTree`,
 /// `prove-verb.mjs:365-385`): hash the live tree's copy of each entry. A
 /// COUNT, not a diff — a file that cannot be read is counted apart from one

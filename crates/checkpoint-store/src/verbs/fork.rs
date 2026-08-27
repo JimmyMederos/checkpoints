@@ -7,7 +7,10 @@ use crate::lock::with_lock;
 use crate::publish::Publisher;
 use crate::record::flatten;
 
-use super::mutation::*;
+use super::mutation::{
+    append_command, crash_point, default_fork_name, head_state, heads_reader, heads_store, journal,
+    lock_notice_rows, records_reader, VerbClock,
+};
 
 /// Arguments of [`fork`]: the at-record reference (full id or short serial),
 /// an optional explicit new head name (absent → [`default_fork_name`]), and

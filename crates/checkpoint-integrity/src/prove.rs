@@ -72,20 +72,11 @@
 //!   `"prove"` the reconcile crate's doc comment suggests; the value never
 //!   reaches the prove result either way.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
-use checkpoint_format::value::{JsonObject, JsonValue};
-use checkpoint_format::{CheckpointError, RecordId};
-use checkpoint_fs::{ByteBudget, PlatformRootedDir};
-use checkpoint_history::error::{refusal, Error};
-use checkpoint_history::lanes::{read_manifest, FILES_LANE};
+use checkpoint_format::value::JsonValue;
+use checkpoint_history::error::Error;
 use checkpoint_history::store::StoreReader;
-use checkpoint_reconcile::{
-    plan_reconcile, scratch_materialize, EntryOutcome, ManifestEntry, ReconcilePolicy,
-    ScratchMaterializeAuthority, TreeManifest, TreeObservation, MODE_MASK,
-};
-
-use crate::verify::format_bytes;
 
 pub const PROVE_SCHEMA_VERSION: i64 = 1;
 

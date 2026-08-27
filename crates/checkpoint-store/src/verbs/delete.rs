@@ -5,7 +5,10 @@ use crate::lock::with_lock;
 use crate::publish::Publisher;
 use crate::record::flatten;
 
-use super::mutation::*;
+use super::mutation::{
+    append_command, crash_point, head_state, heads_reader, heads_store, journal, lock_notice_rows,
+    VerbClock,
+};
 
 /// What [`delete_head`] hands back.
 #[derive(Debug, Clone)]

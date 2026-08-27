@@ -16,19 +16,11 @@
 //!   diagnostic unrepeatable;
 //! - Q5 orphans: counted, never judged.
 
-use std::collections::BTreeSet;
-
-use checkpoint_format::value::{JsonObject, JsonValue};
-use checkpoint_format::{CheckpointError, ContentHash, RecordId};
+use checkpoint_format::value::JsonValue;
 use checkpoint_history::error::Error;
-use checkpoint_history::lanes::{lane_blob_refs, read_manifest};
 use checkpoint_history::store::StoreReader;
 
-use crate::envelope::{open_all, KeyProvider, SealedEntry};
-use crate::jsval::field;
-use crate::receipts::{
-    explain_missing_object, quarantine_copy, why_it_is_gone, StoreFs, GONE_RETIRED, GONE_UNREADABLE,
-};
+use crate::envelope::KeyProvider;
 
 pub const VERIFY_SCHEMA_VERSION: i64 = 1;
 

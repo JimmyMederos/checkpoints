@@ -2,7 +2,10 @@
 
 use super::readback::{count_of, mode_verdict, readback_code, row, slice12, tally};
 use super::render::HEADLINE_PROVED;
-use super::*;
+use super::{
+    render_prove, ENTRY_CANNOT_TELL, ENTRY_MATCHED, ENTRY_MISSING, ENTRY_WRONG_BYTES, PROVED,
+};
+use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 
 fn finding(path: &str, state: &str) -> JsonValue {
     row(&[

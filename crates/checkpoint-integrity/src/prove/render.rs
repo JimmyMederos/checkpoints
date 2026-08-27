@@ -1,5 +1,13 @@
 use super::readback::count_of;
-use super::*;
+
+use checkpoint_format::value::JsonValue;
+
+use crate::verify::format_bytes;
+
+use super::{
+    ENTRY_CANNOT_TELL, ENTRY_MATCHED, ENTRY_MISSING, ENTRY_SAMPLE, ENTRY_WRONG_BYTES, NOT_PROVED,
+    PROVED, PROVE_CANNOT_TELL,
+};
 pub(super) const HEADLINE_PROVED: &str = "PROVED — every file came back byte-for-byte";
 const HEADLINE_NOT_PROVED: &str = "NOT PROVED — the restore did not reproduce this checkpoint";
 const HEADLINE_CANNOT_TELL: &str =

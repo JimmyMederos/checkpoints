@@ -1,4 +1,13 @@
-use super::*;
+use std::ffi::OsStr;
+use std::path::Path;
+
+use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
+
+use crate::backend::{DirEntryInfo, DirHandle, HandleIdentity};
+use crate::error::io as io_err;
+use crate::path::validate_rel_path;
+
+use super::{open_subdir_err, RootedDir};
 
 impl<D: DirHandle> RootedDir<D> {
     pub fn open(path: &Path) -> Result<Self, CheckpointError> {

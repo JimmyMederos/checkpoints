@@ -1,7 +1,23 @@
 use super::compare::compare_tree;
 use super::readback::{count_of, read_back, tally};
 use super::target::resolve_target;
-use super::*;
+use std::path::Path;
+
+use checkpoint_format::value::{JsonObject, JsonValue};
+use checkpoint_format::{CheckpointError, RecordId};
+use checkpoint_fs::PlatformRootedDir;
+use checkpoint_history::error::{refusal, Error};
+use checkpoint_history::lanes::{read_manifest, FILES_LANE};
+use checkpoint_history::store::StoreReader;
+use checkpoint_reconcile::{
+    plan_reconcile, scratch_materialize, EntryOutcome, ReconcilePolicy,
+    ScratchMaterializeAuthority, TreeManifest, TreeObservation,
+};
+
+use super::{
+    ResolvedTarget, ENTRY_CANNOT_TELL, ENTRY_MATCHED, ENTRY_MISSING, ENTRY_WRONG_BYTES, NOT_PROVED,
+    NO_FILES_LANE, PROVED, PROVE_CANNOT_TELL, PROVE_SCHEMA_VERSION, RESTORE_REFUSED,
+};
 pub(super) fn prove_inner(
     store: &StoreReader,
     reference: Option<&str>,

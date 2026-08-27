@@ -7,7 +7,9 @@ use crate::lock::with_lock;
 use crate::publish::Publisher;
 use crate::record::flatten;
 
-use super::mutation::*;
+use super::mutation::{
+    head_state, heads_reader, heads_store, journal, lock_notice_rows, records_reader, VerbClock,
+};
 
 /// Arguments of [`load_head`] (`store.mjs:675`): the head name, the tip the
 /// caller saw when picking (the §1a stable-identity pin — absent/empty means

@@ -1,4 +1,12 @@
-use super::*;
+use std::path::Path;
+
+use checkpoint_format::value::{JsonObject, JsonValue};
+use checkpoint_format::CheckpointError;
+use checkpoint_fs::{ByteBudget, PlatformRootedDir};
+use checkpoint_history::error::Error;
+use checkpoint_reconcile::{EntryOutcome, ManifestEntry, TreeManifest, MODE_MASK};
+
+use super::{ResolvedTarget, ENTRY_CANNOT_TELL, ENTRY_MATCHED, ENTRY_MISSING, ENTRY_WRONG_BYTES};
 /// The read-back tally: rows plus the JS `files`/`links`/`bytes` counters
 /// with their exact increment points (`prove-verb.mjs:241-300`).
 pub(super) struct ReadBack {

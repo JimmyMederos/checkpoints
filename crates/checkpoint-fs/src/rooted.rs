@@ -7,16 +7,14 @@
 //! (ENOENT) is an answer (`Ok(None)`), not an error (C8/R3); everything else
 //! is a typed [`CheckpointError`].
 
-use std::ffi::OsStr;
-use std::io::{self, Read, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 
-use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
+use checkpoint_format::CheckpointError;
 
-use crate::backend::{DirEntryInfo, DirHandle, EntryKind, EntryMeta, HandleIdentity};
+use crate::backend::{DirHandle, EntryKind, HandleIdentity};
 use crate::budget::ByteBudget;
-use crate::error::{budget_exceeded, io as io_err, type_mismatch};
-use crate::path::validate_rel_path;
+use crate::error::{io as io_err, type_mismatch};
 
 /// Streaming read chunk: 64 KiB, the only allocation a streaming read ever
 /// makes regardless of file size or budget (R4/B5).

@@ -5,4 +5,7 @@
 //! depends on integrity, which depends on reconcile). Every existing import
 //! path (`checkpoint_store::seam::*`) keeps compiling byte-for-byte.
 
-pub use checkpoint_format::seam::*;
+pub use checkpoint_format::seam::{
+    crash_point, pause_point, CRASH_POINTS, LOAD_CRASH_POINTS, MATERIALIZE_PAUSE_POINTS,
+    PAUSE_POINTS, RESTORE_CRASH_POINTS,
+};

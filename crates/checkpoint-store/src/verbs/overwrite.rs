@@ -6,7 +6,10 @@ use crate::lock::with_lock;
 use crate::publish::Publisher;
 use crate::record::flatten;
 
-use super::mutation::*;
+use super::mutation::{
+    append_command, crash_point, head_state, heads_reader, heads_store, journal, lock_notice_rows,
+    records_reader, rescue_head_name, VerbClock, REWIND_CONFIRM_LIMIT,
+};
 
 /// Arguments of [`overwrite_head`]. `reason` rides the head move
 /// (default `"overwrite"`).

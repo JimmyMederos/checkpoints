@@ -1,4 +1,14 @@
-use super::*;
+use std::ffi::OsStr;
+use std::io::{self, Read, Write};
+
+use checkpoint_format::CheckpointError;
+
+use crate::backend::{DirEntryInfo, DirHandle, EntryKind, EntryMeta};
+use crate::budget::ByteBudget;
+use crate::error::{budget_exceeded, io as io_err, type_mismatch};
+use crate::path::validate_rel_path;
+
+use super::{is_absent, nofollow_refused, posix_slashed, RootedDir, StreamOutcome, STREAM_CHUNK};
 
 impl<D: DirHandle> RootedDir<D> {
     /// lstat-style metadata for `rel` without following a terminal symlink

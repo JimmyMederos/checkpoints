@@ -1,4 +1,9 @@
-use super::*;
+use std::path::{Component, Path, PathBuf};
+
+use checkpoint_format::value::{JsonObject, JsonValue};
+use checkpoint_history::error::{refusal, Error};
+
+use super::{ResolvedTarget, TARGET_INSIDE_STORE, TARGET_NOT_EMPTY};
 /// Where to rehearse (`prove-verb.mjs:207-233`). A non-empty target is
 /// REFUSED — the executor deletes what the manifest lacks, so pointing this
 /// verb at a directory with anything in it would hand a rehearsal the

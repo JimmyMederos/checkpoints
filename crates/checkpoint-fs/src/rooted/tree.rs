@@ -1,4 +1,13 @@
-use super::*;
+use std::ffi::OsStr;
+use std::io::{self};
+
+use checkpoint_format::CheckpointError;
+
+use crate::backend::{DirHandle, EntryKind};
+use crate::error::{io as io_err, type_mismatch};
+use crate::path::validate_rel_path;
+
+use super::{is_absent, nofollow_refused, open_subdir_err, RootedDir, SymlinkOutcome, MODE_MASK};
 
 impl<D: DirHandle> RootedDir<D> {
     /// Create the directory chain for `rel` (every component a real
