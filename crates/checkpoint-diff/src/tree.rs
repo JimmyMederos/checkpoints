@@ -55,16 +55,17 @@ use checkpoint_reconcile::manifest::{
 use checkpoint_reconcile::plan::{plan_reconcile, Conflict, Effect};
 use checkpoint_reconcile::policy::ReconcilePolicy;
 
+use crate::compare::display_label;
+use crate::config::{
+    validate, Detail, DiffOptions, DIFF_SCHEMA_VERSION, HUNKS_NOT_REQUESTED, HUNKS_UNREADABLE,
+    STATUS_ADDED, STATUS_CHANGED, STATUS_MODE_ONLY, STATUS_REMOVED,
+};
 use crate::content::{blob_bytes, read_files_lane};
 use crate::model::{
     entry_side, two_way_row, Envelope, ManifestMap, Row, RowBody, SideEntry, SideSource,
 };
+use crate::response::{fit_to_budget, summarize};
 use crate::selection::{in_selection, normalize_selectors, utf16_cmp};
-use crate::verb::{
-    display_label, fit_to_budget, summarize, validate, Detail, DiffOptions, DIFF_SCHEMA_VERSION,
-    HUNKS_NOT_REQUESTED, HUNKS_UNREADABLE, STATUS_ADDED, STATUS_CHANGED, STATUS_MODE_ONLY,
-    STATUS_REMOVED,
-};
 
 /// Which question was asked (`DIFF_FORM_TREE`, diff-verb.mjs:123).
 pub const DIFF_FORM_TREE: &str = "tree";

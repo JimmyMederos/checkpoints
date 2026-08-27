@@ -561,4 +561,36 @@ pub(crate) fn two_way_row(status: &str, path: &str, from: SideEntry, to: SideEnt
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::{SideEntry, SideSource};
+
+    #[test]
+    fn same_outcome_treats_two_deletions_as_identical() {
+        let present = |mode: Option<i64>| SideEntry::Present {
+            kind: "file".to_string(),
+            size: Some(10),
+            hash: Some("deadbeef".to_string()),
+            mode,
+            target: None,
+            source: SideSource::Manifest,
+            unreadable: None,
+        };
+        assert!(SideEntry::same_outcome(
+            &SideEntry::Absent,
+            &SideEntry::Absent
+        ));
+        assert!(!SideEntry::same_outcome(&SideEntry::Absent, &present(None)));
+        assert!(!SideEntry::same_outcome(&present(None), &SideEntry::Absent));
+        assert!(SideEntry::same_outcome(
+            &present(Some(0o644)),
+            &present(Some(0o644))
+        ));
+        assert!(!SideEntry::same_outcome(
+            &present(Some(0o644)),
+            &present(Some(0o755))
+        ));
+    }
+}
+
 // ---------------------------------------------------------------------------

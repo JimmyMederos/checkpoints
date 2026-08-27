@@ -293,4 +293,169 @@ pub(crate) fn budget_actual(result: &JsonObject) -> i64 {
     budget_field_int(result, "actual_bytes")
 }
 
+#[cfg(test)]
+mod tests {
+    use super::{budget_actual, budget_field_int, budget_met, fit_to_budget};
+    use crate::config::{DIFF_SCHEMA_VERSION, HUNKS_DROPPED_BY_BUDGET, STATUS_CHANGED};
+    use crate::model::{Holder, Row, RowBody, SideEntry, SideSource};
+    use checkpoint_format::stringify_json;
+    use checkpoint_format::value::{JsonObject, JsonValue};
+
+    /// A two-way `changed` row carrying one realistic hunk so carriesHunks
+    /// holds and the byte cost is real.
+    fn changed_row_with_hunks(path: &str, pad: usize) -> Row {
+        let mut row = Row {
+            path: path.to_string(),
+            body: RowBody::TwoWay {
+                status: STATUS_CHANGED.to_string(),
+                from: SideEntry::Present {
+                    kind: "file".to_string(),
+                    size: Some(pad as i64),
+                    hash: Some("a".repeat(64)),
+                    mode: Some(0o644),
+                    target: None,
+                    source: SideSource::Manifest,
+                    unreadable: None,
+                },
+                holder: Holder::new_row(SideEntry::Present {
+                    kind: "file".to_string(),
+                    size: Some(pad as i64),
+                    hash: Some("b".repeat(64)),
+                    mode: Some(0o644),
+                    target: None,
+                    source: SideSource::Manifest,
+                    unreadable: None,
+                }),
+            },
+        };
+        let mut hunk = JsonObject::new();
+        hunk.set("old_start", JsonValue::Int(1));
+        hunk.set("old_lines", JsonValue::Int(1));
+        hunk.set("new_start", JsonValue::Int(1));
+        hunk.set("new_lines", JsonValue::Int(1));
+        hunk.set("header", JsonValue::from("@@ -1,1 +1,1 @@"));
+        hunk.set("pad", JsonValue::from("z".repeat(pad)));
+        hunk.set("lines", JsonValue::Array(Vec::new()));
+        if let RowBody::TwoWay { holder, .. } = &mut row.body {
+            holder.hunks = vec![JsonValue::Object(hunk)];
+            holder.hunks_state = Some("complete".to_string());
+        }
+        row
+    }
+
+    fn payload_with(rows: &[Row]) -> JsonObject {
+        let mut payload = JsonObject::new();
+        payload.set("schema", JsonValue::Int(DIFF_SCHEMA_VERSION));
+        payload.set(
+            "files",
+            JsonValue::Array(rows.iter().map(Row::to_json).collect()),
+        );
+        payload
+    }
+
+    fn strip(payload: &JsonObject) -> i64 {
+        stringify_json(&JsonValue::Object(payload.clone()))
+            .expect("stringifies")
+            .len() as i64
+    }
+
+    #[test]
+    fn generous_budget_keeps_everything_and_seals_honestly() {
+        let rows = vec![
+            changed_row_with_hunks("a.txt", 40),
+            changed_row_with_hunks("b.txt", 40),
+        ];
+        let fitted = fit_to_budget(payload_with(&rows), &rows, 100_000).expect("fits");
+        let object = fitted.as_object().expect("object");
+        assert_eq!(
+            strip(object),
+            budget_actual(object),
+            "actual_bytes must equal serialized length"
+        );
+        assert!(budget_met(object));
+        assert_eq!(budget_field_int(object, "files_total"), 2);
+        assert_eq!(budget_field_int(object, "hunks_shown"), 2);
+        assert_eq!(budget_field_int(object, "hunks_dropped"), 0);
+    }
+
+    #[test]
+    fn tight_budget_drops_hunks_never_rows_and_stays_honest_below_the_floor() {
+        // Two fat rows against a tiny budget: both hunks dropped, every file
+        // still listed, receipt says met:false HONESTLY.
+        let rows = vec![
+            changed_row_with_hunks("a.txt", 200),
+            changed_row_with_hunks("b.txt", 200),
+        ];
+        let fitted = fit_to_budget(payload_with(&rows), &rows, 120).expect("publishes");
+        let object = fitted.as_object().expect("object");
+        // THE FILE LIST IS NEVER TRIMMED.
+        let files = object
+            .get("files")
+            .and_then(JsonValue::as_array)
+            .expect("files");
+        assert_eq!(files.len(), 2);
+        for file in files {
+            let holder = file.as_object().unwrap();
+            assert_eq!(
+                holder.get("hunks_state").and_then(JsonValue::as_str),
+                Some(HUNKS_DROPPED_BY_BUDGET)
+            );
+            assert!(holder
+                .get("hunks")
+                .and_then(JsonValue::as_array)
+                .is_some_and(|h| h.is_empty()));
+        }
+        assert_eq!(budget_field_int(object, "hunks_dropped"), 2);
+        assert_eq!(budget_field_int(object, "hunks_shown"), 0);
+        // Below the all-stripped floor: honest met:false, checkable bytes.
+        assert!(!budget_met(object));
+        assert_eq!(strip(object), budget_actual(object));
+    }
+
+    #[test]
+    fn tight_budget_keeps_a_prefix_of_the_reading_order() {
+        // Three fat rows against a budget between the all-stripped floor and
+        // the everything-full total: end-first drop then refill keeps a
+        // PREFIX of the path order (reading order intact from the top).
+        let rows = vec![
+            changed_row_with_hunks("a.txt", 150),
+            changed_row_with_hunks("b.txt", 150),
+            changed_row_with_hunks("c.txt", 150),
+        ];
+        let full_total = strip(&payload_with(&rows));
+        let mut floored: Vec<Row> = rows.clone();
+        for row in &mut floored {
+            row.strip_hunks();
+        }
+        let floor_total = strip(&payload_with(&floored));
+        let budget = (floor_total + full_total) / 2;
+        let fitted = fit_to_budget(payload_with(&rows), &rows, budget).expect("publishes");
+        let object = fitted.as_object().expect("object");
+        let shown = budget_field_int(object, "hunks_shown");
+        let dropped = budget_field_int(object, "hunks_dropped");
+        assert_eq!(shown + dropped, 3);
+        assert!(shown >= 1, "the mid-budget must keep at least one hunk set");
+        let files = object
+            .get("files")
+            .and_then(JsonValue::as_array)
+            .expect("files");
+        let mut seen_dropped = false;
+        for file in files {
+            let state = file
+                .as_object()
+                .unwrap()
+                .get("hunks_state")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("complete");
+            if state == HUNKS_DROPPED_BY_BUDGET {
+                seen_dropped = true;
+            } else {
+                assert!(!seen_dropped, "kept hunks must precede dropped ones");
+            }
+        }
+        assert!(budget_met(object));
+        assert_eq!(strip(object), budget_actual(object));
+    }
+}
+
 // ---------------------------------------------------------------------------
