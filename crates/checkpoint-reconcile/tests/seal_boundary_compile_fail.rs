@@ -441,9 +441,6 @@ fn main() {
             // RUNTIME refusal law of the only live door — execute_restore
             // refusing without typed evidence before any rescue/effect — is
             // executed elsewhere, by name:
-            //   crates/checkpoint-reconcile: lib tests
-            //     admission::tests::admission_refuses_an_evidence_less_control_directory? NO —
-            //   the executor-level law lives in:
             //   crates/checkpoint-restore/tests/execute_resume.rs ::
             //     confirmation/stale-token/unusual-gate refusals
             //   crates/checkpoint-cli/tests/ceremony_real_binary.rs ::
@@ -451,10 +448,6 @@ fn main() {
             //     --yes alone refuses restore/unusual-delete-set
             // This harness deliberately does not duplicate process-level
             // execution; it would add no resolving power over those suites.
-            //
-            // (Round-10 review aside about deleted AdmittedRestore unit
-            // tests is itself OBSOLETE — round 8 deleted that entire type;
-            // no such tests ever existed as admission tests — removed.)
         }
 
         // (name, body, expected_diagnostic_fragments) — every fragment must
