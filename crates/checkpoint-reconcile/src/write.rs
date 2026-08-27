@@ -45,10 +45,11 @@ pub enum WriteResolution {
         error: checkpoint_format::CheckpointError,
     },
     /// Observation verdict when the parent is ABSENT: nothing created, the
-    /// ceremony may proceed, execution MUST call create_parents_for first.
+    /// ceremony may proceed. Parent creation belongs to the crate-private
+    /// mutating twin ([`resolve_for_write`]), which reaches the executor's
+    /// ensure_dir_all through its post-consent arm — never through any
+    /// public surface.
     NeedsCreate { resolved: PathBuf },
-    /// Clear to write. `resolved` is the REAL parent joined with the final
-    /// component; create parents only through `created_parent`'s contract.
     Ok {
         resolved: PathBuf,
         parent_real: PathBuf,

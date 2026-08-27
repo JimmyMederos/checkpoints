@@ -100,57 +100,87 @@ impl EffectHostSeal for Forge {}
 impl<D> EffectSite<D> for Forge {}
 "#;
 
-/// ATTACK 5 (round-9 P1 — direct-crate shape): call the formerly-public
-/// MUTATING write helpers straight through a minted authority FROM RECONCILE
-/// (the facade twin of this attack is A6). `create_parents_for` no longer exists at all and
-/// `resolve_for_write` is pub(crate) inside checkpoint-reconcile — neither
-/// symbol resolves downstream. The surviving public `observe_for_write` is
-/// observation-only by construction.
-const A5_WRITE_HELPERS: &str = r##"
+// Round-11 P2 #1: ONE SYMBOL PER FIXTURE. A fixture naming two missing
+// symbols fails on the FIRST unresolved import and proves nothing about the
+// second; only single-symbol probes give each helper its own independent,
+// diagnostic-VERIFIED refusal (expected code + symbol asserted per probe).
+//
+// The helper family, current state: `create_parents_for` was DELETED
+// outright (A5a/A6a — unresolved symbol); `resolve_for_write` is pub(crate)
+// in checkpoint-reconcile (A5b/A6b — private-item diagnostic); the surviving
+// public `observe_for_write` is observation-only by construction and has its
+// own positive control.
+
+/// A5a — `write::create_parents_for` was DELETED outright: not even a
+/// private symbol exists. Direct-reconcile path.
+const A5A_DELETED_HELPER_DIRECT: &str = r##"
 use checkpoint_fs::PlatformRootedDir;
 use checkpoint_reconcile::LiveTreeAuthority;
 
 pub fn bypass(root: &std::path::Path) -> std::io::Result<()> {
     let rooted = PlatformRootedDir::open(root)?;
     let authority = LiveTreeAuthority::from_rooted(rooted, root)?;
-    // deleted entirely:
-    checkpoint_reconcile::write::create_parents_for(&authority, "created/without/restore/file.txt")?;
-    // pub(crate): unnameable:
+    checkpoint_reconcile::write::create_parents_for(
+        &authority,
+        "created/without/restore/file.txt",
+    )?;
+    Ok(())
+}
+"##;
+
+/// A5b — `write::resolve_for_write` is pub(crate): unnameable downstream.
+/// The ONLY survive-able import of the module's write surface is the
+/// observation-only twin. Direct-reconcile path.
+const A5B_MUTATING_RESOLVE_DIRECT: &str = r##"
+use checkpoint_fs::PlatformRootedDir;
+use checkpoint_reconcile::LiveTreeAuthority;
+
+pub fn bypass(root: &std::path::Path) -> std::io::Result<()> {
+    let rooted = PlatformRootedDir::open(root)?;
+    let authority = LiveTreeAuthority::from_rooted(rooted, root)?;
     checkpoint_reconcile::write::resolve_for_write(&authority, "a/b/c.txt", None, &[])?;
     Ok(())
 }
 "##;
 
-/// ATTACK 6 — the facade must NOT resurrect the helpers: re-importing the
-/// crate-internal mutators through `checkpoint_restore` must stay impossible.
-/// ATTACK 6 (round-10 P2 #1): THE FACADE ITSELF must not resurrect the
-/// helpers. checkpoint-restore publicly re-exports `write`; if its
-/// re-export leaked the crate-private mutators, this would compile. It may
-/// only resolve observation-only names — both mutating imports below are
-/// unresolvable.
-const A6_FACADE_RESCUE: &str = r##"
-use checkpoint_restore::write::{create_parents_for, resolve_for_write};
+/// A6a / A6b — THE FACADE must not resurrect the helpers (one symbol per
+/// fixture, matching A5a/A5b): checkpoint-restore publicly re-exports
+/// `write`; if its re-export leaked either private mutator this would
+/// compile. It may resolve only observation-only names.
+const A6A_DELETED_HELPER_FACADE: &str = r##"
+use checkpoint_restore::write::create_parents_for;
 
-pub fn bypass(a: &checkpoint_restore::LiveTreeAuthority) -> std::io::Result<()> {
-    cp_create(a, "created/without/restore/file.txt")?;
-    Ok(())
+pub fn bypass() {
+    let _ = create_parents_for;
 }
+"##;
 
-fn cp_create(
-    a: &checkpoint_restore::LiveTreeAuthority,
-    rel: &str,
-) -> std::io::Result<()> {
-    create_parents_for(a, rel)?;
-    match resolve_for_write(a, rel, None, &[])?
-    {
-        _ => Ok(()),
-    }
+const A6B_MUTATING_RESOLVE_FACADE: &str = r##"
+use checkpoint_restore::write::resolve_for_write;
+
+pub fn bypass() {
+    let _ = resolve_for_write;
+}
+"##;
+
+/// CONTROL for the A6 pair: the observation-only twin MUST remain reachable
+/// through the facade — proving these probes fail on PRIVACY, not because
+/// the whole module vanished.
+const A6C_OBSERVATION_TWIN_CONTROL: &str = r##"
+use checkpoint_restore::write::observe_for_write;
+
+#[allow(dead_code)]
+fn sanctioned(a: &checkpoint_restore::LiveTreeAuthority) {
+    let _ = observe_for_write;
+    let _ = a;
 }
 "##;
 
 /// POSITIVE CONTROL — the SANCTIONED surface compiles downstream: full
-/// scratch materialization vocabulary, pure planning, and the ENTIRE
-/// durable-admission door with its evidence-refusal semantics.
+/// scratch materialization vocabulary, pure planning, the ENTIRE live-door
+/// ceremony signature, and the observation-only twin. (The runtime refusal
+/// law of that door is NOT executed here — see the SCOPE note at the build
+/// site, which cites its executing suites by name.)
 const BENIGN_CONTROL: &str = r#"
 use checkpoint_format::{JsonObject, JsonValue};
 
@@ -395,8 +425,8 @@ fn main() {
     // path — failed positive control included — so neither the fixture
     // trees nor the shared target can leak.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        // ---- POSITIVE CONTROL: sanctioned facade builds AND the admission
-        // door RUNTIME-refuses an evidence-less control dir.
+        // ---- POSITIVE CONTROL: sanctioned facade builds (COMPILE-ONLY —
+        // see the SCOPE note below for where the runtime law executes).
         {
             let dir = fixture_dir(base, "benign-control", BENIGN_CONTROL);
             let (ok, stderr) = compile(&dir, &shared_target);
@@ -418,42 +448,85 @@ fn main() {
             //     confirmation/stale-token/unusual-gate refusals
             //   crates/checkpoint-cli/tests/ceremony_real_binary.rs ::
             //     bare-run refuses cli/no-confirmation with tree untouched;
-            //     --yes-alone refuses restore/unusual-delete-set
+            //     --yes alone refuses restore/unusual-delete-set
             // This harness deliberately does not duplicate process-level
             // execution; it would add no resolving power over those suites.
+            //
+            // (Round-10 review aside about deleted AdmittedRestore unit
+            // tests is itself OBSOLETE — round 8 deleted that entire type;
+            // no such tests ever existed as admission tests — removed.)
         }
 
-        let attacks: &[(&str, &str)] = &[
-            ("A1-forge-live-authority", A1_FORGE_DURABLE_EVIDENCE),
-            ("A2-extract-rooted", A2_EXTRACT_ROOTED),
-            ("A3-direct-door", A3_DIRECT_DOOR),
-            ("A4-seal-forge-ghosts", A4_SEAL_FORGE_GHOSTS),
-            ("A5-mutating-write-helpers", A5_WRITE_HELPERS),
-            ("A6-facade-helper-rescue", A6_FACADE_RESCUE),
+        // (name, body, expected_diagnostic_fragments) — every fragment must
+        // appear so each SYMBOL's inaccessibility is independently proven.
+        let attacks: &[(&str, &str, &[&str])] = &[
+            (
+                "A1-forge-live-authority",
+                A1_FORGE_DURABLE_EVIDENCE,
+                &["AdmittedRestore"],
+            ),
+            ("A2-extract-rooted", A2_EXTRACT_ROOTED, &["rooted"]),
+            ("A3-direct-door", A3_DIRECT_DOOR, &["apply_effect_internal"]),
+            (
+                "A4-seal-forge-ghosts",
+                A4_SEAL_FORGE_GHOSTS,
+                &["EffectHostSeal"],
+            ),
+            (
+                "A5a-deleted-helper-direct",
+                A5A_DELETED_HELPER_DIRECT,
+                &["E0425", "create_parents_for"],
+            ),
+            (
+                "A5b-mutating-resolve-direct",
+                A5B_MUTATING_RESOLVE_DIRECT,
+                &["E0603", "resolve_for_write", "private"],
+            ),
+            (
+                "A6a-deleted-helper-facade",
+                A6A_DELETED_HELPER_FACADE,
+                &["E0432", "create_parents_for"],
+            ),
+            (
+                "A6b-mutating-resolve-facade",
+                A6B_MUTATING_RESOLVE_FACADE,
+                &["E0603", "resolve_for_write", "private"],
+            ),
         ];
-        for (name, body) in attacks {
+        for (name, body, expect_fragments) in attacks {
             let dir = fixture_dir(base, &format!("attack-{name}"), body);
             let (ok, stderr) = compile(&dir, &shared_target);
             assert!(
                 !ok,
                 "BYPASS `{name}` COMPILED — the capability wall is BROKEN:\n{stderr}"
             );
+            for fragment in *expect_fragments {
+                assert!(
+                    stderr.contains(fragment),
+                    "bypass {name}: expected diagnostic containing \
+                     {fragment:?}; stderr:\n{stderr}"
+                );
+            }
+        }
+
+        // SANCTIONED TWIN CONTROL (must BUILD): observe_for_write stays
+        // reachable through the facade, proving the A6 refusals come from
+        // privacy law rather than the module disappearing wholesale.
+        {
+            let dir = fixture_dir(
+                base,
+                "control-observation-twin",
+                A6C_OBSERVATION_TWIN_CONTROL,
+            );
+            let (ok, stderr) = compile(&dir, &shared_target);
             assert!(
-                stderr.contains("E0432")
-                    || stderr.contains("E0433")
-                    || stderr.contains("E0425")
-                    || stderr.contains("E0599")
-                    || stderr.contains("E0624")
-                    || stderr.contains("E0616")
-                    || stderr.contains("cannot find")
-                    || stderr.contains("unresolved")
-                    || stderr.contains("private"),
-                "bypass {name} failed for the WRONG reason (expected \
-                 unresolved/private-symbol errors); stderr:\n{stderr}"
+                ok,
+                "OBSERVATION-TWIN CONTROL FAILED — observe_for_write must stay \
+                 sanctioned through the facade:\n{stderr}"
             );
         }
         println!(
-            "ok - structural wall: 6 current-API attacks refuse to compile; benign facade builds"
+            "ok - structural wall: 8 symbol-exact attacks refuse to compile with named diagnostics; facade + observation-twin controls build"
         );
     }));
 
