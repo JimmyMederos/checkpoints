@@ -118,31 +118,34 @@ fn frozen_function_signatures_and_data_shapes_compile() {
         scope: JsonValue::Null,
         envelope: JsonValue::Null,
     };
+    fn provider_call(
+        provider: &dyn KeyProvider,
+        key_id: &JsonValue,
+        key_version: &JsonValue,
+    ) -> Result<Option<Vec<u8>>, CheckpointError> {
+        provider.get_key(key_id, key_version)
+    }
     let _: fn(
         &dyn KeyProvider,
         &JsonValue,
         &JsonValue,
-    ) -> Result<Option<Vec<u8>>, CheckpointError> = KeyProvider::get_key;
+    ) -> Result<Option<Vec<u8>>, CheckpointError> = provider_call;
 
-    type ProveFn = fn(
-        &StoreReader,
-        Option<&str>,
-        Option<&Path>,
-        bool,
-        Option<&Path>,
-        fn() -> f64,
-    ) -> Result<JsonValue, Error>;
-    let _: ProveFn = prove::prove_checkpoint::<fn() -> f64>;
-    type ProveTestingFn = fn(
-        &StoreReader,
-        Option<&str>,
-        Option<&Path>,
-        bool,
-        Option<&Path>,
-        fn() -> f64,
-        Option<&dyn Fn(&Path)>,
-    ) -> Result<JsonValue, Error>;
-    let _: ProveTestingFn = prove::prove_checkpoint_for_testing::<fn() -> f64>;
+    fn prove_calls(store: &StoreReader, path: &Path) {
+        let _: Result<JsonValue, Error> =
+            prove::prove_checkpoint(store, None, Some(path), false, Some(path), || 0.0);
+        let sabotage = |_path: &Path| {};
+        let _: Result<JsonValue, Error> = prove::prove_checkpoint_for_testing(
+            store,
+            None,
+            Some(path),
+            false,
+            Some(path),
+            || 0.0,
+            Some(&sabotage),
+        );
+    }
+    let _: fn(&StoreReader, &Path) = prove_calls;
     let _: fn(&JsonValue) -> Vec<String> = prove::render_prove;
 
     let _: fn(&Path) -> StoreFs = StoreFs::open;
@@ -165,9 +168,13 @@ fn frozen_function_signatures_and_data_shapes_compile() {
     };
 
     let _: fn(&str) -> &'static str = verify::classify_error_code;
-    type VerifyFn =
-        fn(&StoreReader, Option<&dyn KeyProvider>, bool, fn() -> f64) -> Result<JsonValue, Error>;
-    let _: VerifyFn = verify::verify_store::<fn() -> f64>;
+    fn verify_call(
+        store: &StoreReader,
+        provider: Option<&dyn KeyProvider>,
+    ) -> Result<JsonValue, Error> {
+        verify::verify_store(store, provider, true, || 0.0)
+    }
+    let _: fn(&StoreReader, Option<&dyn KeyProvider>) -> Result<JsonValue, Error> = verify_call;
     let _: fn(i64) -> String = verify::format_bytes;
     let _: fn(&JsonValue) -> Vec<String> = verify::render_verify;
 
