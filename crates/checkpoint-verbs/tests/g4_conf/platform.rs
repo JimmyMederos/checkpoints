@@ -1,10 +1,14 @@
+#[cfg(unix)]
 use std::io::{Read as _, Seek as _, SeekFrom};
 
+#[cfg(unix)]
 use checkpoint_restore::announce::ManifestEntry;
 use checkpoint_restore::execute::{confirm_plan, execute_restore, RestorePlan};
 
 use super::common::TempDir;
-use super::support::{args, authority, put_blob, FakeRescue, THRESHOLDS};
+#[cfg(unix)]
+use super::support::put_blob;
+use super::support::{args, authority, FakeRescue, THRESHOLDS};
 
 // ---------------------------------------------------------------------------
 // PLATFORM LANES (Linux-runnable now; guarded #[cfg(unix)] where the
@@ -127,6 +131,7 @@ fn locked_file_restore_succeeds_over_an_open_write_handle() {
 
 /// Effective uid via /proc/self/status (std-only); u32::MAX treated as
 /// "not root" (the safe direction: never skip coverage silently).
+#[cfg(unix)]
 fn euid() -> u32 {
     if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
         for line in status.lines() {

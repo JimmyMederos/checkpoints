@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use checkpoint_restore::announce::ManifestEntry;
 use checkpoint_restore::execute::{confirm_plan, execute_restore, RestorePlan};
 
