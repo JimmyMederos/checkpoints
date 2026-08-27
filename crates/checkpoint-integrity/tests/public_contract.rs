@@ -135,16 +135,18 @@ fn frozen_function_signatures_and_data_shapes_compile() {
     ) -> Result<Option<Vec<u8>>, CheckpointError> = provider_call;
 
     fn prove_calls(store: &StoreReader, path: &Path) {
+        let now = 0.0;
         let _: Result<JsonValue, Error> =
-            prove::prove_checkpoint(store, None, Some(path), false, Some(path), || 0.0);
+            prove::prove_checkpoint(store, None, Some(path), false, Some(path), move || now);
         let sabotage = |_path: &Path| {};
+        let now = 0.0;
         let _: Result<JsonValue, Error> = prove::prove_checkpoint_for_testing(
             store,
             None,
             Some(path),
             false,
             Some(path),
-            || 0.0,
+            move || now,
             Some(&sabotage),
         );
     }
@@ -175,7 +177,8 @@ fn frozen_function_signatures_and_data_shapes_compile() {
         store: &StoreReader,
         provider: Option<&dyn KeyProvider>,
     ) -> Result<JsonValue, Error> {
-        verify::verify_store(store, provider, true, || 0.0)
+        let now = 0.0;
+        verify::verify_store(store, provider, true, move || now)
     }
     let _: fn(&StoreReader, Option<&dyn KeyProvider>) -> Result<JsonValue, Error> = verify_call;
     let _: fn(i64) -> String = verify::format_bytes;
@@ -185,6 +188,8 @@ fn frozen_function_signatures_and_data_shapes_compile() {
     assert_eq!(crypto::SALT_BYTES, 16);
     assert_eq!(crypto::NONCE_BYTES, 12);
     assert_eq!(crypto::TAG_BYTES, 16);
+    assert!(matches!(KeyDerivation::Raw, KeyDerivation::Raw));
+    assert!(matches!(KeyDerivation::Scrypt, KeyDerivation::Scrypt));
     assert_eq!(
         (
             crypto::DEFAULT_SCRYPT_N,
