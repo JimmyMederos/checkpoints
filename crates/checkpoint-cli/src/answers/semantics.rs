@@ -3,7 +3,7 @@
 use checkpoint_format::JsonValue;
 
 pub(super) use checkpoint_format::js::{
-    js_field as field, js_strict_eq as strict_eq, js_truthy as truthy,
+    js_field as field, js_scalar_strict_eq as strict_eq, js_truthy as truthy,
 };
 
 /// UTF-16 code-unit order (the JS default string comparator).

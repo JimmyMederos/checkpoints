@@ -260,5 +260,10 @@ mod tests {
             &name,
             &CurrentHead::Name(JsonValue::from("other"))
         ));
+        let current = CurrentHead::Name(JsonValue::Array(Vec::new()));
+        let CurrentHead::Name(aliased) = &current else {
+            unreachable!()
+        };
+        assert!(!name_is_current(aliased, &current));
     }
 }

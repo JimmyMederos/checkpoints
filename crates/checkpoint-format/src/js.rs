@@ -82,6 +82,14 @@ pub fn js_strict_eq(left: &JsonValue, right: &JsonValue) -> bool {
     }
 }
 
+/// The pre-motion parsed-value comparison used by history and CLI.
+///
+/// Scalars follow `===`; containers are always treated as separately parsed
+/// values and therefore unequal, even when a caller aliases one Rust value.
+pub fn js_scalar_strict_eq(left: &JsonValue, right: &JsonValue) -> bool {
+    !matches!(left, JsonValue::Array(_) | JsonValue::Object(_)) && js_strict_eq(left, right)
+}
+
 /// JavaScript optional chaining on a plain JSON object.
 pub fn js_field<'value>(value: &'value JsonValue, key: &str) -> Option<&'value JsonValue> {
     value.as_object().and_then(|object| object.get(key))
@@ -135,5 +143,6 @@ mod tests {
             &JsonValue::Array(Vec::new()),
             &JsonValue::Array(Vec::new())
         ));
+        assert!(!js_scalar_strict_eq(&same, &same));
     }
 }
