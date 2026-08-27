@@ -8,6 +8,7 @@ use checkpoint_restore::LiveTreeAuthority;
 use checkpoint_store::Publisher;
 
 use crate::plan::{floors_inside_root, in_selection, near_misses};
+use crate::rescue_core::witness_source;
 
 use super::{flatten, refuse};
 
