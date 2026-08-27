@@ -12,7 +12,6 @@ use checkpoint_format::error::refusal;
 use checkpoint_format::{JsonObject, JsonValue};
 
 pub(crate) use checkpoint_format::js::{js_field, js_strict_eq, js_string, js_truthy};
-use checkpoint_format::parse::js_number_to_string;
 
 use crate::error::Error;
 use crate::text::utf16_cmp;
@@ -119,6 +118,7 @@ pub(crate) fn checked_record_id(id: &JsonValue) -> Result<&str, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use checkpoint_format::parse::js_number_to_string;
 
     fn s(v: &str) -> JsonValue {
         JsonValue::from(v)

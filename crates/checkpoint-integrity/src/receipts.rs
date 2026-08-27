@@ -361,7 +361,7 @@ pub fn why_it_is_gone(gone: &GoneExplanation) -> String {
             )
         }
         GONE_PLANNED => {
-            let reason = if truthy(&gone.reason) {
+            let reason = if checkpoint_format::js_truthy(&gone.reason) {
                 format!(" ({})", crate::jsval::js_string(&gone.reason))
             } else {
                 String::new()
