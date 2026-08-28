@@ -181,15 +181,10 @@ pub struct StagedPublication<'r, D: DirHandle> {
     /// True while the staging name still exists in `tmp_dir`. Cleared by a
     /// successful promote (name consumed by the rename) and by the sweep.
     live: bool,
-    /// The staged INODE's identity, witnessed by fstat on the staging fd at
-    /// staging creation (Gate 2 writer-hardening BLOCKER 1) via
-    /// [`crate::backend::file_identity`]. The post-promote verification's
-    /// identity leg compares this against an fstat of the file AT THE
-    /// PROMOTED NAME through a fresh authority walk: only when they match
-    /// is the promoted name provably the staged inode and not a swapped-in
-    /// impostor. `None` where the platform cannot witness an open file's
-    /// identity (win32) — the visibility/directory legs still run there.
-    staged_identity: Option<HandleIdentity>,
+    /// Live reference to the staged inode retained across rename and the
+    /// complete post-promotion verification. Keeping this handle open means
+    /// unlink-and-replace cannot recycle its identity before comparison.
+    staged_file: std::fs::File,
 }
 
 /// A directory tree rooted at an opened handle, with its identity witnessed

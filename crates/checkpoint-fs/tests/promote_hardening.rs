@@ -82,6 +82,13 @@ fn final_name_swapped_for_a_regular_file_refuses_identity() {
             // Adversary: replace the just-renamed file with attacker bytes.
             let path = swap.lock().unwrap().take().expect("fired twice");
             std::fs::remove_file(&path).unwrap();
+            // Churn the pathname repeatedly to make immediate identity reuse
+            // attractive. The retained staging handle must keep the promoted
+            // inode alive and therefore ineligible for reuse throughout.
+            for round in 0..128 {
+                std::fs::write(&path, format!("attacker-{round}")).unwrap();
+                std::fs::remove_file(&path).unwrap();
+            }
             std::fs::write(&path, b"attacker bytes").unwrap();
         }
     };

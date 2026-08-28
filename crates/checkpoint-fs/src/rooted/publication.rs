@@ -242,7 +242,9 @@ impl<D: DirHandle> StagedPublication<'_, D> {
         if !stat.is_file() {
             return Err(unverified("identity"));
         }
-        if let Some(staged_identity) = self.staged_identity {
+        if let Some(staged_identity) = crate::backend::file_identity(&self.staged_file)
+            .map_err(|e| io_err(e, "re-witness staged identity", dest_parent_rel))?
+        {
             if let Some(now) = crate::backend::file_identity(&promoted)
                 .map_err(|e| io_err(e, "witness promoted identity", dest_parent_rel))?
             {
@@ -499,7 +501,7 @@ impl<D: DirHandle> RootedDir<D> {
         // identity the post-promote verification compares against). Any
         // post-create failure is swept THROUGH AUTHORITY (f) before the
         // error propagates.
-        let outcome = (|| -> Result<Option<HandleIdentity>, CheckpointError> {
+        let outcome = (|| -> Result<(), CheckpointError> {
             staged
                 .write_all(bytes)
                 .map_err(|e| io_err(e, "write staging", tmp_rel))?;
@@ -509,16 +511,17 @@ impl<D: DirHandle> RootedDir<D> {
                     .map_err(|e| io_err(e, "fsync file", tmp_rel))?;
             }
             crate::backend::file_identity(&staged)
-                .map_err(|e| io_err(e, "witness staged identity", tmp_rel))
+                .map_err(|e| io_err(e, "witness staged identity", tmp_rel))?;
+            Ok(())
         })();
-        drop(staged);
-        let staged_identity = match outcome {
-            Ok(identity) => identity,
+        match outcome {
+            Ok(()) => {}
             Err(err) => {
+                drop(staged);
                 let _ = tmp_dir.remove_file(OsStr::new(staging));
                 return Err(err);
             }
-        };
+        }
         // The staged bytes are private to tmp/ and (under DURABLE) fsynced:
         // this is the last boundary before promotion begins.
         options.announce("save:staged-synced");
@@ -527,7 +530,7 @@ impl<D: DirHandle> RootedDir<D> {
             tmp_dir,
             staging: staging.to_string(),
             live: true,
-            staged_identity,
+            staged_file: staged,
         })
     }
 }
