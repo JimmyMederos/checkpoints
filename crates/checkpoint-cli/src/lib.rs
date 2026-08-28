@@ -8,8 +8,8 @@
 //! counterpart). The mutation surface is deliberately MINIMAL: exactly the
 //! restore ceremony plus the certified head/travel parity slices (`init`,
 //! `save --files`, `restore-files`, `fork`, `delete`, `overwrite`, `undo`,
-//! `redo`, `load`) run through the real store, capture, and materializer lanes; later
-//! verbs (`restore`, `take`, `gc`, ...)
+//! `redo`, `load`, `take`) run through the real store, capture, and materializer
+//! lanes; later verbs (`diff`, `restore`, `size-report`, `gc`)
 //! remain absent. `prove` writes only the scratch directory it rehearses
 //! into (operator-named via `--into`, or a temporary one it removes).
 //!

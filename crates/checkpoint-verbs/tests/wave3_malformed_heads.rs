@@ -8,7 +8,10 @@ use checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS;
 use checkpoint_verbs::load::load_save_file;
 use checkpoint_verbs::take::take_files;
 
-use super::common::*;
+use super::common::{
+    capture_files, epoch_ms, name_head, open_store, seed_tree, set_current, FileRow, StoreFixture,
+    TempDir,
+};
 
 fn snapshot(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     fn visit(base: &Path, at: &Path, rows: &mut Vec<(PathBuf, Vec<u8>)>) {
