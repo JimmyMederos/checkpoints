@@ -1,6 +1,9 @@
+#[cfg(unix)]
 use checkpoint_format::JsonValue;
 
-use super::support::{initialize, json, normalized, run, run_js, run_paused, tree_bytes, TempDir};
+use super::support::{initialize, run, run_paused, tree_bytes, TempDir};
+#[cfg(unix)]
+use super::support::{json, normalized, run_js};
 
 #[cfg(unix)]
 #[test]
