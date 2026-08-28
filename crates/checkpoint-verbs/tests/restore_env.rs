@@ -364,6 +364,7 @@ fn dry_run_never_reads_keys_or_calls_providers_and_real_apply_is_exact() {
     .err()
     .expect("selected sealed entry needs a key");
     assert_eq!(no_key.code, "env/no-key-provider");
+    assert_eq!(no_key.kind, checkpoint_format::ErrorKind::Refusal);
     assert_eq!(
         no_key.message,
         "sealing ENV values requires a KeyProvider with getKey({keyId, keyVersion})"

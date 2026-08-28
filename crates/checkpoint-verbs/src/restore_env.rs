@@ -287,7 +287,7 @@ pub fn restore_env(
     } else {
         let key = request.key_provider.ok_or_else(|| {
             let first = sealed.first().expect("nonempty sealed set");
-            checkpoint_format::error::key_error(
+            checkpoint_format::error::refusal(
                 "env/no-key-provider",
                 "sealing ENV values requires a KeyProvider with getKey({keyId, keyVersion})",
                 JsonObject::from([

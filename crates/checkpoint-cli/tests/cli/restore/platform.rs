@@ -17,6 +17,13 @@ fn assert_read_only_twin(provider: &str, scope: &str, tag: &str) {
         .contains("provider declares itself read-only on this machine"));
     assert_eq!(tree_bytes(&rust_world.store), before);
     assert_eq!(tree_bytes(&node_world.store), before);
+
+    let rust_text = run(&rust_world, &["restore"], None);
+    let node_text = run_node(&node_world, &["restore"], None);
+    assert_eq!(rust_text.code, node_text.code);
+    assert_eq!(rust_text.stdout, node_text.stdout);
+    assert_eq!(rust_text.stderr, node_text.stderr);
+    assert!(rust_text.stdout.contains("REPORT-ONLY"));
 }
 
 #[test]
