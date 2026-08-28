@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use checkpoint_capture::{
     size_report, IgnoreSet, SizeCategory, SizeReport, SizeReportRequest, SizeSuggestion,
+    WalkBudgets,
 };
 use checkpoint_fs::StdRootedDir;
 
@@ -50,15 +51,14 @@ fn public_surface_and_ordinary_accounting_are_exact() {
     fs::write(temp.path().join("small/c"), b"1").unwrap();
     let root = StdRootedDir::open(temp.path()).unwrap();
 
-    let report = size_report(
-        temp.path(),
-        &root,
-        SizeReportRequest {
-            ignore: Some(IgnoreSet::none()),
-            ..SizeReportRequest::default()
-        },
-    )
-    .unwrap();
+    let request = SizeReportRequest {
+        store_root: None::<PathBuf>,
+        floor_paths: Vec::<PathBuf>::new(),
+        ignore: Some(IgnoreSet::none()),
+        limit: 10.0_f64,
+        budgets: WalkBudgets::default(),
+    };
+    let report = size_report(temp.path(), &root, request).unwrap();
     assert_eq!(report.total_bytes.get(), 19.0);
     assert_eq!(report.total_files.get(), 4.0);
     assert_eq!(
@@ -71,6 +71,17 @@ fn public_surface_and_ordinary_accounting_are_exact() {
     );
     assert_eq!(report.suggestions.len(), 2);
     assert_eq!(report.suggestions[0].pattern, "large/");
+    assert_eq!(report.suggestions[0].bytes.get(), 15.0);
+    assert_eq!(report.suggestions[0].files.get(), 2.0);
+    assert_eq!(
+        report.suggestions[0].reason,
+        "largest directories in this root — exclude only if you do not want them checkpointed"
+    );
+    assert_eq!(report.root_id.len(), 32);
+    assert!(report
+        .root_id
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
     assert_eq!(report.ignore_file, ".secodeignore");
     assert!(!report.applied);
 

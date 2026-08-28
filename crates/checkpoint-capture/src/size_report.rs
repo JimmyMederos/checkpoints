@@ -19,11 +19,15 @@ const SIZE_REPORT_SUGGESTION_REASON: &str =
 /// Inputs that affect the shared capture walk used for size accounting.
 #[derive(Debug, Clone)]
 pub struct SizeReportRequest {
+    /// Store directory excluded by the shared capture boundary, when known.
     pub store_root: Option<PathBuf>,
+    /// Declared state-lane floors excluded by the shared capture boundary.
     pub floor_paths: Vec<PathBuf>,
+    /// Explicit ignore policy, or `None` to read `.secodeignore` from root.
     pub ignore: Option<IgnoreSet>,
     /// JavaScript `Array.prototype.slice(0, limit)` semantics are applied.
     pub limit: f64,
+    /// Explicit bounded-walk ceilings.
     pub budgets: WalkBudgets,
 }
 
@@ -39,29 +43,46 @@ impl Default for SizeReportRequest {
     }
 }
 
+/// One selected top-level size category.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SizeCategory {
+    /// `.` for root files, otherwise the first portable path segment.
     pub path: String,
+    /// JavaScript-number sum of regular-file sizes in this category.
     pub bytes: ApiNumber,
+    /// JavaScript-number count of regular files plus links in this category.
     pub files: ApiNumber,
 }
 
+/// Advisory `.secodeignore` candidate derived from a selected category.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SizeSuggestion {
+    /// Top-level category rendered with a trailing slash.
     pub pattern: String,
+    /// The category's JavaScript-number byte sum.
     pub bytes: ApiNumber,
+    /// The category's JavaScript-number file/link count.
     pub files: ApiNumber,
+    /// Frozen explanation that this is advice, not an applied policy.
     pub reason: &'static str,
 }
 
+/// Complete read-only live-tree size report.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SizeReport {
+    /// Stable identity of the lexically resolved live root.
     pub root_id: String,
+    /// JavaScript-number sum of all walked regular-file sizes.
     pub total_bytes: ApiNumber,
+    /// JavaScript-number count of all walked regular files plus links.
     pub total_files: ApiNumber,
+    /// Selected top-level categories in frozen report order.
     pub directories: Vec<SizeCategory>,
+    /// Advisory ignore candidates derived from `directories`.
     pub suggestions: Vec<SizeSuggestion>,
+    /// Always `.secodeignore`.
     pub ignore_file: &'static str,
+    /// Always false: reporting never applies a suggestion.
     pub applied: bool,
 }
 
