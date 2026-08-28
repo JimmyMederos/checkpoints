@@ -223,19 +223,28 @@ fn load_returns_capture_provenance_not_lock_metadata() {
     save_env(&store, "2026-08-17T20:53:20.000Z");
     save_env(&store, "2026-08-17T20:53:21.000Z");
 
+    let expected = vec![
+        JsonValue::from("env/capture-unreadable"),
+        JsonValue::from("env/capture-reused"),
+    ];
+    let error = load(&store, "main", None, false).unwrap_err();
+    let ceremony_codes: Vec<_> = error
+        .detail
+        .get("capture_notices")
+        .and_then(JsonValue::as_array)
+        .unwrap()
+        .iter()
+        .map(|notice| notice.as_object().unwrap().get("code").cloned().unwrap())
+        .collect();
+    assert_eq!(ceremony_codes, expected);
+
     let receipt = load(&store, "main", None, true).unwrap();
     let codes: Vec<_> = receipt
         .notices
         .iter()
         .map(|notice| notice.get("code").cloned().unwrap())
         .collect();
-    assert_eq!(
-        codes,
-        vec![
-            JsonValue::from("env/capture-unreadable"),
-            JsonValue::from("env/capture-reused"),
-        ]
-    );
+    assert_eq!(codes, expected);
     assert!(receipt
         .notices
         .iter()

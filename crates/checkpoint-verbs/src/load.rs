@@ -288,9 +288,11 @@ where
             pinned_tip,
             files_state,
             current: Some(moved.current),
-            notices: notice
+            notices: moved
+                .notices
                 .into_iter()
-                .chain(moved.notices.into_iter().map(notice_from_row))
+                .map(notice_from_row)
+                .chain(notice)
                 .collect(),
             sentence: None,
             lines: vec![],

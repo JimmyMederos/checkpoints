@@ -82,7 +82,7 @@ pub fn load_head<F: VerbClock>(
             }
             None => JsonValue::Null,
         };
-        let notices = capture
+        let notices: Vec<JsonObject> = capture
             .as_object()
             .and_then(|capture| capture.get("notices"))
             .and_then(JsonValue::as_array)
@@ -121,6 +121,10 @@ pub fn load_head<F: VerbClock>(
                             .unwrap_or(JsonValue::Null),
                     ),
                     ("destructive", JsonValue::Bool(false)),
+                    (
+                        "capture_notices",
+                        JsonValue::Array(notices.iter().cloned().map(JsonValue::Object).collect()),
+                    ),
                     (
                         "confirm_with",
                         JsonValue::from("confirm: true (CLI: --yes)"),
