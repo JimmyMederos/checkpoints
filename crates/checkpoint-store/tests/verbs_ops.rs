@@ -372,6 +372,43 @@ fn fork_creates_a_head_without_moving_anything_and_journals_the_exact_summary() 
 }
 
 #[test]
+fn fork_prefers_a_head_target_and_preserves_the_resolved_fact() {
+    let store = Store::new("fork-head-target");
+    let first = save(&store, "a", "t1");
+    let id = first.record.id().as_str().to_string();
+
+    let receipt = fork(
+        &store.publisher(),
+        || FIXED_MS,
+        &ForkArgs {
+            at_record: "main",
+            new_name: Some("side"),
+            set_current: false,
+            confirm: true,
+        },
+    )
+    .unwrap();
+
+    assert_eq!(receipt.from.kind.as_str(), "head");
+    assert_eq!(receipt.from.head.as_deref(), Some("main"));
+    assert_eq!(receipt.from.id, id);
+    assert_eq!(receipt.at_id, id);
+    assert_eq!(
+        receipt.head.get("forked_from"),
+        Some(&JsonValue::from("main"))
+    );
+    assert_eq!(
+        store
+            .journal_rows()
+            .last()
+            .and_then(JsonValue::as_object)
+            .and_then(|row| row.get("summary")),
+        Some(&JsonValue::from("fork of main into \"side\""))
+    );
+    store.drop();
+}
+
+#[test]
 fn fork_default_name_carries_provenance_and_set_current_moves_only_current() {
     let store = Store::new("fork-default");
     let first = save(&store, "a", "t1");

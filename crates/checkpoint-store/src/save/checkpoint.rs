@@ -146,7 +146,7 @@ fn checkpoint_locked<F: VerbClock>(
     if let Some(rescue_name) = rescue_slot {
         snapshot_names.push(rescue_name);
     }
-    let before = head_state(&heads_reader, &heads, &snapshot_names)?;
+    let before = head_state(&heads_reader, &snapshot_names)?;
 
     // Parent: explicit argument wins, else the existing head's tip, else a
     // root save (store.mjs:177).
@@ -232,7 +232,7 @@ fn checkpoint_locked<F: VerbClock>(
 
     crash_point("save:head-moved-journal-unwritten");
 
-    let forward = head_state(&heads_reader, &heads, &snapshot_names)?;
+    let forward = head_state(&heads_reader, &snapshot_names)?;
     let summary = format!(
         "checkpoint {} on \"{}\"",
         record.short_serial().unwrap_or_default(),

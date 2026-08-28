@@ -126,7 +126,7 @@ pub fn load_head<F: VerbClock>(
         // (`inverse: previous ? before : null`, :712–720) — so it cannot go
         // through [`append_command`], whose rows always carry objects.
         let before = if previous.is_some() {
-            Some(head_state(&heads_r, &heads, &[])?)
+            Some(head_state(&heads_r, &[])?)
         } else {
             None
         };
@@ -146,10 +146,7 @@ pub fn load_head<F: VerbClock>(
                 None => JsonValue::Null,
             },
         );
-        entry.set(
-            "forward",
-            JsonValue::Object(head_state(&heads_r, &heads, &[])?),
-        );
+        entry.set("forward", JsonValue::Object(head_state(&heads_r, &[])?));
         journal(&root, now.clone()).append(&entry)?;
 
         Ok(LoadReceipt {

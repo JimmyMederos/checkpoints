@@ -1,6 +1,7 @@
 use checkpoint_format::error::refusal;
 use checkpoint_format::heads::head_filename;
-use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
+use checkpoint_format::{CheckpointError, JsonObject, JsonValue, RecordId};
+use checkpoint_history::{capture_provenance, Resolution, StoreReader};
 
 use crate::heads::CreateOptions;
 use crate::lock::with_lock;
@@ -12,7 +13,8 @@ use super::mutation::{
     lock_notice_rows, records_reader, VerbClock,
 };
 
-/// Arguments of [`fork`]: the at-record reference (full id or short serial),
+/// Arguments of [`fork`]: the target reference (head, full id, short serial,
+/// or the empty string for the current head),
 /// an optional explicit new head name (absent → `default_fork_name`), and
 /// whether the new head also becomes current (the JS `loadAfter`; only that
 /// flag opens the `fork:head-created-current-unmoved` window).
@@ -23,8 +25,7 @@ pub struct ForkArgs<'a> {
     /// Fork is a HEAVY verb in the frozen engine (`#ceremony("fork", …)`,
     /// store.mjs:280–287): unconfirmed forks refuse
     /// `ceremony/confirmation-required` carrying the consequence. The
-    /// capture_notices slot stays empty until ENV provenance is wired
-    /// (documented gap).
+    /// capture notices are measured before ceremony and returned on success.
     pub confirm: bool,
 }
 
@@ -33,6 +34,9 @@ pub struct ForkArgs<'a> {
 #[derive(Debug, Clone)]
 pub struct ForkReceipt {
     pub head: JsonObject,
+    /// The transaction-time composite resolution, before any head effect.
+    pub from: Resolution,
+    /// Compatibility projection of `from.id`.
     pub at_id: String,
     pub loaded: bool,
     pub named: &'static str,
@@ -50,6 +54,10 @@ pub fn fork<F: VerbClock>(
     args: &ForkArgs<'_>,
 ) -> Result<ForkReceipt, CheckpointError> {
     let root = publisher.paths().root.clone();
+    // Frozen JS order: an explicit bad name refuses before lock acquisition.
+    if let Some(explicit) = args.new_name {
+        head_filename(explicit)?;
+    }
     with_lock(&root, "fork", |lock| {
         // Pause seam: lock HELD, head NOT yet created — the window in which
         // every other racer must observe `lock/held` (G3-CONF-C pins the
@@ -59,20 +67,30 @@ pub fn fork<F: VerbClock>(
         let heads_r = heads_reader(publisher);
         let records = records_reader(publisher);
 
-        // assertHeadName(newHeadName) when explicit (store.mjs:269).
-        if let Some(explicit) = args.new_name {
-            head_filename(explicit)?;
-        }
-
-        // Unknown record refuses the record/missing family BEFORE anything.
-        let from_id = records.resolve(args.at_record).map_err(flatten)?;
-        let record = records.read(&from_id).map_err(flatten)?;
-        let short_serial = record.short_serial().unwrap_or_default();
-
+        // Composite resolution is deliberately inside the mutation lock:
+        // head names win over record serials and cannot go stale before use.
+        let reader = StoreReader::new(&root);
+        let from = reader
+            .resolve((!args.at_record.is_empty()).then_some(args.at_record))
+            .map_err(flatten)?;
         let name = match args.new_name {
             Some(explicit) => explicit.to_string(),
-            None => default_fork_name(&heads, short_serial, now.clone())?,
+            None => default_fork_name(&heads, &records, &from.id, now.clone())?,
         };
+        let record_id = RecordId::new(from.id.clone())?;
+        let record = records.read(&record_id).map_err(flatten)?;
+        let short_serial = record.short_serial().unwrap_or_default();
+        let subject = from.head.as_deref().unwrap_or(short_serial);
+        // JS reads current here even though the local is otherwise unused;
+        // malformed/unreadable current state must precede provenance/ceremony.
+        let _previous_current = reader.heads.current().map_err(flatten)?;
+        let capture = capture_provenance(&reader, &record).map_err(flatten)?;
+        let capture_notices = capture
+            .as_object()
+            .and_then(|value| value.get("notices"))
+            .and_then(JsonValue::as_array)
+            .map(<[JsonValue]>::to_vec)
+            .unwrap_or_default();
 
         // #ceremony("fork", confirm, …) — store.mjs:279–287. The sentence is
         // machine-stable prose, ported word-for-word (the loadAfter clause
@@ -86,30 +104,37 @@ pub fn fork<F: VerbClock>(
             return Err(refusal(
                 "ceremony/confirmation-required",
                 format!(
-                    "Forking {short_serial}: a new save file \"{name}\" starts at \
+                    "Forking {subject}: a new save file \"{name}\" starts at \
                      {short_serial}. Nothing is overwritten and zero bytes are copied\
                      {load_clause}."
                 ),
                 JsonObject::from([
                     ("verb", JsonValue::from("fork")),
-                    ("head", JsonValue::from(name.as_str())),
-                    ("at", JsonValue::from(short_serial)),
-                    ("destructive", JsonValue::Bool(false)),
                     (
-                        "confirm_with",
-                        JsonValue::from("confirm: true (CLI: --yes)"),
+                        "consequence",
+                        JsonValue::Object(JsonObject::from([
+                            ("verb", JsonValue::from("fork")),
+                            ("sentence", JsonValue::from(format!(
+                                "Forking {subject}: a new save file \"{name}\" starts at {short_serial}. Nothing is overwritten and zero bytes are copied{load_clause}."
+                            ))),
+                            ("head", JsonValue::from(name.as_str())),
+                            ("at", JsonValue::from(short_serial)),
+                            ("destructive", JsonValue::Bool(false)),
+                            ("capture_notices", JsonValue::Array(capture_notices.clone())),
+                        ])),
                     ),
+                    ("confirm_with", JsonValue::from("confirm: true (CLI: --yes)")),
                 ]),
             ));
         }
 
-        let before = head_state(&heads_r, &heads, &[&name])?;
+        let before = head_state(&heads_r, &[&name])?;
         let head = heads.create(
             &name,
-            from_id.as_str(),
+            from.id.as_str(),
             &CreateOptions {
                 promoted: false,
-                forked_from: Some(from_id.as_str()),
+                forked_from: Some(from.head.as_deref().unwrap_or(from.id.as_str())),
             },
         )?;
 
@@ -123,26 +148,32 @@ pub fn fork<F: VerbClock>(
         // Head effects done, journal not yet written (store.mjs:294–298).
         crash_point("fork:head-created-journal-unwritten");
 
-        // Summary: `from.head ?? record.short_serial`; record-only targets
-        // always take the serial (divergence note, module doc).
+        // Summary: `from.head ?? record.short_serial`.
         append_command(
             &journal(&root, now.clone()),
             "fork",
-            format!("fork of {short_serial} into \"{name}\""),
+            format!("fork of {subject} into \"{name}\""),
             before,
-            head_state(&heads_r, &heads, &[&name])?,
+            head_state(&heads_r, &[&name])?,
         )?;
 
+        let mut notices = lock_notice_rows(lock);
+        notices.extend(
+            capture_notices
+                .into_iter()
+                .filter_map(|value| value.as_object().cloned()),
+        );
         Ok(ForkReceipt {
             head,
-            at_id: from_id.as_str().to_string(),
+            at_id: from.id.clone(),
+            from,
             loaded: args.set_current,
             named: if args.new_name.is_none() {
                 "default"
             } else {
                 "explicit"
             },
-            notices: lock_notice_rows(lock),
+            notices,
         })
     })
 }

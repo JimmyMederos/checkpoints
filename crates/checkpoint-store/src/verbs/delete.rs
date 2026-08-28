@@ -85,7 +85,7 @@ pub fn delete_head<F: VerbClock>(
             ));
         }
 
-        let before = head_state(&heads_r, &heads, &[name])?;
+        let before = head_state(&heads_r, &[name])?;
         let deleted = heads.delete(name)?;
 
         crash_point("delete:head-removed-journal-unwritten");
@@ -95,7 +95,7 @@ pub fn delete_head<F: VerbClock>(
             "delete",
             format!("delete of head \"{name}\""),
             before,
-            head_state(&heads_r, &heads, &[name])?,
+            head_state(&heads_r, &[name])?,
         )?;
 
         Ok(DeleteReceipt {

@@ -6,10 +6,10 @@
 //! plus the two Rust-added diagnostics `ids` and `reachability` (the lane C
 //! `records` / `reachability` answer shapes — they have no JS CLI
 //! counterpart). The mutation surface is deliberately MINIMAL: exactly the
-//! verbs the frozen restore-ceremony gesture needs (`init`, `save --files`,
-//! `restore-files`) run through the real store, capture, and materializer
-//! lanes; everything else (`fork`, `load`, `restore`, `take`, `gc`, ...) is
-//! still absent. `prove` writes only the scratch directory it rehearses
+//! restore ceremony plus the first head parity verb (`init`, `save --files`,
+//! `restore-files`, `fork`) run through the real store, capture, and
+//! materializer lanes; later verbs (`load`, `restore`, `take`, `gc`, ...)
+//! remain absent. `prove` writes only the scratch directory it rehearses
 //! into (operator-named via `--into`, or a temporary one it removes).
 //!
 //! Ported from `packages/checkpoint-engine/bin/checkpoint.mjs` (frozen
@@ -36,6 +36,7 @@
 pub mod answers;
 pub mod args;
 pub mod emit;
+mod head_verbs;
 pub mod mutations;
 pub mod render;
 pub mod store;
@@ -80,6 +81,7 @@ const USAGE: &str =
   takes --root explicitly and NEVER infers it from your working directory:
   checkpoint-rs init          [--store <dir>] --project <id>
   checkpoint-rs save          [--store <dir>] --files --root <dir>
+  checkpoint-rs fork          [<checkpoint-or-head>] [<new-head>] [--load] --yes
   checkpoint-rs restore-files [<ref>] --root <dir> --dry-run   # ALWAYS FIRST
   then, once you have READ the plan:  ... --yes [--confirm-unusual]
 
@@ -163,6 +165,7 @@ fn dispatch(
     match parsed.command.as_str() {
         "init" => mutations::cmd_init(&parsed, stdout),
         "save" => mutations::cmd_save(&parsed, stdout),
+        "fork" => head_verbs::cmd_fork(&parsed, stdout),
         "restore-files" => mutations::cmd_restore_files(&parsed, stdout),
         "heads" => {
             let (opened, _) = open(&parsed)?;

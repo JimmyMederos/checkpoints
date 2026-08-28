@@ -1,6 +1,6 @@
 use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
-use checkpoint_history::heads::HeadStoreReader;
+use checkpoint_history::heads::{CurrentHead, HeadStoreReader};
 use checkpoint_history::records::{EntryState, RecordStoreReader};
 
 use crate::heads::HeadStore;
@@ -72,7 +72,6 @@ pub(super) fn journal(
 /// JS `Set`).
 pub(crate) fn head_state(
     reader: &HeadStoreReader,
-    heads: &Heads<'_>,
     names: &[&str],
 ) -> Result<JsonObject, CheckpointError> {
     let mut seen: Vec<&str> = Vec::with_capacity(names.len());
@@ -89,9 +88,9 @@ pub(crate) fn head_state(
         };
         map.set(*name, value);
     }
-    let current = match heads.current()? {
-        Some(current) => JsonValue::from(current.as_str()),
-        None => JsonValue::Null,
+    let current = match reader.current().map_err(flatten)? {
+        CurrentHead::Name(value) => value,
+        CurrentHead::Absent | CurrentHead::NoName => JsonValue::Null,
     };
     // JS shape: `{heads: {name: json|null, …}, current}` — the named heads
     // live UNDER the "heads" key, beside the pointer.
@@ -179,9 +178,16 @@ pub fn rescue_head_name<F: VerbClock>(
 /// [`rescue_head_name`] (`defaultForkName`, :250–260).
 pub(crate) fn default_fork_name<F: VerbClock>(
     heads: &Heads<'_>,
-    short_serial: &str,
+    records: &RecordStoreReader,
+    checkpoint_id: &str,
     now: F,
 ) -> Result<String, CheckpointError> {
+    // Frozen JS `defaultForkName` performs its own record read before probing
+    // names; fork reads the record again afterward. The repetition is
+    // observable refusal ordering and therefore intentional.
+    let id = checkpoint_format::RecordId::new(checkpoint_id.to_string())?;
+    let record = records.read(&id).map_err(flatten)?;
+    let short_serial = record.short_serial().unwrap_or_default();
     let day = &crate::init::iso_ms_utc(now() as i64)[..10];
     let base = format!("from-{short_serial}-{day}");
     if !heads.exists(&base)? {

@@ -109,7 +109,7 @@ pub fn overwrite_head<F: VerbClock>(
         }
 
         // TWO head effects; the snapshot carries BOTH (store.mjs:582–584).
-        let before_state = head_state(&heads_r, &heads, &[args.name, &rescue])?;
+        let before_state = head_state(&heads_r, &[args.name, &rescue])?;
         let rescue_head = heads.create(
             &rescue,
             &losing_tip,
@@ -136,7 +136,7 @@ pub fn overwrite_head<F: VerbClock>(
             "overwrite",
             format!("overwrite of {}", args.name),
             before_state,
-            head_state(&heads_r, &heads, &[args.name, &rescue])?,
+            head_state(&heads_r, &[args.name, &rescue])?,
         )?;
 
         Ok(OverwriteReceipt {

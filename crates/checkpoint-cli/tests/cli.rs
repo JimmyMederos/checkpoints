@@ -2,6 +2,8 @@
 
 #[path = "cli/general.rs"]
 mod general;
+#[path = "cli/head_verbs.rs"]
+mod head_verbs;
 #[path = "cli/prove.rs"]
 mod prove;
 #[path = "cli/support.rs"]

@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use checkpoint_format::records::CheckpointRecord;
 use checkpoint_format::JsonValue;
 use checkpoint_history::error::Error;
 use checkpoint_history::graph::{
@@ -13,6 +14,15 @@ use checkpoint_history::graph::{
 };
 use checkpoint_history::heads::HeadStoreReader;
 use checkpoint_history::records::RecordStoreReader;
+use checkpoint_history::StoreReader;
+
+#[test]
+fn capture_provenance_owner_paths_compile() {
+    let _: fn(&StoreReader, &CheckpointRecord) -> Result<JsonValue, Error> =
+        checkpoint_history::capture_provenance;
+    let _: fn(&StoreReader, &CheckpointRecord) -> Result<JsonValue, Error> =
+        checkpoint_history::provenance::capture_provenance;
+}
 
 #[test]
 fn frozen_graph_surface_signatures_and_shapes_compile() {
@@ -82,6 +92,10 @@ fn history_protocol_code_vocabulary_is_exact() {
         "cas/missing-object",
         "cas/object-unreadable",
         "env/bad-manifest",
+        "env/capture-reused",
+        "env/capture-shared-ambiguous-order",
+        "env/capture-unreadable",
+        "env/evidence-pruned",
         "files/bad-manifest",
         "files/bad-scope",
         "files/empty-scope",

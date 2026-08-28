@@ -318,8 +318,8 @@ pub fn redo<F: VerbClock>(publisher: &Publisher, now: F) -> Result<RedoReceipt, 
 /// Delegates to the shared G3-OPS helper (ONE implementation).
 pub fn head_state_snapshot(
     reader: &HeadStoreReader,
-    heads: &HeadStore<'_>,
+    _heads: &HeadStore<'_>,
     names: &[&str],
 ) -> Result<JsonObject, CheckpointError> {
-    head_state(reader, heads, names)
+    head_state(reader, names)
 }

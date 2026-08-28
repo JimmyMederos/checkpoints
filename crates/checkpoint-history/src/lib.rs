@@ -78,6 +78,7 @@ pub mod horizon;
 pub mod journal;
 mod js;
 pub mod lanes;
+pub mod provenance;
 pub mod reachability;
 pub mod records;
 pub mod store;
@@ -106,6 +107,7 @@ pub use lanes::{
     PlanExcluded, PlanNotice, PlanRestore, ENV_CODEC_VERSION, ENV_LANE, FILES_CODEC_VERSION,
     FILES_LANE, STATE_CODEC_VERSION, STATE_LANE,
 };
+pub use provenance::capture_provenance;
 pub use reachability::{
     collect_roots, reachable_objects, total_bytes, CollectedRoots, ObjectKind, ReachableObject,
     ReachableSet, Root, RootKind, WalkOutcome, WalkStores, JOURNAL_SNAPSHOT_KEYS,
