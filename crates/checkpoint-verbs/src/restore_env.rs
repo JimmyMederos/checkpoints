@@ -206,12 +206,24 @@ pub fn restore_env(
             .find(|provider| provider.scope() == scope);
         let Some(adapter) = adapter else {
             if !named.is_empty() {
+                let registered_scopes = named
+                    .iter()
+                    .map(|provider| JsonValue::from(provider.scope()))
+                    .collect();
                 return Err(checkpoint_format::error::refusal(
-                    "env/bad-scope",
-                    format!("provider {provider_name} is not authorized for scope {scope}"),
+                    "env/provider-scope-mismatch",
+                    format!(
+                        "provider {provider_name} is registered for {}, not captured scope {scope}",
+                        named
+                            .iter()
+                            .map(|provider| provider.scope())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
                     JsonObject::from([
                         ("provider", JsonValue::from(provider_name.as_str())),
-                        ("scope", JsonValue::from(scope.as_str())),
+                        ("captured_scope", JsonValue::from(scope.as_str())),
+                        ("registered_scopes", JsonValue::Array(registered_scopes)),
                     ]),
                 ));
             }
