@@ -106,6 +106,19 @@ use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 use super::{DirEntryInfo, DirHandle, EntryKind, EntryMeta, HandleIdentity};
 
+/// Stable identity of one live Windows file handle.
+pub(crate) fn file_identity(file: &File) -> io::Result<HandleIdentity> {
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+    // Safety: `info` is a live out-param and `file` owns a valid handle.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(HandleIdentity {
+        device: info.dwVolumeSerialNumber as u64,
+        inode: ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
+    })
+}
+
 /// The DOS code this backend reports for a no-follow refusal (a reparse
 /// point met under `OBJ_DONT_REPARSE`): `ERROR_CANT_RESOLVE_FILENAME`.
 /// `RootedDir` keys its typed `fs/type-mismatch` classification off this,

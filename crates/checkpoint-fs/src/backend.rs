@@ -146,22 +146,7 @@ pub fn file_identity(file: &File) -> io::Result<Option<HandleIdentity>> {
 /// Windows file identity from the volume serial and persistent file index.
 #[cfg(windows)]
 pub fn file_identity(file: &File) -> io::Result<Option<HandleIdentity>> {
-    use std::mem::zeroed;
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-    };
-
-    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
-    // Safety: `info` is a live out-param and `file` owns a valid handle.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(Some(HandleIdentity {
-        device: info.dwVolumeSerialNumber as u64,
-        inode: ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
-    }))
+    windows_impl::file_identity(file).map(Some)
 }
 
 /// One opened directory handle, the unit of containment.
