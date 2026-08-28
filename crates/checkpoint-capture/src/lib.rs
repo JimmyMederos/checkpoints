@@ -42,6 +42,7 @@
 
 pub mod ignore;
 pub mod payload;
+mod size_report;
 pub mod stable_read;
 pub mod state;
 pub use state::{
@@ -57,6 +58,7 @@ pub use payload::{
     capture_files, capture_notices, iso8601_utc, normalize_scope_selectors, root_identity,
     CaptureOutcome, CaptureRequest, CaptureSink, MemorySink, Notice, NoticeRow,
 };
+pub use size_report::{size_report, SizeCategory, SizeReport, SizeReportRequest, SizeSuggestion};
 pub use stable_read::{
     read_for_capture, RaceProbe, MAX_CAPTURE_FILE_BYTES, MAX_STABILITY_ATTEMPTS,
 };

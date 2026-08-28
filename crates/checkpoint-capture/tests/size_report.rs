@@ -1,0 +1,140 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use checkpoint_capture::{
+    size_report, IgnoreSet, SizeCategory, SizeReport, SizeReportRequest, SizeSuggestion,
+};
+use checkpoint_fs::StdRootedDir;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "ckpt-size-report-{label}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn public_surface_and_ordinary_accounting_are_exact() {
+    let function = size_report::<checkpoint_fs::PlatformDir>;
+    let _: fn(
+        &std::path::Path,
+        &StdRootedDir,
+        SizeReportRequest,
+    ) -> Result<SizeReport, checkpoint_format::CheckpointError> = function;
+
+    let temp = TempDir::new("ordinary");
+    fs::create_dir(temp.path().join("large")).unwrap();
+    fs::create_dir(temp.path().join("small")).unwrap();
+    fs::write(temp.path().join("root.txt"), b"123").unwrap();
+    fs::write(temp.path().join("large/a"), vec![0_u8; 10]).unwrap();
+    fs::write(temp.path().join("large/b"), vec![0_u8; 5]).unwrap();
+    fs::write(temp.path().join("small/c"), b"1").unwrap();
+    let root = StdRootedDir::open(temp.path()).unwrap();
+
+    let report = size_report(
+        temp.path(),
+        &root,
+        SizeReportRequest {
+            ignore: Some(IgnoreSet::none()),
+            ..SizeReportRequest::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(report.total_bytes.get(), 19.0);
+    assert_eq!(report.total_files.get(), 4.0);
+    assert_eq!(
+        report
+            .directories
+            .iter()
+            .map(|row| (row.path.as_str(), row.bytes.get(), row.files.get()))
+            .collect::<Vec<_>>(),
+        vec![("large", 15.0, 2.0), (".", 3.0, 1.0), ("small", 1.0, 1.0)]
+    );
+    assert_eq!(report.suggestions.len(), 2);
+    assert_eq!(report.suggestions[0].pattern, "large/");
+    assert_eq!(report.ignore_file, ".secodeignore");
+    assert!(!report.applied);
+
+    let _: SizeCategory = report.directories[0].clone();
+    let _: SizeSuggestion = report.suggestions[0].clone();
+}
+
+#[test]
+fn ignore_boundary_limit_and_empty_shape_are_owned_by_capture() {
+    let temp = TempDir::new("boundary");
+    fs::create_dir(temp.path().join("kept")).unwrap();
+    fs::create_dir(temp.path().join("ignored")).unwrap();
+    fs::create_dir(temp.path().join(".checkpoints")).unwrap();
+    fs::write(temp.path().join("kept/a"), b"1234").unwrap();
+    fs::write(temp.path().join("ignored/a"), b"12345").unwrap();
+    fs::write(temp.path().join(".checkpoints/store.json"), vec![0_u8; 20]).unwrap();
+    fs::write(temp.path().join(".secodeignore"), b"ignored\n").unwrap();
+    let root = StdRootedDir::open(temp.path()).unwrap();
+    let report = size_report(
+        temp.path(),
+        &root,
+        SizeReportRequest {
+            store_root: Some(temp.path().join(".checkpoints")),
+            ignore: Some(IgnoreSet::from_text("ignored\n.secodeignore\n")),
+            limit: 1.0,
+            ..SizeReportRequest::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(report.total_bytes.get(), 4.0);
+    assert_eq!(report.total_files.get(), 1.0);
+    assert_eq!(report.directories.len(), 1);
+    assert_eq!(report.directories[0].path, "kept");
+
+    let empty = TempDir::new("empty");
+    let empty_root = StdRootedDir::open(empty.path()).unwrap();
+    let report = size_report(empty.path(), &empty_root, SizeReportRequest::default()).unwrap();
+    assert_eq!(report.total_bytes.get(), 0.0);
+    assert_eq!(report.total_files.get(), 0.0);
+    assert!(report.directories.is_empty());
+    assert!(report.suggestions.is_empty());
+}
+
+#[test]
+fn sparse_large_totals_follow_javascript_addition_rounding() {
+    let temp = TempDir::new("large-number");
+    fs::File::create(temp.path().join("a"))
+        .unwrap()
+        .set_len(9_007_199_254_740_991)
+        .unwrap();
+    fs::File::create(temp.path().join("b"))
+        .unwrap()
+        .set_len(2)
+        .unwrap();
+    let root = StdRootedDir::open(temp.path()).unwrap();
+    let report = size_report(
+        temp.path(),
+        &root,
+        SizeReportRequest {
+            ignore: Some(IgnoreSet::none()),
+            ..SizeReportRequest::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(report.total_bytes.get(), 9_007_199_254_740_992.0);
+    assert_eq!(report.directories[0].bytes.get(), 9_007_199_254_740_992.0);
+}
