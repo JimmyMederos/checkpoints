@@ -110,7 +110,7 @@ fn selector_dedupe_subtree_and_case_sensitive_miss_match_node() {
 }
 
 #[test]
-fn absent_current_default_and_malformed_record_are_zero_write_refusals() {
+fn absent_current_defaults_and_malformed_record_refusal_are_zero_write() {
     for tag in ["missing-current", "bad-record"] {
         let world = World::new(tag);
         let args = if tag == "missing-current" {
@@ -138,6 +138,8 @@ fn absent_current_default_and_malformed_record_are_zero_write_refusals() {
             assert_eq!(frozen.code, 1);
             assert!(mine.stdout.is_empty());
             assert!(frozen.stdout.is_empty());
+            assert!(mine.stderr.starts_with("REFUSED [json/malformed]"));
+            assert!(frozen.stderr.contains("SyntaxError"));
         }
         assert_eq!(tree_bytes(&world.root), before);
     }
