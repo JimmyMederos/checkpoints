@@ -2,5 +2,7 @@
 
 #[path = "restore/output.rs"]
 mod output;
+#[path = "restore/selection.rs"]
+mod selection;
 #[path = "restore/support.rs"]
 mod support;
