@@ -251,16 +251,63 @@ fn decode_files_payload(payload: Option<JsonValue>) -> Result<JsonValue, Error> 
 /// env-lane `decode`. Values are sealed INTO the manifest itself, so this
 /// lane references no blob beyond the manifest blob the walk already marks.
 fn decode_env_payload(payload: Option<JsonValue>) -> Result<JsonValue, Error> {
-    let providers_ok = payload
-        .as_ref()
-        .and_then(|p| js_field(p, "providers"))
-        .is_some_and(|p| p.as_array().is_some());
-    if !providers_ok {
+    let Some(payload_value) = payload.as_ref() else {
         return Err(refusal(
             "env/bad-manifest",
             "env lane manifest is not an env payload",
-            JsonObject::from([("payload", payload.clone().unwrap_or(JsonValue::Null))]),
+            JsonObject::from([("payload", JsonValue::Null)]),
         ));
+    };
+    let capture_ok = js_field(payload_value, "capture_id")
+        .and_then(JsonValue::as_str)
+        .is_some_and(|value| !value.is_empty());
+    let Some(providers) = js_field(payload_value, "providers").and_then(JsonValue::as_array) else {
+        return Err(refusal(
+            "env/bad-manifest",
+            "env lane manifest is not an env payload",
+            JsonObject::from([("payload", payload_value.clone())]),
+        ));
+    };
+    if !capture_ok {
+        return Err(refusal(
+            "env/bad-manifest",
+            "env lane manifest needs a non-empty capture_id",
+            JsonObject::from([("payload", payload_value.clone())]),
+        ));
+    }
+    const SCOPES: &[&str] = &["process", "shell", "user", "machine", "toolchain"];
+    for row in providers {
+        let provider = js_field(row, "provider").and_then(JsonValue::as_str);
+        let scope = js_field(row, "scope").and_then(JsonValue::as_str);
+        let entries = js_field(row, "entries").and_then(JsonValue::as_array);
+        if provider.is_none_or(str::is_empty) || scope.is_none() || entries.is_none() {
+            return Err(refusal(
+                "env/bad-manifest",
+                "env provider rows need provider, scope, and entries",
+                JsonObject::from([("provider", row.clone())]),
+            ));
+        }
+        let scope = scope.expect("checked");
+        if !SCOPES.contains(&scope) {
+            return Err(refusal(
+                "env/bad-scope",
+                format!("unknown env scope: {scope}"),
+                JsonObject::from([("scope", JsonValue::from(scope))]),
+            ));
+        }
+        for entry in entries.expect("checked") {
+            let valid = js_field(entry, "name")
+                .and_then(JsonValue::as_str)
+                .is_some_and(|name| !name.is_empty())
+                && js_field(entry, "envelope").is_some_and(|value| value.as_object().is_some());
+            if !valid {
+                return Err(refusal(
+                    "env/bad-manifest",
+                    "env entries need a non-empty name and envelope object",
+                    JsonObject::from([("entry", entry.clone())]),
+                ));
+            }
+        }
     }
     Ok(payload.expect("checked above"))
 }
@@ -578,6 +625,31 @@ mod tests {
     use checkpoint_format::records::{
         compute_id, compute_integrity, decode_record, CheckpointRecord,
     };
+
+    #[test]
+    fn env_decoder_rejects_scope_authority_confusion_and_bad_rows() {
+        let payload = |provider: JsonValue| {
+            JsonValue::Object(JsonObject::from([
+                ("capture_id", JsonValue::from("capture")),
+                ("providers", JsonValue::Array(vec![provider])),
+            ]))
+        };
+        let bad_scope = JsonValue::Object(JsonObject::from([
+            ("provider", JsonValue::from("process")),
+            ("scope", JsonValue::from("evil")),
+            ("entries", JsonValue::Array(Vec::new())),
+        ]));
+        let error = decode_lane_payload(ENV_LANE, Some(payload(bad_scope))).unwrap_err();
+        assert_eq!(error.code_string(), "env/bad-scope");
+
+        let bad_entry = JsonValue::Object(JsonObject::from([
+            ("provider", JsonValue::from("process")),
+            ("scope", JsonValue::from("process")),
+            ("entries", JsonValue::Array(vec![JsonValue::Null])),
+        ]));
+        let error = decode_lane_payload(ENV_LANE, Some(payload(bad_entry))).unwrap_err();
+        assert_eq!(error.code_string(), "env/bad-manifest");
+    }
 
     fn record_with_lanes(lanes: JsonObject) -> CheckpointRecord {
         let draft = JsonObject::from([

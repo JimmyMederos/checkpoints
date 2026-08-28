@@ -15,8 +15,12 @@ pub mod load;
 mod payload;
 pub mod plan;
 pub mod rescue_core;
+mod restore_env;
 
 /// StoreRescue + witness_source live HERE (they need checkpoint-store, which
 /// the sealed reconcile crate must sit below).
 pub use rescue_core::{witness_source, RescueRef, RescueSink, StoreRescue};
+pub use restore_env::{
+    restore_env, EnvApplyOutcome, EnvRestoreOutcome, EnvRestoreProvider, EnvRestoreRequest,
+};
 pub mod take;

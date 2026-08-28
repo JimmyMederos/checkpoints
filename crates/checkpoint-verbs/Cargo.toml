@@ -14,6 +14,7 @@ checkpoint-cas = { path = "../checkpoint-cas" }
 checkpoint-format = { path = "../checkpoint-format" }
 checkpoint-fs = { path = "../checkpoint-fs" }
 checkpoint-history = { path = "../checkpoint-history" }
+checkpoint-integrity = { path = "../checkpoint-integrity" }
 checkpoint-reconcile = { path = "../checkpoint-reconcile" }
 checkpoint-restore = { path = "../checkpoint-restore" }
 checkpoint-store = { path = "../checkpoint-store" }
@@ -37,6 +38,9 @@ name = "take_verb"
 
 [[test]]
 name = "public_contract"
+
+[[test]]
+name = "restore_env"
 
 [[test]]
 name = "g4_conf"
