@@ -250,7 +250,7 @@ use checkpoint_restore::consequence_json::{announcement_json, assessment_json};
 use checkpoint_restore::execute::{confirm_plan, execute_restore, ExecuteArgs};
 use checkpoint_restore::LiveTreeAuthority;
 use checkpoint_verbs::plan::{build_restore_plan, captured_paths, floors_inside_root};
-use checkpoint_verbs::rescue_core::{witness_source, StoreRescue};
+use checkpoint_verbs::rescue_core::StoreRescue;
 
 const RESTORE_THRESHOLDS: DeleteThresholds = DEFAULT_DELETE_THRESHOLDS;
 
@@ -338,15 +338,15 @@ fn payload_ignore_set(payload: &JsonValue) -> Result<IgnoreSet, CheckpointError>
 pub fn cmd_restore_files(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
     // Frozen JS defaults the destructive target to cwd. `--root` remains an
     // explicit override, but omission is not a refusal on this verb.
-    let root_raw = match parsed.flag("root") {
-        Some(root) => root.to_string(),
-        None => std::env::current_dir()?.display().to_string(),
-    };
     let positional_ref = parsed.positional.first().map(String::as_str);
 
     // Every store verb loads the key before its own validation/work, even
     // when this FILES operation will not consume it.
     let (opened, _) = crate::open(parsed)?;
+    let root_raw = match parsed.flag("root") {
+        Some(root) => root.to_string(),
+        None => std::env::current_dir()?.display().to_string(),
+    };
     let store_root = opened.root.clone();
     let publisher = Publisher::open(&store_root)?;
 
@@ -412,7 +412,7 @@ pub fn cmd_restore_files(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
         accept_override,
     )?;
     planned.plan.source_tip = match resolved.head.as_deref() {
-        Some(head) => Some(witness_source(&store_root, head)?),
+        Some(head) => Some(format!("{head}@{tip_id}")),
         None => None,
     };
 
