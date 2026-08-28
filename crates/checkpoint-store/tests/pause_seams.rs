@@ -18,8 +18,8 @@
 //!    silently never pause and the harness would report an interleaving it
 //!    never had);
 //! 5. armed without a release path: loud refusal, never a silent block;
-//! 6. EXECUTED COVERAGE: every PAUSE_POINTS entry has an engaged proof in
-//!    this suite (exit-review P2 discipline, applied to the pause registry).
+//! 6. EXECUTED COVERAGE: every entry in this suite's owned PAUSE_POINTS slice
+//!    has an engaged proof here; other slices have dedicated harnesses.
 //!
 //! Harness pattern: `harness = false`, this binary is also the probe child.
 
@@ -323,8 +323,8 @@ fn main() {
         .map(|s| s.to_string())
         .filter(|name| {
             !checkpoint_store::seam::MATERIALIZE_PAUSE_POINTS.contains(&name.as_str())
-                && name != "load:planned-before-confirm"
-                && name != "take:planned-before-confirm"
+                && !checkpoint_format::seam::LOAD_PAUSE_POINTS.contains(&name.as_str())
+                && !checkpoint_format::seam::TAKE_PAUSE_POINTS.contains(&name.as_str())
         })
         .collect();
     declared.sort();
