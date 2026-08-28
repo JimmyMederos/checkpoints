@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -85,6 +86,13 @@ pub(super) struct World {
     pub(super) cwd: PathBuf,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct MutableBytes {
+    pub(super) heads: BTreeMap<String, Vec<u8>>,
+    pub(super) current: Option<Vec<u8>>,
+    pub(super) journal: Vec<u8>,
+}
+
 impl World {
     pub(super) fn new(tag: &str) -> Self {
         let temp = TempDir::new(tag);
@@ -138,5 +146,37 @@ impl World {
         text.lines()
             .map(|line| checkpoint_format::parse_json(line).expect("journal row"))
             .collect()
+    }
+
+    pub(super) fn mutable_bytes(&self) -> MutableBytes {
+        let heads_dir = self.cwd.join(".checkpoints/heads");
+        let mut heads = BTreeMap::new();
+        for entry in std::fs::read_dir(heads_dir).expect("heads dir") {
+            let entry = entry.expect("head entry");
+            heads.insert(
+                entry.file_name().to_string_lossy().into_owned(),
+                std::fs::read(entry.path()).expect("head bytes"),
+            );
+        }
+        MutableBytes {
+            heads,
+            current: std::fs::read(self.cwd.join(".checkpoints/current-head.json")).ok(),
+            journal: std::fs::read(self.cwd.join(".checkpoints/journal.jsonl"))
+                .expect("journal bytes"),
+        }
+    }
+
+    pub(super) fn append_journal(&self, row: &JsonValue) {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(self.cwd.join(".checkpoints/journal.jsonl"))
+            .expect("open journal");
+        writeln!(
+            file,
+            "{}",
+            checkpoint_format::canonicalize(row).expect("canonical row")
+        )
+        .expect("append journal");
     }
 }

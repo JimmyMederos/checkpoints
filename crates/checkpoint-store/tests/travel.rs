@@ -30,7 +30,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use checkpoint_format::{parse_json, JsonObject, JsonValue};
+use checkpoint_history::heads::HeadStoreReader;
 use checkpoint_history::journal::JournalReader;
+use checkpoint_history::records::RecordStoreReader;
 use checkpoint_store::{
     apply_head_state, checkpoint, delete_head, fork, init_store, overwrite_head, plan_head_state,
     redo, undo, CheckpointArgs, DeleteReceipt, ForkArgs, HeadStore, MoveOptions, OverwriteArgs,
@@ -783,6 +785,185 @@ fn retired_checkpoint_refusal_says_nothing_was_changed_and_writes_zero() {
     // Deleting the head is also guarded... but a delete step names no
     // checkpoint, so it proceeds; the guard fires only for created/moved.
     // Pin the delete path separately: undo of a DELETE re-creates the head.
+}
+
+fn malformed_target_values() -> Vec<(&'static str, Option<JsonValue>)> {
+    vec![
+        ("missing", None),
+        ("null", Some(JsonValue::Null)),
+        ("number", Some(JsonValue::Int(7))),
+        ("boolean", Some(JsonValue::Bool(true))),
+        ("array", Some(JsonValue::Array(Vec::new()))),
+        ("object", Some(JsonValue::Object(JsonObject::new()))),
+        ("empty", Some(JsonValue::from(""))),
+        ("short", Some(JsonValue::from("abc"))),
+        ("nonhex", Some(JsonValue::from("g".repeat(64)))),
+        ("uppercase", Some(JsonValue::from("A".repeat(64)))),
+        ("long", Some(JsonValue::from("a".repeat(65)))),
+    ]
+}
+
+fn wanted_head(name: &str, checkpoint_id: Option<JsonValue>) -> JsonValue {
+    let mut head = JsonObject::new();
+    head.set("name", JsonValue::from(name));
+    if let Some(checkpoint_id) = checkpoint_id {
+        head.set("checkpoint_id", checkpoint_id);
+    }
+    head.set("promoted", JsonValue::Bool(false));
+    head.set("forked_from", JsonValue::Null);
+    JsonValue::Object(head)
+}
+
+fn apply_snapshot(
+    store: &Store,
+    state: &JsonObject,
+) -> Result<checkpoint_store::ApplyReceipt, checkpoint_format::CheckpointError> {
+    let publisher = store.publisher();
+    let paths = publisher.paths();
+    let heads = HeadStore::new(&publisher).with_now_epoch_ms(|| FIXED_MS);
+    let reader = HeadStoreReader::new(&paths.heads_dir, &paths.current_file);
+    let records = RecordStoreReader::new(&paths.records_dir);
+    apply_head_state(&heads, &reader, &records, &store.root, state)
+}
+
+/// Every malformed target class refuses in DECIDE for a Created step and
+/// leaves head/current/journal bytes unchanged.
+#[test]
+fn created_steps_require_a_canonical_record_id_before_any_write() {
+    for (label, malformed) in malformed_target_values() {
+        let store = Store::new(&format!("bad-create-{label}"));
+        save(&store, "a", "t1");
+        let before_heads = store.head_names_on_disk();
+        let before_main = store.read_head_json("main");
+        let before_current = std::fs::read(store.root.join("current-head.json")).unwrap();
+        let before_journal = store.journal_bytes();
+        let state = JsonObject::from([
+            (
+                "heads",
+                JsonValue::Object(JsonObject::from([("bad", wanted_head("bad", malformed))])),
+            ),
+            ("current", JsonValue::from("main")),
+        ]);
+        let err = apply_snapshot(&store, &state).unwrap_err();
+        assert_eq!(err.code, "record/bad-id", "{label}");
+        assert_eq!(store.head_names_on_disk(), before_heads, "{label}");
+        assert_eq!(store.read_head_json("main"), before_main, "{label}");
+        assert_eq!(
+            std::fs::read(store.root.join("current-head.json")).unwrap(),
+            before_current,
+            "{label}"
+        );
+        assert_eq!(store.journal_bytes(), before_journal, "{label}");
+    }
+}
+
+/// The same exhaustive matrix applies when an existing head would Move.
+#[test]
+fn moved_steps_require_a_canonical_record_id_before_any_write() {
+    for (label, malformed) in malformed_target_values() {
+        let store = Store::new(&format!("bad-move-{label}"));
+        let saved = save(&store, "a", "t1");
+        store.with_heads(|heads| {
+            heads
+                .create(
+                    "side",
+                    saved.record.id().as_str(),
+                    &checkpoint_store::CreateOptions::default(),
+                )
+                .unwrap()
+        });
+        let before_side = store.read_head_json("side");
+        let before_current = std::fs::read(store.root.join("current-head.json")).unwrap();
+        let before_journal = store.journal_bytes();
+        let state = JsonObject::from([
+            (
+                "heads",
+                JsonValue::Object(JsonObject::from([("side", wanted_head("side", malformed))])),
+            ),
+            ("current", JsonValue::from("main")),
+        ]);
+        let err = apply_snapshot(&store, &state).unwrap_err();
+        assert_eq!(err.code, "record/bad-id", "{label}");
+        assert_eq!(store.read_head_json("side"), before_side, "{label}");
+        assert_eq!(
+            std::fs::read(store.root.join("current-head.json")).unwrap(),
+            before_current,
+            "{label}"
+        );
+        assert_eq!(store.journal_bytes(), before_journal, "{label}");
+    }
+}
+
+/// Planning the complete snapshot precedes application: a valid earlier
+/// create cannot leak through when a later entry has a malformed target.
+#[test]
+fn malformed_later_step_prevents_every_earlier_valid_write() {
+    let store = Store::new("bad-compound");
+    let saved = save(&store, "a", "t1");
+    let before_heads = store.head_names_on_disk();
+    let before_current = std::fs::read(store.root.join("current-head.json")).unwrap();
+    let before_journal = store.journal_bytes();
+    let state = JsonObject::from([
+        (
+            "heads",
+            JsonValue::Object(JsonObject::from([
+                (
+                    "aaa-valid-first",
+                    wanted_head(
+                        "aaa-valid-first",
+                        Some(JsonValue::from(saved.record.id().as_str())),
+                    ),
+                ),
+                (
+                    "zzz-invalid-later",
+                    wanted_head("zzz-invalid-later", Some(JsonValue::Null)),
+                ),
+            ])),
+        ),
+        ("current", JsonValue::from("aaa-valid-first")),
+    ]);
+    let err = apply_snapshot(&store, &state).unwrap_err();
+    assert_eq!(err.code, "record/bad-id");
+    assert_eq!(store.head_names_on_disk(), before_heads);
+    assert_eq!(
+        std::fs::read(store.root.join("current-head.json")).unwrap(),
+        before_current
+    );
+    assert_eq!(store.journal_bytes(), before_journal);
+}
+
+/// Delete and promotion-only steps intentionally carry no record target.
+#[test]
+fn delete_and_promotion_only_steps_remain_target_free() {
+    let store = Store::new("target-free-controls");
+    let saved = save(&store, "a", "t1");
+    store.with_heads(|heads| {
+        heads
+            .create(
+                "delete-me",
+                saved.record.id().as_str(),
+                &checkpoint_store::CreateOptions::default(),
+            )
+            .unwrap()
+    });
+    let mut promoted = store.read_head_json("main").unwrap();
+    promoted.set("promoted", JsonValue::Bool(true));
+    let state = JsonObject::from([(
+        "heads",
+        JsonValue::Object(JsonObject::from([
+            ("delete-me", JsonValue::Null),
+            ("main", JsonValue::Object(promoted)),
+        ])),
+    )]);
+    let receipt = apply_snapshot(&store, &state).unwrap();
+    assert_eq!(
+        receipt
+            .applied
+            .iter()
+            .map(|step| (step.head.as_str(), step.action, step.at.as_deref()))
+            .collect::<Vec<_>>(),
+        vec![("delete-me", "deleted", None), ("main", "promoted", None)]
+    );
 }
 
 /// Fresh-timestamps-on-recreate pin with a MOVING clock (see the module

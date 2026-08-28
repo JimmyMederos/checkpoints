@@ -134,6 +134,70 @@ fn undo_nothing_and_irreversible_refuse_without_mutation() {
     assert_eq!(std::fs::read(&journal).unwrap(), bytes);
 }
 
+fn malformed_command(inverse_heads: checkpoint_format::JsonObject) -> JsonValue {
+    JsonValue::Object(checkpoint_format::JsonObject::from([
+        ("seq", JsonValue::Int(99)),
+        ("ts", JsonValue::from("2026-08-27T00:00:00.000Z")),
+        ("kind", JsonValue::from("command")),
+        ("command", JsonValue::from("forged")),
+        ("summary", JsonValue::from("forged malformed snapshot")),
+        (
+            "inverse",
+            JsonValue::Object(checkpoint_format::JsonObject::from([
+                ("heads", JsonValue::Object(inverse_heads)),
+                ("current", JsonValue::from("main")),
+            ])),
+        ),
+    ]))
+}
+
+#[test]
+fn undo_malformed_created_target_keeps_heads_current_and_journal_byte_exact() {
+    let world = World::new("undo-bad-created-cli");
+    let main_id = world
+        .head("main")
+        .and_then(|head| head.as_object().unwrap().get("checkpoint_id").cloned())
+        .unwrap();
+    let valid_first = JsonValue::Object(checkpoint_format::JsonObject::from([
+        ("name", JsonValue::from("aaa-valid-first")),
+        ("checkpoint_id", main_id),
+        ("promoted", JsonValue::Bool(false)),
+    ]));
+    let malformed_later = JsonValue::Object(checkpoint_format::JsonObject::from([
+        ("name", JsonValue::from("zzz-malformed")),
+        ("checkpoint_id", JsonValue::Array(Vec::new())),
+        ("promoted", JsonValue::Bool(false)),
+    ]));
+    world.append_journal(&malformed_command(checkpoint_format::JsonObject::from([
+        ("aaa-valid-first", valid_first),
+        ("zzz-malformed", malformed_later),
+    ])));
+    let before = world.mutable_bytes();
+    let refused = world.run(&["undo", "--json"]);
+    assert_eq!(refused.code, 1);
+    assert!(refused.stderr.contains("REFUSED [record/bad-id]"));
+    assert_eq!(world.mutable_bytes(), before);
+}
+
+#[test]
+fn undo_malformed_moved_target_keeps_heads_current_and_journal_byte_exact() {
+    let world = World::new("undo-bad-moved-cli");
+    assert_eq!(world.run(&["fork", "main", "side", "--yes"]).code, 0);
+    let malformed = JsonValue::Object(checkpoint_format::JsonObject::from([
+        ("name", JsonValue::from("side")),
+        ("checkpoint_id", JsonValue::from("A".repeat(64))),
+        ("promoted", JsonValue::Bool(false)),
+    ]));
+    world.append_journal(&malformed_command(checkpoint_format::JsonObject::from([(
+        "side", malformed,
+    )])));
+    let before = world.mutable_bytes();
+    let refused = world.run(&["undo", "--json"]);
+    assert_eq!(refused.code, 1);
+    assert!(refused.stderr.contains("REFUSED [record/bad-id]"));
+    assert_eq!(world.mutable_bytes(), before);
+}
+
 #[test]
 fn undo_text_and_journal_row_are_exactly_projected() {
     let world = World::new("undo-text");

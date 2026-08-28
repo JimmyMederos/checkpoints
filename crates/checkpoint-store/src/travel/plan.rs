@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use checkpoint_format::error::refusal;
-use checkpoint_format::{CheckpointError, JsonObject, JsonValue, RecordId};
+use checkpoint_format::{js_string_or_undefined, CheckpointError, JsonObject, JsonValue, RecordId};
 use checkpoint_history::heads::HeadStoreReader;
 use checkpoint_history::records::RecordStoreReader;
 use checkpoint_integrity::receipts::{explain_missing_object, why_it_is_gone, StoreFs};
@@ -104,10 +104,11 @@ pub fn plan_head_state(
             wanted_obj @ JsonValue::Object(_) => {
                 let wanted = wanted_obj.as_object().expect("matched above");
                 if !exists {
+                    let at = required_checkpoint_id(wanted)?;
                     steps.push(Step {
                         head: name.to_string(),
                         action: StepAction::Created,
-                        at: wanted.get("checkpoint_id").and_then(js_string_owned),
+                        at: Some(at),
                         wanted: Some(wanted.clone()),
                     });
                     continue;
@@ -121,10 +122,11 @@ pub fn plan_head_state(
                     )
                 })?;
                 if live.get("checkpoint_id") != wanted.get("checkpoint_id") {
+                    let at = required_checkpoint_id(wanted)?;
                     steps.push(Step {
                         head: name.to_string(),
                         action: StepAction::Moved,
-                        at: wanted.get("checkpoint_id").and_then(js_string_owned),
+                        at: Some(at),
                         wanted: Some(wanted.clone()),
                     });
                 }
@@ -158,8 +160,19 @@ pub fn plan_head_state(
     Ok(steps)
 }
 
-fn js_string_owned(value: &JsonValue) -> Option<String> {
-    value.as_str().map(str::to_string)
+/// A create/move cannot enter the plan without a canonical record identity.
+/// Keeping this in DECIDE makes malformed later entries abort before an
+/// earlier valid step can be written.
+fn required_checkpoint_id(wanted: &JsonObject) -> Result<String, CheckpointError> {
+    let value = wanted.get("checkpoint_id");
+    let Some(text) = value.and_then(JsonValue::as_str) else {
+        return Err(refusal(
+            "record/bad-id",
+            format!("not a checkpoint id: {}", js_string_or_undefined(value)),
+            JsonObject::from([("id", value.cloned().unwrap_or(JsonValue::Null))]),
+        ));
+    };
+    RecordId::new(text.to_string()).map(RecordId::into_string)
 }
 
 // ---------------------------------------------------------------------------
