@@ -128,11 +128,10 @@ pub struct HandleIdentity {
 /// identity of the file AT THE PROMOTED NAME against this, proving the
 /// renamed file IS the staged inode and not a swapped-in impostor.
 ///
-/// `Ok(None)` where the platform cannot witness an open file's identity
-/// cheaply through std (win32 volume+file-index needs unstable/NT query
-/// surfaces not wired yet). Callers must treat `None` as "the identity leg
-/// is unavailable on this platform" — never as a match; the visibility,
-/// type, and content legs still run there.
+/// Unix witnesses device plus inode. Windows witnesses volume serial plus the
+/// persistent file index through `GetFileInformationByHandle`. A backend that
+/// cannot provide a stable identity may return `Ok(None)`; callers must treat
+/// that as "the identity leg is unavailable" — never as a match.
 #[cfg(unix)]
 pub fn file_identity(file: &File) -> io::Result<Option<HandleIdentity>> {
     use std::os::unix::fs::MetadataExt;
