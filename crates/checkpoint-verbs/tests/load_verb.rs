@@ -6,10 +6,12 @@
 //! BEFORE the tree is touched, idempotent re-load.
 
 mod common;
+#[path = "wave3_malformed_heads.rs"]
+mod wave3_malformed_heads;
 
 use std::path::Path;
 
-use checkpoint_restore::announce::{Announcement, DEFAULT_DELETE_THRESHOLDS};
+use checkpoint_restore::announce::{Announcement, OverwriteRow, DEFAULT_DELETE_THRESHOLDS};
 use checkpoint_verbs::load::{load_save_file, load_sentence};
 
 use common::*;
@@ -582,7 +584,12 @@ fn load_sentence_carries_both_halves_byte_for_byte_shape() {
     let announcement = Announcement {
         root: String::new(),
         deletes: Vec::new(),
-        overwrites: Vec::new(),
+        overwrites: vec![OverwriteRow {
+            path: "changed.txt".to_string(),
+            bytes_at_risk: 7,
+            new_size: Some(9),
+            is_link: false,
+        }],
         creates: Vec::new(),
         relinks: Vec::new(),
         verified_count: 0,
@@ -606,4 +613,5 @@ fn load_sentence_carries_both_halves_byte_for_byte_shape() {
     ));
     assert!(sentence.contains("RESTORES YOUR FILES"));
     assert!(sentence.contains("0 file(s) will be DELETED (0 bytes)"));
+    assert!(sentence.contains("1 written (1 of them OVERWRITING 7 bytes"));
 }

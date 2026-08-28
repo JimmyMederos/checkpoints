@@ -177,6 +177,7 @@ pub(super) fn ceremony_detail(
     verb: &str,
     sentence: &str,
     reference: &str,
+    paths: &[&str],
     root: &Path,
     taking: &[String],
     destructive: bool,
@@ -205,15 +206,14 @@ pub(super) fn ceremony_detail(
                 ),
                 ("announcement", announcement_obj),
                 ("assessment", assessment_obj),
-                // Capture provenance is unwired this wave (declared pin).
-                ("capture_notices", JsonValue::Array(vec![])),
             ])),
         ),
         ("confirm_with", str("confirm: true (CLI: --yes)")),
         (
             "recover",
             str(&format!(
-                "run `checkpoint take {reference} --dry-run -- <paths>` first — it prints the whole plan and touches nothing"
+                "run `checkpoint take {reference} --dry-run -- {}` first — it prints the whole plan and touches nothing",
+                paths.join(" ")
             )),
         ),
     ]))

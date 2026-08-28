@@ -180,13 +180,29 @@ fn selector_matching_nothing_is_a_typed_refusal_with_near_misses() {
     let w = two_line_world();
     let err = take(&w, &["SRC/A.MJS"], false, true).unwrap_err();
     assert_eq!(err.code, "take/path-not-in-checkpoint");
-    // The near-miss answer names the actual path.
-    let detail = format!("{err:?}");
-    assert!(
-        detail.contains("did you mean") || detail.contains("recover"),
-        "{detail}"
+    let missing = err
+        .detail
+        .get("missing")
+        .and_then(checkpoint_format::JsonValue::as_array)
+        .unwrap();
+    assert_eq!(missing.len(), 1);
+    let row = missing[0].as_object().unwrap();
+    assert_eq!(
+        row.get("selector"),
+        Some(&checkpoint_format::JsonValue::from("SRC/A.MJS"))
     );
-    let _ = err.message.clone();
+    assert_eq!(
+        row.get("near"),
+        Some(&checkpoint_format::JsonValue::Array(vec![
+            checkpoint_format::JsonValue::from("src/a.mjs")
+        ]))
+    );
+    assert_eq!(
+        err.detail.get("recover"),
+        Some(&checkpoint_format::JsonValue::from(
+            "did you mean: src/a.mjs"
+        ))
+    );
 }
 
 #[test]
@@ -206,6 +222,17 @@ fn selector_outside_the_root_refuses() {
     let w = two_line_world();
     let err = take(&w, &["../evil.txt"], false, true).unwrap_err();
     assert_eq!(err.code, "take/path-outside-root");
+    assert_eq!(
+        err.detail.get("resolved"),
+        Some(&checkpoint_format::JsonValue::from(
+            w.project_main
+                .parent()
+                .unwrap()
+                .join("evil.txt")
+                .display()
+                .to_string()
+        ))
+    );
 }
 
 #[test]
@@ -217,6 +244,23 @@ fn an_absolute_selector_is_outside_the_root_not_rerooted() {
     let absolute = format!("{}/src/a.mjs", w.project_side.display());
     let err = take(&w, &[Box::leak(absolute.into_boxed_str())], false, true).unwrap_err();
     assert_eq!(err.code, "take/path-outside-root");
+}
+
+#[test]
+fn protected_selector_names_boundary_and_resolved_place() {
+    let w = two_line_world();
+    let err = take(&w, &[".git/config"], false, true).unwrap_err();
+    assert_eq!(err.code, "take/path-in-boundary");
+    assert_eq!(
+        err.detail.get("boundary"),
+        Some(&checkpoint_format::JsonValue::from(".git"))
+    );
+    assert_eq!(
+        err.detail.get("resolved"),
+        Some(&checkpoint_format::JsonValue::from(
+            w.project_main.join(".git/config").display().to_string()
+        ))
+    );
 }
 
 #[test]
@@ -320,10 +364,16 @@ fn the_ceremony_consequence_carries_the_full_measured_contract() {
         "taking",
         "announcement",
         "assessment",
-        "capture_notices",
     ] {
         assert!(consequence.get(key).is_some(), "consequence missing {key}");
     }
+    assert_eq!(consequence.len(), 8, "no Rust-only consequence fields");
+    assert_eq!(
+        err.detail.get("recover"),
+        Some(&checkpoint_format::JsonValue::from(
+            "run `checkpoint take side --dry-run -- src/a.mjs` first — it prints the whole plan and touches nothing"
+        ))
+    );
     assert_eq!(
         consequence.get("destructive"),
         Some(&checkpoint_format::JsonValue::Bool(true)),
@@ -356,6 +406,20 @@ fn empty_selection_is_not_all_paths() {
     let err = take(&w, &[], false, true).unwrap_err();
     assert_eq!(err.code, "take/no-paths");
     assert!(err.message.contains("`--` separator"));
+}
+
+#[test]
+fn normalized_empty_paths_preserve_the_given_operands() {
+    let w = two_line_world();
+    let err = take(&w, &[" ", "\\"], false, true).unwrap_err();
+    assert_eq!(err.code, "take/no-paths");
+    assert_eq!(
+        err.detail.get("given"),
+        Some(&checkpoint_format::JsonValue::Array(vec![
+            checkpoint_format::JsonValue::from(" "),
+            checkpoint_format::JsonValue::from("\\"),
+        ]))
+    );
 }
 
 #[test]

@@ -120,6 +120,31 @@ fn refuse(
     error::refusal(code, message, detail)
 }
 
+fn notice_from_row(row: JsonObject) -> Notice {
+    let level = match row.get("level").and_then(JsonValue::as_str) {
+        Some("loud") => "loud",
+        Some("notice") => "notice",
+        other => unreachable!("capture provenance returned unknown notice level: {other:?}"),
+    };
+    let code = match row.get("code").and_then(JsonValue::as_str) {
+        Some("env/capture-unreadable") => "env/capture-unreadable",
+        Some("env/evidence-pruned") => "env/evidence-pruned",
+        Some("env/capture-shared-ambiguous-order") => "env/capture-shared-ambiguous-order",
+        Some("env/capture-reused") => "env/capture-reused",
+        other => unreachable!("capture provenance returned unknown notice code: {other:?}"),
+    };
+    let message = row
+        .get("message")
+        .and_then(JsonValue::as_str)
+        .unwrap_or_default()
+        .to_string();
+    Notice {
+        level,
+        code,
+        message,
+    }
+}
+
 /// Flatten a history-crate error into the typed surface (same shape the
 /// store's own verbs use): codes and messages are preserved verbatim.
 use crate::history_error::flatten;
@@ -133,13 +158,6 @@ fn heads_reader(publisher: &Publisher) -> HeadStoreReader {
 
 fn records_reader(publisher: &Publisher) -> RecordStoreReader {
     RecordStoreReader::new(&publisher.paths().records_dir)
-}
-
-fn json_field_str(value: &JsonValue, key: &str) -> Option<String> {
-    match value.as_object()?.get(key) {
-        Some(JsonValue::Str(s)) => Some(s.clone()),
-        _ => None,
-    }
 }
 
 fn current_name(current: &CurrentHead) -> Option<String> {
@@ -189,15 +207,9 @@ where
     // THE TIP IS PINNED BEFORE ANYTHING IS PLANNED, whether or not the
     // caller passed one. The caller's own expect_tip is checked FIRST, so
     // a stale pick refuses while it is still free.
-    let pinned_tip = json_field_str(&head, "checkpoint_id").ok_or_else(|| {
-        refuse(
-            "load/bad-head",
-            format!("head \"{name}\" carries no checkpoint_id"),
-            JsonObject::new(),
-        )
-    })?;
-    let record_id = RecordId::new(&pinned_tip)
-        .map_err(|e| refuse("load/bad-head", e.to_string(), JsonObject::new()))?;
+    let record_id =
+        RecordId::from_json_field(head.as_object().and_then(|head| head.get("checkpoint_id")))?;
+    let pinned_tip = record_id.as_str().to_string();
     if let Some(expected) = expect_tip.filter(|e| !e.is_empty()) {
         let expected_id = records_reader(publisher)
             .resolve(expected)
@@ -276,7 +288,10 @@ where
             pinned_tip,
             files_state,
             current: Some(moved.current),
-            notices: notice.into_iter().collect(),
+            notices: notice
+                .into_iter()
+                .chain(moved.notices.into_iter().map(notice_from_row))
+                .collect(),
             sentence: None,
             lines: vec![],
             announcement: None,
@@ -422,7 +437,7 @@ where
         pinned_tip,
         files_state: "restored",
         current: Some(moved.current),
-        notices: vec![],
+        notices: moved.notices.into_iter().map(notice_from_row).collect(),
         sentence: Some(sentence),
         lines: vec![format!(
             "rescued the pre-load tree as checkpoint {} BEFORE writing anything",
@@ -573,8 +588,8 @@ pub fn load_sentence(
 ) -> String {
     let leaving = leaving_clause(previous, name);
     let deletes = announcement.count();
-    let writes = (announcement.creates.len() + announcement.relinks.len()) as u64;
     let overwrites = announcement.overwrite_count();
+    let writes = (announcement.creates.len() + announcement.relinks.len()) as u64 + overwrites;
     let overwrite_bytes = announcement.overwrite_bytes();
     let overwrite_clause = if overwrites > 0 {
         format!(" ({overwrites} of them OVERWRITING {overwrite_bytes} bytes of changed content)")

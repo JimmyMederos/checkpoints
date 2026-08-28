@@ -255,6 +255,7 @@ pub fn take_files(
                 "take",
                 &sentence,
                 reference,
+                paths,
                 &target_root,
                 &selection.taking,
                 destructive,

@@ -95,6 +95,24 @@ hex64_wrapper!(
     "hash"
 );
 
+impl RecordId {
+    /// Validate a persisted `checkpoint_id` field without coercion while
+    /// preserving JavaScript's diagnostic spelling for non-string values.
+    pub fn from_json_field(value: Option<&JsonValue>) -> Result<Self, CheckpointError> {
+        let Some(JsonValue::Str(value)) = value else {
+            return Err(refusal(
+                "record/bad-id",
+                format!(
+                    "not a checkpoint id: {}",
+                    crate::js::js_string_or_undefined(value)
+                ),
+                JsonObject::from([("id", value.cloned().unwrap_or(JsonValue::Null))]),
+            ));
+        };
+        Self::new(value)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -132,5 +150,43 @@ mod tests {
     fn parses_via_fromstr() {
         let id: RecordId = VALID.parse().unwrap();
         assert_eq!(id.as_str(), VALID);
+    }
+
+    #[test]
+    fn persisted_record_id_field_refuses_without_coercion() {
+        let cases = [
+            (None, "not a checkpoint id: undefined", JsonValue::Null),
+            (
+                Some(JsonValue::Null),
+                "not a checkpoint id: null",
+                JsonValue::Null,
+            ),
+            (
+                Some(JsonValue::Bool(true)),
+                "not a checkpoint id: true",
+                JsonValue::Bool(true),
+            ),
+            (
+                Some(JsonValue::Int(42)),
+                "not a checkpoint id: 42",
+                JsonValue::Int(42),
+            ),
+            (
+                Some(JsonValue::Array(vec![JsonValue::Int(1), JsonValue::Null])),
+                "not a checkpoint id: 1,",
+                JsonValue::Array(vec![JsonValue::Int(1), JsonValue::Null]),
+            ),
+            (
+                Some(JsonValue::Object(JsonObject::new())),
+                "not a checkpoint id: [object Object]",
+                JsonValue::Object(JsonObject::new()),
+            ),
+        ];
+        for (value, message, detail) in cases {
+            let err = RecordId::from_json_field(value.as_ref()).unwrap_err();
+            assert_eq!(err.code, "record/bad-id");
+            assert_eq!(err.message, message);
+            assert_eq!(err.detail, JsonObject::from([("id", detail)]));
+        }
     }
 }

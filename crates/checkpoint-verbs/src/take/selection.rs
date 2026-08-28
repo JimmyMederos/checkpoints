@@ -37,7 +37,7 @@ pub(super) fn normalize_selectors(
         // JS path.resolve(targetRoot, text): an ABSOLUTE input REPLACES
         // the base, so it lands wherever it points — outside this take.
         let resolved: PathBuf = if Path::new(text).is_absolute() {
-            PathBuf::from(text)
+            checkpoint_capture::walk::lexical_resolve(Path::new(text))
         } else {
             let joined = format!("{}/{}", target_root.display(), text);
             checkpoint_capture::walk::lexical_resolve(Path::new(&joined))
@@ -52,6 +52,7 @@ pub(super) fn normalize_selectors(
                 ),
                 JsonObject::from([
                     ("path", JsonValue::from(*raw)),
+                    ("resolved", JsonValue::from(resolved.display().to_string())),
                     ("root", JsonValue::from(target_root.display().to_string())),
                     (
                         "recover",
@@ -74,6 +75,7 @@ pub(super) fn normalize_selectors(
                 JsonObject::from([
                     ("path", JsonValue::from(*raw)),
                     ("boundary", JsonValue::from(b)),
+                    ("resolved", JsonValue::from(resolved.display().to_string())),
                 ]),
             ));
         }
@@ -86,7 +88,10 @@ pub(super) fn normalize_selectors(
         return Err(refuse(
             "take/no-paths",
             "every path given to take was empty",
-            JsonObject::new(),
+            JsonObject::from([(
+                "given",
+                JsonValue::Array(paths.iter().map(|path| JsonValue::from(*path)).collect()),
+            )]),
         ));
     }
     Ok(selectors)
@@ -199,7 +204,30 @@ pub(super) fn select_entries(
                 empty.len(),
                 names.join(", ")
             ),
-            JsonObject::from([("recover", JsonValue::from(recover))]),
+            JsonObject::from([
+                (
+                    "missing",
+                    JsonValue::Array(
+                        empty
+                            .iter()
+                            .map(|(selector, near)| {
+                                JsonValue::Object(JsonObject::from([
+                                    ("selector", JsonValue::from(selector.as_str())),
+                                    (
+                                        "near",
+                                        JsonValue::Array(
+                                            near.iter()
+                                                .map(|path| JsonValue::from(path.as_str()))
+                                                .collect(),
+                                        ),
+                                    ),
+                                ]))
+                            })
+                            .collect(),
+                    ),
+                ),
+                ("recover", JsonValue::from(recover)),
+            ]),
         ));
     }
     taking.sort();
@@ -222,15 +250,9 @@ pub(super) fn resolve_reference(
     );
     if reader.exists(reference).map_err(flatten)? {
         let head = reader.read(reference).map_err(flatten)?;
-        let id = json_field_str(&head, "checkpoint_id").ok_or_else(|| {
-            refuse(
-                "take/bad-ref",
-                format!("head \"{reference}\" carries no checkpoint_id"),
-                JsonObject::new(),
-            )
-        })?;
-        return checkpoint_format::RecordId::new(&id)
-            .map_err(|e| refuse("take/bad-ref", e.to_string(), JsonObject::new()));
+        return checkpoint_format::RecordId::from_json_field(
+            head.as_object().and_then(|head| head.get("checkpoint_id")),
+        );
     }
     RecordStoreReader::new(&publisher.paths().records_dir)
         .resolve(reference)

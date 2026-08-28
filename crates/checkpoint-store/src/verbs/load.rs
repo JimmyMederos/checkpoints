@@ -1,15 +1,14 @@
 use checkpoint_format::error::refusal;
 use checkpoint_format::heads::assert_tip_unmoved;
-use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
+use checkpoint_format::{CheckpointError, JsonObject, JsonValue, RecordId};
 use checkpoint_history::records::EntryState;
+use checkpoint_history::{capture_provenance, StoreReader};
 
 use crate::lock::with_lock;
 use crate::publish::Publisher;
 use crate::record::flatten;
 
-use super::mutation::{
-    head_state, heads_reader, heads_store, journal, lock_notice_rows, records_reader, VerbClock,
-};
+use super::mutation::{head_state, heads_reader, heads_store, journal, records_reader, VerbClock};
 
 /// Arguments of [`load_head`] (`store.mjs:675`): the head name, the tip the
 /// caller saw when picking (the §1a stable-identity pin — absent/empty means
@@ -20,9 +19,9 @@ pub struct LoadArgs<'a> {
     pub confirm: bool,
 }
 
-/// What [`load_head`] hands back (JS :721 receipt shape). `notices` stays
-/// empty this wave: capture provenance is unwired (module doc divergence
-/// note); only held-lock notices ride here.
+/// What [`load_head`] hands back (JS :721 receipt shape). Notices come only
+/// from capture provenance; the frozen load callback does not expose lock
+/// reclamation metadata.
 #[derive(Debug, Clone)]
 pub struct LoadReceipt {
     pub head: JsonObject,
@@ -44,20 +43,19 @@ pub fn load_head<F: VerbClock>(
     args: &LoadArgs<'_>,
 ) -> Result<LoadReceipt, CheckpointError> {
     let root = publisher.paths().root.clone();
-    with_lock(&root, "load", |lock| {
+    with_lock(&root, "load", |_lock| {
         let heads = heads_store(publisher, now.clone());
         let heads_r = heads_reader(publisher);
         let records = records_reader(publisher);
 
         // head/missing propagates before anything else about the move.
         let head_value = heads_r.read(args.name).map_err(flatten)?;
-        let head = head_value.as_object().cloned().ok_or_else(|| {
-            refusal(
-                "head/bad-shape",
-                "a head file must be a JSON object",
-                JsonObject::new(),
-            )
-        })?;
+        let checkpoint_id = RecordId::from_json_field(
+            head_value
+                .as_object()
+                .and_then(|head| head.get("checkpoint_id")),
+        )?;
+        let head = head_value.as_object().cloned().unwrap_or_default();
         let previous = heads.current()?;
 
         // STABLE IDENTITY (§1a picker): resolve ONCE, then the shared
@@ -70,13 +68,7 @@ pub fn load_head<F: VerbClock>(
 
         // The ceremony sentence prints the tip's short serial — or owns up to
         // a pruned tip instead of guessing (:699–706).
-        let checkpoint_id = head
-            .get("checkpoint_id")
-            .and_then(JsonValue::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let tip_id = checkpoint_format::RecordId::new(checkpoint_id)?;
-        let tip = records.read_if_present(&tip_id).map_err(flatten)?;
+        let tip = records.read_if_present(&checkpoint_id).map_err(flatten)?;
         let tip_desc = match (
             &tip.state,
             tip.record.as_ref().and_then(|r| r.short_serial()),
@@ -84,6 +76,21 @@ pub fn load_head<F: VerbClock>(
             (EntryState::Present, Some(serial)) => serial.to_string(),
             _ => "a pruned tip".to_string(),
         };
+        let capture = match tip.record.as_ref() {
+            Some(record) => {
+                capture_provenance(&StoreReader::new(&root), record).map_err(flatten)?
+            }
+            None => JsonValue::Null,
+        };
+        let notices = capture
+            .as_object()
+            .and_then(|capture| capture.get("notices"))
+            .and_then(JsonValue::as_array)
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(JsonValue::as_object)
+            .cloned()
+            .collect();
 
         // #ceremony("load", confirm, …) (:704–711): the sentence is
         // machine-stable prose, word-for-word from the JS; the leaving clause
@@ -154,7 +161,7 @@ pub fn load_head<F: VerbClock>(
             name: args.name.to_string(),
             current: args.name.to_string(),
             previous,
-            notices: lock_notice_rows(lock),
+            notices,
         })
     })
 }
