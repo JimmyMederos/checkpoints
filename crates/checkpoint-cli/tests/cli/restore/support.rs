@@ -39,6 +39,10 @@ pub(super) struct World {
 }
 
 pub(super) fn world(tag: &str) -> World {
+    world_provider(tag, "process", "process")
+}
+
+pub(super) fn world_provider(tag: &str, provider: &str, scope: &str) -> World {
     let temp = TempDir::new(tag);
     let store = temp.0.join(".checkpoints");
     init_store(&store, "p", "p", || 1_767_225_600_000).unwrap();
@@ -61,8 +65,8 @@ pub(super) fn world(tag: &str) -> World {
             exclude_names: Vec::new(),
             exclude_values: Vec::new(),
             providers: vec![EnvProviderSpec {
-                id: "process".to_string(),
-                scope: "process".to_string(),
+                id: provider.to_string(),
+                scope: scope.to_string(),
                 writable: true,
                 available: true,
                 note: None,

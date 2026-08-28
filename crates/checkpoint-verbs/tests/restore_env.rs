@@ -97,6 +97,28 @@ impl EnvRestoreProvider for ReadOnlyProvider {
     }
 }
 
+struct DeletingProvider {
+    root: PathBuf,
+    calls: AtomicUsize,
+}
+
+impl EnvRestoreProvider for DeletingProvider {
+    fn name(&self) -> &str {
+        "process"
+    }
+    fn scope(&self) -> &str {
+        "process"
+    }
+    fn can_write(&self) -> bool {
+        std::fs::remove_file(self.root.join("heads/main.json")).unwrap();
+        true
+    }
+    fn apply(&self, _patch: &JsonObject, _scope: &str) -> Result<EnvApplyOutcome, CheckpointError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        panic!("deleted head must stale-refuse before apply")
+    }
+}
+
 impl EnvRestoreProvider for CountingProvider {
     fn name(&self) -> &str {
         self.name
@@ -326,6 +348,33 @@ fn dry_run_never_reads_keys_or_calls_providers_and_real_apply_is_exact() {
     .unwrap();
     assert!(!dry.executed);
     assert_eq!(dry.would_apply.len(), 1);
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+
+    let no_key = restore_env(
+        &store,
+        &EnvRestoreRequest {
+            reference: None,
+            lanes: None,
+            scopes: None,
+            providers: &providers,
+            key_provider: None,
+            dry_run: false,
+        },
+    )
+    .err()
+    .expect("selected sealed entry needs a key");
+    assert_eq!(no_key.code, "env/no-key-provider");
+    assert_eq!(
+        no_key.message,
+        "sealing ENV values requires a KeyProvider with getKey({keyId, keyVersion})"
+    );
+    assert_eq!(
+        no_key.detail,
+        JsonObject::from([
+            ("entry", JsonValue::from("WAVE6_SECRET")),
+            ("scope", JsonValue::from("process")),
+        ])
+    );
     assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
 
     let real = restore_env(
@@ -704,4 +753,69 @@ fn unavailable_and_read_only_providers_keep_payload_order_without_effects() {
             "provider declares itself read-only on this machine"
         ))
     );
+}
+
+#[test]
+fn deleted_named_head_and_duplicate_provider_selection_are_exact_before_effects() {
+    let (temp, store, key) = env_store(
+        "deleted-head",
+        "process",
+        "process",
+        vec![RawEnvEntry::new("A", "one")],
+    );
+    let expected = store.resolve(Some("main")).unwrap().id;
+    let deleting = DeletingProvider {
+        root: temp.0.clone(),
+        calls: AtomicUsize::new(0),
+    };
+    let providers: [&dyn EnvRestoreProvider; 1] = [&deleting];
+    let error = restore_env(
+        &store,
+        &EnvRestoreRequest {
+            reference: Some("main"),
+            lanes: None,
+            scopes: None,
+            providers: &providers,
+            key_provider: Some(&key),
+            dry_run: false,
+        },
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error.code, "head/tip-moved");
+    assert_eq!(
+        error.detail.get("expected_tip"),
+        Some(&JsonValue::from(expected.as_str()))
+    );
+    assert_eq!(error.detail.get("actual_tip"), Some(&JsonValue::Null));
+    assert_eq!(deleting.calls.load(Ordering::SeqCst), 0);
+
+    let (_temp2, duplicate_store, _key2) = env_store(
+        "duplicate",
+        "process",
+        "process",
+        vec![RawEnvEntry::new("A", "one")],
+    );
+    let writable = CountingProvider {
+        name: "process",
+        scope: "process",
+        calls: AtomicUsize::new(0),
+    };
+    let read_only = ReadOnlyProvider;
+    let duplicates: [&dyn EnvRestoreProvider; 2] = [&writable, &read_only];
+    let outcome = restore_env(
+        &duplicate_store,
+        &EnvRestoreRequest {
+            reference: None,
+            lanes: None,
+            scopes: None,
+            providers: &duplicates,
+            key_provider: None,
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(outcome.reported.len(), 1);
+    assert!(outcome.applied.is_empty());
+    assert_eq!(writable.calls.load(Ordering::SeqCst), 0);
 }

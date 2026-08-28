@@ -77,6 +77,7 @@ fn restore_argv_ignored_flags_separator_and_scope_lane_whitespace_match_node() {
 #[test]
 fn restore_missing_ref_and_wrong_key_refusals_match_node_and_write_nothing() {
     assert_twin(&["restore", "missing", "--json"], None, "missing-ref");
+    assert_twin(&["restore", "--json"], None, "no-key-twin");
     assert_twin(
         &["restore", "--json"],
         Some("CAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg="),

@@ -147,25 +147,20 @@ pub(crate) fn cmd_restore(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
         name: "toolchain",
         scope: "toolchain",
     };
-    #[cfg(windows)]
+    let shell = ReadOnlyProvider {
+        name: "shell",
+        scope: "shell",
+    };
     let user = ReadOnlyProvider {
         name: "windows-user",
         scope: "user",
     };
-    #[cfg(windows)]
     let machine = ReadOnlyProvider {
         name: "windows-machine",
         scope: "machine",
     };
-    #[cfg(windows)]
-    let providers: Vec<&dyn EnvRestoreProvider> = vec![
-        &process,
-        &toolchain,
-        &user as &dyn EnvRestoreProvider,
-        &machine as &dyn EnvRestoreProvider,
-    ];
-    #[cfg(not(windows))]
-    let providers: Vec<&dyn EnvRestoreProvider> = vec![&process, &toolchain];
+    let providers: Vec<&dyn EnvRestoreProvider> =
+        vec![&process, &shell, &user, &machine, &toolchain];
     let outcome = restore_env(
         &opened.store,
         &EnvRestoreRequest {

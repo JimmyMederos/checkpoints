@@ -212,6 +212,7 @@ pub fn restore_env(
             .collect();
         let adapter = named
             .iter()
+            .rev()
             .copied()
             .find(|provider| provider.scope() == scope);
         let Some(adapter) = adapter else {
@@ -285,10 +286,14 @@ pub fn restore_env(
         Vec::new()
     } else {
         let key = request.key_provider.ok_or_else(|| {
+            let first = sealed.first().expect("nonempty sealed set");
             checkpoint_format::error::key_error(
                 "env/no-key-provider",
-                "opening a sealed value needs a key provider",
-                JsonObject::new(),
+                "sealing ENV values requires a KeyProvider with getKey({keyId, keyVersion})",
+                JsonObject::from([
+                    ("entry", first.name.clone()),
+                    ("scope", first.scope.clone()),
+                ]),
             )
         })?;
         open_all(key, &sealed, capture_id)?
@@ -298,8 +303,16 @@ pub fn restore_env(
     // Revalidate the exact source head after every read and before the first
     // provider effect. Raw record references have no mutable tip witness.
     if let Some(head) = from.head.as_deref() {
-        let actual = store.resolve(Some(head)).map_err(flatten)?;
-        assert_tip_unmoved(head, Some(from.id.as_str()), Some(actual.id.as_str()))?;
+        let actual = match store.heads.read(head) {
+            Ok(value) => value
+                .as_object()
+                .and_then(|object| object.get("checkpoint_id"))
+                .and_then(JsonValue::as_str)
+                .map(str::to_string),
+            Err(error) if error.code_string() == "head/missing" => None,
+            Err(error) => return Err(flatten(error)),
+        };
+        assert_tip_unmoved(head, Some(from.id.as_str()), actual.as_deref())?;
     }
 
     let mut applied = Vec::new();
