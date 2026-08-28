@@ -100,6 +100,7 @@ const USAGE: &str =
   checkpoint-rs diff          [<from>] [<to>] [--since-fork] [--detail files|hunks]
                               [--budget <bytes>] [--context <lines>] [--root <dir>]
                               [--] <paths>...
+  checkpoint-rs restore       [<ref>] [--scopes <csv>] [--lanes <csv>] [--dry-run]
   checkpoint-rs restore-files [<ref>] [--root <dir>] --dry-run   # ALWAYS FIRST
   then, once you have READ the plan:  ... --yes [--confirm-unusual]
 

@@ -105,8 +105,8 @@ pub(super) fn clone_world(source: &World, tag: &str) -> World {
 }
 
 pub(super) fn head_id(world: &World) -> String {
-    let bytes = std::fs::read(world.store.join("heads/main.json")).unwrap();
-    checkpoint_format::parse_json(&bytes)
+    let text = std::fs::read_to_string(world.store.join("heads/main.json")).unwrap();
+    checkpoint_format::parse_json(&text)
         .unwrap()
         .as_object()
         .unwrap()
