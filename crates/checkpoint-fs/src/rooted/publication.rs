@@ -242,16 +242,12 @@ impl<D: DirHandle> StagedPublication<'_, D> {
         if !stat.is_file() {
             return Err(unverified("identity"));
         }
-        if let Some(staged_identity) = crate::backend::file_identity(&self.staged_file)
-            .map_err(|e| io_err(e, "re-witness staged identity", dest_parent_rel))?
-        {
-            if let Some(now) = crate::backend::file_identity(&promoted)
-                .map_err(|e| io_err(e, "witness promoted identity", dest_parent_rel))?
-            {
-                if now != staged_identity {
-                    return Err(unverified("identity"));
-                }
-            }
+        let staged_identity = crate::backend::publication_identity(&self.staged_file)
+            .map_err(|e| io_err(e, "re-witness staged identity", dest_parent_rel))?;
+        let now = crate::backend::publication_identity(&promoted)
+            .map_err(|e| io_err(e, "witness promoted identity", dest_parent_rel))?;
+        if now != staged_identity {
+            return Err(unverified("identity"));
         }
         // Leg 3 — content: the staged inode's BYTES are what the caller
         // meant to publish.
@@ -510,7 +506,7 @@ impl<D: DirHandle> RootedDir<D> {
                     .sync_all()
                     .map_err(|e| io_err(e, "fsync file", tmp_rel))?;
             }
-            crate::backend::file_identity(&staged)
+            crate::backend::publication_identity(&staged)
                 .map_err(|e| io_err(e, "witness staged identity", tmp_rel))?;
             Ok(())
         })();

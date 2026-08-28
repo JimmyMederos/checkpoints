@@ -90,21 +90,22 @@ use windows_sys::Win32::Foundation::{
     STATUS_REPARSE_POINT_ENCOUNTERED, STATUS_STOPPED_ON_SYMLINK, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, CreateSymbolicLinkW, FileBasicInfo, FileDispositionInfo, FileRenameInfo,
-    FindClose, FindFirstFileW, FindNextFileW, GetFileInformationByHandle,
-    GetFinalPathNameByHandleW, SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE,
-    FILE_ACCESS_RIGHTS, FILE_ADD_FILE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
-    FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DISPOSITION_INFO,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO,
-    FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
-    FILE_WRITE_ATTRIBUTES, OPEN_EXISTING, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
-    SYNCHRONIZE, WIN32_FIND_DATAW,
+    CreateFileW, CreateSymbolicLinkW, FileBasicInfo, FileDispositionInfo, FileIdInfo,
+    FileRenameInfo, FindClose, FindFirstFileW, FindNextFileW, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, SetFileInformationByHandle,
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ACCESS_RIGHTS, FILE_ADD_FILE,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DISPOSITION_INFO,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+    FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING,
+    SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, SYNCHRONIZE, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::Kernel::{OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
-use super::{DirEntryInfo, DirHandle, EntryKind, EntryMeta, HandleIdentity};
+use super::{DirEntryInfo, DirHandle, EntryKind, EntryMeta, HandleIdentity, PublicationIdentity};
 
 /// Stable identity of one live Windows file handle.
 pub(crate) fn file_identity(file: &File) -> io::Result<HandleIdentity> {
@@ -116,6 +117,28 @@ pub(crate) fn file_identity(file: &File) -> io::Result<HandleIdentity> {
     Ok(HandleIdentity {
         device: info.dwVolumeSerialNumber as u64,
         inode: ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
+    })
+}
+
+/// Strong identity of one live Windows handle for publication verification.
+pub(crate) fn publication_identity(file: &File) -> io::Result<PublicationIdentity> {
+    let mut info: FILE_ID_INFO = unsafe { zeroed() };
+    // Safety: `info` is a correctly sized live out-param and `file` owns a
+    // valid handle for the duration of the call.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle() as HANDLE,
+            FileIdInfo,
+            (&raw mut info).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(PublicationIdentity {
+        volume: info.VolumeSerialNumber,
+        file_id: info.FileId.Identifier,
     })
 }
 
