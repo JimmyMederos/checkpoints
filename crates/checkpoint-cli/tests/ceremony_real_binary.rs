@@ -392,7 +392,10 @@ fn omitted_root_defaults_to_cwd_without_mutating_the_preview() {
     // Frozen restore-files resolves an omitted root from cwd. The dry run
     // proves that target choice while preserving every byte.
     let w = CeremonyWorld::new("rung-no-root-omitted");
-    let out = run_cli_in(&w.work, &["restore-files", "--dry-run"]);
+    let out = run_cli_in(
+        &w.work,
+        &["restore-files", "--store", "../.checkpoints", "--dry-run"],
+    );
     assert_eq!(out.code, 0, "{}", out.stderr);
     assert!(out
         .stdout
