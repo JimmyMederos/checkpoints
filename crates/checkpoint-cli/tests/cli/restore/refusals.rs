@@ -53,16 +53,14 @@ fn restore_missing_manifest_is_typed_and_changes_no_other_store_bytes() {
     let node_before = tree_bytes(&node.store);
     let outcome = run(&world, &["restore", "--json"], Some(KEY_B64));
     let node_outcome = run_node(&node, &["restore", "--json"], Some(KEY_B64));
-    assert_eq!(outcome.code, 1);
-    assert_eq!(node_outcome.code, 1);
+    assert_eq!(outcome.code, node_outcome.code);
+    assert_eq!(outcome.stdout, node_outcome.stdout);
+    assert_eq!(outcome.stderr, node_outcome.stderr);
     assert!(
         outcome.stderr.contains("cas/missing-object"),
         "{}",
         outcome.stderr
     );
-    assert!(!node_outcome
-        .stderr
-        .starts_with("REFUSED [cas/missing-object]"));
     assert_eq!(tree_bytes(&world.store), before);
     assert_eq!(tree_bytes(&node.store), node_before);
     assert!(!manifest.exists());
