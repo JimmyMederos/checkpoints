@@ -1,0 +1,32 @@
+use std::io::Write;
+
+use checkpoint_format::canonical::stringify_json;
+use checkpoint_format::{JsonObject, JsonValue};
+use checkpoint_store::{undo, Publisher};
+
+use crate::args::ParsedArgs;
+use crate::emit::emit;
+use crate::mutations::now_epoch_ms;
+use crate::store::CliError;
+
+use super::{notices_json, receipt_json};
+
+pub(crate) fn cmd_undo(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
+    let (opened, _) = crate::open(parsed)?;
+    let publisher = Publisher::open(&opened.root)?;
+    let outcome = undo(&publisher, now_epoch_ms, parsed.flag_bool("escalate"))?;
+    let receipt = receipt_json(&outcome.receipt);
+    let payload = JsonValue::Object(JsonObject::from([
+        ("reversed", JsonValue::from(outcome.reversed.as_str())),
+        ("target_seq", JsonValue::Int(outcome.target_seq)),
+        ("command", JsonValue::from(outcome.command.as_str())),
+        ("receipt", receipt.clone()),
+        ("notices", notices_json(outcome.notices)),
+    ]));
+    let lines = vec![
+        format!("undone: {}", outcome.reversed),
+        format!("receipt: {}", stringify_json(&receipt)?),
+    ];
+    emit(parsed, &payload, &lines, stdout)?;
+    Ok(0)
+}

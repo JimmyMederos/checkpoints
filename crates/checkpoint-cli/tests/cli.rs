@@ -8,3 +8,5 @@ mod head_verbs;
 mod prove;
 #[path = "cli/support.rs"]
 mod support;
+#[path = "cli/travel_verbs.rs"]
+mod travel_verbs;

@@ -1,0 +1,142 @@
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use checkpoint_format::JsonValue;
+
+const BIN: &str = env!("CARGO_BIN_EXE_checkpoint-rs");
+
+pub(super) struct TempDir(pub(super) PathBuf);
+
+impl TempDir {
+    pub(super) fn new(tag: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "ckpt-cli-travel-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or_default()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("tempdir");
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+pub(super) struct Outcome {
+    pub(super) code: i32,
+    pub(super) stdout: String,
+    pub(super) stderr: String,
+}
+
+fn execute(program: &Path, cwd: &Path, args: &[&str]) -> Outcome {
+    let output = Command::new(program)
+        .args(args)
+        .current_dir(cwd)
+        .env_remove("CHECKPOINT_ENV_KEY")
+        .env_remove("CHECKPOINT_RS_NOW_MS")
+        .env_remove("CHECKPOINT_RS_BUDGET_OVERRIDES")
+        .output()
+        .expect("run CLI");
+    Outcome {
+        code: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+pub(super) fn run(cwd: &Path, args: &[&str]) -> Outcome {
+    execute(Path::new(BIN), cwd, args)
+}
+
+pub(super) fn run_js(cwd: &Path, args: &[&str]) -> Outcome {
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("packages/checkpoint-engine/bin/checkpoint.mjs");
+    assert!(
+        script.is_file(),
+        "frozen JS CLI missing: {}",
+        script.display()
+    );
+    let output = Command::new("node")
+        .arg(script)
+        .args(args)
+        .current_dir(cwd)
+        .env_remove("CHECKPOINT_ENV_KEY")
+        .env_remove("CHECKPOINT_RS_NOW_MS")
+        .env_remove("CHECKPOINT_RS_BUDGET_OVERRIDES")
+        .output()
+        .expect("run frozen Node CLI");
+    Outcome {
+        code: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+pub(super) struct World {
+    _temp: TempDir,
+    pub(super) cwd: PathBuf,
+}
+
+impl World {
+    pub(super) fn new(tag: &str) -> Self {
+        let temp = TempDir::new(tag);
+        let cwd = temp.0.join("box");
+        std::fs::create_dir_all(cwd.join("work")).expect("work");
+        std::fs::write(cwd.join("work/one.txt"), b"one\n").expect("fixture");
+        let init = run(&cwd, &["init", "--project", "travel-verbs"]);
+        assert_eq!(init.code, 0, "{}", init.stderr);
+        let save = run(&cwd, &["save", "--files", "--root", "./work"]);
+        assert_eq!(save.code, 0, "{}", save.stderr);
+        Self { _temp: temp, cwd }
+    }
+
+    pub(super) fn run(&self, args: &[&str]) -> Outcome {
+        run(&self.cwd, args)
+    }
+
+    pub(super) fn json(&self, args: &[&str]) -> JsonValue {
+        let outcome = self.run(args);
+        assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+        checkpoint_format::parse_json(outcome.stdout.trim()).expect("JSON output")
+    }
+
+    pub(super) fn head(&self, name: &str) -> Option<JsonValue> {
+        self.json(&["heads", "--json"])
+            .as_object()
+            .and_then(|value| value.get("heads"))
+            .and_then(JsonValue::as_array)
+            .and_then(|heads| {
+                heads.iter().find(|head| {
+                    head.as_object()
+                        .and_then(|value| value.get("name"))
+                        .and_then(JsonValue::as_str)
+                        == Some(name)
+                })
+            })
+            .cloned()
+    }
+
+    pub(super) fn current(&self) -> Option<String> {
+        self.json(&["heads", "--json"])
+            .as_object()
+            .and_then(|value| value.get("current"))
+            .and_then(JsonValue::as_str)
+            .map(str::to_string)
+    }
+
+    pub(super) fn journal_rows(&self) -> Vec<JsonValue> {
+        let text =
+            std::fs::read_to_string(self.cwd.join(".checkpoints/journal.jsonl")).expect("journal");
+        text.lines()
+            .map(|line| checkpoint_format::parse_json(line).expect("journal row"))
+            .collect()
+    }
+}
