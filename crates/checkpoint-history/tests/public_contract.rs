@@ -25,6 +25,14 @@ fn capture_provenance_owner_paths_compile() {
 }
 
 #[test]
+fn head_storage_owner_paths_compile() {
+    let _: fn(&StoreReader) -> Result<Vec<checkpoint_history::HeadStorage>, Error> =
+        checkpoint_history::head_storage;
+    let _: fn(&StoreReader) -> Result<Vec<checkpoint_history::HeadStorage>, Error> =
+        checkpoint_history::head_storage::head_storage;
+}
+
+#[test]
 fn frozen_graph_surface_signatures_and_shapes_compile() {
     let _: fn(&RecordStoreReader, &HeadStoreReader, f64, &str, u64) -> Result<JsonValue, Error> =
         read_graph;

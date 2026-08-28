@@ -82,6 +82,7 @@ const USAGE: &str =
   checkpoint-rs init          [--store <dir>] --project <id>
   checkpoint-rs save          [--store <dir>] --files --root <dir>
   checkpoint-rs fork          [<checkpoint-or-head>] [<new-head>] [--load] --yes
+  checkpoint-rs delete        <head> [--force]
   checkpoint-rs restore-files [<ref>] --root <dir> --dry-run   # ALWAYS FIRST
   then, once you have READ the plan:  ... --yes [--confirm-unusual]
 
@@ -166,6 +167,7 @@ fn dispatch(
         "init" => mutations::cmd_init(&parsed, stdout),
         "save" => mutations::cmd_save(&parsed, stdout),
         "fork" => head_verbs::cmd_fork(&parsed, stdout),
+        "delete" => head_verbs::cmd_delete(&parsed, stdout),
         "restore-files" => mutations::cmd_restore_files(&parsed, stdout),
         "heads" => {
             let (opened, _) = open(&parsed)?;

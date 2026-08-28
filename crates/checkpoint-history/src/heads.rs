@@ -219,6 +219,13 @@ impl HeadStoreReader {
             )
         })?;
         let value = checkpoint_format::parse_json(&text)?;
+        if value.is_null() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "current-head.json must contain an object",
+            )
+            .into());
+        }
         // JS: `JSON.parse(...).name` — no validation, undefined if absent.
         Ok(match crate::js::js_field(&value, "name") {
             Some(name) => CurrentHead::Name(name.clone()),

@@ -1,5 +1,6 @@
 use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
+use checkpoint_history::{head_storage, name_is_current, StoreReader};
 
 use crate::lock::with_lock;
 use crate::publish::Publisher;
@@ -15,8 +16,8 @@ use super::mutation::{
 pub struct DeleteReceipt {
     /// The deleted head object as it stood (the force-rm read-back).
     pub deleted: JsonObject,
-    /// Reachability-lane scope (see module doc divergence note): always
-    /// [`JsonValue::Null`] until the collector lands.
+    /// Bytes reachable only from the deleted head, or null when the collector
+    /// walk cannot establish a complete answer.
     pub freed_bytes_after_retention: JsonValue,
     pub safety_net: &'static str,
     pub notices: Vec<JsonObject>,
@@ -47,24 +48,21 @@ pub fn delete_head<F: VerbClock>(
                 JsonObject::new(),
             )
         })?;
-        let current = heads.current()?;
+        let reader = StoreReader::new(&root);
+        let current = reader.heads.current().map_err(flatten)?;
         let all = heads_r.list().map_err(flatten)?;
 
         // MUTANT ANALOG: head-delete-guards-off — order is pinned.
-        if Some(name) == current.as_deref() && !force {
+        if name_is_current(&JsonValue::from(name), &current) && !force {
+            let current_value = match &current {
+                checkpoint_history::CurrentHead::Name(value) => value.clone(),
+                checkpoint_history::CurrentHead::Absent
+                | checkpoint_history::CurrentHead::NoName => JsonValue::Null,
+            };
             return Err(refusal(
                 "head/delete-current",
                 format!("{name} is the head you are on; load another head first (or pass force)"),
-                JsonObject::from([
-                    ("name", JsonValue::from(name)),
-                    (
-                        "current",
-                        current
-                            .as_deref()
-                            .map(JsonValue::from)
-                            .unwrap_or(JsonValue::Null),
-                    ),
-                ]),
+                JsonObject::from([("name", JsonValue::from(name)), ("current", current_value)]),
             ));
         }
         let promoted = matches!(head.get("promoted"), Some(&JsonValue::Bool(true)));
@@ -81,9 +79,17 @@ pub fn delete_head<F: VerbClock>(
                 format!(
                     "{name} is the only head; deleting it would leave the store with no named line"
                 ),
-                JsonObject::new(),
+                JsonObject::from([("name", JsonValue::from(name))]),
             ));
         }
+
+        let freed = head_storage(&reader)
+            .map_err(flatten)?
+            .into_iter()
+            .find(|cost| cost.name == name)
+            .and_then(|cost| cost.exclusive_bytes)
+            .map(|bytes| JsonValue::Int(bytes as i64))
+            .unwrap_or(JsonValue::Null);
 
         let before = head_state(&heads_r, &[name])?;
         let deleted = heads.delete(name)?;
@@ -100,7 +106,7 @@ pub fn delete_head<F: VerbClock>(
 
         Ok(DeleteReceipt {
             deleted,
-            freed_bytes_after_retention: JsonValue::Null,
+            freed_bytes_after_retention: freed,
             safety_net: "the checkpoints this head reached remain on disk and reachable by id \
                          until retention collects them",
             notices: lock_notice_rows(lock),

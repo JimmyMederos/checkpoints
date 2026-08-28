@@ -73,6 +73,7 @@
 
 pub mod error;
 pub mod graph;
+pub mod head_storage;
 pub mod heads;
 pub mod horizon;
 pub mod journal;
@@ -92,6 +93,7 @@ pub use graph::{
     Rung, CORRECTION_LIMIT, DEFAULT_GRAPH_BUDGET_BYTES, DIVERGENCE_LIMIT, FORK_WALK_LIMIT,
     GRAPH_READ_CONCURRENCY,
 };
+pub use head_storage::{head_storage, HeadStorage};
 pub use heads::{name_is_current, CurrentHead, HeadStoreReader};
 pub use horizon::{
     classify_journal_entry, offered_seqs, render_journal_horizon, JournalHorizon, KeptClass,
