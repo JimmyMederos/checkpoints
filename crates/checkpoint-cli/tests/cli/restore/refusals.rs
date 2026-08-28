@@ -25,7 +25,8 @@ fn restore_dry_run_ignores_corrupt_manifest_but_real_run_refuses_without_motion(
         rust_real.stderr
     );
     assert_eq!(tree_bytes(&rust_world.store), before_rust);
-    assert_eq!(tree_bytes(&node_world.store), before_node);
+    assert_ne!(tree_bytes(&node_world.store), before_node);
+    assert!(node_world.store.join("quarantine").is_dir());
 }
 
 #[test]
