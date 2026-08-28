@@ -3,9 +3,7 @@
 use checkpoint_format::heads::assert_tip_unmoved;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue, RecordId};
 use checkpoint_history::capture_provenance;
-use checkpoint_history::lanes::{
-    plan_restore, read_manifest, NoticeLevel, PlanApply, PlanNotice, PlanRestore, ENV_LANE,
-};
+use checkpoint_history::lanes::{plan_restore, read_manifest, PlanApply, PlanRestore, ENV_LANE};
 use checkpoint_history::store::{Resolution, StoreReader};
 use checkpoint_integrity::envelope::{open_all, KeyProvider, SealedEntry};
 
@@ -62,6 +60,8 @@ pub struct EnvRestoreOutcome {
     pub capture: JsonValue,
     /// Full lane plan, including excluded lanes and notices.
     pub plan: PlanRestore,
+    /// Full frozen plan notice rows, including capture provenance notices.
+    pub notices: Vec<JsonValue>,
     /// ENV rows this command would apply.
     pub would_apply: Vec<PlanApply>,
     /// Other restorable rows deferred to their owning verbs.
@@ -113,38 +113,28 @@ pub fn restore_env(
     let from = store.resolve(request.reference).map_err(flatten)?;
     let id = RecordId::new(from.id.clone())?;
     let record = store.records.read(&id).map_err(flatten)?;
-    let mut plan = plan_restore(&record, &store.registry, request.lanes).map_err(flatten)?;
+    let plan = plan_restore(&record, &store.registry, request.lanes).map_err(flatten)?;
     let capture = capture_provenance(store, &record).map_err(flatten)?;
-    if let Some(notices) = capture
-        .as_object()
-        .and_then(|object| object.get("notices"))
-        .and_then(JsonValue::as_array)
-    {
-        plan.notices.extend(notices.iter().map(|notice| {
-            let object = notice.as_object().expect("provenance notice object");
-            let code = match object.get("code").and_then(JsonValue::as_str).unwrap_or("") {
-                "env/capture-reused" => "env/capture-reused",
-                "env/capture-shared-ambiguous-order" => "env/capture-shared-ambiguous-order",
-                "env/evidence-pruned" => "env/evidence-pruned",
-                "env/capture-unreadable" => "env/capture-unreadable",
-                other => panic!("unknown history-owned provenance notice {other}"),
-            };
-            PlanNotice {
-                level: if object.get("level").and_then(JsonValue::as_str) == Some("loud") {
-                    NoticeLevel::Loud
-                } else {
-                    NoticeLevel::Notice
-                },
-                code,
-                lane: ENV_LANE.to_string(),
-                message: object
-                    .get("message")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-            }
-        }));
-    }
+    let mut notices: Vec<JsonValue> = plan
+        .notices
+        .iter()
+        .map(|notice| {
+            JsonValue::Object(JsonObject::from([
+                ("level", JsonValue::from(notice.level.as_str())),
+                ("code", JsonValue::from(notice.code)),
+                ("lane", JsonValue::from(notice.lane.as_str())),
+                ("message", JsonValue::from(notice.message.as_str())),
+            ]))
+        })
+        .collect();
+    notices.extend(
+        capture
+            .as_object()
+            .and_then(|object| object.get("notices"))
+            .and_then(JsonValue::as_array)
+            .cloned()
+            .unwrap_or_default(),
+    );
     let would_apply: Vec<PlanApply> = plan
         .apply
         .iter()
@@ -172,6 +162,7 @@ pub fn restore_env(
         record: record.clone(),
         capture: capture.clone(),
         plan: plan.clone(),
+        notices: notices.clone(),
         would_apply: would_apply.clone(),
         deferred: deferred.clone(),
         applied: Vec::new(),
@@ -380,6 +371,7 @@ pub fn restore_env(
         record,
         capture,
         plan,
+        notices,
         would_apply,
         deferred,
         applied,

@@ -71,6 +71,7 @@ fn plan_payload(outcome: &EnvRestoreOutcome) -> JsonValue {
     for (key, value) in plan.as_object().expect("plan object").iter() {
         object.set(key, value.clone());
     }
+    object.set("notices", JsonValue::Array(outcome.notices.clone()));
     object.set(
         "would_apply",
         JsonValue::Array(

@@ -298,6 +298,7 @@ fn frozen_restore_env_public_surface_compiles() {
         let _: checkpoint_format::records::CheckpointRecord = outcome.record;
         let _: JsonValue = outcome.capture;
         let _: checkpoint_history::lanes::PlanRestore = outcome.plan;
+        let _: Vec<JsonValue> = outcome.notices;
         let _: Vec<checkpoint_history::lanes::PlanApply> = outcome.would_apply;
         let _: Vec<JsonValue> = outcome.deferred;
         let _: Vec<JsonValue> = outcome.applied;
