@@ -241,7 +241,6 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
 use checkpoint_capture::ignore::IgnoreSet;
 use checkpoint_cas::BlobReader;
 use checkpoint_fs::PlatformRootedDir;
-use checkpoint_history::heads::{CurrentHead, HeadStoreReader};
 use checkpoint_history::lanes::{read_manifest, LaneRegistryReader, FILES_LANE, STATE_LANE};
 use checkpoint_history::records::{EntryState, RecordStoreReader};
 use checkpoint_restore::announce::{
@@ -323,14 +322,13 @@ fn payload_ignore_set(payload: &JsonValue) -> Result<IgnoreSet, CheckpointError>
     Ok(IgnoreSet { source, patterns })
 }
 
-/// `restore-files [<ref>] --root <dir> [--dry-run] [--yes] [--confirm-unusual]`
+/// `restore-files [<ref>] [--root <dir>] [--dry-run] [--yes] [--confirm-unusual]`
 ///
 /// The composition order is the law (GATE4-INTERFACES.md pin 6), mirrored on
 /// load.rs and bin/checkpoint.mjs:1049-1120:
 ///
-/// 1. root first — an omitted `--root` refuses `restore-files/no-root`
-///    BEFORE anything is touched (never a cwd fallback);
-/// 2. tip pinned (positional ref or the store's current head);
+/// 1. store and key opening precede verb work;
+/// 2. root defaults to cwd and the composite ref is resolved head-first;
 /// 3. LiveTreeAuthority acquired FIRST over the named root;
 /// 4. build_restore_plan through the shared bridge; witnessed source_tip;
 /// 5. measured consequence via the SAME dry derivation everywhere — printed
@@ -338,61 +336,24 @@ fn payload_ignore_set(payload: &JsonValue) -> Result<IgnoreSet, CheckpointError>
 ///    --yes, executed only behind a consent token whose unusual gate falls
 ///    out of assess_delete_set.
 pub fn cmd_restore_files(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
-    // ---- 1. THE ROOT IS NOT INVENTED. Decide before touching anything.
+    // Frozen JS defaults the destructive target to cwd. `--root` remains an
+    // explicit override, but omission is not a refusal on this verb.
     let root_raw = match parsed.flag("root") {
-        Some(root) if !root.trim().is_empty() => root.to_string(),
-        _ => return Err(no_root_refusal("restore-files/no-root").into()),
+        Some(root) => root.to_string(),
+        None => std::env::current_dir()?.display().to_string(),
     };
     let positional_ref = parsed.positional.first().map(String::as_str);
 
-    let opened = resolve_store(parsed)?;
+    // Every store verb loads the key before its own validation/work, even
+    // when this FILES operation will not consume it.
+    let (opened, _) = crate::open(parsed)?;
     let store_root = opened.root.clone();
     let publisher = Publisher::open(&store_root)?;
 
-    // ---- 2. THE TIP IS PINNED. A positional ref names a head directly;
-    // otherwise the store's current head answers, exactly like readLane(null).
-    let heads_reader = HeadStoreReader::new(
-        &publisher.paths().heads_dir,
-        &publisher.paths().current_file,
-    );
-    let head_name = match positional_ref.filter(|r| !r.is_empty()) {
-        Some(r) => r.to_string(),
-        None => match heads_reader.current().map_err(flatten)? {
-            CurrentHead::Name(value) => match value.as_str() {
-                Some(name) => name.to_string(),
-                None => {
-                    return Err(refusal(
-                        "restore-files/no-ref",
-                        "current-head.json carried no name; pass <ref> explicitly",
-                        JsonObject::new(),
-                    )
-                    .into())
-                }
-            },
-            _ => {
-                return Err(refusal(
-                    "restore-files/no-ref",
-                    "no ref given and the store has no current head — name one \
-                     (`checkpoint-rs restore-files <ref> --root <dir>`)",
-                    JsonObject::new(),
-                )
-                .into())
-            }
-        },
-    };
-    let head_value = heads_reader.read(&head_name).map_err(flatten)?;
-    let tip_id = head_value
-        .as_object()
-        .and_then(|o| o.get("checkpoint_id"))
-        .and_then(JsonValue::as_str)
-        .ok_or_else(|| {
-            refusal(
-                "restore-files/bad-head",
-                format!("ref \"{head_name}\" carries no checkpoint_id"),
-                JsonObject::new(),
-            )
-        })?
-        .to_string();
+    // Composite resolution is the history owner's exact `readLane` prelude:
+    // current/default for null, then head-first, then record id/serial.
+    let resolved = opened.store.resolve(positional_ref).map_err(flatten)?;
+    let tip_id = resolved.id;
 
     // ---- 3. AUTHORITY ACQUIRED FIRST (Wave-3 review P1): planning observes
     // through THIS handle so the plan belongs to the directory execution
@@ -411,18 +372,14 @@ pub fn cmd_restore_files(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
     let registry = LaneRegistryReader::engine_lanes();
     let blobs = BlobReader::new(publisher.paths());
     let records = RecordStoreReader::new(&publisher.paths().records_dir);
-    let record_id = checkpoint_format::RecordId::new(&tip_id)
-        .map_err(|e| refusal("restore-files/bad-head", e.to_string(), JsonObject::new()))?;
+    let record_id = checkpoint_format::RecordId::new(&tip_id)?;
     let tip = records.read_if_present(&record_id).map_err(flatten)?;
     if tip.state != EntryState::Present {
         let short: String = record_id.as_str().chars().take(8).collect();
         return Err(refusal(
-            "restore-files/files-cannot-tell",
-            format!(
-                "the record for {short} has been collected, so whether this \
-                 checkpoint held any files is UNKNOWABLE — your working tree was NOT touched"
-            ),
-            JsonObject::new(),
+            "record/missing",
+            format!("checkpoint record {short} is absent"),
+            JsonObject::from([("id", JsonValue::from(record_id.as_str()))]),
         )
         .into());
     }
@@ -454,7 +411,10 @@ pub fn cmd_restore_files(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
         None,
         accept_override,
     )?;
-    planned.plan.source_tip = Some(witness_source(&store_root, &head_name)?);
+    planned.plan.source_tip = match resolved.head.as_deref() {
+        Some(head) => Some(witness_source(&store_root, head)?),
+        None => None,
+    };
 
     // ---- 5a. MEASURED CONSEQUENCE — one derivation for every branch. A
     // dry run prints it, a bare run REFUSES WITH it, a confirmed run binds

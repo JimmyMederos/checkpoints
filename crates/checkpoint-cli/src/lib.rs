@@ -84,8 +84,8 @@ const USAGE: &str =
   checkpoint-rs reachability  the collector's roots + reachability walk
 
   MUTATION VERBS — exactly the ones the restore-ceremony gesture needs. Save
-  and restore-files take --root explicitly; load defaults to the working
-  directory and remains guarded by captured root identity:
+  takes --root explicitly; restore-files and load default to the working
+  directory and remain guarded by captured root identity:
   checkpoint-rs init          [--store <dir>] --project <id>
   checkpoint-rs save          [--store <dir>] --files --root <dir>
   checkpoint-rs fork          [<checkpoint-or-head>] [<new-head>] [--load] --yes
@@ -99,7 +99,7 @@ const USAGE: &str =
   checkpoint-rs diff          [<from>] [<to>] [--since-fork] [--detail files|hunks]
                               [--budget <bytes>] [--context <lines>] [--root <dir>]
                               [--] <paths>...
-  checkpoint-rs restore-files [<ref>] --root <dir> --dry-run   # ALWAYS FIRST
+  checkpoint-rs restore-files [<ref>] [--root <dir>] --dry-run   # ALWAYS FIRST
   then, once you have READ the plan:  ... --yes [--confirm-unusual]
 
   DESTRUCTIVE PATHS SAY SO FIRST. restore-files deletes every file not in

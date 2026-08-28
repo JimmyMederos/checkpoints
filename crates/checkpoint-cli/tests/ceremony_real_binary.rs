@@ -388,18 +388,15 @@ fn rescued_bytes_are_independently_recoverable() {
 }
 
 #[test]
-fn omitted_root_refuses_typed_and_never_falls_back_to_cwd() {
-    // STAND INSIDE THE VERY TREE THAT WOULD BE DESTROYED: a cwd fallback is
-    // the bug this rung exists to catch (cwd ./work would be a valid target).
+fn omitted_root_defaults_to_cwd_without_mutating_the_preview() {
+    // Frozen restore-files resolves an omitted root from cwd. The dry run
+    // proves that target choice while preserving every byte.
     let w = CeremonyWorld::new("rung-no-root-omitted");
-    let out = run_cli_in(&w.work, &["restore-files"]);
-    assert_ne!(out.code, 0);
-    assert!(
-        out.stderr.contains("REFUSED [restore-files/no-root]"),
-        "typed refusal naming the missing root:\n{}",
-        out.stderr
-    );
-    // NOTHING happened to the tree we were standing in.
+    let out = run_cli_in(&w.work, &["restore-files", "--dry-run"]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert!(out
+        .stdout
+        .contains("nothing was changed — this was a dry run"));
     assert!(w.work.join("notes/big.txt").is_file());
     assert!(w.work.join("SMALL.md").is_file());
 }
