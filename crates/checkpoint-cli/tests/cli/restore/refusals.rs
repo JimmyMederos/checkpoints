@@ -20,7 +20,7 @@ fn restore_dry_run_ignores_corrupt_manifest_but_real_run_refuses_without_motion(
     assert_eq!(rust_real.code, 1);
     assert_eq!(node_real.code, 1);
     assert!(
-        rust_real.stderr.starts_with("REFUSED [cas/hash-mismatch]"),
+        rust_real.stderr.starts_with("REFUSED [cas/corrupt-object]"),
         "{}",
         rust_real.stderr
     );
