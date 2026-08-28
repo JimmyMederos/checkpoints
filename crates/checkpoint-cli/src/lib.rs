@@ -9,7 +9,8 @@
 //! restore ceremony plus the certified head/travel parity slices (`init`,
 //! `save --files`, `restore-files`, `fork`, `delete`, `overwrite`, `undo`,
 //! `redo`, `load`, `take`) run through the real store, capture, and materializer
-//! lanes; later verbs (`diff`, `restore`, `size-report`, `gc`)
+//! lanes. The read-only `size-report` uses capture's live-tree accounting;
+//! later verbs (`diff`, `restore`, `gc`)
 //! remain absent. `prove` writes only the scratch directory it rehearses
 //! into (operator-named via `--into`, or a temporary one it removes).
 //!
@@ -41,6 +42,7 @@ mod file_verbs;
 mod head_verbs;
 pub mod mutations;
 pub mod render;
+mod report_verbs;
 pub mod store;
 mod travel_verbs;
 
@@ -92,6 +94,7 @@ const USAGE: &str =
   checkpoint-rs redo
   checkpoint-rs load          <head> [--at <serial>] [--root <dir>] [--dry-run] --yes
   checkpoint-rs take          <ref> [--root <dir>] [--dry-run|--yes] -- <paths>...
+  checkpoint-rs size-report   [--root <dir>] [--store <dir>] [--limit <number>]
   checkpoint-rs restore-files [<ref>] --root <dir> --dry-run   # ALWAYS FIRST
   then, once you have READ the plan:  ... --yes [--confirm-unusual]
 
@@ -182,6 +185,7 @@ fn dispatch(
         "redo" => travel_verbs::cmd_redo(&parsed, stdout),
         "load" => file_verbs::cmd_load(&parsed, stdout),
         "take" => file_verbs::cmd_take(&parsed, stdout),
+        "size-report" => report_verbs::cmd_size_report(&parsed, stdout),
         "restore-files" => mutations::cmd_restore_files(&parsed, stdout),
         "heads" => {
             let (opened, _) = open(&parsed)?;

@@ -6,7 +6,7 @@ use checkpoint_capture::{
     size_report, IgnoreSet, SizeCategory, SizeReport, SizeReportRequest, SizeSuggestion,
     WalkBudgets,
 };
-use checkpoint_fs::StdRootedDir;
+use checkpoint_fs::PlatformRootedDir;
 
 struct TempDir(PathBuf);
 
@@ -38,7 +38,7 @@ fn public_surface_and_ordinary_accounting_are_exact() {
     let function = size_report::<checkpoint_fs::PlatformDir>;
     let _: fn(
         &std::path::Path,
-        &StdRootedDir,
+        &PlatformRootedDir,
         SizeReportRequest,
     ) -> Result<SizeReport, checkpoint_format::CheckpointError> = function;
 
@@ -49,7 +49,7 @@ fn public_surface_and_ordinary_accounting_are_exact() {
     fs::write(temp.path().join("large/a"), vec![0_u8; 10]).unwrap();
     fs::write(temp.path().join("large/b"), vec![0_u8; 5]).unwrap();
     fs::write(temp.path().join("small/c"), b"1").unwrap();
-    let root = StdRootedDir::open(temp.path()).unwrap();
+    let root = PlatformRootedDir::open(temp.path()).unwrap();
 
     let request = SizeReportRequest {
         store_root: None::<PathBuf>,
@@ -99,7 +99,7 @@ fn ignore_boundary_limit_and_empty_shape_are_owned_by_capture() {
     fs::write(temp.path().join("ignored/a"), b"12345").unwrap();
     fs::write(temp.path().join(".checkpoints/store.json"), vec![0_u8; 20]).unwrap();
     fs::write(temp.path().join(".secodeignore"), b"ignored\n").unwrap();
-    let root = StdRootedDir::open(temp.path()).unwrap();
+    let root = PlatformRootedDir::open(temp.path()).unwrap();
     let report = size_report(
         temp.path(),
         &root,
@@ -117,7 +117,7 @@ fn ignore_boundary_limit_and_empty_shape_are_owned_by_capture() {
     assert_eq!(report.directories[0].path, "kept");
 
     let empty = TempDir::new("empty");
-    let empty_root = StdRootedDir::open(empty.path()).unwrap();
+    let empty_root = PlatformRootedDir::open(empty.path()).unwrap();
     let report = size_report(empty.path(), &empty_root, SizeReportRequest::default()).unwrap();
     assert_eq!(report.total_bytes.get(), 0.0);
     assert_eq!(report.total_files.get(), 0.0);
@@ -136,7 +136,7 @@ fn sparse_large_totals_follow_javascript_addition_rounding() {
         .unwrap()
         .set_len(2)
         .unwrap();
-    let root = StdRootedDir::open(temp.path()).unwrap();
+    let root = PlatformRootedDir::open(temp.path()).unwrap();
     let report = size_report(
         temp.path(),
         &root,
