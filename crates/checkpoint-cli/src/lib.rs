@@ -10,8 +10,8 @@
 //! `save --files`, `restore-files`, `fork`, `delete`, `overwrite`, `undo`,
 //! `redo`, `load`, `take`) run through the real store, capture, and materializer
 //! lanes. The read-only `size-report` uses capture's live-tree accounting and
-//! `diff` uses checkpoint-diff's bounded comparison engine; later verbs
-//! (`restore`, `gc`) remain absent. `prove` writes only the scratch directory it rehearses
+//! `diff` uses checkpoint-diff's bounded comparison engine; ENV-only `restore`
+//! is certified, and only `gc` remains absent. `prove` writes only the scratch directory it rehearses
 //! into (operator-named via `--into`, or a temporary one it removes).
 //!
 //! Ported from `packages/checkpoint-engine/bin/checkpoint.mjs` (frozen
