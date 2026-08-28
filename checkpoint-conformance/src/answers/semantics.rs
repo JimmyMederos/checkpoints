@@ -12,6 +12,7 @@ pub(super) fn truthy(value: &JsonValue) -> bool {
         JsonValue::Null => false,
         JsonValue::Bool(b) => *b,
         JsonValue::Int(n) => *n != 0,
+        JsonValue::ApiNumber(n) => n.get() != 0.0,
         JsonValue::Str(s) => !s.is_empty(),
         JsonValue::Array(_) | JsonValue::Object(_) => true,
     }
@@ -24,6 +25,7 @@ pub(super) fn strict_eq(a: &JsonValue, b: &JsonValue) -> bool {
         (JsonValue::Null, JsonValue::Null) => true,
         (JsonValue::Bool(x), JsonValue::Bool(y)) => x == y,
         (JsonValue::Int(x), JsonValue::Int(y)) => x == y,
+        (JsonValue::ApiNumber(x), JsonValue::ApiNumber(y)) => x == y,
         (JsonValue::Str(x), JsonValue::Str(y)) => x == y,
         _ => false,
     }

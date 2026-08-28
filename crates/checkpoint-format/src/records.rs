@@ -154,9 +154,11 @@ pub fn verify_record(record: &JsonObject) -> Result<(), CheckpointError> {
 /// "null", strings raw.
 fn js_value_display(value: &JsonValue) -> String {
     match value {
-        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Int(_) | JsonValue::Str(_) => {
-            crate::js::js_string(value)
-        }
+        JsonValue::Null
+        | JsonValue::Bool(_)
+        | JsonValue::Int(_)
+        | JsonValue::ApiNumber(_)
+        | JsonValue::Str(_) => crate::js::js_string(value),
         other => crate::canonical::canonicalize(other).unwrap_or_else(|_| "?".to_string()),
     }
 }

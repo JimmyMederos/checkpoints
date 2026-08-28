@@ -64,6 +64,7 @@ pub fn js_display(value: Option<&JsonValue>) -> String {
         Some(JsonValue::Null) => "null".to_string(),
         Some(JsonValue::Bool(b)) => b.to_string(),
         Some(JsonValue::Int(n)) => n.to_string(),
+        Some(JsonValue::ApiNumber(n)) => checkpoint_format::parse::js_number_to_string(n.get()),
         Some(JsonValue::Str(s)) => s.clone(),
         Some(JsonValue::Array(entries)) => entries
             .iter()

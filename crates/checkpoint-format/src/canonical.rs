@@ -13,6 +13,8 @@
 //!   outside the range.
 //! - `canonical/undefined` / `canonical/unsupported-type` — unrepresentable
 //!   in the Rust value model.
+//! - `canonical/api-number` — Rust-only boundary refusal for the finite
+//!   machine-output number that is deliberately non-persistable.
 
 use sha2::{Digest, Sha256};
 
@@ -47,9 +49,9 @@ pub fn canonicalize(value: &JsonValue) -> Result<String, CheckpointError> {
 ///   records) are plain parsed-JSON values, where undefined cannot occur.
 ///   `JsonValue` has no undefined variant, so that JS behavior is
 ///   unreachable here and needs no code.
-/// - **Non-integer numbers are unrepresentable** too (`JsonValue` is
-///   integer-only); the parser refuses them with `canonical/non-integer`
-///   before they can reach this function.
+/// - **Persisted non-integer numbers are unrepresentable.** The parser refuses
+///   them with `canonical/non-integer`. A hand-built API-only number is also
+///   refused here, with `canonical/api-number`.
 /// - A hand-built `Int` outside the safe range is refused with
 ///   `canonical/unsafe-integer`, same as canonicalize. (Strictly, JS
 ///   `JSON.stringify` would render it; no value that reaches the engine's
@@ -162,6 +164,19 @@ fn encode_value(
                     ));
                 }
                 out.push_str(&n.to_string());
+            }
+            JsonValue::ApiNumber(number) => {
+                return Err(refusal(
+                    "canonical/api-number",
+                    format!("canonical encoding refuses an API-only number at {path}"),
+                    JsonObject::from([
+                        ("path", JsonValue::from(path.as_str())),
+                        (
+                            "value",
+                            JsonValue::from(crate::parse::js_number_to_string(number.get())),
+                        ),
+                    ]),
+                ));
             }
             JsonValue::Str(s) => write_json_string(s, out),
             JsonValue::Array(entries) => {

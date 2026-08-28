@@ -25,6 +25,7 @@ pub fn js_string(value: &JsonValue) -> String {
         // String(n) for a safe integer is plain decimal; i64 matches inside
         // that range (INTERFACES.md §"Canonical JSON").
         JsonValue::Int(n) => checkpoint_format::parse::js_number_to_string(*n as f64),
+        JsonValue::ApiNumber(n) => checkpoint_format::parse::js_number_to_string(n.get()),
         JsonValue::Str(s) => s.clone(),
         // Array join / "[object Object]" — unreachable through the envelope
         // paths (names, scopes and capture ids are strings); kept so the

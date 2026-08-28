@@ -172,7 +172,7 @@ fn json_type_name(value: &JsonValue) -> &'static str {
     match value {
         JsonValue::Null => "null",
         JsonValue::Bool(_) => "boolean",
-        JsonValue::Int(_) => "number",
+        JsonValue::Int(_) | JsonValue::ApiNumber(_) => "number",
         JsonValue::Str(_) => "string",
         JsonValue::Array(_) => "array",
         JsonValue::Object(_) => "object",

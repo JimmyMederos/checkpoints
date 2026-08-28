@@ -1,18 +1,41 @@
-//! The persisted JSON value model.
+//! The persisted JSON value model plus an API-only finite-number leaf.
 //!
 //! Sufficient for every entity the engine persists: null, boolean, integer,
-//! string, array, object. There is deliberately NO float variant: the JS
-//! engine's canonical encoding accepts integers only, so a JSON number that is
-//! not an integer never becomes a [`JsonValue`] — the parser refuses it with
-//! the same `canonical/non-integer` / `canonical/unsafe-integer` codes the JS
-//! raises at canonicalize time (see `parse` and the crate-level docs for why
-//! the refusal point can move without changing observable behavior).
+//! string, array, object. Persisted parsing deliberately has no float path: a
+//! number that is not a safe integer never comes from the parser. The one
+//! [`ApiNumber`] variant is finite by construction and always rejected by
+//! persisted encoders; it exists solely for non-authoritative machine output.
 //!
 //! An [`Int`](JsonValue::Int) constructed directly in Rust can still be out of
 //! the safe-integer range; `canonicalize` re-checks the range before
 //! rendering, exactly like the JS does.
 
-/// A persisted JSON value. Integers only, by construction.
+/// A finite JavaScript Number used only by non-persisted API responses.
+///
+/// The field is private so NaN and infinities cannot enter the value model.
+/// Canonical persisted serialization rejects this type even when its value is
+/// an integer; only API presentation owners may render it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ApiNumber(f64);
+
+impl ApiNumber {
+    /// Admit one finite JavaScript Number. Non-finite values have no
+    /// representation and therefore cannot reach a renderer.
+    pub fn finite(value: f64) -> Option<Self> {
+        value.is_finite().then_some(Self(value))
+    }
+
+    /// Apply JavaScript's `Number(u64)` rounding at an API boundary.
+    pub fn from_u64(value: u64) -> Self {
+        Self(value as f64)
+    }
+
+    pub fn get(self) -> f64 {
+        self.0
+    }
+}
+
+/// A persisted JSON value plus one explicitly non-persistable API number.
 #[derive(Debug, Clone, PartialEq)]
 pub enum JsonValue {
     Null,
@@ -21,6 +44,8 @@ pub enum JsonValue {
     /// JS safe-integer range (|n| ≤ 2^53−1); values constructed directly are
     /// range-checked at canonicalize time.
     Int(i64),
+    /// Finite machine-output number. Persisted encoders always refuse it.
+    ApiNumber(ApiNumber),
     Str(String),
     Array(Vec<JsonValue>),
     Object(JsonObject),
@@ -37,6 +62,13 @@ impl JsonValue {
     pub fn as_int(&self) -> Option<i64> {
         match self {
             JsonValue::Int(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    pub fn as_api_number(&self) -> Option<ApiNumber> {
+        match self {
+            JsonValue::ApiNumber(value) => Some(*value),
             _ => None,
         }
     }

@@ -30,6 +30,7 @@ fn js_string_with(value: &JsonValue, via_number: bool) -> String {
         JsonValue::Bool(value) => value.to_string(),
         JsonValue::Int(value) if via_number => js_number_to_string(*value as f64),
         JsonValue::Int(value) => value.to_string(),
+        JsonValue::ApiNumber(value) => js_number_to_string(value.get()),
         JsonValue::Str(value) => value.clone(),
         JsonValue::Array(entries) => entries
             .iter()
@@ -56,6 +57,7 @@ pub fn js_truthy(value: &JsonValue) -> bool {
         JsonValue::Null => false,
         JsonValue::Bool(value) => *value,
         JsonValue::Int(value) => *value != 0,
+        JsonValue::ApiNumber(value) => value.get() != 0.0,
         JsonValue::Str(value) => !value.is_empty(),
         JsonValue::Array(_) | JsonValue::Object(_) => true,
     }
@@ -75,6 +77,7 @@ pub fn js_strict_eq(left: &JsonValue, right: &JsonValue) -> bool {
         (JsonValue::Null, JsonValue::Null) => true,
         (JsonValue::Bool(left), JsonValue::Bool(right)) => left == right,
         (JsonValue::Int(left), JsonValue::Int(right)) => left == right,
+        (JsonValue::ApiNumber(left), JsonValue::ApiNumber(right)) => left == right,
         (JsonValue::Str(left), JsonValue::Str(right)) => left == right,
         (JsonValue::Array(_), JsonValue::Array(_))
         | (JsonValue::Object(_), JsonValue::Object(_)) => std::ptr::eq(left, right),

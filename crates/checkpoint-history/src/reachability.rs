@@ -351,7 +351,7 @@ pub fn collect_roots(
             let got = match entry {
                 JsonValue::Null => "null",
                 JsonValue::Bool(_) => "boolean",
-                JsonValue::Int(_) => "number",
+                JsonValue::Int(_) | JsonValue::ApiNumber(_) => "number",
                 JsonValue::Str(_) => "string",
                 JsonValue::Array(_) => "object", // JS typeof [] === "object"
                 JsonValue::Object(_) => unreachable!(),

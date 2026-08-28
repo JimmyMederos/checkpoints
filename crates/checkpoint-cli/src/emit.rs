@@ -58,6 +58,9 @@ fn write_pretty(value: &JsonValue, indent: usize, out: &mut String) -> Result<()
             out.push_str(&pad(indent));
             out.push(']');
         }
+        JsonValue::ApiNumber(number) => {
+            out.push_str(&js_number_to_string(number.get()));
+        }
         leaf => out.push_str(&stringify_json(leaf)?),
     }
     Ok(())

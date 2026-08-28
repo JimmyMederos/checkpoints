@@ -17,12 +17,15 @@
 //!   canonicalize to `100`/`5`/`0`; `1e400` overflows to Infinity and
 //!   refuses `canonical/non-integer`; `9007199254740993` rounds to 2^53 and
 //!   refuses `canonical/unsafe-integer` rather than keeping full precision.
-//! - **The value model has no float, no undefined.** `canonical/non-integer`
-//!   is raised by the parser instead of the canonicalizer (same code,
-//!   message, and detail, at the same point in the read pipeline);
-//!   `canonical/undefined` and `canonical/unsupported-type` are
-//!   unrepresentable. A hand-built `JsonValue::Int` outside the safe range
-//!   is still refused by `canonicalize` (`canonical/unsafe-integer`).
+//! - **The persisted value model has no float, no undefined.** Persisted
+//!   parsing remains integer-only. [`ApiNumber`] is a finite, explicitly
+//!   non-persistable machine-output leaf; both canonical encoders refuse it.
+//!   `canonical/non-integer` is raised by the parser instead of the
+//!   canonicalizer (same code, message, and detail, at the same point in the
+//!   read pipeline); `canonical/undefined` and
+//!   `canonical/unsupported-type` are unrepresentable. A hand-built
+//!   `JsonValue::Int` outside the safe range is still refused by
+//!   `canonicalize` (`canonical/unsafe-integer`).
 //! - **Key order is UTF-16 code-unit order**, not byte order (they differ
 //!   only when an astral key competes with a BMP key ≥ U+E000; the
 //!   `"é" vs "z"` pair does NOT distinguish them — byte order and UTF-16
@@ -113,4 +116,4 @@ pub use records::{
     verify_record, CheckpointRecord,
 };
 pub use time::{iso_ms_utc, iso_utc_parts};
-pub use value::{JsonObject, JsonValue};
+pub use value::{ApiNumber, JsonObject, JsonValue};
