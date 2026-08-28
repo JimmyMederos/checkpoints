@@ -411,10 +411,10 @@ pub fn cmd_restore_files(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
         None,
         accept_override,
     )?;
-    planned.plan.source_tip = match resolved.head.as_deref() {
-        Some(head) => Some(format!("{head}@{tip_id}")),
-        None => None,
-    };
+    planned.plan.source_tip = resolved
+        .head
+        .as_deref()
+        .map(|head| format!("{head}@{tip_id}"));
 
     // ---- 5a. MEASURED CONSEQUENCE — one derivation for every branch. A
     // dry run prints it, a bare run REFUSES WITH it, a confirmed run binds
