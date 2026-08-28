@@ -21,7 +21,8 @@ use checkpoint_history::heads::{CurrentHead, HeadStoreReader};
 use checkpoint_history::lanes::{read_manifest, FILES_LANE, STATE_LANE};
 use checkpoint_history::records::{EntryState, RecordStoreReader};
 use checkpoint_restore::announce::{
-    assess_delete_set, render_announcement, Announcement, Assessment, DeleteThresholds,
+    assess_delete_set, render_announcement, Announcement, Assessment, CapturedPaths,
+    DeleteThresholds,
 };
 use checkpoint_restore::execute::{confirm_plan, execute_restore, ExecuteArgs};
 use checkpoint_restore::LiveTreeAuthority;
@@ -69,6 +70,8 @@ pub enum FilesHalf {
 pub struct RestoredFiles {
     pub planned: PlannedRestore,
     pub ignore: IgnoreSet,
+    pub payload: JsonValue,
+    pub captured: CapturedPaths,
 }
 
 impl FilesHalf {
@@ -100,6 +103,8 @@ pub struct LoadOutcome {
     /// The tip pinned BEFORE anything was planned.
     pub pinned_tip: String,
     pub files_state: &'static str,
+    /// Frozen `prepareFiles` context, derived during the engine's single plan.
+    pub files: JsonObject,
     /// Set when this run moved the pointer onto `name`.
     pub current: Option<String>,
     pub notices: Vec<Notice>,
@@ -148,6 +153,61 @@ fn notice_from_row(row: JsonObject) -> Notice {
         code,
         message,
     }
+}
+
+fn notice_value(notice: &Notice) -> JsonValue {
+    JsonValue::Object(JsonObject::from([
+        ("level", JsonValue::from(notice.level)),
+        ("code", JsonValue::from(notice.code)),
+        ("message", JsonValue::from(notice.message.as_str())),
+    ]))
+}
+
+fn pointer_files_context(state: &str, notice: &Notice) -> JsonObject {
+    JsonObject::from([
+        ("state", JsonValue::from(state)),
+        ("root", JsonValue::Null),
+        ("notice", notice_value(notice)),
+    ])
+}
+
+fn captured_value(captured: &CapturedPaths) -> JsonValue {
+    match captured {
+        CapturedPaths::Enumerated(_) => JsonValue::Object(JsonObject::from([
+            ("status", JsonValue::from("enumerated")),
+            // JSON.stringify(new Set(...)) is `{}`.
+            ("paths", JsonValue::Object(JsonObject::new())),
+        ])),
+        CapturedPaths::CannotTell { reason } => JsonValue::Object(JsonObject::from([
+            ("status", JsonValue::from("cannot-tell")),
+            ("reason", JsonValue::from(reason.as_str())),
+        ])),
+    }
+}
+
+fn restored_files_context(files: &RestoredFiles) -> JsonObject {
+    JsonObject::from([
+        ("state", JsonValue::from("restored")),
+        (
+            "root",
+            JsonValue::from(files.planned.target_root.display().to_string()),
+        ),
+        ("payload", files.payload.clone()),
+        ("plan", JsonValue::Object(files.planned.wire.clone())),
+        (
+            "floor_paths",
+            JsonValue::Array(
+                files
+                    .planned
+                    .plan
+                    .floor_paths
+                    .iter()
+                    .map(|path| JsonValue::from(path.display().to_string()))
+                    .collect(),
+            ),
+        ),
+        ("captured_paths", captured_value(&files.captured)),
+    ])
 }
 
 /// Flatten a history-crate error into the typed surface (same shape the
@@ -252,6 +312,8 @@ where
         // refusal when records.resolve refuses collected ids.
         let notice = files.notice().cloned();
         let files_state = files.state();
+        let pointer_context =
+            pointer_files_context(files_state, notice.as_ref().expect("pointer files notice"));
         if dry_run {
             return Ok(LoadOutcome {
                 dry_run: true,
@@ -260,6 +322,7 @@ where
                 previous: previous.clone(),
                 pinned_tip,
                 files_state,
+                files: pointer_context,
                 current: None,
                 notices: notice.iter().cloned().collect(),
                 sentence: None,
@@ -296,6 +359,7 @@ where
             previous,
             pinned_tip,
             files_state,
+            files: pointer_context,
             current: Some(moved.current),
             notices: moved
                 .notices
@@ -321,13 +385,14 @@ where
     let FilesHalf::Restored(restored_files) = files else {
         unreachable!("checked Restored above")
     };
+    let files_context = restored_files_context(&restored_files);
     let PlannedRestore {
         plan, target_root, ..
     } = &restored_files.planned;
 
     let authority = open_authority(target_root)?;
     let blobs = checkpoint_cas::BlobReader::new(publisher.paths());
-    let captured = captured_paths(publisher);
+    let captured = &restored_files.captured;
     let args = ExecuteArgs {
         control_dir: store_root.join("restore"),
         resume: false,
@@ -340,11 +405,11 @@ where
         None,
         None::<&StoreRescue>,
         Some(&blobs),
-        Some(&captured),
+        Some(captured),
         thresholds,
     )?;
     let announcement = preview.announcement;
-    let assessment = assess_delete_set(&announcement, Some(&captured), thresholds);
+    let assessment = assess_delete_set(&announcement, Some(captured), thresholds);
 
     let sentence = load_sentence(name, previous.as_deref(), target_root, &announcement);
 
@@ -362,6 +427,7 @@ where
             previous,
             pinned_tip,
             files_state: "restored",
+            files: files_context.clone(),
             current: None,
             notices: vec![],
             sentence: Some(sentence),
@@ -402,7 +468,7 @@ where
     let token = confirm_plan(
         &authority,
         plan,
-        Some(&captured),
+        Some(captured),
         thresholds,
         confirm_unusual,
     )?;
@@ -424,7 +490,7 @@ where
         Some(&token),
         Some(&rescue),
         Some(&blobs),
-        Some(&captured),
+        Some(captured),
         thresholds,
     )?;
 
@@ -487,6 +553,7 @@ where
         previous,
         pinned_tip,
         files_state: "restored",
+        files: files_context,
         current: Some(moved.current),
         notices: moved.notices.into_iter().map(notice_from_row).collect(),
         sentence: Some(sentence),
@@ -617,10 +684,13 @@ fn prepare_files(
     // ignored were never in the manifest, so they are not at risk from
     // restoring it.
     let ignore = crate::payload::ignore_set(&payload, crate::payload::IgnoreContext::Load)?;
+    let captured = captured_paths(publisher);
 
     Ok(FilesHalf::Restored(Box::new(RestoredFiles {
         planned,
         ignore,
+        payload,
+        captured,
     })))
 }
 

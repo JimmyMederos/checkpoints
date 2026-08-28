@@ -253,6 +253,49 @@ pub fn announcement_json(a: &Announcement) -> Result<JsonValue, CheckpointError>
     ])))
 }
 
+/// Exact frozen `describeOutcome`/CLI announcement object. The broader Rust
+/// evidence projection above retains safety-expansion rows for library users;
+/// this projection preserves the JavaScript public wire without recomputing
+/// any measured fact.
+pub fn frozen_announcement_json(a: &Announcement) -> Result<JsonValue, CheckpointError> {
+    let broad = announcement_json(a)?;
+    let object = broad.as_object().expect("announcement object");
+    let get = |key: &str| object.get(key).cloned().unwrap_or(JsonValue::Null);
+    let kept = object
+        .get("directories")
+        .and_then(JsonValue::as_object)
+        .and_then(|directories| directories.get("kept"))
+        .cloned()
+        .unwrap_or_else(|| JsonValue::Array(vec![]));
+    Ok(JsonValue::Object(JsonObject::from([
+        ("count", get("count")),
+        ("total_bytes", get("total_bytes")),
+        ("targets", get("targets")),
+        ("top_paths", get("top_paths")),
+        ("protected_by_boundary", get("protected_by_boundary")),
+        ("inert_by_boundary", get("inert_by_boundary")),
+        ("gone", get("gone")),
+        ("escaped", get("escaped")),
+        ("boundary_escaped", get("boundary_escaped")),
+        ("directories", get("directory_collisions")),
+        ("orphan_staging", get("orphan_staging")),
+        ("overwrite_count", get("overwrite_count")),
+        ("overwrite_bytes", get("overwrite_bytes")),
+        ("overwrite", get("overwrite")),
+        ("overwrite_top_paths", get("overwrite_top_paths")),
+        ("create_count", get("create_count")),
+        ("create", get("create")),
+        ("verified_count", get("verified_count")),
+        ("relink_count", get("relink_count")),
+        ("blocked", get("blocked_writes")),
+        ("write_refused", get("write_refused")),
+        ("emptied_dirs", strs(&a.emptied_dirs)),
+        ("emptied_dirs_kept", kept),
+        ("root", get("root")),
+        ("root_override", get("root_override")),
+    ])))
+}
+
 fn pairs(items: &[(String, String)]) -> JsonValue {
     JsonValue::Array(
         items

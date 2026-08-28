@@ -13,8 +13,14 @@ fn load_outcome_carries_engine_owned_head_and_summary_evidence() {
     fn fields(outcome: checkpoint_verbs::load::LoadOutcome) {
         let _: JsonObject = outcome.head;
         let _: Option<JsonObject> = outcome.summary;
+        let _: JsonObject = outcome.files;
     }
     let _: fn(checkpoint_verbs::load::LoadOutcome) = fields;
+
+    fn planned_fields(plan: checkpoint_verbs::plan::PlannedRestore) {
+        let _: JsonObject = plan.wire;
+    }
+    let _: fn(checkpoint_verbs::plan::PlannedRestore) = planned_fields;
 }
 
 #[test]

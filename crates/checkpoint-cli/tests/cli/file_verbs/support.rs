@@ -116,6 +116,88 @@ pub(super) fn tree_bytes(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     rows
 }
 
+pub(super) fn normalized(value: &JsonValue) -> JsonValue {
+    fn walk(value: &JsonValue, key: Option<&str>) -> JsonValue {
+        match value {
+            JsonValue::Object(object) => JsonValue::Object(
+                object
+                    .iter()
+                    .map(|(key, value)| (key.to_string(), walk(value, Some(key))))
+                    .collect(),
+            ),
+            JsonValue::Array(values) => {
+                JsonValue::Array(values.iter().map(|value| walk(value, key)).collect())
+            }
+            JsonValue::Str(_)
+                if matches!(
+                    key,
+                    Some(
+                        "checkpoint_id"
+                            | "id"
+                            | "integrity"
+                            | "manifest_hash"
+                            | "short_serial"
+                            | "forked_from"
+                            | "previous_checkpoint_id"
+                            | "root_id"
+                            | "expected_root_id"
+                            | "actual_root_id"
+                            | "captured_for"
+                    )
+                ) =>
+            {
+                JsonValue::from(format!("<{}>", key.unwrap()))
+            }
+            JsonValue::Str(_) if key == Some("parents") => JsonValue::from("<parent>"),
+            JsonValue::Str(_) if matches!(key, Some("app" | "version")) => {
+                JsonValue::from(format!("<{}>", key.unwrap()))
+            }
+            JsonValue::Str(_)
+                if matches!(
+                    key,
+                    Some("created_at" | "updated_at" | "captured_at" | "ts")
+                ) =>
+            {
+                JsonValue::from("<time>")
+            }
+            JsonValue::Str(value) if matches!(key, Some("root" | "target_root" | "store_root")) => {
+                JsonValue::from(if value.ends_with("/.checkpoints") {
+                    "<store>"
+                } else {
+                    "<root>"
+                })
+            }
+            JsonValue::Str(value) if key == Some("rescue_ref") => {
+                JsonValue::from(value.split('@').next().unwrap_or(value))
+            }
+            JsonValue::Str(_) if key == Some("resolved") => JsonValue::from("<resolved>"),
+            other => other.clone(),
+        }
+    }
+    walk(value, None)
+}
+
+pub(super) fn normalized_json_tree(root: &Path, keep_paths: bool) -> Vec<(String, Vec<u8>)> {
+    let mut rows: Vec<_> = tree_bytes(root)
+        .into_iter()
+        .map(|(path, bytes)| {
+            let bytes = std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(|text| checkpoint_format::parse_json(text).ok())
+                .and_then(|value| checkpoint_format::canonical_bytes(&normalized(&value)).ok())
+                .unwrap_or(bytes);
+            let path = if keep_paths {
+                path.to_string_lossy().into_owned()
+            } else {
+                String::new()
+            };
+            (path, bytes)
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
 pub(super) fn initialize(cwd: &Path, js: bool) {
     let invoke = if js { run_js } else { run };
     std::fs::create_dir_all(cwd.join("work")).unwrap();

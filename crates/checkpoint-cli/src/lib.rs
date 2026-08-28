@@ -80,8 +80,9 @@ const USAGE: &str =
   checkpoint-rs ids           every record, read — a torn record's refusal IS its row
   checkpoint-rs reachability  the collector's roots + reachability walk
 
-  MUTATION VERBS — exactly the ones the restore-ceremony gesture needs; each
-  takes --root explicitly and NEVER infers it from your working directory:
+  MUTATION VERBS — exactly the ones the restore-ceremony gesture needs. Save
+  and restore-files take --root explicitly; load defaults to the working
+  directory and remains guarded by captured root identity:
   checkpoint-rs init          [--store <dir>] --project <id>
   checkpoint-rs save          [--store <dir>] --files --root <dir>
   checkpoint-rs fork          [<checkpoint-or-head>] [<new-head>] [--load] --yes

@@ -13,6 +13,10 @@ use std::path::{Path, PathBuf};
 // functions' complete argument and return shapes at this call site.
 #[allow(clippy::type_complexity)]
 fn frozen_describe_callable_surface_compiles() {
+    let _: fn(
+        &Announcement,
+    ) -> Result<checkpoint_format::JsonValue, checkpoint_format::CheckpointError> =
+        checkpoint_reconcile::frozen_announcement_json;
     let _: fn(&LiveTreeAuthority, &str, &[String], Option<&Path>, &[PathBuf]) -> Announcement =
         checkpoint_reconcile::describe_delete_set;
     let _: fn(

@@ -1,6 +1,30 @@
-use checkpoint_format::{canonical_bytes, JsonObject, JsonValue};
+use checkpoint_format::{canonical_bytes, JsonValue};
 
-use super::support::*;
+use super::support::{
+    initialize, json, normalized, normalized_json_tree, run, run_crash, run_js, tree_bytes, TempDir,
+};
+
+fn current(cwd: &std::path::Path) -> String {
+    checkpoint_format::parse_json(
+        &std::fs::read_to_string(cwd.join(".checkpoints/current-head.json")).unwrap(),
+    )
+    .unwrap()
+    .as_object()
+    .and_then(|value| value.get("name"))
+    .and_then(JsonValue::as_str)
+    .unwrap()
+    .to_string()
+}
+
+fn move_to_side(cwd: &std::path::Path, js: bool) {
+    let outcome = if js {
+        run_js(cwd, &["fork", "main", "side", "--load", "--yes"])
+    } else {
+        run(cwd, &["fork", "main", "side", "--load", "--yes"])
+    };
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert_eq!(current(cwd), "side");
+}
 
 fn field<'a>(value: &'a JsonValue, key: &str) -> &'a JsonValue {
     value.as_object().unwrap().get(key).unwrap()
@@ -10,6 +34,7 @@ fn field<'a>(value: &'a JsonValue, key: &str) -> &'a JsonValue {
 fn load_real_binary_restores_files_moves_pointer_and_reports_json_and_text() {
     let temp = TempDir::new("load-happy");
     initialize(&temp.0, false);
+    move_to_side(&temp.0, false);
     std::fs::write(temp.0.join("work/one.txt"), b"changed\n").unwrap();
     std::fs::write(temp.0.join("work/extra.txt"), b"extra\n").unwrap();
     let out = run(
@@ -27,6 +52,7 @@ fn load_real_binary_restores_files_moves_pointer_and_reports_json_and_text() {
     assert_eq!(out.code, 0, "{}", out.stderr);
     let payload = json(&out);
     assert_eq!(field(&payload, "current"), &JsonValue::from("main"));
+    assert_eq!(field(&payload, "previous"), &JsonValue::from("side"));
     let files = field(&payload, "files").as_object().unwrap();
     assert_eq!(files.get("state"), Some(&JsonValue::from("restored")));
     let summary = files.get("summary").unwrap().as_object().unwrap();
@@ -87,6 +113,38 @@ fn load_missing_operand_opens_store_before_usage_and_bad_key_precedes_motion() {
     );
     assert_eq!(bad_key.code, 1);
     assert_eq!(tree_bytes(&temp.0.join(".checkpoints")), before);
+}
+
+#[test]
+fn load_argv_defaults_missing_head_and_at_value_match_the_frozen_boundary() {
+    let temp = TempDir::new("load-argv");
+    initialize(&temp.0, false);
+
+    let missing = run(&temp.0, &["load", "does-not-exist", "--yes"]);
+    assert_eq!(missing.code, 1);
+    assert!(missing.stderr.starts_with("REFUSED [head/missing]"));
+
+    let missing_at = run(&temp.0, &["load", "main", "--at", "--yes"]);
+    assert_eq!(missing_at.code, 1);
+    assert_eq!(
+        missing_at.stderr,
+        "REFUSED [cli/flag-missing-value] --at needs a value — got the flag \"--yes\"\n{\n  \"flag\": \"at\",\n  \"got\": \"--yes\",\n  \"hint\": \"write --at <value> or --at=<value>\"\n}\n"
+    );
+
+    let cwd_default = TempDir::new("load-cwd-default");
+    std::fs::write(cwd_default.0.join("one.txt"), b"saved\n").unwrap();
+    assert_eq!(run(&cwd_default.0, &["init", "--project", "wave3"]).code, 0);
+    assert_eq!(
+        run(&cwd_default.0, &["save", "--files", "--root", "."]).code,
+        0
+    );
+    std::fs::write(cwd_default.0.join("one.txt"), b"changed\n").unwrap();
+    let default_root = run(&cwd_default.0, &["load", "main", "ignored", "--yes"]);
+    assert_eq!(default_root.code, 0, "{}", default_root.stderr);
+    assert_eq!(
+        std::fs::read(cwd_default.0.join("one.txt")).unwrap(),
+        b"saved\n"
+    );
 }
 
 #[test]
@@ -152,28 +210,151 @@ fn load_pointer_only_absent_lane_moves_current_and_names_reason() {
     );
 }
 
-fn normalized(value: &JsonValue) -> JsonValue {
-    let files = field(value, "files").as_object().unwrap();
-    let summary = files.get("summary").and_then(JsonValue::as_object);
-    JsonValue::Object(JsonObject::from([
-        ("current", field(value, "current").clone()),
-        ("previous", field(value, "previous").clone()),
-        ("files_state", files.get("state").cloned().unwrap()),
-        (
-            "deleted",
-            summary
-                .and_then(|summary| summary.get("deleted"))
-                .cloned()
-                .unwrap_or(JsonValue::Null),
-        ),
-        (
-            "written",
-            summary
-                .and_then(|summary| summary.get("written"))
-                .cloned()
-                .unwrap_or(JsonValue::Null),
-        ),
-    ]))
+#[test]
+fn load_pruned_files_lane_moves_only_the_pointer_and_names_cannot_tell() {
+    fn find_record(root: &std::path::Path, id: &str) -> Option<std::path::PathBuf> {
+        for entry in std::fs::read_dir(root).ok()? {
+            let entry = entry.ok()?;
+            if entry.file_type().ok()?.is_dir() {
+                if let Some(found) = find_record(&entry.path(), id) {
+                    return Some(found);
+                }
+            } else if entry.file_name().to_string_lossy().contains(id) {
+                return Some(entry.path());
+            }
+        }
+        None
+    }
+
+    let temp = TempDir::new("load-pruned");
+    initialize(&temp.0, false);
+    move_to_side(&temp.0, false);
+    let main = checkpoint_format::parse_json(
+        &std::fs::read_to_string(temp.0.join(".checkpoints/heads/main.json")).unwrap(),
+    )
+    .unwrap();
+    let id = main
+        .as_object()
+        .and_then(|head| head.get("checkpoint_id"))
+        .and_then(JsonValue::as_str)
+        .unwrap();
+    std::fs::remove_file(find_record(&temp.0.join(".checkpoints/records"), id).unwrap()).unwrap();
+    let before_work = tree_bytes(&temp.0.join("work"));
+    let out = run(&temp.0, &["load", "main", "--yes", "--json"]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let payload = json(&out);
+    assert_eq!(current(&temp.0), "main");
+    assert_eq!(tree_bytes(&temp.0.join("work")), before_work);
+    assert_eq!(
+        field(&payload, "files").as_object().unwrap().get("state"),
+        Some(&JsonValue::from("cannot-tell"))
+    );
+    assert_eq!(
+        field(&payload, "notices")
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .get("code"),
+        Some(&JsonValue::from("load/files-cannot-tell"))
+    );
+}
+
+#[test]
+fn load_unfinished_restore_and_unusual_deletes_refuse_before_effects() {
+    let unfinished = TempDir::new("load-unfinished");
+    initialize(&unfinished.0, false);
+    std::fs::write(unfinished.0.join("work/one.txt"), b"changed\n").unwrap();
+    let interrupted = run_crash(
+        &unfinished.0,
+        "restore:rescued-nothing-deleted",
+        &["load", "main", "--root", "./work", "--yes"],
+    );
+    assert_ne!(interrupted.code, 0);
+    assert!(unfinished
+        .0
+        .join(".checkpoints/restore/restore-intent.json")
+        .exists());
+    let before = tree_bytes(&unfinished.0.join("work"));
+    let blocked = run(
+        &unfinished.0,
+        &["load", "main", "--root", "./work", "--yes"],
+    );
+    assert_eq!(blocked.code, 1);
+    assert!(
+        blocked
+            .stderr
+            .contains("restore/incomplete-restore-present"),
+        "{}",
+        blocked.stderr
+    );
+    assert_eq!(tree_bytes(&unfinished.0.join("work")), before);
+
+    let unusual = TempDir::new("load-unusual");
+    initialize(&unusual.0, false);
+    std::fs::write(unusual.0.join("work/never-one"), b"one").unwrap();
+    std::fs::write(unusual.0.join("work/never-two"), b"two").unwrap();
+    let before = tree_bytes(&unusual.0.join("work"));
+    let refused = run(&unusual.0, &["load", "main", "--root", "./work", "--yes"]);
+    assert_eq!(refused.code, 1);
+    assert!(refused.stderr.contains("restore/unusual-delete-set"));
+    assert_eq!(tree_bytes(&unusual.0.join("work")), before);
+    let accepted = run(
+        &unusual.0,
+        &[
+            "load",
+            "main",
+            "--root",
+            "./work",
+            "--yes",
+            "--confirm-unusual",
+        ],
+    );
+    assert_eq!(accepted.code, 0, "{}", accepted.stderr);
+    assert!(!unusual.0.join("work/never-one").exists());
+    assert!(!unusual.0.join("work/never-two").exists());
+}
+
+fn last_load_journal_fact(cwd: &std::path::Path) -> JsonValue {
+    std::fs::read_to_string(cwd.join(".checkpoints/journal.jsonl"))
+        .unwrap()
+        .lines()
+        .filter_map(|line| checkpoint_format::parse_json(line).ok())
+        .filter(|row| {
+            row.as_object()
+                .and_then(|value| value.get("command"))
+                .and_then(JsonValue::as_str)
+                == Some("load")
+        })
+        .map(|row| normalized(&row))
+        .next_back()
+        .expect("load journal row")
+}
+
+fn restore_intent_fact(cwd: &std::path::Path) -> JsonValue {
+    let value = checkpoint_format::parse_json(
+        &std::fs::read_to_string(cwd.join(".checkpoints/restore/restore-intent.json")).unwrap(),
+    )
+    .unwrap();
+    let object = value.as_object().unwrap();
+    JsonValue::Object(checkpoint_format::JsonObject::from(
+        [
+            "record_type",
+            "root",
+            "root_id",
+            "rescue_ref",
+            "rescue_head",
+            "phase",
+            "announced",
+            "confirmed_unusual",
+            "unusual_reasons",
+            "planned_deletes",
+            "planned_writes",
+        ]
+        .map(|key| (key, object.get(key).cloned().unwrap_or(JsonValue::Null))),
+    ))
 }
 
 #[test]
@@ -182,6 +363,8 @@ fn load_compiled_rust_and_frozen_node_match_normalized_journey_and_tree() {
     let node = TempDir::new("load-node-twin");
     initialize(&rust.0, false);
     initialize(&node.0, true);
+    move_to_side(&rust.0, false);
+    move_to_side(&node.0, true);
     for cwd in [&rust.0, &node.0] {
         std::fs::write(cwd.join("work/one.txt"), b"changed\n").unwrap();
         std::fs::write(cwd.join("work/extra.txt"), b"extra\n").unwrap();
@@ -199,10 +382,52 @@ fn load_compiled_rust_and_frozen_node_match_normalized_journey_and_tree() {
     let node_out = run_js(&node.0, &args);
     assert_eq!(rust_out.code, 0, "{}", rust_out.stderr);
     assert_eq!(node_out.code, 0, "{}", node_out.stderr);
-    assert_eq!(normalized(&json(&rust_out)), normalized(&json(&node_out)));
+    let rust_json = json(&rust_out);
+    let node_json = json(&node_out);
+    for key in ["payload", "plan", "floor_paths", "captured_paths"] {
+        assert!(field(&rust_json, "files")
+            .as_object()
+            .unwrap()
+            .contains_key(key));
+    }
+    assert_eq!(normalized(&rust_json), normalized(&node_json));
     assert_eq!(
         tree_bytes(&rust.0.join("work")),
         tree_bytes(&node.0.join("work"))
+    );
+    assert_eq!(
+        normalized_json_tree(&rust.0.join(".checkpoints/heads"), true),
+        normalized_json_tree(&node.0.join(".checkpoints/heads"), true)
+    );
+    assert_eq!(
+        normalized(
+            &checkpoint_format::parse_json(
+                &std::fs::read_to_string(rust.0.join(".checkpoints/current-head.json")).unwrap(),
+            )
+            .unwrap()
+        ),
+        normalized(
+            &checkpoint_format::parse_json(
+                &std::fs::read_to_string(node.0.join(".checkpoints/current-head.json")).unwrap(),
+            )
+            .unwrap()
+        )
+    );
+    assert_eq!(
+        last_load_journal_fact(&rust.0),
+        last_load_journal_fact(&node.0)
+    );
+    assert_eq!(
+        normalized_json_tree(&rust.0.join(".checkpoints/records"), false),
+        normalized_json_tree(&node.0.join(".checkpoints/records"), false)
+    );
+    assert_eq!(
+        normalized_json_tree(&rust.0.join(".checkpoints/objects"), false),
+        normalized_json_tree(&node.0.join(".checkpoints/objects"), false)
+    );
+    assert_eq!(
+        normalized(&restore_intent_fact(&rust.0)),
+        normalized(&restore_intent_fact(&node.0))
     );
 }
 
@@ -265,6 +490,7 @@ fn load_cross_root_requires_consent_then_restores() {
 fn load_files_then_pointer_crash_window_is_reopenable_and_rerunnable() {
     let temp = TempDir::new("load-crash-window");
     initialize(&temp.0, false);
+    move_to_side(&temp.0, false);
     std::fs::write(temp.0.join("work/one.txt"), b"changed\n").unwrap();
     let killed = run_crash(
         &temp.0,
@@ -276,8 +502,20 @@ fn load_files_then_pointer_crash_window_is_reopenable_and_rerunnable() {
         std::fs::read(temp.0.join("work/one.txt")).unwrap(),
         b"saved\n"
     );
+    assert_eq!(current(&temp.0), "side", "pointer must remain unmoved");
+    assert!(temp
+        .0
+        .join(".checkpoints/restore/restore-intent.json")
+        .exists());
+    let heads: Vec<_> = std::fs::read_dir(temp.0.join(".checkpoints/heads"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect();
+    assert!(heads.iter().any(|name| name.starts_with("pre-load-")));
     let rerun = run(&temp.0, &["load", "main", "--root", "./work", "--yes"]);
     assert_eq!(rerun.code, 0, "{}", rerun.stderr);
+    assert_eq!(current(&temp.0), "main");
     assert!(rerun.stdout.starts_with("now playing main\n"));
 }
 

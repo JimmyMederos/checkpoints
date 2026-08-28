@@ -202,6 +202,8 @@ pub struct PlannedRestore {
     pub target_root: PathBuf,
     /// The files payload's own captured root id, echoed when present.
     pub files_root_id: Option<String>,
+    /// Frozen JavaScript plan projection from the same reconciliation pass.
+    pub wire: JsonObject,
 }
 
 impl std::fmt::Debug for PlannedRestore {
@@ -389,6 +391,136 @@ pub fn build_restore_plan(
         .and_then(JsonValue::as_str)
         .map(str::to_string);
 
+    let strings =
+        |values: Vec<String>| JsonValue::Array(values.into_iter().map(JsonValue::from).collect());
+    let create = rp
+        .effects
+        .iter()
+        .filter(|effect| {
+            matches!(
+                effect,
+                Effect::CreateFile { .. } | Effect::CreateLink { .. }
+            )
+        })
+        .map(|effect| effect.path().to_string())
+        .collect();
+    let update = rp
+        .effects
+        .iter()
+        .filter(|effect| {
+            matches!(
+                effect,
+                Effect::WriteFile { .. } | Effect::RewriteLink { .. }
+            )
+        })
+        .map(|effect| effect.path().to_string())
+        .collect();
+    let chmod = rp
+        .effects
+        .iter()
+        .filter(|effect| matches!(effect, Effect::Chmod { .. }))
+        .map(|effect| effect.path().to_string())
+        .collect();
+    let deletes = rp
+        .effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Delete { path, kind } => Some(JsonValue::Object(JsonObject::from([
+                ("path", JsonValue::from(path.as_str())),
+                ("kind", JsonValue::from(kind.as_str())),
+            ]))),
+            _ => None,
+        })
+        .collect();
+    let protected_by_ignore = rp
+        .conflicts
+        .iter()
+        .filter_map(|conflict| match conflict {
+            Conflict::ProtectedByIgnore { path, .. } => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    let boundary_rows = |inert: bool| {
+        JsonValue::Array(
+            rp.conflicts
+                .iter()
+                .filter_map(|conflict| match (inert, conflict) {
+                    (true, Conflict::InertByBoundary { path, boundary })
+                    | (false, Conflict::ProtectedByBoundary { path, boundary }) => {
+                        Some(JsonValue::Object(JsonObject::from([
+                            ("path", JsonValue::from(path.as_str())),
+                            ("boundary", JsonValue::from(boundary_string(boundary))),
+                        ])))
+                    }
+                    _ => None,
+                })
+                .collect(),
+        )
+    };
+    let wire_root_override = rp.root_override.as_ref().map_or(JsonValue::Null, |row| {
+        JsonValue::Object(JsonObject::from([
+            (
+                "expected_root_id",
+                nullable_str(row.expected_root_id.as_deref()),
+            ),
+            (
+                "actual_root_id",
+                nullable_str(row.actual_root_id.as_deref()),
+            ),
+            ("captured_for", nullable_str(files_root_id.as_deref())),
+        ]))
+    });
+    let wire = JsonObject::from([
+        (
+            "target_root",
+            JsonValue::from(target_path.display().to_string()),
+        ),
+        ("root_id", nullable_str(rp.root_id.as_deref())),
+        ("root_override", wire_root_override),
+        (
+            "ignore",
+            files_payload
+                .as_object()
+                .and_then(|payload| payload.get("ignore"))
+                .cloned()
+                .unwrap_or(JsonValue::Null),
+        ),
+        ("create", strings(create)),
+        ("update", strings(update)),
+        ("chmod", strings(chmod)),
+        ("delete", JsonValue::Array(deletes)),
+        ("left_alone", strings(left_alone.clone())),
+        ("protected_by_ignore", strings(protected_by_ignore)),
+        ("protected_by_boundary", boundary_rows(false)),
+        ("inert_by_boundary", boundary_rows(true)),
+        (
+            "store_root",
+            store_root_real
+                .map(|path| JsonValue::from(path.display().to_string()))
+                .unwrap_or(JsonValue::Null),
+        ),
+        (
+            "floor_paths",
+            JsonValue::Array(
+                floor_paths
+                    .iter()
+                    .map(|path| JsonValue::from(path.display().to_string()))
+                    .collect(),
+            ),
+        ),
+        (
+            "summary",
+            JsonValue::Object(JsonObject::from([
+                ("creates", JsonValue::Int(rp.summary.creates as i64)),
+                ("updates", JsonValue::Int(rp.summary.updates as i64)),
+                ("chmods", JsonValue::Int(rp.summary.chmods as i64)),
+                ("deletes", JsonValue::Int(rp.summary.deletes as i64)),
+                ("left_alone", JsonValue::Int(rp.summary.left_alone as i64)),
+                ("protected", JsonValue::Int(rp.summary.protected as i64)),
+            ])),
+        ),
+    ]);
+
     Ok(PlannedRestore {
         plan: RestorePlan {
             // Caller fills via rescue::witness_source / take ref resolution.
@@ -404,6 +536,7 @@ pub fn build_restore_plan(
         left_alone,
         target_root: target_path,
         files_root_id,
+        wire,
     })
 }
 

@@ -23,28 +23,18 @@ fn notice_json(notice: &Notice) -> JsonValue {
 }
 
 fn files_json(outcome: &LoadOutcome) -> Result<JsonValue, checkpoint_format::CheckpointError> {
-    let mut files = JsonObject::from([
-        ("state", JsonValue::from(outcome.files_state)),
-        (
-            "root",
-            outcome
-                .announcement
-                .as_ref()
-                .map(|announcement| JsonValue::from(announcement.root.as_str()))
-                .unwrap_or(JsonValue::Null),
-        ),
-    ]);
-    if let Some(notice) = outcome
-        .notices
-        .iter()
-        .find(|notice| notice.code.starts_with("load/files-"))
-    {
-        files.set("notice", notice_json(notice));
+    let mut files = outcome.files.clone();
+    if let Some(rescue_ref) = outcome.rescue_ref.as_deref() {
+        files.set("rescue_ref", JsonValue::from(rescue_ref));
+        files.set("rescue_head", nullable(outcome.rescue_head.as_deref()));
+    }
+    if let Some(summary) = outcome.summary.as_ref() {
+        files.set("summary", JsonValue::Object(summary.clone()));
     }
     if let Some(announcement) = outcome.announcement.as_ref() {
         files.set(
             "announcement",
-            checkpoint_verbs::consequence_wrap::announcement(announcement)?,
+            checkpoint_verbs::consequence_wrap::frozen_announcement(announcement)?,
         );
     }
     if let Some(assessment) = outcome.assessment.as_ref() {
@@ -52,13 +42,6 @@ fn files_json(outcome: &LoadOutcome) -> Result<JsonValue, checkpoint_format::Che
             "assessment",
             checkpoint_verbs::consequence_wrap::assessment(assessment)?,
         );
-    }
-    if let Some(rescue_ref) = outcome.rescue_ref.as_deref() {
-        files.set("rescue_ref", JsonValue::from(rescue_ref));
-        files.set("rescue_head", nullable(outcome.rescue_head.as_deref()));
-    }
-    if let Some(summary) = outcome.summary.as_ref() {
-        files.set("summary", JsonValue::Object(summary.clone()));
     }
     Ok(JsonValue::Object(files))
 }

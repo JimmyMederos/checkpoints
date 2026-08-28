@@ -75,7 +75,7 @@ pub use announce::{
     DEFAULT_DELETE_THRESHOLDS,
 };
 pub use checkpoint_fs::SymlinkOutcome;
-pub use consequence_json::{announcement_json, assessment_json};
+pub use consequence_json::{announcement_json, assessment_json, frozen_announcement_json};
 pub use describe::{
     describe_delete_set, describe_write_set, inspect_intent, record_intent, AnnouncedTotals,
     RestoreInspection, RestoreIntent, RestorePhase,
