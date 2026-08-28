@@ -19,7 +19,11 @@ fn restore_dry_run_ignores_corrupt_manifest_but_real_run_refuses_without_motion(
     let node_real = run_node(&node_world, &["restore", "--json"], Some(KEY_B64));
     assert_eq!(rust_real.code, 1);
     assert_eq!(node_real.code, 1);
-    assert!(rust_real.stderr.starts_with("REFUSED [json/malformed]"));
+    assert!(
+        rust_real.stderr.starts_with("REFUSED [cas/hash-mismatch]"),
+        "{}",
+        rust_real.stderr
+    );
     assert_eq!(tree_bytes(&rust_world.store), before_rust);
     assert_eq!(tree_bytes(&node_world.store), before_node);
 }
