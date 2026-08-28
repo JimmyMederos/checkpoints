@@ -43,17 +43,27 @@ fn restore_dry_run_ignores_corrupt_manifest_but_real_run_refuses_without_motion(
 
 #[test]
 fn restore_missing_manifest_is_typed_and_changes_no_other_store_bytes() {
-    let world = world("missing-manifest");
+    let world = world("missing-manifest-rust");
+    let node = clone_world(&world, "missing-manifest-node");
     let manifest = env_manifest_path(&world);
+    let node_manifest = env_manifest_path(&node);
     std::fs::remove_file(&manifest).unwrap();
+    std::fs::remove_file(&node_manifest).unwrap();
     let before = tree_bytes(&world.store);
+    let node_before = tree_bytes(&node.store);
     let outcome = run(&world, &["restore", "--json"], Some(KEY_B64));
+    let node_outcome = run_node(&node, &["restore", "--json"], Some(KEY_B64));
     assert_eq!(outcome.code, 1);
+    assert_eq!(node_outcome.code, 1);
     assert!(
         outcome.stderr.contains("cas/missing-object"),
         "{}",
         outcome.stderr
     );
+    assert!(!node_outcome
+        .stderr
+        .starts_with("REFUSED [cas/missing-object]"));
     assert_eq!(tree_bytes(&world.store), before);
+    assert_eq!(tree_bytes(&node.store), node_before);
     assert!(!manifest.exists());
 }
