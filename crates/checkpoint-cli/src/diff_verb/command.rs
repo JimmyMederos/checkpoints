@@ -18,9 +18,9 @@ pub(crate) fn cmd_diff(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i
     let (opened, _) = open(parsed)?;
     let budget = number_flag(parsed, "budget", 256.0 * 1024.0, false)?;
     let context = number_flag(parsed, "context", 3.0, true)?;
-    let detail = Detail::parse(parsed.flag("detail").unwrap_or("hunks"))?;
     // `path.resolve(flags.root ?? cwd)` is evaluated for every form.
     let root = resolve_root(parsed.flag("root"))?;
+    let detail = Detail::parse(parsed.flag("detail").unwrap_or("hunks"))?;
     let to = parsed.positional.get(1).cloned();
     let form = if parsed.flag_bool("since-fork") {
         DiffCommandForm::SinceFork { to }

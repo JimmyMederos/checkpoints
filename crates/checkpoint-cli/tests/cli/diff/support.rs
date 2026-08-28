@@ -85,6 +85,44 @@ pub(super) fn node(world: &World, args: &[&str]) -> Outcome {
     outcome(output)
 }
 
+pub(super) fn rust_from_deleted_cwd(world: &World, args: &[&str]) -> Outcome {
+    let mut command_args = vec!["--store", world.store.to_str().unwrap()];
+    command_args.extend_from_slice(args);
+    run_from_deleted_cwd(Path::new(BIN), &[], world, &command_args)
+}
+
+pub(super) fn node_from_deleted_cwd(world: &World, args: &[&str]) -> Outcome {
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("packages/checkpoint-engine/bin/checkpoint.mjs");
+    let prefix = [script.to_str().unwrap()];
+    let mut command_args = vec!["--store", world.store.to_str().unwrap()];
+    command_args.extend_from_slice(args);
+    run_from_deleted_cwd(Path::new("node"), &prefix, world, &command_args)
+}
+
+fn run_from_deleted_cwd(program: &Path, prefix: &[&str], world: &World, args: &[&str]) -> Outcome {
+    let cwd = world.root.join("vanishing-cwd");
+    std::fs::create_dir(&cwd).unwrap();
+    let mut shell_args = vec![
+        "-c",
+        "cwd=$PWD; rmdir \"$cwd\"; exec \"$@\"",
+        "checkpoint-diff-cwd",
+        program.to_str().unwrap(),
+    ];
+    shell_args.extend_from_slice(prefix);
+    shell_args.extend_from_slice(args);
+    let output = Command::new("bash")
+        .args(shell_args)
+        .current_dir(cwd)
+        .env_remove("CHECKPOINT_ENV_KEY")
+        .env_remove("CHECKPOINT_RS_NOW_MS")
+        .env_remove("CHECKPOINT_RS_BUDGET_OVERRIDES")
+        .output()
+        .unwrap();
+    outcome(output)
+}
+
 fn run(program: &Path, world: &World, args: &[&str]) -> Outcome {
     let mut full = vec!["--store", world.store.to_str().unwrap()];
     full.extend_from_slice(args);

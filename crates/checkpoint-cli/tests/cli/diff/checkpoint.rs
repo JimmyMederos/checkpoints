@@ -1,4 +1,6 @@
-use super::support::{node, rust, tree_bytes, World, C1, C2};
+use super::support::{
+    node, node_from_deleted_cwd, rust, rust_from_deleted_cwd, tree_bytes, World, C1, C2,
+};
 
 #[test]
 fn checkpoint_json_and_text_are_byte_exact_node_twins_and_zero_write() {
@@ -100,4 +102,25 @@ fn missing_value_and_missing_ref_are_exact_refusals() {
         );
         assert_eq!(mine.code, 1);
     }
+}
+
+#[test]
+fn deleted_cwd_root_resolution_precedes_bad_detail_in_both_binaries() {
+    let rust_world = World::new("deleted-cwd-rust");
+    let rust_before = tree_bytes(&rust_world.root);
+    let mine = rust_from_deleted_cwd(&rust_world, &["diff", C1, C2, "--detail", "invalid"]);
+    assert_eq!(mine.code, 1);
+    assert!(!mine.stderr.contains("diff/bad-detail"), "{}", mine.stderr);
+    assert_eq!(tree_bytes(&rust_world.root), rust_before);
+
+    let node_world = World::new("deleted-cwd-node");
+    let node_before = tree_bytes(&node_world.root);
+    let frozen = node_from_deleted_cwd(&node_world, &["diff", C1, C2, "--detail", "invalid"]);
+    assert_eq!(frozen.code, 1);
+    assert!(
+        !frozen.stderr.contains("diff/bad-detail"),
+        "{}",
+        frozen.stderr
+    );
+    assert_eq!(tree_bytes(&node_world.root), node_before);
 }
