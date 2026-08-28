@@ -1,6 +1,49 @@
 use checkpoint_format::JsonValue;
+use checkpoint_store::{checkpoint, init_store, CheckpointArgs, HeadStore, MoveOptions, Publisher};
 
-use super::support::{run, run_js, TempDir, World};
+use super::support::{copy_tree, run, run_js, TempDir, World};
+
+const FIXED_MS: u64 = 1_787_000_000_000;
+
+fn direct_store(tag: &str) -> (TempDir, std::path::PathBuf, std::path::PathBuf) {
+    let temp = TempDir::new(tag);
+    let cwd = temp.0.join("box");
+    let store = cwd.join("store");
+    std::fs::create_dir_all(&cwd).unwrap();
+    init_store(&store, "travel-direct", "travel-direct", || FIXED_MS).unwrap();
+    (temp, cwd, store)
+}
+
+fn direct_save(
+    store: &std::path::Path,
+    tag: &str,
+    lane: &str,
+    payload: JsonValue,
+) -> checkpoint_store::CheckpointReceipt {
+    checkpoint(
+        &Publisher::open(store).unwrap(),
+        "travel-direct",
+        "travel-direct",
+        || FIXED_MS,
+        &CheckpointArgs {
+            lanes: vec![(lane.to_string(), payload)],
+            producer_app: "checkpoint",
+            producer_version: "0.0.0",
+            ts: tag,
+            parent: None,
+            head: None,
+            promote: false,
+        },
+    )
+    .unwrap()
+}
+
+fn simple_payload(tag: &str) -> JsonValue {
+    JsonValue::Object(checkpoint_format::JsonObject::from([(
+        "entries",
+        JsonValue::Array(vec![JsonValue::from(tag)]),
+    )]))
+}
 
 #[test]
 fn undo_and_escalation_apply_exactly_one_command() {
@@ -15,9 +58,14 @@ fn undo_and_escalation_apply_exactly_one_command() {
 
     let refused = world.run(&["undo", "--json"]);
     assert_eq!(refused.code, 1);
-    assert!(refused
-        .stderr
-        .contains("REFUSED [undo/escalate-to-journal]"));
+    assert!(refused.stderr.starts_with(
+        "REFUSED [undo/escalate-to-journal] you are reversing multiple acts — here is the history, choose deliberately\n"
+    ));
+    assert!(refused.stderr.contains("\"picker\": ["));
+    assert!(refused.stderr.contains("\"command\": \"fork\""));
+    assert!(refused.stderr.contains(
+        "\"why\": \"undo is a safety net, not a history-navigation mechanism; the heavy surface (load / fork / overwrite) is the real one\""
+    ));
     assert!(
         world.head("one").is_some(),
         "refusal mutated the older head"
@@ -71,6 +119,19 @@ fn undo_delete_recreates_the_exact_head() {
 }
 
 #[test]
+fn undo_delete_recreates_a_slash_name_at_its_canonical_encoded_path() {
+    let world = World::new("undo-delete-slash");
+    assert_eq!(world.run(&["fork", "main", "team/side", "--yes"]).code, 0);
+    assert_eq!(world.run(&["delete", "team/side"]).code, 0);
+    assert_eq!(world.run(&["undo"]).code, 0);
+    assert!(world.head("team/side").is_some());
+    assert!(world
+        .cwd
+        .join(".checkpoints/heads/team%2Fside.json")
+        .is_file());
+}
+
+#[test]
 fn undo_overwrite_restores_displaced_head_and_removes_rescue() {
     let world = World::new("undo-overwrite");
     assert_eq!(world.run(&["fork", "main", "side", "--yes"]).code, 0);
@@ -103,6 +164,145 @@ fn undo_overwrite_restores_displaced_head_and_removes_rescue() {
             && row.get("action") == Some(&JsonValue::from("deleted"))
     })));
     assert!(world.head(&rescue).is_none());
+}
+
+#[test]
+fn undo_rewound_save_restores_head_and_removes_rescue_through_binary() {
+    let (_temp, cwd, store) = direct_store("undo-rewound-save-cli");
+    let first = direct_save(&store, "t1", "files", simple_payload("one"));
+    direct_save(&store, "t2", "files", simple_payload("two"));
+    let publisher = Publisher::open(&store).unwrap();
+    HeadStore::new(&publisher)
+        .with_now_epoch_ms(|| FIXED_MS)
+        .move_head(
+            "main",
+            first.record.id().as_str(),
+            &MoveOptions {
+                reason: "manual-rewind",
+            },
+        )
+        .unwrap();
+    let saved = direct_save(&store, "t3", "files", simple_payload("three"));
+    let rescue = saved.rescue_head.expect("rewound-save rescue");
+    assert!(store.join("heads").join(format!("{rescue}.json")).exists());
+    let store_arg = store.to_string_lossy();
+    let outcome = run(&cwd, &["--store", &store_arg, "undo", "--json"]);
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    let payload = checkpoint_format::parse_json(outcome.stdout.trim()).unwrap();
+    let applied = payload
+        .as_object()
+        .and_then(|value| value.get("receipt"))
+        .and_then(JsonValue::as_object)
+        .and_then(|value| value.get("applied"))
+        .and_then(JsonValue::as_array)
+        .unwrap();
+    assert!(applied.iter().any(|row| row.as_object().is_some_and(|row| {
+        row.get("head") == Some(&JsonValue::from("main"))
+            && row.get("action") == Some(&JsonValue::from("moved"))
+    })));
+    assert!(applied.iter().any(|row| row.as_object().is_some_and(|row| {
+        row.get("head") == Some(&JsonValue::from(rescue.as_str()))
+            && row.get("action") == Some(&JsonValue::from("deleted"))
+    })));
+    assert!(!store.join("heads").join(format!("{rescue}.json")).exists());
+}
+
+#[test]
+fn undo_retired_target_refuses_through_binary_without_mutating_any_survivor() {
+    let (_temp, cwd, store) = direct_store("undo-retired-cli");
+    let first = direct_save(&store, "t1", "files", simple_payload("one"));
+    direct_save(&store, "t2", "files", simple_payload("two"));
+    let id = first.record.id().into_string();
+    std::fs::remove_file(
+        store
+            .join("records")
+            .join(&id[..2])
+            .join(format!("{id}.json")),
+    )
+    .unwrap();
+    let heads_before = super::support::tree_bytes(&store.join("heads"));
+    let current_before = std::fs::read(store.join("current-head.json")).unwrap();
+    let journal_before = std::fs::read(store.join("journal.jsonl")).unwrap();
+    let records_before = super::support::tree_bytes(&store.join("records"));
+    let objects_before = super::support::tree_bytes(&store.join("objects"));
+    let store_arg = store.to_string_lossy();
+    let refused = run(&cwd, &["--store", &store_arg, "undo", "--json"]);
+    assert_eq!(refused.code, 1);
+    assert!(refused
+        .stderr
+        .starts_with("REFUSED [rewind/retired-checkpoint]"));
+    assert_eq!(
+        super::support::tree_bytes(&store.join("heads")),
+        heads_before
+    );
+    assert_eq!(
+        std::fs::read(store.join("current-head.json")).unwrap(),
+        current_before
+    );
+    assert_eq!(
+        std::fs::read(store.join("journal.jsonl")).unwrap(),
+        journal_before
+    );
+    assert_eq!(
+        super::support::tree_bytes(&store.join("records")),
+        records_before
+    );
+    assert_eq!(
+        super::support::tree_bytes(&store.join("objects")),
+        objects_before
+    );
+}
+
+#[test]
+fn undo_resurrection_notices_reach_json_from_history_owner() {
+    let (_temp, cwd, store) = direct_store("undo-provenance-cli");
+    let env = || {
+        JsonValue::Object(checkpoint_format::JsonObject::from([
+            ("capture_id", JsonValue::from("shared-capture")),
+            ("captured_at", JsonValue::from("2026-08-17T20:00:00.000Z")),
+            ("entries", JsonValue::Array(Vec::new())),
+        ]))
+    };
+    direct_save(&store, "2026-08-17T20:10:00.000Z", "env", env());
+    direct_save(&store, "2026-08-17T20:20:00.000Z", "env", env());
+    let store_arg = store.to_string_lossy();
+    assert_eq!(
+        run(&cwd, &["--store", &store_arg, "delete", "main", "--force"]).code,
+        0
+    );
+    let outcome = run(&cwd, &["--store", &store_arg, "undo", "--json"]);
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    let payload = checkpoint_format::parse_json(outcome.stdout.trim()).unwrap();
+    let notices = payload
+        .as_object()
+        .and_then(|value| value.get("notices"))
+        .and_then(JsonValue::as_array)
+        .unwrap();
+    assert_eq!(
+        notices
+            .iter()
+            .filter_map(|notice| notice.as_object()?.get("code")?.as_str())
+            .collect::<Vec<_>>(),
+        vec!["env/capture-unreadable", "env/capture-reused"]
+    );
+    assert!(notices.iter().all(|notice| {
+        notice.as_object().and_then(|notice| notice.get("head")) == Some(&JsonValue::from("main"))
+    }));
+}
+
+#[test]
+fn undo_loads_key_before_travel_and_invalid_key_leaves_everything_untouched() {
+    let world = World::new("undo-key-order");
+    assert_eq!(world.run(&["fork", "main", "side", "--yes"]).code, 0);
+    let before = world.mutable_bytes();
+    let refused = world.run(&[
+        "undo",
+        "--key-file",
+        "/definitely/missing/checkpoint-wave2-key",
+    ]);
+    assert_eq!(refused.code, 1);
+    assert!(refused.stderr.contains("No such file") || refused.stderr.contains("os error"));
+    assert_eq!(world.mutable_bytes(), before);
 }
 
 #[test]
@@ -234,30 +434,80 @@ fn undo_text_and_journal_row_are_exactly_projected() {
 fn undo_compiled_rust_and_frozen_node_match_one_fork_journey() {
     let rust = TempDir::new("undo-diff-rust");
     let node = TempDir::new("undo-diff-node");
-    for root in [&rust.0, &node.0] {
-        std::fs::create_dir_all(root.join("work")).unwrap();
-        std::fs::write(root.join("work/one.txt"), b"one\n").unwrap();
-    }
-    fn journey(
-        runner: fn(&std::path::Path, &[&str]) -> super::support::Outcome,
-        cwd: &std::path::Path,
-    ) {
-        assert_eq!(runner(cwd, &["init", "--project", "travel-diff"]).code, 0);
-        assert_eq!(
-            runner(cwd, &["save", "--files", "--root", "./work"]).code,
-            0
-        );
-        assert_eq!(runner(cwd, &["fork", "main", "side", "--yes"]).code, 0);
-        let undone = runner(cwd, &["undo", "--json"]);
-        assert_eq!(undone.code, 0, "{}", undone.stderr);
-        let payload = checkpoint_format::parse_json(undone.stdout.trim()).unwrap();
-        let row = payload.as_object().unwrap();
-        assert_eq!(row.get("command"), Some(&JsonValue::from("fork")));
-        assert_eq!(row.get("target_seq"), Some(&JsonValue::Int(2)));
-        assert_eq!(row.get("notices"), Some(&JsonValue::Array(Vec::new())));
-    }
-    journey(run, &rust.0);
-    journey(run_js, &node.0);
-    assert!(!rust.0.join(".checkpoints/heads/side.json").exists());
-    assert!(!node.0.join(".checkpoints/heads/side.json").exists());
+    let rust_cwd = rust.0.join("box");
+    std::fs::create_dir_all(rust_cwd.join("work")).unwrap();
+    std::fs::write(rust_cwd.join("work/one.txt"), b"one\n").unwrap();
+    assert_eq!(
+        run_js(&rust_cwd, &["init", "--project", "travel-diff"]).code,
+        0
+    );
+    assert_eq!(
+        run_js(&rust_cwd, &["save", "--files", "--root", "./work"]).code,
+        0
+    );
+    assert_eq!(
+        run_js(&rust_cwd, &["fork", "main", "side", "--yes"]).code,
+        0
+    );
+    let node_cwd = node.0.join("box");
+    copy_tree(&rust_cwd, &node_cwd);
+
+    let rust_out = run(&rust_cwd, &["undo", "--json"]);
+    let node_out = run_js(&node_cwd, &["undo", "--json"]);
+    assert_eq!(rust_out.code, 0, "{}", rust_out.stderr);
+    assert_eq!(node_out.code, 0, "{}", node_out.stderr);
+    let rust_payload = checkpoint_format::parse_json(rust_out.stdout.trim()).unwrap();
+    let node_payload = checkpoint_format::parse_json(node_out.stdout.trim()).unwrap();
+    let normalize = |value: &JsonValue| {
+        let object = value.as_object().unwrap();
+        checkpoint_format::JsonObject::from([
+            (
+                "reversed_summary",
+                JsonValue::from(
+                    object
+                        .get("reversed")
+                        .and_then(JsonValue::as_str)
+                        .and_then(|value| value.rsplit_once(" (").map(|pair| pair.0))
+                        .unwrap(),
+                ),
+            ),
+            ("target_seq", object.get("target_seq").unwrap().clone()),
+            ("command", object.get("command").unwrap().clone()),
+            ("receipt", object.get("receipt").unwrap().clone()),
+            ("notices", object.get("notices").unwrap().clone()),
+        ])
+    };
+    assert_eq!(normalize(&rust_payload), normalize(&node_payload));
+
+    let durable_fact = |cwd: &std::path::Path| {
+        let current = std::fs::read(cwd.join(".checkpoints/current-head.json")).unwrap();
+        let journal = std::fs::read_to_string(cwd.join(".checkpoints/journal.jsonl")).unwrap();
+        let last = checkpoint_format::parse_json(journal.lines().last().unwrap()).unwrap();
+        let row = last.as_object().unwrap();
+        (
+            current,
+            checkpoint_format::JsonObject::from([
+                ("kind", row.get("kind").unwrap().clone()),
+                ("target_seq", row.get("target_seq").unwrap().clone()),
+                ("command", row.get("command").unwrap().clone()),
+                ("summary", row.get("summary").unwrap().clone()),
+                ("receipt", row.get("receipt").unwrap().clone()),
+            ]),
+        )
+    };
+    assert_eq!(durable_fact(&rust_cwd), durable_fact(&node_cwd));
+    assert!(!rust_cwd.join(".checkpoints/heads/side.json").exists());
+    assert!(!node_cwd.join(".checkpoints/heads/side.json").exists());
+
+    let rust_records = (
+        super::support::tree_bytes(&rust_cwd.join(".checkpoints/records")),
+        super::support::tree_bytes(&rust_cwd.join(".checkpoints/objects")),
+    );
+    let node_world_bytes = {
+        let records = super::support::tree_bytes(&node_cwd.join(".checkpoints/records"));
+        let objects = super::support::tree_bytes(&node_cwd.join(".checkpoints/objects"));
+        (records, objects)
+    };
+    assert_eq!(rust_records.0, node_world_bytes.0);
+    assert_eq!(rust_records.1, node_world_bytes.1);
 }

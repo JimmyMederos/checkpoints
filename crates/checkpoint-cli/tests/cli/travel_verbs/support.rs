@@ -81,6 +81,19 @@ pub(super) fn run_js(cwd: &Path, args: &[&str]) -> Outcome {
     }
 }
 
+pub(super) fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).expect("copy mkdir");
+    for entry in std::fs::read_dir(from).expect("copy read dir") {
+        let entry = entry.expect("copy entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("copy type").is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).expect("copy file");
+        }
+    }
+}
+
 pub(super) struct World {
     _temp: TempDir,
     pub(super) cwd: PathBuf,
@@ -91,6 +104,32 @@ pub(super) struct MutableBytes {
     pub(super) heads: BTreeMap<String, Vec<u8>>,
     pub(super) current: Option<Vec<u8>>,
     pub(super) journal: Vec<u8>,
+    pub(super) records: BTreeMap<String, Vec<u8>>,
+    pub(super) objects: BTreeMap<String, Vec<u8>>,
+}
+
+pub(super) fn tree_bytes(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    fn walk(base: &Path, at: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        for entry in std::fs::read_dir(at).expect("tree bytes dir") {
+            let entry = entry.expect("tree bytes entry");
+            if entry.file_type().expect("tree bytes type").is_dir() {
+                walk(base, &entry.path(), out);
+            } else {
+                out.insert(
+                    entry
+                        .path()
+                        .strip_prefix(base)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
+                    std::fs::read(entry.path()).expect("tree bytes file"),
+                );
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(root, root, &mut out);
+    out
 }
 
 impl World {
@@ -163,6 +202,8 @@ impl World {
             current: std::fs::read(self.cwd.join(".checkpoints/current-head.json")).ok(),
             journal: std::fs::read(self.cwd.join(".checkpoints/journal.jsonl"))
                 .expect("journal bytes"),
+            records: tree_bytes(&self.cwd.join(".checkpoints/records")),
+            objects: tree_bytes(&self.cwd.join(".checkpoints/objects")),
         }
     }
 
