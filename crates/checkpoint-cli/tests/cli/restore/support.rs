@@ -85,6 +85,25 @@ pub(super) fn world(tag: &str) -> World {
     World { temp, store }
 }
 
+pub(super) fn clone_world(source: &World, tag: &str) -> World {
+    fn copy_tree(source: &Path, target: &Path) {
+        std::fs::create_dir_all(target).unwrap();
+        for row in std::fs::read_dir(source).unwrap().map(Result::unwrap) {
+            let destination = target.join(row.file_name());
+            if row.file_type().unwrap().is_dir() {
+                copy_tree(&row.path(), &destination);
+            } else {
+                std::fs::copy(row.path(), destination).unwrap();
+            }
+        }
+    }
+
+    let temp = TempDir::new(tag);
+    let store = temp.0.join(".checkpoints");
+    copy_tree(&source.store, &store);
+    World { temp, store }
+}
+
 pub(super) struct Outcome {
     pub(super) code: i32,
     pub(super) stdout: String,

@@ -1,4 +1,4 @@
-use super::support::{run, run_node, tree_bytes, world, KEY_B64};
+use super::support::{clone_world, run, run_node, tree_bytes, world, KEY_B64};
 
 #[test]
 fn restore_dry_run_is_descriptor_only_and_byte_zero() {
@@ -68,7 +68,7 @@ fn restore_wrong_key_refuses_without_store_motion() {
 #[test]
 fn restore_compiled_rust_and_frozen_node_match_complete_json_and_text() {
     let rust_world = world("twin-rust");
-    let node_world = world("twin-node");
+    let node_world = clone_world(&rust_world, "twin-node");
     let rust_json = run(&rust_world, &["restore", "--json"], Some(KEY_B64));
     let node_json = run_node(&node_world, &["restore", "--json"], Some(KEY_B64));
     assert_eq!(
