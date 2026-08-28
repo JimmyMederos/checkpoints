@@ -37,6 +37,16 @@ fn undo_and_escalation_apply_exactly_one_command() {
 }
 
 #[test]
+fn undo_ignores_yes_and_dry_run_without_suppressing_mutation() {
+    let world = World::new("undo-ignored-flags");
+    assert_eq!(world.run(&["fork", "main", "side", "--yes"]).code, 0);
+
+    let result = world.run(&["undo", "--yes", "--dry-run", "--json"]);
+    assert_eq!(result.code, 0, "{}", result.stderr);
+    assert!(world.head("side").is_none());
+}
+
+#[test]
 fn undo_fork_load_restores_current_and_deletes_created_head() {
     let world = World::new("undo-fork-load");
     assert_eq!(

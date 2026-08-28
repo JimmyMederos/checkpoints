@@ -68,7 +68,8 @@ fn resurrection_notices(
 
 /// What [`undo`] hands back — the JS return shape `{reversed, target_seq,
 /// command, receipt, notices}` plus the conductor-ruled
-/// `resurrection_tips` slot (provenance wiring pending; module doc).
+/// `resurrection_tips` slot. Provenance notices are captured after applying
+/// the snapshot and before appending the undo journal row.
 #[derive(Debug, Clone)]
 pub struct UndoReceipt {
     /// `describeEntry(target)` rendering — `<summary> (<age>) ago`.

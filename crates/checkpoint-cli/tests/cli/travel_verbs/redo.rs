@@ -25,6 +25,17 @@ fn redo_immediately_after_undo_recreates_a_fork() {
 }
 
 #[test]
+fn redo_ignores_yes_and_dry_run_without_suppressing_mutation() {
+    let world = World::new("redo-ignored-flags");
+    assert_eq!(world.run(&["fork", "main", "side", "--yes"]).code, 0);
+    assert_eq!(world.run(&["undo"]).code, 0);
+
+    let result = world.run(&["redo", "--yes", "--dry-run", "--json"]);
+    assert_eq!(result.code, 0, "{}", result.stderr);
+    assert!(world.head("side").is_some());
+}
+
+#[test]
 fn redo_fork_load_recreates_head_and_current_boundary() {
     let world = World::new("redo-fork-load");
     assert_eq!(
