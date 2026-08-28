@@ -6,9 +6,10 @@
 //! plus the two Rust-added diagnostics `ids` and `reachability` (the lane C
 //! `records` / `reachability` answer shapes — they have no JS CLI
 //! counterpart). The mutation surface is deliberately MINIMAL: exactly the
-//! restore ceremony plus the first head parity slice (`init`, `save --files`,
-//! `restore-files`, `fork`, `delete`, `overwrite`) run through the real store, capture, and
-//! materializer lanes; later verbs (`load`, `restore`, `take`, `gc`, ...)
+//! restore ceremony plus the certified head/travel parity slices (`init`,
+//! `save --files`, `restore-files`, `fork`, `delete`, `overwrite`, `undo`,
+//! `redo`) run through the real store, capture, and materializer lanes; later
+//! verbs (`load`, `restore`, `take`, `gc`, ...)
 //! remain absent. `prove` writes only the scratch directory it rehearses
 //! into (operator-named via `--into`, or a temporary one it removes).
 //!
