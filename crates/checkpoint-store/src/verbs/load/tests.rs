@@ -150,15 +150,21 @@ fn unconfirmed_load_refuses_the_ceremony_sentence_with_the_leaving_clause() {
                  keeps its own line)."
         )
     );
-    let detail = &err.detail;
+    assert_eq!(err.detail.len(), 3);
+    assert_eq!(
+        err.detail.get("confirm_with"),
+        Some(&JsonValue::from("confirm: true (CLI: --yes)"))
+    );
+    let detail = err
+        .detail
+        .get("consequence")
+        .and_then(JsonValue::as_object)
+        .unwrap();
     assert_eq!(detail.get("verb"), Some(&JsonValue::from("load")));
     assert_eq!(detail.get("head"), Some(&JsonValue::from("main")));
     assert_eq!(detail.get("from"), Some(&JsonValue::from("side")));
     assert_eq!(detail.get("destructive"), Some(&JsonValue::Bool(false)));
-    assert_eq!(
-        detail.get("confirm_with"),
-        Some(&JsonValue::from("confirm: true (CLI: --yes)"))
-    );
+    assert_eq!(detail.len(), 6);
 
     // The refusal touched nothing: side is still current and no command
     // was journalled beyond the saves + fork.
@@ -228,8 +234,14 @@ fn load_returns_capture_provenance_not_lock_metadata() {
         JsonValue::from("env/capture-reused"),
     ];
     let error = load(&store, "main", None, false).unwrap_err();
-    let ceremony_codes: Vec<_> = error
+    assert_eq!(error.detail.len(), 3);
+    let consequence = error
         .detail
+        .get("consequence")
+        .and_then(JsonValue::as_object)
+        .unwrap();
+    assert_eq!(consequence.len(), 6);
+    let ceremony_codes: Vec<_> = consequence
         .get("capture_notices")
         .and_then(JsonValue::as_array)
         .unwrap()

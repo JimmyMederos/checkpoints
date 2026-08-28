@@ -111,19 +111,27 @@ pub fn load_head<F: VerbClock>(
                 sentence.clone(),
                 JsonObject::from([
                     ("verb", JsonValue::from("load")),
-                    ("sentence", JsonValue::from(sentence.as_str())),
-                    ("head", JsonValue::from(args.name)),
                     (
-                        "from",
-                        previous
-                            .as_deref()
-                            .map(JsonValue::from)
-                            .unwrap_or(JsonValue::Null),
-                    ),
-                    ("destructive", JsonValue::Bool(false)),
-                    (
-                        "capture_notices",
-                        JsonValue::Array(notices.iter().cloned().map(JsonValue::Object).collect()),
+                        "consequence",
+                        JsonValue::Object(JsonObject::from([
+                            ("verb", JsonValue::from("load")),
+                            ("sentence", JsonValue::from(sentence.as_str())),
+                            ("head", JsonValue::from(args.name)),
+                            (
+                                "from",
+                                previous
+                                    .as_deref()
+                                    .map(JsonValue::from)
+                                    .unwrap_or(JsonValue::Null),
+                            ),
+                            ("destructive", JsonValue::Bool(false)),
+                            (
+                                "capture_notices",
+                                JsonValue::Array(
+                                    notices.iter().cloned().map(JsonValue::Object).collect(),
+                                ),
+                            ),
+                        ])),
                     ),
                     (
                         "confirm_with",
