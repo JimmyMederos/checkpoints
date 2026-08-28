@@ -107,19 +107,6 @@ use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 use super::{DirEntryInfo, DirHandle, EntryKind, EntryMeta, HandleIdentity, PublicationIdentity};
 
-/// Stable identity of one live Windows file handle.
-pub(crate) fn file_identity(file: &File) -> io::Result<HandleIdentity> {
-    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
-    // Safety: `info` is a live out-param and `file` owns a valid handle.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(HandleIdentity {
-        device: info.dwVolumeSerialNumber as u64,
-        inode: ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
-    })
-}
-
 /// Strong identity of one live Windows handle for publication verification.
 pub(crate) fn publication_identity(file: &File) -> io::Result<PublicationIdentity> {
     let mut info: FILE_ID_INFO = unsafe { zeroed() };

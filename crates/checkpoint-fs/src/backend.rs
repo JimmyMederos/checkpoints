@@ -113,8 +113,8 @@ pub struct DirEntryInfo {
     pub kind: EntryKind,
 }
 
-/// Witnessed compatibility identity of an opened handle (R2): device + inode
-/// on Unix, or volume serial + legacy 64-bit file index on Windows.
+/// Witnessed identity of an opened handle (R2): device + inode on Unix.
+/// Windows retains the frozen `Ok(None)` compatibility behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HandleIdentity {
     pub device: u64,
@@ -123,9 +123,9 @@ pub struct HandleIdentity {
 
 /// Strong private identity used to authorize publication receipts.
 ///
-/// Windows needs the complete 128-bit `FILE_ID_INFO` value: the legacy
-/// 64-bit file index exposed by [`HandleIdentity`] is not guaranteed unique
-/// on ReFS and therefore cannot prove that two live handles name one file.
+/// Windows needs the complete 128-bit `FILE_ID_INFO` value: the legacy 64-bit
+/// file index is not guaranteed unique on ReFS and therefore cannot prove
+/// that two live handles name one file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PublicationIdentity {
     volume: u64,
@@ -155,11 +155,9 @@ pub(crate) fn publication_identity(file: &File) -> io::Result<PublicationIdentit
 /// identity of the file AT THE PROMOTED NAME against this, proving the
 /// renamed file IS the staged inode and not a swapped-in impostor.
 ///
-/// Unix witnesses device plus inode. This compatibility API exposes Windows'
-/// volume serial plus legacy 64-bit file index. Publication authorization does
-/// not use this lossy Windows shape; it uses the private full 128-bit
-/// `FILE_ID_INFO` witness instead. A backend that cannot provide this public
-/// compatibility identity may return `Ok(None)`.
+/// Unix witnesses device plus inode. Windows deliberately returns `Ok(None)`
+/// to preserve the frozen public behavior; publication authorization uses the
+/// separate private full 128-bit `FILE_ID_INFO` witness there.
 #[cfg(unix)]
 pub fn file_identity(file: &File) -> io::Result<Option<HandleIdentity>> {
     use std::os::unix::fs::MetadataExt;
@@ -170,10 +168,10 @@ pub fn file_identity(file: &File) -> io::Result<Option<HandleIdentity>> {
     }))
 }
 
-/// Windows compatibility identity from volume serial and legacy file index.
+/// Windows preserves the historical public "identity unavailable" answer.
 #[cfg(windows)]
-pub fn file_identity(file: &File) -> io::Result<Option<HandleIdentity>> {
-    windows_impl::file_identity(file).map(Some)
+pub fn file_identity(_file: &File) -> io::Result<Option<HandleIdentity>> {
+    Ok(None)
 }
 
 /// One opened directory handle, the unit of containment.
