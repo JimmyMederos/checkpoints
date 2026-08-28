@@ -4,7 +4,7 @@ use std::io::{self, Write};
 
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 
-use crate::backend::{DirHandle, HandleIdentity};
+use crate::backend::DirHandle;
 use crate::error::io as io_err;
 use crate::path::validate_rel_path;
 
