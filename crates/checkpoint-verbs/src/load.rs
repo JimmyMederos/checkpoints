@@ -92,6 +92,9 @@ impl FilesHalf {
 #[derive(Debug)]
 pub struct LoadOutcome {
     pub dry_run: bool,
+    /// The head object observed by the engine (authoritative locked reread on
+    /// real pointer moves), carried so presentation never rereads mutable state.
+    pub head: JsonObject,
     pub name: String,
     pub previous: Option<String>,
     /// The tip pinned BEFORE anything was planned.
@@ -106,6 +109,8 @@ pub struct LoadOutcome {
     pub assessment: Option<Assessment>,
     pub rescue_ref: Option<String>,
     pub rescue_head: Option<String>,
+    /// Exact executor summary for the restored success path.
+    pub summary: Option<JsonObject>,
     /// Executor's own numbers on the real run (empty on dry runs).
     pub deleted: Vec<String>,
     pub written: Vec<String>,
@@ -202,6 +207,7 @@ where
     let store_root = publisher.paths().root.clone();
     let reader = heads_reader(publisher);
     let head = reader.read(name).map_err(flatten)?;
+    let head_object = head.as_object().cloned().unwrap_or_default();
     let previous = current_name(&reader.current().map_err(flatten)?);
 
     // THE TIP IS PINNED BEFORE ANYTHING IS PLANNED, whether or not the
@@ -249,6 +255,7 @@ where
         if dry_run {
             return Ok(LoadOutcome {
                 dry_run: true,
+                head: head_object.clone(),
                 name: name.to_string(),
                 previous: previous.clone(),
                 pinned_tip,
@@ -267,6 +274,7 @@ where
                 assessment: None,
                 rescue_ref: None,
                 rescue_head: None,
+                summary: None,
                 deleted: vec![],
                 written: vec![],
                 verified: vec![],
@@ -283,6 +291,7 @@ where
         )?;
         return Ok(LoadOutcome {
             dry_run: false,
+            head: moved.head,
             name: name.to_string(),
             previous,
             pinned_tip,
@@ -300,6 +309,7 @@ where
             assessment: None,
             rescue_ref: None,
             rescue_head: None,
+            summary: None,
             deleted: vec![],
             written: vec![],
             verified: vec![],
@@ -347,6 +357,7 @@ where
         lines.extend(render_announcement(&announcement, &assessment));
         return Ok(LoadOutcome {
             dry_run: true,
+            head: head_object,
             name: name.to_string(),
             previous,
             pinned_tip,
@@ -359,6 +370,7 @@ where
             assessment: Some(assessment),
             rescue_ref: None,
             rescue_head: None,
+            summary: None,
             deleted: vec![],
             written: vec![],
             verified: vec![],
@@ -432,8 +444,45 @@ where
         },
     )?;
 
+    let summary = JsonObject::from([
+        ("deleted", JsonValue::Int(executed.deleted.len() as i64)),
+        ("skipped", JsonValue::Int(executed.skipped.len() as i64)),
+        ("written", JsonValue::Int(executed.written.len() as i64)),
+        ("verified", JsonValue::Int(executed.verified.len() as i64)),
+        ("announced", JsonValue::Int(announcement.count() as i64)),
+        (
+            "announced_overwrites",
+            JsonValue::Int(announcement.overwrite_count() as i64),
+        ),
+        (
+            "announced_overwrite_bytes",
+            JsonValue::Int(announcement.overwrite_bytes() as i64),
+        ),
+        (
+            "removed_dirs",
+            JsonValue::Int(executed.removed_dirs.len() as i64),
+        ),
+        (
+            "announced_dirs",
+            JsonValue::Int(announcement.emptied_dirs.len() as i64),
+        ),
+        (
+            "mode_repaired",
+            JsonValue::Int(executed.mode_repaired.len() as i64),
+        ),
+        (
+            "mode_unclaimed",
+            JsonValue::Int(executed.mode_unclaimed.len() as i64),
+        ),
+        (
+            "mode_unenforceable",
+            JsonValue::Int(executed.mode_unenforceable.len() as i64),
+        ),
+    ]);
+
     Ok(LoadOutcome {
         dry_run: false,
+        head: moved.head,
         name: name.to_string(),
         previous,
         pinned_tip,
@@ -449,6 +498,7 @@ where
         assessment: Some(assessment),
         rescue_ref: executed.rescue_ref,
         rescue_head: executed.rescue_head,
+        summary: Some(summary),
         deleted: executed.deleted,
         written: executed.written,
         verified: executed.verified,

@@ -3,10 +3,19 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use checkpoint_format::CheckpointError;
+use checkpoint_format::{CheckpointError, JsonObject};
 use checkpoint_restore::announce::{Announcement, Assessment, DeleteThresholds};
 use checkpoint_store::Publisher;
 use checkpoint_verbs::take::{render_take, take_files, take_sentence, TakeOutcome};
+
+#[test]
+fn load_outcome_carries_engine_owned_head_and_summary_evidence() {
+    fn fields(outcome: checkpoint_verbs::load::LoadOutcome) {
+        let _: JsonObject = outcome.head;
+        let _: Option<JsonObject> = outcome.summary;
+    }
+    let _: fn(checkpoint_verbs::load::LoadOutcome) = fields;
+}
 
 #[test]
 #[allow(clippy::type_complexity)]

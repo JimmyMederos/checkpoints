@@ -1,0 +1,6 @@
+//! Real compiled-binary evidence for file-bearing CLI verbs.
+
+#[path = "file_verbs/load.rs"]
+mod load;
+#[path = "file_verbs/support.rs"]
+mod support;

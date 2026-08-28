@@ -8,8 +8,8 @@
 //! counterpart). The mutation surface is deliberately MINIMAL: exactly the
 //! restore ceremony plus the certified head/travel parity slices (`init`,
 //! `save --files`, `restore-files`, `fork`, `delete`, `overwrite`, `undo`,
-//! `redo`) run through the real store, capture, and materializer lanes; later
-//! verbs (`load`, `restore`, `take`, `gc`, ...)
+//! `redo`, `load`) run through the real store, capture, and materializer lanes; later
+//! verbs (`restore`, `take`, `gc`, ...)
 //! remain absent. `prove` writes only the scratch directory it rehearses
 //! into (operator-named via `--into`, or a temporary one it removes).
 //!
@@ -37,6 +37,7 @@
 pub mod answers;
 pub mod args;
 pub mod emit;
+mod file_verbs;
 mod head_verbs;
 pub mod mutations;
 pub mod render;
@@ -88,6 +89,7 @@ const USAGE: &str =
   checkpoint-rs overwrite     <head> <checkpoint-or-head> --yes
   checkpoint-rs undo          [--escalate]
   checkpoint-rs redo
+  checkpoint-rs load          <head> [--at <serial>] [--root <dir>] [--dry-run] --yes
   checkpoint-rs restore-files [<ref>] --root <dir> --dry-run   # ALWAYS FIRST
   then, once you have READ the plan:  ... --yes [--confirm-unusual]
 
@@ -176,6 +178,7 @@ fn dispatch(
         "overwrite" => head_verbs::cmd_overwrite(&parsed, stdout),
         "undo" => travel_verbs::cmd_undo(&parsed, stdout),
         "redo" => travel_verbs::cmd_redo(&parsed, stdout),
+        "load" => file_verbs::cmd_load(&parsed, stdout),
         "restore-files" => mutations::cmd_restore_files(&parsed, stdout),
         "heads" => {
             let (opened, _) = open(&parsed)?;
