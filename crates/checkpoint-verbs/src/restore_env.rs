@@ -132,7 +132,7 @@ pub fn restore_env(
             .as_object()
             .and_then(|object| object.get("notices"))
             .and_then(JsonValue::as_array)
-            .cloned()
+            .map(<[JsonValue]>::to_vec)
             .unwrap_or_default(),
     );
     let would_apply: Vec<PlanApply> = plan
