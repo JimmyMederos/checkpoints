@@ -110,7 +110,8 @@ pub fn bytes(count: f64) -> String {
         // `${value}` — the plain integer spelling.
         js_number_to_string(value) + " B"
     } else {
-        format!("{value:.1} {}", UNITS[unit])
+        let rounded = (value * 10.0).round() / 10.0;
+        format!("{rounded:.1} {}", UNITS[unit])
     }
 }
 

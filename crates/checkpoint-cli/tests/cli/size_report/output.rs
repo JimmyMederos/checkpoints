@@ -51,7 +51,17 @@ fn size_report_text_is_byte_exact_against_frozen_node() {
 #[test]
 fn empty_and_limit_boundary_outputs_match_frozen_node() {
     let temp = TempDir::new("empty-limit");
-    for limit in ["NaN", "2.9", "-1", "-Infinity", "Infinity", "0x10"] {
+    for limit in [
+        "NaN",
+        "2.9",
+        "-1",
+        "-Infinity",
+        "Infinity",
+        "1e400",
+        "0x10",
+        "0x20000000000001",
+        "\u{feff}2\u{feff}",
+    ] {
         let args = ["size-report", "--json", "--limit", limit];
         let mine = rust(&temp.0, &args);
         let frozen = node(&temp.0, &args);
@@ -61,6 +71,16 @@ fn empty_and_limit_boundary_outputs_match_frozen_node() {
             "limit={limit}"
         );
     }
+}
+
+#[test]
+fn quarter_unit_human_rounding_matches_frozen_to_fixed() {
+    let temp = TempDir::new("to-fixed");
+    fs::write(temp.0.join("file"), vec![0_u8; 1280]).unwrap();
+    let mine = rust(&temp.0, &["size-report"]);
+    let frozen = node(&temp.0, &["size-report"]);
+    assert_eq!(mine.stdout, frozen.stdout);
+    assert!(mine.stdout.contains("1.3 KiB"));
 }
 
 #[test]

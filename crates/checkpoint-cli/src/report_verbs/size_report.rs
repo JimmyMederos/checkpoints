@@ -44,7 +44,8 @@ fn resolve_path(raw: Option<&str>) -> std::io::Result<PathBuf> {
 }
 
 fn js_number(raw: &str) -> f64 {
-    let value = raw.trim();
+    let value =
+        raw.trim_matches(|character: char| character.is_whitespace() || character == '\u{feff}');
     if value.is_empty() {
         return 0.0;
     }
@@ -63,13 +64,62 @@ fn js_number(raw: &str) -> f64 {
     ];
     for (prefix, base) in radix {
         if let Some(digits) = value.strip_prefix(prefix) {
-            return u64::from_str_radix(digits, base).map_or(f64::NAN, |number| number as f64);
+            return radix_number(digits, base);
         }
     }
     match value.parse::<f64>() {
         Ok(number) if number.is_finite() || number.is_nan() => number,
+        Ok(number) if value.bytes().any(|byte| byte.is_ascii_digit()) => number,
         _ => f64::NAN,
     }
+}
+
+fn radix_number(digits: &str, base: u32) -> f64 {
+    if digits.is_empty() {
+        return f64::NAN;
+    }
+    let bits_per_digit = match base {
+        2 => 1,
+        8 => 3,
+        16 => 4,
+        _ => return f64::NAN,
+    };
+    let mut bits = Vec::with_capacity(digits.len().saturating_mul(bits_per_digit));
+    for character in digits.chars() {
+        let Some(value) = character.to_digit(base) else {
+            return f64::NAN;
+        };
+        for shift in (0..bits_per_digit).rev() {
+            bits.push(((value >> shift) & 1) != 0);
+        }
+    }
+    let first = bits.iter().position(|bit| *bit).unwrap_or(bits.len());
+    let bits = &bits[first..];
+    if bits.is_empty() {
+        return 0.0;
+    }
+    let mut exponent = bits.len() - 1;
+    let kept = bits.len().min(53);
+    let mut mantissa = bits[..kept]
+        .iter()
+        .fold(0_u64, |value, bit| (value << 1) | u64::from(*bit));
+    mantissa <<= 53 - kept;
+    if bits.len() > 53 {
+        let halfway = bits[53];
+        let sticky = bits[54..].iter().any(|bit| *bit);
+        if halfway && (sticky || mantissa & 1 == 1) {
+            mantissa += 1;
+            if mantissa == (1_u64 << 53) {
+                mantissa >>= 1;
+                exponent += 1;
+            }
+        }
+    }
+    if exponent > 1023 {
+        return f64::INFINITY;
+    }
+    let fraction = mantissa - (1_u64 << 52);
+    f64::from_bits(((exponent as u64 + 1023) << 52) | fraction)
 }
 
 fn report_json(report: &SizeReport) -> JsonValue {
@@ -115,9 +165,11 @@ fn report_lines(report: &SizeReport, root: &std::path::Path) -> Vec<String> {
         root.display()
     )];
     lines.extend(report.directories.iter().map(|row| {
+        let width = row.path.encode_utf16().count();
+        let padded = format!("{}{}", row.path, " ".repeat(28_usize.saturating_sub(width)));
         format!(
-            "  {:<28} {:>10}  {} files",
-            row.path,
+            "  {} {:>10}  {} files",
+            padded,
             bytes(row.bytes.get()),
             checkpoint_format::parse::js_number_to_string(row.files.get())
         )
@@ -156,5 +208,9 @@ mod tests {
         assert!(js_number("inf").is_nan());
         assert_eq!(js_number("Infinity"), f64::INFINITY);
         assert_eq!(js_number("-Infinity"), f64::NEG_INFINITY);
+        assert_eq!(js_number("1e400"), f64::INFINITY);
+        assert_eq!(js_number("\u{feff}2\u{feff}"), 2.0);
+        assert_eq!(js_number("0x20000000000001"), 9_007_199_254_740_992.0);
+        assert_eq!(js_number(&format!("0x1{}", "0".repeat(256))), f64::INFINITY);
     }
 }

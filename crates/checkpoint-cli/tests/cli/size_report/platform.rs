@@ -35,3 +35,13 @@ fn non_ascii_equal_byte_ties_use_the_documented_utf16_adaptation() {
     let cjk = mine.stdout.find("\"path\": \"文\"").unwrap();
     assert!(z < a && a < cjk);
 }
+
+#[test]
+fn astral_category_text_padding_counts_utf16_code_units_like_javascript() {
+    let temp = TempDir::new("astral-padding");
+    fs::create_dir(temp.0.join("😀")).unwrap();
+    fs::write(temp.0.join("😀/f"), b"x").unwrap();
+    let mine = rust(&temp.0, &["size-report"]);
+    let frozen = super::support::node(&temp.0, &["size-report"]);
+    assert_eq!(mine.stdout, frozen.stdout);
+}
