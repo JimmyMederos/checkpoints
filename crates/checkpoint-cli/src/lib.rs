@@ -91,6 +91,7 @@ const USAGE: &str =
   checkpoint-rs undo          [--escalate]
   checkpoint-rs redo
   checkpoint-rs load          <head> [--at <serial>] [--root <dir>] [--dry-run] --yes
+  checkpoint-rs take          <ref> [--root <dir>] [--dry-run|--yes] -- <paths>...
   checkpoint-rs restore-files [<ref>] --root <dir> --dry-run   # ALWAYS FIRST
   then, once you have READ the plan:  ... --yes [--confirm-unusual]
 
