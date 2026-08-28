@@ -787,20 +787,55 @@ fn retired_checkpoint_refusal_says_nothing_was_changed_and_writes_zero() {
     // Pin the delete path separately: undo of a DELETE re-creates the head.
 }
 
-fn malformed_target_values() -> Vec<(&'static str, Option<JsonValue>)> {
+fn malformed_target_values() -> Vec<(&'static str, Option<JsonValue>, String)> {
     vec![
-        ("missing", None),
-        ("null", Some(JsonValue::Null)),
-        ("number", Some(JsonValue::Int(7))),
-        ("boolean", Some(JsonValue::Bool(true))),
-        ("array", Some(JsonValue::Array(Vec::new()))),
-        ("object", Some(JsonValue::Object(JsonObject::new()))),
-        ("empty", Some(JsonValue::from(""))),
-        ("short", Some(JsonValue::from("abc"))),
-        ("nonhex", Some(JsonValue::from("g".repeat(64)))),
-        ("uppercase", Some(JsonValue::from("A".repeat(64)))),
-        ("long", Some(JsonValue::from("a".repeat(65)))),
+        ("missing", None, "undefined".to_string()),
+        ("null", Some(JsonValue::Null), "null".to_string()),
+        ("number", Some(JsonValue::Int(7)), "7".to_string()),
+        ("boolean", Some(JsonValue::Bool(true)), "true".to_string()),
+        ("array", Some(JsonValue::Array(Vec::new())), String::new()),
+        (
+            "object",
+            Some(JsonValue::Object(JsonObject::new())),
+            "[object Object]".to_string(),
+        ),
+        ("empty", Some(JsonValue::from("")), String::new()),
+        ("short", Some(JsonValue::from("abc")), "abc".to_string()),
+        (
+            "nonhex",
+            Some(JsonValue::from("g".repeat(64))),
+            "g".repeat(64),
+        ),
+        (
+            "uppercase",
+            Some(JsonValue::from("A".repeat(64))),
+            "A".repeat(64),
+        ),
+        (
+            "long",
+            Some(JsonValue::from("a".repeat(65))),
+            "a".repeat(65),
+        ),
     ]
+}
+
+fn assert_bad_target_error(
+    err: &checkpoint_format::CheckpointError,
+    original: Option<&JsonValue>,
+    display: &str,
+    label: &str,
+) {
+    assert_eq!(err.code, "record/bad-id", "{label}");
+    assert_eq!(
+        err.message,
+        format!("not a checkpoint id: {display}"),
+        "{label}"
+    );
+    assert_eq!(
+        err.detail,
+        JsonObject::from([("id", original.cloned().unwrap_or(JsonValue::Null))]),
+        "{label}"
+    );
 }
 
 fn wanted_head(name: &str, checkpoint_id: Option<JsonValue>) -> JsonValue {
@@ -830,7 +865,7 @@ fn apply_snapshot(
 /// leaves head/current/journal bytes unchanged.
 #[test]
 fn created_steps_require_a_canonical_record_id_before_any_write() {
-    for (label, malformed) in malformed_target_values() {
+    for (label, malformed, display) in malformed_target_values() {
         let store = Store::new(&format!("bad-create-{label}"));
         save(&store, "a", "t1");
         let before_heads = store.head_names_on_disk();
@@ -840,12 +875,15 @@ fn created_steps_require_a_canonical_record_id_before_any_write() {
         let state = JsonObject::from([
             (
                 "heads",
-                JsonValue::Object(JsonObject::from([("bad", wanted_head("bad", malformed))])),
+                JsonValue::Object(JsonObject::from([(
+                    "bad",
+                    wanted_head("bad", malformed.clone()),
+                )])),
             ),
             ("current", JsonValue::from("main")),
         ]);
         let err = apply_snapshot(&store, &state).unwrap_err();
-        assert_eq!(err.code, "record/bad-id", "{label}");
+        assert_bad_target_error(&err, malformed.as_ref(), &display, label);
         assert_eq!(store.head_names_on_disk(), before_heads, "{label}");
         assert_eq!(store.read_head_json("main"), before_main, "{label}");
         assert_eq!(
@@ -860,7 +898,7 @@ fn created_steps_require_a_canonical_record_id_before_any_write() {
 /// The same exhaustive matrix applies when an existing head would Move.
 #[test]
 fn moved_steps_require_a_canonical_record_id_before_any_write() {
-    for (label, malformed) in malformed_target_values() {
+    for (label, malformed, display) in malformed_target_values() {
         let store = Store::new(&format!("bad-move-{label}"));
         let saved = save(&store, "a", "t1");
         store.with_heads(|heads| {
@@ -878,12 +916,15 @@ fn moved_steps_require_a_canonical_record_id_before_any_write() {
         let state = JsonObject::from([
             (
                 "heads",
-                JsonValue::Object(JsonObject::from([("side", wanted_head("side", malformed))])),
+                JsonValue::Object(JsonObject::from([(
+                    "side",
+                    wanted_head("side", malformed.clone()),
+                )])),
             ),
             ("current", JsonValue::from("main")),
         ]);
         let err = apply_snapshot(&store, &state).unwrap_err();
-        assert_eq!(err.code, "record/bad-id", "{label}");
+        assert_bad_target_error(&err, malformed.as_ref(), &display, label);
         assert_eq!(store.read_head_json("side"), before_side, "{label}");
         assert_eq!(
             std::fs::read(store.root.join("current-head.json")).unwrap(),

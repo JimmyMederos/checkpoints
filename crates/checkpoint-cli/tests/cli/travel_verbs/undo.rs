@@ -175,7 +175,10 @@ fn undo_malformed_created_target_keeps_heads_current_and_journal_byte_exact() {
     let before = world.mutable_bytes();
     let refused = world.run(&["undo", "--json"]);
     assert_eq!(refused.code, 1);
-    assert!(refused.stderr.contains("REFUSED [record/bad-id]"));
+    assert_eq!(
+        refused.stderr,
+        "REFUSED [record/bad-id] not a checkpoint id: \n{\n  \"id\": []\n}\n"
+    );
     assert_eq!(world.mutable_bytes(), before);
 }
 
@@ -194,7 +197,14 @@ fn undo_malformed_moved_target_keeps_heads_current_and_journal_byte_exact() {
     let before = world.mutable_bytes();
     let refused = world.run(&["undo", "--json"]);
     assert_eq!(refused.code, 1);
-    assert!(refused.stderr.contains("REFUSED [record/bad-id]"));
+    assert_eq!(
+        refused.stderr,
+        format!(
+            "REFUSED [record/bad-id] not a checkpoint id: {}\n{{\n  \"id\": \"{}\"\n}}\n",
+            "A".repeat(64),
+            "A".repeat(64)
+        )
+    );
     assert_eq!(world.mutable_bytes(), before);
 }
 
