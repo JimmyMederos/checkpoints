@@ -641,6 +641,17 @@ mod tests {
         assert_eq!(error.code_string(), "env/bad-manifest");
     }
 
+    #[test]
+    fn env_decoder_preserves_frozen_absent_null_and_empty_capture_id_acceptance() {
+        for capture_id in [None, Some(JsonValue::Null), Some(JsonValue::from(""))] {
+            let mut payload = JsonObject::from([("providers", JsonValue::Array(Vec::new()))]);
+            if let Some(value) = capture_id {
+                payload.set("capture_id", value);
+            }
+            assert!(decode_lane_payload(ENV_LANE, Some(JsonValue::Object(payload))).is_ok());
+        }
+    }
+
     fn record_with_lanes(lanes: JsonObject) -> CheckpointRecord {
         let draft = JsonObject::from([
             ("schema_version", JsonValue::from("1.0")),

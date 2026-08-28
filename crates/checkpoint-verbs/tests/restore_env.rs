@@ -90,11 +90,9 @@ fn key() -> StaticKeyProvider {
     StaticKeyProvider::new().insert("checkpoint-env", "1", &[7_u8; 32])
 }
 
-fn env_store(
+fn env_store_many(
     tag: &str,
-    provider_name: &str,
-    scope: &str,
-    entries: Vec<RawEnvEntry>,
+    providers: Vec<EnvProviderSpec>,
 ) -> (TempDir, StoreReader, StaticKeyProvider) {
     let temp = TempDir::new(tag);
     init_store(&temp.0, "p", "r", || 1_767_225_600_000).unwrap();
@@ -116,14 +114,7 @@ fn env_store(
             capture_id: "capture-1".to_string(),
             exclude_names: Vec::new(),
             exclude_values: Vec::new(),
-            providers: vec![EnvProviderSpec {
-                id: provider_name.to_string(),
-                scope: scope.to_string(),
-                writable: true,
-                available: true,
-                note: None,
-                entries,
-            }],
+            providers,
         }),
         state: None,
         parent: None,
@@ -139,6 +130,25 @@ fn env_store(
         .unwrap();
     heads.set_current("main").unwrap();
     (temp, StoreReader::new(publisher.paths().root.clone()), key)
+}
+
+fn env_store(
+    tag: &str,
+    provider_name: &str,
+    scope: &str,
+    entries: Vec<RawEnvEntry>,
+) -> (TempDir, StoreReader, StaticKeyProvider) {
+    env_store_many(
+        tag,
+        vec![EnvProviderSpec {
+            id: provider_name.to_string(),
+            scope: scope.to_string(),
+            writable: true,
+            available: true,
+            note: None,
+            entries,
+        }],
+    )
 }
 
 #[test]
@@ -300,4 +310,189 @@ fn report_only_empty_target_needs_no_key_and_scope_mismatch_refuses_before_apply
         Some(&JsonValue::from("shell"))
     );
     assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn wrong_key_preflights_everything_before_zero_provider_calls() {
+    let (_temp, store, _key) = env_store_many(
+        "preflight",
+        vec![
+            EnvProviderSpec {
+                id: "process".into(),
+                scope: "process".into(),
+                writable: true,
+                available: true,
+                note: None,
+                entries: vec![RawEnvEntry::new("A", "one")],
+            },
+            EnvProviderSpec {
+                id: "shell".into(),
+                scope: "shell".into(),
+                writable: true,
+                available: true,
+                note: None,
+                entries: vec![RawEnvEntry::new("B", "two")],
+            },
+        ],
+    );
+    let process = CountingProvider {
+        name: "process",
+        scope: "process",
+        calls: AtomicUsize::new(0),
+    };
+    let shell = CountingProvider {
+        name: "shell",
+        scope: "shell",
+        calls: AtomicUsize::new(0),
+    };
+    let providers: [&dyn EnvRestoreProvider; 2] = [&process, &shell];
+    let wrong = StaticKeyProvider::new().insert("checkpoint-env", "1", &[9_u8; 32]);
+    let error = restore_env(
+        &store,
+        &EnvRestoreRequest {
+            reference: None,
+            lanes: None,
+            scopes: None,
+            providers: &providers,
+            key_provider: Some(&wrong),
+            dry_run: false,
+        },
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error.code, "env/unopenable-entries");
+    assert_eq!(
+        error
+            .detail
+            .get("failures")
+            .and_then(JsonValue::as_array)
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(process.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(shell.calls.load(Ordering::SeqCst), 0);
+}
+
+struct FailingProvider {
+    calls: AtomicUsize,
+}
+
+impl EnvRestoreProvider for FailingProvider {
+    fn name(&self) -> &str {
+        "shell"
+    }
+    fn scope(&self) -> &str {
+        "shell"
+    }
+    fn can_write(&self) -> bool {
+        true
+    }
+    fn apply(&self, _patch: &JsonObject, _scope: &str) -> Result<EnvApplyOutcome, CheckpointError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Err(checkpoint_format::error::refusal(
+            "env/provider-failed",
+            "injected provider failure",
+            JsonObject::new(),
+        ))
+    }
+}
+
+#[test]
+fn providers_apply_in_payload_order_and_later_failure_does_not_fake_rollback() {
+    let (_temp, store, key) = env_store_many(
+        "partial",
+        vec![
+            EnvProviderSpec {
+                id: "process".into(),
+                scope: "process".into(),
+                writable: true,
+                available: true,
+                note: None,
+                entries: vec![RawEnvEntry::new("A", "one")],
+            },
+            EnvProviderSpec {
+                id: "shell".into(),
+                scope: "shell".into(),
+                writable: true,
+                available: true,
+                note: None,
+                entries: vec![RawEnvEntry::new("B", "two")],
+            },
+        ],
+    );
+    let process = CountingProvider {
+        name: "process",
+        scope: "process",
+        calls: AtomicUsize::new(0),
+    };
+    let shell = FailingProvider {
+        calls: AtomicUsize::new(0),
+    };
+    let providers: [&dyn EnvRestoreProvider; 2] = [&process, &shell];
+    let error = restore_env(
+        &store,
+        &EnvRestoreRequest {
+            reference: None,
+            lanes: None,
+            scopes: None,
+            providers: &providers,
+            key_provider: Some(&key),
+            dry_run: false,
+        },
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error.code, "env/provider-failed");
+    assert_eq!(process.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(shell.calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn scope_selection_skips_without_key_and_lane_selection_can_be_empty() {
+    let (_temp, store, _key) = env_store(
+        "selection",
+        "process",
+        "process",
+        vec![RawEnvEntry::new("A", "one")],
+    );
+    let provider = CountingProvider {
+        name: "process",
+        scope: "process",
+        calls: AtomicUsize::new(0),
+    };
+    let providers: [&dyn EnvRestoreProvider; 1] = [&provider];
+    let scopes = vec!["shell".to_string()];
+    let skipped = restore_env(
+        &store,
+        &EnvRestoreRequest {
+            reference: None,
+            lanes: None,
+            scopes: Some(&scopes),
+            providers: &providers,
+            key_provider: None,
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        skipped.skipped[0].as_object().unwrap().get("reason"),
+        Some(&JsonValue::from("scope-not-selected"))
+    );
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+    let lanes = vec!["files".to_string()];
+    let empty = restore_env(
+        &store,
+        &EnvRestoreRequest {
+            reference: None,
+            lanes: Some(&lanes),
+            scopes: None,
+            providers: &providers,
+            key_provider: None,
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert!(empty.would_apply.is_empty());
+    assert!(!empty.executed);
 }
