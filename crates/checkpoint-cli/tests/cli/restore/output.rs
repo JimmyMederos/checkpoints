@@ -17,8 +17,25 @@ fn restore_success_is_redacted_in_json_and_exact_in_text() {
     let before = tree_bytes(&world.store);
     let json = run(&world, &["restore", "--json"], Some(KEY_B64));
     assert_eq!(json.code, 0, "{}", json.stderr);
-    assert!(json.stdout.contains("\"names\": [\n      \"WAVE6_SECRET\""));
-    assert!(json.stdout.contains("\"values_redacted\": true"));
+    let payload = checkpoint_format::parse_json(&json.stdout).unwrap();
+    let applied = payload
+        .as_object()
+        .unwrap()
+        .get("applied")
+        .and_then(checkpoint_format::JsonValue::as_array)
+        .unwrap()[0]
+        .as_object()
+        .unwrap();
+    assert_eq!(
+        applied.get("names"),
+        Some(&checkpoint_format::JsonValue::Array(vec![
+            checkpoint_format::JsonValue::from("WAVE6_SECRET"),
+        ]))
+    );
+    assert_eq!(
+        applied.get("values_redacted"),
+        Some(&checkpoint_format::JsonValue::Bool(true))
+    );
     assert!(!json.stdout.contains("secret-value"));
     assert_eq!(tree_bytes(&world.store), before);
 
