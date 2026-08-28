@@ -1,49 +1,9 @@
 use checkpoint_format::JsonValue;
-use checkpoint_store::{checkpoint, init_store, CheckpointArgs, HeadStore, MoveOptions, Publisher};
+use checkpoint_store::{HeadStore, MoveOptions, Publisher};
 
-use super::support::{copy_tree, run, run_js, TempDir, World};
-
-const FIXED_MS: u64 = 1_787_000_000_000;
-
-fn direct_store(tag: &str) -> (TempDir, std::path::PathBuf, std::path::PathBuf) {
-    let temp = TempDir::new(tag);
-    let cwd = temp.0.join("box");
-    let store = cwd.join("store");
-    std::fs::create_dir_all(&cwd).unwrap();
-    init_store(&store, "travel-direct", "travel-direct", || FIXED_MS).unwrap();
-    (temp, cwd, store)
-}
-
-fn direct_save(
-    store: &std::path::Path,
-    tag: &str,
-    lane: &str,
-    payload: JsonValue,
-) -> checkpoint_store::CheckpointReceipt {
-    checkpoint(
-        &Publisher::open(store).unwrap(),
-        "travel-direct",
-        "travel-direct",
-        || FIXED_MS,
-        &CheckpointArgs {
-            lanes: vec![(lane.to_string(), payload)],
-            producer_app: "checkpoint",
-            producer_version: "0.0.0",
-            ts: tag,
-            parent: None,
-            head: None,
-            promote: false,
-        },
-    )
-    .unwrap()
-}
-
-fn simple_payload(tag: &str) -> JsonValue {
-    JsonValue::Object(checkpoint_format::JsonObject::from([(
-        "entries",
-        JsonValue::Array(vec![JsonValue::from(tag)]),
-    )]))
-}
+use super::support::{
+    copy_tree, direct_save, direct_store, run, run_js, simple_payload, TempDir, World, FIXED_MS,
+};
 
 #[test]
 fn undo_and_escalation_apply_exactly_one_command() {

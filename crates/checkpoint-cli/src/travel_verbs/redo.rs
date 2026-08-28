@@ -1,0 +1,31 @@
+use std::io::Write;
+
+use checkpoint_format::canonical::stringify_json;
+use checkpoint_format::{JsonObject, JsonValue};
+use checkpoint_store::{redo, Publisher};
+
+use crate::args::ParsedArgs;
+use crate::emit::emit;
+use crate::mutations::now_epoch_ms;
+use crate::store::CliError;
+
+use super::{notices_json, receipt_json};
+
+pub(crate) fn cmd_redo(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
+    let (opened, _) = crate::open(parsed)?;
+    let publisher = Publisher::open(&opened.root)?;
+    let outcome = redo(&publisher, now_epoch_ms)?;
+    let receipt = receipt_json(&outcome.receipt);
+    let payload = JsonValue::Object(JsonObject::from([
+        ("reapplied", JsonValue::from(outcome.reapplied.as_str())),
+        ("target_seq", JsonValue::Int(outcome.target_seq)),
+        ("receipt", receipt.clone()),
+        ("notices", notices_json(outcome.notices)),
+    ]));
+    let lines = vec![
+        format!("redone: {}", outcome.reapplied),
+        format!("receipt: {}", stringify_json(&receipt)?),
+    ];
+    emit(parsed, &payload, &lines, stdout)?;
+    Ok(0)
+}

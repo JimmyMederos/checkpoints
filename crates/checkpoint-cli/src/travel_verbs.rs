@@ -4,11 +4,13 @@
 //! the store, invoke the typed engine, and project its result onto the frozen
 //! CLI JSON/text surface.
 
+mod redo;
 mod undo;
 
 use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_store::travel::ApplyReceipt;
 
+pub(crate) use redo::cmd_redo;
 pub(crate) use undo::cmd_undo;
 
 fn receipt_json(receipt: &ApplyReceipt) -> JsonValue {

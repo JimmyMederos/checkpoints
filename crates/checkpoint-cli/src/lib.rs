@@ -86,6 +86,7 @@ const USAGE: &str =
   checkpoint-rs delete        <head> [--force]
   checkpoint-rs overwrite     <head> <checkpoint-or-head> --yes
   checkpoint-rs undo          [--escalate]
+  checkpoint-rs redo
   checkpoint-rs restore-files [<ref>] --root <dir> --dry-run   # ALWAYS FIRST
   then, once you have READ the plan:  ... --yes [--confirm-unusual]
 
@@ -173,6 +174,7 @@ fn dispatch(
         "delete" => head_verbs::cmd_delete(&parsed, stdout),
         "overwrite" => head_verbs::cmd_overwrite(&parsed, stdout),
         "undo" => travel_verbs::cmd_undo(&parsed, stdout),
+        "redo" => travel_verbs::cmd_redo(&parsed, stdout),
         "restore-files" => mutations::cmd_restore_files(&parsed, stdout),
         "heads" => {
             let (opened, _) = open(&parsed)?;

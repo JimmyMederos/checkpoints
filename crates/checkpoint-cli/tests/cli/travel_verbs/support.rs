@@ -3,8 +3,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use checkpoint_format::JsonValue;
+use checkpoint_store::{checkpoint, init_store, CheckpointArgs, Publisher};
 
 const BIN: &str = env!("CARGO_BIN_EXE_checkpoint-rs");
+pub(super) const FIXED_MS: u64 = 1_787_000_000_000;
 
 pub(super) struct TempDir(pub(super) PathBuf);
 
@@ -28,6 +30,46 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+pub(super) fn direct_store(tag: &str) -> (TempDir, PathBuf, PathBuf) {
+    let temp = TempDir::new(tag);
+    let cwd = temp.0.join("box");
+    let store = cwd.join("store");
+    std::fs::create_dir_all(&cwd).unwrap();
+    init_store(&store, "travel-direct", "travel-direct", || FIXED_MS).unwrap();
+    (temp, cwd, store)
+}
+
+pub(super) fn direct_save(
+    store: &Path,
+    tag: &str,
+    lane: &str,
+    payload: JsonValue,
+) -> checkpoint_store::CheckpointReceipt {
+    checkpoint(
+        &Publisher::open(store).unwrap(),
+        "travel-direct",
+        "travel-direct",
+        || FIXED_MS,
+        &CheckpointArgs {
+            lanes: vec![(lane.to_string(), payload)],
+            producer_app: "checkpoint",
+            producer_version: "0.0.0",
+            ts: tag,
+            parent: None,
+            head: None,
+            promote: false,
+        },
+    )
+    .unwrap()
+}
+
+pub(super) fn simple_payload(tag: &str) -> JsonValue {
+    JsonValue::Object(checkpoint_format::JsonObject::from([(
+        "entries",
+        JsonValue::Array(vec![JsonValue::from(tag)]),
+    )]))
 }
 
 pub(super) struct Outcome {
