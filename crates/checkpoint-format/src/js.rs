@@ -77,6 +77,8 @@ pub fn js_strict_eq(left: &JsonValue, right: &JsonValue) -> bool {
         (JsonValue::Null, JsonValue::Null) => true,
         (JsonValue::Bool(left), JsonValue::Bool(right)) => left == right,
         (JsonValue::Int(left), JsonValue::Int(right)) => left == right,
+        (JsonValue::Int(left), JsonValue::ApiNumber(right)) => (*left as f64) == right.get(),
+        (JsonValue::ApiNumber(left), JsonValue::Int(right)) => left.get() == (*right as f64),
         (JsonValue::ApiNumber(left), JsonValue::ApiNumber(right)) => left == right,
         (JsonValue::Str(left), JsonValue::Str(right)) => left == right,
         (JsonValue::Array(_), JsonValue::Array(_))
@@ -101,7 +103,7 @@ pub fn js_field<'value>(value: &'value JsonValue, key: &str) -> Option<&'value J
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::JsonObject;
+    use crate::{ApiNumber, JsonObject};
 
     #[test]
     fn string_coercion_pins_scalars_containers_and_undefined() {
@@ -139,6 +141,22 @@ mod tests {
         assert!(js_truthy(&JsonValue::Array(Vec::new())));
         assert!(!js_truthy_or_undefined(None));
         assert!(js_strict_eq(&JsonValue::Int(1), &JsonValue::Int(1)));
+        let one = JsonValue::ApiNumber(ApiNumber::finite(1.0).unwrap());
+        assert!(js_strict_eq(&JsonValue::Int(1), &one));
+        assert!(js_strict_eq(&one, &JsonValue::Int(1)));
+        let rounded = JsonValue::ApiNumber(ApiNumber::from_u64(9_007_199_254_740_993));
+        assert!(js_strict_eq(
+            &JsonValue::Int(9_007_199_254_740_993),
+            &rounded
+        ));
+        assert!(js_strict_eq(
+            &rounded,
+            &JsonValue::Int(9_007_199_254_740_993)
+        ));
+        assert!(!js_strict_eq(
+            &JsonValue::Int(1),
+            &JsonValue::ApiNumber(ApiNumber::finite(1.5).unwrap())
+        ));
         assert!(!js_strict_eq(&JsonValue::Int(1), &JsonValue::from("1")));
         let same = JsonValue::Array(Vec::new());
         assert!(js_strict_eq(&same, &same));
