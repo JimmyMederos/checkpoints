@@ -203,7 +203,7 @@ pub struct PlannedRestore {
     /// The files payload's own captured root id, echoed when present.
     pub files_root_id: Option<String>,
     /// Frozen JavaScript plan projection from the same reconciliation pass.
-    pub wire: JsonObject,
+    pub(crate) wire: JsonObject,
 }
 
 impl std::fmt::Debug for PlannedRestore {
@@ -407,12 +407,7 @@ pub fn build_restore_plan(
     let update = rp
         .effects
         .iter()
-        .filter(|effect| {
-            matches!(
-                effect,
-                Effect::WriteFile { .. } | Effect::RewriteLink { .. }
-            )
-        })
+        .filter(|effect| matches!(effect, Effect::WriteFile { .. }))
         .map(|effect| effect.path().to_string())
         .collect();
     let chmod = rp
@@ -445,8 +440,13 @@ pub fn build_restore_plan(
             rp.conflicts
                 .iter()
                 .filter_map(|conflict| match (inert, conflict) {
-                    (true, Conflict::InertByBoundary { path, boundary })
-                    | (false, Conflict::ProtectedByBoundary { path, boundary }) => {
+                    (true, Conflict::InertByBoundary { path, .. }) => {
+                        Some(JsonValue::Object(JsonObject::from([
+                            ("path", JsonValue::from(path.as_str())),
+                            ("reason", JsonValue::from("protected boundary")),
+                        ])))
+                    }
+                    (false, Conflict::ProtectedByBoundary { path, boundary }) => {
                         Some(JsonValue::Object(JsonObject::from([
                             ("path", JsonValue::from(path.as_str())),
                             ("boundary", JsonValue::from(boundary_string(boundary))),

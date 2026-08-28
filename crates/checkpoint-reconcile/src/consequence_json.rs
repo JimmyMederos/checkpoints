@@ -257,7 +257,10 @@ pub fn announcement_json(a: &Announcement) -> Result<JsonValue, CheckpointError>
 /// evidence projection above retains safety-expansion rows for library users;
 /// this projection preserves the JavaScript public wire without recomputing
 /// any measured fact.
-pub fn frozen_announcement_json(a: &Announcement) -> Result<JsonValue, CheckpointError> {
+pub fn frozen_announcement_json(
+    a: &Announcement,
+    root_override: Option<&JsonValue>,
+) -> Result<JsonValue, CheckpointError> {
     let broad = announcement_json(a)?;
     let object = broad.as_object().expect("announcement object");
     let get = |key: &str| object.get(key).cloned().unwrap_or(JsonValue::Null);
@@ -272,8 +275,34 @@ pub fn frozen_announcement_json(a: &Announcement) -> Result<JsonValue, Checkpoin
         ("total_bytes", get("total_bytes")),
         ("targets", get("targets")),
         ("top_paths", get("top_paths")),
-        ("protected_by_boundary", get("protected_by_boundary")),
-        ("inert_by_boundary", get("inert_by_boundary")),
+        (
+            "protected_by_boundary",
+            JsonValue::Array(
+                a.protected_by_boundary
+                    .iter()
+                    .map(|(path, boundary)| {
+                        JsonValue::Object(JsonObject::from([
+                            ("path", JsonValue::from(path.as_str())),
+                            ("boundary", JsonValue::from(boundary.as_str())),
+                        ]))
+                    })
+                    .collect(),
+            ),
+        ),
+        (
+            "inert_by_boundary",
+            JsonValue::Array(
+                a.inert_by_boundary
+                    .iter()
+                    .map(|(path, _)| {
+                        JsonValue::Object(JsonObject::from([
+                            ("path", JsonValue::from(path.as_str())),
+                            ("reason", JsonValue::from("protected boundary")),
+                        ]))
+                    })
+                    .collect(),
+            ),
+        ),
         ("gone", get("gone")),
         ("escaped", get("escaped")),
         ("boundary_escaped", get("boundary_escaped")),
@@ -288,11 +317,38 @@ pub fn frozen_announcement_json(a: &Announcement) -> Result<JsonValue, Checkpoin
         ("verified_count", get("verified_count")),
         ("relink_count", get("relink_count")),
         ("blocked", get("blocked_writes")),
-        ("write_refused", get("write_refused")),
+        (
+            "write_refused",
+            JsonValue::Array(
+                a.write_refused
+                    .iter()
+                    .zip(
+                        object
+                            .get("write_refused")
+                            .and_then(JsonValue::as_array)
+                            .into_iter()
+                            .flatten(),
+                    )
+                    .map(|(typed, broad)| match &typed.kind {
+                        RefusalKind::OutsideRoot(resolved) => {
+                            JsonValue::Object(JsonObject::from([
+                                ("path", JsonValue::from(typed.path.as_str())),
+                                ("state", JsonValue::from("escaped")),
+                                ("resolved", JsonValue::from(resolved.display().to_string())),
+                            ]))
+                        }
+                        _ => broad.clone(),
+                    })
+                    .collect(),
+            ),
+        ),
         ("emptied_dirs", strs(&a.emptied_dirs)),
         ("emptied_dirs_kept", kept),
         ("root", get("root")),
-        ("root_override", get("root_override")),
+        (
+            "root_override",
+            root_override.cloned().unwrap_or(JsonValue::Null),
+        ),
     ])))
 }
 

@@ -71,8 +71,19 @@ fn load_real_binary_restores_files_moves_pointer_and_reports_json_and_text() {
 
     let text = run(&temp.0, &["load", "main", "--root", "./work", "--yes"]);
     assert_eq!(text.code, 0, "{}", text.stderr);
-    assert!(text.stdout.starts_with("now playing main\n"));
-    assert!(text.stdout.contains("BEFORE deleting anything"));
+    let lines: Vec<_> = text.stdout.lines().collect();
+    assert_eq!(lines.len(), 3, "{}", text.stdout);
+    assert_eq!(lines[0], "now playing main");
+    assert!(
+        lines[1].starts_with("rescued the pre-load tree as checkpoint pre-load-")
+            && lines[1].ends_with(" BEFORE deleting anything"),
+        "{}",
+        lines[1]
+    );
+    assert_eq!(
+        lines[2],
+        "deleted 0 file(s), wrote 0 (0 of them OVERWRITING 0 bytes of changed content), verified 1 already correct"
+    );
 }
 
 #[test]
@@ -464,26 +475,38 @@ fn load_stale_at_refuses_before_tree_effects() {
 
 #[test]
 fn load_cross_root_requires_consent_then_restores() {
-    let temp = TempDir::new("load-cross-root");
-    initialize(&temp.0, false);
-    let other = temp.0.join("other");
-    std::fs::create_dir_all(&other).unwrap();
-    let refused = run(&temp.0, &["load", "main", "--root", "./other", "--yes"]);
+    let rust = TempDir::new("load-cross-root-rust");
+    let node = TempDir::new("load-cross-root-node");
+    initialize(&rust.0, false);
+    initialize(&node.0, true);
+    for cwd in [&rust.0, &node.0] {
+        std::fs::create_dir_all(cwd.join("other")).unwrap();
+    }
+    let refused = run(&rust.0, &["load", "main", "--root", "./other", "--yes"]);
     assert_eq!(refused.code, 1);
     assert!(refused.stderr.contains("REFUSED [files/root-mismatch]"));
-    let accepted = run(
-        &temp.0,
-        &[
-            "load",
-            "main",
-            "--root",
-            "./other",
-            "--accept-different-root",
-            "--yes",
-        ],
+    let args = [
+        "load",
+        "main",
+        "--root",
+        "./other",
+        "--accept-different-root",
+        "--yes",
+        "--json",
+    ];
+    let rust_out = run(&rust.0, &args);
+    let node_out = run_js(&node.0, &args);
+    assert_eq!(rust_out.code, 0, "{}", rust_out.stderr);
+    assert_eq!(node_out.code, 0, "{}", node_out.stderr);
+    assert_eq!(normalized(&json(&rust_out)), normalized(&json(&node_out)));
+    assert_eq!(
+        std::fs::read(rust.0.join("other/one.txt")).unwrap(),
+        b"saved\n"
     );
-    assert_eq!(accepted.code, 0, "{}", accepted.stderr);
-    assert_eq!(std::fs::read(other.join("one.txt")).unwrap(), b"saved\n");
+    assert_eq!(
+        tree_bytes(&rust.0.join("other")),
+        tree_bytes(&node.0.join("other"))
+    );
 }
 
 #[test]

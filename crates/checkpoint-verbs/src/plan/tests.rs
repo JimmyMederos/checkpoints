@@ -321,4 +321,76 @@ mod cases {
             "files/root-mismatch"
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn frozen_plan_keeps_existing_links_out_of_create_update_and_chmod() {
+        use std::os::unix::fs::symlink;
+
+        let fx = fixture("plan-link", |root| {
+            std::fs::write(root.join("target-a"), b"a").unwrap();
+            symlink("target-a", root.join("link")).unwrap();
+        });
+        std::fs::remove_file(fx.project.path.join("link")).unwrap();
+        symlink("target-b", fx.project.path.join("link")).unwrap();
+        let payload = files_payload(&fx);
+        let publisher = publisher_of(&fx);
+        let authority = test_authority(&fx.project.path);
+        let planned = build_restore_plan(
+            &publisher,
+            &payload,
+            &fx.project.path,
+            &authority,
+            None,
+            Vec::new(),
+            None,
+            false,
+        )
+        .unwrap();
+        for key in ["create", "update", "chmod"] {
+            assert!(!planned
+                .wire
+                .get(key)
+                .and_then(JsonValue::as_array)
+                .unwrap()
+                .iter()
+                .any(|value| value.as_str() == Some("link")));
+        }
+    }
+
+    #[test]
+    fn frozen_plan_names_legacy_manifest_boundary_rows_with_reason() {
+        let fx = fixture("plan-legacy-boundary", seed_small);
+        let mut payload = files_payload(&fx).into_object().unwrap();
+        let mut entries = payload.get("entries").unwrap().as_array().unwrap().to_vec();
+        let mut legacy = entries[0].as_object().unwrap().clone();
+        legacy.set("path", JsonValue::from(".git/config"));
+        entries.push(JsonValue::Object(legacy));
+        payload.set("entries", JsonValue::Array(entries));
+        let publisher = publisher_of(&fx);
+        let authority = test_authority(&fx.project.path);
+        let planned = build_restore_plan(
+            &publisher,
+            &JsonValue::Object(payload),
+            &fx.project.path,
+            &authority,
+            None,
+            Vec::new(),
+            None,
+            false,
+        )
+        .unwrap();
+        let rows = planned
+            .wire
+            .get("inert_by_boundary")
+            .and_then(JsonValue::as_array)
+            .unwrap();
+        assert_eq!(
+            rows,
+            &[JsonValue::Object(JsonObject::from([
+                ("path", JsonValue::from(".git/config")),
+                ("reason", JsonValue::from("protected boundary")),
+            ]))]
+        );
+    }
 }

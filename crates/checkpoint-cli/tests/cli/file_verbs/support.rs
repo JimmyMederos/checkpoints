@@ -71,6 +71,44 @@ pub(super) fn run_crash(cwd: &Path, seam: &str, args: &[&str]) -> Outcome {
     }
 }
 
+pub(super) fn run_paused(
+    cwd: &Path,
+    seam: &str,
+    args: &[&str],
+    while_paused: impl FnOnce(),
+) -> Outcome {
+    let signal = cwd.join(format!("pause-signal-{}", std::process::id()));
+    let release = cwd.join(format!("pause-release-{}", std::process::id()));
+    let child = Command::new(BIN)
+        .args(args)
+        .current_dir(cwd)
+        .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
+        .env("CHECKPOINT_PAUSE_AT", seam)
+        .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
+        .env("CHECKPOINT_PAUSE_RELEASE", &release)
+        .env_remove("CHECKPOINT_ENV_KEY")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !signal.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "pause seam did not engage"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    while_paused();
+    std::fs::write(&release, b"release\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    Outcome {
+        code: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
 pub(super) fn run_js(cwd: &Path, args: &[&str]) -> Outcome {
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")

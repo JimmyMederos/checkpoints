@@ -32,9 +32,13 @@ fn files_json(outcome: &LoadOutcome) -> Result<JsonValue, checkpoint_format::Che
         files.set("summary", JsonValue::Object(summary.clone()));
     }
     if let Some(announcement) = outcome.announcement.as_ref() {
+        let root_override = files
+            .get("plan")
+            .and_then(JsonValue::as_object)
+            .and_then(|plan| plan.get("root_override"));
         files.set(
             "announcement",
-            checkpoint_verbs::consequence_wrap::frozen_announcement(announcement)?,
+            checkpoint_verbs::consequence_wrap::frozen_announcement(announcement, root_override)?,
         );
     }
     if let Some(assessment) = outcome.assessment.as_ref() {

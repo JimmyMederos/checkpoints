@@ -413,6 +413,8 @@ where
 
     let sentence = load_sentence(name, previous.as_deref(), target_root, &announcement);
 
+    checkpoint_format::seam::pause_point("load:planned-before-confirm");
+
     if dry_run {
         let mut lines = vec![format!(
             "would load \"{name}\"{} and restore its files into {}",

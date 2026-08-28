@@ -111,6 +111,10 @@ pub const PAUSE_POINTS: &[&str] = &[
     // the window in which every OTHER racer must observe `lock/held`, which
     // is what pins the lock-loss path deterministically (G3-CONF-C).
     "fork:under-lock-pre-create",
+    // Wave 3 load: authority and source-tip witnesses are fixed, but no
+    // confirmation or filesystem effect has begun. A harness can replace the
+    // root or move the source head and prove the ensuing revalidation refuses.
+    "load:planned-before-confirm",
     // Gate-4 conductor mandate (Finding 3): THE MATERIALIZER'S OWN
     // observation-to-effect windows, inside the SHARED effect engine
     // (checkpoint-reconcile::engine) so BOTH consumers — prove's scratch
@@ -135,6 +139,9 @@ pub const MATERIALIZE_PAUSE_POINTS: &[&str] = &[
     "materialize:pre-link-publish",
     "materialize:pre-mode-set",
 ];
+
+/// Load's plan-to-confirm race seam, proven through the compiled CLI.
+pub const LOAD_PAUSE_POINTS: &[&str] = &["load:planned-before-confirm"];
 
 /// Wait at point `name`, if this process is armed here, until the release
 /// file appears. Unknown names are a HARD ERROR even when unarmed — a

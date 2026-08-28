@@ -1,6 +1,7 @@
 //! Executable Wave 7 freeze for the public `describe` surface.
 
 use checkpoint_reconcile::announce::ManifestEntry;
+use checkpoint_reconcile::announce::{RefusalKind, RefusedWrite};
 use checkpoint_reconcile::describe::{
     self, AnnouncedTotals, EmptiedReport, MeasurementFailure, RestoreInspection, RestoreIntent,
     RestorePhase, WriteDescription,
@@ -15,6 +16,7 @@ use std::path::{Path, PathBuf};
 fn frozen_describe_callable_surface_compiles() {
     let _: fn(
         &Announcement,
+        Option<&checkpoint_format::JsonValue>,
     ) -> Result<checkpoint_format::JsonValue, checkpoint_format::CheckpointError> =
         checkpoint_reconcile::frozen_announcement_json;
     let _: fn(&LiveTreeAuthority, &str, &[String], Option<&Path>, &[PathBuf]) -> Announcement =
@@ -163,4 +165,66 @@ fn cleanup_children_cannot_be_public_modules() {
             "cleanup owner {owner} must remain private"
         );
     }
+}
+
+#[test]
+fn frozen_announcement_boundary_escape_and_root_override_shape_is_exact() {
+    let announcement = Announcement {
+        protected_by_boundary: vec![(".git/config".into(), ".git".into())],
+        inert_by_boundary: vec![("state/value".into(), "state-lane-floor".into())],
+        write_refused: vec![RefusedWrite {
+            path: "../escape".into(),
+            kind: RefusalKind::OutsideRoot(PathBuf::from("/outside")),
+        }],
+        ..Announcement::default()
+    };
+    let override_row = checkpoint_format::JsonValue::Object(checkpoint_format::JsonObject::from([
+        (
+            "expected_root_id",
+            checkpoint_format::JsonValue::from("expected"),
+        ),
+        (
+            "actual_root_id",
+            checkpoint_format::JsonValue::from("actual"),
+        ),
+        (
+            "captured_for",
+            checkpoint_format::JsonValue::from("captured"),
+        ),
+    ]));
+    let wire =
+        checkpoint_reconcile::frozen_announcement_json(&announcement, Some(&override_row)).unwrap();
+    let object = wire.as_object().unwrap();
+    assert_eq!(
+        object.get("protected_by_boundary"),
+        Some(&checkpoint_format::JsonValue::Array(vec![
+            checkpoint_format::JsonValue::Object(checkpoint_format::JsonObject::from([
+                ("path", checkpoint_format::JsonValue::from(".git/config")),
+                ("boundary", checkpoint_format::JsonValue::from(".git")),
+            ]))
+        ]))
+    );
+    assert_eq!(
+        object.get("inert_by_boundary"),
+        Some(&checkpoint_format::JsonValue::Array(vec![
+            checkpoint_format::JsonValue::Object(checkpoint_format::JsonObject::from([
+                ("path", checkpoint_format::JsonValue::from("state/value")),
+                (
+                    "reason",
+                    checkpoint_format::JsonValue::from("protected boundary"),
+                ),
+            ]))
+        ]))
+    );
+    assert_eq!(
+        object
+            .get("write_refused")
+            .and_then(checkpoint_format::JsonValue::as_array)
+            .unwrap()[0]
+            .as_object()
+            .unwrap()
+            .get("state"),
+        Some(&checkpoint_format::JsonValue::from("escaped"))
+    );
+    assert_eq!(object.get("root_override"), Some(&override_row));
 }
