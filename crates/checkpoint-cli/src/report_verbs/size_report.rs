@@ -44,8 +44,7 @@ fn resolve_path(raw: Option<&str>) -> std::io::Result<PathBuf> {
 }
 
 fn js_number(raw: &str) -> f64 {
-    let value =
-        raw.trim_matches(|character: char| character.is_whitespace() || character == '\u{feff}');
+    let value = raw.trim_matches(ecmascript_whitespace);
     if value.is_empty() {
         return 0.0;
     }
@@ -72,6 +71,22 @@ fn js_number(raw: &str) -> f64 {
         Ok(number) if value.bytes().any(|byte| byte.is_ascii_digit()) => number,
         _ => f64::NAN,
     }
+}
+
+fn ecmascript_whitespace(character: char) -> bool {
+    matches!(
+        character,
+        '\u{0009}' | '\u{000b}' | '\u{000c}' | '\u{0020}' | '\u{00a0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200a}'
+                | '\u{202f}'
+                | '\u{205f}'
+                | '\u{3000}'
+                | '\u{feff}'
+                | '\u{000a}'
+                | '\u{000d}'
+                | '\u{2028}'
+                | '\u{2029}'
+    )
 }
 
 fn radix_number(digits: &str, base: u32) -> f64 {
@@ -210,6 +225,8 @@ mod tests {
         assert_eq!(js_number("-Infinity"), f64::NEG_INFINITY);
         assert_eq!(js_number("1e400"), f64::INFINITY);
         assert_eq!(js_number("\u{feff}2\u{feff}"), 2.0);
+        assert!(js_number("\u{0085}2\u{0085}").is_nan());
+        assert!(js_number("\u{001c}2\u{001c}").is_nan());
         assert_eq!(js_number("0x20000000000001"), 9_007_199_254_740_992.0);
         assert_eq!(js_number(&format!("0x1{}", "0".repeat(256))), f64::INFINITY);
     }

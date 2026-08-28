@@ -51,6 +51,15 @@ fn size_report_text_is_byte_exact_against_frozen_node() {
 #[test]
 fn empty_and_limit_boundary_outputs_match_frozen_node() {
     let temp = TempDir::new("empty-limit");
+    let empty_args = ["size-report", "--json"];
+    let empty_mine = rust(&temp.0, &empty_args);
+    let empty_frozen = node(&temp.0, &empty_args);
+    assert_eq!(empty_mine.stdout, empty_frozen.stdout);
+
+    fs::create_dir(temp.0.join("first")).unwrap();
+    fs::create_dir(temp.0.join("second")).unwrap();
+    fs::write(temp.0.join("first/a"), b"aa").unwrap();
+    fs::write(temp.0.join("second/b"), b"b").unwrap();
     for limit in [
         "NaN",
         "2.9",
@@ -61,6 +70,8 @@ fn empty_and_limit_boundary_outputs_match_frozen_node() {
         "0x10",
         "0x20000000000001",
         "\u{feff}2\u{feff}",
+        "\u{0085}2\u{0085}",
+        "\u{001c}2\u{001c}",
     ] {
         let args = ["size-report", "--json", "--limit", limit];
         let mine = rust(&temp.0, &args);
