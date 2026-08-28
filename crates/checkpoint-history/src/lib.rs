@@ -73,13 +73,13 @@
 
 pub mod error;
 pub mod graph;
-pub mod head_storage;
+mod head_storage;
 pub mod heads;
 pub mod horizon;
 pub mod journal;
 mod js;
 pub mod lanes;
-pub mod provenance;
+mod provenance;
 pub mod reachability;
 pub mod records;
 pub mod store;

@@ -20,16 +20,12 @@ use checkpoint_history::StoreReader;
 fn capture_provenance_owner_paths_compile() {
     let _: fn(&StoreReader, &CheckpointRecord) -> Result<JsonValue, Error> =
         checkpoint_history::capture_provenance;
-    let _: fn(&StoreReader, &CheckpointRecord) -> Result<JsonValue, Error> =
-        checkpoint_history::provenance::capture_provenance;
 }
 
 #[test]
 fn head_storage_owner_paths_compile() {
     let _: fn(&StoreReader) -> Result<Vec<checkpoint_history::HeadStorage>, Error> =
         checkpoint_history::head_storage;
-    let _: fn(&StoreReader) -> Result<Vec<checkpoint_history::HeadStorage>, Error> =
-        checkpoint_history::head_storage::head_storage;
 }
 
 #[test]
