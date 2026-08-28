@@ -1,0 +1,38 @@
+use super::support::{clone_world, env_manifest_path, run, run_node, tree_bytes, world, KEY_B64};
+
+#[test]
+fn restore_dry_run_ignores_corrupt_manifest_but_real_run_refuses_without_motion() {
+    let rust_world = world("corrupt-rust");
+    let node_world = clone_world(&rust_world, "corrupt-node");
+    std::fs::write(env_manifest_path(&rust_world), b"{broken").unwrap();
+    std::fs::write(env_manifest_path(&node_world), b"{broken").unwrap();
+    let before_rust = tree_bytes(&rust_world.store);
+    let before_node = tree_bytes(&node_world.store);
+
+    let rust_dry = run(&rust_world, &["restore", "--dry-run", "--json"], None);
+    let node_dry = run_node(&node_world, &["restore", "--dry-run", "--json"], None);
+    assert_eq!(rust_dry.code, 0, "{}", rust_dry.stderr);
+    assert_eq!(rust_dry.stdout, node_dry.stdout);
+    assert_eq!(rust_dry.stderr, node_dry.stderr);
+
+    let rust_real = run(&rust_world, &["restore", "--json"], Some(KEY_B64));
+    let node_real = run_node(&node_world, &["restore", "--json"], Some(KEY_B64));
+    assert_eq!(rust_real.code, 1);
+    assert_eq!(node_real.code, 1);
+    assert!(rust_real.stderr.starts_with("REFUSED [json/malformed]"));
+    assert_eq!(tree_bytes(&rust_world.store), before_rust);
+    assert_eq!(tree_bytes(&node_world.store), before_node);
+}
+
+#[test]
+fn restore_missing_manifest_is_typed_and_changes_no_other_store_bytes() {
+    let world = world("missing-manifest");
+    let manifest = env_manifest_path(&world);
+    std::fs::remove_file(&manifest).unwrap();
+    let before = tree_bytes(&world.store);
+    let outcome = run(&world, &["restore", "--json"], Some(KEY_B64));
+    assert_eq!(outcome.code, 1);
+    assert!(outcome.stderr.contains("lane/absent"), "{}", outcome.stderr);
+    assert_eq!(tree_bytes(&world.store), before);
+    assert!(!manifest.exists());
+}

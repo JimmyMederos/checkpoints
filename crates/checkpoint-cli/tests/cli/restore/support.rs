@@ -120,6 +120,32 @@ pub(super) fn head_id(world: &World) -> String {
         .to_string()
 }
 
+pub(super) fn env_manifest_path(world: &World) -> PathBuf {
+    let id = head_id(world);
+    let record_text = std::fs::read_to_string(
+        world
+            .store
+            .join("records")
+            .join(&id[..2])
+            .join(format!("{id}.json")),
+    )
+    .unwrap();
+    let record = checkpoint_format::parse_json(&record_text).unwrap();
+    let hash = record
+        .as_object()
+        .unwrap()
+        .get("lanes")
+        .and_then(JsonValue::as_object)
+        .unwrap()
+        .get("env")
+        .and_then(JsonValue::as_object)
+        .unwrap()
+        .get("manifest_hash")
+        .and_then(JsonValue::as_str)
+        .unwrap();
+    world.store.join("objects").join(&hash[..2]).join(hash)
+}
+
 pub(super) struct Outcome {
     pub(super) code: i32,
     pub(super) stdout: String,
