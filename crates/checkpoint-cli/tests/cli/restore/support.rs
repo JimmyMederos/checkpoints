@@ -1,10 +1,11 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use checkpoint_capture::CaptureRequest;
 use checkpoint_format::JsonValue;
 use checkpoint_integrity::envelope::StaticKeyProvider;
 use checkpoint_store::lane_env::{EnvProviderSpec, RawEnvEntry};
-use checkpoint_store::save::{save_journey, EnvJourneySpec, SaveJourney};
+use checkpoint_store::save::{save_journey, EnvJourneySpec, FilesJourneySpec, SaveJourney};
 use checkpoint_store::{init_store, Publisher};
 
 pub(super) const BIN: &str = env!("CARGO_BIN_EXE_checkpoint-rs");
@@ -43,9 +44,18 @@ pub(super) fn world(tag: &str) -> World {
 }
 
 pub(super) fn world_provider(tag: &str, provider: &str, scope: &str) -> World {
+    world_with_lanes(tag, provider, scope, false)
+}
+
+pub(super) fn world_mixed(tag: &str) -> World {
+    world_with_lanes(tag, "process", "process", true)
+}
+
+fn world_with_lanes(tag: &str, provider: &str, scope: &str, files: bool) -> World {
     let temp = TempDir::new(tag);
     let store = temp.0.join(".checkpoints");
     init_store(&store, "p", "p", || 1_767_225_600_000).unwrap();
+    std::fs::write(temp.0.join("captured.txt"), b"captured\n").unwrap();
     let publisher = Publisher::open(&store).unwrap();
     let key = StaticKeyProvider::new().insert("checkpoint-env", "1", &[7_u8; 32]);
     let clock = || "2026-08-28T12:00:00.000Z".to_string();
@@ -56,7 +66,13 @@ pub(super) fn world_provider(tag: &str, provider: &str, scope: &str) -> World {
         producer_app: "test",
         producer_version: "1",
         now: &clock,
-        files: None,
+        files: files.then(|| FilesJourneySpec {
+            root_path: temp.0.clone(),
+            request: CaptureRequest {
+                store_root: Some(store.clone()),
+                ..CaptureRequest::default()
+            },
+        }),
         env: Some(EnvJourneySpec {
             key_provider: Some(&key),
             key_id: JsonValue::from("checkpoint-env"),

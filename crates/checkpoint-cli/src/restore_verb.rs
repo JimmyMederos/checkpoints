@@ -211,15 +211,17 @@ pub(crate) fn cmd_restore(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
                 .iter()
                 .map(|row| format!("excluded {}: {}", row.lane, row.reason.as_str())),
         );
-        lines.extend(outcome.plan.notices.iter().map(|notice| {
+        lines.extend(outcome.notices.iter().map(|notice| {
             format!(
                 "{} {}",
-                if notice.level.as_str() == "loud" {
+                if field(notice, "level").and_then(JsonValue::as_str) == Some("loud") {
                     "!!"
                 } else {
                     "--"
                 },
-                notice.message
+                field(notice, "message")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
             )
         }));
         emit(parsed, &payload, &lines, stdout)?;
@@ -243,10 +245,10 @@ pub(crate) fn cmd_restore(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
         }
         lines.extend(
             outcome
-                .plan
                 .notices
                 .iter()
-                .map(|notice| notice.message.clone()),
+                .filter_map(notice_message)
+                .map(str::to_string),
         );
         emit(parsed, &payload, &lines, stdout)?;
         return Ok(0);

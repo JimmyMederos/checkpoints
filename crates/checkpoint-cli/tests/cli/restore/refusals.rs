@@ -15,6 +15,18 @@ fn restore_dry_run_ignores_corrupt_manifest_but_real_run_refuses_without_motion(
     assert_eq!(rust_dry.stdout, node_dry.stdout);
     assert_eq!(rust_dry.stderr, node_dry.stderr);
 
+    let rust_dry_text = run(&rust_world, &["restore", "--dry-run"], None);
+    let node_dry_text = run_node(&node_world, &["restore", "--dry-run"], None);
+    assert_eq!(rust_dry_text.code, node_dry_text.code);
+    assert_eq!(rust_dry_text.stdout, node_dry_text.stdout);
+    assert_eq!(rust_dry_text.stderr, node_dry_text.stderr);
+
+    let rust_empty = run(&rust_world, &["restore", "--lanes", "files"], None);
+    let node_empty = run_node(&node_world, &["restore", "--lanes", "files"], None);
+    assert_eq!(rust_empty.code, node_empty.code);
+    assert_eq!(rust_empty.stdout, node_empty.stdout);
+    assert_eq!(rust_empty.stderr, node_empty.stderr);
+
     let rust_real = run(&rust_world, &["restore", "--json"], Some(KEY_B64));
     let node_real = run_node(&node_world, &["restore", "--json"], Some(KEY_B64));
     assert_eq!(rust_real.code, 1);

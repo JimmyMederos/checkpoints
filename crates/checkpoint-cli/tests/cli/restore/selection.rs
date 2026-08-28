@@ -1,4 +1,6 @@
-use super::support::{clone_world, head_id, run, run_node, tree_bytes, world, KEY_B64};
+use super::support::{
+    clone_world, head_id, run, run_node, tree_bytes, world, world_mixed, KEY_B64,
+};
 
 fn assert_twin(args: &[&str], key: Option<&str>, tag: &str) {
     let rust_world = world(&format!("{tag}-rust"));
@@ -83,4 +85,26 @@ fn restore_missing_ref_and_wrong_key_refusals_match_node_and_write_nothing() {
         Some("CAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg="),
         "wrong-key-twin",
     );
+}
+
+#[test]
+fn restore_mixed_and_files_only_selection_defer_files_exactly_like_node() {
+    let rust_world = world_mixed("mixed-rust");
+    let node_world = clone_world(&rust_world, "mixed-node");
+    for args in [
+        vec!["restore", "--dry-run", "--json"],
+        vec!["restore", "--lanes", "files", "--json"],
+        vec!["restore", "--lanes", "files"],
+    ] {
+        let rust = run(&rust_world, &args, None);
+        let node = run_node(&node_world, &args, None);
+        assert_eq!(
+            rust.code, node.code,
+            "Rust={} Node={}",
+            rust.stderr, node.stderr
+        );
+        assert_eq!(rust.stdout, node.stdout);
+        assert_eq!(rust.stderr, node.stderr);
+    }
+    assert_eq!(tree_bytes(&rust_world.store), tree_bytes(&node_world.store));
 }
