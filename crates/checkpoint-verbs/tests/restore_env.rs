@@ -1,6 +1,14 @@
 //! Public boundary and hostile-provider pins for ENV restore.
 
-use checkpoint_format::{CheckpointError, JsonObject};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
+use checkpoint_history::store::StoreReader;
+use checkpoint_integrity::envelope::StaticKeyProvider;
+use checkpoint_store::lane_env::{EnvProviderSpec, RawEnvEntry};
+use checkpoint_store::save::{save_journey, EnvJourneySpec, SaveJourney};
+use checkpoint_store::{init_store, Publisher};
 use checkpoint_verbs::{
     restore_env, EnvApplyOutcome, EnvRestoreOutcome, EnvRestoreProvider, EnvRestoreRequest,
 };
@@ -29,6 +37,110 @@ impl EnvRestoreProvider for Provider {
     }
 }
 
+struct CountingProvider {
+    name: &'static str,
+    scope: &'static str,
+    calls: AtomicUsize,
+}
+
+impl EnvRestoreProvider for CountingProvider {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn scope(&self) -> &str {
+        self.scope
+    }
+    fn can_write(&self) -> bool {
+        true
+    }
+    fn apply(&self, patch: &JsonObject, _scope: &str) -> Result<EnvApplyOutcome, CheckpointError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(EnvApplyOutcome {
+            applied: patch.len() as i64,
+            patch: patch.clone(),
+            note: None,
+        })
+    }
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "checkpoint-restore-env-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn key() -> StaticKeyProvider {
+    StaticKeyProvider::new().insert("checkpoint-env", "1", &[7_u8; 32])
+}
+
+fn env_store(
+    tag: &str,
+    provider_name: &str,
+    scope: &str,
+    entries: Vec<RawEnvEntry>,
+) -> (TempDir, StoreReader, StaticKeyProvider) {
+    let temp = TempDir::new(tag);
+    init_store(&temp.0, "p", "r", || 1_767_225_600_000).unwrap();
+    let publisher = Publisher::open(&temp.0).unwrap();
+    let key = key();
+    let clock = || "2026-08-28T12:00:00.000Z".to_string();
+    let mut journey = SaveJourney {
+        publisher: &publisher,
+        project_id: "p",
+        root_id: "r",
+        producer_app: "test",
+        producer_version: "1",
+        now: &clock,
+        files: None,
+        env: Some(EnvJourneySpec {
+            key_provider: Some(&key),
+            key_id: JsonValue::from("checkpoint-env"),
+            key_version: JsonValue::Int(1),
+            capture_id: "capture-1".to_string(),
+            exclude_names: Vec::new(),
+            exclude_values: Vec::new(),
+            providers: vec![EnvProviderSpec {
+                id: provider_name.to_string(),
+                scope: scope.to_string(),
+                writable: true,
+                available: true,
+                note: None,
+                entries,
+            }],
+        }),
+        state: None,
+        parent: None,
+    };
+    let receipt = save_journey(&mut journey).unwrap();
+    let heads = checkpoint_store::heads::HeadStore::new(&publisher);
+    heads
+        .create(
+            "main",
+            receipt.save.record.id().as_str(),
+            &Default::default(),
+        )
+        .unwrap();
+    heads.set_current("main").unwrap();
+    (temp, StoreReader::new(publisher.paths().root.clone()), key)
+}
+
 #[test]
 fn frozen_restore_env_public_surface_compiles() {
     let provider = Provider;
@@ -45,6 +157,7 @@ fn frozen_restore_env_public_surface_compiles() {
     let _: Option<&[String]> = request.lanes;
     let _: Option<&[String]> = request.scopes;
     let _: &[&dyn EnvRestoreProvider] = request.providers;
+    let _: Option<&dyn checkpoint_integrity::envelope::KeyProvider> = request.key_provider;
     let _: bool = request.dry_run;
     assert_eq!(provider.name(), "process");
     assert_eq!(provider.scope(), "process");
@@ -54,6 +167,20 @@ fn frozen_restore_env_public_surface_compiles() {
         &checkpoint_history::store::StoreReader,
         &EnvRestoreRequest<'_>,
     ) -> Result<EnvRestoreOutcome, CheckpointError> = restore_env;
+
+    fn outcome_fields(outcome: EnvRestoreOutcome) {
+        let _: checkpoint_history::store::Resolution = outcome.from;
+        let _: checkpoint_format::records::CheckpointRecord = outcome.record;
+        let _: JsonValue = outcome.capture;
+        let _: checkpoint_history::lanes::PlanRestore = outcome.plan;
+        let _: Vec<checkpoint_history::lanes::PlanApply> = outcome.would_apply;
+        let _: Vec<JsonValue> = outcome.deferred;
+        let _: Vec<JsonValue> = outcome.applied;
+        let _: Vec<JsonValue> = outcome.reported;
+        let _: Vec<JsonValue> = outcome.skipped;
+        let _: bool = outcome.executed;
+    }
+    let _: fn(EnvRestoreOutcome) = outcome_fields;
 }
 
 #[test]
@@ -66,4 +193,111 @@ fn provider_scope_is_an_independent_authority_fact() {
     assert_eq!(receipt.applied, 0);
     assert!(receipt.patch.is_empty());
     assert_eq!(receipt.note, None);
+}
+
+#[test]
+fn dry_run_never_reads_keys_or_calls_providers_and_real_apply_is_exact() {
+    let (_temp, store, key) = env_store(
+        "dry-real",
+        "process",
+        "process",
+        vec![RawEnvEntry::new("WAVE6_SECRET", "secret-value")],
+    );
+    let provider = CountingProvider {
+        name: "process",
+        scope: "process",
+        calls: AtomicUsize::new(0),
+    };
+    let providers: [&dyn EnvRestoreProvider; 1] = [&provider];
+    let dry = restore_env(
+        &store,
+        &EnvRestoreRequest {
+            reference: None,
+            lanes: None,
+            scopes: None,
+            providers: &providers,
+            key_provider: None,
+            dry_run: true,
+        },
+    )
+    .unwrap();
+    assert!(!dry.executed);
+    assert_eq!(dry.would_apply.len(), 1);
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+
+    let real = restore_env(
+        &store,
+        &EnvRestoreRequest {
+            reference: None,
+            lanes: None,
+            scopes: None,
+            providers: &providers,
+            key_provider: Some(&key),
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert!(real.executed);
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+    let applied = real.applied[0].as_object().unwrap();
+    assert_eq!(applied.get("applied"), Some(&JsonValue::Int(1)));
+    assert_eq!(
+        applied
+            .get("patch")
+            .and_then(JsonValue::as_object)
+            .unwrap()
+            .get("WAVE6_SECRET"),
+        Some(&JsonValue::from("secret-value"))
+    );
+}
+
+#[test]
+fn report_only_empty_target_needs_no_key_and_scope_mismatch_refuses_before_apply() {
+    let (_temp, store, _key) = env_store("report", "machine", "machine", Vec::new());
+    let providers: [&dyn EnvRestoreProvider; 0] = [];
+    let outcome = restore_env(
+        &store,
+        &EnvRestoreRequest {
+            reference: None,
+            lanes: None,
+            scopes: None,
+            providers: &providers,
+            key_provider: None,
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert!(outcome.executed);
+    assert_eq!(outcome.reported.len(), 1);
+
+    let (_temp2, mismatch, _key2) = env_store("mismatch", "process", "shell", Vec::new());
+    let provider = CountingProvider {
+        name: "process",
+        scope: "process",
+        calls: AtomicUsize::new(0),
+    };
+    let providers: [&dyn EnvRestoreProvider; 1] = [&provider];
+    let error = restore_env(
+        &mismatch,
+        &EnvRestoreRequest {
+            reference: None,
+            lanes: None,
+            scopes: None,
+            providers: &providers,
+            key_provider: None,
+            dry_run: false,
+        },
+    )
+    .err()
+    .expect("scope mismatch");
+    assert_eq!(error.code, "env/provider-scope-mismatch");
+    assert_eq!(
+        error.message,
+        "provider process is registered for process, not captured scope shell"
+    );
+    assert_eq!(
+        error.detail.get("captured_scope"),
+        Some(&JsonValue::from("shell"))
+    );
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
 }

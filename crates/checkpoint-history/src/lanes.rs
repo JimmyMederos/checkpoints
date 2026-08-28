@@ -258,9 +258,6 @@ fn decode_env_payload(payload: Option<JsonValue>) -> Result<JsonValue, Error> {
             JsonObject::from([("payload", JsonValue::Null)]),
         ));
     };
-    let capture_ok = js_field(payload_value, "capture_id")
-        .and_then(JsonValue::as_str)
-        .is_some_and(|value| !value.is_empty());
     let Some(providers) = js_field(payload_value, "providers").and_then(JsonValue::as_array) else {
         return Err(refusal(
             "env/bad-manifest",
@@ -268,13 +265,6 @@ fn decode_env_payload(payload: Option<JsonValue>) -> Result<JsonValue, Error> {
             JsonObject::from([("payload", payload_value.clone())]),
         ));
     };
-    if !capture_ok {
-        return Err(refusal(
-            "env/bad-manifest",
-            "env lane manifest needs a non-empty capture_id",
-            JsonObject::from([("payload", payload_value.clone())]),
-        ));
-    }
     const SCOPES: &[&str] = &["process", "shell", "user", "machine", "toolchain"];
     for row in providers {
         let provider = js_field(row, "provider").and_then(JsonValue::as_str);

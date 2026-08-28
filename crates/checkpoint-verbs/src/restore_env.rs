@@ -52,15 +52,25 @@ pub struct EnvRestoreRequest<'a> {
 
 /// Typed ENV restore outcome used by both machine and human presentation.
 pub struct EnvRestoreOutcome {
+    /// The single head-first resolution used by planning and application.
     pub from: Resolution,
+    /// Verified immutable checkpoint record selected by `from`.
     pub record: checkpoint_format::records::CheckpointRecord,
+    /// History-owned ENV capture provenance or null.
     pub capture: JsonValue,
+    /// Full lane plan, including excluded lanes and notices.
     pub plan: PlanRestore,
+    /// ENV rows this command would apply.
     pub would_apply: Vec<PlanApply>,
+    /// Other restorable rows deferred to their owning verbs.
     pub deferred: Vec<JsonValue>,
+    /// Provider application receipts; patches remain secret until CLI redaction.
     pub applied: Vec<JsonValue>,
+    /// Selected rows whose scope/provider is report-only.
     pub reported: Vec<JsonValue>,
+    /// Unselected or unavailable provider rows.
     pub skipped: Vec<JsonValue>,
+    /// True only when the real apply branch ran.
     pub executed: bool,
 }
 
@@ -271,14 +281,18 @@ pub fn restore_env(
             })
         })
         .collect();
-    let key = request.key_provider.ok_or_else(|| {
-        checkpoint_format::error::key_error(
-            "env/no-key-provider",
-            "opening a sealed value needs a key provider",
-            JsonObject::new(),
-        )
-    })?;
-    let opened = open_all(key, &sealed, capture_id)?;
+    let opened = if sealed.is_empty() {
+        Vec::new()
+    } else {
+        let key = request.key_provider.ok_or_else(|| {
+            checkpoint_format::error::key_error(
+                "env/no-key-provider",
+                "opening a sealed value needs a key provider",
+                JsonObject::new(),
+            )
+        })?;
+        open_all(key, &sealed, capture_id)?
+    };
     let mut values = opened.into_iter();
 
     // Revalidate the exact source head after every read and before the first
