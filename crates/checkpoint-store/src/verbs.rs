@@ -5,8 +5,8 @@
 //! Ported law (`packages/checkpoint-engine/src/store.mjs`):
 //!
 //! - **fork** (:250–308): a new NAMED head at a chosen checkpoint; zero bytes
-//!   copied, nothing moved. Gate-3 pin rules this slice CEREMONY-FREE (the
-//!   JS ceremony + provenance capture are reported divergences below).
+//!   copied, nothing moved, with the frozen heavy-verb ceremony and
+//!   provenance notices.
 //!   Refuses `head/bad-name`, `head/exists`, and the `record/missing`
 //!   family for an unknown at-record.
 //! - **deleteHead** (:317–346): guards IN ORDER `head/delete-current`,
@@ -23,19 +23,13 @@
 //! null}, current}`) so undo/redo apply STATE, never hand-written ops
 //! (store.mjs:826–849).
 //!
-//! # Divergences from the frozen JS (classified, reported to conductor)
+//! # Compatibility spellings
 //!
-//! - **record-only targets**: JS `resolve()` prefers a HEAD named like the
-//!   reference before falling back to records. The Gate-3 pins scope these
-//!   verbs to at-RECORD resolution (`RecordStoreReader::resolve`); the
-//!   composite resolver is a later-lane surface.
-//! - **ceremony/provenance**: fork's `#ceremony` and both heavy verbs'
-//!   `captureProvenance` notices are not in the Gate-3 slice (provenance is
-//!   unwired); the overwrite ceremony ITSELF is wired exactly.
+//! Composite head-first resolution and heavy-verb provenance are wired in
+//! the transaction owner. Historical `at_record`/`target_record` argument
+//! and `at_id`/`from_id` receipt spellings remain compatibility projections.
 //! - **fork `loadAfter`**: spelled `set_current` here; only that flag's
 //!   window (`fork:head-created-current-unmoved`) exists, per the pin.
-//! - **delete receipt**: JS carries `freed_bytes_after_retention` from the
-//!   reachability walk (`headStorage`) — GC-lane scope; carried as `null`.
 //!
 //! # Crash seams fired here
 //!

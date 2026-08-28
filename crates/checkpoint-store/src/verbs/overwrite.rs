@@ -1,5 +1,7 @@
 use checkpoint_format::error::refusal;
-use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
+use checkpoint_format::{CheckpointError, JsonObject, JsonValue, RecordId};
+use checkpoint_history::records::EntryState;
+use checkpoint_history::{capture_provenance, Resolution, StoreReader};
 
 use crate::heads::{CreateOptions, MoveOptions};
 use crate::lock::with_lock;
@@ -31,11 +33,12 @@ impl<'a> OverwriteArgs<'a> {
     }
 }
 
-/// What [`overwrite_head`] hands back (JS :595 shape, `from` collapsed to
-/// the resolved id — divergence note, module doc).
+/// What [`overwrite_head`] hands back.
 #[derive(Debug, Clone)]
 pub struct OverwriteReceipt {
     pub head: JsonObject,
+    pub from: Resolution,
+    /// Compatibility projection of `from.id`.
     pub from_id: String,
     pub previous_checkpoint_id: String,
     pub rescue_head: JsonObject,
@@ -58,9 +61,8 @@ pub fn overwrite_head<F: VerbClock>(
         let heads_r = heads_reader(publisher);
         let records = records_reader(publisher);
 
-        let from_id = records.resolve(args.target_record).map_err(flatten)?;
-        let incoming = records.read(&from_id).map_err(flatten)?;
-        let incoming_serial = incoming.short_serial().unwrap_or_default();
+        let reader = StoreReader::new(&root);
+        let from = reader.resolve(Some(args.target_record)).map_err(flatten)?;
 
         // head/missing propagates before anything else about the move.
         let before_value = heads_r.read(args.name).map_err(flatten)?;
@@ -80,10 +82,55 @@ pub fn overwrite_head<F: VerbClock>(
         let losing = records
             .traverse(&losing_tip, Some(REWIND_CONFIRM_LIMIT))
             .map_err(flatten)?;
-        // Record-only targets: basis falls to the overwritten head's own
-        // name (`from.head ?? name`, :552).
-        let rescue = rescue_head_name(&heads, args.name, now.clone())?;
+        let rescue = rescue_head_name(
+            &heads,
+            from.head.as_deref().unwrap_or(args.name),
+            now.clone(),
+        )?;
         let preserved = losing.entries.len();
+        let incoming_id = RecordId::new(from.id.clone())?;
+        let incoming = records.read(&incoming_id).map_err(flatten)?;
+        let incoming_serial = incoming.short_serial().unwrap_or_default();
+        let capture = capture_provenance(&reader, &incoming).map_err(flatten)?;
+        let capture_notices = capture
+            .as_object()
+            .and_then(|value| value.get("notices"))
+            .and_then(JsonValue::as_array)
+            .map(<[JsonValue]>::to_vec)
+            .unwrap_or_default();
+        let losing_id = RecordId::new(losing_tip.clone())?;
+        let losing_record = records.read_if_present(&losing_id).map_err(flatten)?;
+        let rescue_capture = match losing_record.state {
+            EntryState::Present => capture_provenance(
+                &reader,
+                losing_record.record.as_ref().expect("present record"),
+            )
+            .map_err(flatten)?,
+            EntryState::Pruned => JsonValue::Null,
+        };
+        let rescue_notices = rescue_capture
+            .as_object()
+            .and_then(|value| value.get("notices"))
+            .and_then(JsonValue::as_array)
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(JsonValue::as_object)
+            .map(|notice| {
+                let mut row = notice.clone();
+                let message = notice
+                    .get("message")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("");
+                row.set("head", JsonValue::from(rescue.as_str()));
+                row.set(
+                    "message",
+                    JsonValue::from(format!(
+                        "the rescue fork \"{rescue}\" preserves a line whose ENV lane is itself flagged: {message}"
+                    )),
+                );
+                row
+            })
+            .collect::<Vec<_>>();
 
         // §1a ceremony (store.mjs:122–131, 566–578): the SENTENCE is
         // machine-stable prose, word-for-word from the JS.
@@ -96,6 +143,7 @@ pub fn overwrite_head<F: VerbClock>(
         if !args.confirm {
             let mut consequence = JsonObject::new();
             consequence.set("verb", JsonValue::from("overwrite"));
+            consequence.set("capture_notices", JsonValue::Array(capture_notices.clone()));
             consequence.set("sentence", JsonValue::from(sentence.as_str()));
             consequence.set("head", JsonValue::from(args.name));
             consequence.set("losing_tip", JsonValue::from(losing_tip.as_str()));
@@ -105,6 +153,10 @@ pub fn overwrite_head<F: VerbClock>(
             let mut detail = JsonObject::new();
             detail.set("verb", JsonValue::from("overwrite"));
             detail.set("consequence", JsonValue::Object(consequence));
+            detail.set(
+                "confirm_with",
+                JsonValue::from("confirm: true (CLI: --yes)"),
+            );
             return Err(refusal("ceremony/confirmation-required", sentence, detail));
         }
 
@@ -123,7 +175,7 @@ pub fn overwrite_head<F: VerbClock>(
 
         let head = heads.move_head(
             args.name,
-            from_id.as_str(),
+            from.id.as_str(),
             &MoveOptions {
                 reason: args.reason,
             },
@@ -139,12 +191,20 @@ pub fn overwrite_head<F: VerbClock>(
             head_state(&heads_r, &[args.name, &rescue])?,
         )?;
 
+        let mut notices = lock_notice_rows(lock);
+        notices.extend(
+            capture_notices
+                .into_iter()
+                .filter_map(|value| value.as_object().cloned()),
+        );
+        notices.extend(rescue_notices);
         Ok(OverwriteReceipt {
             head,
-            from_id: from_id.as_str().to_string(),
+            from_id: from.id.clone(),
+            from,
             previous_checkpoint_id: losing_tip,
             rescue_head,
-            notices: lock_notice_rows(lock),
+            notices,
         })
     })
 }

@@ -659,6 +659,9 @@ fn overwrite_ceremony_refuses_unconfirmed_then_confirmed_flow_rescues_and_moves(
     .unwrap();
     assert_eq!(receipt.previous_checkpoint_id, b);
     assert_eq!(receipt.from_id, a);
+    assert_eq!(receipt.from.kind.as_str(), "checkpoint");
+    assert_eq!(receipt.from.head, None);
+    assert_eq!(receipt.from.id, a);
     assert_eq!(
         receipt.rescue_head.get("checkpoint_id"),
         Some(&JsonValue::from(b.as_str()))

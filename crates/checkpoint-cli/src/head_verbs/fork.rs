@@ -6,10 +6,10 @@ use checkpoint_store::{fork, ForkArgs, Publisher};
 use crate::args::ParsedArgs;
 use crate::emit::emit;
 use crate::mutations::now_epoch_ms;
-use crate::store::{resolve_store, CliError};
+use crate::store::CliError;
 
 pub(crate) fn cmd_fork(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
-    let opened = resolve_store(parsed)?;
+    let (opened, _) = crate::open(parsed)?;
     let publisher = Publisher::open(&opened.root)?;
     let target = parsed.positional.first().map(String::as_str);
     let new_name = parsed.positional.get(1).map(String::as_str);

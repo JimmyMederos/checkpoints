@@ -83,6 +83,7 @@ const USAGE: &str =
   checkpoint-rs save          [--store <dir>] --files --root <dir>
   checkpoint-rs fork          [<checkpoint-or-head>] [<new-head>] [--load] --yes
   checkpoint-rs delete        <head> [--force]
+  checkpoint-rs overwrite     <head> <checkpoint-or-head> --yes
   checkpoint-rs restore-files [<ref>] --root <dir> --dry-run   # ALWAYS FIRST
   then, once you have READ the plan:  ... --yes [--confirm-unusual]
 
@@ -137,7 +138,7 @@ fn parse_limit(flags: &ParsedArgs) -> Result<Option<i64>, CliError> {
 /// The shared open: resolve the store (never minting) and load the key
 /// provider — every verb does both, exactly as the JS `resolveStore` loads
 /// the key for every command.
-fn open(
+pub(crate) fn open(
     flags: &ParsedArgs,
 ) -> Result<
     (
@@ -168,6 +169,7 @@ fn dispatch(
         "save" => mutations::cmd_save(&parsed, stdout),
         "fork" => head_verbs::cmd_fork(&parsed, stdout),
         "delete" => head_verbs::cmd_delete(&parsed, stdout),
+        "overwrite" => head_verbs::cmd_overwrite(&parsed, stdout),
         "restore-files" => mutations::cmd_restore_files(&parsed, stdout),
         "heads" => {
             let (opened, _) = open(&parsed)?;

@@ -58,8 +58,6 @@ fn plan_restore_json(plan: &PlanRestore) -> JsonValue {
     ]))
 }
 
-/// `store.mjs:captureProvenance`, ported verbatim over the read-side
-
 /// `store.mjs:show`: resolve + record + `planRestore` + `captureProvenance`.
 pub fn show_answer(store: &StoreReader, reference: Option<&str>) -> Result<JsonValue, Error> {
     let from = store.resolve(reference)?;
