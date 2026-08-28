@@ -320,10 +320,9 @@ pub(crate) fn diff_tree_with_budget(
 
     // HUNKS: blob content via the CAS reader, tree content via rooted
     // streaming reads — the SAME pipeline and states as the checkpoint form.
-    let rooted = PlatformRootedDir::open(&root_path)?;
     if options.detail == Detail::Hunks {
         for row in &mut rows {
-            fill_tree_row_hunks(store, &rooted, &view, row, options)?;
+            fill_tree_row_hunks(store, &view.rooted, &view, row, options)?;
         }
     } else {
         for row in &mut rows {
@@ -400,6 +399,9 @@ pub(crate) fn diff_tree_with_budget(
 
 /// The observed live tree plus the per-path facts the walk could not hash.
 struct TreeView {
+    /// The single rooted authority used for both observation and later hunk
+    /// reads. Retaining it prevents a pathname swap from redirecting content.
+    rooted: PlatformRootedDir,
     dest: TreeObservation,
     /// rel path → errno spelling where CONTENT could not be read for hashing
     /// (metadata still succeeded, so the entry exists and is classified).
@@ -481,6 +483,7 @@ fn observe_tree(store: &StoreReader, record_id: &str, root_path: &Path) -> Resul
         });
     }
     Ok(TreeView {
+        rooted,
         dest,
         unreadable,
         floor_paths,
