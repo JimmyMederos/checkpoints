@@ -96,6 +96,7 @@ fn history_protocol_code_vocabulary_is_exact() {
         "cas/missing-object",
         "cas/object-unreadable",
         "env/bad-manifest",
+        "env/bad-scope",
         "env/capture-reused",
         "env/capture-shared-ambiguous-order",
         "env/capture-unreadable",
