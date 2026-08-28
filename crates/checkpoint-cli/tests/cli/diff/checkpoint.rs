@@ -1,6 +1,6 @@
-use super::support::{
-    node, node_from_deleted_cwd, rust, rust_from_deleted_cwd, tree_bytes, World, C1, C2,
-};
+use super::support::{node, rust, tree_bytes, World, C1, C2};
+#[cfg(unix)]
+use super::support::{node_from_deleted_cwd, rust_from_deleted_cwd};
 
 #[test]
 fn checkpoint_json_and_text_are_byte_exact_node_twins_and_zero_write() {
@@ -88,6 +88,62 @@ fn selectors_separator_unmatched_notice_and_extra_positionals_match() {
 }
 
 #[test]
+fn selector_dedupe_subtree_and_case_sensitive_miss_match_node() {
+    let world = World::new("selector-shapes");
+    let args = [
+        "diff",
+        C1,
+        C2,
+        "--json",
+        "--",
+        "change.txt",
+        "change.txt/",
+        "CHANGE.TXT",
+    ];
+    let mine = rust(&world, &args);
+    let frozen = node(&world, &args);
+    assert_eq!(
+        (mine.code, &mine.stdout, &mine.stderr),
+        (frozen.code, &frozen.stdout, &frozen.stderr)
+    );
+    assert_eq!(mine.stdout.matches("\"change.txt\"").count(), 2);
+}
+
+#[test]
+fn absent_current_default_and_malformed_record_are_zero_write_refusals() {
+    for tag in ["missing-current", "bad-record"] {
+        let world = World::new(tag);
+        let args = if tag == "missing-current" {
+            std::fs::remove_file(world.store.join("current-head.json")).unwrap();
+            vec!["diff", "--json"]
+        } else {
+            std::fs::write(
+                world.store.join(format!("records/0a/{C1}.json")),
+                b"{broken\n",
+            )
+            .unwrap();
+            vec!["diff", C1, C2, "--json"]
+        };
+        let before = tree_bytes(&world.root);
+        let mine = rust(&world, &args);
+        let frozen = node(&world, &args);
+        if tag == "missing-current" {
+            assert_eq!(
+                (mine.code, &mine.stdout, &mine.stderr),
+                (frozen.code, &frozen.stdout, &frozen.stderr)
+            );
+            assert_eq!(mine.code, 0);
+        } else {
+            assert_eq!(mine.code, 1);
+            assert_eq!(frozen.code, 1);
+            assert!(mine.stdout.is_empty());
+            assert!(frozen.stdout.is_empty());
+        }
+        assert_eq!(tree_bytes(&world.root), before);
+    }
+}
+
+#[test]
 fn missing_value_and_missing_ref_are_exact_refusals() {
     let world = World::new("refusals");
     for args in [
@@ -104,6 +160,7 @@ fn missing_value_and_missing_ref_are_exact_refusals() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn deleted_cwd_root_resolution_precedes_bad_detail_in_both_binaries() {
     let rust_world = World::new("deleted-cwd-rust");

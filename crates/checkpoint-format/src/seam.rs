@@ -116,6 +116,10 @@ pub const PAUSE_POINTS: &[&str] = &[
     // root or move the source head and prove the ensuing revalidation refuses.
     "load:planned-before-confirm",
     "take:planned-before-confirm",
+    // Wave 5 diff: the rooted live tree has been observed, but comparison and
+    // content expansion have not begun. The compiled CLI harness swaps the
+    // pathname here and proves the held authority remains the source of truth.
+    "diff:tree-observed-before-compare",
     // Gate-4 conductor mandate (Finding 3): THE MATERIALIZER'S OWN
     // observation-to-effect windows, inside the SHARED effect engine
     // (checkpoint-reconcile::engine) so BOTH consumers — prove's scratch
@@ -146,6 +150,9 @@ pub const LOAD_PAUSE_POINTS: &[&str] = &["load:planned-before-confirm"];
 
 /// Take's plan-to-confirm race seam, proven through the compiled CLI.
 pub const TAKE_PAUSE_POINTS: &[&str] = &["take:planned-before-confirm"];
+
+/// Diff's post-observation read-only authority seam, proven through the CLI.
+pub const DIFF_PAUSE_POINTS: &[&str] = &["diff:tree-observed-before-compare"];
 
 /// Wait at point `name`, if this process is armed here, until the release
 /// file appears. Unknown names are a HARD ERROR even when unarmed — a

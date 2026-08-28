@@ -1,6 +1,6 @@
 use std::fs;
 
-use super::support::{node, rust, tree_bytes, World, C1};
+use super::support::{node, rust, tree_bytes, World, BIN, C1};
 
 fn live_tree(world: &World) {
     fs::create_dir(world.root.join("src")).unwrap();
@@ -106,4 +106,60 @@ fn mode_only_and_special_file_tree_facts_match_frozen_node() {
         .stdout
         .contains("named-pipe: a special file this checkpoint cannot claim (fifo) sits here"));
     assert!(!frozen.stdout.contains("named-pipe"));
+}
+
+#[test]
+fn rooted_authority_survives_a_live_root_path_swap_without_writing() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let world = World::new("root-swap");
+    let live = world.root.join("live");
+    fs::create_dir(&live).unwrap();
+    fs::write(live.join("old.txt"), b"observed before swap\n").unwrap();
+    let signal = world.root.join("pause.signal");
+    let release = world.root.join("pause.release");
+    let child = Command::new(BIN)
+        .args([
+            "--store",
+            world.store.to_str().unwrap(),
+            "diff",
+            C1,
+            "--root",
+            live.to_str().unwrap(),
+            "--json",
+        ])
+        .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
+        .env("CHECKPOINT_PAUSE_AT", "diff:tree-observed-before-compare")
+        .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
+        .env("CHECKPOINT_PAUSE_RELEASE", &release)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !signal.exists() {
+        assert!(Instant::now() < deadline, "diff pause seam did not engage");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let observed = world.root.join("observed-root");
+    fs::rename(&live, &observed).unwrap();
+    fs::create_dir(&live).unwrap();
+    fs::write(live.join("attacker.txt"), b"arrived after observation\n").unwrap();
+    let before_release = tree_bytes(&world.root);
+    fs::write(&release, b"release\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("old.txt"));
+    assert!(!stdout.contains("attacker.txt"));
+    let mut after = tree_bytes(&world.root);
+    after.retain(|(path, _)| !path.ends_with("pause.release"));
+    let mut before = before_release;
+    before.retain(|(path, _)| !path.ends_with("pause.release"));
+    assert_eq!(after, before);
 }

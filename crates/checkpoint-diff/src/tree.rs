@@ -111,6 +111,7 @@ pub(crate) fn diff_tree_with_budget(
 
     // ---- THE LIVE TREE, OBSERVED (never written) --------------------------
     let view = observe_tree(store, &from_ref.id, &root_path)?;
+    checkpoint_format::seam::pause_point("diff:tree-observed-before-compare");
 
     // ---- PLANNER INVERSION -------------------------------------------------
     let source_manifest = TreeManifest::from_payload(&from_payload)?;

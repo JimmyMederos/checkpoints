@@ -3,7 +3,7 @@ use std::process::Command;
 
 pub(super) const C1: &str = "0a382d8865b69b2e4b7f6d01e73b2e163f9fdf6f818b794f9882214b472859e3";
 pub(super) const C2: &str = "b5ba9a31df802e9de1c85fcb614db9dffd33e719e19e3a07b7679eec68a3f6bf";
-const BIN: &str = env!("CARGO_BIN_EXE_checkpoint-rs");
+pub(super) const BIN: &str = env!("CARGO_BIN_EXE_checkpoint-rs");
 
 pub(super) struct World {
     pub(super) root: PathBuf,
@@ -85,12 +85,14 @@ pub(super) fn node(world: &World, args: &[&str]) -> Outcome {
     outcome(output)
 }
 
+#[cfg(unix)]
 pub(super) fn rust_from_deleted_cwd(world: &World, args: &[&str]) -> Outcome {
     let mut command_args = vec!["--store", world.store.to_str().unwrap()];
     command_args.extend_from_slice(args);
     run_from_deleted_cwd(Path::new(BIN), &[], world, &command_args)
 }
 
+#[cfg(unix)]
 pub(super) fn node_from_deleted_cwd(world: &World, args: &[&str]) -> Outcome {
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -101,6 +103,7 @@ pub(super) fn node_from_deleted_cwd(world: &World, args: &[&str]) -> Outcome {
     run_from_deleted_cwd(Path::new("node"), &prefix, world, &command_args)
 }
 
+#[cfg(unix)]
 fn run_from_deleted_cwd(program: &Path, prefix: &[&str], world: &World, args: &[&str]) -> Outcome {
     let cwd = world.root.join("vanishing-cwd");
     std::fs::create_dir(&cwd).unwrap();
