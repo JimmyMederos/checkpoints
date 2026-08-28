@@ -9,9 +9,9 @@
 //! restore ceremony plus the certified head/travel parity slices (`init`,
 //! `save --files`, `restore-files`, `fork`, `delete`, `overwrite`, `undo`,
 //! `redo`, `load`, `take`) run through the real store, capture, and materializer
-//! lanes. The read-only `size-report` uses capture's live-tree accounting;
-//! later verbs (`diff`, `restore`, `gc`)
-//! remain absent. `prove` writes only the scratch directory it rehearses
+//! lanes. The read-only `size-report` uses capture's live-tree accounting and
+//! `diff` uses checkpoint-diff's bounded comparison engine; later verbs
+//! (`restore`, `gc`) remain absent. `prove` writes only the scratch directory it rehearses
 //! into (operator-named via `--into`, or a temporary one it removes).
 //!
 //! Ported from `packages/checkpoint-engine/bin/checkpoint.mjs` (frozen
@@ -37,6 +37,7 @@
 
 pub mod answers;
 pub mod args;
+mod diff_verb;
 pub mod emit;
 mod file_verbs;
 mod head_verbs;
@@ -95,6 +96,9 @@ const USAGE: &str =
   checkpoint-rs load          <head> [--at <serial>] [--root <dir>] [--dry-run] --yes
   checkpoint-rs take          <ref> [--root <dir>] [--dry-run|--yes] -- <paths>...
   checkpoint-rs size-report   [--root <dir>] [--store <dir>] [--limit <number>]
+  checkpoint-rs diff          [<from>] [<to>] [--since-fork] [--detail files|hunks]
+                              [--budget <bytes>] [--context <lines>] [--root <dir>]
+                              [--] <paths>...
   checkpoint-rs restore-files [<ref>] --root <dir> --dry-run   # ALWAYS FIRST
   then, once you have READ the plan:  ... --yes [--confirm-unusual]
 
@@ -187,6 +191,7 @@ fn dispatch(
         "load" => file_verbs::cmd_load(&parsed, stdout),
         "take" => file_verbs::cmd_take(&parsed, stdout),
         "size-report" => report_verbs::cmd_size_report(&parsed, stdout),
+        "diff" => diff_verb::cmd_diff(&parsed, stdout),
         "restore-files" => mutations::cmd_restore_files(&parsed, stdout),
         "heads" => {
             let (opened, _) = open(&parsed)?;

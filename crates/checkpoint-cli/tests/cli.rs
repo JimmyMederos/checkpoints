@@ -1,5 +1,7 @@
 //! End-to-end tests for the checkpoint-rs binary against the frozen corpus.
 
+#[path = "cli/diff.rs"]
+mod diff;
 #[path = "cli/file_verbs.rs"]
 mod file_verbs;
 #[path = "cli/general.rs"]

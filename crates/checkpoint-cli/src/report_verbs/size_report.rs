@@ -5,7 +5,7 @@ use checkpoint_capture::{size_report, SizeReport, SizeReportRequest};
 use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_fs::{lexical_resolve, PlatformRootedDir};
 
-use crate::args::ParsedArgs;
+use crate::args::{js_number, ParsedArgs};
 use crate::emit::{bytes, emit};
 use crate::store::{resolve_store_root, CliError};
 
@@ -41,100 +41,6 @@ fn resolve_path(raw: Option<&str>) -> std::io::Result<PathBuf> {
         std::env::current_dir()?.join(path)
     };
     Ok(lexical_resolve(&joined))
-}
-
-fn js_number(raw: &str) -> f64 {
-    let value = raw.trim_matches(ecmascript_whitespace);
-    if value.is_empty() {
-        return 0.0;
-    }
-    match value {
-        "Infinity" | "+Infinity" => return f64::INFINITY,
-        "-Infinity" => return f64::NEG_INFINITY,
-        _ => {}
-    }
-    let radix = [
-        ("0x", 16),
-        ("0X", 16),
-        ("0b", 2),
-        ("0B", 2),
-        ("0o", 8),
-        ("0O", 8),
-    ];
-    for (prefix, base) in radix {
-        if let Some(digits) = value.strip_prefix(prefix) {
-            return radix_number(digits, base);
-        }
-    }
-    match value.parse::<f64>() {
-        Ok(number) if number.is_finite() || number.is_nan() => number,
-        Ok(number) if value.bytes().any(|byte| byte.is_ascii_digit()) => number,
-        _ => f64::NAN,
-    }
-}
-
-fn ecmascript_whitespace(character: char) -> bool {
-    matches!(
-        character,
-        '\u{0009}' | '\u{000b}' | '\u{000c}' | '\u{0020}' | '\u{00a0}' | '\u{1680}' | '\u{2000}'
-            ..='\u{200a}'
-                | '\u{202f}'
-                | '\u{205f}'
-                | '\u{3000}'
-                | '\u{feff}'
-                | '\u{000a}'
-                | '\u{000d}'
-                | '\u{2028}'
-                | '\u{2029}'
-    )
-}
-
-fn radix_number(digits: &str, base: u32) -> f64 {
-    if digits.is_empty() {
-        return f64::NAN;
-    }
-    let bits_per_digit = match base {
-        2 => 1,
-        8 => 3,
-        16 => 4,
-        _ => return f64::NAN,
-    };
-    let mut bits = Vec::with_capacity(digits.len().saturating_mul(bits_per_digit));
-    for character in digits.chars() {
-        let Some(value) = character.to_digit(base) else {
-            return f64::NAN;
-        };
-        for shift in (0..bits_per_digit).rev() {
-            bits.push(((value >> shift) & 1) != 0);
-        }
-    }
-    let first = bits.iter().position(|bit| *bit).unwrap_or(bits.len());
-    let bits = &bits[first..];
-    if bits.is_empty() {
-        return 0.0;
-    }
-    let mut exponent = bits.len() - 1;
-    let kept = bits.len().min(53);
-    let mut mantissa = bits[..kept]
-        .iter()
-        .fold(0_u64, |value, bit| (value << 1) | u64::from(*bit));
-    mantissa <<= 53 - kept;
-    if bits.len() > 53 {
-        let halfway = bits[53];
-        let sticky = bits[54..].iter().any(|bit| *bit);
-        if halfway && (sticky || mantissa & 1 == 1) {
-            mantissa += 1;
-            if mantissa == (1_u64 << 53) {
-                mantissa >>= 1;
-                exponent += 1;
-            }
-        }
-    }
-    if exponent > 1023 {
-        return f64::INFINITY;
-    }
-    let fraction = mantissa - (1_u64 << 52);
-    f64::from_bits(((exponent as u64 + 1023) << 52) | fraction)
 }
 
 fn report_json(report: &SizeReport) -> JsonValue {
@@ -211,7 +117,7 @@ fn report_lines(report: &SizeReport, root: &std::path::Path) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::js_number;
+    use crate::args::js_number;
 
     #[test]
     fn limit_number_coercion_matches_javascript_inputs() {

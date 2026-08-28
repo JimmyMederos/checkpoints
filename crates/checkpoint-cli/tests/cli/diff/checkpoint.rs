@@ -1,0 +1,103 @@
+use super::support::{node, rust, tree_bytes, World, C1, C2};
+
+#[test]
+fn checkpoint_json_and_text_are_byte_exact_node_twins_and_zero_write() {
+    let world = World::new("checkpoint-twin");
+    let before = tree_bytes(&world.root);
+    for extra in [["--json"].as_slice(), [].as_slice()] {
+        let mut args = vec!["diff", C1, C2, "--detail", "hunks"];
+        args.extend_from_slice(extra);
+        let mine = rust(&world, &args);
+        let frozen = node(&world, &args);
+        assert_eq!(
+            (mine.code, &mine.stdout, &mine.stderr),
+            (frozen.code, &frozen.stdout, &frozen.stderr)
+        );
+        assert_eq!(mine.code, 0);
+    }
+    assert_eq!(tree_bytes(&world.root), before);
+}
+
+#[test]
+fn equal_checkpoint_inputs_are_an_exact_empty_node_twin() {
+    let world = World::new("checkpoint-equal");
+    for json in [false, true] {
+        let mut args = vec!["diff", C1, C1];
+        if json {
+            args.push("--json");
+        }
+        let mine = rust(&world, &args);
+        let frozen = node(&world, &args);
+        assert_eq!(
+            (mine.code, &mine.stdout, &mine.stderr),
+            (frozen.code, &frozen.stdout, &frozen.stderr)
+        );
+    }
+}
+
+#[test]
+fn missing_manifest_blob_is_typed_and_changes_no_durable_bytes() {
+    let world = World::new("missing-manifest");
+    let manifest = world
+        .store
+        .join("objects/a9/a9c7e98ac1fe1676c0e4c32dad97cf71f551b32695758f9682d408060b95ae2b");
+    std::fs::remove_file(manifest).unwrap();
+    let before = tree_bytes(&world.root);
+    let out = rust(&world, &["diff", C1, C2, "--json"]);
+    assert_eq!(out.code, 1);
+    assert!(out.stdout.is_empty());
+    assert!(
+        out.stderr.starts_with("REFUSED [cas/missing-object]"),
+        "{}",
+        out.stderr
+    );
+    assert_eq!(tree_bytes(&world.root), before);
+}
+
+#[test]
+fn since_fork_json_and_human_are_exact_node_twins() {
+    let world = World::new("fork-twin");
+    for json in [false, true] {
+        let mut args = vec!["diff", "side", "main", "--since-fork"];
+        if json {
+            args.push("--json");
+        }
+        let mine = rust(&world, &args);
+        let frozen = node(&world, &args);
+        assert_eq!(
+            (mine.code, &mine.stdout, &mine.stderr),
+            (frozen.code, &frozen.stdout, &frozen.stderr)
+        );
+    }
+}
+
+#[test]
+fn selectors_separator_unmatched_notice_and_extra_positionals_match() {
+    let world = World::new("selectors");
+    let args = [
+        "diff", C1, C2, "ignored", "--json", "--", "src\\", "missing", "--detail",
+    ];
+    let mine = rust(&world, &args);
+    let frozen = node(&world, &args);
+    assert_eq!(
+        (mine.code, &mine.stdout, &mine.stderr),
+        (frozen.code, &frozen.stdout, &frozen.stderr)
+    );
+}
+
+#[test]
+fn missing_value_and_missing_ref_are_exact_refusals() {
+    let world = World::new("refusals");
+    for args in [
+        vec!["diff", C1, C2, "--budget"],
+        vec!["diff", "missing", C2, "--json"],
+    ] {
+        let mine = rust(&world, &args);
+        let frozen = node(&world, &args);
+        assert_eq!(
+            (mine.code, &mine.stdout, &mine.stderr),
+            (frozen.code, &frozen.stdout, &frozen.stderr)
+        );
+        assert_eq!(mine.code, 1);
+    }
+}

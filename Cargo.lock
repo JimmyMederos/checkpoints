@@ -122,6 +122,7 @@ version = "0.0.0"
 dependencies = [
  "checkpoint-capture",
  "checkpoint-cas",
+ "checkpoint-diff",
  "checkpoint-format",
  "checkpoint-fs",
  "checkpoint-history",
