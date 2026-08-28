@@ -41,14 +41,14 @@ pub(super) struct World {
 pub(super) fn world(tag: &str) -> World {
     let temp = TempDir::new(tag);
     let store = temp.0.join(".checkpoints");
-    init_store(&store, "p", "r", || 1_767_225_600_000).unwrap();
+    init_store(&store, "p", "p", || 1_767_225_600_000).unwrap();
     let publisher = Publisher::open(&store).unwrap();
     let key = StaticKeyProvider::new().insert("checkpoint-env", "1", &[7_u8; 32]);
     let clock = || "2026-08-28T12:00:00.000Z".to_string();
     let mut journey = SaveJourney {
         publisher: &publisher,
         project_id: "p",
-        root_id: "r",
+        root_id: "p",
         producer_app: "test",
         producer_version: "1",
         now: &clock,
@@ -94,6 +94,31 @@ pub(super) struct Outcome {
 pub(super) fn run(world: &World, args: &[&str], key: Option<&str>) -> Outcome {
     let mut command = Command::new(BIN);
     command
+        .arg("--store")
+        .arg(&world.store)
+        .args(args)
+        .current_dir(&world.temp.0)
+        .env_remove("CHECKPOINT_RS_NOW_MS")
+        .env_remove("CHECKPOINT_ENV_KEY");
+    if let Some(key) = key {
+        command.env("CHECKPOINT_ENV_KEY", key);
+    }
+    let output = command.output().unwrap();
+    Outcome {
+        code: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+pub(super) fn run_node(world: &World, args: &[&str], key: Option<&str>) -> Outcome {
+    let cli = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("packages/checkpoint-engine/bin/checkpoint.mjs");
+    let mut command = Command::new("node");
+    command
+        .arg(cli)
         .arg("--store")
         .arg(&world.store)
         .args(args)

@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 use checkpoint_history::store::StoreReader;
 use checkpoint_integrity::envelope::StaticKeyProvider;
+use checkpoint_store::heads::{HeadStore, MoveOptions};
 use checkpoint_store::lane_env::{EnvProviderSpec, RawEnvEntry};
 use checkpoint_store::save::{save_journey, EnvJourneySpec, SaveJourney};
 use checkpoint_store::{init_store, Publisher};
@@ -41,6 +42,59 @@ struct CountingProvider {
     name: &'static str,
     scope: &'static str,
     calls: AtomicUsize,
+}
+
+struct MovingProvider {
+    root: PathBuf,
+    target: String,
+    calls: AtomicUsize,
+}
+
+impl EnvRestoreProvider for MovingProvider {
+    fn name(&self) -> &str {
+        "process"
+    }
+    fn scope(&self) -> &str {
+        "process"
+    }
+    fn can_write(&self) -> bool {
+        let publisher = Publisher::open(&self.root).unwrap();
+        HeadStore::new(&publisher)
+            .move_head(
+                "main",
+                &self.target,
+                &MoveOptions {
+                    reason: "stale-source-test",
+                },
+            )
+            .unwrap();
+        true
+    }
+    fn apply(&self, patch: &JsonObject, _scope: &str) -> Result<EnvApplyOutcome, CheckpointError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(EnvApplyOutcome {
+            applied: patch.len() as i64,
+            patch: patch.clone(),
+            note: None,
+        })
+    }
+}
+
+struct ReadOnlyProvider;
+
+impl EnvRestoreProvider for ReadOnlyProvider {
+    fn name(&self) -> &str {
+        "process"
+    }
+    fn scope(&self) -> &str {
+        "process"
+    }
+    fn can_write(&self) -> bool {
+        false
+    }
+    fn apply(&self, _patch: &JsonObject, _scope: &str) -> Result<EnvApplyOutcome, CheckpointError> {
+        panic!("read-only provider must not be called")
+    }
 }
 
 impl EnvRestoreProvider for CountingProvider {
@@ -149,6 +203,45 @@ fn env_store(
             entries,
         }],
     )
+}
+
+fn mint_second_record(root: &std::path::Path, key: &StaticKeyProvider) -> String {
+    let publisher = Publisher::open(root).unwrap();
+    let clock = || "2026-08-28T12:01:00.000Z".to_string();
+    let mut journey = SaveJourney {
+        publisher: &publisher,
+        project_id: "p",
+        root_id: "r",
+        producer_app: "test",
+        producer_version: "1",
+        now: &clock,
+        files: None,
+        env: Some(EnvJourneySpec {
+            key_provider: Some(key),
+            key_id: JsonValue::from("checkpoint-env"),
+            key_version: JsonValue::Int(1),
+            capture_id: "capture-2".to_string(),
+            exclude_names: Vec::new(),
+            exclude_values: Vec::new(),
+            providers: vec![EnvProviderSpec {
+                id: "process".into(),
+                scope: "process".into(),
+                writable: true,
+                available: true,
+                note: None,
+                entries: vec![RawEnvEntry::new("SECOND", "record")],
+            }],
+        }),
+        state: None,
+        parent: None,
+    };
+    save_journey(&mut journey)
+        .unwrap()
+        .save
+        .record
+        .id()
+        .as_str()
+        .to_string()
 }
 
 #[test]
@@ -495,4 +588,120 @@ fn scope_selection_skips_without_key_and_lane_selection_can_be_empty() {
     .unwrap();
     assert!(empty.would_apply.is_empty());
     assert!(!empty.executed);
+}
+
+#[test]
+fn named_head_movement_refuses_before_provider_effect_and_raw_record_has_no_witness() {
+    let (temp, store, key) = env_store(
+        "stale",
+        "process",
+        "process",
+        vec![RawEnvEntry::new("A", "one")],
+    );
+    let original = store.resolve(Some("main")).unwrap().id;
+    let second = mint_second_record(&temp.0, &key);
+    let moving = MovingProvider {
+        root: temp.0.clone(),
+        target: second.clone(),
+        calls: AtomicUsize::new(0),
+    };
+    let providers: [&dyn EnvRestoreProvider; 1] = [&moving];
+    let error = restore_env(
+        &store,
+        &EnvRestoreRequest {
+            reference: Some("main"),
+            lanes: None,
+            scopes: None,
+            providers: &providers,
+            key_provider: Some(&key),
+            dry_run: false,
+        },
+    )
+    .err()
+    .expect("moved named head must stale-refuse");
+    assert_eq!(error.code, "head/tip-moved");
+    assert_eq!(error.detail.get("head"), Some(&JsonValue::from("main")));
+    assert_eq!(
+        error.detail.get("expected_tip"),
+        Some(&JsonValue::from(original.as_str()))
+    );
+    assert_eq!(
+        error.detail.get("actual_tip"),
+        Some(&JsonValue::from(second.as_str()))
+    );
+    assert_eq!(moving.calls.load(Ordering::SeqCst), 0);
+
+    let stable = CountingProvider {
+        name: "process",
+        scope: "process",
+        calls: AtomicUsize::new(0),
+    };
+    let providers: [&dyn EnvRestoreProvider; 1] = [&stable];
+    let outcome = restore_env(
+        &store,
+        &EnvRestoreRequest {
+            reference: Some(&original),
+            lanes: None,
+            scopes: None,
+            providers: &providers,
+            key_provider: Some(&key),
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert!(outcome.executed);
+    assert_eq!(outcome.from.head, None);
+    assert_eq!(stable.calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn unavailable_and_read_only_providers_keep_payload_order_without_effects() {
+    let (_temp, store, _key) = env_store(
+        "unavailable",
+        "process",
+        "process",
+        vec![RawEnvEntry::new("A", "one")],
+    );
+    let no_providers: [&dyn EnvRestoreProvider; 0] = [];
+    let unavailable = restore_env(
+        &store,
+        &EnvRestoreRequest {
+            reference: None,
+            lanes: None,
+            scopes: None,
+            providers: &no_providers,
+            key_provider: None,
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(unavailable.skipped.len(), 1);
+    assert_eq!(
+        unavailable.skipped[0].as_object().unwrap().get("reason"),
+        Some(&JsonValue::from(
+            "no live provider registered for this capture"
+        ))
+    );
+
+    let read_only = ReadOnlyProvider;
+    let providers: [&dyn EnvRestoreProvider; 1] = [&read_only];
+    let reported = restore_env(
+        &store,
+        &EnvRestoreRequest {
+            reference: None,
+            lanes: None,
+            scopes: None,
+            providers: &providers,
+            key_provider: None,
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(reported.reported.len(), 1);
+    assert_eq!(
+        reported.reported[0].as_object().unwrap().get("reason"),
+        Some(&JsonValue::from(
+            "provider declares itself read-only on this machine"
+        ))
+    );
 }
