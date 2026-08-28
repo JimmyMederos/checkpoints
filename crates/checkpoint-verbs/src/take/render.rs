@@ -179,7 +179,7 @@ pub(super) fn ceremony_detail(
     reference: &str,
     paths: &[&str],
     root: &Path,
-    taking: &[String],
+    taking: usize,
     destructive: bool,
     announcement: &Announcement,
     assessment: &Assessment,
@@ -202,7 +202,7 @@ pub(super) fn ceremony_detail(
                 ("destructive", JsonValue::Bool(destructive)),
                 (
                     "taking",
-                    JsonValue::Array(taking.iter().map(|p| str(p)).collect()),
+                    JsonValue::Int(taking as i64),
                 ),
                 ("announcement", announcement_obj),
                 ("assessment", assessment_obj),

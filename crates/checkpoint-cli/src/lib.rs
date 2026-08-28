@@ -180,6 +180,7 @@ fn dispatch(
         "undo" => travel_verbs::cmd_undo(&parsed, stdout),
         "redo" => travel_verbs::cmd_redo(&parsed, stdout),
         "load" => file_verbs::cmd_load(&parsed, stdout),
+        "take" => file_verbs::cmd_take(&parsed, stdout),
         "restore-files" => mutations::cmd_restore_files(&parsed, stdout),
         "heads" => {
             let (opened, _) = open(&parsed)?;

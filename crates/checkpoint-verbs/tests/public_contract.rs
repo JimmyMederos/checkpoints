@@ -46,6 +46,7 @@ fn frozen_take_signatures_and_outcome_shape_compile() {
 
     fn outcome_fields(outcome: TakeOutcome) {
         let _: bool = outcome.dry_run;
+        let _: JsonObject = outcome.from;
         let _: String = outcome.from_ref;
         let _: String = outcome.from_id;
         let _: PathBuf = outcome.root;
@@ -63,6 +64,8 @@ fn frozen_take_signatures_and_outcome_shape_compile() {
         let _: Option<String> = outcome.rescue_head;
         let _: usize = outcome.written;
         let _: usize = outcome.verified;
+        let _: checkpoint_format::JsonValue = outcome.root_override;
+        let _: Option<JsonObject> = outcome.summary;
     }
     let _: fn(TakeOutcome) = outcome_fields;
 }

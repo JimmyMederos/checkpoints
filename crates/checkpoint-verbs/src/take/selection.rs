@@ -16,6 +16,12 @@ pub(super) struct Selection {
     pub(super) taking: Vec<String>,
 }
 
+pub(super) struct ResolvedReference {
+    pub(super) id: checkpoint_format::RecordId,
+    pub(super) kind: &'static str,
+    pub(super) head: Option<String>,
+}
+
 /// Turn what the user typed into manifest-shaped relative paths.
 ///
 /// THREE refusals, each naming a different mistake: outside the root is
@@ -242,7 +248,7 @@ pub(super) fn select_entries(
 pub(super) fn resolve_reference(
     publisher: &Publisher,
     reference: &str,
-) -> Result<checkpoint_format::RecordId, checkpoint_format::CheckpointError> {
+) -> Result<ResolvedReference, checkpoint_format::CheckpointError> {
     use checkpoint_history::heads::HeadStoreReader;
     let reader = HeadStoreReader::new(
         &publisher.paths().heads_dir,
@@ -250,13 +256,23 @@ pub(super) fn resolve_reference(
     );
     if reader.exists(reference).map_err(flatten)? {
         let head = reader.read(reference).map_err(flatten)?;
-        return checkpoint_format::RecordId::from_json_field(
+        let id = checkpoint_format::RecordId::from_json_field(
             head.as_object().and_then(|head| head.get("checkpoint_id")),
-        );
+        )?;
+        return Ok(ResolvedReference {
+            id,
+            kind: "head",
+            head: Some(reference.to_string()),
+        });
     }
-    RecordStoreReader::new(&publisher.paths().records_dir)
+    let id = RecordStoreReader::new(&publisher.paths().records_dir)
         .resolve(reference)
-        .map_err(flatten)
+        .map_err(flatten)?;
+    Ok(ResolvedReference {
+        id,
+        kind: "checkpoint",
+        head: None,
+    })
 }
 
 /// `<head>@<record-id>` when a head currently names the resolved record;

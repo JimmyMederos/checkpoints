@@ -17,4 +17,9 @@ fn load_plan_to_confirm_pause_surface_is_exact() {
         &["load:planned-before-confirm"]
     );
     assert!(checkpoint_format::seam::PAUSE_POINTS.contains(&"load:planned-before-confirm"));
+    assert_eq!(
+        checkpoint_format::seam::TAKE_PAUSE_POINTS,
+        &["take:planned-before-confirm"]
+    );
+    assert!(checkpoint_format::seam::PAUSE_POINTS.contains(&"take:planned-before-confirm"));
 }

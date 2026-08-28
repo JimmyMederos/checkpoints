@@ -115,6 +115,7 @@ pub const PAUSE_POINTS: &[&str] = &[
     // confirmation or filesystem effect has begun. A harness can replace the
     // root or move the source head and prove the ensuing revalidation refuses.
     "load:planned-before-confirm",
+    "take:planned-before-confirm",
     // Gate-4 conductor mandate (Finding 3): THE MATERIALIZER'S OWN
     // observation-to-effect windows, inside the SHARED effect engine
     // (checkpoint-reconcile::engine) so BOTH consumers — prove's scratch
@@ -142,6 +143,9 @@ pub const MATERIALIZE_PAUSE_POINTS: &[&str] = &[
 
 /// Load's plan-to-confirm race seam, proven through the compiled CLI.
 pub const LOAD_PAUSE_POINTS: &[&str] = &["load:planned-before-confirm"];
+
+/// Take's plan-to-confirm race seam, proven through the compiled CLI.
+pub const TAKE_PAUSE_POINTS: &[&str] = &["take:planned-before-confirm"];
 
 /// Wait at point `name`, if this process is armed here, until the release
 /// file appears. Unknown names are a HARD ERROR even when unarmed — a

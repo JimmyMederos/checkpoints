@@ -46,6 +46,7 @@ use crate::history_error::flatten;
 #[derive(Debug)]
 pub struct TakeOutcome {
     pub dry_run: bool,
+    pub from: JsonObject,
     /// The ref as given plus the resolved record id.
     pub from_ref: String,
     pub from_id: String,
@@ -71,6 +72,8 @@ pub struct TakeOutcome {
     pub rescue_head: Option<String>,
     pub written: usize,
     pub verified: usize,
+    pub root_override: JsonValue,
+    pub summary: Option<JsonObject>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -122,7 +125,21 @@ pub fn take_files(
     // resolves head names, then serials/ids). A ref resolved twice can
     // name two different records if a head moves under the verb; the
     // bytes we announce must be the bytes we write.
-    let from_id = resolve_reference(publisher, reference)?;
+    let resolved = resolve_reference(publisher, reference)?;
+    let from_id = resolved.id;
+    let from = JsonObject::from([
+        ("kind", JsonValue::from(resolved.kind)),
+        (
+            "head",
+            resolved
+                .head
+                .as_deref()
+                .map(JsonValue::from)
+                .unwrap_or(JsonValue::Null),
+        ),
+        ("id", JsonValue::from(from_id.as_str())),
+        ("ref", JsonValue::from(reference)),
+    ]);
     let record = RecordStoreReader::new(&publisher.paths().records_dir)
         .read(&from_id)
         .map_err(flatten)?;
@@ -176,6 +193,11 @@ pub fn take_files(
     planned.plan.source_tip = head_witness(publisher, reference, from_id.as_str())?;
 
     let plan: &RestorePlan = &planned.plan;
+    let root_override = planned
+        .wire
+        .get("root_override")
+        .cloned()
+        .unwrap_or(JsonValue::Null);
 
     // The consequence, measured by the same derivation the dry run prints.
     let captured = captured_paths(publisher);
@@ -204,6 +226,8 @@ pub fn take_files(
         &announcement,
     );
 
+    checkpoint_format::seam::pause_point("take:planned-before-confirm");
+
     if dry_run {
         let mut lines = render_take(
             reference,
@@ -219,6 +243,7 @@ pub fn take_files(
         lines.push("nothing was changed — this was a dry run".to_string());
         return Ok(TakeOutcome {
             dry_run: true,
+            from,
             from_ref: reference.to_string(),
             from_id: from_id.as_str().to_string(),
             root: target_root,
@@ -236,6 +261,8 @@ pub fn take_files(
             rescue_head: None,
             written: 0,
             verified: 0,
+            root_override,
+            summary: None,
         });
     }
 
@@ -257,7 +284,7 @@ pub fn take_files(
                 reference,
                 paths,
                 &target_root,
-                &selection.taking,
+                selection.taking.len(),
                 destructive,
                 &announcement,
                 &assessment,
@@ -309,7 +336,7 @@ pub fn take_files(
         format!(
             "took {} file(s) from {} ({} of them OVERWRITING {} bytes of changed content), {} already matched",
             taken.written.len(),
-            format_args!("\"{reference}\" ({})", short_id(from_id.as_str())),
+            format_args!("{reference} ({})", short_id(from_id.as_str())),
             announcement.overwrite_count(),
             announcement.overwrite_bytes(),
             taken.verified.len()
@@ -333,8 +360,44 @@ pub fn take_files(
             "-- {row} is here and NOT in that checkpoint — left alone (`restore-files` is the verb that makes a whole tree match)"
         ));
     }
+    let summary = JsonObject::from([
+        ("deleted", JsonValue::Int(taken.deleted.len() as i64)),
+        ("skipped", JsonValue::Int(taken.skipped.len() as i64)),
+        ("written", JsonValue::Int(taken.written.len() as i64)),
+        ("verified", JsonValue::Int(taken.verified.len() as i64)),
+        ("announced", JsonValue::Int(announcement.count() as i64)),
+        (
+            "announced_overwrites",
+            JsonValue::Int(announcement.overwrite_count() as i64),
+        ),
+        (
+            "announced_overwrite_bytes",
+            JsonValue::Int(announcement.overwrite_bytes() as i64),
+        ),
+        (
+            "removed_dirs",
+            JsonValue::Int(taken.removed_dirs.len() as i64),
+        ),
+        (
+            "announced_dirs",
+            JsonValue::Int(announcement.emptied_dirs.len() as i64),
+        ),
+        (
+            "mode_repaired",
+            JsonValue::Int(taken.mode_repaired.len() as i64),
+        ),
+        (
+            "mode_unclaimed",
+            JsonValue::Int(taken.mode_unclaimed.len() as i64),
+        ),
+        (
+            "mode_unenforceable",
+            JsonValue::Int(taken.mode_unenforceable.len() as i64),
+        ),
+    ]);
     Ok(TakeOutcome {
         dry_run: false,
+        from,
         from_ref: reference.to_string(),
         from_id: from_id.as_str().to_string(),
         root: target_root,
@@ -352,6 +415,8 @@ pub fn take_files(
         rescue_head: taken.rescue_head,
         written: taken.written.len(),
         verified: taken.verified.len(),
+        root_override,
+        summary: Some(summary),
     })
 }
 

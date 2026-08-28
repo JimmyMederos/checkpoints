@@ -369,6 +369,10 @@ fn the_ceremony_consequence_carries_the_full_measured_contract() {
     }
     assert_eq!(consequence.len(), 8, "no Rust-only consequence fields");
     assert_eq!(
+        consequence.get("taking"),
+        Some(&checkpoint_format::JsonValue::Int(1))
+    );
+    assert_eq!(
         err.detail.get("recover"),
         Some(&checkpoint_format::JsonValue::from(
             "run `checkpoint take side --dry-run -- src/a.mjs` first — it prints the whole plan and touches nothing"

@@ -6,3 +6,7 @@ mod load;
 mod load_edges;
 #[path = "file_verbs/support.rs"]
 mod support;
+#[path = "file_verbs/take.rs"]
+mod take;
+#[path = "file_verbs/take_edges.rs"]
+mod take_edges;
