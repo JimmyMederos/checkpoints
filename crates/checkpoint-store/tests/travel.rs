@@ -182,6 +182,32 @@ fn save(store: &Store, tag: &str, ts: &str) -> checkpoint_store::CheckpointRecei
     .unwrap()
 }
 
+fn save_env(store: &Store, ts: &str) -> checkpoint_store::CheckpointReceipt {
+    checkpoint(
+        &store.publisher(),
+        "proj",
+        "root",
+        || FIXED_MS,
+        &CheckpointArgs {
+            lanes: vec![(
+                "env".to_string(),
+                JsonValue::Object(JsonObject::from([
+                    ("capture_id", JsonValue::from("shared-capture")),
+                    ("captured_at", JsonValue::from("2026-08-17T20:00:00.000Z")),
+                    ("entries", JsonValue::Array(Vec::new())),
+                ])),
+            )],
+            producer_app: "checkpoint",
+            producer_version: "0.0.0",
+            ts,
+            parent: None,
+            head: None,
+            promote: false,
+        },
+    )
+    .unwrap()
+}
+
 fn save_on(store: &Store, head: &str, tag: &str, ts: &str) -> checkpoint_store::CheckpointReceipt {
     checkpoint(
         &store.publisher(),
@@ -1004,6 +1030,33 @@ fn delete_and_promotion_only_steps_remain_target_free() {
             .map(|step| (step.head.as_str(), step.action, step.at.as_deref()))
             .collect::<Vec<_>>(),
         vec![("delete-me", "deleted", None), ("main", "promoted", None)]
+    );
+}
+
+/// Resurrection warnings come from history's capture_provenance owner and are
+/// annotated with the head revived by travel before the undo row is appended.
+#[test]
+fn undo_recreated_head_reports_history_owned_capture_provenance() {
+    let store = Store::new("resurrection-provenance");
+    save_env(&store, "2026-08-17T20:10:00.000Z");
+    save_env(&store, "2026-08-17T20:20:00.000Z");
+    delete_head(&store.publisher(), || FIXED_MS, "main", true).unwrap();
+    let receipt = undo(&store.publisher(), || FIXED_MS, false).unwrap();
+    let reused = receipt
+        .notices
+        .iter()
+        .find(|notice| notice.get("code") == Some(&JsonValue::from("env/capture-reused")))
+        .expect("resurrection reuse notice");
+    assert_eq!(reused.get("level"), Some(&JsonValue::from("loud")));
+    assert_eq!(reused.get("head"), Some(&JsonValue::from("main")));
+    assert!(reused
+        .get("message")
+        .and_then(JsonValue::as_str)
+        .is_some_and(|message| message.contains("REUSES the capture first carried by")));
+    let last = store.journal_rows().pop().unwrap();
+    assert_eq!(
+        last.as_object().and_then(|row| row.get("kind")),
+        Some(&JsonValue::from("undo"))
     );
 }
 

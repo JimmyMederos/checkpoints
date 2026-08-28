@@ -51,14 +51,11 @@
 //!   `create` stamps both fresh). The stored json's old timestamps are NOT
 //!   resurrected. Pinned in tests/travel.rs
 //!   (`fresh_timestamps_on_recreate`).
-//! - **Resurrection notices are a DEPENDENCY GAP** (the OPS lane's D3
-//!   shape): JS `#resurrectionNotices` runs `captureProvenance` over every
-//!   revived tip (created/moved) and returns ENV-replay warnings in the
-//!   receipt. Provenance capture is unwired in this rebuild, so the
-//!   receipts carry the structured slot
-//!   [`UndoReceipt::resurrection_tips`] / [`RedoReceipt::resurrection_tips`]
-//!   — the names whose tips came back — and a later integration lane wires
-//!   the provenance notices onto them.
+//! - **Resurrection provenance**: JS `#resurrectionNotices` runs the shared
+//!   `captureProvenance` policy over every revived tip (created/moved) after
+//!   application and before journal append. Rust delegates to history's one
+//!   `capture_provenance` owner and adds only the affected `head` field.
+//!   The compatibility `resurrection_tips` receipt slot remains available.
 //! - **Sweep receipts for `whyItIsGone`**:
 //!   [`assert_targets_survive`] reads the answer off the collector's own
 //!   receipts through checkpoint-integrity's exported
