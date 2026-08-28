@@ -24,10 +24,10 @@
 //! - **Never mints.** `resolveStore` in the JS opens through `openStore`,
 //!   which creates a missing store as a side effect. An absent `store.json`
 //!   here is the `cli/no-project` refusal (exit 1), never a new store.
-//! - **`--limit` is typed.** A non-numeric `--limit` is the typed refusal
-//!   `cli/usage`; the JS `Number("abc")` NaN coercion is a non-contractual
-//!   quirk (GOVERNING-DIRECTION §"Non-contractual JavaScript quirks") and is
-//!   not ported.
+//! - **History-view `--limit` is typed.** History commands require a whole
+//!   number and refuse invalid input with `cli/usage`. `size-report --limit`
+//!   deliberately follows frozen JavaScript `Number(...)` and array-slice
+//!   semantics, including NaN, fractions, radix values and infinities.
 //! - **No stack traces.** A non-typed failure (raw I/O) prints its message,
 //!   not a JS stack; the exit code is still 1.
 //! - **`CHECKPOINT_RS_NOW_MS`** (epoch ms) is a test-only clock override for
@@ -126,8 +126,9 @@ const USAGE: &str =
                   CHECKPOINT_ENV_KEY); 32 raw bytes is used as-is, anything
                   else is stretched with scrypt against the store's own salt";
 
-/// `--limit`, typed. The JS `Number(...)` NaN coercion is not ported: a
-/// non-numeric limit is a refusal, not a silent 0/NaN.
+/// History-view `--limit`, typed. These commands require a whole number and
+/// refuse invalid input; `size-report` has its own frozen JavaScript Number
+/// and slice-semantics adapter.
 fn parse_limit(flags: &ParsedArgs) -> Result<Option<i64>, CliError> {
     match flags.flag("limit") {
         None => Ok(None),
