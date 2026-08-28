@@ -1,0 +1,139 @@
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use checkpoint_format::JsonValue;
+use checkpoint_integrity::envelope::StaticKeyProvider;
+use checkpoint_store::lane_env::{EnvProviderSpec, RawEnvEntry};
+use checkpoint_store::save::{save_journey, EnvJourneySpec, SaveJourney};
+use checkpoint_store::{init_store, Publisher};
+
+pub(super) const BIN: &str = env!("CARGO_BIN_EXE_checkpoint-rs");
+pub(super) const KEY_B64: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
+
+pub(super) struct TempDir(pub PathBuf);
+
+impl TempDir {
+    pub(super) fn new(tag: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "checkpoint-cli-restore-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+pub(super) struct World {
+    pub(super) temp: TempDir,
+    pub(super) store: PathBuf,
+}
+
+pub(super) fn world(tag: &str) -> World {
+    let temp = TempDir::new(tag);
+    let store = temp.0.join(".checkpoints");
+    init_store(&store, "p", "r", || 1_767_225_600_000).unwrap();
+    let publisher = Publisher::open(&store).unwrap();
+    let key = StaticKeyProvider::new().insert("checkpoint-env", "1", &[7_u8; 32]);
+    let clock = || "2026-08-28T12:00:00.000Z".to_string();
+    let mut journey = SaveJourney {
+        publisher: &publisher,
+        project_id: "p",
+        root_id: "r",
+        producer_app: "test",
+        producer_version: "1",
+        now: &clock,
+        files: None,
+        env: Some(EnvJourneySpec {
+            key_provider: Some(&key),
+            key_id: JsonValue::from("checkpoint-env"),
+            key_version: JsonValue::Int(1),
+            capture_id: "capture-1".to_string(),
+            exclude_names: Vec::new(),
+            exclude_values: Vec::new(),
+            providers: vec![EnvProviderSpec {
+                id: "process".to_string(),
+                scope: "process".to_string(),
+                writable: true,
+                available: true,
+                note: None,
+                entries: vec![RawEnvEntry::new("WAVE6_SECRET", "secret-value")],
+            }],
+        }),
+        state: None,
+        parent: None,
+    };
+    let receipt = save_journey(&mut journey).unwrap();
+    let heads = checkpoint_store::heads::HeadStore::new(&publisher);
+    heads
+        .create(
+            "main",
+            receipt.save.record.id().as_str(),
+            &Default::default(),
+        )
+        .unwrap();
+    heads.set_current("main").unwrap();
+    World { temp, store }
+}
+
+pub(super) struct Outcome {
+    pub(super) code: i32,
+    pub(super) stdout: String,
+    pub(super) stderr: String,
+}
+
+pub(super) fn run(world: &World, args: &[&str], key: Option<&str>) -> Outcome {
+    let mut command = Command::new(BIN);
+    command
+        .arg("--store")
+        .arg(&world.store)
+        .args(args)
+        .current_dir(&world.temp.0)
+        .env_remove("CHECKPOINT_RS_NOW_MS")
+        .env_remove("CHECKPOINT_ENV_KEY");
+    if let Some(key) = key {
+        command.env("CHECKPOINT_ENV_KEY", key);
+    }
+    let output = command.output().unwrap();
+    Outcome {
+        code: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+pub(super) fn tree_bytes(root: &Path) -> Vec<(String, Vec<u8>)> {
+    fn walk(base: &Path, path: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+        let mut rows: Vec<_> = std::fs::read_dir(path)
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        rows.sort_by_key(|row| row.file_name());
+        for row in rows {
+            if row.file_type().unwrap().is_dir() {
+                walk(base, &row.path(), out);
+            } else {
+                out.push((
+                    row.path()
+                        .strip_prefix(base)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                    std::fs::read(row.path()).unwrap(),
+                ));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out
+}

@@ -10,6 +10,8 @@ mod general;
 mod head_verbs;
 #[path = "cli/prove.rs"]
 mod prove;
+#[path = "cli/restore.rs"]
+mod restore;
 #[path = "cli/size_report.rs"]
 mod size_report;
 #[path = "cli/support.rs"]

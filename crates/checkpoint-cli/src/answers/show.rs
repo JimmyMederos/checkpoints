@@ -8,7 +8,7 @@ use checkpoint_history::store::StoreReader;
 use checkpoint_history::{capture_provenance, plan_restore};
 
 /// `planRestore`'s wire shape; serialization belongs to the show answer.
-fn plan_restore_json(plan: &PlanRestore) -> JsonValue {
+pub(crate) fn plan_restore_json(plan: &PlanRestore) -> JsonValue {
     JsonValue::Object(JsonObject::from([
         (
             "apply",

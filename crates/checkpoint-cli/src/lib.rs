@@ -44,6 +44,7 @@ mod head_verbs;
 pub mod mutations;
 pub mod render;
 mod report_verbs;
+mod restore_verb;
 pub mod store;
 mod travel_verbs;
 
@@ -192,6 +193,7 @@ fn dispatch(
         "take" => file_verbs::cmd_take(&parsed, stdout),
         "size-report" => report_verbs::cmd_size_report(&parsed, stdout),
         "diff" => diff_verb::cmd_diff(&parsed, stdout),
+        "restore" => restore_verb::cmd_restore(&parsed, stdout),
         "restore-files" => mutations::cmd_restore_files(&parsed, stdout),
         "heads" => {
             let (opened, _) = open(&parsed)?;
