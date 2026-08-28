@@ -138,7 +138,10 @@ fn absent_current_defaults_and_malformed_record_refusal_are_zero_write() {
             assert_eq!(frozen.code, 1);
             assert!(mine.stdout.is_empty());
             assert!(frozen.stdout.is_empty());
-            assert!(mine.stderr.starts_with("REFUSED [json/malformed]"));
+            assert_eq!(
+                mine.stderr,
+                "REFUSED [json/malformed] invalid JSON: expected a string key in object at byte 1\n{\n  \"offset\": 1,\n  \"cause\": \"expected a string key in object\"\n}\n"
+            );
             assert!(frozen.stderr.contains("SyntaxError"));
         }
         assert_eq!(tree_bytes(&world.root), before);
