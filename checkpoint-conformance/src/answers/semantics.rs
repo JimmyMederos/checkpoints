@@ -25,6 +25,8 @@ pub(super) fn strict_eq(a: &JsonValue, b: &JsonValue) -> bool {
         (JsonValue::Null, JsonValue::Null) => true,
         (JsonValue::Bool(x), JsonValue::Bool(y)) => x == y,
         (JsonValue::Int(x), JsonValue::Int(y)) => x == y,
+        (JsonValue::Int(x), JsonValue::ApiNumber(y)) => (*x as f64) == y.get(),
+        (JsonValue::ApiNumber(x), JsonValue::Int(y)) => x.get() == (*y as f64),
         (JsonValue::ApiNumber(x), JsonValue::ApiNumber(y)) => x == y,
         (JsonValue::Str(x), JsonValue::Str(y)) => x == y,
         _ => false,
@@ -86,4 +88,22 @@ pub(super) fn days_since_epoch(year: i64, month: i64, day: i64) -> Option<i64> {
     let day_of_year = (153 * month_prime + 2) / 5 + day - 1;
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     Some(era * 146097 + day_of_era - 719468)
+}
+
+#[cfg(test)]
+mod tests {
+    use checkpoint_format::{ApiNumber, JsonValue};
+
+    use super::strict_eq;
+
+    #[test]
+    fn strict_equality_treats_both_numeric_representations_as_js_numbers() {
+        let one = JsonValue::ApiNumber(ApiNumber::finite(1.0).unwrap());
+        assert!(strict_eq(&JsonValue::Int(1), &one));
+        assert!(strict_eq(&one, &JsonValue::Int(1)));
+
+        let rounded = JsonValue::ApiNumber(ApiNumber::from_u64(9_007_199_254_740_993));
+        assert!(strict_eq(&JsonValue::Int(9_007_199_254_740_993), &rounded));
+        assert!(strict_eq(&rounded, &JsonValue::Int(9_007_199_254_740_993)));
+    }
 }
