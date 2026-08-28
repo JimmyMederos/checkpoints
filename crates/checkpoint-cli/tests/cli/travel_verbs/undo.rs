@@ -449,6 +449,17 @@ fn undo_compiled_rust_and_frozen_node_match_one_fork_journey() {
         run_js(&rust_cwd, &["fork", "main", "side", "--yes"]).code,
         0
     );
+    let host = std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .or_else(|_| std::fs::read_to_string("/etc/hostname"))
+        .expect("local hostname");
+    std::fs::write(
+        rust_cwd.join(".checkpoints/lock.json"),
+        format!(
+            "{{\"command\":\"dead-holder\",\"host\":\"{}\",\"pid\":99999999,\"started_at\":\"2026-08-27T00:00:00.000Z\"}}",
+            host.trim()
+        ),
+    )
+    .unwrap();
     let node_cwd = node.0.join("box");
     copy_tree(&rust_cwd, &node_cwd);
 
@@ -496,6 +507,10 @@ fn undo_compiled_rust_and_frozen_node_match_one_fork_journey() {
         )
     };
     assert_eq!(durable_fact(&rust_cwd), durable_fact(&node_cwd));
+    assert_eq!(
+        super::support::tree_bytes(&rust_cwd.join(".checkpoints/heads")),
+        super::support::tree_bytes(&node_cwd.join(".checkpoints/heads"))
+    );
     assert!(!rust_cwd.join(".checkpoints/heads/side.json").exists());
     assert!(!node_cwd.join(".checkpoints/heads/side.json").exists());
 

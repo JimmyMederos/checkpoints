@@ -9,7 +9,7 @@ use crate::journal::{assert_reversible, describe_entry, CommandJournal};
 use crate::lock::with_lock;
 use crate::publish::Publisher;
 use crate::record::flatten;
-use crate::verbs::{head_state, lock_notice_rows, VerbClock};
+use crate::verbs::{head_state, VerbClock};
 
 use super::apply::{apply_head_state, resurrection_tips, ApplyReceipt};
 use super::plan::js_truthy;
@@ -97,7 +97,7 @@ pub fn undo<F: VerbClock>(
     escalate: bool,
 ) -> Result<UndoReceipt, CheckpointError> {
     let root = publisher.paths().root.clone();
-    with_lock(&root, "undo", |lock| {
+    with_lock(&root, "undo", |_| {
         let paths = publisher.paths();
         let heads = HeadStore::new(publisher).with_now_epoch_ms(now.clone());
         let heads_reader = HeadStoreReader::new(&paths.heads_dir, &paths.current_file);
@@ -164,7 +164,7 @@ pub fn undo<F: VerbClock>(
 
         let receipt = apply_head_state(&heads, &heads_reader, &records, &root, &inverse)?;
         let tips = resurrection_tips(&receipt.applied);
-        let mut notices = resurrection_notices(&root, &receipt)?;
+        let notices = resurrection_notices(&root, &receipt)?;
 
         let seq = target.get("seq").and_then(JsonValue::as_int).unwrap_or(0);
         let command = target
@@ -195,10 +195,7 @@ pub fn undo<F: VerbClock>(
             command,
             receipt,
             resurrection_tips: tips,
-            notices: {
-                notices.extend(lock_notice_rows(lock));
-                notices
-            },
+            notices,
         })
     })
 }
@@ -223,7 +220,7 @@ pub struct RedoReceipt {
 /// snapshot and journal the redo row.
 pub fn redo<F: VerbClock>(publisher: &Publisher, now: F) -> Result<RedoReceipt, CheckpointError> {
     let root = publisher.paths().root.clone();
-    with_lock(&root, "redo", |lock| {
+    with_lock(&root, "redo", |_| {
         let paths = publisher.paths();
         let heads = HeadStore::new(publisher).with_now_epoch_ms(now.clone());
         let heads_reader = HeadStoreReader::new(&paths.heads_dir, &paths.current_file);
@@ -343,7 +340,7 @@ pub fn redo<F: VerbClock>(publisher: &Publisher, now: F) -> Result<RedoReceipt, 
 
         let receipt = apply_head_state(&heads, &heads_reader, &records, &root, &forward)?;
         let tips = resurrection_tips(&receipt.applied);
-        let mut notices = resurrection_notices(&root, &receipt)?;
+        let notices = resurrection_notices(&root, &receipt)?;
 
         let mut entry = JsonObject::new();
         entry.set("kind", JsonValue::from("redo"));
@@ -361,10 +358,7 @@ pub fn redo<F: VerbClock>(publisher: &Publisher, now: F) -> Result<RedoReceipt, 
             target_seq: seq,
             receipt,
             resurrection_tips: tips,
-            notices: {
-                notices.extend(lock_notice_rows(lock));
-                notices
-            },
+            notices,
         })
     })
 }
