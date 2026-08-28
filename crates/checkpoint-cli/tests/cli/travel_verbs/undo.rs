@@ -164,11 +164,10 @@ fn undo_compiled_rust_and_frozen_node_match_one_fork_journey() {
         std::fs::create_dir_all(root.join("work")).unwrap();
         std::fs::write(root.join("work/one.txt"), b"one\n").unwrap();
     }
-    let journeys: [(
-        fn(&std::path::Path, &[&str]) -> super::support::Outcome,
-        &std::path::Path,
-    ); 2] = [(run, rust.0.as_path()), (run_js, node.0.as_path())];
-    for (runner, cwd) in journeys {
+    fn journey(
+        runner: fn(&std::path::Path, &[&str]) -> super::support::Outcome,
+        cwd: &std::path::Path,
+    ) {
         assert_eq!(runner(cwd, &["init", "--project", "travel-diff"]).code, 0);
         assert_eq!(
             runner(cwd, &["save", "--files", "--root", "./work"]).code,
@@ -183,6 +182,8 @@ fn undo_compiled_rust_and_frozen_node_match_one_fork_journey() {
         assert_eq!(row.get("target_seq"), Some(&JsonValue::Int(2)));
         assert_eq!(row.get("notices"), Some(&JsonValue::Array(Vec::new())));
     }
+    journey(run, &rust.0);
+    journey(run_js, &node.0);
     assert!(!rust.0.join(".checkpoints/heads/side.json").exists());
     assert!(!node.0.join(".checkpoints/heads/side.json").exists());
 }
