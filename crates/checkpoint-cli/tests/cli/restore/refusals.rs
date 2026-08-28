@@ -32,7 +32,11 @@ fn restore_missing_manifest_is_typed_and_changes_no_other_store_bytes() {
     let before = tree_bytes(&world.store);
     let outcome = run(&world, &["restore", "--json"], Some(KEY_B64));
     assert_eq!(outcome.code, 1);
-    assert!(outcome.stderr.contains("lane/absent"), "{}", outcome.stderr);
+    assert!(
+        outcome.stderr.contains("cas/missing-object"),
+        "{}",
+        outcome.stderr
+    );
     assert_eq!(tree_bytes(&world.store), before);
     assert!(!manifest.exists());
 }
