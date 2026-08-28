@@ -174,6 +174,7 @@ fn store_owned_refusal_snapshot_is_exact() {
         "lock/held",
         "lock/host-unavailable",
         "random/entropy-unavailable",
+        "record/bad-id",
         "record/multi-parent-unsupported",
         "record/timeline-reserved",
         "record/unknown-parent",
