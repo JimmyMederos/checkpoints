@@ -94,6 +94,7 @@ pub mod seam;
 mod time;
 pub mod value;
 
+pub use canonical::stringify_api_json;
 pub use canonical::{
     canonical_bytes, canonicalize, hash_canonical, omit, sha256_hex, stringify_json,
 };

@@ -20,6 +20,7 @@
 #![forbid(unsafe_code)]
 
 pub mod budget;
+mod command;
 mod compare;
 mod config;
 mod content;
@@ -30,6 +31,7 @@ pub mod text_diff;
 pub mod tree;
 pub mod verb;
 
+pub use command::{diff_command, DiffCommandForm, DiffCommandRequest};
 pub use text_diff::{
     classify_content, diff_file_content, diff_lines, split_lines, BINARY_SNIFF_BYTES,
     DEFAULT_CONTEXT_LINES, MAX_DIFF_FILE_BYTES, MAX_DIFF_LINES, MAX_EDIT_DISTANCE,

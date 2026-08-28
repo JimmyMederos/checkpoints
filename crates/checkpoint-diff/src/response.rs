@@ -3,7 +3,7 @@
 use checkpoint_format::value::{JsonObject, JsonValue};
 use checkpoint_history::error::Error;
 
-use crate::budget::seal_budget;
+use crate::budget::{seal_response_budget, ResponseBudget};
 use crate::config::{STATUS_ADDED, STATUS_CHANGED, STATUS_MODE_ONLY, STATUS_REMOVED};
 use crate::model::{Row, SideEntry};
 use crate::selection::in_selection;
@@ -138,7 +138,7 @@ pub(crate) fn summarize_fork(
 pub(crate) fn fit_to_budget(
     payload: JsonObject,
     rows: &[Row],
-    budget_bytes: i64,
+    budget: ResponseBudget,
 ) -> Result<JsonValue, Error> {
     let total = rows.len();
 
@@ -167,14 +167,14 @@ pub(crate) fn fit_to_budget(
                 "files",
                 JsonValue::Array(files.iter().map(|f| JsonValue::Object(f.clone())).collect()),
             );
-            let mut budget = JsonObject::new();
-            budget.set("requested_bytes", JsonValue::Int(budget_bytes));
-            budget.set("actual_bytes", JsonValue::Int(0));
-            budget.set("met", JsonValue::Bool(false));
-            budget.set("files_total", JsonValue::Int(total as i64));
-            budget.set("hunks_shown", JsonValue::Int(hunks_shown as i64));
-            budget.set("hunks_dropped", JsonValue::Int(hunks_dropped as i64));
-            built.set("budget", JsonValue::Object(budget));
+            let mut receipt = JsonObject::new();
+            receipt.set("requested_bytes", budget.requested_json());
+            receipt.set("actual_bytes", JsonValue::Int(0));
+            receipt.set("met", JsonValue::Bool(false));
+            receipt.set("files_total", JsonValue::Int(total as i64));
+            receipt.set("hunks_shown", JsonValue::Int(hunks_shown as i64));
+            receipt.set("hunks_dropped", JsonValue::Int(hunks_dropped as i64));
+            built.set("budget", JsonValue::Object(receipt));
             built
         };
 
@@ -195,8 +195,9 @@ pub(crate) fn fit_to_budget(
             .count()
     };
     let dropped_count = |keep: &[bool]| -> usize { keep.iter().filter(|&&kept| !kept).count() };
-    let seal =
-        |built: JsonObject| -> Result<JsonObject, Error> { Ok(seal_budget(built, budget_bytes)?) };
+    let seal = |built: JsonObject| -> Result<JsonObject, Error> {
+        Ok(seal_response_budget(built, budget)?)
+    };
 
     // Pass 1: everything, unstripped.
     let all_kept = vec![true; total];
@@ -214,7 +215,7 @@ pub(crate) fn fit_to_budget(
     let mut size = budget_actual(&sealed);
     let mut keep = vec![true; total];
     for index in (0..total).rev() {
-        if size <= budget_bytes {
+        if size <= budget.ceiling() {
             break;
         }
         if !rows[index].carries_hunks() {
@@ -228,7 +229,7 @@ pub(crate) fn fit_to_budget(
         if keep[index] || !rows[index].carries_hunks() {
             continue;
         }
-        if size + costs[index] > budget_bytes {
+        if size + costs[index] > budget.ceiling() {
             continue; // MUTANT:diff-budget-never-refills
         }
         keep[index] = true;
@@ -296,6 +297,7 @@ pub(crate) fn budget_actual(result: &JsonObject) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::{budget_actual, budget_field_int, budget_met, fit_to_budget};
+    use crate::budget::ResponseBudget;
     use crate::config::{DIFF_SCHEMA_VERSION, HUNKS_DROPPED_BY_BUDGET, STATUS_CHANGED};
     use crate::model::{Holder, Row, RowBody, SideEntry, SideSource};
     use checkpoint_format::stringify_json;
@@ -365,7 +367,8 @@ mod tests {
             changed_row_with_hunks("a.txt", 40),
             changed_row_with_hunks("b.txt", 40),
         ];
-        let fitted = fit_to_budget(payload_with(&rows), &rows, 100_000).expect("fits");
+        let fitted = fit_to_budget(payload_with(&rows), &rows, ResponseBudget::integer(100_000))
+            .expect("fits");
         let object = fitted.as_object().expect("object");
         assert_eq!(
             strip(object),
@@ -386,7 +389,8 @@ mod tests {
             changed_row_with_hunks("a.txt", 200),
             changed_row_with_hunks("b.txt", 200),
         ];
-        let fitted = fit_to_budget(payload_with(&rows), &rows, 120).expect("publishes");
+        let fitted = fit_to_budget(payload_with(&rows), &rows, ResponseBudget::integer(120))
+            .expect("publishes");
         let object = fitted.as_object().expect("object");
         // THE FILE LIST IS NEVER TRIMMED.
         let files = object
@@ -429,7 +433,8 @@ mod tests {
         }
         let floor_total = strip(&payload_with(&floored));
         let budget = (floor_total + full_total) / 2;
-        let fitted = fit_to_budget(payload_with(&rows), &rows, budget).expect("publishes");
+        let fitted = fit_to_budget(payload_with(&rows), &rows, ResponseBudget::integer(budget))
+            .expect("publishes");
         let object = fitted.as_object().expect("object");
         let shown = budget_field_int(object, "hunks_shown");
         let dropped = budget_field_int(object, "hunks_dropped");

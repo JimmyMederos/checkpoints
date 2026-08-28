@@ -24,6 +24,27 @@ fn api_number_is_finite_public_and_never_persistable() {
 }
 
 #[test]
+fn api_compact_serializer_is_explicit_and_cannot_relax_persistence() {
+    let number = checkpoint_format::ApiNumber::finite(1.5).unwrap();
+    let value = checkpoint_format::JsonValue::Object(checkpoint_format::JsonObject::from([(
+        "requested_bytes",
+        checkpoint_format::JsonValue::ApiNumber(number),
+    )]));
+    assert_eq!(
+        checkpoint_format::stringify_api_json(&value).unwrap(),
+        r#"{"requested_bytes":1.5}"#
+    );
+    assert_eq!(
+        checkpoint_format::stringify_json(&value).unwrap_err().code,
+        "canonical/api-number"
+    );
+    assert_eq!(
+        checkpoint_format::canonicalize(&value).unwrap_err().code,
+        "canonical/api-number"
+    );
+}
+
+#[test]
 fn persisted_parser_never_constructs_api_numbers_and_existing_bytes_stay_exact() {
     fn assert_no_api_number(value: &JsonValue) {
         match value {

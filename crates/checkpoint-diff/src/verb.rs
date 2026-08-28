@@ -27,6 +27,7 @@ use checkpoint_format::value::{JsonObject, JsonValue};
 use checkpoint_history::error::Error;
 use checkpoint_history::store::StoreReader;
 
+use crate::budget::ResponseBudget;
 use crate::compare::{against_checkpoint, against_fork, display_label};
 use crate::config::validate;
 pub use crate::config::{
@@ -62,7 +63,13 @@ pub fn diff_checkpoints(
     options: &DiffOptions,
 ) -> Result<JsonValue, Error> {
     validate(options)?;
-    run(store, from, Request::Checkpoint(to), options)
+    run(
+        store,
+        from,
+        Request::Checkpoint(to),
+        options,
+        ResponseBudget::integer(options.budget_bytes),
+    )
 }
 
 /// What EACH LINE did since they parted (`--since-fork`): the three-way
@@ -75,19 +82,26 @@ pub fn diff_since_fork(
     options: &DiffOptions,
 ) -> Result<JsonValue, Error> {
     validate(options)?;
-    run(store, from, Request::Fork(to), options)
+    run(
+        store,
+        from,
+        Request::Fork(to),
+        options,
+        ResponseBudget::integer(options.budget_bytes),
+    )
 }
 
-enum Request<'a> {
+pub(crate) enum Request<'a> {
     Checkpoint(&'a str),
     Fork(Option<&'a str>),
 }
 
-fn run(
+pub(crate) fn run(
     store: &StoreReader,
     from: Option<&str>,
     request: Request<'_>,
     options: &DiffOptions,
+    budget: ResponseBudget,
 ) -> Result<JsonValue, Error> {
     // RESOLVED ONCE (diff-verb.mjs:213-215): a ref resolved twice can name two
     // different records if a head moves under the verb.
@@ -248,7 +262,7 @@ fn run(
         ),
     );
 
-    fit_to_budget(payload, &rows, options.budget_bytes)
+    fit_to_budget(payload, &rows, budget)
 }
 
 // ---------------------------------------------------------------------------

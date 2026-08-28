@@ -28,7 +28,7 @@ pub const SAFE_INTEGER_ABS_MAX_I64: i64 = 9_007_199_254_740_991; // 2^53 − 1
 /// Canonical JSON text for `value` (`canonicalize` in `canonical.mjs`).
 pub fn canonicalize(value: &JsonValue) -> Result<String, CheckpointError> {
     let mut out = String::new();
-    encode_value(value, true, &mut out)?;
+    encode_value(value, true, false, &mut out)?;
     Ok(out)
 }
 
@@ -59,7 +59,18 @@ pub fn canonicalize(value: &JsonValue) -> Result<String, CheckpointError> {
 ///   every observable input.)
 pub fn stringify_json(value: &JsonValue) -> Result<String, CheckpointError> {
     let mut out = String::new();
-    encode_value(value, false, &mut out)?;
+    encode_value(value, false, false, &mut out)?;
+    Ok(out)
+}
+
+/// Compact insertion-ordered JSON for an API response.
+///
+/// Unlike [`stringify_json`], this admits finite [`crate::ApiNumber`] leaves
+/// and renders them with JavaScript `Number` spelling. It is never used for
+/// canonical or persisted bytes; those paths continue to reject API numbers.
+pub fn stringify_api_json(value: &JsonValue) -> Result<String, CheckpointError> {
+    let mut out = String::new();
+    encode_value(value, false, true, &mut out)?;
     Ok(out)
 }
 
@@ -106,6 +117,7 @@ pub fn omit(object: &JsonObject, keys: &[&str]) -> JsonObject {
 fn encode_value(
     value: &JsonValue,
     sort_keys: bool,
+    allow_api_numbers: bool,
     out: &mut String,
 ) -> Result<(), CheckpointError> {
     /// One open container: its remaining children plus the `path.len()` it
@@ -166,17 +178,21 @@ fn encode_value(
                 out.push_str(&n.to_string());
             }
             JsonValue::ApiNumber(number) => {
-                return Err(refusal(
-                    "canonical/api-number",
-                    format!("canonical encoding refuses an API-only number at {path}"),
-                    JsonObject::from([
-                        ("path", JsonValue::from(path.as_str())),
-                        (
-                            "value",
-                            JsonValue::from(crate::parse::js_number_to_string(number.get())),
-                        ),
-                    ]),
-                ));
+                if allow_api_numbers {
+                    out.push_str(&crate::parse::js_number_to_string(number.get()));
+                } else {
+                    return Err(refusal(
+                        "canonical/api-number",
+                        format!("canonical encoding refuses an API-only number at {path}"),
+                        JsonObject::from([
+                            ("path", JsonValue::from(path.as_str())),
+                            (
+                                "value",
+                                JsonValue::from(crate::parse::js_number_to_string(number.get())),
+                            ),
+                        ]),
+                    ));
+                }
             }
             JsonValue::Str(s) => write_json_string(s, out),
             JsonValue::Array(entries) => {
@@ -473,5 +489,31 @@ mod tests {
         // Hand-built unsafe integer: refused, same code as canonicalize.
         let err = stringify_json(&JsonValue::Int(SAFE_INTEGER_ABS_MAX_I64 + 1)).unwrap_err();
         assert_eq!(err.code, "canonical/unsafe-integer");
+    }
+
+    #[test]
+    fn api_stringify_is_nonpersisted_and_preserves_number_spelling() {
+        let value = JsonValue::Object(JsonObject::from([
+            (
+                "fraction",
+                JsonValue::ApiNumber(crate::ApiNumber::finite(1.5).unwrap()),
+            ),
+            (
+                "large",
+                JsonValue::ApiNumber(crate::ApiNumber::finite(1e100).unwrap()),
+            ),
+        ]));
+        assert_eq!(
+            stringify_api_json(&value).unwrap(),
+            r#"{"fraction":1.5,"large":1e+100}"#
+        );
+        assert_eq!(
+            stringify_json(&value).unwrap_err().code,
+            "canonical/api-number"
+        );
+        assert_eq!(
+            canonicalize(&value).unwrap_err().code,
+            "canonical/api-number"
+        );
     }
 }

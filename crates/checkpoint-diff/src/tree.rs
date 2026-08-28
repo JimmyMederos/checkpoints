@@ -55,6 +55,7 @@ use checkpoint_reconcile::manifest::{
 use checkpoint_reconcile::plan::{plan_reconcile, Conflict, Effect};
 use checkpoint_reconcile::policy::ReconcilePolicy;
 
+use crate::budget::ResponseBudget;
 use crate::compare::display_label;
 use crate::config::{
     validate, Detail, DiffOptions, DIFF_SCHEMA_VERSION, HUNKS_NOT_REQUESTED, HUNKS_UNREADABLE,
@@ -85,6 +86,22 @@ pub fn diff_tree(
     options: &DiffOptions,
 ) -> Result<JsonValue, Error> {
     validate(options)?;
+    diff_tree_with_budget(
+        store,
+        from,
+        root,
+        options,
+        ResponseBudget::integer(options.budget_bytes),
+    )
+}
+
+pub(crate) fn diff_tree_with_budget(
+    store: &StoreReader,
+    from: Option<&str>,
+    root: &Path,
+    options: &DiffOptions,
+    budget: ResponseBudget,
+) -> Result<JsonValue, Error> {
     let root_path = lexical_resolve(root);
 
     // RESOLVED ONCE, for the same reason the other forms state it.
@@ -373,7 +390,7 @@ pub fn diff_tree(
         ),
     );
 
-    fit_to_budget(payload, &rows, options.budget_bytes)
+    fit_to_budget(payload, &rows, budget)
 }
 
 // ---------------------------------------------------------------------------

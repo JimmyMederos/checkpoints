@@ -15,6 +15,13 @@ fn frozen_public_surface_still_compiles_at_its_published_paths() {
     let _ = api::diff_tree;
     let _ = api::diff_checkpoints;
     let _ = api::diff_since_fork;
+    let _ = api::diff_command;
+    let _: Option<api::DiffCommandRequest> = None;
+    let _ = api::DiffCommandForm::Checkpoint { to: String::new() };
+    let _ = api::DiffCommandForm::SinceFork { to: None };
+    let _ = api::DiffCommandForm::Tree {
+        root: PathBuf::new(),
+    };
     let _ = api::Detail::Files;
     let _ = api::DiffOptions::default();
 
@@ -54,6 +61,29 @@ fn frozen_public_surface_still_compiles_at_its_published_paths() {
     let _: Option<api::text_diff::LineScript> = None;
     let _: Option<api::text_diff::BuiltHunks> = None;
     let _: Option<api::text_diff::FileDiff> = None;
+}
+
+#[test]
+fn command_request_public_fields_and_types_are_frozen() {
+    use checkpoint_diff::{Detail, DiffCommandForm, DiffCommandRequest};
+    use checkpoint_format::ApiNumber;
+
+    let request = DiffCommandRequest {
+        from: Some("main".to_string()),
+        form: DiffCommandForm::Tree {
+            root: PathBuf::from("work"),
+        },
+        paths: vec!["src".to_string()],
+        detail: Detail::Hunks,
+        budget_bytes: ApiNumber::finite(1.5).unwrap(),
+        context: ApiNumber::finite(3.0).unwrap(),
+    };
+    let _: Option<String> = request.from;
+    let _: DiffCommandForm = request.form;
+    let _: Vec<String> = request.paths;
+    let _: Detail = request.detail;
+    let _: ApiNumber = request.budget_bytes;
+    let _: ApiNumber = request.context;
 }
 
 #[test]

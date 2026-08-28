@@ -19,6 +19,56 @@
 use checkpoint_format::stringify_json;
 use checkpoint_format::value::{JsonObject, JsonValue};
 
+/// Engine-owned response-budget representation.
+///
+/// Compatibility callers retain an integer wire value. The command boundary
+/// retains the original finite JavaScript Number as an API-only leaf while
+/// fitting against its integral floor.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ResponseBudget {
+    requested: RequestedBudget,
+    ceiling: i64,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RequestedBudget {
+    Integer(i64),
+    Api(checkpoint_format::ApiNumber),
+}
+
+impl ResponseBudget {
+    pub(crate) fn integer(value: i64) -> Self {
+        Self {
+            requested: RequestedBudget::Integer(value),
+            ceiling: value,
+        }
+    }
+
+    pub(crate) fn api(value: checkpoint_format::ApiNumber) -> Self {
+        let number = value.get();
+        let ceiling = if number >= i64::MAX as f64 {
+            i64::MAX
+        } else {
+            number.floor() as i64
+        };
+        Self {
+            requested: RequestedBudget::Api(value),
+            ceiling,
+        }
+    }
+
+    pub(crate) fn ceiling(self) -> i64 {
+        self.ceiling
+    }
+
+    pub(crate) fn requested_json(self) -> JsonValue {
+        match self.requested {
+            RequestedBudget::Integer(value) => JsonValue::Int(value),
+            RequestedBudget::Api(value) => JsonValue::ApiNumber(value),
+        }
+    }
+}
+
 /// The fixed point of "how many bytes is the thing that contains this number"
 /// (`exactBytes`, budget.mjs:37-45). The serializer's own refusals
 /// (`canonical/unsafe-integer` — reachable only on hand-built values)
@@ -53,6 +103,38 @@ pub fn seal_budget(
     stamped.set("met", JsonValue::Bool(actual <= budget_bytes));
     result.set("budget", JsonValue::Object(stamped));
     // MUTANT:graph-budget-claims-it-fits
+    Ok(result)
+}
+
+/// Seal a command response while retaining its original JavaScript Number.
+pub(crate) fn seal_response_budget(
+    mut result: JsonObject,
+    budget: ResponseBudget,
+) -> Result<JsonObject, checkpoint_format::CheckpointError> {
+    let receipt = result
+        .get("budget")
+        .and_then(JsonValue::as_object)
+        .cloned()
+        .unwrap_or_default();
+    // Measure the compact API response until the receipt's own digit width
+    // reaches a fixed point. Persisted serializers remain uninvolved.
+    let mut measured = 0;
+    for _ in 0..4 {
+        let mut stamped = receipt.clone();
+        stamped.set("actual_bytes", JsonValue::Int(measured));
+        stamped.set("met", JsonValue::Bool(measured <= budget.ceiling()));
+        let mut rebuilt = result.clone();
+        rebuilt.set("budget", JsonValue::Object(stamped));
+        let next = checkpoint_format::stringify_api_json(&JsonValue::Object(rebuilt))?.len() as i64;
+        if next == measured {
+            break;
+        }
+        measured = next;
+    }
+    let mut stamped = receipt;
+    stamped.set("actual_bytes", JsonValue::Int(measured));
+    stamped.set("met", JsonValue::Bool(measured <= budget.ceiling()));
+    result.set("budget", JsonValue::Object(stamped));
     Ok(result)
 }
 
