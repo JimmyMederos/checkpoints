@@ -12,7 +12,7 @@ fn help_and_value_refusals_precede_store_creation() {
         ),
         (
             &["init", "--project="],
-            "REFUSED [cli/flag-missing-value] --project needs a value\n{\n  \"flag\": \"project\",\n  \"got\": null,\n  \"hint\": \"write --project <value> or --project=<value>\"\n}\n",
+            "REFUSED [cli/flag-missing-value] --project needs a value\n{\n  \"flag\": \"project\",\n  \"got\": \"\",\n  \"hint\": \"write --project <value> or --project=<value>\"\n}\n",
         ),
         (
             &["init", "--key-file", "--json"],
