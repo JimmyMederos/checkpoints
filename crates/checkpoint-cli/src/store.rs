@@ -6,7 +6,7 @@
 //! `cli/no-project` refusal instead — the same refusal the JS prints when no
 //! project id can be found, never a silently-created empty store.
 
-use std::path::{Component, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use checkpoint_format::config::{assert_store_ownership, decode_config, StoreConfig, STORE_FILE};
 use checkpoint_format::error::{refusal, CheckpointError};
@@ -73,6 +73,112 @@ pub struct OpenedStore {
     pub root: PathBuf,
     pub store: StoreReader,
     pub config: StoreConfig,
+}
+
+/// Advisory init probe. Parse/decode failures are intentionally retained for
+/// the authoritative initializer, which owns the established layout-prefix
+/// consequence before config refusal. Only an integrity-validated config may
+/// supply a legacy stored root identity.
+pub(crate) struct InitHint {
+    pub(crate) project_id: Option<String>,
+    pub(crate) config: Option<StoreConfig>,
+}
+
+pub(crate) fn init_hint(root: &Path) -> Result<InitHint, CliError> {
+    let none = || InitHint {
+        project_id: None,
+        config: None,
+    };
+    match std::fs::symlink_metadata(root) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(none()),
+        Err(err) => return Err(err.into()),
+    }
+    let root_display = root.to_string_lossy().to_string();
+    let store_fs = checkpoint_history::StoreFs::open(root);
+    let Some(bytes) =
+        (match store_fs.read_file(STORE_FILE, checkpoint_history::ByteBudget::STORE_CONFIG) {
+            Ok(bytes) => bytes,
+            Err(_) => return Ok(none()),
+        })
+    else {
+        return Ok(none());
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Ok(none());
+    };
+    let project_id = checkpoint_format::parse_json(&text)
+        .ok()
+        .and_then(JsonValue::into_object)
+        .and_then(|object| {
+            object
+                .get("project_id")
+                .and_then(JsonValue::as_str)
+                .map(str::to_owned)
+        });
+    let config = decode_config(&text, &root_display).ok();
+    Ok(InitHint { project_id, config })
+}
+
+/// External key material captured before any init effect. The bytes/string
+/// are retained so a successful preflight cannot turn into a later pathname
+/// race or mutation-before-key-read failure.
+pub(crate) enum KeyInput {
+    None,
+    File(Vec<u8>),
+    Environment(String),
+}
+
+pub(crate) fn preflight_key_input(flags: &ParsedArgs) -> Result<KeyInput, CliError> {
+    if let Some(file) = flags.flag("key-file") {
+        return Ok(KeyInput::File(std::fs::read(file)?));
+    }
+    Ok(std::env::var(ENV_KEY_VAR)
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(KeyInput::Environment)
+        .unwrap_or(KeyInput::None))
+}
+
+impl KeyInput {
+    pub(crate) fn derive(
+        &self,
+        config: &StoreConfig,
+    ) -> Result<Option<StaticKeyProvider>, CliError> {
+        let (material, derivation): (Vec<u8>, &str) = match self {
+            KeyInput::None => return Ok(None),
+            KeyInput::File(raw) if raw.len() == 32 => (raw.clone(), "raw"),
+            KeyInput::File(raw) => {
+                let text = String::from_utf8_lossy(raw).trim().to_string();
+                (stretch(&text, config)?, "scrypt")
+            }
+            KeyInput::Environment(inline) => {
+                let trimmed = inline.trim();
+                let decoded = decode_lenient(trimmed);
+                if decoded.len() == 32 {
+                    (decoded, "raw")
+                } else {
+                    (stretch(trimmed, config)?, "scrypt")
+                }
+            }
+        };
+        if material.len() != 32 {
+            return Err(refusal(
+                "cli/bad-key",
+                format!("derived env key must be 32 bytes; got {}", material.len()),
+                JsonObject::from([
+                    ("length", JsonValue::Int(material.len() as i64)),
+                    ("derivation", JsonValue::from(derivation)),
+                ]),
+            )
+            .into());
+        }
+        Ok(Some(StaticKeyProvider::new().insert(
+            KEY_ID,
+            &KEY_VERSION.to_string(),
+            &material,
+        )))
+    }
 }
 
 /// `resolveStore(flags, { requireProject: true })` minus the minting. Every
@@ -171,47 +277,7 @@ pub fn load_key_provider(
     flags: &ParsedArgs,
     config: &StoreConfig,
 ) -> Result<Option<StaticKeyProvider>, CliError> {
-    let file = flags.flag("key-file");
-    let inline = std::env::var(ENV_KEY_VAR).ok();
-
-    let (material, derivation): (Vec<u8>, &str) = if let Some(file) = file {
-        let raw = std::fs::read(file)?;
-        if raw.len() == 32 {
-            (raw, "raw")
-        } else {
-            // `raw.toString("utf8")` — invalid sequences become U+FFFD, as
-            // Node's lossy decode does.
-            let text = String::from_utf8_lossy(&raw).trim().to_string();
-            (stretch(&text, config)?, "scrypt")
-        }
-    } else if let Some(inline) = inline.filter(|s| !s.is_empty()) {
-        let trimmed = inline.trim();
-        let decoded = decode_lenient(trimmed);
-        if decoded.len() == 32 {
-            (decoded, "raw")
-        } else {
-            (stretch(trimmed, config)?, "scrypt")
-        }
-    } else {
-        return Ok(None);
-    };
-
-    if material.len() != 32 {
-        return Err(refusal(
-            "cli/bad-key",
-            format!("derived env key must be 32 bytes; got {}", material.len()),
-            JsonObject::from([
-                ("length", JsonValue::Int(material.len() as i64)),
-                ("derivation", JsonValue::from(derivation)),
-            ]),
-        )
-        .into());
-    }
-    Ok(Some(StaticKeyProvider::new().insert(
-        KEY_ID,
-        &KEY_VERSION.to_string(),
-        &material,
-    )))
+    preflight_key_input(flags)?.derive(config)
 }
 
 /// `keyFromPassphrase(text, Buffer.from(kdf.salt, "base64"), kdf)` — the

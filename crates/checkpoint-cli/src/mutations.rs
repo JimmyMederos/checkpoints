@@ -17,13 +17,13 @@ use std::path::{Path, PathBuf};
 use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 
-use checkpoint_capture::payload::{root_identity, CaptureRequest};
+use checkpoint_capture::payload::CaptureRequest;
 use checkpoint_store::save::{captured_files_lane_with_notices, checkpoint, CheckpointArgs};
 use checkpoint_store::Publisher;
 
 use crate::args::ParsedArgs;
 use crate::emit::emit;
-use crate::store::{resolve_store, resolve_store_root, CliError};
+use crate::store::{init_hint, preflight_key_input, resolve_store, resolve_store_root, CliError};
 
 /// The mutation verbs' default head — the same name the JS engine uses.
 const DEFAULT_HEAD: &str = "main";
@@ -62,45 +62,64 @@ fn no_root_refusal(code: &'static str) -> CheckpointError {
 // init
 // ---------------------------------------------------------------------------
 
-/// `init --project <id>`: bootstrap (or idempotently reopen) the disposable
-/// store. THE ROOT ID IS DERIVED, NOT REMEMBERED: it is the deterministic
-/// root identity of the store-root path itself (`root_identity`), so a
-/// reopen of the same path derives the same ownership pair without any side
-/// channel — and a different path is by construction a foreign store.
+/// Frozen `init`: choose explicit, stored, or cwd-basename project identity;
+/// mint fresh CLI stores with `root_id = project_id`; preserve an existing
+/// store's stamped root identity byte-for-byte. External key bytes are read
+/// before any init effect and derived against the winning stored KDF.
 pub fn cmd_init(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
-    let project = parsed.flag("project").ok_or_else(|| {
-        refusal(
-            "cli/usage",
-            "init needs --project <id> (`checkpoint-rs init --project <id>`)",
-            JsonObject::new(),
-        )
-    })?;
-    if project.trim().is_empty() {
+    let store_root = resolve_store_root(parsed)?;
+    let key_input = preflight_key_input(parsed)?;
+    let hint = init_hint(&store_root)?;
+    let project = parsed
+        .flag("project")
+        .map(str::to_owned)
+        .or(hint.project_id.clone())
+        .unwrap_or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .and_then(|cwd| {
+                    cwd.file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                })
+                .unwrap_or_default()
+        });
+    if project.is_empty() {
         return Err(refusal(
-            "cli/usage",
-            "--project needs a non-empty project id",
+            "store/no-project",
+            "openStore needs a projectId — stores are per-project (spec §5)",
             JsonObject::new(),
         )
         .into());
     }
-    let store_root = resolve_store_root(parsed)?;
-    let root_id = root_identity(&store_root);
-    let outcome = checkpoint_store::init_store(&store_root, project, &root_id, now_epoch_ms)?;
+    let root_id = hint
+        .config
+        .as_ref()
+        .filter(|config| config.project_id() == Some(project.as_str()))
+        .and_then(|config| config.root_id())
+        .unwrap_or(project.as_str())
+        .to_owned();
+
+    // Existing stores can derive before repair/mutation. Fresh stores need
+    // the KDF salt minted by the initializer, so derivation follows init but
+    // never re-reads the external pathname/environment.
+    if let Some(config) = hint.config.as_ref() {
+        let _ = key_input.derive(config)?;
+    }
+    let outcome = checkpoint_store::init_store(&store_root, &project, &root_id, now_epoch_ms)?;
+    if hint.config.is_none() {
+        let _ = key_input.derive(outcome.store.config())?;
+    }
     let payload = JsonValue::Object(JsonObject::from([
         ("store", JsonValue::from(store_root.display().to_string())),
-        ("project_id", JsonValue::from(project)),
-        ("root_id", JsonValue::from(root_id.as_str())),
-        ("created", JsonValue::Bool(outcome.created)),
+        (
+            "config",
+            JsonValue::Object(outcome.store.config().value().clone()),
+        ),
     ]));
-    let lines = vec![format!(
-        "{} store {}",
-        if outcome.created {
-            "initialized"
-        } else {
-            "reopened"
-        },
-        store_root.display()
-    )];
+    let lines = vec![
+        format!("initialized checkpoint store at {}", store_root.display()),
+        format!("project: {project}"),
+    ];
     emit(parsed, &payload, &lines, stdout)?;
     Ok(0)
 }

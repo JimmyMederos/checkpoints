@@ -10,6 +10,8 @@ mod gc;
 mod general;
 #[path = "cli/head_verbs.rs"]
 mod head_verbs;
+#[path = "cli/init.rs"]
+mod init;
 #[path = "cli/prove.rs"]
 mod prove;
 #[path = "cli/restore.rs"]
