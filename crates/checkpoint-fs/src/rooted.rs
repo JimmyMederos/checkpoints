@@ -60,6 +60,14 @@ impl RemovalWitness {
         file.take(limit.saturating_add(1))
             .read_to_end(&mut bytes)
             .map_err(|error| crate::error::io(error, "read witnessed file", "<witness>"))?;
+        if bytes.len() as u64 > limit {
+            return Err(crate::error::budget_exceeded(
+                "<witness>",
+                "witness",
+                bytes.len() as u64,
+                limit,
+            ));
+        }
         Ok(bytes)
     }
     /// Size measured from the retained file handle.

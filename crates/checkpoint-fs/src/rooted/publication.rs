@@ -95,7 +95,7 @@ impl<D: DirHandle> StagedPublication<'_, D> {
         final_name: &str,
         options: PublishOptions,
     ) -> Result<PublishOutcome, CheckpointError> {
-        let result = self.promote_inner(dest_parent_rel, final_name, options);
+        let result = self.promote_inner(dest_parent_rel, final_name, options, false);
         if result.is_ok() {
             // The rename consumed the staging name; Drop must not sweep.
             self.live = false;
@@ -104,11 +104,31 @@ impl<D: DirHandle> StagedPublication<'_, D> {
         result
     }
 
+    /// Promote the fully written staging inode atomically only while the
+    /// destination is absent.
+    ///
+    /// A destination that already exists is never replaced. All of the
+    /// retained-root, post-promotion identity, content, and durability
+    /// checks performed by [`Self::promote`] remain in force.
+    pub fn promote_noreplace(
+        mut self,
+        dest_parent_rel: &str,
+        final_name: &str,
+        options: PublishOptions,
+    ) -> Result<PublishOutcome, CheckpointError> {
+        let result = self.promote_inner(dest_parent_rel, final_name, options, true);
+        if result.is_ok() {
+            self.live = false;
+        }
+        result
+    }
+
     fn promote_inner(
         &self,
         dest_parent_rel: &str,
         final_name: &str,
         options: PublishOptions,
+        no_replace: bool,
     ) -> Result<PublishOutcome, CheckpointError> {
         // C5: both names validated before any syscall. An empty parent
         // names the ROOT ITSELF (e.g. `store.json` at the store top level);
@@ -165,9 +185,17 @@ impl<D: DirHandle> StagedPublication<'_, D> {
         // rename still lands IN THE WITNESSED DIRECTORY INODE (rename(2)
         // never follows the resolved target of a dirfd-relative path) —
         // nothing escapes, and the verification below catches the swap.
-        self.tmp_dir
-            .rename(OsStr::new(&self.staging), &dest_dir, OsStr::new(final_name))
-            .map_err(|e| io_err(e, "promote", dest_parent_rel))?;
+        let renamed = if no_replace {
+            self.tmp_dir.rename_noreplace(
+                OsStr::new(&self.staging),
+                &dest_dir,
+                OsStr::new(final_name),
+            )
+        } else {
+            self.tmp_dir
+                .rename(OsStr::new(&self.staging), &dest_dir, OsStr::new(final_name))
+        };
+        renamed.map_err(|e| io_err(e, "promote", dest_parent_rel))?;
         // The rename is ATOMIC (POSIX): from here on the destination name
         // holds either nothing or the whole file — a death at this boundary
         // leaves whole, byte-verifiable bytes at their address.

@@ -45,7 +45,10 @@ fn persistent_root_replacement_refuses_at_every_gc_authority_boundary() {
     for seam in checkpoint_format::seam::GC_PAUSE_POINTS
         .iter()
         .copied()
-        .filter(|seam| *seam != "gc:transition-validated-before-restore")
+        .filter(|seam| {
+            !seam.starts_with("gc:transition-validated")
+                && !seam.starts_with("gc:recovery-preflight")
+        })
     {
         with_clock("4102444800000", || {
             let root = fixture();

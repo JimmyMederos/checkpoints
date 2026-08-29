@@ -3,6 +3,32 @@ use checkpoint_store::{garbage_collect, GcRequest};
 
 use super::support::{add_orphans, fixture, with_clock};
 
+fn durable_tree(root: &std::path::Path, rel: &str) -> Vec<(String, Vec<u8>)> {
+    fn walk(base: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(String, Vec<u8>)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                walk(base, &entry.path(), out);
+            } else {
+                out.push((
+                    entry
+                        .path()
+                        .strip_prefix(base)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                    std::fs::read(entry.path()).unwrap(),
+                ));
+            }
+        }
+    }
+    let base = root.join(rel);
+    let mut rows = Vec::new();
+    walk(&base, &base, &mut rows);
+    rows.sort_by(|left, right| left.0.cmp(&right.0));
+    rows
+}
+
 #[test]
 fn report_is_read_only_and_carries_the_complete_plan_shape() {
     let root = fixture();
@@ -221,5 +247,51 @@ fn consent_writes_decisions_before_deleting_records_then_blobs() {
             .count(),
         sweep.get("swept_objects").unwrap().as_int().unwrap() as usize
     );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn composed_roots_preserve_every_reachable_record_and_object_byte() {
+    let root = fixture();
+    let records_before = durable_tree(&root, "records");
+    let objects_before = durable_tree(&root, "objects");
+    let (orphan_record, orphan_blob) = add_orphans(&root);
+    with_clock("4102444800000", || {
+        garbage_collect(GcRequest {
+            root: root.clone(),
+            consented: true,
+            project_id: None,
+        })
+        .unwrap()
+    });
+    assert!(!orphan_record.exists());
+    assert!(!orphan_blob.exists());
+    assert_eq!(durable_tree(&root, "records"), records_before);
+    assert_eq!(durable_tree(&root, "objects"), objects_before);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn missing_reachable_refuses_before_receipts_or_orphan_deletion() {
+    let root = fixture();
+    let missing = "0f444c7cdbb901b8230e958b9c72fd5074dc234a7dc320f82185bff3211be7d9";
+    std::fs::remove_file(root.join("objects/0f").join(missing)).unwrap();
+    let (orphan_record, orphan_blob) = add_orphans(&root);
+    let error = with_clock("4102444800000", || {
+        garbage_collect(GcRequest {
+            root: root.clone(),
+            consented: true,
+            project_id: None,
+        })
+        .unwrap_err()
+    });
+    assert_eq!(error.code, "gc/cannot-assess");
+    assert_eq!(
+        error.detail.get("reason").and_then(JsonValue::as_str),
+        Some("object-unreadable")
+    );
+    assert!(orphan_record.exists());
+    assert!(orphan_blob.exists());
+    assert!(!root.join("gc").exists());
     std::fs::remove_dir_all(root).unwrap();
 }

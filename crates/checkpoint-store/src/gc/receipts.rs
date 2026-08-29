@@ -166,6 +166,8 @@ pub(crate) fn recover_pending_transitions(
     authority: &PlatformRootedDir,
     pending: &[PendingRun],
 ) -> Result<(), CheckpointError> {
+    let mut canonical_targets = std::collections::BTreeSet::new();
+    let mut restore_plan: Vec<(String, Vec<u8>)> = Vec::new();
     for run in pending {
         let mut expected = std::collections::BTreeSet::new();
         for decision in &run.decisions {
@@ -192,10 +194,21 @@ pub(crate) fn recover_pending_transitions(
                         JsonObject::from([("run", JsonValue::from(run.run.as_str()))]),
                     )
                 })?;
-            if canonical_rel(kind, id).is_none() {
+            let Some(canonical) = canonical_rel(kind, id) else {
                 return Err(refusal(
                     "gc/cannot-assess",
                     "a collectable GC decision names an invalid object",
+                    JsonObject::from([
+                        ("run", JsonValue::from(run.run.as_str())),
+                        ("kind", JsonValue::from(kind)),
+                        ("id", JsonValue::from(id)),
+                    ]),
+                ));
+            };
+            if !canonical_targets.insert(canonical) {
+                return Err(refusal(
+                    "gc/cannot-assess",
+                    "pending GC decisions claim the same canonical target more than once",
                     JsonObject::from([
                         ("run", JsonValue::from(run.run.as_str())),
                         ("kind", JsonValue::from(kind)),
@@ -276,20 +289,7 @@ pub(crate) fn recover_pending_transitions(
                 ));
             }
             crate::seam::pause_point("gc:transition-validated-before-restore");
-            if authority
-                .create_file_exclusive_durable(&rel, &bytes)?
-                .is_none()
-            {
-                return Err(refusal(
-                    "gc/cannot-assess",
-                    "the canonical address was recreated while restoring a validated GC transition",
-                    JsonObject::from([
-                        ("kind", JsonValue::from(kind)),
-                        ("id", JsonValue::from(id)),
-                        ("path", JsonValue::from(rel)),
-                    ]),
-                ));
-            }
+            restore_plan.push((rel, bytes));
         }
         if let Some(entries) = authority.read_dir_bounded(&removals_rel, ByteBudget::DIR_ENTRIES)? {
             for entry in entries {
@@ -312,6 +312,39 @@ pub(crate) fn recover_pending_transitions(
                 }
             }
         }
+    }
+    crate::seam::pause_point("gc:recovery-preflight-complete-before-publish");
+    for (rel, _) in &restore_plan {
+        if authority.witness_regular_file(rel)?.is_some() {
+            return Err(refusal(
+                "gc/cannot-assess",
+                "a canonical recovery target already exists before recovery effects",
+                JsonObject::from([("path", JsonValue::from(rel.as_str()))]),
+            ));
+        }
+    }
+    for (rel, bytes) in restore_plan {
+        let (parent, name) = rel.rsplit_once('/').ok_or_else(|| {
+            refusal(
+                "gc/cannot-assess",
+                "a recovery target has no canonical parent",
+                JsonObject::from([("path", JsonValue::from(rel.as_str()))]),
+            )
+        })?;
+        authority
+            .stage_publication("tmp", "gc-recover", &bytes, PublishOptions::DURABLE)?
+            .promote_noreplace(parent, name, PublishOptions::DURABLE)
+            .map_err(|error| {
+                if error.code == "EEXIST" || error.code == "AlreadyExists" {
+                    refusal(
+                        "gc/cannot-assess",
+                        "the canonical address was recreated during atomic GC recovery",
+                        JsonObject::from([("path", JsonValue::from(rel.as_str()))]),
+                    )
+                } else {
+                    error
+                }
+            })?;
     }
     Ok(())
 }

@@ -64,27 +64,49 @@ fn pending_decision_is_re_marked_and_reachable_content_is_announced_not_replayed
             .and_then(JsonValue::as_str)
             == Some(id.as_str())
     }));
-    let done = std::fs::read_to_string(old.join("done.json")).unwrap();
-    assert!(done.contains("\"superseded_by\""));
+    let done = checkpoint_format::parse_plain_json(
+        std::fs::read_to_string(old.join("done.json"))
+            .unwrap()
+            .trim(),
+    )
+    .unwrap();
+    assert_eq!(
+        done.as_object().unwrap().keys().collect::<Vec<_>>(),
+        vec![
+            "record_type",
+            "run",
+            "armed",
+            "swept",
+            "superseded_by",
+            "why",
+            "finished_at"
+        ]
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn resurrection_preserves_bytes_presence_value_and_key_order() {
     let root = fixture();
-    let id = current_record(&root);
+    let ids: Vec<String> = std::fs::read_dir(root.join("objects"))
+        .unwrap()
+        .flat_map(|shard| std::fs::read_dir(shard.unwrap().path()).unwrap())
+        .take(4)
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 4);
     let old = root.join("gc/old-shapes");
     std::fs::create_dir_all(&old).unwrap();
     let mut rows = Vec::new();
-    for bytes in [
+    for (id, bytes) in ids.iter().zip([
         None,
         Some(JsonValue::Null),
         Some(checkpoint_format::parse_plain_json("1.5").unwrap()),
         Some(checkpoint_format::parse_plain_json("9007199254740992").unwrap()),
-    ] {
+    ]) {
         let mut row = JsonObject::from([
             ("verdict", JsonValue::from("collectable")),
-            ("kind", JsonValue::from("record")),
+            ("kind", JsonValue::from("blob")),
             ("id", JsonValue::from(id.as_str())),
         ]);
         if let Some(bytes) = bytes {
@@ -319,13 +341,15 @@ fn post_validation_transition_swap_never_installs_attacker_bytes() {
     let release = root.with_extension("validated-release");
     std::env::set_var("CHECKPOINT_PAUSE_SIGNAL", &signal);
     std::env::set_var("CHECKPOINT_PAUSE_RELEASE", &release);
-    let child = paused_gc(root.clone(), "gc:transition-validated-before-restore");
+    let child = paused_gc(
+        root.clone(),
+        "gc:recovery-preflight-complete-before-publish",
+    );
     wait_for(&signal);
     std::fs::rename(&staged, &displaced).unwrap();
     std::fs::write(&staged, b"attacker").unwrap();
     std::fs::write(&release, b"release\n").unwrap();
-    let error = child.join().unwrap().unwrap_err();
-    assert_eq!(error.code, "gc/cannot-assess");
+    child.join().unwrap().unwrap();
     assert_eq!(std::fs::read(&canonical).unwrap(), original);
     assert_eq!(std::fs::read(&staged).unwrap(), b"attacker");
     assert_eq!(std::fs::read(&displaced).unwrap(), original);
@@ -398,6 +422,48 @@ fn malformed_decision_authority_and_unexplained_transitions_refuse() {
         assert!(!pending.join("done.json").exists());
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[test]
+fn duplicate_pending_targets_refuse_before_any_recovery_write() {
+    let root = fixture();
+    let canonical = std::fs::read_dir(root.join("objects"))
+        .unwrap()
+        .flat_map(|shard| std::fs::read_dir(shard.unwrap().path()).unwrap())
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let id = canonical.file_name().unwrap().to_str().unwrap().to_string();
+    let bytes = std::fs::read(&canonical).unwrap();
+    let pending = root.join("gc/duplicate/removals");
+    std::fs::create_dir_all(&pending).unwrap();
+    let row = JsonValue::Object(JsonObject::from([
+        ("verdict", JsonValue::from("collectable")),
+        ("kind", JsonValue::from("blob")),
+        ("id", JsonValue::from(id.as_str())),
+    ]));
+    let line = stringify_plain_json(&row).unwrap();
+    std::fs::write(
+        root.join("gc/duplicate/decisions.jsonl"),
+        format!("{line}\n{line}\n"),
+    )
+    .unwrap();
+    let staged = pending.join(format!("blob-{id}"));
+    std::fs::rename(&canonical, &staged).unwrap();
+    let error = with_clock("4102444800000", || {
+        garbage_collect(GcRequest {
+            root: root.clone(),
+            consented: true,
+            project_id: None,
+        })
+        .unwrap_err()
+    });
+    assert_eq!(error.code, "gc/cannot-assess");
+    assert!(!canonical.exists());
+    assert_eq!(std::fs::read(staged).unwrap(), bytes);
+    assert!(!root.join("gc/duplicate/done.json").exists());
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

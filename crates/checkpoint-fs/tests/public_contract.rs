@@ -289,4 +289,13 @@ fn witnessed_durable_removal_surface_is_typed_and_opaque() {
     ) -> Result<Vec<u8>, checkpoint_format::CheckpointError> =
         checkpoint_fs::RemovalWitness::read_bounded;
     let _: ClaimFn = checkpoint_fs::PlatformRootedDir::create_file_exclusive_durable;
+    fn promote_noreplace_compiles(
+        staged: checkpoint_fs::StagedPublication<'_, checkpoint_fs::PlatformDir>,
+        parent: &str,
+        name: &str,
+        options: checkpoint_fs::PublishOptions<'_>,
+    ) -> Result<checkpoint_fs::PublishOutcome, checkpoint_format::CheckpointError> {
+        staged.promote_noreplace(parent, name, options)
+    }
+    let _ = promote_noreplace_compiles;
 }

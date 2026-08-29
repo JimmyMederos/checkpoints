@@ -260,6 +260,21 @@ fn authority_release_never_deletes_a_same_stamp_replacement_inode() {
 }
 
 #[test]
+fn authority_release_cleans_its_temporary_transition() {
+    let root = TempRoot::new("authority-release-clean");
+    std::fs::create_dir_all(root.path().join("tmp")).unwrap();
+    let authority = checkpoint_fs::PlatformRootedDir::open(root.path()).unwrap();
+    let mut lock = StoreLock::new_on_authority(root.path(), &authority).unwrap();
+    lock.acquire("mine").unwrap();
+    assert!(lock.release().unwrap());
+    assert!(!root.path().join(LOCK_FILE).exists());
+    assert!(std::fs::read_dir(root.path().join("tmp"))
+        .unwrap()
+        .next()
+        .is_none());
+}
+
+#[test]
 fn with_lock_wraps_work_and_releases_through_inner_refusals() {
     let root = TempRoot::new("withlock");
     let outcome: Result<i32, CheckpointError> = with_lock(root.path(), "probe", |_| {

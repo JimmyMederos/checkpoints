@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use checkpoint_fs::PlatformRootedDir;
+use checkpoint_fs::PublishOptions;
 
 fn root() -> PathBuf {
     let path = std::env::temp_dir().join(format!(
@@ -13,6 +14,31 @@ fn root() -> PathBuf {
     ));
     std::fs::create_dir_all(&path).unwrap();
     path
+}
+
+#[test]
+fn no_replace_publication_never_clobbers_an_existing_canonical_name() {
+    let path = root();
+    std::fs::create_dir_all(path.join("tmp")).unwrap();
+    std::fs::create_dir_all(path.join("objects/aa")).unwrap();
+    std::fs::write(path.join("objects/aa/address"), b"attacker").unwrap();
+    let authority = PlatformRootedDir::open(&path).unwrap();
+    let staged = authority
+        .stage_publication("tmp", "gc-recover", b"validated", PublishOptions::DURABLE)
+        .unwrap();
+    let error = staged
+        .promote_noreplace("objects/aa", "address", PublishOptions::DURABLE)
+        .unwrap_err();
+    assert!(error.code == "EEXIST" || error.code == "ERROR_FILE_EXISTS");
+    assert_eq!(
+        std::fs::read(path.join("objects/aa/address")).unwrap(),
+        b"attacker"
+    );
+    assert!(std::fs::read_dir(path.join("tmp"))
+        .unwrap()
+        .next()
+        .is_none());
+    std::fs::remove_dir_all(path).unwrap();
 }
 
 #[test]

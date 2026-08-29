@@ -559,6 +559,7 @@ impl StoreLock {
                     )
                 })?;
             authority.finish_staged_removal(&staged)?;
+            authority.remove_entry(&transition)?;
             return Ok(());
         }
         // Removes the NAME (win32: unlink-as-a-link semantics via std).

@@ -134,6 +134,7 @@ pub const PAUSE_POINTS: &[&str] = &[
     "gc:planned-before-receipts",
     "gc:transition-staged-before-unlink",
     "gc:transition-validated-before-restore",
+    "gc:recovery-preflight-complete-before-publish",
     // Gate-4 conductor mandate (Finding 3): THE MATERIALIZER'S OWN
     // observation-to-effect windows, inside the SHARED effect engine
     // (checkpoint-reconcile::engine) so BOTH consumers — prove's scratch
@@ -177,6 +178,7 @@ pub const GC_PAUSE_POINTS: &[&str] = &[
     "gc:planned-before-receipts",
     "gc:transition-staged-before-unlink",
     "gc:transition-validated-before-restore",
+    "gc:recovery-preflight-complete-before-publish",
 ];
 
 /// Wait at point `name`, if this process is armed here, until the release
