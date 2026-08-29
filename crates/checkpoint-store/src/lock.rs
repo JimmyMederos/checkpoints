@@ -559,7 +559,10 @@ impl StoreLock {
                     )
                 })?;
             authority.finish_staged_removal(&staged)?;
-            authority.remove_entry(&transition)?;
+            // Retain the zero-byte transition as truthful release evidence.
+            // Re-resolving this attacker-visible temporary name for cleanup
+            // could delete a replacement entry rather than the witnessed
+            // lock inode.
             return Ok(());
         }
         // Removes the NAME (win32: unlink-as-a-link semantics via std).

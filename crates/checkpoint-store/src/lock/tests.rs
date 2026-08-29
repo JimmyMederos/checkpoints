@@ -260,7 +260,7 @@ fn authority_release_never_deletes_a_same_stamp_replacement_inode() {
 }
 
 #[test]
-fn authority_release_cleans_its_temporary_transition() {
+fn authority_release_retains_zero_byte_transition_evidence() {
     let root = TempRoot::new("authority-release-clean");
     std::fs::create_dir_all(root.path().join("tmp")).unwrap();
     let authority = checkpoint_fs::PlatformRootedDir::open(root.path()).unwrap();
@@ -268,10 +268,16 @@ fn authority_release_cleans_its_temporary_transition() {
     lock.acquire("mine").unwrap();
     assert!(lock.release().unwrap());
     assert!(!root.path().join(LOCK_FILE).exists());
-    assert!(std::fs::read_dir(root.path().join("tmp"))
+    let transitions: Vec<_> = std::fs::read_dir(root.path().join("tmp"))
         .unwrap()
-        .next()
-        .is_none());
+        .map(|entry| entry.unwrap())
+        .collect();
+    assert_eq!(transitions.len(), 1);
+    assert!(transitions[0]
+        .file_name()
+        .to_string_lossy()
+        .starts_with("lock-release-"));
+    assert_eq!(transitions[0].metadata().unwrap().len(), 0);
 }
 
 #[test]

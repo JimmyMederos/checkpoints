@@ -314,16 +314,24 @@ pub(crate) fn recover_pending_transitions(
         }
     }
     crate::seam::pause_point("gc:recovery-preflight-complete-before-publish");
-    for (rel, _) in &restore_plan {
-        if authority.witness_regular_file(rel)?.is_some() {
-            return Err(refusal(
-                "gc/cannot-assess",
-                "a canonical recovery target already exists before recovery effects",
-                JsonObject::from([("path", JsonValue::from(rel.as_str()))]),
-            ));
+    let mut publish_plan = Vec::new();
+    for (rel, bytes) in restore_plan {
+        if let Some(existing) = authority.witness_regular_file(&rel)? {
+            let matches = existing
+                .read_bounded(bytes.len() as u64)
+                .is_ok_and(|found| found == bytes);
+            if !matches {
+                return Err(refusal(
+                    "gc/cannot-assess",
+                    "a canonical recovery target already exists with conflicting bytes",
+                    JsonObject::from([("path", JsonValue::from(rel.as_str()))]),
+                ));
+            }
+        } else {
+            publish_plan.push((rel, bytes));
         }
     }
-    for (rel, bytes) in restore_plan {
+    for (rel, bytes) in publish_plan {
         let (parent, name) = rel.rsplit_once('/').ok_or_else(|| {
             refusal(
                 "gc/cannot-assess",
@@ -335,7 +343,7 @@ pub(crate) fn recover_pending_transitions(
             .stage_publication("tmp", "gc-recover", &bytes, PublishOptions::DURABLE)?
             .promote_noreplace(parent, name, PublishOptions::DURABLE)
             .map_err(|error| {
-                if error.code == "EEXIST" || error.code == "AlreadyExists" {
+                if is_already_exists_code(&error.code) {
                     refusal(
                         "gc/cannot-assess",
                         "the canonical address was recreated during atomic GC recovery",
@@ -345,8 +353,32 @@ pub(crate) fn recover_pending_transitions(
                     error
                 }
             })?;
+        crate::seam::pause_point("gc:recovery-target-published");
     }
     Ok(())
+}
+
+fn is_already_exists_code(code: &str) -> bool {
+    matches!(
+        code,
+        "EEXIST" | "AlreadyExists" | "ERROR_FILE_EXISTS" | "ERROR_ALREADY_EXISTS"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn platform_no_replace_conflicts_share_one_gc_classification() {
+        for code in [
+            "EEXIST",
+            "AlreadyExists",
+            "ERROR_FILE_EXISTS",
+            "ERROR_ALREADY_EXISTS",
+        ] {
+            assert!(super::is_already_exists_code(code));
+        }
+        assert!(!super::is_already_exists_code("EPERM"));
+    }
 }
 
 fn decision(run: &str, row: &Candidate) -> JsonValue {

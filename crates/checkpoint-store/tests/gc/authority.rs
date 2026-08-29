@@ -48,6 +48,7 @@ fn persistent_root_replacement_refuses_at_every_gc_authority_boundary() {
         .filter(|seam| {
             !seam.starts_with("gc:transition-validated")
                 && !seam.starts_with("gc:recovery-preflight")
+                && !seam.starts_with("gc:recovery-target")
         })
     {
         with_clock("4102444800000", || {

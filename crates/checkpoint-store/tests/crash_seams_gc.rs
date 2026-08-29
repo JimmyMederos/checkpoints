@@ -237,6 +237,63 @@ fn transition_kill_case(scale: usize) {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+fn recovery_publication_kill_case(scale: usize) {
+    let root = fixture(&format!("recovery-publication-{scale}"));
+    let run = "interrupted-recovery";
+    let run_dir = root.join("gc").join(run);
+    std::fs::create_dir_all(run_dir.join("removals")).unwrap();
+    let canonical: Vec<PathBuf> = std::fs::read_dir(root.join("objects"))
+        .unwrap()
+        .flat_map(|shard| std::fs::read_dir(shard.unwrap().path()).unwrap())
+        .take(scale)
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(canonical.len(), scale);
+    let mut decisions = String::new();
+    let mut expected = Vec::new();
+    for path in &canonical {
+        let id = path.file_name().unwrap().to_str().unwrap();
+        expected.push((path.clone(), std::fs::read(path).unwrap()));
+        let row = checkpoint_format::JsonValue::Object(checkpoint_format::JsonObject::from([
+            ("verdict", checkpoint_format::JsonValue::from("collectable")),
+            ("kind", checkpoint_format::JsonValue::from("blob")),
+            ("id", checkpoint_format::JsonValue::from(id)),
+        ]));
+        decisions.push_str(&checkpoint_format::stringify_plain_json(&row).unwrap());
+        decisions.push('\n');
+        std::fs::rename(path, run_dir.join("removals").join(format!("blob-{id}"))).unwrap();
+    }
+    std::fs::write(run_dir.join("decisions.jsonl"), decisions).unwrap();
+    let signal = root.with_extension("recovery-signal");
+    let release = root.with_extension("recovery-release");
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--probe", root.to_str().unwrap()])
+        .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
+        .env("CHECKPOINT_PAUSE_AT", "gc:recovery-target-published")
+        .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
+        .env("CHECKPOINT_PAUSE_RELEASE", &release)
+        .env("CHECKPOINT_RS_NOW_MS", CLOCK)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !signal.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "recovery publication pause did not engage"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    child.kill().unwrap();
+    assert!(!child.wait().unwrap().success());
+    assert_eq!(canonical.iter().filter(|path| path.exists()).count(), 1);
+    resume(&root, &run_dir);
+    for (path, bytes) in expected {
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+    let _ = std::fs::remove_file(signal);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--probe") {
@@ -250,6 +307,9 @@ fn main() {
     }
     for scale in [1, 3] {
         transition_kill_case(scale);
+    }
+    for scale in [2, 3] {
+        recovery_publication_kill_case(scale);
     }
     println!("ok - all GC crash prefixes and cold resumes are truthful");
 }
