@@ -1,0 +1,233 @@
+//! Conservative reachability evidence for malformed persisted graph edges.
+
+mod common;
+
+use checkpoint_format::canonical::canonical_bytes;
+use checkpoint_format::heads::head_filename;
+use checkpoint_format::records::{compute_id, compute_integrity};
+use checkpoint_format::value::{JsonObject, JsonValue};
+use checkpoint_history::{StoreReader, WalkOutcome};
+
+use common::{mint_record, paths_of, temp_store, write_head, write_journal};
+
+const T0: &str = "2026-08-01T00:00:00.000Z";
+
+fn write_head_value(root: &std::path::Path, name: &str, checkpoint_id: Option<JsonValue>) {
+    let paths = paths_of(root);
+    let mut head = JsonObject::from([
+        ("name", JsonValue::from(name)),
+        ("promoted", JsonValue::Bool(false)),
+        ("forked_from", JsonValue::Null),
+        ("created_at", JsonValue::from(T0)),
+        ("updated_at", JsonValue::from(T0)),
+    ]);
+    if let Some(checkpoint_id) = checkpoint_id {
+        head.set("checkpoint_id", checkpoint_id);
+    }
+    std::fs::write(
+        paths.heads_dir.join(head_filename(name).unwrap()),
+        canonical_bytes(&JsonValue::Object(head)).unwrap(),
+    )
+    .unwrap();
+}
+
+fn write_record_with_parents(root: &std::path::Path, parents: Vec<JsonValue>) -> String {
+    let paths = paths_of(root);
+    let draft = JsonObject::from([
+        ("schema_version", JsonValue::from("1.0")),
+        ("project_id", JsonValue::from("test-project")),
+        ("root_id", JsonValue::from("test-root")),
+        (
+            "producer",
+            JsonValue::Object(JsonObject::from([
+                ("app", JsonValue::from("checkpoint-history-tests")),
+                ("version", JsonValue::from("malformed-parent")),
+            ])),
+        ),
+        ("ts", JsonValue::from(T0)),
+        ("parents", JsonValue::Array(parents)),
+        ("timeline_id", JsonValue::from("default")),
+        ("lanes", JsonValue::Object(JsonObject::new())),
+    ]);
+    let id = compute_id(&draft).unwrap().to_string();
+    let mut record = draft;
+    record.set("id", JsonValue::from(id.as_str()));
+    record.set("short_serial", JsonValue::from(&id[..8]));
+    let integrity = compute_integrity(&record).unwrap().to_string();
+    record.set("integrity", JsonValue::from(integrity));
+    let shard = paths.records_dir.join(&id[..2]);
+    std::fs::create_dir_all(&shard).unwrap();
+    std::fs::write(
+        shard.join(format!("{id}.json")),
+        canonical_bytes(&JsonValue::Object(record)).unwrap(),
+    )
+    .unwrap();
+    id
+}
+
+fn assert_root_malformed(value: Option<JsonValue>, expected: JsonValue) {
+    let root = temp_store("malformed-root");
+    let paths = paths_of(&root);
+    let valid = mint_record(&paths, T0, &[], JsonObject::new(), "valid-first");
+    write_head(&paths, "a-valid", &valid.id, false, None, T0);
+    write_head_value(&root, "z-malformed", value);
+
+    let outcome = StoreReader::new(&root).roots(0.0).unwrap();
+    let WalkOutcome::CannotTell { reason, detail } = outcome else {
+        panic!("a late malformed head must invalidate the complete root set");
+    };
+    assert_eq!(reason, "root-checkpoint-id-malformed");
+    assert_eq!(detail.len(), 3);
+    assert_eq!(detail.get("kind"), Some(&JsonValue::from("head")));
+    assert_eq!(detail.get("name"), Some(&JsonValue::from("z-malformed")));
+    assert_eq!(detail.get("checkpoint_id"), Some(&expected));
+}
+
+#[test]
+fn every_silently_shortened_head_target_class_is_cannot_tell() {
+    let cases = [
+        (None, JsonValue::Null),
+        (Some(JsonValue::Null), JsonValue::Null),
+        (Some(JsonValue::Int(7)), JsonValue::Int(7)),
+        (Some(JsonValue::Bool(false)), JsonValue::Bool(false)),
+        (
+            Some(JsonValue::Array(vec![JsonValue::from("x")])),
+            JsonValue::Array(vec![JsonValue::from("x")]),
+        ),
+        (
+            Some(JsonValue::Object(JsonObject::from([(
+                "id",
+                JsonValue::from("x"),
+            )]))),
+            JsonValue::Object(JsonObject::from([("id", JsonValue::from("x"))])),
+        ),
+        (Some(JsonValue::from("")), JsonValue::from("")),
+    ];
+    for (value, expected) in cases {
+        assert_root_malformed(value, expected);
+    }
+}
+
+#[test]
+fn journal_deletion_and_null_restore_rescue_remain_valid_absences() {
+    let root = temp_store("valid-null-root-state");
+    let snapshot = JsonValue::Object(JsonObject::from([(
+        "heads",
+        JsonValue::Object(JsonObject::from([("deleted", JsonValue::Null)])),
+    )]));
+    write_journal(
+        &root,
+        &[JsonValue::Object(JsonObject::from([
+            ("seq", JsonValue::Int(1)),
+            ("kind", JsonValue::from("command")),
+            ("command", JsonValue::from("delete")),
+            ("inverse", snapshot),
+            ("forward", JsonValue::Null),
+        ]))],
+    );
+    std::fs::create_dir_all(root.join("restore")).unwrap();
+    std::fs::write(
+        root.join("restore/restore-intent.json"),
+        canonical_bytes(&JsonValue::Object(JsonObject::from([(
+            "rescue_head",
+            JsonValue::Null,
+        )])))
+        .unwrap(),
+    )
+    .unwrap();
+    let store = StoreReader::new(&root);
+    let outcome = store.roots(0.0).unwrap();
+    let WalkOutcome::Complete(roots) = outcome else {
+        panic!("valid null deletion/rescue states must remain complete");
+    };
+    assert!(roots.roots.is_empty());
+}
+
+#[test]
+fn malformed_journal_target_has_exact_root_reason_and_detail() {
+    let root = temp_store("malformed-journal-root");
+    write_journal(
+        &root,
+        &[JsonValue::Object(JsonObject::from([
+            ("seq", JsonValue::Int(9)),
+            ("kind", JsonValue::from("command")),
+            ("command", JsonValue::from("overwrite")),
+            (
+                "inverse",
+                JsonValue::Object(JsonObject::from([(
+                    "heads",
+                    JsonValue::Object(JsonObject::from([(
+                        "side",
+                        JsonValue::Object(JsonObject::from([(
+                            "checkpoint_id",
+                            JsonValue::Bool(true),
+                        )])),
+                    )])),
+                )])),
+            ),
+            ("forward", JsonValue::Null),
+        ]))],
+    );
+    let outcome = StoreReader::new(&root).roots(0.0).unwrap();
+    let WalkOutcome::CannotTell { reason, detail } = outcome else {
+        panic!("malformed journal target must invalidate root collection");
+    };
+    assert_eq!(reason, "root-checkpoint-id-malformed");
+    assert_eq!(detail.get("kind"), Some(&JsonValue::from("journal")));
+    assert_eq!(detail.get("name"), Some(&JsonValue::from("overwrite:side")));
+    assert_eq!(detail.get("checkpoint_id"), Some(&JsonValue::Bool(true)));
+}
+
+#[test]
+fn every_silently_shortened_parent_class_blocks_a_compound_walk() {
+    let malformed = [
+        JsonValue::Null,
+        JsonValue::Int(7),
+        JsonValue::Bool(false),
+        JsonValue::Array(vec![JsonValue::from("x")]),
+        JsonValue::Object(JsonObject::from([("id", JsonValue::from("x"))])),
+        JsonValue::from(""),
+    ];
+    for parent in malformed {
+        let root = temp_store("malformed-parent");
+        let paths = paths_of(&root);
+        let valid = mint_record(&paths, T0, &[], JsonObject::new(), "valid-parent");
+        let child = write_record_with_parents(
+            &root,
+            vec![JsonValue::from(valid.id.as_str()), parent.clone()],
+        );
+        write_head(&paths, "main", &child, false, None, T0);
+        let store = StoreReader::new(&root);
+        let WalkOutcome::Complete(roots) = store.roots(0.0).unwrap() else {
+            panic!("the root itself is valid");
+        };
+        let outcome = store.reachable(&roots.roots).unwrap();
+        let WalkOutcome::CannotTell { reason, detail } = outcome else {
+            panic!("a late malformed parent must invalidate the entire mark");
+        };
+        assert_eq!(reason, "record-parent-malformed");
+        assert_eq!(detail.len(), 3);
+        assert_eq!(detail.get("id"), Some(&JsonValue::from(child.as_str())));
+        assert_eq!(detail.get("index"), Some(&JsonValue::Int(1)));
+        assert_eq!(detail.get("parent"), Some(&parent));
+    }
+}
+
+#[test]
+fn noncanonical_string_parent_retains_existing_fail_closed_reason() {
+    let root = temp_store("noncanonical-parent");
+    let paths = paths_of(&root);
+    let child = write_record_with_parents(&root, vec![JsonValue::from("NOT-A-RECORD-ID")]);
+    write_head(&paths, "main", &child, false, None, T0);
+    let store = StoreReader::new(&root);
+    let WalkOutcome::Complete(roots) = store.roots(0.0).unwrap() else {
+        panic!("the root itself is valid");
+    };
+    let outcome = store.reachable(&roots.roots).unwrap();
+    let WalkOutcome::CannotTell { reason, detail } = outcome else {
+        panic!("a malformed string parent must still fail closed");
+    };
+    assert_eq!(reason, "record-unreadable");
+    assert_eq!(detail.get("id"), Some(&JsonValue::from("NOT-A-RECORD-ID")));
+    assert_eq!(detail.get("code"), Some(&JsonValue::from("record/bad-id")));
+}

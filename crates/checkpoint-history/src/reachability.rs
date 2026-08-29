@@ -223,6 +223,40 @@ fn read_head_for_root(
     }
 }
 
+/// Add one root or return the conservative answer for a target shape that
+/// cannot name a record. Missing/non-string/empty ids used to be silently
+/// skipped, which made the root set shorter exactly where GC needs a proof.
+/// Nonempty malformed strings still enter the walk and retain the existing
+/// downstream `record-unreadable` classification.
+fn add_root(
+    roots: &mut Vec<Root>,
+    seen: &mut Vec<String>,
+    kind: RootKind,
+    name: &str,
+    checkpoint_id: &JsonValue,
+) -> Option<WalkOutcome<CollectedRoots>> {
+    let Some(id) = checkpoint_id.as_str().filter(|id| !id.is_empty()) else {
+        return Some(cannot_tell(
+            "root-checkpoint-id-malformed",
+            JsonObject::from([
+                ("kind", JsonValue::from(kind.as_str())),
+                ("name", JsonValue::from(name)),
+                ("checkpoint_id", checkpoint_id.clone()),
+            ]),
+        ));
+    };
+    let key = format!("{}:{name}:{id}", kind.as_str());
+    if !seen.contains(&key) {
+        seen.push(key);
+        roots.push(Root {
+            kind,
+            name: name.to_string(),
+            checkpoint_id: id.to_string(),
+        });
+    }
+    None
+}
+
 /// Every root, enumerated in one place, each carrying why it is one
 /// (`collectRoots`). REFUSES to answer (cannot-tell) rather than returning a
 /// short list — a shorter root list is exactly the shape of the accident.
@@ -237,27 +271,6 @@ pub fn collect_roots(
 ) -> Result<WalkOutcome<CollectedRoots>, Error> {
     let mut roots: Vec<Root> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
-    // `add`: skip anything but a non-empty string id; dedupe on
-    // `${kind}:${name}:${checkpoint_id}`.
-    let mut add = |kind: RootKind, name: &str, checkpoint_id: &JsonValue| {
-        let Some(id) = checkpoint_id.as_str() else {
-            return;
-        };
-        if id.is_empty() {
-            return;
-        }
-        let key = format!("{}:{name}:{id}", kind.as_str());
-        if seen.contains(&key) {
-            return;
-        }
-        seen.push(key);
-        roots.push(Root {
-            kind,
-            name: name.to_string(),
-            checkpoint_id: id.to_string(),
-        });
-    };
-
     let listed = match stores.heads.list() {
         Ok(listed) => listed,
         Err(err) => {
@@ -272,18 +285,26 @@ pub fn collect_roots(
         let name = js_field(head, "name").cloned().unwrap_or(JsonValue::Null);
         let name_str = js_string(&name);
         // A RESCUE HEAD IS A HEAD — roots by being heads, structurally.
-        add(
+        if let Some(outcome) = add_root(
+            &mut roots,
+            &mut seen,
             RootKind::Head,
             &name_str,
             js_field(head, "checkpoint_id").unwrap_or(&JsonValue::Null),
-        ); // MUTANT:roots-filter-rescue-heads
+        ) {
+            return Ok(outcome);
+        } // MUTANT:roots-filter-rescue-heads
         if js_field(head, "promoted").is_some_and(js_truthy) {
             // Promotion is a durable pin, recorded as its OWN root label.
-            add(
+            if let Some(outcome) = add_root(
+                &mut roots,
+                &mut seen,
                 RootKind::Promoted,
                 &name_str,
                 js_field(head, "checkpoint_id").unwrap_or(&JsonValue::Null),
-            ); // MUTANT:roots-drop-promoted-pins
+            ) {
+                return Ok(outcome);
+            } // MUTANT:roots-drop-promoted-pins
         }
     }
 
@@ -309,8 +330,14 @@ pub fn collect_roots(
                     }
                     WalkOutcome::Complete(found) => {
                         if let Some(head) = found {
-                            if let Some(id) = js_field(&head, "checkpoint_id") {
-                                add(RootKind::Current, &name_str, id);
+                            if let Some(outcome) = add_root(
+                                &mut roots,
+                                &mut seen,
+                                RootKind::Current,
+                                &name_str,
+                                js_field(&head, "checkpoint_id").unwrap_or(&JsonValue::Null),
+                            ) {
+                                return Ok(outcome);
                             }
                         }
                     }
@@ -394,13 +421,22 @@ pub fn collect_roots(
             for (name, head) in snapshot_heads.iter() {
                 // `heads[name] === null` records that the name did not exist
                 // at that moment — a real state.
-                if let Some(id) = js_field(head, "checkpoint_id") {
-                    let command = row
-                        .command()
-                        .filter(|c| !c.is_null())
-                        .map(js_string)
-                        .unwrap_or_else(|| "command".to_string());
-                    add(RootKind::Journal, &format!("{command}:{name}"), id);
+                if head.is_null() {
+                    continue;
+                }
+                let command = row
+                    .command()
+                    .filter(|c| !c.is_null())
+                    .map(js_string)
+                    .unwrap_or_else(|| "command".to_string());
+                if let Some(outcome) = add_root(
+                    &mut roots,
+                    &mut seen,
+                    RootKind::Journal,
+                    &format!("{command}:{name}"),
+                    js_field(head, "checkpoint_id").unwrap_or(&JsonValue::Null),
+                ) {
+                    return Ok(outcome);
                 }
             }
         }
@@ -423,8 +459,15 @@ pub fn collect_roots(
                             }
                             WalkOutcome::Complete(found) => {
                                 if let Some(head) = found {
-                                    if let Some(id) = js_field(&head, "checkpoint_id") {
-                                        add(RootKind::RestoreIntent, &rescue, id);
+                                    if let Some(outcome) = add_root(
+                                        &mut roots,
+                                        &mut seen,
+                                        RootKind::RestoreIntent,
+                                        &rescue,
+                                        js_field(&head, "checkpoint_id")
+                                            .unwrap_or(&JsonValue::Null),
+                                    ) {
+                                        return Ok(outcome);
                                     }
                                 }
                             }
@@ -680,11 +723,20 @@ pub fn reachable_objects(
         // EVERY PARENT, NOT parents[0]. AND NO BOUND.
         match record.value().get("parents") {
             Some(JsonValue::Array(parents)) => {
-                for parent in parents {
+                for (index, parent) in parents.iter().enumerate() {
                     // MUTANT:reach-follows-first-parent-only
-                    if let Some(parent) = parent.as_str().filter(|p| !p.is_empty()) {
-                        frontier.push((parent.to_string(), label.clone()));
-                    }
+                    let Some(parent_id) = parent.as_str().filter(|parent| !parent.is_empty())
+                    else {
+                        return Ok(cannot_tell(
+                            "record-parent-malformed",
+                            JsonObject::from([
+                                ("id", JsonValue::from(record_id.as_str())),
+                                ("index", JsonValue::Int(index as i64)),
+                                ("parent", parent.clone()),
+                            ]),
+                        ));
+                    };
+                    frontier.push((parent_id.to_string(), label.clone()));
                 }
             }
             Some(_) => {
