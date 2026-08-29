@@ -3,7 +3,7 @@ use checkpoint_format::parse::parse_json;
 use checkpoint_format::{ApiNumber, CheckpointError, JsonObject, JsonValue, RecordId};
 
 #[test]
-fn api_number_is_finite_public_and_never_persistable() {
+fn api_number_is_finite_public_and_never_canonical_entity_data() {
     let constructor: fn(f64) -> Option<ApiNumber> = ApiNumber::finite;
     assert!(constructor(f64::NAN).is_none());
     assert!(constructor(f64::INFINITY).is_none());
