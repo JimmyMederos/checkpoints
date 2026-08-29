@@ -1,4 +1,5 @@
-//! Strict hand-rolled JSON parser (the dependency policy forbids serde).
+//! Strict hand-rolled JSON parser with explicit canonical/plain number policy
+//! (the dependency policy forbids serde).
 //!
 //! This parser is the Rust half of the JS `JSON.parse(text)` →
 //! `canonicalize(value)` pipeline, and it reproduces that pipeline's
@@ -41,7 +42,7 @@
 
 use crate::canonical::SAFE_INTEGER_ABS_MAX_I64;
 use crate::error::{refusal, CheckpointError};
-use crate::value::{JsonObject, JsonValue};
+use crate::value::{ApiNumber, JsonObject, JsonValue};
 
 /// Maximum array/object nesting the parser (and canonicalizer) accept.
 ///
@@ -56,11 +57,41 @@ pub const MAX_DEPTH: usize = 1024;
 
 /// Parse JSON text into the integer-only value model.
 pub fn parse_json(text: &str) -> Result<JsonValue, CheckpointError> {
+    parse_with_number_policy(text, NumberPolicy::CanonicalInteger)
+}
+
+/// Parse compact, noncanonical JSON used only by GC receipts and API
+/// measurement payloads.
+///
+/// The grammar, depth bound, duplicate-key law, Unicode handling and error
+/// offsets are exactly [`parse_json`]'s. Only number admission differs:
+/// safe integral JavaScript Numbers remain [`JsonValue::Int`], while finite
+/// fractional or unsafe integral Numbers become finite-by-construction
+/// [`ApiNumber`]. A literal that rounds to infinity refuses rather than
+/// constructing or rendering a non-finite value.
+///
+/// Canonical records, manifests, config and journal rows must continue to use
+/// [`parse_json`]; their serializers recursively reject `ApiNumber`.
+pub fn parse_plain_json(text: &str) -> Result<JsonValue, CheckpointError> {
+    parse_with_number_policy(text, NumberPolicy::FiniteNumber)
+}
+
+#[derive(Clone, Copy)]
+enum NumberPolicy {
+    CanonicalInteger,
+    FiniteNumber,
+}
+
+fn parse_with_number_policy(
+    text: &str,
+    number_policy: NumberPolicy,
+) -> Result<JsonValue, CheckpointError> {
     let mut parser = Parser {
         text,
         bytes: text.as_bytes(),
         pos: 0,
         path: String::from("$"),
+        number_policy,
     };
     parser.skip_whitespace();
     let value = parser.parse_value()?;
@@ -96,6 +127,7 @@ struct Parser<'a> {
     /// JS-style path (`$`, `$.key`, `$[0]`) maintained for refusal messages,
     /// matching the paths `canonical.mjs` builds.
     path: String,
+    number_policy: NumberPolicy,
 }
 
 /// One open container on the parser's explicit stack (ruling R-8: the
@@ -476,7 +508,29 @@ impl<'a> Parser<'a> {
         // The grammar scan above guarantees this parses; Rust's f64 parser is
         // correctly rounded, matching V8's JSON.parse.
         let value: f64 = literal.parse().expect("grammar-checked number literal");
-        classify_number(value, &self.path).map(JsonValue::Int)
+        match self.number_policy {
+            NumberPolicy::CanonicalInteger => {
+                classify_number(value, &self.path).map(JsonValue::Int)
+            }
+            NumberPolicy::FiniteNumber => {
+                if !value.is_finite() {
+                    return Err(refusal(
+                        "json/non-finite-number",
+                        format!("plain JSON refuses a non-finite number at {}", self.path),
+                        JsonObject::from([
+                            ("path", JsonValue::from(self.path.as_str())),
+                            ("value", JsonValue::from(js_number_to_string(value))),
+                        ]),
+                    ));
+                }
+                match classify_number(value, &self.path) {
+                    Ok(integer) => Ok(JsonValue::Int(integer)),
+                    Err(_) => Ok(JsonValue::ApiNumber(
+                        ApiNumber::finite(value).expect("finite value checked above"),
+                    )),
+                }
+            }
+        }
     }
 }
 

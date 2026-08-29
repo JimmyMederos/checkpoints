@@ -17,9 +17,10 @@
 //!   canonicalize to `100`/`5`/`0`; `1e400` overflows to Infinity and
 //!   refuses `canonical/non-integer`; `9007199254740993` rounds to 2^53 and
 //!   refuses `canonical/unsafe-integer` rather than keeping full precision.
-//! - **The persisted value model has no float, no undefined.** Persisted
-//!   parsing remains integer-only. [`ApiNumber`] is a finite, explicitly
-//!   non-persistable machine-output leaf; both canonical encoders refuse it.
+//! - **Canonical entities have no float, no undefined.** [`parse_json`]
+//!   remains integer-only. [`ApiNumber`] is a finite leaf admitted only by
+//!   machine API output and [`parse_plain_json`] for noncanonical GC receipt
+//!   rows; every canonical entity encoder still refuses it.
 //!   `canonical/non-integer` is raised by the parser instead of the
 //!   canonicalizer (same code, message, and detail, at the same point in the
 //!   read pipeline); `canonical/undefined` and
@@ -72,6 +73,9 @@
 //! - [`stringify_json`] is the one insertion-order JS `JSON.stringify`
 //!   serializer (budget byte-measurement). One escaping table, one owner —
 //!   lanes must not duplicate it.
+//! - [`parse_plain_json`] / [`stringify_plain_json`] reuse that same grammar
+//!   and encoder with the explicit finite-Number policy required by GC
+//!   receipts. They are not canonical entity doors.
 //! - [`os_code()`] is the one Node-errno-spelling mapping for raw OS errors;
 //!   [`ErrorKind::Io`] + [`CheckpointError::io`] model "the JS threw a raw
 //!   `Error` here" with the spelling in `code`/`detail.code`, which is what
@@ -94,10 +98,10 @@ pub mod seam;
 mod time;
 pub mod value;
 
-pub use canonical::stringify_api_json;
 pub use canonical::{
     canonical_bytes, canonicalize, hash_canonical, omit, sha256_hex, stringify_json,
 };
+pub use canonical::{stringify_api_json, stringify_plain_json};
 pub use config::{assert_store_ownership, decode_config, stamp_config, StoreConfig};
 pub use error::{CheckpointError, ErrorKind};
 pub use heads::{
@@ -111,6 +115,7 @@ pub use js::{
 pub use layout::{layout, StorePaths};
 pub use measure::exact_bytes;
 pub use os_code::os_code;
+pub use parse::parse_plain_json;
 pub use parse::{parse_json, parse_json_bytes};
 pub use records::{
     assert_supported_schema, compute_id, compute_integrity, decode_record, schema_major,

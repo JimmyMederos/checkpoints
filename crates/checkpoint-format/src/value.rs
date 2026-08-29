@@ -1,20 +1,22 @@
-//! The persisted JSON value model plus an API-only finite-number leaf.
+//! The canonical JSON value model plus a finite-number leaf for machine API
+//! output and explicitly noncanonical plain GC receipt JSON.
 //!
 //! Sufficient for every entity the engine persists: null, boolean, integer,
 //! string, array, object. Persisted parsing deliberately has no float path: a
 //! number that is not a safe integer never comes from the parser. The one
 //! [`ApiNumber`] variant is finite by construction and always rejected by
-//! persisted encoders; it exists solely for non-authoritative machine output.
+//! canonical entity encoders; it exists solely for non-authoritative machine
+//! output and the format-owned plain GC receipt boundary.
 //!
 //! An [`Int`](JsonValue::Int) constructed directly in Rust can still be out of
 //! the safe-integer range; `canonicalize` re-checks the range before
 //! rendering, exactly like the JS does.
 
-/// A finite JavaScript Number used only by non-persisted API responses.
+/// A finite JavaScript Number used only by API responses and plain GC receipts.
 ///
 /// The field is private so NaN and infinities cannot enter the value model.
-/// Canonical persisted serialization rejects this type even when its value is
-/// an integer; only API presentation owners may render it.
+/// Canonical entity serialization rejects this type even when its value is an
+/// integer; only API/plain-JSON presentation owners may render it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ApiNumber(f64);
 

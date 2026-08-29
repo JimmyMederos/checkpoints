@@ -182,7 +182,7 @@ fn read_rows(fs: &StoreFs, rel: &str) -> Result<Vec<JsonValue>, CheckpointError>
         .collect();
     let mut rows = Vec::new();
     for (index, line) in lines.iter().enumerate() {
-        match checkpoint_format::parse_json(line) {
+        match checkpoint_format::parse_plain_json(line) {
             Ok(row) => rows.push(row),
             Err(parse_error) => {
                 if index == lines.len() - 1 {

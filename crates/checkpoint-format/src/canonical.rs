@@ -67,11 +67,22 @@ pub fn stringify_json(value: &JsonValue) -> Result<String, CheckpointError> {
 ///
 /// Unlike [`stringify_json`], this admits finite [`crate::ApiNumber`] leaves
 /// and renders them with JavaScript `Number` spelling. It is never used for
-/// canonical or persisted bytes; those paths continue to reject API numbers.
+/// canonical entity bytes; those paths continue to reject API numbers. The
+/// named [`stringify_plain_json`] alias is the only persisted plain-receipt
+/// door.
 pub fn stringify_api_json(value: &JsonValue) -> Result<String, CheckpointError> {
     let mut out = String::new();
     encode_value(value, false, true, &mut out)?;
     Ok(out)
+}
+
+/// Compact insertion-ordered JSON for the format-owned plain-JSON boundary.
+///
+/// This is the writer paired with [`crate::parse_plain_json`]. It admits
+/// finite [`crate::ApiNumber`] leaves only for GC receipt and API contexts;
+/// canonical entity writers remain unchanged and reject them.
+pub fn stringify_plain_json(value: &JsonValue) -> Result<String, CheckpointError> {
+    stringify_api_json(value)
 }
 
 /// Canonical UTF-8 bytes for `value` (`canonicalBytes`).

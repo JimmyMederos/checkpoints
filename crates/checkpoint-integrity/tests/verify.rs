@@ -293,7 +293,9 @@ fn a_plan_without_a_swept_row_is_not_retirement() {
     std::fs::create_dir_all(&run).expect("run dir");
     std::fs::write(
         run.join("decisions.jsonl"),
-        format!("{{\"kind\":\"blob\",\"id\":\"{hash}\",\"verdict\":\"collectable\"}}\n"),
+        format!(
+            "{{\"kind\":\"blob\",\"id\":\"{hash}\",\"bytes\":9007199254740992,\"age_ms\":1.25,\"verdict\":\"collectable\"}}\n"
+        ),
     )
     .expect("decisions");
 

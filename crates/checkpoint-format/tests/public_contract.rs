@@ -78,6 +78,111 @@ fn persisted_parser_never_constructs_api_numbers_and_existing_bytes_stay_exact()
 }
 
 #[test]
+fn plain_json_number_policy_round_trips_without_relaxing_canonical_entities() {
+    let _: fn(&str) -> Result<JsonValue, CheckpointError> = checkpoint_format::parse_plain_json;
+    let _: fn(&JsonValue) -> Result<String, CheckpointError> =
+        checkpoint_format::stringify_plain_json;
+    let parsed = checkpoint_format::parse_plain_json(
+        r#"{"safe":42,"fraction":1.25,"large":9007199254740992}"#,
+    )
+    .unwrap();
+    let object = parsed.as_object().unwrap();
+    assert_eq!(object.get("safe"), Some(&JsonValue::Int(42)));
+    assert_eq!(
+        object
+            .get("fraction")
+            .and_then(JsonValue::as_api_number)
+            .unwrap()
+            .get(),
+        1.25
+    );
+    assert_eq!(
+        object
+            .get("large")
+            .and_then(JsonValue::as_api_number)
+            .unwrap()
+            .get(),
+        9_007_199_254_740_992.0
+    );
+    assert_eq!(
+        checkpoint_format::stringify_plain_json(&parsed).unwrap(),
+        r#"{"safe":42,"fraction":1.25,"large":9007199254740992}"#
+    );
+    for result in [
+        checkpoint_format::stringify_json(&parsed),
+        checkpoint_format::canonicalize(&parsed),
+    ] {
+        assert_eq!(result.unwrap_err().code, "canonical/api-number");
+    }
+    assert_eq!(
+        checkpoint_format::parse_json("1.25").unwrap_err().code,
+        "canonical/non-integer"
+    );
+    assert_eq!(
+        checkpoint_format::parse_json("9007199254740992")
+            .unwrap_err()
+            .code,
+        "canonical/unsafe-integer"
+    );
+}
+
+#[test]
+fn plain_json_rejects_nonfinite_overflow_with_exact_detail() {
+    let error = checkpoint_format::parse_plain_json(r#"{"age_ms":1e400}"#).unwrap_err();
+    assert_eq!(error.code, "json/non-finite-number");
+    assert_eq!(
+        error.message,
+        "plain JSON refuses a non-finite number at $.age_ms"
+    );
+    assert_eq!(error.detail.len(), 2);
+    assert_eq!(error.detail.get("path"), Some(&JsonValue::from("$.age_ms")));
+    assert_eq!(
+        error.detail.get("value"),
+        Some(&JsonValue::from("Infinity"))
+    );
+}
+
+#[test]
+fn plain_json_call_sites_are_firewalled_to_format_gc_receipts_and_api_contexts() {
+    fn visit(root: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(root).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                visit(&path, files);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+                files.push(path);
+            }
+        }
+    }
+
+    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(std::path::Path::parent)
+        .unwrap();
+    let mut files = Vec::new();
+    visit(&workspace.join("crates"), &mut files);
+    for path in files {
+        let rel = path.strip_prefix(workspace).unwrap().to_string_lossy();
+        let text = std::fs::read_to_string(&path).unwrap();
+        if text.contains("parse_plain_json") {
+            assert!(
+                rel.starts_with("crates/checkpoint-format/")
+                    || rel == "crates/checkpoint-integrity/src/receipts.rs"
+                    || rel.starts_with("crates/checkpoint-store/src/gc/"),
+                "unapproved plain parser call site: {rel}"
+            );
+        }
+        if text.contains("stringify_plain_json") {
+            assert!(
+                rel.starts_with("crates/checkpoint-format/")
+                    || rel.starts_with("crates/checkpoint-store/src/gc/"),
+                "unapproved plain writer call site: {rel}"
+            );
+        }
+    }
+}
+
+#[test]
 fn persisted_record_id_field_owner_is_public_and_typed() {
     let constructor: fn(Option<&JsonValue>) -> Result<RecordId, CheckpointError> =
         RecordId::from_json_field;
