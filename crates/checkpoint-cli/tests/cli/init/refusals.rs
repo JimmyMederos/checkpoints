@@ -133,8 +133,30 @@ fn malformed_config_refuses_without_rewriting_evidence() {
         let before = std::fs::read(world.store.join("store.json")).unwrap();
         let args = init_args(&world, &["init", "--project", "p"]);
         let out = runner(&world, &args);
-        assert_eq!(out.code, 1);
-        assert!(out.stderr.starts_with("REFUSED [store/config-unreadable]"));
+        let detail_start = out.stderr.find("\n{").unwrap();
+        let detail = checkpoint_format::parse_json(&out.stderr[detail_start + 1..])
+            .unwrap()
+            .into_object()
+            .unwrap();
+        let cause = detail
+            .get("cause")
+            .and_then(checkpoint_format::JsonValue::as_str)
+            .unwrap();
+        assert_typed_refusal(
+            &out,
+            "store/config-unreadable",
+            &format!(
+                "store config at {} is not valid JSON (truncated or corrupt): {cause}",
+                world.store.join("store.json").display()
+            ),
+            &checkpoint_format::JsonObject::from([
+                (
+                    "root",
+                    checkpoint_format::JsonValue::from(world.store.display().to_string()),
+                ),
+                ("cause", checkpoint_format::JsonValue::from(cause)),
+            ]),
+        );
         assert_eq!(
             std::fs::read(world.store.join("store.json")).unwrap(),
             before

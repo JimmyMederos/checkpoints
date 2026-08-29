@@ -1,6 +1,6 @@
 use std::process::Command;
 
-use super::support::{config, init_args, rust, World, BIN};
+use super::support::{assert_typed_refusal, config, init_args, rust, World, BIN};
 
 #[test]
 fn two_real_initializers_converge_on_one_config() {
@@ -55,8 +55,42 @@ fn held_bootstrap_lock_refuses_without_stealing_owner() {
     let owner = std::fs::read(lock.file()).unwrap();
     let args = init_args(&world, &["init", "--project", "locked"]);
     let out = rust(&world, &args);
-    assert_eq!(out.code, 1);
-    assert!(out.stderr.starts_with("REFUSED [lock/held]"));
+    let stamp = checkpoint_format::parse_json(std::str::from_utf8(&owner).unwrap())
+        .unwrap()
+        .into_object()
+        .unwrap();
+    let pid = stamp
+        .get("pid")
+        .and_then(checkpoint_format::JsonValue::as_int)
+        .unwrap();
+    let host = stamp
+        .get("host")
+        .and_then(checkpoint_format::JsonValue::as_str)
+        .unwrap();
+    let started_at = stamp
+        .get("started_at")
+        .and_then(checkpoint_format::JsonValue::as_str)
+        .unwrap();
+    assert_typed_refusal(
+        &out,
+        "lock/held",
+        &format!("store is locked by pid {pid} on {host}"),
+        &checkpoint_format::JsonObject::from([
+            (
+                "owner",
+                checkpoint_format::JsonValue::Object(checkpoint_format::JsonObject::from([
+                    ("pid", checkpoint_format::JsonValue::Int(pid)),
+                    ("host", checkpoint_format::JsonValue::from(host)),
+                    ("started_at", checkpoint_format::JsonValue::from(started_at)),
+                ])),
+            ),
+            ("reclaimable", checkpoint_format::JsonValue::Bool(false)),
+            (
+                "reason",
+                checkpoint_format::JsonValue::from("process-alive"),
+            ),
+        ]),
+    );
     assert_eq!(std::fs::read(lock.file()).unwrap(), owner);
     assert!(lock.release().unwrap());
 }
@@ -74,9 +108,10 @@ fn filesystem_root_default_project_refuses_before_store_creation() {
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
-    assert!(String::from_utf8(output.stderr)
-        .unwrap()
-        .starts_with("REFUSED [store/no-project]"));
+    assert_eq!(
+        output.stderr,
+        "REFUSED [store/no-project] openStore needs a projectId — stores are per-project (spec §5)\n".as_bytes()
+    );
     assert!(!selected.exists());
 }
 
