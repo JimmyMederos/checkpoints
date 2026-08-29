@@ -7,9 +7,101 @@ use crate::backend::{DirHandle, EntryKind};
 use crate::error::{io as io_err, type_mismatch};
 use crate::path::validate_rel_path;
 
-use super::{is_absent, nofollow_refused, open_subdir_err, RootedDir, SymlinkOutcome, MODE_MASK};
+use super::{
+    is_absent, nofollow_refused, open_subdir_err, RemovalWitness, RootedDir, SymlinkOutcome,
+    MODE_MASK,
+};
 
 impl<D: DirHandle> RootedDir<D> {
+    /// Retain a no-follow regular-file handle as deletion authority.
+    pub fn witness_regular_file(
+        &self,
+        rel: &str,
+    ) -> Result<Option<RemovalWitness>, CheckpointError> {
+        let Some(file) = self.open_regular_file(rel)? else {
+            return Ok(None);
+        };
+        let metadata = file.metadata().map_err(|e| io_err(e, "fstat", rel))?;
+        let modified = metadata
+            .modified()
+            .map_err(|e| io_err(e, "read modification time", rel))?;
+        let modified_ms = match modified.duration_since(std::time::UNIX_EPOCH) {
+            Ok(duration) => duration.as_secs_f64() * 1000.0,
+            Err(_) => {
+                -std::time::UNIX_EPOCH
+                    .duration_since(modified)
+                    .expect("pre-epoch ordering")
+                    .as_secs_f64()
+                    * 1000.0
+            }
+        };
+        let identity = crate::backend::publication_identity(&file)
+            .map_err(|e| io_err(e, "witness file identity", rel))?;
+        Ok(Some(RemovalWitness {
+            len: metadata.len(),
+            modified_ms,
+            identity,
+            file,
+        }))
+    }
+
+    /// Remove exactly the regular file represented by `witness`, then sync
+    /// its parent directory where supported. `Ok(false)` means already absent.
+    pub fn remove_witnessed_file_durable(
+        &self,
+        rel: &str,
+        witness: &RemovalWitness,
+    ) -> Result<bool, CheckpointError> {
+        let components = validate_rel_path(rel)?;
+        let Some((dir, last)) = self.walk_parent(&components, rel)? else {
+            return Ok(false);
+        };
+        let mut random = [0_u8; 16];
+        getrandom::getrandom(&mut random).map_err(|error| {
+            checkpoint_format::error::refusal(
+                "random/entropy-unavailable",
+                format!("OS entropy source unavailable ({error}); refusing to derive a predictable removal tombstone"),
+                checkpoint_format::JsonObject::from([(
+                    "source",
+                    checkpoint_format::JsonValue::from("getrandom"),
+                )]),
+            )
+        })?;
+        let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        let tombstone = format!(".checkpoint-gc-remove-{suffix}");
+        match dir.rename(OsStr::new(last), &dir, OsStr::new(&tombstone)) {
+            Ok(()) => {}
+            Err(e) if is_absent(&e) => return Ok(false),
+            Err(e) => return Err(io_err(e, "isolate witnessed removal", rel)),
+        }
+        let current = match dir.open_file(OsStr::new(&tombstone)) {
+            Ok(file) => file,
+            Err(e) => return Err(io_err(e, "open isolated removal", rel)),
+        };
+        let current_identity = crate::backend::publication_identity(&current)
+            .map_err(|e| io_err(e, "re-witness file identity", rel))?;
+        if current_identity != witness.identity {
+            let _ = dir.rename(OsStr::new(&tombstone), &dir, OsStr::new(last));
+            return Err(checkpoint_format::error::refusal(
+                "fs/file-identity-changed",
+                format!(
+                    "refusing to remove {rel:?}: the final name no longer denotes the witnessed file"
+                ),
+                checkpoint_format::JsonObject::from([(
+                    "path",
+                    checkpoint_format::JsonValue::from(rel),
+                )]),
+            ));
+        }
+        let _keep_witness_alive = &witness.file;
+        dir.remove_file(OsStr::new(&tombstone))
+            .map_err(|e| io_err(e, "unlink witnessed file", rel))?;
+        dir.sync_dir()
+            .map_err(|e| io_err(e, "sync removal parent", rel))?;
+        drop(current);
+        Ok(true)
+    }
+
     /// Create the directory chain for `rel` (every component a real
     /// directory, type-checked on open). Mirrors `ensureDir` in durable.mjs.
     /// Each opened or freshly created component is forbidden-identity

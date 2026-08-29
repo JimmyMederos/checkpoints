@@ -158,6 +158,8 @@ fn store_owned_refusal_snapshot_is_exact() {
         "env/entry-not-unicode",
         "fs/root-identity-changed",
         "fs/type-mismatch",
+        "gc/bad-run-id",
+        "gc/cannot-assess",
         "head/bad-shape",
         "head/delete-current",
         "head/delete-last",
@@ -168,6 +170,7 @@ fn store_owned_refusal_snapshot_is_exact() {
         "head/rewound-save-overwrites",
         "journal/bad-row",
         "json/invalid-utf8",
+        "json/bad-shape",
         "lane/bad-codec-version",
         "lane/bad-name",
         "lock/contended",
@@ -233,5 +236,37 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
         {
             out.push(path);
         }
+    }
+}
+
+#[test]
+fn gc_surface_and_crash_vocabulary_are_exact() {
+    let request = checkpoint_store::GcRequest {
+        root: PathBuf::from("/store"),
+        consented: false,
+    };
+    let _: fn(
+        checkpoint_store::GcRequest,
+    ) -> Result<checkpoint_store::GcOutcome, checkpoint_format::CheckpointError> =
+        checkpoint_store::garbage_collect;
+    let outcome = checkpoint_store::GcOutcome {
+        payload: checkpoint_format::JsonObject::new(),
+        lines: Vec::new(),
+    };
+    assert_eq!(request.root, PathBuf::from("/store"));
+    assert!(!request.consented);
+    assert!(outcome.payload.is_empty());
+    assert!(outcome.lines.is_empty());
+    assert_eq!(
+        checkpoint_store::GC_CRASH_POINTS,
+        &[
+            "gc:receipts-written-nothing-swept",
+            "gc:records-deleted-blobs-pending",
+            "gc:blob-deleted-index-unwritten",
+            "gc:sweep-done-run-unclosed",
+        ]
+    );
+    for seam in checkpoint_store::GC_CRASH_POINTS {
+        assert!(checkpoint_store::seam::CRASH_POINTS.contains(seam));
     }
 }

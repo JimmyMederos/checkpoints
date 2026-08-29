@@ -191,6 +191,7 @@ fn fs_owned_refusal_snapshot_is_exact() {
     let expected = BTreeSet::from([
         "fs/budget-exceeded",
         "fs/budget-override-invalid",
+        "fs/file-identity-changed",
         "fs/forbidden-identity",
         "fs/path-invalid",
         "fs/platform-unavailable",
@@ -233,4 +234,23 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
             out.push(path);
         }
     }
+}
+
+#[test]
+fn witnessed_durable_removal_surface_is_typed_and_opaque() {
+    let _: fn(
+        &checkpoint_fs::PlatformRootedDir,
+        &str,
+    )
+        -> Result<Option<checkpoint_fs::RemovalWitness>, checkpoint_format::CheckpointError> =
+        checkpoint_fs::PlatformRootedDir::witness_regular_file;
+    let _: fn(
+        &checkpoint_fs::PlatformRootedDir,
+        &str,
+        &checkpoint_fs::RemovalWitness,
+    ) -> Result<bool, checkpoint_format::CheckpointError> =
+        checkpoint_fs::PlatformRootedDir::remove_witnessed_file_durable;
+    let _: fn(&checkpoint_fs::RemovalWitness) -> u64 = checkpoint_fs::RemovalWitness::len;
+    let _: fn(&checkpoint_fs::RemovalWitness) -> bool = checkpoint_fs::RemovalWitness::is_empty;
+    let _: fn(&checkpoint_fs::RemovalWitness) -> f64 = checkpoint_fs::RemovalWitness::modified_ms;
 }

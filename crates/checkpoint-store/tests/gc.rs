@@ -1,0 +1,8 @@
+#[path = "gc/core.rs"]
+mod core;
+#[path = "gc/receipts.rs"]
+mod receipts;
+#[path = "gc/safety.rs"]
+mod safety;
+#[path = "gc/support.rs"]
+mod support;

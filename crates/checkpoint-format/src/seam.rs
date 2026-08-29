@@ -60,6 +60,11 @@ pub const CRASH_POINTS: &[&str] = &[
     "restore:mid-husk",
     "restore:writes-done-husks-pending",
     "restore:husks-done-complete-pending",
+    // Parity Wave 7: store GC owns these four irreversible sweep windows.
+    "gc:receipts-written-nothing-swept",
+    "gc:records-deleted-blobs-pending",
+    "gc:blob-deleted-index-unwritten",
+    "gc:sweep-done-run-unclosed",
 ];
 
 /// The composition order-law slice of [`CRASH_POINTS`], proven in exactly

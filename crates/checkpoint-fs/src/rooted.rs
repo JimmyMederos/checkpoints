@@ -16,6 +16,35 @@ use crate::backend::{DirHandle, EntryKind, HandleIdentity};
 use crate::budget::ByteBudget;
 use crate::error::{io as io_err, type_mismatch};
 
+/// A live, unforgeable witness for one regular file selected for removal.
+///
+/// The opened handle stays alive from observation through deletion. Its
+/// private strong platform identity is compared with a fresh no-follow handle
+/// at the final name immediately before unlinking.
+pub struct RemovalWitness {
+    file: std::fs::File,
+    identity: crate::backend::PublicationIdentity,
+    len: u64,
+    modified_ms: f64,
+}
+
+impl RemovalWitness {
+    /// Size measured from the retained file handle.
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Whether the witnessed file is empty.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Modification time in milliseconds since the Unix epoch.
+    pub fn modified_ms(&self) -> f64 {
+        self.modified_ms
+    }
+}
+
 /// Streaming read chunk: 64 KiB, the only allocation a streaming read ever
 /// makes regardless of file size or budget (R4/B5).
 const STREAM_CHUNK: usize = 64 * 1024;

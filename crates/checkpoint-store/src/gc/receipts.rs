@@ -1,0 +1,340 @@
+use std::path::Path;
+
+use checkpoint_format::error::refusal;
+use checkpoint_format::{
+    iso_ms_utc, parse_plain_json, stringify_plain_json, CheckpointError, JsonObject, JsonValue,
+};
+use checkpoint_fs::{ByteBudget, EntryKind, PlatformRootedDir, PublishOptions};
+use checkpoint_history::ReachableSet;
+
+use super::plan::{Candidate, CollectionPlan};
+
+const RECEIPT_BUDGET: ByteBudget = ByteBudget::custom("gc-receipt", 64 * 1024 * 1024);
+
+pub(crate) struct PendingRun {
+    pub run: String,
+    pub decisions: Vec<JsonObject>,
+}
+
+fn line(value: JsonValue) -> Result<Vec<u8>, CheckpointError> {
+    let mut bytes = stringify_plain_json(&value)?.into_bytes();
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+fn write_plain(
+    authority: &PlatformRootedDir,
+    rel: &str,
+    value: JsonValue,
+) -> Result<(), CheckpointError> {
+    authority.durable_write(rel, &line(value)?, PublishOptions::DURABLE)?;
+    Ok(())
+}
+
+fn valid_run(run: &str) -> bool {
+    !run.is_empty()
+        && run
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+}
+
+pub(crate) fn new_run_id(now: f64) -> Result<String, CheckpointError> {
+    let bytes = crate::rand::random_bytes(4)?;
+    let suffix: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    let digits: String = iso_ms_utc(now as i64)
+        .chars()
+        .filter(char::is_ascii_digit)
+        .collect();
+    Ok(format!("gc-{digits}-{suffix}"))
+}
+
+pub(crate) fn pending_runs(root: &Path) -> Result<Vec<PendingRun>, CheckpointError> {
+    let authority = PlatformRootedDir::open(root)?;
+    let Some(mut entries) = authority.read_dir_bounded("gc", ByteBudget::DIR_ENTRIES)? else {
+        return Ok(Vec::new());
+    };
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut pending = Vec::new();
+    for entry in entries {
+        if entry.kind != EntryKind::Dir {
+            continue;
+        }
+        let run = entry.name.to_str().ok_or_else(|| {
+            refusal(
+                "gc/bad-run-id",
+                "a sweep run id must be a plain identifier, got a non-UTF-8 name",
+                JsonObject::from([("run", JsonValue::Null)]),
+            )
+        })?;
+        if !valid_run(run) {
+            return Err(refusal(
+                "gc/bad-run-id",
+                format!("a sweep run id must be a plain identifier, got {run:?}"),
+                JsonObject::from([("run", JsonValue::from(run))]),
+            ));
+        }
+        let done = format!("gc/{run}/done.json");
+        if authority
+            .read_file_bounded(&done, RECEIPT_BUDGET)?
+            .is_some()
+        {
+            continue;
+        }
+        let decisions_rel = format!("gc/{run}/decisions.jsonl");
+        let mut decisions = Vec::new();
+        if let Some(bytes) = authority.read_file_bounded(&decisions_rel, RECEIPT_BUDGET)? {
+            let text = std::str::from_utf8(&bytes).map_err(|_| {
+                refusal(
+                    "json/invalid-utf8",
+                    "input is not valid UTF-8",
+                    JsonObject::from([("path", JsonValue::from(decisions_rel.as_str()))]),
+                )
+            })?;
+            for raw in text.lines().filter(|line| !line.trim().is_empty()) {
+                let parsed = parse_plain_json(raw)?;
+                let object = parsed.as_object().ok_or_else(|| {
+                    refusal(
+                        "json/bad-shape",
+                        "a GC decision receipt row must be an object",
+                        JsonObject::from([("path", JsonValue::from(decisions_rel.as_str()))]),
+                    )
+                })?;
+                decisions.push(object.clone());
+            }
+        }
+        pending.push(PendingRun {
+            run: run.to_string(),
+            decisions,
+        });
+    }
+    Ok(pending)
+}
+
+pub(crate) fn resurrected(pending: &[PendingRun], marked: &ReachableSet) -> Vec<JsonValue> {
+    let mut rows = Vec::new();
+    for run in pending {
+        for decision in &run.decisions {
+            if decision.get("verdict").and_then(JsonValue::as_str) != Some("collectable") {
+                continue;
+            }
+            let Some(kind) = decision.get("kind").and_then(JsonValue::as_str) else {
+                continue;
+            };
+            let Some(id) = decision.get("id").and_then(JsonValue::as_str) else {
+                continue;
+            };
+            if !marked
+                .objects
+                .iter()
+                .any(|row| row.kind.as_str() == kind && row.id == id)
+            {
+                continue;
+            }
+            rows.push(JsonValue::Object(JsonObject::from([
+                ("run", JsonValue::from(run.run.as_str())),
+                ("kind", JsonValue::from(kind)),
+                ("id", JsonValue::from(id)),
+                (
+                    "bytes",
+                    decision.get("bytes").cloned().unwrap_or(JsonValue::Int(0)),
+                ),
+            ])));
+        }
+    }
+    rows
+}
+
+fn decision(run: &str, row: &Candidate) -> JsonValue {
+    JsonValue::Object(JsonObject::from([
+        ("record_type", JsonValue::from("checkpoint-gc-decision")),
+        ("run", JsonValue::from(run)),
+        ("kind", JsonValue::from(row.kind.as_str())),
+        ("id", JsonValue::from(row.id.as_str())),
+        ("bytes", number_u64(row.bytes)),
+        (
+            "age_ms",
+            JsonValue::ApiNumber(checkpoint_format::ApiNumber::finite(row.age_ms).unwrap()),
+        ),
+        ("verdict", JsonValue::from("collectable")),
+        (
+            "reason",
+            JsonValue::from("unreferenced by any root, and older than the grace window"),
+        ),
+        ("swept", JsonValue::Bool(false)),
+    ]))
+}
+
+fn number_u64(value: u64) -> JsonValue {
+    if value <= 9_007_199_254_740_991 {
+        JsonValue::Int(value as i64)
+    } else {
+        JsonValue::ApiNumber(checkpoint_format::ApiNumber::finite(value as f64).unwrap())
+    }
+}
+
+fn number_f64(value: f64) -> JsonValue {
+    const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+    if value.fract() == 0.0 && (-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&value) {
+        JsonValue::Int(value as i64)
+    } else {
+        JsonValue::ApiNumber(checkpoint_format::ApiNumber::finite(value).unwrap())
+    }
+}
+
+pub(crate) fn sweep(
+    root: &Path,
+    run: &str,
+    plan: &mut CollectionPlan,
+    resurrected: &[JsonValue],
+    now: fn() -> f64,
+) -> Result<JsonObject, CheckpointError> {
+    if !valid_run(run) {
+        return Err(refusal(
+            "gc/bad-run-id",
+            format!("a sweep run id must be a plain identifier, got {run:?}"),
+            JsonObject::from([("run", JsonValue::from(run))]),
+        ));
+    }
+    let authority = PlatformRootedDir::open(root)?;
+    authority.revalidate_binding()?;
+    let run_dir = format!("gc/{run}");
+    authority.ensure_dir_all(&run_dir)?;
+    let mut decisions = Vec::new();
+    for row in &plan.collectable {
+        decisions.extend(line(decision(run, row))?);
+    }
+    for row in &plan.withheld {
+        decisions.extend(line(JsonValue::Object(JsonObject::from([
+            ("record_type", JsonValue::from("checkpoint-gc-decision")),
+            ("run", JsonValue::from(run)),
+            ("kind", JsonValue::from(row.kind.as_str())),
+            ("id", JsonValue::from(row.id.as_str())),
+            ("bytes", number_u64(row.bytes)),
+            (
+                "age_ms",
+                JsonValue::ApiNumber(checkpoint_format::ApiNumber::finite(row.age_ms).unwrap()),
+            ),
+            ("verdict", JsonValue::from("withheld")),
+            (
+                "reason",
+                JsonValue::from("unreferenced but inside the grace window; a save in flight is indistinguishable from an abandoned one by reachability alone"),
+            ),
+            ("swept", JsonValue::Bool(false)),
+        ])))?);
+    }
+    let decisions_rel = format!("{run_dir}/decisions.jsonl");
+    authority.durable_write(&decisions_rel, &decisions, PublishOptions::DURABLE)?;
+    crate::seam::crash_point("gc:receipts-written-nothing-swept");
+
+    let mut ordered: Vec<&Candidate> = plan.collectable.iter().collect();
+    ordered.sort_by(|a, b| {
+        let rank = |kind| {
+            if kind == checkpoint_history::ObjectKind::Record {
+                0
+            } else {
+                1
+            }
+        };
+        rank(a.kind)
+            .cmp(&rank(b.kind))
+            .then_with(|| a.id.encode_utf16().cmp(b.id.encode_utf16()))
+    });
+    let mut records_remaining = ordered
+        .iter()
+        .filter(|row| row.kind == checkpoint_history::ObjectKind::Record)
+        .count();
+    let mut swept_objects = 0_u64;
+    let mut swept_bytes = 0.0_f64;
+    let mut absent = Vec::new();
+    let progress_rel = format!("{run_dir}/swept.jsonl");
+    for row in ordered {
+        authority.revalidate_binding()?;
+        let present = authority.remove_witnessed_file_durable(&row.rel, &row.witness)?;
+        if row.kind == checkpoint_history::ObjectKind::Record {
+            records_remaining -= 1;
+            if records_remaining == 0 {
+                crate::seam::crash_point("gc:records-deleted-blobs-pending");
+            }
+        }
+        crate::seam::crash_point("gc:blob-deleted-index-unwritten");
+        if present {
+            swept_objects += 1;
+            swept_bytes += row.bytes as f64;
+        } else {
+            absent.push(JsonValue::Object(JsonObject::from([
+                ("kind", JsonValue::from(row.kind.as_str())),
+                ("id", JsonValue::from(row.id.as_str())),
+            ])));
+        }
+        let progress = JsonValue::Object(JsonObject::from([
+            ("record_type", JsonValue::from("checkpoint-gc-swept")),
+            ("run", JsonValue::from(run)),
+            ("kind", JsonValue::from(row.kind.as_str())),
+            ("id", JsonValue::from(row.id.as_str())),
+            ("bytes", number_u64(row.bytes)),
+            ("present", JsonValue::Bool(present)),
+            ("at", JsonValue::from(iso_ms_utc(now() as i64))),
+        ]));
+        let mut bytes = authority
+            .read_file_bounded(&progress_rel, RECEIPT_BUDGET)?
+            .unwrap_or_default();
+        bytes.extend(line(progress)?);
+        authority.durable_write(&progress_rel, &bytes, PublishOptions::DURABLE)?;
+    }
+    crate::seam::crash_point("gc:sweep-done-run-unclosed");
+    plan.swept = true;
+    let outcome = JsonObject::from([
+        ("run", JsonValue::from(run)),
+        ("armed", JsonValue::Bool(true)),
+        ("swept", JsonValue::Bool(true)),
+        ("swept_objects", number_u64(swept_objects)),
+        ("swept_bytes", number_f64(swept_bytes)),
+        ("already_absent", JsonValue::Array(absent)),
+        (
+            "receipts",
+            JsonValue::from(root.join(&decisions_rel).to_string_lossy().as_ref()),
+        ),
+        (
+            "announced_objects",
+            number_u64(plan.collectable.len() as u64),
+        ),
+        ("announced_bytes", number_f64(plan.collectable_bytes)),
+        ("resurrected", JsonValue::Array(resurrected.to_vec())),
+    ]);
+    let mut done = JsonObject::from([("record_type", JsonValue::from("checkpoint-gc-run"))]);
+    for (key, value) in outcome.iter() {
+        done.set(key, value.clone());
+    }
+    done.set("finished_at", JsonValue::from(iso_ms_utc(now() as i64)));
+    write_plain(
+        &authority,
+        &format!("{run_dir}/done.json"),
+        JsonValue::Object(done),
+    )?;
+    Ok(outcome)
+}
+
+pub(crate) fn close_pending(
+    root: &Path,
+    pending: &PendingRun,
+    superseded_by: &str,
+    now: f64,
+) -> Result<(), CheckpointError> {
+    let authority = PlatformRootedDir::open(root)?;
+    write_plain(
+        &authority,
+        &format!("gc/{}/done.json", pending.run),
+        JsonValue::Object(JsonObject::from([
+            ("record_type", JsonValue::from("checkpoint-gc-run")),
+            ("run", JsonValue::from(pending.run.as_str())),
+            ("armed", JsonValue::Null),
+            ("swept", JsonValue::Bool(false)),
+            ("superseded_by", JsonValue::from(superseded_by)),
+            (
+                "why",
+                JsonValue::from("interrupted; its pending list was re-marked rather than replayed"),
+            ),
+            ("finished_at", JsonValue::from(iso_ms_utc(now as i64))),
+        ])),
+    )
+}
