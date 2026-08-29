@@ -311,52 +311,54 @@ fn pending_transition_content_must_match_its_claimed_address_before_restore() {
 
 #[test]
 fn post_validation_transition_swap_never_installs_attacker_bytes() {
-    let root = fixture();
-    let canonical = std::fs::read_dir(root.join("objects"))
-        .unwrap()
-        .flat_map(|shard| std::fs::read_dir(shard.unwrap().path()).unwrap())
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    let id = canonical.file_name().unwrap().to_str().unwrap().to_string();
-    let original = std::fs::read(&canonical).unwrap();
-    let run = "validated-swap";
-    let run_dir = root.join("gc").join(run);
-    std::fs::create_dir_all(run_dir.join("removals")).unwrap();
-    let decision = JsonValue::Object(JsonObject::from([
-        ("verdict", JsonValue::from("collectable")),
-        ("kind", JsonValue::from("blob")),
-        ("id", JsonValue::from(id.as_str())),
-    ]));
-    std::fs::write(
-        run_dir.join("decisions.jsonl"),
-        format!("{}\n", stringify_plain_json(&decision).unwrap()),
-    )
-    .unwrap();
-    let staged = run_dir.join("removals").join(format!("blob-{id}"));
-    std::fs::rename(&canonical, &staged).unwrap();
-    let displaced = run_dir.join("removals/displaced-valid");
-    let signal = root.with_extension("validated-signal");
-    let release = root.with_extension("validated-release");
-    std::env::set_var("CHECKPOINT_PAUSE_SIGNAL", &signal);
-    std::env::set_var("CHECKPOINT_PAUSE_RELEASE", &release);
-    let child = paused_gc(
-        root.clone(),
-        "gc:recovery-preflight-complete-before-publish",
-    );
-    wait_for(&signal);
-    std::fs::rename(&staged, &displaced).unwrap();
-    std::fs::write(&staged, b"attacker").unwrap();
-    std::fs::write(&release, b"release\n").unwrap();
-    child.join().unwrap().unwrap();
-    assert_eq!(std::fs::read(&canonical).unwrap(), original);
-    assert_eq!(std::fs::read(&staged).unwrap(), b"attacker");
-    assert_eq!(std::fs::read(&displaced).unwrap(), original);
-    clear_pause_env();
-    let _ = std::fs::remove_file(signal);
-    let _ = std::fs::remove_file(release);
-    std::fs::remove_dir_all(root).unwrap();
+    with_clock("4102444800000", || {
+        let root = fixture();
+        let canonical = std::fs::read_dir(root.join("objects"))
+            .unwrap()
+            .flat_map(|shard| std::fs::read_dir(shard.unwrap().path()).unwrap())
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let id = canonical.file_name().unwrap().to_str().unwrap().to_string();
+        let original = std::fs::read(&canonical).unwrap();
+        let run = "validated-swap";
+        let run_dir = root.join("gc").join(run);
+        std::fs::create_dir_all(run_dir.join("removals")).unwrap();
+        let decision = JsonValue::Object(JsonObject::from([
+            ("verdict", JsonValue::from("collectable")),
+            ("kind", JsonValue::from("blob")),
+            ("id", JsonValue::from(id.as_str())),
+        ]));
+        std::fs::write(
+            run_dir.join("decisions.jsonl"),
+            format!("{}\n", stringify_plain_json(&decision).unwrap()),
+        )
+        .unwrap();
+        let staged = run_dir.join("removals").join(format!("blob-{id}"));
+        std::fs::rename(&canonical, &staged).unwrap();
+        let displaced = run_dir.join("removals/displaced-valid");
+        let signal = root.with_extension("validated-signal");
+        let release = root.with_extension("validated-release");
+        std::env::set_var("CHECKPOINT_PAUSE_SIGNAL", &signal);
+        std::env::set_var("CHECKPOINT_PAUSE_RELEASE", &release);
+        let child = paused_gc(
+            root.clone(),
+            "gc:recovery-preflight-complete-before-publish",
+        );
+        wait_for(&signal);
+        std::fs::rename(&staged, &displaced).unwrap();
+        std::fs::write(&staged, b"attacker").unwrap();
+        std::fs::write(&release, b"release\n").unwrap();
+        child.join().unwrap().unwrap();
+        assert_eq!(std::fs::read(&canonical).unwrap(), original);
+        assert_eq!(std::fs::read(&staged).unwrap(), b"attacker");
+        assert_eq!(std::fs::read(&displaced).unwrap(), original);
+        clear_pause_env();
+        let _ = std::fs::remove_file(signal);
+        let _ = std::fs::remove_file(release);
+        std::fs::remove_dir_all(root).unwrap();
+    });
 }
 
 #[test]
