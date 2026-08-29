@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
-use checkpoint_fs::PlatformRootedDir;
+use checkpoint_fs::{ByteBudget, PlatformRootedDir};
 use checkpoint_history::{ReachableSet, StoreReader, WalkOutcome};
 
 use crate::lock::with_lock;
@@ -75,12 +75,39 @@ fn cannot_assess(prefix: &str, reason: String, detail: JsonObject) -> Checkpoint
     )
 }
 
+fn validate_store_config(
+    root: &std::path::Path,
+    authority: &PlatformRootedDir,
+) -> Result<(), CheckpointError> {
+    let Some(bytes) = authority.read_file_bounded(
+        checkpoint_format::config::STORE_FILE,
+        ByteBudget::STORE_CONFIG,
+    )?
+    else {
+        return Err(cannot_assess(
+            "refusing to collect a store without a validated configuration",
+            "store-config-missing".to_string(),
+            JsonObject::from([("path", JsonValue::from(root.display().to_string()))]),
+        ));
+    };
+    let text = std::str::from_utf8(&bytes).map_err(|_| {
+        refusal(
+            "json/invalid-utf8",
+            "input is not valid UTF-8",
+            JsonObject::from([("path", JsonValue::from(root.display().to_string()))]),
+        )
+    })?;
+    checkpoint_format::config::decode_config(text, &root.display().to_string())?;
+    Ok(())
+}
+
 fn mark_and_plan(
     root: &std::path::Path,
     authority: PlatformRootedDir,
 ) -> Result<MarkPlan, CheckpointError> {
     authority.revalidate_binding()?;
     crate::seam::pause_point("gc:authority-opened-before-mark");
+    validate_store_config(root, &authority)?;
     let store = StoreReader::from_authority(root, &authority)?;
     let found = store
         .roots(now_ms())
@@ -148,9 +175,20 @@ pub fn garbage_collect(request: GcRequest) -> Result<GcOutcome, CheckpointError>
         return Ok(GcOutcome { payload, lines });
     }
 
-    with_lock(&request.root, "gc", |_| {
-        let authority = PlatformRootedDir::open(&request.root)?;
+    let authority = PlatformRootedDir::open(&request.root)?;
+    crate::seam::pause_point("gc:authority-opened-before-lock");
+    with_lock(&request.root, "gc", |lock| {
+        if lock.acquired_root_identity() != Some(authority.identity()) {
+            return Err(refusal(
+                "fs/root-identity-changed",
+                "the store lock and GC authority do not name the same root",
+                JsonObject::from([("path", JsonValue::from(request.root.display().to_string()))]),
+            ));
+        }
+        authority.revalidate_binding()?;
+        crate::seam::pause_point("gc:lock-bound-before-mark");
         let pending = receipts::pending_runs(&authority)?;
+        receipts::recover_pending_transitions(&authority, &pending)?;
         let MarkPlan {
             marked,
             mut plan,

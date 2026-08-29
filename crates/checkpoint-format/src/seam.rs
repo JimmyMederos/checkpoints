@@ -128,8 +128,11 @@ pub const PAUSE_POINTS: &[&str] = &[
     // Wave 7 GC: one rooted authority has been acquired before observation;
     // later seams bracket mark and the first durable decision receipt.
     "gc:authority-opened-before-mark",
+    "gc:authority-opened-before-lock",
+    "gc:lock-bound-before-mark",
     "gc:marked-before-plan",
     "gc:planned-before-receipts",
+    "gc:transition-staged-before-unlink",
     // Gate-4 conductor mandate (Finding 3): THE MATERIALIZER'S OWN
     // observation-to-effect windows, inside the SHARED effect engine
     // (checkpoint-reconcile::engine) so BOTH consumers — prove's scratch
@@ -166,9 +169,12 @@ pub const DIFF_PAUSE_POINTS: &[&str] = &["diff:tree-observed-before-compare"];
 
 /// GC's retained-authority race seams, proven through the store engine.
 pub const GC_PAUSE_POINTS: &[&str] = &[
+    "gc:authority-opened-before-lock",
+    "gc:lock-bound-before-mark",
     "gc:authority-opened-before-mark",
     "gc:marked-before-plan",
     "gc:planned-before-receipts",
+    "gc:transition-staged-before-unlink",
 ];
 
 /// Wait at point `name`, if this process is armed here, until the release

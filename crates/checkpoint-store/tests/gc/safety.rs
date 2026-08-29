@@ -105,3 +105,32 @@ fn malformed_record_and_blob_names_use_the_candidate_inventory_refusal() {
         std::fs::remove_dir_all(root).unwrap();
     }
 }
+
+#[test]
+fn missing_or_malformed_store_config_refuses_before_gc_receipts() {
+    for (contents, expected) in [
+        (None, "gc/cannot-assess"),
+        (Some(b"not json\n".as_slice()), "store/config-unreadable"),
+    ] {
+        let root = fixture();
+        let (record, blob) = add_orphans(&root);
+        let record_before = std::fs::read(&record).unwrap();
+        let blob_before = std::fs::read(&blob).unwrap();
+        match contents {
+            None => std::fs::remove_file(root.join("store.json")).unwrap(),
+            Some(bytes) => std::fs::write(root.join("store.json"), bytes).unwrap(),
+        }
+        let error = with_clock("4102444800000", || {
+            garbage_collect(GcRequest {
+                root: root.clone(),
+                consented: true,
+            })
+            .unwrap_err()
+        });
+        assert_eq!(error.code, expected);
+        assert!(!root.join("gc").exists());
+        assert_eq!(std::fs::read(record).unwrap(), record_before);
+        assert_eq!(std::fs::read(blob).unwrap(), blob_before);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

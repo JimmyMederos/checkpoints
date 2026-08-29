@@ -11,3 +11,16 @@ fn retained_blob_authority_constructor_is_frozen() {
     }
     let _: fn(&Path, &PlatformRootedDir) -> Result<BlobReader, CheckpointError> = open;
 }
+
+#[test]
+fn retained_blob_authority_rejects_a_mismatched_layout_root() {
+    let base = std::env::temp_dir().join(format!("cas-authority-contract-{}", std::process::id()));
+    let one = base.join("one");
+    let two = base.join("two");
+    std::fs::create_dir_all(&one).unwrap();
+    std::fs::create_dir_all(&two).unwrap();
+    let authority = PlatformRootedDir::open(&one).unwrap();
+    let error = BlobReader::from_authority(&layout(&two), &authority).unwrap_err();
+    assert_eq!(error.code, "fs/root-identity-changed");
+    std::fs::remove_dir_all(base).unwrap();
+}

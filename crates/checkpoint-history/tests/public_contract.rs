@@ -37,6 +37,23 @@ fn retained_store_authority_constructor_is_frozen() {
 }
 
 #[test]
+fn retained_store_authority_rejects_a_mismatched_logical_root() {
+    let base =
+        std::env::temp_dir().join(format!("history-authority-contract-{}", std::process::id()));
+    let one = base.join("one");
+    let two = base.join("two");
+    fs::create_dir_all(&one).unwrap();
+    fs::create_dir_all(&two).unwrap();
+    let authority = checkpoint_fs::PlatformRootedDir::open(&one).unwrap();
+    let error = match StoreReader::from_authority(&two, &authority) {
+        Ok(_) => panic!("mismatched authority must refuse"),
+        Err(error) => error,
+    };
+    assert_eq!(error.code, "fs/root-identity-changed");
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn head_storage_owner_paths_compile() {
     let _: fn(&StoreReader) -> Result<Vec<checkpoint_history::HeadStorage>, Error> =
         checkpoint_history::head_storage;

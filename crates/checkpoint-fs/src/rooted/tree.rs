@@ -45,17 +45,43 @@ impl<D: DirHandle> RootedDir<D> {
         }))
     }
 
-    /// Remove exactly the regular file represented by `witness`, then sync
-    /// its parent directory where supported. `Ok(false)` means already absent.
-    pub fn remove_witnessed_file_durable(
+    /// Atomically move the witnessed canonical file to a caller-declared
+    /// durable transition name and verify the moved handle before returning.
+    /// A crash after this step is recoverable with
+    /// [`Self::restore_staged_removal`]; no pathname unlink has occurred.
+    pub fn stage_witnessed_removal(
         &self,
         rel: &str,
+        staged_rel: &str,
         witness: &RemovalWitness,
     ) -> Result<bool, CheckpointError> {
         let components = validate_rel_path(rel)?;
+        let staged_components = validate_rel_path(staged_rel)?;
         let Some((dir, last)) = self.walk_parent(&components, rel)? else {
             return Ok(false);
         };
+        let Some((staged_dir, staged_last)) = self.walk_parent(&staged_components, staged_rel)?
+        else {
+            return Err(io_err(
+                io::Error::from(io::ErrorKind::NotFound),
+                "open staged-removal parent",
+                staged_rel,
+            ));
+        };
+        match staged_dir.symlink_metadata(OsStr::new(staged_last)) {
+            Err(error) if is_absent(&error) => {}
+            Ok(_) => {
+                return Err(checkpoint_format::error::refusal(
+                    "fs/removal-transition-exists",
+                    format!("refusing to overwrite staged removal {staged_rel:?}"),
+                    checkpoint_format::JsonObject::from([(
+                        "path",
+                        checkpoint_format::JsonValue::from(staged_rel),
+                    )]),
+                ));
+            }
+            Err(error) => return Err(io_err(error, "inspect staged removal", staged_rel)),
+        }
         let current = match dir.open_file(OsStr::new(last)) {
             Ok(file) => file,
             Err(e) if is_absent(&e) => return Ok(false),
@@ -79,11 +105,124 @@ impl<D: DirHandle> RootedDir<D> {
             ));
         }
         let _keep_witness_alive = &witness.file;
-        dir.remove_file(OsStr::new(last))
-            .map_err(|e| io_err(e, "unlink witnessed file", rel))?;
+        dir.rename(OsStr::new(last), &staged_dir, OsStr::new(staged_last))
+            .map_err(|e| io_err(e, "stage witnessed removal", rel))?;
         dir.sync_dir()
-            .map_err(|e| io_err(e, "sync removal parent", rel))?;
-        drop(current);
+            .map_err(|e| io_err(e, "sync removal source parent", rel))?;
+        staged_dir
+            .sync_dir()
+            .map_err(|e| io_err(e, "sync staged-removal parent", staged_rel))?;
+        let moved = staged_dir
+            .open_file(OsStr::new(staged_last))
+            .map_err(|e| io_err(e, "verify staged removal", staged_rel))?;
+        let moved_identity = crate::backend::publication_identity(&moved)
+            .map_err(|e| io_err(e, "re-witness staged removal", staged_rel))?;
+        if moved_identity != witness.identity {
+            if dir.symlink_metadata(OsStr::new(last)).is_ok() {
+                return Err(checkpoint_format::error::refusal(
+                    "fs/removal-recovery-conflict",
+                    format!(
+                        "the canonical name {rel:?} was recreated while a mismatched removal transition remained"
+                    ),
+                    checkpoint_format::JsonObject::from([
+                        ("path", checkpoint_format::JsonValue::from(rel)),
+                        ("staged", checkpoint_format::JsonValue::from(staged_rel)),
+                    ]),
+                ));
+            }
+            staged_dir
+                .rename(OsStr::new(staged_last), &dir, OsStr::new(last))
+                .map_err(|e| io_err(e, "roll back mismatched removal transition", rel))?;
+            dir.sync_dir()
+                .map_err(|e| io_err(e, "sync removal rollback", rel))?;
+            return Err(checkpoint_format::error::refusal(
+                "fs/file-identity-changed",
+                format!("refusing to remove {rel:?}: the renamed entry was not the witnessed file"),
+                checkpoint_format::JsonObject::from([(
+                    "path",
+                    checkpoint_format::JsonValue::from(rel),
+                )]),
+            ));
+        }
+        Ok(true)
+    }
+
+    /// Finish a previously verified transition. The staged name lives under
+    /// the GC run rather than in the canonical object namespace.
+    pub fn finish_staged_removal(&self, staged_rel: &str) -> Result<bool, CheckpointError> {
+        let components = validate_rel_path(staged_rel)?;
+        let Some((dir, last)) = self.walk_parent(&components, staged_rel)? else {
+            return Ok(false);
+        };
+        match dir.symlink_metadata(OsStr::new(last)) {
+            Err(error) if is_absent(&error) => return Ok(false),
+            Ok(metadata) if metadata.kind != EntryKind::File => {
+                return Err(type_mismatch(
+                    staged_rel,
+                    "staged regular file",
+                    metadata.kind.describe(),
+                ));
+            }
+            Ok(_) => {}
+            Err(error) => return Err(io_err(error, "inspect staged removal", staged_rel)),
+        }
+        dir.remove_file(OsStr::new(last))
+            .map_err(|e| io_err(e, "finish staged removal", staged_rel))?;
+        dir.sync_dir()
+            .map_err(|e| io_err(e, "sync staged-removal parent", staged_rel))?;
+        Ok(true)
+    }
+
+    /// Restore a crash-stranded transition to its canonical name before a
+    /// fresh mark. If both names exist, refuse rather than overwrite either.
+    pub fn restore_staged_removal(
+        &self,
+        rel: &str,
+        staged_rel: &str,
+    ) -> Result<bool, CheckpointError> {
+        let components = validate_rel_path(rel)?;
+        let staged_components = validate_rel_path(staged_rel)?;
+        let Some((staged_dir, staged_last)) = self.walk_parent(&staged_components, staged_rel)?
+        else {
+            return Ok(false);
+        };
+        match staged_dir.symlink_metadata(OsStr::new(staged_last)) {
+            Err(error) if is_absent(&error) => return Ok(false),
+            Ok(metadata) if metadata.kind != EntryKind::File => {
+                return Err(type_mismatch(
+                    staged_rel,
+                    "staged regular file",
+                    metadata.kind.describe(),
+                ));
+            }
+            Ok(_) => {}
+            Err(error) => return Err(io_err(error, "inspect staged removal", staged_rel)),
+        }
+        let Some((dir, last)) = self.walk_parent(&components, rel)? else {
+            return Err(io_err(
+                io::Error::from(io::ErrorKind::NotFound),
+                "open removal recovery parent",
+                rel,
+            ));
+        };
+        if dir.symlink_metadata(OsStr::new(last)).is_ok() {
+            return Err(checkpoint_format::error::refusal(
+                "fs/removal-recovery-conflict",
+                format!("both {rel:?} and staged removal {staged_rel:?} exist"),
+                checkpoint_format::JsonObject::from([
+                    ("path", checkpoint_format::JsonValue::from(rel)),
+                    ("staged", checkpoint_format::JsonValue::from(staged_rel)),
+                ]),
+            ));
+        }
+        staged_dir
+            .rename(OsStr::new(staged_last), &dir, OsStr::new(last))
+            .map_err(|e| io_err(e, "restore staged removal", rel))?;
+        staged_dir
+            .sync_dir()
+            .map_err(|e| io_err(e, "sync staged-removal recovery source", staged_rel))?;
+        dir.sync_dir()
+            .map_err(|e| io_err(e, "sync staged-removal recovery target", rel))?;
         Ok(true)
     }
 

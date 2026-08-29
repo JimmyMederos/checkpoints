@@ -144,6 +144,7 @@ impl BlobReader {
         paths: &StorePaths,
         authority: &checkpoint_fs::PlatformRootedDir,
     ) -> Result<BlobReader, CheckpointError> {
+        authority.assert_path_binding(&paths.root)?;
         Ok(BlobReader {
             paths: paths.clone(),
             authority: Some(Arc::new(authority.try_clone()?)),

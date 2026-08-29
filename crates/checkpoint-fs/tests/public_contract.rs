@@ -196,6 +196,8 @@ fn fs_owned_refusal_snapshot_is_exact() {
         "fs/path-invalid",
         "fs/platform-unavailable",
         "fs/promote-unverified",
+        "fs/removal-recovery-conflict",
+        "fs/removal-transition-exists",
         "fs/root-identity-changed",
         "fs/type-mismatch",
     ])
@@ -244,6 +246,11 @@ fn witnessed_durable_removal_surface_is_typed_and_opaque() {
         checkpoint_fs::PlatformRootedDir::try_clone;
     let _: fn(
         &checkpoint_fs::PlatformRootedDir,
+        &std::path::Path,
+    ) -> Result<(), checkpoint_format::CheckpointError> =
+        checkpoint_fs::PlatformRootedDir::assert_path_binding;
+    let _: fn(
+        &checkpoint_fs::PlatformRootedDir,
         &str,
     )
         -> Result<Option<checkpoint_fs::RemovalWitness>, checkpoint_format::CheckpointError> =
@@ -251,9 +258,21 @@ fn witnessed_durable_removal_surface_is_typed_and_opaque() {
     let _: fn(
         &checkpoint_fs::PlatformRootedDir,
         &str,
+        &str,
         &checkpoint_fs::RemovalWitness,
     ) -> Result<bool, checkpoint_format::CheckpointError> =
-        checkpoint_fs::PlatformRootedDir::remove_witnessed_file_durable;
+        checkpoint_fs::PlatformRootedDir::stage_witnessed_removal;
+    let _: fn(
+        &checkpoint_fs::PlatformRootedDir,
+        &str,
+    ) -> Result<bool, checkpoint_format::CheckpointError> =
+        checkpoint_fs::PlatformRootedDir::finish_staged_removal;
+    let _: fn(
+        &checkpoint_fs::PlatformRootedDir,
+        &str,
+        &str,
+    ) -> Result<bool, checkpoint_format::CheckpointError> =
+        checkpoint_fs::PlatformRootedDir::restore_staged_removal;
     let _: fn(&checkpoint_fs::RemovalWitness) -> u64 = checkpoint_fs::RemovalWitness::len;
     let _: fn(&checkpoint_fs::RemovalWitness) -> bool = checkpoint_fs::RemovalWitness::is_empty;
     let _: fn(&checkpoint_fs::RemovalWitness) -> f64 = checkpoint_fs::RemovalWitness::modified_ms;

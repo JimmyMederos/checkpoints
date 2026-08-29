@@ -43,6 +43,28 @@ impl<D: DirHandle> RootedDir<D> {
         })
     }
 
+    /// Refuse unless `path` currently names this already-opened authority.
+    /// Constructors that also expose logical paths use this to prevent a
+    /// caller from pairing one store's handle with another store's layout.
+    pub fn assert_path_binding(&self, path: &Path) -> Result<(), CheckpointError> {
+        let fresh = D::open_root(path)
+            .map_err(|e| io_err(e, "validate authority path", &path.display().to_string()))?;
+        let identity = fresh
+            .identity()
+            .map_err(|e| io_err(e, "witness authority path", &path.display().to_string()))?;
+        if identity != self.identity {
+            return Err(checkpoint_format::error::refusal(
+                "fs/root-identity-changed",
+                format!(
+                    "the path {:?} does not name the supplied rooted authority",
+                    path.display().to_string()
+                ),
+                JsonObject::from([("path", JsonValue::from(path.display().to_string()))]),
+            ));
+        }
+        Ok(())
+    }
+
     /// Register a forbidden identity (sixth-audit BLOCKER 1): from now on,
     /// every component walk this authority performs (`durable_write`,
     /// `ensure_dir_all`, `create_symlink`, `chmod`, `metadata`, reads)

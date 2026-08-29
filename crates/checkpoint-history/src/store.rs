@@ -60,6 +60,7 @@ impl StoreReader {
         authority: &checkpoint_fs::PlatformRootedDir,
     ) -> Result<Self, checkpoint_format::CheckpointError> {
         let paths = layout(root);
+        authority.assert_path_binding(&paths.root)?;
         Ok(StoreReader {
             records: RecordStoreReader::from_authority(authority)?,
             heads: HeadStoreReader::from_authority(authority, &paths.current_file)?,

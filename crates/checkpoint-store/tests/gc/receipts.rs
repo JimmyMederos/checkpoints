@@ -145,6 +145,113 @@ fn resurrection_preserves_bytes_presence_value_and_key_order() {
 }
 
 #[test]
+fn crash_stranded_live_record_is_restored_before_the_fresh_mark() {
+    let root = fixture();
+    let id = current_record(&root);
+    let record_rel = format!("records/{}/{}.json", &id[..2], id);
+    let record_path = root.join(&record_rel);
+    let before = std::fs::read(&record_path).unwrap();
+    let run = "stranded-run";
+    let run_dir = root.join("gc").join(run);
+    std::fs::create_dir_all(run_dir.join("removals")).unwrap();
+    let decision = JsonValue::Object(JsonObject::from([
+        ("verdict", JsonValue::from("collectable")),
+        ("kind", JsonValue::from("record")),
+        ("id", JsonValue::from(id.as_str())),
+        ("bytes", JsonValue::Int(before.len() as i64)),
+    ]));
+    std::fs::write(
+        run_dir.join("decisions.jsonl"),
+        format!("{}\n", stringify_plain_json(&decision).unwrap()),
+    )
+    .unwrap();
+    let authority = checkpoint_fs::PlatformRootedDir::open(&root).unwrap();
+    let witness = authority
+        .witness_regular_file(&record_rel)
+        .unwrap()
+        .unwrap();
+    let staged = format!("gc/{run}/removals/record-{id}");
+    authority
+        .stage_witnessed_removal(&record_rel, &staged, &witness)
+        .unwrap();
+    assert!(!record_path.exists());
+    drop(witness);
+    drop(authority);
+    with_clock("4102444800000", || {
+        garbage_collect(GcRequest {
+            root: root.clone(),
+            consented: true,
+        })
+        .unwrap();
+    });
+    assert_eq!(std::fs::read(record_path).unwrap(), before);
+    assert!(!root.join(staged).exists());
+    assert!(run_dir.join("done.json").exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn readable_done_is_finished_and_missing_decisions_is_safely_superseded() {
+    let root = fixture();
+    let finished = root.join("gc/finished");
+    let empty = root.join("gc/empty-pending");
+    std::fs::create_dir_all(&finished).unwrap();
+    std::fs::create_dir_all(&empty).unwrap();
+    std::fs::write(
+        finished.join("done.json"),
+        b"readable but intentionally malformed\n",
+    )
+    .unwrap();
+    let outcome = with_clock("4102444800000", || {
+        garbage_collect(GcRequest {
+            root: root.clone(),
+            consented: true,
+        })
+        .unwrap()
+    });
+    assert_eq!(
+        std::fs::read(finished.join("done.json")).unwrap(),
+        b"readable but intentionally malformed\n"
+    );
+    assert!(empty.join("done.json").exists());
+    assert!(outcome
+        .payload
+        .get("sweep")
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .get("resurrected")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .is_empty());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn malformed_pending_decision_refuses_before_a_new_run_or_deletion() {
+    let root = fixture();
+    let (record, blob) = add_orphans(&root);
+    let pending = root.join("gc/bad-pending");
+    std::fs::create_dir_all(&pending).unwrap();
+    std::fs::write(pending.join("decisions.jsonl"), b"{bad\n").unwrap();
+    let before_record = std::fs::read(&record).unwrap();
+    let before_blob = std::fs::read(&blob).unwrap();
+    let error = with_clock("4102444800000", || {
+        garbage_collect(GcRequest {
+            root: root.clone(),
+            consented: true,
+        })
+        .unwrap_err()
+    });
+    assert_eq!(error.code, "json/malformed");
+    assert_eq!(std::fs::read(record).unwrap(), before_record);
+    assert_eq!(std::fs::read(blob).unwrap(), before_blob);
+    assert_eq!(std::fs::read_dir(root.join("gc")).unwrap().count(), 1);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn receipt_rows_keep_exact_field_order_and_done_discriminator() {
     let root = fixture();
     add_orphans(&root);

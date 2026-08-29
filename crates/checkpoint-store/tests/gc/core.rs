@@ -1,3 +1,4 @@
+use checkpoint_format::JsonValue;
 use checkpoint_store::{garbage_collect, GcRequest};
 
 use super::support::{add_orphans, fixture, with_clock};
@@ -38,6 +39,150 @@ fn report_is_read_only_and_carries_the_complete_plan_shape() {
     assert_eq!(std::fs::read(record).unwrap(), before_record);
     assert_eq!(std::fs::read(blob).unwrap(), before_blob);
     assert!(!root.join("gc").exists());
+    assert_eq!(
+        &outcome.lines[..2],
+        &[
+            "This collection would FREE 2 object(s), 26 bytes.",
+            "Keeping 9 object(s), 3902 bytes, reachable from 4 root(s) across 2 checkpoint(s).",
+        ]
+    );
+    assert_eq!(
+        outcome.lines[outcome.lines.len() - 2..],
+        [
+            "NOTHING WAS COLLECTED by this plan — planning decides and never deletes.",
+            "To FREE those 2 object(s), 26 bytes, re-run: checkpoint gc --yes   (this run deleted nothing)",
+        ]
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn grace_cutoff_is_strict_and_withheld_receipt_bytes_are_exact() {
+    use std::fs::{File, FileTimes};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    const NOW: u64 = 4_102_444_800_000;
+    let root = fixture();
+    let (record, blob) = add_orphans(&root);
+    File::options()
+        .write(true)
+        .open(&record)
+        .unwrap()
+        .set_times(
+            FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_millis(NOW - 3_600_000)),
+        )
+        .unwrap();
+    File::options()
+        .write(true)
+        .open(&blob)
+        .unwrap()
+        .set_times(
+            FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_millis(NOW - 3_599_000)),
+        )
+        .unwrap();
+    let outcome = with_clock(&NOW.to_string(), || {
+        garbage_collect(GcRequest {
+            root: root.clone(),
+            consented: true,
+        })
+        .unwrap()
+    });
+    assert!(!record.exists(), "exact grace boundary is collectable");
+    assert!(blob.exists(), "strictly newer object is withheld");
+    let collectable = outcome
+        .payload
+        .get("collectable")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    let withheld = outcome
+        .payload
+        .get("withheld_young")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert_eq!(collectable.len(), 1);
+    assert_eq!(withheld.len(), 1);
+    assert_eq!(
+        withheld[0].as_object().unwrap().keys().collect::<Vec<_>>(),
+        vec!["kind", "id", "bytes", "age_ms"]
+    );
+    let sweep = outcome.payload.get("sweep").unwrap().as_object().unwrap();
+    let receipts = std::path::PathBuf::from(sweep.get("receipts").unwrap().as_str().unwrap());
+    let rows: Vec<JsonValue> = std::fs::read_to_string(receipts)
+        .unwrap()
+        .lines()
+        .map(|line| checkpoint_format::parse_plain_json(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows[1]
+            .as_object()
+            .unwrap()
+            .get("verdict")
+            .and_then(JsonValue::as_str),
+        Some("withheld")
+    );
+    assert_eq!(
+        rows[1]
+            .as_object()
+            .unwrap()
+            .get("reason")
+            .and_then(JsonValue::as_str),
+        Some("unreferenced but inside the grace window; a save in flight is indistinguishable from an abandoned one by reachability alone")
+    );
+    assert!(
+        outcome
+            .lines
+            .iter()
+            .any(|line| line
+                .contains("WITHIN THE GRACE WINDOW (3600000ms) and will not be collected"))
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn disappearance_after_plan_is_reported_as_already_absent() {
+    let root = fixture();
+    let (record, blob) = add_orphans(&root);
+    let signal = root.with_extension("absent-signal");
+    let release = root.with_extension("absent-release");
+    let outcome = with_clock("4102444800000", || {
+        std::env::set_var("CHECKPOINT_PAUSE_SIGNAL", &signal);
+        std::env::set_var("CHECKPOINT_PAUSE_RELEASE", &release);
+        let child = super::authority::paused_gc(root.clone(), "gc:planned-before-receipts");
+        super::authority::wait_for(&signal);
+        std::fs::remove_file(&blob).unwrap();
+        std::fs::write(&release, b"release\n").unwrap();
+        let outcome = child.join().unwrap().unwrap();
+        super::authority::clear_pause_env();
+        outcome
+    });
+    assert!(!record.exists());
+    let sweep = outcome.payload.get("sweep").unwrap().as_object().unwrap();
+    let absent = sweep.get("already_absent").unwrap().as_array().unwrap();
+    assert_eq!(absent.len(), 1);
+    assert_eq!(
+        absent[0].as_object().unwrap().keys().collect::<Vec<_>>(),
+        vec!["kind", "id"]
+    );
+    assert_eq!(
+        absent[0]
+            .as_object()
+            .unwrap()
+            .get("kind")
+            .and_then(JsonValue::as_str),
+        Some("blob")
+    );
+    assert!(outcome
+        .lines
+        .iter()
+        .any(|line| line.contains("were ALREADY GONE when the sweep reached them")));
+    let run = sweep.get("run").unwrap().as_str().unwrap();
+    let progress = std::fs::read_to_string(root.join("gc").join(run).join("swept.jsonl")).unwrap();
+    assert!(progress.contains("\"present\":false"));
+    let _ = std::fs::remove_file(signal);
+    let _ = std::fs::remove_file(release);
     std::fs::remove_dir_all(root).unwrap();
 }
 

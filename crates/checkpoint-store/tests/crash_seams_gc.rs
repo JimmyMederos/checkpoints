@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use checkpoint_store::{garbage_collect, GcRequest, GC_CRASH_POINTS};
 
@@ -150,6 +151,53 @@ fn one_case(seam: &str, scale: usize) {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+fn transition_kill_case(scale: usize) {
+    let root = fixture(&format!("transition-{scale}"));
+    let (records, blobs) = add_garbage(&root, scale, scale);
+    let signal = root.with_extension("transition-signal");
+    let release = root.with_extension("transition-release");
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--probe", root.to_str().unwrap()])
+        .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
+        .env("CHECKPOINT_PAUSE_AT", "gc:transition-staged-before-unlink")
+        .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
+        .env("CHECKPOINT_PAUSE_RELEASE", &release)
+        .env("CHECKPOINT_RS_NOW_MS", CLOCK)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !signal.exists() {
+        assert!(Instant::now() < deadline, "transition pause did not engage");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    child.kill().unwrap();
+    assert!(!child.wait().unwrap().success());
+    let runs = run_dirs(&root);
+    assert_eq!(runs.len(), 1);
+    let old_run = &runs[0];
+    let staged: Vec<PathBuf> = std::fs::read_dir(old_run.join("removals"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(staged.len(), 1);
+    assert_eq!(
+        records
+            .iter()
+            .chain(&blobs)
+            .filter(|path| !path.exists())
+            .count(),
+        1
+    );
+    resume(&root, old_run);
+    assert!(records.iter().chain(&blobs).all(|path| !path.exists()));
+    assert!(std::fs::read_dir(old_run.join("removals"))
+        .unwrap()
+        .next()
+        .is_none());
+    let _ = std::fs::remove_file(signal);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--probe") {
@@ -160,6 +208,9 @@ fn main() {
         for scale in [1, 3] {
             one_case(seam, scale);
         }
+    }
+    for scale in [1, 3] {
+        transition_kill_case(scale);
     }
     println!("ok - all GC crash prefixes and cold resumes are truthful");
 }

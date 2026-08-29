@@ -181,6 +181,7 @@ pub struct StoreLock {
     held: bool,
     stamp: Option<LockStamp>,
     notices: Vec<LockNotice>,
+    acquired_root_identity: Option<checkpoint_fs::backend::HandleIdentity>,
 }
 
 impl StoreLock {
@@ -204,6 +205,7 @@ impl StoreLock {
             held: false,
             stamp: None,
             notices: Vec::new(),
+            acquired_root_identity: None,
         })
     }
 
@@ -243,6 +245,10 @@ impl StoreLock {
         &self.notices
     }
 
+    pub(crate) fn acquired_root_identity(&self) -> Option<checkpoint_fs::backend::HandleIdentity> {
+        self.acquired_root_identity
+    }
+
     /// Acquire the lock for `command` (`src/lock.mjs:88-180`). At most two
     /// claim attempts; every reclaim is recorded as a notice datum.
     pub fn acquire(&mut self, command: &str) -> Result<(), CheckpointError> {
@@ -260,8 +266,9 @@ impl StoreLock {
 
         for _attempt in 0..2 {
             match self.claim(&payload)? {
-                ClaimOutcome::Acquired => {
+                ClaimOutcome::Acquired(identity) => {
                     self.held = true;
+                    self.acquired_root_identity = Some(identity);
                     self.stamp = Some(stamp);
                     return Ok(());
                 }
@@ -426,6 +433,7 @@ impl StoreLock {
         // Staging rides the platform-selected rooted authority: exclusive
         // wx create under tmp/ + file fsync through the pinned handles.
         let authority = PlatformRootedDir::open(&self.root)?;
+        let identity = authority.identity();
         let staging = try_staging_name(default_source().as_ref(), "lock")?;
         let staged =
             authority.stage_named_publication("tmp", &staging, payload, PublishOptions::DURABLE)?;
@@ -442,7 +450,7 @@ impl StoreLock {
                 // (JS syncDir before the staging sweep).
                 sync_root_dir(&self.root)?;
                 staged.discard(); // sweep staging THROUGH the pinned tmp handle
-                Ok(ClaimOutcome::Acquired)
+                Ok(ClaimOutcome::Acquired(identity))
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 staged.discard();
@@ -493,7 +501,7 @@ impl StoreLock {
 }
 
 enum ClaimOutcome {
-    Acquired,
+    Acquired(checkpoint_fs::backend::HandleIdentity),
     Held,
 }
 

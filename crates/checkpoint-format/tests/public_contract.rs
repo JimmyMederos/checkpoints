@@ -181,7 +181,11 @@ fn plain_json_call_sites_are_firewalled_to_format_gc_receipts_and_api_contexts()
                 format_boundary.contains(&rel.as_ref())
                     || rel == "crates/checkpoint-integrity/src/receipts.rs"
                     || rel.starts_with("crates/checkpoint-store/src/gc/")
-                    || rel == "crates/checkpoint-store/tests/gc/receipts.rs",
+                    || matches!(
+                        rel.as_ref(),
+                        "crates/checkpoint-store/tests/gc/receipts.rs"
+                            | "crates/checkpoint-store/tests/gc/core.rs"
+                    ),
                 "unapproved plain parser call site: {rel}"
             );
         }
@@ -189,7 +193,11 @@ fn plain_json_call_sites_are_firewalled_to_format_gc_receipts_and_api_contexts()
             assert!(
                 format_boundary.contains(&rel.as_ref())
                     || rel.starts_with("crates/checkpoint-store/src/gc/")
-                    || rel == "crates/checkpoint-store/tests/gc/receipts.rs",
+                    || matches!(
+                        rel.as_ref(),
+                        "crates/checkpoint-store/tests/gc/receipts.rs"
+                            | "crates/checkpoint-store/tests/gc/core.rs"
+                    ),
                 "unapproved plain writer call site: {rel}"
             );
         }
@@ -230,9 +238,12 @@ fn verb_pause_surfaces_are_exact() {
     assert_eq!(
         checkpoint_format::seam::GC_PAUSE_POINTS,
         &[
+            "gc:authority-opened-before-lock",
+            "gc:lock-bound-before-mark",
             "gc:authority-opened-before-mark",
             "gc:marked-before-plan",
-            "gc:planned-before-receipts"
+            "gc:planned-before-receipts",
+            "gc:transition-staged-before-unlink"
         ]
     );
 }

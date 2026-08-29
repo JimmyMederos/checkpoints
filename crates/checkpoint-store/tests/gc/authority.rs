@@ -5,7 +5,7 @@ use checkpoint_store::{garbage_collect, GcRequest};
 
 use super::support::{add_orphans, fixture, with_clock};
 
-fn wait_for(path: &Path) {
+pub(super) fn wait_for(path: &Path) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !path.exists() {
         assert!(Instant::now() < deadline, "GC pause seam did not engage");
@@ -13,7 +13,7 @@ fn wait_for(path: &Path) {
     }
 }
 
-fn paused_gc(
+pub(super) fn paused_gc(
     root: PathBuf,
     seam: &'static str,
 ) -> std::thread::JoinHandle<Result<checkpoint_store::GcOutcome, checkpoint_format::CheckpointError>>
@@ -28,7 +28,7 @@ fn paused_gc(
     })
 }
 
-fn clear_pause_env() {
+pub(super) fn clear_pause_env() {
     for name in [
         "CHECKPOINT_ALLOW_PAUSE_POINTS",
         "CHECKPOINT_PAUSE_AT",
@@ -115,5 +115,47 @@ fn swap_back_cannot_mix_an_attacker_mark_with_the_original_sweep() {
         let _ = std::fs::remove_file(release);
         std::fs::remove_dir_all(root).unwrap();
         std::fs::remove_dir_all(attacker_displaced).unwrap();
+    });
+}
+
+#[test]
+fn replacement_store_writer_lock_is_never_bypassed() {
+    with_clock("4102444800000", || {
+        let root = fixture();
+        let replacement = fixture();
+        let (original_record, original_blob) = add_orphans(&root);
+        let (replacement_record, replacement_blob) = add_orphans(&replacement);
+        let mut replacement_lock = checkpoint_store::StoreLock::new(&replacement).unwrap();
+        replacement_lock.acquire("writer").unwrap();
+        let displaced = root.with_extension("original");
+        let signal = root.with_extension("signal");
+        let release = root.with_extension("release");
+        std::env::set_var("CHECKPOINT_PAUSE_SIGNAL", &signal);
+        std::env::set_var("CHECKPOINT_PAUSE_RELEASE", &release);
+        let child = paused_gc(root.clone(), "gc:authority-opened-before-lock");
+        wait_for(&signal);
+        std::fs::rename(&root, &displaced).unwrap();
+        std::fs::rename(&replacement, &root).unwrap();
+        std::fs::write(&release, b"release\n").unwrap();
+        let error = child.join().unwrap().unwrap_err();
+        assert_eq!(error.code, "lock/held");
+        assert!(displaced
+            .join(original_record.strip_prefix(&root).unwrap())
+            .exists());
+        assert!(displaced
+            .join(original_blob.strip_prefix(&root).unwrap())
+            .exists());
+        assert!(root
+            .join(replacement_record.strip_prefix(&replacement).unwrap())
+            .exists());
+        assert!(root
+            .join(replacement_blob.strip_prefix(&replacement).unwrap())
+            .exists());
+        clear_pause_env();
+        let _ = replacement_lock.release();
+        let _ = std::fs::remove_file(signal);
+        let _ = std::fs::remove_file(release);
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(displaced).unwrap();
     });
 }

@@ -146,6 +146,46 @@ pub(crate) fn resurrected(pending: &[PendingRun], marked: &ReachableSet) -> Vec<
     rows
 }
 
+fn transition_rel(run: &str, kind: &str, id: &str) -> String {
+    format!("gc/{run}/removals/{kind}-{id}")
+}
+
+fn canonical_rel(kind: &str, id: &str) -> Option<String> {
+    match kind {
+        "record" => checkpoint_format::RecordId::new(id)
+            .ok()
+            .map(|id| format!("records/{}/{}.json", id.shard(), id.as_str())),
+        "blob" => checkpoint_format::ContentHash::new(id)
+            .ok()
+            .map(|id| format!("objects/{}/{}", id.shard(), id.as_str())),
+        _ => None,
+    }
+}
+
+pub(crate) fn recover_pending_transitions(
+    authority: &PlatformRootedDir,
+    pending: &[PendingRun],
+) -> Result<(), CheckpointError> {
+    for run in pending {
+        for decision in &run.decisions {
+            if decision.get("verdict").and_then(JsonValue::as_str) != Some("collectable") {
+                continue;
+            }
+            let Some(kind) = decision.get("kind").and_then(JsonValue::as_str) else {
+                continue;
+            };
+            let Some(id) = decision.get("id").and_then(JsonValue::as_str) else {
+                continue;
+            };
+            let Some(rel) = canonical_rel(kind, id) else {
+                continue;
+            };
+            authority.restore_staged_removal(&rel, &transition_rel(&run.run, kind, id))?;
+        }
+    }
+    Ok(())
+}
+
 fn decision(run: &str, row: &Candidate) -> JsonValue {
     JsonValue::Object(JsonObject::from([
         ("record_type", JsonValue::from("checkpoint-gc-decision")),
@@ -201,6 +241,7 @@ pub(crate) fn sweep(
     authority.revalidate_binding()?;
     let run_dir = format!("gc/{run}");
     authority.ensure_dir_all(&run_dir)?;
+    authority.ensure_dir_all(&format!("{run_dir}/removals"))?;
     let mut decisions = Vec::new();
     for row in &plan.collectable {
         decisions.extend(line(decision(run, row))?);
@@ -251,7 +292,22 @@ pub(crate) fn sweep(
     let progress_rel = format!("{run_dir}/swept.jsonl");
     for row in ordered {
         authority.revalidate_binding()?;
-        let present = authority.remove_witnessed_file_durable(&row.rel, &row.witness)?;
+        let staged_rel = transition_rel(run, row.kind.as_str(), &row.id);
+        let present = authority.stage_witnessed_removal(&row.rel, &staged_rel, &row.witness)?;
+        if present {
+            crate::seam::pause_point("gc:transition-staged-before-unlink");
+            if let Err(error) = authority.revalidate_binding() {
+                authority.restore_staged_removal(&row.rel, &staged_rel)?;
+                return Err(error);
+            }
+            if !authority.finish_staged_removal(&staged_rel)? {
+                return Err(refusal(
+                    "gc/cannot-assess",
+                    "a verified GC removal transition vanished before unlink",
+                    JsonObject::from([("path", JsonValue::from(staged_rel.as_str()))]),
+                ));
+            }
+        }
         if row.kind == checkpoint_history::ObjectKind::Record {
             records_remaining -= 1;
             if records_remaining == 0 {
