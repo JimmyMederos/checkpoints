@@ -6,7 +6,7 @@ use checkpoint_format::canonical::canonical_bytes;
 use checkpoint_format::heads::head_filename;
 use checkpoint_format::records::{compute_id, compute_integrity};
 use checkpoint_format::value::{JsonObject, JsonValue};
-use checkpoint_history::{StoreReader, WalkOutcome};
+use checkpoint_history::{Root, RootKind, StoreReader, WalkOutcome};
 
 use common::{mint_record, paths_of, temp_store, write_head, write_journal};
 
@@ -230,4 +230,31 @@ fn noncanonical_string_parent_retains_existing_fail_closed_reason() {
     assert_eq!(reason, "record-unreadable");
     assert_eq!(detail.get("id"), Some(&JsonValue::from("NOT-A-RECORD-ID")));
     assert_eq!(detail.get("code"), Some(&JsonValue::from("record/bad-id")));
+}
+
+#[test]
+fn public_empty_root_cannot_bypass_conservative_marking() {
+    let root = temp_store("public-empty-root");
+    let store = StoreReader::new(&root);
+    let roots = [
+        Root {
+            kind: RootKind::Head,
+            name: "valid-first".to_string(),
+            checkpoint_id: "f".repeat(64),
+        },
+        Root {
+            kind: RootKind::Journal,
+            name: "late-empty".to_string(),
+            checkpoint_id: String::new(),
+        },
+    ];
+    let outcome = store.reachable(&roots).unwrap();
+    let WalkOutcome::CannotTell { reason, detail } = outcome else {
+        panic!("an empty public root must invalidate the whole mark");
+    };
+    assert_eq!(reason, "root-checkpoint-id-malformed");
+    assert_eq!(detail.len(), 3);
+    assert_eq!(detail.get("kind"), Some(&JsonValue::from("journal")));
+    assert_eq!(detail.get("name"), Some(&JsonValue::from("late-empty")));
+    assert_eq!(detail.get("checkpoint_id"), Some(&JsonValue::from("")));
 }

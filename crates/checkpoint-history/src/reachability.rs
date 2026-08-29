@@ -570,7 +570,14 @@ pub fn reachable_objects(
     let mut frontier: Vec<(String, String)> = Vec::new();
     for root in roots {
         if root.checkpoint_id.is_empty() {
-            continue;
+            return Ok(cannot_tell(
+                "root-checkpoint-id-malformed",
+                JsonObject::from([
+                    ("kind", JsonValue::from(root.kind.as_str())),
+                    ("name", JsonValue::from(root.name.as_str())),
+                    ("checkpoint_id", JsonValue::from("")),
+                ]),
+            ));
         }
         frontier.push((
             root.checkpoint_id.clone(),
