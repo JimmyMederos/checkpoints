@@ -41,7 +41,14 @@ impl ParsedArgs {
 
     /// `Boolean(flags.get(name))` for the boolean flags.
     pub fn flag_bool(&self, name: &str) -> bool {
-        self.flags.iter().any(|(n, _)| n == name)
+        self.flags
+            .iter()
+            .rev()
+            .find(|(flag, _)| flag == name)
+            .is_some_and(|(_, value)| match value {
+                FlagValue::Bare => true,
+                FlagValue::Value(value) => !value.is_empty(),
+            })
     }
 }
 
@@ -219,7 +226,10 @@ pub fn parse_args(argv: &[String]) -> Result<ParsedArgs, CheckpointError> {
                 FlagValue::Value(value.expect("checked above").to_string()),
             ));
         } else {
-            flags.push((name.to_string(), FlagValue::Bare));
+            flags.push((
+                name.to_string(),
+                inline.map_or(FlagValue::Bare, FlagValue::Value),
+            ));
         }
         index += 1;
     }
@@ -255,6 +265,20 @@ mod tests {
             parsed.rest,
             vec!["src/".to_string(), "lib/a.mjs".to_string()]
         );
+    }
+
+    #[test]
+    fn boolean_inline_values_preserve_javascript_truthiness_and_last_wins() {
+        let empty = args(&["gc", "--yes="]).unwrap();
+        assert!(!empty.flag_bool("yes"));
+        assert_eq!(empty.flags[0].1, FlagValue::Value(String::new()));
+
+        let falsy_last = args(&["gc", "--yes", "--yes="]).unwrap();
+        assert!(!falsy_last.flag_bool("yes"));
+        let truthy_last = args(&["gc", "--yes=", "--yes"]).unwrap();
+        assert!(truthy_last.flag_bool("yes"));
+        let nonempty = args(&["gc", "--yes=false"]).unwrap();
+        assert!(nonempty.flag_bool("yes"));
     }
 
     #[test]

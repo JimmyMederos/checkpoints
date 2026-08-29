@@ -73,6 +73,33 @@ fn truthy_boolean_and_dry_run_plus_yes_match_frozen_node_consequences() {
 }
 
 #[test]
+fn empty_inline_booleans_and_duplicate_last_value_match_node_without_overconsent() {
+    for (args, swept) in [
+        (vec!["gc", "--yes="], false),
+        (vec!["gc", "--yes", "--yes="], false),
+        (vec!["gc", "--yes=", "--yes"], true),
+        (vec!["gc", "--json="], false),
+        (vec!["gc", "--json", "--json="], false),
+    ] {
+        let rust_world = World::new("empty-inline-rust");
+        let node_world = World::new("empty-inline-node");
+        rust_world.add_old_garbage();
+        node_world.add_old_garbage();
+        let rust_out = rust(&rust_world, &args);
+        let node_out = node(&node_world, &args);
+        assert_eq!(rust_out.code, node_out.code);
+        assert_eq!(rust_out.stderr, node_out.stderr);
+        assert_eq!(
+            normalize_text(&rust_out.stdout),
+            normalize_text(&node_out.stdout)
+        );
+        assert_eq!(rust_world.store.join("gc").exists(), swept);
+        assert_eq!(node_world.store.join("gc").exists(), swept);
+        assert_eq!(stable_bytes(&rust_world), stable_bytes(&node_world));
+    }
+}
+
+#[test]
 fn held_lock_and_malformed_reachability_refuse_before_gc_receipts() {
     let world = World::new("refusals");
     world.add_old_garbage();
