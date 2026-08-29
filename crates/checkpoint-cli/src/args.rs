@@ -23,9 +23,10 @@ pub struct ParsedArgs {
 }
 
 impl ParsedArgs {
-    /// `flags.get(name)`: the value, `Some("")`-never (the parser refuses an
-    /// empty value), or None when the flag was not passed. A bare flag reads
-    /// as present-but-valueless; use `flag_bool` for those.
+    /// Adapts `flags.get(name)` for string-valued callers. Value-taking flags
+    /// refuse empty input, while boolean and unknown inline `--flag=` forms
+    /// preserve `Some("")` so JavaScript falsiness remains observable. Bare
+    /// or absent flags return `None`; use [`Self::flag_bool`] for booleans.
     pub fn flag(&self, name: &str) -> Option<&str> {
         self.flags
             .iter()
