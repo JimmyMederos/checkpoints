@@ -343,7 +343,7 @@ pub(crate) fn recover_pending_transitions(
             .stage_publication("tmp", "gc-recover", &bytes, PublishOptions::DURABLE)?
             .promote_noreplace(parent, name, PublishOptions::DURABLE)
             .map_err(|error| {
-                if is_already_exists_code(&error.code) {
+                if is_already_exists_code(error.code) {
                     refusal(
                         "gc/cannot-assess",
                         "the canonical address was recreated during atomic GC recovery",
@@ -363,22 +363,6 @@ fn is_already_exists_code(code: &str) -> bool {
         code,
         "EEXIST" | "AlreadyExists" | "ERROR_FILE_EXISTS" | "ERROR_ALREADY_EXISTS"
     )
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn platform_no_replace_conflicts_share_one_gc_classification() {
-        for code in [
-            "EEXIST",
-            "AlreadyExists",
-            "ERROR_FILE_EXISTS",
-            "ERROR_ALREADY_EXISTS",
-        ] {
-            assert!(super::is_already_exists_code(code));
-        }
-        assert!(!super::is_already_exists_code("EPERM"));
-    }
 }
 
 fn decision(run: &str, row: &Candidate) -> JsonValue {
@@ -585,4 +569,20 @@ pub(crate) fn close_pending(
             ("finished_at", JsonValue::from(iso_ms_utc(now as i64))),
         ])),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn platform_no_replace_conflicts_share_one_gc_classification() {
+        for code in [
+            "EEXIST",
+            "AlreadyExists",
+            "ERROR_FILE_EXISTS",
+            "ERROR_ALREADY_EXISTS",
+        ] {
+            assert!(super::is_already_exists_code(code));
+        }
+        assert!(!super::is_already_exists_code("EPERM"));
+    }
 }
