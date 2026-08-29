@@ -1,4 +1,4 @@
-use checkpoint_format::canonical::{canonicalize, stringify_json};
+use checkpoint_format::canonical::{canonical_bytes, canonicalize, stringify_json};
 use checkpoint_format::parse::parse_json;
 use checkpoint_format::{ApiNumber, CheckpointError, JsonObject, JsonValue, RecordId};
 
@@ -115,6 +115,10 @@ fn plain_json_number_policy_round_trips_without_relaxing_canonical_entities() {
         assert_eq!(result.unwrap_err().code, "canonical/api-number");
     }
     assert_eq!(
+        canonical_bytes(&parsed).unwrap_err().code,
+        "canonical/api-number"
+    );
+    assert_eq!(
         checkpoint_format::parse_json("1.25").unwrap_err().code,
         "canonical/non-integer"
     );
@@ -161,12 +165,20 @@ fn plain_json_call_sites_are_firewalled_to_format_gc_receipts_and_api_contexts()
         .unwrap();
     let mut files = Vec::new();
     visit(&workspace.join("crates"), &mut files);
+    let format_boundary = [
+        "crates/checkpoint-format/src/canonical.rs",
+        "crates/checkpoint-format/src/lib.rs",
+        "crates/checkpoint-format/src/parse.rs",
+        "crates/checkpoint-format/tests/public_contract.rs",
+    ];
+    let mut receipt_parser_present = false;
     for path in files {
         let rel = path.strip_prefix(workspace).unwrap().to_string_lossy();
         let text = std::fs::read_to_string(&path).unwrap();
         if text.contains("parse_plain_json") {
+            receipt_parser_present |= rel == "crates/checkpoint-integrity/src/receipts.rs";
             assert!(
-                rel.starts_with("crates/checkpoint-format/")
+                format_boundary.contains(&rel.as_ref())
                     || rel == "crates/checkpoint-integrity/src/receipts.rs"
                     || rel.starts_with("crates/checkpoint-store/src/gc/"),
                 "unapproved plain parser call site: {rel}"
@@ -174,12 +186,16 @@ fn plain_json_call_sites_are_firewalled_to_format_gc_receipts_and_api_contexts()
         }
         if text.contains("stringify_plain_json") {
             assert!(
-                rel.starts_with("crates/checkpoint-format/")
+                format_boundary.contains(&rel.as_ref())
                     || rel.starts_with("crates/checkpoint-store/src/gc/"),
                 "unapproved plain writer call site: {rel}"
             );
         }
     }
+    assert!(
+        receipt_parser_present,
+        "GC receipt parser is not using the plain-JSON boundary"
+    );
 }
 
 #[test]
