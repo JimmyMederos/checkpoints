@@ -23,6 +23,20 @@ fn capture_provenance_owner_paths_compile() {
 }
 
 #[test]
+fn retained_store_authority_constructor_is_frozen() {
+    fn open(
+        root: &Path,
+        authority: &checkpoint_fs::PlatformRootedDir,
+    ) -> Result<StoreReader, checkpoint_format::CheckpointError> {
+        StoreReader::from_authority(root, authority)
+    }
+    let _: fn(
+        &Path,
+        &checkpoint_fs::PlatformRootedDir,
+    ) -> Result<StoreReader, checkpoint_format::CheckpointError> = open;
+}
+
+#[test]
 fn head_storage_owner_paths_compile() {
     let _: fn(&StoreReader) -> Result<Vec<checkpoint_history::HeadStorage>, Error> =
         checkpoint_history::head_storage;

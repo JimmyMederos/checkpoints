@@ -67,6 +67,21 @@ fn with_override_hint(error: CheckpointError) -> CheckpointError {
 }
 
 impl StoreFs {
+    /// Bind reads to an already-opened store authority. No ambient pathname
+    /// is resolved; all clones retain the same root inode through a larger
+    /// decide-check-write transaction.
+    pub(crate) fn from_authority(authority: &PlatformRootedDir) -> Result<Self, CheckpointError> {
+        let (policy, policy_error) = match BudgetPolicy::from_env() {
+            Ok(policy) => (policy, None),
+            Err(error) => (BudgetPolicy::new(), Some(error)),
+        };
+        Ok(StoreFs {
+            rooted: Some(authority.try_clone()?),
+            open_error: None,
+            policy,
+            policy_error,
+        })
+    }
     /// Acquire the store root handle (the one ambient path resolution, per
     /// FS-THREAT-MODEL §4). Never fails: an acquisition error is recorded and
     /// surfaced at each read site instead. The budget policy comes from

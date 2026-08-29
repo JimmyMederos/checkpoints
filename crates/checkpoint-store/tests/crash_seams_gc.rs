@@ -1,0 +1,165 @@
+//! Real-process proofs for every irreversible GC boundary. Each child is
+//! killed by the production crash protocol; the parent inspects the durable
+//! prefix through a cold reopen and then proves a fresh re-mark can resume.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use checkpoint_store::{garbage_collect, GcRequest, GC_CRASH_POINTS};
+
+const CLOCK: &str = "4102444800000";
+
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+fn fixture(label: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "checkpoint-gc-crash-{label}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    copy_tree(
+        &Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../checkpoint-conformance/fixtures/full-lanes"),
+        &root,
+    );
+    root
+}
+
+fn add_garbage(root: &Path, records: usize, blobs: usize) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut record_paths = Vec::new();
+    let mut blob_paths = Vec::new();
+    for index in 0..records {
+        let digit = char::from(b'a' + u8::try_from(index).unwrap());
+        let id: String = std::iter::repeat_n(digit, 64).collect();
+        let path = root
+            .join("records")
+            .join(&id[..2])
+            .join(format!("{id}.json"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, format!("orphan record {index}\n")).unwrap();
+        record_paths.push(path);
+    }
+    for index in 0..blobs {
+        let digit = char::from(b'8' - u8::try_from(index).unwrap());
+        let id: String = std::iter::repeat_n(digit, 64).collect();
+        let path = root.join("objects").join(&id[..2]).join(id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, format!("orphan blob {index}\n")).unwrap();
+        blob_paths.push(path);
+    }
+    (record_paths, blob_paths)
+}
+
+fn run_dirs(root: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(root.join("gc")) else {
+        return Vec::new();
+    };
+    entries
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_dir())
+        .collect()
+}
+
+fn probe(root: &Path) {
+    std::env::set_var("CHECKPOINT_RS_NOW_MS", CLOCK);
+    let _ = garbage_collect(GcRequest {
+        root: root.to_path_buf(),
+        consented: true,
+    });
+    panic!("armed GC probe returned instead of aborting");
+}
+
+fn resume(root: &Path, old_run: &Path) {
+    std::env::remove_var("CHECKPOINT_ALLOW_CRASH_POINTS");
+    std::env::remove_var("CHECKPOINT_CRASH_AT");
+    std::env::set_var("CHECKPOINT_RS_NOW_MS", CLOCK);
+    garbage_collect(GcRequest {
+        root: root.to_path_buf(),
+        consented: true,
+    })
+    .unwrap();
+    assert!(old_run.join("done.json").is_file());
+}
+
+fn one_case(seam: &str, scale: usize) {
+    let root = fixture(&format!("{}-{scale}", seam.replace(':', "-")));
+    let (record_count, blob_count) = match seam {
+        "gc:blob-deleted-index-unwritten" => (0, scale),
+        _ => (scale, scale),
+    };
+    let (records, blobs) = add_garbage(&root, record_count, blob_count);
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--probe", root.to_str().unwrap()])
+        .env("CHECKPOINT_ALLOW_CRASH_POINTS", "1")
+        .env("CHECKPOINT_CRASH_AT", seam)
+        .env("CHECKPOINT_RS_NOW_MS", CLOCK)
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{seam} must kill the child");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains(&format!("CRASH-POINT {seam}")),
+        "{seam}: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let runs = run_dirs(&root);
+    assert_eq!(runs.len(), 1, "{seam}");
+    let run = &runs[0];
+    assert!(run.join("decisions.jsonl").is_file(), "{seam}");
+    assert!(!run.join("done.json").exists(), "{seam}");
+    match seam {
+        "gc:receipts-written-nothing-swept" => {
+            assert!(records.iter().chain(&blobs).all(|path| path.exists()));
+            assert!(!run.join("swept.jsonl").exists());
+        }
+        "gc:records-deleted-blobs-pending" => {
+            assert!(records.iter().all(|path| !path.exists()));
+            assert!(blobs.iter().all(|path| path.exists()));
+        }
+        "gc:blob-deleted-index-unwritten" => {
+            assert_eq!(blobs.iter().filter(|path| !path.exists()).count(), 1);
+            assert!(!run.join("swept.jsonl").exists());
+        }
+        "gc:sweep-done-run-unclosed" => {
+            assert!(records.iter().chain(&blobs).all(|path| !path.exists()));
+            assert_eq!(
+                std::fs::read_to_string(run.join("swept.jsonl"))
+                    .unwrap()
+                    .lines()
+                    .count(),
+                records.len() + blobs.len()
+            );
+        }
+        other => panic!("unreviewed seam {other}"),
+    }
+    resume(&root, run);
+    assert!(records.iter().chain(&blobs).all(|path| !path.exists()));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--probe") {
+        probe(Path::new(args.get(2).expect("probe root")));
+        return;
+    }
+    for seam in GC_CRASH_POINTS {
+        for scale in [1, 3] {
+            one_case(seam, scale);
+        }
+    }
+    println!("ok - all GC crash prefixes and cold resumes are truthful");
+}

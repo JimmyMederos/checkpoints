@@ -125,9 +125,15 @@ fn inventory_kind(
                             "bad record suffix",
                         ));
                     };
-                    RecordId::new(id)?.into_string()
+                    RecordId::new(id)
+                        .map_err(|_| {
+                            bad_inventory(&format!("{shard_rel}/{name}"), "bad record id")
+                        })?
+                        .into_string()
                 }
-                ObjectKind::Blob => ContentHash::new(name)?.into_string(),
+                ObjectKind::Blob => ContentHash::new(name)
+                    .map_err(|_| bad_inventory(&format!("{shard_rel}/{name}"), "bad blob id"))?
+                    .into_string(),
             };
             if &id[..2] != shard {
                 return Err(bad_inventory(&format!("{shard_rel}/{name}"), "wrong shard"));

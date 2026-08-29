@@ -93,6 +93,7 @@
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use checkpoint_format::error::{integrity_error, refusal};
 use checkpoint_format::{
@@ -114,16 +115,43 @@ pub const MAX_READ_BYTES: u64 = 256 * 1024 * 1024;
 /// The pinned public surface (lane F builds against it): [`BlobReader::new`],
 /// [`BlobReader::read_bytes`], [`BlobReader::has`], [`BlobReader::size`],
 /// [`BlobReader::read_all`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BlobReader {
     paths: StorePaths,
+    authority: Option<Arc<checkpoint_fs::PlatformRootedDir>>,
+}
+
+impl std::fmt::Debug for BlobReader {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("BlobReader")
+            .field("paths", &self.paths)
+            .field("authority_bound", &self.authority.is_some())
+            .finish()
+    }
 }
 
 impl BlobReader {
     pub fn new(paths: &StorePaths) -> BlobReader {
         BlobReader {
             paths: paths.clone(),
+            authority: None,
         }
+    }
+
+    /// Construct a reader bound to an already-opened store authority.
+    pub fn from_authority(
+        paths: &StorePaths,
+        authority: &checkpoint_fs::PlatformRootedDir,
+    ) -> Result<BlobReader, CheckpointError> {
+        Ok(BlobReader {
+            paths: paths.clone(),
+            authority: Some(Arc::new(authority.try_clone()?)),
+        })
+    }
+
+    fn rel_for(&self, hash: &ContentHash) -> String {
+        format!("objects/{}/{}", hash.shard(), hash.as_str())
     }
 
     /// `objects/<hh>/<hash>` — the JS `pathFor` (`src/cas.mjs:51-56`). The
@@ -164,6 +192,29 @@ impl BlobReader {
     /// the corrupt object is left in place (read-only nucleus; see crate
     /// docs).
     pub fn read_bytes(&self, hash: &ContentHash) -> Result<Vec<u8>, CheckpointError> {
+        if let Some(authority) = &self.authority {
+            let bytes = authority
+                .read_file_bounded(
+                    &self.rel_for(hash),
+                    checkpoint_fs::ByteBudget::custom("cas-object", MAX_READ_BYTES),
+                )?
+                .ok_or_else(|| missing(hash))?;
+            let actual = sha256_hex(&bytes);
+            if actual != hash.as_str() {
+                return Err(integrity_error(
+                    "cas/corrupt-object",
+                    format!(
+                        "object {hash} failed verification (bytes hash to {actual}); not quarantined (read-only nucleus)"
+                    ),
+                    JsonObject::from([
+                        ("hash", JsonValue::from(hash.as_str())),
+                        ("actual", JsonValue::from(actual)),
+                        ("quarantined", JsonValue::Null),
+                    ]),
+                ));
+            }
+            return Ok(bytes);
+        }
         let metadata = match self.object_metadata(hash)? {
             Some(metadata) => metadata,
             None => return Err(missing(hash)),
@@ -208,6 +259,17 @@ impl BlobReader {
     /// Presence check (`src/cas.mjs:58-83`): ENOENT is the recognized
     /// absence (`Ok(false)`); anything else propagates as unreadable.
     pub fn has(&self, hash: &ContentHash) -> Result<bool, CheckpointError> {
+        if let Some(authority) = &self.authority {
+            return match authority.metadata(&self.rel_for(hash))? {
+                None => Ok(false),
+                Some(metadata) if metadata.kind == checkpoint_fs::EntryKind::File => Ok(true),
+                Some(metadata) => Err(checkpoint_fs::error::type_mismatch(
+                    &self.rel_for(hash),
+                    "regular file",
+                    metadata.kind.describe(),
+                )),
+            };
+        }
         Ok(self.object_metadata(hash)?.is_some())
     }
 
@@ -216,6 +278,19 @@ impl BlobReader {
     /// `cas/missing-object`, anything else unreadable is `Err`, never
     /// coerced to 0.
     pub fn size(&self, hash: &ContentHash) -> Result<u64, CheckpointError> {
+        if let Some(authority) = &self.authority {
+            return match authority.metadata(&self.rel_for(hash))? {
+                None => Err(missing(hash)),
+                Some(metadata) if metadata.kind == checkpoint_fs::EntryKind::File => {
+                    Ok(metadata.len)
+                }
+                Some(metadata) => Err(checkpoint_fs::error::type_mismatch(
+                    &self.rel_for(hash),
+                    "regular file",
+                    metadata.kind.describe(),
+                )),
+            };
+        }
         match self.object_metadata(hash)? {
             Some(metadata) => Ok(metadata.len()),
             None => Err(missing(hash)),

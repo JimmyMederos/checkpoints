@@ -27,7 +27,7 @@ pub const GC_CRASH_POINTS: &[&str] = &[
 /// a consented request performs a fresh decide-check-write transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GcRequest {
-    /// Already-opened store root selected by the caller.
+    /// Selected store-root path; the engine opens one authority before observation.
     pub root: PathBuf,
     /// Whether to run the irreversible sweep (`checkpoint gc --yes`).
     pub consented: bool,
@@ -45,6 +45,7 @@ pub struct GcOutcome {
 pub(crate) struct MarkPlan {
     marked: ReachableSet,
     plan: plan::CollectionPlan,
+    authority: PlatformRootedDir,
 }
 
 fn now_ms() -> f64 {
@@ -74,8 +75,13 @@ fn cannot_assess(prefix: &str, reason: String, detail: JsonObject) -> Checkpoint
     )
 }
 
-fn mark_and_plan(root: &std::path::Path) -> Result<MarkPlan, CheckpointError> {
-    let store = StoreReader::new(root);
+fn mark_and_plan(
+    root: &std::path::Path,
+    authority: PlatformRootedDir,
+) -> Result<MarkPlan, CheckpointError> {
+    authority.revalidate_binding()?;
+    crate::seam::pause_point("gc:authority-opened-before-mark");
+    let store = StoreReader::from_authority(root, &authority)?;
     let found = store
         .roots(now_ms())
         .map_err(|error| error.into_checkpoint("enumerate collection roots"))?;
@@ -89,6 +95,7 @@ fn mark_and_plan(root: &std::path::Path) -> Result<MarkPlan, CheckpointError> {
             ));
         }
     };
+    authority.revalidate_binding()?;
     let marked = store
         .reachable(&collected.roots)
         .map_err(|error| error.into_checkpoint("walk collection reachability"))?;
@@ -102,7 +109,8 @@ fn mark_and_plan(root: &std::path::Path) -> Result<MarkPlan, CheckpointError> {
             ));
         }
     };
-    let authority = PlatformRootedDir::open(root)?;
+    authority.revalidate_binding()?;
+    crate::seam::pause_point("gc:marked-before-plan");
     let plan = plan::build(
         &authority,
         root,
@@ -111,13 +119,19 @@ fn mark_and_plan(root: &std::path::Path) -> Result<MarkPlan, CheckpointError> {
         now_ms,
         DEFAULT_GRACE_MS,
     )?;
-    Ok(MarkPlan { marked, plan })
+    authority.revalidate_binding()?;
+    Ok(MarkPlan {
+        marked,
+        plan,
+        authority,
+    })
 }
 
 /// Plan or execute one collection through the canonical store owner.
 pub fn garbage_collect(request: GcRequest) -> Result<GcOutcome, CheckpointError> {
     if !request.consented {
-        let plan = mark_and_plan(&request.root)?.plan;
+        let authority = PlatformRootedDir::open(&request.root)?;
+        let plan = mark_and_plan(&request.root, authority)?.plan;
         let mut payload = plan.payload();
         payload.set("sweep", JsonValue::Null);
         payload.set("consented", JsonValue::Bool(false));
@@ -135,13 +149,26 @@ pub fn garbage_collect(request: GcRequest) -> Result<GcOutcome, CheckpointError>
     }
 
     with_lock(&request.root, "gc", |_| {
-        let pending = receipts::pending_runs(&request.root)?;
-        let MarkPlan { marked, mut plan } = mark_and_plan(&request.root)?;
+        let authority = PlatformRootedDir::open(&request.root)?;
+        let pending = receipts::pending_runs(&authority)?;
+        let MarkPlan {
+            marked,
+            mut plan,
+            authority,
+        } = mark_and_plan(&request.root, authority)?;
+        crate::seam::pause_point("gc:planned-before-receipts");
         let resurrected = receipts::resurrected(&pending, &marked);
         let run = receipts::new_run_id(now_ms())?;
-        let sweep = receipts::sweep(&request.root, &run, &mut plan, &resurrected, now_ms)?;
+        let sweep = receipts::sweep(
+            &authority,
+            &request.root,
+            &run,
+            &mut plan,
+            &resurrected,
+            now_ms,
+        )?;
         for old in &pending {
-            receipts::close_pending(&request.root, old, &run, now_ms())?;
+            receipts::close_pending(&authority, old, &run, now_ms())?;
         }
         let mut payload = plan.payload();
         payload.set("sweep", JsonValue::Object(sweep.clone()));

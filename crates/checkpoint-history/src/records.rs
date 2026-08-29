@@ -85,6 +85,15 @@ pub struct RecordStoreReader {
 }
 
 impl RecordStoreReader {
+    pub(crate) fn from_authority(
+        authority: &checkpoint_fs::PlatformRootedDir,
+    ) -> Result<Self, checkpoint_format::CheckpointError> {
+        Ok(RecordStoreReader {
+            fs: StoreFs::from_authority(authority)?,
+            prefix: "records".to_string(),
+        })
+    }
+
     pub fn new(records_dir: impl AsRef<Path>) -> Self {
         let (root, prefix) = split_root(records_dir.as_ref());
         RecordStoreReader {

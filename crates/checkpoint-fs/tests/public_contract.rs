@@ -240,6 +240,10 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 fn witnessed_durable_removal_surface_is_typed_and_opaque() {
     let _: fn(
         &checkpoint_fs::PlatformRootedDir,
+    ) -> Result<checkpoint_fs::PlatformRootedDir, checkpoint_format::CheckpointError> =
+        checkpoint_fs::PlatformRootedDir::try_clone;
+    let _: fn(
+        &checkpoint_fs::PlatformRootedDir,
         &str,
     )
         -> Result<Option<checkpoint_fs::RemovalWitness>, checkpoint_format::CheckpointError> =

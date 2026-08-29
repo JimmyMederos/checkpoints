@@ -34,6 +34,7 @@ pub struct StoreReader {
     pub journal: JournalReader,
     pub blobs: BlobReader,
     pub registry: LaneRegistryReader,
+    fs: crate::store_fs::StoreFs,
 }
 
 impl StoreReader {
@@ -46,8 +47,28 @@ impl StoreReader {
             journal: JournalReader::new(&paths.root),
             blobs: BlobReader::new(&paths),
             registry: LaneRegistryReader::engine_lanes(),
+            fs: crate::store_fs::StoreFs::open(&paths.root),
             paths,
         }
+    }
+
+    /// Open every read component from clones of one already-opened authority.
+    /// This is the decide-check-write constructor: no component re-resolves
+    /// the ambient store pathname while a destructive transaction is active.
+    pub fn from_authority(
+        root: impl AsRef<Path>,
+        authority: &checkpoint_fs::PlatformRootedDir,
+    ) -> Result<Self, checkpoint_format::CheckpointError> {
+        let paths = layout(root);
+        Ok(StoreReader {
+            records: RecordStoreReader::from_authority(authority)?,
+            heads: HeadStoreReader::from_authority(authority, &paths.current_file)?,
+            journal: JournalReader::from_authority(authority, &paths.root)?,
+            blobs: BlobReader::from_authority(&paths, authority)?,
+            registry: LaneRegistryReader::engine_lanes(),
+            fs: crate::store_fs::StoreFs::from_authority(authority)?,
+            paths,
+        })
     }
 
     fn walk_stores(&self) -> crate::reachability::WalkStores<'_> {
@@ -220,14 +241,13 @@ impl StoreReader {
     /// horizon carried beside the count (`horizon_ms`).
     pub fn roots(&self, now: f64) -> Result<WalkOutcome<CollectedRoots>, Error> {
         let horizon = JournalHorizon::for_journal(&self.journal, now, None)?; // MUTANT:roots-product-wires-a-horizon
-        let fs = crate::store_fs::StoreFs::open(&self.paths.root);
-        let read_intent = move || -> Result<Option<JsonValue>, Error> {
+        let read_intent = || -> Result<Option<JsonValue>, Error> {
             // store.mjs: <root>/restore/restore-intent.json — ENOENT is a
             // recognized absence; an intent file that EXISTS and cannot be
             // read is a root we cannot enumerate. Read through the rooted
             // handle under the restore-intent budget: a symlinked intent is
             // a typed refusal, never followed (F-4).
-            match fs.read_file(
+            match self.fs.read_file(
                 "restore/restore-intent.json",
                 checkpoint_fs::ByteBudget::RESTORE_INTENT,
             )? {

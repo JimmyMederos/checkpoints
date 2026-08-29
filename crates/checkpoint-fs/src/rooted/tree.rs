@@ -56,32 +56,17 @@ impl<D: DirHandle> RootedDir<D> {
         let Some((dir, last)) = self.walk_parent(&components, rel)? else {
             return Ok(false);
         };
-        let mut random = [0_u8; 16];
-        getrandom::getrandom(&mut random).map_err(|error| {
-            checkpoint_format::error::refusal(
-                "random/entropy-unavailable",
-                format!("OS entropy source unavailable ({error}); refusing to derive a predictable removal tombstone"),
-                checkpoint_format::JsonObject::from([(
-                    "source",
-                    checkpoint_format::JsonValue::from("getrandom"),
-                )]),
-            )
-        })?;
-        let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
-        let tombstone = format!(".checkpoint-gc-remove-{suffix}");
-        match dir.rename(OsStr::new(last), &dir, OsStr::new(&tombstone)) {
-            Ok(()) => {}
-            Err(e) if is_absent(&e) => return Ok(false),
-            Err(e) => return Err(io_err(e, "isolate witnessed removal", rel)),
-        }
-        let current = match dir.open_file(OsStr::new(&tombstone)) {
+        let current = match dir.open_file(OsStr::new(last)) {
             Ok(file) => file,
-            Err(e) => return Err(io_err(e, "open isolated removal", rel)),
+            Err(e) if is_absent(&e) => return Ok(false),
+            Err(e) if nofollow_refused(&e) => {
+                return Err(type_mismatch(rel, "witnessed regular file", "symlink"));
+            }
+            Err(e) => return Err(io_err(e, "open for witnessed removal", rel)),
         };
         let current_identity = crate::backend::publication_identity(&current)
             .map_err(|e| io_err(e, "re-witness file identity", rel))?;
         if current_identity != witness.identity {
-            let _ = dir.rename(OsStr::new(&tombstone), &dir, OsStr::new(last));
             return Err(checkpoint_format::error::refusal(
                 "fs/file-identity-changed",
                 format!(
@@ -94,7 +79,7 @@ impl<D: DirHandle> RootedDir<D> {
             ));
         }
         let _keep_witness_alive = &witness.file;
-        dir.remove_file(OsStr::new(&tombstone))
+        dir.remove_file(OsStr::new(last))
             .map_err(|e| io_err(e, "unlink witnessed file", rel))?;
         dir.sync_dir()
             .map_err(|e| io_err(e, "sync removal parent", rel))?;

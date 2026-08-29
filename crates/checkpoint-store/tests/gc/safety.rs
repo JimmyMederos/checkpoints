@@ -64,3 +64,44 @@ fn symlink_candidate_refuses_instead_of_becoming_garbage() {
         .is_ok());
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn malformed_record_and_blob_names_use_the_candidate_inventory_refusal() {
+    for (relative, found) in [
+        (
+            "records/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaag.json",
+            "bad record id",
+        ),
+        (
+            "objects/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaag",
+            "bad blob id",
+        ),
+    ] {
+        let root = fixture();
+        let path = root.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"hostile").unwrap();
+        let error = with_clock("4102444800000", || {
+            garbage_collect(GcRequest {
+                root: root.clone(),
+                consented: true,
+            })
+            .unwrap_err()
+        });
+        assert_eq!(error.code, "gc/cannot-assess");
+        assert_eq!(
+            error.detail.get("reason").and_then(JsonValue::as_str),
+            Some("candidate-inventory-malformed")
+        );
+        let detail = error.detail.get("detail").unwrap().as_object().unwrap();
+        assert_eq!(detail.keys().collect::<Vec<_>>(), vec!["path", "found"]);
+        assert_eq!(
+            detail.get("path").and_then(JsonValue::as_str),
+            Some(relative)
+        );
+        assert_eq!(detail.get("found").and_then(JsonValue::as_str), Some(found));
+        assert_eq!(std::fs::read(path).unwrap(), b"hostile");
+        assert!(!root.join("gc").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

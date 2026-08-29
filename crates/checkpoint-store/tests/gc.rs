@@ -1,3 +1,5 @@
+#[path = "gc/authority.rs"]
+mod authority;
 #[path = "gc/core.rs"]
 mod core;
 #[path = "gc/receipts.rs"]

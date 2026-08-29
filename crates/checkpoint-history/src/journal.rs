@@ -174,6 +174,16 @@ pub struct JournalReader {
 }
 
 impl JournalReader {
+    pub(crate) fn from_authority(
+        authority: &checkpoint_fs::PlatformRootedDir,
+        store_root: impl AsRef<Path>,
+    ) -> Result<Self, checkpoint_format::CheckpointError> {
+        Ok(JournalReader {
+            fs: StoreFs::from_authority(authority)?,
+            file: store_root.as_ref().join(JOURNAL_FILE),
+        })
+    }
+
     pub fn new(store_root: impl AsRef<Path>) -> Self {
         JournalReader {
             fs: StoreFs::open(store_root.as_ref()),

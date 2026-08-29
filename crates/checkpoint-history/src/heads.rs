@@ -57,6 +57,21 @@ pub struct HeadStoreReader {
 }
 
 impl HeadStoreReader {
+    pub(crate) fn from_authority(
+        authority: &checkpoint_fs::PlatformRootedDir,
+        current_file: impl AsRef<Path>,
+    ) -> Result<Self, checkpoint_format::CheckpointError> {
+        Ok(HeadStoreReader {
+            fs: StoreFs::from_authority(authority)?,
+            prefix: "heads".to_string(),
+            current_rel: current_file
+                .as_ref()
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        })
+    }
+
     pub fn new(heads_dir: impl AsRef<Path>, current_file: impl AsRef<Path>) -> Self {
         let (root, prefix) = split_root(heads_dir.as_ref());
         let current_rel = current_file

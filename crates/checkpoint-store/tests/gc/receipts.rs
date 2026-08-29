@@ -68,6 +68,83 @@ fn pending_decision_is_re_marked_and_reachable_content_is_announced_not_replayed
 }
 
 #[test]
+fn resurrection_preserves_bytes_presence_value_and_key_order() {
+    let root = fixture();
+    let id = current_record(&root);
+    let old = root.join("gc/old-shapes");
+    std::fs::create_dir_all(&old).unwrap();
+    let mut rows = Vec::new();
+    for bytes in [
+        None,
+        Some(JsonValue::Null),
+        Some(checkpoint_format::parse_plain_json("1.5").unwrap()),
+        Some(checkpoint_format::parse_plain_json("9007199254740992").unwrap()),
+    ] {
+        let mut row = JsonObject::from([
+            ("verdict", JsonValue::from("collectable")),
+            ("kind", JsonValue::from("record")),
+            ("id", JsonValue::from(id.as_str())),
+        ]);
+        if let Some(bytes) = bytes {
+            row.set("bytes", bytes);
+        }
+        rows.extend_from_slice(
+            format!(
+                "{}\n",
+                stringify_plain_json(&JsonValue::Object(row)).unwrap()
+            )
+            .as_bytes(),
+        );
+    }
+    std::fs::write(old.join("decisions.jsonl"), rows).unwrap();
+    let outcome = with_clock("4102444800000", || {
+        garbage_collect(GcRequest {
+            root: root.clone(),
+            consented: true,
+        })
+        .unwrap()
+    });
+    let resurrected = outcome
+        .payload
+        .get("sweep")
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .get("resurrected")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert_eq!(resurrected.len(), 4);
+    assert_eq!(
+        resurrected[0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>(),
+        vec!["run", "kind", "id"]
+    );
+    for row in &resurrected[1..] {
+        assert_eq!(
+            row.as_object().unwrap().keys().collect::<Vec<_>>(),
+            vec!["run", "kind", "id", "bytes"]
+        );
+    }
+    assert_eq!(
+        resurrected[1].as_object().unwrap().get("bytes"),
+        Some(&JsonValue::Null)
+    );
+    assert_eq!(
+        stringify_plain_json(resurrected[2].as_object().unwrap().get("bytes").unwrap()).unwrap(),
+        "1.5"
+    );
+    assert_eq!(
+        stringify_plain_json(resurrected[3].as_object().unwrap().get("bytes").unwrap()).unwrap(),
+        "9007199254740992"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn receipt_rows_keep_exact_field_order_and_done_discriminator() {
     let root = fixture();
     add_orphans(&root);

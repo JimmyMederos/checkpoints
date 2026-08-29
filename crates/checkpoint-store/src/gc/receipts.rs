@@ -48,8 +48,10 @@ pub(crate) fn new_run_id(now: f64) -> Result<String, CheckpointError> {
     Ok(format!("gc-{digits}-{suffix}"))
 }
 
-pub(crate) fn pending_runs(root: &Path) -> Result<Vec<PendingRun>, CheckpointError> {
-    let authority = PlatformRootedDir::open(root)?;
+pub(crate) fn pending_runs(
+    authority: &PlatformRootedDir,
+) -> Result<Vec<PendingRun>, CheckpointError> {
+    authority.revalidate_binding()?;
     let Some(mut entries) = authority.read_dir_bounded("gc", ByteBudget::DIR_ENTRIES)? else {
         return Ok(Vec::new());
     };
@@ -130,15 +132,15 @@ pub(crate) fn resurrected(pending: &[PendingRun], marked: &ReachableSet) -> Vec<
             {
                 continue;
             }
-            rows.push(JsonValue::Object(JsonObject::from([
+            let mut row = JsonObject::from([
                 ("run", JsonValue::from(run.run.as_str())),
                 ("kind", JsonValue::from(kind)),
                 ("id", JsonValue::from(id)),
-                (
-                    "bytes",
-                    decision.get("bytes").cloned().unwrap_or(JsonValue::Int(0)),
-                ),
-            ])));
+            ]);
+            if let Some(bytes) = decision.get("bytes") {
+                row.set("bytes", bytes.clone());
+            }
+            rows.push(JsonValue::Object(row));
         }
     }
     rows
@@ -182,6 +184,7 @@ fn number_f64(value: f64) -> JsonValue {
 }
 
 pub(crate) fn sweep(
+    authority: &PlatformRootedDir,
     root: &Path,
     run: &str,
     plan: &mut CollectionPlan,
@@ -195,7 +198,6 @@ pub(crate) fn sweep(
             JsonObject::from([("run", JsonValue::from(run))]),
         ));
     }
-    let authority = PlatformRootedDir::open(root)?;
     authority.revalidate_binding()?;
     let run_dir = format!("gc/{run}");
     authority.ensure_dir_all(&run_dir)?;
@@ -307,7 +309,7 @@ pub(crate) fn sweep(
     }
     done.set("finished_at", JsonValue::from(iso_ms_utc(now() as i64)));
     write_plain(
-        &authority,
+        authority,
         &format!("{run_dir}/done.json"),
         JsonValue::Object(done),
     )?;
@@ -315,14 +317,14 @@ pub(crate) fn sweep(
 }
 
 pub(crate) fn close_pending(
-    root: &Path,
+    authority: &PlatformRootedDir,
     pending: &PendingRun,
     superseded_by: &str,
     now: f64,
 ) -> Result<(), CheckpointError> {
-    let authority = PlatformRootedDir::open(root)?;
+    authority.revalidate_binding()?;
     write_plain(
-        &authority,
+        authority,
         &format!("gc/{}/done.json", pending.run),
         JsonValue::Object(JsonObject::from([
             ("record_type", JsonValue::from("checkpoint-gc-run")),

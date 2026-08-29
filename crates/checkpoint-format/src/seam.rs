@@ -125,6 +125,11 @@ pub const PAUSE_POINTS: &[&str] = &[
     // content expansion have not begun. The compiled CLI harness swaps the
     // pathname here and proves the held authority remains the source of truth.
     "diff:tree-observed-before-compare",
+    // Wave 7 GC: one rooted authority has been acquired before observation;
+    // later seams bracket mark and the first durable decision receipt.
+    "gc:authority-opened-before-mark",
+    "gc:marked-before-plan",
+    "gc:planned-before-receipts",
     // Gate-4 conductor mandate (Finding 3): THE MATERIALIZER'S OWN
     // observation-to-effect windows, inside the SHARED effect engine
     // (checkpoint-reconcile::engine) so BOTH consumers — prove's scratch
@@ -158,6 +163,13 @@ pub const TAKE_PAUSE_POINTS: &[&str] = &["take:planned-before-confirm"];
 
 /// Diff's post-observation read-only authority seam, proven through the CLI.
 pub const DIFF_PAUSE_POINTS: &[&str] = &["diff:tree-observed-before-compare"];
+
+/// GC's retained-authority race seams, proven through the store engine.
+pub const GC_PAUSE_POINTS: &[&str] = &[
+    "gc:authority-opened-before-mark",
+    "gc:marked-before-plan",
+    "gc:planned-before-receipts",
+];
 
 /// Wait at point `name`, if this process is armed here, until the release
 /// file appears. Unknown names are a HARD ERROR even when unarmed — a

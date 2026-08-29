@@ -114,6 +114,7 @@ name = "checkpoint-cas"
 version = "0.0.0"
 dependencies = [
  "checkpoint-format",
+ "checkpoint-fs",
 ]
 
 [[package]]

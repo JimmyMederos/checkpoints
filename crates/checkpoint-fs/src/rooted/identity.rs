@@ -29,6 +29,20 @@ impl<D: DirHandle> RootedDir<D> {
         self.identity
     }
 
+    /// Clone this already-opened authority without resolving its ambient
+    /// pathname again. The clone names the same directory inode/handle and
+    /// carries the same forbidden identities; only the original pathname-
+    /// acquired authority retains responsibility for binding revalidation.
+    pub fn try_clone(&self) -> Result<RootedDir<D>, CheckpointError> {
+        let root = self.root_handle_clone()?;
+        Ok(RootedDir {
+            root,
+            identity: self.identity,
+            forbidden: self.forbidden.clone(),
+            acquired_from: None,
+        })
+    }
+
     /// Register a forbidden identity (sixth-audit BLOCKER 1): from now on,
     /// every component walk this authority performs (`durable_write`,
     /// `ensure_dir_all`, `create_symlink`, `chmod`, `metadata`, reads)

@@ -326,6 +326,7 @@ fn main() {
                 && !checkpoint_format::seam::LOAD_PAUSE_POINTS.contains(&name.as_str())
                 && !checkpoint_format::seam::TAKE_PAUSE_POINTS.contains(&name.as_str())
                 && !checkpoint_format::seam::DIFF_PAUSE_POINTS.contains(&name.as_str())
+                && !checkpoint_format::seam::GC_PAUSE_POINTS.contains(&name.as_str())
         })
         .collect();
     declared.sort();
