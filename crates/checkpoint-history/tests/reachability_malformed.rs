@@ -12,6 +12,16 @@ use common::{mint_record, paths_of, temp_store, write_head, write_journal};
 
 const T0: &str = "2026-08-01T00:00:00.000Z";
 
+fn assert_keys(detail: &JsonObject, expected: &[&str]) {
+    assert_eq!(
+        detail
+            .iter()
+            .map(|(key, _)| key.as_str())
+            .collect::<Vec<_>>(),
+        expected
+    );
+}
+
 fn write_head_value(root: &std::path::Path, name: &str, checkpoint_id: Option<JsonValue>) {
     let paths = paths_of(root);
     let mut head = JsonObject::from([
@@ -77,7 +87,7 @@ fn assert_root_malformed(value: Option<JsonValue>, expected: JsonValue) {
         panic!("a late malformed head must invalidate the complete root set");
     };
     assert_eq!(reason, "root-checkpoint-id-malformed");
-    assert_eq!(detail.len(), 3);
+    assert_keys(&detail, &["kind", "name", "checkpoint_id"]);
     assert_eq!(detail.get("kind"), Some(&JsonValue::from("head")));
     assert_eq!(detail.get("name"), Some(&JsonValue::from("z-malformed")));
     assert_eq!(detail.get("checkpoint_id"), Some(&expected));
@@ -173,6 +183,7 @@ fn malformed_journal_target_has_exact_root_reason_and_detail() {
         panic!("malformed journal target must invalidate root collection");
     };
     assert_eq!(reason, "root-checkpoint-id-malformed");
+    assert_keys(&detail, &["kind", "name", "checkpoint_id"]);
     assert_eq!(detail.get("kind"), Some(&JsonValue::from("journal")));
     assert_eq!(detail.get("name"), Some(&JsonValue::from("overwrite:side")));
     assert_eq!(detail.get("checkpoint_id"), Some(&JsonValue::Bool(true)));
@@ -206,7 +217,7 @@ fn every_silently_shortened_parent_class_blocks_a_compound_walk() {
             panic!("a late malformed parent must invalidate the entire mark");
         };
         assert_eq!(reason, "record-parent-malformed");
-        assert_eq!(detail.len(), 3);
+        assert_keys(&detail, &["id", "index", "parent"]);
         assert_eq!(detail.get("id"), Some(&JsonValue::from(child.as_str())));
         assert_eq!(detail.get("index"), Some(&JsonValue::Int(1)));
         assert_eq!(detail.get("parent"), Some(&parent));
@@ -233,6 +244,24 @@ fn noncanonical_string_parent_retains_existing_fail_closed_reason() {
 }
 
 #[test]
+fn noncanonical_string_root_retains_existing_fail_closed_reason() {
+    let root = temp_store("noncanonical-root");
+    write_head_value(&root, "main", Some(JsonValue::from("NOT-A-RECORD-ID")));
+    let store = StoreReader::new(&root);
+    let WalkOutcome::Complete(roots) = store.roots(0.0).unwrap() else {
+        panic!("a nonempty string root retains downstream validation");
+    };
+    let outcome = store.reachable(&roots.roots).unwrap();
+    let WalkOutcome::CannotTell { reason, detail } = outcome else {
+        panic!("a noncanonical string root must still fail closed");
+    };
+    assert_eq!(reason, "record-unreadable");
+    assert_keys(&detail, &["id", "code"]);
+    assert_eq!(detail.get("id"), Some(&JsonValue::from("NOT-A-RECORD-ID")));
+    assert_eq!(detail.get("code"), Some(&JsonValue::from("record/bad-id")));
+}
+
+#[test]
 fn public_empty_root_cannot_bypass_conservative_marking() {
     let root = temp_store("public-empty-root");
     let store = StoreReader::new(&root);
@@ -253,7 +282,7 @@ fn public_empty_root_cannot_bypass_conservative_marking() {
         panic!("an empty public root must invalidate the whole mark");
     };
     assert_eq!(reason, "root-checkpoint-id-malformed");
-    assert_eq!(detail.len(), 3);
+    assert_keys(&detail, &["kind", "name", "checkpoint_id"]);
     assert_eq!(detail.get("kind"), Some(&JsonValue::from("journal")));
     assert_eq!(detail.get("name"), Some(&JsonValue::from("late-empty")));
     assert_eq!(detail.get("checkpoint_id"), Some(&JsonValue::from("")));
