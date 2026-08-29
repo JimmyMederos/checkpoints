@@ -29,32 +29,28 @@ fn help_and_value_refusals_precede_store_creation() {
 fn missing_key_file_is_governed_zero_write_in_rust() {
     let rust_world = World::new("rust-key-missing");
     let missing = rust_world.root.join("missing.key");
-    let args = init_args(
-        &rust_world,
-        &[
-            "init",
-            "--project",
-            "key",
-            "--key-file",
-            missing.to_str().unwrap(),
-        ],
-    );
+    let tail = [
+        "init",
+        "--project",
+        "key",
+        "--key-file",
+        missing.to_str().unwrap(),
+    ];
+    let args = init_args(&rust_world, &tail);
     let out = rust(&rust_world, &args);
     assert_eq!(out.code, 1);
     assert!(!rust_world.store.exists());
 
     let node_world = World::new("node-key-missing");
     let missing = node_world.root.join("missing.key");
-    let args = init_args(
-        &node_world,
-        &[
-            "init",
-            "--project",
-            "key",
-            "--key-file",
-            missing.to_str().unwrap(),
-        ],
-    );
+    let tail = [
+        "init",
+        "--project",
+        "key",
+        "--key-file",
+        missing.to_str().unwrap(),
+    ];
+    let args = init_args(&node_world, &tail);
     let frozen = node(&node_world, &args);
     assert_eq!(frozen.code, 1);
     assert!(!raw_snapshot(&node_world.store).is_empty());
