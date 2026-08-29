@@ -15,8 +15,12 @@ impl World {
     pub(super) fn new(tag: &str) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let root = std::env::temp_dir()
-            .join(format!("ckpt-init-{tag}-{}", std::process::id()))
-            .join(format!("project-{}", NEXT.fetch_add(1, Ordering::SeqCst)));
+            .join(format!(
+                "ckpt-init-{tag}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::SeqCst)
+            ))
+            .join("project");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let store = root.join("store");
