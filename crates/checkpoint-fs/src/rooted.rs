@@ -38,38 +38,30 @@ pub struct StagedRemoval {
     identity: crate::backend::PublicationIdentity,
 }
 
-impl StagedRemoval {
-    /// Read the retained transition bytes under an explicit recovery budget.
+impl RemovalWitness {
+    /// Read bytes from the retained witnessed inode under a caller budget.
     pub fn read_bounded(&self, limit: u64) -> Result<Vec<u8>, checkpoint_format::CheckpointError> {
         use std::io::{Read, Seek};
-        let len = self
-            .file
-            .metadata()
-            .map_err(|error| crate::error::io(error, "inspect removal transition", "gc/removals"))?
-            .len();
-        if len > limit {
+        if self.len > limit {
             return Err(crate::error::budget_exceeded(
-                "gc/removals",
-                "gc-removal-recovery",
-                len,
+                "<witness>",
+                "witness",
+                self.len,
                 limit,
             ));
         }
         let mut file = self
             .file
             .try_clone()
-            .map_err(|error| crate::error::io(error, "clone removal transition", "gc/removals"))?;
+            .map_err(|error| crate::error::io(error, "clone witnessed file", "<witness>"))?;
         file.seek(std::io::SeekFrom::Start(0))
-            .map_err(|error| crate::error::io(error, "seek removal transition", "gc/removals"))?;
-        let mut bytes = Vec::with_capacity(len as usize);
+            .map_err(|error| crate::error::io(error, "seek witnessed file", "<witness>"))?;
+        let mut bytes = Vec::with_capacity(self.len as usize);
         file.take(limit.saturating_add(1))
             .read_to_end(&mut bytes)
-            .map_err(|error| crate::error::io(error, "read removal transition", "gc/removals"))?;
+            .map_err(|error| crate::error::io(error, "read witnessed file", "<witness>"))?;
         Ok(bytes)
     }
-}
-
-impl RemovalWitness {
     /// Size measured from the retained file handle.
     pub fn len(&self) -> u64 {
         self.len

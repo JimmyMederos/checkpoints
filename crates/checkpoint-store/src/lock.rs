@@ -182,6 +182,7 @@ pub struct StoreLock {
     stamp: Option<LockStamp>,
     notices: Vec<LockNotice>,
     authority: Option<PlatformRootedDir>,
+    lock_witness: Option<checkpoint_fs::RemovalWitness>,
 }
 
 impl StoreLock {
@@ -206,6 +207,7 @@ impl StoreLock {
             stamp: None,
             notices: Vec::new(),
             authority: None,
+            lock_witness: None,
         })
     }
 
@@ -258,8 +260,10 @@ impl StoreLock {
     /// claim attempts; every reclaim is recorded as a notice datum.
     pub fn acquire(&mut self, command: &str) -> Result<(), CheckpointError> {
         // JS ensureDir(path.dirname(this.#file)) — the store root itself.
-        std::fs::create_dir_all(&self.root)
-            .map_err(|e| io_err(e, "ensure store root", &self.root.display().to_string()))?;
+        if self.authority.is_none() {
+            std::fs::create_dir_all(&self.root)
+                .map_err(|e| io_err(e, "ensure store root", &self.root.display().to_string()))?;
+        }
 
         let stamp = LockStamp {
             pid: i64::from(std::process::id()),
@@ -271,8 +275,9 @@ impl StoreLock {
 
         for _attempt in 0..2 {
             match self.claim(&payload)? {
-                ClaimOutcome::Acquired => {
+                ClaimOutcome::Acquired(witness) => {
                     self.held = true;
+                    self.lock_witness = witness;
                     self.stamp = Some(stamp);
                     return Ok(());
                 }
@@ -436,8 +441,10 @@ impl StoreLock {
     fn claim(&mut self, payload: &[u8]) -> Result<ClaimOutcome, CheckpointError> {
         if let Some(authority) = &self.authority {
             authority.revalidate_binding()?;
-            return if authority.create_file_exclusive_durable(LOCK_FILE, payload)? {
-                Ok(ClaimOutcome::Acquired)
+            return if let Some(witness) =
+                authority.create_file_exclusive_durable(LOCK_FILE, payload)?
+            {
+                Ok(ClaimOutcome::Acquired(Some(witness)))
             } else {
                 Ok(ClaimOutcome::Held)
             };
@@ -463,7 +470,7 @@ impl StoreLock {
                 sync_root_dir(&self.root)?;
                 staged.discard(); // sweep staging THROUGH the pinned tmp handle
                 let _ = identity;
-                Ok(ClaimOutcome::Acquired)
+                Ok(ClaimOutcome::Acquired(None))
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 staged.discard();
@@ -513,10 +520,46 @@ impl StoreLock {
         Some(age.as_millis() as u64)
     }
 
-    fn remove_lock_file(&self) -> Result<(), CheckpointError> {
+    fn remove_lock_file(&mut self) -> Result<(), CheckpointError> {
         if let Some(authority) = &self.authority {
             authority.revalidate_binding()?;
-            return authority.remove_entry(LOCK_FILE);
+            let Some(witness) = self.lock_witness.take() else {
+                let Some(witness) = authority.witness_regular_file(LOCK_FILE)? else {
+                    return Ok(());
+                };
+                let owner = parse_stamp(&witness.read_bounded(STAMP_BUDGET.bytes)?);
+                if owner.unreadable
+                    || owner.host.as_deref() != Some(self.host.as_str())
+                    || owner.pid.is_some_and(process_alive)
+                {
+                    return Err(refusal(
+                        "lock/held",
+                        "the authority-bound GC lock is not safely reclaimable",
+                        JsonObject::from([(
+                            "file",
+                            JsonValue::from(self.file.display().to_string()),
+                        )]),
+                    ));
+                }
+                self.lock_witness = Some(witness);
+                return self.remove_lock_file();
+            };
+            authority.ensure_dir_all("tmp")?;
+            let transition = format!(
+                "tmp/{}",
+                try_staging_name(default_source().as_ref(), "lock-release")?
+            );
+            let staged = authority
+                .stage_witnessed_removal(LOCK_FILE, &transition, &witness)?
+                .ok_or_else(|| {
+                    refusal(
+                        "lock/held",
+                        "the witnessed GC lock vanished before release",
+                        JsonObject::new(),
+                    )
+                })?;
+            authority.finish_staged_removal(&staged)?;
+            return Ok(());
         }
         // Removes the NAME (win32: unlink-as-a-link semantics via std).
         if let Err(e) = std::fs::remove_file(&self.file) {
@@ -529,7 +572,7 @@ impl StoreLock {
 }
 
 enum ClaimOutcome {
-    Acquired,
+    Acquired(Option<checkpoint_fs::RemovalWitness>),
     Held,
 }
 

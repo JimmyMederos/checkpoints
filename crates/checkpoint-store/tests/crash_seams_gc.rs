@@ -44,22 +44,51 @@ fn add_garbage(root: &Path, records: usize, blobs: usize) -> (Vec<PathBuf>, Vec<
     let mut record_paths = Vec::new();
     let mut blob_paths = Vec::new();
     for index in 0..records {
-        let digit = char::from(b'a' + u8::try_from(index).unwrap());
-        let id: String = std::iter::repeat_n(digit, 64).collect();
+        let source = std::fs::read_dir(root.join("records"))
+            .unwrap()
+            .flat_map(|shard| std::fs::read_dir(shard.unwrap().path()).unwrap())
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let checkpoint_format::JsonValue::Object(mut record) =
+            checkpoint_format::parse_json(&std::fs::read_to_string(source).unwrap()).unwrap()
+        else {
+            unreachable!()
+        };
+        record.remove("id");
+        record.remove("integrity");
+        record.set("parents", checkpoint_format::JsonValue::Array(Vec::new()));
+        record.set(
+            "short_serial",
+            checkpoint_format::JsonValue::from(format!("gc-orphan-{index}")),
+        );
+        record.set(
+            "gc_orphan_nonce",
+            checkpoint_format::JsonValue::Int(index as i64 + 1),
+        );
+        let id = checkpoint_format::records::compute_id(&record).unwrap();
+        record.set("id", checkpoint_format::JsonValue::from(id.clone()));
+        let integrity = checkpoint_format::records::compute_integrity(&record).unwrap();
+        record.set("integrity", checkpoint_format::JsonValue::from(integrity));
         let path = root
             .join("records")
-            .join(&id[..2])
+            .join(id.shard())
             .join(format!("{id}.json"));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, format!("orphan record {index}\n")).unwrap();
+        std::fs::write(
+            &path,
+            checkpoint_format::canonicalize(&checkpoint_format::JsonValue::Object(record)).unwrap(),
+        )
+        .unwrap();
         record_paths.push(path);
     }
     for index in 0..blobs {
-        let digit = char::from(b'8' - u8::try_from(index).unwrap());
-        let id: String = std::iter::repeat_n(digit, 64).collect();
+        let bytes = format!("orphan blob {index}\n");
+        let id = checkpoint_format::sha256_hex(bytes.as_bytes());
         let path = root.join("objects").join(&id[..2]).join(id);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, format!("orphan blob {index}\n")).unwrap();
+        std::fs::write(&path, bytes).unwrap();
         blob_paths.push(path);
     }
     (record_paths, blob_paths)
@@ -149,7 +178,15 @@ fn one_case(seam: &str, scale: usize) {
         other => panic!("unreviewed seam {other}"),
     }
     resume(&root, run);
-    assert!(records.iter().chain(&blobs).all(|path| !path.exists()));
+    assert!(
+        records.iter().chain(&blobs).all(|path| !path.exists()),
+        "{seam}: survivors after resume: {:?}",
+        records
+            .iter()
+            .chain(&blobs)
+            .filter(|path| path.exists())
+            .collect::<Vec<_>>()
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -195,7 +232,7 @@ fn transition_kill_case(scale: usize) {
     assert!(std::fs::read_dir(old_run.join("removals"))
         .unwrap()
         .next()
-        .is_none());
+        .is_some());
     let _ = std::fs::remove_file(signal);
     std::fs::remove_dir_all(root).unwrap();
 }

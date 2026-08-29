@@ -278,4 +278,16 @@ fn witnessed_durable_removal_surface_is_typed_and_opaque() {
     let _: fn(&checkpoint_fs::RemovalWitness) -> u64 = checkpoint_fs::RemovalWitness::len;
     let _: fn(&checkpoint_fs::RemovalWitness) -> bool = checkpoint_fs::RemovalWitness::is_empty;
     let _: fn(&checkpoint_fs::RemovalWitness) -> f64 = checkpoint_fs::RemovalWitness::modified_ms;
+    let _: fn(
+        &checkpoint_fs::RemovalWitness,
+        u64,
+    ) -> Result<Vec<u8>, checkpoint_format::CheckpointError> =
+        checkpoint_fs::RemovalWitness::read_bounded;
+    let _: fn(
+        &checkpoint_fs::PlatformRootedDir,
+        &str,
+        &[u8],
+    )
+        -> Result<Option<checkpoint_fs::RemovalWitness>, checkpoint_format::CheckpointError> =
+        checkpoint_fs::PlatformRootedDir::create_file_exclusive_durable;
 }

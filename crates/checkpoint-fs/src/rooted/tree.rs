@@ -18,7 +18,7 @@ impl<D: DirHandle> RootedDir<D> {
         &self,
         rel: &str,
         bytes: &[u8],
-    ) -> Result<bool, CheckpointError> {
+    ) -> Result<Option<RemovalWitness>, CheckpointError> {
         use std::io::Write;
         let components = validate_rel_path(rel)?;
         let Some((dir, last)) = self.walk_parent(&components, rel)? else {
@@ -30,7 +30,7 @@ impl<D: DirHandle> RootedDir<D> {
         };
         let mut file = match dir.create_staging(OsStr::new(last)) {
             Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(None),
             Err(error) => return Err(io_err(error, "claim exclusive file", rel)),
         };
         file.write_all(bytes)
@@ -39,7 +39,24 @@ impl<D: DirHandle> RootedDir<D> {
             .map_err(|error| io_err(error, "sync exclusive file", rel))?;
         dir.sync_dir()
             .map_err(|error| io_err(error, "sync exclusive-file parent", rel))?;
-        Ok(true)
+        let metadata = file
+            .metadata()
+            .map_err(|error| io_err(error, "inspect exclusive file", rel))?;
+        let modified = metadata
+            .modified()
+            .map_err(|error| io_err(error, "read exclusive-file time", rel))?;
+        let modified_ms = modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs_f64() * 1000.0)
+            .unwrap_or_else(|error| -(error.duration().as_secs_f64() * 1000.0));
+        let identity = crate::backend::publication_identity(&file)
+            .map_err(|error| io_err(error, "witness exclusive file", rel))?;
+        Ok(Some(RemovalWitness {
+            file,
+            identity,
+            len: metadata.len(),
+            modified_ms,
+        }))
     }
     /// Retain a no-follow regular-file handle as deletion authority.
     pub fn witness_regular_file(
@@ -306,25 +323,6 @@ impl<D: DirHandle> RootedDir<D> {
         dir.sync_dir()
             .map_err(|e| io_err(e, "sync staged-removal recovery target", rel))?;
         Ok(true)
-    }
-
-    /// Open a crash-stranded transition as retained recovery authority.
-    pub fn open_staged_removal(
-        &self,
-        staged_rel: &str,
-    ) -> Result<Option<StagedRemoval>, CheckpointError> {
-        let components = validate_rel_path(staged_rel)?;
-        let Some((dir, last)) = self.walk_parent(&components, staged_rel)? else {
-            return Ok(None);
-        };
-        let file = match dir.open_file_write(OsStr::new(last)) {
-            Ok(file) => file,
-            Err(error) if is_absent(&error) => return Ok(None),
-            Err(error) => return Err(io_err(error, "open staged removal", staged_rel)),
-        };
-        let identity = crate::backend::publication_identity(&file)
-            .map_err(|error| io_err(error, "witness staged removal", staged_rel))?;
-        Ok(Some(StagedRemoval { file, identity }))
     }
 
     /// Create the directory chain for `rel` (every component a real

@@ -167,6 +167,67 @@ pub(crate) fn recover_pending_transitions(
     pending: &[PendingRun],
 ) -> Result<(), CheckpointError> {
     for run in pending {
+        let mut expected = std::collections::BTreeSet::new();
+        for decision in &run.decisions {
+            if decision.get("verdict").and_then(JsonValue::as_str) != Some("collectable") {
+                continue;
+            }
+            let kind = decision
+                .get("kind")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| {
+                    refusal(
+                        "gc/cannot-assess",
+                        "a collectable GC decision has no string kind",
+                        JsonObject::from([("run", JsonValue::from(run.run.as_str()))]),
+                    )
+                })?;
+            let id = decision
+                .get("id")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| {
+                    refusal(
+                        "gc/cannot-assess",
+                        "a collectable GC decision has no string id",
+                        JsonObject::from([("run", JsonValue::from(run.run.as_str()))]),
+                    )
+                })?;
+            if canonical_rel(kind, id).is_none() {
+                return Err(refusal(
+                    "gc/cannot-assess",
+                    "a collectable GC decision names an invalid object",
+                    JsonObject::from([
+                        ("run", JsonValue::from(run.run.as_str())),
+                        ("kind", JsonValue::from(kind)),
+                        ("id", JsonValue::from(id)),
+                    ]),
+                ));
+            }
+            expected.insert(format!("{kind}-{id}"));
+        }
+        let removals_rel = format!("gc/{}/removals", run.run);
+        if let Some(entries) = authority.read_dir_bounded(&removals_rel, ByteBudget::DIR_ENTRIES)? {
+            for entry in entries {
+                let name = entry.name.to_str().ok_or_else(|| {
+                    refusal(
+                        "gc/cannot-assess",
+                        "a pending GC transition has a non-UTF-8 name",
+                        JsonObject::from([("run", JsonValue::from(run.run.as_str()))]),
+                    )
+                })?;
+                if entry.kind != EntryKind::File || !expected.contains(name) {
+                    return Err(refusal(
+                        "gc/cannot-assess",
+                        "a pending GC run contains an unexplained removal transition",
+                        JsonObject::from([
+                            ("run", JsonValue::from(run.run.as_str())),
+                            ("name", JsonValue::from(name)),
+                            ("kind", JsonValue::from(entry.kind.describe())),
+                        ]),
+                    ));
+                }
+            }
+        }
         for decision in &run.decisions {
             if decision.get("verdict").and_then(JsonValue::as_str) != Some("collectable") {
                 continue;
@@ -181,14 +242,17 @@ pub(crate) fn recover_pending_transitions(
                 continue;
             };
             let staged_rel = transition_rel(&run.run, kind, id);
-            let Some(staged) = authority.open_staged_removal(&staged_rel)? else {
+            let Some(bytes) = authority.read_file_bounded(
+                &staged_rel,
+                match kind {
+                    "record" => checkpoint_fs::ByteBudget::RECORD,
+                    "blob" => checkpoint_fs::ByteBudget::FILES_CONTENT,
+                    _ => continue,
+                },
+            )?
+            else {
                 continue;
             };
-            let bytes = staged.read_bounded(match kind {
-                "record" => checkpoint_fs::ByteBudget::RECORD.bytes,
-                "blob" => checkpoint_fs::ByteBudget::FILES_CONTENT.bytes,
-                _ => continue,
-            })?;
             if bytes.is_empty() {
                 continue;
             }
@@ -211,7 +275,42 @@ pub(crate) fn recover_pending_transitions(
                     ]),
                 ));
             }
-            authority.restore_staged_removal(&rel, &staged_rel, &staged)?;
+            crate::seam::pause_point("gc:transition-validated-before-restore");
+            if authority
+                .create_file_exclusive_durable(&rel, &bytes)?
+                .is_none()
+            {
+                return Err(refusal(
+                    "gc/cannot-assess",
+                    "the canonical address was recreated while restoring a validated GC transition",
+                    JsonObject::from([
+                        ("kind", JsonValue::from(kind)),
+                        ("id", JsonValue::from(id)),
+                        ("path", JsonValue::from(rel)),
+                    ]),
+                ));
+            }
+        }
+        if let Some(entries) = authority.read_dir_bounded(&removals_rel, ByteBudget::DIR_ENTRIES)? {
+            for entry in entries {
+                let name = entry.name.to_str().ok_or_else(|| {
+                    refusal(
+                        "gc/cannot-assess",
+                        "a pending GC transition has a non-UTF-8 name after recovery",
+                        JsonObject::from([("run", JsonValue::from(run.run.as_str()))]),
+                    )
+                })?;
+                if entry.kind != EntryKind::File || !expected.contains(name) {
+                    return Err(refusal(
+                        "gc/cannot-assess",
+                        "a pending GC run gained an unexplained removal transition during recovery",
+                        JsonObject::from([
+                            ("run", JsonValue::from(run.run.as_str())),
+                            ("name", JsonValue::from(name)),
+                        ]),
+                    ));
+                }
+            }
         }
     }
     Ok(())

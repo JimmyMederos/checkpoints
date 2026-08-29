@@ -245,6 +245,21 @@ fn release_never_deletes_a_foreign_stamp() {
 }
 
 #[test]
+fn authority_release_never_deletes_a_same_stamp_replacement_inode() {
+    let root = TempRoot::new("authority-release-race");
+    std::fs::create_dir_all(root.path().join("tmp")).unwrap();
+    let authority = checkpoint_fs::PlatformRootedDir::open(root.path()).unwrap();
+    let mut lock = StoreLock::new_on_authority(root.path(), &authority).unwrap();
+    lock.acquire("mine").unwrap();
+    let bytes = std::fs::read(root.path().join(LOCK_FILE)).unwrap();
+    std::fs::remove_file(root.path().join(LOCK_FILE)).unwrap();
+    std::fs::write(root.path().join(LOCK_FILE), &bytes).unwrap();
+    let error = lock.release().unwrap_err();
+    assert_eq!(error.code, "fs/file-identity-changed");
+    assert_eq!(std::fs::read(root.path().join(LOCK_FILE)).unwrap(), bytes);
+}
+
+#[test]
 fn with_lock_wraps_work_and_releases_through_inner_refusals() {
     let root = TempRoot::new("withlock");
     let outcome: Result<i32, CheckpointError> = with_lock(root.path(), "probe", |_| {

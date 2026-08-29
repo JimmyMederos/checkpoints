@@ -42,7 +42,11 @@ pub(super) fn clear_pause_env() {
 
 #[test]
 fn persistent_root_replacement_refuses_at_every_gc_authority_boundary() {
-    for seam in checkpoint_format::seam::GC_PAUSE_POINTS {
+    for seam in checkpoint_format::seam::GC_PAUSE_POINTS
+        .iter()
+        .copied()
+        .filter(|seam| *seam != "gc:transition-validated-before-restore")
+    {
         with_clock("4102444800000", || {
             let root = fixture();
             let replacement = fixture();

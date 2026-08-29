@@ -1,6 +1,7 @@
 use checkpoint_format::{parse_json, stringify_plain_json, JsonObject, JsonValue};
 use checkpoint_store::{garbage_collect, GcRequest};
 
+use super::authority::{clear_pause_env, paused_gc, wait_for};
 use super::support::{add_orphans, fixture, with_clock};
 
 fn current_record(root: &std::path::Path) -> String {
@@ -188,7 +189,7 @@ fn crash_stranded_live_record_is_restored_before_the_fresh_mark() {
         .unwrap();
     });
     assert_eq!(std::fs::read(record_path).unwrap(), before);
-    assert!(!root.join(staged).exists());
+    assert_eq!(std::fs::read(root.join(staged)).unwrap(), before);
     assert!(run_dir.join("done.json").exists());
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -287,6 +288,54 @@ fn pending_transition_content_must_match_its_claimed_address_before_restore() {
 }
 
 #[test]
+fn post_validation_transition_swap_never_installs_attacker_bytes() {
+    let root = fixture();
+    let canonical = std::fs::read_dir(root.join("objects"))
+        .unwrap()
+        .flat_map(|shard| std::fs::read_dir(shard.unwrap().path()).unwrap())
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let id = canonical.file_name().unwrap().to_str().unwrap().to_string();
+    let original = std::fs::read(&canonical).unwrap();
+    let run = "validated-swap";
+    let run_dir = root.join("gc").join(run);
+    std::fs::create_dir_all(run_dir.join("removals")).unwrap();
+    let decision = JsonValue::Object(JsonObject::from([
+        ("verdict", JsonValue::from("collectable")),
+        ("kind", JsonValue::from("blob")),
+        ("id", JsonValue::from(id.as_str())),
+    ]));
+    std::fs::write(
+        run_dir.join("decisions.jsonl"),
+        format!("{}\n", stringify_plain_json(&decision).unwrap()),
+    )
+    .unwrap();
+    let staged = run_dir.join("removals").join(format!("blob-{id}"));
+    std::fs::rename(&canonical, &staged).unwrap();
+    let displaced = run_dir.join("removals/displaced-valid");
+    let signal = root.with_extension("validated-signal");
+    let release = root.with_extension("validated-release");
+    std::env::set_var("CHECKPOINT_PAUSE_SIGNAL", &signal);
+    std::env::set_var("CHECKPOINT_PAUSE_RELEASE", &release);
+    let child = paused_gc(root.clone(), "gc:transition-validated-before-restore");
+    wait_for(&signal);
+    std::fs::rename(&staged, &displaced).unwrap();
+    std::fs::write(&staged, b"attacker").unwrap();
+    std::fs::write(&release, b"release\n").unwrap();
+    let error = child.join().unwrap().unwrap_err();
+    assert_eq!(error.code, "gc/cannot-assess");
+    assert_eq!(std::fs::read(&canonical).unwrap(), original);
+    assert_eq!(std::fs::read(&staged).unwrap(), b"attacker");
+    assert_eq!(std::fs::read(&displaced).unwrap(), original);
+    clear_pause_env();
+    let _ = std::fs::remove_file(signal);
+    let _ = std::fs::remove_file(release);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn malformed_pending_decision_refuses_before_a_new_run_or_deletion() {
     let root = fixture();
     let (record, blob) = add_orphans(&root);
@@ -308,6 +357,47 @@ fn malformed_pending_decision_refuses_before_a_new_run_or_deletion() {
     assert_eq!(std::fs::read(blob).unwrap(), before_blob);
     assert_eq!(std::fs::read_dir(root.join("gc")).unwrap().count(), 1);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn malformed_decision_authority_and_unexplained_transitions_refuse() {
+    for malformed_row in [true, false] {
+        let root = fixture();
+        let pending = root.join("gc/authority-gap");
+        std::fs::create_dir_all(pending.join("removals")).unwrap();
+        let row = if malformed_row {
+            JsonValue::Object(JsonObject::from([
+                ("verdict", JsonValue::from("collectable")),
+                (
+                    "id",
+                    JsonValue::from(
+                        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    ),
+                ),
+            ]))
+        } else {
+            JsonValue::Object(JsonObject::from([("verdict", JsonValue::from("withheld"))]))
+        };
+        std::fs::write(
+            pending.join("decisions.jsonl"),
+            format!("{}\n", stringify_plain_json(&row).unwrap()),
+        )
+        .unwrap();
+        if !malformed_row {
+            std::fs::write(pending.join("removals/unexplained"), b"evidence").unwrap();
+        }
+        let error = with_clock("4102444800000", || {
+            garbage_collect(GcRequest {
+                root: root.clone(),
+                consented: true,
+                project_id: None,
+            })
+            .unwrap_err()
+        });
+        assert_eq!(error.code, "gc/cannot-assess");
+        assert!(!pending.join("done.json").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[test]
@@ -352,12 +442,39 @@ fn receipt_rows_keep_exact_field_order_and_done_discriminator() {
             .trim(),
     )
     .unwrap();
+    let done_object = done.as_object().unwrap();
     assert_eq!(
-        done.as_object()
-            .unwrap()
-            .get("record_type")
-            .and_then(JsonValue::as_str),
+        done_object.keys().collect::<Vec<_>>(),
+        vec![
+            "record_type",
+            "run",
+            "armed",
+            "swept",
+            "swept_objects",
+            "swept_bytes",
+            "already_absent",
+            "receipts",
+            "announced_objects",
+            "announced_bytes",
+            "resurrected",
+            "finished_at",
+        ]
+    );
+    assert_eq!(
+        done_object.get("record_type").and_then(JsonValue::as_str),
         Some("checkpoint-gc-run")
+    );
+    let progress = checkpoint_format::parse_plain_json(
+        std::fs::read_to_string(run_dir.join("swept.jsonl"))
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        progress.as_object().unwrap().keys().collect::<Vec<_>>(),
+        vec!["record_type", "run", "kind", "id", "bytes", "present", "at"]
     );
     std::fs::remove_dir_all(root).unwrap();
 }
