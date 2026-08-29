@@ -44,27 +44,58 @@ pub(super) struct Outcome {
 pub(super) type Runner = fn(&World, &[&str]) -> Outcome;
 
 pub(super) fn rust(world: &World, args: &[&str]) -> Outcome {
-    run(Path::new(BIN), &[], world, args)
+    run(Path::new(BIN), &[], world, args, None)
 }
 
 pub(super) fn node(world: &World, args: &[&str]) -> Outcome {
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../packages/checkpoint-engine/bin/checkpoint.mjs");
-    run(Path::new("node"), &[script.to_str().unwrap()], world, args)
+    run(
+        Path::new("node"),
+        &[script.to_str().unwrap()],
+        world,
+        args,
+        None,
+    )
 }
 
-fn run(program: &Path, prefix: &[&str], world: &World, args: &[&str]) -> Outcome {
+pub(super) fn rust_with_key_env(world: &World, args: &[&str], value: &str) -> Outcome {
+    run(Path::new(BIN), &[], world, args, Some(value))
+}
+
+pub(super) fn node_with_key_env(world: &World, args: &[&str], value: &str) -> Outcome {
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packages/checkpoint-engine/bin/checkpoint.mjs");
+    run(
+        Path::new("node"),
+        &[script.to_str().unwrap()],
+        world,
+        args,
+        Some(value),
+    )
+}
+
+fn run(
+    program: &Path,
+    prefix: &[&str],
+    world: &World,
+    args: &[&str],
+    key_env: Option<&str>,
+) -> Outcome {
     let mut full = prefix.to_vec();
     full.extend(args);
-    let output = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(full)
         .current_dir(&world.root)
         .env_remove("CHECKPOINT_ENV_KEY")
         .env_remove("CHECKPOINT_RS_NOW_MS")
         .env_remove("CHECKPOINT_PAUSE_AT")
-        .env_remove("CHECKPOINT_RS_PAUSE_AT")
-        .output()
-        .unwrap();
+        .env_remove("CHECKPOINT_RS_PAUSE_AT");
+    if let Some(value) = key_env {
+        command.env("CHECKPOINT_ENV_KEY", value);
+    }
+    let output = command.output().unwrap();
     Outcome {
         code: output.status.code().unwrap_or(-1),
         stdout: String::from_utf8(output.stdout).unwrap(),
@@ -78,12 +109,16 @@ pub(super) fn init_args<'a>(world: &'a World, tail: &'a [&'a str]) -> Vec<&'a st
     args
 }
 
-pub(super) fn normalized_json(outcome: &Outcome, store: &Path) -> JsonValue {
+pub(super) fn normalized_json(outcome: &Outcome, store: &Path) -> String {
     assert_eq!(outcome.code, 0, "{}", outcome.stderr);
     assert!(outcome.stderr.is_empty());
     assert!(outcome.stdout.ends_with('\n'));
     assert!(!outcome.stdout.ends_with("\n\n"));
     let value = checkpoint_format::parse_json(&outcome.stdout).unwrap();
+    assert_eq!(
+        outcome.stdout,
+        format!("{}\n", checkpoint_cli::emit::pretty(&value).unwrap())
+    );
     let mut object = value.into_object().unwrap();
     assert_eq!(object.keys().collect::<Vec<_>>(), ["store", "config"]);
     object.set("store", JsonValue::from("<STORE>"));
@@ -93,6 +128,11 @@ pub(super) fn normalized_json(outcome: &Outcome, store: &Path) -> JsonValue {
         .unwrap()
         .into_object()
         .unwrap();
+    assert_eq!(
+        JsonValue::Object(config.clone()),
+        checkpoint_format::parse_json(&std::fs::read_to_string(store.join("store.json")).unwrap())
+            .unwrap()
+    );
     assert_eq!(
         config.keys().collect::<Vec<_>>(),
         [
@@ -125,7 +165,10 @@ pub(super) fn normalized_json(outcome: &Outcome, store: &Path) -> JsonValue {
     config.set("settings", JsonValue::Object(settings));
     object.set("config", JsonValue::Object(config));
     assert_eq!(store.is_absolute(), true);
-    JsonValue::Object(object)
+    format!(
+        "{}\n",
+        checkpoint_cli::emit::pretty(&JsonValue::Object(object)).unwrap()
+    )
 }
 
 pub(super) fn normalized_text(outcome: &Outcome, store: &Path) -> String {
@@ -155,30 +198,7 @@ pub(super) fn normalized_snapshot(root: &Path) -> Vec<(String, String, Vec<u8>)>
             } else if kind.is_file() {
                 let mut bytes = std::fs::read(&path).unwrap();
                 if rel == "store.json" {
-                    assert!(!bytes.ends_with(b"\n"));
-                    let value = checkpoint_format::parse_json(std::str::from_utf8(&bytes).unwrap())
-                        .unwrap();
-                    let mut object = value.into_object().unwrap();
-                    object.set("created_at", JsonValue::from("<CREATED_AT>"));
-                    object.set("integrity", JsonValue::from("<INTEGRITY>"));
-                    let mut settings = object
-                        .get("settings")
-                        .cloned()
-                        .unwrap()
-                        .into_object()
-                        .unwrap();
-                    let mut kdf = settings
-                        .get("env_key_kdf")
-                        .cloned()
-                        .unwrap()
-                        .into_object()
-                        .unwrap();
-                    kdf.set("salt", JsonValue::from("<SALT>"));
-                    settings.set("env_key_kdf", JsonValue::Object(kdf));
-                    object.set("settings", JsonValue::Object(settings));
-                    bytes = checkpoint_format::canonicalize(&JsonValue::Object(object))
-                        .unwrap()
-                        .into_bytes();
+                    bytes = validate_and_normalize_config(&bytes);
                 }
                 out.push((rel, "file".into(), bytes));
             } else {
@@ -192,6 +212,49 @@ pub(super) fn normalized_snapshot(root: &Path) -> Vec<(String, String, Vec<u8>)>
     let mut out = Vec::new();
     walk(root, root, &mut out);
     out
+}
+
+fn validate_and_normalize_config(bytes: &[u8]) -> Vec<u8> {
+    assert!(!bytes.ends_with(b"\n"));
+    let text = std::str::from_utf8(bytes).unwrap();
+    let value = checkpoint_format::parse_json(text).unwrap();
+    assert_eq!(checkpoint_format::canonicalize(&value).unwrap(), text);
+    let mut object = value.into_object().unwrap();
+    let claimed = object.get("integrity").and_then(JsonValue::as_str).unwrap();
+    let actual = checkpoint_format::hash_canonical(&JsonValue::Object(checkpoint_format::omit(
+        &object,
+        &["integrity"],
+    )))
+    .unwrap();
+    assert_eq!(claimed, actual);
+    let created = object
+        .get("created_at")
+        .and_then(JsonValue::as_str)
+        .unwrap();
+    assert!(created.contains('T') && created.ends_with('Z'));
+    let mut settings = object
+        .get("settings")
+        .cloned()
+        .unwrap()
+        .into_object()
+        .unwrap();
+    let mut kdf = settings
+        .get("env_key_kdf")
+        .cloned()
+        .unwrap()
+        .into_object()
+        .unwrap();
+    let salt = kdf.get("salt").and_then(JsonValue::as_str).unwrap();
+    assert_eq!(checkpoint_integrity::b64::decode_lenient(salt).len(), 16);
+    object.set("created_at", JsonValue::from("2000-01-01T00:00:00.000Z"));
+    kdf.set("salt", JsonValue::from("AAAAAAAAAAAAAAAAAAAAAA=="));
+    settings.set("env_key_kdf", JsonValue::Object(kdf));
+    object.set("settings", JsonValue::Object(settings));
+    checkpoint_format::canonicalize(&JsonValue::Object(
+        checkpoint_format::config::stamp_config(&object).unwrap(),
+    ))
+    .unwrap()
+    .into_bytes()
 }
 
 pub(super) fn raw_snapshot(root: &Path) -> Vec<(String, String, Vec<u8>)> {

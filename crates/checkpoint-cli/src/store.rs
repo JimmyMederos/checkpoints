@@ -92,7 +92,7 @@ pub(crate) fn init_hint(root: &Path) -> Result<InitHint, CliError> {
     match std::fs::symlink_metadata(root) {
         Ok(_) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(none()),
-        Err(err) => return Err(err.into()),
+        Err(_) => return Ok(none()),
     }
     let root_display = root.to_string_lossy().to_string();
     let store_fs = checkpoint_history::StoreFs::open(root);
@@ -141,6 +141,18 @@ pub(crate) fn preflight_key_input(flags: &ParsedArgs) -> Result<KeyInput, CliErr
 }
 
 impl KeyInput {
+    pub(crate) fn can_derive_before_init(&self, config: &StoreConfig) -> bool {
+        match self {
+            KeyInput::None => true,
+            KeyInput::File(raw) if raw.len() == 32 => true,
+            _ => config
+                .settings()
+                .and_then(|settings| settings.get("env_key_kdf"))
+                .and_then(JsonValue::as_object)
+                .is_some(),
+        }
+    }
+
     pub(crate) fn derive(
         &self,
         config: &StoreConfig,

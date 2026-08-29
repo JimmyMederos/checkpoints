@@ -102,11 +102,16 @@ pub fn cmd_init(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
     // Existing stores can derive before repair/mutation. Fresh stores need
     // the KDF salt minted by the initializer, so derivation follows init but
     // never re-reads the external pathname/environment.
-    if let Some(config) = hint.config.as_ref() {
+    let derived_before_init = hint
+        .config
+        .as_ref()
+        .is_some_and(|config| key_input.can_derive_before_init(config));
+    if derived_before_init {
+        let config = hint.config.as_ref().expect("checked above");
         let _ = key_input.derive(config)?;
     }
     let outcome = checkpoint_store::init_store(&store_root, &project, &root_id, now_epoch_ms)?;
-    if hint.config.is_none() {
+    if !derived_before_init {
         let _ = key_input.derive(outcome.store.config())?;
     }
     let payload = JsonValue::Object(JsonObject::from([

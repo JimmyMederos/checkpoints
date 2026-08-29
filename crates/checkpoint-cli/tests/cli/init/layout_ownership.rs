@@ -14,6 +14,19 @@ fn fresh_layout_and_config_match_and_cross_open() {
         normalized_snapshot(&rust_world.store),
         normalized_snapshot(&node_world.store)
     );
+    assert_eq!(
+        normalized_snapshot(&rust_world.store)
+            .iter()
+            .map(|(path, kind, _)| (path.as_str(), kind.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("heads", "dir"),
+            ("objects", "dir"),
+            ("records", "dir"),
+            ("store.json", "file"),
+            ("tmp", "dir")
+        ]
+    );
     for world in [&rust_world, &node_world] {
         let stored = config(&world.store);
         assert_eq!(

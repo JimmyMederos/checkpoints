@@ -29,6 +29,8 @@ fn explicit_text_and_json_match_frozen_node() {
 fn defaults_duplicates_inline_unknown_and_rest_match_frozen_node() {
     let cases: &[&[&str]] = &[
         &["init", "--json="],
+        &["init", "--project=   "],
+        &["init", "--project=--literal"],
         &[
             "--project=first",
             "init",
@@ -64,6 +66,33 @@ fn defaults_duplicates_inline_unknown_and_rest_match_frozen_node() {
                 normalized_text(&node_out, &node_world.store)
             );
         }
+    }
+}
+
+#[test]
+fn duplicate_store_and_json_use_the_frozen_last_value() {
+    for runner in [rust as Runner, node as Runner] {
+        let world = World::new("duplicate-flags");
+        let ignored = world.root.join("ignored-store");
+        let selected = world.root.join("selected-store");
+        let args = [
+            "--store",
+            ignored.to_str().unwrap(),
+            "init",
+            "--store",
+            selected.to_str().unwrap(),
+            "--project",
+            "duplicate",
+            "--json",
+            "--json=",
+        ];
+        let out = runner(&world, &args);
+        assert_eq!(
+            normalized_text(&out, &selected),
+            "initialized checkpoint store at <STORE>\nproject: duplicate\n"
+        );
+        assert!(!ignored.exists());
+        assert!(selected.join("store.json").is_file());
     }
 }
 
