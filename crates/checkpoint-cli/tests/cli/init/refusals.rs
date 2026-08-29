@@ -216,7 +216,8 @@ fn foreign_tampered_and_future_schema_refusals_preserve_config_bytes() {
             }
             let before = raw_snapshot(&world.store);
             let project = if case == "foreign" { "other" } else { "owner" };
-            let args = init_args(&world, &["init", "--project", project]);
+            let tail = ["init", "--project", project];
+            let args = init_args(&world, &tail);
             let out = runner(&world, &args);
             assert_eq!(out.code, 1);
             let code = match case {
