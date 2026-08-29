@@ -185,6 +185,8 @@ fn plain_json_call_sites_are_firewalled_to_format_gc_receipts_and_api_contexts()
                         rel.as_ref(),
                         "crates/checkpoint-store/tests/gc/receipts.rs"
                             | "crates/checkpoint-store/tests/gc/core.rs"
+                            | "crates/checkpoint-cli/tests/cli/gc/output.rs"
+                            | "crates/checkpoint-cli/tests/cli/gc/safety.rs"
                     ),
                 "unapproved plain parser call site: {rel}"
             );
@@ -197,6 +199,7 @@ fn plain_json_call_sites_are_firewalled_to_format_gc_receipts_and_api_contexts()
                         rel.as_ref(),
                         "crates/checkpoint-store/tests/gc/receipts.rs"
                             | "crates/checkpoint-store/tests/gc/core.rs"
+                            | "crates/checkpoint-store/tests/crash_seams_gc.rs"
                     ),
                 "unapproved plain writer call site: {rel}"
             );
@@ -243,7 +246,10 @@ fn verb_pause_surfaces_are_exact() {
             "gc:authority-opened-before-mark",
             "gc:marked-before-plan",
             "gc:planned-before-receipts",
-            "gc:transition-staged-before-unlink"
+            "gc:transition-staged-before-unlink",
+            "gc:transition-validated-before-restore",
+            "gc:recovery-preflight-complete-before-publish",
+            "gc:recovery-target-published"
         ]
     );
 }
