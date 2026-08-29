@@ -18,6 +18,9 @@ getrandom = { workspace = true }
 # Linux-only comparison backend; the module is cfg(target_os = "linux").
 cap-std = "3"
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [target.'cfg(windows)'.dependencies]
 # REGISTERED UNDER EVALUATION in rust-campaign/DEPENDENCY_POLICY.md for
 # exactly this work: the Windows rooted-containment backend

@@ -188,6 +188,15 @@ pub trait DirHandle: Sized {
     /// must not hang the open), read-only.
     fn open_file(&self, name: &OsStr) -> io::Result<File>;
 
+    /// Open a direct regular file for no-follow mutation through its handle.
+    fn open_file_write(&self, name: &OsStr) -> io::Result<File> {
+        let _ = name;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "write-open unavailable",
+        ))
+    }
+
     /// lstat a direct child (terminal symlink not followed).
     fn symlink_metadata(&self, name: &OsStr) -> io::Result<EntryMeta>;
 
@@ -240,6 +249,11 @@ pub trait DirHandle: Sized {
     /// Both handles pin their directories, so the rename is
     /// destination-local by construction (C7).
     fn rename(&self, from: &OsStr, dest_dir: &Self, to: &OsStr) -> io::Result<()>;
+
+    /// Atomically rename without replacing an existing destination.
+    fn rename_noreplace(&self, from: &OsStr, dest_dir: &Self, to: &OsStr) -> io::Result<()> {
+        self.rename(from, dest_dir, to)
+    }
 
     /// Best-effort removal of a direct child file (staging cleanup, and the
     /// unlink-for-replace half of [`RootedDir::create_symlink`](crate::RootedDir::create_symlink)).

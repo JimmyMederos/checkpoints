@@ -177,6 +177,7 @@ dependencies = [
  "cap-std",
  "checkpoint-format",
  "getrandom",
+ "rustix",
  "sha2",
  "windows-sys 0.59.0",
 ]

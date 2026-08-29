@@ -80,6 +80,7 @@ fn probe(root: &Path) {
     let _ = garbage_collect(GcRequest {
         root: root.to_path_buf(),
         consented: true,
+        project_id: None,
     });
     panic!("armed GC probe returned instead of aborting");
 }
@@ -91,6 +92,7 @@ fn resume(root: &Path, old_run: &Path) {
     garbage_collect(GcRequest {
         root: root.to_path_buf(),
         consented: true,
+        project_id: None,
     })
     .unwrap();
     assert!(old_run.join("done.json").is_file());

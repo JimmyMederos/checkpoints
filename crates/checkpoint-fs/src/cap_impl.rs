@@ -95,6 +95,19 @@ impl DirHandle for CapDir {
             .into_std())
     }
 
+    fn open_file_write(&self, name: &OsStr) -> io::Result<File> {
+        Ok(self
+            .dir
+            .open_with(
+                Path::new(name),
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(O_NOFOLLOW),
+            )?
+            .into_std())
+    }
+
     fn symlink_metadata(&self, name: &OsStr) -> io::Result<EntryMeta> {
         let md = self.dir.symlink_metadata(Path::new(name))?;
         // The comparison backend leaves the Gate 2 additions (`mode`,
@@ -149,6 +162,18 @@ impl DirHandle for CapDir {
     fn rename(&self, from: &OsStr, dest_dir: &Self, to: &OsStr) -> io::Result<()> {
         self.dir
             .rename(Path::new(from), &dest_dir.dir, Path::new(to))
+    }
+
+    fn rename_noreplace(&self, from: &OsStr, dest_dir: &Self, to: &OsStr) -> io::Result<()> {
+        use std::os::fd::AsFd;
+        rustix::fs::renameat_with(
+            self.dir.as_fd(),
+            from,
+            dest_dir.dir.as_fd(),
+            to,
+            rustix::fs::RenameFlags::NOREPLACE,
+        )
+        .map_err(io::Error::from)
     }
 
     fn remove_file(&self, name: &OsStr) -> io::Result<()> {

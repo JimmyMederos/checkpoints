@@ -13,6 +13,7 @@ fn report_is_read_only_and_carries_the_complete_plan_shape() {
         garbage_collect(GcRequest {
             root: root.clone(),
             consented: false,
+            project_id: None,
         })
         .unwrap()
     });
@@ -84,6 +85,7 @@ fn grace_cutoff_is_strict_and_withheld_receipt_bytes_are_exact() {
         garbage_collect(GcRequest {
             root: root.clone(),
             consented: true,
+            project_id: None,
         })
         .unwrap()
     });
@@ -194,6 +196,7 @@ fn consent_writes_decisions_before_deleting_records_then_blobs() {
         garbage_collect(GcRequest {
             root: root.clone(),
             consented: true,
+            project_id: None,
         })
         .unwrap()
     });

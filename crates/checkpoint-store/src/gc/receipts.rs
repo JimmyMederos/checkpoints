@@ -180,7 +180,38 @@ pub(crate) fn recover_pending_transitions(
             let Some(rel) = canonical_rel(kind, id) else {
                 continue;
             };
-            authority.restore_staged_removal(&rel, &transition_rel(&run.run, kind, id))?;
+            let staged_rel = transition_rel(&run.run, kind, id);
+            let Some(staged) = authority.open_staged_removal(&staged_rel)? else {
+                continue;
+            };
+            let bytes = staged.read_bounded(match kind {
+                "record" => checkpoint_fs::ByteBudget::RECORD.bytes,
+                "blob" => checkpoint_fs::ByteBudget::FILES_CONTENT.bytes,
+                _ => continue,
+            })?;
+            if bytes.is_empty() {
+                continue;
+            }
+            let valid = match kind {
+                "blob" => checkpoint_format::sha256_hex(&bytes) == id,
+                "record" => std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(|text| checkpoint_format::records::decode_record(text).ok())
+                    .is_some_and(|record| record.id().as_str() == id),
+                _ => false,
+            };
+            if !valid {
+                return Err(refusal(
+                    "gc/cannot-assess",
+                    "a stranded removal transition does not match its claimed content address",
+                    JsonObject::from([
+                        ("kind", JsonValue::from(kind)),
+                        ("id", JsonValue::from(id)),
+                        ("path", JsonValue::from(staged_rel)),
+                    ]),
+                ));
+            }
+            authority.restore_staged_removal(&rel, &staged_rel, &staged)?;
         }
     }
     Ok(())
@@ -293,20 +324,15 @@ pub(crate) fn sweep(
     for row in ordered {
         authority.revalidate_binding()?;
         let staged_rel = transition_rel(run, row.kind.as_str(), &row.id);
-        let present = authority.stage_witnessed_removal(&row.rel, &staged_rel, &row.witness)?;
-        if present {
+        let staged = authority.stage_witnessed_removal(&row.rel, &staged_rel, &row.witness)?;
+        let present = staged.is_some();
+        if let Some(staged) = staged {
             crate::seam::pause_point("gc:transition-staged-before-unlink");
             if let Err(error) = authority.revalidate_binding() {
-                authority.restore_staged_removal(&row.rel, &staged_rel)?;
+                authority.restore_staged_removal(&row.rel, &staged_rel, &staged)?;
                 return Err(error);
             }
-            if !authority.finish_staged_removal(&staged_rel)? {
-                return Err(refusal(
-                    "gc/cannot-assess",
-                    "a verified GC removal transition vanished before unlink",
-                    JsonObject::from([("path", JsonValue::from(staged_rel.as_str()))]),
-                ));
-            }
+            authority.finish_staged_removal(&staged)?;
         }
         if row.kind == checkpoint_history::ObjectKind::Record {
             records_remaining -= 1;

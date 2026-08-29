@@ -24,6 +24,7 @@ pub(super) fn paused_gc(
         garbage_collect(GcRequest {
             root,
             consented: true,
+            project_id: None,
         })
     })
 }
@@ -57,7 +58,10 @@ fn persistent_root_replacement_refuses_at_every_gc_authority_boundary() {
             std::fs::rename(&root, &displaced).unwrap();
             std::fs::rename(&replacement, &root).unwrap();
             std::fs::write(&release, b"release\n").unwrap();
-            let error = child.join().unwrap().unwrap_err();
+            let error = match child.join().unwrap() {
+                Ok(_) => panic!("GC unexpectedly succeeded at {seam}"),
+                Err(error) => error,
+            };
             assert_eq!(error.code, "fs/root-identity-changed", "{seam}");
             assert!(displaced
                 .join(original_record.strip_prefix(&root).unwrap())
@@ -138,7 +142,7 @@ fn replacement_store_writer_lock_is_never_bypassed() {
         std::fs::rename(&replacement, &root).unwrap();
         std::fs::write(&release, b"release\n").unwrap();
         let error = child.join().unwrap().unwrap_err();
-        assert_eq!(error.code, "lock/held");
+        assert_eq!(error.code, "fs/root-identity-changed");
         assert!(displaced
             .join(original_record.strip_prefix(&root).unwrap())
             .exists());

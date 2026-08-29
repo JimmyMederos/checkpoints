@@ -244,7 +244,11 @@ fn gc_surface_and_crash_vocabulary_are_exact() {
     let request = checkpoint_store::GcRequest {
         root: PathBuf::from("/store"),
         consented: false,
+        project_id: None,
     };
+    let _: &PathBuf = &request.root;
+    let _: bool = request.consented;
+    let _: &Option<String> = &request.project_id;
     let _: fn(
         checkpoint_store::GcRequest,
     ) -> Result<checkpoint_store::GcOutcome, checkpoint_format::CheckpointError> =

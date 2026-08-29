@@ -50,6 +50,7 @@ fn pending_decision_is_re_marked_and_reachable_content_is_announced_not_replayed
         garbage_collect(GcRequest {
             root: root.clone(),
             consented: true,
+            project_id: None,
         })
         .unwrap()
     });
@@ -101,6 +102,7 @@ fn resurrection_preserves_bytes_presence_value_and_key_order() {
         garbage_collect(GcRequest {
             root: root.clone(),
             consented: true,
+            project_id: None,
         })
         .unwrap()
     });
@@ -181,6 +183,7 @@ fn crash_stranded_live_record_is_restored_before_the_fresh_mark() {
         garbage_collect(GcRequest {
             root: root.clone(),
             consented: true,
+            project_id: None,
         })
         .unwrap();
     });
@@ -206,6 +209,7 @@ fn readable_done_is_finished_and_missing_decisions_is_safely_superseded() {
         garbage_collect(GcRequest {
             root: root.clone(),
             consented: true,
+            project_id: None,
         })
         .unwrap()
     });
@@ -229,6 +233,60 @@ fn readable_done_is_finished_and_missing_decisions_is_safely_superseded() {
 }
 
 #[test]
+fn pending_transition_content_must_match_its_claimed_address_before_restore() {
+    for (kind, id) in [
+        (
+            "blob",
+            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        ),
+        (
+            "record",
+            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        ),
+    ] {
+        let root = fixture();
+        let run = format!("bad-{kind}");
+        let run_dir = root.join("gc").join(&run);
+        std::fs::create_dir_all(run_dir.join("removals")).unwrap();
+        let row = JsonValue::Object(JsonObject::from([
+            ("verdict", JsonValue::from("collectable")),
+            ("kind", JsonValue::from(kind)),
+            ("id", JsonValue::from(id)),
+        ]));
+        std::fs::write(
+            run_dir.join("decisions.jsonl"),
+            format!("{}\n", stringify_plain_json(&row).unwrap()),
+        )
+        .unwrap();
+        let staged = run_dir.join("removals").join(format!("{kind}-{id}"));
+        std::fs::write(&staged, b"attacker-controlled bytes").unwrap();
+        let canonical = if kind == "blob" {
+            root.join("objects").join(&id[..2]).join(id)
+        } else {
+            root.join("records")
+                .join(&id[..2])
+                .join(format!("{id}.json"))
+        };
+        let error = with_clock("4102444800000", || {
+            garbage_collect(GcRequest {
+                root: root.clone(),
+                consented: true,
+                project_id: None,
+            })
+            .unwrap_err()
+        });
+        assert_eq!(error.code, "gc/cannot-assess");
+        assert_eq!(
+            std::fs::read(&staged).unwrap(),
+            b"attacker-controlled bytes"
+        );
+        assert!(!canonical.exists());
+        assert!(!run_dir.join("done.json").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
 fn malformed_pending_decision_refuses_before_a_new_run_or_deletion() {
     let root = fixture();
     let (record, blob) = add_orphans(&root);
@@ -241,6 +299,7 @@ fn malformed_pending_decision_refuses_before_a_new_run_or_deletion() {
         garbage_collect(GcRequest {
             root: root.clone(),
             consented: true,
+            project_id: None,
         })
         .unwrap_err()
     });
@@ -259,6 +318,7 @@ fn receipt_rows_keep_exact_field_order_and_done_discriminator() {
         garbage_collect(GcRequest {
             root: root.clone(),
             consented: true,
+            project_id: None,
         })
         .unwrap()
     });

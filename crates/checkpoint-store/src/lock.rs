@@ -181,7 +181,7 @@ pub struct StoreLock {
     held: bool,
     stamp: Option<LockStamp>,
     notices: Vec<LockNotice>,
-    acquired_root_identity: Option<checkpoint_fs::backend::HandleIdentity>,
+    authority: Option<PlatformRootedDir>,
 }
 
 impl StoreLock {
@@ -205,8 +205,17 @@ impl StoreLock {
             held: false,
             stamp: None,
             notices: Vec::new(),
-            acquired_root_identity: None,
+            authority: None,
         })
+    }
+
+    pub(crate) fn new_on_authority(
+        root: &Path,
+        authority: &PlatformRootedDir,
+    ) -> Result<Self, CheckpointError> {
+        let mut lock = Self::new(root)?;
+        lock.authority = Some(authority.try_clone()?);
+        Ok(lock)
     }
 
     /// Override the host identity (tests simulate foreign holders by writing
@@ -245,10 +254,6 @@ impl StoreLock {
         &self.notices
     }
 
-    pub(crate) fn acquired_root_identity(&self) -> Option<checkpoint_fs::backend::HandleIdentity> {
-        self.acquired_root_identity
-    }
-
     /// Acquire the lock for `command` (`src/lock.mjs:88-180`). At most two
     /// claim attempts; every reclaim is recorded as a notice datum.
     pub fn acquire(&mut self, command: &str) -> Result<(), CheckpointError> {
@@ -266,9 +271,8 @@ impl StoreLock {
 
         for _attempt in 0..2 {
             match self.claim(&payload)? {
-                ClaimOutcome::Acquired(identity) => {
+                ClaimOutcome::Acquired => {
                     self.held = true;
-                    self.acquired_root_identity = Some(identity);
                     self.stamp = Some(stamp);
                     return Ok(());
                 }
@@ -430,6 +434,14 @@ impl StoreLock {
     /// One claim attempt: stage → link → dir-fsync → sweep
     /// (`src/lock.mjs:98-128`).
     fn claim(&mut self, payload: &[u8]) -> Result<ClaimOutcome, CheckpointError> {
+        if let Some(authority) = &self.authority {
+            authority.revalidate_binding()?;
+            return if authority.create_file_exclusive_durable(LOCK_FILE, payload)? {
+                Ok(ClaimOutcome::Acquired)
+            } else {
+                Ok(ClaimOutcome::Held)
+            };
+        }
         // Staging rides the platform-selected rooted authority: exclusive
         // wx create under tmp/ + file fsync through the pinned handles.
         let authority = PlatformRootedDir::open(&self.root)?;
@@ -450,7 +462,8 @@ impl StoreLock {
                 // (JS syncDir before the staging sweep).
                 sync_root_dir(&self.root)?;
                 staged.discard(); // sweep staging THROUGH the pinned tmp handle
-                Ok(ClaimOutcome::Acquired(identity))
+                let _ = identity;
+                Ok(ClaimOutcome::Acquired)
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 staged.discard();
@@ -466,7 +479,13 @@ impl StoreLock {
     /// `#readOwner` (`src/lock.mjs:76-86`): absent = `None`; ANY read or
     /// parse failure = an UNREADABLE lock (fail-safe, never "no lock here").
     fn read_owner(&self) -> Result<Option<OwnerStamp>, CheckpointError> {
-        let authority = PlatformRootedDir::open(&self.root)?;
+        let opened;
+        let authority = if let Some(authority) = &self.authority {
+            authority
+        } else {
+            opened = PlatformRootedDir::open(&self.root)?;
+            &opened
+        };
         match authority.read_file_bounded(LOCK_FILE, STAMP_BUDGET) {
             Ok(None) => Ok(None),
             Ok(Some(bytes)) => Ok(Some(parse_stamp(&bytes))),
@@ -484,12 +503,21 @@ impl StoreLock {
     /// `#ageMs` (`src/lock.mjs:56-66`): mtime age of the lock file, or None
     /// when it cannot be stated — None refuses rather than reclaiming.
     fn unreadable_age_ms(&self) -> Option<u64> {
+        if self.authority.is_some() {
+            // An unreadable authority-bound lock is never reclaimed from
+            // ambient metadata; fail closed instead of crossing roots.
+            return None;
+        }
         let modified = std::fs::metadata(&self.file).ok()?.modified().ok()?;
         let age = std::time::SystemTime::now().duration_since(modified).ok()?;
         Some(age.as_millis() as u64)
     }
 
     fn remove_lock_file(&self) -> Result<(), CheckpointError> {
+        if let Some(authority) = &self.authority {
+            authority.revalidate_binding()?;
+            return authority.remove_entry(LOCK_FILE);
+        }
         // Removes the NAME (win32: unlink-as-a-link semantics via std).
         if let Err(e) = std::fs::remove_file(&self.file) {
             if e.kind() != io::ErrorKind::NotFound {
@@ -501,7 +529,7 @@ impl StoreLock {
 }
 
 enum ClaimOutcome {
-    Acquired(checkpoint_fs::backend::HandleIdentity),
+    Acquired,
     Held,
 }
 
@@ -521,6 +549,23 @@ pub fn with_lock<T>(
     // vanish either: surface it only when the work succeeded (the JS finally
     // lets the release rejection replace the result; we keep the louder of
     // the two and report the release failure when there is no work error).
+    match (outcome, release) {
+        (work, Ok(_)) => work,
+        (Ok(_), Err(release)) => Err(release),
+        (Err(work), Err(_)) => Err(work),
+    }
+}
+
+pub(crate) fn with_lock_on_authority<T>(
+    root: &Path,
+    authority: &PlatformRootedDir,
+    command: &str,
+    f: impl FnOnce(&StoreLock) -> Result<T, CheckpointError>,
+) -> Result<T, CheckpointError> {
+    let mut lock = StoreLock::new_on_authority(root, authority)?;
+    lock.acquire(command)?;
+    let outcome = f(&lock);
+    let release = lock.release();
     match (outcome, release) {
         (work, Ok(_)) => work,
         (Ok(_), Err(release)) => Err(release),

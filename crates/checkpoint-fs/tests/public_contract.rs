@@ -260,17 +260,19 @@ fn witnessed_durable_removal_surface_is_typed_and_opaque() {
         &str,
         &str,
         &checkpoint_fs::RemovalWitness,
-    ) -> Result<bool, checkpoint_format::CheckpointError> =
+    )
+        -> Result<Option<checkpoint_fs::StagedRemoval>, checkpoint_format::CheckpointError> =
         checkpoint_fs::PlatformRootedDir::stage_witnessed_removal;
     let _: fn(
         &checkpoint_fs::PlatformRootedDir,
-        &str,
-    ) -> Result<bool, checkpoint_format::CheckpointError> =
+        &checkpoint_fs::StagedRemoval,
+    ) -> Result<(), checkpoint_format::CheckpointError> =
         checkpoint_fs::PlatformRootedDir::finish_staged_removal;
     let _: fn(
         &checkpoint_fs::PlatformRootedDir,
         &str,
         &str,
+        &checkpoint_fs::StagedRemoval,
     ) -> Result<bool, checkpoint_format::CheckpointError> =
         checkpoint_fs::PlatformRootedDir::restore_staged_removal;
     let _: fn(&checkpoint_fs::RemovalWitness) -> u64 = checkpoint_fs::RemovalWitness::len;

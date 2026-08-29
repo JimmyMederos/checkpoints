@@ -39,7 +39,7 @@ impl<D: DirHandle> RootedDir<D> {
             root,
             identity: self.identity,
             forbidden: self.forbidden.clone(),
-            acquired_from: None,
+            acquired_from: self.acquired_from.clone(),
         })
     }
 

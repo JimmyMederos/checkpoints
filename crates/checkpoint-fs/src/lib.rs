@@ -40,7 +40,7 @@ pub use budget::ByteBudget;
 pub use path::{lexical_resolve, relative_posix_prefix, validate_rel_path, MAX_PATH_COMPONENTS};
 pub use rooted::{
     ContentExpectation, PublishOptions, PublishOutcome, RemovalWitness, RootedDir,
-    StagedPublication, StreamOutcome, SymlinkOutcome, MODE_MASK,
+    StagedPublication, StagedRemoval, StreamOutcome, SymlinkOutcome, MODE_MASK,
 };
 
 /// The std-only `/proc/self/fd` backend — Linux, no unsafe, no libc.

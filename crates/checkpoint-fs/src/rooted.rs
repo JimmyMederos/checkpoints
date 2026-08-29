@@ -19,13 +19,54 @@ use crate::error::{io as io_err, type_mismatch};
 /// A live, unforgeable witness for one regular file selected for removal.
 ///
 /// The opened handle stays alive from observation through deletion. Its
-/// private strong platform identity is compared with a fresh no-follow handle
-/// at the final name immediately before unlinking.
+/// private strong platform identity is compared with the handle atomically
+/// moved into the durable removal-transition namespace.
 pub struct RemovalWitness {
     file: std::fs::File,
     identity: crate::backend::PublicationIdentity,
     len: u64,
     modified_ms: f64,
+}
+
+/// Opaque handle authority for one verified removal transition.
+///
+/// Only [`RootedDir::stage_witnessed_removal`] can construct it. Finishing
+/// consumes bytes through this retained handle, never through a pathname.
+#[derive(Debug)]
+pub struct StagedRemoval {
+    file: std::fs::File,
+    identity: crate::backend::PublicationIdentity,
+}
+
+impl StagedRemoval {
+    /// Read the retained transition bytes under an explicit recovery budget.
+    pub fn read_bounded(&self, limit: u64) -> Result<Vec<u8>, checkpoint_format::CheckpointError> {
+        use std::io::{Read, Seek};
+        let len = self
+            .file
+            .metadata()
+            .map_err(|error| crate::error::io(error, "inspect removal transition", "gc/removals"))?
+            .len();
+        if len > limit {
+            return Err(crate::error::budget_exceeded(
+                "gc/removals",
+                "gc-removal-recovery",
+                len,
+                limit,
+            ));
+        }
+        let mut file = self
+            .file
+            .try_clone()
+            .map_err(|error| crate::error::io(error, "clone removal transition", "gc/removals"))?;
+        file.seek(std::io::SeekFrom::Start(0))
+            .map_err(|error| crate::error::io(error, "seek removal transition", "gc/removals"))?;
+        let mut bytes = Vec::with_capacity(len as usize);
+        file.take(limit.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|error| crate::error::io(error, "read removal transition", "gc/removals"))?;
+        Ok(bytes)
+    }
 }
 
 impl RemovalWitness {

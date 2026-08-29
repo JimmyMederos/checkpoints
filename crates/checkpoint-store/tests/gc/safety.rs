@@ -25,6 +25,7 @@ fn malformed_late_root_projects_gc_cannot_assess_before_receipts_or_deletion() {
             garbage_collect(GcRequest {
                 root: root.clone(),
                 consented,
+                project_id: None,
             })
             .unwrap_err()
         });
@@ -53,6 +54,7 @@ fn symlink_candidate_refuses_instead_of_becoming_garbage() {
         garbage_collect(GcRequest {
             root: root.clone(),
             consented: false,
+            project_id: None,
         })
         .unwrap_err()
     });
@@ -85,6 +87,7 @@ fn malformed_record_and_blob_names_use_the_candidate_inventory_refusal() {
             garbage_collect(GcRequest {
                 root: root.clone(),
                 consented: true,
+                project_id: None,
             })
             .unwrap_err()
         });
@@ -124,6 +127,7 @@ fn missing_or_malformed_store_config_refuses_before_gc_receipts() {
             garbage_collect(GcRequest {
                 root: root.clone(),
                 consented: true,
+                project_id: None,
             })
             .unwrap_err()
         });
@@ -133,4 +137,25 @@ fn missing_or_malformed_store_config_refuses_before_gc_receipts() {
         assert_eq!(std::fs::read(blob).unwrap(), blob_before);
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[test]
+fn explicit_foreign_project_refuses_before_gc_receipts_or_deletion() {
+    let root = fixture();
+    let (record, blob) = add_orphans(&root);
+    let record_before = std::fs::read(&record).unwrap();
+    let blob_before = std::fs::read(&blob).unwrap();
+    let error = with_clock("4102444800000", || {
+        garbage_collect(GcRequest {
+            root: root.clone(),
+            consented: true,
+            project_id: Some("foreign/project".to_string()),
+        })
+        .unwrap_err()
+    });
+    assert_eq!(error.code, "store/foreign-store");
+    assert!(!root.join("gc").exists());
+    assert_eq!(std::fs::read(record).unwrap(), record_before);
+    assert_eq!(std::fs::read(blob).unwrap(), blob_before);
+    std::fs::remove_dir_all(root).unwrap();
 }

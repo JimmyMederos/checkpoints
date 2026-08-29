@@ -23,13 +23,18 @@ fn witnessed_regular_file_is_removed_and_parent_is_synced() {
     let witness = authority.witness_regular_file("victim").unwrap().unwrap();
     assert_eq!(witness.len(), 5);
     authority.ensure_dir_all("gc/run/removals").unwrap();
-    assert!(authority
+    let staged = authority
         .stage_witnessed_removal("victim", "gc/run/removals/victim", &witness)
-        .unwrap());
-    assert!(authority
-        .finish_staged_removal("gc/run/removals/victim")
-        .unwrap());
+        .unwrap()
+        .unwrap();
+    authority.finish_staged_removal(&staged).unwrap();
     assert!(!path.join("victim").exists());
+    assert_eq!(
+        std::fs::metadata(path.join("gc/run/removals/victim"))
+            .unwrap()
+            .len(),
+        0
+    );
     std::fs::remove_dir_all(path).unwrap();
 }
 
@@ -58,12 +63,13 @@ fn crash_stranded_transition_restores_before_a_fresh_decision() {
     let authority = PlatformRootedDir::open(&path).unwrap();
     let witness = authority.witness_regular_file("victim").unwrap().unwrap();
     authority.ensure_dir_all("gc/run/removals").unwrap();
-    assert!(authority
+    let staged = authority
         .stage_witnessed_removal("victim", "gc/run/removals/victim", &witness)
-        .unwrap());
+        .unwrap()
+        .unwrap();
     assert!(!path.join("victim").exists());
     assert!(authority
-        .restore_staged_removal("victim", "gc/run/removals/victim")
+        .restore_staged_removal("victim", "gc/run/removals/victim", &staged)
         .unwrap());
     assert_eq!(std::fs::read(path.join("victim")).unwrap(), b"owned");
     assert!(!path.join("gc/run/removals/victim").exists());
@@ -77,18 +83,70 @@ fn recovery_conflict_preserves_both_names_and_refuses() {
     let authority = PlatformRootedDir::open(&path).unwrap();
     let witness = authority.witness_regular_file("victim").unwrap().unwrap();
     authority.ensure_dir_all("gc/run/removals").unwrap();
-    authority
+    let staged = authority
         .stage_witnessed_removal("victim", "gc/run/removals/victim", &witness)
+        .unwrap()
         .unwrap();
     std::fs::write(path.join("victim"), b"attacker").unwrap();
     let error = authority
-        .restore_staged_removal("victim", "gc/run/removals/victim")
+        .restore_staged_removal("victim", "gc/run/removals/victim", &staged)
         .unwrap_err();
     assert_eq!(error.code, "fs/removal-recovery-conflict");
     assert_eq!(std::fs::read(path.join("victim")).unwrap(), b"attacker");
     assert_eq!(
         std::fs::read(path.join("gc/run/removals/victim")).unwrap(),
         b"owned"
+    );
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn final_effect_follows_retained_transition_not_a_same_name_replacement() {
+    let path = root();
+    std::fs::write(path.join("victim"), b"owned").unwrap();
+    let authority = PlatformRootedDir::open(&path).unwrap();
+    let witness = authority.witness_regular_file("victim").unwrap().unwrap();
+    authority.ensure_dir_all("gc/run/removals").unwrap();
+    let staged = authority
+        .stage_witnessed_removal("victim", "gc/run/removals/victim", &witness)
+        .unwrap()
+        .unwrap();
+    std::fs::rename(
+        path.join("gc/run/removals/victim"),
+        path.join("gc/run/removals/displaced"),
+    )
+    .unwrap();
+    std::fs::write(path.join("gc/run/removals/victim"), b"attacker").unwrap();
+    authority.finish_staged_removal(&staged).unwrap();
+    assert_eq!(
+        std::fs::read(path.join("gc/run/removals/victim")).unwrap(),
+        b"attacker"
+    );
+    assert_eq!(
+        std::fs::metadata(path.join("gc/run/removals/displaced"))
+            .unwrap()
+            .len(),
+        0
+    );
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn atomic_stage_and_restore_never_replace_a_racing_destination() {
+    let path = root();
+    std::fs::write(path.join("victim"), b"owned").unwrap();
+    let authority = PlatformRootedDir::open(&path).unwrap();
+    let witness = authority.witness_regular_file("victim").unwrap().unwrap();
+    authority.ensure_dir_all("gc/run/removals").unwrap();
+    std::fs::write(path.join("gc/run/removals/victim"), b"planted").unwrap();
+    let error = authority
+        .stage_witnessed_removal("victim", "gc/run/removals/victim", &witness)
+        .unwrap_err();
+    assert_eq!(error.code, "fs/removal-transition-exists");
+    assert_eq!(std::fs::read(path.join("victim")).unwrap(), b"owned");
+    assert_eq!(
+        std::fs::read(path.join("gc/run/removals/victim")).unwrap(),
+        b"planted"
     );
     std::fs::remove_dir_all(path).unwrap();
 }

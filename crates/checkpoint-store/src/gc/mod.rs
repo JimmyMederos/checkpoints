@@ -11,7 +11,7 @@ use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 use checkpoint_fs::{ByteBudget, PlatformRootedDir};
 use checkpoint_history::{ReachableSet, StoreReader, WalkOutcome};
 
-use crate::lock::with_lock;
+use crate::lock::with_lock_on_authority;
 
 pub(crate) const DEFAULT_GRACE_MS: f64 = 3_600_000.0;
 
@@ -31,6 +31,8 @@ pub struct GcRequest {
     pub root: PathBuf,
     /// Whether to run the irreversible sweep (`checkpoint gc --yes`).
     pub consented: bool,
+    /// Explicit CLI project assertion, when the caller supplied `--project`.
+    pub project_id: Option<String>,
 }
 
 /// The single machine/human projection returned by the store owner.
@@ -78,6 +80,7 @@ fn cannot_assess(prefix: &str, reason: String, detail: JsonObject) -> Checkpoint
 fn validate_store_config(
     root: &std::path::Path,
     authority: &PlatformRootedDir,
+    project_id: Option<&str>,
 ) -> Result<(), CheckpointError> {
     let Some(bytes) = authority.read_file_bounded(
         checkpoint_format::config::STORE_FILE,
@@ -97,17 +100,26 @@ fn validate_store_config(
             JsonObject::from([("path", JsonValue::from(root.display().to_string()))]),
         )
     })?;
-    checkpoint_format::config::decode_config(text, &root.display().to_string())?;
+    let config = checkpoint_format::config::decode_config(text, &root.display().to_string())?;
+    if let Some(project_id) = project_id {
+        checkpoint_format::config::assert_store_ownership(
+            &config,
+            project_id,
+            config.root_id().unwrap_or(""),
+            &root.display().to_string(),
+        )?;
+    }
     Ok(())
 }
 
 fn mark_and_plan(
     root: &std::path::Path,
     authority: PlatformRootedDir,
+    project_id: Option<&str>,
 ) -> Result<MarkPlan, CheckpointError> {
     authority.revalidate_binding()?;
     crate::seam::pause_point("gc:authority-opened-before-mark");
-    validate_store_config(root, &authority)?;
+    validate_store_config(root, &authority, project_id)?;
     let store = StoreReader::from_authority(root, &authority)?;
     let found = store
         .roots(now_ms())
@@ -158,7 +170,7 @@ fn mark_and_plan(
 pub fn garbage_collect(request: GcRequest) -> Result<GcOutcome, CheckpointError> {
     if !request.consented {
         let authority = PlatformRootedDir::open(&request.root)?;
-        let plan = mark_and_plan(&request.root, authority)?.plan;
+        let plan = mark_and_plan(&request.root, authority, request.project_id.as_deref())?.plan;
         let mut payload = plan.payload();
         payload.set("sweep", JsonValue::Null);
         payload.set("consented", JsonValue::Bool(false));
@@ -177,14 +189,8 @@ pub fn garbage_collect(request: GcRequest) -> Result<GcOutcome, CheckpointError>
 
     let authority = PlatformRootedDir::open(&request.root)?;
     crate::seam::pause_point("gc:authority-opened-before-lock");
-    with_lock(&request.root, "gc", |lock| {
-        if lock.acquired_root_identity() != Some(authority.identity()) {
-            return Err(refusal(
-                "fs/root-identity-changed",
-                "the store lock and GC authority do not name the same root",
-                JsonObject::from([("path", JsonValue::from(request.root.display().to_string()))]),
-            ));
-        }
+    let transaction_authority = authority.try_clone()?;
+    with_lock_on_authority(&request.root, &authority, "gc", |_lock| {
         authority.revalidate_binding()?;
         crate::seam::pause_point("gc:lock-bound-before-mark");
         let pending = receipts::pending_runs(&authority)?;
@@ -193,7 +199,11 @@ pub fn garbage_collect(request: GcRequest) -> Result<GcOutcome, CheckpointError>
             marked,
             mut plan,
             authority,
-        } = mark_and_plan(&request.root, authority)?;
+        } = mark_and_plan(
+            &request.root,
+            transaction_authority,
+            request.project_id.as_deref(),
+        )?;
         crate::seam::pause_point("gc:planned-before-receipts");
         let resurrected = receipts::resurrected(&pending, &marked);
         let run = receipts::new_run_id(now_ms())?;

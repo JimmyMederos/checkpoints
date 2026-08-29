@@ -8,11 +8,39 @@ use crate::error::{io as io_err, type_mismatch};
 use crate::path::validate_rel_path;
 
 use super::{
-    is_absent, nofollow_refused, open_subdir_err, RemovalWitness, RootedDir, SymlinkOutcome,
-    MODE_MASK,
+    is_absent, nofollow_refused, open_subdir_err, RemovalWitness, RootedDir, StagedRemoval,
+    SymlinkOutcome, MODE_MASK,
 };
 
 impl<D: DirHandle> RootedDir<D> {
+    /// Atomically claim a previously absent file through this authority.
+    pub fn create_file_exclusive_durable(
+        &self,
+        rel: &str,
+        bytes: &[u8],
+    ) -> Result<bool, CheckpointError> {
+        use std::io::Write;
+        let components = validate_rel_path(rel)?;
+        let Some((dir, last)) = self.walk_parent(&components, rel)? else {
+            return Err(io_err(
+                io::Error::from(io::ErrorKind::NotFound),
+                "open exclusive-file parent",
+                rel,
+            ));
+        };
+        let mut file = match dir.create_staging(OsStr::new(last)) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+            Err(error) => return Err(io_err(error, "claim exclusive file", rel)),
+        };
+        file.write_all(bytes)
+            .map_err(|error| io_err(error, "write exclusive file", rel))?;
+        file.sync_all()
+            .map_err(|error| io_err(error, "sync exclusive file", rel))?;
+        dir.sync_dir()
+            .map_err(|error| io_err(error, "sync exclusive-file parent", rel))?;
+        Ok(true)
+    }
     /// Retain a no-follow regular-file handle as deletion authority.
     pub fn witness_regular_file(
         &self,
@@ -54,11 +82,11 @@ impl<D: DirHandle> RootedDir<D> {
         rel: &str,
         staged_rel: &str,
         witness: &RemovalWitness,
-    ) -> Result<bool, CheckpointError> {
+    ) -> Result<Option<StagedRemoval>, CheckpointError> {
         let components = validate_rel_path(rel)?;
         let staged_components = validate_rel_path(staged_rel)?;
         let Some((dir, last)) = self.walk_parent(&components, rel)? else {
-            return Ok(false);
+            return Ok(None);
         };
         let Some((staged_dir, staged_last)) = self.walk_parent(&staged_components, staged_rel)?
         else {
@@ -84,7 +112,7 @@ impl<D: DirHandle> RootedDir<D> {
         }
         let current = match dir.open_file(OsStr::new(last)) {
             Ok(file) => file,
-            Err(e) if is_absent(&e) => return Ok(false),
+            Err(e) if is_absent(&e) => return Ok(None),
             Err(e) if nofollow_refused(&e) => {
                 return Err(type_mismatch(rel, "witnessed regular file", "symlink"));
             }
@@ -105,21 +133,35 @@ impl<D: DirHandle> RootedDir<D> {
             ));
         }
         let _keep_witness_alive = &witness.file;
-        dir.rename(OsStr::new(last), &staged_dir, OsStr::new(staged_last))
-            .map_err(|e| io_err(e, "stage witnessed removal", rel))?;
+        dir.rename_noreplace(OsStr::new(last), &staged_dir, OsStr::new(staged_last))
+            .map_err(|e| {
+                if e.kind() == io::ErrorKind::AlreadyExists {
+                    checkpoint_format::error::refusal(
+                        "fs/removal-transition-exists",
+                        format!("refusing to overwrite staged removal {staged_rel:?}"),
+                        checkpoint_format::JsonObject::from([(
+                            "path",
+                            checkpoint_format::JsonValue::from(staged_rel),
+                        )]),
+                    )
+                } else {
+                    io_err(e, "stage witnessed removal", rel)
+                }
+            })?;
         dir.sync_dir()
             .map_err(|e| io_err(e, "sync removal source parent", rel))?;
         staged_dir
             .sync_dir()
             .map_err(|e| io_err(e, "sync staged-removal parent", staged_rel))?;
         let moved = staged_dir
-            .open_file(OsStr::new(staged_last))
+            .open_file_write(OsStr::new(staged_last))
             .map_err(|e| io_err(e, "verify staged removal", staged_rel))?;
         let moved_identity = crate::backend::publication_identity(&moved)
             .map_err(|e| io_err(e, "re-witness staged removal", staged_rel))?;
         if moved_identity != witness.identity {
-            if dir.symlink_metadata(OsStr::new(last)).is_ok() {
-                return Err(checkpoint_format::error::refusal(
+            match dir.symlink_metadata(OsStr::new(last)) {
+                Ok(_) => {
+                    return Err(checkpoint_format::error::refusal(
                     "fs/removal-recovery-conflict",
                     format!(
                         "the canonical name {rel:?} was recreated while a mismatched removal transition remained"
@@ -129,10 +171,26 @@ impl<D: DirHandle> RootedDir<D> {
                         ("staged", checkpoint_format::JsonValue::from(staged_rel)),
                     ]),
                 ));
+                }
+                Err(error) if is_absent(&error) => {}
+                Err(error) => return Err(io_err(error, "inspect removal rollback", rel)),
             }
             staged_dir
-                .rename(OsStr::new(staged_last), &dir, OsStr::new(last))
-                .map_err(|e| io_err(e, "roll back mismatched removal transition", rel))?;
+                .rename_noreplace(OsStr::new(staged_last), &dir, OsStr::new(last))
+                .map_err(|e| {
+                    if e.kind() == io::ErrorKind::AlreadyExists {
+                        checkpoint_format::error::refusal(
+                            "fs/removal-recovery-conflict",
+                            format!("both {rel:?} and staged removal {staged_rel:?} exist"),
+                            checkpoint_format::JsonObject::from([
+                                ("path", checkpoint_format::JsonValue::from(rel)),
+                                ("staged", checkpoint_format::JsonValue::from(staged_rel)),
+                            ]),
+                        )
+                    } else {
+                        io_err(e, "roll back mismatched removal transition", rel)
+                    }
+                })?;
             dir.sync_dir()
                 .map_err(|e| io_err(e, "sync removal rollback", rel))?;
             return Err(checkpoint_format::error::refusal(
@@ -144,33 +202,24 @@ impl<D: DirHandle> RootedDir<D> {
                 )]),
             ));
         }
-        Ok(true)
+        Ok(Some(StagedRemoval {
+            file: moved,
+            identity: moved_identity,
+        }))
     }
 
     /// Finish a previously verified transition. The staged name lives under
     /// the GC run rather than in the canonical object namespace.
-    pub fn finish_staged_removal(&self, staged_rel: &str) -> Result<bool, CheckpointError> {
-        let components = validate_rel_path(staged_rel)?;
-        let Some((dir, last)) = self.walk_parent(&components, staged_rel)? else {
-            return Ok(false);
-        };
-        match dir.symlink_metadata(OsStr::new(last)) {
-            Err(error) if is_absent(&error) => return Ok(false),
-            Ok(metadata) if metadata.kind != EntryKind::File => {
-                return Err(type_mismatch(
-                    staged_rel,
-                    "staged regular file",
-                    metadata.kind.describe(),
-                ));
-            }
-            Ok(_) => {}
-            Err(error) => return Err(io_err(error, "inspect staged removal", staged_rel)),
-        }
-        dir.remove_file(OsStr::new(last))
-            .map_err(|e| io_err(e, "finish staged removal", staged_rel))?;
-        dir.sync_dir()
-            .map_err(|e| io_err(e, "sync staged-removal parent", staged_rel))?;
-        Ok(true)
+    pub fn finish_staged_removal(&self, staged: &StagedRemoval) -> Result<(), CheckpointError> {
+        staged
+            .file
+            .set_len(0)
+            .map_err(|e| io_err(e, "truncate verified removal transition", "gc/removals"))?;
+        staged
+            .file
+            .sync_all()
+            .map_err(|e| io_err(e, "sync verified removal transition", "gc/removals"))?;
+        Ok(())
     }
 
     /// Restore a crash-stranded transition to its canonical name before a
@@ -179,6 +228,7 @@ impl<D: DirHandle> RootedDir<D> {
         &self,
         rel: &str,
         staged_rel: &str,
+        staged: &StagedRemoval,
     ) -> Result<bool, CheckpointError> {
         let components = validate_rel_path(rel)?;
         let staged_components = validate_rel_path(staged_rel)?;
@@ -205,25 +255,76 @@ impl<D: DirHandle> RootedDir<D> {
                 rel,
             ));
         };
-        if dir.symlink_metadata(OsStr::new(last)).is_ok() {
-            return Err(checkpoint_format::error::refusal(
-                "fs/removal-recovery-conflict",
-                format!("both {rel:?} and staged removal {staged_rel:?} exist"),
-                checkpoint_format::JsonObject::from([
-                    ("path", checkpoint_format::JsonValue::from(rel)),
-                    ("staged", checkpoint_format::JsonValue::from(staged_rel)),
-                ]),
-            ));
+        match dir.symlink_metadata(OsStr::new(last)) {
+            Ok(_) => {
+                return Err(checkpoint_format::error::refusal(
+                    "fs/removal-recovery-conflict",
+                    format!("both {rel:?} and staged removal {staged_rel:?} exist"),
+                    checkpoint_format::JsonObject::from([
+                        ("path", checkpoint_format::JsonValue::from(rel)),
+                        ("staged", checkpoint_format::JsonValue::from(staged_rel)),
+                    ]),
+                ))
+            }
+            Err(error) if is_absent(&error) => {}
+            Err(error) => return Err(io_err(error, "inspect removal recovery target", rel)),
         }
         staged_dir
-            .rename(OsStr::new(staged_last), &dir, OsStr::new(last))
-            .map_err(|e| io_err(e, "restore staged removal", rel))?;
+            .rename_noreplace(OsStr::new(staged_last), &dir, OsStr::new(last))
+            .map_err(|e| {
+                if e.kind() == io::ErrorKind::AlreadyExists {
+                    checkpoint_format::error::refusal(
+                        "fs/removal-recovery-conflict",
+                        format!("both {rel:?} and staged removal {staged_rel:?} exist"),
+                        checkpoint_format::JsonObject::from([
+                            ("path", checkpoint_format::JsonValue::from(rel)),
+                            ("staged", checkpoint_format::JsonValue::from(staged_rel)),
+                        ]),
+                    )
+                } else {
+                    io_err(e, "restore staged removal", rel)
+                }
+            })?;
+        let restored = dir
+            .open_file(OsStr::new(last))
+            .map_err(|error| io_err(error, "verify restored removal transition", rel))?;
+        let identity = crate::backend::publication_identity(&restored)
+            .map_err(|error| io_err(error, "witness restored removal transition", rel))?;
+        if identity != staged.identity {
+            return Err(checkpoint_format::error::refusal(
+                "fs/file-identity-changed",
+                format!("refusing restored transition {rel:?}: the moved entry changed identity"),
+                checkpoint_format::JsonObject::from([(
+                    "path",
+                    checkpoint_format::JsonValue::from(rel),
+                )]),
+            ));
+        }
         staged_dir
             .sync_dir()
             .map_err(|e| io_err(e, "sync staged-removal recovery source", staged_rel))?;
         dir.sync_dir()
             .map_err(|e| io_err(e, "sync staged-removal recovery target", rel))?;
         Ok(true)
+    }
+
+    /// Open a crash-stranded transition as retained recovery authority.
+    pub fn open_staged_removal(
+        &self,
+        staged_rel: &str,
+    ) -> Result<Option<StagedRemoval>, CheckpointError> {
+        let components = validate_rel_path(staged_rel)?;
+        let Some((dir, last)) = self.walk_parent(&components, staged_rel)? else {
+            return Ok(None);
+        };
+        let file = match dir.open_file_write(OsStr::new(last)) {
+            Ok(file) => file,
+            Err(error) if is_absent(&error) => return Ok(None),
+            Err(error) => return Err(io_err(error, "open staged removal", staged_rel)),
+        };
+        let identity = crate::backend::publication_identity(&file)
+            .map_err(|error| io_err(error, "witness staged removal", staged_rel))?;
+        Ok(Some(StagedRemoval { file, identity }))
     }
 
     /// Create the directory chain for `rel` (every component a real

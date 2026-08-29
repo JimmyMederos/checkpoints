@@ -116,6 +116,14 @@ impl DirHandle for StdDir {
         self.open_child(name, O_NOFOLLOW | O_NONBLOCK)
     }
 
+    fn open_file_write(&self, name: &OsStr) -> io::Result<File> {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+            .open(self.child_path(name))
+    }
+
     fn symlink_metadata(&self, name: &OsStr) -> io::Result<EntryMeta> {
         use std::os::unix::fs::{FileTypeExt, PermissionsExt};
         let md = std::fs::symlink_metadata(self.child_path(name))?;
@@ -195,6 +203,18 @@ impl DirHandle for StdDir {
 
     fn rename(&self, from: &OsStr, dest_dir: &Self, to: &OsStr) -> io::Result<()> {
         std::fs::rename(self.child_path(from), dest_dir.child_path(to))
+    }
+
+    fn rename_noreplace(&self, from: &OsStr, dest_dir: &Self, to: &OsStr) -> io::Result<()> {
+        use std::os::fd::AsFd;
+        rustix::fs::renameat_with(
+            self.file.as_fd(),
+            from,
+            dest_dir.file.as_fd(),
+            to,
+            rustix::fs::RenameFlags::NOREPLACE,
+        )
+        .map_err(io::Error::from)
     }
 
     fn remove_file(&self, name: &OsStr) -> io::Result<()> {

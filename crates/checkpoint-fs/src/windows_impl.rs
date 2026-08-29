@@ -477,6 +477,16 @@ impl DirHandle for WinDir {
         )
     }
 
+    fn open_file_write(&self, name: &OsStr) -> io::Result<File> {
+        nt_open(
+            self.raw(),
+            name,
+            GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE,
+            FILE_OPEN,
+            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+        )
+    }
+
     fn symlink_metadata(&self, name: &OsStr) -> io::Result<EntryMeta> {
         // Open with attributes-only access and NO type constraint (lstat
         // covers every kind); OBJ_DONT_REPARSE (inside nt_open) yields the
@@ -549,6 +559,8 @@ impl DirHandle for WinDir {
     }
 
     fn rename(&self, from: &OsStr, dest_dir: &Self, to: &OsStr) -> io::Result<()> {
+        rename_impl(self, from, dest_dir, to, true)
+        /*
         // Open the entry no-follow (DELETE access is what rename requires),
         // then FileRenameInfo on that handle. The RootDirectory-relative
         // form measured ERROR_INVALID_PARAMETER on the leg machine, so the
@@ -595,7 +607,11 @@ impl DirHandle for WinDir {
                 return Err(io::Error::last_os_error());
             }
         }
-        Ok(())
+        Ok(()) */
+    }
+
+    fn rename_noreplace(&self, from: &OsStr, dest_dir: &Self, to: &OsStr) -> io::Result<()> {
+        rename_impl(self, from, dest_dir, to, false)
     }
 
     fn remove_dir(&self, name: &OsStr) -> io::Result<()> {
@@ -749,6 +765,48 @@ impl DirHandle for WinDir {
             inode: ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
         })
     }
+}
+
+fn rename_impl(
+    source: &WinDir,
+    from: &OsStr,
+    dest_dir: &WinDir,
+    to: &OsStr,
+    replace: bool,
+) -> io::Result<()> {
+    let file = nt_open(
+        source.raw(),
+        from,
+        DELETE | SYNCHRONIZE,
+        FILE_OPEN,
+        FILE_SYNCHRONOUS_IO_NONALERT,
+    )?;
+    let target = child_path(dest_dir, to)?;
+    let name_wide: Vec<u16> = target.encode_wide().collect();
+    let byte_len = (name_wide.len() * 2) as u32;
+    let size = size_of::<FILE_RENAME_INFO>() - size_of::<u16>() + byte_len as usize;
+    let mut buf = vec![0u64; size.div_ceil(8)];
+    unsafe {
+        let info = buf.as_mut_ptr() as *mut FILE_RENAME_INFO;
+        (*info).Anonymous.ReplaceIfExists = u8::from(replace);
+        (*info).RootDirectory = ptr::null_mut();
+        (*info).FileNameLength = byte_len;
+        ptr::copy_nonoverlapping(
+            name_wide.as_ptr(),
+            (*info).FileName.as_mut_ptr(),
+            name_wide.len(),
+        );
+        if SetFileInformationByHandle(
+            file.as_raw_handle() as HANDLE,
+            FileRenameInfo,
+            buf.as_ptr() as *const core::ffi::c_void,
+            size as u32,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

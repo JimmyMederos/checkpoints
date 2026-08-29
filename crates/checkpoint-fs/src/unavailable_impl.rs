@@ -45,6 +45,11 @@ impl DirHandle for UnavailableDir {
         Err(unavailable("open_file"))
     }
 
+    fn open_file_write(&self, name: &OsStr) -> io::Result<File> {
+        let _ = name;
+        Err(unavailable("open_file_write"))
+    }
+
     fn symlink_metadata(&self, name: &OsStr) -> io::Result<EntryMeta> {
         let _ = name;
         Err(unavailable("symlink_metadata"))
@@ -72,6 +77,10 @@ impl DirHandle for UnavailableDir {
     fn rename(&self, from: &OsStr, dest_dir: &Self, to: &OsStr) -> io::Result<()> {
         let _ = (from, dest_dir, to);
         Err(unavailable("rename"))
+    }
+
+    fn rename_noreplace(&self, from: &OsStr, dest_dir: &Self, to: &OsStr) -> io::Result<()> {
+        self.rename(from, dest_dir, to)
     }
 
     fn remove_file(&self, name: &OsStr) -> io::Result<()> {
