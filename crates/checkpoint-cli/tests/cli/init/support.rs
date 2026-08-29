@@ -324,3 +324,33 @@ pub(super) fn config(root: &Path) -> JsonObject {
         .into_object()
         .unwrap()
 }
+
+pub(super) fn assert_typed_refusal(
+    outcome: &Outcome,
+    code: &str,
+    message: &str,
+    expected_detail: &JsonObject,
+) {
+    assert_eq!(outcome.code, 1);
+    assert!(outcome.stdout_bytes.is_empty());
+    let header = format!("REFUSED [{code}] {message}\n");
+    assert!(outcome.stderr.starts_with(&header), "{}", outcome.stderr);
+    let detail = &outcome.stderr[header.len()..];
+    if expected_detail.is_empty() {
+        assert!(detail.is_empty());
+    } else {
+        let expected_value = JsonValue::Object(expected_detail.clone());
+        assert_eq!(
+            detail,
+            format!(
+                "{}\n",
+                checkpoint_cli::emit::pretty(&expected_value).unwrap()
+            )
+        );
+        assert_eq!(
+            checkpoint_format::parse_json(detail).unwrap(),
+            expected_value
+        );
+    }
+    assert_eq!(outcome.stderr_bytes, outcome.stderr.as_bytes());
+}

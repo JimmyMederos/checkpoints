@@ -1,6 +1,6 @@
 use super::support::{
-    config, init_args, node, node_with_key_env, normalized_snapshot, raw_snapshot, rust,
-    rust_with_key_env, Runner, World,
+    assert_typed_refusal, config, init_args, node, node_with_key_env, normalized_snapshot,
+    raw_snapshot, rust, rust_with_key_env, Runner, World,
 };
 
 #[test]
@@ -81,6 +81,47 @@ fn missing_key_file_is_governed_zero_write_in_rust() {
     let out = rust(&rust_world, &init_args(&rust_world, &tail));
     assert_eq!(out.code, 1);
     assert!(!rust_world.store.exists());
+}
+
+#[test]
+fn key_preflight_wins_before_malformed_store_only_in_governed_rust_order() {
+    let rust_world = World::new("rust-key-vs-config");
+    std::fs::create_dir_all(&rust_world.store).unwrap();
+    std::fs::write(rust_world.store.join("store.json"), b"{").unwrap();
+    let before = raw_snapshot(&rust_world.store);
+    let missing = rust_world.root.join("missing.key");
+    let tail = [
+        "init",
+        "--project",
+        "p",
+        "--key-file",
+        missing.to_str().unwrap(),
+    ];
+    let rust_out = rust(&rust_world, &init_args(&rust_world, &tail));
+    assert_eq!(rust_out.code, 1);
+    assert!(!rust_out.stderr.contains("store/config-unreadable"));
+    assert_eq!(raw_snapshot(&rust_world.store), before);
+
+    let node_world = World::new("node-key-vs-config");
+    std::fs::create_dir_all(&node_world.store).unwrap();
+    std::fs::write(node_world.store.join("store.json"), b"{").unwrap();
+    let missing = node_world.root.join("missing.key");
+    let tail = [
+        "init",
+        "--project",
+        "p",
+        "--key-file",
+        missing.to_str().unwrap(),
+    ];
+    let node_out = node(&node_world, &init_args(&node_world, &tail));
+    assert_eq!(node_out.code, 1);
+    assert!(node_out
+        .stderr
+        .starts_with("REFUSED [store/config-unreadable]"));
+    assert!(node_world.store.join("objects").is_dir());
+    assert!(node_world.store.join("records").is_dir());
+    assert!(node_world.store.join("heads").is_dir());
+    assert!(node_world.store.join("tmp").is_dir());
 }
 
 #[test]
@@ -249,8 +290,24 @@ fn missing_kdf_repairs_empty_before_passphrase_and_refuses_history_first() {
             let before = raw_snapshot(&world.store);
             let out = runner(&world, &init_args(&world, &tail));
             if history {
-                assert_eq!(out.code, 1);
-                assert!(out.stderr.starts_with("REFUSED [store/kdf-salt-missing]"));
+                let root = world.store.display().to_string();
+                assert_typed_refusal(
+                    &out,
+                    "store/kdf-salt-missing",
+                    &format!(
+                        "store config at {} has lost settings.env_key_kdf; minting a new salt would make every passphrase-sealed value permanently unopenable",
+                        world.store.join("store.json").display()
+                    ),
+                    &checkpoint_format::JsonObject::from([
+                        ("root", checkpoint_format::JsonValue::from(root.as_str())),
+                        (
+                            "recover",
+                            checkpoint_format::JsonValue::from(
+                                "restore the original store.json (the salt is not secret, but it is not regenerable)",
+                            ),
+                        ),
+                    ]),
+                );
                 assert_eq!(raw_snapshot(&world.store), before);
             } else {
                 assert_eq!(out.code, 0, "{}", out.stderr);
@@ -296,8 +353,24 @@ fn missing_integrity_repairs_empty_and_refuses_history() {
             let before = raw_snapshot(&world.store);
             let out = runner(&world, &args);
             if history {
-                assert_eq!(out.code, 1);
-                assert!(out.stderr.starts_with("REFUSED [store/config-unstamped]"));
+                let root = world.store.display().to_string();
+                assert_typed_refusal(
+                    &out,
+                    "store/config-unstamped",
+                    &format!(
+                        "store config at {} carries no integrity hash but the store has history; refusing rather than stamping whatever it now says",
+                        world.store.join("store.json").display()
+                    ),
+                    &checkpoint_format::JsonObject::from([
+                        ("root", checkpoint_format::JsonValue::from(root.as_str())),
+                        (
+                            "recover",
+                            checkpoint_format::JsonValue::from(
+                                "restore the original store.json, or stamp it deliberately with a tool that knows what it is vouching for",
+                            ),
+                        ),
+                    ]),
+                );
                 assert_eq!(raw_snapshot(&world.store), before);
             } else {
                 assert_eq!(out.code, 0, "{}", out.stderr);
@@ -337,14 +410,68 @@ fn foreign_tampered_and_future_schema_refusals_preserve_config_bytes() {
             let tail = ["init", "--project", project];
             let args = init_args(&world, &tail);
             let out = runner(&world, &args);
-            assert_eq!(out.code, 1);
             let code = match case {
                 "foreign" => "store/foreign-store",
                 "tampered" => "store/config-tampered",
                 _ => "store/unknown-schema-major",
             };
-            assert!(out.stderr.starts_with(&format!("REFUSED [{code}]")));
-            assert!(out.stdout.is_empty());
+            let root = world.store.display().to_string();
+            let store_file = world.store.join("store.json").display().to_string();
+            let (message, detail) = match case {
+                "foreign" => (
+                    format!("store at {root} belongs to owner/owner, not other/other"),
+                    checkpoint_format::JsonObject::from([
+                        ("root", checkpoint_format::JsonValue::from(root.as_str())),
+                        (
+                            "found",
+                            checkpoint_format::JsonValue::Object(
+                                checkpoint_format::JsonObject::from([
+                                    ("project_id", checkpoint_format::JsonValue::from("owner")),
+                                    ("root_id", checkpoint_format::JsonValue::from("owner")),
+                                ]),
+                            ),
+                        ),
+                        (
+                            "wanted",
+                            checkpoint_format::JsonValue::Object(
+                                checkpoint_format::JsonObject::from([
+                                    ("project_id", checkpoint_format::JsonValue::from("other")),
+                                    ("root_id", checkpoint_format::JsonValue::from("other")),
+                                ]),
+                            ),
+                        ),
+                    ]),
+                ),
+                "tampered" => {
+                    let object = config(&world.store);
+                    let claimed = object
+                        .get("integrity")
+                        .and_then(checkpoint_format::JsonValue::as_str)
+                        .unwrap();
+                    let actual =
+                        checkpoint_format::hash_canonical(&checkpoint_format::JsonValue::Object(
+                            checkpoint_format::omit(&object, &["integrity"]),
+                        ))
+                        .unwrap();
+                    (
+                        format!("store config at {store_file} does not match its integrity hash"),
+                        checkpoint_format::JsonObject::from([
+                            ("root", checkpoint_format::JsonValue::from(root.as_str())),
+                            ("claimed", checkpoint_format::JsonValue::from(claimed)),
+                            ("actual", checkpoint_format::JsonValue::from(actual)),
+                        ]),
+                    )
+                }
+                _ => (
+                    format!("store at {root} is schema 2.0; this engine speaks 1.0"),
+                    checkpoint_format::JsonObject::from([
+                        ("root", checkpoint_format::JsonValue::from(root.as_str())),
+                        ("found", checkpoint_format::JsonValue::from("2.0")),
+                        ("speaks", checkpoint_format::JsonValue::from("1.0")),
+                    ]),
+                ),
+            };
+            assert_typed_refusal(&out, code, &message, &detail);
             assert_eq!(raw_snapshot(&world.store), before);
         }
     }
