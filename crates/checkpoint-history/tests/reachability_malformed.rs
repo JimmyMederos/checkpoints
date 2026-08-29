@@ -14,10 +14,7 @@ const T0: &str = "2026-08-01T00:00:00.000Z";
 
 fn assert_keys(detail: &JsonObject, expected: &[&str]) {
     assert_eq!(
-        detail
-            .iter()
-            .map(|(key, _)| key.as_str())
-            .collect::<Vec<_>>(),
+        detail.iter().map(|(key, _)| key).collect::<Vec<_>>(),
         expected
     );
 }
