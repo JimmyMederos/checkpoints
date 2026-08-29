@@ -4,6 +4,8 @@
 mod diff;
 #[path = "cli/file_verbs.rs"]
 mod file_verbs;
+#[path = "cli/gc.rs"]
+mod gc;
 #[path = "cli/general.rs"]
 mod general;
 #[path = "cli/head_verbs.rs"]

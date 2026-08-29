@@ -11,8 +11,9 @@
 //! `redo`, `load`, `take`) run through the real store, capture, and materializer
 //! lanes. The read-only `size-report` uses capture's live-tree accounting and
 //! `diff` uses checkpoint-diff's bounded comparison engine; ENV-only `restore`
-//! is certified, and only `gc` remains absent. `prove` writes only the scratch directory it rehearses
-//! into (operator-named via `--into`, or a temporary one it removes).
+//! is certified, and `gc` completes the frozen command set. `prove` writes
+//! only the scratch directory it rehearses into (operator-named via `--into`,
+//! or a temporary one it removes).
 //!
 //! Ported from `packages/checkpoint-engine/bin/checkpoint.mjs` (frozen
 //! package tree `9005218a7c0f6a4964bfa07389c97477eaab1f42`): `parseArgs`,
@@ -40,6 +41,7 @@ pub mod args;
 mod diff_verb;
 pub mod emit;
 mod file_verbs;
+mod gc_verb;
 mod head_verbs;
 pub mod mutations;
 pub mod render;
@@ -101,6 +103,7 @@ const USAGE: &str =
                               [--budget <bytes>] [--context <lines>] [--root <dir>]
                               [--] <paths>...
   checkpoint-rs restore       [<ref>] [--scopes <csv>] [--lanes <csv>] [--dry-run]
+  checkpoint-rs gc            [--dry-run] [--yes]
   checkpoint-rs restore-files [<ref>] [--root <dir>] --dry-run   # ALWAYS FIRST
   then, once you have READ the plan:  ... --yes [--confirm-unusual]
 
@@ -195,6 +198,7 @@ fn dispatch(
         "size-report" => report_verbs::cmd_size_report(&parsed, stdout),
         "diff" => diff_verb::cmd_diff(&parsed, stdout),
         "restore" => restore_verb::cmd_restore(&parsed, stdout),
+        "gc" => gc_verb::cmd_gc(&parsed, stdout),
         "restore-files" => mutations::cmd_restore_files(&parsed, stdout),
         "heads" => {
             let (opened, _) = open(&parsed)?;
