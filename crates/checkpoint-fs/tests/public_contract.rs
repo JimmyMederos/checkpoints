@@ -240,6 +240,18 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 #[test]
 fn witnessed_durable_removal_surface_is_typed_and_opaque() {
+    type FsResult<T> = Result<T, checkpoint_format::CheckpointError>;
+    type StageFn = fn(
+        &checkpoint_fs::PlatformRootedDir,
+        &str,
+        &str,
+        &checkpoint_fs::RemovalWitness,
+    ) -> FsResult<Option<checkpoint_fs::StagedRemoval>>;
+    type ClaimFn = fn(
+        &checkpoint_fs::PlatformRootedDir,
+        &str,
+        &[u8],
+    ) -> FsResult<Option<checkpoint_fs::RemovalWitness>>;
     let _: fn(
         &checkpoint_fs::PlatformRootedDir,
     ) -> Result<checkpoint_fs::PlatformRootedDir, checkpoint_format::CheckpointError> =
@@ -255,14 +267,7 @@ fn witnessed_durable_removal_surface_is_typed_and_opaque() {
     )
         -> Result<Option<checkpoint_fs::RemovalWitness>, checkpoint_format::CheckpointError> =
         checkpoint_fs::PlatformRootedDir::witness_regular_file;
-    let _: fn(
-        &checkpoint_fs::PlatformRootedDir,
-        &str,
-        &str,
-        &checkpoint_fs::RemovalWitness,
-    )
-        -> Result<Option<checkpoint_fs::StagedRemoval>, checkpoint_format::CheckpointError> =
-        checkpoint_fs::PlatformRootedDir::stage_witnessed_removal;
+    let _: StageFn = checkpoint_fs::PlatformRootedDir::stage_witnessed_removal;
     let _: fn(
         &checkpoint_fs::PlatformRootedDir,
         &checkpoint_fs::StagedRemoval,
@@ -283,11 +288,5 @@ fn witnessed_durable_removal_surface_is_typed_and_opaque() {
         u64,
     ) -> Result<Vec<u8>, checkpoint_format::CheckpointError> =
         checkpoint_fs::RemovalWitness::read_bounded;
-    let _: fn(
-        &checkpoint_fs::PlatformRootedDir,
-        &str,
-        &[u8],
-    )
-        -> Result<Option<checkpoint_fs::RemovalWitness>, checkpoint_format::CheckpointError> =
-        checkpoint_fs::PlatformRootedDir::create_file_exclusive_durable;
+    let _: ClaimFn = checkpoint_fs::PlatformRootedDir::create_file_exclusive_durable;
 }
