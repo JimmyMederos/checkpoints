@@ -37,6 +37,8 @@ impl Drop for World {
 #[derive(Debug)]
 pub(super) struct Outcome {
     pub(super) code: i32,
+    pub(super) stdout_bytes: Vec<u8>,
+    pub(super) stderr_bytes: Vec<u8>,
     pub(super) stdout: String,
     pub(super) stderr: String,
 }
@@ -98,8 +100,10 @@ fn run(
     let output = command.output().unwrap();
     Outcome {
         code: output.status.code().unwrap_or(-1),
-        stdout: String::from_utf8(output.stdout).unwrap(),
-        stderr: String::from_utf8(output.stderr).unwrap(),
+        stdout: String::from_utf8(output.stdout.clone()).unwrap(),
+        stderr: String::from_utf8(output.stderr.clone()).unwrap(),
+        stdout_bytes: output.stdout,
+        stderr_bytes: output.stderr,
     }
 }
 
@@ -231,7 +235,24 @@ fn validate_and_normalize_config(bytes: &[u8]) -> Vec<u8> {
         .get("created_at")
         .and_then(JsonValue::as_str)
         .unwrap();
-    assert!(created.contains('T') && created.ends_with('Z'));
+    let created_bytes = created.as_bytes();
+    assert_eq!(created_bytes.len(), 24);
+    for index in [4, 7] {
+        assert_eq!(created_bytes[index], b'-');
+    }
+    assert_eq!(created_bytes[10], b'T');
+    for index in [13, 16] {
+        assert_eq!(created_bytes[index], b':');
+    }
+    assert_eq!(created_bytes[19], b'.');
+    assert_eq!(created_bytes[23], b'Z');
+    assert!(created_bytes
+        .iter()
+        .enumerate()
+        .all(
+            |(index, byte)| matches!(index, 4 | 7 | 10 | 13 | 16 | 19 | 23)
+                || byte.is_ascii_digit()
+        ));
     let mut settings = object
         .get("settings")
         .cloned()
@@ -245,6 +266,11 @@ fn validate_and_normalize_config(bytes: &[u8]) -> Vec<u8> {
         .into_object()
         .unwrap();
     let salt = kdf.get("salt").and_then(JsonValue::as_str).unwrap();
+    assert_eq!(salt.len(), 24);
+    assert!(salt.ends_with("=="));
+    assert!(salt[..22]
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/')));
     assert_eq!(checkpoint_integrity::b64::decode_lenient(salt).len(), 16);
     object.set("created_at", JsonValue::from("2000-01-01T00:00:00.000Z"));
     kdf.set("salt", JsonValue::from("AAAAAAAAAAAAAAAAAAAAAA=="));

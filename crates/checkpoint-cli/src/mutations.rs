@@ -91,13 +91,12 @@ pub fn cmd_init(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
         )
         .into());
     }
-    let root_id = hint
+    let stored_root_id = hint
         .config
         .as_ref()
         .filter(|config| config.project_id() == Some(project.as_str()))
-        .and_then(|config| config.root_id())
-        .unwrap_or(project.as_str())
-        .to_owned();
+        .and_then(|config| config.root_id());
+    let root_id = stored_root_id.unwrap_or(project.as_str()).to_owned();
 
     // Existing stores can derive before repair/mutation. Fresh stores need
     // the KDF salt minted by the initializer, so derivation follows init but
@@ -105,7 +104,7 @@ pub fn cmd_init(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
     let derived_before_init = hint
         .config
         .as_ref()
-        .is_some_and(|config| key_input.can_derive_before_init(config));
+        .is_some_and(|config| stored_root_id.is_some() && key_input.can_derive_before_init(config));
     if derived_before_init {
         let config = hint.config.as_ref().expect("checked above");
         let _ = key_input.derive(config)?;
