@@ -168,7 +168,7 @@ pub(super) fn normalized_json(outcome: &Outcome, store: &Path) -> String {
     settings.set("env_key_kdf", JsonValue::Object(kdf));
     config.set("settings", JsonValue::Object(settings));
     object.set("config", JsonValue::Object(config));
-    assert_eq!(store.is_absolute(), true);
+    assert!(store.is_absolute());
     format!(
         "{}\n",
         checkpoint_cli::emit::pretty(&JsonValue::Object(object)).unwrap()
