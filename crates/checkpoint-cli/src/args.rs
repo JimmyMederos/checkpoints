@@ -27,23 +27,19 @@ impl ParsedArgs {
     /// empty value), or None when the flag was not passed. A bare flag reads
     /// as present-but-valueless; use `flag_bool` for those.
     pub fn flag(&self, name: &str) -> Option<&str> {
-        self.flags.iter().rev().find_map(|(n, v)| {
-            if n == name {
-                match v {
-                    FlagValue::Value(s) => Some(s.as_str()),
-                    FlagValue::Bare => None,
-                }
-            } else {
-                None
-            }
-        })
+        self.flags
+            .iter()
+            .find(|(flag, _)| flag == name)
+            .and_then(|(_, value)| match value {
+                FlagValue::Value(value) => Some(value.as_str()),
+                FlagValue::Bare => None,
+            })
     }
 
     /// `Boolean(flags.get(name))` for the boolean flags.
     pub fn flag_bool(&self, name: &str) -> bool {
         self.flags
             .iter()
-            .rev()
             .find(|(flag, _)| flag == name)
             .is_some_and(|(_, value)| match value {
                 FlagValue::Bare => true,
@@ -221,15 +217,17 @@ pub fn parse_args(argv: &[String]) -> Result<ParsedArgs, CheckpointError> {
             if inline.is_none() {
                 index += 1; // consume the value token
             }
-            flags.push((
-                name.to_string(),
+            set_flag(
+                &mut flags,
+                name,
                 FlagValue::Value(value.expect("checked above").to_string()),
-            ));
+            );
         } else {
-            flags.push((
-                name.to_string(),
+            set_flag(
+                &mut flags,
+                name,
                 inline.map_or(FlagValue::Bare, FlagValue::Value),
-            ));
+            );
         }
         index += 1;
     }
@@ -245,6 +243,14 @@ pub fn parse_args(argv: &[String]) -> Result<ParsedArgs, CheckpointError> {
         flags,
         rest,
     })
+}
+
+fn set_flag(flags: &mut Vec<(String, FlagValue)>, name: &str, value: FlagValue) {
+    if let Some((_, current)) = flags.iter_mut().find(|(flag, _)| flag == name) {
+        *current = value;
+    } else {
+        flags.push((name.to_string(), value));
+    }
 }
 
 #[cfg(test)]
@@ -275,10 +281,19 @@ mod tests {
 
         let falsy_last = args(&["gc", "--yes", "--yes="]).unwrap();
         assert!(!falsy_last.flag_bool("yes"));
+        assert_eq!(falsy_last.flags.len(), 1);
+        assert_eq!(falsy_last.flags[0].1, FlagValue::Value(String::new()));
         let truthy_last = args(&["gc", "--yes=", "--yes"]).unwrap();
         assert!(truthy_last.flag_bool("yes"));
+        assert_eq!(
+            truthy_last.flags,
+            vec![("yes".to_string(), FlagValue::Bare)]
+        );
         let nonempty = args(&["gc", "--yes=false"]).unwrap();
         assert!(nonempty.flag_bool("yes"));
+
+        let accessor = args(&["gc", "--mystery=value", "--mystery"]).unwrap();
+        assert_eq!(accessor.flag("mystery"), None);
     }
 
     #[test]
