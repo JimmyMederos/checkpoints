@@ -12,6 +12,8 @@ mod general;
 mod head_verbs;
 #[path = "cli/init.rs"]
 mod init;
+#[path = "cli/init_starter.rs"]
+mod init_starter;
 #[path = "cli/prove.rs"]
 mod prove;
 #[path = "cli/restore.rs"]

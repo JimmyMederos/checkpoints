@@ -89,7 +89,7 @@ const USAGE: &str = "ckpt — views over a checkpoint store (immutable records, 
   MUTATION VERBS — exactly the ones the restore-ceremony gesture needs. Save
   takes --root explicitly; restore-files and load default to the working
   directory and remain guarded by captured root identity:
-  ckpt init          [--store <dir>] --project <id>
+  ckpt init          [--store <dir>] [--root <dir>] --project <id>
   ckpt save          [--store <dir>] --files --root <dir>
   ckpt fork          [<checkpoint-or-head>] [<new-head>] [--load] --yes
   ckpt delete        <head> [--force]
@@ -106,6 +106,11 @@ const USAGE: &str = "ckpt — views over a checkpoint store (immutable records, 
   ckpt gc            [--dry-run] [--yes]
   ckpt restore-files [<ref>] [--root <dir>] --dry-run   # ALWAYS FIRST
   then, once you have READ the plan:  ... --yes [--confirm-unusual]
+
+  init also writes a starter .ckptignore at the project root (--root, default
+  the working directory) when it has none and recognises a toolchain there
+  (Cargo.toml: target/, package.json: node_modules/, ...). It never overwrites
+  one. Everything not listed in .ckptignore is saved.
 
   WORKSPACES (read-only so far):
   ckpt ws status     [<path>] [--store <dir>] [--json]

@@ -14,6 +14,7 @@
 //! - [`saved`]: whether the store's current head already holds the project
 //!   data, via the stat cache.
 //! - [`status`]: the three together, and the stable `--json` document.
+//! - [`starter`]: the `.ckptignore` that `ckpt init` offers a new project.
 //!
 //! It is a library crate rather than a module of the CLI or of
 //! `checkpoint-capture` because the registry, `ws save` and `ws reclaim` that
@@ -27,6 +28,7 @@ pub mod classify;
 pub mod git;
 pub mod observe;
 pub mod saved;
+pub mod starter;
 pub mod status;
 
 pub use classify::{
@@ -35,4 +37,5 @@ pub use classify::{
 };
 pub use git::{GitFacts, Vcs};
 pub use saved::{Saved, Unsaved};
+pub use starter::{write_starter, Starter};
 pub use status::{workspace_status, WorkspaceStatus, STATUS_SCHEMA};

@@ -113,19 +113,81 @@ pub fn cmd_init(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
     if !derived_before_init {
         let _ = key_input.derive(outcome.store.config())?;
     }
-    let payload = JsonValue::Object(JsonObject::from([
+    let mut payload = JsonObject::from([
         ("store", JsonValue::from(store_root.display().to_string())),
         (
             "config",
             JsonValue::Object(outcome.store.config().value().clone()),
         ),
-    ]));
-    let lines = vec![
+    ]);
+    let mut lines = vec![
         format!("initialized checkpoint store at {}", store_root.display()),
         format!("project: {project}"),
     ];
+    offer_starter_ignore(parsed, &mut payload, &mut lines)?;
+    let payload = JsonValue::Object(payload);
     emit(parsed, &payload, &lines, stdout)?;
     Ok(0)
+}
+
+/// The project root `init` offers the starter `.ckptignore` at: `--root`,
+/// else the working directory (the same directory init already names the
+/// project after). Nothing else about init depends on it.
+fn init_project_root(parsed: &ParsedArgs) -> Result<PathBuf, CliError> {
+    match parsed.flag("root") {
+        Some(raw) if !raw.trim().is_empty() => Ok(lexical_root(raw)),
+        _ => Ok(lexical_root(&std::env::current_dir()?.to_string_lossy())),
+    }
+}
+
+/// Write a starter `.ckptignore` when the root has none and a toolchain
+/// marker is recognised there; say what was written. Never overwrites, and a
+/// failure to write it is reported but does not undo the init that already
+/// succeeded.
+fn offer_starter_ignore(
+    parsed: &ParsedArgs,
+    payload: &mut JsonObject,
+    lines: &mut Vec<String>,
+) -> Result<(), CliError> {
+    use checkpoint_workspace::Starter;
+    match checkpoint_workspace::write_starter(&init_project_root(parsed)?) {
+        Starter::Written {
+            path,
+            patterns,
+            markers,
+        } => {
+            lines.push(format!(
+                "wrote a starter {} ({}): {}",
+                path.display(),
+                markers.join(", "),
+                patterns.join(" ")
+            ));
+            lines.push("everything else is saved; delete a line to save that content".to_string());
+            payload.set(
+                "starter_ignore",
+                JsonValue::Object(JsonObject::from([
+                    ("path", JsonValue::from(path.display().to_string())),
+                    (
+                        "markers",
+                        JsonValue::Array(markers.into_iter().map(JsonValue::from).collect()),
+                    ),
+                    (
+                        "patterns",
+                        JsonValue::Array(patterns.into_iter().map(JsonValue::from).collect()),
+                    ),
+                ])),
+            );
+        }
+        Starter::Failed { reason } => {
+            lines.push(format!("could not write a starter .ckptignore: {reason}"));
+            payload.set(
+                "starter_ignore",
+                JsonValue::Object(JsonObject::from([("error", JsonValue::from(reason))])),
+            );
+        }
+        Starter::Existing | Starter::NothingDetected => {}
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
