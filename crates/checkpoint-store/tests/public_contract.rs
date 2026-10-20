@@ -156,6 +156,9 @@ fn store_owned_refusal_snapshot_is_exact() {
         "cli/no-env-key",
         "env/bad-payload",
         "env/entry-not-unicode",
+        // matched (not raised) by lock reclaim/release and CAS repair when a
+        // witnessed rename finds a different inode at the name
+        "fs/file-identity-changed",
         "fs/root-identity-changed",
         "fs/type-mismatch",
         "gc/bad-run-id",
@@ -174,6 +177,7 @@ fn store_owned_refusal_snapshot_is_exact() {
         "lane/bad-codec-version",
         "lane/bad-name",
         "lock/contended",
+        "lock/custody-uncertain",
         "lock/held",
         "lock/host-unavailable",
         "random/entropy-unavailable",

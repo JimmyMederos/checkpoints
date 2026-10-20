@@ -560,3 +560,116 @@ fn bootstrap_surfaces_the_lock_error_past_the_deadline() {
     assert!(holder.release().unwrap());
     let _ = std::fs::remove_dir_all(&root);
 }
+
+// ---------------------------------------------------------------------------
+// Witnessed release / reclaim races (pause seams)
+// ---------------------------------------------------------------------------
+
+/// Arm the child's pause seam at `point`; returns (env, signal, release) so
+/// the parent can rendezvous with the paused window deterministically.
+fn pause_env(root: &Path, point: &str) -> (Vec<(&'static str, String)>, PathBuf, PathBuf) {
+    let signal = root.join("pause.signal");
+    let release = root.join("pause.release");
+    let env = vec![
+        ("CHECKPOINT_ALLOW_PAUSE_POINTS", "1".to_string()),
+        ("CHECKPOINT_PAUSE_AT", point.to_string()),
+        ("CHECKPOINT_PAUSE_RELEASE", release.display().to_string()),
+        ("CHECKPOINT_PAUSE_SIGNAL", signal.display().to_string()),
+    ];
+    (env, signal, release)
+}
+
+fn wait_for_file(path: &Path) {
+    let started = std::time::Instant::now();
+    while !path.exists() {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "child never reached its pause point ({})",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// THE STALE-RECLAIM RACE: two contenders both judge the same dead-pid lock
+/// stale. The FAST one reclaims and publishes its own fresh lock; the SLOW
+/// one (paused between judgement and removal) must remove exactly the lock
+/// it judged — which is gone — and NOT the fast one's fresh lock by name.
+/// Before the witnessed reclaim the slow contender unlinked `lock.json`
+/// blind and walked in beside a live holder.
+#[test]
+fn slow_stale_reclaimer_never_deletes_the_fast_ones_fresh_lock() {
+    let root = temp_root("reclaim-race");
+    let host = StoreLock::new(&root).unwrap().host().to_string();
+    // A dead LOCAL pid: the stamp both contenders will judge stale.
+    write_stamp(
+        &root,
+        2_000_000_000,
+        &host,
+        "2000-01-01T00:00:00.000Z",
+        "dead",
+    );
+
+    let (mut env, signal, release) = pause_env(&root, "lock:stale-judged-before-reclaim");
+    env.push((ENV_COMMAND, "slow-contender".to_string()));
+    env.push((ENV_HOLD_MS, "50".to_string()));
+    let mut slow = Helper::spawn("try-once", &root, &env);
+    wait_for_file(&signal);
+
+    // The fast contender wins the reclaim and takes a fresh lock.
+    std::fs::remove_file(root.join("lock.json")).unwrap();
+    let mut fast = StoreLock::new(&root).unwrap();
+    fast.acquire("fast-contender").unwrap();
+    let fresh = std::fs::read(root.join("lock.json")).unwrap();
+
+    std::fs::write(&release, b"go").unwrap();
+    let line = slow.next_line();
+    assert!(
+        line.starts_with("HELD code=lock/held reason=process-alive"),
+        "the slow contender must see the fast holder as live, got {line}"
+    );
+    assert!(slow.wait());
+    assert_eq!(
+        std::fs::read(root.join("lock.json")).unwrap(),
+        fresh,
+        "the fast holder's fresh lock survived the slow reclaimer"
+    );
+    assert!(fast.release().unwrap(), "the fast holder still releases");
+    assert!(!root.join("lock.json").exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// THE RELEASE RACE: the holder has verified the name is its own stamp and
+/// is about to remove it; meanwhile a contender that judged the lock stale
+/// replaces it with a fresh lock (new inode). Release must leave the
+/// replacement alone, report `lock-not-ours-at-release`, and not error.
+#[test]
+fn release_leaves_a_lock_swapped_in_after_the_ownership_check() {
+    let root = temp_root("release-race");
+    let (mut env, signal, release) = pause_env(&root, "lock:release-verified-before-remove");
+    env.push((ENV_COMMAND, "original".to_string()));
+    env.push((ENV_HOLD_MS, "50".to_string()));
+    let mut holder = Helper::spawn("hold", &root, &env);
+    assert!(holder.next_line().starts_with("READY "));
+    wait_for_file(&signal);
+
+    // A different inode appears at the name (rename over, like a publish).
+    let host = hostname_of_stamp(&root);
+    let theirs = format!(
+        "{{\"command\":\"theirs\",\"host\":\"{host}\",\"pid\":{},\"started_at\":\"2001-01-01T00:00:00.000Z\"}}",
+        std::process::id()
+    );
+    let staging = root.join("swap.tmp");
+    std::fs::write(&staging, &theirs).unwrap();
+    std::fs::rename(&staging, root.join("lock.json")).unwrap();
+
+    std::fs::write(&release, b"go").unwrap();
+    assert_eq!(holder.next_line(), "RELEASED released=false");
+    assert!(holder.wait(), "refused release is not a crash");
+    assert_eq!(
+        std::fs::read(root.join("lock.json")).unwrap(),
+        theirs.as_bytes(),
+        "the other holder's lock survived our release"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

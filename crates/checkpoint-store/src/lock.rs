@@ -40,7 +40,14 @@
 //!
 //! Release ([`StoreLock::release`]) re-reads `lock.json` and compares
 //! pid+host+started_at against OWN stamp before removing — never delete a
-//! lock you no longer own (the `lock-release-steals` mutant law). There is
+//! lock you no longer own (the `lock-release-steals` mutant law). The
+//! removal itself is WITNESSED, on release and on stale-reclaim alike: the
+//! inode pinned at claim time (release) or at judgement time (reclaim) is
+//! the only thing that may be removed, via the same
+//! `stage_witnessed_removal` transition the GC lock uses. A lock that was
+//! swapped at the name between check and removal (a slower contender that
+//! also judged the old lock stale) is left in place and reported
+//! (`lock-not-ours-at-release` notice on release; a retry on reclaim). There is
 //! NO reentrancy: a second `acquire` in the same process sees its own LIVE
 //! pid and refuses `lock/held` / `process-alive`, exactly like the JS
 //! `lawEveryMutatingVerbTakesTheStoreLock` gate demands ("no re-entrancy
@@ -52,11 +59,12 @@
 //!
 //! # Platform divergences (classified)
 //!
-//! - **link/remove**: checkpoint-fs exposes no hard-link or unlink
-//!   primitive on its rooted authority (fs lane scope), so the CLAIM and
-//!   RELEASE effects run through cross-platform `std::fs::hard_link` /
-//!   `std::fs::remove_file` on paths INSIDE the witnessed store root,
-//!   while staging, reading, and metadata stay on
+//! - **link/remove**: checkpoint-fs exposes no hard-link primitive on its
+//!   rooted authority (fs lane scope), so the CLAIM effect runs through
+//!   cross-platform `std::fs::hard_link` on paths INSIDE the witnessed
+//!   store root (RELEASE and RECLAIM are witnessed renames through the
+//!   rooted authority, never unlink-by-name), while staging, reading, and
+//!   metadata stay on
 //!   [`PlatformRootedDir`]. `hard_link` is CreateHardLinkW on Windows —
 //!   the same primitive Node's `fs.link` uses there. Reported to the
 //!   conductor as an fs-lane follow-up.
@@ -118,7 +126,15 @@ pub(crate) const DEFAULT_BOOTSTRAP_WAIT_MS: u64 = 5_000;
 
 /// Pause-point vocabulary declared by THIS module until the conductor
 /// registers the names in the seam lists (see the module doc).
-pub const PAUSE_POINTS: &[&str] = &["open-store:pre-lock-read"];
+pub const PAUSE_POINTS: &[&str] = &[
+    "open-store:pre-lock-read",
+    // A contender has JUDGED the lock at the name stale/unreadable (and holds
+    // a witness on exactly that inode) but has not yet removed it.
+    "lock:stale-judged-before-reclaim",
+    // A holder has verified the lock at the name is still its own stamp but
+    // has not yet removed it.
+    "lock:release-verified-before-remove",
+];
 
 const ENV_PAUSE_ALLOW: &str = "CHECKPOINT_ALLOW_PAUSE_POINTS";
 const ENV_PAUSE_AT: &str = "CHECKPOINT_PAUSE_AT";
@@ -284,7 +300,10 @@ impl StoreLock {
                 ClaimOutcome::Held => {}
             }
 
-            let owner = self.read_owner()?;
+            // On the plain path the judgement is made FROM a pinned inode
+            // (`judged`), so any later removal can be bound to exactly the
+            // lock that was judged; the GC path carries its own witness.
+            let (owner, judged) = self.observe_owner()?;
             let Some(owner) = owner else {
                 continue; // vanished between the two calls; retry once (lock.mjs:131)
             };
@@ -293,10 +312,10 @@ impl StoreLock {
                 // AN UNREADABLE LOCK MUST NOT BRICK THE STORE FOREVER
                 // (lock.mjs:133-160): refused while fresh, reclaimed loudly
                 // past the grace window.
-                let age = self.unreadable_age_ms();
+                let age = self.unreadable_age_ms(judged.as_ref());
                 if age.is_some_and(|age| age as u128 >= self.unreadable_grace.as_millis()) {
                     let age_ms = age.unwrap_or_default();
-                    self.notices.push(LockNotice {
+                    let notice = LockNotice {
                         kind: "unreadable-lock-reclaimed",
                         detail: JsonObject::from([
                             ("age_ms", JsonValue::Int(age_ms as i64)),
@@ -307,8 +326,12 @@ impl StoreLock {
                                 )),
                             ),
                         ]),
-                    });
-                    self.remove_lock_file()?;
+                    };
+                    // Notice only if THIS contender actually removed the
+                    // judged lock; a lost race is just a retry.
+                    if self.reclaim_judged(judged)? {
+                        self.notices.push(notice);
+                    }
                     continue;
                 }
                 return Err(lock_held(
@@ -357,7 +380,7 @@ impl StoreLock {
             }
 
             // DEAD LOCAL PID → stale reclaim, loudly (lock.mjs:171-176).
-            self.notices.push(LockNotice {
+            let notice = LockNotice {
                 kind: "stale-lock-reclaimed",
                 detail: JsonObject::from([
                     ("owner", stamp_value(&owner)),
@@ -366,8 +389,13 @@ impl StoreLock {
                         JsonValue::from(crate::init::iso_ms_utc((self.now_epoch_ms)() as i64)),
                     ),
                 ]),
-            });
-            self.remove_lock_file()?;
+            };
+            // Remove EXACTLY the lock judged above (witness identity), not
+            // whatever the name holds now: a faster contender may already
+            // have reclaimed it and published its own fresh lock.
+            if self.reclaim_judged(judged)? {
+                self.notices.push(notice);
+            }
         }
 
         Err(refusal(
@@ -401,37 +429,167 @@ impl StoreLock {
             _ => false,
         };
         if !mine {
-            self.notices.push(LockNotice {
-                kind: "lock-not-ours-at-release",
-                detail: JsonObject::from([
-                    (
-                        "owner",
-                        match &owner {
-                            Some(o) => stamp_value(o),
-                            None => JsonValue::Null, // vanished; nothing to name
-                        },
-                    ),
-                    (
-                        "held",
-                        own.as_ref()
-                            .and_then(|stamp| {
-                                stamp
-                                    .canonical_bytes()
-                                    .ok()
-                                    .and_then(|bytes| parse_json_bytes(&bytes).ok())
-                            })
-                            .unwrap_or(JsonValue::Null),
-                    ),
-                    (
-                        "at",
-                        JsonValue::from(crate::init::iso_ms_utc((self.now_epoch_ms)() as i64)),
-                    ),
-                ]),
-            });
+            self.push_not_ours_notice(&owner);
             return Ok(false);
         }
-        self.remove_lock_file()?;
-        Ok(true)
+        if self.authority.is_some() {
+            self.remove_lock_file()?;
+            return Ok(true);
+        }
+        // PLAIN PATH: the name-level comparison above is only a pre-check —
+        // between it and an unlink-by-name a slower contender (which judged
+        // the previous lock stale) can swap in its own fresh lock, and a
+        // by-name unlink would delete THAT holder's lock (two holders). So
+        // removal is bound to the inode witnessed at claim time: its bytes
+        // must still be our stamp, and the rename into the removal
+        // transition re-checks that the name still denotes that same inode.
+        let authority = PlatformRootedDir::open(&self.root)?;
+        let witness = match self.lock_witness.take() {
+            Some(witness) => Some(witness),
+            None => authority.witness_regular_file(LOCK_FILE)?,
+        };
+        let payload = own.as_ref().map(LockStamp::canonical_bytes).transpose()?;
+        let ours = witness.as_ref().is_some_and(|w| {
+            w.read_bounded(STAMP_BUDGET.bytes).ok().as_deref() == payload.as_deref()
+        });
+        let Some(witness) = witness.filter(|_| ours) else {
+            self.push_not_ours_notice(&owner);
+            return Ok(false);
+        };
+        pause_point("lock:release-verified-before-remove");
+        authority.ensure_dir_all("tmp")?;
+        let transition = format!(
+            "tmp/{}",
+            try_staging_name(default_source().as_ref(), "lock-release")?
+        );
+        match authority.stage_witnessed_removal(LOCK_FILE, &transition, &witness) {
+            Ok(Some(staged)) => {
+                authority.finish_staged_removal(&staged)?;
+                // The transition is a zero-byte husk by now; unlink it
+                // best-effort so per-command releases do not litter tmp/.
+                // (Failure only leaves the husk; the lock is already gone.)
+                let _ = authority.remove_entry(&transition);
+                Ok(true)
+            }
+            // Vanished, or the name now denotes a DIFFERENT inode: not ours
+            // any more. Leave whatever is there and say so, loudly.
+            Ok(None) => {
+                self.push_not_ours_notice(&None);
+                Ok(false)
+            }
+            Err(error) if error.code == "fs/file-identity-changed" => {
+                let now = self.read_owner()?;
+                self.push_not_ours_notice(&now);
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The `lock-not-ours-at-release` notice datum (`detail.owner` = who is
+    /// at the name now, or null when it vanished).
+    fn push_not_ours_notice(&mut self, owner: &Option<OwnerStamp>) {
+        let held = self
+            .stamp
+            .as_ref()
+            .and_then(|stamp| {
+                stamp
+                    .canonical_bytes()
+                    .ok()
+                    .and_then(|bytes| parse_json_bytes(&bytes).ok())
+            })
+            .unwrap_or(JsonValue::Null);
+        self.notices.push(LockNotice {
+            kind: "lock-not-ours-at-release",
+            detail: JsonObject::from([
+                (
+                    "owner",
+                    match owner {
+                        Some(o) => stamp_value(o),
+                        None => JsonValue::Null, // vanished; nothing to name
+                    },
+                ),
+                ("held", held),
+                (
+                    "at",
+                    JsonValue::from(crate::init::iso_ms_utc((self.now_epoch_ms)() as i64)),
+                ),
+            ]),
+        });
+    }
+
+    /// Plain-path contention read: like [`Self::read_owner`] but ALSO pins
+    /// the inode the verdict was read from, so a later reclaim removes
+    /// exactly that lock. The GC (authority-bound) path carries its own
+    /// witness and gets `None` here.
+    fn observe_owner(
+        &self,
+    ) -> Result<(Option<OwnerStamp>, Option<checkpoint_fs::RemovalWitness>), CheckpointError> {
+        if self.authority.is_some() {
+            return Ok((self.read_owner()?, None));
+        }
+        let unreadable = || OwnerStamp {
+            pid: None,
+            host: None,
+            started_at: None,
+            unreadable: true,
+        };
+        let authority = PlatformRootedDir::open(&self.root)?;
+        match authority.witness_regular_file(LOCK_FILE) {
+            Ok(None) => Ok((None, None)),
+            Ok(Some(witness)) => match witness.read_bounded(STAMP_BUDGET.bytes) {
+                // Verdict and witness come from the SAME open handle.
+                Ok(bytes) => Ok((Some(parse_stamp(&bytes)), Some(witness))),
+                Err(_) => Ok((Some(unreadable()), Some(witness))),
+            },
+            // Unwitnessable (symlink, directory, I/O): a lock we cannot pin
+            // is a lock we cannot reclaim — it routes to the refusal paths.
+            Err(_) => Ok((Some(unreadable()), None)),
+        }
+    }
+
+    /// Stale-reclaim of exactly the judged lock. `Ok(true)` = we removed it;
+    /// `Ok(false)` = it was already gone or the name now denotes a different
+    /// inode (somebody else reclaimed first) — the caller just retries and
+    /// will see the new owner. A missing witness on the plain path fails
+    /// closed (`lock/held`): never fall back to unlink-by-name.
+    fn reclaim_judged(
+        &mut self,
+        judged: Option<checkpoint_fs::RemovalWitness>,
+    ) -> Result<bool, CheckpointError> {
+        if self.authority.is_some() {
+            self.remove_lock_file()?;
+            return Ok(true);
+        }
+        let Some(witness) = judged else {
+            return Err(lock_held(
+                format!(
+                    "store lock at {} could not be pinned for a safe reclaim",
+                    self.file.display()
+                ),
+                [
+                    ("reclaimable", JsonValue::Bool(false)),
+                    ("reason", JsonValue::from("lock-not-witnessable")),
+                ],
+            ));
+        };
+        pause_point("lock:stale-judged-before-reclaim");
+        let authority = PlatformRootedDir::open(&self.root)?;
+        authority.ensure_dir_all("tmp")?;
+        let transition = format!(
+            "tmp/{}",
+            try_staging_name(default_source().as_ref(), "lock-reclaim")?
+        );
+        match authority.stage_witnessed_removal(LOCK_FILE, &transition, &witness) {
+            Ok(Some(staged)) => {
+                authority.finish_staged_removal(&staged)?;
+                let _ = authority.remove_entry(&transition);
+                Ok(true)
+            }
+            Ok(None) => Ok(false),
+            Err(error) if error.code == "fs/file-identity-changed" => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     // -- acquire internals ---------------------------------------------------
@@ -470,7 +628,22 @@ impl StoreLock {
                 sync_root_dir(&self.root)?;
                 staged.discard(); // sweep staging THROUGH the pinned tmp handle
                 let _ = identity;
-                Ok(ClaimOutcome::Acquired(None))
+                // CUSTODY WITNESS: pin the inode now at the name and prove it
+                // carries OUR bytes. Release and stale-reclaim remove by
+                // witness (identity re-checked at the rename), never by
+                // whatever name happens to resolve later. If the name no
+                // longer holds our stamp, a slower contender that had judged
+                // the PREVIOUS lock stale already removed us in the window
+                // between our link and this open: we do not hold the lock.
+                match authority.witness_regular_file(LOCK_FILE)? {
+                    Some(witness)
+                        if witness.read_bounded(STAMP_BUDGET.bytes).ok().as_deref()
+                            == Some(payload) =>
+                    {
+                        Ok(ClaimOutcome::Acquired(Some(witness)))
+                    }
+                    _ => Ok(ClaimOutcome::Held),
+                }
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 staged.discard();
@@ -509,15 +682,21 @@ impl StoreLock {
 
     /// `#ageMs` (`src/lock.mjs:56-66`): mtime age of the lock file, or None
     /// when it cannot be stated — None refuses rather than reclaiming.
-    fn unreadable_age_ms(&self) -> Option<u64> {
+    fn unreadable_age_ms(&self, judged: Option<&checkpoint_fs::RemovalWitness>) -> Option<u64> {
         if self.authority.is_some() {
             // An unreadable authority-bound lock is never reclaimed from
             // ambient metadata; fail closed instead of crossing roots.
             return None;
         }
-        let modified = std::fs::metadata(&self.file).ok()?.modified().ok()?;
-        let age = std::time::SystemTime::now().duration_since(modified).ok()?;
-        Some(age.as_millis() as u64)
+        // Age comes from the SAME pinned inode the reclaim will remove, not
+        // from a by-name stat that could describe a replacement lock.
+        let modified_ms = judged?.modified_ms();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs_f64()
+            * 1000.0;
+        (now_ms >= modified_ms).then_some((now_ms - modified_ms) as u64)
     }
 
     fn remove_lock_file(&mut self) -> Result<(), CheckpointError> {
@@ -565,13 +744,14 @@ impl StoreLock {
             // lock inode.
             return Ok(());
         }
-        // Removes the NAME (win32: unlink-as-a-link semantics via std).
-        if let Err(e) = std::fs::remove_file(&self.file) {
-            if e.kind() != io::ErrorKind::NotFound {
-                return Err(io_err(e, "remove lock", &self.file.display().to_string()));
-            }
-        }
-        Ok(())
+        // The plain path removes through `release` / `reclaim_judged`, both
+        // witness-bound. There is deliberately NO unlink-by-name fallback:
+        // reaching here without an authority is a custody bug, so refuse.
+        Err(refusal(
+            "lock/custody-uncertain",
+            "refusing to remove the lock by name: no witnessed custody of the file",
+            JsonObject::from([("file", JsonValue::from(self.file.display().to_string()))]),
+        ))
     }
 }
 
