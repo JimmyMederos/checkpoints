@@ -634,6 +634,13 @@ fn declared_seams_exactly_covered() -> Result<(), String> {
             .iter()
             .map(|s| s.to_string()),
     );
+    // `ws save` and `ws reclaim` windows are proven by checkpoint-cli's
+    // ws_reclaim_crash.rs through the compiled binary.
+    all.extend(
+        checkpoint_store::seam::WS_CRASH_POINTS
+            .iter()
+            .map(|s| s.to_string()),
+    );
     // GC's four irreversible windows are proven by the dedicated Wave 7
     // store GC crash owner.
     all.extend(

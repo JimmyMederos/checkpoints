@@ -172,6 +172,7 @@ fn store_owned_refusal_snapshot_is_exact() {
         "head/missing",
         "head/name-exhausted",
         "head/rewound-save-overwrites",
+        "head/workspace-mismatch",
         "journal/bad-row",
         "json/invalid-utf8",
         "json/bad-shape",

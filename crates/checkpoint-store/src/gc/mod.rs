@@ -205,9 +205,11 @@ pub fn garbage_collect(request: GcRequest) -> Result<GcOutcome, CheckpointError>
         let rescue_plan = {
             let config =
                 validate_store_config(&request.root, &authority, request.project_id.as_deref())?;
-            let limit = config.max_rescue_heads(&request.root.display().to_string())?;
+            let root_text = request.root.display().to_string();
+            let limit = config.max_rescue_heads(&root_text)?;
+            let days = config.workspace_rescue_days(&root_text)?;
             let store = StoreReader::from_authority(&request.root, &authority)?;
-            rescue::plan(&authority, &store, limit).map_err(rescue_cannot_assess)?
+            rescue::plan(&authority, &store, limit, days, now_ms()).map_err(rescue_cannot_assess)?
         };
         // The preview marks AS IF the planned heads were closed, so what it
         // reports freeable is what `--yes` (which closes first) will find.
@@ -267,14 +269,16 @@ pub fn garbage_collect(request: GcRequest) -> Result<GcOutcome, CheckpointError>
         // caller did not assert (the mark re-validates; this must precede it).
         let config =
             validate_store_config(&request.root, &authority, request.project_id.as_deref())?;
-        let limit = config.max_rescue_heads(&request.root.display().to_string())?;
+        let root_text = request.root.display().to_string();
+        let limit = config.max_rescue_heads(&root_text)?;
+        let days = config.workspace_rescue_days(&root_text)?;
         // RESCUE HEADS ARE CLOSED BEFORE THE MARK so the mark sees the heads
         // that actually exist (see the `rescue` module doc for why).
         let (rescue_plan, rescue_outcome) = {
             let store = StoreReader::from_authority(&request.root, &authority)?;
             rescue::reconcile_pending(&authority, &pending, now_ms())?;
-            let rescue_plan =
-                rescue::plan(&authority, &store, limit).map_err(rescue_cannot_assess)?;
+            let rescue_plan = rescue::plan(&authority, &store, limit, days, now_ms())
+                .map_err(rescue_cannot_assess)?;
             let closed = rescue::close(&authority, &store, &run, &rescue_plan, now_ms)?;
             (rescue_plan, closed)
         };

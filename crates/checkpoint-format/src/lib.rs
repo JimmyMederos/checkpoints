@@ -121,5 +121,5 @@ pub use records::{
     assert_supported_schema, compute_id, compute_integrity, decode_record, schema_major,
     verify_record, CheckpointRecord,
 };
-pub use time::{iso_ms_utc, iso_utc_parts};
+pub use time::{iso_ms_utc, iso_utc_parts, parse_iso_ms_utc};
 pub use value::{ApiNumber, JsonObject, JsonValue};

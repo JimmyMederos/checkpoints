@@ -12,3 +12,5 @@ mod retention;
 mod safety;
 #[path = "gc/support.rs"]
 mod support;
+#[path = "gc/workspace_rescue.rs"]
+mod workspace_rescue;

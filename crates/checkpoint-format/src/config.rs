@@ -36,6 +36,16 @@ pub const DEFAULT_MAX_RESCUE_HEADS: u64 = 8;
 /// policy: anything this large is "unbounded" in practice).
 pub const MAX_RESCUE_HEADS_CEILING: u64 = 1_000_000;
 
+/// How many days GC keeps the rescue of a reclaimed workspace (a head that
+/// carries a `workspace` field and `rescue: true`) before it closes the head.
+/// Overridable by `store.json` `retention.workspace_rescue_days`. These heads
+/// are retained per workspace by age and are never counted against
+/// [`DEFAULT_MAX_RESCUE_HEADS`].
+pub const DEFAULT_WORKSPACE_RESCUE_DAYS: u64 = 30;
+
+/// Upper sanity bound for `retention.workspace_rescue_days` (a typo guard).
+pub const MAX_WORKSPACE_RESCUE_DAYS_CEILING: u64 = 36_500;
+
 /// The writeConfig stamp: `integrity = hashCanonical(config − ["integrity"])`.
 /// Pure — no I/O. The returned object carries `integrity` last, matching
 /// the JS spread (canonicalization sorts keys, so this is observable only
@@ -132,6 +142,48 @@ impl StoreConfig {
         };
         match limit {
             JsonValue::Int(n) if (1..=MAX_RESCUE_HEADS_CEILING as i64).contains(n) => Ok(*n as u64),
+            other => Err(bad("not an integer in range", other)),
+        }
+    }
+
+    /// The age, in days, after which GC closes the rescue head of a
+    /// reclaimed workspace: `retention.workspace_rescue_days` when present,
+    /// else [`DEFAULT_WORKSPACE_RESCUE_DAYS`]. Malformed refuses
+    /// `store/config-bad-retention`, for the same reason `max_rescue_heads`
+    /// does: a guessed age is how a destructive pass closes the wrong heads.
+    pub fn workspace_rescue_days(&self, root: &str) -> Result<u64, CheckpointError> {
+        let bad = |why: &str, found: &JsonValue| {
+            refusal(
+                "store/config-bad-retention",
+                format!(
+                    "store config at {} has an invalid retention.workspace_rescue_days: {why}",
+                    Path::new(root).join(STORE_FILE).to_string_lossy()
+                ),
+                JsonObject::from([
+                    ("root", JsonValue::from(root)),
+                    ("found", found.clone()),
+                    (
+                        "expected",
+                        JsonValue::from(format!(
+                            "an integer from 1 to {MAX_WORKSPACE_RESCUE_DAYS_CEILING}"
+                        )),
+                    ),
+                ]),
+            )
+        };
+        let Some(retention) = self.value.get("retention") else {
+            return Ok(DEFAULT_WORKSPACE_RESCUE_DAYS);
+        };
+        let Some(retention) = retention.as_object() else {
+            return Err(bad("retention must be an object", retention));
+        };
+        let Some(days) = retention.get("workspace_rescue_days") else {
+            return Ok(DEFAULT_WORKSPACE_RESCUE_DAYS);
+        };
+        match days {
+            JsonValue::Int(n) if (1..=MAX_WORKSPACE_RESCUE_DAYS_CEILING as i64).contains(n) => {
+                Ok(*n as u64)
+            }
             other => Err(bad("not an integer in range", other)),
         }
     }
@@ -395,6 +447,46 @@ mod tests {
             .max_rescue_heads("/store")
             .unwrap_err();
         assert_eq!(err.code, "store/config-bad-retention");
+    }
+
+    #[test]
+    fn workspace_rescue_days_default_to_thirty_and_are_validated() {
+        let plain = decode_config(&stamped_text(&config_object()), "/store").unwrap();
+        assert_eq!(plain.workspace_rescue_days("/store").unwrap(), 30);
+
+        let days = |n: JsonValue| {
+            let mut config = config_object();
+            config.set(
+                "retention",
+                JsonValue::Object(JsonObject::from([("workspace_rescue_days", n)])),
+            );
+            decode_config(&stamped_text(&config), "/store").unwrap()
+        };
+        assert_eq!(
+            days(JsonValue::Int(7))
+                .workspace_rescue_days("/store")
+                .unwrap(),
+            7
+        );
+        // The other retention key does not move it, and it does not move that.
+        let mut config = config_object();
+        config.set(
+            "retention",
+            JsonValue::Object(JsonObject::from([("max_rescue_heads", JsonValue::Int(2))])),
+        );
+        let config = decode_config(&stamped_text(&config), "/store").unwrap();
+        assert_eq!(config.workspace_rescue_days("/store").unwrap(), 30);
+        assert_eq!(config.max_rescue_heads("/store").unwrap(), 2);
+        for bad in [
+            JsonValue::Int(0),
+            JsonValue::Int(-3),
+            JsonValue::Int(40_000),
+            JsonValue::from("30"),
+            JsonValue::Null,
+        ] {
+            let err = days(bad).workspace_rescue_days("/store").unwrap_err();
+            assert_eq!(err.code, "store/config-bad-retention");
+        }
     }
 
     #[test]

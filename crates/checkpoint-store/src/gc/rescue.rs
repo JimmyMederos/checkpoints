@@ -28,11 +28,24 @@
 //! since plan), which is exactly the data-loss shape GC exists to refuse.
 //! The read-only dry run does simulate the closing (see
 //! `StoreReader::roots_closing`) so its "would free" numbers are honest.
+//!
+//! WORKSPACE RESCUES ARE A SEPARATE CLASS. `ckpt ws reclaim` stamps the head
+//! that holds a reclaimed workspace's last state with `rescue: true` AND a
+//! string `workspace` field (the workspace id), plus `reclaimed_at`. Those
+//! heads never count against the store-wide bound above: reclaiming hundreds
+//! of workspaces must not push an unexpired rescue out. Each is kept until
+//! it is older than `retention.workspace_rescue_days` (default 30; age runs
+//! from `reclaimed_at`, falling back to `updated_at`), then closed by the
+//! same decision-first, witnessed removal as any other rescue head. A
+//! workspace head without the `rescue` stamp is a live workspace's save line
+//! and is never touched. Promotion, the current head and an in-flight
+//! restore exempt a workspace rescue exactly as they do any other.
 
 use checkpoint_format::error::refusal;
 use checkpoint_format::heads::head_filename;
 use checkpoint_format::{
-    iso_ms_utc, js_truthy, parse_json, parse_plain_json, CheckpointError, JsonObject, JsonValue,
+    iso_ms_utc, js_truthy, parse_iso_ms_utc, parse_json, parse_plain_json, CheckpointError,
+    JsonObject, JsonValue,
 };
 use checkpoint_fs::{ByteBudget, PlatformRootedDir};
 use checkpoint_history::heads::CurrentHead;
@@ -51,10 +64,29 @@ const HEAD_REMOVALS_DIR: &str = "head-removals";
 
 const INTENT_FILE: &str = "restore/restore-intent.json";
 
+/// Why a head is planned for closing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CloseKind {
+    /// Beyond the store-wide count bound.
+    Count,
+    /// A workspace rescue older than the retention age.
+    Age,
+}
+
+impl CloseKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            CloseKind::Count => "count",
+            CloseKind::Age => "age",
+        }
+    }
+}
+
 pub(crate) struct CloseCandidate {
     pub name: String,
     pub checkpoint_id: String,
     pub created_at: String,
+    pub kind: CloseKind,
 }
 
 pub(crate) struct OutsideBound {
@@ -64,6 +96,13 @@ pub(crate) struct OutsideBound {
 
 pub(crate) struct RescuePlan {
     pub limit: u64,
+    /// The age bound for workspace rescues, in days.
+    pub workspace_days: u64,
+    /// Workspace rescues subject to the age bound (exempt ones are not
+    /// counted here: they sit in `stamped`).
+    pub workspace_stamped: usize,
+    /// Of those, the ones younger than the bound, so kept.
+    pub workspace_retained: usize,
     /// Every head carrying the stamp, exempt ones included.
     pub stamped: usize,
     /// Stamped heads that count against the limit.
@@ -127,12 +166,30 @@ fn current_name(store: &StoreReader) -> Result<Option<String>, CheckpointError> 
     }
 }
 
-/// Decide which rescue heads exceed `limit`. Pure observation: used by the
-/// read-only dry run and, inside the held lock, by the real run.
+const DAY_MS: f64 = 86_400_000.0;
+
+/// When a workspace rescue began its retention: `reclaimed_at`, else
+/// `updated_at`, else `created_at`, as epoch milliseconds. `None` when the
+/// first of them present does not parse: an age that cannot be read is never
+/// guessed.
+fn workspace_rescue_since(object: &JsonObject) -> Option<f64> {
+    ["reclaimed_at", "updated_at", "created_at"]
+        .iter()
+        .find_map(|key| object.get(key).and_then(JsonValue::as_str))
+        .and_then(parse_iso_ms_utc)
+        .map(|ms| ms as f64)
+}
+
+/// Decide which rescue heads exceed `limit` (the store-wide count bound,
+/// ordinary rescues only) and which workspace rescues are older than
+/// `workspace_days` at `now_ms`. Pure observation: used by the read-only dry
+/// run and, inside the held lock, by the real run.
 pub(crate) fn plan(
     authority: &PlatformRootedDir,
     store: &StoreReader,
     limit: u64,
+    workspace_days: u64,
+    now_ms: f64,
 ) -> Result<RescuePlan, CheckpointError> {
     let listed = store
         .heads
@@ -141,8 +198,11 @@ pub(crate) fn plan(
     let current = current_name(store)?;
     let in_flight = intent_rescue_head(authority)?;
     let mut stamped = 0_usize;
+    let mut workspace_stamped = 0_usize;
+    let mut workspace_retained = 0_usize;
     let mut outside_bound = Vec::new();
     let mut eligible: Vec<CloseCandidate> = Vec::new();
+    let mut aged: Vec<CloseCandidate> = Vec::new();
     for head in &listed {
         let Some(object) = head.as_object() else {
             continue;
@@ -167,6 +227,41 @@ pub(crate) fn plan(
         {
             continue;
         }
+        let is_workspace = object
+            .get("workspace")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|id| !id.is_empty());
+        if is_workspace {
+            workspace_stamped += 1;
+            stamped -= 1;
+            // (A pinned, current or in-flight head was exempted above, the
+            // same way as an ordinary rescue.)
+            let (Some(checkpoint_id), Some(created_at), Some(since)) = (
+                object
+                    .get("checkpoint_id")
+                    .and_then(JsonValue::as_str)
+                    .filter(|id| !id.is_empty()),
+                object.get("created_at").and_then(JsonValue::as_str),
+                workspace_rescue_since(object),
+            ) else {
+                outside_bound.push(OutsideBound {
+                    name: name.to_string(),
+                    reason: "malformed-head",
+                });
+                continue;
+            };
+            if now_ms - since > workspace_days as f64 * DAY_MS {
+                aged.push(CloseCandidate {
+                    name: name.to_string(),
+                    checkpoint_id: checkpoint_id.to_string(),
+                    created_at: created_at.to_string(),
+                    kind: CloseKind::Age,
+                });
+            } else {
+                workspace_retained += 1;
+            }
+            continue;
+        }
         let (Some(checkpoint_id), Some(created_at)) = (
             object
                 .get("checkpoint_id")
@@ -186,6 +281,7 @@ pub(crate) fn plan(
             name: name.to_string(),
             checkpoint_id: checkpoint_id.to_string(),
             created_at: created_at.to_string(),
+            kind: CloseKind::Count,
         });
     }
     let bounded = eligible.len();
@@ -196,8 +292,15 @@ pub(crate) fn plan(
     });
     let overflow = bounded.saturating_sub(limit as usize);
     eligible.truncate(overflow);
+    aged.sort_by(|a, b| {
+        utf16_cmp(&a.created_at, &b.created_at).then_with(|| utf16_cmp(&a.name, &b.name))
+    });
+    eligible.extend(aged);
     Ok(RescuePlan {
         limit,
+        workspace_days,
+        workspace_stamped,
+        workspace_retained,
         stamped,
         bounded,
         close: eligible,
@@ -218,10 +321,16 @@ fn decision_row(run: &str, plan: &RescuePlan, rank: usize, row: &CloseCandidate)
         ("verdict", JsonValue::from("close")),
         (
             "reason",
-            JsonValue::from(
-                "rescue head beyond the retention bound; only its name is removed, its checkpoints stay until no root reaches them",
-            ),
+            JsonValue::from(match row.kind {
+                CloseKind::Count => {
+                    "rescue head beyond the retention bound; only its name is removed, its checkpoints stay until no root reaches them"
+                }
+                CloseKind::Age => {
+                    "workspace rescue older than the retention age; only its name is removed, its checkpoints stay until no root reaches them"
+                }
+            }),
         ),
+        ("kind", JsonValue::from(row.kind.as_str())),
         ("limit", JsonValue::Int(plan.limit as i64)),
         ("rank", JsonValue::Int(rank as i64)),
         ("rescue_heads_counted", JsonValue::Int(plan.bounded as i64)),
@@ -445,6 +554,17 @@ pub(crate) fn payload(plan: &RescuePlan, outcome: Option<&RescueOutcome>) -> Jso
         ("stamped", JsonValue::Int(plan.stamped as i64)),
         ("counted", JsonValue::Int(plan.bounded as i64)),
         (
+            "workspace_rescues",
+            JsonValue::Object(JsonObject::from([
+                ("max_age_days", JsonValue::Int(plan.workspace_days as i64)),
+                (
+                    "aged_counted",
+                    JsonValue::Int(plan.workspace_stamped as i64),
+                ),
+                ("retained", JsonValue::Int(plan.workspace_retained as i64)),
+            ])),
+        ),
+        (
             "will_close",
             JsonValue::Array(
                 plan.close
@@ -509,17 +629,40 @@ pub(crate) fn lines(plan: &RescuePlan, outcome: Option<&RescueOutcome>) -> Vec<S
     let mut lines = Vec::new();
     match outcome {
         None if !plan.close.is_empty() => {
-            lines.push(format!(
-                "This run would CLOSE {} rescue head(s): {} counted against a bound of {}, oldest first.",
-                plan.close.len(),
-                plan.bounded,
-                plan.limit
-            ));
+            let by_age = plan
+                .close
+                .iter()
+                .filter(|row| row.kind == CloseKind::Age)
+                .count();
+            lines.push(if by_age == 0 {
+                format!(
+                    "This run would CLOSE {} rescue head(s): {} counted against a bound of {}, oldest first.",
+                    plan.close.len(),
+                    plan.bounded,
+                    plan.limit
+                )
+            } else {
+                format!(
+                    "This run would CLOSE {} rescue head(s): {} beyond the bound of {} (oldest first) and {} workspace rescue(s) older than {} day(s).",
+                    plan.close.len(),
+                    plan.close.len() - by_age,
+                    plan.limit,
+                    by_age,
+                    plan.workspace_days
+                )
+            });
             for row in plan.close.iter().take(10) {
                 let prefix: String = row.checkpoint_id.chars().take(16).collect();
                 lines.push(format!(
-                    "  close head {} (at {}, created {})",
-                    row.name, prefix, row.created_at
+                    "  close head {} (at {}, created {}{})",
+                    row.name,
+                    prefix,
+                    row.created_at,
+                    if row.kind == CloseKind::Age {
+                        ", workspace rescue past its age"
+                    } else {
+                        ""
+                    }
                 ));
             }
             if plan.close.len() > 10 {
@@ -680,7 +823,7 @@ mod tests {
         let root = store(label);
         let authority = PlatformRootedDir::open(&root).unwrap();
         let reader = StoreReader::from_authority(&root, &authority).unwrap();
-        let planned = plan(&authority, &reader, 8).unwrap();
+        let planned = plan(&authority, &reader, 8, 30, now()).unwrap();
         let names: Vec<_> = planned.close.iter().map(|row| row.name.as_str()).collect();
         assert_eq!(names, ["pre-main-00", "pre-main-01"]);
         change(&root);
@@ -799,7 +942,7 @@ mod tests {
         let root = store("reconcile");
         let authority = PlatformRootedDir::open(&root).unwrap();
         let reader = StoreReader::from_authority(&root, &authority).unwrap();
-        let planned = plan(&authority, &reader, 8).unwrap();
+        let planned = plan(&authority, &reader, 8, 30, now()).unwrap();
         // Simulate the interrupted run: decisions durable, 00 removed (the
         // unlink-before-progress window), 01 untouched, no progress rows.
         authority.ensure_dir_all("gc/run_x").unwrap();

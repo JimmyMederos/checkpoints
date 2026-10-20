@@ -83,6 +83,17 @@ pub use checkpoint_format::heads::DEFAULT_HEAD as DEFAULT_HEAD_NAME;
 /// Read budget for one head file (role policy, §8).
 const HEAD_BUDGET: ByteBudget = ByteBudget::HEAD;
 
+fn workspace_mismatch(name: &str, other: &str) -> CheckpointError {
+    refusal(
+        "head/workspace-mismatch",
+        format!("head {name} belongs to workspace {other}"),
+        JsonObject::from([
+            ("name", JsonValue::from(name)),
+            ("workspace", JsonValue::from(other)),
+        ]),
+    )
+}
+
 /// Options of [`HeadStore::create`] — the destructured third argument of
 /// the JS `create(name, checkpointId, {promoted = false, forkedFrom = null})`.
 #[derive(Debug, Clone, Default)]
@@ -282,6 +293,73 @@ impl<'a> HeadStore<'a> {
         let mut head = self.read_raw(name)?;
         head.set("promoted", JsonValue::Bool(promoted));
         head.set("updated_at", JsonValue::from(self.now_iso().as_str()));
+        self.write_head(&rel, &head)?;
+        Ok(head)
+    }
+
+    /// Mark a head as a workspace's save line: stamps a string `workspace`
+    /// field (the workspace id) and nothing else but `updated_at`.
+    /// Idempotent: a head that already names this workspace is not
+    /// rewritten. Refuses `head/workspace-mismatch` for a head that names
+    /// another workspace. Workspace heads are ordinary heads to every other
+    /// verb (the field rides through moves like any unknown field); only GC
+    /// retention reads it.
+    pub fn set_workspace(
+        &self,
+        name: &str,
+        workspace_id: &str,
+    ) -> Result<JsonObject, CheckpointError> {
+        let rel = self.rel_for(name)?;
+        let mut head = self.read_raw(name)?;
+        match head.get("workspace").and_then(JsonValue::as_str) {
+            Some(existing) if existing == workspace_id => return Ok(head),
+            Some(other) => return Err(workspace_mismatch(name, other)),
+            None => {}
+        }
+        head.set("workspace", JsonValue::from(workspace_id));
+        head.set("updated_at", JsonValue::from(self.now_iso().as_str()));
+        self.write_head(&rel, &head)?;
+        Ok(head)
+    }
+
+    /// Turn a workspace's save line into its rescue: `rescue: true`, the
+    /// `workspace` id and `reclaimed_at` (the instant retention starts).
+    /// GC then keeps it for the workspace-rescue age and never counts it
+    /// against the store-wide rescue bound. Idempotent: an already stamped
+    /// head keeps its ORIGINAL `reclaimed_at`, so a resumed reclaim never
+    /// extends retention. Refuses `head/workspace-mismatch` for a head that
+    /// names another workspace.
+    pub fn stamp_workspace_rescue(
+        &self,
+        name: &str,
+        workspace_id: &str,
+    ) -> Result<JsonObject, CheckpointError> {
+        let rel = self.rel_for(name)?;
+        let mut head = self.read_raw(name)?;
+        if let Some(other) = head
+            .get("workspace")
+            .and_then(JsonValue::as_str)
+            .filter(|existing| *existing != workspace_id)
+        {
+            return Err(workspace_mismatch(name, other));
+        }
+        let had_time = head
+            .get("reclaimed_at")
+            .and_then(JsonValue::as_str)
+            .is_some();
+        if head.get("rescue") == Some(&JsonValue::Bool(true))
+            && head.get("workspace").and_then(JsonValue::as_str) == Some(workspace_id)
+            && had_time
+        {
+            return Ok(head);
+        }
+        let at = self.now_iso();
+        head.set("rescue", JsonValue::Bool(true));
+        head.set("workspace", JsonValue::from(workspace_id));
+        if !had_time {
+            head.set("reclaimed_at", JsonValue::from(at.as_str()));
+        }
+        head.set("updated_at", JsonValue::from(at.as_str()));
         self.write_head(&rel, &head)?;
         Ok(head)
     }

@@ -89,6 +89,43 @@ pub const CRASH_POINTS: &[&str] = &[
     "gc:pack-replacements-durable-old-present",
     "gc:pack-old-staged-unfinished",
     "gc:pack-old-removed-rows-unwritten",
+    // Workspaces: `ws save` and the eleven windows of `ws reclaim`. Proven
+    // in checkpoint-cli's `ws_reclaim_crash.rs` (see WS_CRASH_POINTS).
+    "ws-save:saved-head-untagged",
+    "ws-save:tagged-record-unwritten",
+    "ws-reclaim:rescue-saved-unverified",
+    "ws-reclaim:rescue-verified-intent-unwritten",
+    "ws-reclaim:intent-recorded-tree-in-place",
+    "ws-reclaim:renamed-to-trash-unverified",
+    "ws-reclaim:trash-verified-rescue-unstamped",
+    "ws-reclaim:rescue-stamped-deleting-unrecorded",
+    "ws-reclaim:deleting-recorded-nothing-deleted",
+    "ws-reclaim:mid-delete",
+    "ws-reclaim:contents-deleted-root-standing",
+    "ws-reclaim:tree-gone-record-unfinished",
+    "ws-reclaim:vcs-cleaned-record-unfinished",
+];
+
+/// The `ws save` / `ws reclaim` slice of [`CRASH_POINTS`]: proven in exactly
+/// one suite (`crates/checkpoint-cli/tests/ws_reclaim_crash.rs`), through the
+/// compiled binary, under the same partition law as [`RESTORE_CRASH_POINTS`].
+/// Each window has a defined recovery: the tree is in place, or it is in the
+/// trash area with the registry record saying `reclaiming`, and the next
+/// `ws reclaim --yes` finishes or reports.
+pub const WS_CRASH_POINTS: &[&str] = &[
+    "ws-save:saved-head-untagged",
+    "ws-save:tagged-record-unwritten",
+    "ws-reclaim:rescue-saved-unverified",
+    "ws-reclaim:rescue-verified-intent-unwritten",
+    "ws-reclaim:intent-recorded-tree-in-place",
+    "ws-reclaim:renamed-to-trash-unverified",
+    "ws-reclaim:trash-verified-rescue-unstamped",
+    "ws-reclaim:rescue-stamped-deleting-unrecorded",
+    "ws-reclaim:deleting-recorded-nothing-deleted",
+    "ws-reclaim:mid-delete",
+    "ws-reclaim:contents-deleted-root-standing",
+    "ws-reclaim:tree-gone-record-unfinished",
+    "ws-reclaim:vcs-cleaned-record-unfinished",
 ];
 
 /// The batched-durability slice of [`CRASH_POINTS`]: the four group-commit
