@@ -9,7 +9,7 @@ use checkpoint_history::ReachableSet;
 
 use super::plan::{Candidate, CollectionPlan};
 
-const RECEIPT_BUDGET: ByteBudget = ByteBudget::custom("gc-receipt", 64 * 1024 * 1024);
+pub(crate) const RECEIPT_BUDGET: ByteBudget = ByteBudget::custom("gc-receipt", 64 * 1024 * 1024);
 
 pub(crate) struct PendingRun {
     pub run: String,
@@ -31,11 +31,41 @@ fn write_plain(
     Ok(())
 }
 
-fn valid_run(run: &str) -> bool {
+pub(crate) fn valid_run(run: &str) -> bool {
     !run.is_empty()
         && run
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+}
+
+/// Replace `rel` with exactly `rows` (one durable write).
+pub(crate) fn write_rows(
+    authority: &PlatformRootedDir,
+    rel: &str,
+    rows: &[JsonValue],
+) -> Result<(), CheckpointError> {
+    let mut bytes = Vec::new();
+    for row in rows {
+        bytes.extend(line(row.clone())?);
+    }
+    authority.durable_write(rel, &bytes, PublishOptions::DURABLE)?;
+    Ok(())
+}
+
+/// Append one immutable row: read, extend, durably replace — the same
+/// append law `swept.jsonl` has always used (a reader sees the file before
+/// or after the row, never a torn middle).
+pub(crate) fn append_row(
+    authority: &PlatformRootedDir,
+    rel: &str,
+    row: JsonValue,
+) -> Result<(), CheckpointError> {
+    let mut bytes = authority
+        .read_file_bounded(rel, RECEIPT_BUDGET)?
+        .unwrap_or_default();
+    bytes.extend(line(row)?);
+    authority.durable_write(rel, &bytes, PublishOptions::DURABLE)?;
+    Ok(())
 }
 
 pub(crate) fn new_run_id(now: f64) -> Result<String, CheckpointError> {
@@ -507,11 +537,7 @@ pub(crate) fn sweep(
             ("present", JsonValue::Bool(present)),
             ("at", JsonValue::from(iso_ms_utc(now() as i64))),
         ]));
-        let mut bytes = authority
-            .read_file_bounded(&progress_rel, RECEIPT_BUDGET)?
-            .unwrap_or_default();
-        bytes.extend(line(progress)?);
-        authority.durable_write(&progress_rel, &bytes, PublishOptions::DURABLE)?;
+        append_row(authority, &progress_rel, progress)?;
     }
     crate::seam::crash_point("gc:sweep-done-run-unclosed");
     plan.swept = true;

@@ -4,6 +4,8 @@ mod authority;
 mod core;
 #[path = "gc/receipts.rs"]
 mod receipts;
+#[path = "gc/rescue.rs"]
+mod rescue;
 #[path = "gc/safety.rs"]
 mod safety;
 #[path = "gc/support.rs"]

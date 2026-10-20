@@ -1,0 +1,421 @@
+//! Rescue-head retention through the public GC surface: what the dry run
+//! announces, what `--yes` closes, what is never touched, and what the
+//! receipts say.
+
+use checkpoint_format::{parse_json, JsonObject, JsonValue};
+
+use super::support::{
+    add_record, add_rescue_heads, fixture, gc, names, set_retention, write_head, TIP,
+};
+
+const CLOCK: &str = "4102444800000";
+
+fn rows(path: &std::path::Path) -> Vec<JsonObject> {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| parse_json(line).unwrap().into_object().unwrap())
+        .collect()
+}
+
+fn only_run(root: &std::path::Path) -> std::path::PathBuf {
+    let mut runs: Vec<_> = std::fs::read_dir(root.join("gc"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_dir())
+        .collect();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    runs.pop().unwrap()
+}
+
+fn rescue_report(outcome: &checkpoint_store::GcOutcome) -> JsonValue {
+    outcome.payload.get("rescue_heads").unwrap().clone()
+}
+
+#[test]
+fn dry_run_lists_the_heads_that_will_be_closed_and_touches_nothing() {
+    let root = fixture();
+    let heads = add_rescue_heads(&root, 10);
+    // The two oldest are tied on created_at in a second pair: name breaks it.
+    write_head(
+        &root,
+        "pre-main-aa",
+        TIP,
+        "2026-01-01T00:00:00.000Z",
+        true,
+        false,
+    );
+    write_head(
+        &root,
+        "pre-main-ab",
+        TIP,
+        "2026-01-01T00:00:00.000Z",
+        true,
+        false,
+    );
+    let before = std::fs::read_dir(root.join("heads")).unwrap().count();
+    let outcome = gc(&root, false, CLOCK);
+    let report = rescue_report(&outcome);
+    assert_eq!(
+        names(&report, "will_close"),
+        vec![
+            "pre-main-aa",
+            "pre-main-ab",
+            heads[0].as_str(),
+            heads[1].as_str()
+        ],
+        "oldest first by created_at, then name; 12 stamped heads - 8 kept = 4"
+    );
+    let report = report.as_object().unwrap();
+    assert_eq!(report.get("limit"), Some(&JsonValue::Int(8)));
+    assert_eq!(report.get("stamped"), Some(&JsonValue::Int(12)));
+    assert!(names_empty(report, "closed") && names_empty(report, "skipped"));
+    assert!(outcome
+        .lines
+        .iter()
+        .any(|line| line.starts_with("This run would CLOSE 4 rescue head(s)")));
+    assert!(outcome
+        .lines
+        .iter()
+        .any(|line| line.starts_with("  close head pre-main-aa ")));
+    assert_eq!(
+        std::fs::read_dir(root.join("heads")).unwrap().count(),
+        before
+    );
+    assert!(!root.join("gc").exists(), "a dry run writes no receipts");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn names_empty(report: &JsonObject, key: &str) -> bool {
+    report.get(key).unwrap().as_array().unwrap().is_empty()
+}
+
+#[test]
+fn dry_run_preview_counts_what_closing_would_free() {
+    let root = fixture();
+    let only = add_record(&root, 7);
+    write_head(
+        &root,
+        "pre-main-only",
+        &only,
+        "2026-01-01T00:00:00.000Z",
+        true,
+        false,
+    );
+    add_rescue_heads(&root, 8);
+    let outcome = gc(&root, false, CLOCK);
+    let ids: Vec<String> = outcome
+        .payload
+        .get("collectable")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            row.as_object()
+                .unwrap()
+                .get("id")
+                .and_then(JsonValue::as_str)
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(
+        ids,
+        vec![only],
+        "the record only the oldest rescue head held"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn consented_run_closes_oldest_beyond_the_bound_and_frees_their_records_in_the_same_run() {
+    let root = fixture();
+    let only = add_record(&root, 11);
+    // Oldest of all, and the only holder of `only`.
+    write_head(
+        &root,
+        "pre-main-oldest",
+        &only,
+        "2026-01-01T00:00:00.000Z",
+        true,
+        false,
+    );
+    let heads = add_rescue_heads(&root, 8);
+    // Protected and out-of-bound heads, all OLDER than every counted head.
+    write_head(
+        &root,
+        "pre-main-pinned",
+        TIP,
+        "2025-12-01T00:00:00.000Z",
+        true,
+        true,
+    );
+    write_head(
+        &root,
+        "pre-main-legacy",
+        TIP,
+        "2025-12-02T00:00:00.000Z",
+        false,
+        false,
+    );
+    write_head(
+        &root,
+        "plain-user-head",
+        TIP,
+        "2025-12-03T00:00:00.000Z",
+        false,
+        false,
+    );
+    let outcome = gc(&root, true, CLOCK);
+
+    let report = rescue_report(&outcome);
+    assert_eq!(names(&report, "will_close"), vec!["pre-main-oldest"]);
+    assert_eq!(names(&report, "closed"), vec!["pre-main-oldest"]);
+    assert!(names_empty(report.as_object().unwrap(), "skipped"));
+    // Legacy unstamped pre-* heads are REPORTED, never touched; a user head
+    // that merely is not a rescue head is not even reported.
+    assert_eq!(
+        names(&report, "outside_bound"),
+        vec!["pre-main-legacy"],
+        "unstamped pre-* heads are reported outside the bound"
+    );
+    assert!(outcome
+        .lines
+        .iter()
+        .any(|line| line.starts_with("CLOSED 1 rescue head(s)")));
+    assert!(outcome
+        .lines
+        .iter()
+        .any(|line| line.contains("pre-main-legacy (unstamped-legacy)")));
+
+    let heads_dir = root.join("heads");
+    assert!(!heads_dir.join("pre-main-oldest.json").exists());
+    for survivor in heads.iter().map(String::as_str).chain([
+        "main",
+        "pre-main-pinned",
+        "pre-main-legacy",
+        "plain-user-head",
+    ]) {
+        assert!(
+            heads_dir.join(format!("{survivor}.json")).exists(),
+            "{survivor}"
+        );
+    }
+    // Same-run freeing: the head went first, THEN the mark ran.
+    let record = root
+        .join("records")
+        .join(&only[..2])
+        .join(format!("{only}.json"));
+    assert!(
+        !record.exists(),
+        "the closed head's private record is swept in this run"
+    );
+    let sweep = outcome.payload.get("sweep").unwrap().as_object().unwrap();
+    assert_eq!(sweep.get("swept_objects"), Some(&JsonValue::Int(1)));
+
+    // Receipts: decision row BEFORE the progress row, both in the run dir.
+    let run = only_run(&root);
+    let lines = rows(&run.join("heads.jsonl"));
+    assert_eq!(lines.len(), 2);
+    assert_eq!(
+        lines[0].get("record_type"),
+        Some(&JsonValue::from("checkpoint-gc-head-decision"))
+    );
+    assert_eq!(
+        lines[0].get("head"),
+        Some(&JsonValue::from("pre-main-oldest"))
+    );
+    assert_eq!(
+        lines[0].get("checkpoint_id"),
+        Some(&JsonValue::from(only.as_str()))
+    );
+    assert_eq!(lines[0].get("verdict"), Some(&JsonValue::from("close")));
+    assert_eq!(lines[0].get("limit"), Some(&JsonValue::Int(8)));
+    assert_eq!(
+        lines[1].get("record_type"),
+        Some(&JsonValue::from("checkpoint-gc-head-closed"))
+    );
+    assert_eq!(lines[1].get("outcome"), Some(&JsonValue::from("closed")));
+    // The staged (witnessed) removal is kept under the run, emptied.
+    let staged = run.join("head-removals/pre-main-oldest.json");
+    assert_eq!(std::fs::metadata(staged).unwrap().len(), 0);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn nothing_closes_at_or_under_the_bound_and_no_head_receipts_are_written() {
+    let root = fixture();
+    add_rescue_heads(&root, 8);
+    let outcome = gc(&root, true, CLOCK);
+    assert!(names_empty(
+        rescue_report(&outcome).as_object().unwrap(),
+        "closed"
+    ));
+    assert_eq!(std::fs::read_dir(root.join("heads")).unwrap().count(), 9);
+    assert!(!only_run(&root).join("heads.jsonl").exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn current_and_promoted_rescue_heads_are_exempt_and_do_not_count() {
+    let root = fixture();
+    // 9 counted heads + a promoted one + one the current pointer names.
+    add_rescue_heads(&root, 9);
+    write_head(
+        &root,
+        "pre-main-pinned",
+        TIP,
+        "2025-01-01T00:00:00.000Z",
+        true,
+        true,
+    );
+    write_head(
+        &root,
+        "pre-main-here",
+        TIP,
+        "2025-01-02T00:00:00.000Z",
+        true,
+        false,
+    );
+    std::fs::write(
+        root.join("current-head.json"),
+        r#"{"name":"pre-main-here","updated_at":"2026-01-05T00:00:04.000Z"}"#,
+    )
+    .unwrap();
+    let outcome = gc(&root, true, CLOCK);
+    let report = rescue_report(&outcome);
+    assert_eq!(
+        report.as_object().unwrap().get("stamped"),
+        Some(&JsonValue::Int(11))
+    );
+    assert_eq!(
+        report.as_object().unwrap().get("counted"),
+        Some(&JsonValue::Int(9))
+    );
+    assert_eq!(names(&report, "closed"), vec!["pre-main-00"]);
+    assert!(root.join("heads/pre-main-pinned.json").exists());
+    assert!(root.join("heads/pre-main-here.json").exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn store_json_retention_overrides_the_default_and_malformed_retention_refuses_before_any_effect() {
+    let root = fixture();
+    add_rescue_heads(&root, 5);
+    set_retention(
+        &root,
+        Some(JsonValue::Object(JsonObject::from([(
+            "max_rescue_heads",
+            JsonValue::Int(2),
+        )]))),
+    );
+    let dry = rescue_report(&gc(&root, false, CLOCK));
+    assert_eq!(
+        names(&dry, "will_close"),
+        vec!["pre-main-00", "pre-main-01", "pre-main-02"]
+    );
+    assert_eq!(
+        dry.as_object().unwrap().get("limit"),
+        Some(&JsonValue::Int(2))
+    );
+
+    // Malformed: refuse, close nothing, write nothing.
+    set_retention(
+        &root,
+        Some(JsonValue::Object(JsonObject::from([(
+            "max_rescue_heads",
+            JsonValue::from("2"),
+        )]))),
+    );
+    for consented in [false, true] {
+        let err = super::support::with_clock(CLOCK, || {
+            checkpoint_store::garbage_collect(checkpoint_store::GcRequest {
+                root: root.clone(),
+                consented,
+                project_id: None,
+            })
+        })
+        .unwrap_err();
+        assert_eq!(err.code, "store/config-bad-retention");
+    }
+    assert_eq!(std::fs::read_dir(root.join("heads")).unwrap().count(), 6);
+    assert!(!root.join("gc").exists());
+
+    // An old config (no retention block at all) keeps working: default 8.
+    set_retention(&root, None);
+    assert_eq!(
+        rescue_report(&gc(&root, false, CLOCK))
+            .as_object()
+            .unwrap()
+            .get("limit"),
+        Some(&JsonValue::Int(8))
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_foreign_project_assertion_refuses_before_any_head_is_closed() {
+    let root = fixture();
+    add_rescue_heads(&root, 10);
+    let err = super::support::with_clock(CLOCK, || {
+        checkpoint_store::garbage_collect(checkpoint_store::GcRequest {
+            root: root.clone(),
+            consented: true,
+            project_id: Some("someone/else".to_string()),
+        })
+    })
+    .unwrap_err();
+    assert_eq!(err.code, "store/foreign-store");
+    assert_eq!(std::fs::read_dir(root.join("heads")).unwrap().count(), 11);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_head_named_by_an_in_flight_restore_intent_is_never_closed() {
+    let root = fixture();
+    add_rescue_heads(&root, 10);
+    std::fs::create_dir_all(root.join("restore")).unwrap();
+    std::fs::write(
+        root.join("restore/restore-intent.json"),
+        r#"{"rescue_head":"pre-main-00","rescue_ref":"pre-main-00@x"}"#,
+    )
+    .unwrap();
+    let outcome = gc(&root, true, CLOCK);
+    let closed = names(&rescue_report(&outcome), "closed");
+    // 10 stamped, one exempt (the intent's) => 9 counted => exactly one over.
+    assert_eq!(closed, vec!["pre-main-01"]);
+    assert!(root.join("heads/pre-main-00.json").exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn unknown_head_keys_ride_through_readers_and_the_stamp_survives_a_real_checkpoint() {
+    // The stamp must not break any reader that predates it: a head with an
+    // extra key still lists, resolves and roots.
+    let root = fixture();
+    write_head(
+        &root,
+        "pre-main-x",
+        TIP,
+        "2026-02-01T00:00:00.000Z",
+        true,
+        false,
+    );
+    let reader = checkpoint_history::StoreReader::new(&root);
+    let listed = reader.heads.list().unwrap();
+    assert!(listed
+        .iter()
+        .any(|head| { head.as_object().unwrap().get("rescue") == Some(&JsonValue::Bool(true)) }));
+    assert!(reader.resolve(Some("pre-main-x")).is_ok());
+    let outcome = gc(&root, false, CLOCK);
+    assert!(outcome
+        .payload
+        .get("roots")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|root| format!("{root:?}").contains("pre-main-x")));
+    std::fs::remove_dir_all(root).unwrap();
+}

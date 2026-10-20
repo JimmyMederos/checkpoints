@@ -59,6 +59,7 @@ fn report_is_read_only_and_carries_the_complete_plan_shape() {
             "records_walked",
             "grace_ms",
             "journal_horizon",
+            "rescue_heads",
             "sweep",
             "consented",
         ]

@@ -264,10 +264,20 @@ fn add_root(
 /// `read_intent` reads the in-flight restore intent (`None` = no restore
 /// file); `journal_horizon` is the pinned policy predicate (`None` = no
 /// horizon — the JS `null`).
+///
+/// `closing_heads` names heads a retention plan is about to close: they are
+/// SKIPPED as `head` roots (the one place a head is a root purely by being a
+/// file). It exists so a read-only `gc --dry-run` can show what the closing
+/// would free; a real run closes the heads FIRST and then marks with `&[]`,
+/// so reachability is never computed from a hypothetical. Current-head,
+/// promoted-pin and restore-intent roots are never skippable — the plan
+/// never names a head those would protect, and if one did slip through they
+/// would still root it.
 pub fn collect_roots(
     stores: &WalkStores,
     read_intent: Option<&dyn Fn() -> Result<Option<JsonValue>, Error>>,
     journal_horizon: Option<&JournalHorizon>,
+    closing_heads: &[String],
 ) -> Result<WalkOutcome<CollectedRoots>, Error> {
     let mut roots: Vec<Root> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
@@ -284,6 +294,9 @@ pub fn collect_roots(
     for head in &listed {
         let name = js_field(head, "name").cloned().unwrap_or(JsonValue::Null);
         let name_str = js_string(&name);
+        if closing_heads.contains(&name_str) {
+            continue;
+        }
         // A RESCUE HEAD IS A HEAD — roots by being heads, structurally.
         if let Some(outcome) = add_root(
             &mut roots,

@@ -294,6 +294,133 @@ fn recovery_publication_kill_case(scale: usize) {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+const TIP: &str = "98415d06c14e0ee2492f8dfb17c09761fbac2a82542db4609cabba0c30b84d5d";
+
+fn write_rescue_heads(root: &Path, count: usize) {
+    for index in 0..count {
+        let name = format!("pre-main-{index:02}");
+        std::fs::write(
+            root.join(format!("heads/{name}.json")),
+            format!(
+                "{{\"checkpoint_id\":\"{TIP}\",\"created_at\":\"2026-02-01T00:00:{index:02}.000Z\",\"forked_from\":\"main\",\"name\":\"{name}\",\"promoted\":false,\"rescue\":true,\"updated_at\":\"2026-02-01T00:00:{index:02}.000Z\"}}"
+            ),
+        )
+        .unwrap();
+    }
+}
+
+fn rescue_head_files(root: &Path) -> usize {
+    std::fs::read_dir(root.join("heads"))
+        .unwrap()
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("pre-main-")
+        })
+        .count()
+}
+
+fn rows_of(path: &Path) -> Vec<checkpoint_format::JsonObject> {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            checkpoint_format::parse_json(line)
+                .unwrap()
+                .into_object()
+                .unwrap()
+        })
+        .collect()
+}
+
+fn killed_probe(root: &Path, seam: &str) {
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--probe", root.to_str().unwrap()])
+        .env("CHECKPOINT_ALLOW_CRASH_POINTS", "1")
+        .env("CHECKPOINT_CRASH_AT", seam)
+        .env("CHECKPOINT_RS_NOW_MS", CLOCK)
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{seam} must kill the child");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains(&format!("CRASH-POINT {seam}")),
+        "{seam}: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+fn plain_resume(root: &Path) {
+    std::env::remove_var("CHECKPOINT_ALLOW_CRASH_POINTS");
+    std::env::remove_var("CHECKPOINT_CRASH_AT");
+    std::env::set_var("CHECKPOINT_RS_NOW_MS", CLOCK);
+    garbage_collect(GcRequest {
+        root: root.to_path_buf(),
+        consented: true,
+        project_id: None,
+    })
+    .unwrap();
+}
+
+/// Rescue-head closing killed at each of its two windows; a cold rerun
+/// settles the interrupted run's receipts truthfully and finishes the bound.
+fn head_close_case(seam: &str, scale: usize) {
+    let root = fixture(&format!("{}-{scale}", seam.replace(':', "-")));
+    write_rescue_heads(&root, 8 + scale);
+    killed_probe(&root, seam);
+    let runs = run_dirs(&root);
+    assert_eq!(runs.len(), 1, "{seam}");
+    let run = &runs[0];
+    assert!(!run.join("done.json").exists(), "{seam}");
+    let before = rows_of(&run.join("heads.jsonl"));
+    let (decisions, progress): (Vec<_>, Vec<_>) = before.iter().partition(|row| {
+        row.get("record_type")
+            == Some(&checkpoint_format::JsonValue::from(
+                "checkpoint-gc-head-decision",
+            ))
+    });
+    // The decisions are durable BEFORE any head is touched, all of them.
+    assert_eq!(decisions.len(), scale, "{seam}");
+    assert!(progress.is_empty(), "{seam}: no progress row yet");
+    let removed_by_crash = match seam {
+        "gc:head-decisions-written-none-closed" => 0,
+        "gc:head-removed-progress-unwritten" => 1,
+        other => panic!("unreviewed seam {other}"),
+    };
+    assert_eq!(
+        rescue_head_files(&root),
+        8 + scale - removed_by_crash,
+        "{seam}"
+    );
+
+    plain_resume(&root);
+
+    // The interrupted run is closed and every decision of it is settled:
+    // the removed head as closed, the never-reached ones left in place.
+    assert!(run.join("done.json").is_file(), "{seam}");
+    let after = rows_of(&run.join("heads.jsonl"));
+    let settled: Vec<_> = after
+        .iter()
+        .filter(|row| {
+            row.get("record_type")
+                == Some(&checkpoint_format::JsonValue::from(
+                    "checkpoint-gc-head-closed",
+                ))
+        })
+        .collect();
+    assert_eq!(settled.len(), scale, "{seam}");
+    let closed = settled
+        .iter()
+        .filter(|row| row.get("outcome") == Some(&checkpoint_format::JsonValue::from("closed")))
+        .count();
+    assert_eq!(closed, removed_by_crash, "{seam}");
+    // And the bound holds after the resume: exactly 8 rescue heads remain.
+    assert_eq!(rescue_head_files(&root), 8, "{seam}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--probe") {
@@ -302,7 +429,12 @@ fn main() {
     }
     for seam in GC_CRASH_POINTS {
         for scale in [1, 3] {
-            one_case(seam, scale);
+            match *seam {
+                "gc:head-decisions-written-none-closed" | "gc:head-removed-progress-unwritten" => {
+                    head_close_case(seam, scale)
+                }
+                _ => one_case(seam, scale),
+            }
         }
     }
     for scale in [1, 3] {

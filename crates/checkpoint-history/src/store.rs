@@ -241,6 +241,16 @@ impl StoreReader {
     /// RULED horizon wired in (the only place it is), and the applied
     /// horizon carried beside the count (`horizon_ms`).
     pub fn roots(&self, now: f64) -> Result<WalkOutcome<CollectedRoots>, Error> {
+        self.roots_closing(now, &[])
+    }
+
+    /// [`Self::roots`] as if the named heads were already closed — the
+    /// read-only preview a retention-aware `gc --dry-run` needs.
+    pub fn roots_closing(
+        &self,
+        now: f64,
+        closing_heads: &[String],
+    ) -> Result<WalkOutcome<CollectedRoots>, Error> {
         let horizon = JournalHorizon::for_journal(&self.journal, now, None)?; // MUTANT:roots-product-wires-a-horizon
         let read_intent = || -> Result<Option<JsonValue>, Error> {
             // store.mjs: <root>/restore/restore-intent.json — ENOENT is a
@@ -265,7 +275,12 @@ impl StoreReader {
                 None => Ok(None),
             }
         };
-        let found = collect_roots(&self.walk_stores(), Some(&read_intent), Some(&horizon))?;
+        let found = collect_roots(
+            &self.walk_stores(),
+            Some(&read_intent),
+            Some(&horizon),
+            closing_heads,
+        )?;
         // The number that was applied, carried beside the count.
         Ok(match found {
             WalkOutcome::Complete(mut collected) => {

@@ -800,7 +800,7 @@ fn horizon_floor_keeps_offered_entries_at_any_age() {
         registry: &registry,
         records_dir: paths.records_dir.clone(),
     };
-    let outcome = collect_roots(&stores, None, None).unwrap();
+    let outcome = collect_roots(&stores, None, None, &[]).unwrap();
     let WalkOutcome::Complete(collected) = &outcome else {
         panic!("complete expected");
     };

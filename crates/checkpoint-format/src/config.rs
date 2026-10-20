@@ -18,6 +18,15 @@ use crate::value::{JsonObject, JsonValue};
 pub const STORE_FILE: &str = "store.json";
 pub const STORE_SCHEMA_VERSION: &str = "1.0";
 
+/// How many rescue heads (`rescue: true`, unpromoted, not current) GC keeps
+/// before it closes the oldest. Overridable by `store.json`
+/// `retention.max_rescue_heads`.
+pub const DEFAULT_MAX_RESCUE_HEADS: u64 = 8;
+
+/// Upper sanity bound for `retention.max_rescue_heads` (a typo guard, not a
+/// policy: anything this large is "unbounded" in practice).
+pub const MAX_RESCUE_HEADS_CEILING: u64 = 1_000_000;
+
 /// The writeConfig stamp: `integrity = hashCanonical(config − ["integrity"])`.
 /// Pure — no I/O. The returned object carries `integrity` last, matching
 /// the JS spread (canonicalization sorts keys, so this is observable only
@@ -71,6 +80,46 @@ impl StoreConfig {
     /// `chunking` block, which NOTHING in this engine consults.
     pub fn settings(&self) -> Option<&JsonObject> {
         self.value.get("settings").and_then(JsonValue::as_object)
+    }
+
+    /// The rescue-head bound GC applies: `retention.max_rescue_heads` when
+    /// the config carries it, else [`DEFAULT_MAX_RESCUE_HEADS`]. The whole
+    /// `retention` block is optional, so every config minted before it
+    /// existed stays valid (and its integrity hash untouched). A block that
+    /// IS present but malformed refuses `store/config-bad-retention`: GC
+    /// deletes names, and a guessed bound (a string read as 0) is exactly
+    /// how a destructive pass closes the wrong heads.
+    pub fn max_rescue_heads(&self, root: &str) -> Result<u64, CheckpointError> {
+        let bad = |why: &str, found: &JsonValue| {
+            refusal(
+                "store/config-bad-retention",
+                format!(
+                    "store config at {} has an invalid retention.max_rescue_heads: {why}",
+                    Path::new(root).join(STORE_FILE).to_string_lossy()
+                ),
+                JsonObject::from([
+                    ("root", JsonValue::from(root)),
+                    ("found", found.clone()),
+                    (
+                        "expected",
+                        JsonValue::from(format!("an integer from 1 to {MAX_RESCUE_HEADS_CEILING}")),
+                    ),
+                ]),
+            )
+        };
+        let Some(retention) = self.value.get("retention") else {
+            return Ok(DEFAULT_MAX_RESCUE_HEADS);
+        };
+        let Some(retention) = retention.as_object() else {
+            return Err(bad("retention must be an object", retention));
+        };
+        let Some(limit) = retention.get("max_rescue_heads") else {
+            return Ok(DEFAULT_MAX_RESCUE_HEADS);
+        };
+        match limit {
+            JsonValue::Int(n) if (1..=MAX_RESCUE_HEADS_CEILING as i64).contains(n) => Ok(*n as u64),
+            other => Err(bad("not an integer in range", other)),
+        }
     }
 }
 
@@ -288,6 +337,49 @@ mod tests {
         );
         let config = decode_config(&stamped_text(&config), "/store").unwrap();
         assert!(config.settings().unwrap().contains_key("chunking"));
+    }
+
+    #[test]
+    fn retention_is_optional_defaulted_and_validated() {
+        let plain = decode_config(&stamped_text(&config_object()), "/store").unwrap();
+        assert_eq!(plain.max_rescue_heads("/store").unwrap(), 8);
+
+        let with = |retention: JsonValue| {
+            let mut config = config_object();
+            config.set("retention", retention);
+            decode_config(&stamped_text(&config), "/store").unwrap()
+        };
+        let limit = |n: JsonValue| {
+            with(JsonValue::Object(JsonObject::from([(
+                "max_rescue_heads",
+                n,
+            )])))
+        };
+        assert_eq!(
+            limit(JsonValue::Int(3)).max_rescue_heads("/store").unwrap(),
+            3
+        );
+        // An empty block is the default, not an error.
+        assert_eq!(
+            with(JsonValue::Object(JsonObject::new()))
+                .max_rescue_heads("/store")
+                .unwrap(),
+            8
+        );
+        for bad in [
+            JsonValue::Int(0),
+            JsonValue::Int(-1),
+            JsonValue::from("8"),
+            JsonValue::Null,
+            JsonValue::Bool(true),
+        ] {
+            let err = limit(bad).max_rescue_heads("/store").unwrap_err();
+            assert_eq!(err.code, "store/config-bad-retention");
+        }
+        let err = with(JsonValue::from("x"))
+            .max_rescue_heads("/store")
+            .unwrap_err();
+        assert_eq!(err.code, "store/config-bad-retention");
     }
 
     #[test]

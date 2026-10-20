@@ -65,6 +65,9 @@ pub const CRASH_POINTS: &[&str] = &[
     "gc:records-deleted-blobs-pending",
     "gc:blob-deleted-index-unwritten",
     "gc:sweep-done-run-unclosed",
+    // Retention: rescue-head closing windows.
+    "gc:head-decisions-written-none-closed",
+    "gc:head-removed-progress-unwritten",
 ];
 
 /// The composition order-law slice of [`CRASH_POINTS`], proven in exactly

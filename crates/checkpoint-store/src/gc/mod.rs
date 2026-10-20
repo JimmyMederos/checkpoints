@@ -3,6 +3,7 @@
 mod plan;
 mod receipts;
 mod render;
+mod rescue;
 
 use std::path::PathBuf;
 
@@ -15,12 +16,16 @@ use crate::lock::with_lock_on_authority;
 
 pub(crate) const DEFAULT_GRACE_MS: f64 = 3_600_000.0;
 
-/// The exact four irreversible collection crash boundaries.
+/// The irreversible collection crash boundaries: the four sweep windows,
+/// the two rescue-head closing windows (decisions durable but nothing
+/// closed; a head removed but its progress row unwritten).
 pub const GC_CRASH_POINTS: &[&str] = &[
     "gc:receipts-written-nothing-swept",
     "gc:records-deleted-blobs-pending",
     "gc:blob-deleted-index-unwritten",
     "gc:sweep-done-run-unclosed",
+    "gc:head-decisions-written-none-closed",
+    "gc:head-removed-progress-unwritten",
 ];
 
 /// One GC invocation. A non-consented request is an unlocked read-only report;
@@ -81,7 +86,7 @@ fn validate_store_config(
     root: &std::path::Path,
     authority: &PlatformRootedDir,
     project_id: Option<&str>,
-) -> Result<(), CheckpointError> {
+) -> Result<checkpoint_format::StoreConfig, CheckpointError> {
     let Some(bytes) = authority.read_file_bounded(
         checkpoint_format::config::STORE_FILE,
         ByteBudget::STORE_CONFIG,
@@ -109,20 +114,21 @@ fn validate_store_config(
             &root.display().to_string(),
         )?;
     }
-    Ok(())
+    Ok(config)
 }
 
 fn mark_and_plan(
     root: &std::path::Path,
     authority: PlatformRootedDir,
     project_id: Option<&str>,
+    closing_heads: &[String],
 ) -> Result<MarkPlan, CheckpointError> {
     authority.revalidate_binding()?;
     crate::seam::pause_point("gc:authority-opened-before-mark");
     validate_store_config(root, &authority, project_id)?;
     let store = StoreReader::from_authority(root, &authority)?;
     let found = store
-        .roots(now_ms())
+        .roots_closing(now_ms(), closing_heads)
         .map_err(|error| error.into_checkpoint("enumerate collection roots"))?;
     let collected = match found {
         WalkOutcome::Complete(found) => found,
@@ -170,13 +176,42 @@ fn mark_and_plan(
 pub fn garbage_collect(request: GcRequest) -> Result<GcOutcome, CheckpointError> {
     if !request.consented {
         let authority = PlatformRootedDir::open(&request.root)?;
-        let plan = mark_and_plan(&request.root, authority, request.project_id.as_deref())?.plan;
+        let rescue_plan = {
+            let config =
+                validate_store_config(&request.root, &authority, request.project_id.as_deref())?;
+            let limit = config.max_rescue_heads(&request.root.display().to_string())?;
+            let store = StoreReader::from_authority(&request.root, &authority)?;
+            rescue::plan(&authority, &store, limit)?
+        };
+        // The preview marks AS IF the planned heads were closed, so what it
+        // reports freeable is what `--yes` (which closes first) will find.
+        let closing: Vec<String> = rescue_plan
+            .close
+            .iter()
+            .map(|row| row.name.clone())
+            .collect();
+        let plan = mark_and_plan(
+            &request.root,
+            authority,
+            request.project_id.as_deref(),
+            &closing,
+        )?
+        .plan;
         let mut payload = plan.payload();
+        payload.set("rescue_heads", rescue::payload(&rescue_plan, None));
         payload.set("sweep", JsonValue::Null);
         payload.set("consented", JsonValue::Bool(false));
         let mut lines = render::collection(&plan);
-        lines.push(if plan.collectable.is_empty() {
+        let status = lines.pop();
+        lines.extend(rescue::lines(&rescue_plan, None));
+        lines.extend(status);
+        lines.push(if plan.collectable.is_empty() && rescue_plan.close.is_empty() {
             "Nothing is collectable, so --yes would free nothing.".to_string()
+        } else if plan.collectable.is_empty() {
+            format!(
+                "--yes would close {} rescue head(s) but free no bytes yet.   (this run deleted nothing)",
+                rescue_plan.close.len()
+            )
         } else {
             format!(
                 "To FREE those {} object(s), {} bytes, re-run: checkpoint gc --yes   (this run deleted nothing)",
@@ -195,6 +230,21 @@ pub fn garbage_collect(request: GcRequest) -> Result<GcOutcome, CheckpointError>
         crate::seam::pause_point("gc:lock-bound-before-mark");
         let pending = receipts::pending_runs(&authority)?;
         receipts::recover_pending_transitions(&authority, &pending)?;
+        let run = receipts::new_run_id(now_ms())?;
+        // OWNERSHIP FIRST: nothing below may close a head of a store the
+        // caller did not assert (the mark re-validates; this must precede it).
+        let config =
+            validate_store_config(&request.root, &authority, request.project_id.as_deref())?;
+        let limit = config.max_rescue_heads(&request.root.display().to_string())?;
+        // RESCUE HEADS ARE CLOSED BEFORE THE MARK so the mark sees the heads
+        // that actually exist (see the `rescue` module doc for why).
+        let (rescue_plan, rescue_outcome) = {
+            let store = StoreReader::from_authority(&request.root, &authority)?;
+            rescue::reconcile_pending(&authority, &pending, now_ms())?;
+            let rescue_plan = rescue::plan(&authority, &store, limit)?;
+            let closed = rescue::close(&authority, &store, &run, &rescue_plan, now_ms)?;
+            (rescue_plan, closed)
+        };
         let MarkPlan {
             marked,
             mut plan,
@@ -203,10 +253,10 @@ pub fn garbage_collect(request: GcRequest) -> Result<GcOutcome, CheckpointError>
             &request.root,
             transaction_authority,
             request.project_id.as_deref(),
+            &[],
         )?;
         crate::seam::pause_point("gc:planned-before-receipts");
         let resurrected = receipts::resurrected(&pending, &marked);
-        let run = receipts::new_run_id(now_ms())?;
         let sweep = receipts::sweep(
             &authority,
             &request.root,
@@ -219,9 +269,14 @@ pub fn garbage_collect(request: GcRequest) -> Result<GcOutcome, CheckpointError>
             receipts::close_pending(&authority, old, &run, now_ms())?;
         }
         let mut payload = plan.payload();
+        payload.set(
+            "rescue_heads",
+            rescue::payload(&rescue_plan, Some(&rescue_outcome)),
+        );
         payload.set("sweep", JsonValue::Object(sweep.clone()));
         payload.set("consented", JsonValue::Bool(true));
         let mut lines = render::collection(&plan);
+        lines.extend(rescue::lines(&rescue_plan, Some(&rescue_outcome)));
         lines.extend(render::sweep(&sweep));
         Ok(GcOutcome { payload, lines })
     })

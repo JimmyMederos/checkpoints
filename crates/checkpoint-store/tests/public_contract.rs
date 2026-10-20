@@ -272,6 +272,8 @@ fn gc_surface_and_crash_vocabulary_are_exact() {
             "gc:records-deleted-blobs-pending",
             "gc:blob-deleted-index-unwritten",
             "gc:sweep-done-run-unclosed",
+            "gc:head-decisions-written-none-closed",
+            "gc:head-removed-progress-unwritten",
         ]
     );
     for seam in checkpoint_store::GC_CRASH_POINTS {
