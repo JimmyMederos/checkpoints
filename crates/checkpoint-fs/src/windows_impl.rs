@@ -99,7 +99,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
     FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING,
-    SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, SYNCHRONIZE, WIN32_FIND_DATAW,
+    SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, SYMBOLIC_LINK_FLAG_DIRECTORY, SYNCHRONIZE,
+    WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::Kernel::{OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -377,6 +378,35 @@ fn child_path(dir: &WinDir, name: &OsStr) -> io::Result<OsString> {
     p.push("\\");
     p.push(name);
     Ok(p)
+}
+
+/// Is `target` (as a symlink in `dir` would resolve it) an existing
+/// directory? READ-ONLY: this only picks a creation flag, it never creates,
+/// opens for write, or reports where a path leads.
+///
+/// A bare one-component target is asked of the pinned handle itself with
+/// the no-follow lstat — nothing outside the root can be entered, and a
+/// target that is itself a link stays "unknown" (file default). Any other
+/// shape (`..` hops, nested or absolute targets) cannot be walked from a
+/// single directory handle; those fall back to a metadata read of the
+/// parent-relative path, whose only output is one is-directory bit.
+fn target_is_directory(dir: &WinDir, target: &OsStr) -> bool {
+    let path = Path::new(target);
+    let mut components = path.components();
+    if let (Some(std::path::Component::Normal(only)), None) = (components.next(), components.next())
+    {
+        return matches!(
+            dir.symlink_metadata(only),
+            Ok(EntryMeta {
+                kind: EntryKind::Dir,
+                ..
+            })
+        );
+    }
+    match handle_path(&dir.file) {
+        Ok(parent) => std::fs::metadata(parent.join(path)).is_ok_and(|m| m.is_dir()),
+        Err(_) => false,
+    }
 }
 
 /// FILETIME (two u32 halves) → the i64 LARGE_INTEGER shape FILE_BASIC_INFO
@@ -681,17 +711,22 @@ impl DirHandle for WinDir {
         // asks for developer-mode links; without privilege or dev mode the
         // call fails ERROR_PRIVILEGE_NOT_HELD, the documented win32 limit
         // the JS engine shares (files-restore.mjs:1106-1107).
+        //
+        // FILE vs DIRECTORY link: win32 bakes the kind into the reparse
+        // point at creation, and a file-kind link whose target is a
+        // directory does not traverse. So the flag follows the target's
+        // kind when the target ALREADY EXISTS (callers that create links
+        // after the entries they name get this right); a missing target
+        // keeps the file-kind default — nothing is guessed.
+        let mut flags = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
+        if target_is_directory(self, target) {
+            flags |= SYMBOLIC_LINK_FLAG_DIRECTORY;
+        }
         let link = child_path(self, name)?;
         let link_wide = wide(&link);
         let target_wide = wide(target);
         // Safety: both buffers are live and NUL-terminated for the call.
-        let ok = unsafe {
-            CreateSymbolicLinkW(
-                link_wide.as_ptr(),
-                target_wide.as_ptr(),
-                SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
-            )
-        };
+        let ok = unsafe { CreateSymbolicLinkW(link_wide.as_ptr(), target_wide.as_ptr(), flags) };
         if ok == 0 {
             return Err(io::Error::last_os_error());
         }

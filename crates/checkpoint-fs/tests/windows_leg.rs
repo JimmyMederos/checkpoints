@@ -253,3 +253,44 @@ fn windows_backend_replacement_race_never_follows() {
         "chmod escaped through a planted link"
     );
 }
+
+/// A link whose target is an existing DIRECTORY must be created with the
+/// directory flag, or win32 makes a file-kind link that does not traverse.
+#[test]
+fn symlink_to_an_existing_directory_is_a_directory_link() {
+    let tmp = TempDir::new("win-dirlink");
+    let root_path = tmp.path().join("root");
+    std::fs::create_dir_all(root_path.join("real-dir")).unwrap();
+    std::fs::write(root_path.join("real-dir").join("inner.txt"), b"inner").unwrap();
+    std::fs::create_dir_all(root_path.join("nested")).unwrap();
+    let rooted = WinRootedDir::open(&root_path).unwrap();
+
+    // Probe privilege with a throwaway file link; skip LOUDLY like the rest.
+    if !plant_link(
+        std::path::Path::new("probe-target"),
+        &root_path.join("probe"),
+    ) {
+        return;
+    }
+
+    // Bare one-component target (resolved through the handle).
+    rooted.create_symlink("dir-link", "real-dir").unwrap();
+    assert!(
+        std::fs::metadata(root_path.join("dir-link"))
+            .unwrap()
+            .is_dir(),
+        "a link to a directory must traverse as a directory"
+    );
+    assert_eq!(
+        std::fs::read(root_path.join("dir-link").join("inner.txt")).unwrap(),
+        b"inner"
+    );
+
+    // `..`-relative target (resolved against the link's parent directory).
+    rooted
+        .create_symlink("nested/up-link", "..\real-dir")
+        .unwrap();
+    assert!(std::fs::metadata(root_path.join("nested").join("up-link"))
+        .unwrap()
+        .is_dir());
+}
