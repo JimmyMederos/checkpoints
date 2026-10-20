@@ -520,7 +520,11 @@ pub fn reachable_objects(
     roots: &[Root],
 ) -> Result<WalkOutcome<ReachableSet>, Error> {
     let mut objects: Vec<ReachableObject> = Vec::new();
-    let mut object_index: Vec<String> = Vec::new(); // `${kind}:${id}` in insertion order
+    // `${kind}:${id}` -> position in `objects` (insertion order lives in
+    // `objects`; the map makes each note O(1), not a scan of everything
+    // marked so far).
+    let mut object_index: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
     let mut seen_records: Vec<String> = Vec::new(); // `${id} ${label}`
     let mut counted_records: Vec<String> = Vec::new();
     let mut record_count: i64 = 0;
@@ -549,7 +553,7 @@ pub fn reachable_objects(
             let kind: ObjectKind = $kind;
             let id: &str = $id;
             let key = format!("{}:{id}", kind.as_str());
-            if let Some(at) = object_index.iter().position(|k| *k == key) {
+            if let Some(&at) = object_index.get(&key) {
                 let object = &mut objects[at];
                 if !object.roots.contains(&$label.to_string()) {
                     object.roots.push($label.to_string());
@@ -558,7 +562,7 @@ pub fn reachable_objects(
             } else {
                 match $size {
                     Ok(bytes) => {
-                        object_index.push(key);
+                        object_index.insert(key, objects.len());
                         objects.push(ReachableObject {
                             kind,
                             id: id.to_string(),
