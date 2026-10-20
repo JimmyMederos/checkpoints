@@ -37,7 +37,16 @@ fn an_unchanged_save_writes_nothing_until_the_tree_changes() {
     std::fs::write(root.join("a.txt"), "one\n").unwrap();
     let store = work.join("store");
     let store_arg = store.display().to_string();
-    let init = run_cli(&["init", "--store", &store_arg, "--project", "p"]);
+    let root_arg = root.display().to_string();
+    let init = run_cli(&[
+        "init",
+        "--store",
+        &store_arg,
+        "--root",
+        &root_arg,
+        "--project",
+        "p",
+    ]);
     assert_eq!(init.code, 0, "init: {}", init.stderr);
 
     let first = save(&store_arg, &root, &[]);
