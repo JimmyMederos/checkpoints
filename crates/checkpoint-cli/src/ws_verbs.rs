@@ -1,6 +1,6 @@
-//! The `ws` verb namespace (Workspaces v1). Today it carries one verb,
-//! the read-only `ws status`; the registry, `adopt`, `save` and `reclaim`
-//! arrive behind it.
+//! The `ws` verb namespace (Workspaces v1). `status` is read-only; `adopt`
+//! and `list` (in `ws_registry_verbs`) are the registry; `save` and
+//! `reclaim` arrive behind them.
 //!
 //! ```text
 //! ckpt ws status [<path>] [--store <dir>] [--json]
@@ -32,9 +32,11 @@ const TEXT_PATHS: usize = 3;
 pub(crate) fn cmd_ws(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
     match parsed.positional.first().map(String::as_str) {
         Some("status") => cmd_ws_status(parsed, stdout),
+        Some("adopt") => crate::ws_registry_verbs::cmd_ws_adopt(parsed, stdout),
+        Some("list") => crate::ws_registry_verbs::cmd_ws_list(parsed, stdout),
         other => Err(refusal(
             "cli/usage",
-            "ws takes a subcommand: `ckpt ws status [<path>] [--store <dir>] [--json]`",
+            "ws takes a subcommand: `ckpt ws status`, `ckpt ws adopt` or `ckpt ws list` (see `ckpt help`)",
             JsonObject::from([("subcommand", other.map_or(JsonValue::Null, JsonValue::from))]),
         )
         .into()),
@@ -65,7 +67,7 @@ fn cmd_ws_status(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cl
     Ok(if status.is_cannot_tell() { 3 } else { 0 })
 }
 
-fn short(id: &str) -> &str {
+pub(crate) fn short(id: &str) -> &str {
     id.get(..8).unwrap_or(id)
 }
 
@@ -148,7 +150,7 @@ fn names(paths: &[String]) -> String {
     shown.join(", ")
 }
 
-fn vcs_text(vcs: &Vcs) -> String {
+pub(crate) fn vcs_text(vcs: &Vcs) -> String {
     match vcs {
         Vcs::None => "no git repository here".to_string(),
         Vcs::Unknown { reason } => format!("unknown ({reason})"),
@@ -176,7 +178,7 @@ fn vcs_text(vcs: &Vcs) -> String {
     }
 }
 
-fn saved_text(saved: &Saved) -> String {
+pub(crate) fn saved_text(saved: &Saved) -> String {
     let head = |name: &Option<String>, checkpoint: &str| match name {
         Some(name) => format!("head {name}"),
         None => format!("checkpoint {}", short(checkpoint)),

@@ -24,5 +24,7 @@ mod size_report;
 mod support;
 #[path = "cli/travel_verbs.rs"]
 mod travel_verbs;
+#[path = "cli/ws_registry.rs"]
+mod ws_registry;
 #[path = "cli/ws_status.rs"]
 mod ws_status;

@@ -1,0 +1,335 @@
+//! `ckpt ws adopt` and `ckpt ws list` end to end through the compiled
+//! binary: registration, the marker, idempotence, moved and missing trees,
+//! the stable `--json` documents, and the promise that nothing else in a
+//! tree is touched.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use checkpoint_format::JsonValue;
+
+use super::support::BIN;
+
+/// A scratch directory holding a project (with an initialised store) and
+/// any number of trees beside it.
+struct Sandbox(PathBuf);
+
+impl Sandbox {
+    fn new(tag: &str) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ckpt-ws-registry-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("project")).unwrap();
+        let sb = Sandbox(dir);
+        assert_eq!(sb.ckpt(&["init", "--project", "demo"]).code, 0);
+        sb
+    }
+
+    fn project(&self) -> PathBuf {
+        self.0.join("project")
+    }
+
+    fn tree(&self, name: &str) -> PathBuf {
+        let dir = self.0.join(name);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/lib.rs"), "fn main() {}").unwrap();
+        dir
+    }
+
+    fn ckpt(&self, args: &[&str]) -> Out {
+        let output = Command::new(BIN)
+            .current_dir(self.project())
+            .args(args)
+            .env_remove("CHECKPOINT_ENV_KEY")
+            .env_remove("CHECKPOINT_RS_NOW_MS")
+            .output()
+            .expect("spawn ckpt");
+        Out {
+            code: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }
+    }
+
+    fn adopt(&self, tree: &Path) -> JsonValue {
+        let out = self.ckpt(&["ws", "adopt", tree.to_str().unwrap(), "--json"]);
+        assert_eq!(out.code, 0, "{}", out.stderr);
+        json(&out)
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Out {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+fn json(out: &Out) -> JsonValue {
+    checkpoint_format::parse_json(&out.stdout)
+        .unwrap_or_else(|err| panic!("not json ({err:?}): {}", out.stdout))
+}
+
+fn get<'a>(value: &'a JsonValue, path: &[&str]) -> &'a JsonValue {
+    let mut here = value;
+    for key in path {
+        here = here
+            .as_object()
+            .and_then(|object| object.get(key))
+            .unwrap_or_else(|| panic!("missing {key} in {path:?}"));
+    }
+    here
+}
+
+fn text<'a>(value: &'a JsonValue, path: &[&str]) -> &'a str {
+    get(value, path)
+        .as_str()
+        .unwrap_or_else(|| panic!("{path:?} is not a string"))
+}
+
+fn workspaces(doc: &JsonValue) -> &[JsonValue] {
+    get(doc, &["workspaces"]).as_array().unwrap()
+}
+
+#[test]
+fn adopt_and_list_need_a_store_and_sane_arguments() {
+    let dir = std::env::temp_dir().join(format!("ckpt-ws-registry-nostore-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    for args in [&["ws", "list"][..], &["ws", "adopt", "."][..]] {
+        let out = Command::new(BIN)
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("cli/no-project"), "{stderr}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+
+    let sb = Sandbox::new("usage");
+    let out = sb.ckpt(&["ws", "adopt", "a", "b"]);
+    assert_eq!(out.code, 1);
+    assert!(out.stderr.contains("REFUSED [cli/usage]"), "{}", out.stderr);
+    let out = sb.ckpt(&["ws", "list", "extra"]);
+    assert_eq!(out.code, 1);
+    let out = sb.ckpt(&["ws", "list", "--stale"]);
+    assert_eq!(out.code, 1);
+    assert!(out.stderr.contains("cli/usage"), "{}", out.stderr);
+    let out = sb.ckpt(&["ws", "adopt", "/definitely/not/here"]);
+    assert_eq!(out.code, 1);
+    assert!(out.stderr.contains("ws/no-such-path"), "{}", out.stderr);
+}
+
+#[test]
+fn an_empty_registry_lists_nothing() {
+    let sb = Sandbox::new("empty");
+    let out = sb.ckpt(&["ws", "list", "--json"]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let doc = json(&out);
+    assert_eq!(get(&doc, &["count"]).as_int(), Some(0));
+    assert!(workspaces(&doc).is_empty());
+    let human = sb.ckpt(&["ws", "list"]);
+    assert!(human.stdout.contains("0 workspace(s)"), "{}", human.stdout);
+}
+
+#[test]
+fn adopt_registers_a_tree_and_list_shows_it() {
+    let sb = Sandbox::new("basic");
+    let tree = sb.tree("agent-1");
+    let adopted = sb.adopt(&tree);
+    assert_eq!(text(&adopted, &["action"]), "registered");
+    assert_eq!(text(&adopted, &["workspace", "name"]), "agent-1");
+    assert_eq!(text(&adopted, &["workspace", "project_id"]), "demo");
+    assert_eq!(text(&adopted, &["workspace", "backend"]), "adopted");
+    assert!(
+        get(&adopted, &["workspace"])
+            .as_object()
+            .unwrap()
+            .get("marker_nonce")
+            .is_none(),
+        "the nonce is not printed"
+    );
+    // The tree gained the marker and nothing else.
+    let mut names: Vec<_> = fs::read_dir(&tree)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, [".checkpoint-workspace", "src"]);
+    assert_eq!(
+        fs::read_to_string(tree.join("src/lib.rs")).unwrap(),
+        "fn main() {}"
+    );
+
+    let out = sb.ckpt(&["ws", "list", "--json"]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let doc = json(&out);
+    assert_eq!(get(&doc, &["schema"]).as_int(), Some(1));
+    assert_eq!(get(&doc, &["count"]).as_int(), Some(1));
+    let row = &workspaces(&doc)[0];
+    assert_eq!(
+        text(row, &["workspace_id"]),
+        text(&adopted, &["workspace", "workspace_id"])
+    );
+    assert_eq!(text(row, &["health"]), "ok");
+    assert_eq!(text(row, &["live", "path"]), "ok");
+    assert_eq!(text(row, &["live", "marker"]), "ok");
+    assert!(row.as_object().unwrap().get("status").is_none());
+    assert!(get(&doc, &["damaged"]).as_array().unwrap().is_empty());
+
+    let human = sb.ckpt(&["ws", "list"]);
+    assert_eq!(human.code, 0);
+    assert!(human.stdout.contains("agent-1"), "{}", human.stdout);
+    assert!(human.stdout.contains("ok"), "{}", human.stdout);
+}
+
+#[test]
+fn adopting_again_changes_nothing_and_an_explicit_name_is_kept() {
+    let sb = Sandbox::new("again");
+    let tree = sb.tree("t");
+    let out = sb.ckpt(&[
+        "ws",
+        "adopt",
+        tree.to_str().unwrap(),
+        "--name",
+        "mine",
+        "--json",
+    ]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let first = json(&out);
+    assert_eq!(text(&first, &["workspace", "name"]), "mine");
+    let again = sb.adopt(&tree);
+    assert_eq!(text(&again, &["action"]), "already_registered");
+    assert_eq!(
+        text(&again, &["workspace", "workspace_id"]),
+        text(&first, &["workspace", "workspace_id"])
+    );
+    let other = sb.tree("u");
+    let out = sb.ckpt(&["ws", "adopt", other.to_str().unwrap(), "--name", "mine"]);
+    assert_eq!(out.code, 1);
+    assert!(out.stderr.contains("ws/name-taken"), "{}", out.stderr);
+    assert!(!other.join(".checkpoint-workspace").exists());
+    assert_eq!(
+        workspaces(&json(&sb.ckpt(&["ws", "list", "--json"]))).len(),
+        1
+    );
+}
+
+#[test]
+fn a_vanished_tree_stays_listed_and_a_moved_one_is_followed() {
+    let sb = Sandbox::new("moved");
+    let tree = sb.tree("old");
+    let first = sb.adopt(&tree);
+    let id = text(&first, &["workspace", "workspace_id"]).to_string();
+    let new_home = sb.0.join("new");
+    fs::rename(&tree, &new_home).unwrap();
+
+    let out = sb.ckpt(&["ws", "list", "--json"]);
+    assert_eq!(out.code, 0, "a missing tree is a fact, not a failure");
+    let doc = json(&out);
+    assert_eq!(workspaces(&doc).len(), 1);
+    assert_eq!(text(&workspaces(&doc)[0], &["health"]), "missing");
+    let human = sb.ckpt(&["ws", "list"]);
+    assert!(human.stdout.contains("MISSING"), "{}", human.stdout);
+
+    let again = sb.adopt(&new_home);
+    assert_eq!(text(&again, &["action"]), "moved");
+    assert_eq!(text(&again, &["workspace", "workspace_id"]), id);
+    let doc = json(&sb.ckpt(&["ws", "list", "--json"]));
+    assert_eq!(workspaces(&doc).len(), 1);
+    assert_eq!(text(&workspaces(&doc)[0], &["health"]), "ok");
+}
+
+#[test]
+fn a_lost_marker_is_reported_and_repaired_by_adopting_again() {
+    let sb = Sandbox::new("marker");
+    let tree = sb.tree("t");
+    sb.adopt(&tree);
+    fs::remove_file(tree.join(".checkpoint-workspace")).unwrap();
+    let doc = json(&sb.ckpt(&["ws", "list", "--json"]));
+    assert_eq!(text(&workspaces(&doc)[0], &["health"]), "marker_missing");
+    assert_eq!(text(&sb.adopt(&tree), &["action"]), "marker_repaired");
+    let doc = json(&sb.ckpt(&["ws", "list", "--json"]));
+    assert_eq!(text(&workspaces(&doc)[0], &["health"]), "ok");
+}
+
+#[test]
+fn a_damaged_registry_file_is_named_and_exits_cannot_tell() {
+    let sb = Sandbox::new("damaged");
+    sb.adopt(&sb.tree("t"));
+    fs::write(
+        sb.project()
+            .join(".checkpoints/workspaces/ws-0badc0de.json"),
+        "{ torn",
+    )
+    .unwrap();
+    let out = sb.ckpt(&["ws", "list", "--json"]);
+    assert_eq!(out.code, 3, "{}", out.stderr);
+    let doc = json(&out);
+    assert_eq!(workspaces(&doc).len(), 1);
+    let damaged = get(&doc, &["damaged"]).as_array().unwrap();
+    assert_eq!(damaged.len(), 1);
+    assert!(text(&damaged[0], &["file"]).ends_with("ws-0badc0de.json"));
+    let human = sb.ckpt(&["ws", "list"]);
+    assert_eq!(human.code, 3);
+    assert!(human.stdout.contains("DAMAGED"), "{}", human.stdout);
+}
+
+#[test]
+fn list_status_adds_the_status_document_and_ignores_the_marker() {
+    let sb = Sandbox::new("status");
+    let tree = sb.tree("t");
+    fs::write(tree.join(".ckptignore"), "target/\n").unwrap();
+    fs::create_dir_all(tree.join("target")).unwrap();
+    fs::write(tree.join("target/out"), "0123456789").unwrap();
+    let gone = sb.tree("gone");
+    sb.adopt(&tree);
+    sb.adopt(&gone);
+    fs::remove_dir_all(&gone).unwrap();
+
+    let out = sb.ckpt(&["ws", "list", "--status", "--json"]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let doc = json(&out);
+    let rows = workspaces(&doc);
+    assert_eq!(rows.len(), 2);
+    let live = rows.iter().find(|r| text(r, &["name"]) == "t").unwrap();
+    assert_eq!(text(live, &["status", "verdict"]), "ok");
+    // src/lib.rs and .ckptignore are data; the marker is not.
+    assert_eq!(
+        get(live, &["status", "classes", "project_data", "files"]).as_int(),
+        Some(2)
+    );
+    assert_eq!(
+        get(live, &["status", "classes", "ignored", "bytes"]).as_int(),
+        Some(10)
+    );
+    let missing = rows.iter().find(|r| text(r, &["name"]) == "gone").unwrap();
+    assert_eq!(text(missing, &["health"]), "missing");
+    assert!(missing.as_object().unwrap().get("status").is_none());
+
+    let human = sb.ckpt(&["ws", "list", "--status"]);
+    assert_eq!(human.code, 0);
+    assert!(human.stdout.contains("saved:"), "{}", human.stdout);
+    assert!(human.stdout.contains("MISSING"), "{}", human.stdout);
+}
+
+#[test]
+fn the_usage_text_lists_adopt_and_list() {
+    let sb = Sandbox::new("help");
+    let out = sb.ckpt(&["--help"]);
+    assert!(out.stdout.contains("ckpt ws adopt"), "{}", out.stdout);
+    assert!(out.stdout.contains("ckpt ws list"), "{}", out.stdout);
+}

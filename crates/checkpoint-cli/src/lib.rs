@@ -49,6 +49,7 @@ mod report_verbs;
 mod restore_verb;
 pub mod store;
 mod travel_verbs;
+mod ws_registry_verbs;
 mod ws_verbs;
 
 use std::io::Write;
@@ -112,7 +113,7 @@ const USAGE: &str = "ckpt — views over a checkpoint store (immutable records, 
   (Cargo.toml: target/, package.json: node_modules/, ...). It never overwrites
   one. Everything not listed in .ckptignore is saved.
 
-  WORKSPACES (read-only so far):
+  WORKSPACES:
   ckpt ws status     [<path>] [--store <dir>] [--json]
                      what is valuable in a working tree: project data,
                      git-tracked, ignored (.ckptignore) and cannot-tell, the
@@ -120,6 +121,21 @@ const USAGE: &str = "ckpt — views over a checkpoint store (immutable records, 
                      <path> defaults to the working directory and the store
                      to <path>/.checkpoints. Exit 0, or 3 when a path could
                      not be read. Writes nothing to the tree.
+  ckpt ws adopt      [<path>] [--name <name>] [--store <dir>] [--json]
+                     register an existing working tree (a git worktree, a
+                     clone an agent made) in the store's workspace registry.
+                     Nothing is moved or changed except one marker file,
+                     .checkpoint-workspace, written in the tree. Idempotent;
+                     a tree that moved is followed, a copied one gets its
+                     own identity. <path> defaults to the working directory,
+                     the store to ./.checkpoints.
+  ckpt ws list       [--status] [--store <dir>] [--json]
+                     every registered workspace with a cheap health check
+                     (path present, marker agrees). A vanished tree stays
+                     listed as MISSING. --status adds the full `ws status`
+                     of each present tree (a tree walk per workspace).
+                     Exit 0, or 3 when a registry file was unreadable or a
+                     status could not be completed.
 
   DESTRUCTIVE PATHS SAY SO FIRST. restore-files deletes every file not in
   the checkpoint (the files lane is manifest-authoritative). --dry-run
