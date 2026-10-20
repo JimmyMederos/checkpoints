@@ -162,6 +162,7 @@ pub fn recover(
     // so an empty manifest (or verify-only) must leave the path absent.
     let mut out_authority: Option<Rc<OutAuthority>> = None;
     let writing = out.is_some() && !verify_only;
+    let mut deferred_links: Vec<(&str, Vec<String>, &checkpoint_format::JsonObject)> = Vec::new();
 
     for entry in entries {
         let Some(entry) = entry.as_object() else {
@@ -195,19 +196,11 @@ pub fn recover(
                     continue;
                 }
             };
-            let link_result = place_link(
-                out.expect("writing implies out"),
-                store_root.handle(),
-                &mut out_authority,
-                &components,
-                entry,
-            );
-            if let Err(message) = link_result {
-                bad.push(BadEntry {
-                    path: entry_path.to_string(),
-                    error: message,
-                });
-            }
+            // LINKS LAST: placing a link here would let a later file entry
+            // beneath the same path (`a` link, `a/b` file) fail its no-follow
+            // write and abort the whole recovery. Validation stays per-entry
+            // above; the effect is deferred until every file is down.
+            deferred_links.push((entry_path, components, entry));
             continue;
         }
 
@@ -340,7 +333,10 @@ pub fn recover(
                 }
             };
             if let Err(err) = published {
-                if err.code == "fs/forbidden-identity" {
+                // `fs/type-mismatch` is a manifest whose own paths collide
+                // (a file where another entry needs a directory): the one
+                // hostile entry is counted, the rest still comes back.
+                if err.code == "fs/forbidden-identity" || err.code == "fs/type-mismatch" {
                     bad.push(BadEntry {
                         path: entry_path.to_string(),
                         error: err.to_string(),
@@ -349,6 +345,25 @@ pub fn recover(
                 }
                 return Err(RecoverError::new(err.to_string()));
             }
+        }
+    }
+
+    // Links after every file write (see the link arm): their targets, when
+    // they name recovered files or directories, now exist, and a link can
+    // never occupy a path a file entry needed as a directory.
+    for (entry_path, components, entry) in deferred_links {
+        let link_result = place_link(
+            out.expect("writing implies out"),
+            store_root.handle(),
+            &mut out_authority,
+            &components,
+            entry,
+        );
+        if let Err(message) = link_result {
+            bad.push(BadEntry {
+                path: entry_path.to_string(),
+                error: message,
+            });
         }
     }
 

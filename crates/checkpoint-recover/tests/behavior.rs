@@ -314,6 +314,43 @@ fn escaping_entry_paths_are_refused_typed_and_counted() {
     );
 }
 
+/// LINK ORDERING (audit): a manifest listing a link at `a` BEFORE a file at
+/// `a/b` used to create the link first, so the later no-follow write failed
+/// with a non-forbidden-identity error that aborted the whole recovery with
+/// no receipt. Links are now placed AFTER every file write: the file wins its
+/// directory, the colliding link is a counted per-entry failure, and the
+/// rest of the checkpoint (and the receipt) still comes back.
+#[cfg(unix)]
+#[test]
+fn a_link_listed_before_a_file_beneath_its_path_cannot_abort_the_recovery() {
+    let dir = TempDir::new("link-order");
+    let store = dir.path().join(".checkpoints");
+    let inner = put_blob(&store, b"inner\n");
+    let other = put_blob(&store, b"other\n");
+    let manifest = put_manifest(
+        &store,
+        &format!(
+            "[{{\"path\":\"a\",\"kind\":\"link\",\"target\":\"elsewhere\"}},{{\"path\":\"a/b\",\"kind\":\"file\",\"size\":6,\"hash\":\"{inner}\"}},{{\"path\":\"z.txt\",\"kind\":\"file\",\"size\":6,\"hash\":\"{other}\"}}]"
+        ),
+    );
+    put_record(&store, ID, &record_json(&manifest));
+    let out = dir.path().join("rebuilt");
+
+    let outcome = recover(&store, ID, Some(&out), false, &default_policy(), false)
+        .expect("a link/file path collision is a counted failure, not an abort");
+    assert_eq!(outcome.exit_code, 1);
+    assert_eq!(outcome.receipt.links, 1);
+    assert_eq!(outcome.receipt.files, 2);
+    assert_eq!(std::fs::read(out.join("a/b")).unwrap(), b"inner\n");
+    assert_eq!(std::fs::read(out.join("z.txt")).unwrap(), b"other\n");
+    assert!(
+        out.join("a").is_dir(),
+        "the file's directory stands; the colliding link did not replace it"
+    );
+    assert_eq!(outcome.receipt.corrupt(), 1);
+    assert_eq!(outcome.receipt.bad[0].path, "a");
+}
+
 #[cfg(unix)]
 #[test]
 fn symlinks_are_recreated_and_failures_counted_with_the_windows_hint() {
