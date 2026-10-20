@@ -18,6 +18,8 @@ mod init_starter;
 mod prove;
 #[path = "cli/restore.rs"]
 mod restore;
+#[path = "cli/save_unchanged.rs"]
+mod save_unchanged;
 #[path = "cli/size_report.rs"]
 mod size_report;
 #[path = "cli/support.rs"]

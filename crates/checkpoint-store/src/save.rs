@@ -14,7 +14,7 @@ mod checkpoint;
 mod journey;
 mod prefix;
 
-pub use checkpoint::{checkpoint, CheckpointArgs, CheckpointReceipt};
+pub use checkpoint::{checkpoint, checkpoint_if_changed, CheckpointArgs, CheckpointReceipt};
 pub use journey::{
     captured_files_lane, captured_files_lane_with_notices, save_journey, EnvJourneySpec,
     FilesJourneySpec, JourneyReceipt, Notice, SaveJourney, StateJourneySpec,

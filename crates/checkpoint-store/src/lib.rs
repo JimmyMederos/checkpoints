@@ -53,7 +53,10 @@ pub use manifest::{write_manifest, LaneSpec, ManifestPublication};
 pub use publish::{PublishedReceipt, Publisher, RepairedObject};
 pub use rand::{fill_random_from, random_bytes_from, EntropySource, GetrandomSource};
 pub use record::{MintArgs, MintedRecord, RecordWriter};
-pub use save::{checkpoint, save_prefix, CheckpointArgs, CheckpointReceipt, SaveArgs, SaveReceipt};
+pub use save::{
+    checkpoint, checkpoint_if_changed, save_prefix, CheckpointArgs, CheckpointReceipt, SaveArgs,
+    SaveReceipt,
+};
 pub mod verbs;
 pub use travel::{
     apply_head_state, assert_targets_survive, plan_head_state, redo, undo, ApplyReceipt,

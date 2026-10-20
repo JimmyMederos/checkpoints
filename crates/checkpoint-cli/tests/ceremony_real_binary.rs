@@ -685,22 +685,38 @@ fn save_on_a_rewound_head_rescues_the_displaced_tip() {
     );
 }
 
-/// T4: three consecutive saves over an UNCHANGED tree never refuse and
-/// produce three DISTINCT records hanging off each other.
+/// T4: consecutive saves over an UNCHANGED tree never refuse. By default
+/// they write nothing and the head stays on its tip (like `git commit`
+/// refusing an empty commit, but exit 0); with `--allow-unchanged` they
+/// produce DISTINCT records hanging off each other.
 #[test]
 fn three_unchanged_saves_yield_three_distinct_records_with_valid_parents() {
     let w = SaveWorld::new("rung-save-no-change-distinct"); // seed already saved once
     let s1 = w.main_head().expect("first record");
 
-    let second = run_cli_in(&w.box_, &["save", "--files", "--root", "./work"]);
+    let idle = run_cli_in(&w.box_, &["save", "--files", "--root", "./work"]);
     assert_eq!(
-        second.code, 0,
+        idle.code, 0,
         "an unchanged re-save must not refuse: {}{}",
-        second.stderr, second.stdout
+        idle.stderr, idle.stdout
     );
+    assert!(
+        idle.stdout.starts_with("nothing changed since "),
+        "{}",
+        idle.stdout
+    );
+    assert_eq!(
+        w.main_head().expect("head"),
+        s1,
+        "nothing written: the head stays"
+    );
+
+    let forced = ["save", "--files", "--root", "./work", "--allow-unchanged"];
+    let second = run_cli_in(&w.box_, &forced);
+    assert_eq!(second.code, 0, "{}{}", second.stderr, second.stdout);
     let s2 = w.main_head().expect("second record");
 
-    let third = run_cli_in(&w.box_, &["save", "--files", "--root", "./work"]);
+    let third = run_cli_in(&w.box_, &forced);
     assert_eq!(third.code, 0, "{}{}", third.stderr, third.stdout);
     let s3 = w.main_head().expect("third record");
 

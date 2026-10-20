@@ -58,6 +58,10 @@ pub struct CheckpointReceipt {
     pub rescue_head: Option<String>,
     pub displaced_tip: Option<String>,
     pub notices: Vec<JsonObject>,
+    /// [`checkpoint_if_changed`] only: the lanes were identical to the
+    /// head's tip, so nothing was written; `record` is that tip and `head`
+    /// is the head as it already stood.
+    pub unchanged: bool,
 }
 
 /// The FULL `checkpoint` verb (`store.mjs:162-242`) under the real store
@@ -82,12 +86,110 @@ pub fn checkpoint<F: VerbClock>(
     crate::lock::with_lock(&root, "checkpoint", |lock| {
         // Lock notices lead the receipt's notice list, exactly like the JS
         // `[...lock.notices, ...reuseNotices, ...displacedNotices]`.
-        let mut receipt = checkpoint_locked(publisher, project_id, root_id, now.clone(), args)?;
+        let mut receipt =
+            checkpoint_locked(publisher, project_id, root_id, now.clone(), args, false)?;
         let mut notices = lock_notice_rows(lock);
         notices.append(&mut receipt.notices);
         receipt.notices = notices;
         Ok(receipt)
     })
+}
+
+/// [`checkpoint`], except that a save whose lanes are byte-identical to the
+/// target head's tip writes NOTHING (no record, no head move, no journal
+/// row) and answers `unchanged: true` with that tip. Decided under the same
+/// lock as the save, so it can never skip over a concurrent save. A save
+/// with an explicit `parent` is always written.
+///
+/// This is `git commit` refusing an empty commit: an agent saving on a timer
+/// does not mint (and fsync) a record per tick while nothing changes.
+pub fn checkpoint_if_changed<F: VerbClock>(
+    publisher: &Publisher,
+    project_id: &str,
+    root_id: &str,
+    now: F,
+    args: &CheckpointArgs<'_>,
+) -> Result<CheckpointReceipt, CheckpointError> {
+    let root = publisher.paths().root.clone();
+    crate::lock::with_lock(&root, "checkpoint", |lock| {
+        let mut receipt =
+            checkpoint_locked(publisher, project_id, root_id, now.clone(), args, true)?;
+        let mut notices = lock_notice_rows(lock);
+        notices.append(&mut receipt.notices);
+        receipt.notices = notices;
+        Ok(receipt)
+    })
+}
+
+/// The tip's record when saving `lanes` onto it would record nothing new:
+/// every given lane is already on the tip under the codec this engine writes,
+/// and its manifest payload is byte-identical to the new one apart from
+/// `captured_at` (the capture time, which differs on every save by
+/// construction). Lanes the save does not give are carried forward from the
+/// tip unchanged anyway. Anything that cannot be read or does not match
+/// answers `None`: the save is then written as usual.
+fn identical_tip(
+    publisher: &Publisher,
+    records: &RecordStoreReader,
+    tip: &str,
+    lanes: &[(String, JsonValue)],
+) -> Result<Option<CheckpointRecord>, CheckpointError> {
+    let id = checkpoint_format::RecordId::new(tip)?;
+    let record = records.read(&id).map_err(flatten)?;
+    let Some(stored) = record.lanes() else {
+        return Ok(None);
+    };
+    let registry = checkpoint_history::lanes::LaneRegistryReader::engine_lanes();
+    let blobs = publisher.blob_reader()?;
+    for (name, payload) in lanes {
+        let Ok(lane) = registry.get(name) else {
+            return Ok(None);
+        };
+        let Some(entry) = stored.get(name).and_then(JsonValue::as_object) else {
+            return Ok(None);
+        };
+        if entry.get("codec_version").and_then(JsonValue::as_int) != Some(lane.codec_version) {
+            return Ok(None);
+        }
+        let Some(hash) = entry.get("manifest_hash").and_then(JsonValue::as_str) else {
+            return Ok(None);
+        };
+        let Ok(hash) = checkpoint_format::ContentHash::new(hash.to_string()) else {
+            return Ok(None);
+        };
+        let Ok(bytes) = blobs.read_bytes(&hash) else {
+            return Ok(None);
+        };
+        let Ok(manifest) = checkpoint_format::parse_json_bytes(&bytes) else {
+            return Ok(None);
+        };
+        let Some(theirs) = manifest
+            .as_object()
+            .and_then(|manifest| manifest.get("payload"))
+        else {
+            return Ok(None);
+        };
+        if comparable(theirs)? != comparable(payload)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(record))
+}
+
+/// Canonical bytes of a lane payload without its `captured_at`.
+fn comparable(payload: &JsonValue) -> Result<Vec<u8>, CheckpointError> {
+    match payload.as_object() {
+        Some(object) if object.get("captured_at").is_some() => {
+            let mut trimmed = JsonObject::new();
+            for (key, value) in object.iter() {
+                if key != "captured_at" {
+                    trimmed.set(key, value.clone());
+                }
+            }
+            checkpoint_format::canonical_bytes(&JsonValue::Object(trimmed))
+        }
+        _ => checkpoint_format::canonical_bytes(payload),
+    }
 }
 
 fn checkpoint_locked<F: VerbClock>(
@@ -96,6 +198,7 @@ fn checkpoint_locked<F: VerbClock>(
     root_id: &str,
     now: F,
     args: &CheckpointArgs<'_>,
+    skip_unchanged: bool,
 ) -> Result<CheckpointReceipt, CheckpointError> {
     let paths = publisher.paths();
     let heads = HeadStore::new(publisher).with_now_epoch_ms(now.clone());
@@ -127,6 +230,30 @@ fn checkpoint_locked<F: VerbClock>(
     } else {
         None
     };
+
+    // Nothing changed since the head's tip: write nothing. This runs before
+    // the rewound-head check on purpose: skipping leaves a rewound head and
+    // its displaced line exactly as they were, which is never destructive.
+    if skip_unchanged && args.parent.is_none() {
+        let tip = head_before
+            .as_ref()
+            .and_then(|head| head.get("checkpoint_id"))
+            .and_then(JsonValue::as_str);
+        if let (Some(tip), Some(head)) = (tip, head_before.as_ref()) {
+            if let Some(record) = identical_tip(publisher, &records, tip, &args.lanes)? {
+                let mut head = head.clone();
+                head.set("name", JsonValue::from(chosen.as_str()));
+                return Ok(CheckpointReceipt {
+                    record,
+                    head,
+                    rescue_head: None,
+                    displaced_tip: None,
+                    notices: Vec::new(),
+                    unchanged: true,
+                });
+            }
+        }
+    }
 
     // SAVING ON A REWOUND HEAD IS AN OVERWRITE (Jimmy, ratified): same act
     // as the explicit verb, so the same rescue name from the same rules.
@@ -253,5 +380,6 @@ fn checkpoint_locked<F: VerbClock>(
         rescue_head: rescue,
         displaced_tip: displaced,
         notices,
+        unchanged: false,
     })
 }

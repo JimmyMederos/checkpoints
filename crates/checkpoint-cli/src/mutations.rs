@@ -18,7 +18,9 @@ use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 
 use checkpoint_capture::payload::CaptureRequest;
-use checkpoint_store::save::{captured_files_lane_with_notices, checkpoint, CheckpointArgs};
+use checkpoint_store::save::{
+    captured_files_lane_with_notices, checkpoint, checkpoint_if_changed, CheckpointArgs,
+};
 use checkpoint_store::Publisher;
 
 use crate::args::ParsedArgs;
@@ -232,8 +234,15 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
 
     // parent/head/promote: None/None/false — derivation, target selection,
     // and rescue all live inside checkpoint().
+    // Like `git commit`, a save that would record exactly the head's tip
+    // writes nothing unless asked to (--allow-unchanged).
     let ts = now_iso();
-    let receipt = checkpoint(
+    let save = if parsed.flag_bool("allow-unchanged") {
+        checkpoint
+    } else {
+        checkpoint_if_changed
+    };
+    let receipt = save(
         &publisher,
         &project_id,
         &root_id,
@@ -259,7 +268,11 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
         .unwrap_or(DEFAULT_HEAD)
         .to_string();
 
-    let mut lines = vec![format!("saved {serial} onto head {head_name}")];
+    let mut lines = vec![if receipt.unchanged {
+        format!("nothing changed since {serial} on head {head_name}; no checkpoint written")
+    } else {
+        format!("saved {serial} onto head {head_name}")
+    }];
     if let Some(rescue) = &receipt.rescue_head {
         // A rewound-head overwrite displaced an earlier line; name BOTH the
         // tip that was displaced and the fork that preserves it.
@@ -305,6 +318,7 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
         ("record", JsonValue::Object(record.value().clone())),
         ("head", JsonValue::Object(receipt.head.clone())),
         ("checkpoint_id", JsonValue::from(record_id.as_str())),
+        ("unchanged", JsonValue::Bool(receipt.unchanged)),
     ]);
     if let Some(rescue) = &receipt.rescue_head {
         payload.set("rescue_head", JsonValue::from(rescue.as_str()));

@@ -28,11 +28,11 @@ cargo test --workspace
 
 ```sh
 ckpt init --project my-app
-ckpt save --files --root .
+ckpt save --files --root .         # writes nothing if the tree matches the head
 ckpt heads
 ckpt diff --detail hunks           # what changed since the save
 ckpt ws status                     # what is valuable here, and is it saved
-ckpt ws adopt ../agent-tree           # register a worktree or clone (writes only a marker)
+ckpt ws adopt ../agent-tree        # register a worktree or clone (writes only a marker)
 ckpt ws list                       # every registered workspace; vanished ones show MISSING
 ckpt restore-files --dry-run       # ALWAYS FIRST: the measured delete set
 ckpt restore-files --yes           # rescues the current tree, then restores

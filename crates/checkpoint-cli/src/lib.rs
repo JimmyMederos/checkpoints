@@ -91,7 +91,7 @@ const USAGE: &str = "ckpt — views over a checkpoint store (immutable records, 
   takes --root explicitly; restore-files and load default to the working
   directory and remain guarded by captured root identity:
   ckpt init          [--store <dir>] [--root <dir>] --project <id>
-  ckpt save          [--store <dir>] --files --root <dir>
+  ckpt save          [--store <dir>] --files --root <dir> [--allow-unchanged]
   ckpt fork          [<checkpoint-or-head>] [<new-head>] [--load] --yes
   ckpt delete        <head> [--force]
   ckpt overwrite     <head> <checkpoint-or-head> --yes
