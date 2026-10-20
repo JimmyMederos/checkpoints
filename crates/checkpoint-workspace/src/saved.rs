@@ -205,8 +205,55 @@ fn why(context: &str, code: &str) -> Saved {
     }
 }
 
-/// Ask the store at `store_root` whether `entries` (the project data under
-/// `root`) is already captured by its current head.
+/// The store's current head, read and ready to compare with, or the answer
+/// that needs no comparison (`no_store`, `no_head`, `cannot_tell`).
+pub enum Loaded {
+    Ready(Box<Head>),
+    Answer(Saved),
+}
+
+/// The head's name, its checkpoint and its parsed files manifest.
+pub struct Head {
+    name: Option<String>,
+    checkpoint: String,
+    manifest: TreeManifest,
+}
+
+/// Read the store's current head and its files manifest. This does not
+/// depend on the tree, so a caller can do it while the tree is being walked.
+pub fn load_head(store_root: &Path) -> Loaded {
+    match StoreFs::open(store_root).read_file(STORE_FILE, ByteBudget::STORE_CONFIG) {
+        Ok(Some(_)) => {}
+        Ok(None) => return Loaded::Answer(Saved::NoStore),
+        Err(err) => {
+            return Loaded::Answer(why("the store config could not be read", err.code));
+        }
+    }
+    let reader = StoreReader::new(store_root);
+    let head = match reader.resolve(None) {
+        Ok(head) => head,
+        Err(HistoryError::Checkpoint(err)) if err.code == "store/empty" => {
+            return Loaded::Answer(Saved::NoHead)
+        }
+        Err(err) => {
+            return Loaded::Answer(why(
+                "the current head could not be resolved",
+                &err.code_string(),
+            ));
+        }
+    };
+    match load_manifest(&reader, &head.id) {
+        Ok(manifest) => Loaded::Ready(Box::new(Head {
+            name: head.head,
+            checkpoint: head.id,
+            manifest,
+        })),
+        Err(reason) => Loaded::Answer(Saved::CannotTell { reason }),
+    }
+}
+
+/// Say whether `entries` (the project data under `root`) is already
+/// captured by the head [`load_head`] read.
 ///
 /// `unreadable_paths` is how many paths the walk could not read: a
 /// comparison against a tree that was not fully seen would call the unseen
@@ -217,6 +264,7 @@ fn why(context: &str, code: &str) -> Saved {
 /// The second value lists files whose content could not be read; the caller
 /// moves them to the cannot-tell class.
 pub fn check(
+    loaded: Loaded,
     store_root: &Path,
     root: &Path,
     rooted: &PlatformRootedDir,
@@ -224,32 +272,9 @@ pub fn check(
     policy: &Policy,
     unreadable_paths: usize,
 ) -> (Saved, Vec<CannotTell>) {
-    match StoreFs::open(store_root).read_file(STORE_FILE, ByteBudget::STORE_CONFIG) {
-        Ok(Some(_)) => {}
-        Ok(None) => return (Saved::NoStore, Vec::new()),
-        Err(err) => {
-            return (
-                why("the store config could not be read", err.code),
-                Vec::new(),
-            )
-        }
-    }
-    let reader = StoreReader::new(store_root);
-    let head = match reader.resolve(None) {
-        Ok(head) => head,
-        Err(HistoryError::Checkpoint(err)) if err.code == "store/empty" => {
-            return (Saved::NoHead, Vec::new())
-        }
-        Err(err) => {
-            return (
-                why("the current head could not be resolved", &err.code_string()),
-                Vec::new(),
-            )
-        }
-    };
-    let manifest = match load_manifest(&reader, &head.id) {
-        Ok(manifest) => manifest,
-        Err(reason) => return (Saved::CannotTell { reason }, Vec::new()),
+    let head = match loaded {
+        Loaded::Ready(head) => *head,
+        Loaded::Answer(saved) => return (saved, Vec::new()),
     };
     if unreadable_paths > 0 {
         return (
@@ -277,7 +302,7 @@ pub fn check(
         .map(|outcome| outcome.map_err(|err| err.code.to_string()))
         .collect()
     };
-    let comparison = compare(entries, &manifest, policy, &mut hasher);
+    let comparison = compare(entries, &head.manifest, policy, &mut hasher);
     if !comparison.unreadable.is_empty() {
         return (
             Saved::CannotTell {
@@ -291,14 +316,14 @@ pub fn check(
     }
     let saved = if comparison.changes.is_empty() {
         Saved::Saved {
-            head: head.head,
-            checkpoint: head.id,
+            head: head.name,
+            checkpoint: head.checkpoint,
         }
     } else {
         let count = |kind| comparison.changes.iter().filter(|c| c.1 == kind).count() as u64;
         Saved::Unsaved(Unsaved {
-            head: head.head,
-            checkpoint: head.id,
+            head: head.name,
+            checkpoint: head.checkpoint,
             added: count(ChangeKind::Added),
             modified: count(ChangeKind::Modified),
             removed: count(ChangeKind::Removed),

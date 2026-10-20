@@ -293,10 +293,12 @@ pub fn workspace_status(
     let policy = Policy { ignore, boundary };
     let protected_by_policy = |rel: &str| policy.verdict(rel) == PathVerdict::Protected;
 
-    // git runs beside the walk: its status is the slowest single step on a
-    // large repository and shares nothing with it.
-    let (walked, vcs) = std::thread::scope(|scope| {
+    // git, and the store's head with its manifest, are read beside the
+    // walk: each is the slowest single step on a large tree and none of
+    // them needs the others.
+    let (walked, vcs, loaded) = std::thread::scope(|scope| {
         let vcs = scope.spawn(|| git::probe(&root, &protected_by_policy));
+        let loaded = scope.spawn(|| saved::load_head(&store_root));
         let walked = if ignore_unreadable.is_some() {
             Ok(Walked::default())
         } else {
@@ -306,6 +308,11 @@ pub fn workspace_status(
             walked,
             vcs.join().unwrap_or_else(|_| Vcs::Unknown {
                 reason: "the git probe panicked".to_string(),
+            }),
+            loaded.join().unwrap_or_else(|_| {
+                saved::Loaded::Answer(Saved::CannotTell {
+                    reason: "reading the store's head panicked".to_string(),
+                })
             }),
         )
     });
@@ -328,6 +335,7 @@ pub fn workspace_status(
     }
 
     let (saved, unreadable_files) = saved::check(
+        loaded,
         &store_root,
         &root,
         &rooted,
