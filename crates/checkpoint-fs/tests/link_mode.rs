@@ -223,10 +223,16 @@ fn symlink_replacement_race_never_follows_and_never_panics() {
                 ),
             };
 
+            // Race for 400 ms, then keep going until the first success (up to
+            // 10 s): a heavily loaded machine may not schedule one winning
+            // interleaving inside the short window, and the liveness check
+            // below must not fail for that alone.
             let deadline = Instant::now() + Duration::from_millis(400);
+            let give_up = Instant::now() + Duration::from_secs(10);
             let mut creates = 0u64;
             let mut replaces = 0u64;
-            while Instant::now() < deadline {
+            while Instant::now() < deadline || (creates + replaces == 0 && Instant::now() < give_up)
+            {
                 if cap {
                     let rooted = CapRootedDir::open(&root_path).unwrap();
                     judge(
@@ -345,9 +351,11 @@ fn chmod_swap_race_never_chmods_the_outside_target() {
                 }
             });
 
+            // Same window rule as the symlink race above.
             let deadline = Instant::now() + Duration::from_millis(400);
+            let give_up = Instant::now() + Duration::from_secs(10);
             let mut applied = 0u64;
-            while Instant::now() < deadline {
+            while Instant::now() < deadline || (applied == 0 && Instant::now() < give_up) {
                 if cap {
                     let rooted = CapRootedDir::open(&root_path).unwrap();
                     match rooted.chmod("victim", 0o777) {
