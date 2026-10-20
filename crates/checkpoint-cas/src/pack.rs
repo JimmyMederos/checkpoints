@@ -75,10 +75,10 @@ pub fn raw_from_hex(hex: &str) -> Option<RawHash> {
         return None;
     }
     let mut out = [0u8; 32];
-    for (i, pair) in bytes.chunks_exact(2).enumerate() {
-        let hi = nibble(pair[0])?;
-        let lo = nibble(pair[1])?;
-        out[i] = (hi << 4) | lo;
+    for (i, slot) in out.iter_mut().enumerate() {
+        let hi = nibble(bytes[2 * i])?;
+        let lo = nibble(bytes[2 * i + 1])?;
+        *slot = (hi << 4) | lo;
     }
     Some(out)
 }
@@ -295,7 +295,8 @@ impl PackIndex {
             return Err(malformed("index count disagrees with the footer"));
         }
         let mut entries: Vec<IndexEntry> = Vec::with_capacity(count as usize);
-        for row in index[8..].chunks_exact(INDEX_ROW_LEN) {
+        for at in 0..count as usize {
+            let row = &index[8 + at * INDEX_ROW_LEN..8 + (at + 1) * INDEX_ROW_LEN];
             let entry = IndexEntry {
                 hash: row[0..32].try_into().expect("32 bytes"),
                 offset: u64::from_le_bytes(row[32..40].try_into().expect("8 bytes")),
@@ -361,7 +362,10 @@ impl PackFile {
     }
 
     /// The entry header as stored, for consistency checks.
-    pub fn read_entry_header(&self, entry: &IndexEntry) -> io::Result<[u8; ENTRY_HEADER_LEN as usize]> {
+    pub fn read_entry_header(
+        &self,
+        entry: &IndexEntry,
+    ) -> io::Result<[u8; ENTRY_HEADER_LEN as usize]> {
         let mut buf = [0u8; ENTRY_HEADER_LEN as usize];
         read_exact_at(&self.file, &mut buf, entry.offset)?;
         Ok(buf)

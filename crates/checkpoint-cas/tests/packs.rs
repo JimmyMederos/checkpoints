@@ -135,7 +135,10 @@ fn torn_pack_is_cannot_tell_never_absent() {
     assert!(reader.size(&hash(b"alpha")).is_err());
     // A loose copy still serves.
     t.put_loose(b"alpha");
-    assert_eq!(t.reader_path().read_bytes(&hash(b"alpha")).unwrap(), b"alpha");
+    assert_eq!(
+        t.reader_path().read_bytes(&hash(b"alpha")).unwrap(),
+        b"alpha"
+    );
 }
 
 #[test]
