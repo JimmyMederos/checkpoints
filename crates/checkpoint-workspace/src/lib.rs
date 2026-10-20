@@ -10,6 +10,7 @@
 //!   metadata), the four classes and their tally.
 //! - [`observe`]: the tree, through the same walk `save` uses, plus a count
 //!   of what the ignore file keeps out.
+//! - [`registry`]: the registry of adopted working trees and their in-tree marker.
 //! - [`git`]: version-control facts from the `git` executable, or "unknown".
 //! - [`saved`]: whether the store's current head already holds the project
 //!   data, via the stat cache.
@@ -27,6 +28,7 @@
 pub mod classify;
 pub mod git;
 pub mod observe;
+pub mod registry;
 pub mod saved;
 pub mod starter;
 pub mod status;
