@@ -441,6 +441,10 @@ pub fn plan_reconcile(
     let mut conflicts: Vec<Conflict> = Vec::new();
     let mut summary = PlanSummary::default();
 
+    // One path index for both passes: per-entry lookups must not scan the
+    // whole observation (quadratic on large trees).
+    let observed = dest.index();
+
     // --- pass 1: every manifest entry, in manifest order
     // (files-lane.mjs:775-846).
     for entry in source.entries() {
@@ -452,7 +456,7 @@ pub fn plan_reconcile(
             continue;
         }
 
-        match (entry, dest.get(entry.path())) {
+        match (entry, observed.get(entry.path()).copied()) {
             (
                 ManifestEntry::File {
                     hash, size, mode, ..
@@ -583,7 +587,7 @@ pub fn plan_reconcile(
             }
             continue;
         }
-        let kind = match dest.get(rel) {
+        let kind = match observed.get(rel).copied() {
             Some(ObservedEntry::File { .. }) => ObservedKind::File,
             Some(ObservedEntry::Link { .. }) => ObservedKind::Link,
             None => continue,

@@ -27,6 +27,7 @@
 //! blob.
 
 use checkpoint_format::{CheckpointError, ContentHash, JsonObject, JsonValue};
+use std::collections::HashMap;
 
 use crate::policy::validate_selectors;
 
@@ -172,6 +173,9 @@ pub struct TreeManifest {
     ignore_patterns: Vec<String>,
     scope: Option<Vec<String>>,
     entries: Vec<ManifestEntry>,
+    /// Path → position in `entries`: membership tests stay O(1) on trees
+    /// with hundreds of thousands of entries.
+    index: HashMap<String, usize>,
 }
 
 impl TreeManifest {
@@ -184,20 +188,20 @@ impl TreeManifest {
         if let Some(scope) = &scope {
             validate_selectors(scope)?;
         }
-        let mut seen: Vec<&str> = Vec::with_capacity(entries.len());
-        for entry in &entries {
+        let mut index: HashMap<String, usize> = HashMap::with_capacity(entries.len());
+        for (position, entry) in entries.iter().enumerate() {
             let path = entry.path();
             checkpoint_fs::validate_rel_path(path)?;
-            if seen.contains(&path) {
+            if index.insert(path.to_string(), position).is_some() {
                 return Err(duplicate_path(path));
             }
-            seen.push(path);
         }
         Ok(TreeManifest {
             root_id,
             ignore_patterns,
             scope,
             entries,
+            index,
         })
     }
 
@@ -281,7 +285,7 @@ impl TreeManifest {
     /// Does the manifest hold this path? (`manifest.has(row.path)`,
     /// `src/files-lane.mjs:870`.)
     pub fn contains(&self, path: &str) -> bool {
-        self.entries.iter().any(|entry| entry.path() == path)
+        self.index.contains_key(path)
     }
 }
 
@@ -310,8 +314,20 @@ impl TreeObservation {
         TreeObservation::default()
     }
 
+    /// The first observed entry at `path`. A linear scan: callers looking
+    /// up many paths build [`TreeObservation::index`] once instead.
     pub fn get(&self, path: &str) -> Option<&ObservedEntry> {
         self.entries.iter().find(|entry| entry.path() == path)
+    }
+
+    /// Path → entry for every observed path, keeping the FIRST entry at a
+    /// path, exactly as [`TreeObservation::get`] answers.
+    pub fn index(&self) -> HashMap<&str, &ObservedEntry> {
+        let mut index = HashMap::with_capacity(self.entries.len());
+        for entry in &self.entries {
+            index.entry(entry.path()).or_insert(entry);
+        }
+        index
     }
 }
 
