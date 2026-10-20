@@ -90,54 +90,30 @@ pub(crate) fn phase_write_pass(
     let mut mode_unclaimed = Vec::new();
     let mut mode_unenforceable = Vec::new();
 
-    for entry in &site.plan.entries {
-        let rel = entry.path();
-        if site.plan.inert_by_boundary.iter().any(|(p, _)| p == rel)
+    let skipped = |rel: &str| {
+        site.plan.inert_by_boundary.iter().any(|(p, _)| p == rel)
             || site
                 .plan
                 .protected_by_boundary
                 .iter()
                 .any(|(p, _)| p == rel)
-        {
+    };
+
+    let entries = &site.plan.entries;
+    let mut cursor = 0;
+    while cursor < entries.len() {
+        let entry = &entries[cursor];
+        let rel = entry.path();
+        if skipped(rel) {
+            cursor += 1;
             continue;
         }
-        // The FILESYSTEM'S OWN ANSWER, one write away from the syscall.
-        match crate::write::resolve_for_write(
-            site.authority,
-            rel,
-            site.plan.store_root_real.as_deref(),
-            &site.plan.floor_paths,
-        )
-        .map_err(|e| {
-            refusal(
-                "restore/write-resolve-failed",
-                e.to_string(),
-                JsonObject::new(),
-            )
-        })? {
-            crate::write::WriteResolution::Escaped { .. } => {
-                return Err(refuse(
-                    "restore/write-link-escape",
-                    format!("refusing to write {rel}: it resolves outside the restore root"),
-                    JsonObject::new(),
-                ))
-            }
-            crate::write::WriteResolution::Protected { boundary, .. } => {
-                return Err(refuse(
-                    "restore/write-boundary-escape",
-                    format!(
-                    "refusing to write {rel}: it resolves inside a protected boundary ({boundary})"
-                ),
-                    JsonObject::new(),
-                ))
-            }
-            crate::write::WriteResolution::Refused { error } => return Err(error),
-            other => {
-                let _ = other; // Ok / NeedsCreate (post-consent creation already ran)
-            }
-        }
+        cursor += 1;
 
         if let ManifestEntry::Link { target, .. } = entry {
+            // LINKS ARE BARRIERS: they run alone, in manifest order, between
+            // runs of file writes.
+            guard_write(site, rel)?;
             // THE ENGINE: create_symlink unlinks-for-replace AS THE THING IT
             // IS; a DIRECTORY in the way is a typed refusal, never a removal.
             match site.authority.publish_effect(
@@ -164,96 +140,54 @@ pub(crate) fn phase_write_pass(
             continue;
         }
 
-        let ManifestEntry::File {
-            digest, size, mode, ..
-        } = entry
-        else {
-            // A manifest LINK was rewritten as a link above and never
-            // reaches here (typed, not unreachable!).
-            continue;
-        };
-        let digest_size_mode = (digest, *size, *mode);
+        // A FILE RUN: this entry plus every following file entry up to the
+        // next link. Skipped entries inside the run are passed over exactly
+        // as above.
+        let mut run: Vec<&ManifestEntry> = vec![entry];
+        while let Some(next) = entries.get(cursor) {
+            if matches!(next, ManifestEntry::Link { .. }) {
+                break;
+            }
+            cursor += 1;
+            if !skipped(next.path()) {
+                run.push(next);
+            }
+        }
 
-        // INDEPENDENT of any plan: verify by digest at this site too.
-        if let Ok(matches) = measure_content(site.rooted, rel, digest_size_mode.0) {
-            if matches {
-                // THE BYTES AGREE AND THE FILE MAY STILL BE WRONG (mode).
-                let meta = site.rooted.metadata(rel).map_err(|e| {
-                    refusal(
-                        "restore/mode-observe-failed",
-                        e.to_string(),
-                        JsonObject::new(),
-                    )
-                })?;
-                // THREE MODE NUMBERS, NOT ONE: repaired / never-recorded /
-                // platform-cannot-ask. Unenforceable must NEVER read as
-                // verified — the question was not answered either way.
-                match mode_verdict(digest_size_mode.2, meta) {
-                    ModeVerdict::Differs => {
-                        // THE ENGINE carries the repair too (same chmod law
-                        // scratch uses); an absent target lands in the same
-                        // repaired bucket as today's silent Ok(None).
-                        match site.authority.publish_effect(
-                            &&NoBlobsAtThisSite,
-                            &MaterializeEffect::SetMode {
-                                path: rel.to_string(),
-                                mode: digest_size_mode.2.unwrap_or(0o644),
-                            },
-                        ) {
-                            Ok(_) => mode_repaired.push(rel.to_string()),
-                            Err(failure) => {
-                                return Err(refuse(
-                                    "restore/chmod-failed",
-                                    failure.error.to_string(),
-                                    JsonObject::new(),
-                                ))
-                            }
-                        }
+        // Concurrency is only sound when no run member's path is a proper
+        // ancestor of another's: then each file's write touches a disjoint
+        // set of names, and the only shared state is directories that
+        // `ensure_dir_all` creates race-safely. A hostile manifest that
+        // names `a` and `a/b` keeps the strictly sequential semantics.
+        let threads = if run_is_disjoint(&run) {
+            crate::engine::default_write_threads()
+        } else {
+            1
+        };
+        let results = crate::engine::run_pool(&run, threads, |entry| {
+            let result = write_one_file(site, blobs, entry);
+            let failed = result.is_err();
+            (result, failed)
+        });
+        // Fold in MANIFEST ORDER; the first error (the lowest-indexed one,
+        // exactly the sequential stop point) is the pass's error.
+        for (entry, result) in run.iter().zip(results) {
+            let Some(result) = result else { break };
+            let rel = entry.path().to_string();
+            match result? {
+                FileOutcome::Written => written.push(rel),
+                FileOutcome::Skipped => {}
+                FileOutcome::Verified { mode } => {
+                    match mode {
+                        ModeBucket::Repaired => mode_repaired.push(rel.clone()),
+                        ModeBucket::Unclaimed => mode_unclaimed.push(rel.clone()),
+                        ModeBucket::Unenforceable => mode_unenforceable.push(rel.clone()),
+                        ModeBucket::Match => {}
                     }
-                    ModeVerdict::NoClaim => mode_unclaimed.push(rel.to_string()),
-                    ModeVerdict::Unenforceable => mode_unenforceable.push(rel.to_string()),
-                    ModeVerdict::Match => {}
+                    verified.push(rel);
                 }
-                verified.push(rel.to_string());
-                continue;
             }
         }
-
-        let Some(blob_reader) = blobs else {
-            return Err(refuse(
-                "restore/no-blobs",
-                "restoring content needs a blob store",
-                JsonObject::new(),
-            ));
-        };
-        // THE ENGINE publishes: bounded validated read (CAS-certified port),
-        // staged-write + rename THROUGH AUTHORITY that never follows a final-
-        // component link; a directory in the way is a typed refusal.
-        let effect = MaterializeEffect::PublishFile {
-            path: rel.to_string(),
-            hash: Some(digest_size_mode.0.clone()),
-            claimed_size: Some(digest_size_mode.1),
-            claimed_mode: digest_size_mode.2,
-        };
-        match site
-            .authority
-            .publish_effect(&&CasBlobs(blob_reader), &effect)
-        {
-            Ok(_) => {}
-            Err(failure) => {
-                return Err(match failure.origin {
-                    // Blob-read refusals propagate verbatim (cas/* codes).
-                    crate::engine::Origin::BlobRead => failure.error,
-                    _ => refusal(
-                        "restore/write-failed",
-                        failure.error.to_string(),
-                        JsonObject::new(),
-                    ),
-                });
-            }
-        }
-        written.push(rel.to_string());
-        crash_point("restore:mid-write");
     }
     Ok(WritePassOutcome {
         written,
@@ -262,6 +196,177 @@ pub(crate) fn phase_write_pass(
         mode_unclaimed,
         mode_unenforceable,
     })
+}
+
+/// Which mode bucket a verified-in-place file landed in.
+enum ModeBucket {
+    Match,
+    Repaired,
+    Unclaimed,
+    Unenforceable,
+}
+
+/// What the write pass did for one file entry.
+enum FileOutcome {
+    /// Content was published (counts as `written`).
+    Written,
+    /// The bytes already agreed; `mode` is the mode verdict's bucket.
+    Verified { mode: ModeBucket },
+    /// Not a file entry: nothing to do (kept total, like the old `continue`).
+    Skipped,
+}
+
+/// The FILESYSTEM'S OWN ANSWER, one write away from the syscall: judge where
+/// this write may land, creating missing parents through the owned handle
+/// after the ancestor checks. Every refusal keeps its frozen code.
+fn guard_write(site: &Site<'_>, rel: &str) -> Result<(), CheckpointError> {
+    match crate::write::resolve_for_write(
+        site.authority,
+        rel,
+        site.plan.store_root_real.as_deref(),
+        &site.plan.floor_paths,
+    )
+    .map_err(|e| {
+        refusal(
+            "restore/write-resolve-failed",
+            e.to_string(),
+            JsonObject::new(),
+        )
+    })? {
+        crate::write::WriteResolution::Escaped { .. } => Err(refuse(
+            "restore/write-link-escape",
+            format!("refusing to write {rel}: it resolves outside the restore root"),
+            JsonObject::new(),
+        )),
+        crate::write::WriteResolution::Protected { boundary, .. } => Err(refuse(
+            "restore/write-boundary-escape",
+            format!(
+                "refusing to write {rel}: it resolves inside a protected boundary ({boundary})"
+            ),
+            JsonObject::new(),
+        )),
+        crate::write::WriteResolution::Refused { error } => Err(error),
+        // Ok / NeedsCreate (post-consent creation already ran)
+        _ => Ok(()),
+    }
+}
+
+/// Whether a run of file entries may be written concurrently: no path equals
+/// or sits beneath another's (compared case-folded, so a case-insensitive
+/// filesystem cannot turn two names into one racing file).
+fn run_is_disjoint(run: &[&ManifestEntry]) -> bool {
+    let key = |rel: &str| rel.replace('\\', "/").trim_matches('/').to_lowercase();
+    let mut seen = std::collections::HashSet::with_capacity(run.len());
+    for entry in run {
+        if !seen.insert(key(entry.path())) {
+            return false;
+        }
+    }
+    run.iter().all(|entry| {
+        let full = key(entry.path());
+        full.match_indices('/')
+            .all(|(at, _)| !seen.contains(&full[..at]))
+    })
+}
+
+/// One file entry, start to finish: guard, verify-first, then (only if the
+/// bytes disagree) publish through THE ENGINE. Self-contained so the pass
+/// can run disjoint entries on several threads; the crash seam fires right
+/// after each publishing effect, as it always has (an armed seam forces the
+/// pool inline, so the seam still sees one effect at a time).
+fn write_one_file(
+    site: &Site<'_>,
+    blobs: Option<&BlobReader>,
+    entry: &ManifestEntry,
+) -> Result<FileOutcome, CheckpointError> {
+    let rel = entry.path();
+    guard_write(site, rel)?;
+    let ManifestEntry::File {
+        digest, size, mode, ..
+    } = entry
+    else {
+        // A manifest LINK is rewritten as a link by the caller and never
+        // reaches here (typed, not unreachable!).
+        return Ok(FileOutcome::Skipped);
+    };
+
+    // INDEPENDENT of any plan: verify by digest at this site too.
+    if let Ok(true) = measure_content(site.rooted, rel, digest) {
+        // THE BYTES AGREE AND THE FILE MAY STILL BE WRONG (mode).
+        let meta = site.rooted.metadata(rel).map_err(|e| {
+            refusal(
+                "restore/mode-observe-failed",
+                e.to_string(),
+                JsonObject::new(),
+            )
+        })?;
+        // THREE MODE NUMBERS, NOT ONE: repaired / never-recorded /
+        // platform-cannot-ask. Unenforceable must NEVER read as verified —
+        // the question was not answered either way.
+        let bucket = match mode_verdict(*mode, meta) {
+            ModeVerdict::Differs => {
+                // THE ENGINE carries the repair too (same chmod law scratch
+                // uses); an absent target lands in the same repaired bucket
+                // as today's silent Ok(None).
+                match site.authority.publish_effect(
+                    &&NoBlobsAtThisSite,
+                    &MaterializeEffect::SetMode {
+                        path: rel.to_string(),
+                        mode: mode.unwrap_or(0o644),
+                    },
+                ) {
+                    Ok(_) => ModeBucket::Repaired,
+                    Err(failure) => {
+                        return Err(refuse(
+                            "restore/chmod-failed",
+                            failure.error.to_string(),
+                            JsonObject::new(),
+                        ))
+                    }
+                }
+            }
+            ModeVerdict::NoClaim => ModeBucket::Unclaimed,
+            ModeVerdict::Unenforceable => ModeBucket::Unenforceable,
+            ModeVerdict::Match => ModeBucket::Match,
+        };
+        return Ok(FileOutcome::Verified { mode: bucket });
+    }
+
+    let Some(blob_reader) = blobs else {
+        return Err(refuse(
+            "restore/no-blobs",
+            "restoring content needs a blob store",
+            JsonObject::new(),
+        ));
+    };
+    // THE ENGINE publishes: bounded validated read (CAS-certified port),
+    // staged-write + rename THROUGH AUTHORITY that never follows a final-
+    // component link; a directory in the way is a typed refusal.
+    let effect = MaterializeEffect::PublishFile {
+        path: rel.to_string(),
+        hash: Some(digest.clone()),
+        claimed_size: Some(*size),
+        claimed_mode: *mode,
+    };
+    match site
+        .authority
+        .publish_effect(&&CasBlobs(blob_reader), &effect)
+    {
+        Ok(_) => {}
+        Err(failure) => {
+            return Err(match failure.origin {
+                // Blob-read refusals propagate verbatim (cas/* codes).
+                crate::engine::Origin::BlobRead => failure.error,
+                _ => refusal(
+                    "restore/write-failed",
+                    failure.error.to_string(),
+                    JsonObject::new(),
+                ),
+            });
+        }
+    }
+    crash_point("restore:mid-write");
+    Ok(FileOutcome::Written)
 }
 
 enum ModeVerdict {
@@ -298,5 +403,47 @@ fn mode_verdict(
         // Cannot observe the mode here: the question was not answered
         // either way — never folded into Match or Differs.
         None => ModeVerdict::Unenforceable,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run_is_disjoint;
+    use crate::announce::ManifestEntry;
+
+    fn files(paths: &[&str]) -> Vec<ManifestEntry> {
+        paths
+            .iter()
+            .map(|p| ManifestEntry::File {
+                path: (*p).to_string(),
+                digest: "0".repeat(64),
+                size: 0,
+                mode: None,
+            })
+            .collect()
+    }
+
+    fn disjoint(paths: &[&str]) -> bool {
+        let entries = files(paths);
+        let run: Vec<&ManifestEntry> = entries.iter().collect();
+        run_is_disjoint(&run)
+    }
+
+    #[test]
+    fn siblings_and_cousins_may_run_concurrently() {
+        assert!(disjoint(&["a/x", "a/y", "b/x", "a/b/x"]));
+    }
+
+    #[test]
+    fn an_ancestor_path_or_a_duplicate_forces_sequential() {
+        assert!(!disjoint(&["a", "a/b"]));
+        assert!(!disjoint(&["a/b/c", "a/b"]));
+        assert!(!disjoint(&["a/x", "a/x"]));
+    }
+
+    #[test]
+    fn case_variants_count_as_one_name() {
+        assert!(!disjoint(&["README", "readme"]));
+        assert!(!disjoint(&["Dir", "dir/file"]));
     }
 }

@@ -322,11 +322,109 @@ pub fn scratch_materialize<D: DirHandle>(
 }
 
 /// Materialize with explicit options (tests shrink the blob cap here).
+/// Strictly sequential: one effect at a time, in execution order.
 pub fn scratch_materialize_with_options<D: DirHandle>(
     plan: &ReconcilePlan,
     authority: &ScratchMaterializeAuthority<D>,
     blob_source: impl BlobSource,
     options: MaterializeOptions,
+) -> Result<MaterializeReport, CheckpointError> {
+    let core_options = core_options_of(options);
+    materialize_driver(
+        plan,
+        authority,
+        &|effect| apply_one(authority, &blob_source, &core_options, effect),
+        &|effects| {
+            let mut results = Vec::with_capacity(effects.len());
+            let mut stopped = false;
+            for effect in effects {
+                if stopped {
+                    results.push(None);
+                    continue;
+                }
+                let outcome = apply_one(authority, &blob_source, &core_options, effect);
+                stopped = matches!(outcome, EntryOutcome::Failed { .. });
+                results.push(Some(outcome));
+            }
+            results
+        },
+    )
+}
+
+/// Materialize with a bounded pool of OS threads writing the FILE effects.
+///
+/// Observable behavior is the sequential path's: directories are created by
+/// the file writes exactly as before, files land in the first pass, links
+/// and modes follow in their own passes (a pass boundary is a barrier), and
+/// the report carries one outcome per effect in PLAN order with identical
+/// content. Stop-on-first-failure is preserved in the REPORT: every effect
+/// after the lowest-positioned failure is reported `NotAttempted`, even if a
+/// racing worker had already written it (a scratch is a throwaway tree; the
+/// receipt, not the leftover bytes, is the contract). Falls back to the
+/// sequential loop when `max_threads <= 1`, the batch is tiny, or a
+/// pause/crash seam is armed (seams assume one effect at a time).
+pub fn scratch_materialize_parallel<D, S>(
+    plan: &ReconcilePlan,
+    authority: &ScratchMaterializeAuthority<D>,
+    blob_source: S,
+    options: MaterializeOptions,
+    max_threads: usize,
+) -> Result<MaterializeReport, CheckpointError>
+where
+    D: DirHandle + Sync,
+    S: BlobSource + Sync,
+{
+    let core_options = core_options_of(options);
+    materialize_driver(
+        plan,
+        authority,
+        &|effect| apply_one(authority, &blob_source, &core_options, effect),
+        &|effects| {
+            crate::engine::run_pool(effects, max_threads, |effect| {
+                let outcome = apply_one(authority, &blob_source, &core_options, effect);
+                let failed = matches!(outcome, EntryOutcome::Failed { .. });
+                (outcome, failed)
+            })
+        },
+    )
+}
+
+fn core_options_of(options: MaterializeOptions) -> CoreOptions {
+    CoreOptions {
+        max_blob_bytes: options.max_blob_bytes,
+        mode_observable: options.mode_observable,
+    }
+}
+
+/// Apply one engine effect at the scratch site and map it onto the report
+/// vocabulary.
+fn apply_one<D: DirHandle, S: ?Sized + BlobSource>(
+    authority: &ScratchMaterializeAuthority<D>,
+    source: &S,
+    core_options: &CoreOptions,
+    effect: &MaterializeEffect,
+) -> EntryOutcome {
+    into_entry_outcome(
+        effect.path().to_string(),
+        apply_effect_internal(
+            &authority.parent,
+            authority.name.as_str(),
+            source,
+            core_options,
+            effect,
+        ),
+    )
+}
+
+/// The three-pass driver shared by the sequential and parallel entry points.
+/// `apply` runs ONE effect; `apply_batch` runs a run of independent file
+/// publishes and returns one entry per input (`None` = not attempted, which
+/// the runner guarantees only after a failure).
+fn materialize_driver<D: DirHandle>(
+    plan: &ReconcilePlan,
+    authority: &ScratchMaterializeAuthority<D>,
+    apply: &dyn Fn(&MaterializeEffect) -> EntryOutcome,
+    apply_batch: &dyn Fn(&[MaterializeEffect]) -> Vec<Option<EntryOutcome>>,
 ) -> Result<MaterializeReport, CheckpointError> {
     // §4.3: re-validate the acquisition before use.
     authority.parent.revalidate()?;
@@ -364,11 +462,6 @@ pub fn scratch_materialize_with_options<D: DirHandle>(
     // suite). Scratch-only policy stays HERE: acquisition re-validation and
     // witnessed emptiness above, scratch delete prohibition below, three-pass
     // ordering and stop-on-first-failure semantics around the loop.
-    let core_options = CoreOptions {
-        max_blob_bytes: options.max_blob_bytes,
-        mode_observable: options.mode_observable,
-    };
-
     let mut outcomes: Vec<Option<EntryOutcome>> = (0..plan.effects.len()).map(|_| None).collect();
     let mut stopped = false;
 
@@ -387,7 +480,50 @@ pub fn scratch_materialize_with_options<D: DirHandle>(
     let mut execution_order: Vec<usize> = (0..plan.effects.len()).collect();
     execution_order.sort_by_key(|&i| pass_rank(&plan.effects[i]));
 
-    for index in execution_order {
+    let mut cursor = 0;
+    while cursor < execution_order.len() {
+        let index = execution_order[cursor];
+
+        // A maximal run of consecutive file writes is one batch: the runner
+        // may execute it concurrently. Deletes, links and chmods stay
+        // one-at-a-time barriers, so every ordering rule above still holds.
+        if file_effect(&plan.effects[index]).is_some() {
+            let mut batch: Vec<usize> = Vec::new();
+            let mut effects: Vec<MaterializeEffect> = Vec::new();
+            while let Some(&i) = execution_order.get(cursor) {
+                let Some(effect) = file_effect(&plan.effects[i]) else {
+                    break;
+                };
+                batch.push(i);
+                effects.push(effect);
+                cursor += 1;
+            }
+            if stopped {
+                for &i in &batch {
+                    outcomes[i] = Some(EntryOutcome::NotAttempted {
+                        path: plan.effects[i].path().to_string(),
+                    });
+                }
+                continue;
+            }
+            let results = apply_batch(&effects);
+            for (&i, result) in batch.iter().zip(results) {
+                outcomes[i] = Some(match result {
+                    Some(outcome) => {
+                        if matches!(outcome, EntryOutcome::Failed { .. }) {
+                            stopped = true;
+                        }
+                        outcome
+                    }
+                    None => EntryOutcome::NotAttempted {
+                        path: plan.effects[i].path().to_string(),
+                    },
+                });
+            }
+            continue;
+        }
+        cursor += 1;
+
         if stopped {
             outcomes[index] = Some(EntryOutcome::NotAttempted {
                 path: plan.effects[index].path().to_string(),
@@ -414,61 +550,24 @@ pub fn scratch_materialize_with_options<D: DirHandle>(
                     }
                 }
             }
-            Effect::Chmod { path, mode } => into_entry_outcome(
-                path.clone(),
-                apply_effect_internal(
-                    &authority.parent,
-                    authority.name.as_str(),
-                    &blob_source,
-                    &core_options,
-                    &MaterializeEffect::SetMode {
-                        path: path.clone(),
-                        mode: *mode,
-                    },
-                ),
-            ),
+            Effect::Chmod { path, mode } => apply(&MaterializeEffect::SetMode {
+                path: path.clone(),
+                mode: *mode,
+            }),
             Effect::CreateLink { path, target } | Effect::RewriteLink { path, target, .. } => {
-                into_entry_outcome(
-                    path.clone(),
-                    apply_effect_internal(
-                        &authority.parent,
-                        authority.name.as_str(),
-                        &blob_source,
-                        &core_options,
-                        &MaterializeEffect::PublishLink {
-                            path: path.clone(),
-                            target: target.clone(),
-                        },
-                    ),
-                )
+                apply(&MaterializeEffect::PublishLink {
+                    path: path.clone(),
+                    target: target.clone(),
+                })
             }
-            Effect::CreateFile {
-                path,
-                hash,
-                size,
-                mode,
-            }
-            | Effect::WriteFile {
-                path,
-                hash,
-                size,
-                mode,
-                ..
-            } => into_entry_outcome(
-                path.clone(),
-                apply_effect_internal(
-                    &authority.parent,
-                    authority.name.as_str(),
-                    &blob_source,
-                    &core_options,
-                    &MaterializeEffect::PublishFile {
-                        path: path.clone(),
-                        hash: hash.clone(),
-                        claimed_size: *size,
-                        claimed_mode: *mode,
-                    },
-                ),
-            ),
+            // File writes are batched above; this arm only keeps the match
+            // exhaustive.
+            Effect::CreateFile { .. } | Effect::WriteFile { .. } => match file_effect(effect) {
+                Some(file) => apply(&file),
+                None => EntryOutcome::NotAttempted {
+                    path: effect.path().to_string(),
+                },
+            },
         };
         if matches!(outcome, EntryOutcome::Failed { .. }) {
             stopped = true;
@@ -491,6 +590,31 @@ pub fn scratch_materialize_with_options<D: DirHandle>(
         outcomes,
         completed,
     })
+}
+
+/// The engine effect for one planned file write (`None` for any other kind).
+fn file_effect(effect: &Effect) -> Option<MaterializeEffect> {
+    match effect {
+        Effect::CreateFile {
+            path,
+            hash,
+            size,
+            mode,
+        }
+        | Effect::WriteFile {
+            path,
+            hash,
+            size,
+            mode,
+            ..
+        } => Some(MaterializeEffect::PublishFile {
+            path: path.clone(),
+            hash: hash.clone(),
+            claimed_size: *size,
+            claimed_mode: *mode,
+        }),
+        _ => None,
+    }
 }
 
 /// Join scratch name and effect path into one root-relative path.

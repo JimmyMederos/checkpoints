@@ -82,7 +82,7 @@ pub use describe::{
 };
 #[doc(hidden)]
 /// Mechanical same-symbol evidence for the shared-core proofs.
-pub use engine::engine_effect_applications;
+pub use engine::{default_write_threads, engine_effect_applications, parallel_map};
 pub use execute::{
     confirm_plan, execute_restore, ConsentToken, ExecuteArgs, ExecuteOutcome, RestorePlan,
     RootOverrideEvidence,
@@ -92,8 +92,8 @@ pub use manifest::{
     MODE_MASK,
 };
 pub use materialize::{
-    scratch_materialize, scratch_materialize_with_options, EntryOutcome, MaterializeOptions,
-    MaterializeReport, ScratchMaterializeAuthority,
+    scratch_materialize, scratch_materialize_parallel, scratch_materialize_with_options,
+    EntryOutcome, MaterializeOptions, MaterializeReport, ScratchMaterializeAuthority,
 };
 pub use plan::{
     plan_reconcile, Boundary, Conflict, Effect, ObservedKind, PlanSummary, ReconcilePlan,

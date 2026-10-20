@@ -331,8 +331,38 @@ impl<D: DirHandle> RootedDir<D> {
     /// checked before the walk descends through it (BLOCKER 1).
     pub fn ensure_dir_all(&self, rel: &str) -> Result<(), CheckpointError> {
         let components = validate_rel_path(rel)?;
-        let mut dir = self.root_handle_clone()?;
-        for component in &components {
+        // FAST START: find the DEEPEST EXISTING prefix with one no-follow
+        // multi-component open per candidate (longest first), then run the
+        // creating loop only over the missing tail. An existing chain costs
+        // one open; a new leaf directory costs two. Only taken when no
+        // identity is forbidden — forbidden-identity enforcement needs
+        // every intermediate handle witnessed, which only the full
+        // component loop provides. Any non-absent failure restarts the full
+        // loop, which owns the typed error vocabulary.
+        let mut start = 0;
+        let mut dir = None;
+        if self.forbidden.is_empty() {
+            let names = as_names(&components);
+            for k in (0..=names.len()).rev() {
+                match self.root.open_path(&names[..k]) {
+                    Ok(found) => {
+                        start = k;
+                        dir = Some(found);
+                        break;
+                    }
+                    Err(e) if is_absent(&e) => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+        let mut dir = match dir {
+            Some(dir) => dir,
+            None => {
+                start = 0;
+                self.root_handle_clone()?
+            }
+        };
+        for component in &components[start..] {
             let name = OsStr::new(component);
             match dir.open_subdir(name) {
                 Ok(child) => {
@@ -478,6 +508,18 @@ impl<D: DirHandle> RootedDir<D> {
         components: &[String],
         rel: &str,
     ) -> Result<Option<D>, CheckpointError> {
+        // One no-follow multi-component open when nothing is forbidden (see
+        // `ensure_dir_all`): on Linux the kernel refuses any symlinked
+        // component and any escape in the same syscall that walks. An absent
+        // chain is the answer; any OTHER failure is re-derived by the
+        // component loop below so its typed error is byte-identical.
+        if self.forbidden.is_empty() {
+            match self.root.open_path(&as_names(components)) {
+                Ok(dir) => return Ok(Some(dir)),
+                Err(e) if is_absent(&e) => return Ok(None),
+                Err(_) => {}
+            }
+        }
         let mut dir = self.root_handle_clone()?;
         for component in components {
             match dir.open_subdir(OsStr::new(component)) {
@@ -557,4 +599,10 @@ impl<D: DirHandle> RootedDir<D> {
             .open_subdir(OsStr::new("."))
             .map_err(|e| io_err(e, "clone root handle", "<root>"))
     }
+}
+
+/// Borrow validated path components as `&str` names for
+/// [`DirHandle::open_path`].
+fn as_names(components: &[String]) -> Vec<&str> {
+    components.iter().map(String::as_str).collect()
 }

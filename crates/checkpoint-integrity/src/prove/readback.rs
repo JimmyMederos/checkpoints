@@ -22,6 +22,10 @@ pub(super) struct ReadBack {
 /// materializer's per-path account, consulted ONLY to name an effect the
 /// rehearsal could not exercise (an `Unsupported` outcome) instead of
 /// guessing at the disk.
+/// Entries per read-back work unit: big enough to amortize scheduling, small
+/// enough that the pool balances a tree with a few huge files.
+const READBACK_CHUNK: usize = 64;
+
 pub(super) fn read_back(
     manifest: &TreeManifest,
     target: &ResolvedTarget,
@@ -31,13 +35,45 @@ pub(super) fn read_back(
     // consumed by the materializer, and read-back gets its own contained
     // root rather than reaching into private state.
     let root = PlatformRootedDir::open(&target.path).map_err(Error::Checkpoint)?;
+    // Contiguous chunks are read and hashed concurrently, then concatenated
+    // IN MANIFEST ORDER: the rows and the counters are exactly what the
+    // sequential loop produced (every entry's verdict depends only on its
+    // own bytes on disk).
+    let chunks: Vec<&[ManifestEntry]> = manifest.entries().chunks(READBACK_CHUNK).collect();
+    let parts = checkpoint_reconcile::parallel_map(
+        &chunks,
+        checkpoint_reconcile::default_write_threads(),
+        |chunk| read_back_chunk(&root, chunk, target, accounts),
+    );
+    let mut merged = ReadBack {
+        rows: Vec::new(),
+        files: 0,
+        links: 0,
+        bytes: 0,
+    };
+    for part in parts {
+        merged.rows.extend(part.rows);
+        merged.files += part.files;
+        merged.links += part.links;
+        merged.bytes += part.bytes;
+    }
+    Ok(merged)
+}
+
+/// The sequential read-back of one contiguous run of manifest entries.
+fn read_back_chunk(
+    root: &PlatformRootedDir,
+    entries: &[ManifestEntry],
+    target: &ResolvedTarget,
+    accounts: &std::collections::HashMap<&str, &EntryOutcome>,
+) -> ReadBack {
     let mut rows = Vec::new();
     let mut files = 0u64;
     let mut links = 0u64;
     let mut bytes = 0u64;
     let mode_observable = !cfg!(windows);
 
-    for entry in manifest.entries() {
+    for entry in entries {
         let ManifestEntry::File {
             path,
             hash,
@@ -225,12 +261,12 @@ pub(super) fn read_back(
         matched.extend(mode_verdict(*mode, observed_mode, mode_observable));
         rows.push(row(&matched));
     }
-    Ok(ReadBack {
+    ReadBack {
         rows,
         files,
         links,
         bytes,
-    })
+    }
 }
 
 /// `proveLink` (`prove-verb.mjs:316-338`): read the restored link back

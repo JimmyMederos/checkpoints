@@ -152,19 +152,21 @@ impl<D: DirHandle> StagedPublication<'_, D> {
         // destination parent as a CHILD ROOT through the root handle:
         // every component opened no-follow and forbidden-checked (the
         // walk witnesses each opened handle's identity before descending).
-        if !components.is_empty() {
-            self.root.ensure_dir_all(dest_parent_rel)?;
-        }
-        let dest_dir = self
-            .root
-            .walk(&components, dest_parent_rel)?
-            .ok_or_else(|| {
-                io_err(
-                    io::Error::from(io::ErrorKind::NotFound),
-                    "open destination directory",
-                    dest_parent_rel,
-                )
-            })?;
+        let existing = self.root.walk(&components, dest_parent_rel)?;
+        let existing = match existing {
+            Some(dir) => Some(dir),
+            None => {
+                self.root.ensure_dir_all(dest_parent_rel)?;
+                self.root.walk(&components, dest_parent_rel)?
+            }
+        };
+        let dest_dir = existing.ok_or_else(|| {
+            io_err(
+                io::Error::from(io::ErrorKind::NotFound),
+                "open destination directory",
+                dest_parent_rel,
+            )
+        })?;
         let dest_identity = dest_dir
             .identity()
             .map_err(|e| io_err(e, "witness destination identity", dest_parent_rel))?;
@@ -385,10 +387,17 @@ impl<D: DirHandle> RootedDir<D> {
         let components = validate_rel_path(rel)?;
         let (parent_components, final_name) = components.split_at(components.len() - 1);
         let final_name = &final_name[0];
-        if !parent_components.is_empty() {
-            self.ensure_dir_all(&parent_components.join("/"))?;
-        }
-        let dir = self.walk(parent_components, rel)?.ok_or_else(|| {
+        // Walk first: an existing parent chain (the common case) costs one
+        // walk. Only an ABSENT chain pays for creation and a second walk.
+        let existing = self.walk(parent_components, rel)?;
+        let dir = match existing {
+            Some(dir) => Some(dir),
+            None => {
+                self.ensure_dir_all(&parent_components.join("/"))?;
+                self.walk(parent_components, rel)?
+            }
+        };
+        let dir = dir.ok_or_else(|| {
             // ensure_dir_all just created this chain; absence here means it
             // vanished under us mid-operation (A3) — absent is an answer.
             io_err(

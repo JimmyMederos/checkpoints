@@ -10,8 +10,9 @@ use checkpoint_history::error::{refusal, Error};
 use checkpoint_history::lanes::{read_manifest, FILES_LANE};
 use checkpoint_history::store::StoreReader;
 use checkpoint_reconcile::{
-    plan_reconcile, scratch_materialize, EntryOutcome, ReconcilePolicy,
-    ScratchMaterializeAuthority, TreeManifest, TreeObservation,
+    default_write_threads, plan_reconcile, scratch_materialize_parallel, EntryOutcome,
+    MaterializeOptions, ReconcilePolicy, ScratchMaterializeAuthority, TreeManifest,
+    TreeObservation,
 };
 
 use super::{
@@ -182,7 +183,16 @@ fn rehearse(
     let parent = PlatformRootedDir::open(&parent_path).map_err(Error::Checkpoint)?;
     let authority =
         ScratchMaterializeAuthority::from_directory(parent, &name).map_err(Error::Checkpoint)?;
-    let report = scratch_materialize(&plan, &authority, &store.blobs).map_err(Error::Checkpoint)?;
+    // The write pass fans file publishes across a bounded pool of OS threads;
+    // the report (and every refusal) is identical to the sequential path.
+    let report = scratch_materialize_parallel(
+        &plan,
+        &authority,
+        &store.blobs,
+        MaterializeOptions::default(),
+        default_write_threads(),
+    )
+    .map_err(Error::Checkpoint)?;
 
     // A CORRUPT OBJECT STOPS THE REHEARSAL. The first Failed outcome with a
     // `cas/*` code is the same refusal the JS raises when the executor's read

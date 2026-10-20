@@ -184,6 +184,24 @@ pub trait DirHandle: Sized {
     /// Open a direct child directory, no-follow on the named component.
     fn open_subdir(&self, name: &OsStr) -> io::Result<Self>;
 
+    /// Open the directory `components` (single path components, already
+    /// validated by the caller) beneath THIS handle, no-follow on EVERY
+    /// component, as one backend call. Semantically identical to cloning
+    /// this handle and calling [`Self::open_subdir`] once per component —
+    /// which is exactly the default — but a backend may collapse the walk
+    /// into one kernel round trip (Linux `openat2` with
+    /// `RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH`), with the kernel itself
+    /// refusing any symlink or escape in any component. Error vocabulary
+    /// is the same as `open_subdir`'s (ENOENT absent, ELOOP/ENOTDIR typed).
+    /// Empty `components` yields a fresh handle to this same directory.
+    fn open_path(&self, components: &[&str]) -> io::Result<Self> {
+        let mut dir = self.open_subdir(OsStr::new("."))?;
+        for component in components {
+            dir = dir.open_subdir(OsStr::new(component))?;
+        }
+        Ok(dir)
+    }
+
     /// Open a direct child for reading: no-follow, non-blocking (a FIFO
     /// must not hang the open), read-only.
     fn open_file(&self, name: &OsStr) -> io::Result<File>;

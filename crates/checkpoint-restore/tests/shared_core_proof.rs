@@ -37,6 +37,8 @@ use checkpoint_reconcile::{
     plan_reconcile, scratch_materialize, ManifestEntry as PlanEntry, ReconcilePolicy,
     ScratchMaterializeAuthority, TreeManifest, TreeObservation,
 };
+#[cfg(unix)]
+use checkpoint_reconcile::{scratch_materialize_parallel, MaterializeOptions};
 use checkpoint_restore::announce::{CapturedPaths, DeleteThresholds, DEFAULT_DELETE_THRESHOLDS};
 use checkpoint_restore::execute::{confirm_plan, execute_restore, ExecuteArgs, RestorePlan};
 use checkpoint_restore::rescue::RescueSink;
@@ -106,9 +108,14 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
+    fixture_seeded(seed)
+}
+
+/// A fixture over a tree laid down by `seed_tree` (the captured project).
+fn fixture_seeded(seed_tree: impl FnOnce(&Path)) -> Fixture {
     let project = unique_temp("proj");
     let store = unique_temp("store");
-    seed(&project);
+    seed_tree(&project);
     init_store(&store, "shared-core-project", "shared-core-root", || 0).unwrap();
     let publisher = Publisher::open(&store).unwrap();
     let mut journey = SaveJourney {
@@ -632,4 +639,87 @@ fn corrupt_object_refuses_with_the_same_typed_code_from_both_paths() {
         );
     }
     let _ = landed_any_file;
+}
+
+// ---------------------------------------------------------------------------
+// 4. PARALLEL WRITE PASSES: identical trees from every path
+// ---------------------------------------------------------------------------
+
+/// A tree big enough that the write passes fan out across threads: 160 files
+/// in 16 directories, mixed modes, some empty, plus links.
+#[cfg(unix)]
+fn seed_large(base: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    for i in 0..160usize {
+        let dir = base.join(format!("d{}/sub{}", i % 16, i % 3));
+        std::fs::create_dir_all(&dir).unwrap();
+        let body: Vec<u8> = (0..(i * 53) % 3000)
+            .map(|b| ((b * 7 + i) % 253) as u8)
+            .collect();
+        let file = dir.join(format!("file{i}.dat"));
+        std::fs::write(&file, &body).unwrap();
+        let mode = if i % 4 == 0 { 0o750 } else { 0o640 };
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        if i % 25 == 0 {
+            std::os::unix::fs::symlink(format!("file{i}.dat"), dir.join(format!("alias{i}")))
+                .unwrap();
+        }
+    }
+}
+
+/// Sequential scratch, PARALLEL scratch and the live restore (whose write
+/// pass runs the file entries on a bounded thread pool) all publish the same
+/// bytes, modes and links, and the scratch receipts agree exactly.
+#[test]
+#[cfg(unix)]
+fn large_tree_is_identical_across_sequential_parallel_and_live_write_passes() {
+    let _serial = EVIDENCE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let fx = fixture_seeded(seed_large);
+
+    let sequential = unique_temp("large-seq");
+    let seq_report = scratch_leg(&fx, &sequential);
+    assert!(seq_report.completed, "{:?}", seq_report.outcomes);
+
+    let parallel = unique_temp("large-par");
+    let manifest = TreeManifest::from_payload(&fx.payload).unwrap();
+    let policy = ReconcilePolicy {
+        accept_different_root: true,
+        ..ReconcilePolicy::default()
+    };
+    let plan = plan_reconcile(&manifest, &empty_observation(&parallel), &policy).unwrap();
+    let parent = PlatformRootedDir::open(parallel.parent().unwrap()).unwrap();
+    let name = parallel.file_name().unwrap().to_str().unwrap();
+    let authority = ScratchMaterializeAuthority::from_directory(parent, name).unwrap();
+    let par_report = scratch_materialize_parallel(
+        &plan,
+        &authority,
+        &fx.reader.blobs,
+        MaterializeOptions::default(),
+        8,
+    )
+    .unwrap();
+    assert_eq!(
+        format!("{:?}", seq_report.outcomes),
+        format!("{:?}", par_report.outcomes),
+        "scratch receipts differ between sequential and parallel"
+    );
+
+    let live = unique_temp("large-live");
+    live_leg(&fx, &live);
+
+    let inv = inventory(&sequential);
+    assert!(inv.len() > 160, "fixture too small to exercise the pool");
+    assert_eq!(inv, inventory(&parallel), "parallel scratch tree differs");
+    assert_eq!(inv, inventory(&live), "live restore tree differs");
+    assert_eq!(hashes(&sequential), hashes(&parallel));
+    assert_eq!(hashes(&sequential), hashes(&live));
+    for (rel, kind, _, _) in &inv {
+        if *kind == b'L' {
+            let target = std::fs::read_link(sequential.join(rel)).unwrap();
+            assert_eq!(target, std::fs::read_link(parallel.join(rel)).unwrap());
+            assert_eq!(target, std::fs::read_link(live.join(rel)).unwrap());
+        }
+    }
 }
