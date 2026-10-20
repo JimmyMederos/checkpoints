@@ -609,6 +609,38 @@ impl<D: DirHandle> RootedDir<D> {
             .map_err(|e| io_err(e, "rmdir", rel))
     }
 
+    /// Rename the entry at `from` to `to` (both relative to this authority;
+    /// either may be a directory) WITHOUT replacing anything at `to`: an
+    /// occupied destination is a typed failure. Both parent chains are walked
+    /// no-follow through the authority, and the rename itself is one
+    /// `renameat`-style call between the two pinned parent handles, so an
+    /// ancestor swapped for a link refuses instead of moving something
+    /// elsewhere. The entry is moved as the thing it is: a symlink is moved
+    /// as a link, never followed. Absence of `from` is the `ENOENT`-coded
+    /// error, not success: a caller that renames expects the thing to be
+    /// there.
+    pub fn rename_noreplace(&self, from: &str, to: &str) -> Result<(), CheckpointError> {
+        let from_components = validate_rel_path(from)?;
+        let to_components = validate_rel_path(to)?;
+        let (from_dir, from_name) = self.walk_parent(&from_components, from)?.ok_or_else(|| {
+            io_err(
+                io::Error::from(io::ErrorKind::NotFound),
+                "rename source",
+                from,
+            )
+        })?;
+        let (to_dir, to_name) = self.walk_parent(&to_components, to)?.ok_or_else(|| {
+            io_err(
+                io::Error::from(io::ErrorKind::NotFound),
+                "rename target parent",
+                to,
+            )
+        })?;
+        from_dir
+            .rename_noreplace(OsStr::new(from_name), &to_dir, OsStr::new(to_name))
+            .map_err(|e| io_err(e, "rename", from))
+    }
+
     /// Walk to the parent of the last component, returning it and the final
     /// component name.
     pub(super) fn walk_parent<'a>(

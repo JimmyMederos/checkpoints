@@ -302,3 +302,44 @@ fn promotion_refuses_a_symlinked_destination_parent() {
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
 }
+
+#[test]
+fn rename_noreplace_moves_a_directory_and_never_replaces() {
+    let base = TempDir::new("rename-noreplace");
+    std::fs::create_dir_all(base.path().join("tree/inner")).unwrap();
+    std::fs::write(base.path().join("tree/inner/file"), b"payload").unwrap();
+    std::fs::create_dir(base.path().join("trash")).unwrap();
+    std::fs::create_dir(base.path().join("occupied")).unwrap();
+    let root = StdRootedDir::open(base.path()).unwrap();
+
+    // Into a sibling directory, as one handle-relative rename.
+    root.rename_noreplace("tree", "trash/op-1").unwrap();
+    assert!(!base.path().join("tree").exists());
+    assert_eq!(
+        std::fs::read(base.path().join("trash/op-1/inner/file")).unwrap(),
+        b"payload"
+    );
+
+    // An occupied destination is refused, and nothing moves.
+    let err = root.rename_noreplace("trash/op-1", "occupied").unwrap_err();
+    assert!(err.message.contains("rename"), "{err:?}");
+    assert!(base.path().join("trash/op-1/inner/file").exists());
+
+    // A missing source is an error, not silent success.
+    assert!(root.rename_noreplace("nothing", "trash/op-2").is_err());
+}
+
+#[test]
+fn rename_noreplace_moves_a_symlink_as_a_link() {
+    let base = TempDir::new("rename-link");
+    std::fs::create_dir(base.path().join("real")).unwrap();
+    std::fs::write(base.path().join("real/keep"), b"x").unwrap();
+    std::os::unix::fs::symlink("real", base.path().join("link")).unwrap();
+    let root = StdRootedDir::open(base.path()).unwrap();
+    root.rename_noreplace("link", "moved").unwrap();
+    assert!(std::fs::symlink_metadata(base.path().join("moved"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(base.path().join("real/keep").exists(), "target untouched");
+}
