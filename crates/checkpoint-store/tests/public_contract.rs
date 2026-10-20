@@ -163,6 +163,7 @@ fn store_owned_refusal_snapshot_is_exact() {
         "fs/type-mismatch",
         "gc/bad-run-id",
         "gc/cannot-assess",
+        "gc/receipt-run-exists",
         "head/bad-shape",
         "head/delete-current",
         "head/delete-last",
@@ -274,6 +275,7 @@ fn gc_surface_and_crash_vocabulary_are_exact() {
             "gc:sweep-done-run-unclosed",
             "gc:head-decisions-written-none-closed",
             "gc:head-removed-progress-unwritten",
+            "gc:overflow-row-written-run-unremoved",
         ]
     );
     for seam in checkpoint_store::GC_CRASH_POINTS {

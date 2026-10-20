@@ -3,11 +3,14 @@
 //! quarantine look-aside `verify` asks FIRST (physical evidence about these
 //! bytes before the receipts' record of a decision about them).
 //!
-//! Four states, never two: `retired` (the sweep's own progress receipt says
-//! this run took it), `planned` (a run DECIDED it collectable and never
-//! recorded taking it), `unexplained` (no receipt accounts for it — an
-//! alarm), `receipts-unreadable` (the receipts could not be READ). Sentences
-//! are ported verbatim from `whyItIsGone`.
+//! Five states, never two: `retired` (the sweep's own progress receipt says
+//! this run took it), `receipts-overflowed` (the run that took it has since
+//! been pruned by receipt retention; `gc/receipt-overflow.jsonl` — written
+//! BEFORE the run directory was removed — still says it took it), `planned`
+//! (a run DECIDED it collectable and never recorded taking it),
+//! `unexplained` (no receipt accounts for it — an alarm),
+//! `receipts-unreadable` (the receipts could not be READ). Sentences are
+//! ported verbatim from `whyItIsGone`, the overflow one is new.
 //!
 //! All filesystem access goes through [`StoreFs`], the crate's one
 //! `checkpoint_fs::RootedDir` shim. A receipt file obeys the append-only
@@ -30,6 +33,8 @@ use checkpoint_fs::{ByteBudget, DirEntryInfo, EntryKind, EntryMeta, PlatformRoot
 const GC_RUNS_DIR: &str = "gc";
 const DECISIONS: &str = "decisions.jsonl";
 const PROGRESS: &str = "swept.jsonl";
+/// Append-only ledger of runs whose directories receipt retention pruned.
+const OVERFLOW_LEDGER: &str = "gc/receipt-overflow.jsonl";
 
 /// Receipt files are read unbounded in the JS (`readFile`); the RootedDir
 /// law requires an explicit budget, so this role gets a generous one. A
@@ -121,6 +126,7 @@ impl StoreFs {
 
 /// `gone.state` values (`GONE_*` in sweep.mjs).
 pub const GONE_RETIRED: &str = "retired";
+pub const GONE_OVERFLOWED: &str = "receipts-overflowed";
 pub const GONE_PLANNED: &str = "planned";
 pub const GONE_UNEXPLAINED: &str = "unexplained";
 pub const GONE_UNREADABLE: &str = "receipts-unreadable";
@@ -318,7 +324,70 @@ pub fn explain_missing_object(
             }
         }
     }
+    // A run directory that still exists is stronger evidence than the
+    // ledger (it was returned above); the ledger outranks a bare `planned`
+    // decision, because it records what the pruned run actually took.
+    match overflow_row(fs, kind, id) {
+        Ok(Some(overflowed)) => return overflowed,
+        Ok(None) => {}
+        Err(error) => {
+            return GoneExplanation {
+                state: GONE_UNREADABLE,
+                detail: Some(format!(
+                    "{} reading {}",
+                    error.code,
+                    store_root.join(OVERFLOW_LEDGER).display()
+                )),
+                ..GoneExplanation::simple(GONE_UNREADABLE)
+            };
+        }
+    }
     decision.unwrap_or_else(|| GoneExplanation::simple(GONE_UNEXPLAINED))
+}
+
+/// The ledger row, if any, of a pruned run that took `kind`/`id`. An absent
+/// ledger is no rows; an unreadable or interior-torn one is an error (the
+/// caller turns it into the unreadable state — never a guess).
+fn overflow_row(
+    fs: &StoreFs,
+    kind: &str,
+    id: &str,
+) -> Result<Option<GoneExplanation>, CheckpointError> {
+    for row in read_rows(fs, OVERFLOW_LEDGER)? {
+        let Some(object) = row.as_object() else {
+            continue;
+        };
+        if object.get("record_type") != Some(&JsonValue::from("checkpoint-gc-receipt-overflow")) {
+            continue;
+        }
+        let took_it = object
+            .get("object_ids")
+            .and_then(JsonValue::as_array)
+            .is_some_and(|ids| {
+                ids.iter().filter_map(JsonValue::as_object).any(|entry| {
+                    entry.get("kind") == Some(&JsonValue::from(kind))
+                        && entry.get("id") == Some(&JsonValue::from(id))
+                })
+            });
+        if !took_it {
+            continue;
+        }
+        return Ok(Some(GoneExplanation {
+            state: GONE_OVERFLOWED,
+            run: object
+                .get("run")
+                .and_then(JsonValue::as_str)
+                .map(str::to_string),
+            at: object
+                .get("finished_at")
+                .or_else(|| object.get("removed_at"))
+                .cloned()
+                .unwrap_or(JsonValue::Null),
+            reason: object.get("reason").cloned().unwrap_or(JsonValue::Null),
+            detail: None,
+        }));
+    }
+    Ok(None)
 }
 
 /// `String(at).slice(0, 10)` — `at` is an ISO timestamp string in every
@@ -349,6 +418,18 @@ pub fn why_it_is_gone(gone: &GoneExplanation) -> String {
                 gone.run.as_deref().unwrap_or("null"),
                 on,
                 reason
+            )
+        }
+        GONE_OVERFLOWED => {
+            let on = if checkpoint_format::js_truthy(&gone.at) {
+                format!(" on {}", date_hint(&gone.at))
+            } else {
+                String::new()
+            };
+            format!(
+                "Sweep run {}{} COLLECTED it, and that run's detailed receipts have since been pruned by receipt retention; the overflow ledger (gc/receipt-overflow.jsonl) still records it: undo history that old has retired, which is retention working rather than damage — every checkpoint a head still names is kept forever.",
+                gone.run.as_deref().unwrap_or("null"),
+                on
             )
         }
         GONE_PLANNED => {
@@ -393,6 +474,16 @@ mod tests {
             why_it_is_gone(&retired),
             "Sweep run 2026-01-30T00-00-00-000Z on 2026-01-30 COLLECTED it (beyond the 90-day horizon): undo history that old has retired, which is retention working rather than damage — every checkpoint a head still names is kept forever."
         );
+        let overflowed = GoneExplanation {
+            state: GONE_OVERFLOWED,
+            run: Some("r0".to_string()),
+            at: JsonValue::from("2026-01-30T00:00:00.000Z"),
+            reason: JsonValue::Null,
+            detail: None,
+        };
+        assert!(why_it_is_gone(&overflowed).starts_with(
+            "Sweep run r0 on 2026-01-30 COLLECTED it, and that run's detailed receipts"
+        ));
         let planned = GoneExplanation {
             state: GONE_PLANNED,
             run: Some("r1".to_string()),

@@ -6,6 +6,8 @@ mod core;
 mod receipts;
 #[path = "gc/rescue.rs"]
 mod rescue;
+#[path = "gc/retention.rs"]
+mod retention;
 #[path = "gc/safety.rs"]
 mod safety;
 #[path = "gc/support.rs"]

@@ -421,6 +421,91 @@ fn head_close_case(seam: &str, scale: usize) {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A finished run directory fabricated the way a real run leaves it.
+fn hand_run(root: &Path, index: usize) -> String {
+    let run = format!("hand-{index:02}");
+    let dir = root.join("gc").join(&run);
+    std::fs::create_dir_all(dir.join("removals")).unwrap();
+    let blob = format!("hand blob {index}\n");
+    let id = checkpoint_format::sha256_hex(blob.as_bytes());
+    let row = |record_type: &str, extra: &str| {
+        format!(
+            "{{\"record_type\":\"{record_type}\",\"run\":\"{run}\",\"kind\":\"blob\",\"id\":\"{id}\",\"bytes\":{}{extra}}}\n",
+            blob.len()
+        )
+    };
+    std::fs::write(
+        dir.join("decisions.jsonl"),
+        row("checkpoint-gc-decision", ",\"verdict\":\"collectable\""),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("swept.jsonl"),
+        row("checkpoint-gc-swept", ",\"present\":true"),
+    )
+    .unwrap();
+    std::fs::write(dir.join("removals").join(format!("blob-{id}")), b"").unwrap();
+    std::fs::write(
+        dir.join("done.json"),
+        format!(
+            "{{\"record_type\":\"checkpoint-gc-run\",\"run\":\"{run}\",\"finished_at\":\"2026-03-{:02}T00:00:00.000Z\"}}\n",
+            index + 1
+        ),
+    )
+    .unwrap();
+    run
+}
+
+/// Receipt pruning killed after the ledger row is durable and before the
+/// run directory is removed: the rerun neither duplicates the row nor
+/// leaves the run behind.
+fn overflow_case(scale: usize) {
+    let root = fixture(&format!("overflow-{scale}"));
+    // 8 + scale - 1 finished runs; the killed run makes 8 + scale, so
+    // `scale` overflow runs, the first of which is ledgered then killed.
+    let hand: Vec<String> = (0..8 + scale - 1).map(|i| hand_run(&root, i)).collect();
+    killed_probe(&root, "gc:overflow-row-written-run-unremoved");
+    let ledger = root.join("gc/receipt-overflow.jsonl");
+    let rows = rows_of(&ledger);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].get("run"),
+        Some(&checkpoint_format::JsonValue::from(hand[0].as_str()))
+    );
+    assert!(root.join("gc").join(&hand[0]).is_dir(), "not yet removed");
+    let first_row = std::fs::read_to_string(&ledger).unwrap();
+
+    plain_resume(&root);
+
+    let after = rows_of(&ledger);
+    // Overflow after the resume: (8 + scale - 1) hand + killed + resumed - 8.
+    assert_eq!(after.len(), scale + 1);
+    assert!(std::fs::read_to_string(&ledger)
+        .unwrap()
+        .starts_with(&first_row));
+    let mut ledgered: Vec<String> = after
+        .iter()
+        .map(|row| {
+            row.get("run")
+                .and_then(checkpoint_format::JsonValue::as_str)
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    let mut expected: Vec<String> = hand[..scale + 1].to_vec();
+    ledgered.sort();
+    expected.sort();
+    assert_eq!(
+        ledgered, expected,
+        "each overflow run ledgered exactly once"
+    );
+    for run in &expected {
+        assert!(!root.join("gc").join(run).exists(), "{run} removed");
+    }
+    assert_eq!(run_dirs(&root).len(), 8);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--probe") {
@@ -433,6 +518,7 @@ fn main() {
                 "gc:head-decisions-written-none-closed" | "gc:head-removed-progress-unwritten" => {
                     head_close_case(seam, scale)
                 }
+                "gc:overflow-row-written-run-unremoved" => overflow_case(scale),
                 _ => one_case(seam, scale),
             }
         }

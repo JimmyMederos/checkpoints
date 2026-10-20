@@ -8,7 +8,8 @@ use checkpoint_history::store::StoreReader;
 use crate::envelope::{open_all, KeyProvider, SealedEntry};
 use crate::jsval::field;
 use crate::receipts::{
-    explain_missing_object, quarantine_copy, why_it_is_gone, StoreFs, GONE_RETIRED, GONE_UNREADABLE,
+    explain_missing_object, quarantine_copy, why_it_is_gone, StoreFs, GONE_OVERFLOWED,
+    GONE_RETIRED, GONE_UNREADABLE,
 };
 
 use super::{
@@ -98,10 +99,12 @@ pub(super) fn account_for_missing(
     }
     let gone = explain_missing_object(fs, &store.paths.root, kind, id);
     let detail = why_it_is_gone(&gone);
-    if gone.state == GONE_RETIRED {
+    // An overflowed account is retention too: the pruned run's own ledger
+    // row says GC took it, so it counts as retired, with its own `gone`.
+    if gone.state == GONE_RETIRED || gone.state == GONE_OVERFLOWED {
         return MissingAccount {
             state: VERIFY_RETIRED,
-            gone: JsonValue::from(GONE_RETIRED),
+            gone: JsonValue::from(gone.state),
             detail,
         };
     }

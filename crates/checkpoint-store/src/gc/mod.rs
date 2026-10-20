@@ -1,6 +1,7 @@
 //! Conservative store collection: fresh mark, durable decision, witnessed sweep.
 
 mod plan;
+mod prune;
 mod receipts;
 mod render;
 mod rescue;
@@ -18,7 +19,8 @@ pub(crate) const DEFAULT_GRACE_MS: f64 = 3_600_000.0;
 
 /// The irreversible collection crash boundaries: the four sweep windows,
 /// the two rescue-head closing windows (decisions durable but nothing
-/// closed; a head removed but its progress row unwritten).
+/// closed; a head removed but its progress row unwritten) and the receipt
+/// retention window (ledger row durable, run directory not yet removed).
 pub const GC_CRASH_POINTS: &[&str] = &[
     "gc:receipts-written-nothing-swept",
     "gc:records-deleted-blobs-pending",
@@ -26,6 +28,7 @@ pub const GC_CRASH_POINTS: &[&str] = &[
     "gc:sweep-done-run-unclosed",
     "gc:head-decisions-written-none-closed",
     "gc:head-removed-progress-unwritten",
+    "gc:overflow-row-written-run-unremoved",
 ];
 
 /// One GC invocation. A non-consented request is an unlocked read-only report;
@@ -231,6 +234,7 @@ pub fn garbage_collect(request: GcRequest) -> Result<GcOutcome, CheckpointError>
         let pending = receipts::pending_runs(&authority)?;
         receipts::recover_pending_transitions(&authority, &pending)?;
         let run = receipts::new_run_id(now_ms())?;
+        receipts::assert_run_free(&authority, &run)?;
         // OWNERSHIP FIRST: nothing below may close a head of a store the
         // caller did not assert (the mark re-validates; this must precede it).
         let config =
@@ -268,6 +272,11 @@ pub fn garbage_collect(request: GcRequest) -> Result<GcOutcome, CheckpointError>
         for old in &pending {
             receipts::close_pending(&authority, old, &run, now_ms())?;
         }
+        // Receipt retention runs only after the sweep and every pending run
+        // are closed, so the newest finished runs it keeps include this one.
+        let pruned = prune::prune(&authority, now_ms)?;
+        let mut sweep = sweep;
+        sweep.set("receipt_retention", prune::payload(&pruned));
         let mut payload = plan.payload();
         payload.set(
             "rescue_heads",
@@ -278,6 +287,7 @@ pub fn garbage_collect(request: GcRequest) -> Result<GcOutcome, CheckpointError>
         let mut lines = render::collection(&plan);
         lines.extend(rescue::lines(&rescue_plan, Some(&rescue_outcome)));
         lines.extend(render::sweep(&sweep));
+        lines.extend(prune::lines(&pruned));
         Ok(GcOutcome { payload, lines })
     })
 }

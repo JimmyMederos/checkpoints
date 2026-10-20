@@ -68,6 +68,29 @@ pub(crate) fn append_row(
     Ok(())
 }
 
+/// A run id is minted once and never reused: refuse (before any effect)
+/// when its directory already exists.
+pub(crate) fn assert_run_free(
+    authority: &PlatformRootedDir,
+    run: &str,
+) -> Result<(), CheckpointError> {
+    if !valid_run(run) {
+        return Err(refusal(
+            "gc/bad-run-id",
+            format!("a sweep run id must be a plain identifier, got {run:?}"),
+            JsonObject::from([("run", JsonValue::from(run))]),
+        ));
+    }
+    if authority.metadata(&format!("gc/{run}"))?.is_some() {
+        return Err(refusal(
+            "gc/receipt-run-exists",
+            format!("refusing to reuse GC run id {run:?}: its receipt directory already exists"),
+            JsonObject::from([("run", JsonValue::from(run))]),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn new_run_id(now: f64) -> Result<String, CheckpointError> {
     let bytes = crate::rand::random_bytes(4)?;
     let suffix: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -449,6 +472,20 @@ pub(crate) fn sweep(
     }
     authority.revalidate_binding()?;
     let run_dir = format!("gc/{run}");
+    // The run directory may already exist (head closing opens it first), but
+    // a run that already wrote its sweep receipts is a reused id.
+    for sealed in ["decisions.jsonl", "swept.jsonl", "done.json"] {
+        if authority
+            .metadata(&format!("{run_dir}/{sealed}"))?
+            .is_some()
+        {
+            return Err(refusal(
+                "gc/receipt-run-exists",
+                format!("refusing to reuse GC run id {run:?}: {sealed} already exists"),
+                JsonObject::from([("run", JsonValue::from(run))]),
+            ));
+        }
+    }
     authority.ensure_dir_all(&run_dir)?;
     authority.ensure_dir_all(&format!("{run_dir}/removals"))?;
     let mut decisions = Vec::new();
@@ -599,6 +636,47 @@ pub(crate) fn close_pending(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_run_id_is_never_reused() {
+        let root = std::env::temp_dir().join(format!(
+            "gc-run-reuse-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("gc/gc_taken")).unwrap();
+        let authority = checkpoint_fs::PlatformRootedDir::open(&root).unwrap();
+        super::assert_run_free(&authority, "gc_fresh").unwrap();
+        let err = super::assert_run_free(&authority, "gc_taken").unwrap_err();
+        assert_eq!(err.code, "gc/receipt-run-exists");
+        assert_eq!(
+            err.detail.get("run"),
+            Some(&checkpoint_format::JsonValue::from("gc_taken"))
+        );
+        // The sweep itself refuses a run whose receipts are already sealed,
+        // even when the directory was opened by head closing first.
+        std::fs::write(root.join("gc/gc_taken/decisions.jsonl"), b"").unwrap();
+        let mut plan = super::CollectionPlan {
+            collectable: Vec::new(),
+            collectable_bytes: 0.0,
+            withheld: Vec::new(),
+            withheld_bytes: 0.0,
+            kept_bytes: 0.0,
+            kept_objects: 0,
+            missing: Vec::new(),
+            roots: Vec::new(),
+            records_walked: 0,
+            grace_ms: 0.0,
+            journal: checkpoint_format::JsonObject::new(),
+            swept: false,
+        };
+        let err = super::sweep(&authority, &root, "gc_taken", &mut plan, &[], || 0.0).unwrap_err();
+        assert_eq!(err.code, "gc/receipt-run-exists");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn platform_no_replace_conflicts_share_one_gc_classification() {
         for code in [
