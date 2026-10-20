@@ -27,6 +27,13 @@ pub const CRASH_POINTS: &[&str] = &[
     "save:parent-created",
     "save:promoted",
     "save:dest-synced",
+    // Batched durability (crate::publish::PublishBatch): the four barriers of
+    // group commit. Every one is BEFORE the manifest/record publish, so a
+    // death at any of them must leave no record and only harmless orphans.
+    "save:batch-staged-unsynced",
+    "save:batch-synced-unrenamed",
+    "save:batch-renamed-dirs-unsynced",
+    "save:batch-dirs-synced-record-unwritten",
     // Gate 3 verbs (VERB_CRASH_POINTS registration) and the journal heal.
     "rewound-save:rescue-created-head-unmoved",
     "save:head-moved-journal-unwritten",
@@ -69,6 +76,17 @@ pub const CRASH_POINTS: &[&str] = &[
     "gc:head-decisions-written-none-closed",
     "gc:head-removed-progress-unwritten",
     "gc:overflow-row-written-run-unremoved",
+];
+
+/// The batched-durability slice of [`CRASH_POINTS`]: the four group-commit
+/// barriers of `checkpoint_store::publish::PublishBatch`, proven in exactly
+/// one suite (`crates/checkpoint-store/tests/crash_seams_batch.rs`) under the
+/// same partition law as [`RESTORE_CRASH_POINTS`].
+pub const BATCH_CRASH_POINTS: &[&str] = &[
+    "save:batch-staged-unsynced",
+    "save:batch-synced-unrenamed",
+    "save:batch-renamed-dirs-unsynced",
+    "save:batch-dirs-synced-record-unwritten",
 ];
 
 /// The composition order-law slice of [`CRASH_POINTS`], proven in exactly

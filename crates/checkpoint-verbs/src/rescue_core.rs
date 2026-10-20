@@ -29,17 +29,13 @@ use std::path::{Path, PathBuf};
 // store-backed implementation.
 pub use checkpoint_reconcile::{RescueRef, RescueSink};
 
-struct FilesPublishingSink<'a> {
-    publisher: &'a Publisher,
+struct FilesPublishingSink<'a, 'b> {
+    batch: &'a mut checkpoint_store::publish::PublishBatch<'b>,
 }
 
-impl CaptureSink for FilesPublishingSink<'_> {
+impl CaptureSink for FilesPublishingSink<'_, '_> {
     fn blob(&mut self, bytes: &[u8]) -> Result<String, CheckpointError> {
-        Ok(self
-            .publisher
-            .publish_bytes("files", bytes)?
-            .hash
-            .into_string())
+        Ok(self.batch.publish_bytes("files", bytes)?.hash.into_string())
     }
 }
 
@@ -68,15 +64,17 @@ impl checkpoint_reconcile::RescueSink for StoreRescue {
             ignore: self.ignore.clone(),
             ..CaptureRequest::default()
         };
-        let outcome = capture_files(
-            root,
-            &rooted,
-            request,
-            &mut FilesPublishingSink {
-                publisher: &publisher,
-            },
-            &(),
-        )?;
+        // One durability batch: every captured blob is durable at its address
+        // before `with_batch` returns, i.e. before the rescue head names them.
+        let outcome = publisher.with_batch(|batch| {
+            capture_files(
+                root,
+                &rooted,
+                request,
+                &mut FilesPublishingSink { batch },
+                &(),
+            )
+        })?;
 
         let now_ms = || {
             std::time::SystemTime::now()

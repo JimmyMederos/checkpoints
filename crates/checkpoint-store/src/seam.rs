@@ -6,6 +6,6 @@
 //! path (`checkpoint_store::seam::*`) keeps compiling byte-for-byte.
 
 pub use checkpoint_format::seam::{
-    crash_point, pause_point, CRASH_POINTS, GC_PAUSE_POINTS, LOAD_CRASH_POINTS,
+    crash_point, pause_point, BATCH_CRASH_POINTS, CRASH_POINTS, GC_PAUSE_POINTS, LOAD_CRASH_POINTS,
     MATERIALIZE_PAUSE_POINTS, PAUSE_POINTS, RESTORE_CRASH_POINTS,
 };

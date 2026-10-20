@@ -30,6 +30,10 @@ name = "crash_seams"
 harness = false
 
 [[test]]
+name = "crash_seams_batch"
+harness = false
+
+[[test]]
 name = "crash_seams_verbs"
 harness = false
 

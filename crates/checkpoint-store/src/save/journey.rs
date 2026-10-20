@@ -14,17 +14,13 @@ use crate::lane_env::{no_env_key_refusal, EnvCaptureSpec};
 
 /// A publishing `CaptureSink`: every captured file's bytes flow to the CAS
 /// exactly once (single pass; no whole-capture buffering).
-struct PublishingSink<'a> {
-    publisher: &'a Publisher,
+struct PublishingSink<'a, 'b> {
+    batch: &'a mut crate::publish::PublishBatch<'b>,
 }
 
-impl<'a> checkpoint_capture::payload::CaptureSink for PublishingSink<'a> {
+impl checkpoint_capture::payload::CaptureSink for PublishingSink<'_, '_> {
     fn blob(&mut self, bytes: &[u8]) -> Result<String, CheckpointError> {
-        Ok(self
-            .publisher
-            .publish_bytes("files", bytes)?
-            .hash
-            .into_string())
+        Ok(self.batch.publish_bytes("files", bytes)?.hash.into_string())
     }
 }
 
@@ -108,26 +104,31 @@ fn capture_files_into_publisher(
     request: &CaptureRequest,
 ) -> Result<(String, JsonValue, Vec<Notice>), CheckpointError> {
     let root = PlatformRootedDir::open(root_path)?;
-    let outcome: CaptureOutcome = capture_files(
-        root_path,
-        &root,
-        // The pinned public signature borrows the request; capture_files
-        // owns one. Field-for-field reconstruction preserves byte behavior
-        // exactly (the request types are clone-shaped but CaptureRequest is
-        // not derive(Clone) in checkpoint-capture).
-        CaptureRequest {
-            store_root: request.store_root.clone(),
-            floor_paths: request.floor_paths.clone(),
-            ignore: request.ignore.clone(),
-            scope_selectors: request.scope_selectors.clone(),
-            root_id: request.root_id.clone(),
-            max_file_bytes: request.max_file_bytes,
-            budgets: request.budgets,
-            captured_at: request.captured_at.clone(),
-        },
-        &mut PublishingSink { publisher },
-        &NoProbe,
-    )?;
+    // Blobs are published as ONE batch: staged without per-object fsync,
+    // then synced/renamed/dir-synced in parallel, all complete BEFORE
+    // `with_batch` returns, i.e. before any manifest or record can name them.
+    let outcome: CaptureOutcome = publisher.with_batch(|batch| {
+        capture_files(
+            root_path,
+            &root,
+            // The pinned public signature borrows the request; capture_files
+            // owns one. Field-for-field reconstruction preserves byte
+            // behavior exactly (the request types are clone-shaped but
+            // CaptureRequest is not derive(Clone) in checkpoint-capture).
+            CaptureRequest {
+                store_root: request.store_root.clone(),
+                floor_paths: request.floor_paths.clone(),
+                ignore: request.ignore.clone(),
+                scope_selectors: request.scope_selectors.clone(),
+                root_id: request.root_id.clone(),
+                max_file_bytes: request.max_file_bytes,
+                budgets: request.budgets,
+                captured_at: request.captured_at.clone(),
+            },
+            &mut PublishingSink { batch },
+            &NoProbe,
+        )
+    })?;
     let notices = outcome
         .notices
         .into_iter()

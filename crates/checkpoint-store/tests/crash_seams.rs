@@ -622,6 +622,12 @@ fn declared_seams_exactly_covered() -> Result<(), String> {
             .iter()
             .map(|s| s.to_string()),
     );
+    // The batched-durability barriers are proven by crash_seams_batch.rs.
+    all.extend(
+        checkpoint_store::seam::BATCH_CRASH_POINTS
+            .iter()
+            .map(|s| s.to_string()),
+    );
     // GC's four irreversible windows are proven by the dedicated Wave 7
     // store GC crash owner.
     all.extend(

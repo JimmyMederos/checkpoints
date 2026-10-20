@@ -782,6 +782,9 @@ impl Publisher {
     }
 }
 
+mod batch;
+pub use batch::PublishBatch;
+
 #[cfg(test)]
 #[path = "publish/tests.rs"]
 mod tests;

@@ -320,6 +320,17 @@ impl<D: DirHandle> StagedPublication<'_, D> {
         Ok(PublishOutcome { dir_synced })
     }
 
+    /// Flush the staged file's data and metadata to stable storage
+    /// (fsync on the pinned staging fd). Additive batching primitive: a
+    /// caller that staged under `fsync: false` can issue this barrier for
+    /// many staged files concurrently (it takes `&self`), BEFORE promoting
+    /// any of them. Does not consume or alter the staging.
+    pub fn sync_file(&self) -> Result<(), CheckpointError> {
+        self.staged_file
+            .sync_all()
+            .map_err(|e| io_err(e, "fsync file", &self.staging))
+    }
+
     /// Explicitly discard the staged file: unlink THROUGH AUTHORITY (the
     /// pinned tmp handle) and consume the holder. Errors are swallowed —
     /// discarding a vanished staging file is success.
@@ -440,6 +451,33 @@ impl<D: DirHandle> RootedDir<D> {
             false
         };
         Ok(PublishOutcome { dir_synced })
+    }
+
+    /// fsync the directory at `rel` (the root itself when empty), reached
+    /// through the authority's no-follow walk. Additive batching primitive:
+    /// callers that promoted many files with `fsync: false` into one
+    /// directory make all of those renames durable with ONE barrier here.
+    /// Returns the backend's honest answer (`false` where directory fsync
+    /// is a no-op, i.e. win32). Errors if the directory is absent.
+    pub fn sync_directory(&self, rel: &str) -> Result<bool, CheckpointError> {
+        let components = if rel.is_empty() {
+            Vec::new()
+        } else {
+            validate_rel_path(rel)?
+        };
+        self.revalidate_binding()?;
+        let dir = if components.is_empty() {
+            self.root_handle_clone()?
+        } else {
+            self.walk(&components, rel)?.ok_or_else(|| {
+                io_err(
+                    io::Error::from(io::ErrorKind::NotFound),
+                    "open directory to sync",
+                    rel,
+                )
+            })?
+        };
+        dir.sync_dir().map_err(|e| io_err(e, "sync dir", rel))
     }
 
     /// Stage bytes for a LATER cross-directory promotion, holding authority
