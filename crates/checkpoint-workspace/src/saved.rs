@@ -1,0 +1,571 @@
+//! "Is the project data already in the store's current head?"
+//!
+//! The question a reclaim has to answer before it may delete anything, asked
+//! here read-only. The answer is one of five states, and only the first two
+//! are about the tree:
+//!
+//! - `saved`: every project-data path matches the head's files manifest and
+//!   the head holds nothing the tree has lost;
+//! - `unsaved`: some do not, with how many and a few examples;
+//! - `no_store` / `no_head`: there is nothing to compare with;
+//! - `cannot_tell`: the store, the head or a file could not be read.
+//!
+//! "Project data" here is exactly what `ckpt save` would capture (the same
+//! walk under the same `.ckptignore`), so a manifest path that is ignored or
+//! protected today is simply not part of the question.
+//!
+//! Cost: the walk already holds each file's size. A file whose size or mode
+//! differs from the manifest is changed without reading it. Only same-size
+//! files are hashed, through the store's stat cache
+//! ([`checkpoint_capture::hash_files_cached`]), so a tree that has not
+//! changed since the last save or status re-reads nothing. The cache file is
+//! the one write this module can cause, it is the store's own derived,
+//! non-authoritative state, and `diff` writes the same file the same way.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+use checkpoint_capture::{
+    cache_file_for, hash_files_cached, root_identity, StatCacheOptions, WalkEntryKind, WalkedEntry,
+};
+use checkpoint_format::config::STORE_FILE;
+use checkpoint_format::RecordId;
+use checkpoint_fs::{ByteBudget, PlatformRootedDir, MODE_MASK};
+use checkpoint_history::error::Error as HistoryError;
+use checkpoint_history::lanes::{read_manifest, FILES_LANE};
+use checkpoint_history::{StoreFs, StoreReader};
+use checkpoint_reconcile::manifest::{ManifestEntry, TreeManifest};
+
+use crate::classify::{CannotTell, PathVerdict, Policy};
+
+/// How many example paths an `unsaved` answer carries.
+pub const SAMPLE_PATHS: usize = 10;
+
+/// The five answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Saved {
+    NoStore,
+    NoHead,
+    Saved {
+        /// The head's name, when it was resolved through one.
+        head: Option<String>,
+        checkpoint: String,
+    },
+    Unsaved(Unsaved),
+    CannotTell {
+        reason: String,
+    },
+}
+
+/// What differs between the tree and the head.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unsaved {
+    pub head: Option<String>,
+    pub checkpoint: String,
+    /// In the tree, not in the head.
+    pub added: u64,
+    /// In both, with different content, kind or mode.
+    pub modified: u64,
+    /// In the head, no longer in the tree.
+    pub removed: u64,
+    /// The first few differing paths, sorted.
+    pub sample: Vec<String>,
+}
+
+impl Unsaved {
+    pub fn paths(&self) -> u64 {
+        self.added + self.modified + self.removed
+    }
+}
+
+/// How one path differs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeKind {
+    Added,
+    Modified,
+    Removed,
+}
+
+/// The result of comparing a tree with a manifest.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Comparison {
+    /// Differing paths, sorted.
+    pub changes: Vec<(String, ChangeKind)>,
+    /// Files whose content could not be read to compare.
+    pub unreadable: Vec<CannotTell>,
+}
+
+/// One hash result: the digest, `None` if the file vanished, or an error code.
+pub type HashOutcome = Result<Option<String>, String>;
+
+/// Compare the walked tree with a files manifest. Pure: `hasher` turns a
+/// list of root-relative paths into their digests (the caller decides how,
+/// and whether a cache is involved).
+pub fn compare(
+    entries: &[WalkedEntry],
+    manifest: &TreeManifest,
+    policy: &Policy,
+    hasher: &mut dyn FnMut(&[String]) -> Vec<HashOutcome>,
+) -> Comparison {
+    let index: HashMap<&str, &ManifestEntry> = manifest
+        .entries()
+        .iter()
+        .map(|entry| (entry.path(), entry))
+        .collect();
+    let mut changes: Vec<(String, ChangeKind)> = Vec::new();
+    let mut to_hash: Vec<String> = Vec::new();
+    let mut expected: Vec<&str> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::with_capacity(entries.len());
+
+    for entry in entries {
+        seen.insert(entry.path.as_str());
+        let path = entry.path.as_str();
+        let Some(recorded) = index.get(path) else {
+            changes.push((entry.path.clone(), ChangeKind::Added));
+            continue;
+        };
+        match (&entry.kind, recorded) {
+            (
+                WalkEntryKind::File { size, mode },
+                ManifestEntry::File {
+                    hash,
+                    size: recorded_size,
+                    mode: recorded_mode,
+                    ..
+                },
+            ) => {
+                let size_differs = recorded_size.is_some_and(|recorded| recorded != *size);
+                let mode_differs = matches!(
+                    (mode, recorded_mode),
+                    (Some(now), Some(then)) if *now != (*then & MODE_MASK)
+                );
+                match hash {
+                    // No digest recorded is no claim: fail closed to changed.
+                    Some(hash) if !size_differs && !mode_differs => {
+                        to_hash.push(entry.path.clone());
+                        expected.push(hash.as_str());
+                    }
+                    _ => changes.push((entry.path.clone(), ChangeKind::Modified)),
+                }
+            }
+            (
+                WalkEntryKind::Link { target },
+                ManifestEntry::Link {
+                    target: recorded_target,
+                    ..
+                },
+            ) => {
+                if target != recorded_target {
+                    changes.push((entry.path.clone(), ChangeKind::Modified));
+                }
+            }
+            // A file where a link was, or the reverse.
+            _ => changes.push((entry.path.clone(), ChangeKind::Modified)),
+        }
+    }
+
+    let mut unreadable = Vec::new();
+    if !to_hash.is_empty() {
+        let outcomes = hasher(&to_hash);
+        for ((path, want), outcome) in to_hash.into_iter().zip(expected).zip(outcomes) {
+            match outcome {
+                Ok(Some(hex)) if hex == want => {}
+                Ok(Some(_)) => changes.push((path, ChangeKind::Modified)),
+                // It was listed a moment ago and is gone now: the tree moved
+                // under the look, so this path cannot be told.
+                Ok(None) => unreadable.push(CannotTell {
+                    path,
+                    code: "ENOENT".to_string(),
+                }),
+                Err(code) => unreadable.push(CannotTell { path, code }),
+            }
+        }
+    }
+
+    // What the head holds and the tree no longer has. Paths the policy no
+    // longer treats as project data are not part of the question.
+    for recorded in manifest.entries() {
+        let path = recorded.path();
+        if !seen.contains(path) && policy.verdict(path) == PathVerdict::Data {
+            changes.push((path.to_string(), ChangeKind::Removed));
+        }
+    }
+
+    changes.sort_by(|a, b| checkpoint_capture::utf16_code_unit_cmp(&a.0, &b.0));
+    unreadable.sort_by(|a, b| checkpoint_capture::utf16_code_unit_cmp(&a.path, &b.path));
+    Comparison {
+        changes,
+        unreadable,
+    }
+}
+
+fn why(context: &str, code: &str) -> Saved {
+    Saved::CannotTell {
+        reason: format!("{context} ({code})"),
+    }
+}
+
+/// Ask the store at `store_root` whether `entries` (the project data under
+/// `root`) is already captured by its current head.
+///
+/// `unreadable_paths` is how many paths the walk could not read: a
+/// comparison against a tree that was not fully seen would call the unseen
+/// part "removed", so with any unreadable path the answer is `cannot_tell`
+/// (after the store and head have been established, so `no_store` and
+/// `no_head` stay truthful).
+///
+/// The second value lists files whose content could not be read; the caller
+/// moves them to the cannot-tell class.
+pub fn check(
+    store_root: &Path,
+    root: &Path,
+    rooted: &PlatformRootedDir,
+    entries: &[WalkedEntry],
+    policy: &Policy,
+    unreadable_paths: usize,
+) -> (Saved, Vec<CannotTell>) {
+    match StoreFs::open(store_root).read_file(STORE_FILE, ByteBudget::STORE_CONFIG) {
+        Ok(Some(_)) => {}
+        Ok(None) => return (Saved::NoStore, Vec::new()),
+        Err(err) => {
+            return (
+                why("the store config could not be read", err.code),
+                Vec::new(),
+            )
+        }
+    }
+    let reader = StoreReader::new(store_root);
+    let head = match reader.resolve(None) {
+        Ok(head) => head,
+        Err(HistoryError::Checkpoint(err)) if err.code == "store/empty" => {
+            return (Saved::NoHead, Vec::new())
+        }
+        Err(err) => {
+            return (
+                why("the current head could not be resolved", &err.code_string()),
+                Vec::new(),
+            )
+        }
+    };
+    let manifest = match load_manifest(&reader, &head.id) {
+        Ok(manifest) => manifest,
+        Err(reason) => return (Saved::CannotTell { reason }, Vec::new()),
+    };
+    if unreadable_paths > 0 {
+        return (
+            Saved::CannotTell {
+                reason: format!(
+                    "{unreadable_paths} path(s) could not be read, so the tree was not fully seen"
+                ),
+            },
+            Vec::new(),
+        );
+    }
+
+    let root_id = root_identity(root);
+    let cache = StatCacheOptions::new(cache_file_for(store_root, &root_id));
+    let mut hasher = |paths: &[String]| -> Vec<HashOutcome> {
+        hash_files_cached(
+            root,
+            rooted,
+            paths,
+            ByteBudget::FILES_CONTENT,
+            &root_id,
+            Some(&cache),
+        )
+        .into_iter()
+        .map(|outcome| outcome.map_err(|err| err.code.to_string()))
+        .collect()
+    };
+    let comparison = compare(entries, &manifest, policy, &mut hasher);
+    if !comparison.unreadable.is_empty() {
+        return (
+            Saved::CannotTell {
+                reason: format!(
+                    "{} file(s) could not be read to compare with the head",
+                    comparison.unreadable.len()
+                ),
+            },
+            comparison.unreadable,
+        );
+    }
+    let saved = if comparison.changes.is_empty() {
+        Saved::Saved {
+            head: head.head,
+            checkpoint: head.id,
+        }
+    } else {
+        let count = |kind| comparison.changes.iter().filter(|c| c.1 == kind).count() as u64;
+        Saved::Unsaved(Unsaved {
+            head: head.head,
+            checkpoint: head.id,
+            added: count(ChangeKind::Added),
+            modified: count(ChangeKind::Modified),
+            removed: count(ChangeKind::Removed),
+            sample: comparison
+                .changes
+                .iter()
+                .take(SAMPLE_PATHS)
+                .map(|(path, _)| path.clone())
+                .collect(),
+        })
+    };
+    (saved, Vec::new())
+}
+
+fn load_manifest(reader: &StoreReader, checkpoint: &str) -> Result<TreeManifest, String> {
+    let id = RecordId::new(checkpoint.to_string())
+        .map_err(|err| format!("the head names a malformed checkpoint ({})", err.code))?;
+    let record = reader.records.read(&id).map_err(|err| {
+        format!(
+            "the head's checkpoint could not be read ({})",
+            err.code_string()
+        )
+    })?;
+    let payload = match read_manifest(&reader.blobs, &reader.registry, &record, FILES_LANE) {
+        Ok(payload) => payload,
+        Err(HistoryError::Checkpoint(err)) if err.code == "lane/absent" => {
+            return Err("the head's checkpoint carries no files lane".to_string())
+        }
+        Err(err) => {
+            return Err(format!(
+                "the head's files manifest could not be read ({})",
+                err.code_string()
+            ))
+        }
+    };
+    TreeManifest::from_payload(&payload)
+        .map_err(|err| format!("the head's files manifest is malformed ({})", err.code))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use checkpoint_capture::{Boundary, IgnoreSet};
+
+    fn policy(patterns: &[&str]) -> Policy {
+        Policy {
+            ignore: IgnoreSet::explicit(
+                Some(".ckptignore".into()),
+                patterns.iter().map(|p| p.to_string()).collect(),
+            ),
+            boundary: Boundary::new("/proj"),
+        }
+    }
+
+    fn file(path: &str, size: u64) -> WalkedEntry {
+        WalkedEntry {
+            path: path.into(),
+            kind: WalkEntryKind::File { size, mode: None },
+        }
+    }
+
+    fn recorded(path: &str, size: u64, hash: &str) -> ManifestEntry {
+        ManifestEntry::File {
+            path: path.into(),
+            hash: Some(hash.into()),
+            size: Some(size),
+            mode: None,
+        }
+    }
+
+    fn manifest(entries: Vec<ManifestEntry>) -> TreeManifest {
+        TreeManifest::new(None, Vec::new(), None, entries).unwrap()
+    }
+
+    /// A hasher over a fixed table; records what it was asked to read.
+    fn table<'a>(
+        digests: &[(&str, &str)],
+        asked: &'a std::cell::RefCell<Vec<String>>,
+    ) -> impl FnMut(&[String]) -> Vec<HashOutcome> + 'a {
+        let digests: HashMap<String, String> = digests
+            .iter()
+            .map(|(p, h)| (p.to_string(), h.to_string()))
+            .collect();
+        move |paths: &[String]| {
+            asked.borrow_mut().extend(paths.iter().cloned());
+            paths
+                .iter()
+                .map(|p| match digests.get(p) {
+                    Some(hex) if hex == "ENOENT" => Ok(None),
+                    Some(hex) if hex.starts_with("E") => Err(hex.clone()),
+                    Some(hex) => Ok(Some(hex.clone())),
+                    None => Err("EIO".to_string()),
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn an_unchanged_tree_is_saved_and_only_same_size_files_are_hashed() {
+        let manifest = manifest(vec![
+            recorded("a.txt", 3, "aa"),
+            recorded("big.bin", 100, "bb"),
+        ]);
+        // big.bin grew: changed without reading it. a.txt matches by hash.
+        let entries = [file("a.txt", 3), file("big.bin", 101)];
+        let asked = Default::default();
+        let out = compare(
+            &entries,
+            &manifest,
+            &policy(&[]),
+            &mut table(&[("a.txt", "aa")], &asked),
+        );
+        assert_eq!(out.changes, [("big.bin".to_string(), ChangeKind::Modified)]);
+        assert_eq!(*asked.borrow(), ["a.txt"]);
+
+        let same = [file("a.txt", 3), file("big.bin", 100)];
+        let out = compare(
+            &same,
+            &manifest,
+            &policy(&[]),
+            &mut table(&[("a.txt", "aa"), ("big.bin", "bb")], &asked),
+        );
+        assert!(out.changes.is_empty() && out.unreadable.is_empty());
+    }
+
+    #[test]
+    fn added_modified_and_removed_paths_are_each_named() {
+        let manifest = manifest(vec![
+            recorded("keep.txt", 1, "k"),
+            recorded("edit.txt", 1, "old"),
+            recorded("gone.txt", 1, "g"),
+        ]);
+        let entries = [file("keep.txt", 1), file("edit.txt", 1), file("new.txt", 5)];
+        let asked = Default::default();
+        let out = compare(
+            &entries,
+            &manifest,
+            &policy(&[]),
+            &mut table(&[("keep.txt", "k"), ("edit.txt", "new")], &asked),
+        );
+        assert_eq!(
+            out.changes,
+            [
+                ("edit.txt".to_string(), ChangeKind::Modified),
+                ("gone.txt".to_string(), ChangeKind::Removed),
+                ("new.txt".to_string(), ChangeKind::Added),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_head_path_the_policy_no_longer_saves_is_not_a_removal() {
+        let manifest = manifest(vec![
+            recorded("src/a.rs", 1, "a"),
+            recorded("target/debug/app", 9, "t"),
+            recorded(".jj/store", 9, "j"),
+        ]);
+        let entries = [file("src/a.rs", 1)];
+        let asked = Default::default();
+        let out = compare(
+            &entries,
+            &manifest,
+            &policy(&["target/"]),
+            &mut table(&[("src/a.rs", "a")], &asked),
+        );
+        assert!(out.changes.is_empty());
+    }
+
+    #[test]
+    fn a_missing_digest_in_the_head_fails_closed_to_modified() {
+        let manifest = manifest(vec![ManifestEntry::File {
+            path: "a.txt".into(),
+            hash: None,
+            size: Some(1),
+            mode: None,
+        }]);
+        let asked = Default::default();
+        let out = compare(
+            &[file("a.txt", 1)],
+            &manifest,
+            &policy(&[]),
+            &mut table(&[], &asked),
+        );
+        assert_eq!(out.changes, [("a.txt".to_string(), ChangeKind::Modified)]);
+        assert!(asked.borrow().is_empty());
+    }
+
+    #[test]
+    fn links_compare_by_target_and_kind_flips_are_changes() {
+        let manifest = manifest(vec![
+            ManifestEntry::Link {
+                path: "ln".into(),
+                target: "a".into(),
+            },
+            ManifestEntry::Link {
+                path: "same".into(),
+                target: "x".into(),
+            },
+            recorded("was-file", 1, "f"),
+        ]);
+        let link = |path: &str, target: &str| WalkedEntry {
+            path: path.into(),
+            kind: WalkEntryKind::Link {
+                target: target.into(),
+            },
+        };
+        let entries = [link("ln", "b"), link("same", "x"), link("was-file", "t")];
+        let asked = Default::default();
+        let out = compare(&entries, &manifest, &policy(&[]), &mut table(&[], &asked));
+        assert_eq!(
+            out.changes,
+            [
+                ("ln".to_string(), ChangeKind::Modified),
+                ("was-file".to_string(), ChangeKind::Modified),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_named_not_assumed_unchanged() {
+        let manifest = manifest(vec![recorded("locked", 1, "x"), recorded("gone", 1, "y")]);
+        let entries = [file("locked", 1), file("gone", 1)];
+        let asked = Default::default();
+        let out = compare(
+            &entries,
+            &manifest,
+            &policy(&[]),
+            &mut table(&[("locked", "EACCES"), ("gone", "ENOENT")], &asked),
+        );
+        assert!(out.changes.is_empty());
+        assert_eq!(
+            out.unreadable,
+            [
+                CannotTell {
+                    path: "gone".into(),
+                    code: "ENOENT".into()
+                },
+                CannotTell {
+                    path: "locked".into(),
+                    code: "EACCES".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_mode_change_is_a_change_where_modes_are_observable() {
+        let manifest = manifest(vec![ManifestEntry::File {
+            path: "run.sh".into(),
+            hash: Some("h".into()),
+            size: Some(1),
+            mode: Some(0o644),
+        }]);
+        let executable = WalkedEntry {
+            path: "run.sh".into(),
+            kind: WalkEntryKind::File {
+                size: 1,
+                mode: Some(0o755),
+            },
+        };
+        let asked = Default::default();
+        let out = compare(
+            &[executable],
+            &manifest,
+            &policy(&[]),
+            &mut table(&[("run.sh", "h")], &asked),
+        );
+        assert_eq!(out.changes, [("run.sh".to_string(), ChangeKind::Modified)]);
+    }
+}

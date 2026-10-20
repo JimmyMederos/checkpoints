@@ -1,0 +1,409 @@
+//! Version-control facts, taken from the `git` executable.
+//!
+//! Shelling out is how most tools stay portable across platforms and git
+//! versions, and it keeps a VCS library out of the dependency tree
+//! (docs/DEPENDENCY_POLICY.md). The price is that git can be missing, can
+//! refuse (for example "dubious ownership"), or can fail midway. Every one of
+//! those makes the facts **unknown**, with the reason; none of them is ever
+//! turned into a guess. A path is called vcs-tracked only on git's word.
+//!
+//! Read-only by construction: `GIT_OPTIONAL_LOCKS=0` stops `git status` from
+//! refreshing the index on disk, and nothing here runs a command that writes.
+//! Ambient `GIT_DIR`, `GIT_WORK_TREE` and `GIT_INDEX_FILE` are removed so the
+//! answer is about the directory asked about, not about the caller's shell.
+//!
+//! The parsers are separate pure functions over bytes, so the format handling
+//! is unit-tested without a repository.
+
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use crate::classify::VcsView;
+
+/// What is known about the tree's version control.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Vcs {
+    /// git ran and says this is not a git working tree.
+    None,
+    /// The facts could not be obtained; `reason` says why.
+    Unknown {
+        reason: String,
+    },
+    Git(Box<GitFacts>),
+}
+
+/// What git reports for a working tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitFacts {
+    /// The repository's top-level directory (the project root may be below).
+    pub toplevel: String,
+    /// The branch name, `None` when HEAD is detached or unborn.
+    pub branch: Option<String>,
+    pub detached: bool,
+    /// The HEAD commit, `None` on a repository with no commits yet.
+    pub head: Option<String>,
+    /// Tracked paths that differ from HEAD, staged or not, repository-wide.
+    pub modified: u64,
+    /// Untracked files git reports (git's own ignore rules apply), minus
+    /// protected metadata such as the Checkpoints store.
+    pub untracked: u64,
+    /// Commits reachable from HEAD but from no remote-tracking ref. With no
+    /// remote-tracking refs at all, every commit counts. `None` = unknown.
+    pub unpushed: Option<u64>,
+    /// `merge`, `rebase`, `cherry-pick`, `revert` or `bisect` when one is
+    /// underway.
+    pub in_progress: Option<&'static str>,
+    /// The tracked and modified path sets, relative to the project root.
+    pub view: VcsView,
+}
+
+enum GitError {
+    Missing,
+    Io(String),
+    Failed { stderr: String },
+}
+
+impl GitError {
+    fn reason(&self) -> String {
+        match self {
+            GitError::Missing => "the git executable was not found".to_string(),
+            GitError::Io(message) => format!("git could not be run: {message}"),
+            GitError::Failed { stderr } => {
+                let line = stderr.lines().next().unwrap_or("").trim();
+                format!("git failed: {line}")
+            }
+        }
+    }
+}
+
+fn run(root: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("LC_ALL", "C")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                GitError::Missing
+            } else {
+                GitError::Io(err.to_string())
+            }
+        })?;
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        Err(GitError::Failed {
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+}
+
+/// Ask git about the working tree at `root`. `is_protected` says whether a
+/// root-relative path is protected metadata (so it is not counted as an
+/// untracked file of the project).
+pub fn probe(root: &Path, is_protected: &(dyn Fn(&str) -> bool + Sync)) -> Vcs {
+    let top = match run(
+        root,
+        &[
+            "rev-parse",
+            "--absolute-git-dir",
+            "--show-toplevel",
+            "--show-prefix",
+        ],
+    ) {
+        Ok(out) => out,
+        Err(GitError::Failed { stderr }) if stderr.contains("not a git repository") => {
+            return Vcs::None
+        }
+        Err(err) => {
+            return Vcs::Unknown {
+                reason: err.reason(),
+            }
+        }
+    };
+    let text = String::from_utf8_lossy(&top).into_owned();
+    let mut lines = text.split('\n');
+    let git_dir = lines
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('\r')
+        .to_string();
+    let toplevel = lines
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('\r')
+        .to_string();
+    let prefix = lines
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('\r')
+        .to_string();
+    if git_dir.is_empty() || toplevel.is_empty() {
+        return Vcs::Unknown {
+            reason: "git did not say where the repository is".to_string(),
+        };
+    }
+
+    // The three questions are independent; ask them side by side.
+    let (status, tracked) = std::thread::scope(|scope| {
+        let tracked = scope.spawn(|| run(root, &["ls-files", "-z"]));
+        let status = run(
+            root,
+            &[
+                "status",
+                "--porcelain=v2",
+                "--branch",
+                "-z",
+                "--untracked-files=all",
+            ],
+        );
+        (status, tracked.join())
+    });
+    let status = match status {
+        Ok(out) => parse_status_v2(&out, &prefix),
+        Err(err) => {
+            return Vcs::Unknown {
+                reason: err.reason(),
+            }
+        }
+    };
+    let tracked = match tracked {
+        Ok(Ok(out)) => parse_nul_paths(&out),
+        Ok(Err(err)) => {
+            return Vcs::Unknown {
+                reason: err.reason(),
+            }
+        }
+        Err(_) => {
+            return Vcs::Unknown {
+                reason: "git ls-files panicked its reader".to_string(),
+            }
+        }
+    };
+
+    // Unborn HEAD has nothing to be unpushed; otherwise ask. A failure here
+    // leaves only this one field unknown.
+    let unpushed = if status.oid.is_none() {
+        Some(0)
+    } else {
+        run(root, &["rev-list", "--count", "HEAD", "--not", "--remotes"])
+            .ok()
+            .and_then(|out| String::from_utf8_lossy(&out).trim().parse::<u64>().ok())
+    };
+
+    let untracked = status
+        .untracked
+        .iter()
+        .filter(|path| !is_protected(path.trim_end_matches('/')))
+        .count() as u64;
+    Vcs::Git(Box::new(GitFacts {
+        toplevel,
+        branch: status.branch,
+        detached: status.detached,
+        head: status.oid,
+        modified: status.modified.len() as u64,
+        untracked,
+        unpushed,
+        in_progress: in_progress(Path::new(&git_dir)),
+        view: VcsView {
+            tracked: tracked.into_iter().collect(),
+            modified: status.modified.into_iter().collect(),
+        },
+    }))
+}
+
+/// `git ls-files -z` style output: NUL-terminated paths.
+pub fn parse_nul_paths(out: &[u8]) -> Vec<String> {
+    out.split(|byte| *byte == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| String::from_utf8_lossy(part).into_owned())
+        .collect()
+}
+
+/// What `git status --porcelain=v2 --branch -z` said.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StatusParse {
+    /// HEAD's commit, `None` before the first commit.
+    pub oid: Option<String>,
+    pub branch: Option<String>,
+    pub detached: bool,
+    /// Paths of changed tracked entries (ordinary, renamed/copied, unmerged),
+    /// relative to the directory git was run in.
+    pub modified: Vec<String>,
+    /// Untracked paths, relative to the directory git was run in; a wholly
+    /// untracked directory (a nested repository) appears once, with a
+    /// trailing `/`.
+    pub untracked: Vec<String>,
+}
+
+/// Parse porcelain v2 `-z` output. git reports paths relative to the
+/// repository top; `prefix` (`git rev-parse --show-prefix`) is the project
+/// root's position inside it, so entries elsewhere are dropped and the rest
+/// are made relative to the root.
+pub fn parse_status_v2(out: &[u8], prefix: &str) -> StatusParse {
+    let mut parsed = StatusParse::default();
+    let records: Vec<String> = out
+        .split(|byte| *byte == 0)
+        .map(|part| String::from_utf8_lossy(part).into_owned())
+        .collect();
+    let relative = |path: &str| -> Option<String> {
+        path.strip_prefix(prefix)
+            .filter(|rest| !rest.is_empty())
+            .map(str::to_string)
+    };
+    let mut index = 0;
+    while index < records.len() {
+        let record = &records[index];
+        index += 1;
+        if let Some(oid) = record.strip_prefix("# branch.oid ") {
+            parsed.oid = (oid != "(initial)").then(|| oid.to_string());
+        } else if let Some(head) = record.strip_prefix("# branch.head ") {
+            if head == "(detached)" {
+                parsed.detached = true;
+            } else {
+                parsed.branch = Some(head.to_string());
+            }
+        } else if record.starts_with("1 ") || record.starts_with("u ") {
+            let fields = if record.starts_with("1 ") { 9 } else { 11 };
+            if let Some(path) = record.splitn(fields, ' ').nth(fields - 1) {
+                parsed.modified.extend(relative(path));
+            }
+        } else if record.starts_with("2 ") {
+            // A rename or copy is followed by its origin as its own record.
+            if let Some(path) = record.splitn(10, ' ').nth(9) {
+                parsed.modified.extend(relative(path));
+            }
+            index += 1;
+        } else if let Some(path) = record.strip_prefix("? ") {
+            parsed.untracked.extend(relative(path));
+        }
+    }
+    parsed
+}
+
+/// Is a merge, rebase, cherry-pick, revert or bisect underway? Read from the
+/// markers git leaves in its own directory.
+pub fn in_progress(git_dir: &Path) -> Option<&'static str> {
+    let has = |name: &str| std::fs::symlink_metadata(git_dir.join(name)).is_ok();
+    if has("rebase-merge") || has("rebase-apply") {
+        Some("rebase")
+    } else if has("MERGE_HEAD") {
+        Some("merge")
+    } else if has("CHERRY_PICK_HEAD") {
+        Some("cherry-pick")
+    } else if has("REVERT_HEAD") {
+        Some("revert")
+    } else if has("BISECT_LOG") {
+        Some("bisect")
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn nul(records: &[&str]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for record in records {
+            out.extend_from_slice(record.as_bytes());
+            out.push(0);
+        }
+        out
+    }
+
+    const OID: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    #[test]
+    fn status_reads_branch_modified_and_untracked() {
+        let out = nul(&[
+            &format!("# branch.oid {OID}"),
+            "# branch.head main",
+            "# branch.upstream origin/main",
+            "# branch.ab +1 -0",
+            "1 .M N... 100644 100644 100644 aaaa bbbb src/lib.rs",
+            "1 M. N... 100644 100644 100644 aaaa bbbb docs/a file.md",
+            "? notes/todo.md",
+            "? vendor/nested/",
+            "! target/",
+        ]);
+        let parsed = parse_status_v2(&out, "");
+        assert_eq!(parsed.oid.as_deref(), Some(OID));
+        assert_eq!(parsed.branch.as_deref(), Some("main"));
+        assert!(!parsed.detached);
+        assert_eq!(parsed.modified, ["src/lib.rs", "docs/a file.md"]);
+        assert_eq!(parsed.untracked, ["notes/todo.md", "vendor/nested/"]);
+    }
+
+    #[test]
+    fn status_handles_detached_and_unborn_heads() {
+        let detached = parse_status_v2(
+            &nul(&[&format!("# branch.oid {OID}"), "# branch.head (detached)"]),
+            "",
+        );
+        assert!(detached.detached);
+        assert_eq!(detached.branch, None);
+        assert_eq!(detached.oid.as_deref(), Some(OID));
+
+        let unborn = parse_status_v2(
+            &nul(&["# branch.oid (initial)", "# branch.head main", "? a.txt"]),
+            "",
+        );
+        assert_eq!(unborn.oid, None);
+        assert_eq!(unborn.branch.as_deref(), Some("main"));
+        assert_eq!(unborn.untracked, ["a.txt"]);
+    }
+
+    #[test]
+    fn status_consumes_a_rename_origin_and_reads_unmerged_paths() {
+        let out = nul(&[
+            "2 R. N... 100644 100644 100644 aaaa bbbb R100 new name.rs",
+            "old name.rs",
+            "u UU N... 100644 100644 100644 100644 aaaa bbbb cccc conflict.rs",
+            "? after.txt",
+        ]);
+        let parsed = parse_status_v2(&out, "");
+        // The origin record is not mistaken for a path of its own.
+        assert_eq!(parsed.modified, ["new name.rs", "conflict.rs"]);
+        assert_eq!(parsed.untracked, ["after.txt"]);
+    }
+
+    #[test]
+    fn status_paths_are_made_relative_to_a_project_below_the_repository_top() {
+        let out = nul(&[
+            "1 .M N... 100644 100644 100644 aaaa bbbb sub/proj/a.rs",
+            "1 .M N... 100644 100644 100644 aaaa bbbb other/b.rs",
+            "? sub/proj/new.txt",
+            "? sub/elsewhere.txt",
+        ]);
+        let parsed = parse_status_v2(&out, "sub/proj/");
+        assert_eq!(parsed.modified, ["a.rs"]);
+        assert_eq!(parsed.untracked, ["new.txt"]);
+    }
+
+    #[test]
+    fn nul_paths_skip_empty_records() {
+        assert_eq!(parse_nul_paths(b"a\0dir/b c\0"), ["a", "dir/b c"]);
+        assert!(parse_nul_paths(b"").is_empty());
+    }
+
+    #[test]
+    fn in_progress_reads_git_dir_markers() {
+        let dir = std::env::temp_dir().join(format!("ckpt-ws-git-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(in_progress(&dir), None);
+        std::fs::write(dir.join("MERGE_HEAD"), "x").unwrap();
+        assert_eq!(in_progress(&dir), Some("merge"));
+        std::fs::create_dir(dir.join("rebase-merge")).unwrap();
+        assert_eq!(in_progress(&dir), Some("rebase"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

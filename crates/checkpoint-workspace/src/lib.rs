@@ -1,0 +1,38 @@
+//! checkpoint-workspace: the policy and read-only status behind Workspaces.
+//!
+//! Workspaces v1 (internal/workspaces/WORKSPACES-V1.md) makes one promise
+//! before any workspace is created or reclaimed: the tool can say, for any
+//! working tree, what is valuable and what is rebuildable, and it says
+//! "cannot tell" rather than guess. This crate is that promise and nothing
+//! more: it only looks.
+//!
+//! - [`classify`]: the pure core. Content policy (`.ckptignore`, protected
+//!   metadata), the four classes and their tally.
+//! - [`observe`]: the tree, through the same walk `save` uses, plus a count
+//!   of what the ignore file keeps out.
+//! - [`git`]: version-control facts from the `git` executable, or "unknown".
+//! - [`saved`]: whether the store's current head already holds the project
+//!   data, via the stat cache.
+//! - [`status`]: the three together, and the stable `--json` document.
+//!
+//! It is a library crate rather than a module of the CLI or of
+//! `checkpoint-capture` because the registry, `ws save` and `ws reclaim` that
+//! come next need the same classifier without the CLI, and because it sits
+//! above capture, history and reconcile (it reads the store's head) where
+//! capture cannot.
+
+#![forbid(unsafe_code)]
+
+pub mod classify;
+pub mod git;
+pub mod observe;
+pub mod saved;
+pub mod status;
+
+pub use classify::{
+    classify, CannotTell, Class, Classification, IgnoredRoot, PathVerdict, Policy, Totals,
+    TreeFile, VcsView,
+};
+pub use git::{GitFacts, Vcs};
+pub use saved::{Saved, Unsaved};
+pub use status::{workspace_status, WorkspaceStatus, STATUS_SCHEMA};
