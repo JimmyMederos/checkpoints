@@ -271,7 +271,13 @@ pub fn build_restore_plan(
         .iter()
         .map(|floor| realize_floor(&target_path, &real_root, floor))
         .collect();
-    let observation = observe_tree_through(authority, &target_path, &real_root, store_root_real, &floor_paths)?;
+    let observation = observe_tree_through(
+        authority,
+        &target_path,
+        &real_root,
+        store_root_real,
+        &floor_paths,
+    )?;
 
     // Absolute boundary inputs become ROOT-RELATIVE prefixes; the plan
     // itself never names an absolute path (Gate-1 pin).
