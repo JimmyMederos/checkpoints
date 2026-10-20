@@ -33,7 +33,8 @@ mod tests {
 
     #[test]
     fn authority_resolves_symlinks_at_open() {
-        let dir = std::env::temp_dir().join(format!("ckpt-restore-auth-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("ckpt-restore-auth-moved-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let real = dir.join("real");
         std::fs::create_dir_all(&real).unwrap();
