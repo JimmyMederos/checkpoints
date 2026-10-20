@@ -59,6 +59,10 @@ pub struct PlanEntry {
     /// verification is stronger — it re-checks both hashes — but the id IS
     /// the content address only for blobs; records re-verify fully).
     pub expect_blob_hash: Option<String>,
+    /// `Some((offset, len))`: the bytes are a packed object inside
+    /// `source_rel` (a pack file), not a loose file. Reconstruction writes
+    /// them out as an ordinary loose object.
+    pub packed: Option<(u64, u64)>,
 }
 
 /// One exclusion from the reconstruction, with the reason.
@@ -121,6 +125,7 @@ pub fn plan_reconstruction_with(scan: &StoreScan, policy: &BudgetPolicy) -> Reco
             dest_rel: "store.json".to_string(),
             budget: policy.apply(ByteBudget::STORE_CONFIG),
             expect_blob_hash: None,
+            packed: None,
         });
     } else if scan.config != State::Absent {
         plan.excluded.push(Exclusion {
@@ -139,6 +144,7 @@ pub fn plan_reconstruction_with(scan: &StoreScan, policy: &BudgetPolicy) -> Reco
             dest_rel: "current-head.json".to_string(),
             budget: policy.apply(ByteBudget::CURRENT_HEAD),
             expect_blob_hash: None,
+            packed: None,
         });
     } else if scan.current_head != State::Absent {
         plan.excluded.push(Exclusion {
@@ -159,6 +165,7 @@ pub fn plan_reconstruction_with(scan: &StoreScan, policy: &BudgetPolicy) -> Reco
                 dest_rel: format!("heads/{}", head.file),
                 budget: policy.apply(ByteBudget::HEAD),
                 expect_blob_hash: None,
+                packed: None,
             });
         } else {
             plan.excluded.push(Exclusion {
@@ -182,6 +189,7 @@ pub fn plan_reconstruction_with(scan: &StoreScan, policy: &BudgetPolicy) -> Reco
                 dest_rel: format!("records/{}/{}.json", &id[..2], id),
                 budget: policy.apply(ByteBudget::RECORD),
                 expect_blob_hash: None,
+                packed: None,
             });
         } else {
             plan.excluded.push(Exclusion {
@@ -202,12 +210,16 @@ pub fn plan_reconstruction_with(scan: &StoreScan, policy: &BudgetPolicy) -> Reco
                 .clone()
                 .or_else(|| blob.actual_hash.clone())
                 .expect("an authentic blob carries a hash");
+            let packed = scan.packed_sources.get(&address).filter(|source| {
+                blob.rel_path.starts_with("objects/pack/") && source.len == blob.bytes
+            });
             plan.entries.push(PlanEntry {
                 kind: "blob",
-                source_rel: blob.rel_path.clone(),
+                source_rel: packed.map_or_else(|| blob.rel_path.clone(), |s| s.rel_path.clone()),
                 dest_rel: format!("objects/{}/{}", &address[..2], address),
                 budget: policy.apply(CAS_OBJECT_BUDGET),
-                expect_blob_hash: Some(address),
+                expect_blob_hash: Some(address.clone()),
+                packed: packed.map(|source| (source.offset, source.len)),
             });
         } else {
             plan.excluded.push(Exclusion {
@@ -234,6 +246,21 @@ pub fn plan_reconstruction_with(scan: &StoreScan, policy: &BudgetPolicy) -> Reco
     };
 
     plan
+}
+
+/// Read one planned source: a loose file, or a byte range of a pack.
+fn read_entry_source<D: DirHandle>(
+    source: &RootedDir<D>,
+    entry: &PlanEntry,
+) -> Result<Option<Vec<u8>>, String> {
+    match entry.packed {
+        Some((offset, len)) => {
+            crate::pack::read_packed(source, &entry.source_rel, offset, len, entry.budget.bytes)
+        }
+        None => source
+            .read_file_bounded(&entry.source_rel, entry.budget)
+            .map_err(|error| error.code.to_string()),
+    }
 }
 
 fn exclusion_reason(state: &State) -> String {
@@ -395,7 +422,7 @@ pub fn execute_reconstruction_with<S: DirHandle, T: DirHandle>(
     };
 
     for entry in &plan.entries {
-        let bytes = match source.read_file_bounded(&entry.source_rel, entry.budget) {
+        let bytes = match read_entry_source(source, entry) {
             Ok(Some(bytes)) => bytes,
             // Vanished or unreadable since the scan: skip, name it.
             Ok(None) => {

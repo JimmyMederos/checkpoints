@@ -47,6 +47,7 @@
 #![forbid(unsafe_code)]
 
 pub mod journal;
+pub mod pack;
 pub mod reach;
 pub mod reconstruct;
 pub mod report;

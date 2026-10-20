@@ -146,6 +146,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cli;
+mod pack;
 pub mod receipt;
 pub mod recover;
 pub mod store;

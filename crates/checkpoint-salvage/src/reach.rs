@@ -457,7 +457,7 @@ pub fn reachable_objects<D: DirHandle>(
                     continue;
                 }
                 if lane_name == "files" {
-                    match read_files_manifest_blob_refs(root, manifest_hash, policy) {
+                    match read_files_manifest_blob_refs(root, scan, manifest_hash, policy) {
                         Ok(hashes) => {
                             for hash in hashes {
                                 note_blob_ref(scan, &mut walk, &hash, &label);
@@ -495,6 +495,7 @@ pub fn reachable_objects<D: DirHandle>(
 /// manifest is `lane-manifest-unreadable`, never trusted.
 fn read_files_manifest_blob_refs<D: DirHandle>(
     root: &RootedDir<D>,
+    scan: &StoreScan,
     manifest_hash: &str,
     policy: &BudgetPolicy,
 ) -> Result<Vec<String>, JsonObject> {
@@ -510,10 +511,31 @@ fn read_files_manifest_blob_refs<D: DirHandle>(
             ("code", JsonValue::from(code)),
         ])
     };
-    let bytes = match root.read_file_bounded(&rel, policy.apply(ByteBudget::FILES_MANIFEST)) {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => return Err(detail_with("ENOENT")),
-        Err(error) => return Err(detail_with(error.code)),
+    let budget = policy.apply(ByteBudget::FILES_MANIFEST);
+    let loose = root.read_file_bounded(&rel, budget);
+    // A loose copy that rehashes wins; otherwise a packed copy is tried
+    // before the loose outcome (absent, unreadable, or wrong bytes) stands.
+    let loose_verifies = matches!(&loose, Ok(Some(bytes)) if sha256_hex(bytes) == manifest_hash);
+    let packed = if loose_verifies {
+        None
+    } else {
+        scan.packed_sources.get(manifest_hash).and_then(|source| {
+            crate::pack::read_packed(
+                root,
+                &source.rel_path,
+                source.offset,
+                source.len,
+                budget.bytes,
+            )
+            .ok()
+            .flatten()
+        })
+    };
+    let bytes = match (packed, loose) {
+        (Some(bytes), _) => bytes,
+        (None, Ok(Some(bytes))) => bytes,
+        (None, Ok(None)) => return Err(detail_with("ENOENT")),
+        (None, Err(error)) => return Err(detail_with(error.code)),
     };
     // The walk already noted this blob; re-hash anyway because the note
     // only covers what is on disk under the name, and a corrupt manifest

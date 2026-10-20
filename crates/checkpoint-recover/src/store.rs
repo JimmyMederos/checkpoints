@@ -261,6 +261,9 @@ impl WalkTracker {
 pub struct StoreRoot {
     root: PlatformRootedDir,
     display: PathBuf,
+    /// The store's packs, loaded on the first loose miss (an independent
+    /// implementation: see `pack.rs`).
+    packs: std::sync::OnceLock<Vec<crate::pack::LoadedPack>>,
 }
 
 impl StoreRoot {
@@ -277,6 +280,7 @@ impl StoreRoot {
             Ok(root) => Ok(StoreRoot {
                 root,
                 display: store.to_path_buf(),
+                packs: std::sync::OnceLock::new(),
             }),
             Err(err) => Err(cannot_read_records(store, &err)),
         }
@@ -412,16 +416,26 @@ impl StoreRoot {
         require_address("manifest hash", hash)?;
         let rel = blob_rel(hash);
         let display = self.blob_display(hash);
+        let manifest_cap = policy.apply(ByteBudget::FILES_MANIFEST).bytes;
         let bytes = match self
             .root
             .read_file_bounded(&rel, policy.apply(ByteBudget::FILES_MANIFEST))
         {
             Ok(Some(bytes)) => bytes,
-            Ok(None) => return Err(absent_member_error("open", &display)),
+            Ok(None) => {
+                return match self.packed(hash, manifest_cap)? {
+                    Some(bytes) => Ok(bytes),
+                    None => Err(absent_member_error("open", &display)),
+                }
+            }
             Err(err) => return Err(fs_read_error(&err, "open", &display)),
         };
         let actual = sha256_hex(&bytes);
         if actual != hash {
+            // A damaged loose copy never hides a good packed one.
+            if let Ok(Some(bytes)) = self.packed(hash, manifest_cap) {
+                return Ok(bytes);
+            }
             return Err(blob_corrupt(hash, &actual));
         }
         Ok(bytes)
@@ -440,19 +454,45 @@ impl StoreRoot {
         let rel = blob_rel(hash);
         let display = self.blob_display(hash);
         let mut sink = CollectHashSink::default();
+        let content_cap = policy.apply(ByteBudget::FILES_CONTENT).bytes;
         match self
             .root
             .stream_file(&rel, policy.apply(ByteBudget::FILES_CONTENT), &mut sink)
         {
             Ok(Some(_)) => {}
-            Ok(None) => return Err(absent_member_error("open", &display)),
+            Ok(None) => {
+                return match self.packed(hash, content_cap)? {
+                    Some(bytes) => Ok(bytes),
+                    None => Err(absent_member_error("open", &display)),
+                }
+            }
             Err(err) => return Err(fs_read_error(&err, "open", &display)),
         }
         let (bytes, actual) = sink.finish();
         if actual != hash {
+            // A damaged loose copy never hides a good packed one.
+            if let Ok(Some(bytes)) = self.packed(hash, content_cap) {
+                return Ok(bytes);
+            }
             return Err(blob_corrupt(hash, &actual));
         }
         Ok(bytes)
+    }
+
+    /// The packed copy of `hash`, if any pack holds one that verifies:
+    /// `Ok(None)` = in no pack (the caller keeps the loose miss it had);
+    /// a copy that is present but wrong is `BLOB CORRUPT`, never served.
+    fn packed(&self, hash: &str, cap: u64) -> Result<Option<Vec<u8>>, RecoverError> {
+        use crate::pack::{load_packs, read_packed, Packed};
+        let packs = self.packs.get_or_init(|| load_packs(&self.root));
+        match read_packed(packs, hash, cap) {
+            Packed::NotFound => Ok(None),
+            Packed::Found(bytes) => Ok(Some(bytes)),
+            Packed::Corrupt(actual) => Err(blob_corrupt(hash, &actual)),
+            Packed::TooLarge(len) => Err(RecoverError::new(format!(
+                "packed blob {hash} is {len} bytes, over the {cap}-byte read budget"
+            ))),
+        }
     }
 
     /// `<store>/objects/<hash[..2]>/<hash>` as a DISPLAY string, for error

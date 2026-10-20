@@ -130,6 +130,8 @@ pub struct StoreScan {
     pub unknown_members: Vec<String>,
     /// Authentic records by verified id, for the reachability walk.
     pub authentic_records: BTreeMap<String, usize>,
+    /// Where each authentic PACKED object's bytes sit (first location).
+    pub packed_sources: BTreeMap<String, crate::pack::PackedSource>,
 }
 
 const KNOWN_ROOT_MEMBERS: [&str; 11] = [
@@ -175,7 +177,27 @@ pub fn scan_store_with<D: DirHandle>(root: &RootedDir<D>, policy: &BudgetPolicy)
     let (current_head, current_name) = scan_current_head(root, policy);
     let (heads_dir, heads) = scan_heads(root, policy);
     let (records_dir, records) = scan_records(root, policy);
-    let (objects_dir, blobs) = scan_objects(root, policy);
+    let (objects_dir, mut blobs) = scan_objects(root, policy);
+    // Packed objects join the loose ones. An authentic packed copy of an
+    // object whose loose copy is already authentic adds no second row.
+    let packs = crate::pack::scan_packs(root, policy);
+    let loose_authentic: std::collections::BTreeSet<String> = blobs
+        .iter()
+        .filter(|b| b.state == State::Authentic)
+        .filter_map(|b| b.filed_hash.clone())
+        .collect();
+    blobs.extend(packs.blobs.into_iter().filter(|b| {
+        !(b.state == State::Authentic
+            && b.filed_hash
+                .as_ref()
+                .is_some_and(|hash| loose_authentic.contains(hash)))
+    }));
+    blobs.sort_by(|a, b| {
+        a.rel_path
+            .cmp(&b.rel_path)
+            .then_with(|| a.filed_hash.cmp(&b.filed_hash))
+    });
+    let packed_sources = packs.sources;
     // The witness (intact row count + payload digest) is rolled while
     // streaming — no line bytes are retained for it (seam 2).
     let journal = scan_journal_with(root, policy, false);
@@ -207,6 +229,7 @@ pub fn scan_store_with<D: DirHandle>(root: &RootedDir<D>, policy: &BudgetPolicy)
         quarantine_files,
         unknown_members,
         authentic_records,
+        packed_sources,
     }
 }
 
@@ -468,6 +491,10 @@ fn scan_objects<D: DirHandle>(
     let mut blobs = Vec::new();
     for shard in shards {
         let shard_name = shard.name.to_string_lossy().into_owned();
+        // `objects/pack/` is scanned by `pack::scan_packs`.
+        if shard_name == "pack" {
+            continue;
+        }
         let shard_ok = shard_name.len() == 2
             && shard_name
                 .bytes()

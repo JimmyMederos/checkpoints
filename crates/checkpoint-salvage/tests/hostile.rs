@@ -372,6 +372,7 @@ fn cyclic_frontier_cannot_loop_the_walk() {
             bytes: 0,
             payload: vec![],
         },
+        packed_sources: Default::default(),
         restore_intent: State::Absent,
         restore_intent_value: None,
         quarantine: State::Absent,

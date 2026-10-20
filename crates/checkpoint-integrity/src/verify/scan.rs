@@ -476,8 +476,38 @@ pub(super) fn verify_store(
     }
 
     // ===== Q4. EVERY REFERENCED OBJECT, RE-HASHED. =====
+    // Packs are loaded once. An object may live in a pack, loose, or both;
+    // it verifies if ANY copy does (readers serve the first copy that
+    // rehashes), and a damaged copy with no good one is damage.
+    let pack_set = match store.blobs.pack_set() {
+        Ok(set) => Some(set),
+        Err(error) => {
+            recorder.record(
+                classify_checkpoint_error(&error),
+                JsonObject::from([
+                    ("q", JsonValue::from("packs-enumerable")),
+                    ("kind", JsonValue::from("store")),
+                    (
+                        "id",
+                        JsonValue::from(store.paths.objects_dir.join("pack").display().to_string()),
+                    ),
+                    ("detail", JsonValue::from(reason_checkpoint(&error))),
+                ]),
+                true,
+            );
+            None
+        }
+    };
+    // An unreadable pack may hold anything: "not found" is then not an answer.
+    let pack_unreadable = pack_set.as_ref().is_some_and(|set| set.has_unreadable());
+    let pack_cannot_tell = "not found loose, and a pack that could not be read may hold it";
     let object_order = referenced.order.clone();
     for hash in &object_order {
+        let locs: Vec<checkpoint_cas::pack::Loc> =
+            match (&pack_set, checkpoint_cas::pack::raw_from_hex(hash.as_str())) {
+                (Some(set), Some(raw)) => set.locations(&raw).collect(),
+                _ => Vec::new(),
+            };
         let refs = referenced.map.get(hash).expect("order and map agree");
         let mut where_row = refs[0].clone();
         where_row.set("references", JsonValue::Int(refs.len() as i64));
@@ -503,6 +533,16 @@ pub(super) fn verify_store(
             }
             row
         };
+        if !read_data && !locs.is_empty() {
+            // --quick, packed: presence from the pack index, no syscall.
+            let mut row = base("object-verifies");
+            row.set(
+                "detail",
+                JsonValue::from("present in a pack, contents NOT read (--quick)"),
+            );
+            recorder.record(VERIFY_CANNOT_TELL, row, false);
+            continue;
+        }
         if !read_data {
             // --quick: PRESENCE ONLY, and presence is not integrity.
             match fs.metadata(&rel) {
@@ -518,6 +558,11 @@ pub(super) fn verify_store(
                     },
                     false,
                 ),
+                Ok(None) if pack_unreadable => {
+                    let mut row = base("object-present");
+                    row.set("detail", JsonValue::from(pack_cannot_tell));
+                    recorder.record(VERIFY_CANNOT_TELL, row, true);
+                }
                 Ok(None) => {
                     let missing = account_for_missing(&fs, store, OBJECT_BLOB, hash);
                     let mut row = base("object-present");
@@ -532,6 +577,47 @@ pub(super) fn verify_store(
                 }
             }
             continue;
+        }
+
+        let mut packed_failure: Option<(&'static str, String)> = None;
+        if let Some(set) = pack_set.as_ref().filter(|_| !locs.is_empty()) {
+            let mut verified_len = None;
+            for loc in &locs {
+                let pack = set.pack(loc);
+                match pack.read_entry(&loc.entry) {
+                    Ok(bytes) => {
+                        let actual = checkpoint_format::sha256_hex(&bytes);
+                        if actual == *hash {
+                            verified_len = Some(bytes.len() as u64);
+                            break;
+                        }
+                        packed_failure.get_or_insert((
+                            VERIFY_DAMAGED,
+                            format!(
+                                "the bytes of this object in pack {} hash to {actual}",
+                                pack.name
+                            ),
+                        ));
+                    }
+                    Err(error) => {
+                        packed_failure.get_or_insert((
+                            VERIFY_CANNOT_TELL,
+                            format!("pack {} could not be read: {error}", pack.name),
+                        ));
+                    }
+                }
+            }
+            if let Some(len) = verified_len {
+                bytes_read += len;
+                let mut row = JsonObject::from([
+                    ("q", JsonValue::from("object-verifies")),
+                    ("kind", JsonValue::from(OBJECT_BLOB)),
+                    ("id", JsonValue::from(hash.as_str())),
+                ]);
+                row.set("bytes", JsonValue::Int(len as i64));
+                recorder.record(VERIFY_INTACT, row, true);
+                continue;
+            }
         }
 
         match fs.hash_file(&rel, OBJECT_BUDGET) {
@@ -555,6 +641,17 @@ pub(super) fn verify_store(
                 ]);
                 row.set("bytes", JsonValue::Int(bytes as i64));
                 recorder.record(VERIFY_INTACT, row, true);
+            }
+            Ok(None) if packed_failure.is_some() => {
+                let (state, detail) = packed_failure.take().expect("checked");
+                let mut row = base("object-verifies");
+                row.set("detail", JsonValue::from(detail));
+                recorder.record(state, row, true);
+            }
+            Ok(None) if pack_unreadable => {
+                let mut row = base("object-present");
+                row.set("detail", JsonValue::from(pack_cannot_tell));
+                recorder.record(VERIFY_CANNOT_TELL, row, true);
             }
             Ok(None) => {
                 let missing = account_for_missing(&fs, store, OBJECT_BLOB, hash);
@@ -585,6 +682,81 @@ pub(super) fn verify_store(
         }
     }
 
+    // ===== Q4b. THE PACKS THEMSELVES. =====
+    let mut pack_report: Option<JsonValue> = None;
+    if let Some(set) = &pack_set {
+        for bad in &set.unreadable {
+            recorder.record(
+                if bad.reason.starts_with("i/o error") {
+                    VERIFY_CANNOT_TELL
+                } else {
+                    VERIFY_DAMAGED
+                },
+                JsonObject::from([
+                    ("q", JsonValue::from("pack-readable")),
+                    ("kind", JsonValue::from("pack")),
+                    ("id", JsonValue::from(bad.file_name.as_str())),
+                    ("detail", JsonValue::from(bad.reason.as_str())),
+                ]),
+                true,
+            );
+        }
+        if read_data {
+            // Every entry's own header must agree with the index row.
+            for pack in set.packs() {
+                let mut entries: Vec<&checkpoint_cas::pack::IndexEntry> =
+                    pack.index.entries.iter().collect();
+                entries.sort_unstable_by_key(|entry| entry.offset);
+                let mut listed = 0;
+                for entry in entries {
+                    let expected =
+                        checkpoint_cas::pack::encode_entry_header(&entry.hash, entry.len);
+                    let verdict = match pack.read_entry_header(entry) {
+                        Ok(found) if found == expected => continue,
+                        Ok(_) => (
+                            VERIFY_DAMAGED,
+                            "the entry header disagrees with the index".to_string(),
+                        ),
+                        Err(error) => (
+                            VERIFY_CANNOT_TELL,
+                            format!("the entry header could not be read: {error}"),
+                        ),
+                    };
+                    recorder.record(
+                        verdict.0,
+                        JsonObject::from([
+                            ("q", JsonValue::from("pack-entry-header")),
+                            ("kind", JsonValue::from("pack")),
+                            ("id", JsonValue::from(pack.name.as_str())),
+                            (
+                                "object",
+                                JsonValue::from(checkpoint_cas::pack::hex_from_raw(&entry.hash)),
+                            ),
+                            ("detail", JsonValue::from(verdict.1)),
+                        ]),
+                        listed < 8,
+                    );
+                    listed += 1;
+                }
+            }
+        }
+        if !set.packs().is_empty() || !set.unreadable.is_empty() || !set.unknown.is_empty() {
+            let names = |rows: Vec<String>| {
+                JsonValue::Array(rows.into_iter().map(JsonValue::from).collect())
+            };
+            pack_report = Some(JsonValue::Object(JsonObject::from([
+                ("count", JsonValue::Int(set.packs().len() as i64)),
+                ("objects", JsonValue::Int(set.object_count() as i64)),
+                (
+                    "unreadable",
+                    names(set.unreadable.iter().map(|u| u.file_name.clone()).collect()),
+                ),
+                // Unknown files are ignored by readers and reported here.
+                ("unknown", names(set.unknown.clone())),
+            ])));
+        }
+    }
+
     // ===== Q5. ORPHANS — COUNTED, NEVER JUDGED. =====
     let (orphan_objects, orphan_bytes, orphan_unreadable) = count_orphans(&fs, store, &referenced);
     if let Some(unreadable) = &orphan_unreadable {
@@ -605,7 +777,7 @@ pub(super) fn verify_store(
 
     let state = recorder.worst();
     let elapsed = now() - started;
-    Ok(JsonValue::Object(JsonObject::from([
+    let mut report = JsonObject::from([
         ("schema_version", JsonValue::Int(VERIFY_SCHEMA_VERSION)),
         (
             "store",
@@ -655,7 +827,13 @@ pub(super) fn verify_store(
         ),
         ("findings", JsonValue::Array(recorder.findings)),
         ("elapsed_ms", JsonValue::Int(elapsed as i64)),
-    ])))
+    ]);
+    // Only a store that has packs (or pack trouble) carries this key, so
+    // every pre-pack store's report is byte-identical to before.
+    if let Some(packs) = pack_report {
+        report.set("packs", packs);
+    }
+    Ok(JsonValue::Object(report))
 }
 
 // ---- text render (renderVerify) ----------------------------------------------

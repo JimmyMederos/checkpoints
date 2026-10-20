@@ -368,6 +368,11 @@ pub(super) fn count_orphans(
         };
         for entry in entries {
             let name = entry.name.to_string_lossy().into_owned();
+            // `objects/pack/` holds packs, not loose objects: its entries
+            // are accounted for below, by what they contain.
+            if rel == "objects" && name == "pack" {
+                continue;
+            }
             let child_rel = format!("{rel}/{name}");
             let child_abs = abs.join(&name);
             // COMPAT: JS `entry.isDirectory()`; a symlinked directory is NOT
@@ -408,5 +413,25 @@ pub(super) fn count_orphans(
         &mut objects,
         &mut bytes,
     );
+    // Packed objects nothing references, each counted once, and not again
+    // when a loose copy of the same object was already counted above.
+    if let Ok(set) = store.blobs.pack_set() {
+        let mut seen: std::collections::HashSet<checkpoint_cas::pack::RawHash> =
+            std::collections::HashSet::new();
+        for pack in set.packs() {
+            for entry in &pack.index.entries {
+                let hex = checkpoint_cas::pack::hex_from_raw(&entry.hash);
+                if referenced.contains(&hex) || !seen.insert(entry.hash) {
+                    continue;
+                }
+                let loose = format!("objects/{}/{}", &hex[..2], hex);
+                if matches!(fs.metadata(&loose), Ok(Some(_))) {
+                    continue;
+                }
+                objects += 1;
+                bytes += entry.len;
+            }
+        }
+    }
     (objects, bytes, unreadable)
 }
