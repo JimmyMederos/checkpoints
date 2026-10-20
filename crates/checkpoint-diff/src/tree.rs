@@ -47,7 +47,7 @@ use checkpoint_format::value::{JsonObject, JsonValue};
 use checkpoint_format::{ContentHash, RecordId};
 use checkpoint_fs::{ByteBudget, PlatformRootedDir};
 use checkpoint_history::error::Error;
-use checkpoint_history::lanes::{read_manifest, STATE_LANE};
+use checkpoint_history::lanes::{read_manifest_if_present, STATE_LANE};
 use checkpoint_history::store::StoreReader;
 use checkpoint_reconcile::manifest::{
     ObservedEntry, SpecialEntry, SpecialKind, TreeManifest, TreeObservation,
@@ -423,7 +423,7 @@ struct TreeView {
 /// writes. A file whose content cannot be read records WHY and moves on:
 /// metadata may prove CHANGED, never unchanged (manifest.rs asymmetric law).
 fn observe_tree(store: &StoreReader, record_id: &str, root_path: &Path) -> Result<TreeView, Error> {
-    let floor_paths = state_floor_paths(store, record_id);
+    let floor_paths = state_floor_paths(store, record_id)?;
     let rooted = PlatformRootedDir::open(root_path)?;
     // An empty ignore set is a real absence here, not silence: the walk must
     // SEE ignored paths so the planner can classify them.
@@ -490,17 +490,21 @@ fn observe_tree(store: &StoreReader, record_id: &str, root_path: &Path) -> Resul
     })
 }
 
-/// Declared state-lane floors, read fails-safe: a checkpoint without a state
-/// lane (or with an unreadable one) declares no floors. Mirrors the JS
-/// againstTree's `store.readLane(id, "state").catch(() => null)`
-/// (diff-verb.mjs:387).
-fn state_floor_paths(store: &StoreReader, record_id: &str) -> Vec<PathBuf> {
-    let state_lane = (|| {
-        let id = RecordId::new(record_id.to_string()).ok()?;
-        let record = store.records.read(&id).ok()?;
-        read_manifest(&store.blobs, &store.registry, &record, STATE_LANE).ok()
-    })()
-    .and_then(|payload| {
+/// Declared state-lane floors. A checkpoint WITHOUT a state lane declares no
+/// floors; a state lane that is present but unreadable is an ERROR, not an
+/// empty set (the JS `.catch(() => null)` this once mirrored dropped the
+/// protections a corrupt lane carried — diff-verb.mjs:387 is not the law
+/// here). A readable payload with no usable `floors` array declares none,
+/// as before.
+fn state_floor_paths(store: &StoreReader, record_id: &str) -> Result<Vec<PathBuf>, Error> {
+    let id = RecordId::new(record_id.to_string())?;
+    let record = store.records.read(&id)?;
+    let Some(payload) =
+        read_manifest_if_present(&store.blobs, &store.registry, &record, STATE_LANE)?
+    else {
+        return Ok(Vec::new());
+    };
+    let floors = (|| {
         payload
             .as_object()?
             .get("floors")?
@@ -511,8 +515,8 @@ fn state_floor_paths(store: &StoreReader, record_id: &str) -> Vec<PathBuf> {
                 Some(PathBuf::from(path))
             })
             .collect::<Option<Vec<PathBuf>>>()
-    });
-    state_lane.unwrap_or_default()
+    })();
+    Ok(floors.unwrap_or_default())
 }
 
 // ---------------------------------------------------------------------------

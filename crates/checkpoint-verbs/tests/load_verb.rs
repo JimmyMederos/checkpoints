@@ -354,7 +354,7 @@ fn a_swapped_root_after_acquisition_refuses_before_any_effect() {
     );
     std::fs::write(project.join("replacement-sentinel.txt"), b"replacement").unwrap();
 
-    let captured = checkpoint_verbs::plan::captured_paths(&store.publisher);
+    let captured = checkpoint_verbs::plan::captured_paths(&store.publisher).unwrap();
     let token = confirm_plan(
         &authority,
         &planned.plan,
@@ -616,4 +616,58 @@ fn load_sentence_carries_both_halves_byte_for_byte_shape() {
     assert!(sentence.contains("RESTORES YOUR FILES"));
     assert!(sentence.contains("0 file(s) will be DELETED (0 bytes)"));
     assert!(sentence.contains("1 written (1 of them OVERWRITING 7 bytes"));
+}
+
+/// A world whose checkpoint carries a STATE lane declaring a floor inside
+/// the project root, then diverged so a load WOULD plan deletions.
+fn load_world_with_state() -> (LoadWorld, String) {
+    let base = TempDir::new("load-state");
+    let project = base.0.join("project");
+    seed_tree(
+        &project,
+        &[
+            FileRow::File("a.txt", b"alpha\n"),
+            FileRow::File(".state/messages.jsonl", b"one\n"),
+        ],
+    );
+    let store = open_store(&base.0);
+    let record = capture_files_and_state(&store, &project, &project.join(".state/messages.jsonl"));
+    name_head(&store, "main", &record);
+    set_current(&store, "main");
+    write_file(&project.join("extra.txt"), b"extra\n");
+    (
+        LoadWorld {
+            base,
+            store,
+            project,
+        },
+        record,
+    )
+}
+
+#[test]
+fn a_healthy_state_lane_still_loads() {
+    let (w, _) = load_world_with_state();
+    load(&w, "main", true, false).expect("a readable state lane declares its floors and loads");
+}
+
+#[test]
+fn a_corrupt_state_manifest_refuses_the_load_instead_of_dropping_floors() {
+    let (w, record) = load_world_with_state();
+    corrupt_state_manifest(&w.store, &record);
+    let err = load(&w, "main", true, false).expect_err("floors cannot be derived: must refuse");
+    assert_ne!(
+        err.code, "lane/absent",
+        "unreadable is not absent: {}",
+        err.message
+    );
+    assert!(
+        w.project.join("extra.txt").exists(),
+        "a refused load touches nothing"
+    );
+    assert_eq!(
+        rescue_heads(&w.store, "load").len(),
+        0,
+        "no rescue minted either"
+    );
 }

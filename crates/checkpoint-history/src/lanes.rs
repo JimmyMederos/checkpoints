@@ -125,16 +125,39 @@ impl Default for LaneRegistryReader {
     }
 }
 
-/// JS `>` for the codec-version check (`entry.codec_version > lane.codec_version`).
-/// Mixed string/number comparisons coerce the string with `Number()`; a
-/// non-numeric shape makes the comparison false (NaN compares false).
-fn js_greater_than(value: &JsonValue, than: i64) -> bool {
-    let left = match value {
-        JsonValue::Int(n) => *n as f64,
-        JsonValue::Str(s) => s.trim().parse::<f64>().unwrap_or(f64::NAN),
-        _ => return false,
-    };
-    left > than as f64
+/// A codec version as the format states it: an INTEGER >= 1. The old
+/// JS-style `>` comparison let a missing, null or string version sail past
+/// the too-new check as "not greater", so corruption of the one field that
+/// says which codec wrote a lane passed unseen. `code` is the refusal to
+/// raise (record entry vs manifest spell it differently).
+fn integer_codec_version(
+    value: Option<&JsonValue>,
+    code: &'static str,
+    what: &str,
+    lane_name: &str,
+) -> Result<i64, Error> {
+    match value {
+        Some(JsonValue::Int(n)) if *n >= 1 => Ok(*n),
+        other => Err(refusal(
+            code,
+            format!("{what} for the {lane_name} lane needs an integer codec_version >= 1"),
+            JsonObject::from([
+                ("lane", JsonValue::from(lane_name)),
+                ("codecVersion", other.cloned().unwrap_or(JsonValue::Null)),
+            ]),
+        )),
+    }
+}
+
+/// The record entry's codec_version for `lane_name`, validated (shared by
+/// `read_manifest` and `plan_restore` so neither is lenient on its own).
+fn record_codec_version(entry: &JsonValue, lane_name: &str) -> Result<i64, Error> {
+    integer_codec_version(
+        js_field(entry, "codec_version"),
+        "lane/bad-record-codec-version",
+        "the record entry",
+        lane_name,
+    )
 }
 
 /// Read and decode a lane payload out of a record (`readManifest`).
@@ -166,20 +189,17 @@ pub fn read_manifest(
         ));
     };
     let lane = registry.get(lane_name)?;
-    let codec_version = js_field(entry, "codec_version")
-        .cloned()
-        .unwrap_or(JsonValue::Null);
-    if js_greater_than(&codec_version, lane.codec_version) {
+    let codec_version = record_codec_version(entry, lane_name)?;
+    if codec_version > lane.codec_version {
         return Err(refusal(
             "lane/codec-too-new",
             format!(
-                "{lane_name} lane was written by codec v{}; this engine speaks v{}",
-                crate::js::js_string(&codec_version),
+                "{lane_name} lane was written by codec v{codec_version}; this engine speaks v{}",
                 lane.codec_version
             ),
             JsonObject::from([
                 ("lane", JsonValue::from(lane_name)),
-                ("wrote", codec_version),
+                ("wrote", JsonValue::Int(codec_version)),
                 ("speaks", JsonValue::Int(lane.codec_version)),
             ]),
         ));
@@ -193,8 +213,82 @@ pub fn read_manifest(
     ]));
     let bytes = blobs.read_all(&descriptor)?;
     let manifest = checkpoint_format::parse_json_bytes(&bytes)?;
+    // THE MANIFEST'S OWN CLAIMS must agree with the record that pointed at
+    // it. The hash proves the bytes are the ones named; it does not prove
+    // they are a manifest of THIS lane at THIS codec (a swapped-in, validly
+    // hashed manifest from another lane, or a stripped header, would
+    // otherwise decode as if nothing were wrong).
+    if manifest.as_object().is_none() {
+        return Err(refusal(
+            "lane/bad-manifest",
+            format!("{lane_name} lane manifest is not an object"),
+            JsonObject::from([("lane", JsonValue::from(lane_name))]),
+        ));
+    }
+    match js_field(&manifest, "lane") {
+        Some(JsonValue::Str(name)) if name == lane_name => {}
+        other => {
+            return Err(refusal(
+                "lane/manifest-lane-mismatch",
+                format!("the manifest behind the {lane_name} lane entry names another lane"),
+                JsonObject::from([
+                    ("lane", JsonValue::from(lane_name)),
+                    ("manifestLane", other.cloned().unwrap_or(JsonValue::Null)),
+                ]),
+            ))
+        }
+    }
+    let manifest_codec = integer_codec_version(
+        js_field(&manifest, "codec_version"),
+        "lane/bad-manifest-codec-version",
+        "the manifest",
+        lane_name,
+    )?;
+    if manifest_codec != codec_version {
+        return Err(refusal(
+            "lane/manifest-codec-mismatch",
+            format!(
+                "the {lane_name} lane entry says codec v{codec_version} but its manifest says v{manifest_codec}"
+            ),
+            JsonObject::from([
+                ("lane", JsonValue::from(lane_name)),
+                ("record", JsonValue::Int(codec_version)),
+                ("manifest", JsonValue::Int(manifest_codec)),
+            ]),
+        ));
+    }
+    if lane_name == ENV_LANE && manifest_codec != ENV_CODEC_VERSION {
+        return Err(refusal(
+            "env/unsupported-codec-version",
+            format!(
+                "env lane manifest is codec v{manifest_codec}; this engine decodes only v{ENV_CODEC_VERSION}"
+            ),
+            JsonObject::from([
+                ("wrote", JsonValue::Int(manifest_codec)),
+                ("speaks", JsonValue::Int(ENV_CODEC_VERSION)),
+            ]),
+        ));
+    }
     let payload = js_field(&manifest, "payload").cloned();
     decode_lane_payload(lane.name, payload)
+}
+
+/// `read_manifest` where ONLY an absent lane is an answer: `Ok(None)` for
+/// `lane/absent`, every other failure (corrupt manifest, hash mismatch,
+/// codec cross-check, I/O) propagates. Callers that derive PROTECTIONS from
+/// a lane (state floors) must use this, never `Err(_) => default`: a lane
+/// that exists but cannot be read is not a lane that declares nothing.
+pub fn read_manifest_if_present(
+    blobs: &BlobReader,
+    registry: &LaneRegistryReader,
+    record: &CheckpointRecord,
+    lane_name: &str,
+) -> Result<Option<JsonValue>, Error> {
+    match read_manifest(blobs, registry, record, lane_name) {
+        Ok(payload) => Ok(Some(payload)),
+        Err(Error::Checkpoint(e)) if e.code == "lane/absent" => Ok(None),
+        Err(other) => Err(other),
+    }
 }
 
 /// The lane codec's `decode`, dispatched by lane name.
@@ -468,10 +562,8 @@ pub fn plan_restore(
             continue;
         }
         let lane = registry.get(name)?;
-        let codec_version = js_field(entry, "codec_version")
-            .cloned()
-            .unwrap_or(JsonValue::Null);
-        if js_greater_than(&codec_version, lane.codec_version) {
+        let codec_version = record_codec_version(entry, name)?;
+        if codec_version > lane.codec_version {
             excluded.push(PlanExcluded {
                 lane: name.to_string(),
                 reason: ExclusionReason::CodecTooNew,
@@ -483,7 +575,7 @@ pub fn plan_restore(
                 lane: name.to_string(),
                 message: format!(
                     "lane \"{name}\" was written by codec v{}; this engine speaks v{}. Preserved untouched and excluded from restore.",
-                    crate::js::js_string(&codec_version),
+                    codec_version,
                     lane.codec_version,
                 ),
             });

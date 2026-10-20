@@ -166,7 +166,7 @@ pub fn take_files(
         }
     };
 
-    let floor_paths = state_floors(&blobs, &registry, &record, &target_root);
+    let floor_paths = state_floors(&blobs, &registry, &record, &target_root)?;
     let selectors = normalize_selectors(paths, &target_root, &store_root, &floor_paths)?;
     let selection = select_entries(&payload, &selectors)?;
 
@@ -200,7 +200,7 @@ pub fn take_files(
         .unwrap_or(JsonValue::Null);
 
     // The consequence, measured by the same derivation the dry run prints.
-    let captured = captured_paths(publisher);
+    let captured = captured_paths(publisher)?;
     let args = ExecuteArgs {
         control_dir: store_root.join("restore"),
         resume: false,

@@ -171,7 +171,11 @@ pub fn capture_provenance(
         })
         .collect();
     let pruned_count = relevant_pruned.len();
-    let evidence_complete = pruned_count == 0;
+    // Complete means NOTHING is missing: neither a pruned checkpoint that
+    // could have carried the capture, nor the manifest itself (an unreadable
+    // ENV manifest already fired `env/capture-unreadable` above — claiming
+    // complete evidence next to that notice would contradict it).
+    let evidence_complete = pruned_count == 0 && payload.is_some();
     if pruned_count > 0 {
         notices.push(JsonValue::Object(JsonObject::from([
             ("level", JsonValue::from("notice")),

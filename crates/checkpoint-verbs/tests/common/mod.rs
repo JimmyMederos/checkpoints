@@ -276,3 +276,68 @@ pub fn two_line_world() -> TwoLineWorld {
 pub fn ok(result: Result<(), checkpoint_format::CheckpointError>) -> TestResult {
     result.map_err(|e| format!("refused {}: {}", e.code, e.message))
 }
+
+/// Capture `root_path` as FILES plus a STATE lane declaring `floor_path` as
+/// its one floor. Moves NO head.
+pub fn capture_files_and_state(
+    fixture: &StoreFixture,
+    root_path: &Path,
+    floor_path: &Path,
+) -> String {
+    use checkpoint_format::JsonObject;
+    use checkpoint_store::save::StateJourneySpec;
+    let floors = JsonValue::Array(vec![JsonValue::Object(JsonObject::from([
+        ("name", JsonValue::from("messages")),
+        ("path", JsonValue::from(floor_path.display().to_string())),
+    ]))]);
+    let mut journey = SaveJourney {
+        publisher: &fixture.publisher,
+        project_id: "verbs-project",
+        root_id: "verbs-root",
+        producer_app: "checkpoint",
+        producer_version: "0.0.0",
+        now: &clock,
+        files: Some(FilesJourneySpec {
+            root_path: root_path.to_path_buf(),
+            request: CaptureRequest {
+                store_root: Some(fixture.store_root.clone()),
+                ..Default::default()
+            },
+        }),
+        env: None,
+        state: Some(StateJourneySpec {
+            floors,
+            transaction: None,
+            read_cursor: None,
+        }),
+        parent: None,
+    };
+    let receipt = save_journey(&mut journey).unwrap();
+    receipt.save.record.id().as_str().to_string()
+}
+
+/// Overwrite the STATE manifest blob of `record_id` with garbage: the lane
+/// is still PRESENT in the record, but reading it now fails (hash
+/// mismatch). The regression fixture for "unreadable is not absent".
+pub fn corrupt_state_manifest(fixture: &StoreFixture, record_id: &str) {
+    let paths = fixture.publisher.paths();
+    let record_path = paths
+        .records_dir
+        .join(&record_id[..2])
+        .join(format!("{record_id}.json"));
+    let record =
+        checkpoint_format::parse_json(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+    let hash = record
+        .as_object()
+        .and_then(|o| o.get("lanes"))
+        .and_then(|l| l.as_object())
+        .and_then(|l| l.get("state"))
+        .and_then(|e| e.as_object())
+        .and_then(|e| e.get("manifest_hash"))
+        .and_then(JsonValue::as_str)
+        .expect("record carries a state lane")
+        .to_string();
+    let blob = paths.objects_dir.join(&hash[..2]).join(&hash);
+    assert!(blob.exists(), "state manifest blob at {}", blob.display());
+    std::fs::write(&blob, b"{ this is not the manifest").unwrap();
+}

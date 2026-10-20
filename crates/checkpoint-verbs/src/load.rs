@@ -18,7 +18,7 @@ use crate::rescue_core::{witness_source, StoreRescue};
 use checkpoint_capture::ignore::IgnoreSet;
 use checkpoint_format::{error, JsonObject, JsonValue, RecordId};
 use checkpoint_history::heads::{CurrentHead, HeadStoreReader};
-use checkpoint_history::lanes::{read_manifest, FILES_LANE, STATE_LANE};
+use checkpoint_history::lanes::{read_manifest, read_manifest_if_present, FILES_LANE, STATE_LANE};
 use checkpoint_history::records::{EntryState, RecordStoreReader};
 use checkpoint_restore::announce::{
     assess_delete_set, render_announcement, Announcement, Assessment, CapturedPaths,
@@ -651,12 +651,17 @@ fn prepare_files(
     let root_resolved = checkpoint_capture::walk::lexical_resolve(&root_path);
     let store_root_real = publisher.paths().root.clone();
 
-    // Floors come from the checkpoint itself, never from a flag; a state
-    // lane read failure declares no floors (fails safe-by-design handler).
-    let floor_paths = match read_manifest(&blobs, &registry, &record, STATE_LANE) {
-        Ok(state_payload) => floors_inside_root(&root_resolved, &state_floor_rows(&state_payload)),
-        Err(_) => Vec::new(),
-    };
+    // Floors come from the checkpoint itself, never from a flag. ONLY an
+    // absent state lane declares no floors; a lane that is present but
+    // unreadable (corrupt manifest, hash mismatch, codec fault) refuses —
+    // swallowing it would silently drop the protections it carried.
+    let floor_paths =
+        match read_manifest_if_present(&blobs, &registry, &record, STATE_LANE).map_err(flatten)? {
+            Some(state_payload) => {
+                floors_inside_root(&root_resolved, &state_floor_rows(&state_payload))
+            }
+            None => Vec::new(),
+        };
 
     // The caller acquired the authority BEFORE this function ran; observe
     // through ITS handle so plan and execution share one witness.
@@ -686,7 +691,7 @@ fn prepare_files(
     // ignored were never in the manifest, so they are not at risk from
     // restoring it.
     let ignore = crate::payload::ignore_set(&payload, crate::payload::IgnoreContext::Load)?;
-    let captured = captured_paths(publisher);
+    let captured = captured_paths(publisher)?;
 
     Ok(FilesHalf::Restored(Box::new(RestoredFiles {
         planned,

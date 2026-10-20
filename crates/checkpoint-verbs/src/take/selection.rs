@@ -1,7 +1,6 @@
 use std::path::{Path, PathBuf};
 
 use checkpoint_format::{JsonObject, JsonValue};
-use checkpoint_history::lanes::read_manifest;
 use checkpoint_history::records::RecordStoreReader;
 use checkpoint_store::Publisher;
 
@@ -304,17 +303,22 @@ pub(super) fn state_floors(
     registry: &checkpoint_history::lanes::LaneRegistryReader,
     record: &checkpoint_format::records::CheckpointRecord,
     target_root: &Path,
-) -> Vec<PathBuf> {
-    // HANDLER: fails-safe-by-design — a checkpoint without a state lane
-    // declares no floors.
-    match read_manifest(
+) -> Result<Vec<PathBuf>, checkpoint_format::CheckpointError> {
+    // A checkpoint WITHOUT a state lane declares no floors; a state lane
+    // that exists but cannot be read refuses rather than dropping them.
+    match checkpoint_history::lanes::read_manifest_if_present(
         blobs,
         registry,
         record,
         checkpoint_history::lanes::STATE_LANE,
-    ) {
-        Ok(state_payload) => floors_inside_root(target_root, &state_floor_rows(&state_payload)),
-        Err(_) => Vec::new(),
+    )
+    .map_err(flatten)?
+    {
+        Some(state_payload) => Ok(floors_inside_root(
+            target_root,
+            &state_floor_rows(&state_payload),
+        )),
+        None => Ok(Vec::new()),
     }
 }
 

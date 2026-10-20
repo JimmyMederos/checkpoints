@@ -264,7 +264,9 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
 use checkpoint_capture::ignore::IgnoreSet;
 use checkpoint_cas::BlobReader;
 use checkpoint_fs::PlatformRootedDir;
-use checkpoint_history::lanes::{read_manifest, LaneRegistryReader, FILES_LANE, STATE_LANE};
+use checkpoint_history::lanes::{
+    read_manifest, read_manifest_if_present, LaneRegistryReader, FILES_LANE, STATE_LANE,
+};
 use checkpoint_history::records::{EntryState, RecordStoreReader};
 use checkpoint_restore::announce::{
     render_announcement, DeleteThresholds, DEFAULT_DELETE_THRESHOLDS,
@@ -414,9 +416,13 @@ pub fn cmd_restore_files(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
         )
     })?;
     let files_payload = read_manifest(&blobs, &registry, &record, FILES_LANE).map_err(flatten)?;
-    let floor_paths = match read_manifest(&blobs, &registry, &record, STATE_LANE) {
-        Ok(state_payload) => floors_inside_root(&target_root, &state_lane_floors(&state_payload)),
-        Err(_) => Vec::new(),
+    // Only an ABSENT state lane means "no floors"; any other read failure
+    // refuses (a corrupt state manifest must not silently drop protections).
+    let floor_paths = match read_manifest_if_present(&blobs, &registry, &record, STATE_LANE)
+        .map_err(flatten)?
+    {
+        Some(state_payload) => floors_inside_root(&target_root, &state_lane_floors(&state_payload)),
+        None => Vec::new(),
     };
     // --accept-different-root is a consent the caller states ONCE here: the
     // planner refuses a root-identity mismatch without it and renders the
@@ -442,7 +448,7 @@ pub fn cmd_restore_files(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
     // ---- 5a. MEASURED CONSEQUENCE — one derivation for every branch. A
     // dry run prints it, a bare run REFUSES WITH it, a confirmed run binds
     // it. Computed BEFORE refusing, exactly like the JS handler.
-    let captured = captured_paths(&publisher);
+    let captured = captured_paths(&publisher)?;
     let control_dir = store_root.join("restore");
     let preview = execute_restore::<StoreRescue>(
         &authority,

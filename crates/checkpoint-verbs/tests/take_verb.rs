@@ -638,3 +638,39 @@ fn an_unfinished_restore_blocks_a_take_before_any_rescue() {
 fn rescue_heads_public(w: &TwoLineWorld) -> Vec<String> {
     common::rescue_heads(&w.store, "take")
 }
+
+#[test]
+fn a_corrupt_state_manifest_on_the_source_line_refuses_the_take() {
+    // Line "side" carries a STATE lane (floors); corrupt it. take derives
+    // floors from the source checkpoint, so it must refuse, not proceed
+    // with no protections.
+    let base = TempDir::new("take-state");
+    let project = base.0.join("project");
+    seed_tree(
+        &project,
+        &[
+            FileRow::File("src/a.mjs", b"A\n"),
+            FileRow::File(".state/m.jsonl", b"one\n"),
+        ],
+    );
+    let store = open_store(&base.0);
+    let main_rec = capture_files(&store, &project);
+    let side_rec = capture_files_and_state(&store, &project, &project.join(".state/m.jsonl"));
+    name_head(&store, "main", &main_rec);
+    name_head(&store, "side", &side_rec);
+    set_current(&store, "main");
+    corrupt_state_manifest(&store, &side_rec);
+    let err = take_files(
+        &store.publisher,
+        "side",
+        Some(&project),
+        &["src/a.mjs"],
+        true,
+        true,
+        false,
+        false,
+        THRESHOLDS,
+    )
+    .expect_err("unreadable state lane must refuse");
+    assert_ne!(err.code, "lane/absent", "{}", err.message);
+}

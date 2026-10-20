@@ -125,8 +125,28 @@ pub fn near_misses(entries_paths: &[String], selector: &str) -> Vec<String> {
 /// simply held nothing and is skipped; ANY other error means the answer is
 /// incomplete, and an incomplete answer to this question is not an answer —
 /// [`CapturedPaths::CannotTell`], never a confident empty set.
-pub fn captured_paths(publisher: &Publisher) -> CapturedPaths {
+///
+/// A records directory that does not EXIST is neither: the history reader
+/// calls that "an empty store", and an empty enumerated set would make every
+/// planned delete read as "never captured by any checkpoint" — an escalation
+/// the caller can wave through with `--confirm-unusual` — when the truth is
+/// that the evidence is gone. It REFUSES (`restore/captured-paths-absent`).
+/// (A restore already holds a tip record, so reaching this means the store
+/// changed underneath it or is damaged.)
+pub fn captured_paths(publisher: &Publisher) -> Result<CapturedPaths, CheckpointError> {
     let paths = publisher.paths();
+    if let Err(e) = std::fs::metadata(&paths.records_dir) {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            return Err(error::refusal(
+                "restore/captured-paths-absent",
+                "the store's records directory is missing, so whether any path was ever captured cannot be established; refusing rather than treating every delete as never-captured",
+                JsonObject::from([(
+                    "records_dir",
+                    JsonValue::from(paths.records_dir.display().to_string()),
+                )]),
+            ));
+        }
+    }
     let blobs = BlobReader::new(paths);
     let registry = LaneRegistryReader::engine_lanes();
     let records = RecordStoreReader::new(&paths.records_dir);
@@ -169,12 +189,12 @@ pub fn captured_paths(publisher: &Publisher) -> CapturedPaths {
         Ok(())
     };
 
-    match run() {
+    Ok(match run() {
         Ok(()) => CapturedPaths::Enumerated(set),
         Err(err) => CapturedPaths::CannotTell {
             reason: history_reason(&err),
         },
-    }
+    })
 }
 
 /// `${error?.code ?? "error"}: ${error?.message ?? String(error)}` — the JS

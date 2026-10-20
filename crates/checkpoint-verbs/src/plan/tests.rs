@@ -197,7 +197,7 @@ mod cases {
         let empty = TempDir::new("captured-empty");
         checkpoint_store::init_store(&empty.path, "p", "r", || 0).unwrap();
         let publisher = Publisher::open(&empty.path).unwrap();
-        match captured_paths(&publisher) {
+        match captured_paths(&publisher).expect("records dir present") {
             CapturedPaths::Enumerated(set) => assert!(set.is_empty()),
             CapturedPaths::CannotTell { reason } => {
                 panic!("an empty store enumerates fine, got: {reason}")
@@ -206,7 +206,7 @@ mod cases {
 
         let fx = fixture("captured", seed_small);
         let publisher = publisher_of(&fx);
-        match captured_paths(&publisher) {
+        match captured_paths(&publisher).expect("records dir present") {
             CapturedPaths::Enumerated(set) => {
                 assert!(set.contains("a.txt"), "{set:?}");
                 assert!(set.contains("sub/b.txt"), "{set:?}");
@@ -215,6 +215,20 @@ mod cases {
                 panic!("a healthy store enumerates, got: {reason}")
             }
         }
+    }
+
+    #[test]
+    fn a_missing_records_dir_refuses_instead_of_enumerating_nothing() {
+        // An absent records directory is not an empty store: answering with
+        // an empty set would make every delete look "never captured".
+        let fx = fixture("captured-absent", seed_small);
+        let publisher = publisher_of(&fx);
+        std::fs::remove_dir_all(&publisher.paths().records_dir).unwrap();
+        let err = match captured_paths(&publisher) {
+            Err(err) => err,
+            Ok(_) => panic!("a missing records dir must refuse"),
+        };
+        assert_eq!(err.code, "restore/captured-paths-absent");
     }
 
     // ---------------------------------------------------------------------

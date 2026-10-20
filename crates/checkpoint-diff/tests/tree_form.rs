@@ -679,3 +679,75 @@ fn tight_budget_drops_hunks_never_rows() {
         .unwrap();
     assert_eq!(actual as usize, stringify_json(&produced).unwrap().len());
 }
+
+#[test]
+fn a_corrupt_state_manifest_refuses_the_tree_diff_instead_of_dropping_floors() {
+    use checkpoint_store::save::StateJourneySpec;
+    let project = TempDir::new("corrupt-state-proj");
+    put(&project.path, "a.txt", b"a\n", 0o644);
+    std::fs::create_dir_all(project.path.join(".state")).unwrap();
+    put(&project.path, ".state/m.jsonl", b"one\n", 0o644);
+    let store_dir = TempDir::new("corrupt-state-store");
+    checkpoint_store::init_store(&store_dir.path, "diff-project", "diff-root", || {
+        1_767_225_600_000
+    })
+    .unwrap();
+    let publisher = checkpoint_store::Publisher::open(&store_dir.path).unwrap();
+    let floors = JsonValue::Array(vec![JsonValue::Object(JsonObject::from([
+        ("name", JsonValue::from("messages")),
+        (
+            "path",
+            JsonValue::from(project.path.join(".state/m.jsonl").display().to_string()),
+        ),
+    ]))]);
+    let mut journey = SaveJourney {
+        publisher: &publisher,
+        project_id: "diff-project",
+        root_id: "diff-root",
+        producer_app: "checkpoint",
+        producer_version: "0.0.0",
+        now: &clock,
+        files: Some(FilesJourneySpec {
+            root_path: project.path.clone(),
+            request: CaptureRequest {
+                store_root: Some(store_dir.path.clone()),
+                ..Default::default()
+            },
+        }),
+        env: None,
+        state: Some(StateJourneySpec {
+            floors,
+            transaction: None,
+            read_cursor: None,
+        }),
+        parent: None,
+    };
+    let receipt = save_journey(&mut journey).unwrap();
+    let id = receipt.save.record.id().as_str().to_string();
+    let options = DiffOptions {
+        detail: Detail::Files,
+        ..DiffOptions::default()
+    };
+
+    // Control: the healthy lane diffs.
+    let store = StoreReader::new(&store_dir.path);
+    diff_tree(&store, Some(&id), &project.path, &options).expect("healthy state lane diffs");
+
+    // Corrupt the state manifest blob; the lane stays PRESENT in the record.
+    let hash = receipt
+        .save
+        .record
+        .lanes()
+        .and_then(|lanes| lanes.get("state"))
+        .and_then(JsonValue::as_object)
+        .and_then(|entry| entry.get("manifest_hash"))
+        .and_then(JsonValue::as_str)
+        .unwrap()
+        .to_string();
+    let blob = store_dir.path.join("objects").join(&hash[..2]).join(&hash);
+    std::fs::write(&blob, b"{ not the manifest").unwrap();
+    let store = StoreReader::new(&store_dir.path);
+    let err = diff_tree(&store, Some(&id), &project.path, &options)
+        .expect_err("an unreadable state lane must not silently declare no floors");
+    assert_ne!(err.code_string(), "lane/absent");
+}
