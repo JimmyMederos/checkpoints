@@ -296,6 +296,71 @@ mod cases {
         assert_eq!(planned.left_alone, vec!["sub/stray.txt".to_string()]);
     }
 
+    /// STORE ALIAS (audit): the project and the store inside it are named
+    /// through a symlinked ANCESTOR. Execution joins onto the authority's
+    /// canonical root, so a lexical store boundary would never match and a
+    /// restore could unlink inside the store. The plan must carry the
+    /// boundary in the canonical namespace, and execution-time resolution
+    /// must call the store file protected.
+    #[cfg(unix)]
+    #[test]
+    fn build_restore_plan_realizes_a_store_reached_through_a_symlinked_ancestor() {
+        let fx = fixture("plan-alias", seed_small);
+        let payload = files_payload(&fx);
+        let publisher = publisher_of(&fx);
+
+        // A store-shaped directory INSIDE the project, with a file in it.
+        let inner_store = fx.project.path.join("inner-store");
+        std::fs::create_dir_all(&inner_store).unwrap();
+        std::fs::write(inner_store.join("precious.bin"), b"store bytes").unwrap();
+
+        // Alias: holder/via -> the project's real parent directory.
+        let holder = TempDir::new("plan-alias-holder");
+        let via = holder.path.join("via");
+        std::os::unix::fs::symlink(fx.project.path.parent().unwrap(), &via).unwrap();
+        let project_name = fx.project.path.file_name().unwrap();
+        let aliased_project = via.join(project_name);
+        let aliased_store = aliased_project.join("inner-store");
+
+        let authority = test_authority(&aliased_project);
+        let planned = build_restore_plan(
+            &publisher,
+            &payload,
+            &aliased_project,
+            &authority,
+            Some(&aliased_store),
+            vec![aliased_project.join("sub/b.txt")],
+            None,
+            // Root identity is path-derived, so the alias reads as another
+            // root; consent to that, the boundary is what is under test.
+            true,
+        )
+        .unwrap();
+
+        let real_store = std::fs::canonicalize(&inner_store).unwrap();
+        assert_eq!(
+            planned.plan.store_root_real.as_deref(),
+            Some(real_store.as_path())
+        );
+        assert_eq!(planned.plan.floor_paths.len(), 1);
+        assert!(planned.plan.floor_paths[0].starts_with(authority.root_real()));
+
+        // Execution-time resolution refuses to treat the store file as a
+        // deletable tree file.
+        let resolution = checkpoint_reconcile::resolve::resolve_for_unlink(
+            &authority,
+            "inner-store/precious.bin",
+            planned.plan.store_root_real.as_deref(),
+            &planned.plan.floor_paths,
+        );
+        match resolution {
+            checkpoint_reconcile::resolve::UnlinkResolution::Protected { boundary, .. } => {
+                assert_eq!(boundary, "checkpoint-store")
+            }
+            other => panic!("store file must be protected, got {other:?}"),
+        }
+    }
+
     #[test]
     fn build_restore_plan_refuses_a_different_root_without_consent() {
         let fx = fixture("plan-root", seed_small);

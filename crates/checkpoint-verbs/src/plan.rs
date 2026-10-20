@@ -256,7 +256,22 @@ pub fn build_restore_plan(
     // planner classifies strays against the ignore patterns CAPTURED WITH
     // THE MANIFEST), streaming hashes under the capture ceiling.
     let target_path = lexical_resolve(target_root);
-    let observation = observe_tree_through(authority, &target_path, store_root_real, &floor_paths)?;
+
+    // BOUNDARY NAMESPACE (store-alias audit): execution builds every path
+    // from the authority's CANONICAL root (`resolve_for_unlink` joins onto
+    // `root_real`) and compares boundaries with a plain `starts_with`. A
+    // store or floor named through a symlinked ancestor would compare
+    // unequal to where the unlink lands and the boundary would MISS. So the
+    // boundary inputs are put in the canonical namespace ONCE, here, before
+    // they are observed against, turned into prefixes, or stored in the plan.
+    let real_root = authority.root_real().to_path_buf();
+    let store_root_real = store_root_real.map(realize_boundary);
+    let store_root_real = store_root_real.as_deref();
+    let floor_paths: Vec<PathBuf> = floor_paths
+        .iter()
+        .map(|floor| realize_floor(&target_path, &real_root, floor))
+        .collect();
+    let observation = observe_tree_through(authority, &target_path, &real_root, store_root_real, &floor_paths)?;
 
     // Absolute boundary inputs become ROOT-RELATIVE prefixes; the plan
     // itself never names an absolute path (Gate-1 pin).
@@ -265,8 +280,8 @@ pub fn build_restore_plan(
         accept_different_root,
         expect_root_id: None,
         root_override_captured_for: None,
-        store_prefix: relative_prefix(&target_path, store_root_real),
-        floor_prefixes: relative_prefixes(&target_path, &floor_paths),
+        store_prefix: relative_prefix(&real_root, store_root_real),
+        floor_prefixes: relative_prefixes(&real_root, &floor_paths),
         ..ReconcilePolicy::default()
     };
     let rp = plan_reconcile(&manifest, &observation, &policy)?;
@@ -551,6 +566,7 @@ pub fn build_restore_plan(
 fn observe_tree_through(
     authority: &checkpoint_restore::LiveTreeAuthority,
     target_path: &Path,
+    real_root: &Path,
     store_root_real: Option<&Path>,
     floor_paths: &[PathBuf],
 ) -> Result<TreeObservation, CheckpointError> {
@@ -561,7 +577,7 @@ fn observe_tree_through(
         // the owned authority's read-only doors — the root is never
         // re-opened by name.
         let ignore = IgnoreSet::none();
-        let mut boundary = WalkBoundary::new(target_path).with_floor_paths(floor_paths.to_vec());
+        let mut boundary = WalkBoundary::new(real_root).with_floor_paths(floor_paths.to_vec());
         if let Some(store) = store_root_real {
             boundary = boundary.with_store_root(store);
         }
@@ -634,6 +650,39 @@ fn boundary_string(boundary: &Boundary) -> String {
 /// `None` when it lives outside the planned tree. `Some("")` means the
 /// candidate IS the root (everything beneath protected — the policy's own
 /// reading). Mirrors diff/tree.rs.
+/// Canonical form of a boundary path: the real path when it exists, else
+/// the real path of its deepest existing ancestor plus the missing tail
+/// (a store that does not exist yet still sits where its parent really is),
+/// else the lexical path unchanged.
+fn realize_boundary(path: &Path) -> PathBuf {
+    let lexical = lexical_resolve(path);
+    if let Ok(real) = std::fs::canonicalize(&lexical) {
+        return real;
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = lexical.as_path();
+    while let (Some(parent), Some(name)) = (cursor.parent(), cursor.file_name()) {
+        tail.push(name.to_os_string());
+        if let Ok(mut real) = std::fs::canonicalize(parent) {
+            real.extend(tail.iter().rev());
+            return real;
+        }
+        cursor = parent;
+    }
+    lexical
+}
+
+/// A floor is declared INSIDE the lexical target root; re-root it onto the
+/// canonical root (the namespace execution compares in). A floor that is not
+/// lexically under the target is realized on its own.
+fn realize_floor(target_lexical: &Path, real_root: &Path, floor: &Path) -> PathBuf {
+    let lexical = lexical_resolve(floor);
+    match lexical.strip_prefix(target_lexical) {
+        Ok(rel) => real_root.join(rel),
+        Err(_) => realize_boundary(&lexical),
+    }
+}
+
 fn relative_prefix(root: &Path, candidate: Option<&Path>) -> Option<String> {
     checkpoint_fs::relative_posix_prefix(root, candidate?)
 }
