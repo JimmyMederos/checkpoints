@@ -4,6 +4,7 @@ use super::support::{rust, TempDir};
 
 #[cfg(unix)]
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn links_count_as_zero_bytes_and_match_frozen_node() {
     use std::os::unix::fs::symlink;
 
@@ -37,6 +38,7 @@ fn non_ascii_equal_byte_ties_use_the_documented_utf16_adaptation() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn astral_category_text_padding_counts_utf16_code_units_like_javascript() {
     let temp = TempDir::new("astral-padding");
     fs::create_dir(temp.0.join("😀")).unwrap();

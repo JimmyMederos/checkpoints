@@ -11,6 +11,7 @@ fn live_tree(world: &World) {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn live_tree_json_and_text_match_node_on_ascii_ordinary_facts() {
     let world = World::new("tree-twin");
     live_tree(&world);
@@ -31,6 +32,7 @@ fn live_tree_json_and_text_match_node_on_ascii_ordinary_facts() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn deterministic_non_ascii_ordering_is_explicitly_adapted() {
     let world = World::new("unicode-order");
     fs::write(world.root.join("\u{10000}"), b"a").unwrap();
@@ -46,6 +48,7 @@ fn deterministic_non_ascii_ordering_is_explicitly_adapted() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn files_detail_and_tight_budget_remain_zero_write() {
     let world = World::new("budget-zero");
     live_tree(&world);
@@ -63,6 +66,7 @@ fn files_detail_and_tight_budget_remain_zero_write() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn mode_only_and_special_file_tree_facts_match_frozen_node() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -109,6 +113,7 @@ fn mode_only_and_special_file_tree_facts_match_frozen_node() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn rooted_authority_survives_a_live_root_path_swap_without_writing() {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};

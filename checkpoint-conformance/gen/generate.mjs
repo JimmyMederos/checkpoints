@@ -82,7 +82,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const ENGINE_URL = new URL("../../packages/checkpoint-engine/src/index.mjs", import.meta.url);
+const ENGINE_URL = (process.env.CHECKPOINT_JS_ORACLE ? new URL("src/index.mjs", `file://${process.env.CHECKPOINT_JS_ORACLE.replace(/\/?$/, "/")}`) : new URL("../../packages/checkpoint-engine/src/index.mjs", import.meta.url));
 const engine = await import(ENGINE_URL.href);
 
 const {

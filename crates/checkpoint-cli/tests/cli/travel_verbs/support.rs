@@ -99,9 +99,7 @@ pub(super) fn run(cwd: &Path, args: &[&str]) -> Outcome {
 }
 
 pub(super) fn run_js(cwd: &Path, args: &[&str]) -> Outcome {
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join("packages/checkpoint-engine/bin/checkpoint.mjs");
+    let script = js_oracle("bin/checkpoint.mjs");
     assert!(
         script.is_file(),
         "frozen JS CLI missing: {}",
@@ -262,4 +260,11 @@ impl World {
         )
         .expect("append journal");
     }
+}
+
+/// The retired JS engine, reached only by `#[ignore]`d differential tests.
+fn js_oracle(rel: &str) -> std::path::PathBuf {
+    let dir = std::env::var_os("CHECKPOINT_JS_ORACLE")
+        .expect("set CHECKPOINT_JS_ORACLE to the retired JS checkpoint-engine package directory");
+    std::path::PathBuf::from(dir).join(rel)
 }

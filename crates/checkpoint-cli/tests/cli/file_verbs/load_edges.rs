@@ -7,6 +7,7 @@ use super::support::{json, normalized, run_js};
 
 #[cfg(unix)]
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn load_existing_link_plan_and_announcement_match_frozen_node() {
     use std::os::unix::fs::symlink;
 

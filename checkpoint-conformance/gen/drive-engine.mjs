@@ -22,7 +22,7 @@
 import fs from "node:fs";
 import process from "node:process";
 
-const ENGINE_URL = new URL("../../packages/checkpoint-engine/src/index.mjs", import.meta.url);
+const ENGINE_URL = (process.env.CHECKPOINT_JS_ORACLE ? new URL("src/index.mjs", `file://${process.env.CHECKPOINT_JS_ORACLE.replace(/\/?$/, "/")}`) : new URL("../../packages/checkpoint-engine/src/index.mjs", import.meta.url));
 const {
   LaneRegistry,
   envLaneDefinition,

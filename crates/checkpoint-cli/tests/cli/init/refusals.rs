@@ -4,6 +4,7 @@ use super::support::{
 };
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn help_and_value_refusals_precede_store_creation() {
     let cases: &[(&[&str], &str)] = &[
         (
@@ -39,6 +40,7 @@ fn help_and_value_refusals_precede_store_creation() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn missing_key_file_is_governed_zero_write_in_rust() {
     let rust_world = World::new("rust-key-missing");
     let missing = rust_world.root.join("missing.key");
@@ -84,6 +86,7 @@ fn missing_key_file_is_governed_zero_write_in_rust() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn key_preflight_wins_before_malformed_store_only_in_governed_rust_order() {
     let rust_world = World::new("rust-key-vs-config");
     std::fs::create_dir_all(&rust_world.store).unwrap();
@@ -125,6 +128,7 @@ fn key_preflight_wins_before_malformed_store_only_in_governed_rust_order() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn malformed_config_refuses_without_rewriting_evidence() {
     for runner in [rust as Runner, node as Runner] {
         let world = World::new("malformed");
@@ -165,6 +169,7 @@ fn malformed_config_refuses_without_rewriting_evidence() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn valid_file_and_environment_key_classes_match_frozen_node() {
     for (tag, bytes) in [
         ("raw", vec![7_u8; 32]),
@@ -268,6 +273,7 @@ fn valid_file_and_environment_key_classes_match_frozen_node() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn missing_kdf_repairs_empty_before_passphrase_and_refuses_history_first() {
     for history in [false, true] {
         for runner in [rust as Runner, node as Runner] {
@@ -344,6 +350,7 @@ fn missing_kdf_repairs_empty_before_passphrase_and_refuses_history_first() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn missing_integrity_repairs_empty_and_refuses_history() {
     for history in [false, true] {
         for runner in [rust as Runner, node as Runner] {
@@ -406,6 +413,7 @@ fn missing_integrity_repairs_empty_and_refuses_history() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn foreign_tampered_and_future_schema_refusals_preserve_config_bytes() {
     for case in ["foreign", "tampered", "schema"] {
         for runner in [rust as Runner, node as Runner] {
@@ -500,6 +508,7 @@ fn foreign_tampered_and_future_schema_refusals_preserve_config_bytes() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn foreign_store_refuses_before_passphrase_derivation() {
     let world = World::new("foreign-before-key");
     let init = init_args(&world, &["init", "--project", "owner"]);

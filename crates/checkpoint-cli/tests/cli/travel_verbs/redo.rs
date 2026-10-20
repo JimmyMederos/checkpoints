@@ -300,6 +300,7 @@ fn redo_text_and_journal_row_are_exactly_projected() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn redo_compiled_rust_and_frozen_node_match_normalized_durable_journey() {
     let source = TempDir::new("redo-diff-source");
     let rust = TempDir::new("redo-diff-rust");

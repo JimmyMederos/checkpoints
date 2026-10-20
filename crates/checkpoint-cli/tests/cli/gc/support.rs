@@ -20,8 +20,7 @@ impl World {
         ));
         let store = root.join("store");
         std::fs::create_dir_all(&root).unwrap();
-        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../packages/checkpoint-engine/bin/checkpoint.mjs");
+        let script = js_oracle("bin/checkpoint.mjs");
         let initialized = Command::new("node")
             .args([
                 script.to_str().unwrap(),
@@ -130,8 +129,7 @@ pub(super) fn rust(world: &World, args: &[&str]) -> Outcome {
 }
 
 pub(super) fn node(world: &World, args: &[&str]) -> Outcome {
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../packages/checkpoint-engine/bin/checkpoint.mjs");
+    let script = js_oracle("bin/checkpoint.mjs");
     run(Path::new("node"), &[script.to_str().unwrap()], world, args)
 }
 
@@ -207,4 +205,11 @@ fn copy_fixture_contents(from: &Path, to: &Path) {
             std::fs::copy(entry.path(), target).unwrap();
         }
     }
+}
+
+/// The retired JS engine, reached only by `#[ignore]`d differential tests.
+fn js_oracle(rel: &str) -> std::path::PathBuf {
+    let dir = std::env::var_os("CHECKPOINT_JS_ORACLE")
+        .expect("set CHECKPOINT_JS_ORACLE to the retired JS checkpoint-engine package directory");
+    std::path::PathBuf::from(dir).join(rel)
 }

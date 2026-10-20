@@ -1,6 +1,7 @@
 use super::support::{init_args, node, normalized_json, normalized_text, rust, Runner, World};
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn explicit_text_and_json_match_frozen_node() {
     for json in [false, true] {
         let rust_world = World::new(if json { "rust-json" } else { "rust-text" });
@@ -26,6 +27,7 @@ fn explicit_text_and_json_match_frozen_node() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn defaults_duplicates_inline_unknown_and_rest_match_frozen_node() {
     let cases: &[&[&str]] = &[
         &["init", "--json="],
@@ -70,6 +72,7 @@ fn defaults_duplicates_inline_unknown_and_rest_match_frozen_node() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn duplicate_store_and_json_use_the_frozen_last_value() {
     for runner in [rust as Runner, node as Runner] {
         let world = World::new("duplicate-flags");
@@ -97,6 +100,7 @@ fn duplicate_store_and_json_use_the_frozen_last_value() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn repeated_initialization_keeps_frozen_text() {
     for runner in [rust as Runner, node as Runner] {
         let world = World::new("repeat-text");

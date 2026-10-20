@@ -3,6 +3,7 @@ use std::fs;
 use super::support::{node, rust, tree_bytes, TempDir};
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn missing_root_and_missing_flag_value_refuse_without_writes() {
     let temp = TempDir::new("errors");
     let before = tree_bytes(&temp.0);
@@ -24,6 +25,7 @@ fn missing_root_and_missing_flag_value_refuse_without_writes() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn malformed_store_and_invalid_utf8_ignore_are_live_evidence_only() {
     let temp = TempDir::new("malformed");
     fs::create_dir(temp.0.join(".checkpoints")).unwrap();

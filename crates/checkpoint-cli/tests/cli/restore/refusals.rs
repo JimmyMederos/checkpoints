@@ -1,6 +1,7 @@
 use super::support::{clone_world, env_manifest_path, run, run_node, tree_bytes, world, KEY_B64};
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn restore_dry_run_ignores_corrupt_manifest_but_real_run_refuses_without_motion() {
     let rust_world = world("corrupt-rust");
     let node_world = clone_world(&rust_world, "corrupt-node");
@@ -42,6 +43,7 @@ fn restore_dry_run_ignores_corrupt_manifest_but_real_run_refuses_without_motion(
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn restore_missing_manifest_is_typed_and_changes_no_other_store_bytes() {
     let world = world("missing-manifest-rust");
     let node = clone_world(&world, "missing-manifest-node");

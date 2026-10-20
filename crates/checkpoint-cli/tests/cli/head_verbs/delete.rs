@@ -111,6 +111,7 @@ fn delete_promoted_last_and_embedded_name_edges_are_exact() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn delete_null_current_refuses_before_mutation_like_javascript() {
     let source = TempDir::new("delete-null-source");
     let cwd = source.0.join("box");
@@ -145,6 +146,7 @@ fn delete_null_current_refuses_before_mutation_like_javascript() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn delete_scalar_current_matches_javascript_undefined_semantics() {
     let source = TempDir::new("delete-scalar-source");
     let cwd = source.0.join("box");
@@ -223,6 +225,7 @@ fn delete_crash_seam_is_reached_through_the_compiled_cli() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn delete_real_binary_matches_frozen_javascript_journey() {
     let source = TempDir::new("delete-differential-source");
     let cwd = source.0.join("box");

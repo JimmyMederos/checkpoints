@@ -13,6 +13,7 @@ fn ordinary(root: &std::path::Path) {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn size_report_compiled_rust_and_frozen_node_match_complete_json_and_zero_write() {
     let temp = TempDir::new("json-twin");
     ordinary(&temp.0);
@@ -36,6 +37,7 @@ fn size_report_compiled_rust_and_frozen_node_match_complete_json_and_zero_write(
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn size_report_text_is_byte_exact_against_frozen_node() {
     let temp = TempDir::new("text-twin");
     ordinary(&temp.0);
@@ -49,6 +51,7 @@ fn size_report_text_is_byte_exact_against_frozen_node() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn empty_and_limit_boundary_outputs_match_frozen_node() {
     let temp = TempDir::new("empty-limit");
     let empty_args = ["size-report", "--json"];
@@ -85,6 +88,7 @@ fn empty_and_limit_boundary_outputs_match_frozen_node() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn quarter_unit_human_rounding_matches_frozen_to_fixed() {
     let temp = TempDir::new("to-fixed");
     fs::write(temp.0.join("file"), vec![0_u8; 1280]).unwrap();
@@ -95,6 +99,7 @@ fn quarter_unit_human_rounding_matches_frozen_to_fixed() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn sparse_large_number_json_matches_frozen_node() {
     let temp = TempDir::new("large-number");
     fs::File::create(temp.0.join("a"))
@@ -114,6 +119,7 @@ fn sparse_large_number_json_matches_frozen_node() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn explicit_relative_root_and_store_boundary_match_frozen_node() {
     let temp = TempDir::new("explicit-boundary");
     fs::create_dir(temp.0.join("project")).unwrap();

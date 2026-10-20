@@ -382,6 +382,7 @@ fn take_checkpoint_without_files_lane_refuses_without_motion() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn take_compiled_rust_and_frozen_node_match_payload_and_durable_state() {
     let rust = TempDir::new("take-rust-twin");
     let node = TempDir::new("take-node-twin");

@@ -35,8 +35,7 @@ fn js_stringify(value: &JsonValue) -> String {
 }
 
 fn engine_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../packages/checkpoint-engine/src")
+    js_oracle("src")
         .canonicalize()
         .expect("frozen engine source directory must exist")
 }
@@ -450,6 +449,7 @@ fn capture<T>(
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn byte_exact_against_frozen_js_engine() {
     let fixture = build_fixture();
     let amb = build_ambiguity_store();
@@ -837,4 +837,11 @@ fn byte_exact_against_frozen_js_engine() {
         "oracle mismatches against the frozen JS engine:\n{}",
         failures.join("\n")
     );
+}
+
+/// The retired JS engine, reached only by `#[ignore]`d differential tests.
+fn js_oracle(rel: &str) -> std::path::PathBuf {
+    let dir = std::env::var_os("CHECKPOINT_JS_ORACLE")
+        .expect("set CHECKPOINT_JS_ORACLE to the retired JS checkpoint-engine package directory");
+    std::path::PathBuf::from(dir).join(rel)
 }

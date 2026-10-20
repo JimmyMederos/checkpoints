@@ -143,8 +143,7 @@ fn battery() -> Vec<Case> {
 }
 
 fn engine_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../packages/checkpoint-engine/src")
+    js_oracle("src")
         .canonicalize()
         .expect("frozen engine source directory must exist")
 }
@@ -181,6 +180,7 @@ fn rust_canonical(input: &str) -> (String, String, String) {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn byte_exact_against_frozen_js_engine() {
     let battery = battery();
     let battery_json = canonicalize(&JsonValue::Array(
@@ -304,6 +304,7 @@ fn byte_exact_against_frozen_js_engine() {
 /// refusal, not a lossy conversion"). This test pins BOTH sides of that
 /// deliberate divergence so it can never silently flip.
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn lone_surrogate_divergence_is_pinned() {
     assert_eq!(
         parse_json(r#""\ud800""#).unwrap_err().code,
@@ -331,4 +332,11 @@ fn lone_surrogate_divergence_is_pinned() {
             assert!(std::env::var("CKPT_FORMAT_ORACLE").as_deref() != Ok("required"));
         }
     }
+}
+
+/// The retired JS engine, reached only by `#[ignore]`d differential tests.
+fn js_oracle(rel: &str) -> std::path::PathBuf {
+    let dir = std::env::var_os("CHECKPOINT_JS_ORACLE")
+        .expect("set CHECKPOINT_JS_ORACLE to the retired JS checkpoint-engine package directory");
+    std::path::PathBuf::from(dir).join(rel)
 }

@@ -40,18 +40,17 @@ fn independent_sha256(data: &[u8]) -> [u8; 32] {
         0x5be0cd19,
     ];
     let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut chunks = data.chunks_exact(64);
-    for block in &mut chunks {
-        compress(&mut h, block.try_into().unwrap());
+    let (blocks, rem) = data.as_chunks::<64>();
+    for block in blocks {
+        compress(&mut h, block);
     }
-    let rem = chunks.remainder();
     let mut tail = [0u8; 128];
     tail[..rem.len()].copy_from_slice(rem);
     tail[rem.len()] = 0x80;
     let pad = if rem.len() < 56 { 64 } else { 128 };
     tail[pad - 8..pad].copy_from_slice(&bit_len.to_be_bytes());
-    for block in tail[..pad].chunks_exact(64) {
-        compress(&mut h, block.try_into().unwrap());
+    for block in tail[..pad].as_chunks::<64>().0 {
+        compress(&mut h, block);
     }
     let mut out = [0u8; 32];
     for (i, word) in h.iter().enumerate() {

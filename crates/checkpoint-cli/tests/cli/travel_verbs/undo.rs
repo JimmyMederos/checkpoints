@@ -401,6 +401,7 @@ fn undo_text_and_journal_row_are_exactly_projected() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn undo_compiled_rust_and_frozen_node_match_one_fork_journey() {
     let rust = TempDir::new("undo-diff-rust");
     let node = TempDir::new("undo-diff-node");

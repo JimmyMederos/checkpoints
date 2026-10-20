@@ -139,6 +139,7 @@ fn overwrite_usage_missing_and_unknown_dry_run_are_exact() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn missing_store_precedes_delete_and_overwrite_usage_like_javascript() {
     let temp = TempDir::new("head-verb-open-order");
     for command in ["delete", "overwrite"] {
@@ -236,6 +237,7 @@ fn overwrite_both_crash_seams_are_reached_through_the_compiled_cli() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn overwrite_real_binary_matches_frozen_javascript_journey() {
     let source = TempDir::new("overwrite-differential-source");
     let cwd = source.0.join("box");

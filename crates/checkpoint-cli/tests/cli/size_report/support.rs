@@ -54,9 +54,7 @@ pub(super) fn rust(cwd: &Path, args: &[&str]) -> Outcome {
 }
 
 pub(super) fn node(cwd: &Path, args: &[&str]) -> Outcome {
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join("packages/checkpoint-engine/bin/checkpoint.mjs");
+    let script = js_oracle("bin/checkpoint.mjs");
     let mut node_args = vec![script.to_str().unwrap()];
     node_args.extend_from_slice(args);
     run(Path::new("node"), cwd, &node_args)
@@ -97,4 +95,11 @@ pub(super) fn tree_bytes(root: &Path) -> Vec<(String, Vec<u8>)> {
     let mut rows = Vec::new();
     visit(root, root, &mut rows);
     rows
+}
+
+/// The retired JS engine, reached only by `#[ignore]`d differential tests.
+fn js_oracle(rel: &str) -> std::path::PathBuf {
+    let dir = std::env::var_os("CHECKPOINT_JS_ORACLE")
+        .expect("set CHECKPOINT_JS_ORACLE to the retired JS checkpoint-engine package directory");
+    std::path::PathBuf::from(dir).join(rel)
 }

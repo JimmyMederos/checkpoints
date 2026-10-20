@@ -451,6 +451,8 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some(mode @ ("--pause-file" | "--pause-chmod")) => child_main(mode, &args[1], &args[2]),
+        // `cargo test -- --ignored`: this harness has no ignored tests.
+        Some("--ignored") => {}
         Some(other) => panic!("unknown mode {other}"),
         None => parent_main(),
     }

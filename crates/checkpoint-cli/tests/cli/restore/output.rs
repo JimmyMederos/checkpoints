@@ -66,6 +66,7 @@ fn restore_wrong_key_refuses_without_store_motion() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn restore_compiled_rust_and_frozen_node_match_complete_json_and_text() {
     let rust_world = world("twin-rust");
     let node_world = clone_world(&rust_world, "twin-node");

@@ -50,8 +50,7 @@ pub(super) fn rust(world: &World, args: &[&str]) -> Outcome {
 }
 
 pub(super) fn node(world: &World, args: &[&str]) -> Outcome {
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../packages/checkpoint-engine/bin/checkpoint.mjs");
+    let script = js_oracle("bin/checkpoint.mjs");
     run(
         Path::new("node"),
         &[script.to_str().unwrap()],
@@ -66,8 +65,7 @@ pub(super) fn rust_with_key_env(world: &World, args: &[&str], value: &str) -> Ou
 }
 
 pub(super) fn node_with_key_env(world: &World, args: &[&str], value: &str) -> Outcome {
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../packages/checkpoint-engine/bin/checkpoint.mjs");
+    let script = js_oracle("bin/checkpoint.mjs");
     run(
         Path::new("node"),
         &[script.to_str().unwrap()],
@@ -353,4 +351,11 @@ pub(super) fn assert_typed_refusal(
         );
     }
     assert_eq!(outcome.stderr_bytes, outcome.stderr.as_bytes());
+}
+
+/// The retired JS engine, reached only by `#[ignore]`d differential tests.
+fn js_oracle(rel: &str) -> std::path::PathBuf {
+    let dir = std::env::var_os("CHECKPOINT_JS_ORACLE")
+        .expect("set CHECKPOINT_JS_ORACLE to the retired JS checkpoint-engine package directory");
+    std::path::PathBuf::from(dir).join(rel)
 }

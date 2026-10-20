@@ -2,6 +2,7 @@ use super::output::{normalize, normalize_text, stable_bytes};
 use super::support::{node, rust, tree_bytes, World};
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn report_dry_run_and_unconsented_variants_change_no_store_bytes() {
     for args in [
         vec!["gc"],
@@ -18,6 +19,7 @@ fn report_dry_run_and_unconsented_variants_change_no_store_bytes() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn yes_and_truthy_inline_yes_sweep_while_dry_run_plus_yes_still_sweeps() {
     for args in [
         vec!["gc", "--yes"],
@@ -34,6 +36,7 @@ fn yes_and_truthy_inline_yes_sweep_while_dry_run_plus_yes_still_sweeps() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn truthy_boolean_and_dry_run_plus_yes_match_frozen_node_consequences() {
     for args in [
         vec!["gc", "--yes=false", "--json"],
@@ -73,6 +76,7 @@ fn truthy_boolean_and_dry_run_plus_yes_match_frozen_node_consequences() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn empty_inline_booleans_and_duplicate_last_value_match_node_without_overconsent() {
     for (args, swept) in [
         (vec!["gc", "--yes="], false),
@@ -100,6 +104,7 @@ fn empty_inline_booleans_and_duplicate_last_value_match_node_without_overconsent
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn held_lock_and_malformed_reachability_refuse_before_gc_receipts() {
     let world = World::new("refusals");
     world.add_old_garbage();
@@ -125,6 +130,7 @@ fn held_lock_and_malformed_reachability_refuse_before_gc_receipts() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn malformed_and_pruned_reachable_records_refuse_in_both_binaries_without_gc_writes() {
     for malformed in [false, true] {
         let rust_world = World::new(if malformed {
@@ -161,6 +167,7 @@ fn malformed_and_pruned_reachable_records_refuse_in_both_binaries_without_gc_wri
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn missing_value_parser_refusal_precedes_gc_open_and_matches_node() {
     let rust_world = World::new("parser-rust");
     let node_world = World::new("parser-node");

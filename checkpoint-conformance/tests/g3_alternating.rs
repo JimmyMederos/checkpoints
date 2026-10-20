@@ -35,6 +35,7 @@ const BASE_MS: u64 = 1_787_000_000_000;
 const SEGMENT_LEN: usize = 4;
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn g3_alternating_engines_one_store() {
     require_node();
 

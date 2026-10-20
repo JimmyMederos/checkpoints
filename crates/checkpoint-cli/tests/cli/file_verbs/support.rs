@@ -110,9 +110,7 @@ pub(super) fn run_paused(
 }
 
 pub(super) fn run_js(cwd: &Path, args: &[&str]) -> Outcome {
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join("packages/checkpoint-engine/bin/checkpoint.mjs");
+    let script = js_oracle("bin/checkpoint.mjs");
     let output = Command::new("node")
         .arg(script)
         .args(args)
@@ -244,4 +242,11 @@ pub(super) fn initialize(cwd: &Path, js: bool) {
     assert_eq!(init.code, 0, "{}", init.stderr);
     let save = invoke(cwd, &["save", "--files", "--root", "./work"]);
     assert_eq!(save.code, 0, "{}", save.stderr);
+}
+
+/// The retired JS engine, reached only by `#[ignore]`d differential tests.
+fn js_oracle(rel: &str) -> std::path::PathBuf {
+    let dir = std::env::var_os("CHECKPOINT_JS_ORACLE")
+        .expect("set CHECKPOINT_JS_ORACLE to the retired JS checkpoint-engine package directory");
+    std::path::PathBuf::from(dir).join(rel)
 }

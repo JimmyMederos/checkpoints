@@ -22,9 +22,7 @@ impl World {
         ));
         std::fs::create_dir(&root).unwrap();
         let store = root.join("store");
-        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join("packages/checkpoint-engine/bin/checkpoint.mjs");
+        let script = js_oracle("bin/checkpoint.mjs");
         let initialized = Command::new("node")
             .args([
                 script.to_str().unwrap(),
@@ -65,9 +63,7 @@ pub(super) fn rust(world: &World, args: &[&str]) -> Outcome {
 }
 
 pub(super) fn node(world: &World, args: &[&str]) -> Outcome {
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join("packages/checkpoint-engine/bin/checkpoint.mjs");
+    let script = js_oracle("bin/checkpoint.mjs");
     let mut node_args = vec![
         script.to_str().unwrap(),
         "--store",
@@ -94,9 +90,7 @@ pub(super) fn rust_from_deleted_cwd(world: &World, args: &[&str]) -> Outcome {
 
 #[cfg(unix)]
 pub(super) fn node_from_deleted_cwd(world: &World, args: &[&str]) -> Outcome {
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join("packages/checkpoint-engine/bin/checkpoint.mjs");
+    let script = js_oracle("bin/checkpoint.mjs");
     let prefix = [script.to_str().unwrap()];
     let mut command_args = vec!["--store", world.store.to_str().unwrap()];
     command_args.extend_from_slice(args);
@@ -218,4 +212,11 @@ fn copy_fixture_contents(from: &Path, to: &Path) {
             std::fs::copy(entry.path(), dest).unwrap();
         }
     }
+}
+
+/// The retired JS engine, reached only by `#[ignore]`d differential tests.
+fn js_oracle(rel: &str) -> std::path::PathBuf {
+    let dir = std::env::var_os("CHECKPOINT_JS_ORACLE")
+        .expect("set CHECKPOINT_JS_ORACLE to the retired JS checkpoint-engine package directory");
+    std::path::PathBuf::from(dir).join(rel)
 }

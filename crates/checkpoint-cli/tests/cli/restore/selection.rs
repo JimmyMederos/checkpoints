@@ -20,6 +20,7 @@ fn assert_twin(args: &[&str], key: Option<&str>, tag: &str) {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn restore_default_head_full_id_and_prefix_each_match_node() {
     let base = world("refs-base");
     let id = head_id(&base);
@@ -41,6 +42,7 @@ fn restore_default_head_full_id_and_prefix_each_match_node() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn restore_argv_ignored_flags_separator_and_scope_lane_whitespace_match_node() {
     assert_twin(
         &[
@@ -77,6 +79,7 @@ fn restore_argv_ignored_flags_separator_and_scope_lane_whitespace_match_node() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn restore_missing_ref_and_wrong_key_refusals_match_node_and_write_nothing() {
     assert_twin(&["restore", "missing", "--json"], None, "missing-ref");
     assert_twin(&["restore", "--json"], None, "no-key-twin");
@@ -88,6 +91,7 @@ fn restore_missing_ref_and_wrong_key_refusals_match_node_and_write_nothing() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn restore_mixed_and_files_only_selection_defer_files_exactly_like_node() {
     let rust_world = world_mixed("mixed-rust");
     let node_world = clone_world(&rust_world, "mixed-node");

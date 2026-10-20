@@ -3,6 +3,7 @@ use super::support::{
 };
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn fresh_layout_and_config_match_and_cross_open() {
     let rust_world = World::new("rust-cross");
     let node_world = World::new("node-cross");
@@ -47,6 +48,7 @@ fn fresh_layout_and_config_match_and_cross_open() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn omitted_project_and_repeat_are_byte_stable() {
     for runner in [rust as Runner, node as Runner] {
         let world = World::new("default-project");
@@ -66,6 +68,7 @@ fn omitted_project_and_repeat_are_byte_stable() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn legacy_rust_identity_reopens_without_rewrite_and_node_limitation_is_explicit() {
     let world = World::new("legacy");
     let legacy_root = checkpoint_capture::payload::root_identity(&world.store);

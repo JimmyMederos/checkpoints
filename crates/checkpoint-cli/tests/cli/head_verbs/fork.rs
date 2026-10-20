@@ -227,6 +227,7 @@ fn fork_compiled_cli_prefers_a_head_over_the_same_record_prefix() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn fork_real_binary_matches_frozen_javascript_for_the_same_journey() {
     let source = TempDir::new("fork-differential-source");
     let source_cwd = source.0.join("box");

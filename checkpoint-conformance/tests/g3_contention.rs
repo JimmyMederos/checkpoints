@@ -102,6 +102,7 @@ fn await_file(path: &Path, what: &str) {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn g3_two_process_contention() {
     require_node();
 

@@ -27,6 +27,7 @@ fn assert_read_only_twin(provider: &str, scope: &str, tag: &str) {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn restore_shell_and_windows_user_adapters_match_frozen_node_on_every_platform() {
     assert_read_only_twin("shell", "shell", "shell");
     assert_read_only_twin("windows-user", "user", "windows-user");

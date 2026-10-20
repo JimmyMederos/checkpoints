@@ -173,6 +173,7 @@ fn node_version(node_bin: &str) -> Result<String, String> {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn js_engine_opens_a_rust_sealed_envelope() -> Result<(), String> {
     let version = node_version(&node_bin())?;
     eprintln!("crypto-seal cross-open: node {version}");
@@ -241,11 +242,7 @@ try {
     ));
     std::fs::write(&script_path, oracle_js).expect("write oracle script");
 
-    let oracle_path = workspace_root()
-        .join("packages")
-        .join("checkpoint-engine")
-        .join("src")
-        .join("envelope.mjs");
+    let oracle_path = js_oracle("src/envelope.mjs");
     assert!(
         oracle_path.is_file(),
         "frozen oracle envelope.mjs not found at {}",
@@ -546,4 +543,11 @@ fn short_kdf_salt_and_wrong_length_keys_refuse_exactly() {
     )
     .unwrap_err();
     assert_eq!(err.code, "env/bad-key-length");
+}
+
+/// The retired JS engine, reached only by `#[ignore]`d differential tests.
+fn js_oracle(rel: &str) -> std::path::PathBuf {
+    let dir = std::env::var_os("CHECKPOINT_JS_ORACLE")
+        .expect("set CHECKPOINT_JS_ORACLE to the retired JS checkpoint-engine package directory");
+    std::path::PathBuf::from(dir).join(rel)
 }

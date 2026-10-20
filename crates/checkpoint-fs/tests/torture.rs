@@ -5,7 +5,7 @@
 //! typed error with the right classification. All fixtures are tempdirs
 //! created by the test; nothing touches a real store.
 //!
-//! Threat-model references (rust-campaign/FS-THREAT-MODEL.md): A2 hostile
+//! Threat-model references (docs/FS-THREAT-MODEL.md): A2 hostile
 //! trees, A3/A10 races, A5 link escapes, A6 case/Unicode, A7 names/lengths,
 //! A9 resource exhaustion; C1–C8 containment law; R1–R5 handle semantics.
 

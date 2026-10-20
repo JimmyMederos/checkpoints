@@ -3,6 +3,7 @@ use super::support::{node, rust, tree_bytes, World, C1, C2};
 use super::support::{node_from_deleted_cwd, rust_from_deleted_cwd};
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn checkpoint_json_and_text_are_byte_exact_node_twins_and_zero_write() {
     let world = World::new("checkpoint-twin");
     let before = tree_bytes(&world.root);
@@ -21,6 +22,7 @@ fn checkpoint_json_and_text_are_byte_exact_node_twins_and_zero_write() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn equal_checkpoint_inputs_are_an_exact_empty_node_twin() {
     let world = World::new("checkpoint-equal");
     for json in [false, true] {
@@ -38,6 +40,7 @@ fn equal_checkpoint_inputs_are_an_exact_empty_node_twin() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn missing_manifest_blob_is_typed_and_changes_no_durable_bytes() {
     let world = World::new("missing-manifest");
     let manifest = world
@@ -57,6 +60,7 @@ fn missing_manifest_blob_is_typed_and_changes_no_durable_bytes() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn since_fork_json_and_human_are_exact_node_twins() {
     let world = World::new("fork-twin");
     for json in [false, true] {
@@ -74,6 +78,7 @@ fn since_fork_json_and_human_are_exact_node_twins() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn selectors_separator_unmatched_notice_and_extra_positionals_match() {
     let world = World::new("selectors");
     let args = [
@@ -88,6 +93,7 @@ fn selectors_separator_unmatched_notice_and_extra_positionals_match() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn selector_dedupe_subtree_and_case_sensitive_miss_match_node() {
     let world = World::new("selector-shapes");
     let args = [
@@ -110,6 +116,7 @@ fn selector_dedupe_subtree_and_case_sensitive_miss_match_node() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn absent_current_defaults_and_malformed_record_refusal_are_zero_write() {
     for tag in ["missing-current", "bad-record"] {
         let world = World::new(tag);
@@ -149,6 +156,7 @@ fn absent_current_defaults_and_malformed_record_refusal_are_zero_write() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn missing_value_and_missing_ref_are_exact_refusals() {
     let world = World::new("refusals");
     for args in [
@@ -167,6 +175,7 @@ fn missing_value_and_missing_ref_are_exact_refusals() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn deleted_cwd_root_resolution_precedes_bad_detail_in_both_binaries() {
     let rust_world = World::new("deleted-cwd-rust");
     let rust_before = tree_bytes(&rust_world.root);

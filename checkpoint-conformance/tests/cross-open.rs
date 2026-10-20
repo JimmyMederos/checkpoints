@@ -65,6 +65,7 @@ fn node_version(node_bin: &str) -> Result<String, String> {
 /// path itself has a regression (`no_node_is_a_failed_gate_never_a_pass`,
 /// driven through the same code with an injected bogus binary).
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn js_opens_and_verifies_a_rust_written_store() -> Result<(), String> {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
 

@@ -33,19 +33,12 @@ use common::{put_blob, put_record, TempDir};
 const CERTIFY_COMMAND: &str =
     "CKPT_RECOVER_PARITY=certify cargo test -p checkpoint-recover --test parity";
 
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .unwrap()
-}
-
 fn cli_path() -> PathBuf {
-    repo_root().join("packages/checkpoint-engine/bin/checkpoint.mjs")
+    js_oracle("bin/checkpoint.mjs")
 }
 
 fn recover_js_path() -> PathBuf {
-    repo_root().join("packages/checkpoint-engine/recover.mjs")
+    js_oracle("recover.mjs")
 }
 
 fn rust_bin() -> PathBuf {
@@ -321,6 +314,7 @@ fn s(args: &[&str]) -> Vec<String> {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn parity_usage_error_is_byte_exact() {
     if !node_gate("usage") {
         return;
@@ -342,6 +336,7 @@ fn parity_usage_error_is_byte_exact() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn parity_byte_exact_rebuild() {
     if !node_gate("byte-exact") {
         return;
@@ -374,6 +369,7 @@ fn parity_byte_exact_rebuild() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn parity_negative_control_flipped_byte() {
     if !node_gate("negative-control") {
         return;
@@ -423,6 +419,7 @@ fn parity_negative_control_flipped_byte() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn parity_ambiguous_ref_refusal_names_the_same_candidates() {
     if !node_gate("ambiguous") {
         return;
@@ -492,6 +489,7 @@ fn parity_ambiguous_ref_refusal_names_the_same_candidates() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn parity_list_output_is_byte_identical() {
     if !node_gate("list") {
         return;
@@ -515,6 +513,7 @@ fn parity_list_output_is_byte_identical() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn parity_verify_only_counts_and_writes_nothing() {
     if !node_gate("verify-only") {
         return;
@@ -549,6 +548,7 @@ fn parity_verify_only_counts_and_writes_nothing() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn parity_no_files_lane_refusal() {
     if !node_gate("no-files-lane") {
         return;
@@ -583,6 +583,7 @@ fn parity_no_files_lane_refusal() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn parity_corrupt_blob_counting() {
     if !node_gate("corrupt-count") {
         return;
@@ -615,6 +616,7 @@ fn parity_corrupt_blob_counting() {
 // POSIX-only: symlink capture/reconstruction semantics (symlink(2)).
 #[cfg(unix)]
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn parity_symlink_entries_reconstructed() {
     if !node_gate("symlinks") {
         return;
@@ -661,6 +663,7 @@ fn parity_symlink_entries_reconstructed() {
 // POSIX-only: symlink capture and symlink(2) EEXIST counting semantics.
 #[cfg(unix)]
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn parity_symlink_creation_failure_is_counted_identically() {
     if !node_gate("symlink-eexist") {
         return;
@@ -715,6 +718,7 @@ fn parity_symlink_creation_failure_is_counted_identically() {
 // POSIX-only: mode preservation is a chmod semantic with no Windows shape.
 #[cfg(unix)]
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn parity_mode_preservation() {
     if !node_gate("modes") {
         return;
@@ -761,6 +765,7 @@ fn parity_mode_preservation() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn divergence_escaping_entry_path_js_escapes_rust_refuses() {
     if !node_gate("escape") {
         return;
@@ -866,6 +871,7 @@ fn divergence_escaping_entry_path_js_escapes_rust_refuses() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn parity_island_standalone_binary() {
     if !node_gate("island") {
         return;
@@ -916,4 +922,11 @@ fn parity_island_standalone_binary() {
             "{path} differs from original"
         );
     }
+}
+
+/// The retired JS engine, reached only by `#[ignore]`d differential tests.
+fn js_oracle(rel: &str) -> std::path::PathBuf {
+    let dir = std::env::var_os("CHECKPOINT_JS_ORACLE")
+        .expect("set CHECKPOINT_JS_ORACLE to the retired JS checkpoint-engine package directory");
+    std::path::PathBuf::from(dir).join(rel)
 }

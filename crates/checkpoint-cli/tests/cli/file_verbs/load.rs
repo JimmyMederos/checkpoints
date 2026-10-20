@@ -369,6 +369,7 @@ fn restore_intent_fact(cwd: &std::path::Path) -> JsonValue {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn load_compiled_rust_and_frozen_node_match_normalized_journey_and_tree() {
     let rust = TempDir::new("load-rust-twin");
     let node = TempDir::new("load-node-twin");
@@ -474,6 +475,7 @@ fn load_stale_at_refuses_before_tree_effects() {
 }
 
 #[test]
+#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
 fn load_cross_root_requires_consent_then_restores() {
     let rust = TempDir::new("load-cross-root-rust");
     let node = TempDir::new("load-cross-root-node");
