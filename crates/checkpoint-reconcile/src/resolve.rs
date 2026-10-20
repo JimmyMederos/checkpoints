@@ -21,7 +21,7 @@ use checkpoint_fs::backend::HandleIdentity;
 /// Protected directory segments (`files-lane.mjs:605`,
 /// git-agnostic:ratified-path-boundary): ANY path segment matching one of
 /// these names is a boundary, wherever it sits under the root.
-pub const PROTECTED_DIR_NAMES: &[&str] = &[".git"];
+pub const PROTECTED_DIR_NAMES: &[&str] = &checkpoint_format::layout::VCS_METADATA_NAMES;
 
 /// Why an unlink at `rel_path` may not proceed, or how it may.
 #[derive(Debug, Clone, PartialEq)]
@@ -70,6 +70,9 @@ pub(crate) fn boundary_for(
         }
     }
     let rel = resolved.strip_prefix(root_real).unwrap_or(resolved);
+    if rel == Path::new(checkpoint_format::layout::WORKSPACE_MARKER) {
+        return Some(checkpoint_format::layout::WORKSPACE_MARKER.to_string());
+    }
     for segment in rel.components() {
         if let Component::Normal(name) = segment {
             if PROTECTED_DIR_NAMES.contains(&name.to_string_lossy().as_ref()) {

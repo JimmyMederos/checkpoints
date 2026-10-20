@@ -103,7 +103,7 @@ pub(super) fn normalize_selectors(
 }
 
 /// Lexical protected-place verdict over the resolved candidate (store root
-/// → floors → `.git` segments), matching capture-side ordering.
+/// → floors → protected metadata names), matching capture-side ordering.
 fn lexical_boundary(
     store_root: &Path,
     floor_paths: &[PathBuf],
@@ -124,10 +124,12 @@ fn lexical_boundary(
     // an ancestor directory literally named .git above the project must
     // never make every selector refuse.
     if let Ok(rel) = resolved.strip_prefix(root) {
-        for component in rel.components() {
-            if component.as_os_str().to_string_lossy() == ".git" {
-                return Some(".git".to_string());
-            }
+        let rel: Vec<String> = rel
+            .components()
+            .map(|component| component.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        if let Some(name) = checkpoint_format::layout::protected_metadata_name(&rel.join("/")) {
+            return Some(name.to_string());
         }
     }
     None

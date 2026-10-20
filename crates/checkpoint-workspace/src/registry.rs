@@ -55,7 +55,7 @@ use checkpoint_store::{iso_ms_utc, random_bytes_from, with_lock, GetrandomSource
 /// Registry directory inside the store.
 pub const REGISTRY_DIR: &str = "workspaces";
 /// The in-tree marker file.
-pub const MARKER_FILE: &str = ".checkpoint-workspace";
+pub const MARKER_FILE: &str = checkpoint_format::layout::WORKSPACE_MARKER;
 pub const REGISTRY_SCHEMA: i64 = 1;
 /// The backend recorded for a tree that was registered rather than created.
 pub const BACKEND_ADOPTED: &str = "adopted";

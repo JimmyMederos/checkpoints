@@ -120,10 +120,8 @@ impl<'a> BoundaryPolicy<'a> {
         }
         // PROTECTED_DIR_NAMES (files-lane.mjs:605): any path segment equal to
         // a protected name protects the whole subtree.
-        for segment in rel.split('/') {
-            if segment == ".git" {
-                return Some(crate::plan::Boundary::ProtectedName(segment.to_string()));
-            }
+        if let Some(name) = checkpoint_format::layout::protected_metadata_name(rel) {
+            return Some(crate::plan::Boundary::ProtectedName(name.to_string()));
         }
         None
     }

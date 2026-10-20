@@ -600,3 +600,38 @@ fn plan_lists_are_sorted_and_the_summary_is_exact() {
     assert_eq!(plan.summary.chmods, 1);
     assert_eq!(plan.summary.deletes, 1);
 }
+
+#[test]
+fn other_vcs_metadata_and_the_root_workspace_marker_are_protected_too() {
+    let source = manifest(vec![
+        mfile(".jj/repo/store", 'a', 3, None),
+        mfile("deep/.checkpoint-workspace", 'd', 3, None),
+    ]);
+    let dest = observation(vec![
+        ofile(".sl/store/x", 1, Some('b'), None),
+        ofile(".checkpoint-workspace", 1, Some('c'), None),
+    ]);
+    let plan = plan(&source, &dest);
+    assert_eq!(
+        plan.conflicts,
+        vec![
+            Conflict::ProtectedByBoundary {
+                path: ".checkpoint-workspace".to_string(),
+                boundary: Boundary::ProtectedName(".checkpoint-workspace".to_string()),
+            },
+            Conflict::InertByBoundary {
+                path: ".jj/repo/store".to_string(),
+                boundary: Boundary::ProtectedName(".jj".to_string()),
+            },
+            Conflict::ProtectedByBoundary {
+                path: ".sl/store/x".to_string(),
+                boundary: Boundary::ProtectedName(".sl".to_string()),
+            },
+        ]
+    );
+    // A marker below the root is ordinary data: it is written.
+    assert!(plan
+        .effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::CreateFile { path, .. } if path == "deep/.checkpoint-workspace")));
+}

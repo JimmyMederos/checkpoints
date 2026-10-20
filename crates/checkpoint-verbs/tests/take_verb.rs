@@ -679,3 +679,21 @@ fn a_corrupt_state_manifest_on_the_source_line_refuses_the_take() {
     .expect_err("unreadable state lane must refuse");
     assert_ne!(err.code, "lane/absent", "{}", err.message);
 }
+
+#[test]
+fn other_vcs_metadata_and_the_root_marker_are_boundaries_too() {
+    let w = two_line_world();
+    for (selector, boundary) in [
+        (".jj/repo/store", ".jj"),
+        ("src/.sl/x", ".sl"),
+        (".checkpoint-workspace", ".checkpoint-workspace"),
+    ] {
+        let err = take(&w, &[selector], false, true).unwrap_err();
+        assert_eq!(err.code, "take/path-in-boundary", "{selector}");
+        assert_eq!(
+            err.detail.get("boundary"),
+            Some(&checkpoint_format::JsonValue::from(boundary)),
+            "{selector}"
+        );
+    }
+}

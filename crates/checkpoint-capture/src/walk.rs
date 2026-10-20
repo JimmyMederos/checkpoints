@@ -221,27 +221,10 @@ pub fn protected_boundary(boundary: &Boundary, rel: &str) -> Option<&'static str
             return Some("state-lane-floor");
         }
     }
-    if rel == WORKSPACE_MARKER {
-        return Some(WORKSPACE_MARKER);
-    }
-    for segment in rel.split('/') {
-        if let Some(name) = VCS_METADATA_NAMES.iter().find(|name| **name == segment) {
-            return Some(name);
-        }
-    }
-    None
+    checkpoint_format::layout::protected_metadata_name(rel)
 }
 
-/// Version-control metadata directories (or files, for a worktree's `.git`
-/// pointer) that other tools own, at any depth: protected exactly like
-/// `.git` so a capture never swallows another VCS's database.
-pub const VCS_METADATA_NAMES: [&str; 3] = [".git", ".jj", ".sl"];
-
-/// The workspace marker `ckpt ws adopt` writes at the ROOT of a tree. It is
-/// metadata about the tree, never part of it, and protected like the VCS
-/// directories above, but only at the root: a file of that name deeper in
-/// the tree is ordinary project data.
-pub const WORKSPACE_MARKER: &str = ".checkpoint-workspace";
+pub use checkpoint_format::layout::{VCS_METADATA_NAMES, WORKSPACE_MARKER};
 
 fn join_rel(root: &Path, rel: &str) -> PathBuf {
     let mut p = root.to_path_buf();

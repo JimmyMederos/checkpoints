@@ -7,6 +7,32 @@ use std::path::{Path, PathBuf};
 
 pub const CURRENT_HEAD_FILE: &str = "current-head.json";
 
+/// Version-control metadata directories (or files, for a git worktree's
+/// `.git` pointer) that other tools own. Any path segment with one of these
+/// names is protected at any depth: never captured, never written or deleted
+/// by a restore, never selected by `take`.
+pub const VCS_METADATA_NAMES: [&str; 3] = [".git", ".jj", ".sl"];
+
+/// The workspace marker `ckpt ws adopt` writes at the ROOT of a tree. It is
+/// metadata about the tree, never part of it, so it is protected like the
+/// VCS directories, but only at the root: a file of that name deeper in the
+/// tree is ordinary project data.
+pub const WORKSPACE_MARKER: &str = ".checkpoint-workspace";
+
+/// Is the root-relative, `/`-separated path `rel` (or something under it)
+/// protected metadata? Returns the protecting name.
+pub fn protected_metadata_name(rel: &str) -> Option<&'static str> {
+    if rel == WORKSPACE_MARKER {
+        return Some(WORKSPACE_MARKER);
+    }
+    rel.split('/').find_map(|segment| {
+        VCS_METADATA_NAMES
+            .iter()
+            .copied()
+            .find(|name| *name == segment)
+    })
+}
+
 /// The seven pinned paths of a store rooted at `root`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StorePaths {
