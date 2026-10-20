@@ -125,29 +125,45 @@ fn promote_failure_sweeps_staging_and_rethrows() {
     std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// DEDUP INTEGRITY CORRECTION: corrupt bytes at a valid address refuse
-/// the publish typed (`cas/corrupt-object`, the reader's verdict), the
-/// original bytes stay untouched, nothing is quarantined or republished,
-/// and no staging file leaks into tmp/.
+/// CORRUPT-OBJECT REPAIR (replaces the old refuse-forever pin): corrupt
+/// bytes at a valid address no longer block the publish. The damaged bytes
+/// are MOVED to `quarantine/<hash>.<8hex of actual>.bin`, the verified bytes
+/// are republished, the receipt carries the repair report, and no staging
+/// file leaks into tmp/. (The full matrix lives in tests/cas_repair.rs.)
 #[test]
-fn dedup_onto_a_corrupt_object_refuses_and_leaves_bytes_in_place() {
+fn dedup_onto_a_corrupt_object_is_repaired_into_quarantine() {
     let root = TempRoot::new();
     let pubr = root.publisher();
     let bytes = b"payload-for-corruption";
     let receipt = pubr.publish_bytes("blob", bytes).unwrap();
     assert!(!receipt.deduped);
+    assert!(receipt.repaired.is_none());
 
     // The adversarial actor plants corrupt bytes at the valid address.
     let rel = format!("objects/{}/{}", receipt.hash.shard(), receipt.hash.as_str());
     let address = root.0.join(&rel);
-    std::fs::write(&address, b"corrupt-not-the-payload").unwrap();
+    let damaged = b"corrupt-not-the-payload";
+    std::fs::write(&address, damaged).unwrap();
 
-    let err = pubr.publish_bytes("blob", bytes).unwrap_err();
-    assert_eq!(err.code, "cas/corrupt-object", "{err}");
-
-    // Original (corrupt) bytes untouched — not republished, not moved.
-    assert_eq!(std::fs::read(&address).unwrap(), b"corrupt-not-the-payload");
-    // No staging leftovers from the refused publish.
+    let repaired = pubr.publish_bytes("blob", bytes).unwrap();
+    assert!(!repaired.deduped);
+    let quarantined = repaired
+        .repaired
+        .expect("repair reported")
+        .quarantined
+        .expect("damaged bytes filed");
+    assert_eq!(
+        quarantined,
+        format!(
+            "quarantine/{}.{}.bin",
+            receipt.hash.as_str(),
+            &sha256_hex(damaged)[..8]
+        )
+    );
+    // Verified bytes at the address; damaged bytes preserved, not deleted.
+    assert_eq!(std::fs::read(&address).unwrap(), bytes);
+    assert_eq!(std::fs::read(root.0.join(&quarantined)).unwrap(), damaged);
+    // No staging leftovers.
     let leftovers: Vec<String> = std::fs::read_dir(root.0.join("tmp"))
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -155,12 +171,12 @@ fn dedup_onto_a_corrupt_object_refuses_and_leaves_bytes_in_place() {
     assert!(leftovers.is_empty(), "tmp swept, got {leftovers:?}");
 }
 
-/// ROLE-DERIVED SIZE GATE: an object of the WRONG LENGTH at a valid
-/// address refuses WITHOUT reading its bytes — typed
-/// `cas/corrupt-object` with detail `actual: "size-mismatch"`, the
-/// reader's verdict shape.
+/// ROLE-DERIVED SIZE GATE: an object of the WRONG LENGTH at a valid address
+/// is detected WITHOUT hashing it against the payload (size gate) and is
+/// repaired like any other damaged regular file; the quarantine name still
+/// derives from the damaged bytes' real hash.
 #[test]
-fn dedup_onto_a_wrong_length_object_refuses_size_mismatch() {
+fn dedup_onto_a_wrong_length_object_is_repaired() {
     let root = TempRoot::new();
     let pubr = root.publisher();
     let bytes = b"size-gate-payload";
@@ -169,28 +185,19 @@ fn dedup_onto_a_wrong_length_object_refuses_size_mismatch() {
     // Plant a wrong-LENGTH occupant (same prefix, different length).
     let rel = format!("objects/{}/{}", receipt.hash.shard(), receipt.hash.as_str());
     let address = root.0.join(&rel);
-    std::fs::write(&address, b"size-gate-payload-trailing").unwrap();
+    let damaged = b"size-gate-payload-trailing";
+    std::fs::write(&address, damaged).unwrap();
 
-    let err = pubr.publish_bytes("blob", bytes).unwrap_err();
-    assert_eq!(err.code, "cas/corrupt-object", "{err}");
-    assert_eq!(
-        err.detail.get("actual").and_then(|v| v.as_str()),
-        Some("size-mismatch"),
-        "detail: {:?}",
-        err.detail
-    );
-    assert_eq!(err.detail.get("quarantined"), Some(&JsonValue::Null));
-    // The occupant is untouched — not republished over.
-    assert_eq!(
-        std::fs::read(&address).unwrap(),
-        b"size-gate-payload-trailing"
-    );
+    let repaired = pubr.publish_bytes("blob", bytes).unwrap();
+    let quarantined = repaired.repaired.unwrap().quarantined.unwrap();
+    assert!(quarantined.ends_with(&format!("{}.bin", &sha256_hex(damaged)[..8])));
+    assert_eq!(std::fs::read(&address).unwrap(), bytes);
+    assert_eq!(std::fs::read(root.0.join(quarantined)).unwrap(), damaged);
 }
 
-/// Same-length wrong BYTES still refuse via the rehash arm, with
-/// `actual` naming what the occupant hashes to (the reader's shape).
+/// Same-length wrong BYTES are repaired through the rehash arm.
 #[test]
-fn dedup_onto_same_length_wrong_bytes_refuses_with_hash_detail() {
+fn dedup_onto_same_length_wrong_bytes_is_repaired() {
     let root = TempRoot::new();
     let pubr = root.publisher();
     let bytes = b"equal-length-A";
@@ -201,16 +208,13 @@ fn dedup_onto_same_length_wrong_bytes_refuses_with_hash_detail() {
     let address = root.0.join(&rel);
     std::fs::write(&address, b"equal-length-B").unwrap();
 
-    let err = pubr.publish_bytes("blob", bytes).unwrap_err();
-    assert_eq!(err.code, "cas/corrupt-object", "{err}");
+    let repaired = pubr.publish_bytes("blob", bytes).unwrap();
+    let quarantined = repaired.repaired.unwrap().quarantined.unwrap();
+    assert_eq!(std::fs::read(&address).unwrap(), bytes);
     assert_eq!(
-        err.detail.get("actual").and_then(|v| v.as_str()),
-        Some(sha256_hex(b"equal-length-B").as_str()),
-        "detail: {:?}",
-        err.detail
+        std::fs::read(root.0.join(quarantined)).unwrap(),
+        b"equal-length-B"
     );
-    // Occupant untouched.
-    assert_eq!(std::fs::read(&address).unwrap(), b"equal-length-B");
 }
 
 /// STORE-ROOT REPLACEMENT: between validation and publish the whole root

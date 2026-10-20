@@ -58,13 +58,52 @@
 //!    zero unbounded memory) and compares against the address; a mismatch
 //!    refuses typed `cas/corrupt-object` as today.
 //!
-//! A match returns `deduped = true`. The writer does NOT republish over the
-//! corrupt object and does NOT quarantine it — the bytes stay exactly where
-//! they are, and the refusal mirrors what a reader of the same address
-//! would report. Classification: a safety correction to an unsafe JS
-//! short-circuit; the success surfaces (`deduped` receipt shape, hash,
-//! size) are byte-identical to the contract, only the corrupt-at-address
-//! case changes from "silently succeed" to a typed refusal.
+//! A match returns `deduped = true`. Classification: a safety correction to
+//! an unsafe JS short-circuit; the success surfaces (`deduped` receipt
+//! shape, hash, size) are byte-identical to the contract.
+//!
+//! # Corrupt-object repair (owner-approved availability correction)
+//!
+//! Refusing `cas/corrupt-object` FOREVER meant one damaged blob permanently
+//! blocked saving that content again, although the caller holds the very
+//! bytes that hash to the address. So when a REGULAR FILE at the address
+//! fails the size gate or the rehash above, [`Publisher::publish_bytes`]
+//! now REPAIRS it, in this order:
+//!
+//! 1. witness the damaged inode (no-follow, handle HELD) and hash THOSE
+//!    bytes — the name of the quarantine file derives from what is actually
+//!    there, and a concurrent repair (bytes now correct) refuses
+//!    `cas/address-unverified` rather than quarantining good bytes;
+//! 2. MOVE it (never delete, never truncate) to
+//!    `quarantine/<hash>.<first-8-hex-of-actual>.bin` with the same
+//!    witnessed no-replace rename GC uses
+//!    ([`RootedDir::stage_witnessed_removal`]): the rename re-checks that
+//!    the name still denotes the inspected inode and fsyncs both
+//!    directories, so the damaged bytes are durably filed BEFORE anything
+//!    replaces them. A taken quarantine name gets a `.<n>` disambiguator —
+//!    evidence is never overwritten;
+//! 3. publish the verified bytes at the address through the NORMAL
+//!    crash-safe path (stage → fsync → promote → verified visibility);
+//! 4. report `repaired: Some({quarantined: "<relative path>"})` on the
+//!    receipt.
+//!
+//! FAIL CLOSED: if the quarantine rename (or creating `quarantine/`) fails,
+//! the damaged bytes are untouched and the publish refuses with the error —
+//! overwriting damaged bytes we could not preserve would destroy the only
+//! forensic evidence. If the republish fails AFTER the quarantine, the
+//! damaged bytes are renamed BACK (`restore_staged_removal`) so the address
+//! is never left empty by a failed call and the original refusal stands.
+//! The one `quarantined: None` repair is the benign race where the damaged
+//! entry vanished before we could file it (someone else quarantined or
+//! removed it): nothing of value is lost by republishing into the empty
+//! address. A hard kill BETWEEN steps 2 and 3 (pause seam
+//! `cas:quarantined-before-republish`) leaves the address EMPTY, which is
+//! the ordinary "object missing" state: readers/verify say missing (never
+//! intact) and the next save republishes. Non-file occupants (directory,
+//! symlink, special) and every mid-verification race
+//! (`cas/address-unverified`, a rewrite caught by the fresh-witness leg)
+//! still refuse — only plain wrong-content regular files are repairable.
+//! READERS are unchanged: a corrupt object still refuses on read.
 //!
 //! # Dedup passes through the SAME receipt discipline as fresh publication
 //! (Gate 2 wave-1 hardening REVISION 3)
@@ -152,7 +191,7 @@ use checkpoint_format::layout::{layout, StorePaths};
 use checkpoint_format::{sha256_hex, CheckpointError, ContentHash, JsonObject, JsonValue};
 use checkpoint_fs::{
     backend::file_identity, ByteBudget, ContentExpectation, EntryKind, HandleIdentity,
-    PlatformRootedDir, PublishOptions, RootedDir,
+    PlatformRootedDir, PublishOptions, RootedDir, StagedRemoval,
 };
 
 use crate::rand::{default_source, try_staging_name, EntropySource};
@@ -211,12 +250,45 @@ fn object_publish_options(hash_hex: &str, payload_len: u64) -> PublishOptions<'_
 }
 
 /// The result of an object publication (`putBytes` return shape):
-/// `{hash, size, deduped}`.
+/// `{hash, size, deduped}` plus the repair report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublishedReceipt {
     pub hash: ContentHash,
     pub size: u64,
     pub deduped: bool,
+    /// `Some` only when a corrupt object at the address was moved aside and
+    /// republished by THIS call (see the module doc); `None` for ordinary
+    /// writes and dedups.
+    pub repaired: Option<RepairedObject>,
+}
+
+/// The receipt's repair report: `{quarantined: "<relative path>" | null}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepairedObject {
+    /// Store-relative path of the damaged bytes under `quarantine/`, or
+    /// `None` when the damaged entry had already vanished before it could be
+    /// filed (nothing was lost by republishing).
+    pub quarantined: Option<String>,
+}
+
+/// The outcome of filing a damaged object: where it went, and the token
+/// that can put it back if the republish then fails.
+#[derive(Default)]
+struct Quarantined {
+    path: Option<String>,
+    undo: Option<(String, StagedRemoval)>,
+}
+
+/// What lives at an object address, as far as verification can tell.
+enum AddressVerdict {
+    /// Nothing there (ENOENT is an answer).
+    Absent,
+    /// A regular file whose bytes hash to the address, fully guarded.
+    Verified,
+    /// A regular file that fails the size gate (`actual` =
+    /// `"size-mismatch"`) or the rehash (`actual` = what it hashes to).
+    /// Repairable; every other bad occupant is an `Err`.
+    Corrupt,
 }
 
 /// The write authority over one store layout: a rooted handle on the store
@@ -383,7 +455,7 @@ impl Publisher {
         &self,
         hash: &ContentHash,
         expected_len: u64,
-    ) -> Result<bool, CheckpointError> {
+    ) -> Result<AddressVerdict, CheckpointError> {
         // 1. PRE: the store path must still name the witnessed inode before
         // anything is read — a swapped root refuses typed here instead of
         // verifying a DETACHED tree.
@@ -391,20 +463,24 @@ impl Publisher {
 
         let rel = format!("objects/{}/{}", hash.shard(), hash.as_str());
         let Some(meta) = self.root.metadata(&rel)? else {
-            return Ok(false);
+            return Ok(AddressVerdict::Absent);
         };
         // 2./3. NO-FOLLOW OPEN through the authority, held for the whole
         // verification. The lstat classification first keeps today's exact
         // refusal shape for a non-file occupant (`size-mismatch`, zero
         // bytes read).
-        if meta.kind != EntryKind::File || meta.len != expected_len {
+        if meta.kind != EntryKind::File {
+            // Directory/symlink/special occupant: never repaired.
             return Err(self.corrupt_object_error(hash, "size-mismatch"));
+        }
+        if meta.len != expected_len {
+            return Ok(AddressVerdict::Corrupt);
         }
         let mut held = match self.root.open_regular_file(&rel)? {
             Some(file) => file,
             // Vanished between stat and open (C8/R3): treat as absent; the
             // caller proceeds to a fresh publish of the very bytes it holds.
-            None => return Ok(false),
+            None => return Ok(AddressVerdict::Absent),
         };
         // fstat ON THE HELD HANDLE via file_identity: closes the
         // lstat→open window and records THE INODE whose bytes are about to
@@ -413,8 +489,11 @@ impl Publisher {
         let stat = held
             .metadata()
             .map_err(|e| checkpoint_fs::error::io(e, "fstat", &rel))?;
-        if !stat.is_file() || stat.len() != expected_len {
+        if !stat.is_file() {
             return Err(self.corrupt_object_error(hash, "size-mismatch"));
+        }
+        if stat.len() != expected_len {
+            return Ok(AddressVerdict::Corrupt);
         }
         let hashed_identity = self
             .identity
@@ -434,7 +513,7 @@ impl Publisher {
         };
         let actual = Self::stream_hash_held(&mut held, budget, &rel)?;
         if actual != hash.as_str() {
-            return Err(self.corrupt_object_error(hash, &actual));
+            return Ok(AddressVerdict::Corrupt);
         }
 
         // Injection seam #2: content verified — an attacker may swap the
@@ -494,7 +573,62 @@ impl Publisher {
         // swapped during verification means the verified truth is detached
         // from the operator-visible store path; certify nothing.
         self.root.revalidate_binding()?;
-        Ok(true)
+        Ok(AddressVerdict::Verified)
+    }
+
+    /// Move the damaged regular file at `rel` aside into `quarantine/` and
+    /// hand back the undo token (see the module doc's repair protocol).
+    /// `Quarantined::default()` = the damaged entry vanished first. Any failure
+    /// leaves the damaged bytes where they were (the witnessed rename rolls
+    /// itself back on an identity mismatch) and refuses.
+    fn quarantine_damaged(
+        &self,
+        hash: &ContentHash,
+        rel: &str,
+    ) -> Result<Quarantined, CheckpointError> {
+        // Pin the occupant and hash ITS bytes: the quarantine name must
+        // describe what is really there, and the rename below is bound to
+        // this very inode.
+        let Some(witness) = self.root.witness_regular_file(rel)? else {
+            return Ok(Quarantined::default());
+        };
+        let mut reader = witness.reader()?;
+        let actual = Self::stream_hash_held(
+            &mut reader,
+            ByteBudget {
+                role: "cas-damaged-object",
+                bytes: witness.len(),
+            },
+            rel,
+        )?;
+        drop(reader);
+        if actual == hash.as_str() {
+            // The address healed between verification and now (a concurrent
+            // repair): these bytes are GOOD — never quarantine them.
+            return Err(self.address_unverified_error(hash, "healed-concurrently"));
+        }
+        self.root.ensure_dir_all("quarantine")?;
+        let stem = format!("{}.{}", hash.as_str(), &actual[..8]);
+        let mut target = format!("quarantine/{stem}.bin");
+        for n in 1..=64 {
+            if self.root.metadata(&target)?.is_none() {
+                break;
+            }
+            // The name is taken (the same damage filed before, or a
+            // prefix collision): evidence is never overwritten.
+            target = format!("quarantine/{stem}.{n}.bin");
+        }
+        match self.root.stage_witnessed_removal(rel, &target, &witness) {
+            Ok(Some(staged)) => Ok(Quarantined {
+                path: Some(target.clone()),
+                undo: Some((target, staged)),
+            }),
+            Ok(None) => Ok(Quarantined::default()),
+            Err(error) if error.code == "fs/file-identity-changed" => {
+                Err(self.address_unverified_error(hash, "identity"))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// The typed `cas/address-unverified` refusal (REVISION 3): content
@@ -587,12 +721,32 @@ impl Publisher {
         let size = bytes.len() as u64;
         // Dedup verification is ROLE-DERIVED: the expected size is exactly
         // this call's payload length (see `verified_object_at_address`).
-        if self.verified_object_at_address(&hash, size)? {
-            return Ok(PublishedReceipt {
-                hash,
-                size,
-                deduped: true,
-            });
+        let mut repaired = None;
+        let mut undo: Option<(String, StagedRemoval)> = None;
+        match self.verified_object_at_address(&hash, size)? {
+            AddressVerdict::Verified => {
+                return Ok(PublishedReceipt {
+                    hash,
+                    size,
+                    deduped: true,
+                    repaired: None,
+                });
+            }
+            AddressVerdict::Absent => {}
+            AddressVerdict::Corrupt => {
+                // REPAIR (module doc): we hold bytes that hash to this
+                // address; file the damaged bytes, then republish below.
+                let rel = format!("objects/{}/{}", hash.shard(), hash.as_str());
+                let moved = self.quarantine_damaged(&hash, &rel)?;
+                repaired = Some(RepairedObject {
+                    quarantined: moved.path,
+                });
+                undo = moved.undo;
+                // Quarantined, not yet republished: a kill HERE leaves the
+                // address empty ("object missing"), which the next save
+                // simply republishes.
+                crate::seam::pause_point("cas:quarantined-before-republish");
+            }
         }
 
         // Stage in tmp/ THROUGH AUTHORITY, then promote into the shard with
@@ -600,16 +754,30 @@ impl Publisher {
         // Any failure sweeps the staging file through the pinned tmp handle
         // (StagedPublication's Drop) and propagates (cas.mjs:101-107).
         let shard_rel = format!("objects/{}", hash.shard());
-        let staging = try_staging_name(self.entropy.as_ref(), label)?;
         let options = object_publish_options(hash.as_str(), size);
-        let staged = self
-            .root
-            .stage_named_publication("tmp", &staging, bytes, options)?;
-        staged.promote(&shard_rel, hash.as_str(), options)?;
+        let published = try_staging_name(self.entropy.as_ref(), label).and_then(|staging| {
+            self.root
+                .stage_named_publication("tmp", &staging, bytes, options)
+                .and_then(|staged| staged.promote(&shard_rel, hash.as_str(), options))
+        });
+        if let Err(error) = published {
+            // A failed republish must not leave the address emptied by us:
+            // put the damaged bytes back (no-replace; if something now
+            // occupies the address this refuses and changes nothing) and
+            // let the original failure stand.
+            if let Some((target, staged_removal)) = &undo {
+                let rel = format!("objects/{}/{}", hash.shard(), hash.as_str());
+                let _ = self
+                    .root
+                    .restore_staged_removal(&rel, target, staged_removal);
+            }
+            return Err(error);
+        }
         Ok(PublishedReceipt {
             hash,
             size,
             deduped: false,
+            repaired,
         })
     }
 }

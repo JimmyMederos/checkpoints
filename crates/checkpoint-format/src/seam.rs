@@ -148,7 +148,16 @@ pub const PAUSE_POINTS: &[&str] = &[
     "materialize:before-file-publish",
     "materialize:pre-link-publish",
     "materialize:pre-mode-set",
+    // CAS corrupt-object repair: the damaged bytes are durably filed under
+    // quarantine/ but the verified bytes are NOT yet republished at the
+    // address. A harness kills the process here and proves the address is
+    // merely "missing" (never intact) and the next save republishes.
+    "cas:quarantined-before-republish",
 ];
+
+/// The CAS repair's pause-seam slice of [`PAUSE_POINTS`], proven through the
+/// store engine (`crates/checkpoint-store/tests/cas_repair.rs`).
+pub const CAS_PAUSE_POINTS: &[&str] = &["cas:quarantined-before-republish"];
 
 /// The materializer's pause-seam slice of [`PAUSE_POINTS`]: deterministic
 /// parent/child proofs run against the scratch consumer in exactly one

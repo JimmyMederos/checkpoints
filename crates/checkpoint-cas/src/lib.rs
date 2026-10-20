@@ -25,6 +25,15 @@
 //!   message is not, because claiming a quarantine that did not happen would
 //!   be a lie. Codes are what callers and the corpus match on.
 //!
+//! The QUARANTINE ITSELF now lives on the WRITE side, not here: when
+//! `checkpoint_store::Publisher::publish_bytes` meets a corrupt object at an
+//! address whose correct bytes the caller holds, it moves the damaged bytes
+//! to `quarantine/<hash>.<actual[0..8]>.bin` (never deleting them),
+//! republishes the verified bytes, and reports
+//! `repaired: {quarantined: <path>}` on its receipt (see that module's
+//! "Corrupt-object repair"). READERS are unchanged by that: a corrupt object
+//! still refuses `cas/corrupt-object` here and nothing is moved by a read.
+//!
 //! # Root containment and symlinks (fail closed)
 //!
 //! Every path is derived from `checkpoint-format::layout` and the validated
@@ -110,7 +119,8 @@ pub const MAX_READ_BYTES: u64 = 256 * 1024 * 1024;
 /// Constructed from the `Layout` (`checkpoint-format`'s [`StorePaths`], as
 /// returned by `checkpoint_format::layout`); only `objects_dir` is used —
 /// `quarantine_dir` is retained for layout parity but never touched, because
-/// this crate never mutates the store (see crate docs).
+/// this crate never mutates the store (see crate docs; quarantining happens
+/// in the store crate's repair-on-publish path, never on a read).
 ///
 /// The pinned public surface (lane F builds against it): [`BlobReader::new`],
 /// [`BlobReader::read_bytes`], [`BlobReader::has`], [`BlobReader::size`],

@@ -50,7 +50,7 @@ pub use journal::{
 };
 pub use lock::{with_lock, LockNotice, LockStamp, StoreLock, UNREADABLE_LOCK_GRACE_MS};
 pub use manifest::{write_manifest, LaneSpec, ManifestPublication};
-pub use publish::{PublishedReceipt, Publisher};
+pub use publish::{PublishedReceipt, Publisher, RepairedObject};
 pub use rand::{fill_random_from, random_bytes_from, EntropySource, GetrandomSource};
 pub use record::{MintArgs, MintedRecord, RecordWriter};
 pub use save::{checkpoint, save_prefix, CheckpointArgs, CheckpointReceipt, SaveArgs, SaveReceipt};

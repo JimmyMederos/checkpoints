@@ -30,7 +30,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use checkpoint_format::{sha256_hex, JsonValue};
+use checkpoint_format::sha256_hex;
 use checkpoint_store::publish::{DedupProbe, Publisher};
 
 fn temp_root(label: &str) -> PathBuf {
@@ -323,11 +323,14 @@ fn happy_dedup_still_dedupes_through_the_full_guard_chain() {
     assert_eq!(second.size, first.size);
 }
 
-/// Wrong-LENGTH occupant keeps the reader's exact verdict shape:
-/// `cas/corrupt-object {actual: "size-mismatch", quarantined: null}`, zero
-/// content read.
+/// Wrong-LENGTH occupant: formerly pinned as the `cas/corrupt-object
+/// {actual: "size-mismatch", quarantined: null}` refusal. Corrupt-object
+/// repair replaced the refuse-forever behavior: the damaged regular file is
+/// quarantined and the verified bytes republished (the refusal shape
+/// survives for non-file occupants and mid-verification races, which the
+/// swap tests in this file still pin).
 #[test]
-fn wrong_length_occupant_keeps_the_size_mismatch_shape() {
+fn wrong_length_occupant_is_repaired_not_refused() {
     let st = SwappableStore::new("shape-length");
     let pubr = st.publisher();
     let bytes = b"shape-payload";
@@ -335,21 +338,24 @@ fn wrong_length_occupant_keeps_the_size_mismatch_shape() {
 
     std::fs::write(st.object_address(bytes), b"shape-payload-trailing").unwrap();
 
-    let err = pubr.publish_bytes("blob", bytes).unwrap_err();
-    assert_eq!(err.code, "cas/corrupt-object", "{err}");
+    let receipt = pubr.publish_bytes("blob", bytes).unwrap();
+    assert!(!receipt.deduped);
+    let quarantined = receipt
+        .repaired
+        .expect("repaired")
+        .quarantined
+        .expect("filed");
+    assert_eq!(std::fs::read(st.object_address(bytes)).unwrap(), bytes);
     assert_eq!(
-        err.detail.get("actual").and_then(|v| v.as_str()),
-        Some("size-mismatch"),
-        "detail: {:?}",
-        err.detail
+        std::fs::read(st.store.join(quarantined)).unwrap(),
+        b"shape-payload-trailing"
     );
-    assert_eq!(err.detail.get("quarantined"), Some(&JsonValue::Null));
 }
 
-/// Same-length wrong BYTES keep the hash-detail shape: `cas/corrupt-object`
-/// with `actual` naming what the occupant hashes to.
+/// Same-length wrong BYTES: formerly the hash-detail refusal; now repaired
+/// (see the wrong-length test above for why).
 #[test]
-fn wrong_bytes_occupant_keeps_the_hash_detail_shape() {
+fn wrong_bytes_occupant_is_repaired_not_refused() {
     let st = SwappableStore::new("shape-bytes");
     let pubr = st.publisher();
     let bytes = b"shape-equal-A";
@@ -358,15 +364,14 @@ fn wrong_bytes_occupant_keeps_the_hash_detail_shape() {
 
     std::fs::write(st.object_address(bytes), b"shape-equal-B").unwrap();
 
-    let err = pubr.publish_bytes("blob", bytes).unwrap_err();
-    assert_eq!(err.code, "cas/corrupt-object", "{err}");
-    assert_eq!(
-        err.detail.get("actual").and_then(|v| v.as_str()),
-        Some(sha256_hex(b"shape-equal-B").as_str()),
-        "detail: {:?}",
-        err.detail
-    );
-    assert_eq!(err.detail.get("quarantined"), Some(&JsonValue::Null));
+    let receipt = pubr.publish_bytes("blob", bytes).unwrap();
+    let quarantined = receipt
+        .repaired
+        .expect("repaired")
+        .quarantined
+        .expect("filed");
+    assert!(quarantined.contains(&sha256_hex(b"shape-equal-B")[..8]));
+    assert_eq!(std::fs::read(st.object_address(bytes)).unwrap(), bytes);
 }
 
 // ---------------------------------------------------------------------------

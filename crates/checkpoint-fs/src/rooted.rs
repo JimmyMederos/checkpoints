@@ -70,6 +70,21 @@ impl RemovalWitness {
         }
         Ok(bytes)
     }
+    /// A fresh duplicate of the retained handle, rewound to offset 0, for
+    /// STREAMING the witnessed inode's bytes (hashing a file too large to
+    /// buffer through [`Self::read_bounded`]). It is the same open file
+    /// description lineage as the witness, never a re-resolved pathname.
+    pub fn reader(&self) -> Result<std::fs::File, checkpoint_format::CheckpointError> {
+        use std::io::Seek;
+        let mut file = self
+            .file
+            .try_clone()
+            .map_err(|error| crate::error::io(error, "clone witnessed file", "<witness>"))?;
+        file.seek(std::io::SeekFrom::Start(0))
+            .map_err(|error| crate::error::io(error, "seek witnessed file", "<witness>"))?;
+        Ok(file)
+    }
+
     /// Size measured from the retained file handle.
     pub fn len(&self) -> u64 {
         self.len
