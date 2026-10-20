@@ -83,7 +83,10 @@ fn adopt_registers_and_lists_and_writes_only_the_marker() {
         .collect();
     names.sort();
     assert_eq!(names, [MARKER_FILE, "file.txt"]);
-    assert_eq!(fs::read_to_string(tree.join("file.txt")).unwrap(), "payload");
+    assert_eq!(
+        fs::read_to_string(tree.join("file.txt")).unwrap(),
+        "payload"
+    );
 
     let listing = reg.list().unwrap();
     assert_eq!(listing.records, vec![out.record.clone()]);
@@ -158,10 +161,16 @@ fn refuses_missing_files_and_the_store_itself() {
     );
     let file = sb.0.join("plain.txt");
     fs::write(&file, "x").unwrap();
-    assert_eq!(reg.adopt(request(&file)).unwrap_err().code, "ws/not-a-directory");
+    assert_eq!(
+        reg.adopt(request(&file)).unwrap_err().code,
+        "ws/not-a-directory"
+    );
     let inside = sb.0.join("store").join("sub");
     fs::create_dir_all(&inside).unwrap();
-    assert_eq!(reg.adopt(request(&inside)).unwrap_err().code, "ws/inside-store");
+    assert_eq!(
+        reg.adopt(request(&inside)).unwrap_err().code,
+        "ws/inside-store"
+    );
     assert!(reg.list().unwrap().records.is_empty());
 }
 

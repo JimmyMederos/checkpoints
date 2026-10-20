@@ -297,6 +297,7 @@ dependencies = [
  "checkpoint-fs",
  "checkpoint-history",
  "checkpoint-reconcile",
+ "checkpoint-store",
 ]
 
 [[package]]

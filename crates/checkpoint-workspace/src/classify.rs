@@ -19,11 +19,13 @@ use std::collections::HashSet;
 use checkpoint_capture::ignore::{is_ignored, IgnoreSet};
 use checkpoint_capture::walk::{protected_boundary, Boundary};
 
-/// Names, at any depth, that other version-control tools own. `.git` and the
-/// store are protected by the capture boundary itself; these two are not yet
+/// Names, at any depth, that are not project data: other version-control
+/// tools own `.jj` and `.sl`, and the workspace marker is registry
+/// metadata. `.git` and the store are protected by the capture boundary
+/// itself; these are not yet
 /// part of it, so an observation adds them (see
 /// [`checkpoint_capture::ObserveOptions`]).
-pub const EXTRA_PROTECTED_NAMES: [&str; 2] = [".jj", ".sl"];
+pub const EXTRA_PROTECTED_NAMES: [&str; 3] = [".jj", ".sl", crate::registry::MARKER_FILE];
 
 /// What the content policy says about one path, before any VCS is asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -268,6 +270,10 @@ mod tests {
         );
         assert_eq!(policy.verdict(".jj/repo/store"), PathVerdict::Protected);
         assert_eq!(policy.verdict(".sl/store"), PathVerdict::Protected);
+        assert_eq!(
+            policy.verdict(".checkpoint-workspace"),
+            PathVerdict::Protected
+        );
         assert_eq!(
             policy.verdict(".checkpoints/objects/ab/cd"),
             PathVerdict::Protected

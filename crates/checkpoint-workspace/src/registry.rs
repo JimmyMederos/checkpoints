@@ -348,7 +348,9 @@ fn strip_verbatim(path: PathBuf) -> PathBuf {
 fn validate_name(name: &str) -> Result<(), CheckpointError> {
     let bad = name.is_empty()
         || name.len() > MAX_NAME_BYTES
-        || name.chars().any(|c| c.is_control() || c == '/' || c == '\\');
+        || name
+            .chars()
+            .any(|c| c.is_control() || c == '/' || c == '\\');
     if bad {
         return Err(refusal(
             "ws/bad-name",
@@ -598,13 +600,7 @@ impl Registry {
 
         // 3. New identity.
         self.register_new(
-            request,
-            &listing,
-            &authority,
-            &tree_dir,
-            tree_text,
-            store_real,
-            kind,
+            request, &listing, &authority, &tree_dir, tree_text, store_real, kind,
         )
     }
 
