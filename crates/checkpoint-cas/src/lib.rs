@@ -102,12 +102,16 @@
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use checkpoint_format::error::{integrity_error, refusal};
 use checkpoint_format::{
     os_code, sha256_hex, CheckpointError, ContentHash, JsonObject, JsonValue, StorePaths,
 };
+
+pub mod pack;
+
+use pack::{pack_stem, raw_from_hex, PackFile, PackSet, RawHash, UnreadablePack, PACK_DIR};
 
 /// The CAS read cap: `MAX_CAPTURE_FILE_BYTES` (256 MiB), the size at which
 /// the JS FILES lane refuses a file by name. No legitimate store holds a
@@ -129,6 +133,8 @@ pub const MAX_READ_BYTES: u64 = 256 * 1024 * 1024;
 pub struct BlobReader {
     paths: StorePaths,
     authority: Option<Arc<checkpoint_fs::PlatformRootedDir>>,
+    /// The store's packs, loaded lazily once and shared by clones.
+    packs: Arc<Mutex<Option<Arc<PackSet>>>>,
 }
 
 impl std::fmt::Debug for BlobReader {
@@ -146,6 +152,7 @@ impl BlobReader {
         BlobReader {
             paths: paths.clone(),
             authority: None,
+            packs: Arc::default(),
         }
     }
 
@@ -158,6 +165,7 @@ impl BlobReader {
         Ok(BlobReader {
             paths: paths.clone(),
             authority: Some(Arc::new(authority.try_clone()?)),
+            packs: Arc::default(),
         })
     }
 
@@ -197,12 +205,269 @@ impl BlobReader {
         }
     }
 
+    // ------------------------------------------------------------------
+    // Packs (see `pack` and internal/packs/PACKS-V1.md)
+    // ------------------------------------------------------------------
+
+    /// The store's pack set, loaded once (lazily) and shared by clones of
+    /// this reader. A store without `objects/pack/` yields an empty set.
+    pub fn pack_set(&self) -> Result<Arc<PackSet>, CheckpointError> {
+        let mut guard = self.packs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(set) = guard.as_ref() {
+            return Ok(Arc::clone(set));
+        }
+        let set = Arc::new(self.load_pack_set(None)?);
+        *guard = Some(Arc::clone(&set));
+        Ok(set)
+    }
+
+    /// Re-list `objects/pack/` and load packs that appeared since; packs
+    /// already loaded are reused. Replaces the cached set and returns it.
+    pub fn refresh_pack_set(&self) -> Result<Arc<PackSet>, CheckpointError> {
+        let mut guard = self.packs.lock().unwrap_or_else(|e| e.into_inner());
+        let set = Arc::new(self.load_pack_set(guard.as_deref())?);
+        *guard = Some(Arc::clone(&set));
+        Ok(set)
+    }
+
+    fn load_pack_set(&self, previous: Option<&PackSet>) -> Result<PackSet, CheckpointError> {
+        // (name, is a regular file)
+        let mut names: Vec<(String, bool)> = Vec::new();
+        if let Some(authority) = &self.authority {
+            if let Some(entries) = authority.read_dir(PACK_DIR)? {
+                for entry in entries {
+                    names.push((
+                        entry.name.to_string_lossy().into_owned(),
+                        entry.kind == checkpoint_fs::EntryKind::File,
+                    ));
+                }
+            }
+        } else {
+            match fs::read_dir(self.paths.objects_dir.join("pack")) {
+                Ok(dir) => {
+                    for entry in dir {
+                        let entry = entry.map_err(|e| pack_dir_unreadable(&e))?;
+                        let is_file = entry.file_type().is_ok_and(|t| t.is_file());
+                        names.push((entry.file_name().to_string_lossy().into_owned(), is_file));
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(pack_dir_unreadable(&error)),
+            }
+        }
+        names.sort();
+        let mut packs: Vec<Arc<PackFile>> = Vec::new();
+        let mut unreadable = Vec::new();
+        let mut unknown = Vec::new();
+        for (file_name, is_file) in names {
+            let Some(stem) = pack_stem(&file_name).map(str::to_string) else {
+                unknown.push(file_name);
+                continue;
+            };
+            if !is_file {
+                unreadable.push(UnreadablePack {
+                    file_name,
+                    reason: "not a regular file".into(),
+                });
+                continue;
+            }
+            if let Some(known) = previous.and_then(|p| p.packs().iter().find(|k| k.name == stem)) {
+                packs.push(Arc::clone(known));
+                continue;
+            }
+            match self.open_pack(&file_name) {
+                Ok(Some(file)) => match PackFile::open(stem, file) {
+                    Ok(pack) => packs.push(Arc::new(pack)),
+                    Err(error) => unreadable.push(UnreadablePack {
+                        file_name,
+                        reason: error.to_string(),
+                    }),
+                },
+                // Merged away between the listing and the open.
+                Ok(None) => {}
+                Err(reason) => unreadable.push(UnreadablePack { file_name, reason }),
+            }
+        }
+        Ok(PackSet::from_parts(packs, unreadable, unknown))
+    }
+
+    fn open_pack(&self, file_name: &str) -> Result<Option<File>, String> {
+        if let Some(authority) = &self.authority {
+            return authority
+                .open_regular_file(&format!("{PACK_DIR}/{file_name}"))
+                .map_err(|e| e.message);
+        }
+        let path = self.paths.objects_dir.join("pack").join(file_name);
+        match fs::symlink_metadata(&path) {
+            Ok(m) if m.file_type().is_symlink() => Err("pack path is a symlink".into()),
+            Ok(_) => match File::open(&path) {
+                Ok(file) => Ok(Some(file)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e.to_string()),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// After a miss everywhere: has the pack directory changed since the
+    /// set was loaded (a merge by another process)? Returns the fresh set
+    /// when it has.
+    fn changed_pack_set(&self, seen: &PackSet) -> Result<Option<Arc<PackSet>>, CheckpointError> {
+        let fresh = self.refresh_pack_set()?;
+        let key = |s: &PackSet| {
+            let mut v = s.pack_names();
+            v.extend(s.unreadable.iter().map(|u| u.file_name.clone()));
+            v.sort();
+            v
+        };
+        Ok((key(&fresh) != key(seen)).then_some(fresh))
+    }
+
+    /// Read and rehash one packed copy.
+    fn read_packed(
+        &self,
+        set: &PackSet,
+        loc: &pack::Loc,
+        hash: &ContentHash,
+    ) -> Result<Vec<u8>, CheckpointError> {
+        if loc.entry.len > MAX_READ_BYTES {
+            return Err(too_large(hash, loc.entry.len));
+        }
+        let bytes = set
+            .pack(loc)
+            .read_entry(&loc.entry)
+            .map_err(|error| unreadable_io(hash, &error))?;
+        let actual = sha256_hex(&bytes);
+        if actual != hash.as_str() {
+            return Err(corrupt(hash, &actual));
+        }
+        Ok(bytes)
+    }
+
+    /// Some pack could not be loaded, so "absent" is not an answer.
+    fn pack_cannot_tell(&self, hash: &ContentHash, set: &PackSet) -> CheckpointError {
+        let cause = set
+            .unreadable
+            .iter()
+            .map(|u| format!("{}: {}", u.file_name, u.reason))
+            .collect::<Vec<_>>()
+            .join("; ");
+        unreadable(
+            hash,
+            "UNKNOWN",
+            "Pack",
+            format!("not found, and unreadable pack(s) may hold it ({cause})"),
+        )
+    }
+
+    fn pack_set_for(&self, hash: &ContentHash) -> Result<Arc<PackSet>, CheckpointError> {
+        self.pack_set()
+            .map_err(|error| unreadable(hash, "UNKNOWN", "PackDir", error.message))
+    }
+
     /// Read a blob, ALWAYS re-hashing the stored bytes and comparing against
-    /// the address they were filed under (`src/cas.mjs:134`). A mismatch is
-    /// `cas/corrupt-object` and the bytes are NEVER served. Unlike the JS,
-    /// the corrupt object is left in place (read-only nucleus; see crate
-    /// docs).
+    /// the address they were filed under (`src/cas.mjs:134`). Packs are
+    /// consulted first (no syscall to locate), then the loose file. A copy
+    /// that fails its rehash is skipped in favour of the next copy; only
+    /// when no copy verifies is `cas/corrupt-object` answered, and the
+    /// bytes are NEVER served. Unlike the JS, the corrupt object is left in
+    /// place (read-only nucleus; see crate docs).
     pub fn read_bytes(&self, hash: &ContentHash) -> Result<Vec<u8>, CheckpointError> {
+        let raw: RawHash = raw_from_hex(hash.as_str()).expect("ContentHash is validated hex");
+        let mut set = self.pack_set_for(hash)?;
+        let mut packed_failure: Option<CheckpointError> = None;
+        let mut retried = false;
+        loop {
+            for loc in set.locations(&raw) {
+                match self.read_packed(&set, &loc, hash) {
+                    Ok(bytes) => return Ok(bytes),
+                    Err(error) => {
+                        packed_failure.get_or_insert(error);
+                    }
+                }
+            }
+            match self.read_loose(hash) {
+                Ok(bytes) => return Ok(bytes),
+                Err(error) if error.code == "cas/missing-object" => {
+                    if let Some(failure) = packed_failure.take() {
+                        return Err(failure);
+                    }
+                    if !retried {
+                        retried = true;
+                        if let Some(fresh) = self.changed_pack_set(&set)? {
+                            set = fresh;
+                            continue;
+                        }
+                    }
+                    if set.has_unreadable() {
+                        return Err(self.pack_cannot_tell(hash, &set));
+                    }
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Presence check (`src/cas.mjs:58-83`): ENOENT is the recognized
+    /// absence (`Ok(false)`); anything else propagates as unreadable. A
+    /// packed object is answered from the index alone.
+    pub fn has(&self, hash: &ContentHash) -> Result<bool, CheckpointError> {
+        let raw: RawHash = raw_from_hex(hash.as_str()).expect("ContentHash is validated hex");
+        let set = self.pack_set_for(hash)?;
+        if set.contains(&raw) {
+            return Ok(true);
+        }
+        if self.has_loose(hash)? {
+            return Ok(true);
+        }
+        if let Some(fresh) = self.changed_pack_set(&set)? {
+            if fresh.contains(&raw) {
+                return Ok(true);
+            }
+            if fresh.has_unreadable() {
+                return Err(self.pack_cannot_tell(hash, &fresh));
+            }
+            return Ok(false);
+        }
+        if set.has_unreadable() {
+            return Err(self.pack_cannot_tell(hash, &set));
+        }
+        Ok(false)
+    }
+
+    /// Byte length of the stored object. Rust addition (the JS `BlobStore`
+    /// has no `size`); same discipline as the read path: ENOENT refuses
+    /// `cas/missing-object`, anything else unreadable is `Err`, never
+    /// coerced to 0. A packed object is answered from the index alone.
+    pub fn size(&self, hash: &ContentHash) -> Result<u64, CheckpointError> {
+        let raw: RawHash = raw_from_hex(hash.as_str()).expect("ContentHash is validated hex");
+        let set = self.pack_set_for(hash)?;
+        if let Some(len) = set.size_of(&raw) {
+            return Ok(len);
+        }
+        match self.size_loose(hash) {
+            Err(error) if error.code == "cas/missing-object" => {
+                if let Some(fresh) = self.changed_pack_set(&set)? {
+                    if let Some(len) = fresh.size_of(&raw) {
+                        return Ok(len);
+                    }
+                    if fresh.has_unreadable() {
+                        return Err(self.pack_cannot_tell(hash, &fresh));
+                    }
+                } else if set.has_unreadable() {
+                    return Err(self.pack_cannot_tell(hash, &set));
+                }
+                Err(error)
+            }
+            other => other,
+        }
+    }
+
+    /// The loose-object half of [`BlobReader::read_bytes`]. A mismatch is
+    /// `cas/corrupt-object` and the bytes are NEVER served.
+    fn read_loose(&self, hash: &ContentHash) -> Result<Vec<u8>, CheckpointError> {
         if let Some(authority) = &self.authority {
             let bytes = authority
                 .read_file_bounded(
@@ -212,17 +477,7 @@ impl BlobReader {
                 .ok_or_else(|| missing(hash))?;
             let actual = sha256_hex(&bytes);
             if actual != hash.as_str() {
-                return Err(integrity_error(
-                    "cas/corrupt-object",
-                    format!(
-                        "object {hash} failed verification (bytes hash to {actual}); not quarantined (read-only nucleus)"
-                    ),
-                    JsonObject::from([
-                        ("hash", JsonValue::from(hash.as_str())),
-                        ("actual", JsonValue::from(actual)),
-                        ("quarantined", JsonValue::Null),
-                    ]),
-                ));
+                return Err(corrupt(hash, &actual));
             }
             return Ok(bytes);
         }
@@ -252,24 +507,12 @@ impl BlobReader {
         }
         let actual = sha256_hex(&bytes);
         if actual != hash.as_str() {
-            return Err(integrity_error(
-                "cas/corrupt-object",
-                format!(
-                    "object {hash} failed verification (bytes hash to {actual}); not quarantined (read-only nucleus)"
-                ),
-                JsonObject::from([
-                    ("hash", JsonValue::from(hash.as_str())),
-                    ("actual", JsonValue::from(actual)),
-                    ("quarantined", JsonValue::Null),
-                ]),
-            ));
+            return Err(corrupt(hash, &actual));
         }
         Ok(bytes)
     }
 
-    /// Presence check (`src/cas.mjs:58-83`): ENOENT is the recognized
-    /// absence (`Ok(false)`); anything else propagates as unreadable.
-    pub fn has(&self, hash: &ContentHash) -> Result<bool, CheckpointError> {
+    fn has_loose(&self, hash: &ContentHash) -> Result<bool, CheckpointError> {
         if let Some(authority) = &self.authority {
             return match authority.metadata(&self.rel_for(hash))? {
                 None => Ok(false),
@@ -284,11 +527,7 @@ impl BlobReader {
         Ok(self.object_metadata(hash)?.is_some())
     }
 
-    /// Byte length of the stored object. Rust addition (the JS `BlobStore`
-    /// has no `size`); same discipline as the read path: ENOENT refuses
-    /// `cas/missing-object`, anything else unreadable is `Err`, never
-    /// coerced to 0.
-    pub fn size(&self, hash: &ContentHash) -> Result<u64, CheckpointError> {
+    fn size_loose(&self, hash: &ContentHash) -> Result<u64, CheckpointError> {
         if let Some(authority) = &self.authority {
             return match authority.metadata(&self.rel_for(hash))? {
                 None => Err(missing(hash)),
@@ -416,4 +655,32 @@ fn coerced_bad_hash(value: Option<&JsonValue>) -> CheckpointError {
 /// Sizes above i64::MAX cannot be a JsonValue::Int; clamp for the detail.
 fn clamp_i64(size: u64) -> i64 {
     i64::try_from(size).unwrap_or(i64::MAX)
+}
+
+/// `cas/corrupt-object`: the bytes at one location do not hash to the
+/// address. Detail shape is the JS one with `quarantined: null`.
+fn corrupt(hash: &ContentHash, actual: &str) -> CheckpointError {
+    integrity_error(
+        "cas/corrupt-object",
+        format!(
+            "object {hash} failed verification (bytes hash to {actual}); not quarantined (read-only nucleus)"
+        ),
+        JsonObject::from([
+            ("hash", JsonValue::from(hash.as_str())),
+            ("actual", JsonValue::from(actual)),
+            ("quarantined", JsonValue::Null),
+        ]),
+    )
+}
+
+/// `objects/pack/` could not be listed: cannot-tell for everything.
+fn pack_dir_unreadable(error: &io::Error) -> CheckpointError {
+    refusal(
+        "cas/pack-dir-unreadable",
+        format!("objects/pack could not be listed: {error}"),
+        JsonObject::from([
+            ("code", JsonValue::from(os_code(error))),
+            ("cause", JsonValue::from(error.to_string())),
+        ]),
+    )
 }
