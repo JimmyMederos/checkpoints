@@ -1,4 +1,3 @@
-#[cfg(unix)]
 use checkpoint_format::JsonValue;
 
 use super::support::{initialize, run, run_paused, tree_bytes, TempDir};
