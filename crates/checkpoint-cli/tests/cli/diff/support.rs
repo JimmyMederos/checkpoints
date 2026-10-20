@@ -3,7 +3,7 @@ use std::process::Command;
 
 pub(super) const C1: &str = "0a382d8865b69b2e4b7f6d01e73b2e163f9fdf6f818b794f9882214b472859e3";
 pub(super) const C2: &str = "b5ba9a31df802e9de1c85fcb614db9dffd33e719e19e3a07b7679eec68a3f6bf";
-pub(super) const BIN: &str = env!("CARGO_BIN_EXE_checkpoint-rs");
+pub(super) const BIN: &str = env!("CARGO_BIN_EXE_ckpt");
 
 pub(super) struct World {
     pub(super) root: PathBuf,

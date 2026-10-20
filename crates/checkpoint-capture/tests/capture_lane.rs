@@ -113,12 +113,12 @@ fn golden_whole_root_payload() {
     .unwrap();
     std::os::unix::fs::symlink("src/lib.rs", root_path.join("link")).unwrap();
     std::fs::write(
-        root_path.join(".secodeignore"),
+        root_path.join(".ckptignore"),
         b"# comments dropped\nnotes.md\n",
     )
     .unwrap();
     std::fs::set_permissions(
-        root_path.join(".secodeignore"),
+        root_path.join(".ckptignore"),
         std::fs::Permissions::from_mode(0o600),
     )
     .unwrap();
@@ -136,20 +136,20 @@ fn golden_whole_root_payload() {
     expected.set("root_id", JsonValue::from("golden-root-id"));
     expected.set("captured_at", JsonValue::from("2026-08-22T00:00:00.000Z"));
     let mut ignore = JsonObject::new();
-    ignore.set("source", JsonValue::from(".secodeignore"));
+    ignore.set("source", JsonValue::from(".ckptignore"));
     ignore.set(
         "patterns",
         JsonValue::Array(vec![JsonValue::from("notes.md")]),
     );
     expected.set("ignore", JsonValue::Object(ignore));
     // NO scope field at all — omitted entirely when whole-root.
-    // UTF-16 sort: ".secodeignore" < "link" < "run.sh" < "src/lib.rs".
+    // UTF-16 sort: ".ckptignore" < "link" < "run.sh" < "src/lib.rs".
     expected.set(
         "entries",
         JsonValue::Array(vec![
             JsonValue::Object({
                 let mut row = JsonObject::new();
-                row.set("path", JsonValue::from(".secodeignore"));
+                row.set("path", JsonValue::from(".ckptignore"));
                 row.set("kind", JsonValue::from("file"));
                 row.set("size", JsonValue::from(28i64));
                 row.set(
@@ -221,7 +221,7 @@ fn boundary_precedes_ignore() {
     // plus patterns that would otherwise be the only source of exclusion:
     // the boundaries hold regardless of the ignore set's contents.
     std::fs::write(
-        root_path.join(".secodeignore"),
+        root_path.join(".ckptignore"),
         b"!.git/config\n!store\n!state\n",
     )
     .unwrap();
@@ -249,7 +249,7 @@ fn boundary_precedes_ignore() {
         .collect();
     assert_eq!(
         paths,
-        vec![".secodeignore", "keep.txt"],
+        vec![".ckptignore", "keep.txt"],
         "protected paths never enter the walk"
     );
     // The store's own bytes were never hashed into any blob.
@@ -374,7 +374,7 @@ fn injected_cap_refuses_by_name_and_admits_boundary_size() {
     assert_eq!(err.detail.get("limit"), Some(&JsonValue::Int(999)));
     assert_eq!(
         err.detail.get("remedy"),
-        Some(&JsonValue::from(".secodeignore"))
+        Some(&JsonValue::from(".ckptignore"))
     );
     // Nothing was published before the refusal.
     assert!(sink.blobs.is_empty());
@@ -810,7 +810,7 @@ fn unreadable_directory_refuses_the_capture() {
     assert_eq!(err.code, "files/unreadable-directory", "{err}");
     assert_eq!(
         err.detail.get("remedy"),
-        Some(&JsonValue::from(".secodeignore"))
+        Some(&JsonValue::from(".ckptignore"))
     );
     assert_eq!(err.detail.get("code"), Some(&JsonValue::from("EACCES")));
     assert!(sink.blobs.is_empty(), "no partial capture may survive");
@@ -845,7 +845,7 @@ fn unreadable_file_refuses_typed() {
     assert_eq!(err.detail.get("path"), Some(&JsonValue::from("secret.txt")));
     assert_eq!(
         err.detail.get("remedy"),
-        Some(&JsonValue::from(".secodeignore"))
+        Some(&JsonValue::from(".ckptignore"))
     );
 }
 

@@ -325,7 +325,7 @@ fn prove_default_scratch_refuses_a_tmpdir_inside_the_store() {
         .env("CHECKPOINT_RS_NOW_MS", format!("{now}"))
         .env("TMPDIR", &store)
         .output()
-        .expect("spawn checkpoint-rs");
+        .expect("spawn ckpt");
     let code = outcome.status.code().unwrap_or(-1);
     let stderr = String::from_utf8_lossy(&outcome.stderr);
     assert_eq!(code, 1);

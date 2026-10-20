@@ -49,7 +49,7 @@ pub struct StoreRescue {
     /// implementations of "mint a rescue head" are how they drift.
     pub basis: String,
     pub floor_paths: Vec<PathBuf>,
-    /// Explicit ignore set; None reads `.secodeignore` at the root.
+    /// Explicit ignore set; None reads `.ckptignore` at the root.
     pub ignore: Option<checkpoint_capture::ignore::IgnoreSet>,
 }
 

@@ -144,7 +144,7 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
     if !parsed.flag_bool("files") {
         return Err(refusal(
             "cli/usage",
-            "save captures files only with --files (`checkpoint-rs save --files --root <dir>`)",
+            "save captures files only with --files (`ckpt save --files --root <dir>`)",
             JsonObject::from([("flag", JsonValue::from("files"))]),
         )
         .into());
@@ -178,7 +178,7 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
         now_epoch_ms,
         &CheckpointArgs {
             lanes: vec![("files".to_string(), files_payload)],
-            producer_app: "checkpoint-rs",
+            producer_app: "ckpt",
             producer_version: env!("CARGO_PKG_VERSION"),
             ts: &ts,
             parent: None,
@@ -500,7 +500,7 @@ pub fn cmd_restore_files(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
             (
                 "recover",
                 JsonValue::from(format!(
-                    "run `checkpoint-rs restore-files {} --root {} --dry-run` first",
+                    "run `ckpt restore-files {} --root {} --dry-run` first",
                     positional_ref.unwrap_or(""),
                     target_root.display()
                 )),

@@ -12,7 +12,7 @@ use super::support::{args, authority, files_payload, FakeRescue, THRESHOLDS};
 // restore-ignore-set-drift.mjs — §2a law 1, split into its honest halves.
 //
 // (a) EXECUTOR HALF: the executor is MANIFEST-authoritative. A
-// `.secodeignore` appearing in the TARGET tree after capture grants
+// `.ckptignore` appearing in the TARGET tree after capture grants
 // NOTHING; a manifest-deleted file is deleted. The machine's current ignore
 // set is never consulted (files-lane.mjs:887 "ignore-set-from-machine").
 #[test]
@@ -41,7 +41,7 @@ fn ignore_drift_executor_half_manifest_is_authoritative() {
 
     // THE DRIFT: an ignore file appears in the target AFTER the plan was
     // built. It must not spare the doomed file.
-    std::fs::write(t.0.join(".secodeignore"), b"extra.txt\n").unwrap();
+    std::fs::write(t.0.join(".ckptignore"), b"extra.txt\n").unwrap();
 
     let outcome = execute_restore::<FakeRescue>(
         &auth,
@@ -70,7 +70,7 @@ fn ignore_drift_executor_half_manifest_is_authoritative() {
 #[test]
 fn ignore_capture_authority_is_checkpoint_captures_own_type() {
     let ignore = checkpoint_capture::IgnoreSet::explicit(
-        Some(".secodeignore".to_string()),
+        Some(".ckptignore".to_string()),
         vec!["node_modules".to_string(), "*.pem".to_string()],
     );
     // Type-checks ONLY because StoreRescue.ignore is
@@ -105,12 +105,12 @@ fn manifest_paths(payload: &JsonValue) -> Vec<String> {
 
 /// (c) CAPTURE-TIME IGNORE SUITE (restore-ignore-set-drift.mjs, the half
 /// that watches the CAPTURE side of the drift): the ignore set is read
-/// LIVE at each capture — changing `.secodeignore` between captures
+/// LIVE at each capture — changing `.ckptignore` between captures
 /// changes what the manifest holds — while RESTORE stays bound to the
 /// ignore set captured WITH the checkpoint.
 ///
 /// Rungs:
-///   1. capture with `.secodeignore` naming secret.txt -> manifest LACKS it;
+///   1. capture with `.ckptignore` naming secret.txt -> manifest LACKS it;
 ///   2. rewrite the ignore file EMPTY, capture again -> manifest now HAS it
 ///      (a live ignore change is honored at capture time, never frozen);
 ///   3. THE DRIFT LAW (the TS probe's claim verbatim): restoring the FIRST
@@ -133,7 +133,7 @@ fn capture_ignores_across_live_changes() {
         ],
     );
     write_file(
-        &project.join(".secodeignore"),
+        &project.join(".ckptignore"),
         b"secret.txt
 ",
     );
@@ -150,7 +150,7 @@ fn capture_ignores_across_live_changes() {
 
     // RUNG 2: THE LIVE DRIFT — the ignore file rewritten empty; the NEXT
     // capture sees secret.txt. Nothing about the ignore set is frozen.
-    write_file(&project.join(".secodeignore"), b"");
+    write_file(&project.join(".ckptignore"), b"");
     let second = capture_files(&store, &project);
     let second_paths = manifest_paths(&files_payload(&store, &second));
     assert!(

@@ -241,7 +241,7 @@ fn unknown_command_is_a_two_with_usage() {
     assert!(
         outcome
             .stderr
-            .starts_with("unknown command: defrag\n\ncheckpoint-rs"),
+            .starts_with("unknown command: defrag\n\nckpt"),
         "stderr:\n{}",
         outcome.stderr
     );
@@ -273,7 +273,7 @@ fn no_store_is_the_no_project_refusal_never_a_mint() {
 fn help_prints_usage_and_exits_zero() {
     let outcome = run_cli(&["help"]);
     assert_eq!(outcome.code, 0);
-    assert!(outcome.stdout.starts_with("checkpoint-rs"));
+    assert!(outcome.stdout.starts_with("ckpt"));
     let outcome = run_cli(&["--help"]);
     assert_eq!(outcome.code, 0);
 }

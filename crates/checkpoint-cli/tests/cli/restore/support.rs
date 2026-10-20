@@ -8,7 +8,7 @@ use checkpoint_store::lane_env::{EnvProviderSpec, RawEnvEntry};
 use checkpoint_store::save::{save_journey, EnvJourneySpec, FilesJourneySpec, SaveJourney};
 use checkpoint_store::{init_store, Publisher};
 
-pub(super) const BIN: &str = env!("CARGO_BIN_EXE_checkpoint-rs");
+pub(super) const BIN: &str = env!("CARGO_BIN_EXE_ckpt");
 pub(super) const KEY_B64: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
 
 pub(super) struct TempDir(pub PathBuf);

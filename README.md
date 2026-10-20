@@ -20,24 +20,24 @@ is `v1` and may evolve before a first release.
 ## Build
 
 ```sh
-cargo build --release -p checkpoint-cli      # binary: target/release/checkpoint-rs
+cargo build --release -p checkpoint-cli      # binary: target/release/ckpt
 cargo test --workspace
 ```
 
 ## Quick tour
 
 ```sh
-checkpoint-rs init --project my-app
-checkpoint-rs save --files --root .
-checkpoint-rs heads
-checkpoint-rs diff --detail hunks           # what changed since the save
-checkpoint-rs restore-files --dry-run       # ALWAYS FIRST: the measured delete set
-checkpoint-rs restore-files --yes           # rescues the current tree, then restores
-checkpoint-rs verify                        # INTACT / DAMAGED / CANNOT TELL
-checkpoint-rs prove                         # rehearses a real restore into scratch
+ckpt init --project my-app
+ckpt save --files --root .
+ckpt heads
+ckpt diff --detail hunks           # what changed since the save
+ckpt restore-files --dry-run       # ALWAYS FIRST: the measured delete set
+ckpt restore-files --yes           # rescues the current tree, then restores
+ckpt verify                        # INTACT / DAMAGED / CANNOT TELL
+ckpt prove                         # rehearses a real restore into scratch
 ```
 
-Run `checkpoint-rs --help` for every verb.
+Run `ckpt --help` for every verb.
 
 ## Principles
 
@@ -70,7 +70,7 @@ Run `checkpoint-rs --help` for every verb.
 | `checkpoint-diff` | checkpoint and tree diffs |
 | `checkpoint-verbs` | load, take, rescue composition |
 | `checkpoint-restore` | restore facade |
-| `checkpoint-cli` | the `checkpoint-rs` binary |
+| `checkpoint-cli` | the `ckpt` binary |
 | `checkpoint-salvage` | independent store scan and reconstruction |
 | `checkpoint-recover` | engine-independent file recovery |
 | `checkpoint-conformance` | golden fixture stores and conformance tests |

@@ -82,7 +82,7 @@ fn public_surface_and_ordinary_accounting_are_exact() {
         .root_id
         .bytes()
         .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
-    assert_eq!(report.ignore_file, ".secodeignore");
+    assert_eq!(report.ignore_file, ".ckptignore");
     assert!(!report.applied);
 
     let _: SizeCategory = report.directories[0].clone();
@@ -98,14 +98,14 @@ fn ignore_boundary_limit_and_empty_shape_are_owned_by_capture() {
     fs::write(temp.path().join("kept/a"), b"1234").unwrap();
     fs::write(temp.path().join("ignored/a"), b"12345").unwrap();
     fs::write(temp.path().join(".checkpoints/store.json"), vec![0_u8; 20]).unwrap();
-    fs::write(temp.path().join(".secodeignore"), b"ignored\n").unwrap();
+    fs::write(temp.path().join(".ckptignore"), b"ignored\n").unwrap();
     let root = PlatformRootedDir::open(temp.path()).unwrap();
     let report = size_report(
         temp.path(),
         &root,
         SizeReportRequest {
             store_root: Some(temp.path().join(".checkpoints")),
-            ignore: Some(IgnoreSet::from_text("ignored\n.secodeignore\n")),
+            ignore: Some(IgnoreSet::from_text("ignored\n.ckptignore\n")),
             limit: 1.0,
             ..SizeReportRequest::default()
         },

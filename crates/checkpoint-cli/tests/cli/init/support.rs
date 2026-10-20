@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use checkpoint_format::{JsonObject, JsonValue};
 
-pub(super) const BIN: &str = env!("CARGO_BIN_EXE_checkpoint-rs");
+pub(super) const BIN: &str = env!("CARGO_BIN_EXE_ckpt");
 
 pub(super) struct World {
     pub(super) root: PathBuf,

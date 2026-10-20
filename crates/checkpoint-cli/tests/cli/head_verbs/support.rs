@@ -3,7 +3,7 @@ use std::process::Command;
 
 use checkpoint_format::JsonValue;
 
-pub(super) const BIN: &str = env!("CARGO_BIN_EXE_checkpoint-rs");
+pub(super) const BIN: &str = env!("CARGO_BIN_EXE_ckpt");
 
 pub(super) struct TempDir(pub(super) PathBuf);
 
@@ -43,7 +43,7 @@ pub(super) fn run(cwd: &Path, args: &[&str]) -> Outcome {
         .env_remove("CHECKPOINT_RS_NOW_MS")
         .env_remove("CHECKPOINT_RS_BUDGET_OVERRIDES")
         .output()
-        .expect("run checkpoint-rs");
+        .expect("run ckpt");
     Outcome {
         code: output.status.code().unwrap_or(-1),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),

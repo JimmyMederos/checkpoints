@@ -1,4 +1,4 @@
-//! `.secodeignore` — parse + match semantics ported EXACTLY from the frozen
+//! `.ckptignore` — parse + match semantics ported EXACTLY from the frozen
 //! JS (`packages/checkpoint-engine/src/files-lane.mjs:26-137`). This is NOT
 //! gitignore and deliberately smaller:
 //!
@@ -26,7 +26,7 @@ use checkpoint_format::CheckpointError;
 
 /// The one ignore file this lane reads (`IGNORE_FILE`,
 /// `files-lane.mjs:26`). Never gitignore, never a global config.
-pub const IGNORE_FILE: &str = ".secodeignore";
+pub const IGNORE_FILE: &str = ".ckptignore";
 
 /// An ignore set: where it came from and its patterns. `source` is
 /// `Some(IGNORE_FILE)` when read from the root and whatever the caller
@@ -40,7 +40,7 @@ pub struct IgnoreSet {
 
 impl IgnoreSet {
     /// The `{source: null, patterns: []}` shape JS returns when the root has
-    /// no `.secodeignore`.
+    /// no `.ckptignore`.
     pub fn none() -> Self {
         IgnoreSet {
             source: None,
@@ -48,7 +48,7 @@ impl IgnoreSet {
         }
     }
 
-    /// A set parsed from a `.secodeignore` body.
+    /// A set parsed from a `.ckptignore` body.
     pub fn from_text(text: &str) -> Self {
         IgnoreSet {
             source: Some(IGNORE_FILE.to_string()),

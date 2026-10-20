@@ -30,7 +30,7 @@ fn malformed_store_and_invalid_utf8_ignore_are_live_evidence_only() {
     let temp = TempDir::new("malformed");
     fs::create_dir(temp.0.join(".checkpoints")).unwrap();
     fs::write(temp.0.join(".checkpoints/store.json"), b"not json").unwrap();
-    fs::write(temp.0.join(".secodeignore"), [0xff, b'\n']).unwrap();
+    fs::write(temp.0.join(".ckptignore"), [0xff, b'\n']).unwrap();
     fs::write(temp.0.join("kept"), b"x").unwrap();
     let before = tree_bytes(&temp.0);
     let args = ["size-report", "--json"];

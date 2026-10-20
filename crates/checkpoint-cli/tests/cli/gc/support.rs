@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub(super) const BIN: &str = env!("CARGO_BIN_EXE_checkpoint-rs");
+pub(super) const BIN: &str = env!("CARGO_BIN_EXE_ckpt");
 
 pub(super) struct World {
     pub(super) root: PathBuf,

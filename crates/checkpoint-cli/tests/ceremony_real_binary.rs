@@ -1,7 +1,7 @@
 //! Gate 4 Finding 2 — THE REAL PRODUCT CEREMONY
 //! (`test/probes/restore-ceremony.mjs`, every rung).
 //!
-//! This drives the REAL product binary `checkpoint-rs` exactly the way the
+//! This drives the REAL product binary `ckpt` exactly the way the
 //! frozen probe drives the real JS binary: through argv, out-of-process,
 //! from a working directory, never through library calls a bespoke runner
 //! could fake the wiring of. Every rung is named after the row it proves:
@@ -25,7 +25,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const BIN: &str = env!("CARGO_BIN_EXE_checkpoint-rs");
+const BIN: &str = env!("CARGO_BIN_EXE_ckpt");
 
 struct TempDir(PathBuf);
 
@@ -75,7 +75,7 @@ fn run_cli_in(cwd: &Path, args: &[&str]) -> Outcome {
         .env_remove("CHECKPOINT_RS_NOW_MS")
         .env_remove("CHECKPOINT_RS_BUDGET_OVERRIDES")
         .output()
-        .expect("spawn checkpoint-rs");
+        .expect("spawn ckpt");
     Outcome {
         code: output.status.code().unwrap_or(-1),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -350,7 +350,7 @@ fn rescued_bytes_are_independently_recoverable() {
     //
     // DECLARED DEFERRAL (adversarial-review F5, accepted): this leg drives
     // the library composition (`load_save_file`) rather than product argv,
-    // because `checkpoint-rs` does not yet ship a `load` verb. The rung
+    // because `ckpt` does not yet ship a `load` verb. The rung
     // proves rescued-byte recoverability today; its ARGV-level twin becomes
     // mandatory the moment the load verb lands in the CLI (Gate 5 scope) —
     // recorded here so the deferral cannot silently outlive that landing.

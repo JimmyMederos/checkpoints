@@ -198,7 +198,7 @@ pub struct CaptureRequest {
     /// Declared state-lane floor paths inside the root (boundary name
     /// `"state-lane-floor"`). DECLARED, never discovered.
     pub floor_paths: Vec<std::path::PathBuf>,
-    /// An explicit ignore set; `None` reads `.secodeignore` at the root.
+    /// An explicit ignore set; `None` reads `.ckptignore` at the root.
     pub ignore: Option<IgnoreSet>,
     /// Caller scope selectors; `None` = whole root (payload omits `scope`).
     pub scope_selectors: Option<Vec<String>>,

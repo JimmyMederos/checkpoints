@@ -1,4 +1,4 @@
-//! `checkpoint-rs` — the CLI over the checkpoint nucleus (Lane G of the
+//! `ckpt` — the CLI over the checkpoint nucleus (Lane G of the
 //! Rust rebuild), now carrying both the read-only views AND the mutating
 //! verbs behind Gate 4 Finding 2's real product ceremony.
 //!
@@ -70,41 +70,40 @@ use crate::store::{load_key_provider, now_ms, resolve_store, CliError};
 /// the mutation verbs the restore-ceremony gesture needs (see the MUTATION
 /// VERBS section). Everything else the JS CLI prints lands here as
 /// `unknown command` (exit 2), exactly as an unrecognized verb does in JS.
-const USAGE: &str =
-    "checkpoint-rs — views over a checkpoint store (immutable records, movable heads)
+const USAGE: &str = "ckpt — views over a checkpoint store (immutable records, movable heads)
 
-  checkpoint-rs heads     [--against <name>]
-  checkpoint-rs log       [<ref>] [--limit <n>] [--all]
-  checkpoint-rs journal   [--limit <n>] [--all]
-  checkpoint-rs show      [<ref>]
-  checkpoint-rs graph     [--detail lines|full] [--budget <bytes>]
-  checkpoint-rs verify    [--quick] [--key-file <path>]
-  checkpoint-rs prove     [<ref>] [--into <dir>] [--keep] [--no-tree] [--root <dir>]
+  ckpt heads     [--against <name>]
+  ckpt log       [<ref>] [--limit <n>] [--all]
+  ckpt journal   [--limit <n>] [--all]
+  ckpt show      [<ref>]
+  ckpt graph     [--detail lines|full] [--budget <bytes>]
+  ckpt verify    [--quick] [--key-file <path>]
+  ckpt prove     [<ref>] [--into <dir>] [--keep] [--no-tree] [--root <dir>]
 
   Rust-added diagnostics (no JS CLI counterpart; wire shapes are the lane C
   `records` / `reachability` answer shapes):
-  checkpoint-rs ids           every record, read — a torn record's refusal IS its row
-  checkpoint-rs reachability  the collector's roots + reachability walk
+  ckpt ids           every record, read — a torn record's refusal IS its row
+  ckpt reachability  the collector's roots + reachability walk
 
   MUTATION VERBS — exactly the ones the restore-ceremony gesture needs. Save
   takes --root explicitly; restore-files and load default to the working
   directory and remain guarded by captured root identity:
-  checkpoint-rs init          [--store <dir>] --project <id>
-  checkpoint-rs save          [--store <dir>] --files --root <dir>
-  checkpoint-rs fork          [<checkpoint-or-head>] [<new-head>] [--load] --yes
-  checkpoint-rs delete        <head> [--force]
-  checkpoint-rs overwrite     <head> <checkpoint-or-head> --yes
-  checkpoint-rs undo          [--escalate]
-  checkpoint-rs redo
-  checkpoint-rs load          <head> [--at <serial>] [--root <dir>] [--dry-run] --yes
-  checkpoint-rs take          <ref> [--root <dir>] [--dry-run|--yes] -- <paths>...
-  checkpoint-rs size-report   [--root <dir>] [--store <dir>] [--limit <number>]
-  checkpoint-rs diff          [<from>] [<to>] [--since-fork] [--detail files|hunks]
+  ckpt init          [--store <dir>] --project <id>
+  ckpt save          [--store <dir>] --files --root <dir>
+  ckpt fork          [<checkpoint-or-head>] [<new-head>] [--load] --yes
+  ckpt delete        <head> [--force]
+  ckpt overwrite     <head> <checkpoint-or-head> --yes
+  ckpt undo          [--escalate]
+  ckpt redo
+  ckpt load          <head> [--at <serial>] [--root <dir>] [--dry-run] --yes
+  ckpt take          <ref> [--root <dir>] [--dry-run|--yes] -- <paths>...
+  ckpt size-report   [--root <dir>] [--store <dir>] [--limit <number>]
+  ckpt diff          [<from>] [<to>] [--since-fork] [--detail files|hunks]
                               [--budget <bytes>] [--context <lines>] [--root <dir>]
                               [--] <paths>...
-  checkpoint-rs restore       [<ref>] [--scopes <csv>] [--lanes <csv>] [--dry-run]
-  checkpoint-rs gc            [--dry-run] [--yes]
-  checkpoint-rs restore-files [<ref>] [--root <dir>] --dry-run   # ALWAYS FIRST
+  ckpt restore       [<ref>] [--scopes <csv>] [--lanes <csv>] [--dry-run]
+  ckpt gc            [--dry-run] [--yes]
+  ckpt restore-files [<ref>] [--root <dir>] --dry-run   # ALWAYS FIRST
   then, once you have READ the plan:  ... --yes [--confirm-unusual]
 
   DESTRUCTIVE PATHS SAY SO FIRST. restore-files deletes every file not in

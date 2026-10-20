@@ -6,7 +6,7 @@
 //! - **boundary BEFORE ignore** (`files-lane.mjs:210-218`): a candidate
 //!   inside the declared store root ("checkpoint-store"), inside a declared
 //!   floor path ("state-lane-floor"), or under any `.git` segment is
-//!   excluded from the walk before `.secodeignore` is consulted — a user
+//!   excluded from the walk before `.ckptignore` is consulted — a user
 //!   negation cannot pull a protected path back in.
 //! - links are recorded AS LINKS (`{path, kind:"link", target}`) and never
 //!   followed (`:219-221`); directories recurse WITHOUT emitting dir rows;
@@ -16,7 +16,7 @@
 //!   (`:227-254`).
 //! - an unreadable directory refuses the WHOLE capture
 //!   (`files/unreadable-directory`, detail `{path, code, remedy}` naming
-//!   `.secodeignore`, `:184-209`) — nothing is swallowed, no partial
+//!   `.ckptignore`, `:184-209`) — nothing is swallowed, no partial
 //!   manifest is invented.
 //! - budgets (conductor correction): explicit depth + total-entry ceilings;
 //!   breach refuses `files/walk-budget-exceeded`. Valid small trees are
@@ -384,7 +384,7 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
             };
             self.check_rel(&rel)?;
             // CHECKED BEFORE THE IGNORE SET, DELIBERATELY
-            // (files-lane.mjs:210-218): a `.secodeignore` negation must not
+            // (files-lane.mjs:210-218): a `.ckptignore` negation must not
             // be able to pull a protected path back into the capture.
             if protected_boundary(self.boundary, &rel).is_some() {
                 continue;

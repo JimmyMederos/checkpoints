@@ -5,7 +5,7 @@ use std::process::Command;
 use checkpoint_format::JsonValue;
 use checkpoint_store::{checkpoint, init_store, CheckpointArgs, Publisher};
 
-const BIN: &str = env!("CARGO_BIN_EXE_checkpoint-rs");
+const BIN: &str = env!("CARGO_BIN_EXE_ckpt");
 pub(super) const FIXED_MS: u64 = 1_787_000_000_000;
 
 pub(super) struct TempDir(pub(super) PathBuf);

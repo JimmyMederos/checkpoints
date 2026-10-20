@@ -3,7 +3,7 @@ use std::process::Command;
 
 use checkpoint_format::JsonValue;
 
-pub(super) const BIN: &str = env!("CARGO_BIN_EXE_checkpoint-rs");
+pub(super) const BIN: &str = env!("CARGO_BIN_EXE_ckpt");
 
 pub(super) struct TempDir(pub(super) PathBuf);
 

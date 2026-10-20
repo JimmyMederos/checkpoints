@@ -6,7 +6,7 @@
 //! `rust-campaign/GATE2-INTERFACES.md` §FILES capture pins.
 //!
 //! Preserved exactly from JS:
-//! - `.secodeignore` parse + match semantics (`ignore` module; NOT gitignore).
+//! - `.ckptignore` parse + match semantics (`ignore` module; NOT gitignore).
 //! - boundary-before-ignore precedence: store-root containment, declared
 //!   floor paths and any `.git` path segment are excluded BEFORE the user's
 //!   ignore set is consulted, so an ignore negation can never pull a

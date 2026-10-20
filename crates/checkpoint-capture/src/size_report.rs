@@ -23,7 +23,7 @@ pub struct SizeReportRequest {
     pub store_root: Option<PathBuf>,
     /// Declared state-lane floors excluded by the shared capture boundary.
     pub floor_paths: Vec<PathBuf>,
-    /// Explicit ignore policy, or `None` to read `.secodeignore` from root.
+    /// Explicit ignore policy, or `None` to read `.ckptignore` from root.
     pub ignore: Option<IgnoreSet>,
     /// JavaScript `Array.prototype.slice(0, limit)` semantics are applied.
     pub limit: f64,
@@ -54,7 +54,7 @@ pub struct SizeCategory {
     pub files: ApiNumber,
 }
 
-/// Advisory `.secodeignore` candidate derived from a selected category.
+/// Advisory `.ckptignore` candidate derived from a selected category.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SizeSuggestion {
     /// Top-level category rendered with a trailing slash.
@@ -80,7 +80,7 @@ pub struct SizeReport {
     pub directories: Vec<SizeCategory>,
     /// Advisory ignore candidates derived from `directories`.
     pub suggestions: Vec<SizeSuggestion>,
-    /// Always `.secodeignore`.
+    /// Always `.ckptignore`.
     pub ignore_file: &'static str,
     /// Always false: reporting never applies a suggestion.
     pub applied: bool,

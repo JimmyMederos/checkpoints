@@ -367,7 +367,7 @@ fn leaving_clause_names_the_previous_head_regression() {
     name_head(&store, "main", &record);
     name_head(&store, "PREVIOUS", &record);
     set_current(&store, "PREVIOUS");
-    std::fs::write(project.join(".secodeignore"), "").unwrap();
+    std::fs::write(project.join(".ckptignore"), "").unwrap();
     let out = checkpoint_verbs::load::load_save_file(
         &store.publisher,
         epoch_ms,

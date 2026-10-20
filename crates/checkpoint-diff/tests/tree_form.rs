@@ -118,7 +118,7 @@ fn fixture(label: &str, seed: impl FnOnce(&Path)) -> Fixture {
 /// The golden project BEFORE the save.
 fn seed_golden(base: &Path) {
     // ign* keeps ignored.log out of every capture's opinion.
-    put(base, ".secodeignore", b"# no secrets\nign*\n", 0o644);
+    put(base, ".ckptignore", b"# no secrets\nign*\n", 0o644);
     put(base, "kept.txt", b"kept line\n", 0o644);
     put(base, "gone.txt", b"gone content\n", 0o644);
     put(base, "changed.txt", b"one\ntwo\n", 0o644);
@@ -336,9 +336,9 @@ fn golden_tree_form_matches_hand_built_expected() {
         ("changed", JsonValue::Int(3)),
         ("mode_only", JsonValue::Int(1)),
         ("files_differing", JsonValue::Int(6)),
-        // from_files = .secodeignore, kept, gone, changed, mode, flip,
+        // from_files = .ckptignore, kept, gone, changed, mode, flip,
         // ln_same, ln_flip = 8; unchanged = 8 - 5 non-added rows = 3
-        // (.secodeignore, kept, ln_same — ln_same emits NO row under R-1).
+        // (.ckptignore, kept, ln_same — ln_same emits NO row under R-1).
         ("unchanged", JsonValue::Int(3)),
         ("ignored_at_capture", JsonValue::Int(1)),
         ("from_files", JsonValue::Int(8)),

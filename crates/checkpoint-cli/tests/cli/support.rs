@@ -1,4 +1,4 @@
-//! End-to-end tests for the `checkpoint-rs` binary against the frozen
+//! End-to-end tests for the `ckpt` binary against the frozen
 //! conformance corpus (fixtures copied to tempdirs — `checkpoint-conformance/`
 //! is read-only, always).
 //!
@@ -18,7 +18,7 @@ use std::process::Command;
 use checkpoint_format::value::JsonObject;
 use checkpoint_format::JsonValue;
 
-pub(super) const BIN: &str = env!("CARGO_BIN_EXE_checkpoint-rs");
+pub(super) const BIN: &str = env!("CARGO_BIN_EXE_ckpt");
 
 pub(super) fn corpus_dir() -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -72,7 +72,7 @@ pub(super) fn run_cli(args: &[&str]) -> Outcome {
         .env_remove("CHECKPOINT_ENV_KEY")
         .env_remove("CHECKPOINT_RS_NOW_MS")
         .output()
-        .expect("spawn checkpoint-rs");
+        .expect("spawn ckpt");
     Outcome {
         code: output.status.code().unwrap_or(-1),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -90,7 +90,7 @@ pub(super) fn run_cli_at(store: &Path, now: f64, args: &[&str]) -> Outcome {
         .env_remove("CHECKPOINT_ENV_KEY")
         .env("CHECKPOINT_RS_NOW_MS", format!("{now}"))
         .output()
-        .expect("spawn checkpoint-rs");
+        .expect("spawn ckpt");
     Outcome {
         code: output.status.code().unwrap_or(-1),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
