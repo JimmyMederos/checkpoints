@@ -1,6 +1,6 @@
 //! checkpoint-fs — rooted filesystem authority.
 //!
-//! Built against `rust-campaign/FS-THREAT-MODEL.md` (Gate 0d). Ordinary code
+//! Built against `docs/FS-THREAT-MODEL.md` (Gate 0d). Ordinary code
 //! in this workspace is unsafe-free (§6 U1); where direct OS integration
 //! genuinely requires unsafe (U2/U3 — the Windows backend is the expected
 //! case), it is isolated in ONE platform module. The enforceable shape of

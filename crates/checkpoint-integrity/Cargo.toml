@@ -15,7 +15,7 @@ checkpoint-reconcile = { path = "../checkpoint-reconcile" }
 # dependency-policy listed).
 sha2 = { workspace = true }
 # Gate 2 (R-4): established crypto crates for the ENV seal path. Per-dep
-# records live in rust-campaign/DEPENDENCY_POLICY.md; canonical identity
+# records live in docs/DEPENDENCY_POLICY.md; canonical identity
 # bytes remain hand-controlled by checkpoint-format.
 aes-gcm = { workspace = true }
 hkdf = { workspace = true }

@@ -9,7 +9,7 @@
 //! self-implementable without FFI": `getrandom` IS the
 //! getrandom(2)/BCryptGenRandom boundary, small, reviewed, and the accepted
 //! cost of OS entropy (see its per-dep record in
-//! `rust-campaign/DEPENDENCY_POLICY.md`, the same record checkpoint-integrity
+//! `docs/DEPENDENCY_POLICY.md`, the same record checkpoint-integrity
 //! cites for per-seal salt/nonce).
 //!
 //! Gate-2 wave-1 hardening REMOVAL: this module previously read `/dev/urandom`

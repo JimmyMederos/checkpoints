@@ -3,7 +3,7 @@
 //! Codes in the `fs/` area are Rust-only additions (the JS engine either
 //! propagated raw OS errors or used lane-level codes like
 //! `files/scope-escapes-root`). They follow the B1 law of
-//! `rust-campaign/FS-THREAT-MODEL.md` §8: budget and containment refusals are
+//! `docs/FS-THREAT-MODEL.md` §8: budget and containment refusals are
 //! typed, name path/role/limit, and never silently truncate. Raw OS errors
 //! that are not classifiable here propagate through
 //! [`CheckpointError::io`], which preserves the Node errno spelling per C8.

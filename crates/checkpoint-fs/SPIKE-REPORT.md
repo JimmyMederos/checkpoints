@@ -1,6 +1,6 @@
 # checkpoint-fs spike report — root-handle abstraction and the cap-std decision
 
-Gate 1 filesystem spike. Built against `rust-campaign/FS-THREAT-MODEL.md`
+Gate 1 filesystem spike. Built against `docs/FS-THREAT-MODEL.md`
 (attacker model A1–A10, containment law C1–C8, root-handle semantics R1–R5,
 platform split §5, unsafe honesty §6, role budgets §8). Decides threat-model
 open question **Q1 (cap-std vs rustix+windows-sys)** with evidence.
@@ -117,7 +117,7 @@ difference is noise against I/O; if a hot path ever matters, the
 optimization is resolving several components per procfd open where the
 threat model allows, not switching libraries.
 
-### Dependency record (per rust-campaign/DEPENDENCY_POLICY.md)
+### Dependency record (per docs/DEPENDENCY_POLICY.md)
 
 | field | cap-std 3.4.6 |
 |---|---|

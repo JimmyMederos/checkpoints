@@ -11,9 +11,9 @@ sha2.workspace = true
 # OS-backed randomness for staging-name suffixes (wave-1 hardening: no
 # deterministic fallback anywhere in the write path; entropy failure is
 # typed and fails closed). Per-dep record in
-# rust-campaign/DEPENDENCY_POLICY.md.
+# docs/DEPENDENCY_POLICY.md.
 getrandom = { workspace = true }
-# UNDER EVALUATION (rust-campaign/DEPENDENCY_POLICY.md): the Gate 1 spike
+# UNDER EVALUATION (docs/DEPENDENCY_POLICY.md): the Gate 1 spike
 # decides cap-std vs direct rustix. Record fields filled in SPIKE-REPORT.md.
 # Linux-only comparison backend; the module is cfg(target_os = "linux").
 cap-std = "3"
@@ -22,7 +22,7 @@ cap-std = "3"
 rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
-# REGISTERED UNDER EVALUATION in rust-campaign/DEPENDENCY_POLICY.md for
+# REGISTERED UNDER EVALUATION in docs/DEPENDENCY_POLICY.md for
 # exactly this work: the Windows rooted-containment backend
 # (src/windows_impl.rs, FS-THREAT-MODEL §5 P2 / §6 U2). 0.59 is already the
 # version the workspace lockfile carries for the spike's transitive

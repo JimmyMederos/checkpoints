@@ -318,7 +318,7 @@ impl std::error::Error for PlatformGap {}
 #[path = "std_impl.rs"]
 pub mod std_impl;
 
-/// The cap-std backend (under evaluation — `rust-campaign/DEPENDENCY_POLICY.md`).
+/// The cap-std backend (under evaluation — `docs/DEPENDENCY_POLICY.md`).
 /// Linux-only: it exists as the spike's comparison backend against the std
 /// `/proc/self/fd` implementation, and its raw-flag escapes below assume the
 /// Linux ABI. The Windows containment backend is `windows_impl`.

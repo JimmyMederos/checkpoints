@@ -1,7 +1,7 @@
 //! Base64 for the envelope wire format.
 //!
 //! Carried by the `base64` crate per Gate-2 ruling R-4
-//! (rust-campaign/DEPENDENCY_POLICY.md); this module is the Node-semantics
+//! (docs/DEPENDENCY_POLICY.md); this module is the Node-semantics
 //! seam, not a hand-rolled codec. Two directions with two different laws:
 //!
 //! - [`decode_lenient`] mirrors Node's `Buffer.from(text, "base64")` used on

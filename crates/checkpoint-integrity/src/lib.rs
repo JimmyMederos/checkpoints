@@ -16,7 +16,7 @@
 //! `rust-campaign/GOVERNING-DIRECTION.md`, verdict vocabulary pinned by
 //! `rust-campaign/INTERFACES.md` §"Verify / prove verdict vocabulary".
 //! ENV crypto primitives are carried by the established crates admitted
-//! under `rust-campaign/DEPENDENCY_POLICY.md` (ruling R-4): the Gate-1
+//! under `docs/DEPENDENCY_POLICY.md` (ruling R-4): the Gate-1
 //! hand-rolled implementations retired to test-only cross-check vectors
 //! inside the private `crypto::legacy` module.
 //!

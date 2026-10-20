@@ -7,7 +7,7 @@
 //! `9005218a7c0f6a4964bfa07389c97477eaab1f42`) through
 //! `gen/generate.mjs`; the answer conventions are recorded in
 //! `PROVENANCE.md` and the comparison classifications in
-//! `rust-campaign/VALID-V1-STORE.md` §7–§9. This crate is the Rust half of
+//! `docs/VALID-V1-STORE.md` §7–§9. This crate is the Rust half of
 //! `GOVERNING-DIRECTION.md` §"Executable conformance": it loads every fixture,
 //! brackets every run in a fixture-hash check, reproduces every expected
 //! answer the landed Rust crates can express, marks the rest `blocked` with

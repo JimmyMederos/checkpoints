@@ -2,7 +2,7 @@
 //!
 //! The Gate-1 hand-rolled decrypt-only implementation has RETIRED: every
 //! production path here is carried by the established RustCrypto crates
-//! admitted per `rust-campaign/DEPENDENCY_POLICY.md` (`aes-gcm`, `hkdf`,
+//! admitted per `docs/DEPENDENCY_POLICY.md` (`aes-gcm`, `hkdf`,
 //! `scrypt`, `getrandom`; `base64` behind [`crate::b64`]; `zeroize` and
 //! `subtle` at the seal/open surface in [`crate::envelope`]). The old
 //! in-crate AES/GCM/scrypt/HMAC code survives ONLY under `#[cfg(test)]`
