@@ -285,3 +285,74 @@ fn prove_sabotage_directory_at_a_files_path_is_cannot_tell_eisdir() {
     );
     let _ = std::fs::remove_dir_all(&work);
 }
+
+/// A scratch removal that FAILS must be said out loud: the proof's verdict
+/// is untouched, but the result names the leftover copy of the project and
+/// the text receipt warns about it. (Seam: the removal itself is injected;
+/// forcing a real EACCES would make the test depend on not running as root.)
+#[test]
+fn prove_reports_a_failed_scratch_cleanup_without_changing_the_verdict() {
+    use checkpoint_integrity::prove::{
+        prove_checkpoint_with_cleanup_for_testing, render_prove, PROVED,
+    };
+
+    let corpus = corpus_dir();
+    let work = tempdir("cleanup-failed");
+    let store_copy = work.join("store");
+    copy_dir(&corpus.join("fixtures").join("single-files"), &store_copy);
+    let store = StoreReader::new(&store_copy);
+
+    let refuse_cleanup = |_: &Path| -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "simulated: directory is busy",
+        ))
+    };
+    let result = prove_checkpoint_with_cleanup_for_testing(
+        &store,
+        None,
+        None,
+        false,
+        None,
+        || 0.0,
+        &refuse_cleanup,
+    )
+    .expect("a cleanup failure never turns a proof into a refusal");
+    assert_eq!(
+        field(&result, "state").and_then(JsonValue::as_str),
+        Some(PROVED),
+        "the proof's own verdict is unchanged"
+    );
+    let target = field(&result, "target")
+        .and_then(JsonValue::as_str)
+        .expect("target")
+        .to_string();
+    let failed = field(&result, "cleanup_failed")
+        .and_then(JsonValue::as_object)
+        .expect("cleanup_failed is reported");
+    assert_eq!(
+        failed.get("path").and_then(JsonValue::as_str),
+        Some(target.as_str())
+    );
+    assert!(failed
+        .get("error")
+        .and_then(JsonValue::as_str)
+        .is_some_and(|e| e.contains("directory is busy")));
+    assert!(
+        Path::new(&target).is_dir(),
+        "the injected failure really left the scratch behind"
+    );
+    let text = render_prove(&result).join("\n");
+    assert!(
+        text.contains("WARNING") && text.contains(&target),
+        "text output warns and names the leftover path:\n{text}"
+    );
+
+    // A clean removal reports nothing (the happy-path result is unchanged).
+    let result = prove_checkpoint(&store, None, None, false, None, || 0.0).expect("prove");
+    assert!(field(&result, "cleanup_failed").is_none());
+    assert!(!render_prove(&result).join("\n").contains("WARNING"));
+
+    let _ = std::fs::remove_dir_all(&target);
+    let _ = std::fs::remove_dir_all(&work);
+}

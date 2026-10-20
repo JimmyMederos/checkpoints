@@ -136,7 +136,9 @@ pub fn prove_checkpoint(
     root: Option<&Path>,
     now: impl Fn() -> f64,
 ) -> Result<JsonValue, Error> {
-    orchestration::prove_inner(store, reference, into, keep, root, &now, None)
+    orchestration::prove_inner(store, reference, into, keep, root, &now, None, &|path| {
+        std::fs::remove_dir_all(path)
+    })
 }
 
 /// `prove_checkpoint` with a test-only sabotage hook fired against the
@@ -153,7 +155,32 @@ pub fn prove_checkpoint_for_testing(
     now: impl Fn() -> f64,
     sabotage: Option<&dyn Fn(&Path)>,
 ) -> Result<JsonValue, Error> {
-    orchestration::prove_inner(store, reference, into, keep, root, &now, sabotage)
+    orchestration::prove_inner(
+        store,
+        reference,
+        into,
+        keep,
+        root,
+        &now,
+        sabotage,
+        &|path| std::fs::remove_dir_all(path),
+    )
+}
+
+/// `prove_checkpoint` with the scratch removal injected, so the
+/// cleanup-failed reporting path is testable without depending on file
+/// permissions. Not part of the operator surface.
+#[doc(hidden)]
+pub fn prove_checkpoint_with_cleanup_for_testing(
+    store: &StoreReader,
+    reference: Option<&str>,
+    into: Option<&Path>,
+    keep: bool,
+    root: Option<&Path>,
+    now: impl Fn() -> f64,
+    cleanup: &dyn Fn(&Path) -> std::io::Result<()>,
+) -> Result<JsonValue, Error> {
+    orchestration::prove_inner(store, reference, into, keep, root, &now, None, cleanup)
 }
 
 mod compare;

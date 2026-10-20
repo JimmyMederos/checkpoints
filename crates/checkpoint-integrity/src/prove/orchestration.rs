@@ -18,6 +18,7 @@ use super::{
     ResolvedTarget, ENTRY_CANNOT_TELL, ENTRY_MATCHED, ENTRY_MISSING, ENTRY_WRONG_BYTES, NOT_PROVED,
     NO_FILES_LANE, PROVED, PROVE_CANNOT_TELL, PROVE_SCHEMA_VERSION, RESTORE_REFUSED,
 };
+#[allow(clippy::too_many_arguments)]
 pub(super) fn prove_inner(
     store: &StoreReader,
     reference: Option<&str>,
@@ -26,6 +27,7 @@ pub(super) fn prove_inner(
     root: Option<&Path>,
     now: &dyn Fn() -> f64,
     sabotage: Option<&dyn Fn(&Path)>,
+    cleanup: &dyn Fn(&Path) -> std::io::Result<()>,
 ) -> Result<JsonValue, Error> {
     let started = now();
     let resolved = store.resolve(reference)?;
@@ -88,10 +90,43 @@ pub(super) fn prove_inner(
     let result = rehearse(
         store, &id, &record, &payload, &target, keep, root, started, now, sabotage,
     );
-    if target.temporary && !keep {
-        let _ = std::fs::remove_dir_all(&target.path);
+    // A FAILED REMOVAL IS NOT SILENT. The scratch holds a full copy of the
+    // project (secrets included); swallowing the error would leave it on
+    // disk with the receipt saying "deleted after this run". The proof's own
+    // verdict and exit semantics are untouched — the leftover is reported
+    // beside it (`cleanup_failed`) and the text receipt warns.
+    let failure = if target.temporary && !keep {
+        match cleanup(&target.path) {
+            Ok(()) => None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => Some(JsonObject::from([
+                ("path", JsonValue::from(target.display.as_str())),
+                ("error", JsonValue::from(e.to_string())),
+            ])),
+        }
+    } else {
+        None
+    };
+    match (result, failure) {
+        (result, None) => result,
+        (Ok(JsonValue::Object(mut object)), Some(failure)) => {
+            object.set("cleanup_failed", JsonValue::Object(failure));
+            Ok(JsonValue::Object(object))
+        }
+        (Ok(other), Some(_)) => Ok(other),
+        (Err(Error::Checkpoint(mut refused)), Some(failure)) => {
+            // No result object to carry it: the refusal does.
+            refused.message = format!(
+                "{} (also: the scratch copy of the project at {} could not be removed — delete it yourself)",
+                refused.message, target.display
+            );
+            refused
+                .detail
+                .set("cleanup_failed", JsonValue::Object(failure));
+            Err(Error::Checkpoint(refused))
+        }
+        (Err(other), Some(_)) => Err(other),
     }
-    result
 }
 
 /// The rehearsal itself: plan, materialize, read back, compare the tree.

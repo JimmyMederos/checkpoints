@@ -71,6 +71,15 @@ pub(super) fn render_prove(result: &JsonValue) -> Vec<String> {
             format_bytes(bytes_read),
         ),
     ];
+    // A scratch the run could not remove is a full copy of the project left
+    // on disk; the receipt must not say "deleted" and move on.
+    if let Some(failed) = get("cleanup_failed").and_then(JsonValue::as_object) {
+        lines.push(format!(
+            "WARNING: the scratch copy of the project at {} could NOT be removed ({}) — delete it yourself",
+            failed.get("path").and_then(JsonValue::as_str).unwrap_or(target),
+            failed.get("error").and_then(JsonValue::as_str).unwrap_or("unknown error"),
+        ));
+    }
     let empty: Vec<JsonValue> = Vec::new();
     let findings = get("findings")
         .and_then(JsonValue::as_array)
