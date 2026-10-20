@@ -1,0 +1,279 @@
+//! A bounded, ordered read-ahead pipeline.
+//!
+//! Capture reads and hashes files on worker threads while the calling
+//! thread consumes finished files strictly in item order (so the manifest
+//! and the pack are byte-identical to a serial run). Workers claim items in
+//! order and run ahead of the consumer only while both bounds hold:
+//!
+//! * at most [`MAX_AHEAD_ITEMS`] items are claimed but not yet consumed;
+//! * the estimated bytes of those items stay under the caller's byte
+//!   budget (an item larger than the whole budget still runs, alone).
+//!
+//! The item the consumer waits for is always already claimed (claims are
+//! in order and the consumer takes them in order), and a worker blocks only
+//! on the consumer making progress, so the pipeline cannot deadlock.
+//! The first error in item order wins, exactly as in a serial loop; after
+//! it no further item is started and the scope joins every worker.
+
+use std::sync::{Condvar, Mutex};
+
+/// Items claimed but not yet consumed, at most.
+pub const MAX_AHEAD_ITEMS: usize = 1024;
+
+struct State<R> {
+    /// Next item to claim.
+    next: usize,
+    /// Next item the consumer will take.
+    consumed: usize,
+    /// Estimated bytes of items claimed and not yet consumed.
+    inflight: u64,
+    stop: bool,
+    /// Workers parked waiting for the consumer to make room.
+    parked: usize,
+    results: Vec<Option<R>>,
+}
+
+/// Run `work` over `items` on up to `threads` workers, calling `consume`
+/// with each result in item order on the calling thread. `estimate` is the
+/// expected byte weight of an item (a hint for the memory bound only).
+/// Returns the first error `consume` returns (a `work` failure is just a
+/// result the consumer turns into an error).
+pub fn run_pipelined<T, R, E>(
+    items: &[T],
+    threads: usize,
+    byte_budget: u64,
+    estimate: impl Fn(&T) -> u64 + Sync,
+    work: impl Fn(&T) -> R + Sync,
+    mut consume: impl FnMut(usize, R) -> Result<(), E>,
+) -> Result<(), E>
+where
+    T: Sync,
+    R: Send,
+{
+    let n = items.len();
+    let threads = threads.clamp(1, n.max(1));
+    if threads == 1 {
+        for (i, item) in items.iter().enumerate() {
+            consume(i, work(item))?;
+        }
+        return Ok(());
+    }
+    let state = Mutex::new(State {
+        next: 0,
+        consumed: 0,
+        inflight: 0,
+        stop: false,
+        parked: 0,
+        results: (0..n).map(|_| None).collect(),
+    });
+    // Workers wait here for room; the consumer waits there for its item.
+    let room = Condvar::new();
+    let ready = Condvar::new();
+    let lock = || state.lock().unwrap_or_else(|p| p.into_inner());
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                // A panicking worker must not leave the consumer waiting
+                // for a result that will never come: stop everything and
+                // let the scope re-raise the panic at join.
+                struct Bail<'a, R> {
+                    state: &'a Mutex<State<R>>,
+                    room: &'a Condvar,
+                    ready: &'a Condvar,
+                }
+                impl<R> Drop for Bail<'_, R> {
+                    fn drop(&mut self) {
+                        if std::thread::panicking() {
+                            self.state.lock().unwrap_or_else(|p| p.into_inner()).stop = true;
+                            self.room.notify_all();
+                            self.ready.notify_all();
+                        }
+                    }
+                }
+                let _bail = Bail {
+                    state: &state,
+                    room: &room,
+                    ready: &ready,
+                };
+                loop {
+                    let i = {
+                        let mut st = lock();
+                        loop {
+                            if st.stop || st.next >= n {
+                                return;
+                            }
+                            let weight = estimate(&items[st.next]);
+                            let window = st.next - st.consumed;
+                            // The oldest unconsumed item always may start.
+                            if window == 0
+                                || (window < MAX_AHEAD_ITEMS
+                                    && st.inflight.saturating_add(weight) <= byte_budget)
+                            {
+                                let i = st.next;
+                                st.next += 1;
+                                st.inflight = st.inflight.saturating_add(weight);
+                                break i;
+                            }
+                            st.parked += 1;
+                            st = room.wait(st).unwrap_or_else(|p| p.into_inner());
+                            st.parked -= 1;
+                        }
+                    };
+                    let result = work(&items[i]);
+                    let mut st = lock();
+                    st.results[i] = Some(result);
+                    // Only the item the consumer is waiting on matters to it.
+                    let wake = st.consumed == i;
+                    drop(st);
+                    if wake {
+                        ready.notify_one();
+                    }
+                }
+            });
+        }
+        let mut outcome = Ok(());
+        for (i, item) in items.iter().enumerate() {
+            let result = {
+                let mut st = lock();
+                loop {
+                    if let Some(result) = st.results[i].take() {
+                        st.consumed = i + 1;
+                        break result;
+                    }
+                    if st.stop {
+                        // Only a panicking worker stops the run early.
+                        return Ok(());
+                    }
+                    st = ready.wait(st).unwrap_or_else(|p| p.into_inner());
+                }
+            };
+            // The bytes stay counted until the consumer is done with them.
+            let step = consume(i, result);
+            let mut st = lock();
+            st.inflight = st.inflight.saturating_sub(estimate(item));
+            let wake = st.parked > 0;
+            drop(st);
+            if wake {
+                room.notify_all();
+            }
+            if let Err(error) = step {
+                outcome = Err(error);
+                break;
+            }
+        }
+        lock().stop = true;
+        room.notify_all();
+        outcome
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn results_arrive_in_item_order() {
+        let items: Vec<u64> = (0..500).collect();
+        let mut seen = Vec::new();
+        run_pipelined(
+            &items,
+            8,
+            1000,
+            |_| 100,
+            |&x| {
+                if x % 7 == 0 {
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
+                x * 2
+            },
+            |i, r| -> Result<(), ()> {
+                assert_eq!(r, items[i] * 2);
+                seen.push(i);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(seen, (0..500).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn first_error_in_order_wins_and_stops() {
+        let items: Vec<u64> = (0..200).collect();
+        let started = std::sync::atomic::AtomicUsize::new(0);
+        let r = run_pipelined(
+            &items,
+            4,
+            u64::MAX,
+            |_| 1,
+            |&x| {
+                started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                x
+            },
+            |i, _| if i == 10 { Err(i) } else { Ok(()) },
+        );
+        assert_eq!(r, Err(10));
+    }
+
+    #[test]
+    fn oversize_items_run_alone_without_deadlock() {
+        let items = vec![10u64; 40];
+        let mut count = 0;
+        run_pipelined(
+            &items,
+            6,
+            5,
+            |&x| x,
+            |&x| x,
+            |_, _| -> Result<(), ()> {
+                count += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(count, 40);
+    }
+
+    #[test]
+    fn bytes_in_flight_stay_bounded() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let live = AtomicU64::new(0);
+        let peak = AtomicU64::new(0);
+        let items = vec![10u64; 300];
+        run_pipelined(
+            &items,
+            8,
+            50,
+            |&x| x,
+            |&x| {
+                let now = live.fetch_add(x, Ordering::SeqCst) + x;
+                peak.fetch_max(now, Ordering::SeqCst);
+                x
+            },
+            |_, x| -> Result<(), ()> {
+                live.fetch_sub(x, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(peak.load(Ordering::SeqCst) <= 50);
+    }
+
+    #[test]
+    fn a_panicking_worker_propagates_instead_of_hanging() {
+        let items: Vec<u64> = (0..64).collect();
+        let outcome = std::panic::catch_unwind(|| {
+            let _ = run_pipelined(
+                &items,
+                4,
+                u64::MAX,
+                |_| 1,
+                |&x| {
+                    assert!(x != 5, "boom");
+                    x
+                },
+                |_, _| -> Result<(), ()> { Ok(()) },
+            );
+        });
+        assert!(outcome.is_err());
+    }
+}

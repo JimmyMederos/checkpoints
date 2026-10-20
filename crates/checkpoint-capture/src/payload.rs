@@ -14,7 +14,7 @@
 //! - content flows to the caller's publisher through [`CaptureSink`] in ONE
 //!   pass per file — nothing buffers whole captures in memory here.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -36,6 +36,19 @@ use crate::walk::{walk_tree, Boundary, WalkBudgets, WalkEntryKind};
 /// returning the content address (sha256 hex) it published.
 pub trait CaptureSink {
     fn blob(&mut self, bytes: &[u8]) -> Result<String, CheckpointError>;
+
+    /// [`Self::blob`] for bytes whose sha256 hex the caller just computed
+    /// from exactly `bytes` (the stable read hashes as it streams). A sink
+    /// that addresses by sha256 may take `sha256_hex` as the address and
+    /// skip hashing again; the default ignores it, so a sink that does not
+    /// trust it behaves exactly as before.
+    fn blob_prehashed(
+        &mut self,
+        bytes: &[u8],
+        _sha256_hex: &str,
+    ) -> Result<String, CheckpointError> {
+        self.blob(bytes)
+    }
 
     /// Cheap, non-authoritative question: does the sink already hold a blob
     /// at `hash` of exactly `size` bytes? Only a `true` answer lets the
@@ -257,11 +270,19 @@ where
     capture_files_cached(root_path, root, request, sink, probe, None)
 }
 
-/// Files read concurrently per batch are bounded by count and by bytes so
-/// parallel capture never holds more than about this much in memory (a
-/// single larger file is its own batch, as it always was).
-const BATCH_MAX_FILES: usize = 512;
-const BATCH_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// Bytes workers may hold read-but-not-yet-published (estimated from the
+/// walk's sizes; one file larger than this still runs, alone).
+const READ_AHEAD_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Worker threads for the read-and-hash pipeline: the machine's
+/// parallelism, capped (more threads only add contention on the one
+/// consumer and on the filesystem).
+fn pipeline_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 16)
+}
 
 /// What the cheap probe learned about one file before any read.
 enum Probe {
@@ -382,46 +403,42 @@ where
             _ => to_read.push(index),
         }
     }
-    // Walk-time sizes only steer how reads are batched, so they are only
-    // gathered for the files that will actually be read.
-    let walk_sizes: HashMap<&str, u64> = if to_read.is_empty() {
-        HashMap::new()
+    // Walk-time sizes only steer the read-ahead memory bound, so they are
+    // only gathered for the files that will actually be read.
+    let walk_sizes: Vec<u64> = if to_read.is_empty() {
+        Vec::new()
     } else {
         selected
             .iter()
             .filter_map(|entry| match &entry.kind {
-                WalkEntryKind::File { size, .. } => Some((entry.path.as_str(), *size)),
+                WalkEntryKind::File { size, .. } => Some((*size).min(max_bytes)),
                 WalkEntryKind::Link { .. } => None,
             })
             .collect()
     };
-    let mut cursor = 0;
-    while cursor < to_read.len() {
-        let mut end = cursor;
-        let mut bytes = 0u64;
-        while end < to_read.len() && end - cursor < BATCH_MAX_FILES {
-            let size = walk_sizes
-                .get(file_entries[to_read[end]])
-                .copied()
-                .unwrap_or(0)
-                .min(max_bytes);
-            if end > cursor && bytes + size > BATCH_MAX_BYTES {
-                break;
-            }
-            bytes += size;
-            end += 1;
-        }
-        let batch = &to_read[cursor..end];
-        let results = run_ordered(batch, default_threads(), |_, &index| {
-            read_buffered(root, file_entries[index], max_bytes, probe)
-        });
-        for (&index, result) in batch.iter().zip(results) {
+    // Workers read + hash ahead of this thread, which feeds the sink in
+    // walk order; bytes read ahead are bounded (see `pipeline`).
+    let threads = if to_read.len() < 2 {
+        1
+    } else {
+        pipeline_threads()
+    };
+    crate::pipeline::run_pipelined(
+        &to_read,
+        threads,
+        READ_AHEAD_BYTES,
+        |&index| walk_sizes[index],
+        |&index| read_buffered(root, file_entries[index], max_bytes, probe),
+        |position, result| -> Result<(), CheckpointError> {
+            let index = to_read[position];
             // The first failure in walk order wins, deterministically.
             let buffered = result?;
             // THE SIZE RECORDED IS THE LENGTH ACTUALLY HASHED (the
             // conductor correction), not the walk-time belief.
             let size = buffered.bytes.len() as u64;
-            let hash = sink.blob(&buffered.bytes)?;
+            // Capture hashed exactly these bytes while it read them; the
+            // sink must not hash them a second time.
+            let hash = sink.blob_prehashed(&buffered.bytes, &buffered.hash)?;
             if let (Some(next), Some(learned)) = (next_cache.as_mut(), buffered.learned) {
                 // The cache value is our own streamed digest; it is only
                 // recorded when the sink's address agrees with it.
@@ -431,9 +448,9 @@ where
                 }
             }
             resolved[index] = Some((hash, size));
-        }
-        cursor = end;
-    }
+            Ok(())
+        },
+    )?;
 
     let mut entry_rows: Vec<(String, JsonObject)> = Vec::new();
     let mut file_index = 0;

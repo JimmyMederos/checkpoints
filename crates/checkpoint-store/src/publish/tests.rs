@@ -486,3 +486,25 @@ fn concurrent_shard_swaps_yield_complete_or_refused_never_partial() {
         b"untouched"
     );
 }
+
+/// A prehashed batch publication lands at the same address as a hashing
+/// one; a malformed claim is ignored (the bytes are hashed instead).
+#[test]
+fn prehashed_batch_publication_matches_hashing_publication() {
+    let root = TempRoot::new();
+    let pubr = root.publisher();
+    let want = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+    let (a, b) = pubr
+        .with_batch(|batch| {
+            let a = batch.publish_bytes_prehashed("blob", b"hello", want)?;
+            let b = batch.publish_bytes_prehashed("blob", b"hello!", "not a hash")?;
+            Ok((a, b))
+        })
+        .unwrap();
+    assert_eq!(a.hash.as_str(), want);
+    assert_eq!(a.size, 5);
+    assert_eq!(b.hash.as_str(), checkpoint_format::sha256_hex(b"hello!"));
+    let blobs = pubr.blob_reader().unwrap();
+    assert_eq!(blobs.read_bytes(&a.hash).unwrap(), b"hello");
+    assert_eq!(blobs.read_bytes(&b.hash).unwrap(), b"hello!");
+}

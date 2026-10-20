@@ -345,11 +345,13 @@ where
             // ctime, ... not just dev/ino/len) agrees across the read.
             let hash = hasher
                 .map(|h| {
-                    let digest = h.finalize();
-                    digest
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect::<String>()
+                    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+                    let mut hex = String::with_capacity(64);
+                    for byte in h.finalize() {
+                        hex.push(DIGITS[usize::from(byte >> 4)] as char);
+                        hex.push(DIGITS[usize::from(byte & 15)] as char);
+                    }
+                    hex
                 })
                 .unwrap_or_default();
             let learned = match (

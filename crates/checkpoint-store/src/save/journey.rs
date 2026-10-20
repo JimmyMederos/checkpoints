@@ -23,6 +23,20 @@ impl checkpoint_capture::payload::CaptureSink for PublishingSink<'_, '_> {
         Ok(self.batch.publish_bytes("files", bytes)?.hash.into_string())
     }
 
+    /// Capture already hashed these exact bytes while it read them; the
+    /// batch does not hash them again.
+    fn blob_prehashed(
+        &mut self,
+        bytes: &[u8],
+        sha256_hex: &str,
+    ) -> Result<String, CheckpointError> {
+        Ok(self
+            .batch
+            .publish_bytes_prehashed("files", bytes, sha256_hex)?
+            .hash
+            .into_string())
+    }
+
     /// Stat-cache support: the batch already staged this object, or an
     /// object of exactly `size` bytes already sits at the address. A plain
     /// lstat, never a read: the stat cache is non-authoritative, and the

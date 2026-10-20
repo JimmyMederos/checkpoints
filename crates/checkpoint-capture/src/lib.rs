@@ -42,6 +42,7 @@
 
 pub mod ignore;
 pub mod payload;
+mod pipeline;
 mod size_report;
 pub mod stable_read;
 pub mod stat_cache;

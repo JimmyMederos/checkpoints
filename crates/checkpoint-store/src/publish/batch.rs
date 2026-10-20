@@ -418,10 +418,45 @@ impl<'p> PublishBatch<'p> {
         label: &str,
         bytes: &[u8],
     ) -> Result<PublishedReceipt, CheckpointError> {
+        let raw: RawHash = sha2::Sha256::digest(bytes).into();
+        self.publish_hashed(label, bytes, raw)
+    }
+
+    /// [`Self::publish_bytes`] for a caller that already holds the sha256
+    /// of exactly these bytes (capture hashes every file once while it
+    /// streams the stable read; hashing the same bytes again here would
+    /// double the CPU of a cold save). `sha256_hex` MUST have been computed
+    /// from `bytes` themselves, in this process, after the final read: it is
+    /// trusted for the pack path (a wrong hash would store bytes under the
+    /// wrong address until `verify`/read-time checks catch it) and a loose
+    /// object is still proven against it after promotion.
+    pub fn publish_bytes_prehashed(
+        &mut self,
+        label: &str,
+        bytes: &[u8],
+        sha256_hex: &str,
+    ) -> Result<PublishedReceipt, CheckpointError> {
+        // A malformed claim is never trusted: hash the bytes ourselves.
+        let Some(raw) = raw_from_hex(sha256_hex) else {
+            return self.publish_bytes(label, bytes);
+        };
+        debug_assert_eq!(
+            raw,
+            <RawHash>::from(sha2::Sha256::digest(bytes)),
+            "prehash does not match the bytes"
+        );
+        self.publish_hashed(label, bytes, raw)
+    }
+
+    fn publish_hashed(
+        &mut self,
+        label: &str,
+        bytes: &[u8],
+        raw: RawHash,
+    ) -> Result<PublishedReceipt, CheckpointError> {
         if let Some(error) = take_failure(&self.failure) {
             return Err(error);
         }
-        let raw: RawHash = sha2::Sha256::digest(bytes).into();
         let hash = ContentHash::new(hex_from_raw(&raw))?;
         let size = bytes.len() as u64;
         if self.seen.contains(hash.as_str()) {
