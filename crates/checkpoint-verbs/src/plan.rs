@@ -652,10 +652,6 @@ fn boundary_string(boundary: &Boundary) -> String {
     }
 }
 
-/// Root-relative POSIX prefix of `candidate` inside `root`, lexically;
-/// `None` when it lives outside the planned tree. `Some("")` means the
-/// candidate IS the root (everything beneath protected — the policy's own
-/// reading). Mirrors diff/tree.rs.
 /// Canonical form of a boundary path: the real path when it exists, else
 /// the real path of its deepest existing ancestor plus the missing tail
 /// (a store that does not exist yet still sits where its parent really is),
@@ -689,6 +685,10 @@ fn realize_floor(target_lexical: &Path, real_root: &Path, floor: &Path) -> PathB
     }
 }
 
+/// Root-relative POSIX prefix of `candidate` inside `root`, lexically;
+/// `None` when it lives outside the planned tree. `Some("")` means the
+/// candidate IS the root (everything beneath protected — the policy's own
+/// reading). Mirrors diff/tree.rs.
 fn relative_prefix(root: &Path, candidate: Option<&Path>) -> Option<String> {
     checkpoint_fs::relative_posix_prefix(root, candidate?)
 }
