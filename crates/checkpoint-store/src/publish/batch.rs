@@ -203,6 +203,10 @@ impl Publisher {
         run_parallel(shards.into_iter().collect(), |shard| {
             root.sync_directory(&format!("objects/{shard}")).map(|_| ())
         })?;
+        // A shard directory created during this batch is itself a new entry
+        // in `objects/`; syncing the shard does not make that entry durable,
+        // so `objects/` is synced once as well. One fsync per batch.
+        root.sync_directory("objects")?;
         crate::seam::crash_point("save:batch-dirs-synced-record-unwritten");
         Ok(value)
     }
