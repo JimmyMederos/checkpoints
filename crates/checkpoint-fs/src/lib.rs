@@ -42,7 +42,7 @@ pub use path::{
     MAX_PATH_COMPONENTS,
 };
 pub use rooted::{
-    ContentExpectation, PublishOptions, PublishOutcome, RemovalWitness, RootedDir,
+    ContentExpectation, FileObservation, PublishOptions, PublishOutcome, RemovalWitness, RootedDir,
     StagedPublication, StagedRemoval, StreamOutcome, SymlinkOutcome, MODE_MASK,
 };
 

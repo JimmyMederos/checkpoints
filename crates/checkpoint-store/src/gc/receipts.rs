@@ -790,8 +790,14 @@ pub(crate) fn sweep(
         }
         let staged_rel = transition_rel(run, row.kind.as_str(), &row.id);
         let mut present = false;
-        if let Some(witness) = &row.witness {
-            let staged = authority.stage_witnessed_removal(&row.rel, &staged_rel, witness)?;
+        if let Some(observed) = &row.observed {
+            // The descriptor lives only for this one removal.
+            let staged = match authority.witness_observed(&row.rel, observed)? {
+                Some(witness) => {
+                    authority.stage_witnessed_removal(&row.rel, &staged_rel, &witness)?
+                }
+                None => None,
+            };
             present = staged.is_some();
             if let Some(staged) = staged {
                 crate::seam::pause_point("gc:transition-staged-before-unlink");

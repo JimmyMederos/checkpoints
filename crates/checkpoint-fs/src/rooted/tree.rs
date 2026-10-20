@@ -90,6 +90,35 @@ impl<D: DirHandle> RootedDir<D> {
         }))
     }
 
+    /// Re-acquire deletion authority for a file an inventory observed
+    /// earlier ([`RemovalWitness::observation`]): open it no-follow now and
+    /// require the very same identity, length and modification time. `None`
+    /// when the name has vanished; a typed `fs/file-identity-changed`
+    /// refusal when it names anything else. Only the returned witness holds
+    /// a descriptor, and only until it is dropped.
+    pub fn witness_observed(
+        &self,
+        rel: &str,
+        observed: &super::FileObservation,
+    ) -> Result<Option<RemovalWitness>, CheckpointError> {
+        let Some(witness) = self.witness_regular_file(rel)? else {
+            return Ok(None);
+        };
+        if witness.observation() != *observed {
+            return Err(checkpoint_format::error::refusal(
+                "fs/file-identity-changed",
+                format!(
+                    "refusing to remove {rel:?}: the final name no longer denotes the                      file that was inventoried"
+                ),
+                checkpoint_format::JsonObject::from([(
+                    "path",
+                    checkpoint_format::JsonValue::from(rel),
+                )]),
+            ));
+        }
+        Ok(Some(witness))
+    }
+
     /// Atomically move the witnessed canonical file to a caller-declared
     /// durable transition name and verify the moved handle before returning.
     /// A crash after this step is recoverable with

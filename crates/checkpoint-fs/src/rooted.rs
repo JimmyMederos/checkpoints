@@ -28,6 +28,19 @@ pub struct RemovalWitness {
     modified_ms: f64,
 }
 
+/// What an inventory saw of one regular file, WITHOUT keeping it open: the
+/// file's strong identity, length and modification time. A sweep over tens
+/// of thousands of loose files cannot hold one descriptor each, so the
+/// inventory records this and [`RootedDir::witness_observed`] turns it back
+/// into a live [`RemovalWitness`] one file at a time, refusing if the name
+/// now denotes anything but the file that was observed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FileObservation {
+    identity: crate::backend::PublicationIdentity,
+    len: u64,
+    modified_ms: f64,
+}
+
 /// Opaque handle authority for one verified removal transition.
 ///
 /// Only [`RootedDir::stage_witnessed_removal`] can construct it. Finishing
@@ -83,6 +96,16 @@ impl RemovalWitness {
         file.seek(std::io::SeekFrom::Start(0))
             .map_err(|error| crate::error::io(error, "seek witnessed file", "<witness>"))?;
         Ok(file)
+    }
+
+    /// What this witness saw, as a descriptor-free record (see
+    /// [`FileObservation`]).
+    pub fn observation(&self) -> FileObservation {
+        FileObservation {
+            identity: self.identity,
+            len: self.len,
+            modified_ms: self.modified_ms,
+        }
     }
 
     /// Size measured from the retained file handle.

@@ -5,7 +5,7 @@ use std::path::Path;
 use checkpoint_cas::pack::{hex_from_raw, pack_stem, PackFile};
 use checkpoint_format::error::refusal;
 use checkpoint_format::{ApiNumber, CheckpointError, ContentHash, JsonObject, JsonValue, RecordId};
-use checkpoint_fs::{ByteBudget, EntryKind, PlatformRootedDir, RemovalWitness};
+use checkpoint_fs::{ByteBudget, EntryKind, FileObservation, PlatformRootedDir, RemovalWitness};
 use checkpoint_history::{render_journal_horizon, ObjectKind, ReachableSet, Root};
 
 pub(crate) struct Candidate {
@@ -15,9 +15,12 @@ pub(crate) struct Candidate {
     pub file: String,
     pub bytes: u64,
     pub age_ms: f64,
-    /// The loose file's removal authority; `None` for an object that only
-    /// exists inside packs.
-    pub witness: Option<RemovalWitness>,
+    /// What the inventory saw of the loose file (no descriptor is held: a
+    /// store may have tens of thousands of loose objects). The sweep turns
+    /// it back into a live removal witness one file at a time and refuses
+    /// if the name no longer denotes this exact file. `None` for an object
+    /// that only exists inside packs.
+    pub observed: Option<FileObservation>,
     /// When the youngest copy entered the store (loose: mtime; packed: the
     /// index's `written_at_ms`). GC's grace window reads this, never a
     /// pack file's mtime.
@@ -174,6 +177,8 @@ fn inventory_kind(
                 return Err(bad_inventory(&format!("{shard_rel}/{name}"), "wrong shard"));
             }
             let rel = format!("{shard_rel}/{name}");
+            // Opened and closed again right here: an inventory of N loose
+            // files must not hold N descriptors.
             let Some(witness) = authority.witness_regular_file(&rel)? else {
                 return Err(bad_inventory(&rel, "vanished candidate"));
             };
@@ -186,7 +191,7 @@ fn inventory_kind(
                 bytes: witness.len(),
                 age_ms: 0.0,
                 modified_ms: witness.modified_ms(),
-                witness: Some(witness),
+                observed: Some(witness.observation()),
                 packed: Vec::new(),
             });
         }
@@ -271,7 +276,7 @@ pub(crate) fn build(
                 id,
                 bytes: entry.len,
                 age_ms: 0.0,
-                witness: None,
+                observed: None,
                 modified_ms: written,
                 packed: vec![pack_index],
             });
