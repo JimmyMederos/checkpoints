@@ -425,10 +425,7 @@ fn decision(run: &str, row: &Candidate) -> JsonValue {
         ("kind", JsonValue::from(row.kind.as_str())),
         ("id", JsonValue::from(row.id.as_str())),
         ("bytes", number_u64(row.bytes)),
-        (
-            "age_ms",
-            JsonValue::ApiNumber(checkpoint_format::ApiNumber::finite(row.age_ms).unwrap()),
-        ),
+        ("age_ms", number_f64(row.age_ms)),
         ("verdict", JsonValue::from("collectable")),
         (
             "reason",
@@ -499,10 +496,7 @@ pub(crate) fn sweep(
             ("kind", JsonValue::from(row.kind.as_str())),
             ("id", JsonValue::from(row.id.as_str())),
             ("bytes", number_u64(row.bytes)),
-            (
-                "age_ms",
-                JsonValue::ApiNumber(checkpoint_format::ApiNumber::finite(row.age_ms).unwrap()),
-            ),
+            ("age_ms", number_f64(row.age_ms)),
             ("verdict", JsonValue::from("withheld")),
             (
                 "reason",

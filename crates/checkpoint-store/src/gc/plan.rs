@@ -47,6 +47,15 @@ fn number(value: f64) -> JsonValue {
     }
 }
 
+/// Age of a file in whole milliseconds, never negative. A raw
+/// `now - mtime` is fractional on filesystems with sub-millisecond mtimes
+/// and negative when the file is stamped in the future (clock skew, a
+/// restored backup); neither is an age a receipt should carry. A NaN clock
+/// clamps to 0 as well (`f64::max` ignores NaN).
+pub(crate) fn age_ms(now: f64, modified_ms: f64) -> f64 {
+    (now - modified_ms).floor().max(0.0)
+}
+
 fn bytes_number(value: u64) -> JsonValue {
     number(value as f64)
 }
@@ -191,10 +200,10 @@ pub(crate) fn build(
                 kind: row.kind,
                 id: row.id,
                 bytes: row.bytes,
-                age_ms: now() - row.witness.modified_ms(),
+                age_ms: age_ms(now(), row.witness.modified_ms()),
             });
         } else {
-            row.age_ms = now() - row.witness.modified_ms();
+            row.age_ms = age_ms(now(), row.witness.modified_ms());
             collectable.push(row);
         }
     }
@@ -285,5 +294,27 @@ impl CollectionPlan {
 
     pub(crate) fn horizon_lines(&self) -> Vec<String> {
         render_journal_horizon(&self.journal)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::age_ms;
+
+    #[test]
+    fn age_is_whole_milliseconds_clamped_at_zero() {
+        assert_eq!(age_ms(10_000.0, 4_000.0), 6_000.0);
+        assert_eq!(age_ms(10_000.0, 4_000.4), 5_999.0, "fraction floors");
+        assert_eq!(
+            age_ms(1_000.0, 5_000.0),
+            0.0,
+            "future mtime is not negative"
+        );
+        assert_eq!(age_ms(1_000.0, 1_000.3), 0.0, "sub-millisecond future too");
+        assert_eq!(
+            age_ms(f64::NAN, 5_000.0),
+            0.0,
+            "an unreadable clock is 0, not NaN"
+        );
     }
 }

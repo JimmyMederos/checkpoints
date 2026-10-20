@@ -296,3 +296,77 @@ fn missing_reachable_refuses_before_receipts_or_orphan_deletion() {
     assert!(!root.join("gc").exists());
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn ages_are_whole_non_negative_milliseconds() {
+    use super::support::gc;
+    use checkpoint_format::{parse_plain_json, JsonValue};
+    const BASE: u64 = 4_102_444_800_000;
+    use std::fs::{File, FileTimes};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let root = fixture();
+    let (record, blob) = add_orphans(&root);
+    // Fractional: 2h minus 0.6ms old at the clock.
+    File::options()
+        .write(true)
+        .open(&record)
+        .unwrap()
+        .set_times(
+            FileTimes::new()
+                .set_modified(UNIX_EPOCH + Duration::from_micros((BASE - 7_200_000) * 1000 + 400)),
+        )
+        .unwrap();
+    let outcome = gc(&root, false, &BASE.to_string());
+    let age = outcome
+        .payload
+        .get("collectable")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row.as_object().unwrap())
+        .find(|row| row.get("kind") == Some(&JsonValue::from("record")))
+        .unwrap()
+        .get("age_ms")
+        .cloned();
+    assert_eq!(
+        age,
+        Some(JsonValue::Int(7_199_999)),
+        "floored, not fractional"
+    );
+
+    // Future-dated: the file is NEWER than the clock. Never negative.
+    File::options()
+        .write(true)
+        .open(&blob)
+        .unwrap()
+        .set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_millis(BASE + 5_000)))
+        .unwrap();
+    let outcome = gc(&root, true, &BASE.to_string());
+    let withheld = outcome
+        .payload
+        .get("withheld_young")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert_eq!(withheld.len(), 1);
+    assert_eq!(
+        withheld[0].as_object().unwrap().get("age_ms"),
+        Some(&JsonValue::Int(0))
+    );
+    // The durable decision row carries the same clamped integer.
+    let run: std::path::PathBuf = std::fs::read_dir(root.join("gc"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let decisions = std::fs::read_to_string(run.join("decisions.jsonl")).unwrap();
+    for row in decisions.lines() {
+        let row = parse_plain_json(row).unwrap().into_object().unwrap();
+        let age = row.get("age_ms").unwrap();
+        assert!(matches!(age, JsonValue::Int(n) if *n >= 0), "{age:?}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
