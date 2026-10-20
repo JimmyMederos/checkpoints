@@ -31,6 +31,7 @@ ckpt init --project my-app
 ckpt save --files --root .
 ckpt heads
 ckpt diff --detail hunks           # what changed since the save
+ckpt ws status                     # what is valuable here, and is it saved
 ckpt restore-files --dry-run       # ALWAYS FIRST: the measured delete set
 ckpt restore-files --yes           # rescues the current tree, then restores
 ckpt verify                        # INTACT / DAMAGED / CANNOT TELL
@@ -68,6 +69,7 @@ Run `ckpt --help` for every verb.
 | `checkpoint-integrity` | verify, prove, sealed ENV envelopes |
 | `checkpoint-store` | the single write authority: save, heads, journal, lock, GC |
 | `checkpoint-diff` | checkpoint and tree diffs |
+| `checkpoint-workspace` | content classes, git facts, `ws status`, the starter `.ckptignore` |
 | `checkpoint-verbs` | load, take, rescue composition |
 | `checkpoint-restore` | restore facade |
 | `checkpoint-cli` | the `ckpt` binary |
