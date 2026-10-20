@@ -84,6 +84,10 @@ pub fn apply_head_state(
                     &CreateOptions {
                         promoted: js_truthy(wanted.get("promoted")),
                         forked_from: wanted.get("forked_from").and_then(JsonValue::as_str),
+                        // The snapshot carries the raw head; replay the
+                        // rescue stamp so undo/redo cannot launder a rescue
+                        // head into an unbounded user head.
+                        rescue: wanted.get("rescue") == Some(&JsonValue::Bool(true)),
                     },
                 )?;
             }

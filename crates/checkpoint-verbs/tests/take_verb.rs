@@ -285,6 +285,11 @@ fn the_returned_rescue_head_names_the_actual_pre_take_rescue() {
         forked_from, pre_take_current_id,
         "the rescue must be forked off the CURRENT tip, not anywhere else"
     );
+    assert_eq!(
+        rescue_json.as_object().and_then(|o| o.get("rescue")),
+        Some(&checkpoint_format::JsonValue::Bool(true)),
+        "restore/take rescue heads carry the rescue stamp"
+    );
     let id = head_checkpoint_id(&rescue_json);
     let taken_from_id = head_checkpoint_id(&read_head(&w.store, "side"));
     assert_ne!(id, taken_from_id);

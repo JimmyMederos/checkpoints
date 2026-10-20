@@ -189,6 +189,7 @@ fn checkpoint_locked<F: VerbClock>(
             &CreateOptions {
                 promoted: false,
                 forked_from: Some(&chosen),
+                rescue: true,
             },
         )?;
         crash_point("rewound-save:rescue-created-head-unmoved");

@@ -332,6 +332,7 @@ fn fork_load_style_current_only_moves_restore_the_pointer() {
             new_name: Some("side"),
             set_current: true,
             confirm: true,
+            rescue: false,
         },
     )
     .unwrap();
@@ -400,6 +401,7 @@ fn rescue_head_survives_overwrite_undo_redo_round_trip() {
             new_name: Some("line2"),
             set_current: false,
             confirm: true,
+            rescue: false,
         },
     )
     .unwrap();
@@ -449,6 +451,11 @@ fn rescue_head_survives_overwrite_undo_redo_round_trip() {
         Some(second.record.id().as_str())
     );
     assert_eq!(rescue.get("created_at"), Some(&JsonValue::from(FIXED_ISO)));
+    assert_eq!(
+        rescue.get("rescue"),
+        Some(&JsonValue::Bool(true)),
+        "redo must replay the rescue stamp, not launder it into a user head"
+    );
 }
 
 #[test]

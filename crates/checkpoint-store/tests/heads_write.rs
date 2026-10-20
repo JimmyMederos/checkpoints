@@ -151,6 +151,7 @@ fn create_carries_promoted_and_forked_from() {
                 &CreateOptions {
                     promoted: true,
                     forked_from: Some("main"),
+                    rescue: false,
                 },
             )
             .unwrap();
@@ -461,4 +462,54 @@ fn mutations_compose_with_the_real_store_lock() {
         .starts_with(b"{\"checkpoint_id\":"));
     // The lock was released by the wrapper even through inner work.
     assert!(!store.root.join("lock.json").exists());
+}
+
+#[test]
+fn rescue_stamp_is_written_only_when_true_and_survives_move_and_promote() {
+    let store = Store::new("rescue-stamp");
+    store.with_heads(|heads| {
+        heads
+            .create(
+                "pre-main-0817",
+                ID_A,
+                &CreateOptions {
+                    rescue: true,
+                    ..CreateOptions::default()
+                },
+            )
+            .unwrap();
+        heads
+            .create("plain", ID_A, &CreateOptions::default())
+            .unwrap();
+    });
+    let text = String::from_utf8(store.heads_bytes("pre-main-0817")).unwrap();
+    assert!(text.contains("\"rescue\":true"), "{text}");
+    let plain = String::from_utf8(store.heads_bytes("plain")).unwrap();
+    assert!(
+        !plain.contains("rescue"),
+        "ordinary heads stay byte-identical"
+    );
+
+    store.with_heads(|heads| {
+        heads
+            .move_head("pre-main-0817", ID_B, &MoveOptions::default())
+            .unwrap();
+        heads.set_promoted("pre-main-0817", true).unwrap();
+    });
+    let moved = String::from_utf8(store.heads_bytes("pre-main-0817")).unwrap();
+    assert!(
+        moved.contains("\"rescue\":true"),
+        "move/promote keep unknown keys: {moved}"
+    );
+
+    // Readers tolerate the key (decode keeps the raw object).
+    let reader = checkpoint_history::heads::HeadStoreReader::new(
+        store.root.join("heads"),
+        store.root.join("current-head.json"),
+    );
+    let value = reader.read("pre-main-0817").unwrap();
+    assert_eq!(
+        value.as_object().unwrap().get("rescue"),
+        Some(&JsonValue::Bool(true))
+    );
 }

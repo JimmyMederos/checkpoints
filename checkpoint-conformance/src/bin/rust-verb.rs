@@ -152,6 +152,7 @@ fn main() -> ExitCode {
                             at_record: &at_record,
                             new_name: name.as_deref(),
                             set_current: false,
+                            rescue: false,
                             confirm: true,
                         };
                         match fork(&publisher, now, &args) {

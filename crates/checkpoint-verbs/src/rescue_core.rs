@@ -150,6 +150,7 @@ impl checkpoint_reconcile::RescueSink for StoreRescue {
                 new_name: Some(&name),
                 set_current: false,
                 confirm: true,
+                rescue: true,
             },
         )?;
         // OWNERSHIP LAW (re-review Wave-2 P1): project_id/root_id are the

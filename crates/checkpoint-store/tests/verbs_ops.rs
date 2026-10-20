@@ -151,6 +151,11 @@ fn rewound_save_mints_exactly_one_rescue_notices_loudly_and_snapshots_both_effec
         rescue_head.get("forked_from"),
         Some(&JsonValue::from("main"))
     );
+    assert_eq!(
+        rescue_head.get("rescue"),
+        Some(&JsonValue::Bool(true)),
+        "rewind-save rescue heads carry the stamp"
+    );
 
     // The loud notice, word-for-word (losing line = B → A = 2 checkpoints).
     let notice = receipt
@@ -328,6 +333,7 @@ fn fork_creates_a_head_without_moving_anything_and_journals_the_exact_summary() 
             new_name: Some("side"),
             set_current: false,
             confirm: true,
+            rescue: false,
         },
     )
     .unwrap();
@@ -385,6 +391,7 @@ fn fork_prefers_a_head_target_and_preserves_the_resolved_fact() {
             new_name: Some("side"),
             set_current: false,
             confirm: true,
+            rescue: false,
         },
     )
     .unwrap();
@@ -423,6 +430,7 @@ fn fork_default_name_carries_provenance_and_set_current_moves_only_current() {
             new_name: None,
             set_current: false,
             confirm: true,
+            rescue: false,
         },
     )
     .unwrap();
@@ -441,6 +449,7 @@ fn fork_default_name_carries_provenance_and_set_current_moves_only_current() {
             new_name: Some("loaded"),
             set_current: true,
             confirm: true,
+            rescue: false,
         },
     )
     .unwrap();
@@ -468,6 +477,7 @@ fn fork_refusals_bad_name_exists_and_unknown_record() {
             new_name: Some("bad name"),
             set_current: false,
             confirm: true,
+            rescue: false,
         },
     )
     .unwrap_err();
@@ -481,6 +491,7 @@ fn fork_refusals_bad_name_exists_and_unknown_record() {
             new_name: Some("taken"),
             set_current: false,
             confirm: true,
+            rescue: false,
         },
     )
     .unwrap_err();
@@ -500,6 +511,7 @@ fn fork_refusals_bad_name_exists_and_unknown_record() {
             new_name: Some("anywhere"),
             set_current: false,
             confirm: true,
+            rescue: false,
         },
     )
     .unwrap_err();
@@ -674,6 +686,16 @@ fn overwrite_ceremony_refuses_unconfirmed_then_confirmed_flow_rescues_and_moves(
         receipt.head.get("checkpoint_id"),
         Some(&JsonValue::from(a.as_str()))
     );
+    // The rescue head is STAMPED; the overwritten head is not.
+    assert_eq!(
+        store.read_head_json("pre-main-0817").unwrap().get("rescue"),
+        Some(&JsonValue::Bool(true))
+    );
+    assert!(store
+        .read_head_json("main")
+        .unwrap()
+        .get("rescue")
+        .is_none());
 
     let last = store.journal_rows().pop().unwrap();
     let row = last.as_object().unwrap();
@@ -723,6 +745,7 @@ fn every_verb_wraps_in_the_real_store_lock() {
                     new_name: Some("x"),
                     set_current: false,
                     confirm: true,
+                    rescue: false,
                 },
             )
             .unwrap_err(),

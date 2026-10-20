@@ -27,6 +27,9 @@ pub struct ForkArgs<'a> {
     /// `ceremony/confirmation-required` carrying the consequence. The
     /// capture notices are measured before ceremony and returned on success.
     pub confirm: bool,
+    /// Stamp the new head as a rescue head (restore/load/take rescue
+    /// forks) so GC retention can bound it.
+    pub rescue: bool,
 }
 
 /// What [`fork`] hands back: the created head, the resolved at-id, whether
@@ -135,6 +138,7 @@ pub fn fork<F: VerbClock>(
             &CreateOptions {
                 promoted: false,
                 forked_from: Some(from.head.as_deref().unwrap_or(from.id.as_str())),
+                rescue: args.rescue,
             },
         )?;
 

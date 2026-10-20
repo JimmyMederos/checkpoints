@@ -21,6 +21,7 @@ pub(crate) fn cmd_fork(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i
             new_name,
             set_current: parsed.flag_bool("load"),
             confirm: parsed.flag_bool("yes"),
+            rescue: false,
         },
     )?;
 

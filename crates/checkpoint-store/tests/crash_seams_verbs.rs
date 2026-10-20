@@ -158,6 +158,7 @@ fn verbs_probe(scenario: &str, root: &Path) {
                     new_name: Some("side"),
                     set_current: true,
                     confirm: true,
+                    rescue: false,
                 },
             )
             .unwrap();

@@ -168,6 +168,7 @@ pub fn overwrite_head<F: VerbClock>(
             &CreateOptions {
                 promoted: false,
                 forked_from: Some(args.name),
+                rescue: true,
             },
         )?;
 

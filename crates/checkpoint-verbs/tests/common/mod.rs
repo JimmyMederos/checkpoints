@@ -120,6 +120,7 @@ pub fn name_head(fixture: &StoreFixture, name: &str, record_id: &str) {
                 &CreateOptions {
                     promoted: false,
                     forked_from: None,
+                    rescue: false,
                 },
             )
             .unwrap();

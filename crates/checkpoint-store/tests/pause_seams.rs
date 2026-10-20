@@ -100,6 +100,7 @@ fn probe_child(root: &Path) {
         new_name: Some("side"),
         set_current: false,
         confirm: true,
+        rescue: false,
     };
     fork(&publisher, || FIXED_MS, &args).unwrap();
 }

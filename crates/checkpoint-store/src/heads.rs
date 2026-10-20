@@ -89,6 +89,11 @@ const HEAD_BUDGET: ByteBudget = ByteBudget::HEAD;
 pub struct CreateOptions<'a> {
     pub promoted: bool,
     pub forked_from: Option<&'a str>,
+    /// Mint as a RESCUE head (overwrite/rewind/restore/load displaced a
+    /// line and this head keeps it). Persisted as `rescue: true` so the GC
+    /// retention bound can tell rescue heads from user-named ones; the key
+    /// is written ONLY when true, so ordinary heads stay byte-identical.
+    pub rescue: bool,
 }
 
 /// Options of [`HeadStore::move_head`] — `{reason = "move"}`.
@@ -224,7 +229,7 @@ impl<'a> HeadStore<'a> {
             ));
         }
         let at = self.now_iso();
-        let head = JsonObject::from([
+        let mut head = JsonObject::from([
             ("name", JsonValue::from(name)),
             ("checkpoint_id", JsonValue::from(checkpoint_id)),
             ("promoted", JsonValue::Bool(options.promoted)),
@@ -238,6 +243,9 @@ impl<'a> HeadStore<'a> {
             ("created_at", JsonValue::from(at.as_str())),
             ("updated_at", JsonValue::from(at.as_str())),
         ]);
+        if options.rescue {
+            head.set("rescue", JsonValue::Bool(true));
+        }
         self.write_head(&rel, &head)?;
         Ok(head)
     }

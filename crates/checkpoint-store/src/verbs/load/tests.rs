@@ -131,6 +131,7 @@ fn store_with_side_current(label: &str) -> (Store, String, String, String, Strin
             new_name: Some("side"),
             set_current: true,
             confirm: true,
+            rescue: false,
         },
     )
     .unwrap();
