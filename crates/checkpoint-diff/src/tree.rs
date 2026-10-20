@@ -439,6 +439,29 @@ fn observe_tree(store: &StoreReader, record_id: &str, root_path: &Path) -> Resul
         specials: Vec::with_capacity(walked.skipped.len()),
     };
     let mut unreadable: HashMap<String, String> = HashMap::new();
+    // Hash every file in one pass: a bounded pool of threads, probing the
+    // store's stat cache first (derived, non-authoritative state: a tuple
+    // match skips the read, anything else is streamed exactly as before).
+    let root_id = root_identity(root_path);
+    let cache = checkpoint_capture::StatCacheOptions::new(checkpoint_capture::cache_file_for(
+        &store.paths.root,
+        &root_id,
+    ));
+    let file_paths: Vec<String> = walked
+        .entries
+        .iter()
+        .filter(|entry| matches!(entry.kind, WalkEntryKind::File { .. }))
+        .map(|entry| entry.path.clone())
+        .collect();
+    let mut hashed = checkpoint_capture::hash_files_cached(
+        root_path,
+        &rooted,
+        &file_paths,
+        ByteBudget::FILES_CONTENT,
+        &root_id,
+        Some(&cache),
+    )
+    .into_iter();
     for entry in walked.entries {
         match entry.kind {
             // Links are recorded AS LINKS and never followed — their identity
@@ -449,9 +472,8 @@ fn observe_tree(store: &StoreReader, record_id: &str, root_path: &Path) -> Resul
             }),
             WalkEntryKind::File { size, mode } => {
                 // Stream-hash under the capture ceiling; bytes are DISCARDED.
-                let hash = match rooted.hash_file_streaming(&entry.path, ByteBudget::FILES_CONTENT)
-                {
-                    Ok(Some((_, hex))) => ContentHash::new(hex).ok(),
+                let hash = match hashed.next().expect("one outcome per walked file") {
+                    Ok(Some(hex)) => ContentHash::new(hex).ok(),
                     // Existed at listing time, gone by read time: named, not
                     // treated as unchanged (absent is not unreadable, but both
                     // fail closed to "changed" in the planner).

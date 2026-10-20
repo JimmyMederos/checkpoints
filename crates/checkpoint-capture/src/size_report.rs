@@ -87,7 +87,7 @@ pub struct SizeReport {
 }
 
 /// Account for the same bounded, boundary-aware live tree used by capture.
-pub fn size_report<D: DirHandle>(
+pub fn size_report<D: DirHandle + Sync>(
     root_path: &Path,
     root: &RootedDir<D>,
     request: SizeReportRequest,

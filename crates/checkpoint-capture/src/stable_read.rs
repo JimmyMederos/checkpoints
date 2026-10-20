@@ -122,6 +122,7 @@ use checkpoint_fs::RootedDir;
 
 use crate::ignore::IGNORE_FILE;
 use crate::payload::CaptureSink;
+use crate::stat_cache::{Learned, StatStamp};
 
 /// The largest file this lane will read into memory — 256 MiB, the SHIPPED
 /// LAW (`MAX_CAPTURE_FILE_BYTES = 256 * 1024 * 1024`,
@@ -159,6 +160,18 @@ impl RaceProbe for () {}
 pub struct CapturedFile {
     pub size: u64,
     pub hash: String,
+}
+
+/// One stably read file kept in memory, not yet handed to any sink: the
+/// parallel capture's unit of work. `hash` is the sha256 hex of `bytes`
+/// computed while reading; `learned` is the stat-cache row this read earned
+/// (present only when the handle's full stat tuple was identical before and
+/// after the read).
+#[derive(Debug)]
+pub struct BufferedFile {
+    pub bytes: Vec<u8>,
+    pub hash: String,
+    pub learned: Option<Learned>,
 }
 
 /// What the two handle observations must agree on. dev+ino on Unix (the
@@ -200,6 +213,42 @@ where
     S: CaptureSink,
     P: RaceProbe,
 {
+    let stable = read_stable(root, rel, max_bytes, probe, false)?;
+    // Publish exactly once, only after both observations agree:
+    // inconsistent size/hash metadata can never leave this module.
+    let size = stable.bytes.len() as u64;
+    let hash = sink.blob(&stable.bytes)?;
+    Ok(CapturedFile { size, hash })
+}
+
+/// The stability protocol without the sink: stably read one file into
+/// memory, hashing as it streams. Same attempts, same refusals as
+/// [`read_for_capture`]; safe to call from many threads at once.
+pub fn read_buffered<D, P>(
+    root: &RootedDir<D>,
+    rel: &str,
+    max_bytes: u64,
+    probe: &P,
+) -> Result<BufferedFile, CheckpointError>
+where
+    D: DirHandle,
+    P: RaceProbe,
+{
+    read_stable(root, rel, max_bytes, probe, true)
+}
+
+fn read_stable<D, P>(
+    root: &RootedDir<D>,
+    rel: &str,
+    max_bytes: u64,
+    probe: &P,
+    want_hash: bool,
+) -> Result<BufferedFile, CheckpointError>
+where
+    D: DirHandle,
+    P: RaceProbe,
+{
+    use sha2::Digest;
     for _attempt in 1..=MAX_STABILITY_ATTEMPTS {
         // Open through rooted authority; every raw open failure becomes the
         // typed unreadable-file refusal naming path + errno + remedy
@@ -217,6 +266,7 @@ where
             Err(e) => return Err(e),
         };
 
+        let read_at = crate::stat_cache::now_ns();
         probe.on_observed(rel);
 
         // Observation 1: the handle we are about to read (C4 — never a
@@ -247,6 +297,7 @@ where
         let mut buffer: Vec<u8> = Vec::with_capacity(stamp.len.min(CHUNK as u64) as usize);
         let mut chunk = [0u8; CHUNK];
         let mut total: u64 = 0;
+        let mut hasher = want_hash.then(sha2::Sha256::new);
         loop {
             use std::io::Read;
             let n = file.read(&mut chunk).map_err(|e| {
@@ -259,6 +310,9 @@ where
                 break;
             }
             total += n as u64;
+            if let Some(hasher) = hasher.as_mut() {
+                hasher.update(&chunk[..n]);
+            }
             buffer.extend_from_slice(&chunk[..n]);
             if total > max_bytes {
                 break; // grew past the ceiling mid-read → unstable round
@@ -274,18 +328,42 @@ where
         // ino/type of one held descriptor cannot change between two fstats.
         // Their operative content is the LENGTH agreement below; see the
         // module scope note for what that means for post-open renames.
+        let mut second_stat = None;
         let second_ok = stable_round
             && match file.metadata() {
-                Ok(second) => second.is_file() && stamp_of(&second) == stamp && total == stamp.len,
+                Ok(second) => {
+                    let ok = second.is_file() && stamp_of(&second) == stamp && total == stamp.len;
+                    second_stat = Some(second);
+                    ok
+                }
                 Err(_) => false,
             };
         drop(file);
 
         if second_ok {
-            // Publish exactly once, only after both observations agree:
-            // inconsistent size/hash metadata can never leave this module.
-            let hash = sink.blob(&buffer)?;
-            return Ok(CapturedFile { size: total, hash });
+            // The stat-cache row is earned only when the FULL tuple (mtime,
+            // ctime, ... not just dev/ino/len) agrees across the read.
+            let hash = hasher
+                .map(|h| {
+                    let digest = h.finalize();
+                    digest
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>()
+                })
+                .unwrap_or_default();
+            let learned = match (
+                StatStamp::of(&first),
+                second_stat.as_ref().and_then(StatStamp::of),
+            ) {
+                (Some(a), Some(b)) if want_hash && a == b => Learned::new(a, read_at, &hash),
+                _ => None,
+            };
+            return Ok(BufferedFile {
+                bytes: buffer,
+                hash,
+                learned,
+            });
         }
     }
     Err(refusal(

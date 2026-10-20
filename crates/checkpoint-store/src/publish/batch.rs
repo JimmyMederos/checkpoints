@@ -239,6 +239,25 @@ impl Publisher {
 }
 
 impl<'p> PublishBatch<'p> {
+    /// Cheap, non-authoritative: is an object with this hash already staged
+    /// by this batch, or does a regular file of exactly `size` bytes sit at
+    /// its address? An lstat, never a read; `false` is always safe.
+    pub fn holds(&self, hash: &str, size: u64) -> bool {
+        if self.seen.contains(hash) {
+            return true;
+        }
+        let Ok(hash) = ContentHash::new(hash.to_string()) else {
+            return false;
+        };
+        let path = self
+            .publisher
+            .paths()
+            .objects_dir
+            .join(hash.shard())
+            .join(hash.as_str());
+        std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == size)
+    }
+
     /// Batched [`Publisher::publish_bytes`]: same hash, same
     /// verify-before-dedup, same receipt shape. A fresh object is only
     /// STAGED here; it is durable and visible at its address once

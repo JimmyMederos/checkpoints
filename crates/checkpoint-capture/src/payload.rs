@@ -14,7 +14,7 @@
 //! - content flows to the caller's publisher through [`CaptureSink`] in ONE
 //!   pass per file — nothing buffers whole captures in memory here.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -26,7 +26,8 @@ use sha2::Digest;
 
 pub use crate::ignore::in_selection;
 use crate::ignore::{read_ignore, IgnoreSet};
-use crate::stable_read::{read_for_capture, RaceProbe, MAX_CAPTURE_FILE_BYTES};
+use crate::stable_read::{read_buffered, RaceProbe, MAX_CAPTURE_FILE_BYTES};
+use crate::stat_cache::{default_threads, probe_stamp, run_ordered, StatCache, StatCacheOptions};
 use crate::utf16_code_unit_cmp;
 use crate::walk::{walk_tree, Boundary, WalkBudgets, WalkEntryKind};
 
@@ -35,6 +36,15 @@ use crate::walk::{walk_tree, Boundary, WalkBudgets, WalkEntryKind};
 /// returning the content address (sha256 hex) it published.
 pub trait CaptureSink {
     fn blob(&mut self, bytes: &[u8]) -> Result<String, CheckpointError>;
+
+    /// Cheap, non-authoritative question: does the sink already hold a blob
+    /// at `hash` of exactly `size` bytes? Only a `true` answer lets the
+    /// stat cache skip reading an unchanged file (a cached hash is useless
+    /// if the content it names is not in the store). The default `false`
+    /// is always safe: the file is simply read.
+    fn has_blob(&mut self, _hash: &str, _size: u64) -> bool {
+        false
+    }
 }
 
 /// A memory-buffering sink for tests and tiny tools: every blob lands in a
@@ -53,6 +63,12 @@ impl CaptureSink for MemorySink {
         let hash: String = digest.iter().map(|b| format!("{b:02x}")).collect();
         self.blobs.insert(hash.clone(), bytes.to_vec());
         Ok(hash)
+    }
+
+    fn has_blob(&mut self, hash: &str, size: u64) -> bool {
+        self.blobs
+            .get(hash)
+            .is_some_and(|bytes| bytes.len() as u64 == size)
     }
 }
 
@@ -234,9 +250,44 @@ pub fn capture_files<D, S, P>(
     probe: &P,
 ) -> Result<CaptureOutcome, CheckpointError>
 where
-    D: DirHandle,
+    D: DirHandle + Sync,
     S: CaptureSink,
-    P: RaceProbe,
+    P: RaceProbe + Sync,
+{
+    capture_files_cached(root_path, root, request, sink, probe, None)
+}
+
+/// Files read concurrently per batch are bounded by count and by bytes so
+/// parallel capture never holds more than about this much in memory (a
+/// single larger file is its own batch, as it always was).
+const BATCH_MAX_FILES: usize = 512;
+const BATCH_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// What the cheap probe learned about one file before any read.
+enum Probe {
+    /// The stat tuple matched a non-racy cache entry: (hash, size).
+    Hit(String, u64),
+    Miss,
+}
+
+/// [`capture_files`] with the stat cache (`cache = Some`): files whose stat
+/// tuple matches a non-racy cache entry AND whose blob the sink already
+/// holds are not read; every other file goes through the stable-read
+/// protocol on a bounded pool of OS threads. The manifest is byte-identical
+/// to a cache-less capture in every case: the cache can only add reads.
+/// The cache is rewritten (best effort) after a successful capture.
+pub fn capture_files_cached<D, S, P>(
+    root_path: &Path,
+    root: &RootedDir<D>,
+    request: CaptureRequest,
+    sink: &mut S,
+    probe: &P,
+    cache: Option<&StatCacheOptions>,
+) -> Result<CaptureOutcome, CheckpointError>
+where
+    D: DirHandle + Sync,
+    S: CaptureSink,
+    P: RaceProbe + Sync,
 {
     // NOT the machine's current ignore set — the one in force at capture.
     let ignore = match &request.ignore {
@@ -263,9 +314,101 @@ where
             .collect(),
     };
 
-    // Read in walk order; the final UTF-16 sort happens after reading,
-    // exactly where JS sorts (`files-lane.mjs:490`).
+    // Phase A: cheap probe of every selected file against the stat cache
+    // (open + fstat, parallel). Phase B reads what the probe could not
+    // vouch for, in bounded parallel batches, and feeds the sink in walk
+    // order. The final UTF-16 sort happens after reading, exactly where JS
+    // sorts (`files-lane.mjs:490`).
+    let cache_identity = root_identity(root_path);
+    let old_cache = cache.map(|options| StatCache::load(options, &cache_identity));
+    let file_entries: Vec<&str> = selected
+        .iter()
+        .filter(|entry| matches!(entry.kind, WalkEntryKind::File { .. }))
+        .map(|entry| entry.path.as_str())
+        .collect();
+    let max_bytes = request.max_file_bytes;
+    let probes: Vec<Probe> = match &old_cache {
+        Some(old) if !old.is_empty() => run_ordered(&file_entries, default_threads(), |_, rel| {
+            let Some(stamp) = probe_stamp(root_path, rel) else {
+                return Probe::Miss;
+            };
+            // A lowered ceiling must still refuse: the read path owns that.
+            if stamp.size > max_bytes {
+                return Probe::Miss;
+            }
+            match old.lookup(rel, &stamp) {
+                Some(hash) => Probe::Hit(hash, stamp.size),
+                None => Probe::Miss,
+            }
+        }),
+        _ => file_entries.iter().map(|_| Probe::Miss).collect(),
+    };
+
+    let mut next_cache = cache.map(|options| StatCache::empty(options.racy_margin));
+    let mut cache_dirty = false;
+    // One slot per selected file, in file_entries order: (hash, size).
+    let mut resolved: Vec<Option<(String, u64)>> = vec![None; file_entries.len()];
+    let mut to_read: Vec<usize> = Vec::new();
+    for (index, probe_result) in probes.into_iter().enumerate() {
+        match probe_result {
+            Probe::Hit(hash, size) if sink.has_blob(&hash, size) => {
+                if let (Some(old), Some(next)) = (&old_cache, next_cache.as_mut()) {
+                    old.carry(file_entries[index], next);
+                }
+                resolved[index] = Some((hash, size));
+            }
+            _ => to_read.push(index),
+        }
+    }
+    let walk_sizes: HashMap<&str, u64> = selected
+        .iter()
+        .filter_map(|entry| match &entry.kind {
+            WalkEntryKind::File { size, .. } => Some((entry.path.as_str(), *size)),
+            WalkEntryKind::Link { .. } => None,
+        })
+        .collect();
+    let mut cursor = 0;
+    while cursor < to_read.len() {
+        let mut end = cursor;
+        let mut bytes = 0u64;
+        while end < to_read.len() && end - cursor < BATCH_MAX_FILES {
+            let size = walk_sizes
+                .get(file_entries[to_read[end]])
+                .copied()
+                .unwrap_or(0)
+                .min(max_bytes);
+            if end > cursor && bytes + size > BATCH_MAX_BYTES {
+                break;
+            }
+            bytes += size;
+            end += 1;
+        }
+        let batch = &to_read[cursor..end];
+        let results = run_ordered(batch, default_threads(), |_, &index| {
+            read_buffered(root, file_entries[index], max_bytes, probe)
+        });
+        for (&index, result) in batch.iter().zip(results) {
+            // The first failure in walk order wins, deterministically.
+            let buffered = result?;
+            // THE SIZE RECORDED IS THE LENGTH ACTUALLY HASHED (the
+            // conductor correction), not the walk-time belief.
+            let size = buffered.bytes.len() as u64;
+            let hash = sink.blob(&buffered.bytes)?;
+            if let (Some(next), Some(learned)) = (next_cache.as_mut(), buffered.learned) {
+                // The cache value is our own streamed digest; it is only
+                // recorded when the sink's address agrees with it.
+                if hash == buffered.hash {
+                    next.learn(file_entries[index], learned);
+                    cache_dirty = true;
+                }
+            }
+            resolved[index] = Some((hash, size));
+        }
+        cursor = end;
+    }
+
     let mut entry_rows: Vec<(String, JsonObject)> = Vec::new();
+    let mut file_index = 0;
     for entry in selected {
         match &entry.kind {
             WalkEntryKind::Link { target } => {
@@ -279,28 +422,34 @@ where
                 ));
             }
             WalkEntryKind::File { mode, .. } => {
-                // THE SIZE RECORDED IS THE LENGTH ACTUALLY HASHED (the
-                // conductor correction), not the walk-time belief.
-                let captured =
-                    read_for_capture(root, &entry.path, sink, request.max_file_bytes, probe)?;
+                let (hash, size) = resolved[file_index]
+                    .take()
+                    .expect("every selected file was resolved or the capture returned");
+                file_index += 1;
                 let mut row = JsonObject::from([
                     ("path", JsonValue::from(entry.path.clone())),
                     ("kind", JsonValue::from("file")),
                     (
                         "size",
-                        JsonValue::from(i64::try_from(captured.size).unwrap_or(i64::MAX)),
+                        JsonValue::from(i64::try_from(size).unwrap_or(i64::MAX)),
                     ),
-                    ("hash", JsonValue::from(captured.hash)),
+                    ("hash", JsonValue::from(hash)),
                 ]);
                 // `mode` is included ONLY when the platform observed one —
                 // an entry either carries a claim or carries none
                 // (`files-lane.mjs:482-487`). NEVER folded into the hash;
-                // NO mtime anywhere.
+                // NO mtime anywhere. The mode comes from the WALK's lstat,
+                // never from the cache.
                 if let Some(mode) = mode {
                     row.set("mode", JsonValue::from(*mode as i64));
                 }
                 entry_rows.push((entry.path.clone(), row));
             }
+        }
+    }
+    if let (Some(options), Some(next), Some(old)) = (cache, &next_cache, &old_cache) {
+        if cache_dirty || next.len() != old.len() {
+            let _ = next.store(options, &cache_identity);
         }
     }
     entry_rows.sort_by(|a, b| utf16_code_unit_cmp(&a.0, &b.0));

@@ -132,7 +132,10 @@ pub struct StoreScan {
     pub authentic_records: BTreeMap<String, usize>,
 }
 
-const KNOWN_ROOT_MEMBERS: [&str; 10] = [
+const KNOWN_ROOT_MEMBERS: [&str; 11] = [
+    // Derived, non-authoritative stat cache (checkpoint-capture); never
+    // evidence about the store's members.
+    "cache",
     "store.json",
     "current-head.json",
     "heads",

@@ -177,7 +177,7 @@ fn join_rel(root: &Path, rel: &str) -> PathBuf {
 /// the boundary, under explicit budgets. Returns entries + skipped, both
 /// sorted by UTF-16 code-unit order of their paths (the pinned spelling of
 /// the JS final `localeCompare` sorts).
-pub fn walk_tree<D: DirHandle>(
+pub fn walk_tree<D: DirHandle + Sync>(
     root: &RootedDir<D>,
     boundary: &Boundary,
     ignore: &IgnoreSet,
@@ -190,8 +190,10 @@ pub fn walk_tree<D: DirHandle>(
         budgets,
         visited: 0,
         out: WalkOutput::default(),
+        pending_files: Vec::new(),
     };
     walker.walk_dir(None, 0)?;
+    walker.resolve_pending_files()?;
     walker
         .out
         .entries
@@ -203,16 +205,37 @@ pub fn walk_tree<D: DirHandle>(
     Ok(walker.out)
 }
 
-struct Walker<'a, D: DirHandle> {
+struct Walker<'a, D: DirHandle + Sync> {
     root: &'a RootedDir<D>,
     ignore: &'a IgnoreSet,
     boundary: &'a Boundary,
     budgets: WalkBudgets,
     visited: u64,
     out: WalkOutput,
+    /// Regular files whose lstat is deferred: each rooted lstat re-opens
+    /// every path component, so they are issued together after the walk on
+    /// a bounded pool of threads instead of one at a time.
+    pending_files: Vec<String>,
 }
 
-impl<D: DirHandle> Walker<'_, D> {
+impl<D: DirHandle + Sync> Walker<'_, D> {
+    /// Resolve the deferred file lstats in parallel, deterministically: the
+    /// first failure in discovery order is the one reported.
+    fn resolve_pending_files(&mut self) -> Result<(), CheckpointError> {
+        let pending = std::mem::take(&mut self.pending_files);
+        let root = self.root;
+        let metas = crate::stat_cache::run_ordered(
+            &pending,
+            crate::stat_cache::default_threads(),
+            |_, rel| root.metadata(rel),
+        );
+        for (rel, meta) in pending.iter().zip(metas) {
+            let meta = meta?.ok_or_else(|| self.absent_race(rel))?;
+            self.push_file(rel, meta);
+        }
+        Ok(())
+    }
+
     /// The path as the operator wrote it, or the root itself when the walk
     /// failed at the top (`describeRel`, `files-lane.mjs:239-242`).
     fn describe(&self, prefix: Option<&str>) -> String {
@@ -391,13 +414,7 @@ impl<D: DirHandle> Walker<'_, D> {
                 });
             }
             EntryKind::Dir => self.descend(rel, depth)?,
-            EntryKind::File => {
-                let meta = self
-                    .root
-                    .metadata(rel)?
-                    .ok_or_else(|| self.absent_race(rel))?;
-                self.push_file(rel, meta);
-            }
+            EntryKind::File => self.pending_files.push(rel.to_string()),
             EntryKind::Unknown | EntryKind::Other => {
                 // Refine through lstat exactly where Node falls back for
                 // DT_UNKNOWN dirents: the cheap type may be a lie or a

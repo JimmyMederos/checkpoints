@@ -5,7 +5,7 @@ use super::prefix::{save_prefix, SaveArgs, SaveReceipt};
 use crate::publish::Publisher;
 use crate::record::flatten;
 
-use checkpoint_capture::payload::{capture_files, CaptureOutcome, CaptureRequest};
+use checkpoint_capture::payload::{capture_files_cached, CaptureOutcome, CaptureRequest};
 use checkpoint_capture::state::capture_floor_cursors;
 use checkpoint_fs::PlatformRootedDir;
 use checkpoint_integrity::envelope::KeyProvider;
@@ -21,6 +21,15 @@ struct PublishingSink<'a, 'b> {
 impl checkpoint_capture::payload::CaptureSink for PublishingSink<'_, '_> {
     fn blob(&mut self, bytes: &[u8]) -> Result<String, CheckpointError> {
         Ok(self.batch.publish_bytes("files", bytes)?.hash.into_string())
+    }
+
+    /// Stat-cache support: the batch already staged this object, or an
+    /// object of exactly `size` bytes already sits at the address. A plain
+    /// lstat, never a read: the stat cache is non-authoritative, and the
+    /// object's bytes are still verified by `verify`/`fsck` and by every real
+    /// publish of the same content.
+    fn has_blob(&mut self, hash: &str, size: u64) -> bool {
+        self.batch.holds(hash, size)
     }
 }
 
@@ -104,11 +113,16 @@ fn capture_files_into_publisher(
     request: &CaptureRequest,
 ) -> Result<(String, JsonValue, Vec<Notice>), CheckpointError> {
     let root = PlatformRootedDir::open(root_path)?;
+    // The stat cache lives inside the store, keyed by the capture root.
+    let cache = checkpoint_capture::StatCacheOptions::new(checkpoint_capture::cache_file_for(
+        &publisher.paths().root,
+        &checkpoint_capture::payload::root_identity(root_path),
+    ));
     // Blobs are published as ONE batch: staged without per-object fsync,
     // then synced/renamed/dir-synced in parallel, all complete BEFORE
     // `with_batch` returns, i.e. before any manifest or record can name them.
     let outcome: CaptureOutcome = publisher.with_batch(|batch| {
-        capture_files(
+        capture_files_cached(
             root_path,
             &root,
             // The pinned public signature borrows the request; capture_files
@@ -127,6 +141,7 @@ fn capture_files_into_publisher(
             },
             &mut PublishingSink { batch },
             &NoProbe,
+            Some(&cache),
         )
     })?;
     let notices = outcome
