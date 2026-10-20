@@ -91,6 +91,47 @@ pub struct WalkOutput {
     pub skipped: Vec<SkippedRow>,
 }
 
+/// An outermost path the ignore set matched. The walk does not descend into
+/// it, so `kind` tells an observer whether there is anything beneath to
+/// account for (`Dir`) or the row is the whole story.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrunedRow {
+    pub path: String,
+    pub kind: EntryKind,
+}
+
+/// A path an observing walk could not read, with the code that says why
+/// (an errno spelling such as `EACCES`, or `invalid-name`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadableRow {
+    pub path: String,
+    pub code: String,
+}
+
+/// What an observing walk may be told beyond the capture boundary.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ObserveOptions<'a> {
+    /// Directory or file names (any depth) that other tools own, such as
+    /// `.jj` and `.sl`, treated like `.git`: never walked, reported apart.
+    pub extra_protected_names: &'a [&'a str],
+}
+
+/// The result of [`observe_tree`]: the same entries a capture would take,
+/// plus everything a capture leaves out or refuses on, named rather than
+/// dropped.
+#[derive(Debug, Clone, Default)]
+pub struct ObservedWalk {
+    pub walk: WalkOutput,
+    /// Outermost paths matched by the ignore set, in discovery order.
+    pub ignored: Vec<PrunedRow>,
+    /// Outermost protected paths (`.git`, the store, floors, extra names).
+    pub protected: Vec<String>,
+    /// Paths that could not be listed, inspected or named portably. A
+    /// capture refuses the whole tree on the first of these; an observation
+    /// keeps going so every one is reported.
+    pub unreadable: Vec<UnreadableRow>,
+}
+
 /// The capture boundary: containment-computed, never string-prefixed, and
 /// checked BEFORE the user's ignore set (`isProtectedPath`,
 /// `files-lane.mjs:637-650`). All paths are normalized lexically at
@@ -183,24 +224,59 @@ pub fn walk_tree<D: DirHandle + Sync>(
     ignore: &IgnoreSet,
     budgets: WalkBudgets,
 ) -> Result<WalkOutput, CheckpointError> {
+    walk_with(root, boundary, ignore, budgets, None).map(|observed| observed.walk)
+}
+
+/// The same walk, for a reader that only LOOKS (`ws status`, never a
+/// capture): every rule of [`walk_tree`] holds (boundary before ignore,
+/// links never followed, the same budgets), but a path that cannot be
+/// listed, inspected or named portably is recorded in
+/// [`ObservedWalk::unreadable`] instead of refusing the whole walk, and the
+/// outermost ignored and protected paths are returned so they can be
+/// accounted for. Budget breaches still refuse: a walk that stopped early
+/// has no honest totals.
+pub fn observe_tree<D: DirHandle + Sync>(
+    root: &RootedDir<D>,
+    boundary: &Boundary,
+    ignore: &IgnoreSet,
+    budgets: WalkBudgets,
+    options: ObserveOptions<'_>,
+) -> Result<ObservedWalk, CheckpointError> {
+    walk_with(root, boundary, ignore, budgets, Some(options))
+}
+
+fn walk_with<D: DirHandle + Sync>(
+    root: &RootedDir<D>,
+    boundary: &Boundary,
+    ignore: &IgnoreSet,
+    budgets: WalkBudgets,
+    observe: Option<ObserveOptions<'_>>,
+) -> Result<ObservedWalk, CheckpointError> {
     let mut walker = Walker {
         root,
         ignore,
         boundary,
         budgets,
         visited: 0,
-        out: WalkOutput::default(),
+        out: ObservedWalk::default(),
         pending_files: Vec::new(),
+        observe,
     };
     walker.walk_dir(None, 0)?;
     walker.resolve_pending_files()?;
     walker
         .out
+        .walk
         .entries
         .sort_by(|a, b| utf16_code_unit_cmp(&a.path, &b.path));
     walker
         .out
+        .walk
         .skipped
+        .sort_by(|a, b| utf16_code_unit_cmp(&a.path, &b.path));
+    walker
+        .out
+        .unreadable
         .sort_by(|a, b| utf16_code_unit_cmp(&a.path, &b.path));
     Ok(walker.out)
 }
@@ -211,7 +287,10 @@ struct Walker<'a, D: DirHandle + Sync> {
     boundary: &'a Boundary,
     budgets: WalkBudgets,
     visited: u64,
-    out: WalkOutput,
+    out: ObservedWalk,
+    /// `Some` for an observing walk: unreadable paths are recorded instead
+    /// of refusing, and ignored/protected paths are reported.
+    observe: Option<ObserveOptions<'a>>,
     /// Regular files whose lstat is deferred: each rooted lstat re-opens
     /// every path component, so they are issued together after the walk on
     /// a bounded pool of threads instead of one at a time.
@@ -230,10 +309,53 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
             |_, rel| root.metadata(rel),
         );
         for (rel, meta) in pending.iter().zip(metas) {
-            let meta = meta?.ok_or_else(|| self.absent_race(rel))?;
+            let meta = match meta {
+                Ok(Some(meta)) => meta,
+                Ok(None) => {
+                    let err = self.absent_race(rel);
+                    self.tolerate(rel, err)?;
+                    continue;
+                }
+                Err(err) => {
+                    self.tolerate(rel, err)?;
+                    continue;
+                }
+            };
             self.push_file(rel, meta);
         }
         Ok(())
+    }
+
+    /// An observing walk records a read failure and carries on; a capture
+    /// walk (and any budget refusal, which is not a read failure) returns it.
+    fn tolerate(&mut self, path: &str, err: CheckpointError) -> Result<(), CheckpointError> {
+        let read_failure = err.code == "files/unreadable-directory" || !err.code.contains('/');
+        if self.observe.is_none() || !read_failure {
+            return Err(err);
+        }
+        let code = err
+            .detail
+            .get("code")
+            .and_then(JsonValue::as_str)
+            .unwrap_or(err.code)
+            .to_string();
+        self.out.unreadable.push(UnreadableRow {
+            path: path.to_string(),
+            code,
+        });
+        Ok(())
+    }
+
+    /// Protected by the capture boundary, or (observing walks only) by a
+    /// name another tool owns.
+    fn is_protected(&self, rel: &str) -> bool {
+        if protected_boundary(self.boundary, rel).is_some() {
+            return true;
+        }
+        self.observe.is_some_and(|options| {
+            rel.split('/')
+                .any(|segment| options.extra_protected_names.contains(&segment))
+        })
     }
 
     /// The path as the operator wrote it, or the root itself when the walk
@@ -337,7 +459,11 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
     }
 
     fn walk_dir(&mut self, prefix: Option<&str>, depth: usize) -> Result<(), CheckpointError> {
-        for info in self.list(prefix)? {
+        let listing = match self.list(prefix) {
+            Ok(listing) => listing,
+            Err(err) => return self.tolerate(prefix.unwrap_or("."), err),
+        };
+        for info in listing {
             self.visited += 1;
             if self.visited > self.budgets.max_entries {
                 let described = self.describe(prefix);
@@ -367,6 +493,18 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
                 ));
             }
             let Some(name) = info.name.to_str() else {
+                if self.observe.is_some() {
+                    let lossy = info.name.to_string_lossy();
+                    let path = match prefix {
+                        None => lossy.into_owned(),
+                        Some(prefix) => format!("{prefix}/{lossy}"),
+                    };
+                    self.out.unreadable.push(UnreadableRow {
+                        path,
+                        code: "invalid-name".to_string(),
+                    });
+                    continue;
+                }
                 return Err(refusal(
                     "files/unreadable-directory",
                     "a directory entry has a non-UTF-8 name; the engine's path model is text \
@@ -382,14 +520,26 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
                 None => name.to_string(),
                 Some(prefix) => format!("{prefix}/{name}"),
             };
-            self.check_rel(&rel)?;
+            if let Err(err) = self.check_rel(&rel) {
+                self.tolerate(&rel, err)?;
+                continue;
+            }
             // CHECKED BEFORE THE IGNORE SET, DELIBERATELY
             // (files-lane.mjs:210-218): a `.ckptignore` negation must not
             // be able to pull a protected path back into the capture.
-            if protected_boundary(self.boundary, &rel).is_some() {
+            if self.is_protected(&rel) {
+                if self.observe.is_some() {
+                    self.out.protected.push(rel);
+                }
                 continue;
             }
             if is_ignored(&rel, self.ignore) {
+                if self.observe.is_some() {
+                    self.out.ignored.push(PrunedRow {
+                        path: rel,
+                        kind: info.kind,
+                    });
+                }
                 continue;
             }
             self.classify(&rel, info.kind, depth)?;
@@ -407,11 +557,13 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
             EntryKind::Symlink => {
                 // Links FIRST, never followed (files-lane.mjs:219-221). A
                 // target escaping the root is recorded verbatim as data.
-                let target = self.link_target(rel)?;
-                self.out.entries.push(WalkedEntry {
-                    path: rel.to_string(),
-                    kind: WalkEntryKind::Link { target },
-                });
+                match self.link_target(rel) {
+                    Ok(target) => self.out.walk.entries.push(WalkedEntry {
+                        path: rel.to_string(),
+                        kind: WalkEntryKind::Link { target },
+                    }),
+                    Err(err) => self.tolerate(rel, err)?,
+                }
             }
             EntryKind::Dir => self.descend(rel, depth)?,
             EntryKind::File => self.pending_files.push(rel.to_string()),
@@ -421,21 +573,25 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
                 // guess; lstat decides, and races surface as ENOENT-shaped
                 // typed errors (the JS lstat at :232 throws raw, killing
                 // the capture — parity).
-                let meta = self
-                    .root
-                    .metadata(rel)?
-                    .ok_or_else(|| self.absent_race(rel))?;
+                let meta = match self.root.metadata(rel) {
+                    Ok(Some(meta)) => meta,
+                    Ok(None) => {
+                        let err = self.absent_race(rel);
+                        return self.tolerate(rel, err);
+                    }
+                    Err(err) => return self.tolerate(rel, err),
+                };
                 match meta.kind {
                     EntryKind::File => self.push_file(rel, meta),
-                    EntryKind::Symlink => {
-                        let target = self.link_target(rel)?;
-                        self.out.entries.push(WalkedEntry {
+                    EntryKind::Symlink => match self.link_target(rel) {
+                        Ok(target) => self.out.walk.entries.push(WalkedEntry {
                             path: rel.to_string(),
                             kind: WalkEntryKind::Link { target },
-                        });
-                    }
+                        }),
+                        Err(err) => self.tolerate(rel, err)?,
+                    },
                     EntryKind::Dir => self.descend(rel, depth)?,
-                    EntryKind::Other => self.out.skipped.push(SkippedRow {
+                    EntryKind::Other => self.out.walk.skipped.push(SkippedRow {
                         path: rel.to_string(),
                         kind: meta
                             .special
@@ -443,7 +599,7 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
                             .unwrap_or("unknown")
                             .to_string(),
                     }),
-                    EntryKind::Unknown => self.out.skipped.push(SkippedRow {
+                    EntryKind::Unknown => self.out.walk.skipped.push(SkippedRow {
                         path: rel.to_string(),
                         kind: "unknown".to_string(),
                     }),
@@ -460,7 +616,7 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
     }
 
     fn push_file(&mut self, rel: &str, meta: checkpoint_fs::EntryMeta) {
-        self.out.entries.push(WalkedEntry {
+        self.out.walk.entries.push(WalkedEntry {
             path: rel.to_string(),
             kind: WalkEntryKind::File {
                 size: meta.len,
