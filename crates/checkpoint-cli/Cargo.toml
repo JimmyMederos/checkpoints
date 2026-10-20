@@ -36,3 +36,6 @@ checkpoint-restore = { path = "../checkpoint-restore" }
 # checkpoint-verbs: the composition bridge (build_restore_plan,
 # captured_paths) shared with load/take
 checkpoint-verbs = { path = "../checkpoint-verbs" }
+# checkpoint-workspace: `ws status` (read-only classification) and the
+# starter `.ckptignore` that `init` offers
+checkpoint-workspace = { path = "../checkpoint-workspace" }

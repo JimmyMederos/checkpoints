@@ -49,6 +49,7 @@ mod report_verbs;
 mod restore_verb;
 pub mod store;
 mod travel_verbs;
+mod ws_verbs;
 
 use std::io::Write;
 
@@ -105,6 +106,15 @@ const USAGE: &str = "ckpt — views over a checkpoint store (immutable records, 
   ckpt gc            [--dry-run] [--yes]
   ckpt restore-files [<ref>] [--root <dir>] --dry-run   # ALWAYS FIRST
   then, once you have READ the plan:  ... --yes [--confirm-unusual]
+
+  WORKSPACES (read-only so far):
+  ckpt ws status     [<path>] [--store <dir>] [--json]
+                     what is valuable in a working tree: project data,
+                     git-tracked, ignored (.ckptignore) and cannot-tell, the
+                     git facts, and whether the store's head already holds it.
+                     <path> defaults to the working directory and the store
+                     to <path>/.checkpoints. Exit 0, or 3 when a path could
+                     not be read. Writes nothing to the tree.
 
   DESTRUCTIVE PATHS SAY SO FIRST. restore-files deletes every file not in
   the checkpoint (the files lane is manifest-authoritative). --dry-run
@@ -198,6 +208,7 @@ fn dispatch(
         "diff" => diff_verb::cmd_diff(&parsed, stdout),
         "restore" => restore_verb::cmd_restore(&parsed, stdout),
         "gc" => gc_verb::cmd_gc(&parsed, stdout),
+        "ws" => ws_verbs::cmd_ws(&parsed, stdout),
         "restore-files" => mutations::cmd_restore_files(&parsed, stdout),
         "heads" => {
             let (opened, _) = open(&parsed)?;

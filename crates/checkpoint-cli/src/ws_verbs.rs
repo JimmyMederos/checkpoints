@@ -1,0 +1,215 @@
+//! The `ws` verb namespace (Workspaces v1). Today it carries one verb,
+//! the read-only `ws status`; the registry, `adopt`, `save` and `reclaim`
+//! arrive behind it.
+//!
+//! ```text
+//! ckpt ws status [<path>] [--store <dir>] [--json]
+//! ```
+//!
+//! `<path>` is the project root (default: the working directory). The store
+//! is `--store` when given, else `<path>/.checkpoints`, the directory `init`
+//! creates there by default. Exit codes follow `verify`: 0 when the tree was
+//! fully seen, 3 (`cannot tell`) when any path was unreadable or the head
+//! could not be compared, 1 for a refusal. The `--json` document is specified
+//! in `checkpoint_workspace::status`.
+
+use std::io::Write;
+use std::path::PathBuf;
+
+use checkpoint_format::error::refusal;
+use checkpoint_format::{JsonObject, JsonValue};
+use checkpoint_fs::lexical_resolve;
+use checkpoint_workspace::saved::Saved;
+use checkpoint_workspace::{workspace_status, Vcs, WorkspaceStatus};
+
+use crate::args::ParsedArgs;
+use crate::emit::{bytes, emit};
+use crate::store::{resolve_store_root, CliError, DEFAULT_STORE_DIR};
+
+/// How many unreadable paths and sample paths the text view names.
+const TEXT_PATHS: usize = 3;
+
+pub(crate) fn cmd_ws(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
+    match parsed.positional.first().map(String::as_str) {
+        Some("status") => cmd_ws_status(parsed, stdout),
+        other => Err(refusal(
+            "cli/usage",
+            "ws takes a subcommand: `ckpt ws status [<path>] [--store <dir>] [--json]`",
+            JsonObject::from([("subcommand", other.map_or(JsonValue::Null, JsonValue::from))]),
+        )
+        .into()),
+    }
+}
+
+fn cmd_ws_status(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
+    if parsed.positional.len() > 2 {
+        return Err(refusal(
+            "cli/usage",
+            "ws status takes at most one path",
+            JsonObject::from([("got", JsonValue::from(parsed.positional[1..].join(" ")))]),
+        )
+        .into());
+    }
+    let cwd = std::env::current_dir()?;
+    let root = match parsed.positional.get(1) {
+        Some(raw) => lexical_resolve(&cwd.join(raw)),
+        None => lexical_resolve(&cwd),
+    };
+    let store: PathBuf = if parsed.flag("store").is_some() {
+        resolve_store_root(parsed)?
+    } else {
+        root.join(DEFAULT_STORE_DIR)
+    };
+    let status = workspace_status(&root, &store)?;
+    emit(parsed, &status.to_json(), &status_lines(&status), stdout)?;
+    Ok(if status.is_cannot_tell() { 3 } else { 0 })
+}
+
+fn short(id: &str) -> &str {
+    id.get(..8).unwrap_or(id)
+}
+
+fn row(label: &str, text: String) -> String {
+    format!("  {label:<13}{text}")
+}
+
+fn totals_text(files: u64, size: u64) -> String {
+    format!("{files:>8} files {:>10}", bytes(size as f64))
+}
+
+/// The short, scannable view: one line per question.
+fn status_lines(status: &WorkspaceStatus) -> Vec<String> {
+    let class = &status.classification;
+    let mut lines = vec![status.root.display().to_string()];
+    lines.push(row(
+        "project data",
+        totals_text(class.project_data.files, class.project_data.bytes),
+    ));
+    lines.push(row(
+        "git-tracked",
+        format!(
+            "{}  committed, unmodified",
+            totals_text(class.vcs_tracked.files, class.vcs_tracked.bytes)
+        ),
+    ));
+    let mut ignored = format!(
+        "{}  not saved",
+        totals_text(class.ignored.files, class.ignored.bytes)
+    );
+    let largest: Vec<String> = class
+        .ignored_roots
+        .iter()
+        .filter(|root| root.bytes > 0)
+        .take(TEXT_PATHS)
+        .map(|root| format!("{} {}", root.path, bytes(root.bytes as f64)))
+        .collect();
+    if !largest.is_empty() {
+        ignored.push_str(&format!(" (largest: {})", largest.join(", ")));
+    }
+    lines.push(row("ignored", ignored));
+    if !status.protected.is_empty() {
+        lines.push(row(
+            "protected",
+            format!("{} (never saved)", names(&status.protected)),
+        ));
+    }
+    if class.is_cannot_tell() {
+        let shown: Vec<String> = class
+            .cannot_tell
+            .iter()
+            .take(TEXT_PATHS)
+            .map(|path| format!("{} ({})", path.path, path.code))
+            .collect();
+        let more = class.cannot_tell.len().saturating_sub(TEXT_PATHS);
+        lines.push(row(
+            "CANNOT TELL",
+            format!(
+                "{} path(s): {}{}",
+                class.cannot_tell.len(),
+                shown.join(", "),
+                if more > 0 {
+                    format!(", and {more} more (--json lists them)")
+                } else {
+                    String::new()
+                }
+            ),
+        ));
+    }
+    lines.push(row("vcs", vcs_text(&status.vcs)));
+    lines.push(row("saved", saved_text(&status.saved)));
+    lines
+}
+
+fn names(paths: &[String]) -> String {
+    let mut shown: Vec<&str> = paths.iter().take(TEXT_PATHS).map(String::as_str).collect();
+    if paths.len() > TEXT_PATHS {
+        shown.push("...");
+    }
+    shown.join(", ")
+}
+
+fn vcs_text(vcs: &Vcs) -> String {
+    match vcs {
+        Vcs::None => "no git repository here".to_string(),
+        Vcs::Unknown { reason } => format!("unknown ({reason})"),
+        Vcs::Git(git) => {
+            let place = match (&git.branch, &git.head) {
+                (Some(branch), Some(head)) => format!("{branch} @ {}", short(head)),
+                (Some(branch), None) => format!("{branch} (no commits yet)"),
+                (None, Some(head)) => format!("detached @ {}", short(head)),
+                (None, None) => "no commits yet".to_string(),
+            };
+            let unpushed = match git.unpushed {
+                Some(0) => "none unpushed".to_string(),
+                Some(n) => format!("{n} unpushed"),
+                None => "unpushed unknown".to_string(),
+            };
+            let mut text = format!(
+                "git {place}: {} modified, {} untracked, {unpushed}",
+                git.modified, git.untracked
+            );
+            if let Some(kind) = git.in_progress {
+                text.push_str(&format!("; {kind} in progress"));
+            }
+            text
+        }
+    }
+}
+
+fn saved_text(saved: &Saved) -> String {
+    let head = |name: &Option<String>, checkpoint: &str| match name {
+        Some(name) => format!("head {name}"),
+        None => format!("checkpoint {}", short(checkpoint)),
+    };
+    match saved {
+        Saved::NoStore => "no store here (nothing saves this yet)".to_string(),
+        Saved::NoHead => "the store has no head yet (nothing saved)".to_string(),
+        Saved::Saved {
+            head: name,
+            checkpoint,
+        } => format!("yes: matches {}", head(name, checkpoint)),
+        Saved::Unsaved(unsaved) => {
+            let shown: Vec<&str> = unsaved
+                .sample
+                .iter()
+                .take(TEXT_PATHS)
+                .map(String::as_str)
+                .collect();
+            format!(
+                "NO: {} path(s) differ from {} ({} added, {} changed, {} removed): {}{}",
+                unsaved.paths(),
+                head(&unsaved.head, &unsaved.checkpoint),
+                unsaved.added,
+                unsaved.modified,
+                unsaved.removed,
+                shown.join(", "),
+                if unsaved.paths() > shown.len() as u64 {
+                    format!(", and {} more", unsaved.paths() - shown.len() as u64)
+                } else {
+                    String::new()
+                }
+            )
+        }
+        Saved::CannotTell { reason } => format!("CANNOT TELL: {reason}"),
+    }
+}

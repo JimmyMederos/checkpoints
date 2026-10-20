@@ -132,6 +132,7 @@ dependencies = [
  "checkpoint-restore",
  "checkpoint-store",
  "checkpoint-verbs",
+ "checkpoint-workspace",
 ]
 
 [[package]]
@@ -285,6 +286,17 @@ dependencies = [
  "checkpoint-restore",
  "checkpoint-store",
  "sha2",
+]
+
+[[package]]
+name = "checkpoint-workspace"
+version = "0.0.0"
+dependencies = [
+ "checkpoint-capture",
+ "checkpoint-format",
+ "checkpoint-fs",
+ "checkpoint-history",
+ "checkpoint-reconcile",
 ]
 
 [[package]]
