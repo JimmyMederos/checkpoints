@@ -350,3 +350,57 @@ fn prove_default_scratch_refuses_a_tmpdir_inside_the_store() {
     );
     let _ = std::fs::remove_dir_all(&work);
 }
+
+/// A directory holding only symlinks has no file effect to create it (the
+/// manifest records files and links, not directories); prove must still
+/// rebuild it. The Linux kernel's `scripts/dtc/include-prefixes/` is one.
+#[cfg(unix)]
+#[test]
+fn prove_rebuilds_a_directory_that_holds_only_links() {
+    let work = tempdir("prove-link-only-dir");
+    let root = work.join("proj");
+    std::fs::create_dir_all(root.join("src")).expect("src");
+    std::fs::create_dir_all(root.join("only-links/deeper")).expect("only-links");
+    std::fs::write(root.join("src/a.txt"), "hello\n").expect("a.txt");
+    std::os::unix::fs::symlink("../src/a.txt", root.join("only-links/a")).expect("link a");
+    std::os::unix::fs::symlink("../../src", root.join("only-links/deeper/src")).expect("link src");
+    let store = work.join("store");
+    let run = |args: &[&str]| {
+        Command::new(BIN)
+            .args(args)
+            .current_dir(&root)
+            .env_remove("CHECKPOINT_ENV_KEY")
+            .output()
+            .expect("spawn ckpt")
+    };
+    let store_arg = store.display().to_string();
+    let init = run(&["init", "--store", &store_arg, "--project", "links"]);
+    assert!(init.status.success(), "init: {init:?}");
+    let save = run(&["save", "--store", &store_arg, "--files", "--root", "."]);
+    assert!(save.status.success(), "save: {save:?}");
+
+    let into = work.join("out");
+    let prove = run(&[
+        "prove",
+        "--store",
+        &store_arg,
+        "--into",
+        &into.display().to_string(),
+        "--keep",
+        "--no-tree",
+    ]);
+    assert!(
+        prove.status.success(),
+        "prove stderr:\n{}",
+        String::from_utf8_lossy(&prove.stderr)
+    );
+    assert_eq!(
+        std::fs::read_link(into.join("only-links/a")).expect("link a"),
+        Path::new("../src/a.txt")
+    );
+    assert_eq!(
+        std::fs::read_link(into.join("only-links/deeper/src")).expect("link src"),
+        Path::new("../../src")
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}

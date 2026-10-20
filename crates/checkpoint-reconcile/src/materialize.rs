@@ -66,12 +66,14 @@
 //!
 //! 1. file writes and deletes (a write auto-creates its parent chain inside
 //!    `durable_write`, exactly as JS `resolveForWrite` does);
-//! 2. link effects — every parent a plan can create now exists;
+//! 2. link effects — each link's own parent chain is created first, inside
+//!    the witnessed scratch, through the same no-follow `ensure_dir_all`
+//!    walk file writes use (manifests record no directories, so a directory
+//!    holding only links has no file effect to create it; the link's path
+//!    names that chain, so creating it never widens the plan);
 //! 3. chmod effects — every file a plan can write now exists.
 //!
-//! A link whose parent NO effect creates fails typed (`ENOENT`) rather than
-//! conjuring directories; a chmod of an absent path is `ChmodSkipped`
-//! (C8), not a failure. Stop-on-first-failure holds across the whole
+//! A chmod of an absent path is `ChmodSkipped` (C8), not a failure. Stop-on-first-failure holds across the whole
 //! sequence; the report keeps one outcome per effect, in PLAN order.
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -468,10 +470,10 @@ fn materialize_driver<D: DirHandle>(
     // Execution order (module docs): file writes and deletes first (a write
     // auto-creates its parent chain inside durable_write, mirroring JS
     // resolveForWrite's recursive mkdir, files-restore.mjs:229), then links
-    // (their parents now exist if any effect creates them), then chmods
-    // (their files now exist). checkpoint-fs create_symlink does NOT
-    // auto-create parents, so a single plan-order pass could strand a link
-    // whose parent only a later-sorting file effect creates.
+    // (each creates its own parent chain first), then chmods (their files
+    // now exist). checkpoint-fs create_symlink does NOT auto-create
+    // parents, so the link arm below creates the chain the link's path
+    // names before publishing it.
     let pass_rank = |effect: &Effect| match effect {
         Effect::CreateFile { .. } | Effect::WriteFile { .. } | Effect::Delete { .. } => 0,
         Effect::CreateLink { .. } | Effect::RewriteLink { .. } => 1,
@@ -555,10 +557,21 @@ fn materialize_driver<D: DirHandle>(
                 mode: *mode,
             }),
             Effect::CreateLink { path, target } | Effect::RewriteLink { path, target, .. } => {
-                apply(&MaterializeEffect::PublishLink {
-                    path: path.clone(),
-                    target: target.clone(),
-                })
+                let parent = path.rsplit_once('/').map(|(parent, _)| parent);
+                match parent.map(|parent| {
+                    authority
+                        .parent
+                        .ensure_dir_all(&join(&authority.name, parent))
+                }) {
+                    Some(Err(error)) => EntryOutcome::Failed {
+                        path: path.clone(),
+                        error,
+                    },
+                    _ => apply(&MaterializeEffect::PublishLink {
+                        path: path.clone(),
+                        target: target.clone(),
+                    }),
+                }
             }
             // File writes are batched above; this arm only keeps the match
             // exhaustive.

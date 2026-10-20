@@ -382,7 +382,10 @@ fn link_rewrite_over_file_and_over_link_reports_replaced_kind() {
 }
 
 #[test]
-fn link_into_a_parent_no_effect_creates_is_a_typed_refusal() {
+fn link_into_a_parent_no_effect_creates_creates_the_chain() {
+    // Manifests record no directories, so a directory holding only links
+    // has no file effect to create it. The link's own path names the
+    // chain; the link pass creates it inside the scratch.
     let temp = TempDir::new("link-missing-parent");
     let blobs = MapBlobs::new();
     let auth = authority(&temp);
@@ -391,15 +394,11 @@ fn link_into_a_parent_no_effect_creates_is_a_typed_refusal() {
         target: "x".to_string(),
     }]);
     let report = scratch_materialize(&plan, &auth, &blobs).unwrap();
-    match &report.outcomes[0] {
-        EntryOutcome::Failed { error, .. } => {
-            // checkpoint-fs create_symlink does NOT auto-create parents; an
-            // absent parent is the typed io NotFound (ENOENT spelling).
-            assert_eq!(error.code, "ENOENT");
-        }
-        other => panic!("expected Failed, got {other:?}"),
-    }
-    assert!(!scratch_path(&temp).join("no").exists());
+    assert!(report.completed, "{:?}", report.outcomes);
+    assert_eq!(
+        std::fs::read_link(scratch_path(&temp).join("no/such/parent/ln")).unwrap(),
+        PathBuf::from("x")
+    );
 }
 
 #[test]

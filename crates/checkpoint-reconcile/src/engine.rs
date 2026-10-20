@@ -266,9 +266,9 @@ pub(crate) fn apply_effect_internal<D: DirHandle, S: ?Sized + BlobSource>(
             // rm force + symlink(target, resolved) as ONE typed fs call: the
             // layer unlinks an existing file/link/special AS THE THING IT IS,
             // refuses a directory typed, stores the target verbatim, never
-            // creates parents. Driver sequencing decides whether a parent
-            // effect creates it first (scratch three-pass) or post-consent
-            // creation already ran (live).
+            // creates parents. The driver creates them first: the scratch
+            // link pass creates the link's own parent chain, and live
+            // restore's post-consent creation already ran.
             match root.create_symlink(&full(path), link_target) {
                 Ok(outcome) => {
                     ENGINE_APPLICATIONS.fetch_add(1, Ordering::SeqCst);

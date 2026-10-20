@@ -327,16 +327,20 @@ fn prove_sabotage_retargeted_link_is_wrong_bytes() {
 #[test]
 fn prove_refuses_when_a_link_effect_cannot_run() {
     // A rehearsal that could not exercise an effect the real recovery would
-    // perform must SAY so rather than pass: a link whose parent NO effect
-    // creates fails typed in the materializer (it never conjures
-    // directories), and prove rethrows — the same answer the JS gives when
-    // the executor throws a non-cas error (`restore/link-unwritable`).
+    // perform must SAY so rather than pass: a link whose parent path is
+    // occupied by a symlink fails typed in the materializer (it never acts
+    // through a symlinked parent), and prove rethrows — the same answer the
+    // JS gives when the executor throws a non-cas error
+    // (`restore/link-unwritable`).
     let work = tempdir("link-no-parent");
     let store_root = work.join("store");
     std::fs::create_dir_all(&store_root).expect("store dir");
     mint_store_with_entries(
         &store_root,
-        vec![link_entry("absent-dir/link", "hello.txt")],
+        vec![
+            link_entry("blocker", "hello.txt"),
+            link_entry("blocker/link", "hello.txt"),
+        ],
     );
     let store = StoreReader::new(&store_root);
     let into = work.join("into");
@@ -345,6 +349,9 @@ fn prove_refuses_when_a_link_effect_cannot_run() {
     let Error::Checkpoint(error) = error else {
         panic!("a typed refusal, not raw I/O");
     };
-    assert_eq!(error.code, "ENOENT", "the fs-layer errno, carried whole");
+    assert!(
+        !error.code.is_empty(),
+        "the fs-layer refusal, carried whole: {error:?}"
+    );
     let _ = std::fs::remove_dir_all(&work);
 }
