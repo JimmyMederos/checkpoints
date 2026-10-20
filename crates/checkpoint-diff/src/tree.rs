@@ -453,10 +453,17 @@ fn observe_tree(store: &StoreReader, record_id: &str, root_path: &Path) -> Resul
         .filter(|entry| matches!(entry.kind, WalkEntryKind::File { .. }))
         .map(|entry| entry.path.clone())
         .collect();
-    let mut hashed = checkpoint_capture::hash_files_cached(
+    let file_stamps: Vec<Option<checkpoint_capture::StatStamp>> = walked
+        .entries
+        .iter()
+        .filter(|entry| matches!(entry.kind, WalkEntryKind::File { .. }))
+        .map(|entry| entry.stamp)
+        .collect();
+    let mut hashed = checkpoint_capture::hash_files_cached_stamped(
         root_path,
         &rooted,
         &file_paths,
+        Some(&file_stamps),
         ByteBudget::FILES_CONTENT,
         &root_id,
         Some(&cache),

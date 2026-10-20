@@ -103,6 +103,28 @@ pub struct EntryMeta {
     pub len: u64,
     pub mode: Option<u32>,
     pub special: Option<SpecialKind>,
+    /// The identity-and-time half of the same stat, when the backend gets it
+    /// in the same call (Linux `statx`). `None` means "not observed here";
+    /// a caller that wants a stat tuple then asks the platform itself.
+    pub facts: Option<StatFacts>,
+}
+
+/// What one stat call says besides type, length and permission bits: the
+/// inputs of a stat-cache stamp (the same fields git's index compares).
+/// Every field is exactly what the kernel reported, nothing derived, so two
+/// observations of an untouched file are field-for-field equal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatFacts {
+    /// Modification time, nanoseconds since the Unix epoch.
+    pub mtime_ns: i128,
+    /// Inode change time (unforgeable from userspace), nanoseconds.
+    pub ctime_ns: Option<i128>,
+    /// Birth time where the filesystem reports one, nanoseconds.
+    pub birth_ns: Option<i128>,
+    pub inode: Option<u64>,
+    pub device: Option<u64>,
+    /// Full `st_mode`, file-type bits included.
+    pub st_mode: Option<u32>,
 }
 
 /// A directory entry yielded by enumeration: name plus best-effort type

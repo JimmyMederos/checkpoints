@@ -102,7 +102,8 @@ fn it_sees_what_a_capture_sees_and_names_what_is_pruned() {
     assert!(observed.unreadable.is_empty());
 
     // The same rules as the capture walk: with no extra names, the walk
-    // entries are identical to `walk_tree`'s, `.jj` included.
+    // entries are identical to `walk_tree`'s, and `.jj` is protected like
+    // `.git` either way.
     let plain = observe_tree(
         &rooted,
         &boundary,
@@ -113,7 +114,134 @@ fn it_sees_what_a_capture_sees_and_names_what_is_pruned() {
     .unwrap();
     let capture = walk_tree(&rooted, &boundary, &set, WalkBudgets::default()).unwrap();
     assert_eq!(plain.walk.entries, capture.entries);
-    assert!(paths(&capture).contains(&".jj/store"));
+    assert!(!paths(&capture).contains(&".jj/store"));
+    let mut plain_protected = plain.protected.clone();
+    plain_protected.sort();
+    assert_eq!(plain_protected, [".git", ".jj"]);
+}
+
+#[test]
+fn other_vcs_metadata_is_protected_at_any_depth_like_git() {
+    let temp = TempDir::new("vcs-meta");
+    let root = temp.path();
+    for dir in [
+        ".jj/repo",
+        ".sl/store",
+        "pkg/.git",
+        "pkg/.jj",
+        "pkg/deep/.sl",
+        "pkg/src",
+    ] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    for file in [
+        ".jj/repo/op",
+        ".sl/store/x",
+        "pkg/.git/HEAD",
+        "pkg/.jj/y",
+        "pkg/deep/.sl/z",
+        "pkg/src/lib.rs",
+        "keep.txt",
+    ] {
+        fs::write(root.join(file), b"x").unwrap();
+    }
+    let rooted = PlatformRootedDir::open(root).unwrap();
+    let boundary = Boundary::new(root);
+    // A user negation cannot pull them back in either.
+    let set = ignore(&["!.jj/repo/op", "!.sl/store/x"]);
+    let walk = walk_tree(&rooted, &boundary, &set, WalkBudgets::default()).unwrap();
+    assert_eq!(paths(&walk), ["keep.txt", "pkg/src/lib.rs"]);
+    assert_eq!(
+        checkpoint_capture::walk::protected_boundary(&boundary, "pkg/deep/.sl/z"),
+        Some(".sl")
+    );
+    assert_eq!(
+        checkpoint_capture::walk::protected_boundary(&boundary, ".jj/repo/op"),
+        Some(".jj")
+    );
+}
+
+/// A tree wide enough to cross every batching threshold of the walk: a
+/// directory past one stat batch, many directories holding a few files each,
+/// a link and nesting. The result must be exactly the entries that exist, in
+/// order, whatever the batching did.
+#[test]
+fn batched_stats_see_every_file_exactly_once_in_order() {
+    let temp = TempDir::new("batches");
+    let root = temp.path();
+    let mut expected: Vec<String> = Vec::new();
+    fs::create_dir_all(root.join("flat")).unwrap();
+    for i in 0..2600 {
+        let rel = format!("flat/f{i:05}");
+        fs::write(root.join(&rel), format!("{i}")).unwrap();
+        expected.push(rel);
+    }
+    for d in 0..150 {
+        let dir = format!("many/d{d:03}/sub");
+        fs::create_dir_all(root.join(&dir)).unwrap();
+        for f in 0..3 {
+            let rel = format!("{dir}/g{f}");
+            fs::write(root.join(&rel), b"g").unwrap();
+            expected.push(rel);
+        }
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("flat/f00000", root.join("link")).unwrap();
+        expected.push("link".to_string());
+    }
+    expected.sort_by(|a, b| checkpoint_capture::utf16_code_unit_cmp(a, b));
+    let rooted = PlatformRootedDir::open(root).unwrap();
+    let walk = walk_tree(
+        &rooted,
+        &Boundary::new(root),
+        &IgnoreSet::none(),
+        WalkBudgets::default(),
+    )
+    .unwrap();
+    let got: Vec<String> = walk.entries.iter().map(|e| e.path.clone()).collect();
+    assert_eq!(got, expected);
+}
+
+/// On Linux the walk's own stat IS the stat-cache stamp: the tuple a path
+/// probe reads, field for field, so the cache can be consulted without a
+/// second stat. Links carry none.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_walks_stat_is_the_probe_stamp() {
+    let temp = TempDir::new("stamps");
+    let root = temp.path();
+    fs::create_dir_all(root.join("a/b")).unwrap();
+    fs::write(root.join("a/b/f.txt"), b"hello").unwrap();
+    fs::write(root.join("top"), b"").unwrap();
+    std::os::unix::fs::symlink("top", root.join("ln")).unwrap();
+    let rooted = PlatformRootedDir::open(root).unwrap();
+    let walk = walk_tree(
+        &rooted,
+        &Boundary::new(root),
+        &IgnoreSet::none(),
+        WalkBudgets::default(),
+    )
+    .unwrap();
+    assert_eq!(paths(&walk), ["a/b/f.txt", "ln", "top"]);
+    for entry in &walk.entries {
+        match &entry.kind {
+            checkpoint_capture::WalkEntryKind::File { size, .. } => {
+                let walked = entry.stamp.expect("a rooted lstat yields a stamp on Linux");
+                assert_eq!(walked.size(), *size);
+                let probed = checkpoint_capture::stat_cache::probe_stamp(root, &entry.path);
+                assert_eq!(Some(walked), probed, "{}", entry.path);
+            }
+            checkpoint_capture::WalkEntryKind::Link { .. } => assert!(entry.stamp.is_none()),
+        }
+    }
+}
+
+#[test]
+fn the_default_walk_budget_admits_monorepo_sized_trees() {
+    let budgets = WalkBudgets::default();
+    assert!(budgets.max_entries >= 4_000_000);
+    assert_eq!(budgets.max_depth, 512);
 }
 
 #[test]
@@ -211,4 +339,29 @@ fn a_budget_breach_still_refuses_because_totals_would_be_short() {
     )
     .unwrap_err();
     assert_eq!(err.code, "files/walk-budget-exceeded");
+}
+
+#[test]
+fn the_workspace_marker_is_protected_at_the_root_only() {
+    let temp = TempDir::new("ws-marker");
+    let root = temp.path();
+    fs::create_dir_all(root.join("sub")).unwrap();
+    fs::write(root.join(".checkpoint-workspace"), b"m").unwrap();
+    fs::write(root.join("sub/.checkpoint-workspace"), b"data").unwrap();
+    fs::write(root.join("keep.txt"), b"k").unwrap();
+    let rooted = PlatformRootedDir::open(root).unwrap();
+    let boundary = Boundary::new(root);
+    // A negation cannot pull the root marker back in.
+    let set = ignore(&["!.checkpoint-workspace"]);
+    let walk = walk_tree(&rooted, &boundary, &set, WalkBudgets::default()).unwrap();
+    assert_eq!(paths(&walk), ["keep.txt", "sub/.checkpoint-workspace"]);
+    let observed = observe_tree(
+        &rooted,
+        &boundary,
+        &set,
+        WalkBudgets::default(),
+        ObserveOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(observed.protected, [".checkpoint-workspace"]);
 }

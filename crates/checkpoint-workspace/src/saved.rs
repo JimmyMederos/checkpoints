@@ -26,7 +26,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use checkpoint_capture::{
-    cache_file_for, hash_files_cached, root_identity, StatCacheOptions, WalkEntryKind, WalkedEntry,
+    cache_file_for, hash_files_cached_stamped, root_identity, StatCacheOptions, StatStamp,
+    WalkEntryKind, WalkedEntry,
 };
 use checkpoint_format::config::STORE_FILE;
 use checkpoint_format::RecordId;
@@ -290,10 +291,14 @@ pub fn check(
     let root_id = root_identity(root);
     let cache = StatCacheOptions::new(cache_file_for(store_root, &root_id));
     let mut hasher = |paths: &[String]| -> Vec<HashOutcome> {
-        hash_files_cached(
+        // The walk already statted every file: hand those stats to the
+        // cache probe instead of stat-ing each path again.
+        let stamps = stamps_for(entries, paths);
+        hash_files_cached_stamped(
             root,
             rooted,
             paths,
+            Some(&stamps),
             ByteBudget::FILES_CONTENT,
             &root_id,
             Some(&cache),
@@ -336,6 +341,22 @@ pub fn check(
         })
     };
     (saved, Vec::new())
+}
+
+/// The walk's stat tuples for `paths`, which `compare` takes from `entries`
+/// in order (so one forward pass finds each). A path not found simply gets
+/// no stamp and is probed by path.
+fn stamps_for(entries: &[WalkedEntry], paths: &[String]) -> Vec<Option<StatStamp>> {
+    let mut remaining = entries.iter();
+    paths
+        .iter()
+        .map(|path| {
+            remaining
+                .by_ref()
+                .find(|entry| entry.path == *path)
+                .and_then(|entry| entry.stamp)
+        })
+        .collect()
 }
 
 fn load_manifest(reader: &StoreReader, checkpoint: &str) -> Result<TreeManifest, String> {
@@ -382,6 +403,7 @@ mod tests {
         WalkedEntry {
             path: path.into(),
             kind: WalkEntryKind::File { size, mode: None },
+            stamp: None,
         }
     }
 
@@ -529,6 +551,7 @@ mod tests {
             kind: WalkEntryKind::Link {
                 target: target.into(),
             },
+            stamp: None,
         };
         let entries = [link("ln", "b"), link("same", "x"), link("was-file", "t")];
         let asked = Default::default();
@@ -583,6 +606,7 @@ mod tests {
                 size: 1,
                 mode: Some(0o755),
             },
+            stamp: None,
         };
         let asked = Default::default();
         let out = compare(

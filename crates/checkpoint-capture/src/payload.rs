@@ -326,21 +326,43 @@ where
         .filter(|entry| matches!(entry.kind, WalkEntryKind::File { .. }))
         .map(|entry| entry.path.as_str())
         .collect();
+    // The walk's own lstat of each file, parallel to `file_entries`: the
+    // probe uses it instead of stat-ing the path a second time.
+    let file_stamps: Vec<Option<crate::stat_cache::StatStamp>> = selected
+        .iter()
+        .filter(|entry| matches!(entry.kind, WalkEntryKind::File { .. }))
+        .map(|entry| entry.stamp)
+        .collect();
     let max_bytes = request.max_file_bytes;
     let probes: Vec<Probe> = match &old_cache {
-        Some(old) if !old.is_empty() => run_ordered(&file_entries, default_threads(), |_, rel| {
-            let Some(stamp) = probe_stamp(root_path, rel) else {
-                return Probe::Miss;
+        Some(old) if !old.is_empty() => {
+            // A hash lookup per file: cheap enough that threads only help
+            // when the stamp has to be fetched from the kernel.
+            let threads = if file_stamps.iter().all(Option::is_some) {
+                1
+            } else {
+                default_threads()
             };
-            // A lowered ceiling must still refuse: the read path owns that.
-            if stamp.size > max_bytes {
-                return Probe::Miss;
-            }
-            match old.lookup(rel, &stamp) {
-                Some(hash) => Probe::Hit(hash, stamp.size),
-                None => Probe::Miss,
-            }
-        }),
+            run_ordered(&file_entries, threads, |index, rel| {
+                let stamp = match file_stamps[index] {
+                    Some(walked) => walked,
+                    None => match probe_stamp(root_path, rel) {
+                        Some(probed) => probed,
+                        None => return Probe::Miss,
+                    },
+                };
+                // A lowered ceiling must still refuse: the read path owns
+                // that.
+                if stamp.size() > max_bytes {
+                    return Probe::Miss;
+                }
+                match old.lookup(rel, &stamp) {
+                    Some(hash) => Probe::Hit(hash, stamp.size()),
+                    None => Probe::Miss,
+                }
+            })
+        }
+
         _ => file_entries.iter().map(|_| Probe::Miss).collect(),
     };
 
@@ -360,13 +382,19 @@ where
             _ => to_read.push(index),
         }
     }
-    let walk_sizes: HashMap<&str, u64> = selected
-        .iter()
-        .filter_map(|entry| match &entry.kind {
-            WalkEntryKind::File { size, .. } => Some((entry.path.as_str(), *size)),
-            WalkEntryKind::Link { .. } => None,
-        })
-        .collect();
+    // Walk-time sizes only steer how reads are batched, so they are only
+    // gathered for the files that will actually be read.
+    let walk_sizes: HashMap<&str, u64> = if to_read.is_empty() {
+        HashMap::new()
+    } else {
+        selected
+            .iter()
+            .filter_map(|entry| match &entry.kind {
+                WalkEntryKind::File { size, .. } => Some((entry.path.as_str(), *size)),
+                WalkEntryKind::Link { .. } => None,
+            })
+            .collect()
+    };
     let mut cursor = 0;
     while cursor < to_read.len() {
         let mut end = cursor;

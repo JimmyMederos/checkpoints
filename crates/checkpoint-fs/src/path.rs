@@ -96,6 +96,23 @@ pub fn validate_rel_path(path: &str) -> Result<Vec<String>, CheckpointError> {
     Ok(components.iter().map(|s| (*s).to_string()).collect())
 }
 
+/// Validate ONE new component that a handle-relative walk is about to use,
+/// where `path` is the full relative path it extends (for the error) and
+/// `parent_depth` the number of components already validated above it.
+/// Exactly the checks [`validate_rel_path`] applies to every component, so
+/// a walk that validates each name once as it meets it accepts and refuses
+/// the same set of paths as validating each full path again would.
+pub fn validate_child_name(
+    path: &str,
+    name: &str,
+    parent_depth: usize,
+) -> Result<(), CheckpointError> {
+    if parent_depth >= MAX_PATH_COMPONENTS {
+        return Err(path_invalid(path, "too many components"));
+    }
+    validate_component(path, name, parent_depth == 0)
+}
+
 fn validate_component(path: &str, component: &str, first: bool) -> Result<(), CheckpointError> {
     if component.is_empty() {
         return Err(path_invalid(path, "empty component"));

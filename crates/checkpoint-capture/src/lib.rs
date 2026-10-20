@@ -64,7 +64,8 @@ pub use stable_read::{
     read_for_capture, RaceProbe, MAX_CAPTURE_FILE_BYTES, MAX_STABILITY_ATTEMPTS,
 };
 pub use stat_cache::{
-    cache_file_for, hash_files_cached, StatCache, StatCacheOptions, StatStamp, DEFAULT_RACY_MARGIN,
+    cache_file_for, hash_files_cached, hash_files_cached_stamped, StatCache, StatCacheOptions,
+    StatStamp, DEFAULT_RACY_MARGIN,
 };
 pub use walk::{
     observe_tree, walk_tree, Boundary, ObserveOptions, ObservedWalk, PrunedRow, SkippedRow,
@@ -78,5 +79,10 @@ pub use walk::{
 /// byte-wise canonical encodings sees. Non-ASCII names therefore sort by
 /// code point, not by collation ("Z" < "a" < "ä" < "文").
 pub fn utf16_code_unit_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    // For ASCII the two orders coincide, and almost every path is ASCII:
+    // compare bytes (a vectorized memcmp) instead of re-encoding.
+    if a.is_ascii() && b.is_ascii() {
+        return a.as_bytes().cmp(b.as_bytes());
+    }
     a.encode_utf16().cmp(b.encode_utf16())
 }

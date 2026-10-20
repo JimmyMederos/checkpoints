@@ -119,6 +119,7 @@ impl DirHandle for CapDir {
             len: md.len(),
             mode: None,
             special: None,
+            facts: None,
         })
     }
 

@@ -132,6 +132,88 @@ impl<D: DirHandle> RootedDir<D> {
         })
     }
 
+    /// A fresh handle to the root directory, the starting point of a
+    /// handle-relative walk ([`Self::walk_open_dir`], [`Self::walk_list`],
+    /// [`Self::walk_metadata`], [`Self::walk_read_link`]).
+    ///
+    /// A walk that holds the directory handles it is standing in pays one
+    /// `openat` per DIRECTORY and one `*at` call per entry, instead of
+    /// re-opening every ancestor of every file it looks at. Every operation
+    /// here is still no-follow on the terminal component and pinned to the
+    /// handle it is given, so nothing resolves through a path string and a
+    /// swapped ancestor cannot redirect it.
+    pub fn walk_root(&self) -> Result<D, CheckpointError> {
+        self.root_handle_clone()
+    }
+
+    /// Open the direct child directory `name` of `parent` (which is the
+    /// directory at `rel` minus its last component), no-follow. `Ok(None)` =
+    /// the entry vanished. Forbidden identities are refused exactly as in
+    /// [`Self::read_dir`].
+    pub fn walk_open_dir(
+        &self,
+        parent: &D,
+        name: &str,
+        rel: &str,
+    ) -> Result<Option<D>, CheckpointError> {
+        match parent.open_subdir(OsStr::new(name)) {
+            Ok(child) => {
+                self.check_not_forbidden(&child, rel)?;
+                Ok(Some(child))
+            }
+            Err(e) if is_absent(&e) => Ok(None),
+            Err(e) => Err(super::open_subdir_err(e, rel)),
+        }
+    }
+
+    /// Enumerate the directory `dir` (the one at `rel`) under a cardinality
+    /// budget, incrementally, exactly as [`Self::read_dir_bounded`] does.
+    pub fn walk_list(
+        &self,
+        dir: &D,
+        rel: &str,
+        budget: ByteBudget,
+    ) -> Result<Vec<DirEntryInfo>, CheckpointError> {
+        dir.entries_limited(budget.bytes).map_err(|e| {
+            if e.kind() == io::ErrorKind::QuotaExceeded {
+                budget_exceeded(rel, budget.role, budget.bytes + 1, budget.bytes)
+            } else {
+                io_err(e, "read_dir", rel)
+            }
+        })
+    }
+
+    /// lstat the direct child `name` of `dir`, without following a terminal
+    /// symlink. `rel` is the child's full relative path (for errors).
+    /// `Ok(None)` = absent.
+    pub fn walk_metadata(
+        &self,
+        dir: &D,
+        name: &str,
+        rel: &str,
+    ) -> Result<Option<EntryMeta>, CheckpointError> {
+        match dir.symlink_metadata(OsStr::new(name)) {
+            Ok(meta) => Ok(Some(meta)),
+            Err(e) if is_absent(&e) => Ok(None),
+            Err(e) => Err(io_err(e, "metadata", rel)),
+        }
+    }
+
+    /// Read the target of the direct child symlink `name` of `dir`, verbatim,
+    /// as [`Self::symlink_target`] does. `Ok(None)` = absent.
+    pub fn walk_read_link(
+        &self,
+        dir: &D,
+        name: &str,
+        rel: &str,
+    ) -> Result<Option<String>, CheckpointError> {
+        match dir.read_link(OsStr::new(name)) {
+            Ok(target) => Ok(Some(posix_slashed(&target))),
+            Err(e) if is_absent(&e) => Ok(None),
+            Err(e) => Err(io_err(e, "readlink", rel)),
+        }
+    }
+
     /// Stream the regular file at `rel` into `sink` under `budget`.
     ///
     /// The type check and the size check happen on the opened handle

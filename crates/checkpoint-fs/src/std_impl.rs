@@ -18,34 +18,86 @@
 //! - `O_DIRECTORY` type-checks directories at open time; regular-file reads
 //!   are re-checked by `fstat` on the returned handle (C4).
 //!
+//! - [`DirHandle::symlink_metadata`] is ONE `statx(dirfd, name,
+//!   AT_SYMLINK_NOFOLLOW)`: type, size, mode and the stat-cache tuple in one
+//!   syscall, relative to the handle.
+//!
 //! Limits (unsafe honesty rule U1–U3): no unsafe and no libc here; the flag
-//! values come from rustix's own audited tables. Directory enumeration alone
-//! still goes through `/proc/self/fd/<fd>` because std's `read_dir` has no
-//! handle-relative spelling; that failure is loud, never silent.
+//! values come from rustix's own audited tables. Directory enumeration is
+//! `getdents` on a fresh `openat(dirfd, ".")` of the held handle (rustix's
+//! `Dir`), never a path string.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use rustix::fs::{AtFlags, FileType, Mode, OFlags, ResolveFlags};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, ResolveFlags, StatxFlags};
 use rustix::io::Errno;
 
-use super::{DirEntryInfo, DirHandle, EntryKind, EntryMeta, HandleIdentity, SpecialKind};
+use super::{
+    DirEntryInfo, DirHandle, EntryKind, EntryMeta, HandleIdentity, SpecialKind, StatFacts,
+};
 
-/// Classify one `read_dir` entry into the backend's entry-info shape.
-fn classify(entry: std::fs::DirEntry) -> DirEntryInfo {
-    let kind = match entry.file_type() {
-        Ok(ft) => EntryKind::from(ft),
-        Err(_) => EntryKind::Unknown,
-    };
-    DirEntryInfo {
-        name: entry.file_name(),
+/// Latched once `statx` is refused (ENOSYS, or EPERM from an old seccomp
+/// filter): every later metadata read uses `fstatat`.
+static STATX_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
+
+fn kind_and_special(mode: u32) -> (EntryKind, Option<SpecialKind>) {
+    match FileType::from_raw_mode(mode as rustix::fs::RawMode) {
+        FileType::RegularFile => (EntryKind::File, None),
+        FileType::Directory => (EntryKind::Dir, None),
+        FileType::Symlink => (EntryKind::Symlink, None),
+        FileType::Fifo => (EntryKind::Other, Some(SpecialKind::Fifo)),
+        FileType::Socket => (EntryKind::Other, Some(SpecialKind::Socket)),
+        FileType::BlockDevice => (EntryKind::Other, Some(SpecialKind::BlockDevice)),
+        FileType::CharacterDevice => (EntryKind::Other, Some(SpecialKind::CharacterDevice)),
+        FileType::Unknown => (EntryKind::Other, None),
+    }
+}
+
+fn ns(sec: i64, nsec: u32) -> i128 {
+    i128::from(sec) * 1_000_000_000 + i128::from(nsec)
+}
+
+// Mode bits are masked with MODE_MASK here in the fs layer (the JS capture
+// records `stats.mode & 0o7777`, files-lane.mjs:357,369-371); a write strips
+// setuid/setgid but lstat of an untouched tree can still observe them, so
+// the mask is applied at observation.
+fn meta_of_statx(stx: &rustix::fs::Statx) -> EntryMeta {
+    let st_mode = u32::from(stx.stx_mode);
+    let (kind, special) = kind_and_special(st_mode);
+    let has_btime = stx.stx_mask & StatxFlags::BTIME.bits() != 0;
+    EntryMeta {
         kind,
+        len: stx.stx_size,
+        mode: Some(st_mode & crate::rooted::MODE_MASK),
+        special,
+        facts: Some(StatFacts {
+            mtime_ns: ns(stx.stx_mtime.tv_sec, stx.stx_mtime.tv_nsec),
+            ctime_ns: Some(ns(stx.stx_ctime.tv_sec, stx.stx_ctime.tv_nsec)),
+            birth_ns: has_btime.then(|| ns(stx.stx_btime.tv_sec, stx.stx_btime.tv_nsec)),
+            inode: Some(stx.stx_ino),
+            device: Some(rustix::fs::makedev(stx.stx_dev_major, stx.stx_dev_minor)),
+            st_mode: Some(st_mode),
+        }),
+    }
+}
+
+fn meta_of_stat(st: &rustix::fs::Stat) -> EntryMeta {
+    #[allow(clippy::unnecessary_cast)] // st_mode is u16 on some Linux targets
+    let st_mode = st.st_mode as u32;
+    let (kind, special) = kind_and_special(st_mode);
+    EntryMeta {
+        kind,
+        len: st.st_size as u64,
+        mode: Some(st_mode & crate::rooted::MODE_MASK),
+        special,
+        // No birth time here, so no stamp: the caller asks the platform.
+        facts: None,
     }
 }
 
@@ -72,10 +124,40 @@ pub struct StdDir {
 }
 
 impl StdDir {
-    /// `/proc/self/fd/<fd>` — this directory, addressable as a path. Only
-    /// enumeration uses it; everything else is a true `*at` syscall.
-    fn self_path(&self) -> PathBuf {
-        PathBuf::from(format!("/proc/self/fd/{}", self.file.as_raw_fd()))
+    /// Walk this directory's entries with `getdents`, through a fresh
+    /// description of the same directory (`openat(fd, ".")`), so concurrent
+    /// listings of one handle never share a read offset. Calls `each` for
+    /// every entry; it returns `false` to stop early.
+    fn for_each_entry(
+        &self,
+        mut each: impl FnMut(DirEntryInfo) -> io::Result<bool>,
+    ) -> io::Result<()> {
+        let mut dir = rustix::fs::Dir::read_from(&self.file).map_err(io::Error::from)?;
+        while let Some(entry) = dir.read() {
+            let entry = entry.map_err(io::Error::from)?;
+            let name = entry.file_name().to_bytes();
+            if name == b"." || name == b".." {
+                continue;
+            }
+            let kind = match entry.file_type() {
+                FileType::RegularFile => EntryKind::File,
+                FileType::Directory => EntryKind::Dir,
+                FileType::Symlink => EntryKind::Symlink,
+                FileType::Unknown => EntryKind::Unknown,
+                FileType::Fifo
+                | FileType::Socket
+                | FileType::BlockDevice
+                | FileType::CharacterDevice => EntryKind::Other,
+            };
+            let info = DirEntryInfo {
+                name: OsString::from_vec(name.to_vec()),
+                kind,
+            };
+            if !each(info)? {
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn open_child(&self, name: &OsStr, extra: OFlags) -> io::Result<File> {
@@ -173,30 +255,29 @@ impl DirHandle for StdDir {
     }
 
     fn symlink_metadata(&self, name: &OsStr) -> io::Result<EntryMeta> {
+        // ONE syscall relative to this directory's descriptor, terminal
+        // symlink not followed. `statx` carries the birth time the stat
+        // cache compares as well as type, size and mode, so a caller that
+        // wants a stamp never stats a second time.
+        if !STATX_UNAVAILABLE.load(Ordering::Relaxed) {
+            match rustix::fs::statx(
+                &self.file,
+                name,
+                AtFlags::SYMLINK_NOFOLLOW,
+                StatxFlags::BASIC_STATS | StatxFlags::BTIME,
+            ) {
+                Ok(stx) => return Ok(meta_of_statx(&stx)),
+                // A kernel (or sandbox filter) without statx: remember it
+                // and use plain fstatat, which has no birth time.
+                Err(Errno::NOSYS | Errno::PERM) => {
+                    STATX_UNAVAILABLE.store(true, Ordering::Relaxed);
+                }
+                Err(e) => return Err(io::Error::from(e)),
+            }
+        }
         let st = rustix::fs::statat(&self.file, name, AtFlags::SYMLINK_NOFOLLOW)
             .map_err(io::Error::from)?;
-        let ft = FileType::from_raw_mode(st.st_mode);
-        // Mode bits masked with MODE_MASK here in the fs layer (the JS
-        // capture records `stats.mode & 0o7777`, files-lane.mjs:357,369-371);
-        // a write strips setuid/setgid but lstat of an untouched tree can
-        // still observe them, so the mask is applied at observation.
-        let mode = Some(st.st_mode & crate::rooted::MODE_MASK);
-        let (kind, special) = match ft {
-            FileType::RegularFile => (EntryKind::File, None),
-            FileType::Directory => (EntryKind::Dir, None),
-            FileType::Symlink => (EntryKind::Symlink, None),
-            FileType::Fifo => (EntryKind::Other, Some(SpecialKind::Fifo)),
-            FileType::Socket => (EntryKind::Other, Some(SpecialKind::Socket)),
-            FileType::BlockDevice => (EntryKind::Other, Some(SpecialKind::BlockDevice)),
-            FileType::CharacterDevice => (EntryKind::Other, Some(SpecialKind::CharacterDevice)),
-            FileType::Unknown => (EntryKind::Other, None),
-        };
-        Ok(EntryMeta {
-            kind,
-            len: st.st_size as u64,
-            mode,
-            special,
-        })
+        Ok(meta_of_stat(&st))
     }
 
     fn read_link(&self, name: &OsStr) -> io::Result<PathBuf> {
@@ -207,22 +288,21 @@ impl DirHandle for StdDir {
 
     fn entries(&self) -> io::Result<Vec<DirEntryInfo>> {
         let mut out = Vec::new();
-        for entry in std::fs::read_dir(self.self_path())? {
-            let entry = entry?;
-            out.push(classify(entry));
-        }
+        self.for_each_entry(|info| {
+            out.push(info);
+            Ok(true)
+        })?;
         Ok(out)
     }
 
     /// The genuinely incremental enumeration (sixth-audit BLOCKER 2):
-    /// `read_dir` is an iterator, so the moment a `(limit + 1)`-th entry
-    /// arrives the walk STOPS — at most `limit` entries are ever
-    /// materialized, and the listing beyond the limit is never read, no
-    /// matter how large the directory really is.
+    /// `getdents` is read a buffer at a time, so the moment a
+    /// `(limit + 1)`-th entry arrives the walk STOPS — at most `limit`
+    /// entries are ever materialized, and the listing beyond the limit is
+    /// never read, no matter how large the directory really is.
     fn entries_limited(&self, limit: u64) -> io::Result<Vec<DirEntryInfo>> {
         let mut out = Vec::new();
-        for entry in std::fs::read_dir(self.self_path())? {
-            let entry = entry?;
+        self.for_each_entry(|info| {
             #[cfg(test)]
             ENTRIES_LIMITED_READ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if out.len() as u64 >= limit {
@@ -233,8 +313,9 @@ impl DirHandle for StdDir {
                     ),
                 ));
             }
-            out.push(classify(entry));
-        }
+            out.push(info);
+            Ok(true)
+        })?;
         Ok(out)
     }
 

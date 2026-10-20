@@ -57,10 +57,11 @@ use sha2::Digest;
 pub const DEFAULT_RACY_MARGIN: Duration = Duration::from_secs(2);
 
 /// Hard bound on the cache file read back (a bigger file is ignored).
-pub const MAX_CACHE_BYTES: u64 = 96 * 1024 * 1024;
+pub const MAX_CACHE_BYTES: u64 = 1024 * 1024 * 1024;
 
-/// Hard bound on stored entries (the walk's own ceiling is 128 Ki entries).
-pub const MAX_CACHE_ENTRIES: usize = 262_144;
+/// Hard bound on stored entries: the walk's own ceiling (4 Mi entries), so a
+/// tree the walk accepts can be cached whole.
+pub const MAX_CACHE_ENTRIES: usize = 4 * 1024 * 1024;
 
 const MAGIC: &[u8; 8] = b"CPSTATC\0";
 const VERSION: u32 = 1;
@@ -82,18 +83,34 @@ fn system_time_ns(t: SystemTime) -> i128 {
 
 /// Everything a stat observation says about one regular file. Equality of
 /// the whole tuple is the cache's validity test.
+///
+/// The walk keeps one of these per file of the tree, so it is stored
+/// compactly (56 bytes, not 128): timestamps as `i64` nanoseconds since the
+/// Unix epoch (years 1677 to 2262; a time outside that range yields NO
+/// stamp, which means "not cached", never a wrong match), and the optional
+/// fields as a flag byte beside zeroed values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StatStamp {
-    pub size: u64,
-    pub mtime_ns: i128,
-    /// Inode change time: Unix only (unforgeable from userspace).
-    pub ctime_ns: Option<i128>,
-    /// Birth/creation time where the filesystem reports one.
-    pub birth_ns: Option<i128>,
-    pub inode: Option<u64>,
-    pub device: Option<u64>,
-    /// Full `st_mode` (file type and permission bits), Unix only.
-    pub mode: Option<u32>,
+    size: u64,
+    mtime_ns: i64,
+    ctime_ns: i64,
+    birth_ns: i64,
+    inode: u64,
+    device: u64,
+    mode: u32,
+    /// Which optional fields are present: see the `HAS_*` bits.
+    present: u8,
+}
+
+const HAS_CTIME: u8 = 1;
+const HAS_BIRTH: u8 = 1 << 1;
+const HAS_INODE: u8 = 1 << 2;
+const HAS_DEVICE: u8 = 1 << 3;
+const HAS_MODE: u8 = 1 << 4;
+const HAS_ALL: u8 = 0b1_1111;
+
+fn narrow(ns: i128) -> Option<i64> {
+    i64::try_from(ns).ok()
 }
 
 impl StatStamp {
@@ -114,20 +131,84 @@ impl StatStamp {
         };
         #[cfg(not(unix))]
         let (ctime_ns, inode, device, mode) = (None, None, None, None);
-        Some(StatStamp {
-            size: meta.len(),
+        StatStamp::assemble(
+            meta.len(),
             mtime_ns,
             ctime_ns,
             birth_ns,
             inode,
             device,
             mode,
+        )
+    }
+
+    /// The stamp of a regular file from the facts a rooted `lstat` reported
+    /// (the walk's own stat): the very tuple [`StatStamp::of`] would read
+    /// from a second stat of the same file, without making one.
+    pub fn from_facts(size: u64, facts: &checkpoint_fs::StatFacts) -> Option<StatStamp> {
+        StatStamp::assemble(
+            size,
+            facts.mtime_ns,
+            facts.ctime_ns,
+            facts.birth_ns,
+            facts.inode,
+            facts.device,
+            facts.st_mode,
+        )
+    }
+
+    fn assemble(
+        size: u64,
+        mtime_ns: i128,
+        ctime_ns: Option<i128>,
+        birth_ns: Option<i128>,
+        inode: Option<u64>,
+        device: Option<u64>,
+        mode: Option<u32>,
+    ) -> Option<StatStamp> {
+        // A time that does not fit is unrepresentable here: no stamp.
+        let ctime = ctime_ns.map(narrow);
+        let birth = birth_ns.map(narrow);
+        if matches!(ctime, Some(None)) || matches!(birth, Some(None)) {
+            return None;
+        }
+        let mut present = 0;
+        for (has, bit) in [
+            (ctime.is_some(), HAS_CTIME),
+            (birth.is_some(), HAS_BIRTH),
+            (inode.is_some(), HAS_INODE),
+            (device.is_some(), HAS_DEVICE),
+            (mode.is_some(), HAS_MODE),
+        ] {
+            if has {
+                present |= bit;
+            }
+        }
+        Some(StatStamp {
+            size,
+            mtime_ns: narrow(mtime_ns)?,
+            ctime_ns: ctime.flatten().unwrap_or(0),
+            birth_ns: birth.flatten().unwrap_or(0),
+            inode: inode.unwrap_or(0),
+            device: device.unwrap_or(0),
+            mode: mode.unwrap_or(0),
+            present,
         })
+    }
+
+    /// The file's length in this observation.
+    pub fn size(&self) -> u64 {
+        self.size
     }
 
     /// The newest timestamp in the tuple: what the racy rule compares.
     fn newest_ns(&self) -> i128 {
-        self.mtime_ns.max(self.ctime_ns.unwrap_or(i128::MIN))
+        let ctime = if self.present & HAS_CTIME != 0 {
+            i128::from(self.ctime_ns)
+        } else {
+            i128::MIN
+        };
+        i128::from(self.mtime_ns).max(ctime)
     }
 }
 
@@ -302,6 +383,18 @@ impl StatCache {
         let mut rows: Vec<(&String, &Entry)> = self.entries.iter().collect();
         rows.sort_by(|a, b| a.0.cmp(b.0));
         rows.truncate(MAX_CACHE_ENTRIES);
+        // Never write a file the loader would refuse for size: keep the
+        // rows that fit under the byte bound (the rest are simply re-hashed).
+        let mut budget = MAX_CACHE_BYTES.saturating_sub(1024 + root_identity.len() as u64);
+        let fitting = rows
+            .iter()
+            .take_while(|(path, _)| {
+                let row = (MIN_ENTRY_BYTES + path.len()) as u64;
+                budget = budget.saturating_sub(row);
+                budget > 0
+            })
+            .count();
+        rows.truncate(fitting);
         let mut out = Vec::with_capacity(64 + rows.len() * 140);
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&VERSION.to_le_bytes());
@@ -313,18 +406,15 @@ impl StatCache {
             out.extend_from_slice(&(path.len() as u32).to_le_bytes());
             out.extend_from_slice(path.as_bytes());
             out.extend_from_slice(&s.size.to_le_bytes());
-            out.extend_from_slice(&s.mtime_ns.to_le_bytes());
-            let flags = u8::from(s.ctime_ns.is_some())
-                | u8::from(s.birth_ns.is_some()) << 1
-                | u8::from(s.inode.is_some()) << 2
-                | u8::from(s.device.is_some()) << 3
-                | u8::from(s.mode.is_some()) << 4;
-            out.push(flags);
-            out.extend_from_slice(&s.ctime_ns.unwrap_or(0).to_le_bytes());
-            out.extend_from_slice(&s.birth_ns.unwrap_or(0).to_le_bytes());
-            out.extend_from_slice(&s.inode.unwrap_or(0).to_le_bytes());
-            out.extend_from_slice(&s.device.unwrap_or(0).to_le_bytes());
-            out.extend_from_slice(&s.mode.unwrap_or(0).to_le_bytes());
+            out.extend_from_slice(&i128::from(s.mtime_ns).to_le_bytes());
+            // The on-disk flag byte is the in-memory one: bit 0 ctime, 1
+            // birth, 2 inode, 3 device, 4 mode (format version 1 unchanged).
+            out.push(s.present);
+            out.extend_from_slice(&i128::from(s.ctime_ns).to_le_bytes());
+            out.extend_from_slice(&i128::from(s.birth_ns).to_le_bytes());
+            out.extend_from_slice(&s.inode.to_le_bytes());
+            out.extend_from_slice(&s.device.to_le_bytes());
+            out.extend_from_slice(&s.mode.to_le_bytes());
             out.extend_from_slice(&entry.read_at_ns.to_le_bytes());
             out.extend_from_slice(&entry.hash);
         }
@@ -401,7 +491,7 @@ fn read_entries(path: &Path, root_identity: &str) -> Option<HashMap<String, Entr
         let size = c.u64()?;
         let mtime_ns = c.i128()?;
         let flags = c.u8()?;
-        if flags & !0b1_1111 != 0 {
+        if flags & !HAS_ALL != 0 {
             return None;
         }
         let ctime = c.i128()?;
@@ -411,18 +501,23 @@ fn read_entries(path: &Path, root_identity: &str) -> Option<HashMap<String, Entr
         let mode = c.u32()?;
         let read_at_ns = c.i128()?;
         let hash: [u8; 32] = c.take(32)?.try_into().ok()?;
+        // A stored time outside the compact range was never trusted anyway:
+        // the row is dropped (more hashing, never a wrong hit).
+        let Some(stamp) = StatStamp::assemble(
+            size,
+            mtime_ns,
+            (flags & HAS_CTIME != 0).then_some(ctime),
+            (flags & HAS_BIRTH != 0).then_some(birth),
+            (flags & HAS_INODE != 0).then_some(inode),
+            (flags & HAS_DEVICE != 0).then_some(device),
+            (flags & HAS_MODE != 0).then_some(mode),
+        ) else {
+            continue;
+        };
         entries.insert(
             rel,
             Entry {
-                stamp: StatStamp {
-                    size,
-                    mtime_ns,
-                    ctime_ns: (flags & 1 != 0).then_some(ctime),
-                    birth_ns: (flags & 2 != 0).then_some(birth),
-                    inode: (flags & 4 != 0).then_some(inode),
-                    device: (flags & 8 != 0).then_some(device),
-                    mode: (flags & 16 != 0).then_some(mode),
-                },
+                stamp,
                 read_at_ns,
                 hash,
             },
@@ -449,10 +544,11 @@ pub(crate) fn hex_to_bytes(hex: &str) -> Option<[u8; 32]> {
 }
 
 fn bytes_to_hex(bytes: &[u8; 32]) -> String {
-    use std::fmt::Write;
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(64);
     for b in bytes {
-        let _ = write!(out, "{b:02x}");
+        out.push(DIGITS[usize::from(b >> 4)] as char);
+        out.push(DIGITS[usize::from(b & 15)] as char);
     }
     out
 }
@@ -542,6 +638,28 @@ pub fn hash_files_cached<D>(
 where
     D: checkpoint_fs::backend::DirHandle + Sync,
 {
+    hash_files_cached_stamped(root_path, root, paths, None, budget, root_identity, options)
+}
+
+/// [`hash_files_cached`] for a caller that already holds each file's stat
+/// from a rooted walk (`stamps[i]` belongs to `paths[i]`): a `Some` stamp is
+/// used as the probe instead of stat-ing the path again, and a `None` (or
+/// absent `stamps`) probes by path as before. The stamp only ever selects a
+/// cache entry or not; a hit still requires every field to equal the stored
+/// tuple, and a row is only learned when a stat AFTER the read equals it.
+pub fn hash_files_cached_stamped<D>(
+    root_path: &Path,
+    root: &checkpoint_fs::RootedDir<D>,
+    paths: &[String],
+    stamps: Option<&[Option<StatStamp>]>,
+    budget: checkpoint_fs::ByteBudget,
+    root_identity: &str,
+    options: Option<&StatCacheOptions>,
+) -> Vec<HashOutcome>
+where
+    D: checkpoint_fs::backend::DirHandle + Sync,
+{
+    debug_assert!(stamps.is_none_or(|s| s.len() == paths.len()));
     let old = match options {
         Some(options) => StatCache::load(options, root_identity),
         None => StatCache::empty(DEFAULT_RACY_MARGIN),
@@ -553,22 +671,44 @@ where
         New(Learned),
         Nothing,
     }
-    let rows: Vec<(HashOutcome, Learn)> =
+    let rows: Vec<(HashOutcome, Learn)> = if !caching {
         run_ordered(paths, default_threads(), |_, rel: &String| {
-            if !caching {
-                return (
-                    root.hash_file_streaming(rel, budget)
-                        .map(|found| found.map(|(_, hex)| hex)),
-                    Learn::Nothing,
-                );
-            }
+            (
+                root.hash_file_streaming(rel, budget)
+                    .map(|found| found.map(|(_, hex)| hex)),
+                Learn::Nothing,
+            )
+        })
+    } else {
+        // Phase 1: the cache probe. With the walk's own stats in hand it is
+        // a hash lookup per file, cheaper than handing the files to threads;
+        // otherwise each path is stat-ed, in parallel.
+        let probe = |index: usize, rel: &String| -> (Option<StatStamp>, Option<String>) {
+            let before = match stamps.and_then(|s| s[index]) {
+                Some(walked) => Some(walked),
+                None => stamp_of(rel),
+            };
+            let hit = before.as_ref().and_then(|stamp| old.lookup(rel, stamp));
+            (before, hit)
+        };
+        let all_walked = stamps.is_some_and(|s| s.iter().all(Option::is_some));
+        let probes: Vec<(Option<StatStamp>, Option<String>)> = if all_walked {
+            paths
+                .iter()
+                .enumerate()
+                .map(|(i, rel)| probe(i, rel))
+                .collect()
+        } else {
+            run_ordered(paths, default_threads(), probe)
+        };
+        // Phase 2: read what the cache could not vouch for, in parallel.
+        let misses: Vec<usize> = (0..paths.len())
+            .filter(|&index| probes[index].1.is_none())
+            .collect();
+        let mut read = run_ordered(&misses, default_threads(), |_, &index| {
+            let rel = &paths[index];
+            let before = probes[index].0;
             let read_at = now_ns();
-            let before = stamp_of(rel);
-            if let Some(stamp) = &before {
-                if let Some(hex) = old.lookup(rel, stamp) {
-                    return (Ok(Some(hex)), Learn::Carried);
-                }
-            }
             match root.hash_file_streaming(rel, budget) {
                 Ok(Some((outcome, hex))) => {
                     let learned = before
@@ -580,7 +720,16 @@ where
                 Ok(None) => (Ok(None), Learn::Nothing),
                 Err(error) => (Err(error), Learn::Nothing),
             }
-        });
+        })
+        .into_iter();
+        probes
+            .into_iter()
+            .map(|(_, hit)| match hit {
+                Some(hex) => (Ok(Some(hex)), Learn::Carried),
+                None => read.next().expect("one read result per miss"),
+            })
+            .collect()
+    };
     let mut out = Vec::with_capacity(rows.len());
     if caching {
         let mut next = StatCache::empty(old.racy_margin());

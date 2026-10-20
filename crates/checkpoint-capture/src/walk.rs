@@ -7,7 +7,9 @@
 //!   inside the declared store root ("checkpoint-store"), inside a declared
 //!   floor path ("state-lane-floor"), or under any `.git` segment is
 //!   excluded from the walk before `.ckptignore` is consulted — a user
-//!   negation cannot pull a protected path back in.
+//!   negation cannot pull a protected path back in. The other version
+//!   control tools' metadata directories (`.jj`, `.sl`) are protected exactly
+//!   like `.git`: they are not project data and are never captured.
 //! - links are recorded AS LINKS (`{path, kind:"link", target}`) and never
 //!   followed (`:219-221`); directories recurse WITHOUT emitting dir rows;
 //!   files carry `{path, kind:"file", size, mode}` where mode is `Some`
@@ -21,8 +23,20 @@
 //! - budgets (conductor correction): explicit depth + total-entry ceilings;
 //!   breach refuses `files/walk-budget-exceeded`. Valid small trees are
 //!   unaffected.
+//!
+//! # Cost per file
+//!
+//! The walk holds the handle of the directory it is standing in and asks the
+//! kernel about each entry RELATIVE TO THAT HANDLE (`statx(dirfd, name,
+//! AT_SYMLINK_NOFOLLOW)` on Linux): one syscall per file, no per-file path
+//! resolution, no file opened. The stat it makes is kept
+//! ([`WalkedEntry::stamp`]) so the stat cache can be consulted without a
+//! second one, and a file is opened only when its content must be read.
+//! Files are statted in batches on a few threads, in discovery order, so
+//! results and the first failure are deterministic.
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
@@ -30,15 +44,19 @@ use checkpoint_fs::backend::DirHandle;
 use checkpoint_fs::{ByteBudget, DirEntryInfo, EntryKind, RootedDir};
 
 use crate::ignore::{is_ignored, IgnoreSet, IGNORE_FILE};
+use crate::stat_cache::StatStamp;
 use crate::utf16_code_unit_cmp;
 
 /// The remedy every walk refusal names: the user's own ignore file.
 pub const REMEDY: &str = IGNORE_FILE;
 
 /// Explicit walk ceilings (conductor correction — GATE2-INTERFACES §FILES
-/// capture pins). Defaults align with the calibrated traversal roles of
-/// `checkpoint-fs`: 512 depth = [`checkpoint_fs::MAX_PATH_COMPONENTS`],
-/// 128 Ki entries = `ByteBudget::WALK_ENTRIES`.
+/// capture pins). Defaults: 512 depth = [`checkpoint_fs::MAX_PATH_COMPONENTS`];
+/// 4 Mi entries, enough for a million-file monorepo several times over and
+/// still a bound against a runaway walk. An entry costs roughly 200 bytes
+/// plus its path while the walk holds it, so the ceiling is a few hundred
+/// MiB to about a GiB of memory, and the walk additionally refuses past
+/// 1 GiB of path text whatever the entry count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WalkBudgets {
     pub max_depth: usize,
@@ -49,7 +67,7 @@ impl Default for WalkBudgets {
     fn default() -> Self {
         WalkBudgets {
             max_depth: 512,
-            max_entries: 128 * 1024,
+            max_entries: 4 * 1024 * 1024,
         }
     }
 }
@@ -75,6 +93,11 @@ pub enum WalkEntryKind {
 pub struct WalkedEntry {
     pub path: String,
     pub kind: WalkEntryKind,
+    /// The stat tuple of the walk's own lstat of this file, when the
+    /// platform's rooted backend reports one in that same call (Linux). It
+    /// is what the stat cache is probed with; `None` means the prober must
+    /// stat the path itself. Always `None` for links.
+    pub stamp: Option<StatStamp>,
 }
 
 /// WHAT was skipped, not merely that something was (`specialKind`,
@@ -183,9 +206,10 @@ pub fn is_inside_dir(dir: &Path, candidate: &Path) -> bool {
 }
 
 /// Which boundary protects this relative path, if any? Order mirrors JS:
-/// store root first, then floors, then the `.git` name scan over the
-/// RELATIVE components (so a directory literally named `.git` anywhere in
-/// the tree is protected, whatever its ancestors look like).
+/// store root first, then floors, then the VCS-metadata name scan
+/// ([`VCS_METADATA_NAMES`]) over the RELATIVE components (so a directory
+/// literally named `.git`, `.jj` or `.sl` anywhere in the tree is
+/// protected, whatever its ancestors look like).
 pub fn protected_boundary(boundary: &Boundary, rel: &str) -> Option<&'static str> {
     let candidate = join_rel(&boundary.root, rel);
     if let Some(store) = &boundary.store_root {
@@ -198,13 +222,27 @@ pub fn protected_boundary(boundary: &Boundary, rel: &str) -> Option<&'static str
             return Some("state-lane-floor");
         }
     }
+    if rel == WORKSPACE_MARKER {
+        return Some(WORKSPACE_MARKER);
+    }
     for segment in rel.split('/') {
-        if segment == ".git" {
-            return Some(".git");
+        if let Some(name) = VCS_METADATA_NAMES.iter().find(|name| **name == segment) {
+            return Some(name);
         }
     }
     None
 }
+
+/// Version-control metadata directories (or files, for a worktree's `.git`
+/// pointer) that other tools own, at any depth: protected exactly like
+/// `.git` so a capture never swallows another VCS's database.
+pub const VCS_METADATA_NAMES: [&str; 3] = [".git", ".jj", ".sl"];
+
+/// The workspace marker `ckpt ws adopt` writes at the ROOT of a tree. It is
+/// metadata about the tree, never part of it, and protected like the VCS
+/// directories above, but only at the root: a file of that name deeper in
+/// the tree is ordinary project data.
+pub const WORKSPACE_MARKER: &str = ".checkpoint-workspace";
 
 fn join_rel(root: &Path, rel: &str) -> PathBuf {
     let mut p = root.to_path_buf();
@@ -258,27 +296,139 @@ fn walk_with<D: DirHandle + Sync>(
         boundary,
         budgets,
         visited: 0,
+        path_bytes: 0,
         out: ObservedWalk::default(),
-        pending_files: Vec::new(),
+        pending: Vec::new(),
+        pending_dirs: 0,
+        protection: Protection::new(boundary, observe.map_or(&[], |o| o.extra_protected_names)),
         observe,
+        threads: crate::stat_cache::default_threads(),
     };
-    walker.walk_dir(None, 0)?;
-    walker.resolve_pending_files()?;
+    let root_dir = match root.walk_root() {
+        Ok(handle) => Rc::new(handle),
+        Err(err) => {
+            let err = walker.map_list_error(None, err);
+            walker.tolerate(".", err)?;
+            return Ok(walker.out);
+        }
+    };
+    walker.walk_dir(&root_dir, None, 0)?;
+    drop(root_dir);
+    walker.flush_files()?;
     walker
         .out
         .walk
         .entries
-        .sort_by(|a, b| utf16_code_unit_cmp(&a.path, &b.path));
+        .sort_unstable_by(|a, b| utf16_code_unit_cmp(&a.path, &b.path));
     walker
         .out
         .walk
         .skipped
-        .sort_by(|a, b| utf16_code_unit_cmp(&a.path, &b.path));
+        .sort_unstable_by(|a, b| utf16_code_unit_cmp(&a.path, &b.path));
     walker
         .out
         .unreadable
-        .sort_by(|a, b| utf16_code_unit_cmp(&a.path, &b.path));
+        .sort_unstable_by(|a, b| utf16_code_unit_cmp(&a.path, &b.path));
     Ok(walker.out)
+}
+
+/// Regular files whose lstat is deferred are statted together, in batches:
+/// a batch ends at this many files, or at this many distinct directories
+/// (each pending file keeps its directory's handle open, so the number of
+/// descriptors a walk holds stays small however wide the tree is).
+const FLUSH_FILES: usize = 2048;
+const FLUSH_DIRS: usize = 64;
+/// Below this many files in a batch the stats run on the walking thread:
+/// spawning workers costs more than a few hundred `fstatat` calls.
+const PARALLEL_STAT_MIN: usize = 512;
+
+/// The most path text a walk will hold, a bound on memory that does not
+/// depend on how long the individual paths are.
+const MAX_PATH_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// One directory's entry list is bounded, incrementally, at this many
+/// entries: far past any real directory, small enough that a hostile one
+/// cannot make the listing itself the memory problem.
+const WALK_DIR_ENTRIES: ByteBudget = ByteBudget {
+    role: "dir-entries",
+    bytes: 1024 * 1024,
+};
+
+/// A regular file waiting for its lstat, with the handle of the directory it
+/// lives in. `rel[name_at..]` is its name in that directory.
+struct PendingFile<D> {
+    dir: Rc<D>,
+    rel: String,
+    name_at: usize,
+}
+
+/// The capture boundary answered for ONE new directory entry, without
+/// rebuilding any path. A walk never descends into a protected directory, so
+/// only the entry's own name can newly be protected; what remains is
+/// whether the entry IS a declared store or floor. Equivalent, for every
+/// entry a walk can meet, to [`protected_boundary`] on the same relative
+/// path (a unit test pins the equivalence).
+struct Protection<'a> {
+    /// The whole root lies inside the store or a floor: nothing is data.
+    everything: bool,
+    /// The store's / floors' paths relative to the root, `/`-joined, when
+    /// they lie beneath it.
+    store: Option<String>,
+    floors: Vec<String>,
+    extra_names: &'a [&'a str],
+}
+
+impl<'a> Protection<'a> {
+    fn new(boundary: &Boundary, extra_names: &'a [&'a str]) -> Self {
+        let relative = |dir: &Path| -> Option<String> {
+            let rest = dir.strip_prefix(&boundary.root).ok()?;
+            let parts: Vec<_> = rest
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            Some(parts.join("/"))
+        };
+        let mut everything = false;
+        let mut store = None;
+        if let Some(path) = &boundary.store_root {
+            if is_inside_dir(path, &boundary.root) {
+                everything = true;
+            } else {
+                store = relative(path);
+            }
+        }
+        let mut floors = Vec::new();
+        for path in &boundary.floor_paths {
+            if is_inside_dir(path, &boundary.root) {
+                everything = true;
+            } else if let Some(rel) = relative(path) {
+                floors.push(rel);
+            }
+        }
+        Protection {
+            everything,
+            store,
+            floors,
+            extra_names,
+        }
+    }
+
+    fn covers(dir_rel: &str, rel: &str) -> bool {
+        rel == dir_rel
+            || (rel.len() > dir_rel.len()
+                && rel.starts_with(dir_rel)
+                && rel.as_bytes()[dir_rel.len()] == b'/')
+    }
+
+    /// Is the entry `name`, at relative path `rel`, protected?
+    fn protects(&self, name: &str, rel: &str) -> bool {
+        self.everything
+            || rel == WORKSPACE_MARKER
+            || VCS_METADATA_NAMES.contains(&name)
+            || self.extra_names.contains(&name)
+            || self.store.as_deref().is_some_and(|s| Self::covers(s, rel))
+            || self.floors.iter().any(|f| Self::covers(f, rel))
+    }
 }
 
 struct Walker<'a, D: DirHandle + Sync> {
@@ -287,41 +437,56 @@ struct Walker<'a, D: DirHandle + Sync> {
     boundary: &'a Boundary,
     budgets: WalkBudgets,
     visited: u64,
+    path_bytes: u64,
     out: ObservedWalk,
     /// `Some` for an observing walk: unreadable paths are recorded instead
     /// of refusing, and ignored/protected paths are reported.
     observe: Option<ObserveOptions<'a>>,
-    /// Regular files whose lstat is deferred: each rooted lstat re-opens
-    /// every path component, so they are issued together after the walk on
-    /// a bounded pool of threads instead of one at a time.
-    pending_files: Vec<String>,
+    protection: Protection<'a>,
+    /// Regular files not yet statted, in discovery order (see
+    /// [`FLUSH_FILES`]).
+    pending: Vec<PendingFile<D>>,
+    /// Distinct directories those pending files hold open.
+    pending_dirs: usize,
+    threads: usize,
 }
 
 impl<D: DirHandle + Sync> Walker<'_, D> {
-    /// Resolve the deferred file lstats in parallel, deterministically: the
-    /// first failure in discovery order is the one reported.
-    fn resolve_pending_files(&mut self) -> Result<(), CheckpointError> {
-        let pending = std::mem::take(&mut self.pending_files);
+    /// Stat the pending files, in parallel when there are enough of them,
+    /// and record them in discovery order, so that the first failure is the
+    /// first one the walk met.
+    fn flush_files(&mut self) -> Result<(), CheckpointError> {
+        let pending = std::mem::take(&mut self.pending);
+        self.pending_dirs = 0;
+        if pending.is_empty() {
+            return Ok(());
+        }
         let root = self.root;
-        let metas = crate::stat_cache::run_ordered(
-            &pending,
-            crate::stat_cache::default_threads(),
-            |_, rel| root.metadata(rel),
-        );
-        for (rel, meta) in pending.iter().zip(metas) {
+        let jobs: Vec<(&D, &str, &str)> = pending
+            .iter()
+            .map(|f| (&*f.dir, &f.rel[f.name_at..], f.rel.as_str()))
+            .collect();
+        let stat = |_: usize, job: &(&D, &str, &str)| root.walk_metadata(job.0, job.1, job.2);
+        let metas = if jobs.len() >= PARALLEL_STAT_MIN {
+            crate::stat_cache::run_ordered(&jobs, self.threads, stat)
+        } else {
+            jobs.iter().enumerate().map(|(i, j)| stat(i, j)).collect()
+        };
+        drop(jobs);
+        for (file, meta) in pending.into_iter().zip(metas) {
             let meta = match meta {
                 Ok(Some(meta)) => meta,
                 Ok(None) => {
-                    let err = self.absent_race(rel);
-                    self.tolerate(rel, err)?;
+                    let err = self.absent_race(&file.rel);
+                    self.tolerate(&file.rel, err)?;
                     continue;
                 }
                 Err(err) => {
-                    self.tolerate(rel, err)?;
+                    self.tolerate(&file.rel, err)?;
                     continue;
                 }
             };
-            self.push_file(rel, meta);
+            self.push_file(file.rel, meta);
         }
         Ok(())
     }
@@ -346,18 +511,6 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
         Ok(())
     }
 
-    /// Protected by the capture boundary, or (observing walks only) by a
-    /// name another tool owns.
-    fn is_protected(&self, rel: &str) -> bool {
-        if protected_boundary(self.boundary, rel).is_some() {
-            return true;
-        }
-        self.observe.is_some_and(|options| {
-            rel.split('/')
-                .any(|segment| options.extra_protected_names.contains(&segment))
-        })
-    }
-
     /// The path as the operator wrote it, or the root itself when the walk
     /// failed at the top (`describeRel`, `files-lane.mjs:239-242`).
     fn describe(&self, prefix: Option<&str>) -> String {
@@ -367,15 +520,15 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
         }
     }
 
-    /// Every rel this walker constructs must be a valid engine path before
-    /// it reaches any syscall. A readdir NAME the cross-platform validator
-    /// refuses (trailing dot/space, colon, reserved device shape — legal on
-    /// Linux but not portable across the engine) refuses the capture loudly
-    /// with the same remedy as an unreadable entry, rather than being
-    /// silently dropped or captured unportably.
-    fn check_rel(&self, rel: &str) -> Result<(), CheckpointError> {
-        match checkpoint_fs::validate_rel_path(rel) {
-            Ok(_) => Ok(()),
+    /// A name the cross-platform validator refuses (trailing dot/space,
+    /// colon, reserved device shape — legal on Linux but not portable across
+    /// the engine) refuses the capture loudly with the same remedy as an
+    /// unreadable entry, rather than being silently dropped or captured
+    /// unportably. Every rel this walker builds is checked here, one new
+    /// component at a time, before it reaches any syscall.
+    fn check_name(&self, rel: &str, name: &str, depth: usize) -> Result<(), CheckpointError> {
+        match checkpoint_fs::validate_child_name(rel, name, depth) {
+            Ok(()) => Ok(()),
             Err(e) => Err(self.unreadable_entry(
                 rel,
                 "invalid-name",
@@ -405,45 +558,41 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
         )
     }
 
-    /// Enumerate one directory. An unreadable listing refuses the WHOLE
-    /// capture (`files-lane.mjs:184-209`): a partial capture that skipped
-    /// what it could not read would be a manifest claiming authority over a
-    /// tree it never saw. The per-directory cardinality budget
-    /// ([`ByteBudget::DIR_ENTRIES`]) propagates unchanged — it already names
-    /// role/limit.
-    fn list(&self, prefix: Option<&str>) -> Result<Vec<DirEntryInfo>, CheckpointError> {
-        let listed = match prefix {
-            None => self.root.root_entries().map(Some),
-            Some(rel) => self.root.read_dir_bounded(rel, ByteBudget::DIR_ENTRIES),
-        };
-        match listed {
-            Ok(Some(entries)) => Ok(entries),
-            // The directory vanished between its parent's listing and this
-            // enumeration: JS's readdir throws raw ENOENT and kills the
-            // capture (`:183-209`) — parity, via the typed IO shape.
-            Ok(None) => Err(self.absent_race(&self.describe(prefix))),
-            Err(e) if e.code == "fs/budget-exceeded" || e.code == "fs/path-invalid" => Err(e),
-            Err(e) => {
-                let described = self.describe(prefix);
-                let cause = e.message.clone();
-                Err(refusal(
-                    "files/unreadable-directory",
-                    format!(
-                        "cannot read the directory {described} ({code}); a capture must see the \
-                         whole tree to claim authority over it, so it refuses rather than \
-                         recording a manifest it knows is short — exclude that path in {REMEDY} \
-                         if it does not belong in the checkpoint, or make it readable",
-                        code = e.code
-                    ),
-                    JsonObject::from([
-                        ("path", JsonValue::from(described)),
-                        ("code", JsonValue::from(e.code)),
-                        ("remedy", JsonValue::from(REMEDY)),
-                        ("cause", JsonValue::from(cause)),
-                    ]),
-                ))
-            }
+    /// Enumerate one directory through its open handle. An unreadable
+    /// listing refuses the WHOLE capture (`files-lane.mjs:184-209`): a
+    /// partial capture that skipped what it could not read would be a
+    /// manifest claiming authority over a tree it never saw. The
+    /// per-directory cardinality budget ([`WALK_DIR_ENTRIES`]) propagates
+    /// unchanged — it already names role/limit.
+    fn list(&self, dir: &D, prefix: Option<&str>) -> Result<Vec<DirEntryInfo>, CheckpointError> {
+        self.root
+            .walk_list(dir, prefix.unwrap_or("<root>"), WALK_DIR_ENTRIES)
+            .map_err(|e| self.map_list_error(prefix, e))
+    }
+
+    /// The refusal a directory that cannot be opened or listed becomes.
+    fn map_list_error(&self, prefix: Option<&str>, e: CheckpointError) -> CheckpointError {
+        if e.code == "fs/budget-exceeded" || e.code == "fs/path-invalid" {
+            return e;
         }
+        let described = self.describe(prefix);
+        let cause = e.message.clone();
+        refusal(
+            "files/unreadable-directory",
+            format!(
+                "cannot read the directory {described} ({code}); a capture must see the \
+                 whole tree to claim authority over it, so it refuses rather than \
+                 recording a manifest it knows is short — exclude that path in {REMEDY} \
+                 if it does not belong in the checkpoint, or make it readable",
+                code = e.code
+            ),
+            JsonObject::from([
+                ("path", JsonValue::from(described)),
+                ("code", JsonValue::from(e.code)),
+                ("remedy", JsonValue::from(REMEDY)),
+                ("cause", JsonValue::from(cause)),
+            ]),
+        )
     }
 
     /// A path that existed at listing time and is gone by lstat/readlink
@@ -458,39 +607,72 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
         )
     }
 
-    fn walk_dir(&mut self, prefix: Option<&str>, depth: usize) -> Result<(), CheckpointError> {
-        let listing = match self.list(prefix) {
+    fn entries_refusal(&self, prefix: Option<&str>) -> CheckpointError {
+        let described = self.describe(prefix);
+        let limit = self.budgets.max_entries;
+        refusal(
+            "files/walk-budget-exceeded",
+            format!(
+                "the walk examined more than {limit} entries (at {described:?}) and refuses \
+                 rather than capturing a tree it cannot bound; exclude large subtrees \
+                 in {REMEDY}"
+            ),
+            JsonObject::from([
+                ("resource", JsonValue::from("entries")),
+                ("path", JsonValue::from(described)),
+                (
+                    "counted",
+                    JsonValue::from(i64::try_from(self.visited).unwrap_or(i64::MAX)),
+                ),
+                (
+                    "limit",
+                    JsonValue::from(i64::try_from(limit).unwrap_or(i64::MAX)),
+                ),
+                ("remedy", JsonValue::from(REMEDY)),
+            ]),
+        )
+    }
+
+    fn path_bytes_refusal(&self, prefix: Option<&str>) -> CheckpointError {
+        let described = self.describe(prefix);
+        refusal(
+            "files/walk-budget-exceeded",
+            format!(
+                "the walk holds more than {MAX_PATH_BYTES} bytes of path names (at \
+                 {described:?}) and refuses rather than capturing a tree it cannot bound; \
+                 exclude large subtrees in {REMEDY}"
+            ),
+            JsonObject::from([
+                ("resource", JsonValue::from("path-bytes")),
+                ("path", JsonValue::from(described)),
+                (
+                    "counted",
+                    JsonValue::from(i64::try_from(self.path_bytes).unwrap_or(i64::MAX)),
+                ),
+                (
+                    "limit",
+                    JsonValue::from(i64::try_from(MAX_PATH_BYTES).unwrap_or(i64::MAX)),
+                ),
+                ("remedy", JsonValue::from(REMEDY)),
+            ]),
+        )
+    }
+
+    fn walk_dir(
+        &mut self,
+        dir: &Rc<D>,
+        prefix: Option<&str>,
+        depth: usize,
+    ) -> Result<(), CheckpointError> {
+        let listing = match self.list(dir, prefix) {
             Ok(listing) => listing,
             Err(err) => return self.tolerate(prefix.unwrap_or("."), err),
         };
+        let name_at = prefix.map_or(0, |p| p.len() + 1);
         for info in listing {
             self.visited += 1;
             if self.visited > self.budgets.max_entries {
-                let described = self.describe(prefix);
-                return Err(refusal(
-                    "files/walk-budget-exceeded",
-                    format!(
-                        "the walk examined more than {} entries (at {described:?}) and refuses \
-                         rather than capturing a tree it cannot bound; exclude large subtrees \
-                         in {REMEDY}",
-                        self.budgets.max_entries
-                    ),
-                    JsonObject::from([
-                        ("resource", JsonValue::from("entries")),
-                        ("path", JsonValue::from(described)),
-                        (
-                            "counted",
-                            JsonValue::from(i64::try_from(self.visited).unwrap_or(i64::MAX)),
-                        ),
-                        (
-                            "limit",
-                            JsonValue::from(
-                                i64::try_from(self.budgets.max_entries).unwrap_or(i64::MAX),
-                            ),
-                        ),
-                        ("remedy", JsonValue::from(REMEDY)),
-                    ]),
-                ));
+                return Err(self.entries_refusal(prefix));
             }
             let Some(name) = info.name.to_str() else {
                 if self.observe.is_some() {
@@ -516,18 +698,20 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
                     ]),
                 ));
             };
-            let rel = match prefix {
-                None => name.to_string(),
-                Some(prefix) => format!("{prefix}/{name}"),
-            };
-            if let Err(err) = self.check_rel(&rel) {
+            let mut rel = String::with_capacity(name_at + name.len());
+            if let Some(prefix) = prefix {
+                rel.push_str(prefix);
+                rel.push('/');
+            }
+            rel.push_str(name);
+            if let Err(err) = self.check_name(&rel, name, depth) {
                 self.tolerate(&rel, err)?;
                 continue;
             }
             // CHECKED BEFORE THE IGNORE SET, DELIBERATELY
             // (files-lane.mjs:210-218): a `.ckptignore` negation must not
             // be able to pull a protected path back into the capture.
-            if self.is_protected(&rel) {
+            if self.protection.protects(name, &rel) {
                 if self.observe.is_some() {
                     self.out.protected.push(rel);
                 }
@@ -542,57 +726,63 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
                 }
                 continue;
             }
-            self.classify(&rel, info.kind, depth)?;
+            self.path_bytes += rel.len() as u64;
+            if self.path_bytes > MAX_PATH_BYTES {
+                return Err(self.path_bytes_refusal(prefix));
+            }
+            self.classify(dir, rel, name_at, info.kind, depth)?;
         }
         Ok(())
     }
 
     fn classify(
         &mut self,
-        rel: &str,
+        dir: &Rc<D>,
+        rel: String,
+        name_at: usize,
         dirent_kind: EntryKind,
         depth: usize,
     ) -> Result<(), CheckpointError> {
         match dirent_kind {
-            EntryKind::Symlink => {
-                // Links FIRST, never followed (files-lane.mjs:219-221). A
-                // target escaping the root is recorded verbatim as data.
-                match self.link_target(rel) {
-                    Ok(target) => self.out.walk.entries.push(WalkedEntry {
-                        path: rel.to_string(),
-                        kind: WalkEntryKind::Link { target },
-                    }),
-                    Err(err) => self.tolerate(rel, err)?,
+            EntryKind::Symlink => self.record_link(dir, rel, name_at)?,
+            EntryKind::Dir => self.descend(dir, &rel, name_at, depth)?,
+            EntryKind::File => {
+                if self
+                    .pending
+                    .last()
+                    .is_none_or(|last| !Rc::ptr_eq(&last.dir, dir))
+                {
+                    self.pending_dirs += 1;
+                }
+                self.pending.push(PendingFile {
+                    dir: Rc::clone(dir),
+                    rel,
+                    name_at,
+                });
+                if self.pending.len() >= FLUSH_FILES || self.pending_dirs >= FLUSH_DIRS {
+                    self.flush_files()?;
                 }
             }
-            EntryKind::Dir => self.descend(rel, depth)?,
-            EntryKind::File => self.pending_files.push(rel.to_string()),
             EntryKind::Unknown | EntryKind::Other => {
                 // Refine through lstat exactly where Node falls back for
                 // DT_UNKNOWN dirents: the cheap type may be a lie or a
                 // guess; lstat decides, and races surface as ENOENT-shaped
                 // typed errors (the JS lstat at :232 throws raw, killing
                 // the capture — parity).
-                let meta = match self.root.metadata(rel) {
+                let meta = match self.root.walk_metadata(dir, &rel[name_at..], &rel) {
                     Ok(Some(meta)) => meta,
                     Ok(None) => {
-                        let err = self.absent_race(rel);
-                        return self.tolerate(rel, err);
+                        let err = self.absent_race(&rel);
+                        return self.tolerate(&rel, err);
                     }
-                    Err(err) => return self.tolerate(rel, err),
+                    Err(err) => return self.tolerate(&rel, err),
                 };
                 match meta.kind {
                     EntryKind::File => self.push_file(rel, meta),
-                    EntryKind::Symlink => match self.link_target(rel) {
-                        Ok(target) => self.out.walk.entries.push(WalkedEntry {
-                            path: rel.to_string(),
-                            kind: WalkEntryKind::Link { target },
-                        }),
-                        Err(err) => self.tolerate(rel, err)?,
-                    },
-                    EntryKind::Dir => self.descend(rel, depth)?,
+                    EntryKind::Symlink => self.record_link(dir, rel, name_at)?,
+                    EntryKind::Dir => self.descend(dir, &rel, name_at, depth)?,
                     EntryKind::Other => self.out.walk.skipped.push(SkippedRow {
-                        path: rel.to_string(),
+                        path: rel,
                         kind: meta
                             .special
                             .map(|k| k.describe())
@@ -600,7 +790,7 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
                             .to_string(),
                     }),
                     EntryKind::Unknown => self.out.walk.skipped.push(SkippedRow {
-                        path: rel.to_string(),
+                        path: rel,
                         kind: "unknown".to_string(),
                     }),
                 }
@@ -609,23 +799,53 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
         Ok(())
     }
 
-    fn link_target(&self, rel: &str) -> Result<String, CheckpointError> {
-        self.root
-            .symlink_target(rel)?
-            .ok_or_else(|| self.absent_race(rel))
+    /// Links FIRST, never followed (files-lane.mjs:219-221). A target
+    /// escaping the root is recorded verbatim as data.
+    fn record_link(
+        &mut self,
+        dir: &Rc<D>,
+        rel: String,
+        name_at: usize,
+    ) -> Result<(), CheckpointError> {
+        let target = match self.root.walk_read_link(dir, &rel[name_at..], &rel) {
+            Ok(Some(target)) => target,
+            Ok(None) => {
+                let err = self.absent_race(&rel);
+                return self.tolerate(&rel, err);
+            }
+            Err(err) => return self.tolerate(&rel, err),
+        };
+        self.out.walk.entries.push(WalkedEntry {
+            path: rel,
+            kind: WalkEntryKind::Link { target },
+            stamp: None,
+        });
+        Ok(())
     }
 
-    fn push_file(&mut self, rel: &str, meta: checkpoint_fs::EntryMeta) {
+    fn push_file(&mut self, rel: String, meta: checkpoint_fs::EntryMeta) {
+        // The stat tuple the cache compares comes from THIS lstat, so a
+        // no-change run asks the kernel about each file exactly once.
+        let stamp = meta
+            .facts
+            .and_then(|facts| StatStamp::from_facts(meta.len, &facts));
         self.out.walk.entries.push(WalkedEntry {
-            path: rel.to_string(),
+            path: rel,
             kind: WalkEntryKind::File {
                 size: meta.len,
                 mode: meta.mode.map(|m| m & checkpoint_fs::MODE_MASK),
             },
+            stamp,
         });
     }
 
-    fn descend(&mut self, rel: &str, depth: usize) -> Result<(), CheckpointError> {
+    fn descend(
+        &mut self,
+        dir: &Rc<D>,
+        rel: &str,
+        name_at: usize,
+        depth: usize,
+    ) -> Result<(), CheckpointError> {
         if depth >= self.budgets.max_depth {
             return Err(refusal(
                 "files/walk-budget-exceeded",
@@ -642,6 +862,101 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
                 ]),
             ));
         }
-        self.walk_dir(Some(rel), depth + 1)
+        let child = match self.root.walk_open_dir(dir, &rel[name_at..], rel) {
+            Ok(Some(child)) => child,
+            // The directory vanished between its parent's listing and this
+            // open: JS's readdir throws raw ENOENT and kills the capture
+            // (`:183-209`) — parity, via the typed IO shape.
+            Ok(None) => {
+                let err = self.absent_race(rel);
+                return self.tolerate(rel, err);
+            }
+            Err(e) => {
+                let err = self.map_list_error(Some(rel), e);
+                return self.tolerate(rel, err);
+            }
+        };
+        self.walk_dir(&Rc::new(child), Some(rel), depth + 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The per-entry matcher must say what the general function says for
+    /// every entry a walk can meet (one whose ancestors were not protected).
+    #[test]
+    fn per_entry_protection_agrees_with_the_boundary_function() {
+        let root = if cfg!(windows) {
+            "C:\\work\\proj"
+        } else {
+            "/work/proj"
+        };
+        let join = |parts: &[&str]| -> PathBuf {
+            let mut p = PathBuf::from(root);
+            p.extend(parts);
+            p
+        };
+        let parent = PathBuf::from(root).parent().unwrap().to_path_buf();
+        let boundaries = vec![
+            Boundary::new(root),
+            Boundary::new(root).with_store_root(join(&[".checkpoints"])),
+            Boundary::new(root).with_store_root(join(&["deep", "store"])),
+            Boundary::new(root).with_store_root(parent.join("elsewhere")),
+            Boundary::new(root).with_store_root(parent),
+            Boundary::new(root).with_store_root(PathBuf::from(root)),
+            Boundary::new(root).with_floor_paths(vec![join(&["floor.json"]), join(&["a", "fl"])]),
+            Boundary::new(root)
+                .with_store_root(join(&[".checkpoints"]))
+                .with_floor_paths(vec![join(&["state"])]),
+        ];
+        let rels = [
+            "a",
+            "a/fl",
+            "a/b",
+            ".checkpoints",
+            "deep",
+            "deep/store",
+            "deep/store2",
+            "deep/other",
+            "floor.json",
+            "floor.json2",
+            "state",
+            "states",
+            "x/.git",
+            "x/.jj",
+            ".sl",
+            ".checkpoint-workspace",
+            "x/.checkpoint-workspace",
+            "x/y/.sl",
+            "plain/file.txt",
+        ];
+        for boundary in &boundaries {
+            let protection = Protection::new(boundary, &[]);
+            for rel in rels {
+                // Only entries whose ancestors are unprotected are ever met.
+                let mut ancestors_clear = true;
+                let mut at = String::new();
+                for (i, segment) in rel.split('/').enumerate() {
+                    if i > 0 {
+                        at.push('/');
+                    }
+                    at.push_str(segment);
+                    let general = protected_boundary(boundary, &at).is_some();
+                    if at.len() == rel.len() {
+                        if ancestors_clear {
+                            assert_eq!(
+                                protection.protects(segment, &at),
+                                general,
+                                "{rel} under {boundary:?}"
+                            );
+                        }
+                    } else if general {
+                        ancestors_clear = false;
+                    }
+                }
+            }
+        }
     }
 }

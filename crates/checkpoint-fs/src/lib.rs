@@ -35,9 +35,12 @@ pub mod error;
 pub mod path;
 pub mod rooted;
 
-pub use backend::{DirEntryInfo, EntryKind, EntryMeta, HandleIdentity, SpecialKind};
+pub use backend::{DirEntryInfo, EntryKind, EntryMeta, HandleIdentity, SpecialKind, StatFacts};
 pub use budget::ByteBudget;
-pub use path::{lexical_resolve, relative_posix_prefix, validate_rel_path, MAX_PATH_COMPONENTS};
+pub use path::{
+    lexical_resolve, relative_posix_prefix, validate_child_name, validate_rel_path,
+    MAX_PATH_COMPONENTS,
+};
 pub use rooted::{
     ContentExpectation, PublishOptions, PublishOutcome, RemovalWitness, RootedDir,
     StagedPublication, StagedRemoval, StreamOutcome, SymlinkOutcome, MODE_MASK,

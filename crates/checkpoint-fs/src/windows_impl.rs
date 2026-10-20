@@ -542,6 +542,7 @@ impl DirHandle for WinDir {
             // special-kind vocabulary is POSIX-only: both stay `None`.
             mode: None,
             special: None,
+            facts: None,
         })
     }
 
