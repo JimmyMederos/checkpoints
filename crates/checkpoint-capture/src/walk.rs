@@ -32,11 +32,10 @@
 //! resolution, no file opened. The stat it makes is kept
 //! ([`WalkedEntry::stamp`]) so the stat cache can be consulted without a
 //! second one, and a file is opened only when its content must be read.
-//! Files are statted in batches on a few threads, in discovery order, so
-//! results and the first failure are deterministic.
+//! Statting on a thread pool was measured and does not pay on a warm tree
+//! (same CPU, same wall), so files are statted inline, in discovery order.
 
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 
 use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
@@ -298,14 +297,11 @@ fn walk_with<D: DirHandle + Sync>(
         visited: 0,
         path_bytes: 0,
         out: ObservedWalk::default(),
-        pending: Vec::new(),
-        pending_dirs: 0,
         protection: Protection::new(boundary, observe.map_or(&[], |o| o.extra_protected_names)),
         observe,
-        threads: crate::stat_cache::default_threads(),
     };
     let root_dir = match root.walk_root() {
-        Ok(handle) => Rc::new(handle),
+        Ok(handle) => handle,
         Err(err) => {
             let err = walker.map_list_error(None, err);
             walker.tolerate(".", err)?;
@@ -314,7 +310,6 @@ fn walk_with<D: DirHandle + Sync>(
     };
     walker.walk_dir(&root_dir, None, 0)?;
     drop(root_dir);
-    walker.flush_files()?;
     walker
         .out
         .walk
@@ -332,16 +327,6 @@ fn walk_with<D: DirHandle + Sync>(
     Ok(walker.out)
 }
 
-/// Regular files whose lstat is deferred are statted together, in batches:
-/// a batch ends at this many files, or at this many distinct directories
-/// (each pending file keeps its directory's handle open, so the number of
-/// descriptors a walk holds stays small however wide the tree is).
-const FLUSH_FILES: usize = 2048;
-const FLUSH_DIRS: usize = 64;
-/// Below this many files in a batch the stats run on the walking thread:
-/// spawning workers costs more than a few hundred `fstatat` calls.
-const PARALLEL_STAT_MIN: usize = 512;
-
 /// The most path text a walk will hold, a bound on memory that does not
 /// depend on how long the individual paths are.
 const MAX_PATH_BYTES: u64 = 1024 * 1024 * 1024;
@@ -353,14 +338,6 @@ const WALK_DIR_ENTRIES: ByteBudget = ByteBudget {
     role: "dir-entries",
     bytes: 1024 * 1024,
 };
-
-/// A regular file waiting for its lstat, with the handle of the directory it
-/// lives in. `rel[name_at..]` is its name in that directory.
-struct PendingFile<D> {
-    dir: Rc<D>,
-    rel: String,
-    name_at: usize,
-}
 
 /// The capture boundary answered for ONE new directory entry, without
 /// rebuilding any path. A walk never descends into a protected directory, so
@@ -443,54 +420,9 @@ struct Walker<'a, D: DirHandle + Sync> {
     /// of refusing, and ignored/protected paths are reported.
     observe: Option<ObserveOptions<'a>>,
     protection: Protection<'a>,
-    /// Regular files not yet statted, in discovery order (see
-    /// [`FLUSH_FILES`]).
-    pending: Vec<PendingFile<D>>,
-    /// Distinct directories those pending files hold open.
-    pending_dirs: usize,
-    threads: usize,
 }
 
 impl<D: DirHandle + Sync> Walker<'_, D> {
-    /// Stat the pending files, in parallel when there are enough of them,
-    /// and record them in discovery order, so that the first failure is the
-    /// first one the walk met.
-    fn flush_files(&mut self) -> Result<(), CheckpointError> {
-        let pending = std::mem::take(&mut self.pending);
-        self.pending_dirs = 0;
-        if pending.is_empty() {
-            return Ok(());
-        }
-        let root = self.root;
-        let jobs: Vec<(&D, &str, &str)> = pending
-            .iter()
-            .map(|f| (&*f.dir, &f.rel[f.name_at..], f.rel.as_str()))
-            .collect();
-        let stat = |_: usize, job: &(&D, &str, &str)| root.walk_metadata(job.0, job.1, job.2);
-        let metas = if jobs.len() >= PARALLEL_STAT_MIN {
-            crate::stat_cache::run_ordered(&jobs, self.threads, stat)
-        } else {
-            jobs.iter().enumerate().map(|(i, j)| stat(i, j)).collect()
-        };
-        drop(jobs);
-        for (file, meta) in pending.into_iter().zip(metas) {
-            let meta = match meta {
-                Ok(Some(meta)) => meta,
-                Ok(None) => {
-                    let err = self.absent_race(&file.rel);
-                    self.tolerate(&file.rel, err)?;
-                    continue;
-                }
-                Err(err) => {
-                    self.tolerate(&file.rel, err)?;
-                    continue;
-                }
-            };
-            self.push_file(file.rel, meta);
-        }
-        Ok(())
-    }
-
     /// An observing walk records a read failure and carries on; a capture
     /// walk (and any budget refusal, which is not a read failure) returns it.
     fn tolerate(&mut self, path: &str, err: CheckpointError) -> Result<(), CheckpointError> {
@@ -660,7 +592,7 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
 
     fn walk_dir(
         &mut self,
-        dir: &Rc<D>,
+        dir: &D,
         prefix: Option<&str>,
         depth: usize,
     ) -> Result<(), CheckpointError> {
@@ -737,7 +669,7 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
 
     fn classify(
         &mut self,
-        dir: &Rc<D>,
+        dir: &D,
         rel: String,
         name_at: usize,
         dirent_kind: EntryKind,
@@ -747,20 +679,15 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
             EntryKind::Symlink => self.record_link(dir, rel, name_at)?,
             EntryKind::Dir => self.descend(dir, &rel, name_at, depth)?,
             EntryKind::File => {
-                if self
-                    .pending
-                    .last()
-                    .is_none_or(|last| !Rc::ptr_eq(&last.dir, dir))
-                {
-                    self.pending_dirs += 1;
-                }
-                self.pending.push(PendingFile {
-                    dir: Rc::clone(dir),
-                    rel,
-                    name_at,
-                });
-                if self.pending.len() >= FLUSH_FILES || self.pending_dirs >= FLUSH_DIRS {
-                    self.flush_files()?;
+                // ONE statx relative to the directory handle: the size,
+                // mode and stat-cache tuple of the file, no open.
+                match self.root.walk_metadata(dir, &rel[name_at..], &rel) {
+                    Ok(Some(meta)) => self.push_file(rel, meta),
+                    Ok(None) => {
+                        let err = self.absent_race(&rel);
+                        return self.tolerate(&rel, err);
+                    }
+                    Err(err) => return self.tolerate(&rel, err),
                 }
             }
             EntryKind::Unknown | EntryKind::Other => {
@@ -801,12 +728,7 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
 
     /// Links FIRST, never followed (files-lane.mjs:219-221). A target
     /// escaping the root is recorded verbatim as data.
-    fn record_link(
-        &mut self,
-        dir: &Rc<D>,
-        rel: String,
-        name_at: usize,
-    ) -> Result<(), CheckpointError> {
+    fn record_link(&mut self, dir: &D, rel: String, name_at: usize) -> Result<(), CheckpointError> {
         let target = match self.root.walk_read_link(dir, &rel[name_at..], &rel) {
             Ok(Some(target)) => target,
             Ok(None) => {
@@ -841,7 +763,7 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
 
     fn descend(
         &mut self,
-        dir: &Rc<D>,
+        dir: &D,
         rel: &str,
         name_at: usize,
         depth: usize,
@@ -876,7 +798,7 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
                 return self.tolerate(rel, err);
             }
         };
-        self.walk_dir(&Rc::new(child), Some(rel), depth + 1)
+        self.walk_dir(&child, Some(rel), depth + 1)
     }
 }
 

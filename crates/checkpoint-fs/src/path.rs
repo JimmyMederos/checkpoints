@@ -141,7 +141,13 @@ fn validate_component(path: &str, component: &str, first: bool) -> Result<(), Ch
         return Err(path_invalid(path, "trailing dot/space in component"));
     }
     let base = component.split('.').next().unwrap_or(component);
-    if RESERVED_DEVICE_NAMES.contains(&base.to_ascii_lowercase().as_str()) {
+    // Every reserved name is at most four bytes: skip the scan (and the
+    // lowercase copy it would need) for the common longer name.
+    if base.len() <= 4
+        && RESERVED_DEVICE_NAMES
+            .iter()
+            .any(|reserved| reserved.eq_ignore_ascii_case(base))
+    {
         return Err(path_invalid(path, "reserved device name"));
     }
     Ok(())
