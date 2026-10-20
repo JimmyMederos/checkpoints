@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use checkpoint_format::error::refusal;
 use checkpoint_format::{sha256_hex, JsonObject};
-use checkpoint_store::{init_store, Publisher};
+use checkpoint_store::{init_store_legacy_loose, Publisher};
 
 fn temp_store(tag: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -17,7 +17,7 @@ fn temp_store(tag: &str) -> PathBuf {
         COUNTER.fetch_add(1, Ordering::SeqCst)
     ));
     let _ = std::fs::remove_dir_all(&root);
-    init_store(&root, "proj", "root", || 1_787_000_000_000).unwrap();
+    init_store_legacy_loose(&root, "proj", "root", || 1_787_000_000_000).unwrap();
     root
 }
 

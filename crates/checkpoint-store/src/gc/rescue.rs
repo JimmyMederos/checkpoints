@@ -814,6 +814,7 @@ mod tests {
         let pending = vec![PendingRun {
             run: "run_x".to_string(),
             decisions: Vec::new(),
+            packs: Vec::new(),
         }];
         reconcile_pending(&authority, &pending, now()).unwrap();
         // Idempotent: a second settle appends nothing.

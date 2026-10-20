@@ -17,8 +17,8 @@ use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_history::heads::HeadStoreReader;
 use checkpoint_store::iso_ms_utc;
 use checkpoint_store::{
-    checkpoint, delete_head, fork, init_store, overwrite_head, redo, undo, CheckpointArgs,
-    ForkArgs, OverwriteArgs, Publisher,
+    checkpoint, delete_head, fork, init_store_legacy_loose, overwrite_head, redo, undo,
+    CheckpointArgs, ForkArgs, OverwriteArgs, Publisher,
 };
 
 fn fail(message: &str) -> ! {
@@ -67,7 +67,7 @@ fn main() -> ExitCode {
     // Bootstrap only when the store does not exist yet; otherwise open.
     if !root.join("store.json").exists() {
         let tick = Cell::new(plan.now_epoch_ms);
-        init_store(&root, "proj", "root", || tick.get()).unwrap_or_else(|e| {
+        init_store_legacy_loose(&root, "proj", "root", || tick.get()).unwrap_or_else(|e| {
             fail(&format!("init_store refused: {}", e.code));
         });
     }

@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use checkpoint_format::value::{JsonObject, JsonValue};
-use checkpoint_store::{init_store, save_prefix, SaveArgs};
+use checkpoint_store::{init_store_legacy_loose, save_prefix, SaveArgs};
 
 use super::semantics::field;
 use super::Produced;
@@ -62,7 +62,7 @@ pub(super) fn run_writer_journey(expected: &ExpectedDoc, work: &Path) -> WriterJ
     // answer arm runs its own journey, so any previous scratch store in this
     // per-key slot is swept first.
     let _ = std::fs::remove_dir_all(&root);
-    let outcome = init_store(&root, &project_id, &root_id, || epoch_ms as u64)
+    let outcome = init_store_legacy_loose(&root, &project_id, &root_id, || epoch_ms as u64)
         .expect("writer journey: init_store");
     debug_assert!(
         outcome.created,

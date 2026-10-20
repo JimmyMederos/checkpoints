@@ -322,6 +322,16 @@ impl<D: DirHandle> StagedPublication<'_, D> {
         Ok(PublishOutcome { dir_synced })
     }
 
+    /// The staging file's write handle, for streaming a large publication
+    /// (a pack) into it after [`RootedDir::stage_named_publication`] created
+    /// it empty. `&File` implements `Write`; use `try_clone` for an owned
+    /// handle. The pinned identity captured at creation stays the one the
+    /// post-promote verification compares, so the file must be written in
+    /// place, never replaced.
+    pub fn file(&self) -> &std::fs::File {
+        &self.staged_file
+    }
+
     /// Flush the staged file's data and metadata to stable storage
     /// (fsync on the pinned staging fd). Additive batching primitive: a
     /// caller that staged under `fsync: false` can issue this barrier for

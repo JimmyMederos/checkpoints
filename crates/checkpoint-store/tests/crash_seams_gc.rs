@@ -506,6 +506,106 @@ fn overflow_case(scale: usize) {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A pack of `scale` old orphan blobs plus one object that is reachable
+/// (a copy of a loose blob the fixture's records reference), written into
+/// `objects/pack/`. Returns (pack path, orphan ids, survivor id).
+fn add_packed_garbage(root: &Path, scale: usize) -> (PathBuf, Vec<String>, String) {
+    let survivor_path = std::fs::read_dir(root.join("objects"))
+        .unwrap()
+        .flat_map(|shard| std::fs::read_dir(shard.unwrap().path()).unwrap())
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let survivor_bytes = std::fs::read(&survivor_path).unwrap();
+    let survivor = checkpoint_format::sha256_hex(&survivor_bytes);
+    let orphans: Vec<Vec<u8>> = (0..scale)
+        .map(|i| format!("packed orphan {i}\n").into_bytes())
+        .collect();
+    let mut objects: Vec<(&[u8], u64)> = orphans.iter().map(|o| (o.as_slice(), 1_000)).collect();
+    objects.push((survivor_bytes.as_slice(), 1_000));
+    let (bytes, name) = checkpoint_cas::pack::encode_pack(&objects);
+    std::fs::create_dir_all(root.join("objects/pack")).unwrap();
+    let path = root.join(format!("objects/pack/{name}.pack"));
+    std::fs::write(&path, bytes).unwrap();
+    let ids = orphans
+        .iter()
+        .map(|o| checkpoint_format::sha256_hex(o))
+        .collect();
+    (path, ids, survivor)
+}
+
+fn pack_files(root: &Path) -> Vec<PathBuf> {
+    match std::fs::read_dir(root.join("objects/pack")) {
+        Ok(dir) => dir.flatten().map(|e| e.path()).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn readable(root: &Path, id: &str) -> bool {
+    let reader = checkpoint_cas::BlobReader::new(&checkpoint_format::layout(root));
+    reader
+        .read_bytes(&checkpoint_format::ContentHash::new(id).unwrap())
+        .is_ok()
+}
+
+/// The pack rewrite windows of GC: kill at each, inspect the durable
+/// prefix, resume cold, and prove the orphans are gone and the survivor is
+/// still served.
+fn pack_case(seam: &str, scale: usize) {
+    let root = fixture(&format!("{}-{scale}", seam.replace(':', "-")));
+    let (old_pack, orphans, survivor) = add_packed_garbage(&root, scale);
+    killed_probe(&root, seam);
+    let runs = run_dirs(&root);
+    assert_eq!(runs.len(), 1, "{seam}");
+    let run = &runs[0];
+    assert!(run.join("decisions.jsonl").is_file(), "{seam}");
+    assert!(
+        run.join("packs.jsonl").is_file(),
+        "{seam}: packs named first"
+    );
+    assert!(!run.join("done.json").exists(), "{seam}");
+    let old_name = old_pack.file_name().unwrap().to_string_lossy().into_owned();
+    let stranded = run
+        .join("removals")
+        .join(format!("pack-{}", old_name.trim_end_matches(".pack")));
+    match seam {
+        "gc:pack-replacements-durable-old-present" => {
+            assert!(old_pack.exists(), "{seam}: old pack untouched");
+            assert_eq!(pack_files(&root).len(), 2, "{seam}: replacement durable");
+            assert!(!stranded.exists());
+            assert!(orphans.iter().all(|id| readable(&root, id)));
+        }
+        "gc:pack-old-staged-unfinished" => {
+            assert!(!old_pack.exists(), "{seam}: old pack moved out");
+            assert_eq!(pack_files(&root).len(), 1, "{seam}: only the replacement");
+            assert!(std::fs::metadata(&stranded).unwrap().len() > 0, "{seam}");
+        }
+        "gc:pack-old-removed-rows-unwritten" => {
+            assert!(!old_pack.exists());
+            assert_eq!(pack_files(&root).len(), 1);
+            assert_eq!(std::fs::metadata(&stranded).unwrap().len(), 0, "{seam}");
+            assert!(!run.join("swept.jsonl").exists());
+        }
+        other => panic!("unreviewed seam {other}"),
+    }
+    // The survivor is served at every prefix.
+    assert!(readable(&root, &survivor), "{seam}: survivor unreadable");
+    resume(&root, run);
+    assert!(
+        orphans.iter().all(|id| !readable(&root, id)),
+        "{seam}: orphans survived the resume"
+    );
+    assert!(readable(&root, &survivor), "{seam}: survivor lost");
+    // Exactly one pack remains and it holds only what survived.
+    let packs = pack_files(&root);
+    assert_eq!(packs.len(), 1, "{seam}: {packs:?}");
+    let reader = checkpoint_cas::BlobReader::new(&checkpoint_format::layout(&root));
+    let set = reader.pack_set().unwrap();
+    assert_eq!(set.object_count(), 1, "{seam}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--probe") {
@@ -519,6 +619,9 @@ fn main() {
                     head_close_case(seam, scale)
                 }
                 "gc:overflow-row-written-run-unremoved" => overflow_case(scale),
+                "gc:pack-replacements-durable-old-present"
+                | "gc:pack-old-staged-unfinished"
+                | "gc:pack-old-removed-rows-unwritten" => pack_case(seam, scale),
                 _ => one_case(seam, scale),
             }
         }

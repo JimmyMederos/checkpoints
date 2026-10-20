@@ -1,6 +1,8 @@
 use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use checkpoint_cas::pack::{hex_from_raw, pack_stem, PackFile};
 use checkpoint_format::error::refusal;
 use checkpoint_format::{ApiNumber, CheckpointError, ContentHash, JsonObject, JsonValue, RecordId};
 use checkpoint_fs::{ByteBudget, EntryKind, PlatformRootedDir, RemovalWitness};
@@ -13,7 +15,26 @@ pub(crate) struct Candidate {
     pub file: String,
     pub bytes: u64,
     pub age_ms: f64,
+    /// The loose file's removal authority; `None` for an object that only
+    /// exists inside packs.
+    pub witness: Option<RemovalWitness>,
+    /// When the youngest copy entered the store (loose: mtime; packed: the
+    /// index's `written_at_ms`). GC's grace window reads this, never a
+    /// pack file's mtime.
+    pub modified_ms: f64,
+    /// Indexes into [`CollectionPlan::packs`] of every pack holding a copy.
+    pub packed: Vec<usize>,
+}
+
+/// A pack found by the inventory: its path, the witness that is the only
+/// authority to remove it, and its index loaded FROM THE WITNESSED INODE
+/// (what the plan decided about is exactly what a rewrite copies from and
+/// what a removal deletes).
+pub(crate) struct PlannedPack {
+    pub name: String,
+    pub rel: String,
     pub witness: RemovalWitness,
+    pub file: PackFile,
 }
 
 pub(crate) struct Withheld {
@@ -36,6 +57,7 @@ pub(crate) struct CollectionPlan {
     pub grace_ms: f64,
     pub journal: JsonObject,
     pub swept: bool,
+    pub packs: Vec<PlannedPack>,
 }
 
 fn number(value: f64) -> JsonValue {
@@ -98,6 +120,10 @@ fn inventory_kind(
             .name
             .to_str()
             .ok_or_else(|| bad_inventory(dir, "non-UTF-8 shard"))?;
+        // Packs are inventoried by `inventory_packs`, not as a shard.
+        if dir == "objects" && shard == "pack" && shard_entry.kind == EntryKind::Dir {
+            continue;
+        }
         if shard.len() != 2
             || !shard
                 .bytes()
@@ -159,11 +185,51 @@ fn inventory_kind(
                 file,
                 bytes: witness.len(),
                 age_ms: 0.0,
-                witness,
+                modified_ms: witness.modified_ms(),
+                witness: Some(witness),
+                packed: Vec::new(),
             });
         }
     }
     Ok(found)
+}
+
+/// Inventory `objects/pack/`: every entry must be a `<64 hex>.pack` regular
+/// file whose index loads strictly. Anything else, or an unreadable pack
+/// (whose objects would be invisible to the plan), refuses the whole
+/// assessment: GC never guesses that what it cannot read is garbage.
+fn inventory_packs(authority: &PlatformRootedDir) -> Result<Vec<PlannedPack>, CheckpointError> {
+    let dir = checkpoint_cas::pack::PACK_DIR;
+    let Some(mut entries) = authority.read_dir_bounded(dir, ByteBudget::DIR_ENTRIES)? else {
+        return Ok(Vec::new());
+    };
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut packs = Vec::new();
+    for entry in entries {
+        let name = entry
+            .name
+            .to_str()
+            .ok_or_else(|| bad_inventory(dir, "non-UTF-8 pack name"))?;
+        let rel = format!("{dir}/{name}");
+        let Some(stem) = pack_stem(name).map(str::to_string) else {
+            return Err(bad_inventory(&rel, "not a pack file name"));
+        };
+        if entry.kind != EntryKind::File {
+            return Err(bad_inventory(&rel, entry.kind.describe()));
+        }
+        let Some(witness) = authority.witness_regular_file(&rel)? else {
+            return Err(bad_inventory(&rel, "vanished pack"));
+        };
+        let file = PackFile::open(stem.clone(), witness.reader()?)
+            .map_err(|error| bad_inventory(&rel, &format!("unreadable pack: {error}")))?;
+        packs.push(PlannedPack {
+            name: stem,
+            rel,
+            witness,
+            file,
+        });
+    }
+    Ok(packs)
 }
 
 pub(crate) fn build(
@@ -178,32 +244,66 @@ pub(crate) fn build(
     let mut present = inventory_kind(authority, root, "records", ObjectKind::Record)?;
     let blobs = inventory_kind(authority, root, "objects", ObjectKind::Blob)?;
     present.extend(blobs);
+    // Packed objects join the loose ones by hash: one candidate per object,
+    // carrying every copy (loose and each pack).
+    let packs = inventory_packs(authority)?;
+    let mut blob_index: HashMap<String, usize> = present
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.kind == ObjectKind::Blob)
+        .map(|(i, row)| (row.id.clone(), i))
+        .collect();
+    for (pack_index, pack) in packs.iter().enumerate() {
+        for entry in &pack.file.index.entries {
+            let id = hex_from_raw(&entry.hash);
+            let written = entry.written_at_ms as f64;
+            if let Some(&i) = blob_index.get(&id) {
+                let row = &mut present[i];
+                row.packed.push(pack_index);
+                row.modified_ms = row.modified_ms.max(written);
+                continue;
+            }
+            blob_index.insert(id.clone(), present.len());
+            present.push(Candidate {
+                kind: ObjectKind::Blob,
+                file: root.join(&pack.rel).to_string_lossy().into_owned(),
+                rel: pack.rel.clone(),
+                id,
+                bytes: entry.len,
+                age_ms: 0.0,
+                witness: None,
+                modified_ms: written,
+                packed: vec![pack_index],
+            });
+        }
+    }
     let marked_keys: Vec<String> = marked
         .objects
         .iter()
         .map(|row| format!("{}:{}", row.kind.as_str(), row.id))
         .collect();
+    let marked_set: HashSet<&str> = marked_keys.iter().map(String::as_str).collect();
     let cutoff = now() - grace_ms;
     let mut collectable = Vec::new();
     let mut withheld = Vec::new();
     let mut kept_bytes = 0.0_f64;
-    let present_keys: Vec<String> = present
+    let present_keys: HashSet<String> = present
         .iter()
         .map(|row| format!("{}:{}", row.kind.as_str(), row.id))
         .collect();
     for mut row in present {
         let key = format!("{}:{}", row.kind.as_str(), row.id);
-        if marked_keys.contains(&key) {
+        if marked_set.contains(key.as_str()) {
             kept_bytes += row.bytes as f64;
-        } else if row.witness.modified_ms() > cutoff {
+        } else if row.modified_ms > cutoff {
             withheld.push(Withheld {
                 kind: row.kind,
                 id: row.id,
                 bytes: row.bytes,
-                age_ms: age_ms(now(), row.witness.modified_ms()),
+                age_ms: age_ms(now(), row.modified_ms),
             });
         } else {
-            row.age_ms = age_ms(now(), row.witness.modified_ms());
+            row.age_ms = age_ms(now(), row.modified_ms);
             collectable.push(row);
         }
     }
@@ -212,7 +312,7 @@ pub(crate) fn build(
     let withheld_bytes = withheld.iter().map(|row| row.bytes as f64).sum();
     let missing = marked_keys
         .iter()
-        .filter(|key| !present_keys.contains(key))
+        .filter(|key| !present_keys.contains(*key))
         .cloned()
         .collect();
     Ok(CollectionPlan {
@@ -228,6 +328,7 @@ pub(crate) fn build(
         grace_ms,
         journal,
         swept: false,
+        packs,
     })
 }
 

@@ -34,6 +34,15 @@ pub const CRASH_POINTS: &[&str] = &[
     "save:batch-synced-unrenamed",
     "save:batch-renamed-dirs-unsynced",
     "save:batch-dirs-synced-record-unwritten",
+    // Packs (crate::publish::packs): the windows of a pack write. All are
+    // before the record publish; a death leaves an unreferenced tmp file or
+    // an unreferenced durable pack, both harmless.
+    "save:pack-written-unsynced",
+    "save:pack-synced-unrenamed",
+    "save:pack-renamed-dir-unsynced",
+    // Pack consolidation: the new pack is durable, the inputs not yet gone.
+    "pack:merged-inputs-present",
+    "pack:merged-inputs-removed-dir-unsynced",
     // Gate 3 verbs (VERB_CRASH_POINTS registration) and the journal heal.
     "rewound-save:rescue-created-head-unmoved",
     "save:head-moved-journal-unwritten",
@@ -76,6 +85,10 @@ pub const CRASH_POINTS: &[&str] = &[
     "gc:head-decisions-written-none-closed",
     "gc:head-removed-progress-unwritten",
     "gc:overflow-row-written-run-unremoved",
+    // Packs: GC rewrites a pack without its collectable objects.
+    "gc:pack-replacements-durable-old-present",
+    "gc:pack-old-staged-unfinished",
+    "gc:pack-old-removed-rows-unwritten",
 ];
 
 /// The batched-durability slice of [`CRASH_POINTS`]: the four group-commit
@@ -87,6 +100,16 @@ pub const BATCH_CRASH_POINTS: &[&str] = &[
     "save:batch-synced-unrenamed",
     "save:batch-renamed-dirs-unsynced",
     "save:batch-dirs-synced-record-unwritten",
+];
+
+/// The pack-write slice of [`CRASH_POINTS`]: proven in exactly one suite
+/// (`crates/checkpoint-store/tests/crash_seams_packs.rs`).
+pub const PACK_CRASH_POINTS: &[&str] = &[
+    "save:pack-written-unsynced",
+    "save:pack-synced-unrenamed",
+    "save:pack-renamed-dir-unsynced",
+    "pack:merged-inputs-present",
+    "pack:merged-inputs-removed-dir-unsynced",
 ];
 
 /// The composition order-law slice of [`CRASH_POINTS`], proven in exactly

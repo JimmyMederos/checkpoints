@@ -40,14 +40,37 @@
 //! The four batch boundaries are crash seams: `save:batch-staged-unsynced`,
 //! `save:batch-synced-unrenamed`, `save:batch-renamed-dirs-unsynced`,
 //! `save:batch-dirs-synced-record-unwritten`.
+//!
+//! # Packs
+//!
+//! In a store whose schema allows packs (2.x), objects smaller than
+//! [`PACK_OBJECT_LIMIT`] do not become files at all: they are appended to a
+//! pack streamed under `tmp/` (see [`super::packs`]). That removes the
+//! per-object open/write/close, the per-object rename, and the per-object
+//! stat of the "do we already hold it?" question (answered from the
+//! in-memory pack index). The pack is fsynced, renamed no-replace into
+//! `objects/pack/` and the directory fsynced before `with_batch` returns, so
+//! the batch law is unchanged. Larger objects (and every object in a 1.x
+//! store) take the loose path above.
+//!
+//! # Threads
+//!
+//! One background worker per batch does the fsync/rename work, and, only if
+//! loose objects need it, ONE pool of helper threads that lives for the
+//! whole batch. No thread is ever created per chunk.
 
 use std::collections::{BTreeSet, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::mpsc::{channel, sync_channel, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
+use std::thread::Scope;
 
+use super::packs::{now_ms, FinishedPack, PackDirState, PackWriter};
 use super::*;
+use checkpoint_cas::pack::{
+    hex_from_raw, raw_from_hex, PackSet, RawHash, PACK_OBJECT_LIMIT, PACK_TARGET_BYTES,
+};
 use checkpoint_fs::{PlatformDir, StagedPublication};
+use sha2::Digest;
 
 /// Staged files per chunk (one fd each while held). Up to three chunks can
 /// be open at once (filling, queued, being flushed): 3 * 128 stays well
@@ -62,6 +85,14 @@ struct Pending<'p> {
     size: u64,
 }
 
+/// Work handed to the background worker.
+enum Work<'p> {
+    /// A full chunk of staged loose objects.
+    Loose(Vec<Pending<'p>>),
+    /// A finished pack.
+    Pack(FinishedPack<'p>),
+}
+
 type Failure = Arc<Mutex<Option<CheckpointError>>>;
 
 fn take_failure(failure: &Failure) -> Option<CheckpointError> {
@@ -73,10 +104,15 @@ fn take_failure(failure: &Failure) -> Option<CheckpointError> {
 pub struct PublishBatch<'p> {
     publisher: &'p Publisher,
     pending: Vec<Pending<'p>>,
-    /// Hashes staged or handed off by this batch.
+    /// Hashes staged, packed or handed off by this batch.
     seen: HashSet<String>,
-    to_worker: SyncSender<Vec<Pending<'p>>>,
+    to_worker: SyncSender<Work<'p>>,
     failure: Failure,
+    /// The store's packs as of the batch start; `None` when this store may
+    /// not hold packs (1.x schema) and every object is written loose.
+    packs: Option<Arc<PackSet>>,
+    packer: PackWriter<'p>,
+    written_at_ms: u64,
 }
 
 fn thread_count(items: usize) -> usize {
@@ -84,42 +120,78 @@ fn thread_count(items: usize) -> usize {
     cpus.min(MAX_THREADS).min(items).max(1)
 }
 
-/// Run `work` over `items` on a bounded scoped thread pool; first error wins
-/// and stops the remaining workers from starting new items.
-fn run_parallel<T: Send>(
-    items: Vec<T>,
-    work: impl Fn(T) -> Result<(), CheckpointError> + Sync,
-) -> Result<(), CheckpointError> {
-    let threads = thread_count(items.len());
-    if threads <= 1 {
-        for item in items {
-            work(item)?;
-        }
-        return Ok(());
+type Job<'s> = Box<dyn FnOnce() + Send + 's>;
+
+/// The batch's helper threads: created the first time a phase has more than
+/// one item, then reused for every later phase, until the batch ends.
+struct Pool<'scope, 'env> {
+    scope: &'scope Scope<'scope, 'env>,
+    jobs: Option<Sender<Job<'scope>>>,
+}
+
+impl<'scope, 'env> Pool<'scope, 'env> {
+    fn new(scope: &'scope Scope<'scope, 'env>) -> Self {
+        Pool { scope, jobs: None }
     }
-    let queue = Mutex::new(items.into_iter());
-    let failed = AtomicBool::new(false);
-    let first_error: Mutex<Option<CheckpointError>> = Mutex::new(None);
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| loop {
-                if failed.load(Ordering::Relaxed) {
-                    return;
-                }
-                let next = queue.lock().unwrap_or_else(|e| e.into_inner()).next();
-                let Some(item) = next else { return };
-                if let Err(error) = work(item) {
-                    failed.store(true, Ordering::Relaxed);
-                    let mut slot = first_error.lock().unwrap_or_else(|e| e.into_inner());
-                    slot.get_or_insert(error);
-                    return;
-                }
-            });
+
+    fn sender(&mut self) -> &Sender<Job<'scope>> {
+        let scope = self.scope;
+        self.jobs.get_or_insert_with(|| {
+            let (tx, rx) = channel::<Job<'scope>>();
+            let rx = Arc::new(Mutex::new(rx));
+            for _ in 0..thread_count(MAX_THREADS) {
+                let rx = Arc::clone(&rx);
+                scope.spawn(move || loop {
+                    let job = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    match job {
+                        Ok(job) => job(),
+                        Err(_) => return,
+                    }
+                });
+            }
+            tx
+        })
+    }
+
+    /// Run `work` over every item on the pool and wait for ALL of them
+    /// (items are owned by their jobs; nothing may be left running when the
+    /// caller moves on). The first error wins.
+    fn run<T, R, W>(&mut self, items: Vec<T>, work: W) -> Result<Vec<R>, CheckpointError>
+    where
+        T: Send + 'scope,
+        R: Send + 'scope,
+        W: Fn(T) -> Result<R, CheckpointError> + Send + Copy + 'scope,
+    {
+        if items.len() <= 1 || thread_count(items.len()) <= 1 {
+            return items.into_iter().map(work).collect();
         }
-    });
-    match first_error.into_inner().unwrap_or_else(|e| e.into_inner()) {
-        Some(error) => Err(error),
-        None => Ok(()),
+        let (results_tx, results_rx) = channel::<Result<R, CheckpointError>>();
+        let count = items.len();
+        let sender = self.sender();
+        for item in items {
+            let results_tx = results_tx.clone();
+            let job: Job<'scope> = Box::new(move || {
+                let _ = results_tx.send(work(item));
+            });
+            if sender.send(job).is_err() {
+                break;
+            }
+        }
+        drop(results_tx);
+        let mut out = Vec::with_capacity(count);
+        let mut first_error = None;
+        for result in results_rx {
+            match result {
+                Ok(value) => out.push(value),
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(out),
+        }
     }
 }
 
@@ -140,40 +212,70 @@ fn batch_options(hash_hex: &str, size: u64) -> PublishOptions<'_> {
     }
 }
 
+/// What the worker learned, for the end-of-batch directory barriers.
+#[derive(Default)]
+struct WorkerDone {
+    shards: BTreeSet<String>,
+    pack_dir: PackDirState,
+}
+
 impl Publisher {
     /// Run `work` with a [`PublishBatch`]. When this returns `Ok`, every
-    /// object `work` published through the batch is durable at its address
-    /// (files fsynced before their renames; shard directories fsynced once
-    /// after). Anything that references those objects must be published
-    /// AFTER this call returns. On any error the unpromoted staging files
-    /// are swept; already-renamed objects are harmless unreferenced orphans.
+    /// object `work` published through the batch is durable and findable:
+    /// loose files fsynced before their renames with their shard
+    /// directories fsynced once after; packs fsynced, renamed into
+    /// `objects/pack/` and that directory fsynced. Anything that references
+    /// those objects must be published AFTER this call returns. On any error
+    /// the unpromoted staging files are swept; already-renamed objects and
+    /// packs are harmless unreferenced orphans.
     pub fn with_batch<R>(
         &self,
         work: impl FnOnce(&mut PublishBatch<'_>) -> Result<R, CheckpointError>,
     ) -> Result<R, CheckpointError> {
         let failure: Failure = Arc::new(Mutex::new(None));
-        let (shards, result) = std::thread::scope(|scope| {
-            let (to_worker, from_caller) = sync_channel::<Vec<Pending<'_>>>(1);
+        // Pack-capable store: load (or incrementally refresh) the pack set
+        // once for the whole batch.
+        let packs = if self.packs_enabled() {
+            Some(self.blob_reader()?.refresh_pack_set()?)
+        } else {
+            None
+        };
+        let result = std::thread::scope(|scope| {
+            let (to_worker, from_caller) = sync_channel::<Work<'_>>(1);
             let worker_failure = Arc::clone(&failure);
             let worker = scope.spawn(move || {
-                let mut shards = BTreeSet::new();
-                for chunk in from_caller {
+                let mut done = WorkerDone::default();
+                let mut pool = Pool::new(scope);
+                for item in from_caller {
                     let broken = worker_failure
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .is_some();
                     if broken {
-                        // Dropping the chunk sweeps its staging files.
+                        // Dropping the item sweeps its staging files.
                         continue;
                     }
-                    if let Err(error) = self.process_chunk(chunk, &mut shards) {
+                    if let Err(error) = self.process_work(item, &mut pool, &mut done) {
                         worker_failure
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .get_or_insert(error);
                     }
                 }
-                shards
+                let broken = worker_failure
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some();
+                let wrote = !done.shards.is_empty() || done.pack_dir.dirty;
+                if !broken {
+                    if let Err(error) = self.finish_dirs(&mut pool, &mut done) {
+                        worker_failure
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get_or_insert(error);
+                    }
+                }
+                wrote
             });
             let mut batch = PublishBatch {
                 publisher: self,
@@ -181,52 +283,69 @@ impl Publisher {
                 seen: HashSet::new(),
                 to_worker,
                 failure: Arc::clone(&failure),
+                packs,
+                packer: PackWriter::new(self, PACK_TARGET_BYTES),
+                written_at_ms: now_ms(),
             };
-            let result = work(&mut batch).and_then(|value| batch.hand_off().map(|()| value));
+            let result = work(&mut batch).and_then(|value| {
+                batch.hand_off()?;
+                batch.hand_off_pack()?;
+                Ok(value)
+            });
             // Dropping the batch closes the channel and ends the worker;
             // unsent staged files are swept by their Drop.
             drop(batch);
-            let shards = worker
+            let wrote = worker
                 .join()
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-            (shards, result)
+            (result, wrote)
         });
+        let (result, wrote) = result;
         let value = result?;
         if let Some(error) = take_failure(&failure) {
             return Err(error);
         }
-        if shards.is_empty() {
-            return Ok(value);
+        if wrote {
+            crate::seam::crash_point("save:batch-dirs-synced-record-unwritten");
+            // The objects are durable and findable. Keep the pack set small;
+            // this is housekeeping and must not fail the save.
+            let _ = self.consolidate_packs();
         }
-        let root = &self.root;
-        // Each touched shard directory is fsynced exactly once.
-        run_parallel(shards.into_iter().collect(), |shard| {
-            root.sync_directory(&format!("objects/{shard}")).map(|_| ())
-        })?;
-        // A shard directory created during this batch is itself a new entry
-        // in `objects/`; syncing the shard does not make that entry durable,
-        // so `objects/` is synced once as well. One fsync per batch.
-        root.sync_directory("objects")?;
-        crate::seam::crash_point("save:batch-dirs-synced-record-unwritten");
         Ok(value)
     }
 
-    /// Worker side: fsync the whole chunk, then rename it into place.
-    fn process_chunk(
+    /// Worker side: make one unit of staged work durable and visible.
+    fn process_work<'s>(
         &self,
-        chunk: Vec<Pending<'_>>,
+        work: Work<'s>,
+        pool: &mut Pool<'s, '_>,
+        done: &mut WorkerDone,
+    ) -> Result<(), CheckpointError> {
+        match work {
+            Work::Loose(chunk) => self.process_chunk(chunk, pool, &mut done.shards),
+            Work::Pack(pack) => self
+                .finalize_pack(pack, &mut done.pack_dir, true)
+                .map(|_| ()),
+        }
+    }
+
+    /// Worker side: fsync the whole chunk, then rename it into place.
+    fn process_chunk<'s>(
+        &self,
+        chunk: Vec<Pending<'s>>,
+        pool: &mut Pool<'s, '_>,
         shards: &mut BTreeSet<String>,
     ) -> Result<(), CheckpointError> {
         if chunk.is_empty() {
             return Ok(());
         }
         crate::seam::crash_point("save:batch-staged-unsynced");
-        run_parallel(chunk.iter().collect(), |p| p.staged.sync_file())?;
+        let chunk = pool.run(chunk, |p| p.staged.sync_file().map(|()| p))?;
         crate::seam::crash_point("save:batch-synced-unrenamed");
         for p in &chunk {
             shards.insert(p.hash.shard().to_string());
         }
-        run_parallel(chunk, |p| {
+        pool.run(chunk, |p| {
             let options = batch_options(p.hash.as_str(), p.size);
             let shard_rel = format!("objects/{}", p.hash.shard());
             p.staged
@@ -236,15 +355,46 @@ impl Publisher {
         crate::seam::crash_point("save:batch-renamed-dirs-unsynced");
         Ok(())
     }
+
+    /// Worker side, once the last unit is done: the directory barriers.
+    /// Each touched shard directory is fsynced exactly once; `objects/pack`
+    /// once; `objects/` once (it gained the shard directories and/or
+    /// `pack/` entries created during this batch).
+    fn finish_dirs<'s>(
+        &'s self,
+        pool: &mut Pool<'s, '_>,
+        done: &mut WorkerDone,
+    ) -> Result<(), CheckpointError> {
+        if done.shards.is_empty() && !done.pack_dir.dirty {
+            return Ok(());
+        }
+        let root = &self.root;
+        let shards: Vec<String> = std::mem::take(&mut done.shards).into_iter().collect();
+        pool.run(shards, move |shard| {
+            root.sync_directory(&format!("objects/{shard}")).map(|_| ())
+        })?;
+        self.sync_pack_dir(&done.pack_dir)?;
+        root.sync_directory("objects")?;
+        Ok(())
+    }
 }
 
 impl<'p> PublishBatch<'p> {
     /// Cheap, non-authoritative: is an object with this hash already staged
-    /// by this batch, or does a regular file of exactly `size` bytes sit at
-    /// its address? An lstat, never a read; `false` is always safe.
+    /// by this batch, or already held at the right size? For a small object
+    /// in a pack-capable store that is the in-memory pack index (no
+    /// syscall); otherwise an lstat of the loose address, never a read.
+    /// `false` is always safe.
     pub fn holds(&self, hash: &str, size: u64) -> bool {
         if self.seen.contains(hash) {
             return true;
+        }
+        if let Some(set) = &self.packs {
+            if size < PACK_OBJECT_LIMIT {
+                return raw_from_hex(hash)
+                    .and_then(|raw| set.size_of(&raw))
+                    .is_some_and(|len| len == size);
+            }
         }
         let Ok(hash) = ContentHash::new(hash.to_string()) else {
             return false;
@@ -260,7 +410,7 @@ impl<'p> PublishBatch<'p> {
 
     /// Batched [`Publisher::publish_bytes`]: same hash, same
     /// verify-before-dedup, same receipt shape. A fresh object is only
-    /// STAGED here; it is durable and visible at its address once
+    /// STAGED here; it is durable and visible once
     /// [`Publisher::with_batch`] returns (the receipt's `deduped: false`
     /// therefore promises publication by then, not before).
     pub fn publish_bytes(
@@ -271,7 +421,8 @@ impl<'p> PublishBatch<'p> {
         if let Some(error) = take_failure(&self.failure) {
             return Err(error);
         }
-        let hash = ContentHash::new(sha256_hex(bytes))?;
+        let raw: RawHash = sha2::Sha256::digest(bytes).into();
+        let hash = ContentHash::new(hex_from_raw(&raw))?;
         let size = bytes.len() as u64;
         if self.seen.contains(hash.as_str()) {
             // Already staged/promoted by this batch; durable when it ends.
@@ -281,6 +432,9 @@ impl<'p> PublishBatch<'p> {
                 deduped: true,
                 repaired: None,
             });
+        }
+        if self.packs.is_some() && size < PACK_OBJECT_LIMIT {
+            return self.publish_packed(hash, raw, bytes);
         }
         match self.publisher.verified_object_at_address(&hash, size)? {
             AddressVerdict::Verified => {
@@ -320,14 +474,55 @@ impl<'p> PublishBatch<'p> {
         })
     }
 
-    /// Queue the filling chunk for the worker (blocks while the worker is
-    /// busy and one chunk is already queued: bounded open files).
-    fn hand_off(&mut self) -> Result<(), CheckpointError> {
-        if self.pending.is_empty() {
-            return Ok(());
+    /// The pack path of [`Self::publish_bytes`]: dedup against the pack
+    /// index (verify-before-dedup = the stored bytes must EQUAL the bytes in
+    /// hand, whose hash we just computed), otherwise append to the pack.
+    /// A damaged packed occupant simply fails the comparison and a fresh
+    /// good copy goes into this batch's pack; readers prefer any copy that
+    /// verifies. A loose occupant is not consulted: a duplicate in a pack
+    /// costs bytes, never correctness, and the lookup would cost a syscall
+    /// walk per new object.
+    fn publish_packed(
+        &mut self,
+        hash: ContentHash,
+        raw: RawHash,
+        bytes: &[u8],
+    ) -> Result<PublishedReceipt, CheckpointError> {
+        let size = bytes.len() as u64;
+        let held = self.packs.as_ref().is_some_and(|set| {
+            set.locations(&raw).any(|loc| {
+                loc.entry.len == size
+                    && set
+                        .pack(&loc)
+                        .read_entry(&loc.entry)
+                        .is_ok_and(|stored| stored == bytes)
+            })
+        });
+        if held {
+            self.seen.insert(hash.as_str().to_string());
+            return Ok(PublishedReceipt {
+                hash,
+                size,
+                deduped: true,
+                repaired: None,
+            });
         }
-        let chunk = std::mem::take(&mut self.pending);
-        if self.to_worker.send(chunk).is_err() {
+        if let Some(full) = self.packer.append(&raw, bytes, self.written_at_ms)? {
+            self.send(Work::Pack(full))?;
+        }
+        self.seen.insert(hash.as_str().to_string());
+        Ok(PublishedReceipt {
+            hash,
+            size,
+            deduped: false,
+            repaired: None,
+        })
+    }
+
+    /// Queue work for the worker (blocks while the worker is busy and one
+    /// unit is already queued: bounded open files).
+    fn send(&mut self, work: Work<'p>) -> Result<(), CheckpointError> {
+        if self.to_worker.send(work).is_err() {
             // The worker only ends early by panicking (this side still owns
             // the sender), and `with_batch` re-raises that panic at join.
             // A recorded failure, if any, is the more useful answer now.
@@ -336,5 +531,22 @@ impl<'p> PublishBatch<'p> {
             }
         }
         Ok(())
+    }
+
+    /// Queue the filling chunk of loose objects.
+    fn hand_off(&mut self) -> Result<(), CheckpointError> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let chunk = std::mem::take(&mut self.pending);
+        self.send(Work::Loose(chunk))
+    }
+
+    /// Finish the open pack, if any, and queue it.
+    fn hand_off_pack(&mut self) -> Result<(), CheckpointError> {
+        match self.packer.finish()? {
+            Some(pack) => self.send(Work::Pack(pack)),
+            None => Ok(()),
+        }
     }
 }

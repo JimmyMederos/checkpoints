@@ -276,6 +276,9 @@ fn gc_surface_and_crash_vocabulary_are_exact() {
             "gc:head-decisions-written-none-closed",
             "gc:head-removed-progress-unwritten",
             "gc:overflow-row-written-run-unremoved",
+            "gc:pack-replacements-durable-old-present",
+            "gc:pack-old-staged-unfinished",
+            "gc:pack-old-removed-rows-unwritten",
         ]
     );
     for seam in checkpoint_store::GC_CRASH_POINTS {

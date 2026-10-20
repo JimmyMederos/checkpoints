@@ -628,6 +628,12 @@ fn declared_seams_exactly_covered() -> Result<(), String> {
             .iter()
             .map(|s| s.to_string()),
     );
+    // The pack write and merge windows are proven by crash_seams_packs.rs.
+    all.extend(
+        checkpoint_store::seam::PACK_CRASH_POINTS
+            .iter()
+            .map(|s| s.to_string()),
+    );
     // GC's four irreversible windows are proven by the dedicated Wave 7
     // store GC crash owner.
     all.extend(

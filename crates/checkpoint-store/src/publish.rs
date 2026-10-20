@@ -184,7 +184,7 @@
 //! next — their hashes are known pre-write.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use checkpoint_format::error::integrity_error;
 use checkpoint_format::layout::{layout, StorePaths};
@@ -311,6 +311,10 @@ pub struct Publisher {
     /// platform, exercising the content-only fail-closed path through the
     /// real production code.
     identity: Arc<dyn IdentityPolicy>,
+    /// Whether the store's schema allows packs; read from `store.json` once.
+    packs_enabled: OnceLock<bool>,
+    /// The authority-bound reader (and with it the loaded pack set).
+    reader: OnceLock<checkpoint_cas::BlobReader>,
 }
 
 /// How a publication witnesses a file's inode identity (REVISION 4).
@@ -395,6 +399,8 @@ impl Publisher {
             entropy,
             dedup_probe,
             identity,
+            packs_enabled: OnceLock::new(),
+            reader: OnceLock::new(),
         })
     }
 
@@ -783,7 +789,10 @@ impl Publisher {
 }
 
 mod batch;
+mod packs;
 pub use batch::PublishBatch;
+pub(crate) use packs::Rewrite;
+pub use packs::{plan_merge, MergeReport};
 
 #[cfg(test)]
 #[path = "publish/tests.rs"]

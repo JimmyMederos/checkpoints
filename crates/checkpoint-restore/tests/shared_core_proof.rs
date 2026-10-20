@@ -43,7 +43,7 @@ use checkpoint_restore::announce::{CapturedPaths, DeleteThresholds, DEFAULT_DELE
 use checkpoint_restore::execute::{confirm_plan, execute_restore, ExecuteArgs, RestorePlan};
 use checkpoint_restore::rescue::RescueSink;
 use checkpoint_restore::LiveTreeAuthority;
-use checkpoint_store::init_store;
+use checkpoint_store::init_store_legacy_loose;
 use checkpoint_store::publish::Publisher;
 use checkpoint_store::save::{save_journey, FilesJourneySpec, SaveJourney};
 
@@ -116,7 +116,7 @@ fn fixture_seeded(seed_tree: impl FnOnce(&Path)) -> Fixture {
     let project = unique_temp("proj");
     let store = unique_temp("store");
     seed_tree(&project);
-    init_store(&store, "shared-core-project", "shared-core-root", || 0).unwrap();
+    init_store_legacy_loose(&store, "shared-core-project", "shared-core-root", || 0).unwrap();
     let publisher = Publisher::open(&store).unwrap();
     let mut journey = SaveJourney {
         publisher: &publisher,

@@ -25,7 +25,7 @@ use std::process::Command;
 use checkpoint_capture::payload::CaptureRequest;
 use checkpoint_conformance::tempdir::TempDir;
 use checkpoint_format::value::{JsonObject, JsonValue};
-use checkpoint_store::init_store;
+use checkpoint_store::init_store_legacy_loose;
 use checkpoint_store::lane_env::{EnvProviderSpec, RawEnvEntry};
 use checkpoint_store::save::{
     save_journey, EnvJourneySpec, FilesJourneySpec, SaveJourney, StateJourneySpec,
@@ -81,7 +81,8 @@ fn js_opens_and_verifies_a_rust_written_store() -> Result<(), String> {
     let root_id = "conformance/root";
     const EPOCH_MS: u64 = 1_767_571_200_000; // 2026-01-05T00:00:00.000Z
 
-    let initialized = init_store(&store_root, project_id, root_id, || EPOCH_MS).expect("init");
+    let initialized =
+        init_store_legacy_loose(&store_root, project_id, root_id, || EPOCH_MS).expect("init");
 
     // Seeded content blobs (the same journey the writer-basics arms drive).
     const SEEDS: [(&str, &str, u32); 2] = [

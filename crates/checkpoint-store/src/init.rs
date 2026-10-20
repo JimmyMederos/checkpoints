@@ -193,6 +193,32 @@ pub fn init_store(
     init_store_with_probe(root, project_id, root_id, now_epoch_ms, &())
 }
 
+/// [`init_store`] for a LEGACY (schema 1.x, loose-object only) store: the
+/// same bootstrap, then `schema_version` rewritten to `"1.0"`. Exists so the
+/// loose-only write path (the engine writes 1.x stores exactly as before and
+/// never puts a pack in one) stays testable and reproducible; new stores are
+/// 2.x. An existing store is returned unchanged.
+pub fn init_store_legacy_loose(
+    root: &Path,
+    project_id: &str,
+    root_id: &str,
+    now_epoch_ms: impl Fn() -> u64,
+) -> Result<InitOutcome, CheckpointError> {
+    let first = init_store(root, project_id, root_id, &now_epoch_ms)?;
+    if !first.created {
+        return Ok(first);
+    }
+    let mut object = first.store.config().value().clone();
+    object.set("schema_version", JsonValue::from("1.0"));
+    write_config(first.store.publisher(), &object)?;
+    drop(first.store);
+    let again = init_store(root, project_id, root_id, &now_epoch_ms)?;
+    Ok(InitOutcome {
+        store: again.store,
+        created: true,
+    })
+}
+
 /// [`init_store`] with an authority-race probe injected (test seam; see
 /// [`InitAuthorityProbe`]). The public contract is identical.
 pub fn init_store_with_probe(

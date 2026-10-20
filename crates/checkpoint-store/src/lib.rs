@@ -41,8 +41,8 @@ mod rand;
 pub use gc::{garbage_collect, GcOutcome, GcRequest, GC_CRASH_POINTS};
 pub use heads::{CreateOptions, HeadStore, MoveOptions, DEFAULT_HEAD_NAME};
 pub use init::{
-    init_store, init_store_with_probe, iso_ms_utc, new_kdf_settings, InitAuthorityProbe,
-    InitOutcome, InitializedStore,
+    init_store, init_store_legacy_loose, init_store_with_probe, iso_ms_utc, new_kdf_settings,
+    InitAuthorityProbe, InitOutcome, InitializedStore,
 };
 pub use journal::{
     assert_reversible, describe_entry, human_age, CommandJournal, JOURNAL_FILE,

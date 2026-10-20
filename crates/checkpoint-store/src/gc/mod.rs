@@ -29,6 +29,12 @@ pub const GC_CRASH_POINTS: &[&str] = &[
     "gc:head-decisions-written-none-closed",
     "gc:head-removed-progress-unwritten",
     "gc:overflow-row-written-run-unremoved",
+    // Packs: the replacement packs are durable but the old ones untouched;
+    // an old pack moved to its transition name but not yet finished; an old
+    // pack finished but its objects' progress rows not yet written.
+    "gc:pack-replacements-durable-old-present",
+    "gc:pack-old-staged-unfinished",
+    "gc:pack-old-removed-rows-unwritten",
 ];
 
 /// One GC invocation. A non-consented request is an unlocked read-only report;

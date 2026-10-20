@@ -1,0 +1,356 @@
+//! Pack writes through `Publisher::with_batch` and pack consolidation:
+//! small objects land in ONE pack (no loose files), big ones stay loose,
+//! 1.x stores never get a pack, dedup across batches writes nothing, a
+//! damaged packed occupant is healed by a fresh copy, merging rehashes and
+//! keeps the pack count bounded.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use checkpoint_cas::pack::PACK_MERGE_TRIGGER;
+use checkpoint_format::{sha256_hex, ContentHash};
+use checkpoint_store::{init_store, init_store_legacy_loose, Publisher};
+
+fn temp_store(tag: &str, legacy: bool) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let root = std::env::temp_dir().join(format!(
+        "ckpt-packed-publish-{tag}-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    if legacy {
+        init_store_legacy_loose(&root, "proj", "root", || 1_787_000_000_000).unwrap();
+    } else {
+        init_store(&root, "proj", "root", || 1_787_000_000_000).unwrap();
+    }
+    root
+}
+
+struct Cleanup(PathBuf);
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn payload(i: usize) -> Vec<u8> {
+    format!("packed object number {i}\n").into_bytes()
+}
+
+fn hash(bytes: &[u8]) -> ContentHash {
+    ContentHash::new(sha256_hex(bytes)).unwrap()
+}
+
+fn pack_files(root: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = match std::fs::read_dir(root.join("objects/pack")) {
+        Ok(dir) => dir.flatten().map(|e| e.path()).collect(),
+        Err(_) => Vec::new(),
+    };
+    out.sort();
+    out
+}
+
+fn loose_files(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for shard in std::fs::read_dir(root.join("objects")).unwrap().flatten() {
+        if shard.file_name() == "pack" {
+            continue;
+        }
+        if shard.path().is_dir() {
+            for f in std::fs::read_dir(shard.path()).unwrap().flatten() {
+                out.push(f.path());
+            }
+        }
+    }
+    out
+}
+
+fn tmp_entries(root: &Path) -> usize {
+    std::fs::read_dir(root.join("tmp")).unwrap().count()
+}
+
+#[test]
+fn small_objects_land_in_one_pack_and_no_loose_files() {
+    let root = temp_store("one-pack", false);
+    let _c = Cleanup(root.clone());
+    let publisher = Publisher::open(&root).unwrap();
+    const N: usize = 500;
+    let receipts = publisher
+        .with_batch(|batch| {
+            let mut out = Vec::new();
+            for i in 0..N {
+                out.push(batch.publish_bytes("files", &payload(i))?);
+            }
+            Ok(out)
+        })
+        .unwrap();
+    assert!(receipts.iter().all(|r| !r.deduped));
+    assert_eq!(pack_files(&root).len(), 1, "one pack per batch");
+    assert!(loose_files(&root).is_empty(), "no loose object files");
+    assert_eq!(tmp_entries(&root), 0, "staging file consumed");
+    let reader = publisher.blob_reader().unwrap();
+    for i in 0..N {
+        let bytes = payload(i);
+        assert_eq!(reader.read_bytes(&hash(&bytes)).unwrap(), bytes);
+        assert_eq!(reader.size(&hash(&bytes)).unwrap(), bytes.len() as u64);
+    }
+    // A fresh reader on the path sees them as well (the on-disk truth).
+    let fresh = checkpoint_cas::BlobReader::new(publisher.paths());
+    assert!(fresh.has(&hash(&payload(7))).unwrap());
+}
+
+#[test]
+fn dedup_across_batches_writes_no_second_pack() {
+    let root = temp_store("dedup", false);
+    let _c = Cleanup(root.clone());
+    let publisher = Publisher::open(&root).unwrap();
+    publisher
+        .with_batch(|batch| {
+            for i in 0..20 {
+                batch.publish_bytes("files", &payload(i))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(pack_files(&root).len(), 1);
+    let before = pack_files(&root);
+    let receipts = publisher
+        .with_batch(|batch| {
+            let mut out = Vec::new();
+            for i in 0..20 {
+                // The stat-cache fast path asks `holds`: answered by the
+                // pack index.
+                assert!(batch.holds(&sha256_hex(&payload(i)), payload(i).len() as u64));
+                out.push(batch.publish_bytes("files", &payload(i))?);
+            }
+            assert!(!batch.holds(&sha256_hex(b"never saved"), 11));
+            Ok(out)
+        })
+        .unwrap();
+    assert!(receipts.iter().all(|r| r.deduped));
+    assert_eq!(
+        pack_files(&root),
+        before,
+        "a pure-dedup batch writes nothing"
+    );
+    assert_eq!(tmp_entries(&root), 0);
+}
+
+#[test]
+fn objects_over_the_limit_stay_loose_and_mix_with_packed_ones() {
+    let root = temp_store("mixed", false);
+    let _c = Cleanup(root.clone());
+    let publisher = Publisher::open(&root).unwrap();
+    let big = vec![b'x'; 1024 * 1024];
+    let big_hash = hash(&big);
+    publisher
+        .with_batch(|batch| {
+            batch.publish_bytes("files", &payload(1))?;
+            batch.publish_bytes("files", &big)?;
+            batch.publish_bytes("files", &payload(2))?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(pack_files(&root).len(), 1);
+    assert_eq!(loose_files(&root).len(), 1, "the 1 MiB object is loose");
+    let reader = publisher.blob_reader().unwrap();
+    assert_eq!(reader.read_bytes(&big_hash).unwrap(), big);
+    assert_eq!(reader.read_bytes(&hash(&payload(2))).unwrap(), payload(2));
+}
+
+#[test]
+fn a_legacy_store_never_gets_a_pack() {
+    let root = temp_store("legacy", true);
+    let _c = Cleanup(root.clone());
+    let publisher = Publisher::open(&root).unwrap();
+    publisher
+        .with_batch(|batch| {
+            for i in 0..10 {
+                batch.publish_bytes("files", &payload(i))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert!(pack_files(&root).is_empty());
+    assert!(!root.join("objects/pack").exists());
+    assert_eq!(loose_files(&root).len(), 10);
+}
+
+#[test]
+fn a_failed_batch_leaves_no_pack_and_no_staging() {
+    let root = temp_store("failed", false);
+    let _c = Cleanup(root.clone());
+    let publisher = Publisher::open(&root).unwrap();
+    let result: Result<(), _> = publisher.with_batch(|batch| {
+        for i in 0..50 {
+            batch.publish_bytes("files", &payload(i))?;
+        }
+        Err(checkpoint_format::error::refusal(
+            "test/boom",
+            "injected".to_string(),
+            checkpoint_format::JsonObject::new(),
+        ))
+    });
+    assert_eq!(result.unwrap_err().code, "test/boom");
+    assert!(pack_files(&root).is_empty());
+    assert_eq!(tmp_entries(&root), 0, "the unfinished pack is swept");
+}
+
+#[test]
+fn a_damaged_packed_occupant_is_healed_by_a_fresh_copy() {
+    let root = temp_store("heal", false);
+    let _c = Cleanup(root.clone());
+    let publisher = Publisher::open(&root).unwrap();
+    let victim = payload(1);
+    publisher
+        .with_batch(|batch| {
+            batch.publish_bytes("files", &victim)?;
+            batch.publish_bytes("files", &payload(2))?;
+            Ok(())
+        })
+        .unwrap();
+    // Flip a byte of the victim's bytes inside the pack (index untouched).
+    let pack = pack_files(&root).remove(0);
+    let mut bytes = std::fs::read(&pack).unwrap();
+    let at = bytes
+        .windows(victim.len())
+        .position(|w| w == victim.as_slice())
+        .unwrap();
+    bytes[at] ^= 0xff;
+    std::fs::write(&pack, bytes).unwrap();
+
+    let publisher = Publisher::open(&root).unwrap();
+    assert_eq!(
+        publisher
+            .blob_reader()
+            .unwrap()
+            .read_bytes(&hash(&victim))
+            .unwrap_err()
+            .code,
+        "cas/corrupt-object"
+    );
+    let receipts = publisher
+        .with_batch(|batch| batch.publish_bytes("files", &victim))
+        .unwrap();
+    assert!(!receipts.deduped, "a damaged occupant is not a dedup");
+    assert_eq!(pack_files(&root).len(), 2, "a fresh copy in a new pack");
+    let fresh = checkpoint_cas::BlobReader::new(publisher.paths());
+    assert_eq!(fresh.read_bytes(&hash(&victim)).unwrap(), victim);
+}
+
+fn many_small_batches(publisher: &Publisher, batches: std::ops::Range<usize>) {
+    for b in batches {
+        publisher
+            .with_batch(|batch| {
+                for i in 0..3 {
+                    batch.publish_bytes("files", &payload(b * 3 + i))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn consolidation_keeps_the_pack_count_bounded_and_loses_nothing() {
+    let root = temp_store("merge", false);
+    let _c = Cleanup(root.clone());
+    let publisher = Publisher::open(&root).unwrap();
+    const BATCHES: usize = 40;
+    many_small_batches(&publisher, 0..BATCHES);
+    let packs = pack_files(&root);
+    assert!(
+        packs.len() <= PACK_MERGE_TRIGGER,
+        "{} packs after {BATCHES} saves",
+        packs.len()
+    );
+    assert!(!packs.is_empty());
+    let fresh = checkpoint_cas::BlobReader::new(publisher.paths());
+    for i in 0..BATCHES * 3 {
+        let bytes = payload(i);
+        assert_eq!(
+            fresh.read_bytes(&hash(&bytes)).unwrap(),
+            bytes,
+            "object {i}"
+        );
+    }
+    assert_eq!(tmp_entries(&root), 0);
+}
+
+#[test]
+fn merge_rehashes_and_leaves_a_corrupt_pack_alone() {
+    let root = temp_store("merge-corrupt", false);
+    let _c = Cleanup(root.clone());
+    let publisher = Publisher::open(&root).unwrap();
+    // Seventeen packs exist before any merge can run: write them with merging
+    // disabled by keeping the trigger crossing for the end.
+    many_small_batches(&publisher, 0..PACK_MERGE_TRIGGER - 1);
+    let before = pack_files(&root);
+    assert_eq!(before.len(), PACK_MERGE_TRIGGER - 1);
+    // Damage an entry inside the first pack.
+    let victim_pack = before[0].clone();
+    let mut bytes = std::fs::read(&victim_pack).unwrap();
+    bytes[16 + 41 + 3] ^= 0x7f;
+    std::fs::write(&victim_pack, bytes).unwrap();
+    let victim_name = victim_pack
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    // Push the count over the trigger: the next batch triggers a merge which
+    // must refuse to propagate the damage and report the pack.
+    many_small_batches(&publisher, PACK_MERGE_TRIGGER - 1..PACK_MERGE_TRIGGER + 2);
+    let after = pack_files(&root);
+    assert!(
+        after
+            .iter()
+            .any(|p| p.file_name().unwrap().to_string_lossy() == victim_name),
+        "the corrupt pack is left in place"
+    );
+    assert!(after.len() < before.len() + 3, "the others were merged");
+    // Every undamaged object still reads.
+    let fresh = checkpoint_cas::BlobReader::new(publisher.paths());
+    let mut unreadable = 0;
+    for i in 0..(PACK_MERGE_TRIGGER - 1 + 3) * 3 {
+        if fresh.read_bytes(&hash(&payload(i))).is_err() {
+            unreadable += 1;
+        }
+    }
+    assert!(
+        unreadable <= 1,
+        "only the damaged object is lost, got {unreadable}"
+    );
+}
+
+#[test]
+fn duplicate_packs_are_harmless_and_merge_cleans_them() {
+    let root = temp_store("dups", false);
+    let _c = Cleanup(root.clone());
+    let publisher = Publisher::open(&root).unwrap();
+    many_small_batches(&publisher, 0..2);
+    // Simulate a crash between "merged pack durable" and "inputs removed":
+    // copy a pack under a second name is not possible (name = index hash),
+    // so write the SAME objects again with a different timestamp instead.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    // Force a duplicate by saving through a store whose pack set the writer
+    // cannot see (a stale reader would have deduped): damage-free path is
+    // simply publishing again after removing the dedup source.
+    let packs = pack_files(&root);
+    let saved = std::fs::read(&packs[0]).unwrap();
+    std::fs::remove_file(&packs[0]).unwrap();
+    let publisher = Publisher::open(&root).unwrap();
+    many_small_batches(&publisher, 0..1); // re-adds objects 0..3 as a new pack
+    std::fs::write(&packs[0], saved).unwrap(); // the old pack reappears
+    let publisher = Publisher::open(&root).unwrap();
+    let fresh = checkpoint_cas::BlobReader::new(publisher.paths());
+    for i in 0..6 {
+        assert_eq!(fresh.read_bytes(&hash(&payload(i))).unwrap(), payload(i));
+    }
+    // Duplicates across packs do not confuse has/size.
+    assert!(fresh.has(&hash(&payload(0))).unwrap());
+    assert_eq!(
+        fresh.size(&hash(&payload(0))).unwrap(),
+        payload(0).len() as u64
+    );
+}

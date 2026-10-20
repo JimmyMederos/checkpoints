@@ -14,6 +14,9 @@ pub(crate) const RECEIPT_BUDGET: ByteBudget = ByteBudget::custom("gc-receipt", 6
 pub(crate) struct PendingRun {
     pub run: String,
     pub decisions: Vec<JsonObject>,
+    /// Packs this run meant to replace (`packs.jsonl`): each may be stranded
+    /// under `removals/pack-<name>` by a crash.
+    pub packs: Vec<String>,
 }
 
 fn line(value: JsonValue) -> Result<Vec<u8>, CheckpointError> {
@@ -157,9 +160,37 @@ pub(crate) fn pending_runs(
                 decisions.push(object.clone());
             }
         }
+        let packs_rel = format!("gc/{run}/packs.jsonl");
+        let mut packs = Vec::new();
+        if let Some(bytes) = authority.read_file_bounded(&packs_rel, RECEIPT_BUDGET)? {
+            let text = std::str::from_utf8(&bytes).map_err(|_| {
+                refusal(
+                    "json/invalid-utf8",
+                    "input is not valid UTF-8",
+                    JsonObject::from([("path", JsonValue::from(packs_rel.as_str()))]),
+                )
+            })?;
+            for raw in text.lines().filter(|line| !line.trim().is_empty()) {
+                let parsed = parse_plain_json(raw)?;
+                let name = parsed
+                    .as_object()
+                    .and_then(|row| row.get("pack"))
+                    .and_then(JsonValue::as_str)
+                    .filter(|name| checkpoint_cas::pack::raw_from_hex(name).is_some())
+                    .ok_or_else(|| {
+                        refusal(
+                            "gc/cannot-assess",
+                            "a GC pack row does not name a pack",
+                            JsonObject::from([("path", JsonValue::from(packs_rel.as_str()))]),
+                        )
+                    })?;
+                packs.push(name.to_string());
+            }
+        }
         pending.push(PendingRun {
             run: run.to_string(),
             decisions,
+            packs,
         });
     }
     Ok(pending)
@@ -203,6 +234,10 @@ fn transition_rel(run: &str, kind: &str, id: &str) -> String {
     format!("gc/{run}/removals/{kind}-{id}")
 }
 
+fn pack_transition_rel(run: &str, name: &str) -> String {
+    format!("gc/{run}/removals/pack-{name}")
+}
+
 fn canonical_rel(kind: &str, id: &str) -> Option<String> {
     match kind {
         "record" => checkpoint_format::RecordId::new(id)
@@ -221,6 +256,8 @@ pub(crate) fn recover_pending_transitions(
 ) -> Result<(), CheckpointError> {
     let mut canonical_targets = std::collections::BTreeSet::new();
     let mut restore_plan: Vec<(String, Vec<u8>)> = Vec::new();
+    // (canonical pack path, stranded transition path)
+    let mut pack_restore_plan: Vec<(String, String)> = Vec::new();
     for run in pending {
         let mut expected = std::collections::BTreeSet::new();
         for decision in &run.decisions {
@@ -270,6 +307,19 @@ pub(crate) fn recover_pending_transitions(
                 ));
             }
             expected.insert(format!("{kind}-{id}"));
+        }
+        for name in &run.packs {
+            if !canonical_targets.insert(format!("objects/pack/{name}.pack")) {
+                return Err(refusal(
+                    "gc/cannot-assess",
+                    "pending GC runs claim the same pack more than once",
+                    JsonObject::from([
+                        ("run", JsonValue::from(run.run.as_str())),
+                        ("pack", JsonValue::from(name.as_str())),
+                    ]),
+                ));
+            }
+            expected.insert(format!("pack-{name}"));
         }
         let removals_rel = format!("gc/{}/removals", run.run);
         if let Some(entries) = authority.read_dir_bounded(&removals_rel, ByteBudget::DIR_ENTRIES)? {
@@ -344,6 +394,37 @@ pub(crate) fn recover_pending_transitions(
             crate::seam::pause_point("gc:transition-validated-before-restore");
             restore_plan.push((rel, bytes));
         }
+        for name in &run.packs {
+            let staged_rel = pack_transition_rel(&run.run, name);
+            let Some(staged) = authority.open_regular_file(&staged_rel)? else {
+                continue;
+            };
+            let len = staged
+                .metadata()
+                .map_err(|e| checkpoint_fs::error::io(e, "fstat", &staged_rel))?
+                .len();
+            if len == 0 {
+                // Finished (truncated) transition: nothing to put back.
+                continue;
+            }
+            // A stranded old pack is put back only if it still is exactly
+            // the pack it claims to be (its index hashes to its name).
+            let valid = staged.try_clone().is_ok_and(|handle| {
+                checkpoint_cas::pack::PackFile::open(name.clone(), handle).is_ok()
+            });
+            if !valid {
+                return Err(refusal(
+                    "gc/cannot-assess",
+                    "a stranded removal transition does not match its claimed pack",
+                    JsonObject::from([
+                        ("pack", JsonValue::from(name.as_str())),
+                        ("path", JsonValue::from(staged_rel)),
+                    ]),
+                ));
+            }
+            crate::seam::pause_point("gc:transition-validated-before-restore");
+            pack_restore_plan.push((format!("objects/pack/{name}.pack"), staged_rel));
+        }
         if let Some(entries) = authority.read_dir_bounded(&removals_rel, ByteBudget::DIR_ENTRIES)? {
             for entry in entries {
                 let name = entry.name.to_str().ok_or_else(|| {
@@ -408,6 +489,47 @@ pub(crate) fn recover_pending_transitions(
             })?;
         crate::seam::pause_point("gc:recovery-target-published");
     }
+    for (rel, staged_rel) in pack_restore_plan {
+        // A pack's name is the hash of its index: the same name IS the same
+        // content set, so an existing target needs nothing.
+        if authority.metadata(&rel)?.is_some() {
+            continue;
+        }
+        let Some(mut source) = authority.open_regular_file(&staged_rel)? else {
+            continue;
+        };
+        let (parent, name) = rel.rsplit_once('/').ok_or_else(|| {
+            refusal(
+                "gc/cannot-assess",
+                "a recovery target has no canonical parent",
+                JsonObject::from([("path", JsonValue::from(rel.as_str()))]),
+            )
+        })?;
+        let staged = authority.stage_publication(
+            "tmp",
+            "gc-recover-pack",
+            &[],
+            PublishOptions::ATOMIC_ONLY,
+        )?;
+        let mut sink = staged.file();
+        std::io::copy(&mut source, &mut sink)
+            .map_err(|e| checkpoint_fs::error::io(e, "copy stranded pack", &staged_rel))?;
+        staged.sync_file()?;
+        staged
+            .promote_noreplace(parent, name, PublishOptions::DURABLE)
+            .map_err(|error| {
+                if is_already_exists_code(error.code) {
+                    refusal(
+                        "gc/cannot-assess",
+                        "the canonical address was recreated during atomic GC recovery",
+                        JsonObject::from([("path", JsonValue::from(rel.as_str()))]),
+                    )
+                } else {
+                    error
+                }
+            })?;
+        crate::seam::pause_point("gc:recovery-target-published");
+    }
     Ok(())
 }
 
@@ -450,6 +572,125 @@ fn number_f64(value: f64) -> JsonValue {
     } else {
         JsonValue::ApiNumber(checkpoint_format::ApiNumber::finite(value).unwrap())
     }
+}
+
+/// For each pack holding a collectable object, the set of hashes to drop
+/// from it (every collectable object loses EVERY copy).
+fn pack_drop_sets(
+    plan: &CollectionPlan,
+) -> std::collections::BTreeMap<usize, std::collections::HashSet<checkpoint_cas::pack::RawHash>> {
+    let mut drops: std::collections::BTreeMap<usize, std::collections::HashSet<_>> =
+        Default::default();
+    for row in &plan.collectable {
+        if row.packed.is_empty() {
+            continue;
+        }
+        let Some(raw) = checkpoint_cas::pack::raw_from_hex(&row.id) else {
+            continue;
+        };
+        for &pack in &row.packed {
+            drops.entry(pack).or_default().insert(raw);
+        }
+    }
+    drops
+}
+
+/// Phase A: durable replacement packs of the survivors, after a durable
+/// `packs.jsonl` naming the packs this run will remove (so a crash leaves a
+/// recoverable, explained run).
+fn rewrite_affected_packs(
+    authority: &PlatformRootedDir,
+    root: &Path,
+    run: &str,
+    plan: &CollectionPlan,
+    drops: &std::collections::BTreeMap<
+        usize,
+        std::collections::HashSet<checkpoint_cas::pack::RawHash>,
+    >,
+) -> Result<(), CheckpointError> {
+    if drops.is_empty() {
+        return Ok(());
+    }
+    let mut rows = Vec::new();
+    for &pack in drops.keys() {
+        rows.push(JsonValue::Object(JsonObject::from([
+            ("record_type", JsonValue::from("checkpoint-gc-pack")),
+            ("run", JsonValue::from(run)),
+            ("pack", JsonValue::from(plan.packs[pack].name.as_str())),
+        ])));
+    }
+    write_rows(authority, &format!("gc/{run}/packs.jsonl"), &rows)?;
+    let publisher = crate::publish::Publisher::open(root)?;
+    if publisher.rooted().identity() != authority.identity() {
+        return Err(refusal(
+            "fs/root-identity-changed",
+            "the store root changed while GC prepared its pack rewrite",
+            JsonObject::from([("path", JsonValue::from(root.display().to_string()))]),
+        ));
+    }
+    for (&pack, drop) in drops {
+        authority.revalidate_binding()?;
+        let planned = &plan.packs[pack];
+        match publisher.rewrite_pack_without(&planned.file, drop)? {
+            crate::publish::Rewrite::Corrupt(hash) => {
+                return Err(refusal(
+                    "gc/cannot-assess",
+                    format!(
+                        "refusing to rewrite pack {}: surviving object {hash} fails its rehash",
+                        planned.name
+                    ),
+                    JsonObject::from([
+                        ("reason", JsonValue::from("pack-entry-corrupt")),
+                        ("pack", JsonValue::from(planned.name.as_str())),
+                        ("hash", JsonValue::from(hash)),
+                        (
+                            "recover",
+                            JsonValue::from(
+                                "run `verify`; repair or remove the damaged object, then re-run",
+                            ),
+                        ),
+                    ]),
+                ));
+            }
+            crate::publish::Rewrite::Replaced | crate::publish::Rewrite::Emptied => {}
+        }
+    }
+    crate::seam::crash_point("gc:pack-replacements-durable-old-present");
+    Ok(())
+}
+
+/// Phase B: move each old pack to its durable transition name and finish it
+/// (truncate). Returns the packs actually removed by this run.
+fn remove_old_packs(
+    authority: &PlatformRootedDir,
+    run: &str,
+    plan: &CollectionPlan,
+    drops: &std::collections::BTreeMap<
+        usize,
+        std::collections::HashSet<checkpoint_cas::pack::RawHash>,
+    >,
+) -> Result<std::collections::HashSet<usize>, CheckpointError> {
+    let mut removed = std::collections::HashSet::new();
+    for &pack in drops.keys() {
+        authority.revalidate_binding()?;
+        let planned = &plan.packs[pack];
+        let staged_rel = pack_transition_rel(run, &planned.name);
+        let Some(staged) =
+            authority.stage_witnessed_removal(&planned.rel, &staged_rel, &planned.witness)?
+        else {
+            continue;
+        };
+        crate::seam::pause_point("gc:transition-staged-before-unlink");
+        crate::seam::crash_point("gc:pack-old-staged-unfinished");
+        if let Err(error) = authority.revalidate_binding() {
+            authority.restore_staged_removal(&planned.rel, &staged_rel, &staged)?;
+            return Err(error);
+        }
+        authority.finish_staged_removal(&staged)?;
+        removed.insert(pack);
+        crate::seam::crash_point("gc:pack-old-removed-rows-unwritten");
+    }
+    Ok(removed)
 }
 
 pub(crate) fn sweep(
@@ -509,6 +750,14 @@ pub(crate) fn sweep(
     authority.durable_write(&decisions_rel, &decisions, PublishOptions::DURABLE)?;
     crate::seam::crash_point("gc:receipts-written-nothing-swept");
 
+    // PACKED objects: replacement packs of the survivors are made durable
+    // BEFORE any destructive step (a refusal on a damaged survivor leaves
+    // the store as it was, plus harmless duplicate packs); the old packs
+    // are removed after the records, below, through the same witnessed,
+    // staged, recoverable protocol as loose objects.
+    let drops = pack_drop_sets(plan);
+    rewrite_affected_packs(authority, root, run, plan, &drops)?;
+
     let mut ordered: Vec<&Candidate> = plan.collectable.iter().collect();
     ordered.sort_by(|a, b| {
         let rank = |kind| {
@@ -530,19 +779,30 @@ pub(crate) fn sweep(
     let mut swept_bytes = 0.0_f64;
     let mut absent = Vec::new();
     let progress_rel = format!("{run_dir}/swept.jsonl");
+    let mut removed_packs: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut packs_removed = false;
     for row in ordered {
         authority.revalidate_binding()?;
-        let staged_rel = transition_rel(run, row.kind.as_str(), &row.id);
-        let staged = authority.stage_witnessed_removal(&row.rel, &staged_rel, &row.witness)?;
-        let present = staged.is_some();
-        if let Some(staged) = staged {
-            crate::seam::pause_point("gc:transition-staged-before-unlink");
-            if let Err(error) = authority.revalidate_binding() {
-                authority.restore_staged_removal(&row.rel, &staged_rel, &staged)?;
-                return Err(error);
-            }
-            authority.finish_staged_removal(&staged)?;
+        if !packs_removed && row.kind == checkpoint_history::ObjectKind::Blob {
+            // Every record is gone; the old packs may go now.
+            packs_removed = true;
+            removed_packs = remove_old_packs(authority, run, plan, &drops)?;
         }
+        let staged_rel = transition_rel(run, row.kind.as_str(), &row.id);
+        let mut present = false;
+        if let Some(witness) = &row.witness {
+            let staged = authority.stage_witnessed_removal(&row.rel, &staged_rel, witness)?;
+            present = staged.is_some();
+            if let Some(staged) = staged {
+                crate::seam::pause_point("gc:transition-staged-before-unlink");
+                if let Err(error) = authority.revalidate_binding() {
+                    authority.restore_staged_removal(&row.rel, &staged_rel, &staged)?;
+                    return Err(error);
+                }
+                authority.finish_staged_removal(&staged)?;
+            }
+        }
+        present |= row.packed.iter().any(|pack| removed_packs.contains(pack));
         if row.kind == checkpoint_history::ObjectKind::Record {
             records_remaining -= 1;
             if records_remaining == 0 {
@@ -665,6 +925,7 @@ mod tests {
             grace_ms: 0.0,
             journal: checkpoint_format::JsonObject::new(),
             swept: false,
+            packs: Vec::new(),
         };
         let err = super::sweep(&authority, &root, "gc_taken", &mut plan, &[], || 0.0).unwrap_err();
         assert_eq!(err.code, "gc/receipt-run-exists");

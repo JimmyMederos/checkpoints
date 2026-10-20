@@ -31,7 +31,7 @@ use checkpoint_capture::payload::CaptureRequest;
 use checkpoint_format::{sha256_hex, JsonValue};
 use checkpoint_history::records::RecordStoreReader;
 use checkpoint_store::save::{save_journey, FilesJourneySpec, SaveJourney};
-use checkpoint_store::{init_store, Publisher};
+use checkpoint_store::{init_store_legacy_loose, Publisher};
 
 const FIXED_MS: u64 = 1_787_000_000_000;
 
@@ -56,7 +56,7 @@ fn seed_project(project: &Path) {
 
 /// The crash child: init (idempotent) and run one FILES save journey.
 fn journey_probe(store: &Path, project: &Path) {
-    if let Err(err) = init_store(store, "proj", "root", || FIXED_MS) {
+    if let Err(err) = init_store_legacy_loose(store, "proj", "root", || FIXED_MS) {
         eprintln!("probe init failed: {err}");
         std::process::exit(2);
     }

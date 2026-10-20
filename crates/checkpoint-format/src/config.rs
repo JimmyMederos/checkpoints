@@ -16,7 +16,16 @@ use crate::records::schema_major;
 use crate::value::{JsonObject, JsonValue};
 
 pub const STORE_FILE: &str = "store.json";
-pub const STORE_SCHEMA_VERSION: &str = "1.0";
+/// The schema a NEW store is minted with. "2.x" stores may hold pack files
+/// (`objects/pack/`); "1.x" stores are loose-object only and this engine
+/// still reads AND writes them exactly as before (never writing a pack into
+/// one, so a pre-pack binary never meets a pack). A pre-pack binary refuses
+/// "2.x" by `store/unknown-schema-major`, which is the correct loud failure.
+pub const STORE_SCHEMA_VERSION: &str = "2.0";
+/// Store schema majors this engine can open.
+pub const SUPPORTED_STORE_MAJORS: [i64; 2] = [1, 2];
+/// The first store schema major that may contain pack files.
+pub const STORE_PACKS_MAJOR: i64 = 2;
 
 /// How many rescue heads (`rescue: true`, unpromoted, not current) GC keeps
 /// before it closes the oldest. Overridable by `store.json`
@@ -62,6 +71,11 @@ impl StoreConfig {
 
     pub fn schema_version(&self) -> Option<&str> {
         self.str_field("schema_version")
+    }
+
+    /// Whether this store's schema allows pack files to be written.
+    pub fn allows_packs(&self) -> bool {
+        schema_major(self.value.get("schema_version")).is_some_and(|m| m >= STORE_PACKS_MAJOR)
     }
 
     pub fn project_id(&self) -> Option<&str> {
@@ -178,7 +192,7 @@ pub fn decode_config(text: &str, root: &str) -> Result<StoreConfig, CheckpointEr
     }
 
     let found_version = object.and_then(|o| o.get("schema_version"));
-    if schema_major(found_version) != schema_major(Some(&JsonValue::from(STORE_SCHEMA_VERSION))) {
+    if !schema_major(found_version).is_some_and(|major| SUPPORTED_STORE_MAJORS.contains(&major)) {
         let found_display = found_version
             .map(|v| match v {
                 JsonValue::Str(s) => s.clone(),
@@ -296,7 +310,8 @@ mod tests {
     #[test]
     fn stamp_then_decode_round_trips() {
         let config = decode_config(&stamped_text(&config_object()), "/store").unwrap();
-        assert_eq!(config.schema_version(), Some("1.0"));
+        assert_eq!(config.schema_version(), Some(STORE_SCHEMA_VERSION));
+        assert!(config.allows_packs(), "a fresh store may hold packs");
         assert_eq!(config.project_id(), Some("proj"));
         assert_eq!(config.root_id(), Some("root"));
         assert_eq!(config.integrity().unwrap().len(), 64);
@@ -398,9 +413,19 @@ mod tests {
     }
 
     #[test]
+    fn both_supported_majors_load_and_only_two_allows_packs() {
+        for (version, packs) in [("1.0", false), ("1.9", false), ("2.0", true), ("2.4", true)] {
+            let mut config = config_object();
+            config.set("schema_version", JsonValue::from(version));
+            let decoded = decode_config(&stamped_text(&config), "/store").unwrap();
+            assert_eq!(decoded.allows_packs(), packs, "{version}");
+        }
+    }
+
+    #[test]
     fn unknown_schema_major_refuses() {
         let mut config = config_object();
-        config.set("schema_version", JsonValue::from("2.0"));
+        config.set("schema_version", JsonValue::from("3.0"));
         let err = decode_config(&stamped_text(&config), "/store").unwrap_err();
         assert_eq!(err.code, "store/unknown-schema-major");
         assert_eq!(

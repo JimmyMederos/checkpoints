@@ -71,7 +71,7 @@ fn fresh_config_is_canonical_integrity_stamped_and_lane_shaped() {
     let object = parsed.as_object().unwrap();
 
     // Field set and pinned values.
-    assert_eq!(object.get("schema_version"), Some(&JsonValue::from("1.0")));
+    assert_eq!(object.get("schema_version"), Some(&JsonValue::from("2.0")));
     assert_eq!(
         object.get("record_schema_version"),
         Some(&JsonValue::from("1.0"))

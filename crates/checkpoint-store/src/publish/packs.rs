@@ -1,0 +1,500 @@
+//! Packs on the write side: streaming a pack under `tmp/`, making it durable
+//! and visible, and consolidating small packs (internal/packs/PACKS-V1.md).
+//!
+//! # Writing
+//!
+//! [`PackWriter`] appends entries (`codec | hash | len | bytes`) to a staged
+//! file under `tmp/` through a buffered writer; only the in-memory index
+//! grows. There is no per-object fsync and no per-object rename. When the
+//! batch ends (or the pack would exceed [`PACK_TARGET_BYTES`]) the index and
+//! footer are appended and the pack is made durable by
+//! [`Publisher::finalize_pack`]: fsync the file, rename it NO-REPLACE into
+//! `objects/pack/<name>.pack`, and (at the end of the batch) fsync
+//! `objects/pack/`. The batch law holds only after that last step.
+//!
+//! A pack whose name already exists holds the same index bytes and therefore
+//! the same content set: ours is discarded.
+//!
+//! # Consolidation
+//!
+//! One pack per save would make every command load hundreds of indexes, so
+//! after a batch, if the store holds more than [`PACK_MERGE_TRIGGER`] packs,
+//! the SMALLEST packs are merged: sorted ascending, the two smallest, then
+//! each next pack while it is no larger than twice the sum so far and the
+//! total stays within [`PACK_TARGET_BYTES`]. That is geometric: a pack is
+//! rewritten only when merged with peers of comparable size, so write
+//! amplification is O(log) and the pack count stays O(log(total/min) +
+//! total/target). One call merges at most ~[`PACK_TARGET_BYTES`] of input.
+//! Every entry is REHASHED on the way through; a merge that meets a corrupt
+//! entry is abandoned (nothing is propagated, nothing removed), the pack is
+//! reported and left in place, and the other packs are merged without it.
+//! The new pack is durable before any input is unlinked; a crash in between
+//! leaves duplicates across packs, harmless.
+
+use std::collections::HashSet;
+use std::fs::File;
+use std::io::{BufWriter, Write};
+
+use checkpoint_cas::pack::{
+    encode_entry_header, encode_header, encode_tail, hex_from_raw, HashKeyed, IndexEntry, PackSet,
+    RawHash, ENTRY_HEADER_LEN, HEADER_LEN, PACK_DIR, PACK_MERGE_TRIGGER, PACK_TARGET_BYTES,
+};
+use checkpoint_cas::BlobReader;
+use checkpoint_fs::{PlatformDir, StagedPublication};
+use sha2::Digest;
+
+use super::*;
+
+const WRITE_BUFFER: usize = 256 * 1024;
+
+/// Milliseconds since the Unix epoch (0 if the clock is before it).
+pub(super) fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// A pack being streamed into a staged file under `tmp/`.
+struct OpenPack<'p> {
+    staged: StagedPublication<'p, PlatformDir>,
+    out: BufWriter<File>,
+    entries: Vec<IndexEntry>,
+    /// Bytes written so far (== the next entry's offset).
+    len: u64,
+}
+
+/// A complete pack file (index and footer written, not yet synced).
+pub(super) struct FinishedPack<'p> {
+    staged: StagedPublication<'p, PlatformDir>,
+    pub(super) name: String,
+}
+
+impl<'p> OpenPack<'p> {
+    fn start(publisher: &'p Publisher) -> Result<OpenPack<'p>, CheckpointError> {
+        let staging = try_staging_name(publisher.entropy.as_ref(), "pack")?;
+        let staged = publisher.root.stage_named_publication(
+            "tmp",
+            &staging,
+            &[],
+            checkpoint_fs::PublishOptions::ATOMIC_ONLY,
+        )?;
+        let file = staged
+            .file()
+            .try_clone()
+            .map_err(|e| checkpoint_fs::error::io(e, "clone pack staging handle", "tmp"))?;
+        let mut out = BufWriter::with_capacity(WRITE_BUFFER, file);
+        out.write_all(&encode_header())
+            .map_err(|e| checkpoint_fs::error::io(e, "write pack header", "tmp"))?;
+        Ok(OpenPack {
+            staged,
+            out,
+            entries: Vec::new(),
+            len: HEADER_LEN,
+        })
+    }
+
+    fn append(
+        &mut self,
+        raw: &RawHash,
+        bytes: &[u8],
+        written_at_ms: u64,
+    ) -> Result<(), CheckpointError> {
+        let io = |e| checkpoint_fs::error::io(e, "write pack entry", "tmp");
+        self.entries.push(IndexEntry {
+            hash: *raw,
+            offset: self.len,
+            len: bytes.len() as u64,
+            written_at_ms,
+        });
+        self.out
+            .write_all(&encode_entry_header(raw, bytes.len() as u64))
+            .map_err(io)?;
+        self.out.write_all(bytes).map_err(io)?;
+        self.len += ENTRY_HEADER_LEN + bytes.len() as u64;
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<FinishedPack<'p>, CheckpointError> {
+        let tail = encode_tail(&mut self.entries, self.len);
+        self.out
+            .write_all(&tail.bytes)
+            .and_then(|()| self.out.flush())
+            .map_err(|e| checkpoint_fs::error::io(e, "write pack index", "tmp"))?;
+        Ok(FinishedPack {
+            staged: self.staged,
+            name: tail.name,
+        })
+    }
+}
+
+/// Streams objects into one pack at a time, rolling at `target` bytes.
+pub(super) struct PackWriter<'p> {
+    publisher: &'p Publisher,
+    open: Option<OpenPack<'p>>,
+    target: u64,
+}
+
+impl<'p> PackWriter<'p> {
+    pub(super) fn new(publisher: &'p Publisher, target: u64) -> PackWriter<'p> {
+        PackWriter {
+            publisher,
+            open: None,
+            target,
+        }
+    }
+
+    /// Append one object. Returns the previous pack, finished, when this
+    /// entry would have pushed it past the target size.
+    pub(super) fn append(
+        &mut self,
+        raw: &RawHash,
+        bytes: &[u8],
+        written_at_ms: u64,
+    ) -> Result<Option<FinishedPack<'p>>, CheckpointError> {
+        let mut rolled = None;
+        if let Some(open) = &self.open {
+            if !open.entries.is_empty()
+                && open.len + ENTRY_HEADER_LEN + bytes.len() as u64 > self.target
+            {
+                rolled = self.finish()?;
+            }
+        }
+        if self.open.is_none() {
+            self.open = Some(OpenPack::start(self.publisher)?);
+        }
+        if let Some(open) = &mut self.open {
+            open.append(raw, bytes, written_at_ms)?;
+        }
+        Ok(rolled)
+    }
+
+    /// Finish the current pack, if it holds anything. An empty pack is
+    /// swept, never published.
+    pub(super) fn finish(&mut self) -> Result<Option<FinishedPack<'p>>, CheckpointError> {
+        match self.open.take() {
+            Some(open) if !open.entries.is_empty() => open.finish().map(Some),
+            Some(open) => {
+                open.staged.discard();
+                Ok(None)
+            }
+            None => Ok(None),
+        }
+    }
+}
+
+/// What the durability steps learned about `objects/pack/`.
+#[derive(Default)]
+pub(super) struct PackDirState {
+    /// `Some(true)` if `objects/pack/` did not exist before our first pack.
+    pub(super) created: Option<bool>,
+    /// A pack was renamed into place: the directory needs its fsync.
+    pub(super) dirty: bool,
+}
+
+/// What [`Publisher::consolidate_packs`] did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct MergeReport {
+    /// Number of merges completed.
+    pub merges: usize,
+    /// Input packs unlinked after their replacement was durable.
+    pub removed_inputs: usize,
+    /// `(pack name, object hash)`: a corrupt entry met on the way; that pack
+    /// was left untouched.
+    pub corrupt: Vec<(String, String)>,
+}
+
+/// Which packs to merge: indices into `sizes` (pack file lengths), or
+/// `None`. Pure; see the module doc for the geometric rule.
+pub fn plan_merge(sizes: &[(usize, u64)]) -> Option<Vec<usize>> {
+    let mut sorted: Vec<(usize, u64)> = sizes.to_vec();
+    sorted.sort_by_key(|&(_, len)| len);
+    let mut group: Vec<usize> = Vec::new();
+    let mut sum: u64 = 0;
+    for (i, (index, len)) in sorted.iter().enumerate() {
+        let fits = sum.saturating_add(*len) <= PACK_TARGET_BYTES;
+        let geometric = i < 2 || *len <= sum.saturating_mul(2);
+        if !(fits && geometric) {
+            break;
+        }
+        group.push(*index);
+        sum += len;
+    }
+    (group.len() >= 2).then_some(group)
+}
+
+impl Publisher {
+    /// Whether this store may hold packs: its `store.json` speaks schema
+    /// major >= 2. Read once. Anything unreadable answers `false`: writing
+    /// loose objects is always safe.
+    pub(crate) fn packs_enabled(&self) -> bool {
+        *self.packs_enabled.get_or_init(|| {
+            let Ok(Some(bytes)) = self.root.read_file_bounded(
+                checkpoint_format::config::STORE_FILE,
+                ByteBudget::STORE_CONFIG,
+            ) else {
+                return false;
+            };
+            let Ok(text) = String::from_utf8(bytes) else {
+                return false;
+            };
+            checkpoint_format::decode_config(&text, &self.paths.root.display().to_string())
+                .is_ok_and(|config| config.allows_packs())
+        })
+    }
+
+    /// The authority-bound reader over this store (shares the loaded pack
+    /// set with every other user of it).
+    pub fn blob_reader(&self) -> Result<&BlobReader, CheckpointError> {
+        if let Some(reader) = self.reader.get() {
+            return Ok(reader);
+        }
+        let reader = BlobReader::from_authority(&self.paths, &self.root)?;
+        Ok(self.reader.get_or_init(|| reader))
+    }
+
+    /// Make a finished pack durable and visible: fsync the file, then
+    /// rename it no-replace into `objects/pack/`. `seams` selects the
+    /// batch's crash seams (`save:pack-*`). The directory fsync is the
+    /// caller's, once per batch ([`Publisher::sync_pack_dir`]).
+    pub(super) fn finalize_pack(
+        &self,
+        pack: FinishedPack<'_>,
+        state: &mut PackDirState,
+        seams: bool,
+    ) -> Result<String, CheckpointError> {
+        if seams {
+            crate::seam::crash_point("save:pack-written-unsynced");
+        }
+        pack.staged.sync_file()?;
+        if seams {
+            crate::seam::crash_point("save:pack-synced-unrenamed");
+        }
+        if state.created.is_none() {
+            state.created = Some(self.root.metadata(PACK_DIR)?.is_none());
+        }
+        let file_name = format!("{}.pack", pack.name);
+        let rel = format!("{PACK_DIR}/{file_name}");
+        if self.root.metadata(&rel)?.is_some() {
+            // Same name = same index bytes = same content set: keep theirs.
+            pack.staged.discard();
+        } else if let Err(error) = pack.staged.promote_noreplace(
+            PACK_DIR,
+            &file_name,
+            checkpoint_fs::PublishOptions::ATOMIC_ONLY,
+        ) {
+            // Lost a race to an identical pack: also fine.
+            if self.root.metadata(&rel)?.is_none() {
+                return Err(error);
+            }
+        }
+        state.dirty = true;
+        if seams {
+            crate::seam::crash_point("save:pack-renamed-dir-unsynced");
+        }
+        Ok(pack.name)
+    }
+
+    /// fsync `objects/pack/`, making every renamed pack durable. When
+    /// `state.created`, `objects/` gained the `pack/` entry and its own fsync
+    /// is the caller's (the batch always syncs `objects/` last).
+    pub(super) fn sync_pack_dir(&self, state: &PackDirState) -> Result<(), CheckpointError> {
+        if !state.dirty {
+            return Ok(());
+        }
+        self.root.sync_directory(PACK_DIR)?;
+        Ok(())
+    }
+
+    /// Merge small packs while the store holds more than
+    /// [`PACK_MERGE_TRIGGER`]. Safe to run at any time and from several
+    /// processes at once (identical merges produce identical packs;
+    /// removals of an already-removed input are no-ops).
+    pub fn consolidate_packs(&self) -> Result<MergeReport, CheckpointError> {
+        let mut report = MergeReport::default();
+        if !self.packs_enabled() {
+            return Ok(report);
+        }
+        let reader = self.blob_reader()?;
+        let mut budget = PACK_TARGET_BYTES;
+        let mut left_alone: HashSet<String> = HashSet::new();
+        loop {
+            let set = reader.refresh_pack_set()?;
+            if set.packs().len() <= PACK_MERGE_TRIGGER {
+                break;
+            }
+            let sizes: Vec<(usize, u64)> = set
+                .packs()
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| !left_alone.contains(&p.name))
+                .map(|(i, p)| (i, p.index.file_len))
+                .collect();
+            let Some(group) = plan_merge(&sizes) else {
+                break;
+            };
+            let total: u64 = group.iter().map(|&i| set.packs()[i].index.file_len).sum();
+            if report.merges > 0 && total > budget {
+                break;
+            }
+            budget = budget.saturating_sub(total);
+            match self.merge_group(&set, &group)? {
+                MergeStep::Merged { removed } => {
+                    report.merges += 1;
+                    report.removed_inputs += removed;
+                }
+                MergeStep::Corrupt { pack, hash } => {
+                    left_alone.insert(pack.clone());
+                    report.corrupt.push((pack, hash));
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    fn merge_group(&self, set: &PackSet, group: &[usize]) -> Result<MergeStep, CheckpointError> {
+        // One entry per distinct hash: the first copy, the OLDEST timestamp.
+        let mut chosen: HashKeyed<(usize, IndexEntry, u64)> = HashKeyed::default();
+        for &pack_index in group {
+            for entry in &set.packs()[pack_index].index.entries {
+                chosen
+                    .entry(entry.hash)
+                    .and_modify(|c| c.2 = c.2.min(entry.written_at_ms))
+                    .or_insert((pack_index, *entry, entry.written_at_ms));
+            }
+        }
+        let mut order: Vec<(usize, IndexEntry, u64)> = chosen.into_values().collect();
+        order.sort_unstable_by_key(|(pack_index, entry, _)| (*pack_index, entry.offset));
+
+        let mut writer = PackWriter::new(self, u64::MAX);
+        for (pack_index, entry, written_at_ms) in order {
+            let pack = &set.packs()[pack_index];
+            let bytes = pack
+                .read_entry(&entry)
+                .map_err(|e| checkpoint_fs::error::io(e, "read pack entry", &pack.name))?;
+            let digest: RawHash = sha2::Sha256::digest(&bytes).into();
+            if digest != entry.hash {
+                // Never propagate a corrupt entry. The writer's staged file
+                // is swept by its Drop; every input stays untouched.
+                return Ok(MergeStep::Corrupt {
+                    pack: pack.name.clone(),
+                    hash: hex_from_raw(&entry.hash),
+                });
+            }
+            writer.append(&entry.hash, &bytes, written_at_ms)?;
+        }
+        let Some(finished) = writer.finish()? else {
+            return Ok(MergeStep::Merged { removed: 0 });
+        };
+        let mut state = PackDirState::default();
+        let output = self.finalize_pack(finished, &mut state, false)?;
+        self.sync_pack_dir(&state)?;
+        crate::seam::crash_point("pack:merged-inputs-present");
+        let mut removed = 0;
+        for &pack_index in group {
+            let name = &set.packs()[pack_index].name;
+            if *name == output {
+                continue;
+            }
+            // Best effort: a leftover input is a harmless duplicate that the
+            // next merge removes.
+            if self
+                .root
+                .remove_entry(&format!("{PACK_DIR}/{name}.pack"))
+                .is_ok()
+            {
+                removed += 1;
+            }
+        }
+        crate::seam::crash_point("pack:merged-inputs-removed-dir-unsynced");
+        let _ = self.root.sync_directory(PACK_DIR);
+        Ok(MergeStep::Merged { removed })
+    }
+}
+
+/// The outcome of rewriting a pack without some of its objects.
+pub(crate) enum Rewrite {
+    /// A durable replacement pack holding the survivors.
+    Replaced,
+    /// Nothing survives: no replacement was written.
+    Emptied,
+    /// A SURVIVING entry failed its rehash (raw hash, hex): nothing was
+    /// written. Callers refuse rather than copy damage forward.
+    Corrupt(String),
+}
+
+impl Publisher {
+    /// GC's pack rewrite: write the entries of `pack` that are not in
+    /// `drop` into a replacement pack, REHASHING each on the way (timestamps
+    /// carried), and make it durable. The old pack is untouched; removing
+    /// it is the caller's witnessed, staged, recoverable step.
+    pub(crate) fn rewrite_pack_without(
+        &self,
+        pack: &checkpoint_cas::pack::PackFile,
+        drop: &HashSet<RawHash>,
+    ) -> Result<Rewrite, CheckpointError> {
+        let mut survivors: Vec<&IndexEntry> = pack
+            .index
+            .entries
+            .iter()
+            .filter(|entry| !drop.contains(&entry.hash))
+            .collect();
+        if survivors.is_empty() {
+            return Ok(Rewrite::Emptied);
+        }
+        survivors.sort_unstable_by_key(|entry| entry.offset);
+        let mut writer = PackWriter::new(self, u64::MAX);
+        for entry in survivors {
+            let bytes = pack
+                .read_entry(entry)
+                .map_err(|e| checkpoint_fs::error::io(e, "read pack entry", &pack.name))?;
+            let digest: RawHash = sha2::Sha256::digest(&bytes).into();
+            if digest != entry.hash {
+                return Ok(Rewrite::Corrupt(hex_from_raw(&entry.hash)));
+            }
+            writer.append(&entry.hash, &bytes, entry.written_at_ms)?;
+        }
+        let Some(finished) = writer.finish()? else {
+            return Ok(Rewrite::Emptied);
+        };
+        let mut state = PackDirState::default();
+        self.finalize_pack(finished, &mut state, false)?;
+        self.sync_pack_dir(&state)?;
+        Ok(Rewrite::Replaced)
+    }
+}
+
+enum MergeStep {
+    Merged { removed: usize },
+    Corrupt { pack: String, hash: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_merges_the_two_smallest_then_geometric_peers() {
+        let m = 1024 * 1024;
+        let sizes: Vec<(usize, u64)> = vec![(0, m), (1, m), (2, 40 * m), (3, m), (4, 2 * m)];
+        let group = plan_merge(&sizes).unwrap();
+        // 1+1+1+2 = 5 MiB; 40 MiB > 2 * 5 MiB so the big one stays out.
+        assert_eq!(group.len(), 4);
+        assert!(!group.contains(&2));
+    }
+
+    #[test]
+    fn plan_never_exceeds_the_target_and_needs_two() {
+        assert_eq!(plan_merge(&[(0, 10)]), None);
+        assert_eq!(plan_merge(&[]), None);
+        let big = PACK_TARGET_BYTES / 2 + 1;
+        assert_eq!(plan_merge(&[(0, big), (1, big)]), None);
+        let ok = PACK_TARGET_BYTES / 2;
+        assert_eq!(plan_merge(&[(0, ok), (1, ok)]).map(|g| g.len()), Some(2));
+    }
+
+    #[test]
+    fn plan_skips_peers_that_are_too_large_to_be_geometric() {
+        let sizes = [(0usize, 1u64), (1, 1), (2, 1000)];
+        assert_eq!(plan_merge(&sizes).unwrap().len(), 2);
+    }
+}
