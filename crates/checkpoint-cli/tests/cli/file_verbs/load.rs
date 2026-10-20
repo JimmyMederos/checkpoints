@@ -369,7 +369,7 @@ fn restore_intent_fact(cwd: &std::path::Path) -> JsonValue {
 }
 
 #[test]
-#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
+#[ignore = "intentionally diverges from the retired JS engine: rescue heads carry rescue: true"]
 fn load_compiled_rust_and_frozen_node_match_normalized_journey_and_tree() {
     let rust = TempDir::new("load-rust-twin");
     let node = TempDir::new("load-node-twin");

@@ -355,6 +355,33 @@ fn store_json_retention_overrides_the_default_and_malformed_retention_refuses_be
 }
 
 #[test]
+fn an_unreadable_head_refuses_as_cannot_assess_before_any_effect() {
+    let root = fixture();
+    add_rescue_heads(&root, 10);
+    std::fs::write(
+        root.join("heads").join("pre-main-03.json"),
+        b"{\"checkpoint_id\":null}\n",
+    )
+    .unwrap();
+    for consented in [false, true] {
+        let err = super::support::with_clock(CLOCK, || {
+            checkpoint_store::garbage_collect(checkpoint_store::GcRequest {
+                root: root.clone(),
+                consented,
+                project_id: None,
+            })
+        })
+        .unwrap_err();
+        assert_eq!(err.code, "gc/cannot-assess");
+        let detail = err.detail.get("detail").unwrap().as_object().unwrap();
+        assert_eq!(detail.get("code"), Some(&JsonValue::from("head/bad-shape")));
+    }
+    assert_eq!(std::fs::read_dir(root.join("heads")).unwrap().count(), 11);
+    assert!(!root.join("gc").exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn a_foreign_project_assertion_refuses_before_any_head_is_closed() {
     let root = fixture();
     add_rescue_heads(&root, 10);

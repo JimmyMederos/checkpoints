@@ -1,7 +1,7 @@
 use super::support::{node, rust, tree_bytes, World};
 
 #[test]
-#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
+#[ignore = "intentionally diverges from the retired JS engine: GC output carries rescue_heads and receipt retention"]
 fn report_json_and_text_match_frozen_node_for_ascii_store() {
     for json in [false, true] {
         let rust_world = World::new(if json {
@@ -39,7 +39,7 @@ fn report_json_and_text_match_frozen_node_for_ascii_store() {
 }
 
 #[test]
-#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
+#[ignore = "intentionally diverges from the retired JS engine: GC output carries rescue_heads and receipt retention"]
 fn consented_sweep_matches_complete_node_payload_text_and_durable_store_facts() {
     for json in [false, true] {
         let rust_world = World::new(if json {
@@ -79,7 +79,7 @@ fn consented_sweep_matches_complete_node_payload_text_and_durable_store_facts() 
 }
 
 #[test]
-#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
+#[ignore = "intentionally diverges from the retired JS engine: GC output carries rescue_heads and receipt retention"]
 fn empty_report_and_empty_consented_run_match_frozen_node() {
     for args in [vec!["gc", "--json"], vec!["gc", "--yes", "--json"]] {
         let rust_world = World::new("empty-rust");

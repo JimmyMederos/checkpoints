@@ -68,6 +68,22 @@ fn now_ms() -> f64 {
         .unwrap_or(f64::NAN)
 }
 
+/// The rescue bound reads every head before the mark. A head it cannot read
+/// is the same verdict the root walk would reach (the root set cannot be
+/// enumerated), so it refuses under the collector's one assessment code
+/// rather than leaking the reader's own refusal; the original is kept in the
+/// detail.
+fn rescue_cannot_assess(error: CheckpointError) -> CheckpointError {
+    cannot_assess(
+        "refusing to plan a collection: the rescue heads could not be assessed",
+        error.message.clone(),
+        JsonObject::from([
+            ("code", JsonValue::from(error.code)),
+            ("detail", JsonValue::Object(error.detail)),
+        ]),
+    )
+}
+
 fn cannot_assess(prefix: &str, reason: String, detail: JsonObject) -> CheckpointError {
     refusal(
         "gc/cannot-assess",
@@ -184,7 +200,7 @@ pub fn garbage_collect(request: GcRequest) -> Result<GcOutcome, CheckpointError>
                 validate_store_config(&request.root, &authority, request.project_id.as_deref())?;
             let limit = config.max_rescue_heads(&request.root.display().to_string())?;
             let store = StoreReader::from_authority(&request.root, &authority)?;
-            rescue::plan(&authority, &store, limit)?
+            rescue::plan(&authority, &store, limit).map_err(rescue_cannot_assess)?
         };
         // The preview marks AS IF the planned heads were closed, so what it
         // reports freeable is what `--yes` (which closes first) will find.
@@ -245,7 +261,8 @@ pub fn garbage_collect(request: GcRequest) -> Result<GcOutcome, CheckpointError>
         let (rescue_plan, rescue_outcome) = {
             let store = StoreReader::from_authority(&request.root, &authority)?;
             rescue::reconcile_pending(&authority, &pending, now_ms())?;
-            let rescue_plan = rescue::plan(&authority, &store, limit)?;
+            let rescue_plan =
+                rescue::plan(&authority, &store, limit).map_err(rescue_cannot_assess)?;
             let closed = rescue::close(&authority, &store, &run, &rescue_plan, now_ms)?;
             (rescue_plan, closed)
         };

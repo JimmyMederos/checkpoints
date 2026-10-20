@@ -1,7 +1,7 @@
 use super::support::{clone_world, env_manifest_path, run, run_node, tree_bytes, world, KEY_B64};
 
 #[test]
-#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
+#[ignore = "intentionally diverges from the retired JS engine: evidence_complete is false when the ENV manifest is unreadable"]
 fn restore_dry_run_ignores_corrupt_manifest_but_real_run_refuses_without_motion() {
     let rust_world = world("corrupt-rust");
     let node_world = clone_world(&rust_world, "corrupt-node");

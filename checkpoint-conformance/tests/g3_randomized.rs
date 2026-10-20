@@ -28,7 +28,7 @@ use g3::{
 };
 
 #[test]
-#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
+#[ignore = "intentionally diverges from the retired JS engine: rescue heads carry rescue: true"]
 fn g3_randomized_differential() {
     require_node();
 

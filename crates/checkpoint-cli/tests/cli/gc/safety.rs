@@ -36,7 +36,7 @@ fn yes_and_truthy_inline_yes_sweep_while_dry_run_plus_yes_still_sweeps() {
 }
 
 #[test]
-#[ignore = "differential against the retired JS engine; set CHECKPOINT_JS_ORACLE and run with --ignored"]
+#[ignore = "intentionally diverges from the retired JS engine: GC output carries rescue_heads and receipt retention"]
 fn truthy_boolean_and_dry_run_plus_yes_match_frozen_node_consequences() {
     for args in [
         vec!["gc", "--yes=false", "--json"],
