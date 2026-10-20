@@ -15,7 +15,7 @@ tree=${1:?usage: scripts/bench.sh <tree> [runs]}
 runs=${2:-3}
 repo=$(cd "$(dirname "$0")/.." && pwd)
 cargo build --quiet --release -p checkpoint-cli --manifest-path "$repo/Cargo.toml"
-bin="${CARGO_TARGET_DIR:-$repo/target}/release/checkpoint-rs"
+bin="${CARGO_TARGET_DIR:-$repo/target}/release/ckpt"
 
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/ckpt-bench.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
@@ -27,7 +27,15 @@ files=$(find "$scratch/src" -type f | wc -l | tr -d ' ')
 bytes=$(du -sk "$scratch/src" | cut -f1)
 
 TIMEFORMAT=%R
-measure() { { time "$@" >/dev/null 2>&1; } 2>&1; }
+# Prints the wall time; on failure prints the command and its output to
+# stderr and fails, so a refused step can never vanish into a blank result.
+measure() {
+  local log="$scratch/last.log"
+  { time "$@" >"$log" 2>&1; } 2>&1 && return 0
+  echo "bench: failed: $*" >&2
+  tail -20 "$log" >&2
+  return 1
+}
 median() { sort -n | awk '{a[NR]=$1} END {print a[int((NR+1)/2)]}'; }
 
 declare -A results
