@@ -532,3 +532,136 @@ fn a_nested_repository_that_appears_late_in_an_ignored_root_stops_the_delete() {
     assert!(trash_tree(&sb).join("target/late/lib/.git").exists());
     assert_eq!(text(&sb.record(&id), &["state"]), "reclaiming");
 }
+
+// ---------------------------------------------------------------------
+// H7: resume edge cases
+// ---------------------------------------------------------------------
+
+/// Stop a reclaim right after `phase: deleting` is recorded: the tree is in
+/// the trash, verified, with nothing deleted yet.
+fn crash_in_deleting(sb: &Sandbox) {
+    let out = sb.ckpt_crash(
+        "ws-reclaim:deleting-recorded-nothing-deleted",
+        &["ws", "reclaim", "alpha", "--yes", "--json"],
+    );
+    assert!(
+        out.stdout.contains("CRASH-POINT"),
+        "the child did not die at the seam: {}{}",
+        out.stdout,
+        out.stderr
+    );
+}
+
+/// Replace `"<key>": "<text>"` in a record's JSON with `"<key>": null`.
+fn null_out(sb: &Sandbox, id: &str, key: &str) {
+    let path = sb.store().join("workspaces").join(format!("{id}.json"));
+    let body = fs::read_to_string(&path).unwrap();
+    let at = body.find(&format!("\"{key}\"")).expect("the key is there");
+    let colon = at + body[at..].find(':').unwrap() + 1;
+    let open = colon + body[colon..].find('"').unwrap();
+    let close = open + 1 + body[open + 1..].find('"').unwrap();
+    let edited = format!("{} null{}", &body[..colon], &body[close + 1..]);
+    fs::write(&path, edited).unwrap();
+}
+
+#[test]
+fn a_resume_in_the_trash_with_no_recorded_identity_is_cannot_tell_not_skipped() {
+    let sb = Sandbox::new("resume-noident");
+    let tree = sb.tree("alpha");
+    let id = sb.adopt(&tree);
+    crash_in_deleting(&sb);
+    null_out(&sb, &id, "dir_identity");
+    let trash = trash_tree(&sb);
+    // An impostor would have been deleted: the identity check was skipped.
+    let out = sb.ckpt(&["ws", "reclaim", "alpha", "--yes", "--json"]);
+    assert_eq!(out.code, 3, "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("ws/cannot-tell"), "{}", out.stdout);
+    assert!(out.stdout.contains("identity"), "{}", out.stdout);
+    assert!(trash.join("src/lib.rs").exists(), "nothing was touched");
+    assert_eq!(text(&sb.record(&id), &["state"]), "reclaiming");
+}
+
+/// The path of the head file of `id`.
+fn head_file(sb: &Sandbox, id: &str) -> PathBuf {
+    sb.store()
+        .join("heads")
+        .join(checkpoint_format::heads::head_filename(id).unwrap())
+}
+
+#[test]
+fn a_gone_tree_with_a_broken_rescue_is_damaged_never_reclaimed() {
+    for how in ["head-missing", "object-missing"] {
+        let sb = Sandbox::new("resume-damaged");
+        let tree = sb.tree("alpha");
+        let id = sb.adopt(&tree);
+        crash_in_deleting(&sb);
+        // The tree in the trash is removed by hand, and something else now
+        // stands at the original path.
+        fs::remove_dir_all(trash_tree(&sb)).unwrap();
+        write(&tree, "someone-elses.txt", "not the workspace's tree\n");
+        match how {
+            "head-missing" => fs::remove_file(head_file(&sb, &id)).unwrap(),
+            _ => {
+                // Every object the rescue names is gone from the store.
+                let objects = ws_sandbox::files_under(&sb.store().join("objects"));
+                assert!(!objects.is_empty(), "the store holds objects");
+                for (name, _) in objects {
+                    fs::remove_file(sb.store().join("objects").join(name)).unwrap();
+                }
+            }
+        }
+
+        let out = sb.ckpt(&["ws", "reclaim", "alpha", "--yes", "--json"]);
+        assert_ne!(out.code, 0, "{how}: {}{}", out.stdout, out.stderr);
+        assert!(
+            out.stderr.contains("ws/reclaim-damaged"),
+            "{how}: {}",
+            out.stderr
+        );
+        let record = sb.record(&id);
+        assert_eq!(text(&record, &["state"]), "damaged", "{how}");
+        assert!(
+            !text(&record, &["reclaim", "note"]).is_empty(),
+            "{how}: the record says what is wrong"
+        );
+        // It is reported by `ws list`, and the other directory is untouched.
+        let list = sb.ckpt(&["ws", "list"]);
+        assert!(list.stdout.contains("DAMAGED"), "{how}: {}", list.stdout);
+        assert_eq!(
+            fs::read_to_string(tree.join("someone-elses.txt")).unwrap(),
+            "not the workspace's tree\n"
+        );
+        // A damaged reclaim is not retried as if it were fresh.
+        let again = sb.ckpt(&["ws", "reclaim", "alpha", "--yes"]);
+        assert_eq!(again.code, 1, "{how}: {}{}", again.stdout, again.stderr);
+        assert!(
+            again.stderr.contains("ws/reclaim-damaged"),
+            "{how}: {}",
+            again.stderr
+        );
+    }
+}
+
+#[test]
+fn a_gone_tree_with_an_intact_rescue_is_reclaimed_and_the_other_directory_is_left_alone() {
+    let sb = Sandbox::new("resume-gone-ok");
+    let tree = sb.tree("alpha");
+    let id = sb.adopt(&tree);
+    crash_in_deleting(&sb);
+    fs::remove_dir_all(trash_tree(&sb)).unwrap();
+    write(&tree, "someone-elses.txt", "not the workspace's tree\n");
+
+    let out = sb.ckpt(&["ws", "reclaim", "alpha", "--yes", "--json"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(text(&sb.record(&id), &["state"]), "reclaimed");
+    assert_eq!(
+        fs::read_to_string(tree.join("someone-elses.txt")).unwrap(),
+        "not the workspace's tree\n"
+    );
+    // The rescue it relied on is whole.
+    let restored = sb.restored(&id, &sb.0.join("restored"));
+    assert!(
+        restored.iter().any(|(n, _)| n == "src/lib.rs"),
+        "{restored:?}"
+    );
+}

@@ -31,7 +31,9 @@ use checkpoint_workspace::reclaim::{
     self, public_record, Location, Plan, ReclaimOptions, ReclaimPlan, ReclaimReport, RescueState,
     ResumePlan, SaveOutcome, VcsReclaim,
 };
-use checkpoint_workspace::registry::{Record, Registry, STATE_RECLAIMED, STATE_RECLAIMING};
+use checkpoint_workspace::registry::{
+    Record, Registry, STATE_DAMAGED, STATE_RECLAIMED, STATE_RECLAIMING,
+};
 
 use crate::args::ParsedArgs;
 use crate::emit::{bytes, emit};
@@ -260,14 +262,25 @@ pub(crate) fn cmd_ws_reclaim(
                     writeln!(stdout, "{line}").map_err(CliError::from)?;
                 }
             }
-            let report = reclaim::execute(&registry, &ident, plan.clone())?;
-            emit(
-                parsed,
-                &reclaimed_json(&report, false),
-                &reclaimed_lines(&report),
-                stdout,
-            )?;
-            Ok(0)
+            match reclaim::execute(&registry, &ident, plan.clone()) {
+                Ok(report) => {
+                    emit(
+                        parsed,
+                        &reclaimed_json(&report, false),
+                        &reclaimed_lines(&report),
+                        stdout,
+                    )?;
+                    Ok(0)
+                }
+                // Same as a fresh run: a tree or record that cannot be shown
+                // to be the right one is "cannot tell" (3), not a failure.
+                Err(err) if err.code == "ws/cannot-tell" => {
+                    writeln!(stdout, "REFUSED [{}] {}", err.code, err.message)
+                        .map_err(CliError::from)?;
+                    Ok(3)
+                }
+                Err(err) => Err(err.into()),
+            }
         }
         Plan::Fresh(fresh) => {
             let lines = plan_lines(fresh, dry_run);
@@ -698,6 +711,14 @@ pub(crate) fn state_note(record: &Record) -> Option<String> {
         STATE_RECLAIMING => Some(format!(
             "RECLAIMING: finish it with `ckpt ws reclaim {} --yes`",
             record.name
+        )),
+        STATE_DAMAGED => Some(format!(
+            "DAMAGED: {}",
+            record
+                .reclaim
+                .as_ref()
+                .and_then(|i| i.note.as_deref())
+                .unwrap_or("the tree is gone and the rescue could not be verified")
         )),
         STATE_RECLAIMED => {
             let info = record.reclaim.as_ref();

@@ -22,7 +22,7 @@ use checkpoint_format::error::refusal;
 use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_workspace::registry::{
     liveness, AdoptKind, AdoptOutcome, AdoptRequest, Listing, Liveness, MarkerState, PathState,
-    Record, Registry, MARKER_FILE, STATE_READY, STATE_RECLAIMED, STATE_RECLAIMING,
+    Record, Registry, MARKER_FILE, STATE_DAMAGED, STATE_READY, STATE_RECLAIMED, STATE_RECLAIMING,
 };
 use checkpoint_workspace::{workspace_status, WorkspaceStatus};
 
@@ -170,6 +170,7 @@ fn row_health(row: &Row) -> &'static str {
     match row.record.state.as_str() {
         STATE_RECLAIMING => "reclaiming",
         STATE_RECLAIMED => "reclaimed",
+        STATE_DAMAGED => "damaged",
         _ => health(&row.live),
     }
 }
@@ -389,6 +390,7 @@ fn list_lines(store: &std::path::Path, listing: &Listing, rows: &[Row]) -> Vec<S
         let word = match row.record.state.as_str() {
             STATE_RECLAIMING => "RECLAIMING",
             STATE_RECLAIMED => "RECLAIMED",
+            STATE_DAMAGED => "DAMAGED",
             _ => health_text(health(&row.live)),
         };
         let line = format!(

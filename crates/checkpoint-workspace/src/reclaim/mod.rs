@@ -38,6 +38,7 @@ pub mod vcs;
 
 use std::path::{Path, PathBuf};
 
+use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 use checkpoint_fs::PlatformRootedDir;
 use checkpoint_store::{random_bytes_from, GetrandomSource};
@@ -49,7 +50,9 @@ pub use rescue::{
 pub use vcs::{blockers as vcs_blockers, Blocker, GitReclaim, Storage, VcsReclaim};
 
 use crate::git::Vcs;
-use crate::registry::{Record, Registry, STATE_READY, STATE_RECLAIMED, STATE_RECLAIMING};
+use crate::registry::{
+    Record, Registry, STATE_DAMAGED, STATE_READY, STATE_RECLAIMED, STATE_RECLAIMING,
+};
 use crate::saved::Saved;
 use crate::status::{workspace_status_against, WorkspaceStatus};
 
@@ -146,6 +149,26 @@ pub fn plan(
 ) -> Result<Plan, CheckpointError> {
     match record.state.as_str() {
         STATE_RECLAIMED => return Ok(Plan::AlreadyReclaimed(Box::new(record))),
+        STATE_DAMAGED => {
+            return Err(refusal(
+                "ws/reclaim-damaged",
+                format!(
+                    "the earlier reclaim of {} ended with its tree gone and its rescue not \
+                     whole ({}). It is not retried: check the store, then ask for help rather \
+                     than reclaiming again",
+                    record.name,
+                    record
+                        .reclaim
+                        .as_ref()
+                        .and_then(|i| i.note.as_deref())
+                        .unwrap_or("no detail was recorded")
+                ),
+                JsonObject::from([(
+                    "workspace_id",
+                    JsonValue::from(record.workspace_id.as_str()),
+                )]),
+            ))
+        }
         STATE_RECLAIMING => {
             if let Some(resume) = resume_location(&record)? {
                 return Ok(Plan::Resume(Box::new(resume)));

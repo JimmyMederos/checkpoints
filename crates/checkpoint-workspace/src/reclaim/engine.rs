@@ -60,7 +60,7 @@ use crate::observe::Walked;
 use crate::policy::{self, ResolvedPolicy};
 use crate::registry::{
     canonical_tree, now_iso, ReclaimInfo, Record, Registry, VcsCleanup, PHASE_DELETING, PHASE_DONE,
-    PHASE_INTENT, STATE_READY, STATE_RECLAIMED, STATE_RECLAIMING,
+    PHASE_INTENT, STATE_DAMAGED, STATE_READY, STATE_RECLAIMED, STATE_RECLAIMING,
 };
 use crate::saved::{load_manifest, Saved};
 
@@ -876,6 +876,73 @@ impl<'a> Run<'a> {
         )
     }
 
+    /// A reclaim whose tree is gone may only be called `reclaimed` if the
+    /// rescue it was meant to leave behind is whole: the head exists and every
+    /// object its tip (and the recorded checkpoint) names reads back intact.
+    /// Otherwise the record says `damaged`, with what is wrong, and this
+    /// returns the refusal to report.
+    fn require_rescue_whole(&mut self, info: &ReclaimInfo) -> Result<(), CheckpointError> {
+        let Some(problem) = self.rescue_problem(info) else {
+            return Ok(());
+        };
+        let op = self.op.clone();
+        let note = format!("the tree is gone and the rescue is not whole: {problem}");
+        let recorded = self
+            .registry
+            .update("ws-reclaim", &self.record.workspace_id, |r| {
+                if let Some(info) = r.reclaim.as_mut() {
+                    if info.op == op {
+                        info.note = Some(note.clone());
+                        r.state = STATE_DAMAGED.to_string();
+                    }
+                }
+                Ok(())
+            });
+        Err(refusal(
+            "ws/reclaim-damaged",
+            format!(
+                "{}'s tree is gone but its rescue is not whole: {problem}. It was NOT marked \
+                 reclaimed{}",
+                self.record.name,
+                if recorded.is_ok() {
+                    "; its record now says `damaged`"
+                } else {
+                    " (and its record could not be updated)"
+                }
+            ),
+            JsonObject::from([(
+                "workspace_id",
+                JsonValue::from(self.record.workspace_id.as_str()),
+            )]),
+        ))
+    }
+
+    fn rescue_problem(&mut self, info: &ReclaimInfo) -> Option<String> {
+        let reader = StoreReader::new(&self.store);
+        let tip = match reader.resolve(Some(self.head.as_str())) {
+            Ok(resolved) => resolved.id,
+            Err(err) => {
+                return Some(format!(
+                    "the rescue head {} cannot be read ({})",
+                    self.head,
+                    err.code_string()
+                ))
+            }
+        };
+        let mut checkpoints = vec![tip];
+        if let Some(recorded) = &info.rescue_checkpoint {
+            if !checkpoints.contains(recorded) {
+                checkpoints.push(recorded.clone());
+            }
+        }
+        for checkpoint in checkpoints {
+            if let Err(err) = verify_objects(&self.store, &checkpoint, &mut self.proven) {
+                return Some(format!("checkpoint {checkpoint}: {}", err.message));
+            }
+        }
+        None
+    }
+
     fn stamp(&self) -> Result<(), CheckpointError> {
         let workspace = self.record.workspace_id.clone();
         let head = self.head.clone();
@@ -1000,7 +1067,9 @@ impl<'a> Run<'a> {
             let trash = self.reopen_trash(&record, &info)?;
             if trash.root.metadata(&trash.op)?.is_none() {
                 // Another run finished the deletion between the plan and
-                // now: only the record is left.
+                // now: only the record is left. (Or the tree was removed by
+                // hand: the rescue must be whole before this is `reclaimed`.)
+                self.require_rescue_whole(&info)?;
                 let measured = info.saved_bytes.saturating_add(info.ignored_bytes);
                 let mut report = self.finish(measured)?;
                 report.resumed = true;
@@ -1013,20 +1082,34 @@ impl<'a> Run<'a> {
             if let Some(blocker) = findings.blockers(false).into_iter().next() {
                 return Err(stopped(&record, blocker.message, blocker.code));
             }
-            if let Some(want) = &info.dir_identity {
-                if &identity_text(in_trash.identity()) != want {
-                    return Err(refusal(
-                        "ws/trash-mismatch",
-                        format!(
-                            "{} is not the directory this reclaim moved there (identity {} \
-                             recorded, {} found); it was not touched",
-                            trash.path.display(),
-                            want,
-                            identity_text(in_trash.identity())
-                        ),
-                        JsonObject::new(),
-                    ));
-                }
+            // The directory in the trash must be shown to be the one this
+            // reclaim moved there. A record that names no identity cannot
+            // show it, so that is "cannot tell", never "skip the check".
+            let Some(want) = &info.dir_identity else {
+                return Err(refusal(
+                    "ws/cannot-tell",
+                    format!(
+                        "the record of {} names no directory identity for the tree in the trash \
+                         area, so {} cannot be shown to be the tree this reclaim moved there; it \
+                         was not touched",
+                        record.name,
+                        trash.path.display()
+                    ),
+                    JsonObject::new(),
+                ));
+            };
+            if &identity_text(in_trash.identity()) != want {
+                return Err(refusal(
+                    "ws/trash-mismatch",
+                    format!(
+                        "{} is not the directory this reclaim moved there (identity {} \
+                         recorded, {} found); it was not touched",
+                        trash.path.display(),
+                        want,
+                        identity_text(in_trash.identity())
+                    ),
+                    JsonObject::new(),
+                ));
             }
             if info.phase == PHASE_INTENT && !marker_agrees(&in_trash, &record) {
                 return Err(refusal(
@@ -1047,7 +1130,11 @@ impl<'a> Run<'a> {
         } else {
             // The tree is gone from the trash area and from its path (the
             // deletion finished, or something else removed it): what is
-            // left is the stamp, the VCS cleanup and the record.
+            // left is the stamp, the VCS cleanup and the record. But `gone`
+            // can also mean a tree removed by hand before the rescue was
+            // complete, or a different directory now standing at the path:
+            // only a rescue that reads back whole earns `reclaimed`.
+            self.require_rescue_whole(&info)?;
             let measured = info.saved_bytes.saturating_add(info.ignored_bytes);
             self.finish(measured)?
         };

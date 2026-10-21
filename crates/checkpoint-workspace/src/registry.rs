@@ -74,6 +74,9 @@ pub const BACKEND_ADOPTED: &str = "adopted";
 pub const STATE_READY: &str = "ready";
 pub const STATE_RECLAIMING: &str = "reclaiming";
 pub const STATE_RECLAIMED: &str = "reclaimed";
+/// A reclaim whose tree is gone and whose rescue could not be verified: the
+/// record says so instead of `reclaimed`, and `ws reclaim` will not retry it.
+pub const STATE_DAMAGED: &str = "damaged";
 
 const RECORD_BUDGET: ByteBudget = ByteBudget {
     role: "workspace-record",
