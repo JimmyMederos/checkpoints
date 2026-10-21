@@ -1,12 +1,12 @@
 //! Strict hand-rolled JSON parser with explicit canonical/plain number policy
 //! (the dependency policy forbids serde).
 //!
-//! This parser is the Rust half of the JS `JSON.parse(text)` →
-//! `canonicalize(value)` pipeline, and it reproduces that pipeline's
+//! This parser follows the ECMAScript `JSON.parse(text)` →
+//! canonicalize pipeline, and it reproduces that pipeline's
 //! *observable* behavior exactly:
 //!
 //! - **Numbers are parsed as IEEE-754 doubles, then classified.** This is
-//!   what `JSON.parse` does, and it has three consequences the oracle tests
+//!   what `JSON.parse` does, and it has three consequences the tests
 //!   pin byte-for-byte:
 //!     - an integral-valued literal with a fraction or exponent (`1e2`,
 //!       `5.0`, `-0`) parses fine and canonicalizes to its plain decimal
@@ -19,24 +19,24 @@
 //!       silently kept at full precision.
 //!       Rust's `f64` parser is correctly rounded (round-to-nearest-even),
 //!       the same as V8's, so the two agree on every literal.
-//! - **Duplicate keys**: last value wins, first position kept (JS `Object`
+//! - **Duplicate keys**: last value wins, first position kept (ECMAScript `Object`
 //!   semantics; see `JsonObject::set`).
 //! - **`\uXXXX` escapes**, including surrogate pairs, are decoded. A LONE
 //!   surrogate is a refusal (`json/lone-surrogate`), never a lossy
 //!   conversion — see the crate-level docs for why this is a deliberate,
-//!   pinned divergence from `JSON.parse` (which accepts them).
-//! - **Depth is bounded** (`MAX_DEPTH`, ruling R-8): a hostile deeply-nested
+//!   pinned difference from `JSON.parse` (which accepts them).
+//! - **Depth is bounded** (`MAX_DEPTH`): a hostile deeply-nested
 //!   input is refused (`json/too-deep`), not stack-overflowed — the parser
 //!   is iterative with an explicit heap stack, so the refusal fires before
 //!   the bound is crossed on ANY thread stack size. Persisted entities are
 //!   NOT shallow by construction: a manifest nested ~600 deep is
-//!   demonstrably valid on the JS side (adversarial finding F-5 falsified
+//!   demonstrably valid (it falsified
 //!   the earlier "persisted entities are shallow" premise), so the bound
 //!   sits above that with margin and below the measured V8 ceiling.
 //! - **Malformed input** is a typed refusal (`json/malformed`), never a
-//!   panic. In JS a `SyntaxError` escapes raw; `loadConfig` wraps it into
-//!   `store/config-unreadable` and record reads let it propagate. The
-//!   `json/*` codes are the Rust-side spelling of that SyntaxError.
+//!   panic. In ECMAScript a `SyntaxError` escapes raw; a store config wraps
+//!   it into `store/config-unreadable` and record reads let it propagate. The
+//!   `json/*` codes are the spelling of that SyntaxError.
 //!
 //! Whitespace is JSON's four: space, tab, LF, CR.
 
@@ -46,11 +46,11 @@ use crate::value::{ApiNumber, JsonObject, JsonValue};
 
 /// Maximum array/object nesting the parser (and canonicalizer) accept.
 ///
-/// Ruling R-8 (after adversarial finding F-5): the bound is 1024 — above
-/// the deepest payload demonstrated valid on the JS side (a manifest at
+/// The bound is 1024 — above
+/// the deepest payload known to be valid (a manifest at
 /// depth ~600) and below the measured V8 `canonicalize` ceiling (~1812 on
 /// node v24.19), so every payload this crate accepts still round-trips
-/// through the JS reference implementation. Parser and canonicalizer are
+/// through an ECMAScript implementation. Parser and canonicalizer are
 /// iterative with explicit heap stacks, so a breach refuses `json/too-deep`
 /// / `canonical/too-deep` on any thread stack size instead of overflowing.
 pub const MAX_DEPTH: usize = 1024;
@@ -65,7 +65,7 @@ pub fn parse_json(text: &str) -> Result<JsonValue, CheckpointError> {
 ///
 /// The grammar, depth bound, duplicate-key law, Unicode handling and error
 /// offsets are exactly [`parse_json`]'s. Only number admission differs:
-/// safe integral JavaScript Numbers remain [`JsonValue::Int`], while finite
+/// safe integral ECMAScript Numbers remain [`JsonValue::Int`], while finite
 /// fractional or unsafe integral Numbers become finite-by-construction
 /// [`ApiNumber`]. A literal that rounds to infinity refuses rather than
 /// constructing or rendering a non-finite value.
@@ -104,8 +104,8 @@ fn parse_with_number_policy(
 
 /// Parse JSON bytes. Input must be valid UTF-8.
 ///
-/// DIVERGENCE (pinned in the crate docs): Node's `readFile(path, "utf8")`
-/// lossy-decodes invalid UTF-8 to U+FFFD before `JSON.parse` sees it. This
+/// DIFFERENCE (pinned in the crate docs): a lossy UTF-8 read would
+/// decode invalid UTF-8 to U+FFFD before `JSON.parse` sees it. This
 /// function refuses instead (`json/invalid-utf8`): a store file with invalid
 /// UTF-8 is corrupt, and a lossy read could turn corruption into *valid but
 /// different* JSON — a silently different content address.
@@ -124,13 +124,12 @@ struct Parser<'a> {
     text: &'a str,
     bytes: &'a [u8],
     pos: usize,
-    /// JS-style path (`$`, `$.key`, `$[0]`) maintained for refusal messages,
-    /// matching the paths `canonical.mjs` builds.
+    /// Path (`$`, `$.key`, `$[0]`) maintained for refusal messages.
     path: String,
     number_policy: NumberPolicy,
 }
 
-/// One open container on the parser's explicit stack (ruling R-8: the
+/// One open container on the parser's explicit stack (the
 /// parser is iterative, so a hostile deep document refuses `json/too-deep`
 /// instead of overflowing the native call stack).
 enum Frame {
@@ -185,7 +184,7 @@ impl<'a> Parser<'a> {
 
     /// Parse one JSON value at the cursor.
     ///
-    /// Iterative, with an explicit heap stack (ruling R-8): native recursion
+    /// Iterative, with an explicit heap stack: native recursion
     /// would let a document near `MAX_DEPTH` overflow a small thread stack
     /// before the refusal could fire. The depth check runs when a container
     /// OPENS, before its bracket is consumed, so a refusal reports the same
@@ -273,7 +272,7 @@ impl<'a> Parser<'a> {
                         let key = pending_key
                             .take()
                             .expect("pending key is set before descending");
-                        // Duplicate key: last value wins (JS semantics).
+                        // Duplicate key: last value wins (ECMAScript semantics).
                         object.set(key, value);
                     }
                 }
@@ -466,8 +465,8 @@ impl<'a> Parser<'a> {
         Ok(value)
     }
 
-    /// Parse a JSON number literal and classify it exactly like the JS
-    /// `JSON.parse` → `canonicalize` pipeline: double parse, integer check,
+    /// Parse a JSON number literal and classify it exactly like the ECMAScript
+    /// `JSON.parse` → canonicalize pipeline: double parse, integer check,
     /// safe-integer check. See the module docs for the three consequences.
     fn parse_number(&mut self) -> Result<JsonValue, CheckpointError> {
         let start = self.pos;
@@ -534,14 +533,14 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// Classify a parsed double the way `canonical.mjs` classifies a `number`:
+/// Classify a parsed double:
 /// non-integer (incl. NaN/Infinity) → `canonical/non-integer`; integer
 /// outside the safe range → `canonical/unsafe-integer`; otherwise the exact
-/// `i64`. `-0.0` becomes `0`, matching JS `String(-0) === "0"`.
+/// `i64`. `-0.0` becomes `0`, matching ECMAScript `String(-0) === "0"`.
 ///
 /// Public so that any parse front-end whose number pipeline differs from
 /// this crate's parser (e.g. one that yields i64/u64/f64 separately) can
-/// apply the SAME JS semantics instead of growing its own.
+/// apply the SAME semantics instead of growing its own.
 pub fn classify_number(value: f64, path: &str) -> Result<i64, CheckpointError> {
     if !value.is_finite() || value.trunc() != value {
         return Err(refusal(
@@ -566,10 +565,10 @@ pub fn classify_number(value: f64, path: &str) -> Result<i64, CheckpointError> {
     Ok(value as i64)
 }
 
-/// JS `Number.prototype.toString` / `String(n)` for doubles, implementing
+/// ECMAScript `Number.prototype.toString` / `String(n)` for doubles, implementing
 /// ECMAScript `Number::toString` (shortest round-trip digits, then the fixed
 /// notation / exponent notation split at 10^21 and 10^-6). Used for refusal
-/// detail values so messages and details match the JS engine byte-for-byte.
+/// detail values so messages and details match ECMAScript byte-for-byte.
 /// Safe integers never reach this through canonicalization (they render from
 /// `i64`), but refused numbers (`1.5`, `1e21`) do.
 pub fn js_number_to_string(value: f64) -> String {

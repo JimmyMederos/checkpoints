@@ -1,9 +1,9 @@
-//! Parser comparison harness (GOVERNING-DIRECTION.md §"Parser comparison").
+//! Parser comparison harness.
 //!
 //! Candidate A = this crate's hand-written parser (`parse_json_bytes`).
 //! Candidate B = serde_json + lexical guard + conversion (`candidate_b`).
 //!
-//! Both run over: the shared node-oracle battery, lane C's 14 fixtures, and
+//! Both run over: the shared node-oracle battery, the 14 conformance fixtures, and
 //! a generated hostile corpus. Compared: acceptance agreement, refusal-code
 //! agreement, and canonical output bytes where both accept. Resource use is
 //! measured single-threaded by `examples/parser_resources.rs` (a counting
@@ -136,7 +136,7 @@ fn agree_on_hostile_corpus() {
     compare_corpus("hostile", corpus::hostile_corpus());
 }
 
-/// Where both accept a lane C fixture record, identity must agree too:
+/// Where both accept a conformance fixture record, identity must agree too:
 /// same computed id, same verify verdict.
 #[test]
 fn fixture_records_verify_identically_under_both() {
@@ -183,7 +183,7 @@ fn one_fuzz_target_shape_fits_both() {
 
 /// Blocker fixture: lone-surrogate escapes. What V8 does is pinned by the
 /// node oracle; here both candidates must REFUSE with json/lone-surrogate
-/// (CL-6 format-locked).
+/// (format-locked).
 #[test]
 fn blocker_lone_surrogates_refuse_identically() {
     for input in [
@@ -199,8 +199,8 @@ fn blocker_lone_surrogates_refuse_identically() {
     }
 }
 
-/// Blocker fixture: depth. The shared 1024 law (ruling R-8, raised from 512
-/// after adversarial finding F-5) binds both candidates equally; serde_json's
+/// Blocker fixture: depth. The shared 1024 bound (raised from 512
+/// after a valid 600-deep payload was found) binds both candidates equally; serde_json's
 /// own 128 limit never fires (guard first).
 #[test]
 fn blocker_depth_bound_is_shared() {

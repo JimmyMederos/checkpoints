@@ -12,14 +12,14 @@
 //!    either refuses valid input at 128+ or stack-overflows on hostile
 //!    input. With the guard capping depth at MAX_DEPTH, the built
 //!    `serde_json::Value` is also bounded, so its (recursive) Drop is safe.
-//! 2. **serde_json parse** (unbounded_depth so the 1024 law (ruling R-8),
+//! 2. **serde_json parse** (unbounded_depth so the 1024 law,
 //!    not 128, is what binds).
-//! 3. **Iterative conversion** into `JsonValue` with JS number semantics:
-//!    serde_json parses integer literals EXACTLY (i64/u64), JSON.parse
-//!    rounds to f64 — the CL-3 trap. Mapping: any exact integer inside the
+//! 3. **Iterative conversion** into `JsonValue` with ECMAScript number semantics:
+//!    serde_json parses integer literals EXACTLY (i64/u64), `JSON.parse`
+//!    rounds to f64 — the trap. Mapping: any exact integer inside the
 //!    safe range stays; any exact integer outside it maps to
 //!    `canonical/unsafe-integer` (an f64 rounding of such a literal is an
-//!    integer ≥ 2^53 in magnitude, so JS refuses identically); f64 values
+//!    integer ≥ 2^53 in magnitude, so ECMAScript refuses identically); f64 values
 //!    go through the shared `classify_number`.
 
 use serde::Deserialize;
@@ -30,9 +30,9 @@ use checkpoint_format::parse::{classify_number, MAX_DEPTH};
 use checkpoint_format::value::{JsonObject, JsonValue};
 use checkpoint_format::CheckpointError;
 
-/// Candidate input-size bound. NOTE: neither candidate A nor the JS engine
-/// has one today (VALID-V1-STORE.md Q1 leaves per-role byte budgets
-/// unpinned); this is a candidate-B policy proposal, not an existing law.
+/// Candidate input-size bound. NOTE: candidate A has none (per-role byte
+/// budgets are applied by the callers in `checkpoint-fs`);
+/// this is a candidate-B policy proposal, not an existing law.
 pub const B_MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
 
 /// Parse `bytes` into the restricted model, candidate-B style.
@@ -107,8 +107,8 @@ fn lexical_guard(bytes: &[u8]) -> Result<&str, CheckpointError> {
 }
 
 /// Map a serde_json error onto the typed refusal surface. Codes are the
-/// contract (VALID-V1-STORE §8.4), so the mapping is total:
-/// - number overflow (`1e400`) → `canonical/non-integer` (JS: parses to
+/// contract, so the mapping is total:
+/// - number overflow (`1e400`) → `canonical/non-integer` (ECMAScript parses to
 ///   Infinity, `Number.isInteger` refuses);
 /// - recursion-limit → `json/too-deep` (unreachable: the guard fires
 ///   first, but the arm keeps the mapping honest);
@@ -116,11 +116,11 @@ fn lexical_guard(bytes: &[u8]) -> Result<&str, CheckpointError> {
 ///   the input because serde_json's messages do not distinguish all cases
 ///   (`"\ud800"` says "unexpected end of hex escape", `\u12"` says "EOF
 ///   while parsing a string");
-/// - everything else → `json/malformed` (the Rust spelling of the JS
-///   SyntaxError, same as candidate A).
+/// - everything else → `json/malformed` (the spelling of the
+///   `SyntaxError`, same as candidate A).
 ///
-/// DETAIL DIVERGENCE (documented in PARSER-COMPARISON.md): serde_json
-/// reports line/column, not the JS-style `$.a[1]` path, so refusal DETAILS
+/// DETAIL DIVERGENCE: serde_json
+/// reports line/column, not the `$.a[1]` path, so refusal DETAILS
 /// (not codes) differ from candidate A for number and syntax failures.
 fn classify_serde_error(text: &str, error: &serde_json::Error) -> CheckpointError {
     let message = error.to_string();
@@ -299,7 +299,7 @@ fn convert(root: serde_json::Value) -> Result<JsonValue, CheckpointError> {
     }
 }
 
-/// JS number semantics over serde_json's exact-integer parsing (CL-3).
+/// ECMAScript number semantics over serde_json's exact-integer parsing.
 fn convert_number(n: &serde_json::Number) -> Result<JsonValue, CheckpointError> {
     if let Some(i) = n.as_i64() {
         // Exact integer (this also catches u64 values ≤ i64::MAX).
@@ -329,7 +329,7 @@ fn convert_number(n: &serde_json::Number) -> Result<JsonValue, CheckpointError> 
         ));
     }
     // f64 (fraction/exponent form, or an integer literal past u64::MAX
-    // which serde_json falls back to f64 for): shared JS classification.
+    // which serde_json falls back to f64 for): shared classification.
     let f = n.as_f64().expect("serde_json Number is i64, u64, or f64");
     Ok(JsonValue::Int(classify_number(f, "$")?))
 }

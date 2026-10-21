@@ -1,9 +1,9 @@
-//! Checkpoint record schema — the pure half of `records.mjs`: schema-major
+//! Checkpoint record schema — the pure half of record handling: schema-major
 //! policy, derived-key hashing, read-time verification, strict decoding.
 //!
 //! Store I/O (`RecordStore`, `mint`, serial minting, traversal, the cycle
-//! guard over a parent lookup) belongs to the history lane; everything here
-//! is a pure function over the record value, byte-exact with the JS.
+//! guard over a parent lookup) belongs to the history crate; everything here
+//! is a pure function over the record value.
 
 use crate::canonical::{hash_canonical, omit};
 use crate::error::{refusal, CheckpointError};
@@ -16,11 +16,12 @@ pub const SUPPORTED_SCHEMA_MAJOR: i64 = 1;
 pub const RESERVED_TIMELINE_ID: &str = "default";
 pub const MIN_SERIAL_LENGTH: usize = 8;
 
-/// Keys excluded from the id hash (`DERIVED_KEYS` in `records.mjs`).
+/// Keys excluded from the id hash.
 pub const DERIVED_KEYS: [&str; 3] = ["id", "short_serial", "integrity"];
 
-/// `schemaMajor(version)`: JS `Number.parseInt(String(version ?? "").split(".")[0], 10)`,
-/// null when that is not an integer. Mirrors JS `String()` conversion for
+/// The schema major of `version`: ECMAScript
+/// `Number.parseInt(String(version ?? "").split(".")[0], 10)`,
+/// null when that is not an integer. Mirrors ECMAScript `String()` conversion for
 /// every JSON shape (so `1`, `["1"]`, `"1.x"`, and `" 1 "` all behave the
 /// same as in the engine), because this function is the gate on
 /// `record/unknown-schema-major` and must not develop its own opinion.
@@ -30,7 +31,7 @@ pub fn schema_major(version: Option<&JsonValue>) -> Option<i64> {
     js_parse_int(first_segment)
 }
 
-/// JS `String(x)` for JSON values, as far as `schemaMajor` can observe it.
+/// ECMAScript `String(x)` for JSON values, as far as the schema major can observe it.
 fn js_string_for_schema(value: &JsonValue) -> String {
     // `version ?? ""`: a top-level null becomes "" before String().
     match value {
@@ -39,7 +40,7 @@ fn js_string_for_schema(value: &JsonValue) -> String {
     }
 }
 
-/// JS `Number.parseInt(s, 10)`: leading whitespace skipped, optional sign,
+/// ECMAScript `Number.parseInt(s, 10)`: leading whitespace skipped, optional sign,
 /// then a maximal run of ASCII digits; NaN (→ `None`) when there are none.
 /// Values past i64 saturate — they only need to compare ≠ 1.
 fn js_parse_int(s: &str) -> Option<i64> {
@@ -56,8 +57,8 @@ fn js_parse_int(s: &str) -> Option<i64> {
     Some(if negative { -magnitude } else { magnitude })
 }
 
-/// Unknown schema MAJOR = refuse to operate (`assertSupportedSchema`).
-/// Takes the raw decoded value, like the JS: a non-object carries no
+/// Unknown schema MAJOR = refuse to operate.
+/// Takes the raw decoded value: a non-object carries no
 /// `schema_version`, so it refuses here with null detail fields.
 pub fn assert_supported_schema(record: &JsonValue) -> Result<(), CheckpointError> {
     let object = record.as_object();
@@ -96,7 +97,7 @@ pub fn assert_supported_schema(record: &JsonValue) -> Result<(), CheckpointError
     Ok(())
 }
 
-/// `id = sha256_hex(canonical_bytes(record − DERIVED_KEYS))` (`computeId`).
+/// `id = sha256_hex(canonical_bytes(record − DERIVED_KEYS))`.
 pub fn compute_id(record: &JsonObject) -> Result<RecordId, CheckpointError> {
     Ok(RecordId::from_computed(hash_canonical(
         &JsonValue::Object(omit(record, &DERIVED_KEYS)),
@@ -104,7 +105,7 @@ pub fn compute_id(record: &JsonObject) -> Result<RecordId, CheckpointError> {
 }
 
 /// `integrity = sha256_hex(canonical_bytes(record − ["integrity"]))` —
-/// includes `id` and `short_serial` (`computeIntegrity`).
+/// includes `id` and `short_serial`.
 pub fn compute_integrity(record: &JsonObject) -> Result<ContentHash, CheckpointError> {
     Ok(ContentHash::from_computed(hash_canonical(
         &JsonValue::Object(omit(record, &["integrity"])),
@@ -149,7 +150,7 @@ pub fn verify_record(record: &JsonObject) -> Result<(), CheckpointError> {
     Ok(())
 }
 
-/// JS template-literal rendering of a value (for refusal messages):
+/// Template-literal rendering of a value (for refusal messages):
 /// `${record.id}` interpolates `undefined` for a missing key, `null` as
 /// "null", strings raw.
 fn js_value_display(value: &JsonValue) -> String {
@@ -167,7 +168,7 @@ fn js_value_display(value: &JsonValue) -> String {
 /// major asserted, `id` and `integrity` both re-derived and matched.
 /// Field accessors are typed views over the preserved raw object — the raw
 /// value stays available because unknown top-level keys are NOT a refusal
-/// anywhere in `records.mjs`.
+/// anywhere in record handling.
 #[derive(Debug, Clone)]
 pub struct CheckpointRecord {
     value: JsonObject,
@@ -225,10 +226,9 @@ impl CheckpointRecord {
     }
 }
 
-/// Strict record decode, mirroring `RecordStore.read`: parse, assert the
-/// supported schema major, verify both hashes. In JS a malformed document
-/// escapes `JSON.parse` as a raw `SyntaxError`; here it is a typed
-/// `json/malformed` refusal (see crate docs).
+/// Strict record decode: parse, assert the
+/// supported schema major, verify both hashes. A malformed document is a
+/// typed `json/malformed` refusal (see crate docs).
 pub fn decode_record(text: &str) -> Result<CheckpointRecord, CheckpointError> {
     let value = parse_json(text)?;
     assert_supported_schema(&value)?;
@@ -296,7 +296,7 @@ mod tests {
             major_of(Some(JsonValue::Int(9_007_199_254_740_993))),
             Some(9_007_199_254_740_993)
         );
-        // String([1]) === "1" — the absurd-but-real JS corner.
+        // String([1]) === "1" — the absurd-but-real ECMAScript corner.
         assert_eq!(
             major_of(Some(JsonValue::Array(vec![JsonValue::Int(1)]))),
             Some(1)
@@ -322,7 +322,7 @@ mod tests {
             err.detail.get("schema_version"),
             Some(&JsonValue::from("2.0"))
         );
-        // A non-object (array) refuses the same way, like JS.
+        // A non-object (array) refuses the same way.
         let err = assert_supported_schema(&JsonValue::Array(vec![])).unwrap_err();
         assert_eq!(err.code, "record/unknown-schema-major");
         assert_eq!(err.detail.get("id"), Some(&JsonValue::Null));

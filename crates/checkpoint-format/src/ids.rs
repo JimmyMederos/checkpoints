@@ -1,8 +1,7 @@
 //! Typed wrappers for the two 64-hex strings the engine moves around:
-//! record ids and content hashes. Validation mirrors the two regex guards in
-//! the JS engine and preserves their refusal codes:
-//! `record/bad-id` (`RecordStore.#pathFor`) and `cas/bad-hash`
-//! (`BlobStore.pathFor`).
+//! record ids and content hashes. Validation is the regex
+//! `^[0-9a-f]{64}$` and its refusal codes: `record/bad-id` and
+//! `cas/bad-hash`.
 
 use std::fmt;
 use std::str::FromStr;
@@ -10,7 +9,7 @@ use std::str::FromStr;
 use crate::error::{refusal, CheckpointError};
 use crate::value::{JsonObject, JsonValue};
 
-/// `^[0-9a-f]{64}$` — the exact regex both JS guards use.
+/// `^[0-9a-f]{64}$` — the exact regex both guards use.
 fn is_lower_hex_sha256(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
@@ -97,7 +96,7 @@ hex64_wrapper!(
 
 impl RecordId {
     /// Validate a persisted `checkpoint_id` field without coercion while
-    /// preserving JavaScript's diagnostic spelling for non-string values.
+    /// preserving ECMAScript's diagnostic spelling for non-string values.
     pub fn from_json_field(value: Option<&JsonValue>) -> Result<Self, CheckpointError> {
         let Some(JsonValue::Str(value)) = value else {
             return Err(refusal(

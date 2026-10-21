@@ -168,20 +168,20 @@ fn depth_bound_refuses_instead_of_overflowing() {
     assert_eq!(parse_json(&hostile).unwrap_err().code, "json/too-deep");
 }
 
-/// F-5 regression (ruling R-8): a manifest nested 600 deep — measured
-/// valid on the JS side, where the old 512 bound refused it — parses
+/// regression: a manifest nested 600 deep — measured
+/// valid in practice, where an earlier 512 bound refused it — parses
 /// and canonicalizes byte-identically.
 #[test]
 fn f5_depth_600_manifest_round_trips() {
     let payload = format!("{}1{}", "[".repeat(600), "]".repeat(600));
-    let value = parse_json(&payload).expect("depth 600 is within the R-8 bound");
+    let value = parse_json(&payload).expect("depth 600 is within the depth bound");
     assert_eq!(
         crate::canonicalize(&value).expect("depth 600 canonicalizes"),
         payload
     );
 }
 
-/// R-8 proof: on a 1 MiB thread stack (half the default test-thread
+/// proof: on a 1 MiB thread stack (half the default test-thread
 /// stack — the naive recursive raise SIGABRT'd on 2 MiB at depth 1025),
 /// depth MAX_DEPTH+1 refuses BEFORE any native recursion could overflow,
 /// for both the parser (`json/too-deep`) and a hand-built value at the
@@ -230,8 +230,8 @@ fn invalid_utf8_bytes_refuse() {
 }
 
 #[test]
-fn refusal_detail_paths_match_js() {
-    // canonical.mjs reports the JS-style path of the offending value.
+fn refusal_detail_paths_use_the_dollar_path_spelling() {
+    // Refusals report the `$.a[1]`-style path of the offending value.
     let err = parse_json(r#"{"a":[1,0.5]}"#).unwrap_err();
     assert_eq!(err.code, "canonical/non-integer");
     assert_eq!(err.detail.get("path"), Some(&JsonValue::from("$.a[1]")));

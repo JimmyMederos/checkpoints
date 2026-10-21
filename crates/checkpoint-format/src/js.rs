@@ -1,8 +1,11 @@
-//! JavaScript scalar semantics over the persisted [`JsonValue`] model.
+//! ECMAScript scalar semantics over the persisted [`JsonValue`] model.
 //!
-//! These functions name the precise ECMA-262 operation they reproduce. They
+//! Some persisted facts (ids derived from `schema_version`, diagnostic
+//! spellings in refusal messages) are defined in terms of ECMAScript
+//! conversions, so the format reproduces them. These functions name the
+//! precise ECMA-262 operation they reproduce. They
 //! are deliberately not a general runtime shim: containers have only the
-//! behavior needed by the frozen checkpoint engine, and identity-sensitive
+//! behavior needed by the format, and identity-sensitive
 //! object operations remain with their domain owner.
 
 use crate::parse::js_number_to_string;
@@ -13,11 +16,11 @@ pub fn js_string(value: &JsonValue) -> String {
     js_string_with(value, false)
 }
 
-/// JavaScript `String(value)` after an integer has passed through the frozen
-/// engine's Number-valued JSON boundary.
+/// ECMAScript `String(value)` after an integer has passed through the
+/// Number-valued JSON boundary.
 ///
 /// This differs from [`js_string`] only for directly constructed integers
-/// outside JavaScript's safe range. History and CLI previously modeled that
+/// outside ECMAScript's safe range. History and CLI model that
 /// boundary through `f64`; public format/CAS APIs preserved exact Rust `i64`
 /// diagnostic text. Both observable contracts remain explicit.
 pub fn js_string_via_number(value: &JsonValue) -> String {

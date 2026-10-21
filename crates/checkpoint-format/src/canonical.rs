@@ -1,10 +1,12 @@
-//! Canonical JSON — byte-exact port of `canonical.mjs`.
+//! Canonical JSON: the one byte encoding that record ids and hashes are
+//! computed over.
 //!
 //! One encoding, no choices: UTF-8 JSON, no insignificant whitespace, object
-//! keys sorted by UTF-16 code unit (JS `Array.prototype.sort` default), JS
-//! `JSON.stringify`-exact string escaping, integers only in the safe range.
+//! keys sorted by UTF-16 code unit (the ECMAScript default sort),
+//! ECMAScript `JSON.stringify` string escaping, integers only in the safe
+//! range.
 //!
-//! The JS raises four refusal codes from `encodeValue`. Here:
+//! Encoding raises four refusal codes. Here:
 //! - `canonical/non-integer` — unreachable through this module (the value
 //!   model has no float); the *parser* raises it instead, at the same point
 //!   in the read pipeline and with the same code, message, and detail.
@@ -25,35 +27,35 @@ use crate::value::{JsonObject, JsonValue};
 /// `Number.MAX_SAFE_INTEGER`: the inclusive bound for canonical integers.
 pub const SAFE_INTEGER_ABS_MAX_I64: i64 = 9_007_199_254_740_991; // 2^53 − 1
 
-/// Canonical JSON text for `value` (`canonicalize` in `canonical.mjs`).
+/// Canonical JSON text for `value`.
 pub fn canonicalize(value: &JsonValue) -> Result<String, CheckpointError> {
     let mut out = String::new();
     encode_value(value, true, false, &mut out)?;
     Ok(out)
 }
 
-/// Byte-exact JS `JSON.stringify(value)` — INSERTION ORDER PRESERVED, no
-/// key sort. This is the serializer for measurements, not addresses:
-/// `budget.mjs` `exactBytes`/`sealBudget` measure `Buffer.byteLength(JSON.stringify(...))`,
-/// and a sorted rendering would measure different bytes whenever insertion
-/// order differs from sorted order.
+/// Byte-exact ECMAScript `JSON.stringify(value)` — INSERTION ORDER
+/// PRESERVED, no key sort. This is the serializer for measurements, not
+/// addresses: the response-budget code measures the byte length of the
+/// stringified answer, and a sorted rendering would measure different bytes
+/// whenever insertion order differs from sorted order.
 ///
 /// Shares the string-escaping table and integer discipline with
 /// [`canonicalize`] (one implementation, one owner — lanes must not grow a
 /// second copy).
 ///
 /// Observable-behavior notes:
-/// - **undefined is unrepresentable.** JS `JSON.stringify` DROPS an
+/// - **undefined is unrepresentable.** ECMAScript `JSON.stringify` DROPS an
 ///   undefined object value and emits `null` for an undefined array entry —
 ///   but the inputs the engine actually stringifies (budget payloads, log
 ///   records) are plain parsed-JSON values, where undefined cannot occur.
-///   `JsonValue` has no undefined variant, so that JS behavior is
+///   `JsonValue` has no undefined variant, so that behavior is
 ///   unreachable here and needs no code.
 /// - **Persisted non-integer numbers are unrepresentable.** The parser refuses
 ///   them with `canonical/non-integer`. A hand-built API-only number is also
 ///   refused here, with `canonical/api-number`.
 /// - A hand-built `Int` outside the safe range is refused with
-///   `canonical/unsafe-integer`, same as canonicalize. (Strictly, JS
+///   `canonical/unsafe-integer`, same as canonicalize. (Strictly,
 ///   `JSON.stringify` would render it; no value that reaches the engine's
 ///   stringify call sites can be out of range, so the disciplines agree on
 ///   every observable input.)
@@ -66,7 +68,7 @@ pub fn stringify_json(value: &JsonValue) -> Result<String, CheckpointError> {
 /// Compact insertion-ordered JSON for an API response.
 ///
 /// Unlike [`stringify_json`], this admits finite [`crate::ApiNumber`] leaves
-/// and renders them with JavaScript `Number` spelling. It is never used for
+/// and renders them with ECMAScript `Number` spelling. It is never used for
 /// canonical entity bytes; those paths continue to reject API numbers. The
 /// named [`stringify_plain_json`] alias is the only persisted plain-receipt
 /// door.
@@ -85,7 +87,7 @@ pub fn stringify_plain_json(value: &JsonValue) -> Result<String, CheckpointError
     stringify_api_json(value)
 }
 
-/// Canonical UTF-8 bytes for `value` (`canonicalBytes`).
+/// Canonical UTF-8 bytes for `value`.
 pub fn canonical_bytes(value: &JsonValue) -> Result<Vec<u8>, CheckpointError> {
     Ok(canonicalize(value)?.into_bytes())
 }
@@ -101,13 +103,11 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// Lowercase hex sha256 over the canonical encoding of `value`
-/// (`hashCanonical`).
 pub fn hash_canonical(value: &JsonValue) -> Result<String, CheckpointError> {
     Ok(sha256_hex(&canonical_bytes(value)?))
 }
 
-/// A shallow copy of `object` without the listed keys (`omit` in
-/// `canonical.mjs`).
+/// A shallow copy of `object` without the listed keys.
 pub fn omit(object: &JsonObject, keys: &[&str]) -> JsonObject {
     let mut out = JsonObject::new();
     for (key, value) in object.iter() {
@@ -120,7 +120,7 @@ pub fn omit(object: &JsonObject, keys: &[&str]) -> JsonObject {
 
 /// Encode `value` onto `out`.
 ///
-/// Iterative, with an explicit heap stack (ruling R-8): the parser refuses
+/// Iterative, with an explicit heap stack: the parser refuses
 /// past `MAX_DEPTH`, but a hand-built value can be arbitrarily deep, and
 /// native recursion would overflow a small thread stack before the
 /// `canonical/too-deep` refusal could fire. Refusal codes, messages, and
@@ -233,7 +233,7 @@ fn encode_value(
                 // at or above U+E000 — and only then; UTF-8 byte order equals
                 // code-point order, which agrees with UTF-16 order everywhere
                 // else.
-                // sort_keys = stringify_json: JS JSON.stringify emits keys in
+                // sort_keys = stringify_json: JSON.stringify emits keys in
                 // insertion order, so the entries are used as-is.
                 let entries: Vec<(&str, &JsonValue)> = if sort_keys {
                     let mut entries: Vec<(&str, &JsonValue)> = object.iter().collect();
@@ -303,10 +303,10 @@ fn encode_value(
     }
 }
 
-/// Append the JS `JSON.stringify` escaping of `s`: `"` and `\` escaped;
+/// Append the ECMAScript `JSON.stringify` escaping of `s`: `"` and `\` escaped;
 /// control chars below U+0020 as `\b \f \n \r \t` or `\u00XX` (lowercase
-/// hex); EVERYTHING else raw UTF-8, including U+2028 and U+2029 (which JS
-/// emits unescaped in string literals since ES2019).
+/// hex); EVERYTHING else raw UTF-8, including U+2028 and U+2029 (which
+/// ECMAScript emits unescaped in string literals since ES2019).
 pub(crate) fn write_json_string(s: &str, out: &mut String) {
     out.push('"');
     for ch in s.chars() {

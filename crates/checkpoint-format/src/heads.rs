@@ -1,6 +1,6 @@
 //! Head schema, the name rule, and the filename mapping — the pure half of
-//! `heads.mjs`. Store I/O (`HeadStore`) and graph walks (`divergence`)
-//! belong to the history lane.
+//! head handling. Store I/O (`HeadStore`) and graph walks (`divergence`)
+//! belong to the history crate.
 
 use crate::error::{refusal, CheckpointError};
 use crate::parse::parse_json;
@@ -8,7 +8,7 @@ use crate::value::{JsonObject, JsonValue};
 
 pub const DEFAULT_HEAD: &str = "main";
 
-/// The exact rule string the JS carries in the `head/bad-name` detail.
+/// The exact rule string carried in the `head/bad-name` detail.
 const NAME_RULE: &str =
     "1-128 chars of [A-Za-z0-9._/-], starting alphanumeric, no '..', no '//', no trailing '/'";
 
@@ -36,7 +36,7 @@ pub fn assert_head_name(name: &str) -> Result<&str, CheckpointError> {
     Ok(name)
 }
 
-/// The JS message renders the name with `JSON.stringify`; a name that
+/// The message renders the name with `JSON.stringify`; a name that
 /// failed the pattern can contain anything, so escape it the same way.
 fn js_json_quote(s: &str) -> String {
     let mut out = String::new();
@@ -44,7 +44,7 @@ fn js_json_quote(s: &str) -> String {
     out
 }
 
-/// JS `encodeURIComponent`: the unreserved set is exactly
+/// ECMAScript `encodeURIComponent`: the unreserved set is exactly
 /// `A–Z a–z 0–9 - _ . ! ~ * ' ( )`; every other character is UTF-8 encoded
 /// and emitted as uppercase `%XX` per byte.
 pub fn encode_uri_component(s: &str) -> String {
@@ -78,11 +78,11 @@ pub fn head_filename(name: &str) -> Result<String, CheckpointError> {
     ))
 }
 
-/// `assertTipUnmoved` from `heads.mjs` — the one spelling of the
+/// The one spelling of the
 /// head-moved refusal, shared by the store load and the load verb.
-/// `expected_tip === actual_tip` passes; anything else refuses. (In JS the
-/// tips are `string | null | undefined`; here both are `Option<&str>`, with
-/// `None` rendered as JS renders `null`/`undefined`.)
+/// `expected_tip === actual_tip` passes; anything else refuses. (Tips are
+/// `string | null | undefined` in the original object model; here both are
+/// `Option<&str>`, with `None` rendered as `null`/`undefined`.)
 pub fn assert_tip_unmoved(
     name: &str,
     expected_tip: Option<&str>,
@@ -117,12 +117,10 @@ pub fn assert_tip_unmoved(
     ))
 }
 
-/// A decoded head file. `heads.mjs` `read()` itself only `JSON.parse`s —
-/// the name rule is enforced on the path, and field typing is convention —
-/// but the persisted shape is pinned by `create`/`move`/`setPromoted`, so
-/// this decoder is strict: wrong shape refuses `head/bad-shape` (a
-/// Rust-side code; the JS would have returned garbage, never a named
-/// refusal). The raw object stays available via [`Head::value`].
+/// A decoded head file. The decoder is strict: the name rule is enforced
+/// on the path, and the persisted shape is pinned by create/move/promote,
+/// so wrong shape refuses `head/bad-shape`. The raw object stays available
+/// via [`Head::value`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Head {
     pub name: String,

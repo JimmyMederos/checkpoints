@@ -1,7 +1,7 @@
 //! Shared canonical-input battery, consumed by BOTH the node oracle test
 //! (`tests/oracle.rs`) and the parser-comparison harness
-//! (`tests/parser_comparison/`). One list, two consumers: every case the JS
-//! engine is pinned against also passes through both parser candidates.
+//! (`tests/parser_comparison/`). One list, two consumers: every case the
+//! oracle is pinned against also passes through both parser candidates.
 //!
 //! Each entry is `(name, raw JSON text)` — the text is what both parsers
 //! must accept/refuse identically and, on acceptance, canonicalize to

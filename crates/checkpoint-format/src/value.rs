@@ -10,9 +10,9 @@
 //!
 //! An [`Int`](JsonValue::Int) constructed directly in Rust can still be out of
 //! the safe-integer range; `canonicalize` re-checks the range before
-//! rendering, exactly like the JS does.
+//! rendering.
 
-/// A finite JavaScript Number used only by API responses and plain GC receipts.
+/// A finite number used only by API responses and plain GC receipts.
 ///
 /// The field is private so NaN and infinities cannot enter the value model.
 /// Canonical entity serialization rejects this type even when its value is an
@@ -21,13 +21,13 @@
 pub struct ApiNumber(f64);
 
 impl ApiNumber {
-    /// Admit one finite JavaScript Number. Non-finite values have no
+    /// Admit one finite number. Non-finite values have no
     /// representation and therefore cannot reach a renderer.
     pub fn finite(value: f64) -> Option<Self> {
         value.is_finite().then_some(Self(value))
     }
 
-    /// Apply JavaScript's `Number(u64)` rounding at an API boundary.
+    /// Apply ECMAScript's `Number(u64)` rounding at an API boundary.
     pub fn from_u64(value: u64) -> Self {
         Self(value as f64)
     }
@@ -43,7 +43,7 @@ pub enum JsonValue {
     Null,
     Bool(bool),
     /// An integer. Values arriving through the parser are already inside the
-    /// JS safe-integer range (|n| ≤ 2^53−1); values constructed directly are
+    /// safe-integer range (|n| ≤ 2^53−1); values constructed directly are
     /// range-checked at canonicalize time.
     Int(i64),
     /// Finite machine-output number. Persisted encoders always refuse it.
@@ -144,7 +144,7 @@ impl From<JsonObject> for JsonValue {
     }
 }
 
-/// A JSON object: insertion-ordered string keys, JS `Object` semantics.
+/// A JSON object: insertion-ordered string keys, ECMAScript `Object` semantics.
 ///
 /// Setting a key that already exists replaces its value and KEEPS the
 /// original position — the same thing `JSON.parse` does with a duplicate key
@@ -176,7 +176,7 @@ impl JsonObject {
         self.entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
     }
 
-    /// Insert or replace, JS-style: a replaced key keeps its first position.
+    /// Insert or replace: a replaced key keeps its first position.
     pub fn set(&mut self, key: impl Into<String>, value: JsonValue) {
         let key = key.into();
         if let Some(entry) = self.entries.iter_mut().find(|(k, _)| *k == key) {

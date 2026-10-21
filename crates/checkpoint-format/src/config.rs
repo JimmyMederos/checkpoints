@@ -1,8 +1,7 @@
-//! `store.json` schema — the `writeConfig`/`loadConfig` parts of
-//! `store.mjs`: integrity stamping, and a strict decode that tolerates (but
-//! never consults) the retired `settings.chunking` block.
+//! `store.json` schema: integrity stamping, and a strict decode that
+//! tolerates (but never consults) the retired `settings.chunking` block.
 //!
-//! Check ORDER mirrors `loadConfig`: integrity first (when the `integrity`
+//! Check ORDER: integrity first (when the `integrity`
 //! field is a string), then schema major. Store ownership
 //! (`store/foreign-store`) is a separate call because the expected
 //! project/root ids come from the caller, not the file.
@@ -48,10 +47,10 @@ pub const MAX_WORKSPACE_RESCUE_DAYS_CEILING: u64 = 36_500;
 
 /// The writeConfig stamp: `integrity = hashCanonical(config − ["integrity"])`.
 /// Pure — no I/O. The returned object carries `integrity` last, matching
-/// the JS spread (canonicalization sorts keys, so this is observable only
+/// an object spread (canonicalization sorts keys, so this is observable only
 /// through iteration).
 ///
-/// HONEST LIMIT carried over from the JS: this is an UNKEYED hash. It
+/// HONEST LIMIT: this is an UNKEYED hash. It
 /// detects bit rot and an edit made without recomputing; it does not resist
 /// someone who can write to the store.
 pub fn stamp_config(config: &JsonObject) -> Result<JsonObject, CheckpointError> {
@@ -189,19 +188,17 @@ impl StoreConfig {
     }
 }
 
-/// Strict store-config decode (`loadConfig`, minus the ENOENT branch —
+/// Strict store-config decode (minus the ENOENT branch —
 /// absent-vs-unreadable is a store-lane distinction). `root` is the store
-/// root path, used only in refusal messages and details (matching the JS).
+/// root path, used only in refusal messages and details.
 ///
-/// - Unparseable JSON → `store/config-unreadable` (the JS wraps the raw
-///   `SyntaxError` into exactly this refusal).
+/// - Unparseable JSON → `store/config-unreadable`.
 /// - `integrity` present and a string, but wrong → `store/config-tampered`.
-///   Absent or non-string integrity is NOT checked (same as JS).
+///   Absent or non-string integrity is NOT checked.
 /// - Schema major mismatch → `store/unknown-schema-major`.
 /// - A retired `settings.chunking` block parses and is IGNORED, never
-///   refused. There is deliberately no unknown-key check; adding one is the
-///   regression the JS comments warn about, and it would brick every store
-///   minted before 2026-08-09.
+///   refused. There is deliberately no unknown-key check; adding one would
+///   brick every store minted before 2026-08-09.
 pub fn decode_config(text: &str, root: &str) -> Result<StoreConfig, CheckpointError> {
     let store_file = Path::new(root).join(STORE_FILE);
     let store_file = store_file.to_string_lossy();

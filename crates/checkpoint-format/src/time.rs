@@ -1,4 +1,4 @@
-/// Format signed Unix epoch milliseconds like JavaScript
+/// Format signed Unix epoch milliseconds like ECMAScript
 /// `new Date(epoch_ms).toISOString()` for the four-digit years the engine
 /// writes: UTC, three fractional digits, and `Z`.
 pub fn iso_ms_utc(epoch_ms: i64) -> String {

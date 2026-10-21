@@ -1,18 +1,17 @@
-//! Typed errors — the refusal vocabulary, ported from `errors.mjs`.
+//! Typed errors — the refusal vocabulary.
 //!
 //! Every failure this crate reports is a [`CheckpointError`] carrying a
 //! machine-readable `code` (`area/subcode`), a human message, and structured
-//! `detail`. Codes that originate in the frozen JS engine are preserved
-//! byte-for-byte; callers and the conformance corpus match on them. Codes the
-//! JS never issues (because it would have thrown a raw `SyntaxError` or
-//! `TypeError` instead) are listed in the crate-level docs.
+//! `detail`. Codes are stable and preserved byte-for-byte; callers and the
+//! conformance corpus match on them. Codes for conditions that have no named
+//! refusal in the original design (malformed JSON, wrong head shape) are
+//! listed in the crate-level docs.
 
 use std::fmt;
 
 use crate::value::{JsonObject, JsonValue};
 
-/// The error class, mirroring the four `CheckpointError` subclasses in
-/// `errors.mjs`.
+/// The error class: the four checkpoint error kinds, plus `Io`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ErrorKind {
     /// The caller asked for something the laws forbid, or handed us a bad
@@ -26,17 +25,16 @@ pub enum ErrorKind {
     /// The per-project single-writer lock is held elsewhere
     /// (`CheckpointLockError`).
     Lock,
-    /// A raw OS error propagated from a syscall — the honest typed model of
-    /// "the JS threw a raw `Error` with an errno `.code` here". The Node
-    /// errno spelling lives in `detail["code"]` (injected by
+    /// A raw OS error propagated from a syscall. The errno spelling
+    /// lives in `detail["code"]` (injected by
     /// [`CheckpointError::io`]); the cannot-tell vocabulary in
-    /// INTERFACES.md matches on that spelling.
+    /// `docs/STORE-FORMAT.md` §7.1 matches on that spelling.
     Io,
 }
 
 impl ErrorKind {
-    /// The JS class name this kind corresponds to. `Io` corresponds to no
-    /// checkpoint class: the JS propagates a raw `Error`, so this is
+    /// The class name this kind has in the original object model. `Io`
+    /// corresponds to no checkpoint class: it is a raw error, so this is
     /// `"Error"`.
     pub fn js_class_name(self) -> &'static str {
         match self {
@@ -53,8 +51,8 @@ impl ErrorKind {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CheckpointError {
     pub kind: ErrorKind,
-    /// Machine-readable `area/subcode` string. JS-originated codes are
-    /// byte-exact; see crate docs for the Rust-only additions.
+    /// Machine-readable `area/subcode` string. Codes are byte-exact and
+    /// stable; see crate docs for the additions.
     pub code: &'static str,
     pub message: String,
     pub detail: JsonObject,
@@ -84,8 +82,7 @@ impl fmt::Display for CheckpointError {
 
 impl std::error::Error for CheckpointError {}
 
-/// Build a refusal, mirroring `refuse(code, message, detail)` in
-/// `errors.mjs`.
+/// Build a refusal from `(code, message, detail)`.
 pub fn refusal(
     code: &'static str,
     message: impl Into<String>,
@@ -122,10 +119,9 @@ pub fn lock_error(
 }
 
 impl CheckpointError {
-    /// Wrap a raw OS error — the typed model of "the JS threw a raw `Error`
-    /// here". The Node errno spelling (`ENOENT`, `EACCES`, `EIO`, …)
-    /// becomes BOTH `code` and `detail["code"]` — that is exactly where JS
-    /// callers and the cannot-tell vocabulary (INTERFACES.md) read it. An
+    /// Wrap a raw OS error. The errno spelling (`ENOENT`, `EACCES`, `EIO`, …)
+    /// becomes BOTH `code` and `detail["code"]` — that is exactly where
+    /// callers and the cannot-tell vocabulary read it. An
     /// explicitly provided `code` key in `detail` is NOT overwritten.
     pub fn io(err: std::io::Error, message: impl Into<String>, mut detail: JsonObject) -> Self {
         let spelling = crate::os_code::errno_spelling(&err);
@@ -166,7 +162,7 @@ mod tests {
         );
         assert_eq!(ErrorKind::Key.js_class_name(), "CheckpointKeyError");
         assert_eq!(ErrorKind::Lock.js_class_name(), "CheckpointLockError");
-        // Io models a raw JS `Error` with an errno `.code`, not a checkpoint class.
+        // Io models a raw OS error with an errno `.code`, not a checkpoint class.
         assert_eq!(ErrorKind::Io.js_class_name(), "Error");
     }
 

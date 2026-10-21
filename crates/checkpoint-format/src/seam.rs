@@ -1,6 +1,6 @@
 //! Crash/pause seams for kill-testing publication boundaries.
 //!
-//! Mirrors the JS env protocol (`src/crash-points.mjs`) so the existing torture-harness patterns carry over:
+//! The env protocol:
 //! arming requires BOTH `CHECKPOINT_ALLOW_CRASH_POINTS=1` and
 //! `CHECKPOINT_CRASH_AT=<name>`; an unknown name is a hard error. The seam
 //! prints a synchronous announce marker on stdout, then aborts without
@@ -10,18 +10,18 @@ use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Exhaustive declared list; extend only with the capability that fires it.
-/// Now THE one exhaustive register: the Gate-3 verb-owned names
+/// THE one exhaustive register: the verb-owned names
 /// (`checkpoint_store::verbs::VERB_CRASH_POINTS`, whose wrapper delegates
 /// to this leaf) are registered here too — the
 /// `checkpoint_store::verbs::crash_point` wrapper delegates to this function for any
 /// registered name, so arming/announce semantics stay byte-identical across
-/// the whole surface (conductor registration, G3-CONF-D).
+/// the whole surface.
 pub const CRASH_POINTS: &[&str] = &[
     "save:manifests-written-record-unwritten",
     "save:record-written-head-unmoved",
-    // Wave-1 hardening: publication boundary granularity (GATE2-INTERFACES.md
-    // §Kill/pause seams). Fired by the optional PublishOptions observer wired
-    // in crate::publish — checkpoint-fs itself stays policy-free.
+    // Publication boundary granularity. Fired by the optional PublishOptions
+    // observer wired in crate::publish — checkpoint-fs itself stays
+    // policy-free.
     "save:staging-created",
     "save:staged-synced",
     "save:parent-created",
@@ -43,7 +43,7 @@ pub const CRASH_POINTS: &[&str] = &[
     // Pack consolidation: the new pack is durable, the inputs not yet gone.
     "pack:merged-inputs-present",
     "pack:merged-inputs-removed-dir-unsynced",
-    // Gate 3 verbs (VERB_CRASH_POINTS registration) and the journal heal.
+    // Verbs (VERB_CRASH_POINTS registration) and the journal heal.
     "rewound-save:rescue-created-head-unmoved",
     "save:head-moved-journal-unwritten",
     "fork:head-created-current-unmoved",
@@ -52,31 +52,30 @@ pub const CRASH_POINTS: &[&str] = &[
     "overwrite:rescue-created-head-unmoved",
     "overwrite:head-moved-journal-unwritten",
     "journal:heal-rewritten-append-unwritten",
-    // Gate 4 materializer (GATE4-INTERFACES.md Wave 2): one seam per
-    // restore phase, mirroring the frozen oracle's crashPoint calls.
-    // PROVEN in checkpoint-restore's kill suite (crash_seams_restore.rs),
-    // not in this crate's verb suite — see RESTORE_CRASH_POINTS.
+    // Materializer: one seam per
+    // restore phase. PROVEN in checkpoint-restore's kill suite
+    // (crash_seams_restore.rs), not in this crate's verb suite — see
+    // RESTORE_CRASH_POINTS.
     "restore:rescued-nothing-deleted",
     "restore:mid-delete",
     "restore:deletes-done-writes-pending",
-    // Gate 4 composition (GATE4-WAVE3-PLAN.md): the load order law's own
-    // window — files written, `current` not yet moved. JS has no such
-    // seam (fork/save windows exist; a load window does not); this is a
-    // declared Rust advantage. PROVEN in checkpoint-verbs' kill suite
+    // Load composition: the load order law's own
+    // window — files written, `current` not yet moved. PROVEN in
+    // checkpoint-verbs' kill suite
     // (crash_seams_load.rs) — see LOAD_CRASH_POINTS.
     "load:files-restored-current-unmoved",
-    // Gate-4 Wave-4 mandate: the three missing materializer windows INSIDE
+    // The three materializer windows INSIDE
     // the write pass (between two entry writes), between writes and husks,
     // and between husks and completion — fired by checkpoint-restore's
     // execute loop and PROVEN kill-and-resume recoverable in its kill
     // suite (crash_seams_restore.rs) — see RESTORE_CRASH_POINTS.
     "restore:mid-write",
-    // Adversarial-review correction: per-effect husk granularity, mirroring
+    // Per-effect husk granularity, mirroring
     // mid-delete — fired after EACH successful rmdir in the husk pass.
     "restore:mid-husk",
     "restore:writes-done-husks-pending",
     "restore:husks-done-complete-pending",
-    // Parity Wave 7: store GC owns these four irreversible sweep windows.
+    // Store GC owns these four irreversible sweep windows.
     "gc:receipts-written-nothing-swept",
     "gc:records-deleted-blobs-pending",
     "gc:blob-deleted-index-unwritten",
@@ -182,10 +181,10 @@ pub const RESTORE_CRASH_POINTS: &[&str] = &[
     "restore:rescued-nothing-deleted",
     "restore:mid-delete",
     "restore:deletes-done-writes-pending",
-    // Gate-4 Wave-4 mandate: mid-write (after EACH successful file/link
+    // Mid-write (after EACH successful file/link
     // write in the write loop), husks-pending (before the husk pass), and
     // complete-pending (before finalize) — each proven recoverable below.
-    // Adversarial-review correction: the husk pass gets the same per-effect
+    // The husk pass gets the same per-effect
     // granularity mid-delete and mid-write already had — restore:mid-husk
     // fires after EACH successful rmdir and is proven recoverable in
     // checkpoint-restore's kill suite.
@@ -197,9 +196,7 @@ pub const RESTORE_CRASH_POINTS: &[&str] = &[
 
 static ARMING_CHECKED: AtomicBool = AtomicBool::new(false);
 
-/// The test-only PAUSE seam — the Rust mirror of the frozen JS protocol
-/// (`packages/checkpoint-engine/src/pause-points.mjs`, same env names, same
-/// bounded file-release rendezvous). An interleaving that matters gets a
+/// The test-only PAUSE seam: an interleaving that matters gets a
 /// NAME and is waited on, exactly as a crash that matters is killed at:
 /// hand-timed sleeps pass when the race happens to go your way and report
 /// coverage they never earned.
@@ -215,18 +212,18 @@ static ARMING_CHECKED: AtomicBool = AtomicBool::new(false);
 pub const PAUSE_POINTS: &[&str] = &[
     // fork holds the store lock and has NOT yet created the head. This is
     // the window in which every OTHER racer must observe `lock/held`, which
-    // is what pins the lock-loss path deterministically (G3-CONF-C).
+    // is what pins the lock-loss path deterministically.
     "fork:under-lock-pre-create",
-    // Wave 3 load: authority and source-tip witnesses are fixed, but no
+    // Load: authority and source-tip witnesses are fixed, but no
     // confirmation or filesystem effect has begun. A harness can replace the
     // root or move the source head and prove the ensuing revalidation refuses.
     "load:planned-before-confirm",
     "take:planned-before-confirm",
-    // Wave 5 diff: the rooted live tree has been observed, but comparison and
+    // Diff: the rooted live tree has been observed, but comparison and
     // content expansion have not begun. The compiled CLI harness swaps the
     // pathname here and proves the held authority remains the source of truth.
     "diff:tree-observed-before-compare",
-    // Wave 7 GC: one rooted authority has been acquired before observation;
+    // GC: one rooted authority has been acquired before observation;
     // later seams bracket mark and the first durable decision receipt.
     "gc:authority-opened-before-mark",
     "gc:authority-opened-before-lock",
@@ -237,7 +234,7 @@ pub const PAUSE_POINTS: &[&str] = &[
     "gc:transition-validated-before-restore",
     "gc:recovery-preflight-complete-before-publish",
     "gc:recovery-target-published",
-    // Gate-4 conductor mandate (Finding 3): THE MATERIALIZER'S OWN
+    // THE MATERIALIZER'S OWN
     // observation-to-effect windows, inside the SHARED effect engine
     // (checkpoint-reconcile::engine) so BOTH consumers — prove's scratch
     // rehearsal and the destructive write pass — are deterministically
@@ -346,7 +343,7 @@ pub const GC_PAUSE_POINTS: &[&str] = &[
 /// Wait at point `name`, if this process is armed here, until the release
 /// file appears. Unknown names are a HARD ERROR even when unarmed — a
 /// misspelled point would silently never pause and the harness would report
-/// an interleaving it never had (the JS protocol's law, mirrored).
+/// an interleaving it never had.
 pub fn pause_point(name: &str) {
     if !PAUSE_POINTS.contains(&name) {
         panic!("unknown pause point: {name}");
@@ -367,7 +364,7 @@ pub fn pause_point(name: &str) {
     let list_mode = targets.len() > 1;
     // But an ARMED process has declared an interleaving it wants named; a
     // misspelled target would silently never pause anywhere, and the harness
-    // would report an interleaving it never had. Refuse loudly (JS law).
+    // would report an interleaving it never had. Refuse loudly.
     for each in &targets {
         if !PAUSE_POINTS.contains(each) {
             panic!("unknown pause point: {each}");
@@ -379,10 +376,10 @@ pub fn pause_point(name: &str) {
     let Ok(release) = std::env::var("CHECKPOINT_PAUSE_RELEASE") else {
         panic!("pause point {name} is armed but CHECKPOINT_PAUSE_RELEASE is unset; refusing to block with no way to be released");
     };
-    // ANNOUNCE THAT WE ARE HERE, BEFORE WAITING — the half-rendezvous law
-    // from the JS seam: without this, the harness wins the race against the
+    // ANNOUNCE THAT WE ARE HERE, BEFORE WAITING — the half-rendezvous law:
+    // without this, the harness wins the race against the
     // subject's arrival and tests an interleaving that never happened. A
-    // failed announce must be LOUD (the JS writeFileSync throws): a seam
+    // failed announce must be LOUD: a seam
     // that silently skips it hands back a result the test believes was
     // produced under its interleaving.
     let release = if list_mode {
@@ -428,7 +425,7 @@ pub fn crash_point(name: &str) {
     if target != name {
         return;
     }
-    // Synchronous unbuffered announce before death, like the JS harness.
+    // Synchronous unbuffered announce before death.
     let mut out = std::io::stdout().lock();
     let _ = writeln!(out, "CRASH-POINT {name}");
     let _ = out.flush();

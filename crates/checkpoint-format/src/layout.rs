@@ -1,6 +1,5 @@
-//! The store layout on disk — `layout(root)` from `store.mjs`, pinned in
-//! `rust-campaign/INTERFACES.md`. Pure path joining, no I/O: callers (the
-//! cas/history lanes) own containment discipline (no symlink following, no
+//! The store layout on disk. Pure path joining, no I/O: callers (the
+//! cas/history crates) own containment discipline (no symlink following, no
 //! `..`, no upward search).
 
 use std::path::{Path, PathBuf};

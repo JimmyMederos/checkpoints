@@ -1,19 +1,20 @@
 //! checkpoint-format — canonical JSON, SHA-256 ids, strict schemas, refusals.
 //!
-//! Byte-exact port of the frozen JS engine (`packages/checkpoint-engine`,
-//! tree `9005218a7c0f6a4964bfa07389c97477eaab1f42`) per
-//! `rust-campaign/INTERFACES.md`. Lane D owns this crate. Dependencies per
-//! the governing policy (`docs/DEPENDENCY_POLICY.md`): currently
+//! The on-disk format is defined in terms of ECMAScript JSON semantics
+//! (number parsing and printing, string escaping, UTF-16 key order), and this
+//! crate reproduces them byte for byte. Dependencies per
+//! the policy (`docs/DEPENDENCY_POLICY.md`): currently
 //! only `sha2`; canonical serialization is never delegated.
 //!
 //! # Decisions this crate pins down
 //!
 //! - **JSON numbers are doubles at the gate, integers in the model.** The
-//!   parser mimics the JS `JSON.parse` → `canonicalize` pipeline: every
+//!   parser follows the ECMAScript `JSON.parse` → canonicalize pipeline: every
 //!   number literal parses as an IEEE-754 double (correctly rounded, same
 //!   as V8), then must satisfy `Number.isInteger` and
 //!   `Number.isSafeInteger` (|n| ≤ 2^53−1). Consequences, each pinned by
-//!   oracle tests against node: `1e2`/`5.0`/`-0` are accepted and
+//!   the parser tests and by the differential oracle tests (`tests/oracle.rs`,
+//!   `#[ignore]`d, run against Node): `1e2`/`5.0`/`-0` are accepted and
 //!   canonicalize to `100`/`5`/`0`; `1e400` overflows to Infinity and
 //!   refuses `canonical/non-integer`; `9007199254740993` rounds to 2^53 and
 //!   refuses `canonical/unsafe-integer` rather than keeping full precision.
@@ -31,55 +32,55 @@
 //!   only when an astral key competes with a BMP key ≥ U+E000; the
 //!   `"é" vs "z"` pair does NOT distinguish them — byte order and UTF-16
 //!   order agree there. The distinguishing test uses `😀` vs U+E000, and
-//!   the oracle battery settles everything against node).
-//! - **Depth bound** (ruling R-8): parser and canonicalizer refuse nesting
+//!   the differential oracle battery settles everything against Node).
+//! - **Depth bound**: parser and canonicalizer refuse nesting
 //!   past [`parse::MAX_DEPTH`] (1024) — a hostile document refuses, never
 //!   stack-overflows, because both are iterative with explicit heap stacks.
-//!   1024 sits above the deepest payload demonstrated valid on the JS side
-//!   (a manifest at depth ~600; adversarial finding F-5 falsified the
-//!   earlier "persisted entities are shallow" premise) and below the
-//!   measured V8 `canonicalize` ceiling (~1812 on node v24.19).
+//!   1024 sits above the deepest payload known to be valid (a manifest at
+//!   depth ~600; it falsified the earlier "persisted entities are shallow"
+//!   premise) and below the measured V8 `canonicalize` ceiling (~1812 on
+//!   node v24.19), so every accepted payload still round-trips through an
+//!   ECMAScript implementation.
 //!
-//! # Deliberate divergences from the JS (all pinned in INTERFACES.md or
-//! forced by Rust's type system; none affect any byte the engine persists)
+//! # Deliberate differences from ECMAScript `JSON.parse` (forced by Rust's
+//! type system or by the safety rules; none affect any byte the engine
+//! persists)
 //!
 //! - **Lone surrogates**: `JSON.parse` accepts `"\ud800"` and
 //!   `JSON.stringify` re-escapes it. Rust `str` cannot hold a lone
-//!   surrogate, and INTERFACES.md pins "decoding JSON containing them is a
-//!   refusal, not a lossy conversion" → `json/lone-surrogate`.
-//! - **Invalid UTF-8 input**: Node's `readFile(path, "utf8")` lossy-decodes
+//!   surrogate, and decoding JSON containing them is a
+//!   refusal, not a lossy conversion → `json/lone-surrogate`.
+//! - **Invalid UTF-8 input**: a lossy read would decode
 //!   to U+FFFD before parsing; [`parse::parse_json_bytes`] refuses
 //!   (`json/invalid-utf8`) rather than risk a lossy read changing a content
 //!   address.
 //! - **Refusal detail strings for rejected numbers** are rendered with an
 //!   exact ECMAScript `Number::toString` port
 //!   ([`parse::js_number_to_string`]), so even `1e21`-style detail values
-//!   match the JS byte-for-byte.
+//!   match ECMAScript byte-for-byte.
 //!
-//! # Rust-only refusal codes (the JS throws raw SyntaxError/TypeError or
-//! returns garbage in these cases; every code the JS itself issues is
-//! preserved byte-exact)
+//! # Refusal codes for conditions an ECMAScript host would not name
 //!
-//! - `json/malformed` — invalid JSON syntax (JS: raw `SyntaxError`; note
-//!   `loadConfig` wraps it into `store/config-unreadable`, which
-//!   [`config::decode_config`] reproduces).
+//! - `json/malformed` — invalid JSON syntax (a raw `SyntaxError` in
+//!   ECMAScript; a store config wraps it into `store/config-unreadable`,
+//!   which [`config::decode_config`] reproduces).
 //! - `json/too-deep`, `canonical/too-deep` — the depth bound above.
-//! - `json/lone-surrogate`, `json/invalid-utf8` — the divergences above.
+//! - `json/lone-surrogate`, `json/invalid-utf8` — the differences above.
 //! - `head/bad-shape` — a head file that parses but violates the pinned
-//!   field types (JS `HeadStore.read` only `JSON.parse`s).
+//!   field types.
 //!
-//! # Cross-lane pins (conductor, 2026-08-20)
+//! # Shared serializers and mappings
 //!
-//! - [`stringify_json`] is the one insertion-order JS `JSON.stringify`
+//! - [`stringify_json`] is the one insertion-order `JSON.stringify`
 //!   serializer (budget byte-measurement). One escaping table, one owner —
-//!   lanes must not duplicate it.
+//!   other crates must not duplicate it.
 //! - [`parse_plain_json`] / [`stringify_plain_json`] reuse that same grammar
 //!   and encoder with the explicit finite-Number policy required by GC
 //!   receipts. They are not canonical entity doors.
-//! - [`os_code()`] is the one Node-errno-spelling mapping for raw OS errors;
-//!   [`ErrorKind::Io`] + [`CheckpointError::io`] model "the JS threw a raw
-//!   `Error` here" with the spelling in `code`/`detail.code`, which is what
-//!   the INTERFACES.md cannot-tell vocabulary matches on.
+//! - [`os_code()`] is the one errno-spelling mapping for raw OS errors;
+//!   [`ErrorKind::Io`] + [`CheckpointError::io`] carry the spelling in
+//!   `code`/`detail.code`, which is what the cannot-tell vocabulary
+//!   (`docs/STORE-FORMAT.md` §7.1) matches on.
 
 #![forbid(unsafe_code)]
 

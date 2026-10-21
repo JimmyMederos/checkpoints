@@ -1,11 +1,12 @@
-//! Node errno spellings for raw OS errors.
+//! Errno spellings for raw OS errors.
 //!
-//! The JS engine propagates raw OS errors whose `.code` is Node's errno
-//! spelling (`"ENOENT"`, `"EACCES"`, `"EIO"`, …), and cannot-tell surfaces
-//! carry that spelling in `detail.code` — the INTERFACES.md cannot-tell list
+//! Raw OS errors are reported with the POSIX errno spelling as their
+//! code (`"ENOENT"`, `"EACCES"`, `"EIO"`, …), and cannot-tell surfaces
+//! carry that spelling in `detail.code` — the cannot-tell list in
+//! `docs/STORE-FORMAT.md` §7.1
 //! (`EPERM EACCES EBUSY EMFILE ENFILE EAGAIN EIO ETIMEDOUT EISDIR UNKNOWN`)
 //! is the law, and Rust `ErrorKind` debug names (`"PermissionDenied"`) are
-//! the WRONG bytes. This module is the one mapping, owned here so no lane
+//! the WRONG bytes. This module is the one mapping, owned here so no crate
 //! grows a second table.
 //!
 //! Mapping strategy: `raw_os_error()` (the authoritative errno number on
@@ -15,7 +16,7 @@
 
 use std::io::ErrorKind;
 
-/// The Node errno spelling for `err`: `"ENOENT"`, `"EACCES"`, `"EIO"`, …,
+/// The errno spelling for `err`: `"ENOENT"`, `"EACCES"`, `"EIO"`, …,
 /// `"UNKNOWN"` when nothing matches.
 pub fn os_code(err: &std::io::Error) -> String {
     errno_spelling(err).to_string()
@@ -25,7 +26,7 @@ pub fn os_code(err: &std::io::Error) -> String {
 /// spelling as its `&'static str` code.
 pub(crate) fn errno_spelling(err: &std::io::Error) -> &'static str {
     if let Some(code) = err.raw_os_error() {
-        // PLATFORM-AWARE (Gate-4 review round 5, F5): raw_os_error numbers
+        // PLATFORM-AWARE: raw_os_error numbers
         // are NOT cross-platform — 32 is POSIX EPIPE on Linux but
         // ERROR_SHARING_VIOLATION on Windows. Each platform carries its own
         // table; colliding numeric values must never silently swap meanings.
@@ -229,7 +230,7 @@ mod tests {
     #[test]
     #[cfg(not(windows))] // POSIX raw numbers; the win32 twin is below
     fn cannot_tell_vocabulary_is_covered() {
-        // INTERFACES.md: EPERM EACCES EBUSY EMFILE ENFILE EAGAIN EIO
+        // STORE-FORMAT.md §7.1: EPERM EACCES EBUSY EMFILE ENFILE EAGAIN EIO
         // ETIMEDOUT EISDIR UNKNOWN — every one reachable through the table.
         for (errno, spelling) in [
             (1, "EPERM"),

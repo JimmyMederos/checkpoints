@@ -1,4 +1,4 @@
-//! Corpus for the parser comparison: the shared canonical battery, lane C's
+//! Corpus for the parser comparison: the shared canonical battery, the
 //! 14 fixtures (every .json/.jsonl in them), and a generated hostile corpus.
 
 /// A named corpus entry: raw input bytes.
@@ -27,7 +27,7 @@ pub fn hostile_corpus() -> Vec<CorpusEntry> {
         corpus.push(CorpusEntry::new(format!("truncated@{i}"), &doc[..i]));
     }
 
-    // --- deep nesting around the shared 1024 law (ruling R-8), and beyond ---
+    // --- deep nesting around the shared 1024 law, and beyond ---
     for depth in [128, 129, 511, 512, 513, 600, 1023, 1024, 1025, 2000] {
         corpus.push(CorpusEntry::new(
             format!("deep-{depth}"),
@@ -195,13 +195,13 @@ pub fn hostile_corpus() -> Vec<CorpusEntry> {
     corpus
 }
 
-/// Every .json / .jsonl member of lane C's 14 fixtures (read-only). .jsonl
+/// Every .json / .jsonl member of the 14 conformance fixtures (read-only). .jsonl
 /// files contribute one entry per non-empty line.
 pub fn lane_c_corpus() -> Vec<CorpusEntry> {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../checkpoint-conformance/fixtures")
         .canonicalize()
-        .expect("lane C fixtures must exist");
+        .expect("conformance fixtures must exist");
     let mut corpus = Vec::new();
     let mut stack = vec![root.clone()];
     while let Some(dir) = stack.pop() {
