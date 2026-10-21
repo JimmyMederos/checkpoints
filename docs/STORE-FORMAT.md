@@ -28,7 +28,7 @@ How to read it:
   filesystem-side guarantees (containment, races, locks, budgets) are in
   [`FS-THREAT-MODEL.md`](FS-THREAT-MODEL.md).
 
-Conformance: `checkpoint-conformance/` holds fourteen golden stores, minted by
+Conformance: `checkpoint-conformance/` holds seventeen golden stores, minted by
 the original JavaScript engine, and tests that every reader here answers on
 them exactly as recorded. Those fixtures are the executable form of §2-§7.
 
@@ -201,10 +201,13 @@ available; see the README's History section).
 - C3. The hash is **unkeyed**: tamper-evident against accident, not resistant
   to a writer who recomputes it. That is an honest limit, not a bug.
 - C4. An absent or non-string `integrity` on a store **with** records is
-  `store/config-unstamped`; on an empty store the config is stamped. Test:
+  `store/config-unstamped`, but only when `init` (the bootstrap path) opens the
+  store; on an empty store the config is stamped instead. The other verbs
+  (save, verify, gc and the rest) read the config as it is and accept an
+  unstamped one: C2 is checked only when `integrity` is a string. Test:
   `store/src/init/tests.rs :: unstamped_config_refuses_only_with_records`.
 - C5. A missing `settings.env_key_kdf` on a store with records is
-  `store/kdf-salt-missing`. **[no test]** (the salt draw itself is covered by
+  `store/kdf-salt-missing`, again only from `init`. **[no test]** (the salt draw itself is covered by
   `store/tests/entropy_seam.rs :: failing_entropy_refuses_the_kdf_salt_draw_typed`
   and `store/tests/read_back.rs :: kdf_salt_differs_across_inits`).
 
@@ -212,17 +215,21 @@ available; see the README's History section).
 
 - B1. Address = SHA-256 of the stored bytes; loose path
   `objects/<address[0..2]>/<address>`.
-- B2. Every read re-hashes and compares. A mismatch is quarantined (best-effort
-  rename to `quarantine/<hash>.<actual[0..8]>.bin`) and reported
-  `cas/corrupt-object`; corrupt bytes are **never served**. Tests:
+- B2. Every read re-hashes and compares. A mismatch is reported
+  `cas/corrupt-object` and the bytes are **never served**. A read, however,
+  never moves anything: the damaged file stays where it is. Tests:
   `cas/tests/blob_reader.rs :: corrupt_object_is_reported_and_left_in_place`,
-  `missing_object_is_a_separate_fact`;
+  `missing_object_is_a_separate_fact`.
+- B3. Quarantine is done by a **writer** that meets a corrupt occupant at the
+  address it is publishing to (a dedup hit that fails verification): the
+  damaged file is moved (best-effort rename) to
+  `quarantine/<hash>.<actual[0..8]>.bin` and a good copy is published in its
+  place. If the quarantine cannot be filed the write refuses and the damaged
+  bytes stay. Neither `verify` nor `prove` writes anything, so neither
+  quarantines; `verify` names an existing quarantine file as evidence. Tests:
   `store/tests/cas_repair.rs :: corrupt_object_is_quarantined_and_republished`,
-  `unfileable_quarantine_refuses_and_leaves_the_damaged_bytes`.
-- B3. The read-only verify path hashes **without** quarantining; verify writes
-  nothing at all. Tests: `integrity/tests/verify.rs ::
-  quarantined_bytes_are_named_not_a_mystery`; `cas/tests/blob_reader.rs ::
-  corrupt_object_is_reported_and_left_in_place`.
+  `unfileable_quarantine_refuses_and_leaves_the_damaged_bytes`;
+  `integrity/tests/verify.rs :: quarantined_bytes_are_named_not_a_mystery`.
 - B4. Descriptors: only `{kind: "whole", hash}` is legal; anything else is
   `cas/bad-descriptor`. Test: `cas/tests/blob_reader.rs ::
   descriptors_of_any_other_shape_are_refused_by_name`.
@@ -574,7 +581,7 @@ would reopen it.
 
 The per-role read budgets (`checkpoint-fs/src/budget.rs`) are bounds on
 **hostile** stores, not format limits. Each is the largest value seen across
-the fourteen golden stores times 4096, rounded up to a power of two, unless the
+the largest value seen across the golden stores when the roles were calibrated (fourteen then; the corpus now holds seventeen) times 4096, rounded up to a power of two, unless the
 member's content model argues otherwise. Any named role can be raised with
 `CHECKPOINT_RS_BUDGET_OVERRIDES="record=16MiB,store-config=8MiB"`; a role can
 never be lowered or disabled wholesale. A store that exceeds a budget is not

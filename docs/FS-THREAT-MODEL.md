@@ -392,7 +392,7 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   `store/tests/travel/target_validation.rs ::
   retired_checkpoint_refusal_says_nothing_was_changed_and_writes_zero`.
 - MAY BE HELD BY: init, save, fork, delete, promote, undo and redo, journal
-  append, quarantine-on-read, GC planning, `upgrade`, workspace registry
+  append, the dedup repair that quarantines a corrupt occupant, GC planning, `upgrade`, workspace registry
   mutations. Test: `store/tests/journal_write.rs ::
   append_runs_under_the_real_store_lock_like_every_mutating_entry`.
 
@@ -515,7 +515,7 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   exercised by the hostile suite. Unsafe in third-party dependencies is recorded
   per dependency in [`DEPENDENCY_POLICY.md`](DEPENDENCY_POLICY.md).
 
-U1 and U2 are enforced by the compiler; there is **[no test]** beyond that.
+U1 and U2 are enforced by the compiler, and `scripts/check-unsafe-policy.sh` (the "unsafe-code policy" CI job) asserts that each crate listed above carries the attribute and that the one `allow(unsafe_code)` is the Windows backend, so this section cannot drift from the code.
 
 ## 7. Crash and persistence boundary inventory
 
@@ -540,12 +540,12 @@ A kill at any row leaves complete objects or operation-owned staging.
 The FILES per-file capture ceiling (256 MiB) is **not** imposed on every
 object. Reads are bounded by a per-role budget chosen by the caller. The source
 of the numbers is `checkpoint-fs/src/budget.rs`, where each is derived from the
-largest value in the fourteen golden stores times 4096, rounded up to a power of
+largest value seen across the golden stores when the roles were calibrated (fourteen then; the corpus now holds seventeen), times 4096, rounded up to a power of
 two, unless the member's content model argues otherwise. They bound **hostile**
 stores. They are not format limits: a store the original implementation wrote
 (which read everything whole) must never become unopenable by exceeding one.
 Any named role can be raised with `CHECKPOINT_RS_BUDGET_OVERRIDES="record=16MiB"`
-(or `--budget` on `ckpt-recover`); a role is never lowered or disabled wholesale.
+(or `--budget` on `checkpoint-recover`); a role is never lowered or disabled wholesale.
 
 | role | budget |
 |---|---|
