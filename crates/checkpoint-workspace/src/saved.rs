@@ -419,6 +419,17 @@ pub(crate) fn load_manifest(
         .map_err(|err| format!("the head's files manifest is malformed ({})", err.code))
 }
 
+/// A digest of an ignore set's patterns: what a reclaim records when it
+/// begins and checks again before a resumed delete.
+pub(crate) fn ignore_digest(set: &checkpoint_capture::IgnoreSet) -> String {
+    let mut text = String::new();
+    for pattern in set.patterns() {
+        text.push_str(pattern);
+        text.push('\n');
+    }
+    checkpoint_format::sha256_hex(text.as_bytes())
+}
+
 /// The ignore set a checkpoint was CAPTURED under (its payload records the
 /// effective patterns, inherited or not). A reclaim whose delete is under way
 /// has already removed the tree's own `.ckptignore` along with the rest of

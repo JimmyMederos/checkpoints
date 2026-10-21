@@ -72,6 +72,7 @@ fn record_round_trips_through_json() {
     let mut reclaiming = record.clone();
     reclaiming.state = STATE_RECLAIMING.into();
     reclaiming.reclaim = Some(ReclaimInfo {
+        ignore_digest: None,
         op: "0123456789abcdef".into(),
         phase: PHASE_DELETING.into(),
         trash_path: "/x/.ckpt-trash/0123456789abcdef".into(),

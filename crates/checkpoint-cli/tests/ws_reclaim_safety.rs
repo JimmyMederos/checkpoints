@@ -1258,3 +1258,42 @@ fn ambient_git_variables_do_not_redirect_the_questions() {
     );
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
 }
+
+#[test]
+fn a_rescue_whose_recorded_policy_digest_disagrees_is_cannot_tell() {
+    let sb = Sandbox::new("resume-digest");
+    let tree = sb.tree("alpha");
+    let id = sb.adopt(&tree);
+    crash_in_deleting(&sb);
+    // The record carries a digest of the ignore patterns the rescue was made
+    // under; a rescue whose payload says otherwise is not the rescue the
+    // record describes.
+    let record = sb.record(&id);
+    assert_eq!(
+        get(&record, &["reclaim", "ignore_digest"])
+            .as_str()
+            .map(str::len),
+        Some(64),
+        "the intent records a sha256 of the policy"
+    );
+    null_out(&sb, &id, "ignore_digest");
+    let path = sb.store().join("workspaces").join(format!("{id}.json"));
+    let body = fs::read_to_string(&path).unwrap();
+    let edited = body.replace(
+        "\"ignore_digest\": null",
+        &format!("\"ignore_digest\": \"{}\"", "0".repeat(64)),
+    );
+    assert_ne!(body, edited);
+    fs::write(&path, edited).unwrap();
+
+    let trash = trash_tree(&sb);
+    let out = sb.ckpt(&["ws", "reclaim", "alpha", "--yes", "--json"]);
+    assert_eq!(out.code, 3, "{}{}", out.stdout, out.stderr);
+    assert_eq!(
+        text(&json(&out), &["code"]),
+        "ws/cannot-tell",
+        "{}",
+        out.stdout
+    );
+    assert!(trash.join("src/lib.rs").exists(), "nothing was deleted");
+}

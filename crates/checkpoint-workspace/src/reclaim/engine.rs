@@ -335,6 +335,28 @@ impl<'a> Run<'a> {
                     JsonObject::new(),
                 )
             })?;
+        // The rescue's own account of its policy must be the one this
+        // record says it began under; otherwise it is not the rescue the
+        // record describes, and the delete cannot be judged by it.
+        if let Some(want) = self
+            .record
+            .reclaim
+            .as_ref()
+            .and_then(|info| info.ignore_digest.as_deref())
+        {
+            let found = crate::saved::ignore_digest(&ignore);
+            if found != want {
+                return Err(refusal(
+                    "ws/cannot-tell",
+                    format!(
+                        "the ignore policy recorded inside the rescue checkpoint (digest {found}) \
+                         is not the one the reclaim record says it began under (digest {want}), so \
+                         what may be deleted cannot be decided; nothing more was deleted"
+                    ),
+                    JsonObject::new(),
+                ));
+            }
+        }
         Ok(ResolvedPolicy {
             ignore,
             source: policy::PolicySource::None,
@@ -412,6 +434,10 @@ impl<'a> Run<'a> {
             phase: PHASE_INTENT.to_string(),
             trash_path: trash.path.to_string_lossy().into_owned(),
             dir_identity: Some(identity_text(identity)),
+            ignore_digest: self
+                .policy
+                .as_ref()
+                .map(|p| crate::saved::ignore_digest(&p.ignore)),
             rescue_checkpoint: Some(tip.clone()),
             started_at: now_iso(),
             reclaimed_at: None,

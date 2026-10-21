@@ -121,6 +121,10 @@ pub struct ReclaimInfo {
     /// `device:inode` of the tree's root directory, witnessed through the
     /// open handle before anything moved.
     pub dir_identity: Option<String>,
+    /// sha256 of the ignore patterns the rescue was made under, so a delete
+    /// that resumes can check the rescue's own record of its policy against
+    /// what this record says (`None` in records written before it existed).
+    pub ignore_digest: Option<String>,
     /// The checkpoint the verified rescue ended at.
     pub rescue_checkpoint: Option<String>,
     pub started_at: String,
@@ -252,6 +256,7 @@ impl ReclaimInfo {
         o.set("phase", JsonValue::from(self.phase.as_str()));
         o.set("trash_path", JsonValue::from(self.trash_path.as_str()));
         o.set("dir_identity", opt(&self.dir_identity));
+        o.set("ignore_digest", opt(&self.ignore_digest));
         o.set("rescue_checkpoint", opt(&self.rescue_checkpoint));
         o.set("started_at", JsonValue::from(self.started_at.as_str()));
         o.set("reclaimed_at", opt(&self.reclaimed_at));
@@ -296,6 +301,7 @@ impl ReclaimInfo {
             phase: req("phase")?,
             trash_path: req("trash_path")?,
             dir_identity: maybe("dir_identity"),
+            ignore_digest: maybe("ignore_digest"),
             rescue_checkpoint: maybe("rescue_checkpoint"),
             started_at: req("started_at")?,
             reclaimed_at: maybe("reclaimed_at"),
