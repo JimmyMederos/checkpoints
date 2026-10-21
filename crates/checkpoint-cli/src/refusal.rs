@@ -130,8 +130,9 @@ fn describe(err: &CliError) -> Report {
 
 /// The hint line, if any: the refusal's own `hint`, plus a pointer to
 /// `ckpt --help` for a usage error; otherwise, when there is detail the plain
-/// text does not carry, where to get it.
-fn hint(report: &Report) -> Option<String> {
+/// text does not carry, where to get it. Under `--json` the detail is in the
+/// envelope on stdout, so "re-run with --json" is not offered.
+fn hint(report: &Report, json: bool) -> Option<String> {
     // `recover` is the ceremony refusals' name for the same thing: the next
     // safe command to run.
     let own = ["hint", "recover"]
@@ -149,7 +150,8 @@ fn hint(report: &Report) -> Option<String> {
         if report.detail.get("confirm_with").is_some() {
             return Some("re-run with --yes to confirm".to_string());
         }
-        (!report.detail.is_empty()).then(|| "re-run with --json for the details".to_string())
+        (!json && !report.detail.is_empty())
+            .then(|| "re-run with --json for the details".to_string())
     })
 }
 
@@ -285,7 +287,12 @@ fn human_detail(code: &str, detail: &JsonObject) -> Vec<String> {
     out
 }
 
-fn write_text(report: &Report, stdout: Option<&mut dyn Write>, stderr: &mut impl Write) {
+fn write_text(
+    report: &Report,
+    stdout: Option<&mut dyn Write>,
+    stderr: &mut impl Write,
+    json: bool,
+) {
     if let Some(stdout) = stdout {
         for line in human_detail(&report.code, &report.detail) {
             let _ = writeln!(stdout, "{line}");
@@ -295,7 +302,7 @@ fn write_text(report: &Report, stdout: Option<&mut dyn Write>, stderr: &mut impl
     for notice in &report.loud_notices {
         let _ = writeln!(stderr, "{notice}");
     }
-    if let Some(hint) = hint(report) {
+    if let Some(hint) = hint(report, json) {
         let _ = writeln!(stderr, "hint: {hint}");
     }
 }
@@ -323,7 +330,7 @@ fn envelope(report: &Report, document: Option<JsonValue>) -> JsonValue {
 /// refusal that awaits a confirmation or a choice, its consequence on stdout.
 pub fn report_text(err: &CliError, stdout: &mut impl Write, stderr: &mut impl Write) -> i32 {
     let report = describe(err);
-    write_text(&report, Some(stdout), stderr);
+    write_text(&report, Some(stdout), stderr, false);
     report.exit
 }
 
@@ -337,7 +344,7 @@ pub fn report_json(
     stderr: &mut impl Write,
 ) -> i32 {
     let report = describe(err);
-    write_text(&report, None, stderr);
+    write_text(&report, None, stderr, true);
     let document = std::str::from_utf8(printed)
         .ok()
         .and_then(|text| parse_json(text).ok());

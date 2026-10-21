@@ -604,3 +604,38 @@ fn a_load_awaiting_yes_names_what_it_would_delete_without_json() {
     assert!(!out.stderr.contains('{'));
     assert!(fixture.project().join("extra.txt").exists());
 }
+
+/// With `--json` the detail is in the envelope on stdout, so stderr must not
+/// tell the reader to re-run with `--json`; without it, that hint stays.
+#[test]
+fn the_json_hint_is_only_offered_when_json_was_not_asked_for() {
+    let fixture = Fixture::new("json-hint");
+    let args = [
+        "{LOCKED}",
+        "save",
+        "--files",
+        "--root",
+        ".",
+        "--lock-timeout",
+        "0",
+    ];
+    let json = fixture.run_case(&args, true);
+    assert_eq!(json.code, 4, "{}", json.stderr);
+    assert!(
+        json.stderr.starts_with("REFUSED [lock/timeout] "),
+        "{:?}",
+        json.stderr
+    );
+    assert!(
+        !json.stderr.contains("--json"),
+        "no hint to re-run with --json under --json: {:?}",
+        json.stderr
+    );
+    let text = fixture.run_case(&args, false);
+    assert!(
+        text.stderr
+            .contains("hint: re-run with --json for the details"),
+        "{:?}",
+        text.stderr
+    );
+}

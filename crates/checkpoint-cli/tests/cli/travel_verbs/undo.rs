@@ -359,7 +359,7 @@ fn undo_malformed_created_target_keeps_heads_current_and_journal_byte_exact() {
     assert_eq!(refused.code, 1);
     assert_eq!(
         refused.stderr,
-        "REFUSED [record/bad-id] not a checkpoint id: \nhint: re-run with --json for the details\n"
+        "REFUSED [record/bad-id] not a checkpoint id: \n"
     );
     let envelope = checkpoint_format::parse_json(&refused.stdout).unwrap();
     assert_eq!(
@@ -387,7 +387,7 @@ fn undo_malformed_moved_target_keeps_heads_current_and_journal_byte_exact() {
     assert_eq!(
         refused.stderr,
         format!(
-            "REFUSED [record/bad-id] not a checkpoint id: {}\nhint: re-run with --json for the details\n",
+            "REFUSED [record/bad-id] not a checkpoint id: {}\n",
             "A".repeat(64)
         )
     );

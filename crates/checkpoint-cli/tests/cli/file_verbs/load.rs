@@ -193,7 +193,7 @@ fn load_malformed_head_is_exact_record_bad_id_and_zero_write() {
     assert_eq!(out.code, 1);
     assert_eq!(
         out.stderr,
-        "REFUSED [record/bad-id] not a checkpoint id: 1,\nhint: re-run with --json for the details\n"
+        "REFUSED [record/bad-id] not a checkpoint id: 1,\n"
     );
     // Under --json the detail is in the single envelope on stdout.
     let envelope = checkpoint_format::parse_json(&out.stdout).unwrap();
