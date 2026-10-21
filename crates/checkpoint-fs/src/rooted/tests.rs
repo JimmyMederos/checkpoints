@@ -343,3 +343,133 @@ fn rename_noreplace_moves_a_symlink_as_a_link() {
         .is_symlink());
     assert!(base.path().join("real/keep").exists(), "target untouched");
 }
+
+// ---- refusing to cross a mount ---------------------------------------
+
+#[test]
+fn no_xdev_open_enters_an_ordinary_directory_and_refuses_a_symlink() {
+    let base = TempDir::new("noxdev-plain");
+    std::fs::create_dir_all(base.path().join("real/inner")).unwrap();
+    std::os::unix::fs::symlink("real", base.path().join("link")).unwrap();
+    let root = StdRootedDir::open(base.path()).unwrap();
+    let child = root.open_child_root_no_xdev("real").unwrap();
+    assert!(child.read_dir("inner").unwrap().is_some());
+    // A symlink is refused as a symlink, never followed (no-follow holds).
+    let err = root.open_child_root_no_xdev("link").err().unwrap();
+    assert_eq!(err.code, "fs/type-mismatch", "{}", err.message);
+    // Absence is the ENOENT-coded error, as `open_child_root` reports it.
+    assert!(root.open_child_root_no_xdev("nothing").is_err());
+}
+
+#[test]
+fn an_ordinary_directory_is_not_a_mount_root() {
+    let base = TempDir::new("noxdev-attr");
+    std::fs::create_dir(base.path().join("plain")).unwrap();
+    let root = StdRootedDir::open(base.path()).unwrap();
+    // `None` is "this kernel does not say"; it must never be `Some(true)`.
+    assert_ne!(root.child_is_mount_root("plain").unwrap(), Some(true));
+}
+
+/// The inner half of the real-mount proof below: it runs in a child process
+/// as the invoking user, inside a private mount namespace in which
+/// `$CKPT_FS_MNT_OUT` has been bind-mounted onto `$CKPT_FS_MNT_AT`.
+#[test]
+fn inner_bind_mount_is_refused_by_the_kernel() {
+    let (Ok(at), Ok(out)) = (
+        std::env::var("CKPT_FS_MNT_AT"),
+        std::env::var("CKPT_FS_MNT_OUT"),
+    ) else {
+        return; // not the child: nothing to do
+    };
+    let at = PathBuf::from(at);
+    let parent = StdRootedDir::open(at.parent().unwrap()).unwrap();
+    let name = at.file_name().unwrap().to_str().unwrap();
+    // The bind mount is of a directory on the SAME filesystem: the device
+    // comparison cannot see it, which is the whole point.
+    let plain = parent.open_child_root(name).unwrap();
+    let outside = StdRootedDir::open(Path::new(&out)).unwrap();
+    assert_eq!(
+        plain.identity().device,
+        parent.identity().device,
+        "the test needs a same-device bind mount"
+    );
+    assert_eq!(
+        plain.identity(),
+        outside.identity(),
+        "it is the mounted dir"
+    );
+    // The kernel's own attribute says so...
+    assert_eq!(parent.child_is_mount_root(name).unwrap(), Some(true));
+    // ...and the no-cross open refuses with a typed code.
+    let err = parent.open_child_root_no_xdev(name).err().unwrap();
+    assert_eq!(err.code, "fs/mount-boundary", "{}", err.message);
+    // The walk's variant too.
+    let handle = parent.walk_root().unwrap();
+    let err = parent
+        .walk_open_dir_no_xdev(&handle, name, name)
+        .err()
+        .unwrap();
+    assert_eq!(err.code, "fs/mount-boundary", "{}", err.message);
+    // The mount table lists it, with the exact relative path.
+    let listed = crate::mounts::nested_mounts(at.parent().unwrap()).unwrap();
+    assert_eq!(listed, [name.to_string()]);
+}
+
+#[test]
+fn a_real_same_device_bind_mount_is_found_by_every_layer_but_the_device() {
+    use std::process::Command;
+    let sudo = Command::new("sudo")
+        .args(["-n", "true"])
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if !sudo {
+        println!("SKIPPED (needs passwordless sudo): a_real_same_device_bind_mount");
+        eprintln!("SKIPPED (needs passwordless sudo): a_real_same_device_bind_mount");
+        return;
+    }
+    let base = TempDir::new("noxdev-real");
+    let out = base.path().join("outside");
+    let at = base.path().join("tree/mnt");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::create_dir_all(&at).unwrap();
+    std::fs::write(out.join("precious"), b"not ours").unwrap();
+    let user = String::from_utf8(Command::new("id").arg("-un").output().unwrap().stdout).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let script = format!(
+        "mount --bind '{}' '{}' && exec sudo -n -u '{}' env CKPT_FS_MNT_AT='{}' \
+         CKPT_FS_MNT_OUT='{}' '{}' --exact rooted::tests::inner_bind_mount_is_refused_by_the_kernel \
+         --nocapture",
+        out.display(),
+        at.display(),
+        user.trim(),
+        at.display(),
+        out.display(),
+        exe.display()
+    );
+    // A PRIVATE mount namespace: the mount dies with the child, never
+    // reaching the host.
+    let run = Command::new("sudo")
+        .args([
+            "-n",
+            "unshare",
+            "--mount",
+            "--propagation",
+            "private",
+            "/bin/sh",
+            "-c",
+            &script,
+        ])
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(run.status.success(), "{text}");
+    assert!(
+        text.contains("1 passed"),
+        "the inner test did not run:\n{text}"
+    );
+    assert_eq!(std::fs::read(out.join("precious")).unwrap(), b"not ours");
+}

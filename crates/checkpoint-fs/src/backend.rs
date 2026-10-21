@@ -224,6 +224,30 @@ pub trait DirHandle: Sized {
         Ok(dir)
     }
 
+    /// Open a direct child directory like [`Self::open_subdir`], but let the
+    /// KERNEL refuse to cross into a mount: on Linux `openat2` with
+    /// `RESOLVE_NO_XDEV`, which fails `EXDEV` for any mount point, a bind
+    /// mount of the same filesystem included (a device comparison cannot see
+    /// that one: it has the parent's `st_dev`). A backend that cannot give
+    /// that guarantee answers [`io::ErrorKind::Unsupported`], never a plain
+    /// open: the caller decides whether to go on without the guarantee.
+    fn open_subdir_no_xdev(&self, name: &OsStr) -> io::Result<Self> {
+        let _ = name;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this backend cannot refuse to cross a mount",
+        ))
+    }
+
+    /// Whether the direct child `name` (not followed) is the root of a mount,
+    /// as the kernel reports it (`statx` `STATX_ATTR_MOUNT_ROOT`). `None`
+    /// where the platform or the running kernel does not say (the attribute
+    /// is only honoured when `stx_attributes_mask` carries it).
+    fn child_is_mount_root(&self, name: &OsStr) -> io::Result<Option<bool>> {
+        let _ = name;
+        Ok(None)
+    }
+
     /// Open a direct child for reading: no-follow, non-blocking (a FIFO
     /// must not hang the open), read-only.
     fn open_file(&self, name: &OsStr) -> io::Result<File>;

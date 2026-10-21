@@ -266,7 +266,20 @@ pub const PAUSE_POINTS: &[&str] = &[
     // checkpoint-store/tests/lock_takeover.rs.
     "fs:removal-identity-checked-before-rename",
     "fs:removal-renamed-before-verify",
+    // Workspaces: a reclaim has recorded `phase: deleting` and not yet
+    // removed anything. The tree is in the trash area, verified; a harness
+    // that wants to play a writer (or a mount) arriving AFTER the last
+    // verification does it here, deterministically, and proves what the
+    // delete does about it. Proven through the compiled CLI in
+    // `crates/checkpoint-cli/tests/ws_reclaim_safety.rs` and
+    // `ws_reclaim_mounts.rs` (see WS_PAUSE_POINTS).
+    "ws-reclaim:deleting-recorded-before-delete",
 ];
+
+/// The `ws reclaim` pause-seam slice of [`PAUSE_POINTS`]: the window between
+/// the last verification and the first removal, proven through the compiled
+/// CLI.
+pub const WS_PAUSE_POINTS: &[&str] = &["ws-reclaim:deleting-recorded-before-delete"];
 
 /// The CAS repair's pause-seam slice of [`PAUSE_POINTS`], proven through the
 /// store engine (`crates/checkpoint-store/tests/cas_repair.rs`).

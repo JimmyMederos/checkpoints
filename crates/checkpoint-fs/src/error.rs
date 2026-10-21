@@ -81,6 +81,32 @@ pub fn io(err: std::io::Error, op: &'static str, path: &str) -> CheckpointError 
     )
 }
 
+/// `fs/mount-boundary` — the kernel refused to open a directory because it
+/// is a mount point (`EXDEV` under `RESOLVE_NO_XDEV`): a bind mount, another
+/// filesystem, a container volume. Nothing beneath it was entered. It is a
+/// typed refusal, not an I/O failure, so the caller can say what it meant.
+pub fn mount_boundary(path: &str) -> CheckpointError {
+    refusal(
+        "fs/mount-boundary",
+        format!("{path:?} is a mount point; it was not entered"),
+        JsonObject::from([("path", JsonValue::from(path))]),
+    )
+}
+
+/// `fs/mount-guard-unavailable` — an operation that must not cross a mount
+/// needs a kernel that can refuse to (`openat2` `RESOLVE_NO_XDEV`, Linux
+/// 5.6), and this one cannot, so the operation is refused rather than done
+/// without the guarantee.
+pub fn mount_guard_unavailable(path: &str) -> CheckpointError {
+    refusal(
+        "fs/mount-guard-unavailable",
+        format!(
+            "{path:?}: this system cannot be made to refuse to cross a mount (openat2              RESOLVE_NO_XDEV needs Linux 5.6 or newer), so it will not descend here"
+        ),
+        JsonObject::from([("path", JsonValue::from(path))]),
+    )
+}
+
 /// `fs/platform-unavailable` — the selected fallback backend refused an
 /// operation because the platform has no certified containment backend
 /// (Gate 2 exit compile subgate). Fail-closed by construction.

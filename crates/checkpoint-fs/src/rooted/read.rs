@@ -166,6 +166,30 @@ impl<D: DirHandle> RootedDir<D> {
         }
     }
 
+    /// [`Self::walk_open_dir`] that the kernel refuses to turn into a descent
+    /// into a mount point: a child that is one fails `fs/mount-boundary`. A
+    /// platform that cannot refuse (no `openat2`) opens it as
+    /// [`Self::walk_open_dir`] does, and the caller's own mount table is the
+    /// guard there.
+    pub fn walk_open_dir_no_xdev(
+        &self,
+        parent: &D,
+        name: &str,
+        rel: &str,
+    ) -> Result<Option<D>, CheckpointError> {
+        match parent.open_subdir_no_xdev(OsStr::new(name)) {
+            Ok(child) => {
+                self.check_not_forbidden(&child, rel)?;
+                Ok(Some(child))
+            }
+            Err(e) if is_absent(&e) => Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                self.walk_open_dir(parent, name, rel)
+            }
+            Err(e) => Err(super::no_xdev_err(e, rel)),
+        }
+    }
+
     /// Enumerate the directory `dir` (the one at `rel`) under a cardinality
     /// budget, incrementally, exactly as [`Self::read_dir_bounded`] does.
     pub fn walk_list(

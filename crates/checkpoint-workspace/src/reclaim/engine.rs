@@ -40,7 +40,7 @@ use std::path::{Path, PathBuf};
 use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 use checkpoint_fs::{HandleIdentity, PlatformRootedDir};
-use checkpoint_store::seam::crash_point;
+use checkpoint_store::seam::{crash_point, pause_point};
 use checkpoint_store::{HeadStore, Publisher};
 
 use super::delete::{remove_contents, Removed};
@@ -643,6 +643,7 @@ impl<'a> Run<'a> {
             self.record = updated;
         }
         crash_point("ws-reclaim:deleting-recorded-nothing-deleted");
+        pause_point("ws-reclaim:deleting-recorded-before-delete");
 
         let removed = self.delete(&trash, tree)?;
         crash_point("ws-reclaim:tree-gone-record-unfinished");
@@ -875,6 +876,12 @@ impl<'a> Run<'a> {
                 return Ok(report);
             }
             let in_trash = trash.root.open_child_root(&trash.op)?;
+            // The plan-time scans, again, on the tree where it stands now:
+            // a mount can have appeared since the run that stopped.
+            let findings = super::mounts::scan_tree(&trash.path);
+            if let Some(blocker) = findings.blockers(false).into_iter().next() {
+                return Err(stopped(&record, blocker.message, blocker.code));
+            }
             if let Some(want) = &info.dir_identity {
                 if &identity_text(in_trash.identity()) != want {
                     return Err(refusal(

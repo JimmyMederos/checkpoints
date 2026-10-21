@@ -4,10 +4,12 @@
 //! [`PlatformRootedDir`] (its identity witnessed when it was opened), and
 //! every removal is a single-component, handle-relative, no-follow call
 //! through the `checkpoint-fs` authority: each subdirectory is entered with
-//! `open_child_root` (no-follow on its name, identity pinned) and its
-//! entries are unlinked by name, so a directory swapped for a symlink while
-//! the delete runs refuses instead of redirecting the delete, and a symlink
-//! is removed as a link and its target is never entered. A directory is
+//! `open_child_root_no_xdev` (no-follow on its name, identity pinned, and the
+//! kernel itself refusing to cross into a mount, a same-filesystem bind
+//! mount included) and its entries are unlinked by name, so a directory
+//! swapped for a symlink while the delete runs refuses instead of
+//! redirecting the delete, and a symlink is removed as a link and its target
+//! is never entered. A directory is
 //! removed only when empty (`rmdir`), so the kernel's refusal is the last
 //! guard against deleting anything that was not looked at.
 //!
@@ -43,12 +45,16 @@ fn failure(why: String, path: &str) -> CheckpointError {
 /// called with the running count of removed entries after every removal; it
 /// is where the crash seam sits.
 ///
-/// A subdirectory on a different device than its parent is a mount point
-/// (a bind mount, tmpfs, container volume): it is never entered. The delete
-/// fails with `ws/delete-failed` instead, leaving everything not yet removed
-/// where it is (`rm --one-file-system` refuses to cross; this refuses to
-/// continue, because silently skipping would leave a half-deleted tree that
-/// reports success).
+/// A subdirectory that is a mount point of any kind (a bind mount, tmpfs,
+/// container volume) is never entered: the kernel refuses the open
+/// (`RESOLVE_NO_XDEV`, which does not depend on `st_dev`, so it holds for a
+/// bind mount of the same filesystem) and the delete fails with
+/// `ws/delete-failed`, leaving everything not yet removed where it is
+/// (`rm --one-file-system` refuses to cross; this refuses to continue,
+/// because silently skipping would leave a half-deleted tree that reports
+/// success). A kernel that cannot refuse is itself a failure: the delete does
+/// not go on without the guarantee. The device comparison stays as a second
+/// layer.
 pub fn remove_contents(
     dir: &PlatformRootedDir,
     after_each: &mut dyn FnMut(u64),
@@ -99,8 +105,22 @@ fn remove_into(
             other => other,
         };
         if kind == EntryKind::Dir {
-            let child = match dir.open_child_root(name) {
+            let child = match dir.open_child_root_no_xdev(name) {
                 Ok(child) => child,
+                Err(first) if first.code == "fs/mount-boundary" => {
+                    return Err(failure(
+                        format!(
+                            "{here} is a mount point (the kernel refused to enter it); it was                              not entered and nothing in it was touched"
+                        ),
+                        &here,
+                    ));
+                }
+                Err(first) if first.code == "fs/mount-guard-unavailable" => {
+                    return Err(failure(
+                        format!("{here}: {}; nothing in it was touched", first.message),
+                        &here,
+                    ));
+                }
                 Err(first) => {
                     // A directory without owner rwx cannot be opened or
                     // emptied: restore the owner bits through the parent's
@@ -113,7 +133,7 @@ fn remove_into(
                     match meta.mode {
                         Some(mode) => {
                             dir.chmod_dir(name, mode | 0o700)?;
-                            dir.open_child_root(name).map_err(|_| first)?
+                            dir.open_child_root_no_xdev(name).map_err(|_| first)?
                         }
                         None => return Err(first),
                     }

@@ -1,0 +1,322 @@
+//! Real-mount proofs for `ckpt ws reclaim`, `ckpt save` and `ckpt ws status`.
+//!
+//! A mount point under a workspace is somebody else's data. The first mount
+//! guard compared `st_dev`, and its tests injected the verdict; a bind mount
+//! of a directory from the SAME filesystem has the same `st_dev` as the tree
+//! around it, so that guard passed it and reclaim deleted the files of the
+//! directory mounted there. Everything here uses real mounts, made inside a
+//! private mount namespace (see `ws_sandbox::in_private_mounts`), so every
+//! mount dies with its namespace and none is ever left on the host.
+//!
+//! Needs passwordless sudo (GitHub Actions runners have it). Without it each
+//! test prints a loud `SKIPPED (needs passwordless sudo)` line and passes.
+//!
+//! Linux only, like the rest of the reclaim tests.
+#![cfg(target_os = "linux")]
+#![allow(dead_code)]
+
+#[path = "cli/ws_sandbox.rs"]
+mod ws_sandbox;
+
+use std::path::PathBuf;
+
+use ws_sandbox::{
+    in_private_mounts, mounts_available, script_result, sh_quote, snapshot, text, write, Sandbox,
+};
+
+/// A workspace `alpha` whose `mnt/` directory is empty (the mount point), and
+/// a sibling directory `outside/` on the same filesystem holding data that is
+/// not the workspace's.
+struct World {
+    sb: Sandbox,
+    tree: PathBuf,
+    id: String,
+    outside: PathBuf,
+}
+
+fn world(tag: &str) -> World {
+    let sb = Sandbox::new(tag);
+    let tree = sb.tree("alpha");
+    std::fs::create_dir_all(tree.join("mnt")).unwrap();
+    std::fs::create_dir_all(tree.join("target/mnt")).unwrap();
+    let id = sb.adopt(&tree);
+    let outside = sb.0.join("outside");
+    write(&outside, "precious.txt", "not the workspace's data\n");
+    write(&outside, "deep/er/more.bin", "also not the workspace's\n");
+    World {
+        sb,
+        tree,
+        id,
+        outside,
+    }
+}
+
+impl World {
+    fn outside_files(&self) -> Vec<(String, String)> {
+        snapshot(&self.outside)
+    }
+
+    fn bind(&self, onto: &str) -> String {
+        format!(
+            "mount --bind {} {} || exit 99",
+            sh_quote(self.outside.to_str().unwrap()),
+            sh_quote(self.tree.join(onto).to_str().unwrap())
+        )
+    }
+}
+
+#[test]
+fn a_same_device_bind_mount_in_the_tree_is_refused_and_nothing_outside_is_touched() {
+    if !mounts_available("a_same_device_bind_mount_in_the_tree_is_refused") {
+        return;
+    }
+    let w = world("m-bind");
+    let before = w.outside_files();
+    assert_eq!(before.len(), 2);
+    let script = format!(
+        "{}\n{}",
+        w.bind("mnt"),
+        w.sb.ckpt_as_user_sh(&[], &["ws", "reclaim", "alpha", "--yes", "--json"])
+    );
+    let (rc, all) = script_result(&in_private_mounts(&script));
+    assert_eq!(
+        w.outside_files(),
+        before,
+        "the files of the mounted directory were touched:\n{all}"
+    );
+    assert_eq!(rc, 1, "reclaim must refuse:\n{all}");
+    assert!(all.contains("ws/nested-mount"), "{all}");
+    assert!(all.contains("mnt"), "the mount point is named:\n{all}");
+    assert!(w.tree.join("src/lib.rs").exists(), "the tree is untouched");
+    assert!(!w.sb.ws_dir().join(".ckpt-trash").exists());
+    let record = w.sb.record(&w.id);
+    assert_eq!(text(&record, &["state"]), "ready");
+}
+
+#[test]
+fn a_bind_mount_inside_an_ignored_directory_is_refused_too() {
+    if !mounts_available("a_bind_mount_inside_an_ignored_directory_is_refused_too") {
+        return;
+    }
+    // `target/` is ignored: its contents are deleted without rescue, which
+    // is exactly why a mount there must never be entered.
+    let w = world("m-ignored");
+    let before = w.outside_files();
+    let script = format!(
+        "{}\n{}",
+        w.bind("target/mnt"),
+        w.sb.ckpt_as_user_sh(&[], &["ws", "reclaim", "alpha", "--yes", "--json"])
+    );
+    let (rc, all) = script_result(&in_private_mounts(&script));
+    assert_eq!(
+        w.outside_files(),
+        before,
+        "outside data was touched:\n{all}"
+    );
+    assert_eq!(rc, 1, "{all}");
+    assert!(all.contains("ws/nested-mount"), "{all}");
+    assert!(all.contains("target/mnt"), "{all}");
+    assert!(w.tree.join("target/debug/big.bin").exists());
+}
+
+#[test]
+fn a_dry_run_names_the_mount_and_would_refuse() {
+    if !mounts_available("a_dry_run_names_the_mount_and_would_refuse") {
+        return;
+    }
+    let w = world("m-dry");
+    let script = format!(
+        "{}\n{}",
+        w.bind("mnt"),
+        w.sb.ckpt_as_user_sh(&[], &["ws", "reclaim", "alpha", "--dry-run", "--json"])
+    );
+    let (rc, all) = script_result(&in_private_mounts(&script));
+    assert_eq!(rc, 1, "a dry run that would refuse exits 1:\n{all}");
+    assert!(all.contains("\"verdict\""), "{all}");
+    assert!(all.contains("ws/nested-mount"), "{all}");
+    assert!(all.contains("mnt"), "{all}");
+}
+
+#[test]
+fn a_file_bind_mounted_over_a_file_is_a_mount_point_too() {
+    if !mounts_available("a_file_bind_mounted_over_a_file_is_a_mount_point_too") {
+        return;
+    }
+    let w = world("m-file");
+    let before = w.outside_files();
+    let script = format!(
+        "mount --bind {} {} || exit 99\n{}",
+        sh_quote(w.outside.join("precious.txt").to_str().unwrap()),
+        sh_quote(w.tree.join("docs/notes.md").to_str().unwrap()),
+        w.sb.ckpt_as_user_sh(&[], &["ws", "reclaim", "alpha", "--yes", "--json"])
+    );
+    let (rc, all) = script_result(&in_private_mounts(&script));
+    assert_eq!(w.outside_files(), before, "{all}");
+    assert_eq!(rc, 1, "{all}");
+    assert!(all.contains("ws/nested-mount"), "{all}");
+    assert!(all.contains("docs/notes.md"), "{all}");
+}
+
+const PAUSE: &str = "ws-reclaim:deleting-recorded-before-delete";
+
+/// Reclaim `alpha` with the delete paused (tree verified and in the trash,
+/// nothing removed), run `during` (shell text, as root, in the namespace)
+/// while it waits, then release it. Returns the reclaim's exit code and all
+/// output.
+fn reclaim_with_script_during_pause(w: &World, during: &str) -> (i32, String) {
+    let signal = w.sb.0.join("pause.signal");
+    let release = w.sb.0.join("pause.release");
+    let log = w.sb.0.join("reclaim.log");
+    let reclaim = w.sb.ckpt_as_user_sh(
+        &[
+            ("CHECKPOINT_ALLOW_PAUSE_POINTS", "1"),
+            ("CHECKPOINT_PAUSE_AT", PAUSE),
+            ("CHECKPOINT_PAUSE_SIGNAL", signal.to_str().unwrap()),
+            ("CHECKPOINT_PAUSE_RELEASE", release.to_str().unwrap()),
+        ],
+        &["ws", "reclaim", "alpha", "--yes", "--json"],
+    );
+    let script = format!(
+        "( {reclaim} ) > {log} 2>&1 &\n\
+         n=0\n\
+         while [ ! -e {signal} ] && [ $n -lt 3000 ]; do sleep 0.01; n=$((n+1)); done\n\
+         [ -e {signal} ] || {{ echo NO-SIGNAL; cat {log}; echo RC=97; exit 97; }}\n\
+         {during}\n\
+         touch {release}\n\
+         wait\n\
+         cat {log}\n",
+        log = sh_quote(log.to_str().unwrap()),
+        signal = sh_quote(signal.to_str().unwrap()),
+        release = sh_quote(release.to_str().unwrap()),
+    );
+    script_result(&in_private_mounts(&script))
+}
+
+#[test]
+fn a_mount_that_appears_after_the_plan_is_never_entered_by_the_delete() {
+    if !mounts_available("a_mount_that_appears_after_the_plan_is_never_entered_by_the_delete") {
+        return;
+    }
+    // The plan found nothing and the rescue is verified; THEN a bind mount
+    // lands in an ignored directory of the tree now sitting in the trash.
+    // Only the delete's own guard (the kernel refusing to cross a mount) can
+    // stop this one.
+    let w = world("m-late");
+    let before = w.outside_files();
+    let during = format!(
+        "TRASH=$(ls -d {}/*/)\nmount --bind {} \"$TRASH\"target/mnt || exit 99",
+        sh_quote(w.sb.ws_dir().join(".ckpt-trash").to_str().unwrap()),
+        sh_quote(w.outside.to_str().unwrap())
+    );
+    let (rc, all) = reclaim_with_script_during_pause(&w, &during);
+    assert_eq!(
+        w.outside_files(),
+        before,
+        "outside data was touched:\n{all}"
+    );
+    assert_eq!(rc, 1, "{all}");
+    assert!(all.contains("ws/delete-failed"), "{all}");
+    assert!(all.contains("mount point"), "{all}");
+    let record = w.sb.record(&w.id);
+    assert_eq!(text(&record, &["state"]), "reclaiming");
+    assert_eq!(text(&record, &["reclaim", "phase"]), "deleting");
+    // The namespace is gone, so is the mount: finishing is now ordinary.
+    let out = w.sb.ckpt(&["ws", "reclaim", "alpha", "--yes", "--json"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(w.outside_files(), before);
+    assert!(!w.tree.exists());
+}
+
+#[test]
+fn a_resumed_reclaim_scans_for_mounts_again() {
+    if !mounts_available("a_resumed_reclaim_scans_for_mounts_again") {
+        return;
+    }
+    let w = world("m-resume");
+    let before = w.outside_files();
+    // Stop right after `deleting` is recorded: the tree is in the trash.
+    let out = w.sb.ckpt_crash(
+        "ws-reclaim:deleting-recorded-nothing-deleted",
+        &["ws", "reclaim", "alpha", "--yes", "--json"],
+    );
+    assert!(
+        out.stdout.contains("CRASH-POINT"),
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    let trash = std::fs::read_dir(w.sb.ws_dir().join(".ckpt-trash"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let script = format!(
+        "mount --bind {} {} || exit 99\n{}",
+        sh_quote(w.outside.to_str().unwrap()),
+        sh_quote(trash.join("target/mnt").to_str().unwrap()),
+        w.sb.ckpt_as_user_sh(&[], &["ws", "reclaim", "alpha", "--yes", "--json"])
+    );
+    let (rc, all) = script_result(&in_private_mounts(&script));
+    assert_eq!(
+        w.outside_files(),
+        before,
+        "outside data was touched:\n{all}"
+    );
+    assert_ne!(rc, 0, "{all}");
+    assert!(all.contains("ws/nested-mount"), "{all}");
+    assert!(
+        trash.join("src/lib.rs").exists(),
+        "the tree is still in the trash"
+    );
+}
+
+fn tool_exists(name: &str) -> bool {
+    std::process::Command::new("sh")
+        .args(["-c", &format!("command -v {name}")])
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+#[test]
+fn a_btrfs_subvolume_is_refused_as_a_subvolume_not_called_a_mount() {
+    if !mounts_available("a_btrfs_subvolume_is_refused_as_a_subvolume_not_called_a_mount") {
+        return;
+    }
+    if !tool_exists("mkfs.btrfs") || !tool_exists("btrfs") {
+        println!("SKIPPED (needs mkfs.btrfs and btrfs): btrfs subvolume test");
+        eprintln!("SKIPPED (needs mkfs.btrfs and btrfs): btrfs subvolume test");
+        return;
+    }
+    // A subvolume has its own `st_dev` but is not a mount. It keeps
+    // refusing, and is named for what it is. The tree lives on a real btrfs
+    // filesystem (a loop-mounted image) inside the private namespace.
+    let sb = Sandbox::new("m-btrfs");
+    let ws = sb.ws_dir();
+    let tree = ws.join("alpha");
+    let img = sb.0.join("btrfs.img");
+    let user = ws_sandbox::user_name();
+    let script = format!(
+        "truncate -s 256M {img} && mkfs.btrfs -q {img} && mount -o loop {img} {ws} \
+         && chown {user} {ws} || exit 99\n\
+         sudo -n -u {user} sh -c 'mkdir -p {tree}/src && echo fn > {tree}/src/lib.rs'\n\
+         btrfs subvolume create {tree}/vol >/dev/null || exit 98\n\
+         echo data > {tree}/vol/inside.txt\n\
+         {adopt}\n\
+         {reclaim}\n",
+        img = sh_quote(img.to_str().unwrap()),
+        ws = sh_quote(ws.to_str().unwrap()),
+        user = sh_quote(&user),
+        tree = tree.to_str().unwrap(),
+        adopt = sb.ckpt_as_user_sh(&[], &["ws", "adopt", tree.to_str().unwrap()]),
+        reclaim = sb.ckpt_as_user_sh(&[], &["ws", "reclaim", "alpha", "--yes", "--json"]),
+    );
+    let (rc, all) = script_result(&in_private_mounts(&script));
+    assert_eq!(rc, 1, "{all}");
+    assert!(all.contains("ws/nested-subvolume"), "{all}");
+    assert!(
+        !all.contains("ws/nested-mount"),
+        "a subvolume is not a mount:\n{all}"
+    );
+    assert!(all.contains("vol"), "{all}");
+}

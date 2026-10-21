@@ -35,7 +35,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use rustix::fs::{AtFlags, FileType, Mode, OFlags, ResolveFlags, StatxFlags};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, ResolveFlags, StatxAttributes, StatxFlags};
 use rustix::io::Errno;
 
 use super::{
@@ -112,6 +112,13 @@ pub static ENTRIES_LIMITED_READ: std::sync::atomic::AtomicU64 =
 /// Latched once the kernel (or a seccomp filter) refuses `openat2`: every
 /// later multi-component open takes the component loop directly.
 static OPENAT2_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
+
+fn openat2_unsupported() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "openat2 is unavailable here (kernel older than 5.6, or a sandbox filter)",
+    )
+}
 
 /// Test hook: force the component-by-component fallback so the suite can
 /// prove both paths enforce identical containment. Never set in production.
@@ -212,6 +219,58 @@ impl DirHandle for StdDir {
     fn open_subdir(&self, name: &OsStr) -> io::Result<Self> {
         let file = self.open_child(name, OFlags::DIRECTORY | OFlags::NOFOLLOW)?;
         Ok(StdDir::new(file))
+    }
+
+    fn open_subdir_no_xdev(&self, name: &OsStr) -> io::Result<Self> {
+        if OPENAT2_UNAVAILABLE.load(Ordering::Relaxed) {
+            return Err(openat2_unsupported());
+        }
+        match rustix::fs::openat2(
+            &self.file,
+            name,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+            Mode::empty(),
+            ResolveFlags::NO_XDEV
+                | ResolveFlags::NO_SYMLINKS
+                | ResolveFlags::NO_MAGICLINKS
+                | ResolveFlags::BENEATH,
+        ) {
+            Ok(fd) => Ok(StdDir::new(File::from(fd))),
+            Err(Errno::NOSYS | Errno::PERM) => {
+                OPENAT2_UNAVAILABLE.store(true, Ordering::Relaxed);
+                Err(openat2_unsupported())
+            }
+            // EXDEV (a mount), ENOENT, ELOOP, ENOTDIR, EACCES...: the
+            // caller maps them; none is retried without the guarantee.
+            Err(e) => Err(io::Error::from(e)),
+        }
+    }
+
+    fn child_is_mount_root(&self, name: &OsStr) -> io::Result<Option<bool>> {
+        // `statx` on the name itself: for a mount point it describes the
+        // ROOT of the mounted filesystem, which is the one carrying the
+        // attribute. The kernel says whether it knows the attribute at all
+        // (older ones leave it out of the mask); then the answer is "can't
+        // tell", never "no".
+        if STATX_UNAVAILABLE.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        match rustix::fs::statx(
+            &self.file,
+            name,
+            AtFlags::SYMLINK_NOFOLLOW,
+            StatxFlags::TYPE,
+        ) {
+            Ok(stx) => Ok(stx
+                .stx_attributes_mask
+                .contains(StatxAttributes::MOUNT_ROOT)
+                .then(|| stx.stx_attributes.contains(StatxAttributes::MOUNT_ROOT))),
+            Err(Errno::NOSYS | Errno::PERM) => {
+                STATX_UNAVAILABLE.store(true, Ordering::Relaxed);
+                Ok(None)
+            }
+            Err(e) => Err(io::Error::from(e)),
+        }
     }
 
     fn open_path(&self, components: &[&str]) -> io::Result<Self> {

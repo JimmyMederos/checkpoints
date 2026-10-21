@@ -100,6 +100,8 @@ fn frozen_rooted_methods_still_compile<D: checkpoint_fs::backend::DirHandle>(
     let _ = RootedDir::<D>::identity;
     let _ = RootedDir::<D>::forbid_identity;
     let _ = RootedDir::<D>::open_child_root;
+    let _ = RootedDir::<D>::open_child_root_no_xdev;
+    let _ = RootedDir::<D>::child_is_mount_root;
     let _ = RootedDir::<D>::root_entries;
     let _ = RootedDir::<D>::revalidate;
     let _ = RootedDir::<D>::revalidate_binding;
@@ -193,6 +195,8 @@ fn fs_owned_refusal_snapshot_is_exact() {
         "fs/budget-override-invalid",
         "fs/file-identity-changed",
         "fs/forbidden-identity",
+        "fs/mount-boundary",
+        "fs/mount-guard-unavailable",
         "fs/path-invalid",
         "fs/platform-unavailable",
         "fs/promote-unverified",

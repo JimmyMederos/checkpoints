@@ -343,6 +343,32 @@ fn nofollow_refused(e: &io::Error) -> bool {
     e.raw_os_error() == Some(ELOOP)
 }
 
+/// `EXDEV` from `openat2(RESOLVE_NO_XDEV)`: the name is a mount point.
+fn crossed_mount(e: &io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        e.raw_os_error() == Some(18)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = e;
+        false
+    }
+}
+
+/// The typed form of a failed no-cross-mount open: a mount is
+/// `fs/mount-boundary`, an unsupporting kernel `fs/mount-guard-unavailable`,
+/// anything else the ordinary open-directory vocabulary.
+fn no_xdev_err(e: io::Error, rel: &str) -> CheckpointError {
+    if crossed_mount(&e) {
+        return crate::error::mount_boundary(rel);
+    }
+    if e.kind() == io::ErrorKind::Unsupported {
+        return crate::error::mount_guard_unavailable(rel);
+    }
+    open_subdir_err(e, rel)
+}
+
 /// The Windows shape of [`nofollow_refused`].
 #[cfg(windows)]
 fn nofollow_refused(e: &io::Error) -> bool {

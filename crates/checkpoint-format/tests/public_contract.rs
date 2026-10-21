@@ -244,6 +244,12 @@ fn verb_pause_surfaces_are_exact() {
     );
     assert!(checkpoint_format::seam::PAUSE_POINTS.contains(&"save:captured-before-lock"));
     assert_eq!(
+        checkpoint_format::seam::WS_PAUSE_POINTS,
+        &["ws-reclaim:deleting-recorded-before-delete"]
+    );
+    assert!(checkpoint_format::seam::PAUSE_POINTS
+        .contains(&"ws-reclaim:deleting-recorded-before-delete"));
+    assert_eq!(
         checkpoint_format::seam::GC_PAUSE_POINTS,
         &[
             "gc:authority-opened-before-lock",

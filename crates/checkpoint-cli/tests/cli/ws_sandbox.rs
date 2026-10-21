@@ -294,3 +294,104 @@ pub fn dirty(tree: &Path) {
     write(tree, "notes/todo.md", "remember the milk\n");
     write(tree, "target/debug/big.bin", &"z".repeat(300_000));
 }
+
+// ---------------------------------------------------------------------
+// Real mounts
+// ---------------------------------------------------------------------
+//
+// A mount point inside a workspace is the one hazard an injected verdict
+// cannot stand in for: the first mount tests faked the device comparison and
+// so never saw a same-device bind mount, which has the SAME `st_dev` as the
+// tree around it. These helpers make real mounts, always inside a private
+// mount namespace (`unshare -m`), so every mount dies with the namespace and
+// nothing is ever left on the host. They need passwordless sudo (GitHub
+// Actions runners have it); without it a test says so loudly and passes.
+
+/// Quote `text` for `/bin/sh`.
+pub fn sh_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\''"))
+}
+
+/// Whether this box can make real mounts (`sudo -n true` works). When it
+/// cannot, the loud `SKIPPED` line is printed and the caller returns.
+pub fn mounts_available(test: &str) -> bool {
+    let ok = Command::new("sudo")
+        .args(["-n", "true"])
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if !ok {
+        println!("SKIPPED (needs passwordless sudo): {test}");
+        eprintln!("SKIPPED (needs passwordless sudo): {test}");
+    }
+    ok
+}
+
+/// The invoking user's name (the unprivileged user `ckpt` runs as inside the
+/// namespace, so a failure is never masked by root's permissions).
+pub fn user_name() -> String {
+    let out = Command::new("id").arg("-un").output().expect("id -un");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Run `script` under `/bin/sh` as root inside a PRIVATE mount namespace.
+/// The script's combined output is `stdout`; its exit status is `code`.
+pub fn in_private_mounts(script: &str) -> Out {
+    let output = Command::new("sudo")
+        .args([
+            "-n",
+            "unshare",
+            "--mount",
+            "--propagation",
+            "private",
+            "/bin/sh",
+            "-c",
+            script,
+        ])
+        .output()
+        .expect("spawn sudo unshare");
+    Out {
+        code: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+impl Sandbox {
+    /// Shell text that runs `ckpt <args>` as the invoking user from the
+    /// project directory, with `env` set, merging stderr into stdout and
+    /// ending with a `RC=<exit code>` line.
+    pub fn ckpt_as_user_sh(&self, env: &[(&str, &str)], args: &[&str]) -> String {
+        let env: String = env
+            .iter()
+            .map(|(k, v)| format!("{k}={} ", sh_quote(v)))
+            .collect();
+        let args: String = args.iter().map(|a| format!(" {}", sh_quote(a))).collect();
+        format!(
+            "cd {project} && {{ sudo -n -u {user} env {env}{bin}{args} 2>&1; echo \"RC=$?\"; }}",
+            project = sh_quote(self.project().to_str().unwrap()),
+            user = sh_quote(&user_name()),
+            bin = sh_quote(BIN),
+        )
+    }
+}
+
+/// The `RC=<n>` the script printed last, and everything before it.
+pub fn script_result(out: &Out) -> (i32, String) {
+    let all = format!("{}{}", out.stdout, out.stderr);
+    let line = all
+        .lines()
+        .rev()
+        .find_map(|l| l.strip_prefix("RC="))
+        .unwrap_or_else(|| panic!("the script printed no RC= line:\n{all}"));
+    (line.trim().parse().unwrap(), all)
+}
+
+/// Every regular file under `dir` as `(relative path, content)`, or an empty
+/// list when `dir` is gone.
+pub fn snapshot(dir: &Path) -> Vec<(String, String)> {
+    if dir.is_dir() {
+        files_under(dir)
+    } else {
+        Vec::new()
+    }
+}

@@ -7,7 +7,7 @@ use crate::backend::{DirEntryInfo, DirHandle, HandleIdentity};
 use crate::error::io as io_err;
 use crate::path::validate_rel_path;
 
-use super::{open_subdir_err, RootedDir};
+use super::{no_xdev_err, open_subdir_err, RootedDir};
 
 impl<D: DirHandle> RootedDir<D> {
     pub fn open(path: &Path) -> Result<Self, CheckpointError> {
@@ -137,6 +137,53 @@ impl<D: DirHandle> RootedDir<D> {
             forbidden: Vec::new(),
             acquired_from: None,
         })
+    }
+
+    /// [`Self::open_child_root`] that the KERNEL refuses to turn into a
+    /// descent into a mount (`RESOLVE_NO_XDEV`): a child that is a mount
+    /// point of any kind, a same-filesystem bind mount included, fails
+    /// `fs/mount-boundary` and nothing in it is touched. A platform that
+    /// cannot give this guarantee fails `fs/mount-guard-unavailable`; it
+    /// never silently opens without it.
+    pub fn open_child_root_no_xdev(&self, name: &str) -> Result<RootedDir<D>, CheckpointError> {
+        let components = validate_rel_path(name)?;
+        if components.len() != 1 {
+            return Err(checkpoint_format::error::refusal(
+                "fs/path-invalid",
+                format!("child root name {name:?} must be a single component"),
+                JsonObject::from([("path", JsonValue::from(name))]),
+            ));
+        }
+        let root = self
+            .root
+            .open_subdir_no_xdev(OsStr::new(&components[0]))
+            .map_err(|e| no_xdev_err(e, name))?;
+        let identity = root
+            .identity()
+            .map_err(|e| io_err(e, "witness child root identity", name))?;
+        Ok(RootedDir {
+            root,
+            identity,
+            forbidden: Vec::new(),
+            acquired_from: None,
+        })
+    }
+
+    /// Whether the direct child `name` is the root of a mount, per the
+    /// kernel's own attribute. `Ok(None)`: this platform or kernel does not
+    /// say. Absence is the `ENOENT`-coded error.
+    pub fn child_is_mount_root(&self, name: &str) -> Result<Option<bool>, CheckpointError> {
+        let components = validate_rel_path(name)?;
+        if components.len() != 1 {
+            return Err(checkpoint_format::error::refusal(
+                "fs/path-invalid",
+                format!("child name {name:?} must be a single component"),
+                JsonObject::from([("path", JsonValue::from(name))]),
+            ));
+        }
+        self.root
+            .child_is_mount_root(OsStr::new(&components[0]))
+            .map_err(|e| io_err(e, "mount-root attribute", name))
     }
 
     /// Enumerate the root handle itself (the `read_dir(".")` a relative-path
