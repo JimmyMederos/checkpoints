@@ -446,6 +446,15 @@ fn inner_bind_mount_is_refused_by_the_kernel() {
         let err = refused.expect("the guarded authority refuses");
         assert_eq!(err.code, "fs/mount-boundary", "{}", err.message);
     }
+    // Observation too: opening the directory for a walk is refused, where the
+    // plain authority (which does not guard) opens it.
+    let handle = guarded.walk_root().unwrap();
+    let err = guarded.walk_open_dir(&handle, name, name).err().unwrap();
+    assert_eq!(err.code, "fs/mount-boundary", "{}", err.message);
+    assert!(parent
+        .walk_open_dir(&parent.walk_root().unwrap(), name, name)
+        .unwrap()
+        .is_some());
     assert!(!Path::new(&out).join("new.txt").exists());
     assert!(!Path::new(&out).join("deeper").exists());
     assert_eq!(

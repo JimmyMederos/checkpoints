@@ -156,12 +156,20 @@ impl<D: DirHandle> RootedDir<D> {
         name: &str,
         rel: &str,
     ) -> Result<Option<D>, CheckpointError> {
-        match parent.open_subdir(OsStr::new(name)) {
+        // An authority told to refuse mount crossing observes that way too:
+        // a late mount is not entered by a read any more than by a write.
+        let opened = if self.no_cross_mounts {
+            parent.open_subdir_no_xdev(OsStr::new(name))
+        } else {
+            parent.open_subdir(OsStr::new(name))
+        };
+        match opened {
             Ok(child) => {
                 self.check_not_forbidden(&child, rel)?;
                 Ok(Some(child))
             }
             Err(e) if is_absent(&e) => Ok(None),
+            Err(e) if self.no_cross_mounts => Err(super::no_xdev_err(e, rel)),
             Err(e) => Err(super::open_subdir_err(e, rel)),
         }
     }
