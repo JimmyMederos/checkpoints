@@ -86,6 +86,9 @@ refusal envelope are specified in [`docs/CLI.md`](docs/CLI.md).
 | `checkpoint-recover` | engine-independent file recovery |
 | `checkpoint-conformance` | golden fixture stores and conformance tests |
 
+Safety case: [`docs/HAZARDS.md`](docs/HAZARDS.md) lists every known way a command
+could lose data, what prevents it, and the test that proves it.
+
 Design references: [`docs/FS-THREAT-MODEL.md`](docs/FS-THREAT-MODEL.md),
 [`docs/VALID-V1-STORE.md`](docs/VALID-V1-STORE.md),
 [`docs/DEPENDENCY_POLICY.md`](docs/DEPENDENCY_POLICY.md).
