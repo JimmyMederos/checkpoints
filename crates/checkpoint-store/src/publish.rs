@@ -731,6 +731,13 @@ impl Publisher {
         let mut undo: Option<(String, StagedRemoval)> = None;
         match self.verified_object_at_address(&hash, size)? {
             AddressVerdict::Verified => {
+                // The occupant is not ours: whoever wrote it may have died
+                // between its rename and the shard directory fsync, and the
+                // caller is about to name it in something durable. One
+                // fsync makes the entry we are relying on durable too.
+                self.root
+                    .sync_directory(&format!("objects/{}", hash.shard()))?;
+                crate::seam::crash_point("save:dest-synced");
                 return Ok(PublishedReceipt {
                     hash,
                     size,

@@ -554,6 +554,39 @@ fn seam_dest_synced() -> Result<(), String> {
     Ok(())
 }
 
+/// A publish that DEDUPS onto an object an earlier process wrote must still
+/// cross the shard directory barrier: that process may have died between its
+/// rename and the directory fsync, and the caller is about to name the object
+/// in a manifest. The barrier is the `save:dest-synced` seam, so an armed
+/// second publish of the same bytes must die there. (Not registered in
+/// PROVEN: `seam_dest_synced` already proves the name for a first publish.)
+fn dedup_publish_crosses_the_directory_barrier() -> Result<(), String> {
+    let seam = "save:dest-synced";
+    let root = TempRoot::new("dedup-barrier");
+    let (status, _) = run_publish_probe(&root.0, &[]);
+    assert!(status.success(), "first publish: {status}");
+    let (status, stdout) = run_publish_probe(
+        &root.0,
+        &[
+            ("CHECKPOINT_ALLOW_CRASH_POINTS", "1"),
+            ("CHECKPOINT_CRASH_AT", seam),
+        ],
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(
+            status.signal(),
+            Some(6),
+            "a dedup publish must cross the directory barrier, got {status}"
+        );
+    }
+    #[cfg(not(unix))]
+    let _ = status;
+    assert_eq!(stdout.trim(), format!("CRASH-POINT {seam}"));
+    Ok(())
+}
+
 /// PRODUCTION LAW over every declared name: armed WITHOUT the allow flag,
 /// the boundary child runs to full completion and announces nothing. A seam
 /// that fires in production would abort honest publishes.
@@ -703,6 +736,10 @@ fn main() {
         (
             "seam7 dest-synced (durability barrier crossed)",
             seam_dest_synced,
+        ),
+        (
+            "dedup publish crosses the directory barrier",
+            dedup_publish_crosses_the_directory_barrier,
         ),
         (
             "unarmed flag runs to completion",

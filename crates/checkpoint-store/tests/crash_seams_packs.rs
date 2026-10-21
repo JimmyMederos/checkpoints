@@ -396,6 +396,34 @@ fn dedup_save_fires_no_pack_seam() -> Result<(), String> {
     Ok(())
 }
 
+/// A save that only dedups against a pack an earlier process renamed must
+/// still fsync `objects/pack/` before it publishes a record: that process may
+/// have died before its own directory sync. The batch's directory barrier
+/// seam fires there, so an armed second save dies at it.
+fn dedup_only_save_syncs_the_pack_directory() -> Result<(), String> {
+    let seam = "save:batch-dirs-synced-record-unwritten";
+    let root = TempRoot::new("dedup-pack-dir");
+    let (status, _) = run_journey(&root, &[]);
+    assert!(status.success());
+    assert_eq!(pack_files(&root.store()).len(), 1);
+    let (status, stdout) = run_journey(&root, &armed(seam));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(
+            status.signal(),
+            Some(6),
+            "a dedup-only save must reach the directory barrier, got {status}"
+        );
+    }
+    #[cfg(not(unix))]
+    let _ = status;
+    assert_eq!(stdout.trim(), format!("CRASH-POINT {seam}"));
+    assert_eq!(record_count(&root.store()), 1, "no second record");
+    assert_eq!(pack_files(&root.store()).len(), 1, "no second pack");
+    Ok(())
+}
+
 fn unarmed_fires_nothing() -> Result<(), String> {
     for seam in checkpoint_store::seam::PACK_CRASH_POINTS {
         let root = TempRoot::new("unarmed");
@@ -463,6 +491,10 @@ fn main() {
         (
             "dedup-only save fires no pack seam",
             dedup_save_fires_no_pack_seam,
+        ),
+        (
+            "dedup-only save syncs the pack directory",
+            dedup_only_save_syncs_the_pack_directory,
         ),
         (
             "unarmed production fires no pack seam",

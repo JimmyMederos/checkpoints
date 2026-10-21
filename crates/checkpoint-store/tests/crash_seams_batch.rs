@@ -323,13 +323,18 @@ fn death_after_record() -> Result<(), String> {
     Ok(())
 }
 
-/// A save whose tree has nothing new publishes through no batch: no batch
-/// seam fires even when armed, and the second save is a pure dedup.
+/// A save whose tree has nothing new WRITES no object: the three write
+/// barriers (stage, sync, rename) never fire even when armed, and the second
+/// save is a pure dedup. The fourth, `dirs-synced`, is the directory barrier
+/// and does fire: see [`dedup_only_save_syncs_the_directories_it_relies_on`].
 fn dedup_save_fires_no_batch_seam() -> Result<(), String> {
     let root = TempRoot::new("dedup");
     let (status, _) = run_probe(&root, &[]);
     assert!(status.success());
     for seam in checkpoint_store::seam::BATCH_CRASH_POINTS {
+        if *seam == "save:batch-dirs-synced-record-unwritten" {
+            continue;
+        }
         let (status, stdout) = run_probe(&root, &armed(seam));
         assert!(
             status.success(),
@@ -337,6 +342,41 @@ fn dedup_save_fires_no_batch_seam() -> Result<(), String> {
         );
         assert!(!stdout.contains("CRASH-POINT"), "{seam}: must not fire");
     }
+    Ok(())
+}
+
+/// A save that only DEDUPS still relies on objects some earlier process
+/// wrote, and that process may have died between renaming them and syncing
+/// their directory. The save must therefore reach the directory barrier
+/// (every shard directory it relied on fsynced) before it publishes a record.
+/// The seam fires AT that barrier, so an armed second save must die there,
+/// with the first save's single record untouched and no second one written.
+fn dedup_only_save_syncs_the_directories_it_relies_on() -> Result<(), String> {
+    let seam = "save:batch-dirs-synced-record-unwritten";
+    let root = TempRoot::new("dedup-dirs");
+    let (status, _) = run_probe(&root, &[]);
+    assert!(status.success());
+    assert_eq!(record_count(&root.store()), 1);
+    let (status, stdout) = run_probe(&root, &armed(seam));
+    // Not registered in PROVEN: the seam is already proven by the
+    // death-after-rename case; this is a second window onto the same name.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(
+            status.signal(),
+            Some(6),
+            "a dedup-only save must reach the directory barrier, got {status}"
+        );
+    }
+    #[cfg(not(unix))]
+    let _ = status;
+    assert_eq!(stdout.trim(), format!("CRASH-POINT {seam}"));
+    assert_eq!(
+        record_count(&root.store()),
+        1,
+        "no record before the barrier"
+    );
     Ok(())
 }
 
@@ -407,6 +447,10 @@ fn main() {
         (
             "dedup-only save fires no batch seam",
             dedup_save_fires_no_batch_seam,
+        ),
+        (
+            "dedup-only save syncs the directories it relies on",
+            dedup_only_save_syncs_the_directories_it_relies_on,
         ),
         (
             "unarmed production fires no batch seam",

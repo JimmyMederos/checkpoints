@@ -67,7 +67,7 @@ use std::thread::Scope;
 use super::packs::{now_ms, FinishedPack, PackDirState, PackWriter};
 use super::*;
 use checkpoint_cas::pack::{
-    hex_from_raw, raw_from_hex, PackSet, RawHash, PACK_OBJECT_LIMIT, PACK_TARGET_BYTES,
+    hex_from_raw, raw_from_hex, PackSet, RawHash, PACK_DIR, PACK_OBJECT_LIMIT, PACK_TARGET_BYTES,
 };
 use checkpoint_fs::{PlatformDir, StagedPublication};
 use sha2::Digest;
@@ -91,6 +91,12 @@ enum Work<'p> {
     Loose(Vec<Pending<'p>>),
     /// A finished pack.
     Pack(FinishedPack<'p>),
+    /// Directories holding objects this batch found already present and
+    /// relied on without writing them (see `PublishBatch::dedup_shards`).
+    Dedup {
+        shards: BTreeSet<String>,
+        pack_dir: bool,
+    },
 }
 
 type Failure = Arc<Mutex<Option<CheckpointError>>>;
@@ -113,6 +119,14 @@ pub struct PublishBatch<'p> {
     packs: Option<Arc<PackSet>>,
     packer: PackWriter<'p>,
     written_at_ms: u64,
+    /// Shard directories of loose objects this batch deduped against
+    /// without writing them. Whoever wrote such an object may have died
+    /// between its rename and the directory fsync, so the entry the save
+    /// is about to rely on may not be durable; the batch fsyncs each of
+    /// these directories once before it returns.
+    dedup_shards: BTreeSet<String>,
+    /// The same for a hit in a pack that predates the batch.
+    dedup_pack_dir: bool,
 }
 
 fn thread_count(items: usize) -> usize {
@@ -215,8 +229,15 @@ fn batch_options(hash_hex: &str, size: u64) -> PublishOptions<'_> {
 /// What the worker learned, for the end-of-batch directory barriers.
 #[derive(Default)]
 struct WorkerDone {
+    /// Shard directories that gained a rename in this batch.
     shards: BTreeSet<String>,
+    /// Shard directories of objects relied on but not written; unlike
+    /// `shards` they may have been removed meanwhile (a collection), which
+    /// is the save's lock-time recheck to repair, not a failure here.
+    dedup_shards: BTreeSet<String>,
     pack_dir: PackDirState,
+    /// `objects/pack` holds a pack this batch relied on but did not write.
+    dedup_pack_dir: bool,
 }
 
 impl Publisher {
@@ -266,7 +287,13 @@ impl Publisher {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .is_some();
-                let wrote = !done.shards.is_empty() || done.pack_dir.dirty;
+                // Anything to fsync, whether this batch renamed it or only
+                // relied on it: the dirs-synced seam below means "every
+                // entry the record will name is durable".
+                let wrote = !done.shards.is_empty()
+                    || done.pack_dir.dirty
+                    || !done.dedup_shards.is_empty()
+                    || done.dedup_pack_dir;
                 if !broken {
                     if let Err(error) = self.finish_dirs(&mut pool, &mut done) {
                         worker_failure
@@ -286,10 +313,13 @@ impl Publisher {
                 packs,
                 packer: PackWriter::new(self, PACK_TARGET_BYTES),
                 written_at_ms: now_ms(),
+                dedup_shards: BTreeSet::new(),
+                dedup_pack_dir: false,
             };
             let result = work(&mut batch).and_then(|value| {
                 batch.hand_off()?;
                 batch.hand_off_pack()?;
+                batch.hand_off_dedup()?;
                 Ok(value)
             });
             // Dropping the batch closes the channel and ends the worker;
@@ -326,6 +356,11 @@ impl Publisher {
             Work::Pack(pack) => self
                 .finalize_pack(pack, &mut done.pack_dir, true)
                 .map(|_| ()),
+            Work::Dedup { shards, pack_dir } => {
+                done.dedup_shards.extend(shards);
+                done.dedup_pack_dir |= pack_dir;
+                Ok(())
+            }
         }
     }
 
@@ -365,15 +400,40 @@ impl Publisher {
         pool: &mut Pool<'s, '_>,
         done: &mut WorkerDone,
     ) -> Result<(), CheckpointError> {
-        if done.shards.is_empty() && !done.pack_dir.dirty {
+        if done.shards.is_empty()
+            && !done.pack_dir.dirty
+            && done.dedup_shards.is_empty()
+            && !done.dedup_pack_dir
+        {
             return Ok(());
         }
         let root = &self.root;
-        let shards: Vec<String> = std::mem::take(&mut done.shards).into_iter().collect();
+        // A directory is fsynced once however many reasons it has.
+        let renamed = std::mem::take(&mut done.shards);
+        let relied: Vec<String> = std::mem::take(&mut done.dedup_shards)
+            .into_iter()
+            .filter(|shard| !renamed.contains(shard))
+            .collect();
+        let shards: Vec<String> = renamed.into_iter().collect();
         pool.run(shards, move |shard| {
             root.sync_directory(&format!("objects/{shard}")).map(|_| ())
         })?;
-        self.sync_pack_dir(&done.pack_dir)?;
+        pool.run(relied, move |shard| {
+            let rel = format!("objects/{shard}");
+            // Gone since the dedup decision: nothing to make durable, and
+            // the lock-time recheck republishes what the record needs.
+            if root.metadata(&rel)?.is_none() {
+                return Ok(());
+            }
+            root.sync_directory(&rel).map(|_| ())
+        })?;
+        if done.dedup_pack_dir && !done.pack_dir.dirty {
+            if root.metadata(PACK_DIR)?.is_some() {
+                root.sync_directory(PACK_DIR)?;
+            }
+        } else {
+            self.sync_pack_dir(&done.pack_dir)?;
+        }
         root.sync_directory("objects")?;
         Ok(())
     }
@@ -385,15 +445,23 @@ impl<'p> PublishBatch<'p> {
     /// in a pack-capable store that is the in-memory pack index (no
     /// syscall); otherwise an lstat of the loose address, never a read.
     /// `false` is always safe.
-    pub fn holds(&self, hash: &str, size: u64) -> bool {
+    ///
+    /// A `true` answer for an object this batch did not write is a promise
+    /// that the batch makes the directory entry durable before it returns
+    /// (see `dedup_shards`).
+    pub fn holds(&mut self, hash: &str, size: u64) -> bool {
         if self.seen.contains(hash) {
             return true;
         }
         if let Some(set) = &self.packs {
             if size < PACK_OBJECT_LIMIT {
-                return raw_from_hex(hash)
+                let held = raw_from_hex(hash)
                     .and_then(|raw| set.size_of(&raw))
                     .is_some_and(|len| len == size);
+                if held {
+                    self.dedup_pack_dir = true;
+                }
+                return held;
             }
         }
         let Ok(hash) = ContentHash::new(hash.to_string()) else {
@@ -405,7 +473,11 @@ impl<'p> PublishBatch<'p> {
             .objects_dir
             .join(hash.shard())
             .join(hash.as_str());
-        std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == size)
+        let held = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == size);
+        if held {
+            self.dedup_shards.insert(hash.shard().to_string());
+        }
+        held
     }
 
     /// Batched [`Publisher::publish_bytes`]: same hash, same
@@ -473,6 +545,7 @@ impl<'p> PublishBatch<'p> {
         }
         match self.publisher.verified_object_at_address(&hash, size)? {
             AddressVerdict::Verified => {
+                self.dedup_shards.insert(hash.shard().to_string());
                 return Ok(PublishedReceipt {
                     hash,
                     size,
@@ -534,6 +607,7 @@ impl<'p> PublishBatch<'p> {
             })
         });
         if held {
+            self.dedup_pack_dir = true;
             self.seen.insert(hash.as_str().to_string());
             return Ok(PublishedReceipt {
                 hash,
@@ -575,6 +649,17 @@ impl<'p> PublishBatch<'p> {
         }
         let chunk = std::mem::take(&mut self.pending);
         self.send(Work::Loose(chunk))
+    }
+
+    /// Queue the directories of every object this batch relied on without
+    /// writing, for the end-of-batch fsync.
+    fn hand_off_dedup(&mut self) -> Result<(), CheckpointError> {
+        if self.dedup_shards.is_empty() && !self.dedup_pack_dir {
+            return Ok(());
+        }
+        let shards = std::mem::take(&mut self.dedup_shards);
+        let pack_dir = std::mem::take(&mut self.dedup_pack_dir);
+        self.send(Work::Dedup { shards, pack_dir })
     }
 
     /// Finish the open pack, if any, and queue it.
