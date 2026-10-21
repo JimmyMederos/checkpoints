@@ -117,14 +117,17 @@ jobs:
               || { echo "::error::${t} did not run and pass"; exit 1; }
           done
 
-  # The first run of the Windows code paths on a real Windows host. The job is
-  # allowed to fail, and its step summary lists exactly which tests did, so the
-  # remaining work is tracked in the open instead of hidden. Remove
-  # `continue-on-error` when it is green.
+  # Windows (NTFS) is supported for init, save, log, heads, diff, load, take,
+  # restore-files, gc, verify and prove, and this job is required: every test
+  # in the workspace must pass. The workspace verbs are not supported there;
+  # `ckpt ws ...` refuses (cli/unsupported-on-windows) and the tests that drive
+  # those verbs are not built on Windows. The runner's account can create
+  # symbolic links, so the tests that plant one run here. What is still open on
+  # Windows is listed in docs/HAZARDS.md ("Windows"); the failing-test summary
+  # below stays so a red run names its tests.
   test-windows:
-    name: test (windows, partial support)
+    name: test (windows, store and save)
     runs-on: windows-latest
-    continue-on-error: true
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

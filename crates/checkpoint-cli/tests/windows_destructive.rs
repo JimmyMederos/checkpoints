@@ -8,6 +8,8 @@
 //! a pin (it proves the property holds and keeps it holding), and says so.
 
 #![cfg(windows)]
+// `set_readonly(false)` warns about Unix world-writability; this file is Windows-only.
+#![allow(clippy::permissions_set_readonly_false)]
 
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -575,5 +577,10 @@ fn a_head_whose_name_differs_only_in_case_is_refused_not_overwritten() {
     assert_eq!(outcome.code, 1, "{}", outcome.text());
     assert!(outcome.stderr.contains("head/exists"), "{}", outcome.text());
     let heads = must_succeed(ckpt(&project, &["heads"]));
-    assert_eq!(heads.stdout.matches("eature").count(), 1, "{}", heads.text());
+    assert_eq!(
+        heads.stdout.matches("eature").count(),
+        1,
+        "{}",
+        heads.text()
+    );
 }
