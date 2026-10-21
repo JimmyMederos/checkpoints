@@ -1,6 +1,6 @@
 //! The `ws` verb namespace (Workspaces v1). `status` is read-only; `adopt`
 //! and `list` (in `ws_registry_verbs`) are the registry; `save` and
-//! `reclaim` arrive behind them.
+//! `reclaim` (in `ws_reclaim_verbs`) are the lifecycle.
 //!
 //! ```text
 //! ckpt ws status [<path>] [--store <dir>] [--json]
@@ -34,9 +34,11 @@ pub(crate) fn cmd_ws(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32
         Some("status") => cmd_ws_status(parsed, stdout),
         Some("adopt") => crate::ws_registry_verbs::cmd_ws_adopt(parsed, stdout),
         Some("list") => crate::ws_registry_verbs::cmd_ws_list(parsed, stdout),
+        Some("save") => crate::ws_reclaim_verbs::cmd_ws_save(parsed, stdout),
+        Some("reclaim") => crate::ws_reclaim_verbs::cmd_ws_reclaim(parsed, stdout),
         other => Err(refusal(
             "cli/usage",
-            "ws takes a subcommand: `ckpt ws status`, `ckpt ws adopt` or `ckpt ws list` (see `ckpt help`)",
+            "ws takes a subcommand: `ckpt ws status`, `adopt`, `list`, `save` or `reclaim` (see `ckpt help`)",
             JsonObject::from([("subcommand", other.map_or(JsonValue::Null, JsonValue::from))]),
         )
         .into()),

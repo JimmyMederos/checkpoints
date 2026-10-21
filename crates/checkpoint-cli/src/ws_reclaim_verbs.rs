@@ -1,0 +1,676 @@
+//! `ckpt ws save` and `ckpt ws reclaim` (Workspaces v1, build-order step 4).
+//!
+//! ```text
+//! ckpt ws save    <name|id|path> [--store <dir>] [--json]
+//! ckpt ws reclaim <name|id|path> [--dry-run] [--yes] [--keep-branch]
+//!                                [--store <dir>] [--json]
+//! ```
+//!
+//! The store is `--store`, else `./.checkpoints`, like `ws adopt` and
+//! `ws list`.
+//!
+//! `ws save` captures the workspace's tree (its own `.ckptignore`) onto the
+//! workspace's head in the store with the same machinery as `ckpt save`; a
+//! tree that matches the head writes nothing. Exit 0, or 1 on a refusal.
+//!
+//! `ws reclaim` deletes the whole tree after rescuing its project data, and
+//! is consequence-first like every destructive verb here: `--dry-run`
+//! prints the plan and writes nothing; without `--yes` it prints the same
+//! plan and refuses; `--yes` runs it. Exit codes follow `ws status`: 0 done
+//! (or, for `--dry-run`, "this would go ahead"), 1 a refusal (for `--dry-run`:
+//! "this would refuse"), 3 "cannot tell" (an unreadable path or unreadable
+//! version-control state). The `--json` documents are specified on
+//! `checkpoint_workspace::reclaim::ReclaimPlan::to_json` and
+//! [`reclaimed_json`].
+
+use std::io::Write;
+
+use checkpoint_format::error::refusal;
+use checkpoint_format::{JsonObject, JsonValue};
+use checkpoint_workspace::reclaim::{
+    self, public_record, Location, Plan, ReclaimOptions, ReclaimPlan, ReclaimReport, RescueState,
+    ResumePlan, SaveOutcome, VcsReclaim,
+};
+use checkpoint_workspace::registry::{Record, Registry, STATE_RECLAIMED, STATE_RECLAIMING};
+
+use crate::args::ParsedArgs;
+use crate::emit::{bytes, emit};
+use crate::store::{resolve_store, CliError};
+use crate::ws_verbs::short;
+
+const SCHEMA: i64 = 1;
+
+fn usage(message: &str, got: String) -> CliError {
+    refusal(
+        "cli/usage",
+        message,
+        JsonObject::from([("got", JsonValue::from(got))]),
+    )
+    .into()
+}
+
+fn count(value: u64) -> JsonValue {
+    JsonValue::Int(i64::try_from(value).unwrap_or(i64::MAX))
+}
+
+fn one_selector<'a>(parsed: &'a ParsedArgs, verb: &str) -> Result<&'a str, CliError> {
+    match parsed.positional.len() {
+        2 => Ok(parsed.positional[1].as_str()),
+        n if n < 2 => Err(usage(
+            &format!("ws {verb} takes the workspace to act on: a name, an id or a path"),
+            String::new(),
+        )),
+        _ => Err(usage(
+            &format!("ws {verb} takes exactly one workspace"),
+            parsed.positional[2..].join(" "),
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------
+// ws save
+// ---------------------------------------------------------------------
+
+pub(crate) fn cmd_ws_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
+    let selector = one_selector(parsed, "save")?;
+    let opened = resolve_store(parsed)?;
+    let registry = Registry::open(&opened.root);
+    let record = registry.resolve(selector)?;
+    let ident = reclaim::identity_from(opened.config.project_id(), opened.config.root_id());
+    let outcome = reclaim::save_workspace(&registry, &ident, &record)?;
+    emit(
+        parsed,
+        &saved_json(&outcome),
+        &saved_lines(&outcome),
+        stdout,
+    )?;
+    Ok(0)
+}
+
+/// The `ws save --json` document (schema 1):
+///
+/// ```text
+/// { "schema": 1, "action": "saved" | "unchanged",
+///   "workspace": { <registry record without marker_nonce> },
+///   "head": "<workspace head>", "checkpoint_id": "<id>", "serial": "<short>",
+///   "unchanged": bool, "files": n, "bytes": n,
+///   "notices": [ { "level", "code", "rows": [ { "path", "kind" } ] } ] }
+/// ```
+fn saved_json(outcome: &SaveOutcome) -> JsonValue {
+    let receipt = &outcome.receipt;
+    JsonValue::Object(JsonObject::from([
+        ("schema", JsonValue::Int(SCHEMA)),
+        (
+            "action",
+            JsonValue::from(if receipt.unchanged {
+                "unchanged"
+            } else {
+                "saved"
+            }),
+        ),
+        (
+            "workspace",
+            JsonValue::Object(public_record(&outcome.record)),
+        ),
+        ("head", JsonValue::from(receipt.head.as_str())),
+        (
+            "checkpoint_id",
+            JsonValue::from(receipt.checkpoint_id.as_str()),
+        ),
+        ("serial", JsonValue::from(receipt.serial.as_str())),
+        ("unchanged", JsonValue::Bool(receipt.unchanged)),
+        ("files", count(outcome.files)),
+        ("bytes", count(outcome.bytes)),
+        (
+            "notices",
+            JsonValue::Array(
+                receipt
+                    .notices
+                    .iter()
+                    .map(|n| {
+                        JsonValue::Object(JsonObject::from([
+                            ("level", JsonValue::from(n.level.as_str())),
+                            ("code", JsonValue::from(n.code.as_str())),
+                            (
+                                "rows",
+                                JsonValue::Array(
+                                    n.rows
+                                        .iter()
+                                        .map(|(path, kind)| {
+                                            JsonValue::Object(JsonObject::from([
+                                                ("path", JsonValue::from(path.as_str())),
+                                                ("kind", JsonValue::from(kind.as_str())),
+                                            ]))
+                                        })
+                                        .collect(),
+                                ),
+                            ),
+                        ]))
+                    })
+                    .collect(),
+            ),
+        ),
+    ]))
+}
+
+fn saved_lines(outcome: &SaveOutcome) -> Vec<String> {
+    let receipt = &outcome.receipt;
+    let mut lines = vec![if receipt.unchanged {
+        format!(
+            "nothing changed since {} on head {}; no checkpoint written ({})",
+            receipt.serial, receipt.head, outcome.record.name
+        )
+    } else {
+        format!(
+            "saved {} onto head {} ({}: {} files, {})",
+            receipt.serial,
+            receipt.head,
+            outcome.record.name,
+            outcome.files,
+            bytes(outcome.bytes as f64)
+        )
+    }];
+    for notice in &receipt.notices {
+        lines.push(format!(
+            "!! {}: skipped {} entr{}",
+            notice.code,
+            notice.total_skipped,
+            if notice.total_skipped == 1 {
+                "y"
+            } else {
+                "ies"
+            }
+        ));
+    }
+    lines
+}
+
+// ---------------------------------------------------------------------
+// ws reclaim
+// ---------------------------------------------------------------------
+
+pub(crate) fn cmd_ws_reclaim(
+    parsed: &ParsedArgs,
+    stdout: &mut impl Write,
+) -> Result<i32, CliError> {
+    let selector = one_selector(parsed, "reclaim")?;
+    if parsed.flag_bool("stale") {
+        return Err(usage(
+            "ws reclaim --stale is not available yet (stale policy is a later step)",
+            "--stale".to_string(),
+        ));
+    }
+    let dry_run = parsed.flag_bool("dry-run");
+    let yes = parsed.flag_bool("yes");
+    if dry_run && yes {
+        return Err(usage(
+            "--dry-run and --yes contradict each other: --dry-run changes nothing",
+            "--dry-run --yes".to_string(),
+        ));
+    }
+    let opened = resolve_store(parsed)?;
+    let registry = Registry::open(&opened.root);
+    let record = registry.resolve(selector)?;
+    let ident = reclaim::identity_from(opened.config.project_id(), opened.config.root_id());
+    let options = ReclaimOptions {
+        keep_branch: parsed.flag_bool("keep-branch"),
+    };
+    let name = record.name.clone();
+    let plan = reclaim::plan(&registry, record, &options)?;
+
+    match &plan {
+        Plan::AlreadyReclaimed(record) => {
+            let report = reclaim::execute(&registry, &ident, plan.clone())?;
+            emit(
+                parsed,
+                &reclaimed_json(&report, dry_run),
+                &already_lines(record),
+                stdout,
+            )?;
+            Ok(0)
+        }
+        Plan::Resume(resume) => {
+            let lines = resume_lines(resume);
+            if dry_run || !yes {
+                emit(parsed, &resume.to_json(dry_run), &lines, stdout)?;
+                if dry_run {
+                    return Ok(0);
+                }
+                return Err(needs_yes(&name));
+            }
+            if !parsed.flag_bool("json") {
+                for line in &lines {
+                    writeln!(stdout, "{line}").map_err(CliError::from)?;
+                }
+            }
+            let report = reclaim::execute(&registry, &ident, plan.clone())?;
+            emit(
+                parsed,
+                &reclaimed_json(&report, false),
+                &reclaimed_lines(&report),
+                stdout,
+            )?;
+            Ok(0)
+        }
+        Plan::Fresh(fresh) => {
+            let lines = plan_lines(fresh, dry_run);
+            let verdict_code = match fresh.verdict() {
+                "cannot_tell" => 3,
+                "refused" => 1,
+                _ => 0,
+            };
+            if dry_run || !yes || verdict_code != 0 {
+                emit(parsed, &fresh.to_json(dry_run), &lines, stdout)?;
+                if dry_run {
+                    return Ok(verdict_code);
+                }
+                if let Some(blocker) = fresh.blockers.first() {
+                    if verdict_code == 3 {
+                        return Ok(3);
+                    }
+                    return Err(
+                        refusal(blocker.code, blocker.message.clone(), JsonObject::new()).into(),
+                    );
+                }
+                return Err(needs_yes(&name));
+            }
+            if !parsed.flag_bool("json") {
+                for line in &lines {
+                    writeln!(stdout, "{line}").map_err(CliError::from)?;
+                }
+            }
+            match reclaim::execute(&registry, &ident, plan.clone()) {
+                Ok(report) => {
+                    emit(
+                        parsed,
+                        &reclaimed_json(&report, false),
+                        &reclaimed_lines(&report),
+                        stdout,
+                    )?;
+                    Ok(0)
+                }
+                Err(err) if err.code == "ws/cannot-tell" => {
+                    writeln!(stdout, "REFUSED [{}] {}", err.code, err.message)
+                        .map_err(CliError::from)?;
+                    Ok(3)
+                }
+                Err(err) => Err(err.into()),
+            }
+        }
+    }
+}
+
+fn needs_yes(name: &str) -> CliError {
+    refusal(
+        "ws/reclaim-needs-yes",
+        format!(
+            "reclaim deletes the whole tree; read the plan above, then re-run with --yes: \
+             ckpt ws reclaim {name} --yes"
+        ),
+        JsonObject::new(),
+    )
+    .into()
+}
+
+fn row(label: &str, text: String) -> String {
+    format!("  {label:<14}{text}")
+}
+
+fn totals(files: u64, size: u64) -> String {
+    format!("{files} files, {}", bytes(size as f64))
+}
+
+fn vcs_lines(plan: &ReclaimPlan) -> Vec<String> {
+    match &plan.vcs {
+        VcsReclaim::None => vec![row("vcs", "no git repository here".to_string())],
+        VcsReclaim::Unsupported { kind, reason } => {
+            vec![row("vcs", format!("{kind}: {reason}"))]
+        }
+        VcsReclaim::Unknown { reason } => {
+            vec![row("vcs", format!("UNKNOWN ({reason})"))]
+        }
+        VcsReclaim::Git(git) => {
+            use checkpoint_workspace::reclaim::Storage;
+            let place = match (&git.branch, &git.head) {
+                (Some(branch), Some(head)) => format!("{branch} @ {}", short(head)),
+                (Some(branch), None) => format!("{branch} (no commits yet)"),
+                (None, Some(head)) => format!("detached @ {}", short(head)),
+                (None, None) => "no commits yet".to_string(),
+            };
+            let layout = match (git.storage, git.linked) {
+                (Storage::InsideTree, _) => {
+                    "standalone clone: its repository is deleted with the tree"
+                }
+                (Storage::Outside, true) => "linked worktree: the repository stays",
+                (Storage::Outside, false) => "the repository is outside the tree and stays",
+            };
+            let mut out = vec![row("vcs", format!("git {place} ({layout})"))];
+            let unpushed = if git.storage == Storage::InsideTree {
+                git.unpushed_all
+            } else {
+                git.unpushed_head
+            };
+            let mut detail = format!(
+                "{unpushed} unpushed commit(s), {} stash entr{}",
+                git.stashes,
+                if git.stashes == 1 { "y" } else { "ies" }
+            );
+            if git.storage == Storage::Outside && git.unpushed_head > 0 && plan.keep_branch {
+                detail.push_str(&format!(
+                    "; --keep-branch: they stay on {} in {}",
+                    git.branch.as_deref().unwrap_or("the repository"),
+                    git.common_dir.display()
+                ));
+            }
+            if let Some(kind) = git.in_progress {
+                detail.push_str(&format!("; {kind} in progress"));
+            }
+            out.push(row("", detail));
+            if git.storage == Storage::Outside && git.linked {
+                out.push(row(
+                    "",
+                    format!(
+                        "the worktree's registration in {} is removed afterwards",
+                        git.common_dir.display()
+                    ),
+                ));
+            }
+            out
+        }
+    }
+}
+
+fn plan_lines(plan: &ReclaimPlan, dry_run: bool) -> Vec<String> {
+    let record = &plan.record;
+    let mut lines = vec![format!(
+        "ws reclaim plan for {} ({})",
+        record.name, record.workspace_id
+    )];
+    lines.push(row("tree", record.path.clone()));
+    if plan.resumed_in_place {
+        lines.push(row(
+            "resuming",
+            "an earlier reclaim of this workspace stopped before moving the tree".to_string(),
+        ));
+    }
+    if let Some(status) = &plan.status {
+        let class = &status.classification;
+        let rescue = match &plan.rescue {
+            RescueState::Already { checkpoint } => format!(
+                "head {} already holds the tree (checkpoint {}); no new checkpoint",
+                plan.head,
+                short(checkpoint)
+            ),
+            RescueState::New {
+                added,
+                modified,
+                removed,
+                sample,
+            } => {
+                let shown: Vec<&str> = sample.iter().take(3).map(String::as_str).collect();
+                format!(
+                    "a new checkpoint on head {} ({} added, {} changed, {} removed since its \
+                     last save: {})",
+                    plan.head,
+                    added,
+                    modified,
+                    removed,
+                    shown.join(", ")
+                )
+            }
+            RescueState::First => format!("the first checkpoint on head {}", plan.head),
+            RescueState::Unknown { reason } => format!("UNKNOWN ({reason})"),
+        };
+        lines.push(row("rescue", rescue));
+        let (files, size) = plan.saved_totals();
+        lines.push(row(
+            "saved",
+            format!(
+                "{} saved, then deleted with the tree ({} project data, {} git-tracked)",
+                totals(files, size),
+                totals(class.project_data.files, class.project_data.bytes),
+                totals(class.vcs_tracked.files, class.vcs_tracked.bytes)
+            ),
+        ));
+        let mut freed = format!(
+            "{} NOT saved (.ckptignore), freed without rescue",
+            totals(class.ignored.files, class.ignored.bytes)
+        );
+        let largest: Vec<String> = class
+            .ignored_roots
+            .iter()
+            .filter(|r| r.bytes > 0)
+            .take(3)
+            .map(|r| format!("{} {}", r.path, bytes(r.bytes as f64)))
+            .collect();
+        if !largest.is_empty() {
+            freed.push_str(&format!(" (largest: {})", largest.join(", ")));
+        }
+        lines.push(row("freed", freed));
+    }
+    lines.extend(vcs_lines(plan));
+    lines.push(row(
+        "trash",
+        format!(
+            "{} (the tree's path is free the moment it is renamed there)",
+            plan.trash_path.display()
+        ),
+    ));
+    for blocker in &plan.blockers {
+        lines.push(format!(
+            "  {} [{}] {}",
+            if blocker.cannot_tell {
+                "CANNOT TELL"
+            } else {
+                "REFUSED"
+            },
+            blocker.code,
+            blocker.message
+        ));
+    }
+    lines.push(if dry_run {
+        if plan.blockers.is_empty() {
+            "this was a dry run: nothing was written or deleted. To reclaim, re-run with --yes"
+                .to_string()
+        } else {
+            "this was a dry run: nothing was written or deleted, and a real run would refuse \
+             for the reason(s) above"
+                .to_string()
+        }
+    } else if plan.blockers.is_empty() {
+        "reclaiming:".to_string()
+    } else {
+        "nothing was written or deleted".to_string()
+    });
+    lines
+}
+
+fn resume_lines(plan: &ResumePlan) -> Vec<String> {
+    let record = &plan.record;
+    let mut lines = vec![format!(
+        "ws reclaim of {} ({}) is already under way",
+        record.name, record.workspace_id
+    )];
+    lines.push(row("state", record.state.clone()));
+    lines.push(row(
+        "where",
+        match plan.location {
+            Location::InTrash => "the tree is in the trash area".to_string(),
+            Location::Gone => "the tree is gone".to_string(),
+        },
+    ));
+    lines.push(row("note", plan.note.clone()));
+    if let Some(info) = &record.reclaim {
+        lines.push(row("phase", info.phase.clone()));
+        lines.push(row(
+            "rescue",
+            format!(
+                "head {} at checkpoint {}",
+                record.rescue_head.as_deref().unwrap_or("?"),
+                short(info.rescue_checkpoint.as_deref().unwrap_or("?"))
+            ),
+        ));
+    }
+    lines.push(format!(
+        "re-run with --yes to finish: ckpt ws reclaim {} --yes",
+        record.name
+    ));
+    lines
+}
+
+fn already_lines(record: &Record) -> Vec<String> {
+    let info = record.reclaim.as_ref();
+    let mut lines = vec![format!(
+        "{} ({}) was already reclaimed{}; nothing to do",
+        record.name,
+        record.workspace_id,
+        info.and_then(|i| i.reclaimed_at.as_deref())
+            .map(|t| format!(" at {t}"))
+            .unwrap_or_default()
+    )];
+    lines.extend(restore_lines(record));
+    lines
+}
+
+fn restore_lines(record: &Record) -> Vec<String> {
+    let Some(head) = record.rescue_head.as_deref() else {
+        return Vec::new();
+    };
+    vec![
+        row("rescue head", head.to_string()),
+        row(
+            "restore",
+            format!(
+                "ckpt restore-files {head} --root <dir> --accept-different-root --dry-run   \
+                 (<dir> empty, or the tree's old path; then --yes)"
+            ),
+        ),
+    ]
+}
+
+fn reclaimed_lines(report: &ReclaimReport) -> Vec<String> {
+    let record = &report.record;
+    let info = record.reclaim.as_ref();
+    let mut lines = vec![format!(
+        "reclaimed {} ({}){}",
+        record.name,
+        record.workspace_id,
+        if report.resumed {
+            " (finished an earlier run)"
+        } else {
+            ""
+        }
+    )];
+    if let Some(info) = info {
+        lines.push(row(
+            "rescue",
+            format!(
+                "{} held on head {} at checkpoint {}{}",
+                totals(info.saved_files, info.saved_bytes),
+                report.rescue_head,
+                short(report.rescue_checkpoint.as_deref().unwrap_or("?")),
+                if report.wrote_checkpoint {
+                    ""
+                } else {
+                    " (already saved; no new checkpoint)"
+                }
+            ),
+        ));
+    }
+    if report.objects_verified > 0 {
+        lines.push(row(
+            "verified",
+            format!(
+                "{} object(s), {} read back and re-hashed; the tree matched the head",
+                report.objects_verified,
+                bytes(report.bytes_verified as f64)
+            ),
+        ));
+    }
+    if report.delta_rescues > 0 {
+        lines.push(row(
+            "delta",
+            format!(
+                "{} extra rescue(s) of files written after the first save",
+                report.delta_rescues
+            ),
+        ));
+    }
+    lines.push(row(
+        "freed",
+        format!(
+            "{} ({} of it not saved: .ckptignore)",
+            bytes(report.bytes_freed as f64),
+            bytes(info.map_or(0, |i| i.ignored_bytes) as f64)
+        ),
+    ));
+    if let Some(cleanup) = info.and_then(|i| i.vcs_cleanup.as_ref()) {
+        lines.push(row(
+            "git",
+            format!(
+                "worktree registration {}{}",
+                cleanup.state,
+                cleanup
+                    .detail
+                    .as_deref()
+                    .map(|d| format!(" ({d})"))
+                    .unwrap_or_default()
+            ),
+        ));
+    }
+    lines.extend(restore_lines(record));
+    lines
+}
+
+/// The document for a completed (or already completed) reclaim (schema 1):
+///
+/// ```text
+/// { "schema": 1, "action": "reclaimed" | "already_reclaimed", "executed": bool,
+///   "workspace": { <registry record without marker_nonce> },
+///   "rescue_head": "<head>", "rescue_checkpoint": "<id>", "wrote_checkpoint": bool,
+///   "delta_rescues": n, "objects_verified": n, "bytes_verified": n,
+///   "bytes_freed": n, "resumed": bool, "already_reclaimed": bool,
+///   "saved": { "files", "bytes" }, "ignored_freed": { "files", "bytes" },
+///   "vcs_cleanup": { "kind", "state", "detail", ... } | null }
+/// ```
+fn reclaimed_json(report: &ReclaimReport, dry_run: bool) -> JsonValue {
+    let mut doc = report.to_json().into_object().unwrap_or_default();
+    doc.set("schema", JsonValue::Int(SCHEMA));
+    doc.set(
+        "action",
+        JsonValue::from(if report.already_reclaimed {
+            "already_reclaimed"
+        } else {
+            "reclaimed"
+        }),
+    );
+    doc.set("dry_run", JsonValue::Bool(dry_run));
+    doc.set("executed", JsonValue::Bool(!report.already_reclaimed));
+    doc.set(
+        "workspace",
+        JsonValue::Object(public_record(&report.record)),
+    );
+    JsonValue::Object(doc)
+}
+
+/// The state words `ws list` uses for a record that is not simply `ready`.
+pub(crate) fn state_note(record: &Record) -> Option<String> {
+    match record.state.as_str() {
+        STATE_RECLAIMING => Some(format!(
+            "RECLAIMING: finish it with `ckpt ws reclaim {} --yes`",
+            record.name
+        )),
+        STATE_RECLAIMED => {
+            let info = record.reclaim.as_ref();
+            Some(format!(
+                "reclaimed{}: rescue head {}, freed {}",
+                info.and_then(|i| i.reclaimed_at.as_deref())
+                    .map(|t| format!(" {t}"))
+                    .unwrap_or_default(),
+                record.rescue_head.as_deref().unwrap_or("none"),
+                bytes(info.and_then(|i| i.bytes_freed).unwrap_or(0) as f64)
+            ))
+        }
+        _ => None,
+    }
+}

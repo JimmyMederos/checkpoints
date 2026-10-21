@@ -1,0 +1,296 @@
+//! Shared scaffolding for the `ws save` / `ws reclaim` tests: a scratch
+//! directory holding a project (with an initialised store and one project
+//! save, so the store has a current head) and workspaces beside it, plus the
+//! small JSON helpers both suites use.
+
+#![allow(dead_code)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use checkpoint_format::JsonValue;
+
+pub const BIN: &str = env!("CARGO_BIN_EXE_ckpt");
+
+pub struct Out {
+    pub code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+pub fn json(out: &Out) -> JsonValue {
+    checkpoint_format::parse_json(&out.stdout)
+        .unwrap_or_else(|err| panic!("not json ({err:?}): {}\n{}", out.stdout, out.stderr))
+}
+
+pub fn get<'a>(value: &'a JsonValue, path: &[&str]) -> &'a JsonValue {
+    let mut here = value;
+    for key in path {
+        here = here
+            .as_object()
+            .and_then(|object| object.get(key))
+            .unwrap_or_else(|| panic!("missing {key} in {path:?}"));
+    }
+    here
+}
+
+pub fn text<'a>(value: &'a JsonValue, path: &[&str]) -> &'a str {
+    get(value, path)
+        .as_str()
+        .unwrap_or_else(|| panic!("{path:?} is not a string"))
+}
+
+pub fn int(value: &JsonValue, path: &[&str]) -> i64 {
+    get(value, path)
+        .as_int()
+        .unwrap_or_else(|| panic!("{path:?} is not an integer"))
+}
+
+/// A scratch directory: `<base>/project` (store inside it) and `<base>/ws`
+/// for the workspaces.
+pub struct Sandbox(pub PathBuf);
+
+impl Sandbox {
+    /// A project with an initialised store and one project save.
+    pub fn new(tag: &str) -> Sandbox {
+        Sandbox::build(tag, true)
+    }
+
+    /// A store that has been initialised but never saved to: no current head.
+    pub fn bare(tag: &str) -> Sandbox {
+        Sandbox::build(tag, false)
+    }
+
+    fn build(tag: &str, project_save: bool) -> Sandbox {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ckpt-ws-reclaim-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("project")).unwrap();
+        fs::create_dir_all(dir.join("ws")).unwrap();
+        let sb = Sandbox(dir);
+        let root = sb.project();
+        let out = sb.ckpt(&[
+            "init",
+            "--project",
+            "demo",
+            "--root",
+            root.to_str().unwrap(),
+        ]);
+        assert_eq!(out.code, 0, "{}", out.stderr);
+        if project_save {
+            fs::write(sb.project().join("README.md"), "the project\n").unwrap();
+            let out = sb.ckpt(&["save", "--files", "--root", root.to_str().unwrap()]);
+            assert_eq!(out.code, 0, "{}", out.stderr);
+        }
+        sb
+    }
+
+    pub fn project(&self) -> PathBuf {
+        self.0.join("project")
+    }
+
+    pub fn store(&self) -> PathBuf {
+        self.project().join(".checkpoints")
+    }
+
+    pub fn ws_dir(&self) -> PathBuf {
+        self.0.join("ws")
+    }
+
+    /// A plain (non-git) workspace tree with project data, an untracked
+    /// note and ignored build output.
+    pub fn tree(&self, name: &str) -> PathBuf {
+        let dir = self.ws_dir().join(name);
+        write(&dir, ".ckptignore", "target/\n");
+        write(&dir, "src/lib.rs", "pub fn a() {}\n");
+        write(&dir, "docs/notes.md", "uncommitted thoughts\n");
+        write(&dir, "target/debug/big.bin", &"x".repeat(200_000));
+        write(&dir, "target/deep/er/y.o", &"y".repeat(50_000));
+        dir
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(BIN);
+        command
+            .current_dir(self.project())
+            .args(args)
+            .env_remove("CHECKPOINT_ENV_KEY")
+            .env_remove("CHECKPOINT_RS_NOW_MS")
+            .env_remove("CHECKPOINT_ALLOW_CRASH_POINTS")
+            .env_remove("CHECKPOINT_CRASH_AT");
+        command
+    }
+
+    pub fn ckpt(&self, args: &[&str]) -> Out {
+        let output = self.command(args).output().expect("spawn ckpt");
+        Out {
+            code: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }
+    }
+
+    /// Run with a crash seam armed; the process aborts at the seam.
+    pub fn ckpt_crash(&self, seam: &str, args: &[&str]) -> Out {
+        let output = self
+            .command(args)
+            .env("CHECKPOINT_ALLOW_CRASH_POINTS", "1")
+            .env("CHECKPOINT_CRASH_AT", seam)
+            .output()
+            .expect("spawn ckpt");
+        Out {
+            code: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }
+    }
+
+    /// Adopt `tree` and return its workspace id.
+    pub fn adopt(&self, tree: &Path) -> String {
+        let out = self.ckpt(&["ws", "adopt", tree.to_str().unwrap(), "--json"]);
+        assert_eq!(out.code, 0, "{}", out.stderr);
+        text(&json(&out), &["workspace", "workspace_id"]).to_string()
+    }
+
+    /// The registry record for `id`, as stored.
+    pub fn record(&self, id: &str) -> JsonValue {
+        let path = self.store().join("workspaces").join(format!("{id}.json"));
+        checkpoint_format::parse_json(&fs::read_to_string(&path).unwrap())
+            .unwrap_or_else(|err| panic!("{}: {err:?}", path.display()))
+    }
+
+    /// A head file as stored, `None` when absent.
+    pub fn head(&self, name: &str) -> Option<JsonValue> {
+        let file = checkpoint_format::heads::head_filename(name).unwrap();
+        let path = self.store().join("heads").join(file);
+        fs::read_to_string(path)
+            .ok()
+            .map(|t| checkpoint_format::parse_json(&t).unwrap())
+    }
+
+    /// Restore `head` into `dir` (created) with the different-root consent
+    /// and return every regular file there as `(relative path, content)`.
+    pub fn restored(&self, head: &str, dir: &Path) -> Vec<(String, String)> {
+        fs::create_dir_all(dir).unwrap();
+        let out = self.ckpt(&[
+            "restore-files",
+            head,
+            "--root",
+            dir.to_str().unwrap(),
+            "--accept-different-root",
+            "--yes",
+        ]);
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        files_under(dir)
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        // Read-only directories left by a failing test must not leak.
+        let _ = Command::new("chmod")
+            .args(["-R", "u+rwx"])
+            .arg(&self.0)
+            .output();
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+pub fn write(root: &Path, rel: &str, body: &str) {
+    let path = root.join(rel);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, body).unwrap();
+}
+
+pub fn files_under(dir: &Path) -> Vec<(String, String)> {
+    fn walk(root: &Path, here: &Path, out: &mut Vec<(String, String)>) {
+        let mut entries: Vec<_> = fs::read_dir(here).unwrap().map(|e| e.unwrap()).collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                walk(root, &entry.path(), out);
+            } else if kind.is_file() {
+                let rel = entry
+                    .path()
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                out.push((rel, fs::read_to_string(entry.path()).unwrap_or_default()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out
+}
+
+pub fn git_available() -> bool {
+    Command::new("git")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+/// Run git in `dir` with a fixed identity, panicking on failure.
+pub fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.com")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.com")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .expect("spawn git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// A repository `<ws>/<name>-repo` with one commit holding `.ckptignore`
+/// (ignoring `target/`) and `src/main.rs`, on branch `main`.
+pub fn repo(sb: &Sandbox, name: &str) -> PathBuf {
+    let dir = sb.0.join("repos").join(name);
+    fs::create_dir_all(&dir).unwrap();
+    git(&dir, &["init", "-q", "-b", "main"]);
+    write(&dir, ".ckptignore", "target/\n");
+    write(&dir, "src/main.rs", "fn main() {}\n");
+    git(&dir, &["add", "-A"]);
+    git(&dir, &["commit", "-q", "-m", "one"]);
+    dir
+}
+
+/// Give `repo` a bare `origin` holding everything pushed so far.
+pub fn with_origin(sb: &Sandbox, repo: &Path, name: &str) -> PathBuf {
+    let bare = sb.0.join("remotes").join(format!("{name}.git"));
+    fs::create_dir_all(&bare).unwrap();
+    git(&bare, &["init", "-q", "--bare", "-b", "main"]);
+    git(repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git(repo, &["push", "-q", "origin", "main"]);
+    bare
+}
+
+/// Add the usual scratch content to a git tree: an uncommitted edit, an
+/// untracked note and ignored build output.
+pub fn dirty(tree: &Path) {
+    write(tree, "src/main.rs", "fn main() { println!(\"edited\"); }\n");
+    write(tree, "notes/todo.md", "remember the milk\n");
+    write(tree, "target/debug/big.bin", &"z".repeat(300_000));
+}

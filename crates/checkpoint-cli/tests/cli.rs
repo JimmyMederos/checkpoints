@@ -26,7 +26,13 @@ mod size_report;
 mod support;
 #[path = "cli/travel_verbs.rs"]
 mod travel_verbs;
+#[cfg(target_os = "linux")]
+#[path = "cli/ws_reclaim.rs"]
+mod ws_reclaim;
 #[path = "cli/ws_registry.rs"]
 mod ws_registry;
+#[cfg(target_os = "linux")]
+#[path = "cli/ws_sandbox.rs"]
+mod ws_sandbox;
 #[path = "cli/ws_status.rs"]
 mod ws_status;

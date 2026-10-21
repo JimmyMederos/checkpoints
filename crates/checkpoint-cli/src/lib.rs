@@ -49,6 +49,7 @@ mod report_verbs;
 mod restore_verb;
 pub mod store;
 mod travel_verbs;
+mod ws_reclaim_verbs;
 mod ws_registry_verbs;
 mod ws_verbs;
 
@@ -136,6 +137,34 @@ const USAGE: &str = "ckpt — views over a checkpoint store (immutable records, 
                      of each present tree (a tree walk per workspace).
                      Exit 0, or 3 when a registry file was unreadable or a
                      status could not be completed.
+
+  ckpt ws save       <name|id|path> [--store <dir>] [--json]
+                     checkpoint the workspace's project data (everything its
+                     own .ckptignore does not name) onto the workspace's head
+                     in the store, with the machinery `ckpt save` uses. An
+                     unchanged tree writes nothing. Needs the store to have a
+                     current head already (save the project first).
+  ckpt ws reclaim    <name|id|path> [--dry-run] [--yes] [--keep-branch]
+                     [--store <dir>] [--json]
+                     delete a workspace's whole tree, safely: its project data
+                     is saved to the workspace's head and verified (every
+                     object read back and hashed, the tree re-compared) BEFORE
+                     anything is deleted; what .ckptignore names (build output)
+                     is freed without rescue and its bytes are printed first.
+                     --dry-run prints that plan and writes nothing; without
+                     --yes it prints it and refuses. Refuses when a path
+                     cannot be read (exit 3), when git commits would be lost
+                     (unpushed commits: push, or --keep-branch for a linked
+                     worktree, whose commits stay in the shared repository; a
+                     standalone clone cannot keep anything: push first),
+                     stashes or a merge/rebase in a clone, or nested
+                     repositories. The tree is renamed into a same-volume
+                     trash area (<parent>/.ckpt-trash/), deleted through an open
+                     handle, and the record in the registry goes ready ->
+                     reclaiming -> reclaimed. A reclaim that stopped is
+                     finished by running the same command again. Restore a
+                     reclaimed workspace from its rescue head with
+                     `ckpt restore-files <head> --root <empty dir> --yes`.
 
   DESTRUCTIVE PATHS SAY SO FIRST. restore-files deletes every file not in
   the checkpoint (the files lane is manifest-authoritative). --dry-run

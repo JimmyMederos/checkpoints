@@ -22,7 +22,7 @@ use checkpoint_format::error::refusal;
 use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_workspace::registry::{
     liveness, AdoptKind, AdoptOutcome, AdoptRequest, Listing, Liveness, MarkerState, PathState,
-    Record, Registry, MARKER_FILE,
+    Record, Registry, MARKER_FILE, STATE_READY, STATE_RECLAIMED, STATE_RECLAIMING,
 };
 use checkpoint_workspace::{workspace_status, WorkspaceStatus};
 
@@ -164,6 +164,16 @@ fn adopt_lines(outcome: &AdoptOutcome) -> Vec<String> {
     lines
 }
 
+/// The one word `ws list` shows for a row: a record that is mid-reclaim or
+/// already reclaimed says so instead of reporting its (moved or deleted) path.
+fn row_health(row: &Row) -> &'static str {
+    match row.record.state.as_str() {
+        STATE_RECLAIMING => "reclaiming",
+        STATE_RECLAIMED => "reclaimed",
+        _ => health(&row.live),
+    }
+}
+
 /// What `ws list` says about one record's health, in one word.
 fn health(live: &Liveness) -> &'static str {
     match (&live.path, &live.marker) {
@@ -275,7 +285,9 @@ fn add_statuses(rows: &mut [Row], store: &std::path::Path) {
                 let index = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let Some(slot) = slots.get(index) else { break };
                 let Ok(mut row) = slot.lock() else { break };
-                if row.live.path != PathState::Ok {
+                // Only a live tree has a status: a reclaimed or reclaiming
+                // one is in the trash area or gone.
+                if row.live.path != PathState::Ok || row.record.state != STATE_READY {
                     continue;
                 }
                 let result = workspace_status(std::path::Path::new(&row.record.path), store)
@@ -314,7 +326,7 @@ pub(crate) fn list_json(store: &std::path::Path, listing: &Listing, rows: &[Row]
         .iter()
         .map(|row| {
             let mut object = public_record(&row.record);
-            object.set("health", JsonValue::from(health(&row.live)));
+            object.set("health", JsonValue::from(row_health(row)));
             object.set(
                 "live",
                 JsonValue::Object(JsonObject::from([
@@ -374,26 +386,34 @@ fn list_lines(store: &std::path::Path, listing: &Listing, rows: &[Row]) -> Vec<S
         .max()
         .unwrap_or(0);
     for row in rows {
-        let word = health_text(health(&row.live));
-        let mut line = format!(
+        let word = match row.record.state.as_str() {
+            STATE_RECLAIMING => "RECLAIMING",
+            STATE_RECLAIMED => "RECLAIMED",
+            _ => health_text(health(&row.live)),
+        };
+        let line = format!(
             "  {:<name_width$}  {word:<17}{}",
             row.record.name, row.record.path
         );
-        if row.record.state != "ready" {
-            line.push_str(&format!("  [{}]", row.record.state));
-        }
         lines.push(line);
-        match &row.live.path {
-            PathState::Unreadable(why) => lines.push(format!("      cannot read the path: {why}")),
-            PathState::Missing => lines.push(
-                "      the path no longer exists; the record is kept (re-adopt the tree if it \
-                 moved)"
-                    .to_string(),
-            ),
-            _ => {}
+        if let Some(note) = crate::ws_reclaim_verbs::state_note(&row.record) {
+            lines.push(format!("      {note}"));
         }
-        if let MarkerState::Unreadable(why) = &row.live.marker {
-            lines.push(format!("      cannot read the marker: {why}"));
+        if row.record.state == STATE_READY {
+            match &row.live.path {
+                PathState::Unreadable(why) => {
+                    lines.push(format!("      cannot read the path: {why}"))
+                }
+                PathState::Missing => lines.push(
+                    "      the path no longer exists; the record is kept (re-adopt the tree if \
+                     it moved)"
+                        .to_string(),
+                ),
+                _ => {}
+            }
+            if let MarkerState::Unreadable(why) = &row.live.marker {
+                lines.push(format!("      cannot read the marker: {why}"));
+            }
         }
         match &row.status {
             Some(Ok(status)) => {
