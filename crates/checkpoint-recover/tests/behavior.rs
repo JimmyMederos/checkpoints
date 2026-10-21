@@ -96,6 +96,34 @@ fn recovery_writes_files_modes_and_receipt() {
 }
 
 #[test]
+fn without_out_the_run_says_it_wrote_nothing() {
+    let (dir, _manifest) = build_store();
+    let store = dir.path().join(".checkpoints");
+    let store_s = store.display().to_string();
+    let (code, stdout, stderr) = run_bin(&["--store", &store_s, "--ref", ID], dir.path());
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(
+        stderr,
+        "dry run: nothing written, pass --out <dir> to recover the files into it
+"
+    );
+    assert!(
+        stdout.starts_with('{'),
+        "the receipt stays on stdout: {stdout}"
+    );
+
+    // With --out the line is absent: files were written.
+    let out = dir.path().join("rebuilt");
+    let out_s = out.display().to_string();
+    let (code, _stdout, stderr) = run_bin(
+        &["--store", &store_s, "--ref", ID, "--out", &out_s],
+        dir.path(),
+    );
+    assert_eq!(code, 0);
+    assert_eq!(stderr, "");
+}
+
+#[test]
 fn usage_error_is_exit_2_with_the_exact_message() {
     let dir = TempDir::new("usage");
     let (code, stdout, stderr) = run_bin(&[], dir.path());

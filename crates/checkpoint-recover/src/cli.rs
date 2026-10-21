@@ -234,8 +234,15 @@ pub fn run_from(argv: &[String], cwd: &Path) -> i32 {
             exit_code,
             ..
         }) => {
-            // console.log: the receipt plus one trailing newline.
+            // The receipt plus one trailing newline.
             println!("{receipt_json}");
+            // Without an output directory nothing is written. Say so on
+            // stderr, where it cannot be mistaken for part of the receipt.
+            if out.is_none() {
+                eprintln!(
+                    "dry run: nothing written, pass --out <dir> to recover the files into it"
+                );
+            }
             exit_code
         }
         Err(err) => fail(&err),
