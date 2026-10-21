@@ -39,3 +39,6 @@ checkpoint-verbs = { path = "../checkpoint-verbs" }
 # checkpoint-workspace: `ws status` (read-only classification) and the
 # starter `.ckptignore` that `init` offers
 checkpoint-workspace = { path = "../checkpoint-workspace" }
+
+[dev-dependencies]
+checkpoint-salvage = { path = "../checkpoint-salvage" }

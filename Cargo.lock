@@ -130,6 +130,7 @@ dependencies = [
  "checkpoint-integrity",
  "checkpoint-reconcile",
  "checkpoint-restore",
+ "checkpoint-salvage",
  "checkpoint-store",
  "checkpoint-verbs",
  "checkpoint-workspace",

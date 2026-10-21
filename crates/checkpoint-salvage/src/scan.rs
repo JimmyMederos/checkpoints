@@ -134,7 +134,9 @@ pub struct StoreScan {
     pub packed_sources: BTreeMap<String, crate::pack::PackedSource>,
 }
 
-const KNOWN_ROOT_MEMBERS: [&str; 12] = [
+/// Every name the engine creates directly under a store root. A name not
+/// listed here is reported as an unknown member (evidence, never damage).
+const KNOWN_ROOT_MEMBERS: [&str; 14] = [
     // Derived, non-authoritative stat cache (checkpoint-capture); never
     // evidence about the store's members.
     "cache",
@@ -150,6 +152,10 @@ const KNOWN_ROOT_MEMBERS: [&str; 12] = [
     // The never-renamed file whose OS lock serialises changes to lock.json.
     "lock.guard",
     "restore",
+    // GC run receipts and the receipt-overflow ledger.
+    "gc",
+    // The registry of adopted workspaces (`ws adopt`).
+    "workspaces",
 ];
 
 fn dir_state(result: &State) -> DirScan {
@@ -602,9 +608,10 @@ fn scan_quarantine<D: DirHandle>(root: &RootedDir<D>) -> (State, Vec<String>) {
 }
 
 fn scan_unknown_members<D: DirHandle>(root: &RootedDir<D>) -> Vec<String> {
-    let entries = match root.read_dir(".") {
-        Ok(Some(entries)) => entries,
-        _ => return Vec::new(),
+    // The rooted authority refuses `read_dir(".")` (every relative path
+    // must name a component), so the root is listed through its own handle.
+    let Some(entries) = root.walk_root().ok().and_then(|dir| dir.entries().ok()) else {
+        return Vec::new();
     };
     let mut unknown: Vec<String> = entries
         .iter()
@@ -622,10 +629,7 @@ mod tests {
     #[test]
     fn the_lock_guard_is_a_known_member_of_the_store_root() {
         // lock.json's companion: the never-renamed file whose OS lock
-        // serialises changes to it. (NOTE: `scan_unknown_members` lists the
-        // root with `read_dir(".")`, which the rooted authority refuses, so
-        // today it returns an empty list whatever this table says; fixing
-        // that would start reporting every unlisted member, e.g. `gc`.)
+        // serialises changes to it.
         assert!(KNOWN_ROOT_MEMBERS.contains(&"lock.guard"));
         assert!(KNOWN_ROOT_MEMBERS.contains(&"lock.json"));
     }
