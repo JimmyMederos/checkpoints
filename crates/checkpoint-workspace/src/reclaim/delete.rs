@@ -267,6 +267,13 @@ fn remove_with(
     Ok(walk.removed)
 }
 
+/// Is this root entry the repository's own (`.git`, compared without ASCII
+/// case as a case-insensitive volume would)?
+fn is_git_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|n| n.eq_ignore_ascii_case(".git"))
+}
+
 /// What a delete carries down the tree: its running count and the three
 /// callbacks (progress, the volume comparison, the gate before `.git`).
 struct Walk<'a> {
@@ -369,7 +376,7 @@ fn remove_into(
     // gate (see `remove_known_gated`).
     let at_root = shown.is_empty();
     if at_root {
-        entries.sort_by_key(|e| e.name == ".git");
+        entries.sort_by_key(|e| is_git_name(&e.name));
     }
     // A Checkpoints store that appeared beneath an ignored root after the plan
     // looked: its checkpoints exist nowhere else.
@@ -398,7 +405,7 @@ fn remove_into(
                 shown,
             ));
         };
-        if at_root && name == ".git" && !known.unrestricted {
+        if at_root && is_git_name(&entry.name) && !known.unrestricted {
             (w.before_git)()?;
         }
         let here = format!("{shown}/{name}");

@@ -1498,3 +1498,25 @@ fn a_deadline_holds_when_git_runs_a_filter_that_never_returns() {
     assert_eq!(out.code, 3, "{}{}", out.stdout, out.stderr);
     assert!(out.stdout.contains("did not answer"), "{}", out.stdout);
 }
+
+#[test]
+fn a_git_file_pointing_into_the_tree_is_cannot_tell_not_a_repository_to_delete_halfway() {
+    if !git_available() {
+        return;
+    }
+    let sb = Sandbox::new("gitfile-inside");
+    let dir = repo(&sb, "main");
+    with_origin(&sb, &dir, "main");
+    // A repository whose git directory lives INSIDE the tree: `.git` is a
+    // file saying `gitdir: gd`.
+    git(&dir, &["init", "-q", "--separate-git-dir", "gd"]);
+    assert!(dir.join(".git").is_file() && dir.join("gd").is_dir());
+    let id = sb.adopt(&dir);
+    let dry = sb.ckpt(&["ws", "reclaim", "main", "--dry-run", "--json"]);
+    assert_eq!(dry.code, 3, "{}{}", dry.stdout, dry.stderr);
+    assert!(dry.stdout.contains("gitdir"), "{}", dry.stdout);
+    let out = sb.ckpt(&["ws", "reclaim", "main", "--yes", "--json"]);
+    assert_eq!(out.code, 3, "{}{}", out.stdout, out.stderr);
+    assert!(dir.join("gd").is_dir() && dir.join(".git").exists());
+    assert_eq!(text(&sb.record(&id), &["state"]), "ready");
+}

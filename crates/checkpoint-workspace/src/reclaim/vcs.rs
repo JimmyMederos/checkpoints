@@ -264,6 +264,20 @@ fn resolved(root: &Path, printed: &str) -> PathBuf {
 }
 
 /// Gather the facts about the tree at `root` (already canonical).
+/// If the tree's `.git` is a file naming a git directory inside the tree, that
+/// directory.
+fn gitdir_inside_tree(root: &Path) -> Option<PathBuf> {
+    let dot_git = root.join(".git");
+    if !std::fs::symlink_metadata(&dot_git).ok()?.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&dot_git).ok()?;
+    let target = text.lines().next()?.strip_prefix("gitdir:")?.trim();
+    let resolved = std::fs::canonicalize(root.join(target)).ok()?;
+    let root_real = std::fs::canonicalize(root).ok()?;
+    (resolved != root_real && resolved.starts_with(&root_real)).then_some(resolved)
+}
+
 pub fn probe(root: &Path) -> VcsReclaim {
     for name in [".jj", ".sl"] {
         if std::fs::symlink_metadata(root.join(name)).is_ok() {
@@ -279,6 +293,19 @@ pub fn probe(root: &Path) -> VcsReclaim {
             reason: format!(
                 "`{entry}` is present at the tree's root, and this tool cannot read that kind \
                  of repository"
+            ),
+        };
+    }
+    // A `.git` FILE (`gitdir: <path>`) whose repository lives inside this very
+    // tree is a repository the delete would take apart in the wrong order:
+    // its directory is ordinary tree content to the walk, not the guarded
+    // `.git`. Not something to guess about.
+    if let Some(inside) = gitdir_inside_tree(root) {
+        return VcsReclaim::Unknown {
+            reason: format!(
+                "`.git` is a file whose gitdir ({}) is inside the tree, so the repository would \
+                 be deleted piecemeal; move the git directory outside the tree first",
+                inside.display()
             ),
         };
     }
