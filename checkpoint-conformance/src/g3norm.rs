@@ -1,8 +1,8 @@
-//! G3-CONF shared law: plan schema, normalized receipts, final observation,
-//! reachability proof (rust-campaign/G3-CONF-SPEC.md).
+//! Shared law: plan schema, normalized receipts, final observation,
+//! reachability proof.
 //!
-//! This module is the single definition of what a Gate 3 evidence run
-//! compares. The node driver (`gen/drive-engine.mjs`) implements the SAME
+//! This module is the single definition of what an evidence run
+//! compares. The node driver implements the SAME
 //! projection by hand; any change here is a spec change and lands in both
 //! files in one commit.
 //!
@@ -12,15 +12,15 @@
 //!   Everything else in a head object or journal row is AUTHORITATIVE
 //!   mutable metadata — `previous_checkpoint_id`, `last_move_reason`,
 //!   `summary`, `inverse`, `forward`, undo/redo receipts — and MUST compare
-//!   (exit-review correction P1: the first normalizer projected hand-picked
+//!   (an early normalizer projected hand-picked
 //!   fields and could hide divergence inside omitted ones);
-//! - head lists sort by name (CL-9); refusal codes compare verbatim;
+//! - head lists sort by name; refusal codes compare verbatim;
 //! - record ids compare byte-for-byte (canonical identity bytes are already
 //!   proven equal by the writer conformance rows; ids derive from pinned
 //!   inputs only);
 //! - after ANY sequence, every record REACHABLE from any head tip or any
 //!   journal snapshot target — the full parent chain, not just the roots —
-//!   must exist AND read back intact (exit-review correction P1: tips-only
+//!   must exist AND read back intact (tips-only
 //!   checking let a deleted ancestor pass).
 
 #![forbid(unsafe_code)]
@@ -95,7 +95,7 @@ pub struct G3Plan {
     /// soon as it is live and about to wait at the barrier, so the harness
     /// can prove every racer was AT THE LINE before release — without it,
     /// late-starting racers can execute serially and a same-name-fork round
-    /// still passes with exactly one winner (exit-review P1 correction).
+    /// still passes with exactly one winner.
     pub ready: Option<String>,
 }
 
@@ -255,7 +255,7 @@ pub fn final_observation(store_root: &Path) -> Result<JsonValue, String> {
         name_of(a).cmp(name_of(b))
     });
     // COMPLETE head objects minus volatile keys — `previous_checkpoint_id`
-    // and `last_move_reason` are AUTHORITATIVE and compare (exit-review P1:
+    // and `last_move_reason` are AUTHORITATIVE and compare (
     // a hand-picked projection is how divergence hides in omitted fields).
     let heads: Vec<JsonValue> = heads.iter().map(strip_volatile).collect();
 
@@ -271,7 +271,7 @@ pub fn final_observation(store_root: &Path) -> Result<JsonValue, String> {
         .entries()
         .map_err(|e| format!("journal entries: {e}"))?;
     // COMPLETE rows minus volatile keys: `summary`, the inverse/forward
-    // snapshots, undo/redo receipts, target_seq all compare (exit-review P1).
+    // snapshots, undo/redo receipts, target_seq all compare.
     let journal: Vec<JsonValue> = journal_rows.iter().map(strip_volatile).collect();
 
     let records_reader = RecordStoreReader::new(store_root.join("records"));
@@ -304,13 +304,13 @@ pub fn final_observation(store_root: &Path) -> Result<JsonValue, String> {
     Ok(JsonValue::Object(out))
 }
 
-/// NO REACHABLE CHECKPOINT LOST (G3-CONF item 5): every record REACHABLE
+/// NO REACHABLE CHECKPOINT LOST: every record REACHABLE
 /// from any head tip or any journal snapshot target — the FULL parent chain,
 /// not just the roots — must exist, read back intact, and be present (never
 /// pruned). An incomplete walk is a failure for this lane, never a pass
-/// (exit-review P1: tips-only checking let a deleted ancestor through).
+/// (tips-only checking would let a deleted ancestor through).
 ///
-/// This is the same question the JS engine's `reachable()` asks of a store,
+/// This is the same question the original engine's `reachable()` asks of a store,
 /// asked here from the evidence side.
 pub fn reachability_proof(store_root: &Path) -> Result<(), String> {
     use std::collections::{BTreeSet, VecDeque};

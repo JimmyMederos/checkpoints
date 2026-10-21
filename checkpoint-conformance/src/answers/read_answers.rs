@@ -37,7 +37,7 @@ pub(super) fn records_answer(store: &StoreReader) -> Result<JsonValue, Error> {
 }
 
 /// `heads.current()` as the generator sees it: the name value, or `null` for
-/// an absent file. A nameless file (JS `undefined`, key omitted downstream)
+/// an absent file. A nameless file (ECMAScript `undefined`, key omitted downstream)
 /// never occurs in the corpus; it is an internal error here rather than a
 /// guessed answer.
 pub(super) fn current_json(store: &StoreReader) -> Result<JsonValue, Error> {
@@ -46,7 +46,7 @@ pub(super) fn current_json(store: &StoreReader) -> Result<JsonValue, Error> {
         CurrentHead::Name(value) => Ok(value),
         CurrentHead::NoName => Err(checkpoint_history::error::refusal(
             "conformance/current-head-nameless",
-            "current-head.json parsed but carried no name (JS undefined; the corpus never produces it)",
+            "current-head.json parsed but carried no name (the corpus never produces it)",
             JsonObject::new(),
         )),
     }
@@ -60,7 +60,7 @@ pub(super) fn heads_answer(store: &StoreReader) -> Result<JsonValue, Error> {
     ])))
 }
 
-/// `store.mjs:headStorage` — one reachability walk per head, the SAME walk
+/// Per-head storage — one reachability walk per head, the SAME walk
 /// the collector uses. An incomplete walk totals nothing.
 pub(super) fn list_heads_answer(store: &StoreReader) -> Result<JsonValue, Error> {
     let heads = store.heads.list()?;

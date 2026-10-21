@@ -10,8 +10,7 @@
 //! the walk records them by type and any one of them under `fixtures/`
 //! is itself a gate failure, so a planted symlink cannot pass invisibly.
 //! The gate runs before AND after the answer battery
-//! (`GOVERNING-DIRECTION.md` §"Executable conformance": "No fixture may be
-//! edited merely to make Rust pass").
+//! ("No fixture may be edited merely to make Rust pass").
 
 use std::path::{Path, PathBuf};
 

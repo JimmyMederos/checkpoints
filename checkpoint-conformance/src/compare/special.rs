@@ -33,7 +33,7 @@ pub(super) fn compare_reachability(expected: &JsonValue, actual: &JsonValue) -> 
         }
     }
     Verdict::Green(format!(
-        "cannot-tell detail.code carries raw V8 parser text on the JS side (non-contractual, VALID-V1-STORE §7.2 D5 / §9 CL-3,CL-4); accepted: {}",
+        "cannot-tell detail.code carries raw V8 parser text on the original side (non-contractual, STORE-FORMAT §7.2); accepted: {}",
         accepted.join("; ")
     ))
 }
@@ -71,19 +71,19 @@ pub(super) fn compare_prove_copy(expected: &JsonValue, actual: &JsonValue, key: 
             snippet(actual_result)
         )),
         (None, Some(actual_info)) => Verdict::Failed(format!(
-            "{key}.result: Rust refused with {} where the JS engine answered",
+            "{key}.result: Rust refused with {} where the original engine answered",
             snippet(at(actual_info, "code"))
         )),
     }
 }
 
-/// The prove/restore-refused quarantine divergence (lane E's read-only
-/// nucleus, carried by lane G's prove port and pinned in
+/// The prove/restore-refused quarantine difference (the read-only CAS
+/// nucleus, pinned in
 /// `crates/checkpoint-integrity/src/prove.rs` module docs): where the
 /// expected refusal's `detail.cause.code` is `cas/corrupt-object`, EXACTLY
-/// two leaves may differ — `cause.detail.quarantined` (JS: the
-/// `$WORK/.../quarantine/<hash>.<actual8>.bin` path; Rust: `null`) and
-/// `cause.message` (JS suffix `; quarantined`; Rust suffix `; not quarantined
+/// two leaves may differ — `cause.detail.quarantined` (original: the
+/// `$WORK/.../quarantine/<hash>.<actual8>.bin` path; ours: `null`) and
+/// `cause.message` (original suffix `; quarantined`; our suffix `; not quarantined
 /// (read-only nucleus)`). Both shapes are ASSERTED before the leaves are
 /// tolerated, so the tolerance cannot silently widen; everything else in the
 /// detail compares structurally.
@@ -109,7 +109,7 @@ pub(super) fn compare_corrupt_cause(
         .clone();
     let Some(expected_prefix) = expected_message.strip_suffix("; quarantined") else {
         return Verdict::Failed(format!(
-            "{path}.detail.cause.message: JS side lost its `; quarantined` suffix: {}",
+            "{path}.detail.cause.message: expected side lost its `; quarantined` suffix: {}",
             snippet(&JsonValue::from(expected_message))
         ));
     };
@@ -128,7 +128,7 @@ pub(super) fn compare_corrupt_cause(
     }
     if !matches!(&expected_quarantined, JsonValue::Str(q) if q.contains("/quarantine/")) {
         return Verdict::Failed(format!(
-            "{path}.detail.cause.detail.quarantined: JS side lost its quarantine path shape: {}",
+            "{path}.detail.cause.detail.quarantined: expected side lost its quarantine path shape: {}",
             snippet(&expected_quarantined)
         ));
     }
@@ -179,7 +179,7 @@ pub(super) fn compare_corrupt_cause(
     }
     Verdict::Green(format!(
         "refusal prove/restore-refused + detail byte-exact except the two pinned quarantine leaves \
-         (lane E read-only nucleus): js quarantined={} vs rust null; cause.message suffix `; quarantined` \
+         (read-only CAS nucleus): original quarantined={} vs ours null; cause.message suffix `; quarantined` \
          vs `; not quarantined (this was a read-only check)`",
         snippet(&expected_quarantined)
     ))
@@ -195,7 +195,7 @@ pub(super) fn compare_thrown(
     let expected_code = field_str(expected_info, "code").unwrap_or("");
     let actual_code = field_str(actual_info, "code").unwrap_or("");
     if expected_code.contains('/') {
-        // Engine-issued refusal: the code IS the contract (VALID-V1-STORE §8.4).
+        // Engine-issued refusal: the code IS the contract.
         if expected_code != actual_code {
             return Verdict::Failed(format!(
                 "{path}.code: expected {expected_code} got {actual_code}"
@@ -212,7 +212,7 @@ pub(super) fn compare_thrown(
             return compare_corrupt_cause(expected_info, actual_info, path);
         }
         // `detail` is machine-facing; compare it structurally. An absent
-        // expected detail means the JS error carried none — the Rust side
+        // expected detail means the original error carried none — the Rust side
         // must then carry none or an empty object.
         let expected_detail = field(expected_info, "detail");
         let actual_detail = field(actual_info, "detail");
@@ -238,26 +238,26 @@ pub(super) fn compare_thrown(
         Verdict::Green(format!("refusal {expected_code} + detail byte-exact"))
     } else {
         // Raw V8 surface (SyntaxError/TypeError): the parser text and the raw
-        // error name are non-contractual (VALID-V1-STORE §7.2 D5, §9 CL-3/CL-4).
+        // error name are non-contractual (VALID-V1-STORE §7.2 D5, §9).
         Verdict::Green(format!(
-            "refusal accepted: js={expected_code} rust={actual_code} (raw V8 parser surface is non-contractual, VALID-V1-STORE §7.2 D5 / §9 CL-3,CL-4; message text not compared)"
+            "refusal accepted: original={expected_code} ours={actual_code} (raw V8 parser surface is non-contractual, STORE-FORMAT §7.2; message text not compared)"
         ))
     }
 }
 
-/// **CLASSIFIED D-3 — the STATE window's `ended_at` (writer-lanes).** The
-/// frozen engine stamps `read_at` on EVERY floor row, readable ones included
-/// (`state-lane.mjs:211`), so a two-floor capture makes FOUR clock
-/// observations and the window closes at start+3 steps. The landed Rust port
+/// **CLASSIFIED: the STATE window's `ended_at` (writer-lanes).** The
+/// original engine stamps `read_at` on EVERY floor row, readable ones included
+/// so a two-floor capture makes FOUR clock
+/// observations and the window closes at start+3 steps. The Rust implementation
 /// (`checkpoint-capture::state::capture_floor_cursors`) stamps `read_at`
-/// only on UNREADABLE floors — exactly what the Wave-2 pin's payload text
+/// only on UNREADABLE floors — exactly what the payload text
 /// describes ("an UNREADABLE floor records … read_at") — so its window is
-/// TWO observations wide. The started edge is engine-parity; the closing
+/// TWO observations wide. The started edge is identical; the closing
 /// edge differs by construction. The tolerance is deliberately narrow:
 /// started_at must be byte-exact; both windows must close strictly after
 /// they open; and if the two ended_at values ever AGREE the rule degenerates
 /// to exact structural equality (so an upstream fix turns this green-exact,
-/// like D-1). Floor rows themselves compare exact under
+/// like). Floor rows themselves compare exact under
 /// `writer_lanes_state_cursors`.
 pub(super) fn compare_writer_lanes_state_window(
     expected: &JsonValue,
@@ -298,14 +298,14 @@ pub(super) fn compare_writer_lanes_state_window(
         && ended_actual <= ended_expected)
     {
         return Verdict::Failed(format!(
-            "writer_lanes_state_window.ended_at: expected {ended_expected} got {ended_actual} — not the classified D-3 shape (both windows must close at/after their shared start, Rust's no later than JS's)"
+            "writer_lanes_state_window.ended_at: expected {ended_expected} got {ended_actual} — not the classified shape (both windows must close at/after their shared start, Rust's no later than the original's)"
         ));
     }
     Verdict::Green(format!(
-        "started_at exact; CLASSIFIED D-3: ended_at js={ended_expected} vs rust={ended_actual} — the \
-         frozen engine stamps read_at on every READABLE floor row too (state-lane.mjs:211), one extra \
+        "started_at exact; CLASSIFIED: ended_at original={ended_expected} vs ours={ended_actual} — the \
+         original engine stamps read_at on every READABLE floor row too, one extra \
          clock observation per floor, so its assemblage window closes wider; checkpoint-capture stamps \
-         read_at only on unreadable floors (the GATE2-WAVE2 pin's payload text), so its window closes \
+         read_at only on unreadable floors, so its window closes \
          tighter over the same floors. Both windows internally honest; floor rows exact under \
          writer_lanes_state_cursors"
     ))
@@ -316,15 +316,15 @@ pub(super) fn compare_writer_lanes_state_window(
 /// than guessed at. One classified divergence is tolerated, and its shape is
 /// ASSERTED before acceptance so the tolerance cannot silently widen:
 ///
-/// **CLASSIFIED D-1 — env lane scopes missing from the Rust write-side
-/// lanes snapshot.** The frozen engine's `registry.snapshot()` records the
+/// **CLASSIFIED env lane scopes missing from the Rust write-side
+/// lanes snapshot.** The original engine's `registry.snapshot()` records the
 /// env lane as
 /// `capabilities.scopes: ["process","shell","user","machine","toolchain"]`;
 /// `checkpoint-store::init` derives its snapshot from checkpoint-history's
 /// read model, whose env lane carries `scopes: []`. Every other byte of the
 /// stamped configs is identical, so only the integrity hash differs. This is
-/// a STORE/HISTORY-lane delta (CONF consumes their APIs and cannot fix it),
-/// reported per the conformance laws; if it is ever fixed upstream this rule
+/// a store/history delta (this crate consumes their APIs and cannot fix it),
+/// reported; if it is ever fixed upstream this rule
 /// simply stops firing and the row goes green on exact equality.
 pub(super) fn compare_writer_config(expected: &JsonValue, actual: &JsonValue) -> Verdict {
     let expected_scopes: [&str; 5] = ["process", "shell", "user", "machine", "toolchain"];
@@ -343,7 +343,7 @@ pub(super) fn compare_writer_config(expected: &JsonValue, actual: &JsonValue) ->
     }
     let Some(expected_config) = field(expected, "config").and_then(JsonValue::as_object) else {
         return Verdict::Failed(
-            "writer_config_integrity.config: missing in the JS answer".to_string(),
+            "writer_config_integrity.config: missing in the expected answer".to_string(),
         );
     };
     let Some(actual_config) = field(actual, "config").and_then(JsonValue::as_object) else {
@@ -356,7 +356,7 @@ pub(super) fn compare_writer_config(expected: &JsonValue, actual: &JsonValue) ->
         field(actual, "integrity").unwrap_or(&NULL),
         "writer_config_integrity.integrity",
     ) {
-        // Integrity differs: hunt for EXACTLY the classified D-1 shape before
+        // Integrity differs: hunt for EXACTLY the classified shape before
         // accepting anything.
         // The configs' own `integrity` fields differ BY CONSTRUCTION when the
         // bytes differ (each side stamps its own config) — blank them on both
@@ -381,7 +381,7 @@ pub(super) fn compare_writer_config(expected: &JsonValue, actual: &JsonValue) ->
         }
         let leaf = &found_leaves[0];
         // Shape assertion: the single differing leaf must be the env lane's
-        // scopes array, expected = the frozen five scopes, actual = [].
+        // scopes array, expected = the original five scopes, actual = [].
         let env_scopes = |config: &JsonObject| -> Option<Vec<String>> {
             let lanes = config.get("lanes")?.as_array()?;
             let env = lanes
@@ -434,9 +434,9 @@ pub(super) fn compare_writer_config(expected: &JsonValue, actual: &JsonValue) ->
             }
         }
         return Verdict::Green(format!(
-            "CLASSIFIED D-1: every byte of the stamped configs matches except the env lane's \
-             capabilities.scopes — frozen engine [{}, ...] vs checkpoint-store's read-model snapshot [] \
-             (STORE/HISTORY-lane delta, reported); both sides' integrity stamps verified over their own \
+            "CLASSIFIED: every byte of the stamped configs matches except the env lane's \
+             capabilities.scopes — original engine [{}, ...] vs checkpoint-store's read-model snapshot [] \
+             (store/history delta, reported); both sides' integrity stamps verified over their own \
              configs; matches_recomputed exact",
             expected_scopes.join(",")
         ));

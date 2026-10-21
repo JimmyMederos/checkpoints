@@ -192,7 +192,7 @@ pub(super) fn mismatches(
 }
 
 /// True for a Node errno spelling (`ENOENT`, `EACCES`, ...) — the
-/// format-locked cannot-tell vocabulary of VALID-V1-STORE §7.1.
+/// format-locked cannot-tell vocabulary of STORE-FORMAT §7.1.
 pub(super) fn looks_like_errno(text: &str) -> bool {
     !text.is_empty()
         && text

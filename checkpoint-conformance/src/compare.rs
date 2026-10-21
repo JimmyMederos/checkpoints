@@ -13,15 +13,14 @@
 //!   generator's normalization (PROVENANCE.md §"Answer conventions").
 //! - **Refusals (`{thrown}`)**: match on `code`. An engine-issued
 //!   `area/subcode` code compares BYTE-EXACT, with `detail` compared
-//!   structurally (VALID-V1-STORE §8.4: "codes are the contract"). A raw V8
+//!   structurally (STORE-FORMAT §8.4: "codes are the contract"). A raw V8
 //!   code (`SyntaxError`/`TypeError` — no slash) is a non-contractual detail
-//!   (§7.2 D5, §9 CL-3/CL-4; `GOVERNING-DIRECTION.md` §"Non-contractual
-//!   JavaScript quirks" names V8 parser error text): the classified Rust
+//!   (§7.2, V8 parser error text): the classified Rust
 //!   `json/*` code is ACCEPTED and both codes are recorded in the row
 //!   evidence. Messages are human prose and are not compared in either case.
 //! - **`records` rows**: `{id, error}` rows compare `id` exactly and the
 //!   error per the refusal rule; full-record rows compare structurally.
-//! - **Head list order is never asserted** (§9 CL-9: view-only, never
+//! - **Head list order is never asserted** (§9 view-only, never
 //!   persisted): `heads.list` and `list_heads.heads` compare as maps keyed
 //!   by `name`; `current`/`against` compare exactly.
 //! - **`{skipped}` expected answers** carry no engine answer; the

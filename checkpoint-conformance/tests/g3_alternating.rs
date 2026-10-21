@@ -1,8 +1,7 @@
-//! G3-CONF Lane A — ALTERNATING ENGINES IN ONE STORE
-//! (rust-campaign/G3-CONF-SPEC.md item 2).
+//! ALTERNATING ENGINES IN ONE STORE
 //!
 //! One disposable store; a fixed op list is split into segments that
-//! alternate between the Rust driver and the frozen node driver, RUST FIRST
+//! alternate between the Rust driver and the original node driver, RUST FIRST
 //! (so the JS engine must open and bootstrap-read a RUST-created store).
 //! After EVERY handoff:
 //!

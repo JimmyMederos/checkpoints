@@ -1,10 +1,10 @@
-//! G3-CONF CONF-DRIVER-RUST: executes a plan (rust-campaign/G3-CONF-SPEC.md)
-//! against one disposable store through the `checkpoint-store` Gate 3 verb
+//! CONF-DRIVER-RUST: executes a plan
+//! against one disposable store through the `checkpoint-store` verb
 //! APIs, emitting the same normalized JSON lines as
 //! `gen/drive-engine.mjs` (the node half).
 //!
 //! Determinism law: injected clock = plan.now_epoch_ms + executed_op*1000;
-//! producer stamped as the JS openStore default so record ids match
+//! producer stamped as the original openStore default so record ids match
 //! byte-for-byte. A refused op is EVIDENCE (`ok:false, code`), never a
 //! driver failure.
 //!

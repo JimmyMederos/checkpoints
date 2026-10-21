@@ -1,6 +1,6 @@
-//! Shared G3-CONF harness: deterministic PRNG + op generator, driver
+//! Shared harness: deterministic PRNG + op generator, driver
 //! invocation (node + rust-verb), plan serialization, stream comparison.
-//! Laws live in rust-campaign/G3-CONF-SPEC.md; this module adds no policy.
+//! This module adds no policy.
 
 #![forbid(unsafe_code)]
 // Each test binary embeds this module; not every lane uses every helper.

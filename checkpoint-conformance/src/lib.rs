@@ -1,16 +1,13 @@
 //! checkpoint-conformance — the executable conformance gate over the golden
-//! store corpus (Lane C of the Rust rebuild).
+//! store corpus.
 //!
-//! Provenance: the corpus (`fixtures/` + `expected/`) was minted by the frozen
-//! JS engine (`packages/checkpoint-engine`, commit
-//! `66f99a0caf12c893c25f5445eecf63865702c79d`, tree
-//! `9005218a7c0f6a4964bfa07389c97477eaab1f42`) through
+//! Provenance: the corpus (`fixtures/` + `expected/`) was minted by the
+//! original JavaScript engine through
 //! `gen/generate.mjs`; the answer conventions are recorded in
 //! `PROVENANCE.md` and the comparison classifications in
-//! `docs/VALID-V1-STORE.md` §7–§9. This crate is the Rust half of
-//! `GOVERNING-DIRECTION.md` §"Executable conformance": it loads every fixture,
+//! `docs/STORE-FORMAT.md` §7–§9. This crate loads every fixture,
 //! brackets every run in a fixture-hash check, reproduces every expected
-//! answer the landed Rust crates can express, marks the rest `blocked` with
+//! answer the Rust crates can express, marks the rest `blocked` with
 //! the dependency that unblocks them, and renders `CONFORMANCE.md`.
 //!
 //! ## Discipline
@@ -26,7 +23,7 @@
 //! - A refusal IS an answer: a verb the engine refuses on a fixture is
 //!   compared as `{thrown: {code, message, detail?}}`, matching on `code`
 //!   (see [`compare`] for the raw-V8 vs engine-code rule, per
-//!   VALID-V1-STORE §7.2 D5 and §9 CL-3/CL-4).
+//!   STORE-FORMAT §7.2).
 //! - `blocked` never fails developer mode and never counts as green; the
 //!   certification leg (`CKPT_CONFORMANCE=certify`, node recapture
 //!   byte-compare) is a hard requirement in certification mode and is loudly

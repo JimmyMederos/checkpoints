@@ -42,7 +42,7 @@ pub(super) fn verify_answer(
 // ---- prove ------------------------------------------------------------------
 
 /// The `note` strings are part of the wire shape: the generator wrote them
-/// (`gen/generate.mjs` `proveOnCopy` / the prove-recovery spec), so the Rust
+/// (`gen/generate.mjs`), so the Rust
 /// legs emit them verbatim.
 const PROVE_ON_COPY_NOTE: &str = "run against a throwaway fs.cp copy of the fixture under .work (deleted afterwards): prove reads through the CAS, which quarantines a corrupt blob, so it must never run against the fixture itself";
 const PROVE_DAMAGED_COPY_NOTE: &str = "one content blob overwritten in a throwaway fs.cp copy under .work (deleted afterwards); the copy's CAS quarantined it on read";
@@ -50,7 +50,7 @@ const PROVE_DAMAGED_COPY_NOTE: &str = "one content blob overwritten in a throwaw
 /// Replace the scratch `work` path with the generator's `$WORK` token
 /// everywhere it was embedded (verdict `target`, refusal `detail.target`,
 /// quarantine paths) — the same normalization the generator's
-/// `makeNormalizer` applied on the JS side.
+/// `makeNormalizer` applied on the generator side.
 pub(super) fn normalize_work(value: &JsonValue, work: &Path) -> JsonValue {
     let Ok(text) = checkpoint_format::stringify_json(value) else {
         return value.clone();
@@ -69,7 +69,7 @@ pub(super) fn prove_attempt(result: Result<JsonValue, Error>, work: &Path) -> Pr
     Produced::Answer(normalize_work(&value, work))
 }
 
-/// Recursive directory copy for the throwaway fixture copies (the JS
+/// Recursive directory copy for the throwaway fixture copies (the
 /// generator's `fs.cp(..., {recursive: true})`).
 pub(super) fn copy_dir(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).expect("prove scratch mkdir");
@@ -86,13 +86,13 @@ pub(super) fn copy_dir(from: &Path, to: &Path) {
 
 /// `answers.prove` / `answers.prove_no_files_lane`: `proveCheckpoint({store,
 /// ref: null, into, now})` with `into` at the generator's `$WORK/prove-<name>`
-/// (`gen/generate.mjs` `proveAnswer`). Read-only against the fixture on every
+/// Read-only against the fixture on every
 /// store shape: the rehearsal writes only under `into`, and the read-only
-/// nucleus never quarantines — on a damaged store Rust REFUSES where the JS
+/// nucleus never quarantines — on a damaged store Rust REFUSES where the original
 /// engine quarantined (the `compare_corrupt_cause` tolerance pins that
 /// divergence). The hash gate's before/after bracket is the tripwire. The
 /// generator captures the same answer through a throwaway copy
-/// (`proveDamagedAnswer`) because the JS engine's capture WOULD quarantine.
+/// because the original engine's capture WOULD quarantine.
 pub(super) fn prove_answer(store: &StoreReader, name: &str, work: &Path, now: f64) -> Produced {
     let into = work.join(format!("prove-{name}"));
     prove_attempt(
@@ -101,7 +101,7 @@ pub(super) fn prove_answer(store: &StoreReader, name: &str, work: &Path, now: f6
     )
 }
 
-/// `answers.prove_on_copy` (`gen/generate.mjs` `proveOnCopy`): the fixture is
+/// `answers.prove_on_copy`: the fixture is
 /// deliberately damaged, so the rehearsal runs against a throwaway copy at
 /// `$WORK/prove-copy-<name>/store` — the committed fixture is never touched.
 pub(super) fn prove_on_copy_answer(fixture: &Fixture, work: &Path, now: f64) -> Produced {

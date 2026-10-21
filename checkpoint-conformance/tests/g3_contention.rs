@@ -1,13 +1,11 @@
-//! G3-CONF Lane C — REAL TWO-PROCESS CONTENTION
-//! (rust-campaign/G3-CONF-SPEC.md item 3; GATE3-INTERFACES.md §Evidence:
-//! "Two-process contention probes (real subprocesses racing for the lock)").
+//! REAL TWO-PROCESS CONTENTION (real subprocesses racing for the lock).
 //!
 //! THREE proofs, all over real concurrent processes:
 //!
 //! PART 1 RACE ROUNDS (even rounds) — readiness-rendezvous contention:
 //! every racer ACKNOWLEDGES READINESS (writes its marker) before it waits
 //! at the barrier; the harness releases only when ALL markers exist, so
-//! late-starting racers cannot serialize the round (exit-review P1
+//! late-starting racers cannot serialize the round (
 //! correction). All racers attempt the SAME named fork at the same
 //! witnessed pre-state; exactly ONE succeeds.
 //!

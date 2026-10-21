@@ -1,4 +1,4 @@
-//! Executable Wave 8C freeze for the conformance answer dispatcher.
+//! Executable freeze for the conformance answer dispatcher.
 
 use checkpoint_conformance::answers::{self, Produced};
 use checkpoint_conformance::expected::ExpectedDoc;

@@ -10,7 +10,7 @@ pub(super) fn field<'a>(value: &'a JsonValue, key: &str) -> Option<&'a JsonValue
 
 pub(super) static NULL: JsonValue = JsonValue::Null;
 
-/// `value[key]` with a null default (the JS `obj[key] ?? null` reading).
+/// `value[key]` with a null default (the ECMAScript `obj[key] ?? null` reading).
 pub(super) fn at<'a>(value: &'a JsonValue, key: &str) -> &'a JsonValue {
     field(value, key).unwrap_or(&NULL)
 }
@@ -66,7 +66,7 @@ pub(super) fn compare_records(expected: &JsonValue, actual: &JsonValue) -> Verdi
             None => {
                 if field(actual_row, "error").is_some() {
                     return Verdict::Failed(format!(
-                        "{path}: Rust refused a record the JS engine read fine"
+                        "{path}: Rust refused a record the original engine read fine"
                     ));
                 }
                 if let Some(found) = first_mismatch(expected_row, actual_row, &path) {
@@ -91,25 +91,25 @@ pub(super) fn compare_records(expected: &JsonValue, actual: &JsonValue) -> Verdi
 
 /// `verify` / `verify_without_key`: full structural comparison, with ONE
 /// classified exception. A torn record's finding `detail` carries raw V8
-/// parser text on the JS side (`Unterminated string in JSON at position …`)
+/// parser text on the original side (`Unterminated string in JSON at position …`)
 /// and the typed `json/malformed` wording on the Rust side — non-contractual
-/// per VALID-V1-STORE §7.2 D5 / §9 CL-3,CL-4 (verdicts, codes and counts are
+/// per VALID-V1-STORE §7.2 D5 / §9 (verdicts, codes and counts are
 /// identical; message text is not). The acceptance is deliberately narrow:
 /// the expected text must carry the V8 `" in JSON at position "` signature
 /// AND the Rust text must carry the typed `json/` code, and both are
 /// recorded in the evidence, so the exception cannot silently widen.
 ///
-/// CL-1 reality (VALID-V1-STORE §7.1/§9): the committed `verify_without_key`
+/// reality (VALID-V1-STORE §7.1/§9): the committed `verify_without_key`
 /// expected doc ALREADY answers `cannot-tell` for the keyless sealed store
 /// (the no-key-supplied branch), and this port answers the same, so the row
 /// compares exactly. The classified correction concerns the WRONG-key case —
-/// the frozen JS's dead `env/unknown-key[-version]` check turns
+/// the original engine's dead `env/unknown-key[-version]` check turns
 /// `env/key-missing` into DAMAGED where doctrine says cannot-tell — which no
 /// corpus fixture exercises; if a regenerated corpus ever flips this
-/// expected doc to the defective JS answer, THIS ROW MUST GO RED.
+/// expected doc to the defective answer, THIS ROW MUST GO RED.
 pub(super) fn compare_verify(expected: &JsonValue, actual: &JsonValue, key: &str) -> Verdict {
-    let cl1_note = "CL-1 (VALID-V1-STORE §7.1/§9): keyless sealed store answers cannot-tell on both sides; \
-                    the classified JS defect (wrong-key → damaged via the dead env/unknown-key branch) is \
+    let cl1_note = "keyless sealed store answers cannot-tell on both sides (STORE-FORMAT §7.1); \
+                    the classified original defect (wrong-key → damaged via the dead env/unknown-key branch) is \
                     not exercised by this corpus and a regenerated expected doc saying `damaged` here must fail this row";
     let mut found = Vec::new();
     mismatches(expected, actual, key, &mut found);
@@ -143,7 +143,7 @@ pub(super) fn compare_verify(expected: &JsonValue, actual: &JsonValue, key: &str
         "structural match (object key order ignored)".to_string()
     } else {
         format!(
-            "finding detail carries raw V8 parser text on the JS side (non-contractual, VALID-V1-STORE §7.2 D5 / §9 CL-3,CL-4); accepted: {}",
+            "finding detail carries raw V8 parser text on the original side (non-contractual, STORE-FORMAT §7.2); accepted: {}",
             accepted.join("; ")
         )
     };
@@ -153,7 +153,7 @@ pub(super) fn compare_verify(expected: &JsonValue, actual: &JsonValue, key: &str
     Verdict::Green(evidence)
 }
 
-/// A head-name-keyed map out of a list answer's rows (CL-9: order is never
+/// A head-name-keyed map out of a list answer's rows (order is never
 /// asserted).
 fn by_name(rows: &JsonValue, path: &str) -> Result<Vec<(String, JsonValue)>, Verdict> {
     let Some(array) = rows.as_array() else {

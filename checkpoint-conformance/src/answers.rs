@@ -12,15 +12,15 @@
 //! Keys the landed crates cannot express are [`Produced::Blocked`] with the
 //! dependency that unblocks them — never faked, never silently skipped.
 //!
-//! Ported here (the read-side crates deliberately do not carry them):
+//! Implemented here (the read-side crates deliberately do not carry them):
 //!
-//! - `capture_provenance` — `store.mjs:captureProvenance`, needed because
-//!   `full-lanes` `show_first` carries a NON-null capture. Ported verbatim
+//! - `capture_provenance` — needed because
+//!   `full-lanes` `show_first` carries a NON-null capture. Implemented
 //!   over `RecordStoreReader`/`read_manifest`; the algorithm's evidence is
-//!   the records themselves, so a read-only port loses nothing.
-//! - `list_heads_answer` — `store.mjs:listHeads` over `headStorage`, composed
+//!   the records themselves, so a read-only implementation loses nothing.
+//! - `list_heads_answer` — the heads listing over per-head storage, composed
 //!   from `reachable_objects` (the same walk the collector uses) plus
-//!   `divergence`, exactly as the JS composes them.
+//!   `divergence`.
 
 use std::path::Path;
 
@@ -50,9 +50,9 @@ pub enum Produced {
     },
 }
 
-/// The generator's `errorInfo`: `{code, message, detail?}`. The code a JS
+/// The generator's `errorInfo`: `{code, message, detail?}`. The code a
 /// consumer sees on the caught error is the refusal code for typed errors
-/// and the Node errno spelling for raw OS errors — `Error::code_string`
+/// and the errno spelling for raw OS errors — `Error::code_string`
 /// already reproduces exactly that. Typed refusals always carry `detail`
 /// (possibly empty); raw OS errors never do.
 fn thrown(err: &Error) -> JsonValue {
@@ -97,7 +97,7 @@ pub fn produce(fixture: &Fixture, key: &str, expected: &ExpectedDoc, work: &Path
     };
     // A `{skipped}` whole answer is the generator saying it never ran this
     // verb against this fixture. That is corpus design, not a Rust gap — but
-    // since audit correction 6 the corpus carries NO skipped gate-1 answers
+    // the corpus carries NO skipped gate-1 answers
     // (the damaged-store prove answers are captured through a throwaway
     // copy), so this branch firing on a gate-1-required key now FAILS the
     // gate instead of silently blocking it.

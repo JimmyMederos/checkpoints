@@ -206,7 +206,7 @@ pub(super) fn plan_restore_json(plan: &PlanRestore) -> JsonValue {
     ]))
 }
 
-/// `store.mjs:captureProvenance`, ported verbatim over the read-side
+/// Capture provenance, implemented over the read-side
 /// primitives. The answer derives from the self-verifying records
 /// themselves, never from a side file — that property survives the port
 /// intact. Only `full-lanes` carries an ENV lane, so the reuse machinery is
@@ -492,7 +492,7 @@ pub(super) fn capture_provenance(
         ("evidence_complete", JsonValue::Bool(evidence_complete)),
         ("notices", JsonValue::Array(notices)),
     ]);
-    // JS sets `shared_with` only in the ambiguous branch; the key is absent
+    // `shared_with` is set only in the ambiguous branch; the key is absent
     // otherwise (and canonicalize would refuse an undefined).
     if let Some(shared_with) = shared_with {
         provenance.set("shared_with", shared_with);
@@ -501,7 +501,7 @@ pub(super) fn capture_provenance(
 }
 
 /// `answers.show` / `show_first`: resolve + record + `planRestore` +
-/// `captureProvenance` (`store.mjs:show`).
+/// `captureProvenance`.
 pub(super) fn show_answer(
     store: &StoreReader,
     reference: Option<&str>,
@@ -551,16 +551,16 @@ pub(super) fn read_lane_future_answer(store: &StoreReader) -> Result<JsonValue, 
     read_manifest(&store.blobs, &store.registry, &record, "future")
 }
 
-// ---- Gate-2 writer journey (writer-basics) ------------------------------------
+// ---- writer journey (writer-basics) ------------------------------------
 //
 // The Rust half of the writer-basics fixture: drive `checkpoint-store`'s
-// landed Gate-2 write path — disposable init (`init_store`), immutable object
+// write path — disposable init (`init_store`), immutable object
 // publication (`publish_bytes`), lane-manifest publication and record mint
 // (`save_prefix`, the save ordering law's prefix: manifests → record, no head
-// movement, no journal) — over the SAME seeded logical inputs the JS mint used,
+// movement, no journal) — over the SAME seeded logical inputs the original mint used,
 // inside a throwaway store under `work`, then answer from what was written.
 //
-// ENTROPY NOTE: `init_store` mints its own KDF salt; the corpus pins the JS
+// ENTROPY NOTE: `init_store` mints its own KDF salt; the corpus pins the original
 // salt in constants.kdf_salt_b64 precisely so this arm can substitute it and
 // compare stamps. The substitution is asserted, never silent: every arm below
 // first verifies that init stamped ITS OWN config honestly before comparing

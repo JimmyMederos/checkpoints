@@ -61,7 +61,7 @@ impl ExpectedDoc {
     }
 
     /// A string constant out of the `constants` block (e.g. `key_id`).
-    /// Integers render as JS `String(n)` would (the corpus pins
+    /// Integers render as ECMAScript `String(n)` would (the corpus pins
     /// `key_version: 1` as a number, not a string).
     pub fn constant_str(&self, key: &str) -> Result<String, String> {
         match self

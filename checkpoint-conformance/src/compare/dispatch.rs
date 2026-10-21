@@ -37,7 +37,7 @@ pub fn compare_answer(
         }
         (None, Some(actual_info)) => {
             return Verdict::Failed(format!(
-                "{key}: Rust refused with {} where the JS engine answered",
+                "{key}: Rust refused with {} where the original engine answered",
                 snippet(at(actual_info, "code"))
             ));
         }
@@ -63,7 +63,7 @@ pub fn compare_answer(
                 (Some(expected_list), Some(actual_list)) => {
                     match compare_named_rows(expected_list, actual_list, "heads.list") {
                         Ok(count) => Verdict::Green(format!(
-                            "current exact; {count} head(s) matched by name (list order non-contractual, CL-9)"
+                            "current exact; {count} head(s) matched by name (list order non-contractual)"
                         )),
                         Err(verdict) => verdict,
                     }
@@ -85,7 +85,7 @@ pub fn compare_answer(
                 (Some(expected_heads), Some(actual_heads)) => {
                     match compare_named_rows(expected_heads, actual_heads, "list_heads.heads") {
                         Ok(count) => Verdict::Green(format!(
-                            "against/current exact; {count} head row(s) matched by name (list order non-contractual, CL-9)"
+                            "against/current exact; {count} head row(s) matched by name (list order non-contractual)"
                         )),
                         Err(verdict) => verdict,
                     }

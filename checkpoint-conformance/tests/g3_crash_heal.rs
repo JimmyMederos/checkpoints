@@ -1,6 +1,5 @@
-//! G3-CONF Lane D — FAULT INJECTION AT THE JOURNAL-HEAL BOUNDARY
-//! (rust-campaign/G3-CONF-SPEC.md item 4; GATE3-INTERFACES.md §Evidence
-//! rules: "kill during journal heal must leave a parseable journal").
+//! FAULT INJECTION AT THE JOURNAL-HEAL BOUNDARY
+//! ("kill during journal heal must leave a parseable journal").
 //!
 //! The seam `journal:heal-rewritten-append-unwritten` sits AFTER the durable
 //! heal rewrite LANDED and BEFORE the new row is appended. This suite:
@@ -133,7 +132,7 @@ fn harness() {
         stdout_text.contains(&format!("CRASH-POINT {JOURNAL_HEAL_CRASH_POINT}")),
         "missing seam announce marker"
     );
-    // EXECUTED-COVERAGE registration (exit-review P2): proof = death AND
+    // EXECUTED-COVERAGE registration: proof = death AND
     // announcement asserted together.
     PROVEN
         .lock()

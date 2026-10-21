@@ -9,7 +9,7 @@ use super::semantics::field;
 use super::Produced;
 use crate::expected::ExpectedDoc;
 
-/// Seeded writer-basics content, exactly mirroring the frozen generator.
+/// Seeded writer-basics content, exactly mirroring the generator.
 const WRITER_SEEDS: [(&str, &str, u32); 2] = [
     ("bin/run.sh", "#!/bin/sh\necho writer-basics\n", 0o755),
     ("hello.txt", "hello, writer journey\n", 0o644),
@@ -28,7 +28,7 @@ pub(super) struct WriterJourney {
     record_integrity: String,
 }
 
-/// Drive the whole Gate-2 prefix over the fixture's pinned inputs into a
+/// Drive the whole save prefix over the fixture's pinned inputs into a
 /// disposable temp store. Panics are infrastructure failures (a broken crate),
 /// not answer mismatches — those flow through the comparator as verdicts.
 pub(super) fn run_writer_journey(expected: &ExpectedDoc, work: &Path) -> WriterJourney {
@@ -85,7 +85,7 @@ pub(super) fn run_writer_journey(expected: &ExpectedDoc, work: &Path) -> WriterJ
     }
 
     // MANIFEST + RECORD — the save prefix over a hand-built files payload of
-    // exactly the entries the JS mint built (whole-root capture, empty ignore
+    // exactly the entries the original mint built (whole-root capture, empty ignore
     // set, mode recorded off-win32 masked).
     let captured_at = checkpoint_store::iso_ms_utc(epoch_ms);
     let ts = captured_at.clone();
@@ -171,7 +171,7 @@ pub(super) fn writer_config_object(journey: &WriterJourney) -> JsonObject {
 /// honest self-stamp (`matches_recomputed`, compared against the expected
 /// doc's same flag); (2) with the fixture's PINNED KDF salt substituted and
 /// the stamp recomputed over config − ["integrity"], the resulting integrity
-/// hash must equal the JS engine's — which structurally pins every other byte
+/// hash must equal the original engine's — which structurally pins every other byte
 /// of the config (schema versions, created_at, project/root ids, lanes
 /// snapshot, scrypt settings) through the hash itself.
 pub(super) fn writer_config_integrity_answer(expected: &ExpectedDoc, work: &Path) -> Produced {

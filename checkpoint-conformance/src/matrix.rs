@@ -28,8 +28,8 @@ impl Mode {
     }
 }
 
-/// The gate tier a row belongs to (Gate 1 exit-audit correction 6: a Gate 1
-/// certificate carries ZERO blocked or failed gate-1-required rows; future
+/// The gate tier a row belongs to (the tier names are historical labels:
+/// a certificate carries ZERO blocked or failed gate-1-required rows; future
 /// rows stay visible but are explicitly non-gating).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GateTier {
@@ -62,16 +62,17 @@ impl GateTier {
     }
 }
 
-/// The tier of one answer key. Only the diff VERB is declared Gate 2 scope
-/// (`GOVERNING-DIRECTION.md` §"Gate 2": "diff and since-fork from the shared
-/// planner"; its text-diff port is the `DEP_DIFF` dependency). Everything
-/// else — including the already-answered fork-point queries, the oracle legs,
-/// and every read-side verb — is a Gate 1 requirement. New future-scope keys
+/// The tier of one answer key. Only the diff VERB is declared gate-2 scope
+/// (the diff and since-fork queries from the shared
+/// planner; its text-diff implementation is the `DEP_DIFF` dependency).
+/// Everything else — including the already-answered fork-point queries, the
+/// oracle legs, and every read-side verb — is gate-1-required. New
+/// future-scope keys
 /// (e.g. the link/mode corpus rows) get mapped here as they land.
 ///
-/// Gate 2 update: the diff verb and the writer journey HAVE landed
-/// (`checkpoint-diff`, `checkpoint-store`), so their keys are now
-/// [`GateTier::Gate2Required`] — gated exactly like Gate 1.
+/// The diff verb and the writer journey HAVE landed
+/// (`checkpoint-diff`, `checkpoint-store`), so their keys are
+/// [`GateTier::Gate2Required`] — gated exactly like gate 1.
 pub fn tier_of(key: &str) -> GateTier {
     if key.starts_with("diff_") || key.starts_with("writer_") {
         GateTier::Gate2Required

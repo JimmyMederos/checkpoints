@@ -19,7 +19,7 @@ use super::super::Produced;
 use crate::expected::ExpectedDoc;
 use crate::inventory::Fixture;
 
-// ---- Gate-2 Wave-2 multi-lane writer journey (writer-lanes) --------------------
+// ---- multi-lane writer journey (writer-lanes) --------------------
 //
 // The Rust half of the writer-lanes fixture. Two journeys, per the fixture's
 // documented determinism discipline (approach (b); see the fixture notes and
@@ -27,7 +27,7 @@ use crate::inventory::Fixture;
 //
 // - IDENTITY (`writer_lanes_identity_answer`): the committed lane payloads are
 //   republished through `checkpoint_store::save_prefix` into a fresh disposable
-//   store and the minted record must be byte-identical to the JS-minted one.
+//   store and the minted record must be byte-identical to the originally minted one.
 //   The ONE entropy carve-out: the env payload rides over verbatim, because its
 //   envelope salts/nonces are entropy no re-seal can reproduce. Everything else
 //   about the record (id/integrity/serial over identical manifests, producer,
@@ -54,7 +54,7 @@ const WRITER_LANES_SEEDS: [(&str, &str, u32); 3] = [
 ];
 
 /// The two live-process env entries of writer-lanes (set in-test, restored on
-/// drop), mirroring the JS mint's injected env map.
+/// drop), mirroring the original mint's injected env map.
 const WRITER_LANES_ENV_VARS: [(&str, &str); 2] = [
     ("CONFORMANCE_APP_HOME", "/opt/conformance"),
     ("CONFORMANCE_TOKEN", "s3cr3t-token-value"),
@@ -63,7 +63,7 @@ const WRITER_LANES_ENV_VARS: [(&str, &str); 2] = [
 /// The static shell-adapter entry of writer-lanes.
 const WRITER_LANES_SHELL_ENTRY: (&str, &str) = ("CONFORMANCE_SHELL_FLAG", "on");
 
-/// Restores one env var to its prior state on drop (the JS mint injects an env
+/// Restores one env var to its prior state on drop (the original mint injects an env
 /// MAP; the Rust process provider reads the LIVE environment, so the test sets
 /// the vars and MUST restore them).
 pub(super) struct EnvVarGuard {
@@ -137,7 +137,7 @@ pub(super) fn sole_record(
 }
 
 /// The plaintext-law tripwire: raw secret values NEVER persist anywhere in a
-/// store this lane writes (GATE2-WAVE2-INTERFACES §ENV lane pins).
+/// store this lane writes.
 pub(super) fn assert_no_plaintext_in_store(root: &Path) {
     fn walk(dir: &Path, needle: &[u8]) {
         for entry in std::fs::read_dir(dir).expect("store walk readdir") {
@@ -207,8 +207,8 @@ pub(super) fn run_writer_lanes_reconstruction(
         }
         #[cfg(not(unix))]
         {
-            // Windows: the JS omits the mode field entirely and chmod honours
-            // only the write bit (files-lane.mjs:359–365); read-only is the
+            // Windows: the mode field is omitted entirely and chmod honours
+            // only the write bit; read-only is the
             // one enforceable fact.
             let readonly = (*mode & 0o200) == 0;
             let mut perms = std::fs::metadata(&full).expect("seed stat").permissions();
@@ -232,7 +232,7 @@ pub(super) fn run_writer_lanes_reconstruction(
 
     let process_spec = EnvProviderSpec::process().expect("process env provider readable");
 
-    // Clock schedule (mirrors the JS mint exactly): env captured_at t2, state
+    // Clock schedule (mirrors the original mint exactly): env captured_at t2, state
     // window started/ended t3/t4 (capture_floor_cursors calls now() once per
     // boundary; both floors are readable so there are no extra reads), record
     // ts t5. The FILES leg pins ITS timestamp via CaptureRequest.captured_at

@@ -1,11 +1,10 @@
-//! The executable JS-opens-Rust cross-open leg (`GATE2-INTERFACES.md`
-//! §"Conformance mechanics for Gate 2": cross-language Gate-2 legs follow the
-//! certification_leg patterns).
+//! The executable original-engine-opens-Rust cross-open leg (`#[ignore]`d:
+//! it needs the retired JavaScript engine).
 //!
 //! A disposable store is written ENTIRELY by the Rust `checkpoint-store`
 //! crate — `init_store`, then a FULL three-lane `save_journey` (FILES
 //! capture, sealed ENV, and report-only STATE through manifests to the
-//! record, the Gate-2 prefix) over seeded inputs — after which the FROZEN
+//! record, the save prefix) over seeded inputs — after which the retired
 //! JavaScript engine is driven through `gen/open-rust-store.mjs` to open and
 //! verify it read-only. The leg asserts `opened:true`, verdict `intact`,
 //! verified config stamp, record id/integrity matching the receipts, all
@@ -14,8 +13,8 @@
 //! exact seeded plaintext (compared by sha256), and the STATE barrier/floors
 //! as the engine reads them back.
 //!
-//! Runs in normal `cargo test`; if node itself is unavailable the leg FAILS
-//! (Gate 2 exit correction — an unavailable oracle is never green; see the
+//! When run, if node itself is unavailable the leg FAILS
+//! (an unavailable oracle is never green; see the
 //! `no_node_is_a_failed_gate_never_a_pass` regression)
 //! LOUDLY on stderr (an unavailable oracle must never look green silently).
 
@@ -53,13 +52,13 @@ fn node_version(node_bin: &str) -> Result<String, String> {
         }
         _ => Err(format!(
             "node is unavailable (bin: {node_bin:?}) — the JS-opens-Rust cross-open leg \
-             is REQUIRED by the Gate 2 exit criteria and cannot pass without it. \
+            is REQUIRED when run and cannot pass without it. \
              An unavailable oracle is never green."
         )),
     }
 }
 
-/// GATE 2 EXIT CORRECTION (P1): this leg used to print "NOT a green result"
+/// This leg used to print "NOT a green result"
 /// and RETURN OK when Node was missing — a false green on a mandatory
 /// cross-language leg. It now FAILS when Node is absent, and the failure
 /// path itself has a regression (`no_node_is_a_failed_gate_never_a_pass`,

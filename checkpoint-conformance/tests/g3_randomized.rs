@@ -1,8 +1,7 @@
-//! G3-CONF Lane B — RANDOMIZED DIFFERENTIAL (rust-campaign/G3-CONF-SPEC.md
-//! §What G3-CONF must demonstrate, item 1).
+//! RANDOMIZED DIFFERENTIAL.
 //!
 //! For every committed seed: a deterministic random op sequence runs through
-//! BOTH engines on TWIN disposable stores (frozen node engine vs the Rust
+//! BOTH engines on TWIN disposable stores (original node engine vs the Rust
 //! `checkpoint-store` verbs). Every normalized receipt line and the FINAL
 //! observation — records byte-for-byte BY ID, head states, journal rows,
 //! rescue-head names, refusal codes — must match. Afterward both stores pass

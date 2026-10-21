@@ -1,5 +1,4 @@
-//! The executable conformance gate (`GOVERNING-DIRECTION.md` §"Executable
-//! conformance", VALID-V1-STORE §8).
+//! The executable conformance gate (STORE-FORMAT §8).
 //!
 //! One `#[test]` runs the whole suite sequentially, so the fixture-hash
 //! bracket is guaranteed: BEFORE any fixture read, AFTER all reads. Flow:
@@ -8,7 +7,7 @@
 //! 2. Every fixture × every answer key in its expected doc: reproduce in pure
 //!    Rust or mark blocked. Every row is tiered (`matrix::tier_of`): a failed
 //!    row always fails the suite, and a blocked GATE-1-REQUIRED row fails it
-//!    too, in either mode (Gate 1 exit-audit correction 6 — a certificate
+//!    too, in either mode (a certificate
 //!    carries zero blocked requirements). Gate-2-future rows are visible but
 //!    never gating.
 //! 3. A loud stderr banner lists every blocked row, its tier, and its
@@ -243,7 +242,7 @@ fn conformance_gate() {
                 Verdict::Failed(evidence) => {
                     failures.push(format!("{}::{key}: {evidence}", fixture.name));
                 }
-                // Audit correction 6: a blocked GATING row fails the gate in
+                // A blocked GATING row fails the gate in
                 // BOTH modes — a generator skip, an unlanded gate-1 verb, or
                 // an UNANSWERED gate-2-required row (the capability landed;
                 // divergence is not allowed to hide inside "blocked") may not
@@ -265,7 +264,7 @@ fn conformance_gate() {
 
     // 3. The blocked-row banner: loud, on stderr. Gate-2-future blocked rows
     //    are visible but never fail; a blocked gate-1-required row already
-    //    failed the gate above (audit correction 6).
+    //    failed the gate above.
     let blocked: Vec<&checkpoint_conformance::matrix::Row> = matrix
         .rows
         .iter()

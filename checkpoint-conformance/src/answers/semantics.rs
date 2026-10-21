@@ -1,4 +1,4 @@
-//! JavaScript scalar and calendar semantics.
+//! ECMAScript scalar and calendar semantics.
 
 use checkpoint_format::value::JsonValue;
 
@@ -6,7 +6,7 @@ pub(super) fn field<'a>(value: &'a JsonValue, key: &str) -> Option<&'a JsonValue
     value.as_object().and_then(|object| object.get(key))
 }
 
-/// JS truthiness (`Boolean(x)`).
+/// ECMAScript truthiness (`Boolean(x)`).
 pub(super) fn truthy(value: &JsonValue) -> bool {
     match value {
         JsonValue::Null => false,
@@ -18,7 +18,7 @@ pub(super) fn truthy(value: &JsonValue) -> bool {
     }
 }
 
-/// JS `===` for the values this gate compares (primitives compare by value;
+/// ECMAScript `===` for the values this gate compares (primitives compare by value;
 /// arrays/objects are reference-distinct across parses, hence never equal).
 pub(super) fn strict_eq(a: &JsonValue, b: &JsonValue) -> bool {
     match (a, b) {
@@ -33,7 +33,7 @@ pub(super) fn strict_eq(a: &JsonValue, b: &JsonValue) -> bool {
     }
 }
 
-/// UTF-16 code-unit order (the JS default string comparator).
+/// UTF-16 code-unit order (the ECMAScript default string comparator).
 pub(super) fn utf16_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     a.encode_utf16().cmp(b.encode_utf16())
 }
