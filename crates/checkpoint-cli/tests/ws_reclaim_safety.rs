@@ -1462,3 +1462,39 @@ fn history_made_while_the_rest_was_deleted_stops_before_the_dot_git_goes() {
     assert_eq!(done.code, 0, "{}{}", done.stdout, done.stderr);
     assert!(!parent.join(".ckpt-trash").exists());
 }
+
+// ---------------------------------------------------------------------
+// Third review
+// ---------------------------------------------------------------------
+
+#[test]
+fn a_deadline_holds_when_git_runs_a_filter_that_never_returns() {
+    if !git_available() {
+        return;
+    }
+    let (sb, dir, _) = tracked_vendor("git-filter");
+    // A clean filter that sleeps, applied to everything; touching a file
+    // makes git re-hash it through the filter (a grandchild of git).
+    git(
+        &dir,
+        &["config", "filter.slow.clean", "sh -c 'sleep 100; cat'"],
+    );
+    write(&dir, ".gitattributes", "* filter=slow\n");
+    let touched = dir.join("vendor/dep.c");
+    let body = fs::read(&touched).unwrap();
+    fs::write(&touched, body).unwrap();
+    let started = Instant::now();
+    let out = ckpt_env(
+        &sb,
+        &[("CKPT_GIT_TIMEOUT_SECS", "2")],
+        None,
+        &["ws", "reclaim", "main", "--dry-run", "--json"],
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(40),
+        "the deadline was defeated by git's child: took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(out.code, 3, "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("did not answer"), "{}", out.stdout);
+}

@@ -143,6 +143,14 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
             command.env_remove(name);
         }
     }
+    // Its own process group (Unix), so that the whole tree git starts, its
+    // filters and hooks included, can be killed when the deadline passes. A
+    // grandchild that outlives a killed git keeps git's pipes open.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     let mut child = command.spawn().map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             GitError::Missing
@@ -175,11 +183,12 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
+                    kill_tree(&mut child);
                     let _ = child.wait();
-                    // The pipes close with the child; collect what they hold.
-                    let _ = out_thread.join();
-                    let _ = err_thread.join();
+                    // The reader threads end when every holder of the pipes
+                    // is gone; they are NOT waited for here, because a holder
+                    // that escaped the kill must not hold this call hostage.
+                    drop((out_thread, err_thread));
                     return Err(GitError::TimedOut { seconds });
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -196,6 +205,33 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
             stderr: String::from_utf8_lossy(&stderr).into_owned(),
         })
     }
+}
+
+/// Kill git and everything it started. Unix: the process group (git was put
+/// in its own, see `run`), through the `kill` utility since this crate takes
+/// no unsafe and no libc. Windows: `taskkill /T`, which walks the tree. The
+/// direct child is killed regardless.
+fn kill_tree(child: &mut std::process::Child) {
+    let pid = child.id();
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{pid}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
 }
 
 /// Version-control entries other than git that a tree can hold at its root.
