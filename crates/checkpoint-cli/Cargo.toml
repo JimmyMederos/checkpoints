@@ -18,7 +18,7 @@ checkpoint-integrity = { path = "../checkpoint-integrity" }
 # checkpoint-diff: the complete read-only comparison and response owner
 checkpoint-diff = { path = "../checkpoint-diff" }
 
-# --- the mutating verbs (Gate 4 Finding 2, restore-ceremony gesture) ---
+# --- the mutating verbs (restore-ceremony gesture) ---
 # checkpoint-store: init/save publication, head writes, the real store lock
 checkpoint-store = { path = "../checkpoint-store" }
 # checkpoint-capture: deterministic root identity (init) and capture requests

@@ -14,7 +14,7 @@ use crate::store::CliError;
 use super::render::render_diff;
 
 pub(crate) fn cmd_diff(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
-    // Frozen ordering: the store/key open precedes diff-specific flag checks.
+    // Ordering: the store/key open precedes diff-specific flag checks.
     let (opened, _) = open(parsed)?;
     let budget = number_flag(parsed, "budget", 256.0 * 1024.0, false)?;
     let context = number_flag(parsed, "context", 3.0, true)?;

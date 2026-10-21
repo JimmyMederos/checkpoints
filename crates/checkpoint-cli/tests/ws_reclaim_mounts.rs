@@ -499,7 +499,7 @@ fn a_mount_that_appears_before_restore_unlinks_is_never_followed() {
     assert!(all.contains("mount point"), "{all}");
 }
 
-// ---- messages and availability (review round) -------------------------
+// ---- messages and availability -------------------------
 
 #[test]
 fn a_mount_over_the_tree_root_is_reported_as_a_mount_before_anything_is_written() {

@@ -8,7 +8,7 @@ use checkpoint_history::{ReachableSet, WalkOutcome};
 use super::semantics::{field, utf16_cmp};
 
 /// The generator's `serializeMarked`: key-sorted objects whose root labels
-/// are also sorted in JavaScript UTF-16 code-unit order.
+/// are also sorted in UTF-16 code-unit order.
 fn serialize_marked(set: &ReachableSet) -> JsonValue {
     let mut objects: Vec<JsonValue> = set
         .objects

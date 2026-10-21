@@ -1,8 +1,6 @@
-//! Gate 4 Finding 2 — THE REAL PRODUCT CEREMONY
-//! (`test/probes/restore-ceremony.mjs`, every rung).
+//! THE REAL PRODUCT CEREMONY, every rung.
 //!
-//! This drives the REAL product binary `ckpt` exactly the way the
-//! frozen probe drives the real JS binary: through argv, out-of-process,
+//! This drives the REAL product binary `ckpt`: through argv, out-of-process,
 //! from a working directory, never through library calls a bespoke runner
 //! could fake the wiring of. Every rung is named after the row it proves:
 //!
@@ -379,12 +377,10 @@ fn rescued_bytes_are_independently_recoverable() {
     // INDEPENDENTLY RECOVERABLE: name that head back into a FRESH directory
     // and read the bytes off disk.
     //
-    // DECLARED DEFERRAL (adversarial-review F5, accepted): this leg drives
-    // the library composition (`load_save_file`) rather than product argv,
-    // because `ckpt` does not yet ship a `load` verb. The rung
-    // proves rescued-byte recoverability today; its ARGV-level twin becomes
-    // mandatory the moment the load verb lands in the CLI (Gate 5 scope) —
-    // recorded here so the deferral cannot silently outlive that landing.
+    // NOTE: this leg drives
+    // the library composition (`load_save_file`) rather than product argv.
+    // The rung proves rescued-byte recoverability; the argv-level
+    // `load` verb is covered by the file_verbs tests.
     let fresh = w.dir.0.join("fresh-recovery");
     std::fs::create_dir_all(&fresh).unwrap();
     let publisher = checkpoint_store::Publisher::open(&w.box_.join(".checkpoints")).unwrap();
@@ -420,7 +416,7 @@ fn rescued_bytes_are_independently_recoverable() {
 
 #[test]
 fn omitted_root_defaults_to_cwd_without_mutating_the_preview() {
-    // Frozen restore-files resolves an omitted root from cwd. The dry run
+    // restore-files resolves an omitted root from cwd. The dry run
     // proves that target choice while preserving every byte.
     let w = CeremonyWorld::new("rung-no-root-omitted");
     let out = run_cli_in(
@@ -457,7 +453,7 @@ fn empty_string_root_refuses_typed_and_never_falls_back_to_cwd() {
 }
 
 // ---------------------------------------------------------------------------
-// CROSS-ROOT RUNGS (adversarial-review Finding 4, P1): --accept-different-root
+// CROSS-ROOT RUNGS: --accept-different-root
 // is forwarded from restore-files into the planner — a cross-root restore
 // REFUSES without it and runs LOUDLY with it.
 // ---------------------------------------------------------------------------
@@ -530,7 +526,7 @@ fn cross_root_restore_with_accept_different_root_runs_loudly_into_b() {
 }
 
 // ---------------------------------------------------------------------------
-// SAVE RUNGS (adversarial-review Finding 3, P1): cmd_save runs the FULL
+// SAVE RUNGS: cmd_save runs the FULL
 // production checkpoint verb — parent derivation, journal evidence, the
 // rewound-head rescue. Every save goes through the REAL BINARY.
 // ---------------------------------------------------------------------------

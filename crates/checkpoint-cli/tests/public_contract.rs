@@ -1,4 +1,4 @@
-//! Executable Wave 8A freeze for answer composition.
+//! Executable freeze for answer composition.
 
 use checkpoint_format::{ApiNumber, JsonObject, JsonValue};
 use checkpoint_history::error::Error;

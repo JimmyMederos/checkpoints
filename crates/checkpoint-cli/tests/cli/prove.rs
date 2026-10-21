@@ -15,7 +15,7 @@ use super::support::{
 // prove target lives under the work dir, not the store). Refusals assert
 // exit 1 with `REFUSED [<code>]` on stderr, as every verb does. The
 // damaged fixtures prove against a throwaway COPY of the fixture (the
-// corpus law: the JS CAS quarantines on read; this nucleus never does, but
+// corpus law: the original CAS quarantines on read; this nucleus never does, but
 // the rehearsal still never touches a checked-in fixture).
 
 /// Run prove the way the corpus generator does: explicit empty `--into`
@@ -83,7 +83,7 @@ fn prove_json_answers_match_the_corpus() {
             } else {
                 // Raw V8 surface (SyntaxError/TypeError — no slash): the raw
                 // error NAME is a non-contractual detail (VALID-V1-STORE
-                // §7.2 D5, §9 CL-3/CL-4 — the same classification the
+                // §7.2 D5, §9 the same classification the
                 // conformance comparator applies). The contract here is that
                 // the CLI refuses, exit 1, with a typed code — which one is
                 // the port's own vocabulary. truncated-record pins this row.
@@ -177,7 +177,7 @@ fn prove_json_answers_match_the_corpus() {
         proved, 8,
         "eight fixtures carry a full prove result (link-modes included, 289ec40a)"
     );
-    // Since the prove corpus completion (b5f02019, audit correction 6) NO
+    // Since the prove corpus completion NO
     // fixture skips prove: the other seven carry thrown answers — empty-store
     // (store/empty), dangling-head (record/missing), history-window
     // (prove/no-files-lane), missing-object/truncated-blob/wrong-bytes

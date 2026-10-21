@@ -8,7 +8,7 @@ use crate::args::ParsedArgs;
 use crate::emit::emit;
 use crate::store::CliError;
 
-/// Frozen `gc`: report unless `--yes` is truthy; the engine owns every
+/// `gc`: report unless `--yes` is truthy; the engine owns every
 /// reachability, receipt, locking, deletion, recovery, and rendering fact.
 pub(crate) fn cmd_gc(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
     let (opened, _) = crate::open(parsed)?;

@@ -1,4 +1,4 @@
-//! Compiled Rust-versus-frozen-Node `init` evidence by semantic family.
+//! Compiled `init` evidence by semantic family (the Node twins are `#[ignore]`d).
 
 #[path = "init/argv_output.rs"]
 mod argv_output;

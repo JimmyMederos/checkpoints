@@ -1,7 +1,7 @@
 //! Private CLI adaptation for the light travel verbs.
 //!
 //! Store travel owns every mutable fact and decision. These modules only open
-//! the store, invoke the typed engine, and project its result onto the frozen
+//! the store, invoke the typed engine, and project its result onto the
 //! CLI JSON/text surface.
 
 mod redo;

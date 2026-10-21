@@ -35,7 +35,7 @@ pub fn ids_answer(store: &StoreReader) -> Result<JsonValue, Error> {
 }
 
 /// `heads.current()` as the wire sees it: the name value, or `null` for an
-/// absent file. A nameless file (JS `undefined`, key omitted downstream)
+/// absent file. A nameless file (ECMAScript `undefined`, key omitted downstream)
 /// never occurs in the corpus; it is an internal error here rather than a
 /// guessed answer.
 fn current_json(store: &StoreReader) -> Result<JsonValue, Error> {
@@ -52,7 +52,7 @@ fn current_json(store: &StoreReader) -> Result<JsonValue, Error> {
 
 // ---- heads -------------------------------------------------------------------
 
-/// `store.mjs:listHeads` over `headStorage` — one reachability walk per head,
+/// The heads listing over per-head storage — one reachability walk per head,
 /// the SAME walk the collector uses. An incomplete walk totals nothing.
 pub fn list_heads_answer(store: &StoreReader, against: &str) -> Result<JsonValue, Error> {
     let heads = store.heads.list()?;

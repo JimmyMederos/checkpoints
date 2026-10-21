@@ -1,4 +1,4 @@
-//! Real-binary parity evidence for the frozen head verbs.
+//! Real-binary evidence for the head verbs.
 
 #[path = "head_verbs/delete.rs"]
 mod delete;

@@ -1,4 +1,4 @@
-//! Compiled-binary evidence facade for frozen `diff` parity.
+//! Compiled-binary evidence facade for `diff`.
 
 #[path = "diff/budgets.rs"]
 mod budgets;

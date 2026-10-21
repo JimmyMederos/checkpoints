@@ -1,11 +1,11 @@
-//! `parseArgs` from `bin/checkpoint.mjs`, ported exactly: the value-pinned
+//! Argument parsing: the value-pinned
 //! allow-list, the `--` operand separator, and the `cli/flag-missing-value`
 //! refusal for a value-taking flag with no value.
 
 use checkpoint_format::error::{refusal, CheckpointError};
 use checkpoint_format::{JsonObject, JsonValue};
 
-/// A flag's value: bare flags are the boolean `true`, exactly as the JS Map.
+/// A flag's value: bare flags are the boolean `true`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FlagValue {
     Bare,
@@ -16,7 +16,7 @@ pub enum FlagValue {
 pub struct ParsedArgs {
     pub command: String,
     pub positional: Vec<String>,
-    /// Insertion-ordered, like the JS `Map`.
+    /// Insertion-ordered, like the ECMAScript `Map`.
     pub flags: Vec<(String, FlagValue)>,
     /// Everything after a bare `--` — operand text, never a flag.
     pub rest: Vec<String>,
@@ -25,7 +25,7 @@ pub struct ParsedArgs {
 impl ParsedArgs {
     /// Adapts `flags.get(name)` for string-valued callers. Value-taking flags
     /// refuse empty input, while boolean and unknown inline `--flag=` forms
-    /// preserve `Some("")` so JavaScript falsiness remains observable. Bare
+    /// preserve `Some("")` so ECMAScript falsiness remains observable. Bare
     /// or absent flags return `None`; use [`Self::flag_bool`] for booleans.
     pub fn flag(&self, name: &str) -> Option<&str> {
         self.flags
@@ -49,7 +49,7 @@ impl ParsedArgs {
     }
 }
 
-/// Frozen JavaScript `Number(text)` coercion for CLI value flags.
+/// ECMAScript `Number(text)` coercion for CLI value flags.
 pub(crate) fn js_number(raw: &str) -> f64 {
     let value = raw.trim_matches(ecmascript_whitespace);
     if value.is_empty() {
@@ -143,7 +143,7 @@ fn radix_number(digits: &str, base: u32) -> f64 {
     f64::from_bits(((exponent as u64 + 1023) << 52) | fraction)
 }
 
-/// The value-pinned allow-list (`takesValue`). A flag missing from it becomes
+/// The value-pinned allow-list. A flag missing from it becomes
 /// the boolean `true` and its "value" falls through to the positionals.
 pub(crate) const TAKES_VALUE: [&str; 16] = [
     "store",
@@ -165,7 +165,7 @@ pub(crate) const TAKES_VALUE: [&str; 16] = [
 ];
 
 /// Every boolean flag some verb reads. `parse_args` still accepts any flag
-/// (the JS behaviour, which its tests pin); [`reject_unknown_flags`] is the
+/// (which its tests pin); [`reject_unknown_flags`] is the
 /// separate check that a flag no verb reads is a typo, not a no-op. A verb
 /// that grows a flag must add it here, or it exits 2.
 pub(crate) const BOOLEAN_FLAGS: [&str; 20] = [
@@ -261,7 +261,7 @@ pub fn parse_args(argv: &[String]) -> Result<ParsedArgs, CheckpointError> {
             continue;
         }
         let body = &token[2..];
-        // JS `body.split("=")` destructured as `[name, inline]`: the inline
+        // ECMAScript `body.split("=")` destructured as `[name, inline]`: the inline
         // value ends at the SECOND `=` — `--store=a=b` yields value "a".
         let mut parts = body.split('=');
         let name = parts.next().unwrap_or("");
@@ -451,7 +451,7 @@ mod tests {
 
     #[test]
     fn a_second_equals_is_dropped_exactly_as_js_split() {
-        // JS `const [name, inline] = body.split("=")` — "--store=a=b" is
+        // ECMAScript `const [name, inline] = body.split("=")` — "--store=a=b" is
         // name "store", inline "a"; the "=b" tail is gone.
         let parsed = args(&["verify", "--store=a=b"]).unwrap();
         assert_eq!(parsed.flag("store"), Some("a"));

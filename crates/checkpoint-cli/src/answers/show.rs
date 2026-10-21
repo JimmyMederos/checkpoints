@@ -58,7 +58,7 @@ pub(crate) fn plan_restore_json(plan: &PlanRestore) -> JsonValue {
     ]))
 }
 
-/// `store.mjs:show`: resolve + record + `planRestore` + `captureProvenance`.
+/// `show`: resolve + record + restore plan + capture provenance.
 pub fn show_answer(store: &StoreReader, reference: Option<&str>) -> Result<JsonValue, Error> {
     let from = store.resolve(reference)?;
     let record = store.records.read(&RecordId::new(from.id.clone())?)?;

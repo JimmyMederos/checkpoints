@@ -1,14 +1,14 @@
-//! The mutating verbs (Gate 4 Finding 2 — the real product ceremony):
+//! The mutating verbs (the real product ceremony):
 //! `init --project <id>`, `save --files --root <dir>`, and the destructive
-//! `restore-files` gesture frozen in test/probes/restore-ceremony.mjs.
+//! `restore-files` gesture.
 //!
-//! Composition laws honored here (GATE4-INTERFACES.md):
+//! Composition laws honored here:
 //! - restore-files acquires its LiveTreeAuthority FIRST and plans through
 //!   the SAME bridge (`checkpoint_verbs::plan`) load uses;
 //! - no root is ever invented from cwd: an omitted `--root` refuses typed
 //!   BEFORE anything is touched (the `load/no-root` pin, own vocabulary);
 //! - measured consequence is computed even when it is merely being refused,
-//!   exactly like bin/checkpoint.mjs:1086-1093 — the refusal carries the
+//!   the refusal carries the
 //!   already-measured announcement + assessment, never a reduced summary.
 
 use std::io::Write;
@@ -32,7 +32,7 @@ use crate::store::{
 };
 use checkpoint_format::layout::WORKSPACE_MARKER;
 
-/// The mutation verbs' default head — the same name the JS engine uses.
+/// The mutation verbs' default head.
 const DEFAULT_HEAD: &str = "main";
 
 /// Wall-clock epoch milliseconds (head/config stamps).
@@ -57,7 +57,7 @@ fn lexical_root(raw: &str) -> PathBuf {
 // init
 // ---------------------------------------------------------------------------
 
-/// Frozen `init`: choose explicit, stored, or cwd-basename project identity;
+/// `init`: choose explicit, stored, or cwd-basename project identity;
 /// mint fresh CLI stores with `root_id = project_id`; preserve an existing
 /// store's stamped root identity byte-for-byte. External key bytes are read
 /// before any init effect and derived against the winning stored KDF.
@@ -193,7 +193,7 @@ fn offer_starter_ignore(
 
 /// `save --files --root <dir>`: capture a files lane THE SAME WAY the
 /// journey pipeline captures it, then run it through the FULL production
-/// save verb [`checkpoint`] (adversarial-review Finding 3). Everything the
+/// save verb [`checkpoint`]. Everything the
 /// old hand-rolled head wiring bypassed now happens INSIDE the verb: parent
 /// derivation from the head's tip (the derive-from-head law), displaced-tip
 /// rescue on a rewound head, the crash seams, the command journal row, and
@@ -212,7 +212,7 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
 
     // THE CALLER NAMED THE CAPTURE ROOT; nothing is inferred. The lane value
     // comes from the SAME capture implementation the full journey uses
-    // (Finding 3: one shared helper in checkpoint-store).
+    // (one shared helper in checkpoint-store).
     let request = CaptureRequest {
         store_root: Some(opened.root.clone()),
         ..CaptureRequest::default()
@@ -698,8 +698,7 @@ fn payload_ignore_set(payload: &JsonValue) -> Result<IgnoreSet, CheckpointError>
 
 /// `restore-files [<ref>] [--root <dir>] [--dry-run] [--yes] [--confirm-unusual]`
 ///
-/// The composition order is the law (GATE4-INTERFACES.md pin 6), mirrored on
-/// load.rs and bin/checkpoint.mjs:1049-1120:
+/// The composition order is the law, shared with load.rs:
 ///
 /// 1. store and key opening precede verb work;
 /// 2. root defaults to cwd and the composite ref is resolved head-first;
@@ -710,7 +709,7 @@ fn payload_ignore_set(payload: &JsonValue) -> Result<IgnoreSet, CheckpointError>
 ///    --yes, executed only behind a consent token whose unusual gate falls
 ///    out of assess_delete_set.
 pub fn cmd_restore_files(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
-    // Frozen JS defaults the destructive target to cwd. `--root` remains an
+    // The destructive target defaults to cwd. `--root` remains an
     // explicit override, but omission is not a refusal on this verb.
     let positional_ref = parsed.positional.first().map(String::as_str);
 
@@ -729,7 +728,7 @@ pub fn cmd_restore_files(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
     let resolved = opened.store.resolve(positional_ref).map_err(flatten)?;
     let tip_id = resolved.id;
 
-    // ---- 3. AUTHORITY ACQUIRED FIRST (Wave-3 review P1): planning observes
+    // ---- 3. AUTHORITY ACQUIRED FIRST: planning observes
     // through THIS handle so the plan belongs to the directory execution
     // will own.
     let target_root = lexical_root(&root_raw);
@@ -739,7 +738,7 @@ pub fn cmd_restore_files(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
         .map_err(|e| refusal("verbs/open-failed", e.to_string(), JsonObject::new()))?;
 
     // ---- 4. PLAN THROUGH THE SHARED BRIDGE. `store_root_real` travels the
-    // way load.rs and bin/checkpoint.mjs:1064-1073 carry it — ALWAYS, real-
+    // way load.rs carries it — ALWAYS, real-
     // resolved (the planner turns it into a root-relative prefix, which is
     // None when the store lives outside the planned tree). Floors come from
     // the checkpoint's own state lane or nowhere at all.
@@ -775,8 +774,8 @@ pub fn cmd_restore_files(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
     };
     // --accept-different-root is a consent the caller states ONCE here: the
     // planner refuses a root-identity mismatch without it and renders the
-    // DIFFERENT ROOT announcement with it (bin/checkpoint.mjs:1072 forwards
-    // the same flag; the literal `false` was the review's Finding 4).
+    // DIFFERENT ROOT announcement with it (load forwards the same flag; a
+    // literal `false` here would silently refuse every cross-root restore).
     let accept_override = parsed.flag_bool("accept-different-root");
     let store_real = lexical_root(store_root.display().to_string().as_str());
     let mut planned = build_restore_plan(
@@ -796,7 +795,7 @@ pub fn cmd_restore_files(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
 
     // ---- 5a. MEASURED CONSEQUENCE — one derivation for every branch. A
     // dry run prints it, a bare run REFUSES WITH it, a confirmed run binds
-    // it. Computed BEFORE refusing, exactly like the JS handler.
+    // it. Computed BEFORE refusing.
     let captured = captured_paths(&publisher)?;
     let control_dir = store_root.join("restore");
     let preview = execute_restore::<StoreRescue>(
@@ -822,7 +821,7 @@ pub fn cmd_restore_files(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
     );
 
     if parsed.flag_bool("dry-run") {
-        // PRINT IT UNCHANGED + the two trailing JS lines; touch nothing.
+        // PRINT IT UNCHANGED + the two trailing lines; touch nothing.
         let mut lines = rendered;
         lines.push(String::new());
         lines.push("nothing was changed — this was a dry run".to_string());
@@ -902,10 +901,10 @@ pub fn cmd_restore_files(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
         RESTORE_THRESHOLDS,
     )?;
 
-    // THE TWO SUCCESS LINES, BYTE-EXACT against bin/checkpoint.mjs:1110/1117.
+    // THE TWO SUCCESS LINES, BYTE-EXACT.
     // Both destructive numbers: `wrote` merges creates with replacements and
     // only one of those cost the user anything. The parenthetical prints
-    // ALWAYS (the JS template interpolates unconditionally), 0/0 included.
+    // ALWAYS (the ECMAScript template interpolates unconditionally), 0/0 included.
     let post = &executed.announcement;
     let summary_line = format!(
         "deleted {} file(s), wrote {} ({} of them OVERWRITING {} bytes of changed content), verified {} already correct, announced {} delete(s)",
@@ -922,12 +921,12 @@ pub fn cmd_restore_files(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
         rescue_ref.as_deref(),
         "BEFORE deleting anything",
     );
-    // THE CONSENT ECHO (review Finding 4): the frozen JS renders the
-    // announcement for a dry run only, but a cross-root restore has accepted
+    // THE CONSENT ECHO: a dry run renders the
+    // announcement, but a cross-root restore has accepted
     // something out of the ordinary — so the renderer's own DIFFERENT ROOT
     // announcement rides the result screen here rather than being reduced
-    // to silence once --yes is given. Ordinary same-root runs stay at
-    // byte-parity with bin/checkpoint.mjs:1110-1117.
+    // to silence once --yes is given. Ordinary same-root runs print only
+    // the two success lines.
     let mut lines = Vec::new();
     if planned.plan.root_override.is_some() {
         lines.extend(render_announcement(&executed.announcement, &assessment));

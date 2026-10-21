@@ -8,18 +8,18 @@ use checkpoint_history::window::{render_hide_window, WindowReceipt};
 
 use crate::emit::bytes;
 
-// ---- JS template/coercion helpers --------------------------------------------
+// ---- ECMAScript template/coercion helpers --------------------------------------------
 
 fn field<'a>(value: &'a JsonValue, key: &str) -> Option<&'a JsonValue> {
     value.as_object().and_then(|object| object.get(key))
 }
 
-/// `${v}` where the key may be absent (JS `undefined`).
+/// `${v}` where the key may be absent (ECMAScript `undefined`).
 fn tpl_undefined(value: Option<&JsonValue>) -> String {
     value.map(tpl).unwrap_or_else(|| "undefined".to_string())
 }
 
-/// `String.prototype.padEnd`, measured in UTF-16 code units like the JS.
+/// `String.prototype.padEnd`, measured in UTF-16 code units.
 fn pad_end(s: &str, width: usize) -> String {
     let len = s.encode_utf16().count();
     if len >= width {
@@ -338,7 +338,7 @@ pub fn show_lines(result: &JsonValue) -> Vec<String> {
         .and_then(JsonValue::as_object)
         .map(|lanes| lanes.keys().map(str::to_string).collect())
         .unwrap_or_default();
-    // `Object.keys(...).sort()` — JS default sort is UTF-16 code-unit order.
+    // `Object.keys(...).sort()` — ECMAScript default sort is UTF-16 code-unit order.
     lane_keys.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
 
     let mut lines = vec![
@@ -400,9 +400,8 @@ pub fn show_lines(result: &JsonValue) -> Vec<String> {
 
 // ---- graph -------------------------------------------------------------------
 
-/// `renderGraph(graph)` — the subway map as text, ported from
-/// `graph.mjs:682`. ONE RENDERER, so the CLI's sentences and `--json` cannot
-/// drift about what the graph says.
+/// The subway map as text. ONE RENDERER, so the CLI's sentences and
+/// `--json` cannot drift about what the graph says.
 pub fn render_graph(graph: &JsonValue) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     let int = |value: Option<&JsonValue>| value.and_then(JsonValue::as_int).unwrap_or(0);

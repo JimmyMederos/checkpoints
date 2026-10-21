@@ -1,10 +1,10 @@
-//! End-to-end tests for the `ckpt` binary against the frozen
+//! End-to-end tests for the `ckpt` binary against the committed
 //! conformance corpus (fixtures copied to tempdirs — `checkpoint-conformance/`
 //! is read-only, always).
 //!
 //! Two comparison laws:
 //!
-//! - `--json` stdout is parsed and canonical-compared against the lane C
+//! - `--json` stdout is parsed and canonical-compared against the
 //!   expected answers (`records`, `list_heads`, `log`, `journal_history`,
 //!   `graph`, `reachability`, `show`, `verify`), with the tempdir store path
 //!   normalized to `$STORE` and the clock pinned through the test-only
@@ -159,8 +159,8 @@ pub(super) fn looks_like_errno(text: &str) -> bool {
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
 }
 
-/// The comparator with lane C's classified non-contractual exceptions
-/// (VALID-V1-STORE §7.2 D5 / §9 CL-3,CL-4 — "Non-contractual JavaScript
+/// The comparator with the classified non-contractual exceptions
+/// (STORE-FORMAT §7.2, "Non-contractual JavaScript
 /// quirks"), each PINNED to the corpus's exact wording so the exception
 /// cannot silently widen:
 ///
@@ -299,7 +299,7 @@ pub(super) fn check_answer(doc: &JsonValue, key: &str, outcome: &Outcome, store:
                     outcome.stderr
                 );
             } else {
-                // Raw V8 surface (rule 1): the JS recorded the parser's own
+                // Raw V8 surface (rule 1): the corpus recorded the parser's own
                 // error; the Rust side must answer with a TYPED code.
                 let opened = outcome
                     .stderr

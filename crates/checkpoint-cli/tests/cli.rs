@@ -1,4 +1,4 @@
-//! End-to-end tests for the ckpt binary against the frozen corpus.
+//! End-to-end tests for the ckpt binary against the committed conformance corpus.
 
 #[path = "cli/diff.rs"]
 mod diff;

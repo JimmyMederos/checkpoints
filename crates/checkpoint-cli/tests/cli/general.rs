@@ -25,7 +25,7 @@ fn json_answers_match_the_corpus() {
 
     for fixture in &fixtures {
         let doc = expected_doc(&corpus, fixture);
-        // Gate-2 writer-journey fixtures (writer-basics) carry only their
+        // Writer-journey fixtures (writer-basics) carry only their
         // writer_* answer keys; the CLI read battery exercises exactly the
         // keys a doc declares (same rule as journal_history below). Their
         // gating lives in checkpoint-conformance.
@@ -199,7 +199,7 @@ fn verify_exit_codes_carry_the_three_answers() {
 
 #[test]
 fn a_key_under_the_wrong_id_is_cannot_tell_never_damaged() {
-    // CL-1 through the CLI surface: the full-lanes envelopes are sealed under
+    // through the CLI surface: the full-lanes envelopes are sealed under
     // key id "conformance-key"; the CLI's id is "checkpoint-env". Supplying
     // the right BYTES under the wrong id must answer cannot-tell, not damage.
     let corpus = corpus_dir();
@@ -315,7 +315,7 @@ fn flag_parser_refusals_are_typed() {
         outcome.stderr
     );
 
-    // A non-finite --budget, the JS refusal ported.
+    // A non-finite --budget is refused.
     let outcome = run_cli_at(&store, 0.0, &["graph", "--budget", "abc"]);
     assert_eq!(outcome.code, 2);
     assert!(

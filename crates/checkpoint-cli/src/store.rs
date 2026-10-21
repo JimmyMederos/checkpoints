@@ -1,10 +1,8 @@
 //! Store resolution and env-key loading for the read-only CLI.
 //!
-//! DIVERGENCE (documented in the crate docs): the JS `resolveStore` opens the
-//! store through `openStore`, which MINTS a missing store as a side effect.
-//! This binary writes nothing, ever, so an absent `store.json` is the
-//! `cli/no-project` refusal instead — the same refusal the JS prints when no
-//! project id can be found, never a silently-created empty store.
+//! Opening never mints a store (see the crate docs): this binary writes
+//! nothing here, so an absent `store.json` is the `cli/no-project`
+//! refusal — never a silently-created empty store.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -288,7 +286,7 @@ pub fn resolve_store(flags: &ParsedArgs) -> Result<OpenedStore, CliError> {
     let root_display = root.to_string_lossy().to_string();
 
     // The config is a store member: read it through the rooted handle under
-    // the CALIBRATED store-config budget (F-4/F-12/F-6). A symlinked
+    // the CALIBRATED store-config budget. A symlinked
     // `store.json` is a typed `fs/type-mismatch` refusal, never followed out
     // of the root. An oversized one is `fs/budget-exceeded` whose message
     // names the operator override path — `StoreFs` applies the
@@ -349,15 +347,15 @@ pub fn resolve_store(flags: &ParsedArgs) -> Result<OpenedStore, CliError> {
         .map_or_else(|| stored_project.to_string(), str::to_string);
     let config = decode_config(&text, &root_display)?;
 
-    // OWNERSHIP ON THE READ SIDE. The JS CLI opens with `rootId = projectId`
-    // and so refuses any store minted with a distinct root id — including the
-    // conformance corpus, whose generator passed `conformance/root`
-    // explicitly. A read-only binary merges nothing and writes nothing, so the
+    // OWNERSHIP ON THE READ SIDE. A store minted with a distinct root id
+    // (like the conformance corpus, whose generator passed
+    // `conformance/root` explicitly) must still open here: a read-only
+    // binary merges nothing and writes nothing, so the
     // check that survives here is the one with teeth: an EXPLICIT `--project`
     // that disagrees with the config refuses `store/foreign-store` (with the
     // config's own root id as the wanted one, since this surface never names
     // one). Without `--project`, the integrity-stamped config speaks for
-    // itself. Flagged to the conductor as a candidate ruling.
+    // itself.
     if flags.flag("project").is_some() {
         assert_store_ownership(
             &config,
@@ -518,7 +516,7 @@ mod tests {
 
     /// Mint a valid store.json (integrity-stamped, schema 1.0) whose bytes
     /// are inflated to `pad` size by an unknown key — decode_config tolerates
-    /// unknown keys exactly as the JS `JSON.parse` read does.
+    /// unknown keys exactly as the ECMAScript `JSON.parse` read does.
     fn mint_store(pad: usize) -> TempDir {
         let dir = TempDir::new("mint");
         let mut config = JsonObject::from([
@@ -546,10 +544,10 @@ mod tests {
         .unwrap()
     }
 
-    /// F-6 regression: a valid store.json ABOVE the old PROPOSED 1 MiB
+    /// regression: a valid store.json ABOVE the old PROPOSED 1 MiB
     /// default but within the calibrated 4 MiB bound opens fine under
-    /// defaults. The frozen JS engine reads such a config whole
-    /// (`store.mjs:1339`) — it must not be unopenable here.
+    /// defaults. An earlier implementation read such a config whole
+    /// — it must not be unopenable here.
     #[test]
     fn config_above_old_default_within_calibrated_bound_opens() {
         let old_default = 1024 * 1024;
@@ -558,7 +556,7 @@ mod tests {
         assert_eq!(opened.config.project_id(), Some("probe/project"));
     }
 
-    /// F-6 regression: a valid store.json above the CALIBRATED 4 MiB bound
+    /// regression: a valid store.json above the CALIBRATED 4 MiB bound
     /// is refused — typed, cannot-tell class, naming the operator override
     /// path (never damage, never a dead end).
     #[test]
@@ -585,7 +583,7 @@ mod tests {
         );
     }
 
-    /// F-6 regression: the same oversized config opens once the operator
+    /// regression: the same oversized config opens once the operator
     /// raises the named role. The env var is process-global and racy under
     /// parallel tests, so the explicit-policy door (`StoreFs::open_with_policy`)
     /// is what this test exercises — `StoreFs::open` differs only in reading

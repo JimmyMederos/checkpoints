@@ -1,37 +1,35 @@
-//! `ckpt` — the CLI over the checkpoint nucleus (Lane G of the
-//! Rust rebuild), now carrying both the read-only views AND the mutating
-//! verbs behind Gate 4 Finding 2's real product ceremony.
+//! `ckpt` — the CLI over the checkpoint nucleus, carrying both the
+//! read-only views AND the mutating verbs behind the restore ceremony.
 //!
 //! Verbs: `heads`, `log`, `journal`, `show`, `graph`, `verify`, `prove`,
-//! plus the two Rust-added diagnostics `ids` and `reachability` (the lane C
-//! `records` / `reachability` answer shapes — they have no JS CLI
-//! counterpart). The mutation surface is deliberately MINIMAL: exactly the
-//! restore ceremony plus the certified head/travel parity slices (`init`,
+//! plus the two diagnostics `ids` and `reachability` (the `records` /
+//! `reachability` answer shapes). The mutation surface is deliberately
+//! MINIMAL: exactly the
+//! restore ceremony plus the head/travel slices (`init`,
 //! `save --files`, `restore-files`, `fork`, `delete`, `overwrite`, `undo`,
 //! `redo`, `load`, `take`) run through the real store, capture, and materializer
-//! lanes. The read-only `size-report` uses capture's live-tree accounting and
+//! crates. The read-only `size-report` uses capture's live-tree accounting and
 //! `diff` uses checkpoint-diff's bounded comparison engine; ENV-only `restore`
-//! is certified, and `gc` completes the frozen command set. `prove` writes
+//! is available, and `gc` completes the command set. `prove` writes
 //! only the scratch directory it rehearses into (operator-named via `--into`,
 //! or a temporary one it removes).
 //!
-//! Ported from `packages/checkpoint-engine/bin/checkpoint.mjs` (frozen
-//! package tree `9005218a7c0f6a4964bfa07389c97477eaab1f42`): `parseArgs`,
-//! the key loading, `emit`/`summarizeDetail`/`bytes` and the per-verb text
-//! renders. The top-level refusal reporter is no longer a port: see
+//! The argument parser, key loading, `emit`/`summarizeDetail`/`bytes` and the
+//! per-verb text renders follow the original JavaScript CLI's contract. The
+//! top-level refusal reporter is separate: see
 //! [`refusal`] and `docs/CLI.md` for the exit codes and the `--json` envelope.
 //!
-//! ## Documented divergences from the JS CLI
+//! ## Behavior worth knowing
 //!
-//! - **Never mints.** `resolveStore` in the JS opens through `openStore`,
-//!   which creates a missing store as a side effect. An absent `store.json`
+//! - **Never mints.** Opening a store never creates a missing one as a side
+//!   effect: an absent `store.json`
 //!   here is the `cli/no-project` refusal (exit 1), never a new store.
 //! - **History-view `--limit` is typed.** History commands require a whole
 //!   number and refuse invalid input with `cli/usage`. `size-report --limit`
-//!   deliberately follows frozen JavaScript `Number(...)` and array-slice
+//!   deliberately follows ECMAScript `Number(...)` and array-slice
 //!   semantics, including NaN, fractions, radix values and infinities.
 //! - **No stack traces.** A non-typed failure (raw I/O) prints its message,
-//!   not a JS stack; the exit code is still 1.
+//!   not a stack trace; the exit code is still 1.
 //! - **`CHECKPOINT_RS_NOW_MS`** (epoch ms) is a test-only clock override for
 //!   the windowed views; it is not part of the operator surface.
 
@@ -103,7 +101,7 @@ fn lock_timeout(flags: &ParsedArgs) -> Result<std::time::Duration, CliError> {
 }
 
 /// History-view `--limit`, typed. These commands require a whole number and
-/// refuse invalid input; `size-report` has its own frozen JavaScript Number
+/// refuse invalid input; `size-report` has its own ECMAScript Number
 /// and slice-semantics adapter.
 fn parse_limit(flags: &ParsedArgs) -> Result<Option<i64>, CliError> {
     match flags.flag("limit") {
@@ -124,8 +122,7 @@ fn parse_limit(flags: &ParsedArgs) -> Result<Option<i64>, CliError> {
 }
 
 /// The shared open: resolve the store (never minting) and load the key
-/// provider — every verb does both, exactly as the JS `resolveStore` loads
-/// the key for every command.
+/// provider — every verb does both, and the key is loaded for every command.
 pub(crate) fn open(
     flags: &ParsedArgs,
 ) -> Result<

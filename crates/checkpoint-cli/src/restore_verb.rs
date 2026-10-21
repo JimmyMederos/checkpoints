@@ -132,7 +132,7 @@ fn notice_message(notice: &JsonValue) -> Option<&str> {
     field(notice, "message").and_then(JsonValue::as_str)
 }
 
-/// Frozen `restore` command: ENV only, no filesystem restore ceremony.
+/// `restore` command: ENV only, no filesystem restore ceremony.
 pub(crate) fn cmd_restore(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
     let (opened, key) = crate::open(parsed)?;
     let lanes: Option<Vec<String>> = parsed
