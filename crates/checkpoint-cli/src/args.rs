@@ -145,9 +145,24 @@ fn radix_number(digits: &str, base: u32) -> f64 {
 
 /// The value-pinned allow-list (`takesValue`). A flag missing from it becomes
 /// the boolean `true` and its "value" falls through to the positionals.
-const TAKES_VALUE: [&str; 16] = [
-    "store", "project", "head", "against", "limit", "scopes", "key-file", "lanes", "root", "at",
-    "state", "detail", "budget", "context", "into", "name",
+const TAKES_VALUE: [&str; 17] = [
+    "store",
+    "project",
+    "head",
+    "against",
+    "limit",
+    "scopes",
+    "key-file",
+    "lanes",
+    "root",
+    "at",
+    "state",
+    "detail",
+    "budget",
+    "context",
+    "into",
+    "name",
+    "lock-timeout",
 ];
 
 /// Every boolean flag some verb reads. `parse_args` still accepts any flag

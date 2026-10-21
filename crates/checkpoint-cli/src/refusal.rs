@@ -4,8 +4,9 @@
 //!
 //! - **exit code** ([`exit_code_for`]): the single place a refusal code
 //!   becomes a process status. `1` refused, `2` usage error, `3` cannot tell,
-//!   `4` store busy (reserved for the lock-timeout refusal; it maps here when
-//!   that code lands). `0` is success and never comes from here.
+//!   `4` store busy (`lock/timeout`: another writer held the store lock for
+//!   the whole `--lock-timeout`; nothing was changed, run it again). `0` is
+//!   success and never comes from here.
 //! - **plain text** (stderr): `REFUSED [code] message`, then at most one
 //!   `hint:` line. The structured detail is not printed; `--json` carries it.
 //! - **`--json`** (stdout): the envelope
@@ -32,12 +33,14 @@ const USAGE_CODES: [&str; 4] = [
 ];
 
 /// The process exit status for a refusal code. `1` unless the code names a
-/// usage error (2) or an honest "cannot tell" (3).
+/// usage error (2), an honest "cannot tell" (3) or a busy store (4).
 pub fn exit_code_for(code: &str) -> i32 {
     if USAGE_CODES.contains(&code) {
         2
     } else if code == "ws/cannot-tell" {
         3
+    } else if code == "lock/timeout" {
+        4
     } else {
         1
     }
@@ -360,6 +363,7 @@ mod tests {
             assert_eq!(exit_code_for(code), 2, "{code}");
         }
         assert_eq!(exit_code_for("ws/cannot-tell"), 3);
+        assert_eq!(exit_code_for("lock/timeout"), 4);
         for code in ["head/missing", "cli/no-project", "ws/reclaim-needs-yes", ""] {
             assert_eq!(exit_code_for(code), 1, "{code}");
         }

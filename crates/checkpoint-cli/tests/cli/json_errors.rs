@@ -57,6 +57,25 @@ impl Fixture {
         }
     }
 
+    /// A lock held by a process on another machine: never judged dead, so a
+    /// writer waits it out. Planted only for the cases that name it
+    /// (`{LOCKED}` as their first argument), removed afterwards.
+    fn with_lock<T>(&self, locked: bool, run: impl FnOnce() -> T) -> T {
+        let path = self.project().join(".checkpoints").join("lock.json");
+        if locked {
+            std::fs::write(
+                &path,
+                "{\"command\":\"checkpoint\",\"host\":\"some-other-machine\",\"pid\":1,\"started_at\":\"2026-10-21T00:00:00.000Z\"}",
+            )
+            .unwrap();
+        }
+        let out = run();
+        if locked {
+            let _ = std::fs::remove_file(&path);
+        }
+        out
+    }
+
     /// `{NOSTORE}` and `{PROJECT}` expand to paths in this fixture.
     fn expand(&self, args: &[&str]) -> Vec<String> {
         args.iter()
@@ -71,6 +90,12 @@ impl Fixture {
     }
 
     fn run_case(&self, args: &[&str], json: bool) -> Run {
+        let locked = args.first() == Some(&"{LOCKED}");
+        let args = if locked { &args[1..] } else { args };
+        self.with_lock(locked, || self.run_case_unlocked(args, json))
+    }
+
+    fn run_case_unlocked(&self, args: &[&str], json: bool) -> Run {
         let mut full = self.expand(args);
         if json {
             // Before any `--`, which would turn it into operand text.
@@ -316,6 +341,21 @@ const REFUSALS: &[(&str, &[&str], Option<&str>, i32)] = &[
         &["ws", "adopt", "{PROJECT}/nowhere"],
         Some("ws/no-such-path"),
         1,
+    ),
+    // A busy store: exit 4, retryable.
+    (
+        "save into a busy store",
+        &[
+            "{LOCKED}",
+            "save",
+            "--files",
+            "--root",
+            ".",
+            "--lock-timeout",
+            "0",
+        ],
+        Some("lock/timeout"),
+        4,
     ),
     // Usage errors exit 2.
     (

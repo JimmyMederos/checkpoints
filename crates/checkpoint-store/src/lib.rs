@@ -48,7 +48,10 @@ pub use journal::{
     assert_reversible, describe_entry, human_age, CommandJournal, JOURNAL_FILE,
     JOURNAL_HEAL_CRASH_POINT,
 };
-pub use lock::{with_lock, LockNotice, LockStamp, StoreLock, UNREADABLE_LOCK_GRACE_MS};
+pub use lock::{
+    lock_wait, set_lock_wait, with_lock, with_lock_waiting, LockNotice, LockStamp, LockWaitGuard,
+    StoreLock, DEFAULT_LOCK_WAIT, UNREADABLE_LOCK_GRACE_MS,
+};
 pub use manifest::{write_manifest, LaneSpec, ManifestPublication};
 pub use publish::{PublishedReceipt, Publisher, RepairedObject};
 pub use rand::{fill_random_from, random_bytes_from, EntropySource, GetrandomSource};

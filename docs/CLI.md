@@ -11,7 +11,7 @@ This page is the contract for scripts and agents that drive `ckpt`. `ckpt
 | 1 | refused | a typed refusal (`head/missing`, `cli/no-project`, `ws/reclaim-needs-yes`, ...); `verify` DAMAGED; `prove` NOT PROVED |
 | 2 | usage error | unknown command, unknown flag, a flag with no value, wrong arguments (`cli/usage`) |
 | 3 | cannot tell | `verify`/`prove`/`ws status`/`ws list` could not read something; `ws/cannot-tell` |
-| 4 | store busy | reserved for a lock timeout (retryable). Not emitted yet: nothing maps to 4 today. |
+| 4 | store busy | `lock/timeout`: another writer held the store lock for the whole `--lock-timeout` (default 30 s; `0` = do not wait; `CKPT_LOCK_TIMEOUT`). Nothing was changed; run the command again. Retryable, unlike 1. |
 
 A usage error (2) touches nothing. A refusal (1) is decided before the first
 effect of the verb; the destructive verbs rescue before they delete, and a
@@ -21,7 +21,14 @@ reclaim that was interrupted says so and is finished by running it again. Exit
 The mapping from a refusal code to an exit code lives in one function,
 `checkpoint_cli::refusal::exit_code_for`. Codes `cli/usage`,
 `cli/flag-missing-value`, `cli/unknown-flag` and `cli/unknown-command` exit 2,
-`ws/cannot-tell` exits 3, every other refusal exits 1.
+`ws/cannot-tell` exits 3, `lock/timeout` exits 4, every other refusal exits 1.
+
+Every verb that takes the store lock waits for it: it retries with exponential
+backoff (10 ms doubling to 500 ms, jittered) until the timeout, then refuses
+`lock/timeout`. The message is one sentence naming the holder (pid and host);
+`--json` adds `details.owner`, `reason`, `waited_ms`, `timeout_ms` and
+`retryable: true`. A holder that died on this host is taken over at once, with
+no wait; a holder on another host is never judged dead and is waited out.
 
 ## Usage errors
 

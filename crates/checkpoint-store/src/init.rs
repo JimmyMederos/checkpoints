@@ -290,63 +290,69 @@ pub fn init_store_with_probe(
         while needs_bootstrap(current.as_ref()) {
             // BOOTSTRAP IS A WRITE, SO IT TAKES THE LOCK LIKE EVERY OTHER
             // WRITE (store.mjs:1475) — the real cross-platform lock now.
-            let outcome = crate::lock::with_lock(&paths.root, "open-store", |_lock| {
-                // RE-READ UNDER THE LOCK. Whoever held it before us may have
-                // just created this store, and THEIR config is the
-                // authoritative one (store.mjs:1477-1480,
-                // MUTANT:bootstrap-stale-read).
-                let mut current = load(&publisher)?;
-                let mut wrote = false;
-                if needs_bootstrap(current.as_ref()) {
-                    let has_records = {
-                        let reader =
-                            checkpoint_history::records::RecordStoreReader::new(&paths.records_dir);
-                        !reader.list_ids().map_err(flatten)?.is_empty()
-                    };
-                    match current.take() {
-                        None => {
-                            current = Some(write_config(
-                                &publisher,
-                                &fresh_config(project_id, root_id, now_epoch_ms())?,
-                            )?);
-                            wrote = true;
-                        }
-                        Some(mut config) => {
-                            // A missing KDF salt is only safe to mint on a store that
-                            // has never written a checkpoint (store.mjs:1484-1496).
-                            let salt_missing = !config
-                                .get("settings")
-                                .and_then(JsonValue::as_object)
-                                .is_some_and(|settings| settings.contains_key("env_key_kdf"));
-                            if salt_missing {
-                                if has_records {
-                                    return Err(kdf_salt_missing(&root_str));
-                                }
-                                let mut settings = config
+            // The 5 s wait is this loop's (JS parity, config re-read between
+            // attempts), not the verbs' `--lock-timeout`: each attempt is a
+            // single, immediate try.
+            let outcome =
+                crate::lock::with_lock_waiting(&paths.root, "open-store", None, |_lock| {
+                    // RE-READ UNDER THE LOCK. Whoever held it before us may have
+                    // just created this store, and THEIR config is the
+                    // authoritative one (store.mjs:1477-1480,
+                    // MUTANT:bootstrap-stale-read).
+                    let mut current = load(&publisher)?;
+                    let mut wrote = false;
+                    if needs_bootstrap(current.as_ref()) {
+                        let has_records = {
+                            let reader = checkpoint_history::records::RecordStoreReader::new(
+                                &paths.records_dir,
+                            );
+                            !reader.list_ids().map_err(flatten)?.is_empty()
+                        };
+                        match current.take() {
+                            None => {
+                                current = Some(write_config(
+                                    &publisher,
+                                    &fresh_config(project_id, root_id, now_epoch_ms())?,
+                                )?);
+                                wrote = true;
+                            }
+                            Some(mut config) => {
+                                // A missing KDF salt is only safe to mint on a store that
+                                // has never written a checkpoint (store.mjs:1484-1496).
+                                let salt_missing = !config
                                     .get("settings")
                                     .and_then(JsonValue::as_object)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                settings.set("env_key_kdf", JsonValue::Object(new_kdf_settings()?));
-                                config.set("settings", JsonValue::Object(settings));
-                                config = write_config(&publisher, &config)?;
-                                wrote = true;
-                            }
-                            // Bring a pre-integrity store under the hash — but ONLY if
-                            // it has no records yet (store.mjs:1500-1519).
-                            if !matches!(config.get("integrity"), Some(JsonValue::Str(_))) {
-                                if has_records {
-                                    return Err(config_unstamped(&root_str));
+                                    .is_some_and(|settings| settings.contains_key("env_key_kdf"));
+                                if salt_missing {
+                                    if has_records {
+                                        return Err(kdf_salt_missing(&root_str));
+                                    }
+                                    let mut settings = config
+                                        .get("settings")
+                                        .and_then(JsonValue::as_object)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    settings
+                                        .set("env_key_kdf", JsonValue::Object(new_kdf_settings()?));
+                                    config.set("settings", JsonValue::Object(settings));
+                                    config = write_config(&publisher, &config)?;
+                                    wrote = true;
                                 }
-                                config = write_config(&publisher, &config)?;
-                                wrote = true;
+                                // Bring a pre-integrity store under the hash — but ONLY if
+                                // it has no records yet (store.mjs:1500-1519).
+                                if !matches!(config.get("integrity"), Some(JsonValue::Str(_))) {
+                                    if has_records {
+                                        return Err(config_unstamped(&root_str));
+                                    }
+                                    config = write_config(&publisher, &config)?;
+                                    wrote = true;
+                                }
+                                current = Some(config);
                             }
-                            current = Some(config);
                         }
                     }
-                }
-                Ok((current, wrote))
-            });
+                    Ok((current, wrote))
+                });
             match outcome {
                 Ok((config, wrote)) => {
                     current = config;

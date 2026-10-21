@@ -181,6 +181,7 @@ fn store_owned_refusal_snapshot_is_exact() {
         "lock/contended",
         "lock/custody-uncertain",
         "lock/held",
+        "lock/timeout",
         "lock/host-unavailable",
         "random/entropy-unavailable",
         "record/bad-id",

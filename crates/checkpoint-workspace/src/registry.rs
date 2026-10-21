@@ -56,14 +56,13 @@
 //! ```
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use checkpoint_format::error::refusal;
 use checkpoint_format::{
     canonical_bytes, parse_json_bytes, CheckpointError, JsonObject, JsonValue,
 };
 use checkpoint_fs::{ByteBudget, PlatformRootedDir, PublishOptions};
-use checkpoint_store::{iso_ms_utc, random_bytes_from, with_lock, GetrandomSource};
+use checkpoint_store::{iso_ms_utc, random_bytes_from, with_lock_waiting, GetrandomSource};
 
 /// Registry directory inside the store.
 pub const REGISTRY_DIR: &str = "workspaces";
@@ -84,9 +83,6 @@ const MARKER_BUDGET: ByteBudget = ByteBudget {
     role: "workspace-marker",
     bytes: 16 * 1024,
 };
-/// How long a mutation waits for another process's hold of the store lock.
-const LOCK_WAIT: Duration = Duration::from_secs(15);
-const LOCK_BACKOFF: Duration = Duration::from_millis(15);
 const MAX_NAME_BYTES: usize = 128;
 
 /// One registered workspace.
@@ -647,24 +643,16 @@ impl Registry {
         Ok(())
     }
 
-    /// Run `f` under the store lock, waiting for other holders.
+    /// Run `f` under the store lock, waiting for other holders as long as
+    /// the caller's lock-wait policy allows (`--lock-timeout`; a library
+    /// caller that set none gets the default).
     pub(crate) fn locked<T>(
         &self,
         command: &str,
-        mut f: impl FnMut() -> Result<T, CheckpointError>,
+        f: impl FnOnce() -> Result<T, CheckpointError>,
     ) -> Result<T, CheckpointError> {
-        let started = Instant::now();
-        loop {
-            match with_lock(&self.store, command, |_| f()) {
-                Err(err)
-                    if matches!(err.code, "lock/held" | "lock/contended")
-                        && started.elapsed() < LOCK_WAIT =>
-                {
-                    std::thread::sleep(LOCK_BACKOFF);
-                }
-                other => return other,
-            }
-        }
+        let wait = checkpoint_store::lock_wait().unwrap_or(checkpoint_store::DEFAULT_LOCK_WAIT);
+        with_lock_waiting(&self.store, command, Some(wait), |_| f())
     }
 
     /// Find one workspace by id, by name, or by the path of its tree. A live

@@ -192,10 +192,47 @@ const USAGE: &str = "ckpt — views over a checkpoint store (immutable records, 
 
   --json          machine-readable output (JSON.stringify(value, null, 2))
   --store <dir>   store root (default .checkpoints)
+  --lock-timeout <secs>
+                  how long a verb that writes waits for another writer to
+                  finish before giving up (default 30; 0 = do not wait;
+                  also CKPT_LOCK_TIMEOUT, the flag wins). Writers take the
+                  store lock one at a time for the moment it takes to publish
+                  a record, so parallel saves simply queue.
+
+  EXIT CODES   0 ok  ·  1 refused (nothing was changed)  ·  2 unknown command
+               3 CANNOT TELL (verify, prove, ws status: something could not
+               be read)  ·  4 STORE BUSY: another writer held the lock for the
+               whole --lock-timeout; nothing was changed, run it again
   --all           history views only: include entries older than the 30-day window
   --key-file <p>  key for opening sealed ENV values during verify (or
                   CHECKPOINT_ENV_KEY); 32 raw bytes is used as-is, anything
                   else is stretched with scrypt against the store's own salt";
+
+/// How long this command waits for a busy store lock: `--lock-timeout`, else
+/// `CKPT_LOCK_TIMEOUT`, else [`checkpoint_store::DEFAULT_LOCK_WAIT`]. Whole
+/// or fractional seconds; 0 means do not wait.
+fn lock_timeout(flags: &ParsedArgs) -> Result<std::time::Duration, CliError> {
+    let (source, raw) = match flags.flag("lock-timeout") {
+        Some(raw) => ("--lock-timeout", raw.to_string()),
+        None => match std::env::var("CKPT_LOCK_TIMEOUT") {
+            Ok(raw) if !raw.trim().is_empty() => ("CKPT_LOCK_TIMEOUT", raw),
+            _ => return Ok(checkpoint_store::DEFAULT_LOCK_WAIT),
+        },
+    };
+    raw.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|secs| *secs >= 0.0)
+        .and_then(|secs| std::time::Duration::try_from_secs_f64(secs).ok())
+        .ok_or_else(|| {
+            refusal(
+                "cli/usage",
+                format!("{source} takes a number of seconds, 0 or more; got {raw:?}"),
+                JsonObject::from([("value", JsonValue::from(raw.as_str()))]),
+            )
+            .into()
+        })
+}
 
 /// History-view `--limit`, typed. These commands require a whole number and
 /// refuse invalid input; `size-report` has its own frozen JavaScript Number
@@ -248,6 +285,10 @@ fn dispatch(argv: &[String], stdout: &mut impl Write) -> Result<i32, CliError> {
         return Ok(0);
     }
     args::reject_unknown_flags(&parsed)?;
+
+    // Every verb that takes the store lock waits for it, this long. The
+    // policy is the calling thread's, for the length of the command.
+    let _lock_wait = checkpoint_store::set_lock_wait(Some(lock_timeout(&parsed)?));
 
     match parsed.command.as_str() {
         "init" => mutations::cmd_init(&parsed, stdout),
