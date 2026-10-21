@@ -147,7 +147,7 @@ fn corrupt_object_is_reported_and_left_in_place() {
     assert_eq!(
         error.message,
         format!(
-            "object {hash} failed verification (bytes hash to {}); not quarantined (read-only nucleus)",
+            "object {hash} failed verification (bytes hash to {}); not quarantined (this was a read-only check)",
             sha256_hex(tampered)
         )
     );

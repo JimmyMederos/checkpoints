@@ -71,7 +71,7 @@ pub fn assert_supported_schema(record: &JsonValue) -> Result<(), CheckpointError
         return Err(refusal(
             "record/unknown-schema-major",
             format!(
-                "checkpoint {id} carries schema {}; this engine speaks major {SUPPORTED_SCHEMA_MAJOR} only",
+                "checkpoint {id} carries schema {}; this version of ckpt speaks major {SUPPORTED_SCHEMA_MAJOR} only",
                 version.map(js_value_display).unwrap_or_else(|| "?".to_string())
             ),
             JsonObject::from([

@@ -44,7 +44,7 @@ fn current_json(store: &StoreReader) -> Result<JsonValue, Error> {
         CurrentHead::Name(value) => Ok(value),
         CurrentHead::NoName => Err(checkpoint_history::error::refusal(
             "cli/current-head-nameless",
-            "current-head.json parsed but carried no name (JS undefined; the corpus never produces it)",
+            "current-head.json is readable but names no head",
             JsonObject::new(),
         )),
     }

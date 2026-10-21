@@ -254,7 +254,7 @@ pub fn decode_config(text: &str, root: &str) -> Result<StoreConfig, CheckpointEr
         return Err(refusal(
             "store/unknown-schema-major",
             format!(
-                "store at {root} is schema {found_display}; this engine speaks {STORE_SCHEMA_VERSION}"
+                "store at {root} is schema {found_display}; this version of ckpt speaks {STORE_SCHEMA_VERSION}"
             ),
             JsonObject::from([
                 ("root", JsonValue::from(root)),
@@ -269,7 +269,7 @@ pub fn decode_config(text: &str, root: &str) -> Result<StoreConfig, CheckpointEr
     let Some(object) = value.into_object() else {
         return Err(refusal(
             "store/unknown-schema-major",
-            format!("store at {root} is schema null; this engine speaks {STORE_SCHEMA_VERSION}"),
+            format!("store at {root} is schema null; this version of ckpt speaks {STORE_SCHEMA_VERSION}"),
             JsonObject::from([
                 ("root", JsonValue::from(root)),
                 ("found", JsonValue::Null),

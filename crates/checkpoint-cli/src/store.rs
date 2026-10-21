@@ -224,7 +224,7 @@ pub fn resolve_store(flags: &ParsedArgs) -> Result<OpenedStore, CliError> {
         Ok(None) => {
             return Err(refusal(
                 "cli/no-project",
-                "no store here yet — run `checkpoint init --project <id>` first",
+                "no store here yet — run `ckpt init --project <id>` first",
                 JsonObject::from([("store", JsonValue::from(root_display.as_str()))]),
             )
             .into());
@@ -250,7 +250,7 @@ pub fn resolve_store(flags: &ParsedArgs) -> Result<OpenedStore, CliError> {
         .ok_or_else(|| {
             refusal(
                 "cli/no-project",
-                "no store here yet — run `checkpoint init --project <id>` first",
+                "no store here yet — run `ckpt init --project <id>` first",
                 JsonObject::from([("store", JsonValue::from(root_display.as_str()))]),
             )
         })?;

@@ -116,7 +116,7 @@ fn filesystem_root_default_project_refuses_before_store_creation() {
     assert!(output.stdout.is_empty());
     assert_eq!(
         output.stderr,
-        "REFUSED [store/no-project] openStore needs a projectId — stores are per-project (spec §5)\n".as_bytes()
+        "REFUSED [store/no-project] a store needs a project name: pass --project <id> (stores are per project)\n".as_bytes()
     );
     assert!(!selected.exists());
 }

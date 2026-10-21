@@ -20,7 +20,7 @@
 //! - A second read of a corrupt hash reports `cas/corrupt-object` again,
 //!   where the JS reports `cas/missing-object` (its first read moved the
 //!   bytes to `quarantine/`).
-//! - The error message says `not quarantined (read-only nucleus)` where the
+//! - The error message says `not quarantined (this was a read-only check)` where the
 //!   JS says `quarantined`. The `code` and `detail` are byte-exact; the
 //!   message is not, because claiming a quarantine that did not happen would
 //!   be a lie. Codes are what callers and the corpus match on.
@@ -194,7 +194,7 @@ impl BlobReader {
                         hash,
                         "UNKNOWN",
                         "Symlink",
-                        "object path is a symlink; the read-only nucleus refuses to follow it",
+                        "object path is a symlink; ckpt does not follow it",
                     ))
                 } else {
                     Ok(Some(metadata))
@@ -663,7 +663,7 @@ fn corrupt(hash: &ContentHash, actual: &str) -> CheckpointError {
     integrity_error(
         "cas/corrupt-object",
         format!(
-            "object {hash} failed verification (bytes hash to {actual}); not quarantined (read-only nucleus)"
+            "object {hash} failed verification (bytes hash to {actual}); not quarantined (this was a read-only check)"
         ),
         JsonObject::from([
             ("hash", JsonValue::from(hash.as_str())),

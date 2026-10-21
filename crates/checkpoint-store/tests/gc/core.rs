@@ -78,7 +78,7 @@ fn report_is_read_only_and_carries_the_complete_plan_shape() {
         outcome.lines[outcome.lines.len() - 2..],
         [
             "NOTHING WAS COLLECTED by this plan — planning decides and never deletes.",
-            "To FREE those 2 object(s), 26 bytes, re-run: checkpoint gc --yes   (this run deleted nothing)",
+            "To FREE those 2 object(s), 26 bytes, re-run: ckpt gc --yes   (this run deleted nothing)",
         ]
     );
     std::fs::remove_dir_all(root).unwrap();

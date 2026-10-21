@@ -247,7 +247,7 @@ pub fn garbage_collect(request: GcRequest) -> Result<GcOutcome, CheckpointError>
             )
         } else {
             format!(
-                "To FREE those {} object(s), {} bytes, re-run: checkpoint gc --yes   (this run deleted nothing)",
+                "To FREE those {} object(s), {} bytes, re-run: ckpt gc --yes   (this run deleted nothing)",
                 plan.collectable.len(),
                 checkpoint_format::parse::js_number_to_string(plan.collectable_bytes)
             )

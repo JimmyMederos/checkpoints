@@ -168,7 +168,7 @@ pub(super) fn account_for_missing(
                 state: VERIFY_DAMAGED,
                 gone: JsonValue::from("quarantined"),
                 detail: format!(
-                    "a read found these bytes CORRUPT and moved them to {} — this engine's own quarantine, not bytes vanishing. The file is still there if you want to see what it became.",
+                    "a read found these bytes CORRUPT and moved them to {} — ckpt's own quarantine, not bytes vanishing. The file is still there if you want to see what it became.",
                     file.display()
                 ),
             };

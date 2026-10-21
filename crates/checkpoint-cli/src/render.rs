@@ -253,7 +253,7 @@ pub fn journal_lines(view: &JsonValue) -> Vec<String> {
                 .to_string(),
         );
         lines.push(
-            "content, but may no longer be named by any head — `checkpoint fork <id> <name> --yes` gives it one."
+            "content, but may no longer be named by any head — `ckpt fork <id> <name> --yes` gives it one."
                 .to_string(),
         );
     }
@@ -454,7 +454,7 @@ pub fn render_graph(graph: &JsonValue) -> Vec<String> {
                 String::new()
             }
         ));
-        lines.push("`checkpoint fork <id> <name> --yes` gives one a name again.".to_string());
+        lines.push("`ckpt fork <id> <name> --yes` gives one a name again.".to_string());
     }
 
     if int(field(&summary, "pruned")) > 0 {

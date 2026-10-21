@@ -150,7 +150,7 @@ pub fn restore_env(
                 ("lane", JsonValue::from(row.lane.as_str())),
                 ("reason", JsonValue::from("`restore` applies the ENV lane only")),
                 ("remedy", if row.lane == "files" {
-                    JsonValue::from("checkpoint restore-files <ref> --root <dir> --dry-run   (or `checkpoint load <head>`, which restores files as part of loading a save file)")
+                    JsonValue::from("ckpt restore-files <ref> --root <dir> --dry-run   (or `ckpt load <head>`, which restores files as part of loading a save file)")
                 } else {
                     JsonValue::Null
                 }),

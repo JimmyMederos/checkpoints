@@ -18,7 +18,7 @@ pub(crate) fn cmd_overwrite(parsed: &ParsedArgs, stdout: &mut impl Write) -> Res
         .ok_or_else(|| {
             refusal(
                 "cli/usage",
-                "usage: checkpoint overwrite <head> <checkpoint-or-head>",
+                "usage: ckpt overwrite <head> <checkpoint-or-head>",
                 JsonObject::new(),
             )
         })?;

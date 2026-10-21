@@ -18,7 +18,7 @@ pub(crate) fn cmd_delete(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
         .ok_or_else(|| {
             refusal(
                 "cli/usage",
-                "usage: checkpoint delete <head> [--force]",
+                "usage: ckpt delete <head> [--force]",
                 JsonObject::new(),
             )
         })?;
@@ -56,7 +56,7 @@ pub(crate) fn cmd_delete(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
             "deleted head {deleted_name} (was at {})",
             &id[..id.len().min(8)]
         ),
-        format!("{collectible} becomes collectible once retention runs"),
+        format!("{collectible} can be freed by `ckpt gc --yes` once no other head or recent undo history reaches it"),
         receipt.safety_net.to_string(),
     ];
     emit(parsed, &payload, &lines, stdout)?;

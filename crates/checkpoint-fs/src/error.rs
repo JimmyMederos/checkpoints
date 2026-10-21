@@ -113,7 +113,7 @@ pub fn mount_guard_unavailable(path: &str) -> CheckpointError {
 pub fn platform_unavailable(operation: &'static str) -> CheckpointError {
     refusal(
         "fs/platform-unavailable",
-        format!("{operation}: this platform has no certified checkpoint-fs backend"),
+        format!("{operation}: ckpt cannot do this safely on this platform yet (there is no filesystem backend that guarantees it stays inside the directory)"),
         JsonObject::from([("operation", JsonValue::from(operation))]),
     )
 }

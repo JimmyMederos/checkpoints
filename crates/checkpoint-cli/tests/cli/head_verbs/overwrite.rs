@@ -126,15 +126,15 @@ fn overwrite_usage_missing_and_unknown_dry_run_are_exact() {
     for args in [vec!["overwrite"], vec!["overwrite", "main"]] {
         let out = run(&world.cwd, &args);
         assert_eq!(out.code, 2);
-        assert!(out.stderr.starts_with(
-            "REFUSED [cli/usage] usage: checkpoint overwrite <head> <checkpoint-or-head>"
-        ));
+        assert!(out
+            .stderr
+            .starts_with("REFUSED [cli/usage] usage: ckpt overwrite <head> <checkpoint-or-head>"));
     }
     let empty = run(&world.cwd, &["overwrite", "main", ""]);
     assert_eq!(empty.code, 2);
-    assert!(empty.stderr.starts_with(
-        "REFUSED [cli/usage] usage: checkpoint overwrite <head> <checkpoint-or-head>"
-    ));
+    assert!(empty
+        .stderr
+        .starts_with("REFUSED [cli/usage] usage: ckpt overwrite <head> <checkpoint-or-head>"));
     let missing = run(&world.cwd, &["overwrite", "absent", "main", "--yes"]);
     assert_eq!(missing.code, 1);
     assert!(missing.stderr.starts_with("REFUSED [head/missing]"));

@@ -104,7 +104,7 @@ pub fn recover(
     let manifest_hash = match files_lane.get("manifest_hash") {
         None => {
             return Err(RecoverError::new(
-                "Cannot read properties of undefined (reading 'slice')",
+                "recover/bad-lane-entry: the files lane entry has no manifest_hash",
             ))
         }
         Some(value) => value.as_str().ok_or_else(|| {
@@ -210,7 +210,7 @@ pub fn recover(
         let hash = match entry.get("hash") {
             None => {
                 return Err(RecoverError::new(
-                    "Cannot read properties of undefined (reading 'slice')",
+                    "recover/bad-manifest: a manifest entry has no hash",
                 ))
             }
             Some(value) => value.as_str().ok_or_else(|| {

@@ -221,7 +221,10 @@ fn unknown_lane_refusal_and_mid_loop_partial_publication() {
     )
     .unwrap_err();
     assert_eq!(err.code, "lane/unknown");
-    assert_eq!(err.message, "this engine does not know the mystery lane");
+    assert_eq!(
+        err.message,
+        "this version of ckpt does not know the mystery lane"
+    );
     // Nothing was published: no objects, no records.
     let objects_empty = std::fs::read_dir(root.path().join("objects"))
         .unwrap()

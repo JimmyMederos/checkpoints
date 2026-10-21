@@ -12,12 +12,12 @@ fn delete_usage_guards_force_and_json_are_exact() {
     assert_eq!(usage.code, 2);
     assert!(usage
         .stderr
-        .starts_with("REFUSED [cli/usage] usage: checkpoint delete <head> [--force]"));
+        .starts_with("REFUSED [cli/usage] usage: ckpt delete <head> [--force]"));
     let empty = run(&world.cwd, &["delete", ""]);
     assert_eq!(empty.code, 2);
     assert!(empty
         .stderr
-        .starts_with("REFUSED [cli/usage] usage: checkpoint delete <head> [--force]"));
+        .starts_with("REFUSED [cli/usage] usage: ckpt delete <head> [--force]"));
 
     let guarded = run(&world.cwd, &["delete", "main"]);
     assert_eq!(guarded.code, 1);

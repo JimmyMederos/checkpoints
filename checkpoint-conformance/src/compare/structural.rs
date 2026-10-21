@@ -6,6 +6,56 @@ pub(super) fn normalize_store_paths(value: &JsonValue, store_root: &Path) -> Jso
     checkpoint_format::parse_json(&replaced).unwrap_or(value.clone())
 }
 
+/// The commands a message may point the reader at.
+const COMMANDS: [&str; 23] = [
+    "init",
+    "save",
+    "restore-files",
+    "restore",
+    "verify",
+    "load",
+    "take",
+    "gc",
+    "upgrade",
+    "ws",
+    "log",
+    "heads",
+    "undo",
+    "redo",
+    "fork",
+    "diff",
+    "graph",
+    "prove",
+    "show",
+    "journal",
+    "delete",
+    "overwrite",
+    "size-report",
+];
+
+/// `text` with every `checkpoint <command>` spelled `ckpt <command>`.
+pub fn with_product_command_name(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("checkpoint ") {
+        let after = &rest[at + "checkpoint ".len()..];
+        let named = COMMANDS.iter().find(|command| {
+            after.starts_with(**command)
+                && !after[command.len()..]
+                    .starts_with(|c: char| c.is_ascii_alphanumeric() || c == '-')
+        });
+        out.push_str(&rest[..at]);
+        out.push_str(if named.is_some() {
+            "ckpt "
+        } else {
+            "checkpoint "
+        });
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
 /// First mismatch between two values, as a deterministic JSON-path-ish
 /// string; `None` means structurally equal (object key order ignored).
 pub fn first_mismatch(expected: &JsonValue, actual: &JsonValue, path: &str) -> Option<String> {
@@ -14,6 +64,10 @@ pub fn first_mismatch(expected: &JsonValue, actual: &JsonValue, path: &str) -> O
         (JsonValue::Bool(a), JsonValue::Bool(b)) if a == b => None,
         (JsonValue::Int(a), JsonValue::Int(b)) if a == b => None,
         (JsonValue::Str(a), JsonValue::Str(b)) if a == b => None,
+        // The corpus was written by the retired tool, whose command was
+        // `checkpoint`; the product's is `ckpt`. A pointer to another command
+        // in a message may differ by that name and nothing else.
+        (JsonValue::Str(a), JsonValue::Str(b)) if with_product_command_name(a) == *b => None,
         (JsonValue::Array(a), JsonValue::Array(b)) => {
             if a.len() != b.len() {
                 return Some(format!(
@@ -148,3 +202,26 @@ pub(super) fn looks_like_errno(text: &str) -> bool {
 use std::path::Path;
 
 use checkpoint_format::value::JsonValue;
+
+#[cfg(test)]
+mod command_name_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_command_name_is_forgiven() {
+        assert_eq!(
+            with_product_command_name("run `checkpoint verify` or checkpoint restore-files now"),
+            "run `ckpt verify` or ckpt restore-files now"
+        );
+        // A checkpoint that is not followed by a command is left alone.
+        assert_eq!(
+            with_product_command_name("this checkpoint verifies nothing; checkpoint verifyx"),
+            "this checkpoint verifies nothing; checkpoint verifyx"
+        );
+        let expected = checkpoint_format::JsonValue::from("see `checkpoint gc` for more");
+        let same = checkpoint_format::JsonValue::from("see `ckpt gc` for more");
+        let other = checkpoint_format::JsonValue::from("see `ckpt gc` for less");
+        assert_eq!(first_mismatch(&expected, &same, "$"), None);
+        assert!(first_mismatch(&expected, &other, "$").is_some());
+    }
+}

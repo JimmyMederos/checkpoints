@@ -88,7 +88,7 @@ pub fn cmd_init(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
     if project.is_empty() {
         return Err(refusal(
             "store/no-project",
-            "openStore needs a projectId — stores are per-project (spec §5)",
+            "a store needs a project name: pass --project <id> (stores are per project)",
             JsonObject::new(),
         )
         .into());

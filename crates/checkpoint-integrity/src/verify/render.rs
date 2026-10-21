@@ -142,7 +142,7 @@ pub(super) fn render_verify(verdict: &JsonValue) -> Vec<String> {
         lines.push(format!("orphans: NOT COUNTED — {unreadable}"));
     } else if num(&orphans, "objects") > 0 {
         lines.push(format!(
-            "orphans: {} object(s), {} referenced by nothing — the collector's business, not damage (checkpoint gc)",
+            "orphans: {} object(s), {} referenced by nothing — the collector's business, not damage (ckpt gc)",
             num(&orphans, "objects"),
             format_bytes(num(&orphans, "bytes"))
         ));
@@ -180,9 +180,9 @@ pub(super) fn render_verify(verdict: &JsonValue) -> Vec<String> {
     if state == VERIFY_INTACT {
         lines.push(
             if num(&counts, "retired") > 0 {
-                "Every object still here was read and hashed back to its own address, and what is gone is gone on purpose. Nothing here is a claim about your working tree — that is what checkpoint diff answers."
+                "Every object still here was read and hashed back to its own address, and what is gone is gone on purpose. Nothing here is a claim about your working tree — that is what ckpt diff answers."
             } else {
-                "Every referenced object was read and hashed back to its own address. Nothing here is a claim about your working tree — that is what checkpoint diff answers."
+                "Every referenced object was read and hashed back to its own address. Nothing here is a claim about your working tree — that is what ckpt diff answers."
             }
             .to_string(),
         );

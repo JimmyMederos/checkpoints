@@ -209,9 +209,7 @@ pub(crate) fn read_files_lane(
                         ("checkpoint", JsonValue::from(resolved.id.as_str())),
                         (
                             "recover",
-                            JsonValue::from(
-                                "`checkpoint show <ref>` lists the lanes a checkpoint holds",
-                            ),
+                            JsonValue::from("`ckpt show <ref>` lists the lanes a checkpoint holds"),
                         ),
                     ]),
                 ));

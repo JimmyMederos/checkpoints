@@ -95,7 +95,7 @@ pub(crate) fn admit(
             let Some(recorded_digest) = &prior.plan_digest else {
                 return Err(refuse(
                     "restore/resume-legacy-intent",
-                    "this intent was written by the frozen JavaScript engine and carries no plan binding; Rust cannot prove a supplied plan matches it. Recover from the recorded rescue ref, or resume with the original engine",
+                    "this interrupted restore was recorded by an older tool that did not bind it to a plan, so ckpt cannot prove that a supplied plan matches it. Recover from the recorded rescue ref",
                     JsonObject::new(),
                 ));
             };

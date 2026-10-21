@@ -105,7 +105,7 @@ impl LaneRegistryReader {
             .ok_or_else(|| {
                 refusal(
                     "lane/unknown",
-                    format!("this engine does not know the {name} lane"),
+                    format!("this version of ckpt does not know the {name} lane"),
                     JsonObject::from([("lane", JsonValue::from(name))]),
                 )
             })
@@ -194,7 +194,7 @@ pub fn read_manifest(
         return Err(refusal(
             "lane/codec-too-new",
             format!(
-                "{lane_name} lane was written by codec v{codec_version}; this engine speaks v{}",
+                "{lane_name} lane was written by codec v{codec_version}; this version of ckpt speaks v{}",
                 lane.codec_version
             ),
             JsonObject::from([
@@ -261,7 +261,7 @@ pub fn read_manifest(
         return Err(refusal(
             "env/unsupported-codec-version",
             format!(
-                "env lane manifest is codec v{manifest_codec}; this engine decodes only v{ENV_CODEC_VERSION}"
+                "env lane manifest is codec v{manifest_codec}; this version of ckpt decodes only v{ENV_CODEC_VERSION}"
             ),
             JsonObject::from([
                 ("wrote", JsonValue::Int(manifest_codec)),
@@ -302,7 +302,7 @@ pub fn decode_lane_payload(
         STATE_LANE => decode_state_payload(payload),
         other => Err(refusal(
             "lane/unknown",
-            format!("this engine does not know the {other} lane"),
+            format!("this version of ckpt does not know the {other} lane"),
             JsonObject::from([("lane", JsonValue::from(other))]),
         )),
     }
@@ -443,7 +443,7 @@ pub fn lane_blob_refs(lane_name: &str, payload: &JsonValue) -> Result<Option<Vec
         ENV_LANE | STATE_LANE => Ok(Some(Vec::new())), // MUTANT:env-blobrefs-claims-unknown / state-blobrefs-claims-unknown
         other => Err(refusal(
             "lane/unknown",
-            format!("this engine does not know the {other} lane"),
+            format!("this version of ckpt does not know the {other} lane"),
             JsonObject::from([("lane", JsonValue::from(other))]),
         )),
     }
@@ -574,7 +574,7 @@ pub fn plan_restore(
                 code: "lane/codec-too-new",
                 lane: name.to_string(),
                 message: format!(
-                    "lane \"{name}\" was written by codec v{}; this engine speaks v{}. Preserved untouched and excluded from restore.",
+                    "lane \"{name}\" was written by codec v{}; this version of ckpt speaks v{}. Preserved untouched and excluded from restore.",
                     codec_version,
                     lane.codec_version,
                 ),

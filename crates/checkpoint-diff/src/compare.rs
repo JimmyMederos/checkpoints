@@ -158,7 +158,7 @@ pub(crate) fn against_fork(
                 (
                     "recover",
                     JsonValue::from(format!(
-                        "`checkpoint diff {from_label} {to_label}` compares the two directly, which is the only honest answer for two lines with no common ancestor"
+                        "`ckpt diff {from_label} {to_label}` compares the two directly, which is the only honest answer for two lines with no common ancestor"
                     )),
                 ),
             ]),
@@ -187,7 +187,7 @@ pub(crate) fn against_fork(
                 (
                     "recover",
                     JsonValue::from(
-                        "`checkpoint gc` reports what this store has collected; `checkpoint graph` shows which lines stop at a PRUNED record",
+                        "`ckpt gc` reports what this store has collected; `ckpt graph` shows which lines stop at a PRUNED record",
                     ),
                 ),
             ]),
@@ -400,7 +400,7 @@ fn read_fork_base(
     b_label: &str,
 ) -> Result<JsonValue, Error> {
     let pair = format!(
-        "`checkpoint diff {a_label} {b_label}` compares the two tips directly — that form reads two manifests and no history at all"
+        "`ckpt diff {a_label} {b_label}` compares the two tips directly — that form reads two manifests and no history at all"
     );
     let record_id = RecordId::new(base_id.to_string())?;
     let record = store.records.read(&record_id)?;

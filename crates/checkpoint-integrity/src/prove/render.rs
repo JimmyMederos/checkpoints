@@ -115,7 +115,7 @@ pub(super) fn render_prove(result: &JsonValue) -> Vec<String> {
         let unreadable = num("unreadable");
         lines.push(String::new());
         lines.push(format!(
-            "against your working tree at {}: {} file(s) already identical, {} different, {} not there{} — checkpoint diff shows the lines",
+            "against your working tree at {}: {} file(s) already identical, {} different, {} not there{} — ckpt diff shows the lines",
             tree.get("root").and_then(JsonValue::as_str).unwrap_or(""),
             num("same"),
             num("differs"),
@@ -131,7 +131,7 @@ pub(super) fn render_prove(result: &JsonValue) -> Vec<String> {
     lines.push(
         match state {
             PROVED => "Nothing in your working tree was read for the restore and nothing there was written. This ran the same planner and executor `restore-files` runs, so what it proves is what will happen.",
-            NOT_PROVED => "This checkpoint does NOT come back whole. `checkpoint verify` reads the store's objects and will say whether the bytes behind these entries are damaged or gone.",
+            NOT_PROVED => "This checkpoint does NOT come back whole. `ckpt verify` reads the store's objects and will say whether the bytes behind these entries are damaged or gone.",
             _ => "Nothing above says this checkpoint is damaged — it says these entries could not be checked here.",
         }
         .to_string(),

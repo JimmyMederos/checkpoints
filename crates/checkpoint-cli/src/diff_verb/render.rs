@@ -176,7 +176,7 @@ fn render_fork(result: &JsonValue) -> Vec<String> {
     if int_field(summary, "diverged") > 0 {
         lines.push(String::new());
         lines.push(format!(
-            "{} file(s) DIVERGED — both lines changed them differently. This verb DETECTS that and stops there: nothing here merges anything. `checkpoint take <ref> -- <paths>` copies whole files from one line into your tree.",
+            "{} file(s) DIVERGED — both lines changed them differently. This verb DETECTS that and stops there: nothing here merges anything. `ckpt take <ref> -- <paths>` copies whole files from one line into your tree.",
             int_field(summary, "diverged")
         ));
     }

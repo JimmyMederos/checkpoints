@@ -369,7 +369,7 @@ impl std::fmt::Display for PlatformGap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{}: this platform has no certified checkpoint-fs backend",
+            "{}: ckpt cannot do this safely on this platform yet (there is no filesystem backend that guarantees it stays inside the directory)",
             self.0
         )
     }

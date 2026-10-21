@@ -380,7 +380,7 @@ fn the_ceremony_consequence_carries_the_full_measured_contract() {
     assert_eq!(
         err.detail.get("recover"),
         Some(&checkpoint_format::JsonValue::from(
-            "run `checkpoint take side --dry-run -- src/a.mjs` first — it prints the whole plan and touches nothing"
+            "run `ckpt take side --dry-run -- src/a.mjs` first — it prints the whole plan and touches nothing"
         ))
     );
     assert_eq!(

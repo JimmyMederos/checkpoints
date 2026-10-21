@@ -113,10 +113,11 @@ pub(super) fn compare_corrupt_cause(
             snippet(&JsonValue::from(expected_message))
         ));
     };
-    let Some(actual_prefix) = actual_message.strip_suffix("; not quarantined (read-only nucleus)")
+    let Some(actual_prefix) =
+        actual_message.strip_suffix("; not quarantined (this was a read-only check)")
     else {
         return Verdict::Failed(format!(
-            "{path}.detail.cause.message: Rust side lost its read-only-nucleus suffix: {}",
+            "{path}.detail.cause.message: Rust side lost its read-only-check suffix: {}",
             snippet(&JsonValue::from(actual_message))
         ));
     };
@@ -179,7 +180,7 @@ pub(super) fn compare_corrupt_cause(
     Verdict::Green(format!(
         "refusal prove/restore-refused + detail byte-exact except the two pinned quarantine leaves \
          (lane E read-only nucleus): js quarantined={} vs rust null; cause.message suffix `; quarantined` \
-         vs `; not quarantined (read-only nucleus)`",
+         vs `; not quarantined (this was a read-only check)`",
         snippet(&expected_quarantined)
     ))
 }

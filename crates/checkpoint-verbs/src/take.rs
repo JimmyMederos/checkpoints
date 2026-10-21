@@ -91,7 +91,7 @@ pub fn take_files(
     if reference.is_empty() {
         return Err(refuse(
             "take/no-ref",
-            "take needs the checkpoint or save file to take FROM — `checkpoint heads` lists them",
+            "take needs the checkpoint or save file to take FROM — `ckpt heads` lists them",
             JsonObject::new(),
         ));
     }
@@ -104,7 +104,7 @@ pub fn take_files(
             JsonObject::from([(
                 "recover",
                 JsonValue::from(
-                    "checkpoint take <ref> -- <path> [<path>...]   (the `--` is required: it is what makes a path a path and never a flag)",
+                    "ckpt take <ref> -- <path> [<path>...]   (the `--` is required: it is what makes a path a path and never a flag)",
                 ),
             )]),
         ));
@@ -158,7 +158,7 @@ pub fn take_files(
                     JsonObject::from([
                         ("ref", JsonValue::from(reference)),
                         ("checkpoint", JsonValue::from(from_id.as_str())),
-                        ("recover", JsonValue::from("`checkpoint show <ref>` lists the lanes a checkpoint holds")),
+                        ("recover", JsonValue::from("`ckpt show <ref>` lists the lanes a checkpoint holds")),
                     ]),
                 ));
             }

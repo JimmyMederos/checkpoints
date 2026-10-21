@@ -28,7 +28,7 @@ fn unavailable(operation: &'static str) -> io::Error {
 pub struct UnavailableDir;
 
 /// Where this backend is selected (documentation constant).
-pub const SELECTED_ON: &str = "non-linux non-windows unix (macOS) until a certified backend lands";
+pub const SELECTED_ON: &str = "non-linux non-windows unix (macOS) until a supported backend lands";
 
 impl DirHandle for UnavailableDir {
     fn open_root(_path: &Path) -> io::Result<Self> {

@@ -74,9 +74,7 @@ pub(super) fn normalize_selectors(
         if let Some(b) = boundary {
             return Err(refuse(
                 "take/path-in-boundary",
-                format!(
-                    "{raw} is inside a protected boundary ({b}) and this engine never writes there"
-                ),
+                format!("{raw} is inside a protected boundary ({b}) and ckpt never writes there"),
                 JsonObject::from([
                     ("path", JsonValue::from(*raw)),
                     ("boundary", JsonValue::from(b)),
@@ -202,7 +200,7 @@ pub(super) fn select_entries(
                 .collect();
             format!("did you mean: {}", suggestions.join(", "))
         } else {
-            "`checkpoint show <ref> --json` lists what that checkpoint holds".to_string()
+            "`ckpt show <ref> --json` lists what that checkpoint holds".to_string()
         };
         return Err(refuse(
             "take/path-not-in-checkpoint",

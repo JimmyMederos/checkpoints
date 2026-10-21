@@ -212,7 +212,7 @@ pub(super) fn ceremony_detail(
         (
             "recover",
             str(&format!(
-                "run `checkpoint take {reference} --dry-run -- {}` first — it prints the whole plan and touches nothing",
+                "run `ckpt take {reference} --dry-run -- {}` first — it prints the whole plan and touches nothing",
                 paths.join(" ")
             )),
         ),

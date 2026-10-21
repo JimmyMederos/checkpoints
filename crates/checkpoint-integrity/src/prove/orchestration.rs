@@ -73,7 +73,7 @@ pub(super) fn prove_inner(
                 (
                     "recover",
                     JsonValue::from(
-                        "`checkpoint verify` reads every object in the store, including the lanes this verb cannot rehearse",
+                        "`ckpt verify` reads every object in the store, including the lanes this verb cannot rehearse",
                     ),
                 ),
             ]),
@@ -363,7 +363,7 @@ fn restore_refused(
             (
                 "recover",
                 JsonValue::from(
-                    "`checkpoint verify` reads every object in the store and reports which ones are damaged, gone, or fine — this verb stopped at the first one a restore could not read",
+                    "`ckpt verify` reads every object in the store and reports which ones are damaged, gone, or fine — this verb stopped at the first one a restore could not read",
                 ),
             ),
         ]),

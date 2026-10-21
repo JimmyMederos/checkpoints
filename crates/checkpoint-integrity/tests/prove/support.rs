@@ -187,7 +187,7 @@ pub(super) fn compare_thrown(label: &str, mine: &Error, expected: &JsonValue, wo
             .and_then(JsonValue::as_str)
             .expect("mine cause.message");
         let mine_prefix = mine_message
-            .strip_suffix("; not quarantined (read-only nucleus)")
+            .strip_suffix("; not quarantined (this was a read-only check)")
             .unwrap_or_else(|| panic!("{label}: my cause.message lost its read-only suffix"));
         assert_eq!(
             mine_prefix, expected_prefix,
@@ -205,7 +205,24 @@ pub(super) fn compare_thrown(label: &str, mine: &Error, expected: &JsonValue, wo
     } else {
         (mine, expected.clone())
     };
+    let expected = with_product_command_name(&expected);
     assert_eq!(canonical(&mine), canonical(&expected), "{label}: thrown");
+}
+
+/// The corpus was written by the retired tool, whose command was
+/// `checkpoint`; the product's is `ckpt`. A message that points at another
+/// command may differ by that name and nothing else, so the expected side is
+/// rewritten before the comparison.
+fn with_product_command_name(expected: &JsonValue) -> JsonValue {
+    const COMMANDS: [&str; 4] = ["verify", "diff", "gc", "restore-files"];
+    let mut text = canonical(expected);
+    for command in COMMANDS {
+        text = text.replace(
+            &format!("`checkpoint {command}`"),
+            &format!("`ckpt {command}`"),
+        );
+    }
+    checkpoint_format::parse_json(&text).expect("the rewrite keeps the document valid")
 }
 
 /// Replace the two quarantine-divergence leaves with a sentinel (after

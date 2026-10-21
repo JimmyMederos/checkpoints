@@ -259,7 +259,7 @@ where
     if name.is_empty() {
         return Err(refuse(
             "load/no-head",
-            "load needs the name of a save file — `checkpoint heads` lists them",
+            "load needs the name of a save file — `ckpt heads` lists them",
             JsonObject::new(),
         ));
     }
@@ -787,7 +787,7 @@ fn ceremony_detail(
         (
             "recover",
             str(&format!(
-                "run `checkpoint load {head_name} --dry-run` first — it prints the whole plan and touches nothing"
+                "run `ckpt load {head_name} --dry-run` first — it prints the whole plan and touches nothing"
             )),
         ),
     ]))

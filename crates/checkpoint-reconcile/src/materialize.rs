@@ -545,7 +545,7 @@ fn materialize_driver<D: DirHandle>(
                             error: error::refusal(
                                 "reconcile/scratch-delete-unsupported",
                                 "the plan asks to delete an entry present in the scratch; \
-                                 checkpoint-fs exposes no delete primitive in Gate 1",
+                                 a scratch directory cannot have entries deleted from it",
                                 JsonObject::from([("path", JsonValue::Str(path.clone()))]),
                             ),
                         }

@@ -675,7 +675,7 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
                 }
                 return Err(refusal(
                     "files/unreadable-directory",
-                    "a directory entry has a non-UTF-8 name; the engine's path model is text \
+                    "a directory entry has a non-UTF-8 name; ckpt records paths as text \
                      and cannot claim it",
                     JsonObject::from([
                         ("path", JsonValue::from(self.describe(prefix))),

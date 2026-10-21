@@ -493,7 +493,7 @@ fn foreign_tampered_and_future_schema_refusals_preserve_config_bytes() {
                     )
                 }
                 _ => (
-                    format!("store at {root} is schema 2.0; this engine speaks 1.0"),
+                    format!("store at {root} is schema 2.0; this version of ckpt speaks 1.0"),
                     checkpoint_format::JsonObject::from([
                         ("root", checkpoint_format::JsonValue::from(root.as_str())),
                         ("found", checkpoint_format::JsonValue::from("2.0")),
