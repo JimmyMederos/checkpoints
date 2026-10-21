@@ -757,7 +757,10 @@ fn a_rename_of_a_file_over_a_directory_is_refused_as_access_denied_and_changes_n
             "{target}"
         );
     }
-    assert_eq!(std::fs::read_to_string(root_path.join("from.txt")).unwrap(), "FROM");
+    assert_eq!(
+        std::fs::read_to_string(root_path.join("from.txt")).unwrap(),
+        "FROM"
+    );
     assert_eq!(
         std::fs::read_to_string(root_path.join("full").join("inner")).unwrap(),
         "USER DATA"
