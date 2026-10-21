@@ -429,3 +429,72 @@ fn ws_status_neither_counts_nor_crawls_a_mount_inside_an_ignored_directory() {
     assert!(all.contains("\"bytes\": 250000"), "{all}");
     assert!(!all.contains("precious"), "{all}");
 }
+
+// ---- restore-files ----------------------------------------------------
+
+#[test]
+fn a_mount_that_appears_before_restore_unlinks_is_never_followed() {
+    if !mounts_available("a_mount_that_appears_before_restore_unlinks_is_never_followed") {
+        return;
+    }
+    // restore-files deletes what the checkpoint does not hold. The plan says
+    // `sub/extra.txt` is such a file; THEN a bind mount of an unrelated
+    // directory (which also has an `extra.txt`) lands on `sub`. The unlink
+    // goes by path, so only the kernel refusing to cross the mount stops it
+    // from deleting the outside file.
+    let sb = Sandbox::new("m-restore");
+    let live = sb.ws_dir().join("live");
+    write(&live, "a.txt", "kept\n");
+    let id = sb.adopt(&live);
+    assert_eq!(sb.ckpt(&["ws", "save", "live"]).code, 0);
+    write(&live, "sub/extra.txt", "not in the checkpoint\n");
+    let outside = sb.0.join("outside");
+    write(&outside, "extra.txt", "somebody else's file\n");
+    write(&outside, "other.txt", "and another\n");
+    let before = snapshot(&outside);
+
+    let signal = sb.0.join("pause.signal");
+    let release = sb.0.join("pause.release");
+    let log = sb.0.join("restore.log");
+    let restore = sb.ckpt_as_user_sh(
+        &[
+            ("CHECKPOINT_ALLOW_PAUSE_POINTS", "1"),
+            ("CHECKPOINT_PAUSE_AT", "restore:resolved-before-unlink"),
+            ("CHECKPOINT_PAUSE_SIGNAL", signal.to_str().unwrap()),
+            ("CHECKPOINT_PAUSE_RELEASE", release.to_str().unwrap()),
+        ],
+        &[
+            "restore-files",
+            &id,
+            "--root",
+            live.to_str().unwrap(),
+            "--accept-different-root",
+            "--confirm-unusual",
+            "--yes",
+        ],
+    );
+    let script = format!(
+        "( {restore} ) > {log} 2>&1 &\n\
+         n=0\n\
+         while [ ! -e {signal} ] && [ $n -lt 3000 ]; do sleep 0.01; n=$((n+1)); done\n\
+         [ -e {signal} ] || {{ echo NO-SIGNAL; cat {log}; echo RC=97; exit 97; }}\n\
+         mount --bind {outside} {sub} || exit 99\n\
+         touch {release}\n\
+         wait\n\
+         cat {log}\n",
+        log = sh_quote(log.to_str().unwrap()),
+        signal = sh_quote(signal.to_str().unwrap()),
+        release = sh_quote(release.to_str().unwrap()),
+        outside = sh_quote(outside.to_str().unwrap()),
+        sub = sh_quote(live.join("sub").to_str().unwrap()),
+    );
+    let (rc, all) = script_result(&in_private_mounts(&script));
+    assert_eq!(
+        snapshot(&outside),
+        before,
+        "outside data was touched:\n{all}"
+    );
+    assert_ne!(rc, 0, "{all}");
+    assert!(all.contains("restore/unlink-failed"), "{all}");
+    assert!(all.contains("mount point"), "{all}");
+}

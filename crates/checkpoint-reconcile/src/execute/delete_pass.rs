@@ -71,9 +71,15 @@ pub(crate) fn phase_delete_pass(
             }
             // A LINK IS UNLINKED AS A LINK: the name goes, never the thing
             // at the other end.
-            UnlinkResolution::Ok { .. } => site.rooted.remove_entry(path).map_err(|e| {
-                refuse("restore/unlink-failed", e.to_string(), JsonObject::new())
-            })?,
+            // (Through the no-cross-mount unlink: a mount that appeared after
+            // the plan, a same-filesystem bind mount included, would make
+            // this path resolve into somebody else's data.)
+            UnlinkResolution::Ok { .. } => {
+                checkpoint_format::seam::pause_point("restore:resolved-before-unlink");
+                site.rooted.remove_entry_no_xdev(path).map_err(|e| {
+                    refuse("restore/unlink-failed", e.to_string(), JsonObject::new())
+                })?
+            }
         }
         deleted.push(path.clone());
         crash_point("restore:mid-delete");

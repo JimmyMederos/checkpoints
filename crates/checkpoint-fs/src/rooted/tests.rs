@@ -415,6 +415,15 @@ fn inner_bind_mount_is_refused_by_the_kernel() {
         .err()
         .unwrap();
     assert_eq!(err.code, "fs/mount-boundary", "{}", err.message);
+    // Removal by path never runs through the mount: the file behind it is
+    // reachable by the ordinary unlink (that is the hazard) and refused by
+    // the no-cross-mount one, which leaves it where it is.
+    let inside = format!("{name}/precious");
+    let err = parent.remove_entry_no_xdev(&inside).err().unwrap();
+    assert_eq!(err.code, "fs/mount-boundary", "{}", err.message);
+    let err = parent.remove_empty_dir_no_xdev(&inside).err().unwrap();
+    assert_eq!(err.code, "fs/mount-boundary", "{}", err.message);
+    assert!(Path::new(&out).join("precious").exists());
     // The mount table lists it, with the exact relative path.
     let listed = crate::mounts::nested_mounts(at.parent().unwrap()).unwrap();
     assert_eq!(listed, [name.to_string()]);

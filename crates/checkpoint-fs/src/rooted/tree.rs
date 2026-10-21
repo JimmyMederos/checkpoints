@@ -8,8 +8,8 @@ use crate::error::{io as io_err, type_mismatch};
 use crate::path::validate_rel_path;
 
 use super::{
-    is_absent, nofollow_refused, open_subdir_err, RemovalWitness, RootedDir, StagedRemoval,
-    SymlinkOutcome, MODE_MASK,
+    is_absent, no_xdev_err, nofollow_refused, open_subdir_err, RemovalWitness, RootedDir,
+    StagedRemoval, SymlinkOutcome, MODE_MASK,
 };
 
 impl<D: DirHandle> RootedDir<D> {
@@ -626,6 +626,48 @@ impl<D: DirHandle> RootedDir<D> {
         }
     }
 
+    /// [`Self::remove_entry`] that the kernel refuses to carry across a mount:
+    /// every directory of the parent chain is opened with
+    /// `RESOLVE_NO_XDEV`, so a path that now runs through a mount point (a
+    /// bind mount of the same filesystem included) fails
+    /// `fs/mount-boundary` and nothing behind it is unlinked. A platform that
+    /// cannot refuse fails `fs/mount-guard-unavailable`.
+    pub fn remove_entry_no_xdev(&self, rel: &str) -> Result<(), CheckpointError> {
+        let components = validate_rel_path(rel)?;
+        let (dir, last) = self.walk_parent_no_xdev(&components, rel)?.ok_or_else(|| {
+            io_err(
+                io::Error::from(io::ErrorKind::NotFound),
+                "unlink parent",
+                rel,
+            )
+        })?;
+        let name = OsStr::new(last);
+        match dir.symlink_metadata(name) {
+            Ok(meta) => {
+                if meta.kind == EntryKind::Dir {
+                    return Err(type_mismatch(rel, "file or symlink to unlink", "directory"));
+                }
+                dir.remove_file(name).map_err(|e| io_err(e, "unlink", rel))
+            }
+            Err(e) if is_absent(&e) => Ok(()),
+            Err(e) => Err(io_err(e, "inspect", rel)),
+        }
+    }
+
+    /// [`Self::remove_empty_dir`] with the same refusal to cross a mount.
+    pub fn remove_empty_dir_no_xdev(&self, rel: &str) -> Result<(), CheckpointError> {
+        let components = validate_rel_path(rel)?;
+        let (dir, last) = self.walk_parent_no_xdev(&components, rel)?.ok_or_else(|| {
+            io_err(
+                io::Error::from(io::ErrorKind::NotFound),
+                "rmdir parent",
+                rel,
+            )
+        })?;
+        dir.remove_dir(OsStr::new(last))
+            .map_err(|e| io_err(e, "rmdir", rel))
+    }
+
     /// THE RMDIR EFFECT (files-restore.mjs husk pass): remove an EMPTY
     /// directory at `rel`. `remove_dir` cannot remove a non-empty tree —
     /// that kernel refusal IS the guard, so any unexpected survivor leaves
@@ -673,6 +715,29 @@ impl<D: DirHandle> RootedDir<D> {
         from_dir
             .rename_noreplace(OsStr::new(from_name), &to_dir, OsStr::new(to_name))
             .map_err(|e| io_err(e, "rename", from))
+    }
+
+    /// [`Self::walk_parent`] one component at a time with the kernel refusing
+    /// to cross any mount (`RESOLVE_NO_XDEV`); the same forbidden-identity
+    /// and no-follow rules apply.
+    pub(super) fn walk_parent_no_xdev<'a>(
+        &self,
+        components: &'a [String],
+        rel: &str,
+    ) -> Result<Option<(D, &'a str)>, CheckpointError> {
+        let (parent, last) = components.split_at(components.len() - 1);
+        let mut dir = self.root_handle_clone()?;
+        for component in parent {
+            match dir.open_subdir_no_xdev(OsStr::new(component)) {
+                Ok(child) => {
+                    self.check_not_forbidden(&child, rel)?;
+                    dir = child;
+                }
+                Err(e) if is_absent(&e) => return Ok(None),
+                Err(e) => return Err(no_xdev_err(e, rel)),
+            }
+        }
+        Ok(Some((dir, last[0].as_str())))
     }
 
     /// Walk to the parent of the last component, returning it and the final
