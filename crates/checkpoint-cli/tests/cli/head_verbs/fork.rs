@@ -4,16 +4,28 @@ use super::super::support::copy_dir;
 use super::support::{fork_journal_fact, run, run_js, TempDir, World};
 
 #[test]
-fn fork_refusal_precedes_mutation_and_unknown_dry_run_is_not_a_preview() {
+fn fork_refusal_precedes_mutation_and_dry_run_is_not_a_flag_of_fork() {
     let world = World::new("fork-refusal");
-    let refused = run(&world.cwd, &["fork", "main", "side", "--dry-run"]);
-    assert_eq!(refused.code, 1);
-    assert!(refused
+    let unconfirmed = run(&world.cwd, &["fork", "main", "side"]);
+    assert_eq!(unconfirmed.code, 1);
+    assert!(unconfirmed
         .stderr
         .starts_with("REFUSED [ceremony/confirmation-required] Forking main:"));
     assert!(world.head("side").is_none(), "refusal created a head");
 
-    let real = run(&world.cwd, &["fork", "main", "side", "--dry-run", "--yes"]);
+    // --dry-run used to be accepted and ignored (so `--dry-run --yes` forked
+    // for real). It is refused now, with or without --yes, and nothing runs.
+    for args in [
+        vec!["fork", "main", "side", "--dry-run"],
+        vec!["fork", "main", "side", "--dry-run", "--yes"],
+    ] {
+        let refused = run(&world.cwd, &args);
+        assert_eq!(refused.code, 2, "{args:?}: {}", refused.stderr);
+        assert!(refused.stderr.starts_with("REFUSED [cli/unknown-flag]"));
+        assert!(world.head("side").is_none(), "{args:?} created a head");
+    }
+
+    let real = run(&world.cwd, &["fork", "main", "side", "--yes"]);
     assert_eq!(real.code, 0, "{}", real.stderr);
     assert!(world.head("side").is_some(), "--yes is a real fork");
 }

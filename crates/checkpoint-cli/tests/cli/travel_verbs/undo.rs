@@ -49,11 +49,15 @@ fn undo_and_escalation_apply_exactly_one_command() {
 }
 
 #[test]
-fn undo_ignores_yes_and_dry_run_without_suppressing_mutation() {
+fn undo_refuses_yes_and_dry_run_and_mutates_nothing() {
     let world = World::new("undo-ignored-flags");
     assert_eq!(world.run(&["fork", "main", "side", "--yes"]).code, 0);
 
+    // undo takes neither flag; a "--dry-run" that undid would be a lie.
     let result = world.run(&["undo", "--yes", "--dry-run", "--json"]);
+    assert_eq!(result.code, 2, "{}", result.stderr);
+    assert!(world.head("side").is_some(), "a refused undo undid");
+    let result = world.run(&["undo", "--json"]);
     assert_eq!(result.code, 0, "{}", result.stderr);
     assert!(world.head("side").is_none());
 }

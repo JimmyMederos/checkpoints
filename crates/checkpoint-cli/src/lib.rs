@@ -162,6 +162,7 @@ fn dispatch(argv: &[String], stdout: &mut impl Write) -> Result<i32, CliError> {
         return Ok(0);
     }
     args::reject_unknown_flags(&parsed)?;
+    help::reject_flags_the_command_does_not_take(&parsed)?;
 
     // Every verb that takes the store lock waits for it, this long. The
     // policy is the calling thread's, for the length of the command.

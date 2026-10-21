@@ -54,10 +54,19 @@ fn delete_usage_guards_force_and_json_are_exact() {
 }
 
 #[test]
-fn delete_unknown_dry_run_is_real_and_missing_head_refuses() {
+fn delete_has_no_dry_run_so_asking_for_one_deletes_nothing_and_missing_head_refuses() {
     let world = World::new("delete-dry-cli");
     assert_eq!(run(&world.cwd, &["fork", "main", "side", "--yes"]).code, 0);
-    let deleted = run(&world.cwd, &["delete", "side", "--dry-run"]);
+    // `delete` used to take --dry-run, ignore it and delete for real. It now
+    // refuses the flag it does not read (exit 2) and touches nothing.
+    let refused = run(&world.cwd, &["delete", "side", "--dry-run"]);
+    assert_eq!(refused.code, 2, "{}", refused.stderr);
+    assert!(refused.stderr.starts_with("REFUSED [cli/unknown-flag]"));
+    assert!(
+        world.head("side").is_some(),
+        "a refused flag deleted the head"
+    );
+    let deleted = run(&world.cwd, &["delete", "side"]);
     assert_eq!(deleted.code, 0, "{}", deleted.stderr);
     assert!(world.head("side").is_none());
     let missing = run(&world.cwd, &["delete", "side"]);

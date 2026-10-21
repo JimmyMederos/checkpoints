@@ -150,10 +150,20 @@ fn overwrite_usage_missing_and_unknown_dry_run_are_exact() {
     assert!(missing.stderr.starts_with("REFUSED [head/missing]"));
 
     assert_eq!(run(&world.cwd, &["fork", "main", "side", "--yes"]).code, 0);
-    let real = run(
+    // --dry-run is not a flag of overwrite: it used to be ignored, so
+    // `--dry-run --yes` moved the head. It is refused, and the head stays.
+    let before = std::fs::read(world.cwd.join(".checkpoints/heads/main.json")).unwrap();
+    let refused = run(
         &world.cwd,
         &["overwrite", "main", "side", "--dry-run", "--yes"],
     );
+    assert_eq!(refused.code, 2, "{}", refused.stderr);
+    assert!(refused.stderr.starts_with("REFUSED [cli/unknown-flag]"));
+    assert_eq!(
+        std::fs::read(world.cwd.join(".checkpoints/heads/main.json")).unwrap(),
+        before
+    );
+    let real = run(&world.cwd, &["overwrite", "main", "side", "--yes"]);
     assert_eq!(real.code, 0, "{}", real.stderr);
 }
 

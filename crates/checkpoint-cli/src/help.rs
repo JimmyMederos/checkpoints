@@ -57,7 +57,6 @@ pub(crate) struct Verb {
 
 /// Flags every command that opens a store accepts. Named on each page and
 /// explained once, by `ckpt help options`.
-#[cfg(test)]
 pub(crate) const COMMON_FLAGS: [&str; 5] = ["store", "json", "lock-timeout", "project", "key-file"];
 
 const COMMON_LINE: &str = "Common options (`ckpt help options`):
@@ -759,6 +758,65 @@ tell (verify, prove, ws status: something could not be read), 4 store busy
 (another writer held the lock for the whole --lock-timeout; nothing was
 changed, run it again).";
 
+/// The flags `command` (`save`, `ws list`, ...) takes: its own and the common
+/// ones. `None` for a name with no page.
+pub fn flags_of(command: &str) -> Option<Vec<String>> {
+    let verb = lookup(command)?;
+    let mut flags: Vec<String> = COMMON_FLAGS.iter().map(|f| f.to_string()).collect();
+    flags.push("help".to_string());
+    for (left, _) in verb.flags {
+        flags.extend(flag_names(left));
+    }
+    Some(flags)
+}
+
+/// Every `--name` in a flags column.
+fn flag_names(left: &str) -> Vec<String> {
+    left.split([' ', ',', '|'])
+        .filter_map(|word| word.strip_prefix("--"))
+        .map(|name| name.split('=').next().unwrap_or(name).to_string())
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+/// Refuse a flag the command being run does not take, even though another
+/// command does: `ckpt fork -m hi`, `ckpt delete x --dry-run` and
+/// `ckpt undo --yes` would otherwise run, quietly ignoring what was asked
+/// (a "dry run" that deletes). The command's page is the one list.
+pub(crate) fn reject_flags_the_command_does_not_take(
+    parsed: &crate::args::ParsedArgs,
+) -> Result<(), CliError> {
+    let name = if parsed.command == "ws" {
+        match parsed.positional.first() {
+            Some(sub) => format!("ws {sub}"),
+            None => return Ok(()),
+        }
+    } else {
+        parsed.command.clone()
+    };
+    let Some(taken) = flags_of(&name) else {
+        return Ok(());
+    };
+    for (flag, _) in &parsed.flags {
+        if !taken.iter().any(|t| t == flag) {
+            return Err(refusal(
+                "cli/unknown-flag",
+                format!("unknown flag: --{flag} is not an option of `ckpt {name}`"),
+                JsonObject::from([
+                    ("flag", JsonValue::from(flag.as_str())),
+                    ("command", JsonValue::from(name.as_str())),
+                    (
+                        "hint",
+                        JsonValue::from(format!("`ckpt help {name}` lists its options")),
+                    ),
+                ]),
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
 /// Every command that has a page (`ws status` for a workspace subcommand).
 pub fn command_names() -> Vec<&'static str> {
     VERBS.iter().map(|verb| verb.name).collect()
@@ -915,13 +973,8 @@ mod tests {
     use crate::args::{BOOLEAN_FLAGS, TAKES_VALUE};
     use std::collections::BTreeSet;
 
-    /// Every `--name` in a flags column.
     fn names_in(left: &str) -> Vec<String> {
-        left.split([' ', ',', '|'])
-            .filter_map(|word| word.strip_prefix("--"))
-            .map(|name| name.split('=').next().unwrap_or(name).to_string())
-            .filter(|name| !name.is_empty())
-            .collect()
+        flag_names(left)
     }
 
     fn topic(name: &str) -> Vec<String> {

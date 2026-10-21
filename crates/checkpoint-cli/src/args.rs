@@ -191,6 +191,15 @@ pub(crate) const BOOLEAN_FLAGS: [&str; 20] = [
     "stale",
 ];
 
+/// Every flag some command accepts, and whether it takes a value.
+pub fn known_flags() -> Vec<(&'static str, bool)> {
+    TAKES_VALUE
+        .iter()
+        .map(|flag| (*flag, true))
+        .chain(BOOLEAN_FLAGS.iter().map(|flag| (*flag, false)))
+        .collect()
+}
+
 /// Refuse a flag no verb reads (`cli/unknown-flag`, exit 2). Silently
 /// ignoring `--dryrun` on a verb that then runs for real is the hazard.
 pub(crate) fn reject_unknown_flags(parsed: &ParsedArgs) -> Result<(), CheckpointError> {
