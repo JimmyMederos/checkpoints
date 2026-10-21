@@ -249,6 +249,12 @@ fn many_small_batches(publisher: &Publisher, batches: std::ops::Range<usize>) {
                 Ok(())
             })
             .unwrap();
+        // A batch never merges (it holds no lock); the save that publishes
+        // the record does, under its lock. Stand in for that save.
+        checkpoint_store::with_lock(&publisher.paths().root, "save", |lock| {
+            publisher.consolidate_packs(lock)
+        })
+        .unwrap();
     }
 }
 

@@ -18,7 +18,8 @@
 //! # Consolidation
 //!
 //! One pack per save would make every command load hundreds of indexes, so
-//! after a batch, if the store holds more than [`PACK_MERGE_TRIGGER`] packs,
+//! after a save has published its record, and while it still holds the store
+//! lock, if the store holds more than [`PACK_MERGE_TRIGGER`] packs,
 //! the SMALLEST packs are merged: sorted ascending, the two smallest, then
 //! each next pack while it is no larger than twice the sum so far and the
 //! total stays within [`PACK_TARGET_BYTES`]. That is geometric: a pack is
@@ -306,10 +307,19 @@ impl Publisher {
     }
 
     /// Merge small packs while the store holds more than
-    /// [`PACK_MERGE_TRIGGER`]. Safe to run at any time and from several
-    /// processes at once (identical merges produce identical packs;
-    /// removals of an already-removed input are no-ops).
-    pub fn consolidate_packs(&self) -> Result<MergeReport, CheckpointError> {
+    /// [`PACK_MERGE_TRIGGER`].
+    ///
+    /// Call it ONLY while holding the store lock (the argument is that
+    /// proof): a merge reads every input, writes a replacement and unlinks
+    /// the inputs, so run unlocked it could overlap a collection's inventory
+    /// of the same packs or a second merge. Under the lock it is
+    /// serialised with both, and with every save's presence recheck. A crash
+    /// at any point still leaves only harmless duplicates (the replacement
+    /// is durable before any input is unlinked).
+    pub fn consolidate_packs(
+        &self,
+        _held: &crate::lock::StoreLock,
+    ) -> Result<MergeReport, CheckpointError> {
         let mut report = MergeReport::default();
         if !self.packs_enabled() {
             return Ok(report);

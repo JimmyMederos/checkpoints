@@ -114,6 +114,14 @@ fn merge_probe(store: &Path, from: usize, to: usize) {
             eprintln!("probe batch failed: {err}");
             std::process::exit(3);
         }
+        // A batch never merges (it holds no lock); the save that publishes
+        // the record does, under its lock. Stand in for that save.
+        let merged =
+            checkpoint_store::with_lock(store, "save", |lock| publisher.consolidate_packs(lock));
+        if let Err(err) = merged {
+            eprintln!("probe merge failed: {err}");
+            std::process::exit(3);
+        }
     }
 }
 

@@ -69,8 +69,11 @@ pub fn save_prefix(
     root_id: &str,
     args: &SaveArgs<'_>,
 ) -> Result<SaveReceipt, CheckpointError> {
-    crate::lock::with_lock(publisher.paths().root.as_path(), "checkpoint", |_lock| {
-        save_prefix_locked(publisher, project_id, root_id, args)
+    crate::lock::with_lock(publisher.paths().root.as_path(), "checkpoint", |lock| {
+        let receipt = save_prefix_locked(publisher, project_id, root_id, args)?;
+        // Housekeeping once the record is published, under the same lock.
+        let _ = publisher.consolidate_packs(lock);
+        Ok(receipt)
     })
 }
 

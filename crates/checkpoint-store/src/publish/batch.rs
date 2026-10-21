@@ -50,7 +50,9 @@
 //! stat of the "do we already hold it?" question (answered from the
 //! in-memory pack index). The pack is fsynced, renamed no-replace into
 //! `objects/pack/` and the directory fsynced before `with_batch` returns, so
-//! the batch law is unchanged. Larger objects (and every object in a 1.x
+//! the batch law is unchanged. Merging small packs is NOT part of a batch:
+//! it needs the store lock, which a batch does not hold (see
+//! [`Publisher::consolidate_packs`]). Larger objects (and every object in a 1.x
 //! store) take the loose path above.
 //!
 //! # Threads
@@ -337,10 +339,11 @@ impl Publisher {
         }
         if wrote {
             crate::seam::crash_point("save:batch-dirs-synced-record-unwritten");
-            // The objects are durable and findable. Keep the pack set small;
-            // this is housekeeping and must not fail the save.
-            let _ = self.consolidate_packs();
         }
+        // No pack merge here: a batch holds no store lock, and a merge that
+        // overlapped a collection's inventory or another merge would be
+        // unsynchronised. The save that publishes the record merges, under
+        // its lock ([`Publisher::consolidate_packs`]).
         Ok(value)
     }
 

@@ -97,6 +97,9 @@ pub fn checkpoint<F: VerbClock>(
         // `[...lock.notices, ...reuseNotices, ...displacedNotices]`.
         let mut receipt =
             checkpoint_locked(publisher, project_id, root_id, now.clone(), args, false)?;
+        // Housekeeping after the record and head are safely published, while
+        // the lock is still ours; it must never fail the save.
+        let _ = publisher.consolidate_packs(lock);
         let mut notices = lock_notice_rows(lock);
         notices.append(&mut receipt.notices);
         receipt.notices = notices;
@@ -124,6 +127,7 @@ pub fn checkpoint_if_changed<F: VerbClock>(
     crate::lock::with_lock(&root, "checkpoint", |lock| {
         let mut receipt =
             checkpoint_locked(publisher, project_id, root_id, now.clone(), args, true)?;
+        let _ = publisher.consolidate_packs(lock);
         let mut notices = lock_notice_rows(lock);
         notices.append(&mut receipt.notices);
         receipt.notices = notices;
