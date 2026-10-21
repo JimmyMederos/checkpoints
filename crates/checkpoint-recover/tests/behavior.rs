@@ -105,8 +105,7 @@ fn without_out_the_run_says_it_wrote_nothing() {
     assert_eq!(code, 0, "{stderr}");
     assert_eq!(
         stderr,
-        "dry run: nothing written, pass --out <dir> to recover the files into it
-"
+        "dry run: nothing written, pass --out <dir> to recover the files into it\n"
     );
     assert!(
         stdout.starts_with('{'),
