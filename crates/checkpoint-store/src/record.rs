@@ -1,5 +1,4 @@
-//! Immutable record publication — the write side of `records.mjs`
-//! (`mint`, `src/records.mjs:243-283`).
+//! Immutable record publication — the write side of record handling.
 //!
 //! Law 2 of the spec lives here too: records are never mutated or
 //! overwritten, everything writes exactly once. The mint protocol:
@@ -20,15 +19,15 @@
 //! 7. `integrity = sha256(canonical(record − ["integrity"]))`;
 //! 8. full durable write of `records/<hh>/<id>.json`.
 //!
-//! Typed-signature note: JS refuses `record/bad-parents` ("parents must be
-//! an array") for a non-array argument. This API takes `Vec<String>`, so a
+//! Typed-signature note: `record/bad-parents` ("parents must be
+//! an array") is the refusal for a non-array argument. This API takes `Vec<String>`, so a
 //! non-array parents value is unrepresentable — the code stays owned by
 //! [`checkpoint_format::records`] and by callers that hold raw values.
 //! Every other refusal is reachable and pinned below.
 //!
 //! The cycle guard cannot fire through honest mints: an id hashes OVER its
 //! parents array, so a genuine cycle needs a SHA-256 fixed point (see the
-//! long comment in `records.mjs`). The reuse of history's guard keeps the
+//! comment at the guard). The reuse of history's guard keeps the
 //! edited-store/corrupt-backup posture without duplicating its tests.
 //!
 //! # Fresh-write receipt proof (`PublishOptions.expected_content`)
@@ -43,9 +42,8 @@
 //! manifests ride `Publisher::publish_bytes`, which already supplies the
 //! `cas-object` expectation.
 //!
-//! Placement note: [`crate::publish`] is another hardening lane's file, so
-//! the options-parameterized durable write lives HERE as this lane's
-//! extension rather than as a parameter on
+//! Placement note: the options-parameterized durable write lives HERE
+//! rather than as a parameter on
 //! `durable_write_via_tmp_verified` (whose behavior is unchanged for any
 //! caller that does not adopt it). Staging names are minted from the process
 //! default OS-entropy source (`random/entropy-unavailable` refuses typed);
@@ -109,8 +107,8 @@ pub(crate) fn flatten(err: checkpoint_history::error::Error) -> CheckpointError 
 }
 
 /// Everything `mint` needs, mirroring its destructured argument
-/// (`src/records.mjs:245`). `timeline_id` defaults to the reserved constant,
-/// like the JS default parameter.
+/// `timeline_id` defaults to the reserved constant,
+/// like the ECMAScript default parameter.
 #[derive(Debug, Clone)]
 pub struct MintArgs<'a> {
     pub project_id: &'a str,
@@ -145,7 +143,7 @@ impl<'a> MintArgs<'a> {
     }
 
     /// The canonical draft WITHOUT derived keys — exactly the object
-    /// `computeId` hashes (`src/records.mjs:264-276`).
+    /// `computeId` hashes.
     pub(crate) fn draft(&self, timeline: &str) -> JsonObject {
         let mut draft = JsonObject::from([
             ("schema_version", JsonValue::from(SCHEMA_VERSION)),
@@ -203,13 +201,12 @@ impl<'a> RecordWriter<'a> {
         }
     }
 
-    /// Mint and write a checkpoint record (`RecordStore.mint`,
-    /// `src/records.mjs:243-283`). Parents are validated, content-addressed,
+    /// Mint and write a checkpoint record. Parents are validated, content-addressed,
     /// checked for cycles, serialized uniquely, stamped, and durably written
     /// — in exactly that order.
     pub fn mint(&self, args: &MintArgs<'_>) -> Result<MintedRecord, CheckpointError> {
-        // §1: timeline_id is RESERVED — constant in v1. Checked first, like
-        // the JS (`MUTANT:timeline-id-unenforced` guards this line).
+        // §1: timeline_id is RESERVED — constant in v1. Checked first
+        // (`MUTANT:timeline-id-unenforced` guards this line).
         let timeline = args.timeline_id.unwrap_or(RESERVED_TIMELINE_ID);
         if timeline != RESERVED_TIMELINE_ID {
             // JSON.stringify(timelineId): our typed entry is a string, whose
@@ -265,8 +262,8 @@ impl<'a> RecordWriter<'a> {
             });
         }
 
-        // Cycle guard BEFORE the write (the JS comment block explains why it
-        // exists at all given content addressing).
+        // Cycle guard BEFORE the write (it can only fire on a SHA-256 fixed
+        // point given content addressing, but it keeps the edited-store posture).
         self.reader
             .assert_acyclic(id.as_str(), &args.parents)
             .map_err(flatten)?;

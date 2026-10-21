@@ -23,7 +23,7 @@ pub struct DeleteReceipt {
     pub notices: Vec<JsonObject>,
 }
 
-/// `deleteHead` (:317–346). Guards run IN ORDER before any removal:
+/// `deleteHead`. Guards run IN ORDER before any removal:
 /// `head/delete-current`, `head/delete-promoted`, `head/delete-last` —
 /// unless `force`. Then a plain removal, the seam, and the journal entry
 /// whose INVERSE snapshot recreates the head on undo.
@@ -39,7 +39,7 @@ pub fn delete_head<F: VerbClock>(
         let heads_r = heads_reader(publisher);
 
         // The read comes FIRST: an absent name propagates head/missing
-        // before any guard speaks (store.mjs:319).
+        // before any guard speaks.
         let head_value = heads_r.read(name).map_err(flatten)?;
         let head = head_value.as_object().cloned().ok_or_else(|| {
             refusal(

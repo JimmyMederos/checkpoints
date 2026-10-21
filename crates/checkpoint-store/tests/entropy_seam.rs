@@ -1,6 +1,6 @@
 //! Entropy fail-closed law: a failing source refuses, never degrades.
 //!
-//! Gate 2 wave-1 writer-hardening killing tests for the `M8` mutation
+//! Killing tests for the `M8` mutation
 //! ("reintroduce deterministic fallback in the production source").
 //!
 //! The [`EntropySource`] seam (production impl: [`GetrandomSource`] over

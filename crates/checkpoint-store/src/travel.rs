@@ -1,22 +1,20 @@
-//! Travel — `undo`/`redo` and the inverse-snapshot machinery (G3-TRAVEL
-//! lane, GATE3-INTERFACES.md §Gate 3 scope). Port of
-//! `packages/checkpoint-engine/src/store.mjs`: [`undo`] (:758–792),
-//! [`redo`] (:793–824), [`apply_head_state`] (#applyHeadState :854–884),
-//! [`plan_head_state`] (:898–915), [`assert_targets_survive`]
-//! (:917–985), and the snapshot shape (`#headState` :843–849, reused from
-//! the shared G3-OPS helper `crate::verbs::head_state` — one
+//! Travel — `undo`/`redo` and the inverse-snapshot machinery: [`undo`],
+//! [`redo`], [`apply_head_state`],
+//! [`plan_head_state`], [`assert_targets_survive`]
+//! and the snapshot shape (reused from
+//! the shared helper `crate::verbs::head_state` — one
 //! implementation, never two).
 //!
-//! # Snapshots over operations (store.mjs:826–842, BINDING rationale)
+//! # Snapshots over operations
 //!
 //! Every journal entry carries `{heads: {name: full-head-json | null},
 //! current}` inverse/forward rows and undo/redo apply STATE, never
-//! hand-written ops. Three separate JS review rounds each found exactly one
+//! hand-written ops. Three separate review rounds each found exactly one
 //! forgotten effect in an operation vocabulary; recording state removes the
 //! class of bug because nobody enumerates effects — only which head names a
 //! command touched.
 //!
-//! # DECIDE → CHECK → WRITE (:854–884)
+//! # DECIDE → CHECK → WRITE
 //!
 //! [`apply_head_state`] reduces the whole snapshot to intended writes first
 //! ([`plan_head_state`]), checks every target BEFORE any write
@@ -31,35 +29,33 @@
 //! restored. The current pointer is restored only when it differs AND the
 //! named head exists.
 //!
-//! # Crash seams: NONE INSIDE THE APPLICATION WINDOW (JS parity)
+//! # Crash seams: NONE INSIDE THE APPLICATION WINDOW
 //!
-//! The frozen engine has NO pause/crash points between the first and last
-//! write of `#applyHeadState`. This port replicates that absence and adds
-//! none either. That means undo/redo carry a KNOWN, UN-NAMED multi-write
+//! There are NO pause/crash points between the first and last
+//! write of [`apply_head_state`]. That means undo/redo carry a KNOWN,
+//! UN-NAMED multi-write
 //! window: a crash mid-application can leave some heads restored and others
-//! not, with no journal entry (it appends last). The JS accepted this
+//! not, with no journal entry (it appends last). This is accepted
 //! because every step is idempotent-from-snapshot — re-running undo after
-//! such a crash replays the same steps to the same fixed point. No seam was
-//! invented here; if the conductor ever wants one, it is a ruling, not a
-//! lane decision.
+//! such a crash replays the same steps to the same fixed point.
 //!
-//! # Conductor rulings pinned here
+//! # Pinned decisions
 //!
 //! - **Snapshot volatile metadata**: planning acts ONLY on
 //!   `checkpoint_id`/`promoted`; a recreated head gets FRESH
-//!   `created_at`/`updated_at` from the injected clock (JS parity —
-//!   `create` stamps both fresh). The stored json's old timestamps are NOT
+//!   `created_at`/`updated_at` from the injected clock (`create` stamps
+//!   both fresh). The stored json's old timestamps are NOT
 //!   resurrected. Pinned in tests/travel.rs
 //!   (`fresh_timestamps_on_recreate`).
-//! - **Resurrection provenance**: JS `#resurrectionNotices` runs the shared
-//!   `captureProvenance` policy over every revived tip (created/moved) after
-//!   application and before journal append. Rust delegates to history's one
+//! - **Resurrection provenance**: resurrection notices run the shared
+//!   `capture_provenance` policy over every revived tip (created/moved) after
+//!   application and before journal append. This delegates to history's one
 //!   `capture_provenance` owner and adds only the affected `head` field.
 //!   The compatibility `resurrection_tips` receipt slot remains available.
 //! - **Sweep receipts for `whyItIsGone`**:
 //!   [`assert_targets_survive`] reads the answer off the collector's own
 //!   receipts through checkpoint-integrity's exported
-//!   `explain_missing_object`/`why_it_is_gone` (the DIFF lane's precedent).
+//!   `explain_missing_object`/`why_it_is_gone`.
 //!   Bytes missing with NO receipt behind them are reported unexplained,
 //!   never as retention doing its job — the refusal must not lie.
 //!
@@ -69,13 +65,13 @@
 //!   this state machine. The irreversible-entry path is also reachable via
 //!   any journal row without an `inverse`, and tested that way.
 //! - Deliberately NOT guarded by [`assert_targets_survive`]: the
-//!   snapshot's `current` pointer (:943–948) — making a head current cannot
+//!   snapshot's `current` pointer — making a head current cannot
 //!   CREATE a dangle, and refusing would make an ordinary undo of a load
 //!   impossible. Corrupt-but-present records are also out of scope
-//!   (:953–960): the guard asks EXISTENCE (`records.has`, which rethrows an
+//! the guard asks EXISTENCE (`records.has`, which rethrows an
 //!   unreadable record rather than reporting it absent), never integrity.
 //!
-//! # Composition with the Gate-3 lock
+//! # Composition with the lock
 //!
 //! Like every mutating verb, [`undo`] and [`redo`] wrap their WHOLE body in
 //! [`crate::lock::with_lock`] under command names `"undo"`/`"redo"`. Reads

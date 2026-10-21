@@ -1,6 +1,6 @@
 //! Crash-seam post-mortem suite (harness = false: this binary is also the
-//! crash child). Mirrors the JS torture-harness protocol
-//! (`src/crash-points.mjs`): arming needs BOTH `CHECKPOINT_ALLOW_CRASH_POINTS=1`
+//! crash child). Protocol:
+//! arming needs BOTH `CHECKPOINT_ALLOW_CRASH_POINTS=1`
 //! and `CHECKPOINT_CRASH_AT=<name>`; the seam announces on stdout and aborts
 //! without destructors. Each case spawns THIS executable as the probe, lets
 //! it die at the named seam, then asserts post-mortem invariants over the
@@ -14,13 +14,13 @@
 //! - orphans of either death are confined to `tmp/`;
 //! - an armed name WITHOUT the allow flag is a no-op — production does not
 //!   honour the seam;
-//! - wave-1 hardening boundary seams (`save:staging-created`,
+//! - publication boundary seams (`save:staging-created`,
 //!   `save:staged-synced`, `save:parent-created`, `save:promoted`,
 //!   `save:dest-synced`): one kill proof each, with post-mortem state
 //!   asserted by INDEPENDENTLY REOPENING the store through read-side readers
 //!   only (checkpoint-history / checkpoint-cas — never the write path that
 //!   died);
-//! - EXHAUSTIVE COVERAGE LAW (mirrors test/checkpoint-torture-gate.mjs:83-97):
+//! - EXHAUSTIVE COVERAGE LAW:
 //!   every name in `checkpoint_store::seam::CRASH_POINTS` is covered by
 //!   exactly one proof, and an unarmed production run of every declared name
 //!   fires nothing. The final case cross-checks this suite against the
@@ -160,7 +160,7 @@ fn run_publish_probe(root: &Path, envs: &[(&str, &str)]) -> (std::process::ExitS
 
 /// Assert the probe died by SIGABRT (a real process death, no unwinding, no
 /// destructors) with the synchronous announce marker as its last stdout.
-/// THE EXECUTED-COVERAGE REGISTRY (exit-review P2 correction): a seam name
+/// THE EXECUTED-COVERAGE REGISTRY: a seam name
 /// enters here ONLY through [`assert_abort_at`] — the point where this suite
 /// has asserted BOTH the child's death AND the synchronous announcement.
 /// Constants, comments, setup code, and unused branches cannot register.
@@ -292,7 +292,7 @@ fn seam_manifests_written_record_unwritten() -> Result<(), String> {
 }
 
 /// Seam 2 post-mortem: a complete, hash-verifying record; manifests intact;
-/// heads untouched (Gate 2 stops before head movement).
+/// heads untouched (the save prefix stops before head movement).
 fn seam_record_written_head_unmoved() -> Result<(), String> {
     use checkpoint_history::records::RecordStoreReader;
 
@@ -329,7 +329,7 @@ fn seam_record_written_head_unmoved() -> Result<(), String> {
     // Manifests survived beside it.
     assert_eq!(all_files_under(&root.0.join("objects")).len(), 2);
 
-    // No head moved — Gate 2's prefix never reaches heads.
+    // No head moved — the save prefix never reaches heads.
     let heads_dir = root.0.join("heads");
     assert!(heads_dir.is_dir());
     assert!(std::fs::read_dir(&heads_dir).unwrap().next().is_none());
@@ -341,7 +341,7 @@ fn seam_record_written_head_unmoved() -> Result<(), String> {
 }
 
 /// The gate law: CHECKPOINT_CRASH_AT alone is inert. Production does not
-/// honour the seam without the explicit allow flag (crash-points.mjs header).
+/// honour the seam without the explicit allow flag.
 fn unarmed_flag_runs_to_completion() -> Result<(), String> {
     let root = TempRoot::new("unarmed");
     let (status, stdout) = run_probe(
@@ -607,7 +607,7 @@ fn unarmed_production_fires_no_seam() -> Result<(), String> {
     Ok(())
 }
 
-/// THE EXHAUSTIVE COVERAGE LAWS (exit-review P2 correction — no source
+/// THE EXHAUSTIVE COVERAGE LAWS (no source
 /// scanning, which counted comments/constants/unused branches as proof):
 ///
 /// 1. EXECUTED == DECLARED SLICE: every name this suite registered through
@@ -681,8 +681,8 @@ fn declared_seams_exactly_covered() -> Result<(), String> {
             .iter()
             .map(|s| s.to_string()),
     );
-    // GC's four irreversible windows are proven by the dedicated Wave 7
-    // store GC crash owner.
+    // GC's four irreversible windows are proven by the dedicated
+    // store GC crash suite.
     all.extend(
         checkpoint_store::GC_CRASH_POINTS
             .iter()

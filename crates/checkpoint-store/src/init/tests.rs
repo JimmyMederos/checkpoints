@@ -210,7 +210,7 @@ fn lost_salt_repairs_when_no_records_exist() {
 }
 
 /// …but on a store WITH history, minting a new salt would make every
-/// sealed value permanently unopenable — refuse loudly (store.mjs:1489).
+/// sealed value permanently unopenable — refuse loudly.
 #[test]
 fn lost_salt_refuses_once_records_exist() {
     let root = TempRoot::new("salt-refusal");
@@ -226,7 +226,7 @@ fn lost_salt_refuses_once_records_exist() {
 }
 
 /// On a store WITH history the unstamped config refuses rather than
-/// laundering whatever an editor changed (store.mjs:1500-1519).
+/// laundering whatever an editor changed.
 #[test]
 fn unstamped_config_refuses_only_with_records() {
     let root = TempRoot::new("unstamped-empty");
@@ -272,7 +272,7 @@ fn unstamped_config_refuses_only_with_records() {
 }
 
 // -----------------------------------------------------------------------
-// Wave-1 second adversarial round: ancestor acquisition + receipts.
+// Ancestor acquisition + receipts.
 // -----------------------------------------------------------------------
 
 /// Deep nonexistent ancestor chains are still created — but THROUGH the
@@ -437,7 +437,7 @@ fn intermediate_ancestor_swapped_between_steps_refuses_and_writes_nothing() {
     );
 }
 
-/// BLOCKER-1 COMPLETENESS (store.json): with the exact option shape
+/// COMPLETENESS (store.json): with the exact option shape
 /// `write_config` now carries (`expected_content` under the
 /// `store-config` role), a final-name swap between the promotion rename
 /// and the verification refuses typed — the bootstrap never earns a

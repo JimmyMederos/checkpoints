@@ -1,4 +1,4 @@
-//! Gate-3 verb crash-seam kill proofs (G3-OPS lane; harness = false: this
+//! Verb crash-seam kill proofs (harness = false: this
 //! binary is also the crash child). Same protocol as `crash_seams.rs`:
 //! arming needs BOTH `CHECKPOINT_ALLOW_CRASH_POINTS=1` and
 //! `CHECKPOINT_CRASH_AT=<name>`; the seam announces synchronously on stdout
@@ -18,7 +18,7 @@
 //!   even though undo cannot see it yet.
 //!
 //! The verb-owned seam names are declared in
-//! `checkpoint_store::VERB_CRASH_POINTS` pending conductor registration in
+//! `checkpoint_store::VERB_CRASH_POINTS` and registered in
 //! `checkpoint_store::seam::CRASH_POINTS`; the final case cross-checks this
 //! suite's coverage against that list and proves the unarmed production law
 //! over every name.
@@ -324,7 +324,7 @@ fn run_probe(
 }
 
 /// Executed-coverage registry: names enter ONLY here, at the point where
-/// this suite has asserted the child's death AND the announcement (P2).
+/// this suite has asserted the child's death AND the announcement.
 fn assert_abort_at(
     seam: &str,
     #[cfg_attr(windows, allow(unused_variables))] // signal evidence is unix-only (review F6)
@@ -348,7 +348,7 @@ static PROVEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new())
 
 /// rewound-save:rescue-created-head-unmoved — the rescue is NAMED at the
 /// displaced tip and the save is simply not taken: head unmoved, journal
-/// unwritten, but the third record DID land (JS order pins that).
+/// unwritten, but the third record DID land.
 fn seam_rewound_rescue() -> Result<(), String> {
     let seam = "rewound-save:rescue-created-head-unmoved";
     let root = TempRoot::new("rewound-rescue");
@@ -589,7 +589,7 @@ fn unarmed_production_fires_no_verb_seam() -> Result<(), String> {
 /// COVERAGE LAW: every verb-owned seam name has exactly one proof above.
 fn declared_verb_seams_exactly_covered() -> Result<(), String> {
     // EXECUTED registrations (assert_abort_at only) must equal the declared
-    // verb seam list exactly (exit-review P2: constants and comments cannot
+    // verb seam list exactly (constants and comments cannot
     // register coverage).
     let mut executed = PROVEN.lock().unwrap().clone();
     executed.sort();

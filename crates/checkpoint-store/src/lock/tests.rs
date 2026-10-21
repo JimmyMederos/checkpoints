@@ -63,7 +63,7 @@ fn acquire_release_round_trip_and_double_acquire_is_held() {
     assert!(owner.host.as_deref().is_some_and(|host| !host.is_empty()));
     assert!(owner.started_at.as_deref().unwrap().ends_with('Z'));
 
-    // NO REENTRANCY (JS gate law): our own LIVE pid refuses.
+    // NO REENTRANCY: our own LIVE pid refuses.
     let err = StoreLock::new(root.path())
         .unwrap()
         .acquire("second")

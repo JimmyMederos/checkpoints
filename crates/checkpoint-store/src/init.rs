@@ -1,36 +1,34 @@
-//! Disposable store initialization — the `openStore` bootstrap
-//! (`src/store.mjs:1434-1497`).
+//! Disposable store initialization — the bootstrap.
 //!
-//! Bootstrap mirrors the JS in every observable byte:
+//! Bootstrap, in every observable byte:
 //!
 //! - the four working directories are ensured — `objects/`, `records/`,
-//!   `heads/`, `tmp/` (`store.mjs:1321`) — and `quarantine/` deliberately is
-//!   NOT (it appears only after an actual quarantine; INTERFACES.md §layout);
+//!   `heads/`, `tmp/` — and `quarantine/` deliberately is
+//!   NOT (it appears only after an actual quarantine);
 //! - a fresh config stamps `integrity = hashCanonical(config − ["integrity"])`
-//!   via `writeConfig` (`store.mjs:60-75`) and carries
+//!   and carries
 //!   `settings.env_key_kdf = {algorithm:"scrypt", salt: b64(16 random bytes),
-//!   N:32768, r:8, p:1}` (`newKdfSettings`, `store.mjs:69-71`, with
-//!   `DEFAULT_SCRYPT = {N: 1<<15, r:8, p:1}`, `envelope.mjs:172`);
-//! - `lanes` records the engine registry snapshot (`registry.snapshot()`,
-//!   `lanes.mjs:90-98`) — here derived from checkpoint-history's pinned read
+//!   N:32768, r:8, p:1}`;
+//! - `lanes` records the engine registry snapshot — here derived from
+//!   checkpoint-history's pinned read
 //!   model so write side and read side can never disagree;
-//! - init is IDEMPOTENT (archaeology ambiguity #1): reopening an existing
+//! - init is IDEMPOTENT: reopening an existing
 //!   valid store re-reads it, refuses nothing for existing, and writes only
 //!   what bootstrap actually needs;
 //! - `store/kdf-salt-missing` and `store/config-unstamped` fire ONLY when the
-//!   store already has ≥ 1 record (`store.mjs:1489-1520`) — on an empty store
+//!   store already has ≥ 1 record — on an empty store
 //!   the missing salt/integrity is repaired instead;
 //! - absent store.json is the recognized absence; unreadable/tampered/
 //!   foreign configs propagate their own typed refusals from
-//!   [`checkpoint_format::config`] exactly as `loadConfig` raises them.
+//!   [`checkpoint_format::config`].
 //!
-//! # Gate-2 wave-1 hardening: pinned parent authority
+//! # Pinned parent authority
 //!
-//! The bootstrap previously began with a raw
-//! `std::fs::create_dir_all(store_root)` BEFORE any authority was acquired.
-//! An attacker controlling the parent directory could redirect the entire
+//! The bootstrap must not begin with an ambient
+//! `std::fs::create_dir_all(store_root)` before any authority is acquired:
+//! an attacker controlling the parent directory could redirect the entire
 //! store by planting a symlink at the final path component. The acquisition
-//! now runs entirely through rooted handles:
+//! therefore runs entirely through rooted handles:
 //!
 //! 0. the requested store-root path is FIRST lexically normalized into an
 //!    absolute path (`normalize_absolute_lexical`): relative inputs are
@@ -40,10 +38,10 @@
 //!    deliberately LEXICAL, never symlink-resolving — links on the path
 //!    are refused by the walk below, not followed, so resolving them here
 //!    would silently do the attacker's redirection first. Without this,
-//!    the component filter below silently DROPPED `..`, mis-placing
+//!    a component filter would silently DROP `..`, mis-placing
 //!    `../store` at `./store`;
-//! 1. MISSING ANCESTOR directories of the parent are NO LONGER created by
-//!    an ambient recursive ensure (second adversarial round): the parent
+//! 1. MISSING ANCESTOR directories of the parent are NOT created by
+//!    an ambient recursive ensure: the parent
 //!    path is walked from the FILESYSTEM ROOT SIDE with read-only lstats
 //!    down to the deepest existing directory anchor — an existing
 //!    non-directory refuses typed `fs/type-mismatch`, an existing SYMLINK
@@ -75,27 +73,24 @@
 //! 7. ALL layout creation (`objects/ records/ heads/ tmp/`) happens through
 //!    the publisher's pinned store-root handle, as before.
 //!
-//! Parity note (documented divergence, superseded): the JS `ensureDir`
-//! chain created missing ancestors with an ambient recursive ensure; that
-//! ambient mutation is deliberately NOT preserved — it let an attacker
+//! The bootstrap does not create missing ancestors with an ambient
+//! recursive ensure: that ambient mutation would let an attacker
 //! control every byte of the birth environment of arbitrary directories.
-//! The store-root FINAL component itself was already never created or
+//! The store-root FINAL component itself is never created or
 //! resolved through an ambient path.
 //!
 //! The config write flows through `durable_write_via_tmp_verified`
 //! semantics (tmp/-staged, crash-orphan confinement to `tmp/` preserved)
 //! WITH a post-promote content expectation (`store-config` role) so the
 //! bootstrap receipt certifies the promoted bytes; its cross-directory
-//! promote rename remains publish.rs's documented divergence, owned by the
-//! publish lane.
+//! promote rename remains publish.rs's documented design.
 //!
-//! # Gate-3 locking (real cross-platform lock)
+//! # Locking (real cross-platform lock)
 //!
-//! JS bootstrap takes the per-project FILE lock and waits out contention,
-//! re-reading under the lock (`store.mjs:1420-1432, 1477-1480`). The
-//! in-process `writer_guard` stand-in is RETIRED: bootstrap now wraps its
-//! write in the real [`crate::lock`] protocol (`lock.json` link claim), and
-//! the JS deadline semantics are preserved verbatim — a bounded wait (5 s),
+//! Bootstrap takes the per-project FILE lock and waits out contention,
+//! re-reading under the lock. It
+//! writes under the real [`crate::lock`] protocol (`lock.json` link claim),
+//! with a bounded wait (5 s),
 //! retry ONLY on `lock/held`, a 25 ms backoff, and a config RE-READ between
 //! attempts so the loser adopts the winner's bytes rather than minting a
 //! second identity. The pre-lock-read window keeps its NAME through the
@@ -121,7 +116,7 @@ pub use config::new_kdf_settings;
 use config::{fresh_config, needs_bootstrap, write_config};
 use errors::{config_unstamped, json_invalid_utf8, kdf_salt_missing, root_identity_changed};
 
-/// `DEFAULT_SCRYPT.N` (`envelope.mjs:172`: `{N: 1 << 15, r: 8, p: 1}`).
+/// The default scrypt cost: `{N: 1 << 15, r: 8, p: 1}`.
 pub const DEFAULT_SCRYPT_N: i64 = 32_768;
 
 /// A freshly opened (or reopened) store.
@@ -157,7 +152,6 @@ impl InitializedStore {
 
 /// What one `init_store` call did: the open store plus whether THIS call
 /// wrote (created or repaired) the config. Receipts are lightweight data
-/// (GATE2-INTERFACES.md §Plans and receipts posture).
 pub struct InitOutcome {
     pub store: InitializedStore,
     /// True when THIS call wrote `store.json` (fresh creation or repair).
@@ -179,7 +173,7 @@ pub trait InitAuthorityProbe {
 impl InitAuthorityProbe for () {}
 
 /// Open (or create) the disposable store at `root`
-/// (`openStore`, `src/store.mjs:1303+`). `now_epoch_ms` is the injected
+/// `now_epoch_ms` is the injected
 /// clock, consulted once for a fresh `created_at`.
 ///
 /// Idempotent: reopening an existing valid store returns its stored config
@@ -260,7 +254,7 @@ pub fn init_store_with_probe(
     let paths = publisher.paths().clone();
 
     // The four working directories; quarantine/ deliberately NOT created
-    // (store.mjs:1321 — it appears only after an actual quarantine).
+    // (it appears only after an actual quarantine).
     {
         let rooted = publisher.rooted();
         for dir in ["objects", "records", "heads", "tmp"] {
@@ -277,8 +271,8 @@ pub fn init_store_with_probe(
             None => return Ok(None),
             Some(bytes) => bytes,
         };
-        // Node's readFile(path, "utf8") lossy-decodes; the format crate's
-        // parser refuses invalid UTF-8 instead (pinned divergence).
+        // A lossy UTF-8 read would change content; the format crate's
+        // parser refuses invalid UTF-8 instead.
         let text = String::from_utf8(bytes).map_err(|_| json_invalid_utf8())?;
         let config = decode_config(&text, &root_str)?;
         assert_store_ownership(&config, project_id, root_id, &root_str)?;
@@ -290,28 +284,27 @@ pub fn init_store_with_probe(
 
     // THE PRE-LOCK READ IS DONE. Everything that can go wrong with bootstrap
     // goes wrong in the window that opens here, so the window has a NAME
-    // (`store.mjs:1408`, ported in crate::lock::pause_point; seam name
-    // reported to the conductor for registration).
+    // (see crate::lock::pause_point; the seam name is registered there).
     crate::lock::pause_point("open-store:pre-lock-read");
 
     if needs_bootstrap(current.as_ref()) {
         // THE LOSER WAITS FOR THE WINNER RATHER THAN FAILING
-        // (store.mjs:1410-1440): bounded deadline, retry ONLY lock/held,
+        // bounded deadline, retry ONLY lock/held,
         // 25 ms backoff, config re-read between attempts.
         let deadline =
             Instant::now() + Duration::from_millis(crate::lock::DEFAULT_BOOTSTRAP_WAIT_MS);
         while needs_bootstrap(current.as_ref()) {
             // BOOTSTRAP IS A WRITE, SO IT TAKES THE LOCK LIKE EVERY OTHER
-            // WRITE (store.mjs:1475) — the real cross-platform lock now.
-            // The 5 s wait is this loop's (JS parity, config re-read between
+            // WRITE — the real cross-platform lock now.
+            // The 5 s wait is this loop's (config re-read between
             // attempts), not the verbs' `--lock-timeout`: each attempt is a
             // single, immediate try.
             let outcome =
                 crate::lock::with_lock_waiting(&paths.root, "open-store", None, |_lock| {
                     // RE-READ UNDER THE LOCK. Whoever held it before us may have
                     // just created this store, and THEIR config is the
-                    // authoritative one (store.mjs:1477-1480,
-                    // MUTANT:bootstrap-stale-read).
+                    // authoritative one
+                    // (MUTANT:bootstrap-stale-read).
                     let mut current = load(&publisher)?;
                     let mut wrote = false;
                     if needs_bootstrap(current.as_ref()) {
@@ -337,7 +330,7 @@ pub fn init_store_with_probe(
                             }
                             Some(mut config) => {
                                 // A missing KDF salt is only safe to mint on a store that
-                                // has never written a checkpoint (store.mjs:1484-1496).
+                                // has never written a checkpoint.
                                 let salt_missing = !config
                                     .get("settings")
                                     .and_then(JsonValue::as_object)
@@ -358,7 +351,7 @@ pub fn init_store_with_probe(
                                     wrote = true;
                                 }
                                 // Bring a pre-integrity store under the hash — but ONLY if
-                                // it has no records yet (store.mjs:1500-1519).
+                                // it has no records yet.
                                 if !matches!(config.get("integrity"), Some(JsonValue::Str(_))) {
                                     if has_records {
                                         return Err(config_unstamped(&root_str));
@@ -381,7 +374,7 @@ pub fn init_store_with_probe(
                 Err(err) => {
                     // HANDLER: rethrows — only lock/held inside the deadline is
                     // retried; every other error, and a timeout, propagates the
-                    // real lock failure (store.mjs:1425-1432).
+                    // real lock failure.
                     if err.code != "lock/held" || Instant::now() >= deadline {
                         return Err(err);
                     }

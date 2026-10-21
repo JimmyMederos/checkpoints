@@ -10,7 +10,7 @@ use crate::record::flatten;
 
 use super::mutation::{head_state, heads_reader, heads_store, journal, records_reader, VerbClock};
 
-/// Arguments of [`load_head`] (`store.mjs:675`): the head name, the tip the
+/// Arguments of [`load_head`]: the head name, the tip the
 /// caller saw when picking (the §1a stable-identity pin — absent/empty means
 /// skip the check), and the ceremony confirmation.
 pub struct LoadArgs<'a> {
@@ -19,8 +19,8 @@ pub struct LoadArgs<'a> {
     pub confirm: bool,
 }
 
-/// What [`load_head`] hands back (JS :721 receipt shape). Notices come only
-/// from capture provenance; the frozen load callback does not expose lock
+/// What [`load_head`] hands back. Notices come only
+/// from capture provenance; the load callback does not expose lock
 /// reclamation metadata.
 #[derive(Debug, Clone)]
 pub struct LoadReceipt {
@@ -31,12 +31,12 @@ pub struct LoadReceipt {
     pub notices: Vec<JsonObject>,
 }
 
-/// `load` (:663–723): the third navigation verb — THIS MOVES THE POINTER AND
+/// `load`: the third navigation verb — THIS MOVES THE POINTER AND
 /// NOTHING ELSE. Under the real store lock (`command: "load"`): read the
 /// head (`head/missing` propagates), verify an expected tip through the ONE
 /// shared spelling ([`assert_tip_unmoved`]), refuse the ceremony until
 /// confirmed, then `set_current` and journal the command row. No crash seam:
-/// the JS has none inside load (GATE4-WAVE3-PLAN pin).
+/// there is none inside load.
 pub fn load_head<F: VerbClock>(
     publisher: &Publisher,
     now: F,
@@ -59,7 +59,7 @@ pub fn load_head<F: VerbClock>(
         let previous = heads.current()?;
 
         // STABLE IDENTITY (§1a picker): resolve ONCE, then the shared
-        // head/tip-moved refusal naming both ids (:687–697).
+        // head/tip-moved refusal naming both ids.
         if let Some(expect_tip) = args.expect_tip.filter(|tip| !tip.is_empty()) {
             let expected = records.resolve(expect_tip).map_err(flatten)?;
             let actual = head.get("checkpoint_id").and_then(JsonValue::as_str);
@@ -67,7 +67,7 @@ pub fn load_head<F: VerbClock>(
         }
 
         // The ceremony sentence prints the tip's short serial — or owns up to
-        // a pruned tip instead of guessing (:699–706).
+        // a pruned tip instead of guessing.
         let tip = records.read_if_present(&checkpoint_id).map_err(flatten)?;
         let tip_desc = match (
             &tip.state,
@@ -92,8 +92,8 @@ pub fn load_head<F: VerbClock>(
             .cloned()
             .collect();
 
-        // #ceremony("load", confirm, …) (:704–711): the sentence is
-        // machine-stable prose, word-for-word from the JS; the leaving clause
+        // The load ceremony: the sentence is
+        // machine-stable prose; the leaving clause
         // attaches only when another line is being left.
         let leaving = match previous.as_deref() {
             Some(prev) if prev != args.name => {

@@ -1,16 +1,15 @@
-//! Lane-manifest publication — the write half of `lanes.mjs`
-//! (`writeManifest`, `src/lanes.mjs:99-108`).
+//! Lane-manifest publication — the write half of the lane registry.
 //!
 //! A record references a lane only as `{codec_version, manifest_hash}` — an
 //! engine that does not know a lane never has to parse it to preserve it.
 //! The manifest itself is ONE canonical-JSON CAS object:
 //! `canonicalBytes({lane, codec_version, payload})`.
 //!
-//! Registration-contract refusals on the write side (`lanes.mjs:30-68`):
+//! Registration-contract refusals on the write side:
 //! - `lane/bad-name` — a lane needs a name;
 //! - `lane/bad-codec-version` — an integer codec_version >= 1;
 //! - `lane/bad-codec` and `lane/no-blob-refs` guard CODEC OBJECTS
-//!   (encode/decode/blobRefs callables). This port's write side receives
+//!   (encode/decode/blobRefs callables). This write side receives
 //!   already-encoded payloads and takes no codec objects, so both refusals
 //!   are structurally unreachable here: there is no absent codec or absent
 //!   blobRefs declaration to refuse. The contract they enforce is carried
@@ -19,12 +18,12 @@
 //!
 //! # Fresh-publish receipt proof (`PublishOptions.expected_content`)
 //!
-//! Manifest publication rides [`Publisher::publish_bytes`] ("blob" staging,
-//! as in JS), whose options already carry the content expectation computed
+//! Manifest publication rides [`Publisher::publish_bytes`] ("blob" staging),
+//! whose options already carry the content expectation computed
 //! BEFORE staging — `sha256_hex = sha256(bytes)` under the role-derived
 //! `cas-object` budget sized to the payload — so every manifest receipt
 //! certifies the PROMOTED bytes at their CAS address, never merely a name
-//! (blocker-1 completeness; see publish.rs's `object_publish_options`).
+//! (see publish.rs's `object_publish_options`).
 
 use checkpoint_format::{canonical_bytes, CheckpointError, JsonObject, JsonValue};
 
@@ -47,7 +46,6 @@ impl LaneSpec {
     }
 
     /// The registration checks that survive the typed shape
-    /// (`lanes.mjs:31-38`).
     pub fn validate(&self) -> Result<(), CheckpointError> {
         if self.name.is_empty() {
             return Err(checkpoint_format::error::refusal(
@@ -79,7 +77,7 @@ pub struct ManifestPublication {
 }
 
 /// Encode a lane payload into the CAS; returns the record-facing lane entry
-/// (`writeManifest`, `src/lanes.mjs:99-108`). The manifest is canonical
+/// The manifest is canonical
 /// bytes of `{lane, codec_version, payload}` stored as ONE whole object.
 pub fn write_manifest(
     publisher: &Publisher,
@@ -93,7 +91,7 @@ pub fn write_manifest(
         ("payload", payload.clone()),
     ]);
     let bytes = canonical_bytes(&JsonValue::Object(manifest))?;
-    // JS stages blobs under the "blob" label (putBytes' stagingPath arg).
+    // Blobs are staged under the "blob" label.
     let receipt = publisher.publish_bytes("blob", &bytes)?;
     Ok(ManifestPublication {
         entry: JsonObject::from([

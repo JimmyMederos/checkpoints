@@ -10,15 +10,15 @@ use crate::heads::HeadStore;
 use crate::record::flatten;
 
 /// The `kind` [`explain_missing_object`] matches against for checkpoint
-/// records (the JS `OBJECT_RECORD` value).
+/// records.
 const RECORD_KIND: &str = "record";
 
 // ---------------------------------------------------------------------------
-// Planning (DECIDE): store.mjs:898–915
+// Planning (DECIDE)
 // ---------------------------------------------------------------------------
 
-/// What one planned write would do (`step.action`). Names are the JS
-/// strings — they surface verbatim in refusal details and receipt rows.
+/// What one planned write would do (`step.action`). The names are
+/// strings that surface verbatim in refusal details and receipt rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StepAction {
     /// Head absent now, present in the snapshot: recreate it.
@@ -46,9 +46,9 @@ impl StepAction {
 }
 
 /// One intended write, decided ONCE so preflight and execution read the same
-/// decisions (:898–902). `at` is the checkpoint the write would point at;
+/// decisions. `at` is the checkpoint the write would point at;
 /// its PRESENCE is meaningful — a delete and a promotion name no checkpoint,
-/// so there is nothing about them retention can have taken away (:911–913).
+/// so there is nothing about them retention can have taken away.
 #[derive(Debug, Clone)]
 pub struct Step {
     pub head: String,
@@ -58,13 +58,13 @@ pub struct Step {
     pub wanted: Option<JsonObject>,
 }
 
-/// JS `Boolean(x)`: Null/false/0/"" falsy, everything else truthy
+/// ECMAScript `Boolean(x)`: Null/false/0/"" falsy, everything else truthy
 /// (including arrays and objects). Missing keys are `undefined` → false.
 pub(super) fn js_truthy(value: Option<&JsonValue>) -> bool {
     checkpoint_format::js_truthy_or_undefined(value)
 }
 
-/// WHAT RESTORING THIS SNAPSHOT WOULD DO, DECIDED ONCE (:898–915). Iterates
+/// WHAT RESTORING THIS SNAPSHOT WOULD DO, DECIDED ONCE. Iterates
 /// the snapshot's `heads` map deciding from CURRENT on-disk state:
 ///
 /// - wanted `null` and the name exists now → [`StepAction::Deleted`];
@@ -76,7 +76,7 @@ pub(super) fn js_truthy(value: Option<&JsonValue>) -> bool {
 ///   a move and a promotion can coexist for one head.
 ///
 /// Only `checkpoint_id` and `promoted` are acted on; volatile metadata
-/// (`created_at`/`updated_at`) never drives a step (conductor ruling).
+/// (`created_at`/`updated_at`) never drives a step.
 pub fn plan_head_state(
     heads: &HeadStore<'_>,
     heads_reader: &HeadStoreReader,
@@ -144,10 +144,8 @@ pub fn plan_head_state(
                 }
             }
             // A non-object, non-null wanted value is not producible by any
-            // verb's snapshot; skip it exactly like the JS loop would treat
-            // it as truthy-but-unusable... it would actually try to read
-            // properties off it. Typed refusal instead (ambiguity register
-            // posture: refuse rather than hand back garbage).
+            // verb's snapshot. Typed refusal instead: refuse rather than
+            // hand back garbage.
             _ => {
                 return Err(refusal(
                     "head/bad-shape",
@@ -176,10 +174,10 @@ fn required_checkpoint_id(wanted: &JsonObject) -> Result<String, CheckpointError
 }
 
 // ---------------------------------------------------------------------------
-// Preflight (CHECK): store.mjs:917–985
+// Preflight (CHECK)
 // ---------------------------------------------------------------------------
 
-/// A REWIND NEVER POINTS A NAME AT BYTES THAT ARE GONE (:917–985). Runs
+/// A REWIND NEVER POINTS A NAME AT BYTES THAT ARE GONE. Runs
 /// BEFORE any write: a step whose `at` checkpoint is absent from the records
 /// refuses `rewind/retired-checkpoint`, naming {head, action, checkpoint,
 /// retirement} and ending the sentence with "Nothing was changed."
@@ -195,7 +193,7 @@ pub fn assert_targets_survive(
 ) -> Result<(), CheckpointError> {
     for step in steps {
         // A delete and a promotion name no checkpoint; nothing about them
-        // retention can have taken away (:951).
+        // retention can have taken away.
         let Some(at) = &step.at else {
             continue;
         };
@@ -250,8 +248,8 @@ pub fn assert_targets_survive(
     Ok(())
 }
 
-/// The `retirement` detail row: the sweep receipt's own fields (JS passes
-/// the explanation object through).
+/// The `retirement` detail row: the sweep receipt's own fields (the
+/// explanation object passes through).
 fn gone_value(gone: &checkpoint_integrity::receipts::GoneExplanation) -> JsonValue {
     let mut row = JsonObject::new();
     row.set("state", JsonValue::from(gone.state));

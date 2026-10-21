@@ -1,9 +1,8 @@
-//! HeadStore WRITE-half tests (Gate 3, G3-HEADS lane): disposable stores
+//! HeadStore WRITE-half tests: disposable stores
 //! via `init_store`, deterministic clocks, byte-level assertions against
-//! hand-built canonical JSON. Port targets of the `heads.mjs` laws:
+//! hand-built canonical JSON. The laws pinned:
 //! create/move/setPromoted/setCurrent/delete, the ENOENT-only absences,
 //! and the unreadable-head "rescue eats the rescue" protection
-//! (heads.mjs:73–96).
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -450,7 +449,7 @@ fn delete_removes_only_the_head_file() {
 
 #[test]
 fn mutations_compose_with_the_real_store_lock() {
-    // The JS verbs own the lock; HeadStore composes under crate::lock's
+    // The verbs own the lock; HeadStore composes under crate::lock's
     // with_lock without acquiring anything itself (no re-entrancy).
     let store = Store::new("locked");
     let outcome = checkpoint_store::lock::with_lock(&store.root, "checkpoint", |_lock| {

@@ -1,6 +1,5 @@
 //! Integration tests for the journal WRITE half (`checkpoint-store/src/
-//! journal.rs`) — port parity with `packages/checkpoint-engine/src/
-//! journal.mjs` per GATE3-INTERFACES.md §Journal pins (BINDING).
+//! journal.rs`).
 //!
 //! Deterministic clocks and disposable stores only. The travel-target
 //! state-machine tables pin the delegated read algebra through THIS crate's

@@ -1,4 +1,4 @@
-//! Full save journey tests (Gate 2 Wave 2): FILES + ENV + STATE captured,
+//! Full save journey tests: FILES + ENV + STATE captured,
 //! sealed, and published through the hardened save prefix on disposable
 //! stores only. Deterministic clocks; no heads/journal anywhere.
 
@@ -485,7 +485,7 @@ fn unknown_parent_lane_is_carried_forward_verbatim() {
 
     let store = Store::new("carry-forward");
     // Mint a parent record carrying an UNKNOWN lane whose manifest blob sits
-    // in the CAS (lanes.mjs:187–194: carried VERBATIM by {codec_version,
+    // in the CAS (carried VERBATIM by {codec_version,
     // manifest_hash} without parsing).
     let unknown_manifest = br#"{"codec_version":9,"future":"stuff"}"#;
     let pubr = store.publisher();
@@ -585,8 +585,8 @@ fn unknown_explicit_parent_refuses_before_anything_publishes() {
         Ok(_) => panic!("expected refusal"),
     };
     assert_eq!(err.code, "record/missing");
-    // REVISION 6: parent validity is PREFLIGHTED — nothing was captured or
-    // published at all (review finding 2: capture blobs must not outlive a
+    // Parent validity is PREFLIGHTED — nothing was captured or
+    // published at all (capture blobs must not outlive a
     // preflight refusal).
     let cas_empty = std::fs::read_dir(store.root.join("objects"))
         .unwrap()

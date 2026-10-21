@@ -69,7 +69,7 @@ fn save_prefix_publishes_manifests_then_the_record() {
     .unwrap();
 
     assert!(receipt.created);
-    // Entries face the record exactly as lanes.mjs pins them.
+    // Entries face the record exactly as pinned.
     assert_eq!(receipt.entries.len(), 2);
     for (name, entry) in receipt.entries.iter() {
         let entry = entry.as_object().unwrap();
@@ -136,14 +136,14 @@ fn explicit_parent_and_lane_carry_forward() {
     // …and files is GONE: carryLanesForward preserves only unknown or
     // newer-codec parent lanes; a known same-version lane that this save
     // did not recapture is dropped, exactly like `{...carried,
-    // ...capturedLanes}` with carried lacking it (lanes.mjs:187-194).
+    // capturedLanes}` with carried lacking it.
     assert!(!lanes.contains_key("files"));
     assert_eq!(
         second.record.parents(),
         Some(&[JsonValue::from(first.record.id().as_str())][..])
     );
 
-    // Carry predicate matrix, driven directly (lanes.mjs:189-193):
+    // Carry predicate matrix, driven directly:
     // unknown lanes preserved; newer codec preserved; stale codec
     // superseded by the capture.
     let registry = LaneRegistryReader::engine_lanes();
@@ -201,7 +201,7 @@ fn explicit_parent_and_lane_carry_forward() {
 }
 
 /// Unknown lane refusal from the registry gate. With the unknown lane
-/// FIRST nothing lands; JS parity also means a refusal MID-LOOP leaves
+/// FIRST nothing lands; a refusal MID-LOOP also leaves
 /// earlier manifests already published (unreferenced CAS blobs) — both
 /// facts pinned here, never papered over.
 #[test]
@@ -234,7 +234,7 @@ fn unknown_lane_refusal_and_mid_loop_partial_publication() {
     assert!(objects_empty);
 
     // Mid-loop: files first, then the refusal — files' manifest stays
-    // published exactly as the JS loop leaves it (store.mjs:178-185).
+    // published exactly as the loop leaves it.
     let root = TempRoot::new("unknown-lane-mid");
     let store = open(root.path());
     let err = save_prefix(
@@ -259,8 +259,8 @@ fn unknown_lane_refusal_and_mid_loop_partial_publication() {
     assert_eq!(published, 1, "the first manifest remains in the CAS");
 }
 
-/// A bad parent refuses BEFORE any manifest is published (store.mjs:177
-/// ordering: parentRecord read precedes the manifest loop).
+/// A bad parent refuses BEFORE any manifest is published (the parent
+/// record read precedes the manifest loop).
 #[test]
 fn missing_parent_refuses_before_manifests() {
     let root = TempRoot::new("bad-parent");

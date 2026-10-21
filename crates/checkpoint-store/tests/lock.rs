@@ -1,6 +1,5 @@
-//! Gate-3 lock probes — real subprocesses + real fs over disposable roots
-//! (mirrors `test/probes/{two-openers,two-writers,lock-holder-dies}.mjs` and
-//! the `lock-reclaim` / `lock-ownership` gate laws).
+//! Lock probes — real subprocesses + real fs over disposable roots
+//! (two openers, two writers, a lock holder that dies, reclaim, ownership).
 //!
 //! An in-process race proves nothing about a filesystem claim, so contention
 //! runs between REAL processes: this test binary respawns itself in helper
@@ -194,7 +193,7 @@ fn write_stamp(root: &Path, pid: i64, host: &str, started_at: &str, command: &st
 
 /// TWO REAL PROCESSES RACE FOR ONE LOCK: exactly one wins the link claim,
 /// the loser refuses with lock/held / process-alive naming the WINNER's pid.
-/// Laddered over rounds like the JS two-writers probe.
+/// Laddered over rounds.
 #[test]
 fn two_processes_race_exactly_one_wins() {
     for round in 0..5 {
@@ -503,7 +502,7 @@ fn hostname_of_stamp(root: &Path) -> String {
     }
 }
 
-/// BOOTSTRAP CONTENTION RETRY (`store.mjs:1410-1440` semantics): a loser
+/// BOOTSTRAP CONTENTION RETRY: a loser
 /// waits out a live holder within the bounded deadline and then completes —
 /// adopting whatever is on disk instead of minting a second identity.
 #[test]

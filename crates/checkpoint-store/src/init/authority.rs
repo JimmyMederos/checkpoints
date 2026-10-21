@@ -79,7 +79,7 @@ pub(super) fn acquire_store_root(
     root: &Path,
     probe: &impl InitAuthorityProbe,
 ) -> Result<PlatformRootedDir, CheckpointError> {
-    // BLOCKER CORRECTION (REV 3): normalize the requested store-root path
+    // Normalize the requested store-root path
     // into a normalized ABSOLUTE LEXICAL path BEFORE anything derives from
     // it. Without this, `../store` lost its ParentDir component in the
     // anchor walk and the store silently landed at `./store`; `a/../b`
@@ -152,8 +152,8 @@ pub(super) fn acquire_store_root(
 }
 
 /// Acquire authority over the store-root PARENT without any AMBIENT MUTATION
-/// (wave-1 hardening, second adversarial round — replaces the old ENOENT →
-/// `create_dir_all` fallback that gave an attacker-controlled path ambient
+/// (an ENOENT is never answered with a
+/// `create_dir_all` fallback, which would give an attacker-controlled path ambient
 /// birth over arbitrary directories):
 ///
 /// 1. the component list is walked from the FILESYSTEM ROOT SIDE with

@@ -1,9 +1,8 @@
-//! ENV lane capture (Gate 2 Wave 2) — Rust port of the frozen
-//! `src/env-lane.mjs` capture flow (:40–42, :124–170) plus the CLI's key
-//! material law (`bin/checkpoint.mjs:142–177`, :653–656).
+//! ENV lane capture flow plus the CLI's key
+//! material law.
 //!
 //! Sealing goes ONLY through `checkpoint_integrity`'s envelope (the audited
-//! crates path per R-4); plaintext values never persist anywhere — tests
+//! crates path per); plaintext values never persist anywhere — tests
 //! grep whole store trees for canaries.
 
 use checkpoint_format::error::refusal;
@@ -44,10 +43,9 @@ impl RawEnvEntry {
     }
 }
 
-/// One provider's declaration for this capture (port of the JS provider
-/// objects). An UNAVAILABLE source renders honestly as
-/// `{available:false, note, entries:[]}` — never as empty success
-/// (`env-providers-windows.mjs:46–49` doctrine).
+/// One provider's declaration for this capture. An UNAVAILABLE source
+/// renders honestly as
+/// `{available:false, note, entries:[]}` — never as empty success.
 pub struct EnvProviderSpec {
     /// Provider identifier, e.g. `"process"` (sorted by this).
     pub id: String,
@@ -130,7 +128,7 @@ impl EnvProviderSpec {
 // ---------------------------------------------------------------------------
 
 /// Everything the ENV capture needs. `key_provider` is required BY TYPE:
-/// the JS's "--env without a key" refusal lives one layer up, in the save
+/// the "--env without a key" refusal lives one layer up, in the save
 /// journey, which owns the user-facing sentence verbatim.
 pub struct EnvCaptureSpec<'a> {
     pub key_provider: &'a dyn KeyProvider,
@@ -140,11 +138,10 @@ pub struct EnvCaptureSpec<'a> {
     pub capture_id: String,
     pub captured_at: String,
     /// Policy names — matched case-insensitively after trimming
-    /// (`normalizeEntryName`, env-lane.mjs:40–42).
     pub exclude_names: Vec<String>,
     /// Forbidden VALUES — exact match, typically the key material itself
-    /// (bin/checkpoint.mjs:157–160 collects both trimmed and untrimmed).
-    /// Owned copies zeroize on drop (REVISION 6).
+    /// (both trimmed and untrimmed forms are collected).
+    /// Owned copies zeroize on drop.
     pub exclude_values: Vec<Zeroizing<String>>,
     pub providers: Vec<EnvProviderSpec>,
 }
@@ -153,7 +150,7 @@ pub struct EnvCaptureSpec<'a> {
 // Capture
 // ---------------------------------------------------------------------------
 
-/// `normalizeEntryName` (:40–42): trim + lowercase.
+/// `normalizeEntryName`: trim + lowercase.
 fn utf16_cmp_local(a: &str, b: &str) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     let mut ai = a.encode_utf16();
@@ -262,7 +259,7 @@ pub fn capture_env(spec: &EnvCaptureSpec<'_>) -> Result<JsonValue, CheckpointErr
             ));
         }
 
-        // Sort entries and skipped by name (:156–157); UTF-16 order pin.
+        // Sort entries and skipped by name; UTF-16 order pin.
         sealed_rows.sort_by(|a, b| utf16_cmp_local(&a.0, &b.0));
         skipped_rows.sort_by(|a, b| utf16_cmp_local(&a.0, &b.0));
 
@@ -289,7 +286,7 @@ pub fn capture_env(spec: &EnvCaptureSpec<'_>) -> Result<JsonValue, CheckpointErr
         ])));
     }
 
-    // Providers sorted by id (:168).
+    // Providers sorted by id.
     providers.sort_by(|a, b| {
         let ka = a
             .as_object()
@@ -311,9 +308,8 @@ pub fn capture_env(spec: &EnvCaptureSpec<'_>) -> Result<JsonValue, CheckpointErr
     ])))
 }
 
-/// The save-journey's parity gate: requesting ENV without key material
-/// refuses with the JS CLI's own sentence, verbatim
-/// (bin/checkpoint.mjs:653–656).
+/// The save-journey's gate: requesting ENV without key material
+/// refuses with a fixed sentence, verbatim
 pub fn no_env_key_refusal() -> CheckpointError {
     refusal(
         "cli/no-env-key",

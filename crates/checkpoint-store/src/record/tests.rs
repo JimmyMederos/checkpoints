@@ -287,7 +287,7 @@ fn serial_extends_on_a_shard_prefix_collision() {
     assert_eq!(first.record.short_serial().unwrap(), &id_a[..8]);
 }
 
-/// BLOCKER-1 COMPLETENESS (records): with the exact option shape the
+/// COMPLETENESS (records): with the exact option shape the
 /// mint now carries (`expected_content` = sha256 of the staged bytes
 /// under the `record` role), a final-name swap between the promotion
 /// rename and the verification refuses typed — no receipt is ever issued

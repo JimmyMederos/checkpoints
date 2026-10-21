@@ -1,7 +1,7 @@
 //! Store save operations, from capture through durable record publication
 //! and optional head movement.
 //!
-//! The private owners preserve the frozen ordering boundaries: lane
+//! The private owners preserve the ordering boundaries: lane
 //! publication and record minting ([`save_prefix`]), capture composition
 //! ([`save_journey`]), and the head-moving [`checkpoint`] command.
 //!

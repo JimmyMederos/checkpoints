@@ -1,10 +1,9 @@
-//! IDEMPOTENCY ABOVE THE OLD GLOBAL CAP (Gate 2 wave-2 adversarial round,
-//! closure lane C2).
+//! IDEMPOTENCY ABOVE THE OLD GLOBAL CAP.
 //!
 //! The deleted `DEDUP_REHASH_BUDGET` constant imposed a global 256 MiB
 //! ceiling on the dedup rehash — justified by "capture refuses larger
-//! files", which rust-campaign/GOVERNING-DIRECTION.md §"Streaming and
-//! role-specific budgets" explicitly forbids (custom lane manifests may
+//! files", which the role-based budget design
+//! forbids (custom lane manifests may
 //! legally exceed the FILES per-file cap; the FILES 256 MiB ceiling is NOT
 //! CAS law). Worse, the cap broke publication idempotency above it: the
 //! first publish of a larger object succeeded, but republishing identical

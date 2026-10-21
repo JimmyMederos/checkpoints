@@ -1,8 +1,7 @@
 //! Randomness and staging-name derivation for the write path.
 //!
-//! Convention mirror of `checkpoint-fs` (`rooted.rs::random_suffix_hex`) and
-//! the JS engine's `randomBytes(8).toString("hex")` staging suffix
-//! (`src/durable.mjs:42-44`).
+//! Convention mirror of `checkpoint-fs` (`rooted.rs::random_suffix_hex`): an
+//! 8-byte random staging suffix, hex-encoded.
 //!
 //! Entropy comes EXCLUSIVELY from the OS through the workspace's `getrandom`
 //! 0.2 dependency — the capability DEPENDENCY_POLICY.md records as "not
@@ -12,7 +11,7 @@
 //! `docs/DEPENDENCY_POLICY.md`, the same record checkpoint-integrity
 //! cites for per-seal salt/nonce).
 //!
-//! Gate-2 wave-1 hardening REMOVAL: this module previously read `/dev/urandom`
+//! REMOVAL: this module previously read `/dev/urandom`
 //! with a time-xor-counter deterministic fallback. On platforms without a
 //! device file (notably Windows) the fallback was ALWAYS used — including for
 //! the ENV KDF SALT minted at init — defeating salt-uniqueness guarantees.
@@ -25,7 +24,7 @@
 //! exactly 16 bytes — the fixed input shape makes a second base64
 //! implementation here a dozen lines rather than a new edge.
 //!
-//! # Injectable entropy seam (Gate 2 wave-1 hardening)
+//! # Injectable entropy seam
 //!
 //! [`EntropySource`] is the minimal capability every consumer needs
 //! (fill a buffer, fail typed); [`GetrandomSource`] is the production
@@ -118,7 +117,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// A collision-free staging name, mirroring `stagingPath`
-/// (`src/durable.mjs:42-44`): `<label>-<pid hex>-<16 random hex>.tmp`.
+/// `<label>-<pid hex>-<16 random hex>.tmp`.
 ///
 /// Fallible and source-threaded: the random suffix comes from `source` —
 /// OS entropy or the typed refusal. There is NO infallible wrapper: every
@@ -137,7 +136,7 @@ pub(crate) fn try_staging_name(
 }
 
 /// Standard-alphabet, padded base64 (`Buffer.toString("base64")`) — used for
-/// the 16-byte KDF salt of `newKdfSettings` (`src/store.mjs:69-71`).
+/// the 16-byte KDF salt of `newKdfSettings`.
 pub(crate) fn base64(data: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);

@@ -1,19 +1,19 @@
-//! Gate-3 verb orchestration — fork / delete-head / overwrite (G3-OPS lane,
-//! GATE3-INTERFACES.md §Verbs pins). The full `checkpoint` verb lives in
+//! Verb orchestration — fork / delete-head / overwrite. The full
+//! `checkpoint` verb lives in
 //! [`crate::save`] and consumes this module's shared helpers.
 //!
-//! Ported law (`packages/checkpoint-engine/src/store.mjs`):
+//! The law:
 //!
-//! - **fork** (:250–308): a new NAMED head at a chosen checkpoint; zero bytes
-//!   copied, nothing moved, with the frozen heavy-verb ceremony and
+//! - **fork**: a new NAMED head at a chosen checkpoint; zero bytes
+//!   copied, nothing moved, with the heavy-verb ceremony and
 //!   provenance notices.
 //!   Refuses `head/bad-name`, `head/exists`, and the `record/missing`
 //!   family for an unknown at-record.
-//! - **deleteHead** (:317–346): guards IN ORDER `head/delete-current`,
+//! - **deleteHead**: guards IN ORDER `head/delete-current`,
 //!   `head/delete-promoted`, `head/delete-last` BEFORE any removal; then a
 //!   plain force-rm through `HeadStore::delete`; the verbs journal around
 //!   it, never the head store.
-//! - **overwriteHead** (:541–597): the §1a heavy verb. Ceremony FIRST — it
+//! - **overwriteHead**: the §1a heavy verb. Ceremony FIRST — it
 //!   refuses `ceremony/confirmation-required` carrying the consequence until
 //!   confirmed; the sentence is machine-stable prose ported word-for-word.
 //!   Two head effects (rescue mint, then the move), each with its own seam.
@@ -21,7 +21,6 @@
 //! Snapshots over operations: every journal entry carries
 //! `head_state` inverse/forward rows (`{heads: {name: full-head-json |
 //! null}, current}`) so undo/redo apply STATE, never hand-written ops
-//! (store.mjs:826–849).
 //!
 //! # Compatibility spellings
 //!
@@ -44,8 +43,8 @@
 //! - `overwrite:rescue-created-head-unmoved`
 //! - `overwrite:head-moved-journal-unwritten`
 //!
-//! No seam fires inside undo/redo application windows (JS parity; TRAVEL
-//! lane's concern): every seam here is verb-scoped.
+//! No seam fires inside undo/redo application windows (see the travel
+//! module): every seam here is verb-scoped.
 
 mod delete;
 mod fork;

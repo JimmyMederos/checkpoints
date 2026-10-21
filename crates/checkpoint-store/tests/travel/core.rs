@@ -109,8 +109,8 @@ fn nothing_to_undo_and_irreversible_entry() {
     assert_eq!(err.message, "there is nothing to undo in this store");
 
     // A journaled command WITHOUT an inverse is declared irreversible
-    // rather than silently un-undoable (the load-shaped gap; load itself
-    // is Gate 4 — this crafts the entry directly).
+    // rather than silently un-undoable (the load-shaped gap; this crafts
+    // the entry directly).
     let err = {
         let store = Store::new("irreversible");
         save(&store, "a", "t1");
@@ -479,10 +479,7 @@ fn rewound_save_undo_restores_both_effects() {
 
     let rewound_save = save(&store, "c", "t3");
     assert_eq!(rewound_save.rescue_head.as_deref(), Some("pre-main-0817"));
-    assert_eq!(
-        REWIND_CONFIRM_LIMIT, 1000,
-        "shared bound pinned (conductor ruling)"
-    );
+    assert_eq!(REWIND_CONFIRM_LIMIT, 1000, "shared bound pinned");
 
     let undone: checkpoint_store::UndoReceipt =
         undo(&store.publisher(), || FIXED_MS, false).unwrap();

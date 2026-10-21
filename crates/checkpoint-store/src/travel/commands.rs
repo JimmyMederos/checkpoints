@@ -14,7 +14,7 @@ use crate::verbs::{head_state, VerbClock};
 use super::apply::{apply_head_state, resurrection_tips, ApplyReceipt};
 use super::plan::js_truthy;
 
-/// Frozen `#resurrectionNotices`: display-only head read, then the single
+/// Resurrection notices: display-only head read, then the single
 /// history-owned provenance policy. Every returned notice is annotated with
 /// the revived head name. This runs after snapshot application and before the
 /// rewind journal row is appended.
@@ -66,8 +66,8 @@ fn resurrection_notices(
     Ok(notices)
 }
 
-/// What [`undo`] hands back — the JS return shape `{reversed, target_seq,
-/// command, receipt, notices}` plus the conductor-ruled
+/// What [`undo`] hands back — `{reversed, target_seq,
+/// command, receipt, notices}` plus the
 /// `resurrection_tips` slot. Provenance notices are captured after applying
 /// the snapshot and before appending the undo journal row.
 #[derive(Debug, Clone)]
@@ -81,7 +81,7 @@ pub struct UndoReceipt {
     pub notices: Vec<JsonObject>,
 }
 
-/// `undo({escalate})` (:758–792): reverse the LAST STORE COMMAND only —
+/// `undo({escalate})`: reverse the LAST STORE COMMAND only —
 /// "catching a dropped glass, never time travel". Under the real store lock
 /// (`command: "undo"`):
 ///
@@ -105,7 +105,7 @@ pub fn undo<F: VerbClock>(
         let records = RecordStoreReader::new(&paths.records_dir);
         let journal = CommandJournal::new(&root).with_now_epoch_ms(now.clone());
 
-        // ANTI-CRUTCH LAW (:762–770): depth 1 is instant; a CONSECUTIVE undo
+        // ANTI-CRUTCH LAW: depth 1 is instant; a CONSECUTIVE undo
         // does not silently step further back — it hands over the journal so
         // twitch reversal becomes deliberate navigation on the heavy surface.
         if journal.is_consecutive_undo()? && !escalate {
@@ -201,7 +201,7 @@ pub fn undo<F: VerbClock>(
     })
 }
 
-/// What [`redo`] hands back — the JS return shape `{reapplied, target_seq,
+/// What [`redo`] hands back — `{reapplied, target_seq,
 /// receipt, notices}` plus the `resurrection_tips` slot (module doc).
 #[derive(Debug, Clone)]
 pub struct RedoReceipt {
@@ -212,7 +212,7 @@ pub struct RedoReceipt {
     pub notices: Vec<JsonObject>,
 }
 
-/// `redo()` (:793–824): re-apply the most recently undone command. Under the
+/// `redo()`: re-apply the most recently undone command. Under the
 /// real store lock (`command: "redo"`): nothing undone →
 /// `redo/nothing-to-redo`; a forward-less target → `redo/not-replayable`;
 /// any real command since the rewind → `redo/stale` carrying {picker,
@@ -273,7 +273,7 @@ pub fn redo<F: VerbClock>(publisher: &Publisher, now: F) -> Result<RedoReceipt, 
             ));
         }
 
-        // ANTI-CRUTCH, THE REDO HALF (:209–235 of journal.mjs): a redo is
+        // ANTI-CRUTCH, THE REDO HALF: a redo is
         // only the reverse of the LAST act; once a real command has run,
         // redoing would move the head off what that command just made and
         // leave it with no name. Refuse, say what would have been discarded,
@@ -368,9 +368,9 @@ pub fn redo<F: VerbClock>(publisher: &Publisher, now: F) -> Result<RedoReceipt, 
 // Shared helpers used by tests/conformance lanes
 // ---------------------------------------------------------------------------
 
-/// The `#headState(names)` snapshot shape (`store.mjs:843–849`):
+/// The `#headState(names)` snapshot shape:
 /// `{heads: {name: full-head-json | null}, current}` — deduplicated via
-/// first-seen order (the JS `Set`), absent names snapshotting null.
+/// first-seen order (the ECMAScript `Set`), absent names snapshotting null.
 /// Delegates to the shared G3-OPS helper (ONE implementation).
 pub fn head_state_snapshot(
     reader: &HeadStoreReader,

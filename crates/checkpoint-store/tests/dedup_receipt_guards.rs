@@ -1,6 +1,6 @@
-//! DEDUP RECEIPT GUARDS (Gate 2 wave-1 hardening REVISION 3).
+//! DEDUP RECEIPT GUARDS.
 //!
-//! VERIFIED BLOCKER being closed: `publish_bytes` returned `deduped: true`
+//! Without them, `publish_bytes` returned `deduped: true`
 //! from address presence + content verification alone — no root-binding
 //! revalidation, no continuously-held opened handle, no final-address
 //! witness. A swapped root certified hashes of a DETACHED tree; a swapped

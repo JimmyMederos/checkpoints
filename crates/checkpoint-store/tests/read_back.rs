@@ -286,8 +286,8 @@ fn parent_swapped_after_pin_refuses_typed_and_writes_nothing() {
     );
 }
 
-/// Parity pin: nested nonexistent parents still bootstrap exactly as the JS
-/// recursive ensureDir did — the hardening boundary is the FINAL component,
+/// Pin: nested nonexistent parents still bootstrap (recursive ensure)
+/// — the hardening boundary is the FINAL component,
 /// not ancestor creation.
 #[test]
 fn nested_missing_parents_still_bootstrap_the_store() {

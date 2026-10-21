@@ -1,19 +1,15 @@
-//! The cross-platform per-store single-writer lock — port of
-//! `packages/checkpoint-engine/src/lock.mjs` (GATE3-INTERFACES.md §Locking
-//! pins, BINDING).
+//! The cross-platform per-store single-writer lock.
 //!
-//! The lock SERIALIZES COMMANDS ONLY (`src/lock.mjs:1-5`): it makes no claim
+//! The lock SERIALIZES COMMANDS ONLY: it makes no claim
 //! that the world stands still while work runs. Reads stay lock-free.
 //!
-//! # Protocol (exactly the JS shape)
+//! # Protocol
 //!
 //! Stamp `{pid, host, command, started_at}` serialized as CANONICAL JSON
-//! (checkpoint-format; documented divergence: the JS writes plain
-//! `JSON.stringify` insertion order — the field SET is identical, the byte
-//! order is the canonical sorted form everything else in this rebuild
-//! speaks).
+//! (checkpoint-format). The field set is the lock's wire shape; the byte
+//! order is the canonical sorted form everything else here speaks.
 //!
-//! Acquire (`StoreLock::acquire`, ≤2 attempts exactly like the JS loop):
+//! Acquire (`StoreLock::acquire`, ≤2 attempts):
 //!
 //! 1. stage the stamp under `<root>/tmp/` — exclusive create (`wx`) + file
 //!    fsync THROUGH the rooted authority
@@ -21,11 +17,11 @@
 //!    `create_staging`/`sync_all`);
 //! 2. **`link(staging → <root>/lock.json)`** is the atomic claim: `EEXIST`
 //!    means held. Never an O_EXCL shortcut, never a create-then-fill — the
-//!    lock file is never observably empty (`src/lock.mjs:99-116`);
+//!    lock file is never observably empty;
 //! 3. fsync the store-root directory (POSIX; honest no-op on Windows);
 //! 4. sweep the staging file through the pinned tmp handle.
 //!
-//! Contention on EEXIST, in the JS order (`src/lock.mjs:130-176`):
+//! Contention on EEXIST, in this order:
 //!
 //! - owner vanished between link and read → retry once;
 //! - UNREADABLE owner refused while FRESH (< [`UNREADABLE_LOCK_GRACE_MS`]
@@ -49,8 +45,7 @@
 //! also judged the old lock stale) is left in place and reported
 //! (`lock-not-ours-at-release` notice on release; a retry on reclaim). There is
 //! NO reentrancy: a second `acquire` in the same process sees its own LIVE
-//! pid and refuses `lock/held` / `process-alive`, exactly like the JS
-//! `lawEveryMutatingVerbTakesTheStoreLock` gate demands ("no re-entrancy
+//! pid and refuses `lock/held` / `process-alive` ("no re-entrancy
 //! exemption, and there must not be").
 //!
 //! # Mutual exclusion of the name changes (the guard)
@@ -75,11 +70,11 @@
 //! tools read. Binaries from before the guard do not take it, so a fleet that
 //! mixes them keeps the old, narrow window until every writer is upgraded.
 //!
-//! Bootstrap contention retry (JS `store.mjs:1410-1440`) lives at its call
+//! Bootstrap contention retry lives at its call
 //! site in [`crate::init`]: bounded wait (5 s), retry ONLY `lock/held`,
 //! 25 ms backoff, config RE-READ between attempts.
 //!
-//! # Platform divergences (classified)
+//! # Platform notes
 //!
 //! - **link/remove**: checkpoint-fs exposes no hard-link primitive on its
 //!   rooted authority (fs lane scope), so the CLAIM effect runs through
@@ -88,8 +83,7 @@
 //!   rooted authority, never unlink-by-name), while staging, reading, and
 //!   metadata stay on
 //!   [`PlatformRootedDir`]. `hard_link` is CreateHardLinkW on Windows —
-//!   the same primitive Node's `fs.link` uses there. Reported to the
-//!   conductor as an fs-lane follow-up.
+//!   the standard hard-link primitive there.
 //! - **hostname**: linux reads `/proc/sys/kernel/hostname` (fallback
 //!   `/etc/hostname`); Windows reads `COMPUTERNAME` (documented honesty
 //!   gap: an environment variable, not a syscall — std offers no stable
@@ -109,15 +103,13 @@
 //! - **dir fsync**: POSIX-real on unix; Windows skips it (there is no
 //!   directory fsync — the same honest `Ok(false)` the fs backend pins).
 //!
-//! # Seams added (names for conductor registration)
+//! # Seams
 //!
 //! The exhaustive-list law lives in `crate::seam` (crash points) — NOT
-//! here; this module declares its own pause-point vocabulary until the
-//! conductor registers it:
+//! here; this module declares its own pause-point vocabulary:
 //!
-//! - `open-store:pre-lock-read` — the JS `pausePoint` analog
-//!   (`store.mjs:1408`), fired by [`pause_point`] just before init's
-//!   bootstrap lock window. Port of `src/pause-points.mjs`: armed only by
+//! - `open-store:pre-lock-read` — fired by [`pause_point`] just before init's
+//!   bootstrap lock window. Armed only by
 //!   BOTH `CHECKPOINT_ALLOW_PAUSE_POINTS=1` and `CHECKPOINT_PAUSE_AT=<name>`,
 //!   released by the `CHECKPOINT_PAUSE_RELEASE` file, announced through
 //!   `CHECKPOINT_PAUSE_SIGNAL`, bounded-wait, loud timeout.
@@ -137,14 +129,12 @@ use checkpoint_fs::{ByteBudget, PlatformRootedDir, PublishOptions};
 use crate::rand::{default_source, try_staging_name};
 
 /// How long an UNREADABLE lock must sit untouched before it can be reclaimed
-/// (`UNREADABLE_LOCK_GRACE_MS`, `src/lock.mjs:25`).
 pub const UNREADABLE_LOCK_GRACE_MS: u64 = 10_000;
 
 /// The lock file name (`path.join(storeRoot, "lock.json")`).
 pub const LOCK_FILE: &str = "lock.json";
 
-/// Default bounded bootstrap contention wait (`bootstrapWaitMs ?? 5_000`,
-/// `store.mjs:1414`).
+/// Default bounded bootstrap contention wait (5 000 ms).
 pub(crate) const DEFAULT_BOOTSTRAP_WAIT_MS: u64 = 5_000;
 
 /// The never-renamed file whose OS lock serialises changes to `lock.json`.
@@ -280,8 +270,7 @@ pub fn set_lock_wait(wait: Option<Duration>) -> LockWaitGuard {
     LockWaitGuard(LOCK_WAIT.with(|cell| cell.replace(wait)))
 }
 
-/// Pause-point vocabulary declared by THIS module until the conductor
-/// registers the names in the seam lists (see the module doc).
+/// Pause-point vocabulary declared by THIS module (see the module doc).
 pub const PAUSE_POINTS: &[&str] = &[
     "open-store:pre-lock-read",
     // A contender has JUDGED the lock at the name stale/unreadable (and holds
@@ -322,7 +311,6 @@ impl LockStamp {
 
 /// Another holder's stamp as READ from disk. Any parse failure collapses to
 /// `unreadable: true` — an unparseable lock is a LOCK, never "no lock here"
-/// (`src/lock.mjs:76-86`).
 #[derive(Debug, Clone)]
 struct OwnerStamp {
     pid: Option<i64>,
@@ -341,14 +329,14 @@ struct OwnerStamp {
     unreadable: bool,
 }
 
-/// A loud fact handed back to the caller (data, never text): the JS notice
-/// shapes `{kind, ...}` of `src/lock.mjs`.
+/// A loud fact handed back to the caller (data, never text): the notice
+/// shapes `{kind, ...}`.
 #[derive(Debug, Clone)]
 pub struct LockNotice {
     /// `stale-lock-reclaimed` | `unreadable-lock-reclaimed` |
     /// `lock-not-ours-at-release`.
     pub kind: &'static str,
-    /// The remaining fields of the JS notice row.
+    /// The remaining fields of the notice row.
     pub detail: JsonObject,
 }
 
@@ -375,10 +363,9 @@ pub struct StoreLock {
 
 impl StoreLock {
     /// A lock over the store rooted at `root`, stamped with THIS process's
-    /// pid and THIS host's identity (`new StoreLock(storeRoot)`,
-    /// `src/lock.mjs:48`). The root directory itself must exist or be
-    /// creatable; [`Self::acquire`] ensures it exactly like the JS
-    /// `ensureDir(path.dirname(this.#file))`.
+    /// pid and THIS host's identity. The root directory itself must
+    /// exist or be
+    /// creatable; [`Self::acquire`] ensures it.
     pub fn new(root: &Path) -> Result<Self, CheckpointError> {
         Ok(StoreLock {
             root: root.to_path_buf(),
@@ -455,10 +442,10 @@ impl StoreLock {
         &self.notices
     }
 
-    /// Acquire the lock for `command` (`src/lock.mjs:88-180`). At most two
+    /// Acquire the lock for `command`. At most two
     /// claim attempts; every reclaim is recorded as a notice datum.
     pub fn acquire(&mut self, command: &str) -> Result<(), CheckpointError> {
-        // JS ensureDir(path.dirname(this.#file)) — the store root itself.
+        // Ensure the store root itself.
         if self.authority.is_none() {
             std::fs::create_dir_all(&self.root)
                 .map_err(|e| io_err(e, "ensure store root", &self.root.display().to_string()))?;
@@ -489,12 +476,12 @@ impl StoreLock {
             // lock that was judged; the GC path carries its own witness.
             let (owner, judged) = self.observe_owner()?;
             let Some(owner) = owner else {
-                continue; // vanished between the two calls; retry once (lock.mjs:131)
+                continue; // vanished between the two calls; retry once
             };
 
             if owner.unreadable {
                 // AN UNREADABLE LOCK MUST NOT BRICK THE STORE FOREVER
-                // (lock.mjs:133-160): refused while fresh, reclaimed loudly
+                // refused while fresh, reclaimed loudly
                 // past the grace window.
                 let age = self.unreadable_age_ms(judged.as_ref());
                 if age.is_some_and(|age| age as u128 >= self.unreadable_grace.as_millis()) {
@@ -563,7 +550,7 @@ impl StoreLock {
                 ));
             }
 
-            // DEAD LOCAL PID → stale reclaim, loudly (lock.mjs:171-176).
+            // DEAD LOCAL PID → stale reclaim, loudly.
             let notice = LockNotice {
                 kind: "stale-lock-reclaimed",
                 detail: JsonObject::from([
@@ -626,7 +613,7 @@ impl StoreLock {
         outcome
     }
 
-    /// Release ONLY a lock we still own (`src/lock.mjs:192-203`): the file is
+    /// Release ONLY a lock we still own: the file is
     /// read back and the stamp COMPARED — an in-memory belief is not
     /// ownership. `Ok(false)` = nothing was removed (never held, or the stamp
     /// on disk is somebody else's now); the `lock-not-ours-at-release` notice
@@ -855,7 +842,6 @@ impl StoreLock {
     // -- acquire internals ---------------------------------------------------
 
     /// One claim attempt: stage → link → dir-fsync → sweep
-    /// (`src/lock.mjs:98-128`).
     fn claim(&mut self, payload: &[u8]) -> Result<ClaimOutcome, CheckpointError> {
         if let Some(authority) = &self.authority {
             authority.revalidate_binding()?;
@@ -893,7 +879,7 @@ impl StoreLock {
         match claimed {
             Ok(()) => {
                 // fsync the store-root dir while the new dirent exists
-                // (JS syncDir before the staging sweep).
+                // (before the staging sweep).
                 sync_root_dir(&self.root)?;
                 staged.discard(); // sweep staging THROUGH the pinned tmp handle
                 let _ = identity;
@@ -925,7 +911,7 @@ impl StoreLock {
         }
     }
 
-    /// `#readOwner` (`src/lock.mjs:76-86`): absent = `None`; ANY read or
+    /// `#readOwner`: absent = `None`; ANY read or
     /// parse failure = an UNREADABLE lock (fail-safe, never "no lock here").
     fn read_owner(&self) -> Result<Option<OwnerStamp>, CheckpointError> {
         let opened;
@@ -952,7 +938,7 @@ impl StoreLock {
         }
     }
 
-    /// `#ageMs` (`src/lock.mjs:56-66`): mtime age of the lock file, or None
+    /// `#ageMs`: mtime age of the lock file, or None
     /// when it cannot be stated — None refuses rather than reclaiming.
     fn unreadable_age_ms(&self, judged: Option<&checkpoint_fs::RemovalWitness>) -> Option<u64> {
         if self.authority.is_some() {
@@ -1034,7 +1020,7 @@ enum ClaimOutcome {
 }
 
 /// Run `fn` under the store lock, releasing whatever happens
-/// (`withLock`, `src/lock.mjs:207-215`). The closure receives the held lock
+/// The closure receives the held lock
 /// (for its notices); an inner refusal still releases before propagating.
 pub fn with_lock<T>(
     root: &Path,
@@ -1057,8 +1043,7 @@ pub fn with_lock_waiting<T>(
     let outcome = f(&lock);
     let release = lock.release();
     // A release failure must not mask the work's own outcome, but must not
-    // vanish either: surface it only when the work succeeded (the JS finally
-    // lets the release rejection replace the result; we keep the louder of
+    // vanish either: surface it only when the work succeeded (we keep the louder of
     // the two and report the release failure when there is no work error).
     match (outcome, release) {
         (work, Ok(_)) => work,
@@ -1508,7 +1493,6 @@ fn sync_root_dir(root: &Path) -> Result<(), CheckpointError> {
 }
 
 /// Parse a stored stamp leniently; ANY failure is the unreadable owner
-/// (`src/lock.mjs:84`).
 fn parse_stamp(bytes: &[u8]) -> OwnerStamp {
     let mut owner = OwnerStamp {
         pid: None,
@@ -1598,11 +1582,11 @@ fn lock_held(
     )
 }
 
-/// The test-only PAUSE seam, port of `src/pause-points.mjs` (module doc
+/// The test-only PAUSE seam (module doc
 /// §seams). Inert unless BOTH env gates are set; waits for the release FILE,
 /// loudly timing out rather than handing back unverified results.
 ///
-/// NOTE for the conductor: the exhaustive pause-point list lives HERE until
+/// NOTE: the exhaustive pause-point list lives HERE until
 /// registered alongside `crate::seam::CRASH_POINTS` (whose unknown-name law
 /// this mirrors deliberately).
 pub fn pause_point(name: &str) {

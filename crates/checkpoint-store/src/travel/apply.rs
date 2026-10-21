@@ -17,7 +17,7 @@ pub struct AppliedStep {
     pub at: Option<String>,
 }
 
-/// The `#applyHeadState` receipt: `{applied, current}` — what the JS stores
+/// The apply-head-state receipt: `{applied, current}` — what is stored
 /// in the undo/redo journal row's `receipt` field.
 #[derive(Debug, Clone)]
 pub struct ApplyReceipt {
@@ -51,12 +51,12 @@ impl ApplyReceipt {
 }
 
 /// Restore a head-state snapshot — the ONLY thing undo and redo ever do
-/// (:854–884). DECIDE ([`plan_head_state`]) → CHECK
+/// DECIDE ([`plan_head_state`]) → CHECK
 /// ([`assert_targets_survive`], before ANY write) → WRITE: create/move/
 /// delete/set_promoted through [`HeadStore`], then set_current iff the
 /// snapshot names a current head that exists and differs.
 ///
-/// Recreated heads get FRESH timestamps (conductor ruling); moves ride
+/// Recreated heads get FRESH timestamps; moves ride
 /// `reason: "undo"`.
 pub fn apply_head_state(
     heads: &HeadStore<'_>,
@@ -111,7 +111,7 @@ pub fn apply_head_state(
     }
 
     // MUTANT:snapshot-drops-current analog: restore the pointer LAST, only
-    // when it differs and the target exists (:872–877). Deliberately NOT
+    // when it differs and the target exists. Deliberately NOT
     // part of assert_targets_survive (module doc §scope notes).
     let mut current_now = heads.current()?;
     if let Some(current) = state.get("current").and_then(JsonValue::as_str) {
@@ -133,8 +133,8 @@ pub fn apply_head_state(
 }
 
 /// The names whose tips a rewind REVIVED (created/moved rows) — the
-/// structured slot the later provenance-integration lane hangs ENV-replay
-/// notices on (conductor ruling; see module doc §dependency gap).
+/// structured slot ENV-replay
+/// notices hang on (see module doc).
 pub(super) fn resurrection_tips(applied: &[AppliedStep]) -> Vec<String> {
     applied
         .iter()

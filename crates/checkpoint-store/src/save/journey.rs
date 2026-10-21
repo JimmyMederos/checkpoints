@@ -62,7 +62,7 @@ pub struct FilesJourneySpec {
     pub request: CaptureRequest,
 }
 
-/// The ENV leg's caller controls. `key_provider` absent = the JS CLI's
+/// The ENV leg's caller controls. `key_provider` absent = the
 /// "--env without a key" refusal.
 pub struct EnvJourneySpec<'a> {
     pub key_provider: Option<&'a dyn KeyProvider>,
@@ -104,8 +104,8 @@ pub struct JourneyReceipt {
     pub notices: Vec<Notice>,
 }
 
-/// A structured notice (data, never text): code plus rows, mirroring the
-/// loud/notice split of the JS emit layer.
+/// A structured notice (data, never text): code plus rows, split into
+/// loud and quiet notices.
 #[derive(Debug, Clone)]
 pub struct Notice {
     pub code: String,
@@ -115,8 +115,8 @@ pub struct Notice {
     pub rows: Vec<(String, String)>,
 }
 
-/// THE SHARED FILES CAPTURE (adversarial-review Finding 3, P1): the
-/// journey's files-lane capture moved here so that every consumer — the full
+/// THE SHARED FILES CAPTURE: the
+/// journey's files-lane capture lives here so that every consumer — the full
 /// [`save_journey`] AND a prebuilt-lanes caller feeding [`checkpoint`] —
 /// performs byte-identical capture into the publisher's CAS through one
 /// implementation. Returns the lane name ("files"), the payload, and the
@@ -171,9 +171,9 @@ fn capture_files_into_publisher(
     Ok(("files".to_string(), outcome.payload, notices))
 }
 
-/// The files lane VALUE as the journey pipeline produces it (adversarial-
-/// review Finding 3, P1): a caller building prebuilt lanes for the FULL
-/// The `checkpoint` verb passes this straight in as `("files", payload)` and
+/// The files lane VALUE as the journey pipeline produces it: a caller
+/// building prebuilt lanes for the FULL
+/// `checkpoint` verb passes this straight in as `("files", payload)` and
 /// gets byte-identical behavior with every other files capture.
 pub fn captured_files_lane(
     publisher: &Publisher,
@@ -183,7 +183,7 @@ pub fn captured_files_lane(
     Ok(capture_files_into_publisher(publisher, root_path, request)?.1)
 }
 
-/// The same capture WITH its structured capture notices (Finding 3, P1):
+/// The same capture WITH its structured capture notices:
 /// callers that render capture skips preserve that rendering without a
 /// second walk of the tree.
 pub fn captured_files_lane_with_notices(
@@ -206,28 +206,28 @@ impl<'a> SaveJourney<'a> {
 
 /// Run one full disposable-save journey: capture FILES (+ENV+STATE when
 /// requested), publish every lane's manifest, carry parent lanes forward,
-/// mint the record. The Gate-2 prefix of `checkpoint()` — nothing after the
-/// record write (heads/journal are Gate 3; GATE2-INTERFACES.md).
+/// mint the record. The prefix of `checkpoint()` — nothing after the
+/// record write (heads and journal belong to [`checkpoint`]).
 pub fn save_journey(journey: &mut SaveJourney<'_>) -> Result<JourneyReceipt, CheckpointError> {
     let mut lanes: Vec<(String, JsonValue)> = Vec::new();
     let mut notices: Vec<Notice> = Vec::new();
 
     // =====================================================================
     // PREFLIGHT — everything that can refuse does so BEFORE any capture or
-    // CAS publication (REVISION 6; review finding 2). The frozen engine's
-    // observable order is: ENV key check, STATE list validation, parent
+    // CAS publication. The observable order
+    // is: ENV key check, STATE list validation, parent
     // resolution, then capture, then checkpoint publication.
     // =====================================================================
 
-    // P1. ENV key availability — the JS CLI refuses "--env without a key"
-    //     before any capture runs (bin/checkpoint.mjs:653-656).
+    // P1. ENV key availability — "--env without a key" is refused
+    //     before any capture runs.
     if let Some(env) = journey.env.as_ref() {
         if env.key_provider.is_none() {
             return Err(no_env_key_refusal());
         }
     }
 
-    // P2. STATE floor-list validation — planFloorCapture validates the WHOLE
+    // P2. STATE floor-list validation — the plan validates the WHOLE
     //     declaration before anything reads or publishes. The validated set
     //     also feeds the FILES boundary derivation below.
     let state_plan = match journey.state.as_ref() {
@@ -238,8 +238,8 @@ pub fn save_journey(journey: &mut SaveJourney<'_>) -> Result<JourneyReceipt, Che
         None => None,
     };
 
-    // P3. Explicit-parent validity — store.checkpoint() resolves the parent
-    //     before writing manifests (store.mjs:177); a bad parent must not
+    // P3. Explicit-parent validity — the parent is resolved
+    //     before writing manifests; a bad parent must not
     //     leave capture blobs behind either, so it resolves HERE.
     let reader = RecordStoreReader::new(&journey.publisher.paths().records_dir);
     if let Some(parent) = journey.parent {
@@ -248,7 +248,7 @@ pub fn save_journey(journey: &mut SaveJourney<'_>) -> Result<JourneyReceipt, Che
     }
 
     // =====================================================================
-    // CAPTURE — in the frozen CLI's observable order.
+    // CAPTURE — in the pinned observable order.
     // =====================================================================
 
     // C1. ENV capture and sealing.
@@ -267,8 +267,8 @@ pub fn save_journey(journey: &mut SaveJourney<'_>) -> Result<JourneyReceipt, Che
         lanes.push(("env".to_string(), crate::lane_env::capture_env(&spec)?));
     }
 
-    // C2. FILES capture with DERIVED FLOOR BOUNDARIES (REVISION 6; review
-    //     finding 1): every declared floor lexically inside the project root
+    // C2. FILES capture with DERIVED FLOOR BOUNDARIES: every declared floor
+    //     lexically inside the project root
     //     becomes a protected boundary so its BYTES can never enter the
     //     FILES manifest or the CAS — floors are represented by STATE
     //     cursors, never restored as ordinary files.
@@ -292,8 +292,7 @@ pub fn save_journey(journey: &mut SaveJourney<'_>) -> Result<JourneyReceipt, Che
         notices.extend(file_notices);
     }
 
-    // C3. STATE cursor observation — AFTER the FILES walk, exactly like the
-    //     frozen flow reads cursors around the tree scan. The list was fully
+    // C3. STATE cursor observation — AFTER the FILES walk. The list was fully
     //     validated in preflight P2, so this cannot refuse mid-capture on
     //     shape.
     if let Some(state) = journey.state.take() {

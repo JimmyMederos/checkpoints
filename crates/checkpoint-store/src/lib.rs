@@ -3,16 +3,16 @@
 //! Everything that mints persisted entities lives here: immutable object
 //! publication ([`publish`]), immutable record publication ([`record`]),
 //! lane-manifest publication ([`manifest`]), disposable store initialization
-//! ([`init`]), and the Gate-2 save prefix ([`save`]). Read-side crates
+//! ([`init`]), and the save prefix ([`save`]). Read-side crates
 //! (`checkpoint-cas`, `checkpoint-history`) stay read-pure.
 //!
-//! Crash/pause seams ([`seam`]) mirror the JS env protocol so the existing
+//! Crash/pause seams ([`seam`]) use an env protocol so the existing
 //! torture harness carries over. Randomness and staging names live in the
 //! private `rand` module: OS entropy via the workspace's `getrandom`
 //! dependency exclusively through the injectable [`EntropySource`] seam,
 //! failing closed as the typed `random/entropy-unavailable` refusal
-//! (wave-1 hardening removed both the deterministic fallback and the
-//! panicking staging-name shim; see DEPENDENCY_POLICY.md's getrandom
+//! (there is neither a deterministic fallback nor a panicking staging-name
+//! shim; see DEPENDENCY_POLICY.md's getrandom
 //! record).
 //!
 //! The crate now owns the complete store-side mutation path: initialization,

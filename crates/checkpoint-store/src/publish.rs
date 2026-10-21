@@ -1,25 +1,20 @@
 //! Immutable object publication — the write side of the content-addressed
-//! store, mirroring `BlobStore.putBytes` (`src/cas.mjs:86-109`) and
-//! `durableWrite` (`src/durable.mjs:68-91`).
+//! store: durable, verified promotion of content-addressed bytes.
 //!
-//! Protocol pins (rust-campaign/GATE2-INTERFACES.md, "Publication protocol
-//! pins"):
+//! Protocol:
 //!
 //! 1. `hash = sha256(bytes)`; target `objects/<hh>/<hash>`; a pre-existing
 //!    address short-circuits with `deduped = true`. There is deliberately NO
 //!    O_EXCL on the final path — concurrent identical publishes are safe
-//!    because addresses are content-derived (write-path archaeology
-//!    ambiguity #2). The promote rename may therefore overwrite a twin,
-//!    which is byte-identical by construction.
-//! 2. staging under `<root>/tmp/` with an exclusive create (`wx`,
-//!    `durable.mjs:42-44`), filename `<label>-<pid hex>-<16 random hex>.tmp`.
+//!    because addresses are content-derived. The promote rename may
+//!    therefore overwrite a twin, which is byte-identical by construction.
+//! 2. staging under `<root>/tmp/` with an exclusive create,
+//!    filename `<label>-<pid hex>-<16 random hex>.tmp`.
 //! 3. fsync of the staged file, rename into the shard, then fsync of the
-//!    shard directory — POSIX; win32 reports the honest `dir_synced: false`
-//!    exactly like JS `syncDir` (`durable.mjs:17`, honest platform note).
+//!    shard directory — POSIX; win32 reports the honest `dir_synced: false`.
 //! 4. a promote failure sweeps the staging file and rethrows
-//!    (`cas.mjs:101-107`).
 //!
-//! # Authority continuity (Gate 2 wave-1 writer hardening)
+//! # Authority continuity
 //!
 //! EVERY filesystem effect of this module runs through the
 //! [`checkpoint_fs::RootedDir`] authority — there are no ambient
@@ -38,14 +33,12 @@
 //! at their address, never bytes stranded in a detached inode by a mid-air
 //! shard swap.
 //!
-//! # Dedup integrity correction (documented classification:
-//! contract-compatible safety correction)
+//! # Dedup integrity
 //!
-//! The JS short-circuits dedup on mere ADDRESS presence (`has(hash)`,
-//! `cas.mjs:89`): corrupt bytes at the target address yield a successful
-//! deduped receipt pointing at bad data. This port verifies BEFORE deduping,
-//! under the ROLE-DERIVED protocol (R-10, as refined by the wave-2
-//! adversarial round):
+//! Dedup must not short-circuit on mere ADDRESS presence: corrupt bytes at
+//! the target address would yield a successful deduped receipt pointing at
+//! bad data. This publisher verifies BEFORE deduping, under the
+//! ROLE-DERIVED protocol:
 //!
 //! 1. **stat** the existing object through authority
 //!    ([`RootedDir::metadata`], no-follow);
@@ -58,11 +51,10 @@
 //!    zero unbounded memory) and compares against the address; a mismatch
 //!    refuses typed `cas/corrupt-object` as today.
 //!
-//! A match returns `deduped = true`. Classification: a safety correction to
-//! an unsafe JS short-circuit; the success surfaces (`deduped` receipt
-//! shape, hash, size) are byte-identical to the contract.
+//! A match returns `deduped = true`; the success surfaces (`deduped` receipt
+//! shape, hash, size) are the contract's.
 //!
-//! # Corrupt-object repair (owner-approved availability correction)
+//! # Corrupt-object repair (availability)
 //!
 //! Refusing `cas/corrupt-object` FOREVER meant one damaged blob permanently
 //! blocked saving that content again, although the caller holds the very
@@ -106,15 +98,13 @@
 //! READERS are unchanged: a corrupt object still refuses on read.
 //!
 //! # Dedup passes through the SAME receipt discipline as fresh publication
-//! (Gate 2 wave-1 hardening REVISION 3)
 //!
-//! VERIFIED BLOCKER (this revision): the dedup short-circuit returned
-//! `deduped: true` from address-presence + content verification alone, with
-//! NONE of the fresh-publication receipt guards. A root renamed away and
-//! replaced mid-dedup certified hashes of a DETACHED old root while the
-//! operator-visible store did not contain the object; a final-name
-//! replacement after the hash certified stale truth. Correction — dedup is
-//! now guarded end to end, in this exact order:
+//! A dedup that returned `deduped: true` from address-presence + content
+//! verification alone, with NONE of the fresh-publication receipt guards,
+//! would let a root renamed away and replaced mid-dedup certify hashes of a
+//! DETACHED old root while the operator-visible store did not contain the
+//! object, and a final-name replacement after the hash would certify stale
+//! truth. Dedup is therefore guarded end to end, in this exact order:
 //!
 //! 1. **PRE**: [`RootedDir::revalidate_binding`] — the store path must
 //!    still name the witnessed inode before anything is read
@@ -158,30 +148,29 @@
 //! # Role-derived budgets, not a global ceiling
 //!
 //! There is deliberately NO fixed byte ceiling on dedup rehash or on
-//! publication itself. Governing law (rust-campaign/GOVERNING-DIRECTION.md,
-//! §"Streaming and role-specific budgets") forbids imposing the FILES 256
-//! MiB per-file capture ceiling on every CAS object: custom lane manifests
+//! publication itself. The FILES 256
+//! MiB per-file capture ceiling must not be imposed on every CAS object: custom lane manifests
 //! may legally exceed it. The rehash bound is derived FROM THE CALL — the
 //! expected size is `bytes.len()` — so any legitimately published object of
 //! any size rehashes in O(size) streamed I/O with O(1) buffered memory,
 //! and publication above the old cap stays IDEMPOTENT (first publish and
-//! republish of identical bytes both succeed). R-10 (dedup rehash before
-//! `deduped = true`) and R-13 (publish internally consistent entries:
+//! republish of identical bytes both succeed). (dedup rehash before
+//! `deduped = true`) and (publish internally consistent entries:
 //! size == length hashed, hash == bytes hashed) both hold at every size.
 //!
 //! # Fresh-publish receipt proof (`PublishOptions.expected_content`)
 //!
-//! ADOPTED: checkpoint-fs landed the pinned `ContentExpectation
-//! { sha256_hex, budget }` interface, and [`Publisher::publish_bytes`]
-//! supplies it on every fresh publish — `sha256_hex = sha256(bytes)` (the
+//! checkpoint-fs's pinned `ContentExpectation
+//! { sha256_hex, budget }` interface is supplied by [`Publisher::publish_bytes`]
+//! on every fresh publish — `sha256_hex = sha256(bytes)` (the
 //! content address) and `budget = ByteBudget { role: "cas-object", bytes:
 //! bytes.len() }`, role-derived by construction (the budget is exactly the
 //! payload size). The post-promote verification therefore stream-hashes the
 //! published bytes through the no-follow handle before the receipt issues:
 //! every object receipt certifies PROMOTED BYTES, not merely a name. The
 //! record/manifest/store.json writers (`record.rs`, `manifest.rs`,
-//! `init.rs`) are OTHER LANES' files and should adopt `expected_content`
-//! next — their hashes are known pre-write.
+//! `init.rs`) carry their own `expected_content` — their hashes are known
+//! pre-write.
 
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -197,14 +186,14 @@ use checkpoint_fs::{
 use crate::rand::{default_source, try_staging_name, EntropySource};
 
 /// The seam observer wired into every OBJECT publication: checkpoint-fs
-/// announces the boundary; this side owns the policy — the JS-protocol crash
+/// announces the boundary; this side owns the policy — the crash
 /// seam (`crate::seam`). Function item, so the `&dyn` coercion is `'static`.
 fn seam_on_boundary(boundary: &str) {
     crate::seam::crash_point(boundary);
 }
 
-/// Test seam for the DEDUP RECEIPT GUARDS (Gate 2 wave-1 hardening
-/// REVISION 3), mirroring the [`crate::init::InitAuthorityProbe`]
+/// Test seam for the DEDUP RECEIPT GUARDS, mirroring the
+/// [`crate::init::InitAuthorityProbe`]
 /// convention: the hooks fire at the two points inside the dedup
 /// verification window where a racing attacker could swap the store root or
 /// the final address, and no boundary observer covers. Production passes
@@ -227,7 +216,7 @@ impl DedupProbe for () {}
 /// address just computed from the very bytes being staged, under a
 /// ROLE-DERIVED budget sized exactly to the payload (`bytes.len()`), so the
 /// post-promote verification makes every success receipt certify PROMOTED
-/// BYTES, not merely a name (checkpoint-fs BLOCKER 1 interface; R-13:
+/// BYTES, not merely a name (checkpoint-fs interface:
 /// published entries are internally consistent — size == length hashed,
 /// hash == bytes hashed). Wired ONLY on object publication (`publish_bytes`,
 /// the path lane manifests ride); record and config writes keep their own
@@ -296,11 +285,11 @@ enum AddressVerdict {
 pub struct Publisher {
     paths: StorePaths,
     root: PlatformRootedDir,
-    /// The entropy source minting staging-name suffixes (Gate 2 wave-1
-    /// entropy seam). Production carries [`crate::rand::GetrandomSource`];
+    /// The entropy source minting staging-name suffixes.
+    /// Production carries [`crate::rand::GetrandomSource`];
     /// tests inject a failing source to kill-test the typed refusal.
     entropy: Arc<dyn EntropySource>,
-    /// The dedup-receipt-guard probe (REVISION 3). Production carries the
+    /// The dedup-receipt-guard probe. Production carries the
     /// no-op unit; tests inject a [`DedupProbe`] to swap the root or the
     /// final address mid-verification deterministically.
     dedup_probe: Arc<dyn DedupProbe>,
@@ -453,7 +442,7 @@ impl Publisher {
     /// nothing certified. `Err(fs/root-identity-changed)` = the store path
     /// stopped naming the witnessed inode before/after verification.
     ///
-    /// ROLE-DERIVED PROTOCOL (R-10; GOVERNING-DIRECTION §"Streaming and
+    /// ROLE-DERIVED PROTOCOL (GOVERNING-DIRECTION §"Streaming and
     /// role-specific budgets"): `expected_len` is `bytes.len()` — the size
     /// this very call holds — never a global constant, so idempotency holds
     /// at every payload size.
@@ -714,7 +703,7 @@ impl Publisher {
     }
 
     /// Store bytes; returns the address. Storing content already present is
-    /// free (`putBytes`, `src/cas.mjs:86-109`) — after the stored bytes are
+    /// free — after the stored bytes are
     /// verified against their address (see the module doc).
     pub fn publish_bytes(
         &self,
@@ -765,7 +754,7 @@ impl Publisher {
         // Stage in tmp/ THROUGH AUTHORITY, then promote into the shard with
         // a handle-relative rename + post-promote visibility verification.
         // Any failure sweeps the staging file through the pinned tmp handle
-        // (StagedPublication's Drop) and propagates (cas.mjs:101-107).
+        // (StagedPublication's Drop) and propagates.
         let shard_rel = format!("objects/{}", hash.shard());
         let options = object_publish_options(hash.as_str(), size);
         let published = try_staging_name(self.entropy.as_ref(), label).and_then(|staging| {

@@ -6,8 +6,7 @@ use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 /// The store root's final path component is a symlink (dangling or not):
 /// refused, never followed — an attacker controlling the parent directory
 /// must not be able to redirect the store onto a directory of their
-/// choosing. ADDITIVE Rust-only code (wave-1 hardening; the JS engine never
-/// defended its own bootstrap).
+/// choosing.
 pub(super) fn store_root_symlink(root: &Path) -> CheckpointError {
     checkpoint_format::error::refusal(
         "store/root-symlink",
@@ -76,7 +75,7 @@ pub(super) fn root_identity_changed(root: &Path) -> CheckpointError {
 /// symlink — dangling or not: refused, never followed. An attacker able to
 /// plant a link anywhere above the store root must not be able to redirect
 /// where the store (or its freshly created ancestors) come to life.
-/// ADDITIVE Rust-only code (wave-1 hardening, second adversarial round).
+/// (An added refusal code.)
 pub(super) fn store_parent_symlink(root: &Path) -> CheckpointError {
     checkpoint_format::error::refusal(
         "store/parent-symlink",

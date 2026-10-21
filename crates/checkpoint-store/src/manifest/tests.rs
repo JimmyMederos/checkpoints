@@ -80,13 +80,13 @@ fn registration_refusals_carry_exact_codes_and_details() {
         err.message,
         "lane files needs an integer codec_version >= 1"
     );
-    // camelCase detail key, byte-exact with lanes.mjs:33.
+    // camelCase detail key, byte-exact.
     assert_eq!(err.detail.get("codecVersion"), Some(&JsonValue::Int(0)));
     // Nothing was written for either refusal.
     assert!(!root.0.join("objects").exists());
 }
 
-/// BLOCKER-1 COMPLETENESS (lane manifests): with the exact option shape
+/// COMPLETENESS (lane manifests): with the exact option shape
 /// `write_manifest` rides (`publish_bytes`' `expected_content` — sha256
 /// of the staged bytes under the role-derived `cas-object` budget), a
 /// final-name swap between the promotion rename and the verification

@@ -9,7 +9,7 @@ use crate::publish::Publisher;
 use crate::rand::{base64, random_bytes};
 use crate::time::iso_ms_utc;
 
-/// `needsBootstrap(found)` (`store.mjs:1401`): no config, no KDF salt block,
+/// `needsBootstrap(found)`: no config, no KDF salt block,
 /// or a non-string `integrity` all require bootstrap work.
 pub(super) fn needs_bootstrap(config: Option<&JsonObject>) -> bool {
     match config {
@@ -24,7 +24,7 @@ pub(super) fn needs_bootstrap(config: Option<&JsonObject>) -> bool {
     }
 }
 
-/// `writeConfig` (`store.mjs:61-74`): stamp, serialize canonically, durableWrite.
+/// `writeConfig`: stamp, serialize canonically, durableWrite.
 ///
 /// The durable write carries the store-config role's content expectation
 /// (`sha256(bytes)` computed BEFORE staging), so a bootstrap/repair receipt
@@ -44,9 +44,9 @@ pub(super) fn write_config(
     Ok(stamped)
 }
 
-/// The fresh-config draft (`store.mjs:1482-1488`) plus the registry snapshot
+/// The fresh-config draft plus the registry snapshot
 /// the constructor passes as `lanes` (the CLI registers files/env/state,
-/// `bin/checkpoint.mjs:213`; the read model lives in checkpoint-history).
+/// the read model lives in checkpoint-history).
 pub(super) fn fresh_config(
     project_id: &str,
     root_id: &str,
@@ -72,8 +72,8 @@ pub(super) fn fresh_config(
     ]))
 }
 
-/// `newKdfSettings` (`store.mjs:69-71`) over `DEFAULT_SCRYPT`
-/// (`envelope.mjs:172`): scrypt with a fresh public 16-byte salt.
+/// `newKdfSettings` over `DEFAULT_SCRYPT`
+/// scrypt with a fresh public 16-byte salt.
 ///
 /// The salt is OS entropy via `crate::rand` — getrandom exclusively, no
 /// deterministic fallback (wave-1 hardening: the old fallback was ALWAYS
@@ -91,7 +91,7 @@ pub fn new_kdf_settings() -> Result<JsonObject, CheckpointError> {
     ]))
 }
 
-/// `registry.snapshot()` (`lanes.mjs:90-98`): names default-sorted, each lane
+/// `registry.snapshot()`: names default-sorted, each lane
 /// as `{name, codec_version, capabilities}` — no codecs, just the contract.
 /// Derived from checkpoint-history's pinned engine lanes so the write-side
 /// snapshot cannot drift from the read-side model.

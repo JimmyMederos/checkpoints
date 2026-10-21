@@ -1,6 +1,6 @@
-//! Gate-3 verb orchestration tests (G3-OPS lane): disposable stores,
-//! deterministic clocks, real fs. Port targets of the store.mjs verb laws —
-//! the rewound-save rescue, Jimmy's clone case, the name-exhaustion loops,
+//! Verb orchestration tests: disposable stores,
+//! deterministic clocks, real fs. Laws pinned:
+//! the rewound-save rescue, the clone case, the name-exhaustion loops,
 //! fork/delete/overwrite ceremonies and guards, and byte-exact journal
 //! summaries. Crash-seam kill proofs live in `crash_seams_verbs.rs`.
 
@@ -187,7 +187,7 @@ fn rewound_save_mints_exactly_one_rescue_notices_loudly_and_snapshots_both_effec
     );
 
     // BOTH effects live in BOTH snapshots — undo restoring half is the defect
-    // three review rounds each found once (store.mjs:173-176).
+    // three review rounds each found once.
     let last = store.journal_rows().pop().unwrap();
     let row = last.as_object().unwrap();
     assert_eq!(row.get("command"), Some(&JsonValue::from("checkpoint")));
@@ -212,7 +212,7 @@ fn rewound_save_mints_exactly_one_rescue_notices_loudly_and_snapshots_both_effec
         Some(&JsonValue::Null),
         "in the inverse the rescue did not exist yet"
     );
-    // Byte-exact summary vs the JS format.
+    // Byte-exact summary.
     assert_eq!(
         row.get("summary"),
         Some(&JsonValue::from(format!(
@@ -362,7 +362,7 @@ fn fork_creates_a_head_without_moving_anything_and_journals_the_exact_summary() 
         Some(&JsonValue::from(format!(
             "fork of {a_serial} into \"side\""
         ))),
-        "journal summaries are byte-exact against the JS format"
+        "journal summaries are byte-exact"
     );
     let inverse = row.get("inverse").unwrap().as_object().unwrap();
     assert_eq!(

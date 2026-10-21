@@ -16,16 +16,14 @@ use crate::verbs::{
     VerbClock, REWIND_CONFIRM_LIMIT,
 };
 
-/// Arguments of [`checkpoint`] — the destructured JS
-/// `checkpoint({lanes, head, parent, promote, ts})`.
+/// Arguments of [`checkpoint`]: `{lanes, head, parent, promote, ts}`.
 pub struct CheckpointArgs<'a> {
     pub lanes: Vec<(String, JsonValue)>,
     pub producer_app: &'a str,
     pub producer_version: &'a str,
     pub ts: &'a str,
-    /// Explicit parent id; `None` derives from the head's current tip (the
-    /// JS distinguishes `undefined` from `null`; this port treats `None` as
-    /// `undefined` — divergence noted in the module doc).
+    /// Explicit parent id; `None` derives from the head's current tip (an
+    /// explicit "no parent" is not expressible here).
     pub parent: Option<&'a str>,
     /// Target head name; `None` = current head or the default `"main"`.
     pub head: Option<&'a str>,
@@ -59,10 +57,10 @@ impl<'a> CheckpointArgs<'a> {
     }
 }
 
-/// The full-checkpoint receipt — exactly the JS return shape (:240):
+/// The full-checkpoint receipt:
 /// `{record, head, rescue_head, displaced_tip, notices}`. Notices carry the
-/// held-lock rows plus the loud rewound-save notice when one fired (the JS
-/// `captureProvenance` reuse notices are unwired in this slice).
+/// held-lock rows plus the loud rewound-save notice when one fired
+/// (capture-provenance reuse notices are not wired in here).
 #[derive(Debug, Clone)]
 pub struct CheckpointReceipt {
     pub record: CheckpointRecord,
@@ -76,7 +74,7 @@ pub struct CheckpointReceipt {
     pub unchanged: bool,
 }
 
-/// The FULL `checkpoint` verb (`store.mjs:162-242`) under the real store
+/// The FULL `checkpoint` verb under the real store
 /// lock (`command: "checkpoint"`).
 ///
 /// Order is the safety property and is pinned:
@@ -97,8 +95,8 @@ pub fn checkpoint<F: VerbClock>(
     let root = publisher.paths().root.clone();
     crate::seam::pause_point("save:captured-before-lock");
     crate::lock::with_lock(&root, "checkpoint", |lock| {
-        // Lock notices lead the receipt's notice list, exactly like the JS
-        // `[...lock.notices, ...reuseNotices, ...displacedNotices]`.
+        // Lock notices lead the receipt's notice list, then reuse notices,
+        // then displaced-line notices.
         let mut receipt =
             checkpoint_locked(publisher, project_id, root_id, now.clone(), args, false)?;
         // Housekeeping after the record and head are safely published, while
@@ -232,7 +230,7 @@ fn checkpoint_locked<F: VerbClock>(
         },
     };
     // The name gate runs here even though every head-store entry re-gates:
-    // an invalid name refuses before ANY read or write (store.mjs:163).
+    // an invalid name refuses before ANY read or write.
     checkpoint_format::heads::head_filename(&chosen)?;
 
     let head_exists = heads.exists(&chosen)?;
@@ -285,7 +283,7 @@ fn checkpoint_locked<F: VerbClock>(
     };
 
     // The snapshot must carry BOTH effects — rescue mint AND move — or undo
-    // restores half of them (store.mjs:173-176).
+    // restores half of them.
     let mut snapshot_names: Vec<&str> = vec![&chosen];
     let rescue_slot = rescue.as_deref();
     if let Some(rescue_name) = rescue_slot {
@@ -294,7 +292,7 @@ fn checkpoint_locked<F: VerbClock>(
     let before = head_state(&heads_reader, &snapshot_names)?;
 
     // Parent: explicit argument wins, else the existing head's tip, else a
-    // root save (store.mjs:177).
+    // root save.
     let parent_id: Option<String> = match args.parent {
         Some(parent) => Some(parent.to_string()),
         None => head_before
@@ -322,7 +320,7 @@ fn checkpoint_locked<F: VerbClock>(
     let record = save.record;
     let record_id = record.id().as_str().to_string();
 
-    // Mint the rescue BEFORE the head moves (store.mjs:203-221): a crash in
+    // Mint the rescue BEFORE the head moves: a crash in
     // the window between them leaves the displaced line NAMED and the save
     // simply not taken — the safe direction.
     let mut notices = Vec::new();

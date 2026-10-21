@@ -16,14 +16,14 @@ use super::mutation::{
 /// Arguments of [`fork`]: the target reference (head, full id, short serial,
 /// or the empty string for the current head),
 /// an optional explicit new head name (absent → `default_fork_name`), and
-/// whether the new head also becomes current (the JS `loadAfter`; only that
+/// whether the new head also becomes current (`loadAfter`; only that
 /// flag opens the `fork:head-created-current-unmoved` window).
 pub struct ForkArgs<'a> {
     pub at_record: &'a str,
     pub new_name: Option<&'a str>,
     pub set_current: bool,
-    /// Fork is a HEAVY verb in the frozen engine (`#ceremony("fork", …)`,
-    /// store.mjs:280–287): unconfirmed forks refuse
+    /// Fork is a HEAVY verb (it has a confirmation ceremony):
+    /// unconfirmed forks refuse
     /// `ceremony/confirmation-required` carrying the consequence. The
     /// capture notices are measured before ceremony and returned on success.
     pub confirm: bool,
@@ -46,9 +46,7 @@ pub struct ForkReceipt {
     pub notices: Vec<JsonObject>,
 }
 
-/// `fork` (:250–308, WITH ceremony — D2 correction: the Gate-3 pin claimed
-/// ceremony-free, but store.mjs:279–287 runs `#ceremony("fork", confirm, …)`
-/// with its own sentence; the oracle wins per the stale-doc rule): create a head AT a
+/// `fork`, WITH ceremony: create a head AT a
 /// record without moving anything. Every effect wraps in the real store
 /// lock under command name `"fork"`.
 pub fn fork<F: VerbClock>(
@@ -57,14 +55,14 @@ pub fn fork<F: VerbClock>(
     args: &ForkArgs<'_>,
 ) -> Result<ForkReceipt, CheckpointError> {
     let root = publisher.paths().root.clone();
-    // Frozen JS order: an explicit bad name refuses before lock acquisition.
+    // An explicit bad name refuses before lock acquisition.
     if let Some(explicit) = args.new_name {
         head_filename(explicit)?;
     }
     with_lock(&root, "fork", |lock| {
         // Pause seam: lock HELD, head NOT yet created — the window in which
-        // every other racer must observe `lock/held` (G3-CONF-C pins the
-        // lock-loss path here). Inert without both arming env vars.
+        // every other racer must observe `lock/held` (this pins the
+        // lock-loss path). Inert without both arming env vars.
         crate::seam::pause_point("fork:under-lock-pre-create");
         let heads = heads_store(publisher, now.clone());
         let heads_r = heads_reader(publisher);
@@ -84,7 +82,7 @@ pub fn fork<F: VerbClock>(
         let record = records.read(&record_id).map_err(flatten)?;
         let short_serial = record.short_serial().unwrap_or_default();
         let subject = from.head.as_deref().unwrap_or(short_serial);
-        // JS reads current here even though the local is otherwise unused;
+        // current is read here even though the local is otherwise unused;
         // malformed/unreadable current state must precede provenance/ceremony.
         let _previous_current = reader.heads.current().map_err(flatten)?;
         let capture = capture_provenance(&reader, &record).map_err(flatten)?;
@@ -95,7 +93,7 @@ pub fn fork<F: VerbClock>(
             .map(<[JsonValue]>::to_vec)
             .unwrap_or_default();
 
-        // #ceremony("fork", confirm, …) — store.mjs:279–287. The sentence is
+        // #ceremony("fork", confirm, …). The sentence is
         // machine-stable prose, ported word-for-word (the loadAfter clause
         // attaches only when this fork will become current).
         if !args.confirm {
@@ -143,13 +141,13 @@ pub fn fork<F: VerbClock>(
         )?;
 
         // With --load this window is real: the fork is minted but `current`
-        // still names the old head (store.mjs:290–293).
+        // still names the old head.
         if args.set_current {
             crash_point("fork:head-created-current-unmoved");
             heads.set_current(&name)?;
         }
 
-        // Head effects done, journal not yet written (store.mjs:294–298).
+        // Head effects done, journal not yet written.
         crash_point("fork:head-created-journal-unwritten");
 
         // Summary: `from.head ?? record.short_serial`.

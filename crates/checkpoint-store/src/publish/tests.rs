@@ -48,7 +48,7 @@ fn published_bytes_land_at_their_sha256_address() {
     assert_eq!(std::fs::read(stored).unwrap(), b"hello");
 }
 
-/// A pre-existing address short-circuits with deduped=true (cas.mjs:89).
+/// A pre-existing address short-circuits with deduped=true.
 #[test]
 fn republishing_identical_bytes_dedupes() {
     let root = TempRoot::new();
@@ -79,7 +79,7 @@ fn no_staging_orphans_after_a_clean_publish() {
     );
 }
 
-/// Promote failure sweeps the staging file and rethrows (cas.mjs:101-107).
+/// Promote failure sweeps the staging file and rethrows.
 ///
 /// The blocking must sit BETWEEN staging and promote: anything at
 /// the target address dedupes short, and a non-directory at `objects/` or
@@ -139,7 +139,7 @@ fn dedup_onto_a_corrupt_object_is_repaired_into_quarantine() {
     assert!(!receipt.deduped);
     assert!(receipt.repaired.is_none());
 
-    // The adversarial actor plants corrupt bytes at the valid address.
+    // The adversary plants corrupt bytes at the valid address.
     let rel = format!("objects/{}/{}", receipt.hash.shard(), receipt.hash.as_str());
     let address = root.0.join(&rel);
     let damaged = b"corrupt-not-the-payload";

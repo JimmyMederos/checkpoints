@@ -9,8 +9,8 @@ use crate::publish::Publisher;
 use crate::record::flatten;
 
 /// How far back a REWIND is confirmed, and how many name suffixes a rescue /
-/// default fork may try (`store.mjs:39–44`). INTENTIONALLY ONE SHARED
-/// CONSTANT per the conductor ruling: the JS uses the same 1000 for the
+/// default fork may try. INTENTIONALLY ONE SHARED
+/// CONSTANT: the same 1000 is used for the
 /// rewind-confirm walk and both suffix loops because "the two routes are one
 /// operation and should not disagree about how far they look".
 pub const REWIND_CONFIRM_LIMIT: usize = 1000;
@@ -67,9 +67,9 @@ pub(super) fn journal(
 }
 
 /// A snapshot of the named heads plus which head is current
-/// (`#headState`, store.mjs:843–849): `{heads: {name: full-head-json |
+/// (`#headState`): `{heads: {name: full-head-json |
 /// null}, current: <name|null>}`, deduplicated via first-seen order (the
-/// JS `Set`).
+/// ECMAScript `Set`).
 pub(crate) fn head_state(
     reader: &HeadStoreReader,
     names: &[&str],
@@ -92,7 +92,7 @@ pub(crate) fn head_state(
         CurrentHead::Name(value) => value,
         CurrentHead::Absent | CurrentHead::NoName => JsonValue::Null,
     };
-    // JS shape: `{heads: {name: json|null, …}, current}` — the named heads
+    // Shape: `{heads: {name: json|null, …}, current}` — the named heads
     // live UNDER the "heads" key, beside the pointer.
     let mut state = JsonObject::new();
     state.set("heads", JsonValue::Object(map));
@@ -101,7 +101,7 @@ pub(crate) fn head_state(
 }
 
 /// Convert held-lock notices into notice data rows (`{kind, ...detail}`),
-/// the shape the JS lock spreads into each verb receipt.
+/// the shape the lock spreads into each verb receipt.
 pub(crate) fn lock_notice_rows(lock: &crate::lock::StoreLock) -> Vec<JsonObject> {
     lock.notices()
         .iter()
@@ -160,7 +160,7 @@ pub fn rescue_head_name<F: VerbClock>(
     if !heads.exists(&base)? {
         return Ok(base);
     }
-    // JS: for (counter = 2; counter < 1000; counter++).
+    // for (counter = 2; counter < 1000; counter++).
     for counter in 2..REWIND_CONFIRM_LIMIT {
         let candidate = format!("{base}-{counter}");
         if !heads.exists(&candidate)? {
@@ -182,7 +182,7 @@ pub(crate) fn default_fork_name<F: VerbClock>(
     checkpoint_id: &str,
     now: F,
 ) -> Result<String, CheckpointError> {
-    // Frozen JS `defaultForkName` performs its own record read before probing
+    // `default_fork_name` performs its own record read before probing
     // names; fork reads the record again afterward. The repetition is
     // observable refusal ordering and therefore intentional.
     let id = checkpoint_format::RecordId::new(checkpoint_id.to_string())?;
@@ -207,12 +207,12 @@ pub(crate) fn default_fork_name<F: VerbClock>(
 }
 
 /// The tip a save on this head would DISPLACE, or none when nothing is at
-/// risk (`#displacedTip`, store.mjs:599–642):
+/// risk (`#displacedTip`):
 ///
 /// 1. needs `previous_checkpoint_id` (a moved head) or nothing is displaced;
 /// 2. the O(1) ORDER test: a FORWARD save leaves `previous` OLDER than the
 ///    tip; only a REWIND leaves `previous` NEWER (string compare of the two
-///    record timestamps, exactly the JS `<=`);
+///    record timestamps, exactly the ECMAScript `<=`);
 /// 3. THEN the bounded ancestry walk confirms the rewind
 ///    (limit [`REWIND_CONFIRM_LIMIT`]);
 /// 4. NOTHING IS DISPLACED IF SOMETHING STILL NAMES THE TIP — Jimmy's clone

@@ -45,7 +45,7 @@ pub struct OverwriteReceipt {
     pub notices: Vec<JsonObject>,
 }
 
-/// `overwriteHead` (:541–597): re-point a head at another line's tip. The
+/// `overwriteHead`: re-point a head at another line's tip. The
 /// old line stays reachable via a NEWLY MINTED rescue head, created BEFORE
 /// the move. Ceremony FIRST: unconfirmed calls refuse
 /// `ceremony/confirmation-required` carrying the full consequence — nothing
@@ -132,8 +132,8 @@ pub fn overwrite_head<F: VerbClock>(
             })
             .collect::<Vec<_>>();
 
-        // §1a ceremony (store.mjs:122–131, 566–578): the SENTENCE is
-        // machine-stable prose, word-for-word from the JS.
+        // §1a ceremony: the SENTENCE is
+        // machine-stable prose.
         let plural = if preserved == 1 { "" } else { "s" };
         let sentence = format!(
             "Overwriting {}: the current line's {} checkpoint{} stay reachable via fork \"{}\", \
@@ -160,7 +160,7 @@ pub fn overwrite_head<F: VerbClock>(
             return Err(refusal("ceremony/confirmation-required", sentence, detail));
         }
 
-        // TWO head effects; the snapshot carries BOTH (store.mjs:582–584).
+        // TWO head effects; the snapshot carries BOTH.
         let before_state = head_state(&heads_r, &[args.name, &rescue])?;
         let rescue_head = heads.create(
             &rescue,

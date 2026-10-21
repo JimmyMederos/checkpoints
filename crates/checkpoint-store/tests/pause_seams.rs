@@ -1,9 +1,8 @@
 //! Pause-seam production laws for `fork:under-lock-pre-create`
-//! (`checkpoint_store::seam::PAUSE_POINTS`; G3-CONF-C pins the lock-loss
+//! (`checkpoint_store::seam::PAUSE_POINTS`; this pins the lock-loss
 //! path through this window).
 //!
-//! The pause protocol is the Rust mirror of the frozen JS
-//! `pause-points.mjs`: inert unless BOTH `CHECKPOINT_ALLOW_PAUSE_POINTS=1`
+//! The pause protocol: inert unless BOTH `CHECKPOINT_ALLOW_PAUSE_POINTS=1`
 //! and `CHECKPOINT_PAUSE_AT=<point>` are set; released by the
 //! `CHECKPOINT_PAUSE_RELEASE` file; announces engagement by writing
 //! `CHECKPOINT_PAUSE_SIGNAL`. A seam that can stop a process is a hang
@@ -309,8 +308,8 @@ fn main() {
     }
 
     // -- 6. EXECUTED COVERAGE over THIS SUITE'S SLICE of the registry ------
-    // PARTITION LAW (restored after the materializer's seams joined the
-    // register in the Gate-4 shared-core wave): every name is proven
+    // PARTITION LAW (after the materializer's seams joined the
+    // register): every name is proven
     // recoverable in EXACTLY one suite. fork:under-lock-pre-create belongs
     // HERE; the materialize:* windows are proven by checkpoint-reconcile's
     // pause_seams_materialize harness, while the load/take planned-before-

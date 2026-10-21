@@ -10,9 +10,9 @@ use crate::publish::Publisher;
 use crate::record::{flatten, MintArgs, RecordWriter};
 use crate::verbs::crash_point;
 
-/// Everything `checkpoint({lanes, ts, parent})` carries in the Gate-2 prefix.
-/// `parent` is an explicit id: head lookup is Gate-3 scope, so the caller
-/// names the parent directly (None = root save).
+/// Everything `checkpoint({lanes, ts, parent})` carries in the save prefix.
+/// `parent` is an explicit id: head lookup belongs to the caller, so the
+/// caller names the parent directly (None = root save).
 pub struct SaveArgs<'a> {
     pub lanes: Vec<(String, JsonValue)>,
     pub producer_app: &'a str,
@@ -59,13 +59,13 @@ pub struct SaveReceipt {
     pub entries: JsonObject,
 }
 
-/// Publish lane manifests then mint the record (`store.mjs:178-198`,
+/// Publish lane manifests then mint the record (
 /// minus everything past the record write).
 ///
 /// THE SAVE IS A WRITE: it runs under the real cross-platform store lock
-/// ([`crate::lock`]) — the in-process `writer_guard` stand-in is RETIRED
-/// (Gate 3). The lock wraps the whole prefix and releases through inner
-/// refusals, exactly like the JS verb's `withLock`.
+/// ([`crate::lock`]).
+/// The lock wraps the whole prefix and releases through inner
+/// refusals.
 pub fn save_prefix(
     publisher: &Publisher,
     project_id: &str,
@@ -89,7 +89,7 @@ pub(super) fn save_prefix_locked(
     let registry = LaneRegistryReader::engine_lanes();
     let reader = RecordStoreReader::new(&publisher.paths().records_dir);
 
-    // The parent record is read BEFORE anything is published (store.mjs:177):
+    // The parent record is read BEFORE anything is published:
     // a bad parent refuses before the first manifest lands.
     let parent_record = match args.parent {
         Some(parent) => {
@@ -115,7 +115,7 @@ pub(super) fn save_prefix_locked(
     for (name, payload) in &args.lanes {
         // writeManifest resolves the lane through the registry: an unknown
         // name refuses `lane/unknown`, and the codec version is the
-        // REGISTERED one — callers never supply it (`lanes.mjs:99-108`).
+        // REGISTERED one — callers never supply it.
         let lane = registry.get(name).map_err(flatten)?;
         let spec = LaneSpec {
             name: lane.name.to_string(),
@@ -127,7 +127,7 @@ pub(super) fn save_prefix_locked(
 
     crash_point("save:manifests-written-record-unwritten");
 
-    // carryLanesForward (lanes.mjs:187-194): unknown or newer-codec parent
+    // carryLanesForward: unknown or newer-codec parent
     // lanes ride along verbatim; captured entries overlay them.
     let lanes = carry_lanes_forward(
         parent_record.as_ref().and_then(|record| record.lanes()),
@@ -158,11 +158,11 @@ pub(super) fn save_prefix_locked(
     })
 }
 
-/// `carryLanesForward` (`src/lanes.mjs:187-194`). A parent lane entry is
+/// Parent lane carry-forward. A parent lane entry is
 /// preserved iff this engine does not know the lane OR its codec_version is
 /// newer than the registered one. Comparison is the Int-only fast path of
-/// the JS `>` (entries written by engines always carry integer versions; a
-/// non-integer version compares false in JS and is not preserved here).
+/// the ECMAScript `>` (entries written by engines always carry integer versions; a
+/// non-integer version compares false there and is not preserved here).
 pub(super) fn carry_lanes_forward(
     parent_lanes: Option<&JsonObject>,
     captured: &JsonObject,
