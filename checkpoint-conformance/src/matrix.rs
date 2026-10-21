@@ -33,15 +33,15 @@ impl Mode {
 /// rows stay visible but are explicitly non-gating).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GateTier {
-    /// A Gate 1 requirement: blocked or failed rows of this tier fail the
+    /// A baseline requirement: blocked or failed rows of this tier fail the
     /// gate in BOTH modes.
     Gate1Required,
-    /// Declared Gate 2 scope whose Rust capability HAS landed: gating exactly
+    /// Declared second-stage scope whose Rust capability HAS landed: gating exactly
     /// like [`GateTier::Gate1Required`] — blocked or failed rows of this tier
     /// fail the gate in BOTH modes (a landed capability that cannot reproduce
     /// its pinned answers is divergence, not future scope).
     Gate2Required,
-    /// Declared Gate 2 scope with no landed capability yet: visible in the
+    /// Declared second-stage scope with no landed capability yet: visible in the
     /// matrix, never gating.
     Gate2Future,
 }
@@ -62,7 +62,7 @@ impl GateTier {
     }
 }
 
-/// The tier of one answer key. Only the diff VERB is declared gate-2 scope
+/// The tier of one answer key. Only the diff VERB is declared second-stage scope
 /// (the diff and since-fork queries from the shared
 /// planner; its text-diff implementation is the `DEP_DIFF` dependency).
 /// Everything else — including the already-answered fork-point queries, the
@@ -72,7 +72,7 @@ impl GateTier {
 ///
 /// The diff verb and the writer journey HAVE landed
 /// (`checkpoint-diff`, `checkpoint-store`), so their keys are
-/// [`GateTier::Gate2Required`] — gated exactly like gate 1.
+/// [`GateTier::Gate2Required`] — gated exactly like the baseline tier.
 pub fn tier_of(key: &str) -> GateTier {
     if key.starts_with("diff_") || key.starts_with("writer_") {
         GateTier::Gate2Required

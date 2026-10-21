@@ -8,7 +8,7 @@
 //!    Rust or mark blocked. Every row is tiered (`matrix::tier_of`): a failed
 //!    row always fails the suite, and a blocked GATE-1-REQUIRED row fails it
 //!    too, in either mode (a certificate
-//!    carries zero blocked requirements). Gate-2-future rows are visible but
+//!    carries zero blocked requirements). gate-2-future rows are visible but
 //!    never gating.
 //! 3. A loud stderr banner lists every blocked row, its tier, and its
 //!    dependency, plus the certification command.
@@ -246,7 +246,7 @@ fn conformance_gate() {
                 // BOTH modes — a generator skip, an unlanded gate-1 verb, or
                 // an UNANSWERED gate-2-required row (the capability landed;
                 // divergence is not allowed to hide inside "blocked") may not
-                // hide. Gate-2-future rows stay visible and non-gating.
+                // hide. gate-2-future rows stay visible and non-gating.
                 Verdict::Blocked {
                     dependency,
                     evidence,
@@ -262,7 +262,7 @@ fn conformance_gate() {
         }
     }
 
-    // 3. The blocked-row banner: loud, on stderr. Gate-2-future blocked rows
+    // 3. The blocked-row banner: loud, on stderr. gate-2-future blocked rows
     //    are visible but never fail; a blocked gate-1-required row already
     //    failed the gate above.
     let blocked: Vec<&checkpoint_conformance::matrix::Row> = matrix

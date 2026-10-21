@@ -397,7 +397,7 @@ fn js_opens_and_verifies_a_rust_written_store() -> Result<(), String> {
 }
 
 /// The no-Node regression: the EXACT failure path of a required leg, driven
-/// with an injected bogus binary. Before the Gate 2 exit correction this
+/// with an injected bogus binary. Earlier, this
 /// path printed "NOT a green result" and returned Ok — exit 0 on a mandatory
 /// leg with no oracle. It must be an Err.
 #[test]
