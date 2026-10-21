@@ -1,7 +1,7 @@
 //! Candidate B: serde_json front-end + explicit policy guards + conversion
 //! into the restricted `JsonValue` model. EVALUATION-ONLY code for the
-//! parser comparison (GOVERNING-DIRECTION.md §"Parser comparison",
-//! DEPENDENCY_POLICY.md "Under evaluation"); nothing in src/ uses it.
+//! parser comparison (docs/DEPENDENCY_POLICY.md, serde_json);
+//! nothing in src/ uses it.
 //!
 //! Layers, each closing a measured serde_json default gap:
 //!
