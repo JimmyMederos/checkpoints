@@ -317,12 +317,29 @@ pub fn workspace_status_against(
     store_root: &Path,
     head: Option<&str>,
 ) -> Result<WorkspaceStatus, CheckpointError> {
+    workspace_status_under(root, store_root, head, None)
+}
+
+/// [`workspace_status_against`] under a policy already resolved (`Some`)
+/// instead of resolving one from `root`: a reclaim looks at the tree again
+/// after it moved into the trash, and must count and classify it under the
+/// policy the run began with, inherited or not.
+pub fn workspace_status_under(
+    root: &Path,
+    store_root: &Path,
+    head: Option<&str>,
+    fixed: Option<&ResolvedPolicy>,
+) -> Result<WorkspaceStatus, CheckpointError> {
     let root = lexical_resolve(root);
     let store_root = lexical_resolve(store_root);
     let rooted = PlatformRootedDir::open(&root)?;
     let boundary = Boundary::new(&root).with_store_root(&store_root);
 
-    let (resolved, ignore_unreadable) = match policy::resolve_in(&rooted, &root, &store_root) {
+    let resolution = match fixed {
+        Some(fixed) => Ok(fixed.clone()),
+        None => policy::resolve_in(&rooted, &root, &store_root),
+    };
+    let (resolved, ignore_unreadable) = match resolution {
         Ok(resolved) => (resolved, None),
         Err(err) => (
             ResolvedPolicy {

@@ -850,3 +850,75 @@ fn tracked_files_git_was_told_not_to_watch_under_an_ignored_path_are_refused() {
         assert_eq!(text(&sb.record(&id), &["state"]), "ready");
     }
 }
+
+// ---------------------------------------------------------------------
+// H29: git facts are checked again after the tree has moved
+// ---------------------------------------------------------------------
+
+/// Where the tree of a stopped reclaim sits in the trash area.
+fn trash_of(parent: &Path) -> PathBuf {
+    fs::read_dir(parent.join(".ckpt-trash"))
+        .expect("the tree is in the trash area")
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+}
+
+#[test]
+fn history_that_appears_between_the_plan_and_the_delete_moves_the_tree_back() {
+    if !git_available() {
+        return;
+    }
+    // (what lands in the tree after the plan, the code that must refuse it)
+    for (what, code) in [
+        ("commit", "ws/clone-unpushed-commits"),
+        ("edit-ignored", "ws/modified-tracked-ignored"),
+        ("nested-repo", "ws/nested-vcs-ignored"),
+    ] {
+        let (sb, dir, id) = tracked_vendor("h29");
+        // The plan said ok; the tree moved into the trash; then it stops.
+        let out = sb.ckpt_crash(
+            "ws-reclaim:renamed-to-trash-unverified",
+            &["ws", "reclaim", "main", "--yes", "--json"],
+        );
+        assert!(
+            out.stdout.contains("CRASH-POINT"),
+            "{what}: {}{}",
+            out.stdout,
+            out.stderr
+        );
+        let parent = dir.parent().unwrap().to_path_buf();
+        let trash = trash_of(&parent);
+        match what {
+            "commit" => {
+                write(
+                    &trash,
+                    "src/main.rs",
+                    "fn main() { /* a new local commit */ }\n",
+                );
+                git(&trash, &["commit", "-q", "-am", "local only"]);
+            }
+            "edit-ignored" => write(&trash, "vendor/dep.c", "int dep(void) { return 42; }\n"),
+            _ => {
+                fs::create_dir_all(trash.join("vendor/inner")).unwrap();
+                git(&trash.join("vendor/inner"), &["init", "-q", "-b", "main"]);
+            }
+        }
+        let out = sb.ckpt(&["ws", "reclaim", "main", "--yes", "--json"]);
+        assert_eq!(out.code, 1, "{what}: {}{}", out.stdout, out.stderr);
+        assert!(out.stderr.contains(code), "{what}: {}", out.stderr);
+        // The tree is back where it was, with everything; nothing deleted.
+        assert!(
+            dir.join("src/main.rs").exists(),
+            "{what}: the tree was not moved back"
+        );
+        assert!(dir.join("vendor/dep.c").exists());
+        assert!(!parent.join(".ckpt-trash").join("x").exists());
+        assert_eq!(text(&sb.record(&id), &["state"]), "ready", "{what}");
+        if what == "commit" {
+            let log = git(&dir, &["log", "--format=%s", "-1"]);
+            assert!(log.contains("local only"), "{log}");
+        }
+    }
+}

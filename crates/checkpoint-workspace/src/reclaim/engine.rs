@@ -63,6 +63,7 @@ use crate::registry::{
     PHASE_INTENT, STATE_DAMAGED, STATE_READY, STATE_RECLAIMED, STATE_RECLAIMING,
 };
 use crate::saved::{load_manifest, Saved};
+use crate::status::workspace_status_under;
 
 /// How many times a rescue is repeated for a tree that keeps changing under
 /// it before the reclaim gives up (and, once the tree is in the trash,
@@ -224,6 +225,8 @@ struct Run<'a> {
     /// The `.ckptignore` this run rescues, verifies and measures under:
     /// resolved once, when the run begins.
     policy: Option<ResolvedPolicy>,
+    /// The owner's `--keep-branch`, for the history check after the move.
+    keep_branch: bool,
 }
 
 /// The tree proven against its rescue: the tip it was proven against and what
@@ -267,6 +270,7 @@ impl<'a> Run<'a> {
             delta_rescues: 0,
             identity: None,
             policy: None,
+            keep_branch: record.reclaim.as_ref().is_some_and(|i| i.keep_branch),
         }
     }
 
@@ -322,6 +326,7 @@ impl<'a> Run<'a> {
     // ---- step 1 to 3 ------------------------------------------------
 
     fn fresh(mut self, plan: &ReclaimPlan) -> Result<ReclaimReport, CheckpointError> {
+        self.keep_branch = plan.keep_branch;
         let record = plan.record.clone();
         let canonical = canonical_tree(Path::new(&record.path))?;
         if canonical.to_str() != Some(record.path.as_str()) {
@@ -633,6 +638,13 @@ impl<'a> Run<'a> {
         recorded_tip: String,
     ) -> Result<ReclaimReport, CheckpointError> {
         let resumed_deleting = phase == PHASE_DELETING;
+        // The history checks the plan made were made BEFORE the tree moved
+        // and BEFORE the rescue was written; a commit or an edit can have
+        // landed since. Ask again, on the tree where it now stands. Not once
+        // a delete is under way: files already gone would read as edits.
+        if !resumed_deleting {
+            self.recheck_history(&trash)?;
+        }
         // Prove the tree against the rescue, saving what a still-running
         // process added. The walk that proves it is the delete's accounting.
         let settled = self.settle(&trash, resumed_deleting)?;
@@ -824,14 +836,59 @@ impl<'a> Run<'a> {
         }
     }
 
+    /// Version-control state that gates the reclaim, asked of the tree in the
+    /// trash: anything the plan would now refuse on moves the tree back and
+    /// refuses with the plan's own code.
+    fn recheck_history(&self, trash: &Trash) -> Result<(), CheckpointError> {
+        // Under the policy this run began with (possibly inherited from the
+        // project), never one re-derived from the trashed tree's own files.
+        let policy = match self.trash_policy(&trash.path) {
+            Ok(policy) => policy,
+            Err(err) => return Err(self.undo_rename_as(trash, &err.message, "ws/policy-changed")),
+        };
+        let status =
+            match workspace_status_under(&trash.path, &self.store, Some(&self.head), Some(&policy))
+            {
+                Ok(status) => status,
+                Err(err) => {
+                    return Err(self.undo_rename_as(
+                        trash,
+                        &format!(
+                            "the tree in the trash area could not be looked at again: {}",
+                            err.message
+                        ),
+                        "ws/cannot-tell",
+                    ))
+                }
+            };
+        let (blockers, _) = super::history_blockers(&trash.path, &status, self.keep_branch);
+        match blockers.first() {
+            None => Ok(()),
+            Some(blocker) => Err(self.undo_rename_as(
+                trash,
+                &format!(
+                    "{} (this appeared after the plan was made, while the tree was being \
+                     saved and moved)",
+                    blocker.message
+                ),
+                blocker.code,
+            )),
+        }
+    }
+
     /// Move the tree back to its own path and set the record to `ready`, or
     /// say exactly where things stand. Always returns the refusal to give.
     fn undo_rename(&self, trash: &Trash, why: &str) -> CheckpointError {
+        self.undo_rename_as(trash, why, "ws/tree-changing")
+    }
+
+    /// [`Self::undo_rename`] refusing with `code`.
+    fn undo_rename_as(&self, trash: &Trash, why: &str, code: &'static str) -> CheckpointError {
         let back = trash.parent.rename_noreplace(&trash.rel(), &trash.name);
         match back {
             Ok(()) => match self.rollback_intent() {
                 Ok(()) => refusal(
-                    "ws/tree-changing",
+                    code,
                     format!(
                         "{why}. The tree was moved back to {} and nothing was deleted",
                         self.record.path
@@ -844,7 +901,7 @@ impl<'a> Run<'a> {
                         "{why}; the tree is back in place but its record could not be reset: {}",
                         err.message
                     ),
-                    "ws/tree-changing",
+                    code,
                 ),
             },
             Err(err) => stopped(
@@ -855,7 +912,7 @@ impl<'a> Run<'a> {
                     err.message,
                     trash.path.display()
                 ),
-                "ws/tree-changing",
+                code,
             ),
         }
     }

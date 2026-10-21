@@ -286,28 +286,6 @@ pub fn plan(
             ),
         ));
     }
-    // Protected metadata beneath an IGNORED path: the walk prunes the
-    // directory above it, so a nested repository there is never listed and
-    // would be deleted with its history. Its own refusal, naming the path.
-    if !status.protected_in_ignored.is_empty() {
-        blockers.push(Blocker::verdict(
-            "ws/nested-vcs-ignored",
-            format!(
-                "version-control metadata inside an ignored directory would be deleted \
-                 without rescue, and its history exists nowhere else unless you know it \
-                 does: {}. `.ckptignore` ignores the directory above it, so it is neither \
-                 saved nor looked at; push or move the repository out, or stop ignoring \
-                 its directory",
-                status
-                    .protected_in_ignored
-                    .iter()
-                    .take(5)
-                    .map(String::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        ));
-    }
     // Other protected metadata would be deleted without rescue.
     let nested: Vec<&str> = status
         .protected
@@ -334,6 +312,77 @@ pub fn plan(
                     .iter()
                     .take(5)
                     .copied()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        ));
+    }
+    // Another registered workspace living inside this one.
+    let inner: Vec<String> = registry
+        .list()?
+        .records
+        .into_iter()
+        .filter(|r| {
+            r.workspace_id != record.workspace_id
+                && r.state != STATE_RECLAIMED
+                && paths_overlap_inside(&tree, &r.path)
+        })
+        .map(|r| r.name)
+        .collect();
+    if !inner.is_empty() {
+        blockers.push(Blocker::verdict(
+            "ws/contains-workspace",
+            format!(
+                "registered workspace(s) live inside this tree: {}. Reclaim them first",
+                inner.join(", ")
+            ),
+        ));
+    }
+    // A mount point anywhere in the tree (ignored directories included:
+    // they are deleted too) is somebody else's data. Nothing is written
+    // before this is known. The status already said the tree cannot be read
+    // when it could not; one such blocker is enough.
+    blockers.extend(mounts::scan_tree(&tree).blockers(blockers.iter().any(|b| b.cannot_tell)));
+    // Version control, and the history that sits where the walk does not look.
+    let (history, vcs_facts) = history_blockers(&tree, &status, options.keep_branch);
+    plan.vcs = vcs_facts;
+    blockers.extend(history);
+
+    plan.status = Some(status);
+    plan.blockers = blockers;
+    Ok(Plan::Fresh(Box::new(plan)))
+}
+
+/// The refusals about HISTORY that exists nowhere else: version-control
+/// metadata hidden under an ignored path, tracked files git was told not to
+/// watch or that have uncommitted edits under an ignored path, and the
+/// repository's own state (unpushed commits and the rest). The plan asks them
+/// before anything is written; a reclaim asks them again after the tree has
+/// moved into the trash, because a commit or an edit can land in between.
+/// Returns the blockers and the version-control facts behind them.
+pub(crate) fn history_blockers(
+    tree: &Path,
+    status: &WorkspaceStatus,
+    keep_branch: bool,
+) -> (Vec<Blocker>, VcsReclaim) {
+    let mut blockers: Vec<Blocker> = Vec::new();
+    // Protected metadata beneath an IGNORED path: the walk prunes the
+    // directory above it, so a nested repository there is never listed and
+    // would be deleted with its history. Its own refusal, naming the path.
+    if !status.protected_in_ignored.is_empty() {
+        blockers.push(Blocker::verdict(
+            "ws/nested-vcs-ignored",
+            format!(
+                "version-control metadata inside an ignored directory would be deleted \
+                 without rescue, and its history exists nowhere else unless you know it \
+                 does: {}. `.ckptignore` ignores the directory above it, so it is neither \
+                 saved nor looked at; push or move the repository out, or stop ignoring \
+                 its directory",
+                status
+                    .protected_in_ignored
+                    .iter()
+                    .take(5)
+                    .map(String::as_str)
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
@@ -410,42 +459,16 @@ pub fn plan(
             ));
         }
     }
-    // Another registered workspace living inside this one.
-    let inner: Vec<String> = registry
-        .list()?
-        .records
-        .into_iter()
-        .filter(|r| {
-            r.workspace_id != record.workspace_id
-                && r.state != STATE_RECLAIMED
-                && paths_overlap_inside(&tree, &r.path)
-        })
-        .map(|r| r.name)
-        .collect();
-    if !inner.is_empty() {
-        blockers.push(Blocker::verdict(
-            "ws/contains-workspace",
-            format!(
-                "registered workspace(s) live inside this tree: {}. Reclaim them first",
-                inner.join(", ")
-            ),
-        ));
-    }
-    // A mount point anywhere in the tree (ignored directories included:
-    // they are deleted too) is somebody else's data. Nothing is written
-    // before this is known. The status already said the tree cannot be read
-    // when it could not; one such blocker is enough.
-    blockers.extend(mounts::scan_tree(&tree).blockers(blockers.iter().any(|b| b.cannot_tell)));
     // Version control.
-    plan.vcs = vcs::probe(&tree);
-    blockers.extend(vcs::blockers(&plan.vcs, options.keep_branch));
+    let vcs_facts = vcs::probe(tree);
+    blockers.extend(vcs::blockers(&vcs_facts, keep_branch));
     // The status's own git facts gate the checks above (H3 reads them). When
     // they could not be obtained for a tree that is, or appears to be, a
     // repository (git failing on a corrupt index, say), the tracked-and-edited
     // question is unanswered, so this is "cannot tell", not "nothing found".
     if let Vcs::Unknown { reason } = &status.vcs {
         let git_absent = reason.contains("not found");
-        if (!git_absent || inside_a_repository(&tree))
+        if (!git_absent || inside_a_repository(tree))
             && !blockers.iter().any(|b| b.code == "ws/vcs-unknown")
         {
             blockers.push(Blocker::cannot_tell(
@@ -458,9 +481,7 @@ pub fn plan(
         }
     }
 
-    plan.status = Some(status);
-    plan.blockers = blockers;
-    Ok(Plan::Fresh(Box::new(plan)))
+    (blockers, vcs_facts)
 }
 
 /// Does `tree` or any directory above it hold a `.git`? (Used only to decide
