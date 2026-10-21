@@ -299,15 +299,20 @@ mod tests {
     fn cannot_tell_vocabulary_is_covered() {
         // STORE-FORMAT.md §7.1: EPERM EACCES EBUSY EMFILE ENFILE EAGAIN EIO
         // ETIMEDOUT EISDIR UNKNOWN — every one reachable through the table.
+        // The numbers are the platform's own (they differ on macOS).
+        #[cfg(target_os = "macos")]
+        let (eagain, etimedout) = (35, 60);
+        #[cfg(not(target_os = "macos"))]
+        let (eagain, etimedout) = (11, 110);
         for (errno, spelling) in [
             (1, "EPERM"),
             (13, "EACCES"),
             (16, "EBUSY"),
             (24, "EMFILE"),
             (23, "ENFILE"),
-            (11, "EAGAIN"),
+            (eagain, "EAGAIN"),
             (5, "EIO"),
-            (110, "ETIMEDOUT"),
+            (etimedout, "ETIMEDOUT"),
             (21, "EISDIR"),
         ] {
             let err = std::io::Error::from_raw_os_error(errno);
