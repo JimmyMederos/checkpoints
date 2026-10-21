@@ -3,8 +3,8 @@
 #
 #   scripts/bench.sh <tree> [runs]
 #
-# Builds the release CLI, then for each run: cold save into a fresh store,
-# no-change save, save after touching one file, materialize the checkpoint
+# Builds the release CLI (or the profile named by CKPT_PROFILE), then for
+# each run: cold save into a fresh store, no-change save, save after touching one file, materialize the checkpoint
 # into an empty directory (prove --into), and diff on the clean tree. The
 # tree is only read (the one-file change happens in a scratch copy). A second
 # pair of measurements (cold_ign20, nochange_ign20) repeats the cold and
@@ -17,8 +17,10 @@ set -euo pipefail
 tree=${1:?usage: scripts/bench.sh <tree> [runs]}
 runs=${2:-3}
 repo=$(cd "$(dirname "$0")/.." && pwd)
-cargo build --quiet --release -p checkpoint-cli --manifest-path "$repo/Cargo.toml"
-bin="${CARGO_TARGET_DIR:-$repo/target}/release/ckpt"
+# CKPT_PROFILE=dist benchmarks the `dist` build profile instead of `release`.
+profile=${CKPT_PROFILE:-release}
+cargo build --quiet --profile "$profile" -p checkpoint-cli --manifest-path "$repo/Cargo.toml"
+bin="${CARGO_TARGET_DIR:-$repo/target}/$profile/ckpt"
 
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/ckpt-bench.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT

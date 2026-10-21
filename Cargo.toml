@@ -48,4 +48,18 @@ zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
 subtle = { version = "2.6", default-features = false }
 
 [profile.release]
-debug = true
+# Line tables keep file:line in the frames of RUST_BACKTRACE output at a
+# third of the size of full debug info (34 MB against 96 MB for `ckpt`).
+# `strip = "debuginfo"` is deliberately NOT set here: it removes these line
+# tables again, leaving function names but no file:line.
+debug = "line-tables-only"
+
+# `cargo build --profile dist` for shipped binaries: stripped (7 MB; panic
+# messages still name file:line, backtrace frames show function names only),
+# thin LTO and one codegen unit.
+[profile.dist]
+inherits = "release"
+debug = false
+strip = "debuginfo"
+lto = "thin"
+codegen-units = 1
