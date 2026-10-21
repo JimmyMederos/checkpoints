@@ -742,6 +742,15 @@ impl<'a> Run<'a> {
                 _ => None,
             };
             if let Some(tip) = proven {
+                // The tree matches the tip; the store must still be able to
+                // serve it. A resumed run is a new process that has proven
+                // nothing, and the store can have lost objects since (a
+                // fresh run's `proven` set makes this a no-op for what it
+                // already read back). Nothing is deleted on a rescue the
+                // store cannot serve.
+                let proven_now = verify_objects(&self.store, &tip, &mut self.proven)?;
+                self.objects_verified += proven_now.objects;
+                self.bytes_verified += proven_now.bytes;
                 let known = self.known_from(&check.walked, &tip)?;
                 return Ok(Settled { tip, known });
             }

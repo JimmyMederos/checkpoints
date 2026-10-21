@@ -742,3 +742,39 @@ fn hard_linked_files_do_not_stop_the_delete() {
         "{restored:?}"
     );
 }
+
+#[test]
+fn a_resumed_delete_refuses_when_the_store_can_no_longer_serve_the_rescue() {
+    let sb = Sandbox::new("resume-objects");
+    let tree = sb.tree("alpha");
+    // Big enough to be stored as its own loose object, not inside a pack.
+    let big = "0123456789abcdef".repeat(100_000);
+    write(&tree, "docs/big.txt", &big);
+    let id = sb.adopt(&tree);
+    crash_in_deleting(&sb);
+    // The tree is still whole in the trash, but the rescue's objects are gone
+    // from the store: deleting now would destroy the only copy.
+    // Only the CONTENT of docs/big.txt is removed, so the manifests still
+    // read and the tree still compares equal: nothing but an object check
+    // notices.
+    let digest = checkpoint_format::sha256_hex(big.as_bytes());
+    let mut removed = 0;
+    for (name, _) in ws_sandbox::files_under(&sb.store().join("objects")) {
+        if name.replace('/', "").ends_with(&digest) {
+            fs::remove_file(sb.store().join("objects").join(name)).unwrap();
+            removed += 1;
+        }
+    }
+    assert_eq!(removed, 1, "the blob for docs/big.txt is a loose object");
+    let trash = trash_tree(&sb);
+    let out = sb.ckpt(&["ws", "reclaim", "alpha", "--yes", "--json"]);
+    assert_ne!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.contains("ws/rescue-unverified"),
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(trash.join("src/lib.rs").exists(), "nothing was deleted");
+    assert_eq!(text(&sb.record(&id), &["state"]), "reclaiming");
+}
