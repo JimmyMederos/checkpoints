@@ -62,9 +62,16 @@ impl SwappableStore {
     /// The adversarial swap: rename the witnessed root away, plant a fresh
     /// directory at its name.
     fn swap(&self) {
+        self.try_swap().unwrap();
+    }
+
+    /// The same swap, reporting whether the OS allowed it. Windows refuses to
+    /// rename a directory while a handle is open inside it.
+    fn try_swap(&self) -> std::io::Result<()> {
         let old = self.base.join("store-old");
-        std::fs::rename(&self.store, &old).unwrap();
+        std::fs::rename(&self.store, &old)?;
         std::fs::create_dir(&self.store).unwrap();
+        Ok(())
     }
 
     fn publisher(&self) -> Publisher {
@@ -134,10 +141,14 @@ fn root_replaced_before_dedup_refuses_typed_and_certifies_nothing() {
 /// refusal and NO receipt.
 #[test]
 fn root_swapped_after_content_verified_refuses_and_issues_no_dedup_receipt() {
-    struct SwapOnVerified(SwappableStore);
+    struct SwapOnVerified(SwappableStore, Arc<std::sync::atomic::AtomicBool>);
     impl DedupProbe for SwapOnVerified {
         fn on_content_verified(&self, _hash: &str) {
-            self.0.swap();
+            let swapped = self.0.try_swap();
+            // Unix always allows it; Windows refuses while the dedup holds the
+            // object open inside the store (asserted below).
+            assert!(swapped.is_ok() || cfg!(windows), "{swapped:?}");
+            self.1.store(swapped.is_ok(), Ordering::SeqCst);
         }
     }
 
@@ -146,13 +157,25 @@ fn root_swapped_after_content_verified_refuses_and_issues_no_dedup_receipt() {
     let bytes = b"guard-two-payload";
     assert!(!pubr.publish_bytes("blob", bytes).unwrap().deduped);
 
-    let probed = st.publisher_with(Arc::new(SwapOnVerified(SwappableStore {
-        base: st.base.clone(),
-        store: st.store.clone(),
-    })));
-    let err = probed.publish_bytes("blob", bytes).unwrap_err();
-    assert_eq!(err.code, "fs/root-identity-changed", "{err}");
-    st.assert_replacement_tree_empty();
+    let swapped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let probed = st.publisher_with(Arc::new(SwapOnVerified(
+        SwappableStore {
+            base: st.base.clone(),
+            store: st.store.clone(),
+        },
+        Arc::clone(&swapped),
+    )));
+    let result = probed.publish_bytes("blob", bytes);
+    if swapped.load(Ordering::SeqCst) {
+        let err = result.unwrap_err();
+        assert_eq!(err.code, "fs/root-identity-changed", "{err}");
+        st.assert_replacement_tree_empty();
+    } else {
+        // Windows: the OS would not let the root be swapped under the open
+        // object, so nothing was detached and the dedup is genuine.
+        assert!(cfg!(windows));
+        assert!(result.unwrap().deduped);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -190,13 +213,21 @@ fn final_name_replaced_by_a_regular_file_inside_dedup_refuses_typed() {
         attacker_bytes.clone(),
     )));
     let err = probed.publish_bytes("blob", bytes).unwrap_err();
-    assert_eq!(err.code, "cas/address-unverified", "{err}");
-    assert_eq!(
-        err.detail.get("reason").and_then(|v| v.as_str()),
-        Some("identity"),
-        "detail: {:?}",
-        err.detail
-    );
+    if cfg!(windows) {
+        // Windows has no public file identity (`backend::file_identity` is
+        // `None` there by design), so the inode leg cannot fire. The content
+        // leg refuses instead: the freshly reopened name is hashed again
+        // under the expected-length budget, and the attacker's file is longer.
+        assert_eq!(err.code, "fs/budget-exceeded", "{err}");
+    } else {
+        assert_eq!(err.code, "cas/address-unverified", "{err}");
+        assert_eq!(
+            err.detail.get("reason").and_then(|v| v.as_str()),
+            Some("identity"),
+            "detail: {:?}",
+            err.detail
+        );
+    }
 
     // The attacker content stands untouched — refused, not repaired.
     assert_eq!(std::fs::read(&address).unwrap(), attacker_bytes);
@@ -292,15 +323,22 @@ fn same_length_swap_before_hash_hashes_the_witnessed_inode_not_the_path() {
     let address = st.object_address(bytes);
     let probed = st.publisher_with(Arc::new(SwapAfterOpen(address.clone(), attacker)));
     let err = probed.publish_bytes("blob", bytes).unwrap_err();
-    assert_eq!(err.code, "cas/address-unverified", "{err}");
-    // The held-handle hash saw the TRUE bytes (digest matched the address),
-    // then the witness caught the swapped inode.
-    assert_eq!(
-        err.detail.get("reason").and_then(|v| v.as_str()),
-        Some("identity"),
-        "detail: {:?}",
-        err.detail
-    );
+    if cfg!(windows) {
+        // No public file identity on Windows (see the twin above): the
+        // content leg hashes the swapped-in bytes, which are the same length
+        // but not the object, and refuses `cas/corrupt-object`.
+        assert_eq!(err.code, "cas/corrupt-object", "{err}");
+    } else {
+        assert_eq!(err.code, "cas/address-unverified", "{err}");
+        // The held-handle hash saw the TRUE bytes (digest matched the
+        // address), then the witness caught the swapped inode.
+        assert_eq!(
+            err.detail.get("reason").and_then(|v| v.as_str()),
+            Some("identity"),
+            "detail: {:?}",
+            err.detail
+        );
+    }
     // Attacker bytes stand untouched.
     assert_eq!(std::fs::read(&address).unwrap(), attacker);
 }

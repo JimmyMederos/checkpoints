@@ -614,6 +614,11 @@ fn curdir_and_redundant_separators_collapse() {
 /// ".."-chains reaching past the filesystem root clamp AT THE ROOT
 /// without error ("/.. == /"), per POSIX; Windows prefix roots behave
 /// identically via pop()'s no-op-at-root semantics.
+///
+/// Unix spelling: `/` is a root there. On Windows `/..` is drive-relative
+/// (it resolves against the current drive, `E:\`), so the Windows twin is
+/// `normalization_shape_table_windows_prefix_rows` (`C:\..` clamps at `C:\`).
+#[cfg(unix)]
 #[test]
 fn dotdot_chain_clamps_at_filesystem_root() {
     assert_eq!(norm("/.."), PathBuf::from("/"));

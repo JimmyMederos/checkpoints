@@ -63,7 +63,29 @@ fn persistent_root_replacement_refuses_at_every_gc_authority_boundary() {
             std::env::set_var("CHECKPOINT_PAUSE_RELEASE", &release);
             let child = paused_gc(root.clone(), seam);
             wait_for(&signal);
-            std::fs::rename(&root, &displaced).unwrap();
+            if let Err(refused) = std::fs::rename(&root, &displaced) {
+                // Windows only: a directory that holds open handles (the
+                // writer lock, the guard file) cannot be renamed, so past the
+                // first boundary the swap itself is impossible. Then there is
+                // nothing to refuse: GC must finish on the original, and the
+                // would-be replacement must be untouched.
+                assert!(cfg!(windows), "{seam}: {refused}");
+                assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
+                std::fs::write(&release, b"release\n").unwrap();
+                child
+                    .join()
+                    .unwrap()
+                    .unwrap_or_else(|error| panic!("{seam}: {error:?}"));
+                assert!(replacement
+                    .join(replacement_record.strip_prefix(&replacement).unwrap())
+                    .exists());
+                clear_pause_env();
+                let _ = std::fs::remove_file(signal);
+                let _ = std::fs::remove_file(release);
+                std::fs::remove_dir_all(root).unwrap();
+                std::fs::remove_dir_all(replacement).unwrap();
+                return;
+            }
             std::fs::rename(&replacement, &root).unwrap();
             std::fs::write(&release, b"release\n").unwrap();
             let error = match child.join().unwrap() {
@@ -108,7 +130,25 @@ fn swap_back_cannot_mix_an_attacker_mark_with_the_original_sweep() {
         std::env::set_var("CHECKPOINT_PAUSE_RELEASE", &release);
         let child = paused_gc(root.clone(), "gc:authority-opened-before-mark");
         wait_for(&signal);
-        std::fs::rename(&root, &displaced).unwrap();
+        if let Err(refused) = std::fs::rename(&root, &displaced) {
+            // Windows only (see the first test): the store holds open
+            // handles, so the swap cannot be staged. The sweep runs on the
+            // original and the attacker tree is left alone.
+            assert!(cfg!(windows), "{refused}");
+            assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
+            std::fs::write(&release, b"release\n").unwrap();
+            child.join().unwrap().unwrap();
+            assert!(!original_record.exists());
+            assert!(!original_blob.exists());
+            assert!(attacker_record.exists());
+            assert!(attacker_blob.exists());
+            clear_pause_env();
+            let _ = std::fs::remove_file(signal);
+            let _ = std::fs::remove_file(release);
+            std::fs::remove_dir_all(root).unwrap();
+            std::fs::remove_dir_all(attacker).unwrap();
+            return;
+        }
         std::fs::rename(&attacker, &root).unwrap();
         std::fs::rename(&root, &attacker_displaced).unwrap();
         std::fs::rename(&displaced, &root).unwrap();
@@ -130,6 +170,26 @@ fn swap_back_cannot_mix_an_attacker_mark_with_the_original_sweep() {
     });
 }
 
+/// On Windows a store directory that holds a live writer lock (open handles)
+/// cannot be renamed into a root's place, so the replacement-with-a-held-lock
+/// scenario of the Unix test below cannot be staged there. This is the
+/// property that makes it impossible, on the real lock.
+#[cfg(windows)]
+#[test]
+fn a_store_holding_a_live_writer_lock_cannot_be_renamed_over_a_root() {
+    let replacement = fixture();
+    let mut lock = checkpoint_store::StoreLock::new(&replacement).unwrap();
+    lock.acquire("writer").unwrap();
+    let moved = replacement.with_extension("moved");
+    let error = std::fs::rename(&replacement, &moved).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(replacement.join("lock.json").exists());
+    let _ = lock.release();
+    std::fs::remove_dir_all(replacement).unwrap();
+}
+
+/// Unix: Windows cannot stage this (see the test above).
+#[cfg(unix)]
 #[test]
 fn replacement_store_writer_lock_is_never_bypassed() {
     with_clock("4102444800000", || {
