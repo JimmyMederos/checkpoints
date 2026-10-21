@@ -918,7 +918,8 @@ fn scope_normalization_refusals_match_js() {
 #[test]
 fn root_identity_matches_the_js_recipe() {
     let base = TempDir::new("identity");
-    let identity = checkpoint_capture::root_identity(base.path());
+    let identity = checkpoint_capture::legacy_root_identity(base.path());
+    assert!(checkpoint_capture::is_legacy_root_identity(&identity));
     assert_eq!(identity.len(), 32);
     assert!(
         identity
@@ -929,6 +930,24 @@ fn root_identity_matches_the_js_recipe() {
     // Recompute the JS recipe by hand over the same lexical input.
     let lowered = base.path().to_string_lossy().to_lowercase();
     assert_eq!(identity, sha256_hex(lowered.as_bytes())[..32].to_string());
+}
+
+/// The current identity is distinguishable from a legacy one, so the two can
+/// never compare equal, and it hashes the canonical path without folding.
+#[test]
+fn root_identity_is_prefixed_canonical_and_never_equal_to_a_legacy_one() {
+    let base = TempDir::new("identity-v2");
+    let identity = checkpoint_capture::root_identity(base.path());
+    assert!(identity.starts_with("r2-"), "{identity}");
+    assert_eq!(identity.len(), 3 + 32);
+    assert!(!checkpoint_capture::is_legacy_root_identity(&identity));
+    assert_ne!(
+        identity,
+        checkpoint_capture::legacy_root_identity(base.path())
+    );
+    let canonical = std::fs::canonicalize(base.path()).unwrap();
+    let want = sha256_hex(canonical.to_string_lossy().as_bytes());
+    assert_eq!(identity, format!("r2-{}", &want[..32]));
 }
 
 #[test]
@@ -950,5 +969,30 @@ fn timestamp_public_paths_preserve_milliseconds_and_pre_epoch_clamp() {
     assert_eq!(
         checkpoint_capture::payload::iso8601_utc(before),
         "1970-01-01T00:00:00.000Z"
+    );
+}
+
+/// Two directories whose paths differ only by case are different roots on a
+/// case-sensitive volume. A false "same root" lets a restore or an inherited
+/// policy act on the wrong directory, so the identity must not fold case.
+#[test]
+fn case_variant_sibling_directories_have_different_root_identities() {
+    let base = TempDir::new("identity-case");
+    let lower = base.path().join("proj");
+    let upper = base.path().join("PROJ");
+    std::fs::create_dir(&lower).unwrap();
+    if std::fs::create_dir(&upper).is_err() {
+        return; // a case-insensitive volume: the two names are one directory
+    }
+    assert_ne!(
+        checkpoint_capture::root_identity(&lower),
+        checkpoint_capture::root_identity(&upper)
+    );
+    // The same directory reached through a symlink is the same root.
+    let link = base.path().join("link");
+    std::os::unix::fs::symlink(&lower, &link).unwrap();
+    assert_eq!(
+        checkpoint_capture::root_identity(&lower),
+        checkpoint_capture::root_identity(&link)
     );
 }

@@ -38,7 +38,7 @@
 use std::path::{Path, PathBuf};
 
 use checkpoint_capture::ignore::read_ignore_bytes;
-use checkpoint_capture::{root_identity, IgnoreSet, IGNORE_FILE};
+use checkpoint_capture::{is_legacy_root_identity, root_identity, IgnoreSet, IGNORE_FILE};
 use checkpoint_format::error::refusal;
 use checkpoint_format::{sha256_hex, CheckpointError, JsonObject, JsonValue};
 use checkpoint_fs::{lexical_resolve, PlatformRootedDir};
@@ -311,6 +311,15 @@ fn project_root(tree: &Path, store: &Path) -> Result<Option<PathBuf>, String> {
         }
     };
     let captured = head.root_id();
+    // A legacy (case-folded) identity cannot confirm a directory: it also
+    // names every case-variant sibling. Fail safe: no inheritance until the
+    // next save of the project records a current identity.
+    if captured.is_some_and(is_legacy_root_identity) {
+        return Err(format!(
+            "the project was last saved by an older version whose root identity ignores letter              case, so {} cannot be confirmed as the project root (save the project again to              record a current identity)",
+            candidate.display()
+        ));
+    }
     let canonical = std::fs::canonicalize(&candidate).ok();
     let matches = captured.is_some_and(|id| {
         id == root_identity(&candidate)

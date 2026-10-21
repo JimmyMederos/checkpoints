@@ -85,11 +85,55 @@ impl CaptureSink for MemorySink {
     }
 }
 
-/// A stable identity for a root, so restore can refuse a different one —
-/// the exact `rootIdentity` port (`files-lane.mjs:585-587`): first 32 hex
-/// chars of sha256 over the LEXICALLY resolved path, lowercased. Never
-/// touches the filesystem (JS `path.resolve` doesn't either).
+/// The prefix of a current root identity. A legacy identity (the JS recipe,
+/// [`legacy_root_identity`]) is 32 bare hex characters and never has it, so
+/// the two can never be equal and a legacy id is recognisable.
+pub const ROOT_ID_PREFIX: &str = "r2-";
+
+/// A stable identity for a root, so restore (and workspace policy
+/// inheritance) can refuse a different one.
+///
+/// `r2-` plus the first 32 hex characters of sha256 over the root's CANONICAL
+/// path exactly as the filesystem reports it (`std::fs::canonicalize`:
+/// symlinks resolved, case as stored on disk), or over the lexically resolved
+/// path when the root cannot be canonicalized (it does not exist yet). The
+/// path is NOT case-folded: case-insensitivity is a property of a volume, not
+/// of an OS, and folding made `proj` and `PROJ` the same root on a
+/// case-sensitive one. The rule is that a false "same root" must be
+/// impossible; a false "different root" only costs `--accept-different-root`.
+///
+/// On a case-insensitive volume the answer depends on what `canonicalize`
+/// returns for a case-variant spelling. On Windows it returns the on-disk
+/// casing (`GetFinalPathNameByHandle`), so variants agree. On macOS
+/// `realpath(3)` is not documented to normalise case, so a variant spelling
+/// may get a different identity, which is the safe direction. This has not
+/// been run on either platform.
 pub fn root_identity(root_path: &Path) -> String {
+    let resolved = crate::walk::lexical_resolve(root_path);
+    let canonical = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(path_bytes(&canonical));
+    let digest = hasher.finalize();
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{ROOT_ID_PREFIX}{}", &hex[..32])
+}
+
+#[cfg(unix)]
+fn path_bytes(path: &Path) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    path.as_os_str().as_bytes().to_vec()
+}
+
+#[cfg(not(unix))]
+fn path_bytes(path: &Path) -> Vec<u8> {
+    path.to_string_lossy().as_bytes().to_vec()
+}
+
+/// The identity older versions wrote: the first 32 hex characters of sha256
+/// over the lexically resolved, LOWERCASED path (`rootIdentity`,
+/// `files-lane.mjs:585-587`). Kept to recognise old stores, never to compare
+/// against: see [`is_legacy_root_identity`].
+pub fn legacy_root_identity(root_path: &Path) -> String {
     let resolved = crate::walk::lexical_resolve(root_path);
     let lowered = resolved.to_string_lossy().to_lowercase();
     let mut hasher = sha2::Sha256::new();
@@ -97,6 +141,19 @@ pub fn root_identity(root_path: &Path) -> String {
     let digest = hasher.finalize();
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
     hex[..32].to_string()
+}
+
+/// Is `id` a case-folded legacy identity? Such an id cannot confirm that a
+/// directory is the one a checkpoint was captured from (it equates
+/// directories whose names differ only by case), so it is never treated as a
+/// match: a restore into it needs `--accept-different-root`, and a project
+/// saved under it lends no `.ckptignore` until the next save records a
+/// current identity.
+pub fn is_legacy_root_identity(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// ISO-8601 UTC with millisecond precision — the shape JS `Date#toISOString`

@@ -77,9 +77,9 @@ fn public_surface_and_ordinary_accounting_are_exact() {
         report.suggestions[0].reason,
         "largest directories in this root — exclude only if you do not want them checkpointed"
     );
-    assert_eq!(report.root_id.len(), 32);
-    assert!(report
-        .root_id
+    assert_eq!(report.root_id.len(), 3 + 32);
+    assert!(report.root_id.starts_with("r2-"));
+    assert!(report.root_id["r2-".len()..]
         .bytes()
         .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
     assert_eq!(report.ignore_file, ".ckptignore");

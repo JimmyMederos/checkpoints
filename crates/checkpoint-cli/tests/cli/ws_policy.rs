@@ -393,3 +393,65 @@ fn a_resumed_reclaim_refuses_when_the_inherited_policy_changed_since_it_began() 
     assert!(!Path::new(&trash).exists());
     assert_eq!(text(&w.sb.record(&id), &["state"]), "reclaimed");
 }
+
+#[test]
+fn a_case_variant_sibling_is_not_the_project_root() {
+    // `cp -a proj PROJ` copies the store, whose project head was saved from
+    // `proj`. PROJ has its own .ckptignore naming src/. It must not be taken
+    // for the project's, or a reclaim would free src/ without rescue.
+    let w = World::new("policy-case");
+    let upper = w.sb.0.join("PROJECT");
+    if fs::create_dir(&upper).is_err() {
+        return; // case-insensitive volume
+    }
+    fs::remove_dir(&upper).unwrap();
+    let copy = std::process::Command::new("cp")
+        .arg("-a")
+        .arg(w.sb.project())
+        .arg(&upper)
+        .status()
+        .unwrap();
+    assert!(copy.success());
+    fs::write(
+        upper.join(".ckptignore"),
+        "src/
+",
+    )
+    .unwrap();
+    let tree = w.bare_tree("wt2");
+    let store = upper.join(".checkpoints");
+    let out = w.sb.ckpt(&[
+        "ws",
+        "status",
+        tree.to_str().unwrap(),
+        "--store",
+        store.to_str().unwrap(),
+        "--json",
+    ]);
+    let doc = json(&out);
+    assert_eq!(text(&doc, &["policy", "source"]), "none", "{doc:?}");
+    assert_eq!(int(&doc, &["classes", "ignored", "files"]), 0);
+}
+
+#[test]
+fn restore_refuses_a_case_variant_sibling_of_the_saved_root() {
+    let w = World::new("restore-case");
+    let upper = w.sb.0.join("PROJECT");
+    if fs::create_dir(&upper).is_err() {
+        return;
+    }
+    write(
+        &upper,
+        "other.txt",
+        "x
+",
+    );
+    let out = w.sb.ckpt(&[
+        "restore-files",
+        "--root",
+        upper.to_str().unwrap(),
+        "--dry-run",
+    ]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("files/root-mismatch"), "{}", out.stderr);
+}

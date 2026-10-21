@@ -57,8 +57,9 @@ pub use ignore::{
     ignore_matches, in_selection, is_ignored, parse_ignore, read_ignore, IgnoreSet, IGNORE_FILE,
 };
 pub use payload::{
-    capture_files, capture_files_cached, capture_notices, iso8601_utc, normalize_scope_selectors,
-    root_identity, CaptureOutcome, CaptureRequest, CaptureSink, MemorySink, Notice, NoticeRow,
+    capture_files, capture_files_cached, capture_notices, is_legacy_root_identity, iso8601_utc,
+    legacy_root_identity, normalize_scope_selectors, root_identity, CaptureOutcome, CaptureRequest,
+    CaptureSink, MemorySink, Notice, NoticeRow,
 };
 pub use size_report::{size_report, SizeCategory, SizeReport, SizeReportRequest, SizeSuggestion};
 pub use stable_read::{
