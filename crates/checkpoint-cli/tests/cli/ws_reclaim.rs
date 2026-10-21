@@ -468,8 +468,27 @@ fn a_nested_repository_a_store_inside_the_tree_and_an_inner_workspace_all_refuse
 
     // The store lives inside the project directory: reclaiming the project
     // as a workspace would delete the rescue with it.
-    let out = sb.ckpt(&["ws", "adopt", sb.project().to_str().unwrap()]);
-    assert_eq!(out.code, 0, "{}", out.stderr);
+    // `ws adopt` no longer registers the project directory (H69), but a
+    // store written by an older version may hold such a record: make one by
+    // hand, from a real record of another tree, so the blocker is still
+    // proved on the real reclaim path.
+    let stray = sb.tree("stray");
+    let stray_id = sb.adopt(&stray);
+    let record_file = sb
+        .store()
+        .join("workspaces")
+        .join(format!("{stray_id}.json"));
+    let record = fs::read_to_string(&record_file).unwrap();
+    fs::write(
+        &record_file,
+        record.replace(stray.to_str().unwrap(), sb.project().to_str().unwrap()),
+    )
+    .unwrap();
+    fs::copy(
+        stray.join(".checkpoint-workspace"),
+        sb.project().join(".checkpoint-workspace"),
+    )
+    .unwrap();
     let doc = json(&sb.ckpt(&[
         "ws",
         "reclaim",

@@ -59,11 +59,37 @@ pub(crate) fn cmd_ws_adopt(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resu
             parsed.positional[1..].join(" "),
         ));
     }
-    let tree = match parsed.positional.get(1) {
-        Some(raw) => PathBuf::from(raw),
-        None => std::env::current_dir()?,
+    // The tree is always named. Defaulting to the working directory
+    // registered whatever directory the person happened to be in, a
+    // subdirectory of the project included, and wrote a marker there.
+    let Some(raw) = parsed.positional.get(1) else {
+        return Err(usage(
+            "ws adopt needs the path of the working tree to register: `ckpt ws adopt <path>`",
+            String::new(),
+        ));
     };
+    let tree = PathBuf::from(raw);
     let opened = resolve_store(parsed)?;
+    // The project directory (the store's own parent) is not a workspace of
+    // itself: its saves belong on the project's heads.
+    let project_dir = opened
+        .root
+        .parent()
+        .filter(|_| opened.root.file_name().and_then(|n| n.to_str()) == Some(".checkpoints"))
+        .and_then(|parent| std::fs::canonicalize(parent).ok());
+    if project_dir.is_some() && std::fs::canonicalize(&tree).ok() == project_dir {
+        return Err(refusal(
+            "ws/adopt-project-root",
+            format!(
+                "{} is the project directory itself, not a workspace of it. Nothing was \
+                 registered. A workspace is another working tree (a git worktree, an agent's \
+                 clone); name that: `ckpt ws adopt <path>`.",
+                tree.display()
+            ),
+            JsonObject::from([("path", JsonValue::from(tree.display().to_string()))]),
+        )
+        .into());
+    }
     let registry = Registry::open(&opened.root);
     let outcome = registry.adopt(AdoptRequest {
         tree: &tree,

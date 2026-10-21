@@ -42,6 +42,13 @@ impl Fixture {
         self.base.join("project")
     }
 
+    /// A second working tree, for `ws adopt` (the project itself is refused).
+    fn tree(&self) -> PathBuf {
+        let tree = self.base.join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        tree
+    }
+
     fn run(&self, args: &[&str]) -> Run {
         let output = Command::new(BIN)
             .current_dir(self.project())
@@ -85,6 +92,7 @@ impl Fixture {
                     &self.base.join("nostore").display().to_string(),
                 )
                 .replace("{PROJECT}", &self.project().display().to_string())
+                .replace("{TREE}", &self.tree().display().to_string())
             })
             .collect()
     }
@@ -535,7 +543,7 @@ const SUCCESSES: &[(&str, &[&str])] = &[
     ("diff", &["diff", "--root", "."]),
     ("ws list", &["ws", "list"]),
     ("ws status", &["ws", "status", "."]),
-    ("ws adopt", &["ws", "adopt", "."]),
+    ("ws adopt", &["ws", "adopt", "{TREE}"]),
     ("save unchanged", &["save", "--files", "--root", "."]),
     ("gc dry run", &["gc", "--dry-run"]),
     ("help", &["help"]),

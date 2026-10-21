@@ -414,22 +414,36 @@ fn h64_a_workspace_tree_is_never_saved_onto_the_projects_head() {
 }
 
 #[test]
-fn h64_the_project_directory_itself_may_be_adopted_as_a_workspace_and_still_saves() {
-    // Saving the project directory onto the project's head is the project
-    // save, whatever else is registered about that directory.
-    let w = World::initialised_and_saved("workspace-root");
-    let adopt = w.run(&w.proj(), &["ws", "adopt", "."]);
-    assert_eq!(adopt.code, 0, "{}{}", adopt.stdout, adopt.stderr);
-    assert!(w.proj().join(".checkpoint-workspace").exists());
-    fs::write(
-        w.proj().join("README.md"),
-        "changed
-",
-    )
-    .unwrap();
-    let out = w.run(&w.proj().join("src"), &["save"]);
+fn h69_ws_adopt_needs_a_path_and_never_adopts_the_project_itself() {
+    let w = World::initialised_and_saved("adopt");
+    let deep = w.proj().join("src/deep");
+    // No path: a usage error, nothing registered, no marker anywhere.
+    let out = w.run(&deep, &["ws", "adopt"]);
+    assert_eq!(out.code, 2, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.starts_with("REFUSED [cli/usage]"),
+        "{}",
+        out.stderr
+    );
+    assert!(!deep.join(".checkpoint-workspace").exists());
+    // The project directory is not a workspace of itself, however it is named.
+    for target in [".", w.proj().to_str().unwrap()] {
+        let out = w.run(&w.proj(), &["ws", "adopt", target]);
+        assert_eq!(out.code, 1, "{target}: {}{}", out.stdout, out.stderr);
+        assert!(
+            out.stderr.starts_with("REFUSED [ws/adopt-project-root]"),
+            "{}",
+            out.stderr
+        );
+        assert!(!w.proj().join(".checkpoint-workspace").exists());
+    }
+    let out = w.run(&deep, &["ws", "adopt", w.proj().to_str().unwrap()]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    // A tree that is not the project is adopted as before.
+    let tree = w.base.join("ws1");
+    fs::create_dir_all(&tree).unwrap();
+    let out = w.run(&deep, &["ws", "adopt", tree.to_str().unwrap()]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
-    assert!(out.stdout.starts_with("saved "), "{}", out.stdout);
 }
 
 // ------------------------------- H65: the directory must be the one that was saved
