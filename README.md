@@ -24,6 +24,12 @@ cargo build --release -p checkpoint-cli      # binary: target/release/ckpt
 cargo test --workspace
 ```
 
+## Where to keep a store
+
+A store must be on a local filesystem: its lock is an OS file lock
+(`flock` / `LockFileEx`), which network filesystems do not honour reliably.
+See `docs/CLI.md`.
+
 ## Quick tour
 
 ```sh

@@ -252,13 +252,34 @@ authority.
   the guard if its holder dies, and it is held only across one check-and-act.
   Writers from before the guard do not take it: a fleet mixing them keeps
   the old window until all are upgraded.
-- A HOLDER IS A PID PLUS ITS START TIME (and, on Linux, its PID namespace).
-  A same-host owner is taken to be dead only when provably so: no such
-  process in our PID namespace, or a live pid whose start time differs from
-  the one recorded (a reused pid). A pid from another PID namespace
-  (containers sharing a store over a bind mount) cannot be looked up here and
-  is never stale; neither is a pid whose probe failed. Stamps from before
-  these fields keep the old rule (a live pid is the holder).
+- A HOLDER IS A PID PLUS ITS START TIME, PID NAMESPACE AND BOOT (Linux). A
+  same-host owner is taken to be dead only on positive proof, and every doubt
+  is "alive":
+  * a different boot id on the same host: every process of that boot is gone
+    (the one case where "different" proves death);
+  * a missing `/proc/<pid>`, but only where that means something: our own
+    `/proc/self/stat` is readable (a chroot or sandbox without `/proc` makes
+    every pid look absent), `/proc` is not mounted with `hidepid` (which
+    hides other users' live processes), our PID namespace is known, and the
+    stamp's namespace is the same; a stamp from before namespaces were
+    recorded counts only when we are in the host's initial namespace
+    (`NSpid` has one entry);
+  * a live pid whose start time differs from the recorded one (a reused pid).
+  A pid from another namespace (containers sharing a store over a bind mount),
+  a hidden or missing `/proc`, and a probe that failed are never stale. The
+  macOS start time is `ps -o lstart=` (C locale, one-second resolution, any
+  other shape is "unknown"); the Windows one is `GetProcessTimes`.
+- THE STORE MUST BE ON A LOCAL FILESYSTEM. The guard is `flock` /
+  `LockFileEx`, and their behaviour on network filesystems (NFS, SMB, some
+  FUSE mounts) is unreliable: locks may silently not exclude. Do not share a
+  store across machines through one, and do not put a store on one to share
+  it between agents; give each machine its own store.
+- A RELEASE THAT CANNOT TAKE THE GUARD (a holder stuck for more than 2 s) does
+  not fail the verb whose work already succeeded: it leaves `lock.json` as it
+  is, records a `lock-release-deferred` notice and a late warning that `ckpt`
+  prints on stderr, and the lock is reclaimed as stale once the process has
+  exited. A `lock.guard` that is a symlink or directory refuses
+  `lock/guard-unusable` with the way out (remove it if no ckpt is running).
 - PACK MERGING UNDER THE LOCK IS BOUNDED: at most 64 MiB of pack input per
   save (up to a pack's 256 MiB only once the store holds more than 64
   packs), so a backlog is worked off over later saves and a merge cannot hold

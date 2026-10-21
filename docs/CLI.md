@@ -30,6 +30,14 @@ backoff (10 ms doubling to 500 ms, jittered) until the timeout, then refuses
 `retryable: true`. A holder that died on this host is taken over at once, with
 no wait; a holder on another host is never judged dead and is waited out.
 
+## Where the store may live
+
+On a local filesystem. The store lock is an OS lock (`flock` on Unix,
+`LockFileEx` on Windows) on `<store>/lock.guard`, and those are unreliable on
+network filesystems (NFS, SMB, some FUSE mounts): they may silently fail to
+exclude another writer. Keep a store on a local disk; to work on one tree from
+several machines, give each machine its own store.
+
 ## Usage errors
 
 An unknown command or flag is refused in one short line with a pointer, and
