@@ -105,7 +105,17 @@ impl CeremonyWorld {
         // this world fails to build and no rung can pass by accident.
         let init = run_cli_in(&box_, &["init", "--project", "ceremony"]);
         assert_eq!(init.code, 0, "init failed: {}", init.stderr);
-        let save = run_cli_in(&box_, &["save", "--files", "--root", "./work"]);
+        let save = run_cli_in(
+            &box_,
+            &[
+                "save",
+                "--files",
+                "--root",
+                "./work",
+                "--store",
+                ".checkpoints",
+            ],
+        );
         assert_eq!(save.code, 0, "save failed: {}", save.stderr);
 
         // THE PLANTS: never captured by any checkpoint.
@@ -546,7 +556,17 @@ impl SaveWorld {
         // the full production verb.
         let init = run_cli_in(&box_, &["init", "--project", "save-lane"]);
         assert_eq!(init.code, 0, "init failed: {}", init.stderr);
-        let save = run_cli_in(&box_, &["save", "--files", "--root", "./work"]);
+        let save = run_cli_in(
+            &box_,
+            &[
+                "save",
+                "--files",
+                "--root",
+                "./work",
+                "--store",
+                ".checkpoints",
+            ],
+        );
         assert_eq!(save.code, 0, "save failed: {}", save.stderr);
 
         SaveWorld { dir, box_, work }
@@ -613,7 +633,17 @@ fn repeated_save_derives_each_new_record_from_the_previous_tip() {
     let record1 = w.main_head().expect("record1 after world seed");
 
     std::fs::write(w.work.join("a.txt"), "v2\n").expect("modify tree");
-    let second = run_cli_in(&w.box_, &["save", "--files", "--root", "./work"]);
+    let second = run_cli_in(
+        &w.box_,
+        &[
+            "save",
+            "--files",
+            "--root",
+            "./work",
+            "--store",
+            ".checkpoints",
+        ],
+    );
     assert_eq!(second.code, 0, "{}{}", second.stderr, second.stdout);
     let record2 = w.main_head().expect("record2 after second save");
     assert_ne!(record1, record2, "a changed tree mints a new record");
@@ -632,7 +662,17 @@ fn repeated_save_derives_each_new_record_from_the_previous_tip() {
 fn repeated_saves_leave_command_journal_evidence() {
     let w = SaveWorld::new("rung-save-journal-evidence");
     std::fs::write(w.work.join("a.txt"), "v2\n").expect("modify tree");
-    let second = run_cli_in(&w.box_, &["save", "--files", "--root", "./work"]);
+    let second = run_cli_in(
+        &w.box_,
+        &[
+            "save",
+            "--files",
+            "--root",
+            "./work",
+            "--store",
+            ".checkpoints",
+        ],
+    );
     assert_eq!(second.code, 0, "{}{}", second.stderr, second.stdout);
 
     let journal = checkpoint_store::journal::CommandJournal::new(w.store_root());
@@ -662,7 +702,17 @@ fn save_on_a_rewound_head_rescues_the_displaced_tip() {
     let record1 = w.main_head().expect("record1");
 
     std::fs::write(w.work.join("a.txt"), "v2\n").expect("modify tree");
-    let second = run_cli_in(&w.box_, &["save", "--files", "--root", "./work"]);
+    let second = run_cli_in(
+        &w.box_,
+        &[
+            "save",
+            "--files",
+            "--root",
+            "./work",
+            "--store",
+            ".checkpoints",
+        ],
+    );
     assert_eq!(second.code, 0, "{}{}", second.stderr, second.stdout);
     let record2 = w.main_head().expect("record2");
 
@@ -681,7 +731,17 @@ fn save_on_a_rewound_head_rescues_the_displaced_tip() {
         )
         .expect("external rewind moves main");
 
-    let third = run_cli_in(&w.box_, &["save", "--files", "--root", "./work"]);
+    let third = run_cli_in(
+        &w.box_,
+        &[
+            "save",
+            "--files",
+            "--root",
+            "./work",
+            "--store",
+            ".checkpoints",
+        ],
+    );
     assert_eq!(third.code, 0, "{}{}", third.stderr, third.stdout);
     // THE RESCUE IS NAMED: the displaced tip AND the fork keeping it alive.
     assert!(
@@ -715,7 +775,17 @@ fn three_unchanged_saves_yield_three_distinct_records_with_valid_parents() {
     let w = SaveWorld::new("rung-save-no-change-distinct"); // seed already saved once
     let s1 = w.main_head().expect("first record");
 
-    let idle = run_cli_in(&w.box_, &["save", "--files", "--root", "./work"]);
+    let idle = run_cli_in(
+        &w.box_,
+        &[
+            "save",
+            "--files",
+            "--root",
+            "./work",
+            "--store",
+            ".checkpoints",
+        ],
+    );
     assert_eq!(
         idle.code, 0,
         "an unchanged re-save must not refuse: {}{}",

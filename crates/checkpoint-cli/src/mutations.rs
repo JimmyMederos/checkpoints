@@ -505,6 +505,27 @@ fn save_root(
                 )
                 .into());
             }
+        } else if !same_dir(&root) {
+            // No head yet, so there is no recorded identity to compare with.
+            // The only thing that can still confirm the pairing is where the
+            // store sits: its project is the directory it is in. Any other
+            // directory would have its identity stamped into this store by
+            // the save, so it must be stated with --store.
+            return Err(refusal(
+                "save/root-unconfirmed",
+                format!(
+                    "this store has no save yet, so nothing confirms that {} is its project \
+                     (the store is {}). Nothing was saved. To save that directory into this \
+                     store, pass --root <dir> together with --store <dir>.",
+                    root.display(),
+                    opened.root.display()
+                ),
+                JsonObject::from([
+                    ("root", JsonValue::from(root.display().to_string())),
+                    ("store", JsonValue::from(opened.root.display().to_string())),
+                ]),
+            )
+            .into());
         }
     }
     Ok(root)

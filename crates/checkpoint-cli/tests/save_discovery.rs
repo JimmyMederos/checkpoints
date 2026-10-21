@@ -617,3 +617,58 @@ fn diff_and_prove_from_a_subdirectory_compare_the_project_not_the_fragment() {
     let diff = w.run(&deep, &["diff", "--root", "."]);
     assert!(diff.stdout.contains("DIFFERENT ROOT"), "{}", diff.stdout);
 }
+
+// ------------- H48: a first save has no head to compare with, and is still checked
+
+#[test]
+fn h48_a_first_save_of_another_directory_is_unconfirmed_and_stamps_nothing() {
+    let w = World::new("first");
+    assert_eq!(w.run(&w.proj(), &["init", "--project", "demo"]).code, 0);
+    let other = w.home().join("other");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(
+        other.join("o.txt"),
+        "not this project
+",
+    )
+    .unwrap();
+    let out = w.run(
+        &w.proj().join("src"),
+        &["save", "--root", other.to_str().unwrap()],
+    );
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.starts_with("REFUSED [save/root-unconfirmed]"),
+        "{}",
+        out.stderr
+    );
+    assert!(
+        out.stderr
+            .contains("--root <dir> together with --store <dir>"),
+        "{}",
+        out.stderr
+    );
+    assert!(
+        w.heads(&w.proj()).contains("\"heads\": []"),
+        "a refused first save made a head"
+    );
+    // The store's own project directory is confirmed by where the store is.
+    let ok = w.run(&w.proj().join("src"), &["save"]);
+    assert_eq!(ok.code, 0, "{}{}", ok.stdout, ok.stderr);
+    // Stating both is the person's own responsibility.
+    let w2 = World::new("first-stated");
+    assert_eq!(w2.run(&w2.proj(), &["init", "--project", "demo"]).code, 0);
+    let other2 = w2.home().join("other");
+    fs::create_dir_all(&other2).unwrap();
+    let out = w2.run(
+        &w2.proj(),
+        &[
+            "save",
+            "--root",
+            other2.to_str().unwrap(),
+            "--store",
+            w2.store().to_str().unwrap(),
+        ],
+    );
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+}

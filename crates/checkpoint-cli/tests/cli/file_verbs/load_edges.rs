@@ -19,7 +19,18 @@ fn load_existing_link_plan_and_announcement_match_frozen_node() {
         symlink("target-a", cwd.join("work/link")).unwrap();
         assert_eq!(invoke(cwd, &["init", "--project", "wave3"]).code, 0);
         assert_eq!(
-            invoke(cwd, &["save", "--files", "--root", "./work"]).code,
+            invoke(
+                cwd,
+                &[
+                    "save",
+                    "--files",
+                    "--root",
+                    "./work",
+                    "--store",
+                    ".checkpoints"
+                ]
+            )
+            .code,
             0
         );
         std::fs::remove_file(cwd.join("work/link")).unwrap();
@@ -101,7 +112,17 @@ fn load_source_tip_moved_after_planning_refuses_without_load_effects() {
         "load:planned-before-confirm",
         &["load", "main", "--root", "./work", "--yes"],
         || {
-            let save = run(&temp.0, &["save", "--files", "--root", "./work"]);
+            let save = run(
+                &temp.0,
+                &[
+                    "save",
+                    "--files",
+                    "--root",
+                    "./work",
+                    "--store",
+                    ".checkpoints",
+                ],
+            );
             assert_eq!(save.code, 0, "{}", save.stderr);
             after_intervening_store = tree_bytes(&temp.0.join(".checkpoints"));
             after_intervening_tree = tree_bytes(&temp.0.join("work"));

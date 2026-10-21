@@ -479,7 +479,17 @@ fn load_stale_at_refuses_before_tree_effects() {
         .unwrap();
     let old_serial = &old_id[..8];
     std::fs::write(temp.0.join("work/one.txt"), b"new save\n").unwrap();
-    let save = run(&temp.0, &["save", "--files", "--root", "./work"]);
+    let save = run(
+        &temp.0,
+        &[
+            "save",
+            "--files",
+            "--root",
+            "./work",
+            "--store",
+            ".checkpoints",
+        ],
+    );
     assert_eq!(save.code, 0, "{}", save.stderr);
     std::fs::write(temp.0.join("work/one.txt"), b"live bytes\n").unwrap();
     let before = tree_bytes(&temp.0.join("work"));

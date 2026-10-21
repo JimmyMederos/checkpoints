@@ -81,7 +81,19 @@ fn redo_overwrite_restores_displaced_head_and_rescue_as_one_snapshot() {
     let world = World::new("redo-overwrite");
     assert_eq!(world.run(&["fork", "main", "side", "--yes"]).code, 0);
     std::fs::write(world.cwd.join("work/one.txt"), b"two\n").unwrap();
-    assert_eq!(world.run(&["save", "--files", "--root", "./work"]).code, 0);
+    assert_eq!(
+        world
+            .run(&[
+                "save",
+                "--files",
+                "--root",
+                "./work",
+                "--store",
+                ".checkpoints"
+            ])
+            .code,
+        0
+    );
     let overwritten = world.json(&["overwrite", "side", "main", "--yes", "--json"]);
     let rescue = overwritten
         .as_object()
@@ -328,7 +340,14 @@ fn redo_compiled_rust_and_frozen_node_match_normalized_durable_journey() {
     std::fs::write(source_cwd.join("work/one.txt"), b"one\n").unwrap();
     for args in [
         vec!["init", "--project", "redo-diff"],
-        vec!["save", "--files", "--root", "./work"],
+        vec![
+            "save",
+            "--files",
+            "--root",
+            "./work",
+            "--store",
+            ".checkpoints",
+        ],
         vec!["fork", "main", "side", "--load", "--yes"],
         vec!["undo"],
     ] {

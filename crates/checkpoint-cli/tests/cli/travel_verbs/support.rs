@@ -182,7 +182,17 @@ impl World {
         std::fs::write(cwd.join("work/one.txt"), b"one\n").expect("fixture");
         let init = run(&cwd, &["init", "--project", "travel-verbs"]);
         assert_eq!(init.code, 0, "{}", init.stderr);
-        let save = run(&cwd, &["save", "--files", "--root", "./work"]);
+        let save = run(
+            &cwd,
+            &[
+                "save",
+                "--files",
+                "--root",
+                "./work",
+                "--store",
+                ".checkpoints",
+            ],
+        );
         assert_eq!(save.code, 0, "{}", save.stderr);
         Self { _temp: temp, cwd }
     }

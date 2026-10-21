@@ -43,7 +43,17 @@ fn take_source_tip_moved_after_planning_refuses_without_take_effects() {
         "take:planned-before-confirm",
         &["take", "main", "--root", "./work", "--yes", "--", "one.txt"],
         || {
-            let save = run(&temp.0, &["save", "--files", "--root", "./work"]);
+            let save = run(
+                &temp.0,
+                &[
+                    "save",
+                    "--files",
+                    "--root",
+                    "./work",
+                    "--store",
+                    ".checkpoints",
+                ],
+            );
             assert_eq!(save.code, 0, "{}", save.stderr);
             after_save_store = tree_bytes(&temp.0.join(".checkpoints"));
             after_save_tree = tree_bytes(&temp.0.join("work"));

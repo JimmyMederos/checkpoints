@@ -244,7 +244,17 @@ fn fork_real_binary_matches_frozen_javascript_for_the_same_journey() {
     std::fs::write(source_root.join("one.txt"), b"one\n").unwrap();
     let init = run_js(&source_cwd, &["init", "--project", "head-verbs"]);
     assert_eq!(init.code, 0, "{}", init.stderr);
-    let save = run_js(&source_cwd, &["save", "--files", "--root", "./work"]);
+    let save = run_js(
+        &source_cwd,
+        &[
+            "save",
+            "--files",
+            "--root",
+            "./work",
+            "--store",
+            ".checkpoints",
+        ],
+    );
     assert_eq!(save.code, 0, "{}", save.stderr);
     let twins = TempDir::new("fork-differential-twins");
     let rust = twins.0.join("rust");

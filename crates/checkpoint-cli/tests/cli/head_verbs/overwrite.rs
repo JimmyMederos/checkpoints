@@ -17,7 +17,17 @@ fn prepare_overwrite_world(tag: &str) -> (World, String, String) {
         })
         .unwrap();
     std::fs::write(world.cwd.join("work/one.txt"), b"two\n").unwrap();
-    let saved = run(&world.cwd, &["save", "--files", "--root", "./work"]);
+    let saved = run(
+        &world.cwd,
+        &[
+            "save",
+            "--files",
+            "--root",
+            "./work",
+            "--store",
+            ".checkpoints",
+        ],
+    );
     assert_eq!(saved.code, 0, "{}", saved.stderr);
     let second = world
         .head("main")
@@ -255,7 +265,18 @@ fn overwrite_real_binary_matches_frozen_javascript_journey() {
     std::fs::write(root.join("one.txt"), b"one\n").unwrap();
     assert_eq!(run_js(&cwd, &["init", "--project", "head-verbs"]).code, 0);
     assert_eq!(
-        run_js(&cwd, &["save", "--files", "--root", "./work"]).code,
+        run_js(
+            &cwd,
+            &[
+                "save",
+                "--files",
+                "--root",
+                "./work",
+                "--store",
+                ".checkpoints"
+            ]
+        )
+        .code,
         0
     );
     let heads = run_js(&cwd, &["heads", "--json"]);
@@ -272,7 +293,18 @@ fn overwrite_real_binary_matches_frozen_javascript_journey() {
         .to_string();
     std::fs::write(root.join("one.txt"), b"two\n").unwrap();
     assert_eq!(
-        run_js(&cwd, &["save", "--files", "--root", "./work"]).code,
+        run_js(
+            &cwd,
+            &[
+                "save",
+                "--files",
+                "--root",
+                "./work",
+                "--store",
+                ".checkpoints"
+            ]
+        )
+        .code,
         0
     );
     assert_eq!(

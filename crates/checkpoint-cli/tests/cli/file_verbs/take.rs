@@ -110,7 +110,18 @@ fn seed_two(cwd: &std::path::Path, js: bool) {
     std::fs::write(cwd.join("work/dir/two.txt"), b"two\n").unwrap();
     assert_eq!(invoke(cwd, &["init", "--project", "wave3"]).code, 0);
     assert_eq!(
-        invoke(cwd, &["save", "--files", "--root", "./work"]).code,
+        invoke(
+            cwd,
+            &[
+                "save",
+                "--files",
+                "--root",
+                "./work",
+                "--store",
+                ".checkpoints"
+            ]
+        )
+        .code,
         0
     );
 }

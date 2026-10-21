@@ -118,7 +118,19 @@ fn undo_overwrite_restores_displaced_head_and_removes_rescue() {
     let world = World::new("undo-overwrite");
     assert_eq!(world.run(&["fork", "main", "side", "--yes"]).code, 0);
     std::fs::write(world.cwd.join("work/one.txt"), b"two\n").unwrap();
-    assert_eq!(world.run(&["save", "--files", "--root", "./work"]).code, 0);
+    assert_eq!(
+        world
+            .run(&[
+                "save",
+                "--files",
+                "--root",
+                "./work",
+                "--store",
+                ".checkpoints"
+            ])
+            .code,
+        0
+    );
     let overwritten = world.json(&["overwrite", "side", "main", "--yes", "--json"]);
     let rescue = overwritten
         .as_object()
@@ -437,7 +449,18 @@ fn undo_compiled_rust_and_frozen_node_match_one_fork_journey() {
         0
     );
     assert_eq!(
-        run_js(&rust_cwd, &["save", "--files", "--root", "./work"]).code,
+        run_js(
+            &rust_cwd,
+            &[
+                "save",
+                "--files",
+                "--root",
+                "./work",
+                "--store",
+                ".checkpoints"
+            ]
+        )
+        .code,
         0
     );
     assert_eq!(

@@ -127,7 +127,18 @@ fn delete_null_current_refuses_before_mutation_like_javascript() {
     std::fs::write(root.join("one.txt"), b"one\n").unwrap();
     assert_eq!(run_js(&cwd, &["init", "--project", "head-verbs"]).code, 0);
     assert_eq!(
-        run_js(&cwd, &["save", "--files", "--root", "./work"]).code,
+        run_js(
+            &cwd,
+            &[
+                "save",
+                "--files",
+                "--root",
+                "./work",
+                "--store",
+                ".checkpoints"
+            ]
+        )
+        .code,
         0
     );
     assert_eq!(run_js(&cwd, &["fork", "main", "side", "--yes"]).code, 0);
@@ -162,7 +173,18 @@ fn delete_scalar_current_matches_javascript_undefined_semantics() {
     std::fs::write(root.join("one.txt"), b"one\n").unwrap();
     assert_eq!(run_js(&cwd, &["init", "--project", "head-verbs"]).code, 0);
     assert_eq!(
-        run_js(&cwd, &["save", "--files", "--root", "./work"]).code,
+        run_js(
+            &cwd,
+            &[
+                "save",
+                "--files",
+                "--root",
+                "./work",
+                "--store",
+                ".checkpoints"
+            ]
+        )
+        .code,
         0
     );
     assert_eq!(run_js(&cwd, &["fork", "main", "side", "--yes"]).code, 0);
@@ -241,7 +263,18 @@ fn delete_real_binary_matches_frozen_javascript_journey() {
     std::fs::write(root.join("one.txt"), b"one\n").unwrap();
     assert_eq!(run_js(&cwd, &["init", "--project", "head-verbs"]).code, 0);
     assert_eq!(
-        run_js(&cwd, &["save", "--files", "--root", "./work"]).code,
+        run_js(
+            &cwd,
+            &[
+                "save",
+                "--files",
+                "--root",
+                "./work",
+                "--store",
+                ".checkpoints"
+            ]
+        )
+        .code,
         0
     );
     assert_eq!(run_js(&cwd, &["fork", "main", "side", "--yes"]).code, 0);

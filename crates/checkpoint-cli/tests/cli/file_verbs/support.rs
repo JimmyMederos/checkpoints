@@ -240,7 +240,17 @@ pub(super) fn initialize(cwd: &Path, js: bool) {
     std::fs::write(cwd.join("work/one.txt"), b"saved\n").unwrap();
     let init = invoke(cwd, &["init", "--project", "wave3"]);
     assert_eq!(init.code, 0, "{}", init.stderr);
-    let save = invoke(cwd, &["save", "--files", "--root", "./work"]);
+    let save = invoke(
+        cwd,
+        &[
+            "save",
+            "--files",
+            "--root",
+            "./work",
+            "--store",
+            ".checkpoints",
+        ],
+    );
     assert_eq!(save.code, 0, "{}", save.stderr);
 }
 
