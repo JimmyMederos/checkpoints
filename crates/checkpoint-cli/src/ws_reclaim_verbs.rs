@@ -40,6 +40,9 @@ use crate::ws_verbs::short;
 
 const SCHEMA: i64 = 1;
 
+/// How many ignored roots the human plan lists before "and N more".
+const IGNORED_ROOTS_SHOWN: usize = 20;
+
 fn usage(message: &str, got: String) -> CliError {
     refusal(
         "cli/usage",
@@ -444,21 +447,42 @@ fn plan_lines(plan: &ReclaimPlan, dry_run: bool) -> Vec<String> {
                 totals(class.vcs_tracked.files, class.vcs_tracked.bytes)
             ),
         ));
-        let mut freed = format!(
-            "{} NOT saved (.ckptignore), freed without rescue",
-            totals(class.ignored.files, class.ignored.bytes)
-        );
-        let largest: Vec<String> = class
-            .ignored_roots
-            .iter()
-            .filter(|r| r.bytes > 0)
-            .take(3)
-            .map(|r| format!("{} {}", r.path, bytes(r.bytes as f64)))
-            .collect();
-        if !largest.is_empty() {
-            freed.push_str(&format!(" (largest: {})", largest.join(", ")));
+        lines.push(row(
+            "freed",
+            format!(
+                "{} NOT saved (.ckptignore), freed without rescue",
+                totals(class.ignored.files, class.ignored.bytes)
+            ),
+        ));
+        lines.push(row(
+            "policy",
+            plan.policy_file().unwrap_or_else(|| {
+                "no .ckptignore here: nothing is ignored, so nothing is freed unsaved".to_string()
+            }),
+        ));
+        // EVERY ignored root, by path: what the plan frees without rescue is
+        // never summarised away. The first screenful here, all of it in --json.
+        let roots = plan.ignored_by_path();
+        for (index, root) in roots.iter().take(IGNORED_ROOTS_SHOWN).enumerate() {
+            lines.push(row(
+                if index == 0 { "ignored" } else { "" },
+                format!(
+                    "{:<40} {:>8} files {:>10}",
+                    root.path,
+                    root.files,
+                    bytes(root.bytes as f64)
+                ),
+            ));
         }
-        lines.push(row("freed", freed));
+        if roots.len() > IGNORED_ROOTS_SHOWN {
+            lines.push(row(
+                "",
+                format!(
+                    "and {} more (see --json)",
+                    roots.len() - IGNORED_ROOTS_SHOWN
+                ),
+            ));
+        }
     }
     lines.extend(vcs_lines(plan));
     lines.push(row(

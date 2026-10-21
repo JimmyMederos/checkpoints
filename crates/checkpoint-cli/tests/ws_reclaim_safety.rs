@@ -253,3 +253,85 @@ fn a_committed_unmodified_tracked_file_under_an_ignored_path_is_safe_to_reclaim(
     assert!(!dir.exists());
     assert_eq!(text(&sb.record(&id), &["state"]), "reclaimed");
 }
+
+// ---------------------------------------------------------------------
+// H4: the plan says everything it will free
+// ---------------------------------------------------------------------
+
+#[test]
+fn the_plan_lists_every_ignored_root_sorted_and_names_the_policy_file() {
+    let sb = Sandbox::new("plan-roots");
+    let tree = sb.tree("alpha");
+    write(&tree, ".ckptignore", "target/\n*.cache/\n");
+    // 25 ignored roots besides `target/`, each a different size.
+    for n in 0..25 {
+        write(
+            &tree,
+            &format!("a{n:02}.cache/blob"),
+            &"x".repeat(100 + n * 10),
+        );
+    }
+    sb.adopt(&tree);
+
+    // Human: the first 20 by path, then how many more there are.
+    let out = sb.ckpt(&["ws", "reclaim", "alpha", "--dry-run"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    for n in 0..20 {
+        assert!(
+            out.stdout.contains(&format!("a{n:02}.cache")),
+            "root a{n:02}.cache is not listed:\n{}",
+            out.stdout
+        );
+    }
+    assert!(!out.stdout.contains("a20.cache"), "{}", out.stdout);
+    assert!(
+        out.stdout.contains("and 6 more (see --json)"),
+        "26 roots, 20 shown:\n{}",
+        out.stdout
+    );
+    // The roots are in path order, not size order.
+    let at = |needle: &str| out.stdout.find(needle).unwrap();
+    assert!(at("a00.cache") < at("a01.cache") && at("a18.cache") < at("a19.cache"));
+    // Which file the policy came from.
+    let policy = tree.join(".ckptignore");
+    assert!(
+        out.stdout.contains(policy.to_str().unwrap()),
+        "the plan does not name {}:\n{}",
+        policy.display(),
+        out.stdout
+    );
+
+    // JSON: all of them, sorted by path, each with its counts.
+    let doc = json(&sb.ckpt(&["ws", "reclaim", "alpha", "--dry-run", "--json"]));
+    let rows = get(&doc, &["ignored", "paths"]).as_array().unwrap();
+    assert_eq!(rows.len(), 26);
+    let paths: Vec<&str> = rows.iter().map(|r| text(r, &["path"])).collect();
+    let mut sorted = paths.clone();
+    sorted.sort_unstable();
+    assert_eq!(paths, sorted, "sorted by path");
+    assert_eq!(paths[0], "a00.cache");
+    assert_eq!(paths[25], "target");
+    assert_eq!(int(&rows[3], &["files"]), 1);
+    assert_eq!(int(&rows[3], &["bytes"]), 130);
+    assert_eq!(int(&doc, &["ignored", "roots"]), 26);
+    assert_eq!(
+        text(&doc, &["ignored", "policy_file"]),
+        policy.to_str().unwrap()
+    );
+}
+
+#[test]
+fn a_plan_with_nothing_ignored_says_there_is_no_policy_to_name() {
+    let sb = Sandbox::new("plan-nopolicy");
+    let tree = sb.ws_dir().join("bare");
+    write(&tree, "src/lib.rs", "pub fn a() {}\n");
+    sb.adopt(&tree);
+    let doc = json(&sb.ckpt(&["ws", "reclaim", "bare", "--dry-run", "--json"]));
+    assert!(get(&doc, &["ignored", "policy_file"]).as_str().is_none());
+    assert!(get(&doc, &["ignored", "paths"])
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let out = sb.ckpt(&["ws", "reclaim", "bare", "--dry-run"]);
+    assert!(out.stdout.contains("no .ckptignore"), "{}", out.stdout);
+}
