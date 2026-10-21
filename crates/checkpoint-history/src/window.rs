@@ -13,7 +13,7 @@ use crate::error::{refusal, Error};
 use crate::js::js_round;
 use crate::text::parse_iso_ms;
 
-/// 30 days, Jimmy's approved number for the history views
+/// 30 days, the default for the history views
 /// (`HISTORY_HIDE_WINDOW_MS`). A default, not a policy: deliberately no
 /// config key and no env var.
 pub const HISTORY_HIDE_WINDOW_MS: f64 = 30.0 * 24.0 * 60.0 * 60.0 * 1000.0;

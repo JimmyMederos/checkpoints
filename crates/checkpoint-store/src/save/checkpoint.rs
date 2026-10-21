@@ -271,7 +271,7 @@ fn checkpoint_locked<F: VerbClock>(
         }
     }
 
-    // SAVING ON A REWOUND HEAD IS AN OVERWRITE (Jimmy, ratified): same act
+    // SAVING ON A REWOUND HEAD IS AN OVERWRITE: same act
     // as the explicit verb, so the same rescue name from the same rules.
     let displaced = match &head_before {
         Some(before) => displaced_tip(&chosen, before, &records, &heads_reader)?,

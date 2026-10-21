@@ -224,7 +224,7 @@ fn rewound_save_mints_exactly_one_rescue_notices_loudly_and_snapshots_both_effec
 }
 
 #[test]
-fn jimmys_clone_case_no_displacement_when_another_head_names_the_tip() {
+fn clone_case_no_displacement_when_another_head_names_the_tip() {
     let (store, _a, b) = rewound_store("clone-case");
 
     // A second head still names the old tip: nothing is at risk, so no

@@ -215,7 +215,7 @@ pub(crate) fn default_fork_name<F: VerbClock>(
 ///    record timestamps, exactly the ECMAScript `<=`);
 /// 3. THEN the bounded ancestry walk confirms the rewind
 ///    (limit [`REWIND_CONFIRM_LIMIT`]);
-/// 4. NOTHING IS DISPLACED IF SOMETHING STILL NAMES THE TIP — Jimmy's clone
+/// 4. NOTHING IS DISPLACED IF SOMETHING STILL NAMES THE TIP — the clone
 ///    case: another head AT the previous tip, or reaching it by ancestry,
 ///    means no rescue and no loss.
 pub(crate) fn displaced_tip(
