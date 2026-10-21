@@ -127,17 +127,25 @@ pub(crate) fn admit(
             ),
             JsonObject::new(),
         )),
-        (RestoreInspection::Incomplete(_), false) => {
+        (RestoreInspection::Incomplete(prior), false) => {
             let phase = existing.phase().map(|p| p.as_str()).unwrap_or("?");
+            // A restore into a directory that held nothing made no rescue, and
+            // the intent says so: do not send the person to a rescue that was
+            // never made.
+            let recover = if prior.rescue_ref == crate::NOTHING_TO_RESCUE {
+                "the directory held nothing to rescue when that restore began, so there is no \
+                 rescue to recover from. Look at what is in the tree now; when you are satisfied, \
+                 remove restore-intent.json from the store's restore directory and run the \
+                 restore again"
+            } else {
+                "re-run with resume, or recover from the recorded rescue ref"
+            };
             Err(refuse(
                 "restore/incomplete-restore-present",
                 format!(
                     "an earlier restore into this tree stopped at phase \"{phase}\" and was never completed"
                 ),
-                JsonObject::from([(
-                    "recover",
-                    JsonValue::from("re-run with resume, or recover from the recorded rescue ref"),
-                )]),
+                JsonObject::from([("recover", JsonValue::from(recover))]),
             ))
         }
         // A fresh run with a clean (or absent) record: consent required —

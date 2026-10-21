@@ -31,11 +31,20 @@ const RESCUE_REF: &str = "restore-rescue@deadbeef";
 
 struct FakeRescue {
     panic_if_called: bool,
+    /// Answer the way the store rescue does for a directory that held
+    /// nothing: the named sentinel, and no head.
+    nothing_to_rescue: bool,
 }
 impl RescueSink for FakeRescue {
     fn capture(&self, _root: &Path) -> Result<RescueRef, checkpoint_format::CheckpointError> {
         if self.panic_if_called {
             panic!("resume/recovery must NOT re-capture the rescue");
+        }
+        if self.nothing_to_rescue {
+            return Ok(RescueRef {
+                ref_: checkpoint_reconcile::NOTHING_TO_RESCUE.to_string(),
+                head: None,
+            });
         }
         Ok(RescueRef {
             ref_: RESCUE_REF.to_string(),
@@ -194,6 +203,56 @@ fn seam_rescued_nothing_deleted() -> Result<(), String> {
         .lock()
         .unwrap()
         .push("restore:rescued-nothing-deleted".to_string());
+    Ok(())
+}
+
+/// The rescue that was skipped because the directory held nothing is a
+/// reference like any other to the executor: a kill after it leaves an intent
+/// that names it, and a resume carries it forward without capturing again.
+fn nothing_to_rescue_survives_a_kill_and_a_resume() -> Result<(), String> {
+    let (t, control) = scenario("nothing-to-rescue");
+    assert_eq!(
+        spawn(
+            "--restore-crash-probe-nothing",
+            &t.0,
+            &control,
+            Some("restore:rescued-nothing-deleted")
+        ),
+        -1
+    );
+    match inspect_intent(&control).unwrap() {
+        RestoreInspection::Incomplete(intent) => {
+            if intent.rescue_ref != checkpoint_reconcile::NOTHING_TO_RESCUE
+                || intent.rescue_head.is_some()
+            {
+                return Err(format!(
+                    "the intent should record the sentinel and no head, got {} / {:?}",
+                    intent.rescue_ref, intent.rescue_head
+                ));
+            }
+        }
+        other => return Err(format!("expected incomplete intent, got {other:?}")),
+    }
+    if !inspect_intent(&control).unwrap().blocks_fresh_restore() {
+        return Err("incomplete intent must block a fresh restore".into());
+    }
+    // The resume child panics if it re-captures, and exits 3 unless the
+    // outcome still carries the sentinel.
+    assert_eq!(
+        spawn("--restore-resume-probe-nothing", &t.0, &control, None),
+        0
+    );
+    match inspect_intent(&control).unwrap() {
+        RestoreInspection::Complete(intent) => {
+            if intent.rescue_ref != checkpoint_reconcile::NOTHING_TO_RESCUE {
+                return Err(format!("sentinel lost on resume: {}", intent.rescue_ref));
+            }
+        }
+        other => return Err(format!("expected a complete intent, got {other:?}")),
+    }
+    if t.0.join("doomed.txt").exists() {
+        return Err("resume did not finish the deletes".into());
+    }
     Ok(())
 }
 
@@ -535,6 +594,16 @@ fn build_args(control: &Path, resume: bool) -> ExecuteArgs {
 }
 
 fn run_executor(root: &Path, control: &Path, kind: PlanKind, resume: bool) {
+    run_executor_as(root, control, kind, resume, false)
+}
+
+fn run_executor_as(
+    root: &Path,
+    control: &Path,
+    kind: PlanKind,
+    resume: bool,
+    nothing_to_rescue: bool,
+) {
     let auth = authority(root);
     let plan = make_plan(kind);
     // The SAME plan is rebuilt deterministically here, so the token binds
@@ -556,13 +625,19 @@ fn run_executor(root: &Path, control: &Path, kind: PlanKind, resume: bool) {
         token.as_ref(),
         Some(&FakeRescue {
             panic_if_called: resume,
+            nothing_to_rescue,
         }),
         None,
         None,
         DEFAULT_DELETE_THRESHOLDS,
     ) {
         Ok(outcome) => {
-            if resume && outcome.rescue_ref.as_deref() != Some(RESCUE_REF) {
+            let expected = if nothing_to_rescue {
+                checkpoint_reconcile::NOTHING_TO_RESCUE
+            } else {
+                RESCUE_REF
+            };
+            if resume && outcome.rescue_ref.as_deref() != Some(expected) {
                 eprintln!("FAILED: original rescue ref not retained");
                 std::process::exit(3);
             }
@@ -584,6 +659,12 @@ fn main() {
             "--restore-crash-probe-two" => run_executor(root, control, PlanKind::TwoDeletes, false),
             "--restore-crash-probe-links" => run_executor(root, control, PlanKind::TwoLinks, false),
             "--restore-crash-probe-husks" => run_executor(root, control, PlanKind::TwoHusks, false),
+            "--restore-crash-probe-nothing" => {
+                run_executor_as(root, control, PlanKind::Single, false, true)
+            }
+            "--restore-resume-probe-nothing" => {
+                run_executor_as(root, control, PlanKind::Single, true, true)
+            }
             "--restore-resume-probe" => run_executor(root, control, PlanKind::Single, true),
             "--restore-resume-probe-two" => run_executor(root, control, PlanKind::TwoDeletes, true),
             "--restore-resume-probe-links" => run_executor(root, control, PlanKind::TwoLinks, true),
@@ -594,6 +675,10 @@ fn main() {
     }
 
     let cases: Vec<CrashCase> = vec![
+        (
+            "a skipped rescue (nothing to rescue) survives a kill AND a resume",
+            nothing_to_rescue_survives_a_kill_and_a_resume,
+        ),
         (
             "seam rescued-nothing-deleted kills AND recovers",
             seam_rescued_nothing_deleted,

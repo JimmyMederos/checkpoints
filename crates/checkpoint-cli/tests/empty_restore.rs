@@ -268,3 +268,204 @@ fn h67_load_and_take_into_an_empty_directory_make_no_rescue_head_either() {
     assert!(target.join("README.md").exists());
     assert_eq!(w.heads_all(), before);
 }
+
+/// A restore into `target`, which holds only something the capture cannot
+/// claim, must leave a rescue head or refuse; it must never say the directory
+/// was empty.
+fn assert_never_taken_for_empty(w: &World, target: &Path, what: &str) {
+    let before = w.heads_all();
+    let out = w.run(&[
+        "restore-files",
+        "main",
+        "--root",
+        s(target),
+        "--accept-different-root",
+        "--yes",
+    ]);
+    assert!(
+        !out.stdout.contains(NOTHING),
+        "{what}: {}{}",
+        out.stdout,
+        out.stderr
+    );
+    if out.code == 0 {
+        assert_ne!(
+            w.heads_all(),
+            before,
+            "{what}: the restore ran and left no rescue"
+        );
+        assert!(
+            out.stdout.contains("rescued the pre-restore tree"),
+            "{what}: {}",
+            out.stdout
+        );
+    }
+}
+
+#[test]
+fn h67_a_directory_holding_only_a_fifo_is_never_taken_for_empty() {
+    let w = World::new("fifo");
+    let target = w.empty_dir("fifo-only");
+    let status = Command::new("mkfifo")
+        .arg(target.join("pipe"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_never_taken_for_empty(&w, &target, "fifo");
+}
+
+#[test]
+fn h67_a_directory_holding_only_a_socket_is_never_taken_for_empty() {
+    let w = World::new("socket");
+    let target = w.empty_dir("socket-only");
+    let _listener = std::os::unix::net::UnixListener::bind(target.join("sock")).unwrap();
+    assert_never_taken_for_empty(&w, &target, "socket");
+}
+
+fn mounts_available(test: &str) -> bool {
+    let ok = Command::new("sudo")
+        .args(["-n", "true"])
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if !ok {
+        println!("SKIPPED (needs passwordless sudo): {test}");
+        eprintln!("SKIPPED (needs passwordless sudo): {test}");
+    }
+    ok
+}
+
+fn q(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+#[test]
+fn h67_a_directory_holding_only_a_mount_is_never_taken_for_empty() {
+    if !mounts_available("h67_a_directory_holding_only_a_mount_is_never_taken_for_empty") {
+        return;
+    }
+    let w = World::new("mount");
+    let target = w.empty_dir("mount-only");
+    fs::create_dir_all(target.join("mnt")).unwrap();
+    let user = String::from_utf8_lossy(&Command::new("id").arg("-un").output().unwrap().stdout)
+        .trim()
+        .to_string();
+    let ckpt = |args: &str| {
+        format!(
+            "sudo -n -u {user} env HOME={home} {bin} {args}",
+            home = q(w.base.join("home").to_str().unwrap()),
+            bin = q(BIN)
+        )
+    };
+    let script = format!(
+        "mount -t tmpfs tmpfs {mnt} || exit 99
+         cd {proj}
+         {restore} 2>&1; echo \"RC=$?\"
+         {heads} 2>&1
+",
+        mnt = q(target.join("mnt").to_str().unwrap()),
+        proj = q(w.proj().to_str().unwrap()),
+        restore = ckpt(&format!(
+            "restore-files main --root {} --accept-different-root --yes",
+            q(target.to_str().unwrap())
+        )),
+        heads = ckpt("heads --all --json"),
+    );
+    let output = Command::new("sudo")
+        .args([
+            "-n",
+            "unshare",
+            "--mount",
+            "--propagation",
+            "private",
+            "/bin/sh",
+            "-c",
+            &script,
+        ])
+        .output()
+        .expect("spawn sudo unshare");
+    let all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(all.contains("RC="), "{all}");
+    assert!(
+        !all.contains(NOTHING),
+        "a mount point was taken for an empty directory:
+{all}"
+    );
+    let rc_ok = all.contains("RC=0");
+    assert!(
+        !rc_ok || all.contains("pre-restore-"),
+        "the restore ran over a mount and left no rescue:
+{all}"
+    );
+}
+
+#[test]
+fn h67_an_interrupted_restore_into_an_empty_directory_does_not_point_at_a_rescue_that_was_never_made(
+) {
+    let w = World::new("crash");
+    let target = w.empty_dir("interrupted");
+    let before = w.heads_all();
+    let mut crashed = Command::new(BIN);
+    crashed
+        .current_dir(w.proj())
+        .args([
+            "restore-files",
+            "main",
+            "--root",
+            s(&target),
+            "--accept-different-root",
+            "--yes",
+        ])
+        .env("HOME", w.base.join("home"))
+        .env("CHECKPOINT_ALLOW_CRASH_POINTS", "1")
+        .env("CHECKPOINT_CRASH_AT", "restore:rescued-nothing-deleted");
+    assert!(!crashed.output().unwrap().status.success());
+    assert_eq!(
+        w.heads_all(),
+        before,
+        "the interrupted restore made a head for nothing"
+    );
+
+    // Running it again is refused (nothing runs over an unfinished restore),
+    // and the refusal says what is true: there is no rescue to recover from.
+    for args in [
+        vec![
+            "restore-files",
+            "main",
+            "--root",
+            s(&target),
+            "--accept-different-root",
+            "--yes",
+        ],
+        vec![
+            "load",
+            "main",
+            "--root",
+            s(&target),
+            "--accept-different-root",
+            "--yes",
+        ],
+    ] {
+        let out = w.run(&args);
+        assert_eq!(out.code, 1, "{args:?}: {}{}", out.stdout, out.stderr);
+        assert!(
+            out.stderr.contains("restore/incomplete-restore-present"),
+            "{}",
+            out.stderr
+        );
+        assert!(
+            !out.stderr.contains("recorded rescue ref"),
+            "points at a rescue that does not exist: {}",
+            out.stderr
+        );
+        assert!(
+            out.stderr.contains("held nothing to rescue"),
+            "{}",
+            out.stderr
+        );
+        assert!(out.stderr.contains("restore-intent.json"), "{}", out.stderr);
+    }
+}
