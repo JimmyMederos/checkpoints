@@ -624,3 +624,67 @@ fn reclaim_and_restore_stay_fail_closed_when_the_mount_table_is_unreadable() {
     assert!(!restore.contains("RC=0"), "restore must refuse:\n{restore}");
     assert!(restore.contains("mount table"), "{restore}");
 }
+
+#[test]
+fn a_mount_that_appears_before_restore_replaces_a_file_is_never_followed() {
+    if !mounts_available("a_mount_that_appears_before_restore_replaces_a_file_is_never_followed") {
+        return;
+    }
+    // restore-files replaces a changed file by writing a staging file and
+    // renaming it over the old one, by path. A bind mount landing on the
+    // directory in between would make that rename replace the OUTSIDE file.
+    let sb = Sandbox::new("m-restore-publish");
+    let live = sb.ws_dir().join("live");
+    write(&live, "a.txt", "kept\n");
+    write(&live, "sub/file.txt", "from the checkpoint\n");
+    let id = sb.adopt(&live);
+    assert_eq!(sb.ckpt(&["ws", "save", "live"]).code, 0);
+    write(&live, "sub/file.txt", "edited since\n");
+    let outside = sb.0.join("outside");
+    write(&outside, "file.txt", "somebody else's file\n");
+    let before = snapshot(&outside);
+
+    let signal = sb.0.join("pause.signal");
+    let release = sb.0.join("pause.release");
+    let log = sb.0.join("restore.log");
+    let restore = sb.ckpt_as_user_sh(
+        &[
+            ("CHECKPOINT_ALLOW_PAUSE_POINTS", "1"),
+            ("CHECKPOINT_PAUSE_AT", "materialize:before-file-publish"),
+            ("CHECKPOINT_PAUSE_SIGNAL", signal.to_str().unwrap()),
+            ("CHECKPOINT_PAUSE_RELEASE", release.to_str().unwrap()),
+        ],
+        &[
+            "restore-files",
+            &id,
+            "--root",
+            live.to_str().unwrap(),
+            "--accept-different-root",
+            "--confirm-unusual",
+            "--yes",
+        ],
+    );
+    let script = format!(
+        "( {restore} ) > {log} 2>&1 &\n\
+         n=0\n\
+         while [ ! -e {signal} ] && [ $n -lt 3000 ]; do sleep 0.01; n=$((n+1)); done\n\
+         [ -e {signal} ] || {{ echo NO-SIGNAL; cat {log}; echo RC=97; exit 97; }}\n\
+         mount --bind {outside} {sub} || exit 99\n\
+         touch {release}\n\
+         wait\n\
+         cat {log}\n",
+        log = sh_quote(log.to_str().unwrap()),
+        signal = sh_quote(signal.to_str().unwrap()),
+        release = sh_quote(release.to_str().unwrap()),
+        outside = sh_quote(outside.to_str().unwrap()),
+        sub = sh_quote(live.join("sub").to_str().unwrap()),
+    );
+    let (rc, all) = script_result(&in_private_mounts(&script));
+    assert_eq!(
+        snapshot(&outside),
+        before,
+        "outside data was touched:\n{all}"
+    );
+    assert_ne!(rc, 0, "{all}");
+    assert!(all.contains("mount point"), "{all}");
+}

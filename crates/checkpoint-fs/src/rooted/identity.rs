@@ -20,8 +20,17 @@ impl<D: DirHandle> RootedDir<D> {
             root,
             identity,
             forbidden: Vec::new(),
+            no_cross_mounts: false,
             acquired_from: Some(path.to_path_buf()),
         })
+    }
+
+    /// From now on this authority refuses to carry any operation across a
+    /// mount point: every directory it opens is opened with the kernel's
+    /// refusal to cross one (see the field's doc). A platform that cannot
+    /// refuse fails each operation `fs/mount-guard-unavailable`.
+    pub fn refuse_mount_crossing(&mut self) {
+        self.no_cross_mounts = true;
     }
 
     /// The identity witnessed at open time (R2).
@@ -40,6 +49,7 @@ impl<D: DirHandle> RootedDir<D> {
             identity: self.identity,
             forbidden: self.forbidden.clone(),
             acquired_from: self.acquired_from.clone(),
+            no_cross_mounts: self.no_cross_mounts,
         })
     }
 
@@ -135,6 +145,7 @@ impl<D: DirHandle> RootedDir<D> {
             root,
             identity,
             forbidden: Vec::new(),
+            no_cross_mounts: false,
             acquired_from: None,
         })
     }
@@ -165,6 +176,7 @@ impl<D: DirHandle> RootedDir<D> {
             root,
             identity,
             forbidden: Vec::new(),
+            no_cross_mounts: false,
             acquired_from: None,
         })
     }

@@ -315,6 +315,12 @@ pub struct RootedDir<D: DirHandle> {
     /// authorities ([`Self::open_child_root`]), whose continuity is the
     /// parent handle chain and which have no independent name binding.
     acquired_from: Option<PathBuf>,
+    /// When set, EVERY directory this authority opens on the way to an
+    /// effect is opened with `RESOLVE_NO_XDEV`: a path that runs through a
+    /// mount point (a bind mount of the same filesystem included) fails
+    /// `fs/mount-boundary` instead of acting on the mount's contents. Set by
+    /// callers that mutate a live tree they did not create (restore).
+    no_cross_mounts: bool,
 }
 fn is_absent(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::NotFound

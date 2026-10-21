@@ -142,7 +142,14 @@ impl LiveTreeAuthority {
     /// matches the handle's own. Unix (macOS/darwin enters this same leg):
     /// device+inode. Windows: volume serial + file index through the win32
     /// backend witness. Remaining targets fail closed.
-    pub fn from_rooted(rooted: PlatformRootedDir, claimed_root: &Path) -> std::io::Result<Self> {
+    pub fn from_rooted(
+        mut rooted: PlatformRootedDir,
+        claimed_root: &Path,
+    ) -> std::io::Result<Self> {
+        // A live tree is somebody's directory: nothing this authority does
+        // (unlink, write, replace, chmod) may follow a path into a mount that
+        // appeared after the plan was made.
+        rooted.refuse_mount_crossing();
         let identity = rooted.identity();
         let root_real = std::fs::canonicalize(claimed_root)?;
         #[cfg_attr(not(unix), allow(unused_variables))] // windows re-witnesses via backend

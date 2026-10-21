@@ -372,7 +372,7 @@ impl<D: DirHandle> RootedDir<D> {
         // loop, which owns the typed error vocabulary.
         let mut start = 0;
         let mut dir = None;
-        if self.forbidden.is_empty() {
+        if self.forbidden.is_empty() && !self.no_cross_mounts {
             let names = as_names(&components);
             for k in (0..=names.len()).rev() {
                 match self.root.open_path(&names[..k]) {
@@ -395,7 +395,7 @@ impl<D: DirHandle> RootedDir<D> {
         };
         for component in &components[start..] {
             let name = OsStr::new(component);
-            match dir.open_subdir(name) {
+            match self.open_dir_step(&dir, name) {
                 Ok(child) => {
                     self.check_not_forbidden(&child, rel)?;
                     dir = child;
@@ -412,17 +412,38 @@ impl<D: DirHandle> RootedDir<D> {
                             }
                         })
                         .map_err(|e| io_err(e, "create_dir", rel))?;
-                    let child = dir.open_subdir(name).map_err(|e| open_subdir_err(e, rel))?;
+                    let child = self
+                        .open_dir_step(&dir, name)
+                        .map_err(|e| self.step_err(e, rel))?;
                     // A component swapped in under the creation race lands
                     // here too: the re-opened child is identity-checked
                     // before anything descends through it.
                     self.check_not_forbidden(&child, rel)?;
                     dir = child;
                 }
-                Err(e) => return Err(open_subdir_err(e, rel)),
+                Err(e) => return Err(self.step_err(e, rel)),
             }
         }
         Ok(())
+    }
+
+    /// One directory open on a walk: plain no-follow, or also refusing to
+    /// cross a mount when this authority was told to.
+    fn open_dir_step(&self, dir: &D, name: &OsStr) -> io::Result<D> {
+        if self.no_cross_mounts {
+            dir.open_subdir_no_xdev(name)
+        } else {
+            dir.open_subdir(name)
+        }
+    }
+
+    /// The typed form of a failed [`Self::open_dir_step`].
+    fn step_err(&self, e: io::Error, rel: &str) -> CheckpointError {
+        if self.no_cross_mounts {
+            no_xdev_err(e, rel)
+        } else {
+            open_subdir_err(e, rel)
+        }
     }
 
     /// Create the symlink `rel` → `target` (R-3), under the materializer's
@@ -576,7 +597,7 @@ impl<D: DirHandle> RootedDir<D> {
         // component and any escape in the same syscall that walks. An absent
         // chain is the answer; any OTHER failure is re-derived by the
         // component loop below so its typed error is byte-identical.
-        if self.forbidden.is_empty() {
+        if self.forbidden.is_empty() && !self.no_cross_mounts {
             match self.root.open_path(&as_names(components)) {
                 Ok(dir) => return Ok(Some(dir)),
                 Err(e) if is_absent(&e) => return Ok(None),
@@ -585,13 +606,13 @@ impl<D: DirHandle> RootedDir<D> {
         }
         let mut dir = self.root_handle_clone()?;
         for component in components {
-            match dir.open_subdir(OsStr::new(component)) {
+            match self.open_dir_step(&dir, OsStr::new(component)) {
                 Ok(child) => {
                     self.check_not_forbidden(&child, rel)?;
                     dir = child;
                 }
                 Err(e) if is_absent(&e) => return Ok(None),
-                Err(e) => return Err(open_subdir_err(e, rel)),
+                Err(e) => return Err(self.step_err(e, rel)),
             }
         }
         Ok(Some(dir))

@@ -424,6 +424,34 @@ fn inner_bind_mount_is_refused_by_the_kernel() {
     let err = parent.remove_empty_dir_no_xdev(&inside).err().unwrap();
     assert_eq!(err.code, "fs/mount-boundary", "{}", err.message);
     assert!(Path::new(&out).join("precious").exists());
+    // An authority told to refuse mount crossing carries EVERY effect to the
+    // same refusal: write (rename-over), link replace, chmod, directory
+    // creation. The plain authority would act on the outside directory.
+    let mut guarded = parent.try_clone().unwrap();
+    guarded.refuse_mount_crossing();
+    for refused in [
+        guarded
+            .durable_write(
+                &format!("{name}/new.txt"),
+                b"x",
+                PublishOptions::ATOMIC_ONLY,
+            )
+            .err(),
+        guarded
+            .create_symlink(&format!("{name}/precious"), "elsewhere")
+            .err(),
+        guarded.chmod(&format!("{name}/precious"), 0o600).err(),
+        guarded.ensure_dir_all(&format!("{name}/deeper/er")).err(),
+    ] {
+        let err = refused.expect("the guarded authority refuses");
+        assert_eq!(err.code, "fs/mount-boundary", "{}", err.message);
+    }
+    assert!(!Path::new(&out).join("new.txt").exists());
+    assert!(!Path::new(&out).join("deeper").exists());
+    assert_eq!(
+        std::fs::read(Path::new(&out).join("precious")).unwrap(),
+        b"not ours"
+    );
     // The mount table lists it, with the exact relative path.
     let listed = crate::mounts::nested_mounts(at.parent().unwrap()).unwrap();
     assert_eq!(listed, [name.to_string()]);
