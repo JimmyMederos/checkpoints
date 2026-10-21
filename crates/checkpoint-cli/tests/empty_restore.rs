@@ -499,3 +499,67 @@ fn h67_the_no_rescue_sentence_is_true_when_the_directory_is_not_empty() {
     assert!(out.stdout.contains(NOTHING), "{}", out.stdout);
     assert!(target.join(".git/HEAD").exists() && target.join("an-empty-dir").is_dir());
 }
+
+#[test]
+fn an_unfinished_restore_names_its_tree_and_says_it_blocks_every_restore_from_the_store() {
+    let w = World::new("blocks-all");
+    let first = w.empty_dir("t1");
+    let second = w.empty_dir("t2");
+    let mut crashed = Command::new(BIN);
+    crashed
+        .current_dir(w.proj())
+        .args([
+            "restore-files",
+            "main",
+            "--root",
+            s(&first),
+            "--accept-different-root",
+            "--yes",
+        ])
+        .env("HOME", w.base.join("home"))
+        .env("CHECKPOINT_ALLOW_CRASH_POINTS", "1")
+        .env("CHECKPOINT_CRASH_AT", "restore:rescued-nothing-deleted");
+    assert!(!crashed.output().unwrap().status.success());
+    // A restore into a different tree is blocked, and the refusal says whose
+    // restore it is, that the block is store-wide, and how to tell it is stale.
+    let out = w.run(&[
+        "restore-files",
+        "main",
+        "--root",
+        s(&second),
+        "--accept-different-root",
+        "--yes",
+    ]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.contains("restore/incomplete-restore-present"),
+        "{}",
+        out.stderr
+    );
+    assert!(
+        out.stderr.contains(s(&first)),
+        "does not name the tree: {}",
+        out.stderr
+    );
+    assert!(!out.stderr.contains("into this tree"), "{}", out.stderr);
+    assert!(
+        out.stderr.contains("every restore from this store"),
+        "{}",
+        out.stderr
+    );
+    assert!(
+        out.stderr.contains("no other ckpt restore is running"),
+        "{}",
+        out.stderr
+    );
+    let json = w.run(&[
+        "restore-files",
+        "main",
+        "--root",
+        s(&second),
+        "--accept-different-root",
+        "--yes",
+        "--json",
+    ]);
+    assert!(json.stdout.contains(s(&first)), "{}", json.stdout);
+}

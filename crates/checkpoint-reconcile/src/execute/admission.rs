@@ -143,9 +143,17 @@ pub(crate) fn admit(
             Err(refuse(
                 "restore/incomplete-restore-present",
                 format!(
-                    "an earlier restore into this tree stopped at phase \"{phase}\" and was never completed"
+                    "an earlier restore into {} stopped at phase \"{phase}\" and was never \
+                     completed. Until it is resolved it blocks every restore from this store \
+                     (load, take, restore-files), into any directory. If no other ckpt restore \
+                     is running, it was interrupted; a restore that is running now cannot be \
+                     told apart from one that stopped",
+                    prior.root
                 ),
-                JsonObject::from([("recover", JsonValue::from(recover))]),
+                JsonObject::from([
+                    ("recover", JsonValue::from(recover)),
+                    ("root", JsonValue::from(prior.root.as_str())),
+                ]),
             ))
         }
         // A fresh run with a clean (or absent) record: consent required —
