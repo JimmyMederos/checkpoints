@@ -239,11 +239,32 @@ fn bare_run_refuses_cli_no_confirmation_and_touches_nothing() {
         "consequence before consent:\n{}",
         out.stderr
     );
-    // And the MEASURED consequence rides in the refusal detail itself.
+    // The refusal is one plain line plus a hint, no raw JSON blob...
     assert!(
-        out.stderr.contains("announcement") && out.stderr.contains("\"count\": 2"),
-        "the already-measured announcement was carried:\n{}",
+        !out.stderr.contains('{') && out.stderr.lines().count() <= 2,
+        "a refusal must not dump JSON:\n{}",
         out.stderr
+    );
+    // ...and the MEASURED consequence is read first, as the dry-run lines.
+    let dry = run_cli_in(&w.box_, &["restore-files", "--root", "./work", "--dry-run"]);
+    assert_eq!(dry.code, 0, "{}{}", dry.stderr, dry.stdout);
+    assert!(
+        out.stdout.contains("notes/big.txt") && out.stdout.contains("SMALL.md"),
+        "the doomed paths were named before consent:\n{}",
+        out.stdout
+    );
+    assert_eq!(
+        out.stdout.lines().next(),
+        dry.stdout.lines().next(),
+        "the refusal shows the same announcement a dry run does"
+    );
+    // Machine readers get the whole measured announcement in the envelope.
+    let json = run_cli_in(&w.box_, &["restore-files", "--root", "./work", "--json"]);
+    assert_ne!(json.code, 0);
+    assert!(
+        json.stdout.contains("announcement") && json.stdout.contains("\"count\": 2"),
+        "the already-measured announcement was carried:\n{}",
+        json.stdout
     );
     assert!(w.work.join("notes/big.txt").is_file());
     assert!(w.work.join("SMALL.md").is_file());

@@ -136,10 +136,22 @@ fn load_argv_defaults_missing_head_and_at_value_match_the_frozen_boundary() {
     assert!(missing.stderr.starts_with("REFUSED [head/missing]"));
 
     let missing_at = run(&temp.0, &["load", "main", "--at", "--yes"]);
-    assert_eq!(missing_at.code, 1);
+    assert_eq!(missing_at.code, 2);
     assert_eq!(
         missing_at.stderr,
-        "REFUSED [cli/flag-missing-value] --at needs a value — got the flag \"--yes\"\n{\n  \"flag\": \"at\",\n  \"got\": \"--yes\",\n  \"hint\": \"write --at <value> or --at=<value>\"\n}\n"
+        "REFUSED [cli/flag-missing-value] --at needs a value — got the flag \"--yes\"\nhint: write --at <value> or --at=<value> (see `ckpt --help`)\n"
+    );
+    // The structured detail the old blob carried now rides in the envelope.
+    let missing_at = run(&temp.0, &["load", "main", "--at", "--yes", "--json"]);
+    assert_eq!(missing_at.code, 2);
+    let envelope = checkpoint_format::parse_json(&missing_at.stdout).unwrap();
+    assert_eq!(
+        envelope.as_object().unwrap().get("details"),
+        checkpoint_format::parse_json(
+            "{\"flag\": \"at\", \"got\": \"--yes\", \"hint\": \"write --at <value> or --at=<value>\"}"
+        )
+        .ok()
+        .as_ref()
     );
 
     let cwd_default = TempDir::new("load-cwd-default");
@@ -181,7 +193,15 @@ fn load_malformed_head_is_exact_record_bad_id_and_zero_write() {
     assert_eq!(out.code, 1);
     assert_eq!(
         out.stderr,
-        "REFUSED [record/bad-id] not a checkpoint id: 1,\n{\n  \"id\": [\n    1,\n    null\n  ]\n}\n"
+        "REFUSED [record/bad-id] not a checkpoint id: 1,\nhint: re-run with --json for the details\n"
+    );
+    // Under --json the detail is in the single envelope on stdout.
+    let envelope = checkpoint_format::parse_json(&out.stdout).unwrap();
+    assert_eq!(
+        envelope.as_object().unwrap().get("details"),
+        checkpoint_format::parse_json("{\"id\": [1, null]}")
+            .ok()
+            .as_ref()
     );
     assert_eq!(tree_bytes(&temp.0.join(".checkpoints")), before);
 }

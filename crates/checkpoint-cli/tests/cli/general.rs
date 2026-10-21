@@ -238,13 +238,21 @@ fn a_key_under_the_wrong_id_is_cannot_tell_never_damaged() {
 fn unknown_command_is_a_two_with_usage() {
     let outcome = run_cli(&["defrag"]);
     assert_eq!(outcome.code, 2);
+    // A short refusal and a pointer, not the whole usage text.
     assert!(
         outcome
             .stderr
-            .starts_with("unknown command: defrag\n\nckpt"),
+            .starts_with("REFUSED [cli/unknown-command] unknown command: defrag\n"),
         "stderr:\n{}",
         outcome.stderr
     );
+    assert!(outcome.stderr.contains("ckpt --help"), "{}", outcome.stderr);
+    assert!(
+        !outcome.stderr.contains("views over a checkpoint store"),
+        "the usage text must not be dumped:\n{}",
+        outcome.stderr
+    );
+    assert!(outcome.stdout.is_empty());
     let outcome = run_cli(&["defragment"]);
     assert_eq!(outcome.code, 2);
 }
@@ -287,7 +295,7 @@ fn flag_parser_refusals_are_typed() {
 
     // A value-taking flag with no value.
     let outcome = run_cli(&["log", "--store", &store.display().to_string(), "--limit"]);
-    assert_eq!(outcome.code, 1);
+    assert_eq!(outcome.code, 2);
     assert!(
         outcome
             .stderr
@@ -298,7 +306,7 @@ fn flag_parser_refusals_are_typed() {
 
     // A non-numeric --limit is typed, never a NaN.
     let outcome = run_cli_at(&store, 0.0, &["log", "--limit", "abc"]);
-    assert_eq!(outcome.code, 1);
+    assert_eq!(outcome.code, 2);
     assert!(
         outcome
             .stderr
@@ -309,7 +317,7 @@ fn flag_parser_refusals_are_typed() {
 
     // A non-finite --budget, the JS refusal ported.
     let outcome = run_cli_at(&store, 0.0, &["graph", "--budget", "abc"]);
-    assert_eq!(outcome.code, 1);
+    assert_eq!(outcome.code, 2);
     assert!(
         outcome
             .stderr

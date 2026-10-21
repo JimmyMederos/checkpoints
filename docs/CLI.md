@@ -1,0 +1,103 @@
+# The `ckpt` command line: exit codes and machine output
+
+This page is the contract for scripts and agents that drive `ckpt`. `ckpt
+--help` lists the verbs; this page says what comes back.
+
+## Exit codes
+
+| Code | Meaning | Examples |
+|---|---|---|
+| 0 | ok | the verb did what it was asked; `verify` INTACT; `prove` PROVED |
+| 1 | refused | a typed refusal (`head/missing`, `cli/no-project`, `ws/reclaim-needs-yes`, ...); `verify` DAMAGED; `prove` NOT PROVED |
+| 2 | usage error | unknown command, unknown flag, a flag with no value, wrong arguments (`cli/usage`) |
+| 3 | cannot tell | `verify`/`prove`/`ws status`/`ws list` could not read something; `ws/cannot-tell` |
+| 4 | store busy | reserved for a lock timeout (retryable). Not emitted yet: nothing maps to 4 today. |
+
+A usage error (2) touches nothing. A refusal (1) is decided before the first
+effect of the verb; the destructive verbs rescue before they delete, and a
+reclaim that was interrupted says so and is finished by running it again. Exit
+3 means the answer is unknown, not "fine": treat it as a failure to confirm.
+
+The mapping from a refusal code to an exit code lives in one function,
+`checkpoint_cli::refusal::exit_code_for`. Codes `cli/usage`,
+`cli/flag-missing-value`, `cli/unknown-flag` and `cli/unknown-command` exit 2,
+`ws/cannot-tell` exits 3, every other refusal exits 1.
+
+## Usage errors
+
+An unknown command or flag is refused in one short line with a pointer, and
+the usage text is not printed:
+
+```
+$ ckpt bogus
+REFUSED [cli/unknown-command] unknown command: bogus
+hint: run `ckpt --help` to list the commands
+$ ckpt load main --dryrun --yes
+REFUSED [cli/unknown-flag] unknown flag: --dryrun
+hint: did you mean --dry-run? (`ckpt --help` lists the flags)
+```
+
+A flag no verb reads is refused rather than ignored, so a misspelt
+`--dry-run` can never turn a preview into a real run. `ckpt` with no command,
+`ckpt help` and `ckpt --help` print the usage and exit 0.
+
+## Plain-text refusals (no `--json`)
+
+One line on stderr, then at most one `hint:` line:
+
+```
+REFUSED [head/missing] no head named nope
+hint: re-run with --json for the details
+```
+
+The structured detail is not printed as text; `--json` carries it. A refusal
+that has a loud consequence notice (a ceremony about to overwrite work)
+prints it between the two lines. Verbs that state their consequence before
+asking for `--yes` (`restore-files`, `ws reclaim`) print the measured plan on
+stdout first, then the refusal.
+
+## `--json`
+
+With `--json`, stdout holds **exactly one JSON document and nothing else**,
+for every outcome of every verb, success or refusal. Human text goes to
+stderr. The exit code is still set as above.
+
+**Success** documents keep the shape each verb has always had (several are
+arrays, and the shapes are pinned by the conformance corpus). They do not carry
+an `ok` key; the exit code is the success signal. `ckpt help --json` prints
+`{"usage": "..."}`.
+
+**Refusal** is one envelope:
+
+```json
+{
+  "ok": false,
+  "code": "head/missing",
+  "message": "no head named nope",
+  "exit": 1,
+  "details": { "name": "nope" }
+}
+```
+
+- `ok` is `false` and is present on envelopes only.
+- `code` is the stable refusal code; branch on this, not on `message`.
+- `exit` equals the process exit code.
+- `details` is the refusal's whole structured detail (never truncated), `{}`
+  when there is none.
+- When a verb had already produced its document before it refused (a
+  `ws reclaim` plan awaiting `--yes`), that document is `details.document`.
+
+Verdict verbs whose answer is the document itself (`verify`, `prove`,
+`ws status`, `ws list`, `ws reclaim --dry-run`) print that document with exit
+1 or 3 when the verdict is not a clean yes, and the envelope only when they
+refuse outright. Read `exit` and the document's own `state`/`verdict` field.
+
+A script can therefore do:
+
+```sh
+out=$(ckpt load main --yes --json 2>/dev/null); rc=$?
+case $rc in
+  0) ;;                                 # $out is the success document
+  1|2|3) code=$(printf %s "$out" | jq -r '.code // empty') ;;
+esac
+```

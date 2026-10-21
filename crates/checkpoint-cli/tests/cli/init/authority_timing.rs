@@ -1,6 +1,6 @@
 use std::process::Command;
 
-use super::support::{assert_typed_refusal, config, init_args, rust, World, BIN};
+use super::support::{assert_envelope, assert_plain_refusal, config, init_args, rust, World, BIN};
 
 #[test]
 fn two_real_initializers_converge_on_one_config() {
@@ -71,10 +71,16 @@ fn held_bootstrap_lock_refuses_without_stealing_owner() {
         .get("started_at")
         .and_then(checkpoint_format::JsonValue::as_str)
         .unwrap();
-    assert_typed_refusal(
+    let message = format!("store is locked by pid {pid} on {host}");
+    assert_plain_refusal(&out, "lock/held", &message, 1);
+    let mut json_args = args.clone();
+    json_args.push("--json");
+    let out = rust(&world, &json_args);
+    assert_envelope(
         &out,
         "lock/held",
-        &format!("store is locked by pid {pid} on {host}"),
+        &message,
+        1,
         &checkpoint_format::JsonObject::from([
             (
                 "owner",

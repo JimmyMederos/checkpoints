@@ -47,9 +47,11 @@ fn overwrite_ceremony_json_rescue_and_journal_are_exact() {
     assert!(refused
         .stderr
         .contains("stay reachable via fork \"pre-side-"));
-    assert!(refused.stderr.contains("\"capture_notices\": []"));
-    assert!(refused
-        .stderr
+    let refused_json = run(&world.cwd, &["overwrite", "main", "side", "--json"]);
+    assert_eq!(refused_json.code, 1);
+    assert!(refused_json.stdout.contains("\"capture_notices\": []"));
+    assert!(refused_json
+        .stdout
         .contains("\"confirm_with\": \"confirm: true (CLI: --yes)\""));
     assert_eq!(
         world
@@ -116,13 +118,13 @@ fn overwrite_usage_missing_and_unknown_dry_run_are_exact() {
     let world = World::new("overwrite-usage-cli");
     for args in [vec!["overwrite"], vec!["overwrite", "main"]] {
         let out = run(&world.cwd, &args);
-        assert_eq!(out.code, 1);
+        assert_eq!(out.code, 2);
         assert!(out.stderr.starts_with(
             "REFUSED [cli/usage] usage: checkpoint overwrite <head> <checkpoint-or-head>"
         ));
     }
     let empty = run(&world.cwd, &["overwrite", "main", ""]);
-    assert_eq!(empty.code, 1);
+    assert_eq!(empty.code, 2);
     assert!(empty.stderr.starts_with(
         "REFUSED [cli/usage] usage: checkpoint overwrite <head> <checkpoint-or-head>"
     ));

@@ -21,9 +21,10 @@ fn undo_and_escalation_apply_exactly_one_command() {
     assert!(refused.stderr.starts_with(
         "REFUSED [undo/escalate-to-journal] you are reversing multiple acts — here is the history, choose deliberately\n"
     ));
-    assert!(refused.stderr.contains("\"picker\": ["));
-    assert!(refused.stderr.contains("\"command\": \"fork\""));
-    assert!(refused.stderr.contains(
+    // This run is --json: the detail is in the envelope on stdout.
+    assert!(refused.stdout.contains("\"picker\": ["));
+    assert!(refused.stdout.contains("\"command\": \"fork\""));
+    assert!(refused.stdout.contains(
         "\"why\": \"undo is a safety net, not a history-navigation mechanism; the heavy surface (load / fork / overwrite) is the real one\""
     ));
     assert!(
@@ -347,7 +348,12 @@ fn undo_malformed_created_target_keeps_heads_current_and_journal_byte_exact() {
     assert_eq!(refused.code, 1);
     assert_eq!(
         refused.stderr,
-        "REFUSED [record/bad-id] not a checkpoint id: \n{\n  \"id\": []\n}\n"
+        "REFUSED [record/bad-id] not a checkpoint id: \nhint: re-run with --json for the details\n"
+    );
+    let envelope = checkpoint_format::parse_json(&refused.stdout).unwrap();
+    assert_eq!(
+        envelope.as_object().unwrap().get("details"),
+        checkpoint_format::parse_json("{\"id\": []}").ok().as_ref()
     );
     assert_eq!(world.mutable_bytes(), before);
 }
@@ -370,10 +376,17 @@ fn undo_malformed_moved_target_keeps_heads_current_and_journal_byte_exact() {
     assert_eq!(
         refused.stderr,
         format!(
-            "REFUSED [record/bad-id] not a checkpoint id: {}\n{{\n  \"id\": \"{}\"\n}}\n",
-            "A".repeat(64),
+            "REFUSED [record/bad-id] not a checkpoint id: {}\nhint: re-run with --json for the details\n",
             "A".repeat(64)
         )
+    );
+    let envelope = checkpoint_format::parse_json(&refused.stdout).unwrap();
+    assert_eq!(
+        envelope.as_object().unwrap().get("details"),
+        Some(&JsonValue::Object(checkpoint_format::JsonObject::from([(
+            "id",
+            JsonValue::from("A".repeat(64))
+        )])))
     );
     assert_eq!(world.mutable_bytes(), before);
 }

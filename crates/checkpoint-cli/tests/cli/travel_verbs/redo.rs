@@ -185,13 +185,14 @@ fn redo_stale_after_intervening_command_is_exact_and_zero_write() {
     assert!(refused.stderr.starts_with(
         "REFUSED [redo/stale] 1 command(s) have run since that undo — redoing \"fork of main into \"old\"\" would move off fork of main into \"new\" and leave it with no head; here is the history, choose deliberately\n"
     ), "{}", refused.stderr);
+    // This run is --json: the detail is in the envelope on stdout.
     assert!(refused
-        .stderr
+        .stdout
         .contains("\"would_reapply\": \"fork of main into \\\"old\\\"\""));
     assert!(refused
-        .stderr
+        .stdout
         .contains("\"would_discard\": \"fork of main into \\\"new\\\"\""));
-    assert!(refused.stderr.contains("\"intervening\": ["));
+    assert!(refused.stdout.contains("\"intervening\": ["));
     assert_eq!(world.mutable_bytes(), before);
 }
 

@@ -152,12 +152,12 @@ fn ws_needs_a_known_subcommand() {
     let project = Project::new("usage");
     for args in [&["ws"][..], &["ws", "frobnicate"][..]] {
         let out = project.ckpt(args);
-        assert_eq!(out.code, 1, "{}", out.stdout);
+        assert_eq!(out.code, 2, "{}", out.stdout);
         assert!(out.stderr.contains("REFUSED [cli/usage]"), "{}", out.stderr);
         assert!(out.stderr.contains("ws status"), "{}", out.stderr);
     }
     let out = project.ckpt(&["ws", "status", "a", "b"]);
-    assert_eq!(out.code, 1);
+    assert_eq!(out.code, 2);
     assert!(out.stderr.contains("REFUSED [cli/usage]"), "{}", out.stderr);
 }
 

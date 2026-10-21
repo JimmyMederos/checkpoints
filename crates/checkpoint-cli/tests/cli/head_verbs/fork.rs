@@ -149,8 +149,9 @@ fn fork_implicit_current_default_name_and_checkpoint_target_are_exact() {
 #[test]
 fn fork_refusal_details_and_current_read_order_are_frozen() {
     let world = World::new("fork-order-cli");
-    let refusal = run(&world.cwd, &["fork", "main", "side"]);
+    let refusal = run(&world.cwd, &["fork", "main", "side", "--json"]);
     assert_eq!(refusal.code, 1);
+    // The measured detail rides in the envelope (stdout), not as a stderr blob.
     for exact in [
         "\"verb\": \"fork\"",
         "\"consequence\": {",
@@ -160,9 +161,9 @@ fn fork_refusal_details_and_current_read_order_are_frozen() {
         "\"confirm_with\": \"confirm: true (CLI: --yes)\"",
     ] {
         assert!(
-            refusal.stderr.contains(exact),
+            refusal.stdout.contains(exact),
             "missing {exact}:\n{}",
-            refusal.stderr
+            refusal.stdout
         );
     }
 

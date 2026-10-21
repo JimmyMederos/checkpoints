@@ -150,6 +150,60 @@ const TAKES_VALUE: [&str; 16] = [
     "state", "detail", "budget", "context", "into", "name",
 ];
 
+/// Every boolean flag some verb reads. `parse_args` still accepts any flag
+/// (the JS behaviour, which its tests pin); [`reject_unknown_flags`] is the
+/// separate check that a flag no verb reads is a typo, not a no-op. A verb
+/// that grows a flag must add it here, or it exits 2.
+const BOOLEAN_FLAGS: [&str; 19] = [
+    "json",
+    "help",
+    "yes",
+    "dry-run",
+    "force",
+    "all",
+    "quick",
+    "keep",
+    "no-tree",
+    "load",
+    "files",
+    "allow-unchanged",
+    "escalate",
+    "since-fork",
+    "confirm-unusual",
+    "accept-different-root",
+    "status",
+    "keep-branch",
+    "stale",
+];
+
+/// Refuse a flag no verb reads (`cli/unknown-flag`, exit 2). Silently
+/// ignoring `--dryrun` on a verb that then runs for real is the hazard.
+pub(crate) fn reject_unknown_flags(parsed: &ParsedArgs) -> Result<(), CheckpointError> {
+    for (name, _) in &parsed.flags {
+        if TAKES_VALUE.contains(&name.as_str()) || BOOLEAN_FLAGS.contains(&name.as_str()) {
+            continue;
+        }
+        let squash = |s: &str| s.replace(['-', '_'], "").to_ascii_lowercase();
+        let guess = TAKES_VALUE
+            .iter()
+            .chain(BOOLEAN_FLAGS.iter())
+            .find(|known| squash(known) == squash(name));
+        let hint = match guess {
+            Some(known) => format!("did you mean --{known}? (`ckpt --help` lists the flags)"),
+            None => "run `ckpt --help` to list the flags".to_string(),
+        };
+        return Err(refusal(
+            "cli/unknown-flag",
+            format!("unknown flag: --{name}"),
+            JsonObject::from([
+                ("flag", JsonValue::from(name.as_str())),
+                ("hint", JsonValue::from(hint)),
+            ]),
+        ));
+    }
+    Ok(())
+}
+
 /// `parseArgs(argv)`. EVERYTHING AFTER A BARE `--` IS OPERAND TEXT, never a
 /// flag and never a ref.
 pub fn parse_args(argv: &[String]) -> Result<ParsedArgs, CheckpointError> {
@@ -352,5 +406,61 @@ mod tests {
         // name "store", inline "a"; the "=b" tail is gone.
         let parsed = args(&["verify", "--store=a=b"]).unwrap();
         assert_eq!(parsed.flag("store"), Some("a"));
+    }
+
+    #[test]
+    fn a_flag_no_verb_reads_is_refused_with_a_suggestion() {
+        let parsed = args(&["load", "main", "--dryrun", "--yes"]).unwrap();
+        let err = reject_unknown_flags(&parsed).unwrap_err();
+        assert_eq!(err.code, "cli/unknown-flag");
+        assert_eq!(err.message, "unknown flag: --dryrun");
+        let hint = err.detail.get("hint").and_then(JsonValue::as_str).unwrap();
+        assert!(hint.contains("--dry-run"), "{hint}");
+        let err = reject_unknown_flags(&args(&["heads", "--zzz"]).unwrap()).unwrap_err();
+        assert!(err.detail.get("hint").is_some());
+    }
+
+    #[test]
+    fn every_flag_the_help_text_names_is_known() {
+        let parsed = args(&[
+            "diff",
+            "--since-fork",
+            "--detail=files",
+            "--budget=1",
+            "--context=3",
+            "--root=.",
+            "--store=s",
+            "--project=p",
+            "--head=h",
+            "--against=a",
+            "--limit=1",
+            "--scopes=a",
+            "--lanes=b",
+            "--key-file=k",
+            "--at=1",
+            "--state=s",
+            "--into=i",
+            "--name=n",
+            "--json",
+            "--yes",
+            "--dry-run",
+            "--force",
+            "--all",
+            "--quick",
+            "--keep",
+            "--no-tree",
+            "--load",
+            "--files",
+            "--allow-unchanged",
+            "--escalate",
+            "--confirm-unusual",
+            "--accept-different-root",
+            "--status",
+            "--keep-branch",
+            "--stale",
+            "--help",
+        ])
+        .unwrap();
+        reject_unknown_flags(&parsed).unwrap();
     }
 }

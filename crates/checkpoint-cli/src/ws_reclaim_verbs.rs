@@ -289,11 +289,7 @@ pub(crate) fn cmd_ws_reclaim(
                     )?;
                     Ok(0)
                 }
-                Err(err) if err.code == "ws/cannot-tell" => {
-                    writeln!(stdout, "REFUSED [{}] {}", err.code, err.message)
-                        .map_err(CliError::from)?;
-                    Ok(3)
-                }
+                // `ws/cannot-tell` exits 3 through `refusal::exit_code_for`.
                 Err(err) => Err(err.into()),
             }
         }

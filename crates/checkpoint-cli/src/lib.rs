@@ -17,8 +17,9 @@
 //!
 //! Ported from `packages/checkpoint-engine/bin/checkpoint.mjs` (frozen
 //! package tree `9005218a7c0f6a4964bfa07389c97477eaab1f42`): `parseArgs`,
-//! the key loading, `emit`/`summarizeDetail`/`bytes`, the per-verb text
-//! renders, and the top-level refusal reporter.
+//! the key loading, `emit`/`summarizeDetail`/`bytes` and the per-verb text
+//! renders. The top-level refusal reporter is no longer a port: see
+//! [`refusal`] and `docs/CLI.md` for the exit codes and the `--json` envelope.
 //!
 //! ## Documented divergences from the JS CLI
 //!
@@ -44,6 +45,7 @@ mod file_verbs;
 mod gc_verb;
 mod head_verbs;
 pub mod mutations;
+pub mod refusal;
 pub mod render;
 mod report_verbs;
 mod restore_verb;
@@ -66,7 +68,7 @@ use checkpoint_integrity::verify::{
 use checkpoint_integrity::KeyProvider;
 
 use crate::args::{parse_args, ParsedArgs};
-use crate::emit::{emit, pretty, summarize_detail};
+use crate::emit::{emit, pretty};
 use crate::store::{load_key_provider, now_ms, resolve_store, CliError};
 
 /// The verbs this binary carries — read-only views over the nucleus PLUS
@@ -232,17 +234,19 @@ pub(crate) fn open(
     Ok((opened, key))
 }
 
-fn dispatch(
-    argv: &[String],
-    stdout: &mut impl Write,
-    stderr: &mut impl Write,
-) -> Result<i32, CliError> {
+fn dispatch(argv: &[String], stdout: &mut impl Write) -> Result<i32, CliError> {
     let parsed = parse_args(argv)?;
 
     if parsed.command == "help" || parsed.flag_bool("help") {
-        writeln!(stdout, "{USAGE}").map_err(into_io)?;
+        if parsed.flag_bool("json") {
+            let document = JsonValue::Object(JsonObject::from([("usage", JsonValue::from(USAGE))]));
+            writeln!(stdout, "{}", pretty(&document)?).map_err(into_io)?;
+        } else {
+            writeln!(stdout, "{USAGE}").map_err(into_io)?;
+        }
         return Ok(0);
     }
+    args::reject_unknown_flags(&parsed)?;
 
     match parsed.command.as_str() {
         "init" => mutations::cmd_init(&parsed, stdout),
@@ -503,10 +507,18 @@ fn dispatch(
             emit(&parsed, &result, &lines, stdout)?;
             Ok(0)
         }
-        other => {
-            write!(stderr, "unknown command: {other}\n\n{USAGE}\n").map_err(into_io)?;
-            Ok(2)
-        }
+        other => Err(refusal(
+            "cli/unknown-command",
+            format!("unknown command: {other}"),
+            JsonObject::from([
+                ("command", JsonValue::from(other)),
+                (
+                    "hint",
+                    JsonValue::from("run `ckpt --help` to list the commands"),
+                ),
+            ]),
+        )
+        .into()),
     }
 }
 
@@ -514,52 +526,29 @@ fn into_io(err: std::io::Error) -> CliError {
     CliError::from(err)
 }
 
-/// The CLI top-level reporter (`bin/checkpoint.mjs`'s `.catch`): a typed
-/// refusal prints `REFUSED [code] message` plus the summarized detail and
-/// exits 1; a raw failure prints its message only (no Rust stack — the JS
-/// prints `error.stack`, and a stack is not part of the contract) and exits 1.
-fn report(err: CliError, stderr: &mut impl Write) -> i32 {
-    if let Some(error) = err.checkpoint() {
-        let _ = writeln!(stderr, "REFUSED [{}] {}", error.code, error.message);
-        // A ceremony states its consequence BEFORE the yes — anything alarming
-        // about the checkpoint being pointed at belongs on the same screen.
-        if let Some(notices) = error
-            .detail
-            .get("consequence")
-            .and_then(JsonValue::as_object)
-            .and_then(|c| c.get("capture_notices"))
-            .and_then(JsonValue::as_array)
-        {
-            for notice in notices {
-                let loud = notice
-                    .as_object()
-                    .and_then(|n| n.get("level"))
-                    .and_then(JsonValue::as_str)
-                    == Some("loud");
-                let message = notice
-                    .as_object()
-                    .and_then(|n| n.get("message"))
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("");
-                let _ = writeln!(stderr, "{} {message}", if loud { "!!" } else { "--" });
-            }
-        }
-        if !error.detail.is_empty() {
-            if let Ok(rendered) = pretty(&JsonValue::Object(summarize_detail(&error.detail))) {
-                let _ = writeln!(stderr, "{rendered}");
-            }
-        }
-        return 1;
-    }
-    let _ = writeln!(stderr, "{err:?}");
-    1
-}
-
 /// Run the CLI against explicit streams (the testable entry).
+///
+/// Under `--json` the verb's stdout is held until the outcome is known, so
+/// stdout is always exactly one document: the verb's own on success, or the
+/// refusal envelope (see [`refusal`]) on a refusal. Without `--json` output
+/// streams as it is produced and a refusal is a plain line on stderr.
 pub fn run_with(argv: &[String], stdout: &mut impl Write, stderr: &mut impl Write) -> i32 {
-    match dispatch(argv, stdout, stderr) {
-        Ok(code) => code,
-        Err(err) => report(err, stderr),
+    if !refusal::json_requested(argv) {
+        return match dispatch(argv, stdout) {
+            Ok(code) => code,
+            Err(err) => refusal::report_text(&err, stderr),
+        };
+    }
+    let mut held: Vec<u8> = Vec::new();
+    match dispatch(argv, &mut held) {
+        Ok(code) => {
+            if let Err(err) = stdout.write_all(&held).and_then(|()| stdout.flush()) {
+                let _ = writeln!(stderr, "ckpt: could not write to stdout: {err}");
+                return 1;
+            }
+            code
+        }
+        Err(err) => refusal::report_json(&err, &held, stdout, stderr),
     }
 }
 

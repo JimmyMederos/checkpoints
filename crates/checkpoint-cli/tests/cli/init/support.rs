@@ -353,6 +353,42 @@ pub(super) fn assert_typed_refusal(
     assert_eq!(outcome.stderr_bytes, outcome.stderr.as_bytes());
 }
 
+/// A refusal as a person sees it: `REFUSED [code] message`, at most one hint
+/// line, no JSON blob, nothing on stdout. (`assert_typed_refusal` above pins
+/// the retired JS engine's blob and serves only the ignored differential
+/// tests.)
+pub(super) fn assert_plain_refusal(outcome: &Outcome, code: &str, message: &str, exit: i32) {
+    assert_eq!(outcome.code, exit, "{}", outcome.stderr);
+    assert!(outcome.stdout_bytes.is_empty());
+    let header = format!("REFUSED [{code}] {message}\n");
+    assert!(outcome.stderr.starts_with(&header), "{}", outcome.stderr);
+    let rest = &outcome.stderr[header.len()..];
+    assert!(rest.is_empty() || (rest.starts_with("hint: ") && rest.lines().count() == 1));
+    assert!(!outcome.stderr.contains('{'), "{}", outcome.stderr);
+}
+
+/// The same refusal under `--json`: the single envelope on stdout carries the
+/// full detail the old stderr blob did.
+pub(super) fn assert_envelope(
+    outcome: &Outcome,
+    code: &str,
+    message: &str,
+    exit: i32,
+    expected_detail: &JsonObject,
+) {
+    assert_eq!(outcome.code, exit, "{}", outcome.stderr);
+    let envelope = checkpoint_format::parse_json(&outcome.stdout).unwrap();
+    let envelope = envelope.as_object().unwrap();
+    assert_eq!(envelope.get("ok"), Some(&JsonValue::Bool(false)));
+    assert_eq!(envelope.get("code"), Some(&JsonValue::from(code)));
+    assert_eq!(envelope.get("message"), Some(&JsonValue::from(message)));
+    assert_eq!(envelope.get("exit"), Some(&JsonValue::Int(i64::from(exit))));
+    assert_eq!(
+        envelope.get("details"),
+        Some(&JsonValue::Object(expected_detail.clone()))
+    );
+}
+
 /// The retired JS engine, reached only by `#[ignore]`d differential tests.
 fn js_oracle(rel: &str) -> std::path::PathBuf {
     let dir = std::env::var_os("CHECKPOINT_JS_ORACLE")

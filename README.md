@@ -40,7 +40,8 @@ ckpt verify                        # INTACT / DAMAGED / CANNOT TELL
 ckpt prove                         # rehearses a real restore into scratch
 ```
 
-Run `ckpt --help` for every verb.
+Run `ckpt --help` for every verb. Exit codes, `--json` output and the
+refusal envelope are specified in [`docs/CLI.md`](docs/CLI.md).
 
 ## Principles
 

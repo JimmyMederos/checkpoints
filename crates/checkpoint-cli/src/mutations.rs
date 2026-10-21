@@ -564,7 +564,15 @@ pub fn cmd_restore_files(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
 
     if !parsed.flag_bool("yes") {
         // CONSEQUENCE BEFORE CONSENT: the already-measured objects ride in
-        // the detail itself — never a reduced summary of them.
+        // the detail itself — never a reduced summary of them. A person reads
+        // them as the same lines a dry run prints (a refusal is a single plain
+        // line on stderr and no longer carries a JSON blob); under --json the
+        // envelope's details carry them whole.
+        if !parsed.flag_bool("json") {
+            for line in &rendered {
+                writeln!(stdout, "{line}").map_err(CliError::from)?;
+            }
+        }
         let detail = JsonObject::from([
             (
                 "consequence",

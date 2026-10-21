@@ -9,12 +9,12 @@ use super::support::{run, run_crash, run_js, TempDir, World};
 fn delete_usage_guards_force_and_json_are_exact() {
     let world = World::new("delete-cli");
     let usage = run(&world.cwd, &["delete"]);
-    assert_eq!(usage.code, 1);
+    assert_eq!(usage.code, 2);
     assert!(usage
         .stderr
         .starts_with("REFUSED [cli/usage] usage: checkpoint delete <head> [--force]"));
     let empty = run(&world.cwd, &["delete", ""]);
-    assert_eq!(empty.code, 1);
+    assert_eq!(empty.code, 2);
     assert!(empty
         .stderr
         .starts_with("REFUSED [cli/usage] usage: checkpoint delete <head> [--force]"));
@@ -107,7 +107,14 @@ fn delete_promoted_last_and_embedded_name_edges_are_exact() {
     let last = run(&world.cwd, &["delete", "last"]);
     assert_eq!(last.code, 1);
     assert!(last.stderr.starts_with("REFUSED [head/delete-last]"));
-    assert!(last.stderr.contains("\"name\": \"last\""));
+    // The detail is no longer printed as a blob; --json carries it.
+    let last_json = run(&world.cwd, &["delete", "last", "--json"]);
+    assert_eq!(last_json.code, 1);
+    assert!(
+        last_json.stdout.contains("\"name\": \"last\""),
+        "{}",
+        last_json.stdout
+    );
 }
 
 #[test]

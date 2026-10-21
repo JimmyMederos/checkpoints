@@ -132,7 +132,7 @@ fn save_refuses_a_store_with_no_project_head_and_unknown_or_unready_workspaces()
         out.stderr
     );
     let out = sb.ckpt(&["ws", "save"]);
-    assert_eq!(out.code, 1);
+    assert_eq!(out.code, 2);
     assert!(out.stderr.contains("cli/usage"), "{}", out.stderr);
 
     // A tree whose marker is gone cannot be shown to be the workspace.
@@ -239,10 +239,10 @@ fn without_yes_the_plan_is_printed_and_the_run_refuses() {
     assert!(!sb.ws_dir().join(".ckpt-trash").exists());
 
     let both = sb.ckpt(&["ws", "reclaim", "alpha", "--dry-run", "--yes"]);
-    assert_eq!(both.code, 1);
+    assert_eq!(both.code, 2);
     assert!(both.stderr.contains("cli/usage"), "{}", both.stderr);
     let stale = sb.ckpt(&["ws", "reclaim", "--stale"]);
-    assert_eq!(stale.code, 1);
+    assert_eq!(stale.code, 2);
     assert!(sb.ckpt(&["ws", "reclaim"]).stderr.contains("cli/usage"));
     assert!(sb
         .ckpt(&["ws", "reclaim", "nobody", "--yes"])

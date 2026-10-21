@@ -14,6 +14,8 @@ mod head_verbs;
 mod init;
 #[path = "cli/init_starter.rs"]
 mod init_starter;
+#[path = "cli/json_errors.rs"]
+mod json_errors;
 #[path = "cli/prove.rs"]
 mod prove;
 #[path = "cli/restore.rs"]

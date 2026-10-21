@@ -121,12 +121,12 @@ fn adopt_and_list_need_a_store_and_sane_arguments() {
 
     let sb = Sandbox::new("usage");
     let out = sb.ckpt(&["ws", "adopt", "a", "b"]);
-    assert_eq!(out.code, 1);
+    assert_eq!(out.code, 2);
     assert!(out.stderr.contains("REFUSED [cli/usage]"), "{}", out.stderr);
     let out = sb.ckpt(&["ws", "list", "extra"]);
-    assert_eq!(out.code, 1);
+    assert_eq!(out.code, 2);
     let out = sb.ckpt(&["ws", "list", "--stale"]);
-    assert_eq!(out.code, 1);
+    assert_eq!(out.code, 2);
     assert!(out.stderr.contains("cli/usage"), "{}", out.stderr);
     let out = sb.ckpt(&["ws", "adopt", "/definitely/not/here"]);
     assert_eq!(out.code, 1);

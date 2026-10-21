@@ -216,7 +216,18 @@ fn take_dry_run_and_unconfirmed_ceremony_change_no_bytes() {
     );
     assert_eq!(refused.code, 1);
     assert!(refused.stderr.contains("ceremony/confirmation-required"));
-    assert!(refused.stderr.contains("\"taking\": 1"));
+    let refused_json = run(
+        &temp.0,
+        &[
+            "take", "main", "--root", "./work", "--json", "--", "one.txt",
+        ],
+    );
+    assert_eq!(refused_json.code, 1);
+    assert!(
+        refused_json.stdout.contains("\"taking\": 1"),
+        "{}",
+        refused_json.stdout
+    );
     assert_eq!(tree_bytes(&temp.0.join("work")), before_work);
     assert_eq!(tree_bytes(&temp.0.join(".checkpoints")), before_store);
 }
@@ -232,8 +243,15 @@ fn take_selector_refusals_are_exact_and_zero_write() {
     );
     assert_eq!(missing.code, 1);
     assert!(missing.stderr.contains("take/path-not-in-checkpoint"));
-    assert!(missing.stderr.contains("\"selector\": \"ONE.txt\""));
-    assert!(missing.stderr.contains("\"near\": ["));
+    let missing_json = run(
+        &temp.0,
+        &[
+            "take", "main", "--root", "./work", "--yes", "--json", "--", "ONE.txt",
+        ],
+    );
+    assert_eq!(missing_json.code, 1);
+    assert!(missing_json.stdout.contains("\"selector\": \"ONE.txt\""));
+    assert!(missing_json.stdout.contains("\"near\": ["));
     let absolute = temp.0.join("outside");
     let outside = run(
         &temp.0,
@@ -249,7 +267,21 @@ fn take_selector_refusals_are_exact_and_zero_write() {
     );
     assert_eq!(outside.code, 1);
     assert!(outside.stderr.contains("take/path-outside-root"));
-    assert!(outside.stderr.contains("\"resolved\""));
+    let outside_json = run(
+        &temp.0,
+        &[
+            "take",
+            "main",
+            "--root",
+            "./work",
+            "--yes",
+            "--json",
+            "--",
+            absolute.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(outside_json.code, 1);
+    assert!(outside_json.stdout.contains("\"resolved\""));
     let boundary = run(
         &temp.0,
         &[
@@ -264,7 +296,21 @@ fn take_selector_refusals_are_exact_and_zero_write() {
     );
     assert_eq!(boundary.code, 1);
     assert!(boundary.stderr.contains("take/path-in-boundary"));
-    assert!(boundary.stderr.contains("\"resolved\""));
+    let boundary_json = run(
+        &temp.0,
+        &[
+            "take",
+            "main",
+            "--root",
+            "./work",
+            "--yes",
+            "--json",
+            "--",
+            ".git/config",
+        ],
+    );
+    assert_eq!(boundary_json.code, 1);
+    assert!(boundary_json.stdout.contains("\"resolved\""));
     assert_eq!(tree_bytes(&temp.0.join(".checkpoints")), before);
 }
 
@@ -480,5 +526,10 @@ fn take_open_argv_and_separator_order_are_exact() {
     assert!(flag_as_path.stderr.contains("take/path-not-in-checkpoint"));
     let empty_paths = run(&empty.0, &["take", "main", "--yes", "--", " ", "\\"]);
     assert_eq!(empty_paths.code, 1);
-    assert!(empty_paths.stderr.contains("\"given\": ["));
+    let empty_paths_json = run(
+        &empty.0,
+        &["take", "main", "--yes", "--json", "--", " ", "\\"],
+    );
+    assert_eq!(empty_paths_json.code, 1);
+    assert!(empty_paths_json.stdout.contains("\"given\": ["));
 }
