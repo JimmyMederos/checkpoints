@@ -418,6 +418,15 @@ fn reclaim_paused(sb: &Sandbox, during: impl FnOnce()) -> ws_sandbox::Out {
     }
 }
 
+/// The pause register law (as for the other pause slices): the seam these
+/// suites arm is exactly the declared `ws reclaim` pause point, so a
+/// misspelt or retired name cannot leave the interleaving silently untested.
+#[test]
+fn the_declared_ws_pause_points_are_exactly_the_one_these_suites_arm() {
+    assert_eq!(checkpoint_format::seam::WS_PAUSE_POINTS, &[PAUSE]);
+    assert!(checkpoint_format::seam::PAUSE_POINTS.contains(&PAUSE));
+}
+
 fn trash_tree(sb: &Sandbox) -> PathBuf {
     fs::read_dir(sb.ws_dir().join(".ckpt-trash"))
         .expect("the tree is in the trash area")
