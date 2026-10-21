@@ -121,9 +121,23 @@ pub static FORCE_COMPONENT_WALK: AtomicBool = AtomicBool::new(false);
 /// A directory handle pinned by an open descriptor.
 pub struct StdDir {
     file: File,
+    /// Whether a listing has already been started from this handle. Every
+    /// `StdDir` owns a private open file description (each constructor
+    /// `openat`s one; nothing `dup`s a handle into a second `StdDir`), so
+    /// the FIRST listing may read through a plain `dup` of it: no other
+    /// reader can share its offset. Any later listing opens a fresh
+    /// description instead, so concurrent listings never share one.
+    listed: AtomicBool,
 }
 
 impl StdDir {
+    fn new(file: File) -> Self {
+        StdDir {
+            file,
+            listed: AtomicBool::new(false),
+        }
+    }
+
     /// Walk this directory's entries with `getdents`, through a fresh
     /// description of the same directory (`openat(fd, ".")`), so concurrent
     /// listings of one handle never share a read offset. Calls `each` for
@@ -132,7 +146,15 @@ impl StdDir {
         &self,
         mut each: impl FnMut(DirEntryInfo) -> io::Result<bool>,
     ) -> io::Result<()> {
-        let mut dir = rustix::fs::Dir::read_from(&self.file).map_err(io::Error::from)?;
+        let mut dir = if self.listed.swap(true, Ordering::Relaxed) {
+            // A listing was already started here (and may still be running
+            // on another thread): never share its offset.
+            rustix::fs::Dir::read_from(&self.file).map_err(io::Error::from)?
+        } else {
+            // First listing of a handle nobody else reads: one `dup`
+            // instead of `fcntl(GETFL)` + `openat(".")`.
+            rustix::fs::Dir::new(self.file.try_clone()?).map_err(io::Error::from)?
+        };
         while let Some(entry) = dir.read() {
             let entry = entry.map_err(io::Error::from)?;
             let name = entry.file_name().to_bytes();
@@ -184,14 +206,12 @@ impl DirHandle for StdDir {
             Mode::empty(),
         )
         .map_err(io::Error::from)?;
-        Ok(StdDir {
-            file: File::from(fd),
-        })
+        Ok(StdDir::new(File::from(fd)))
     }
 
     fn open_subdir(&self, name: &OsStr) -> io::Result<Self> {
         let file = self.open_child(name, OFlags::DIRECTORY | OFlags::NOFOLLOW)?;
-        Ok(StdDir { file })
+        Ok(StdDir::new(file))
     }
 
     fn open_path(&self, components: &[&str]) -> io::Result<Self> {
@@ -211,11 +231,7 @@ impl DirHandle for StdDir {
                 Mode::empty(),
                 ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS | ResolveFlags::BENEATH,
             ) {
-                Ok(fd) => {
-                    return Ok(StdDir {
-                        file: File::from(fd),
-                    })
-                }
+                Ok(fd) => return Ok(StdDir::new(File::from(fd))),
                 // Unsupported here: remember it and use the loop.
                 Err(Errno::NOSYS | Errno::PERM) => {
                     OPENAT2_UNAVAILABLE.store(true, Ordering::Relaxed);
