@@ -195,6 +195,7 @@ fn store_owned_refusal_snapshot_is_exact() {
         "rewind/retired-checkpoint",
         "save/objects-republished",
         "save/tree-changed",
+        "store/config-unreadable",
         "store/config-unstamped",
         "store/kdf-salt-missing",
         "store/no-config",
