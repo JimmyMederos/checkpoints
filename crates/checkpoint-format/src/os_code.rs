@@ -66,7 +66,7 @@ pub(crate) fn errno_spelling(err: &std::io::Error) -> &'static str {
 }
 
 /// Linux/POSIX errno-number table — the historical mapping, unchanged.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn unix_spelling(errno: i32) -> &'static str {
     match errno {
         1 => "EPERM",
@@ -114,6 +114,62 @@ fn unix_spelling(errno: i32) -> &'static str {
         115 => "EINPROGRESS",
         116 => "ESTALE",
         122 => "EDQUOT",
+        _ => "UNKNOWN",
+    }
+}
+
+/// Darwin errno-number table. The numbers are BSD's, not Linux's: 35 is
+/// EAGAIN here (EDEADLK on Linux), 11 is EDEADLK, 66 is ENOTEMPTY (39 on
+/// Linux). Using the Linux table on macOS would spell a transient EAGAIN as
+/// EDEADLK, which is outside the cannot-tell vocabulary.
+#[cfg(target_os = "macos")]
+fn unix_spelling(errno: i32) -> &'static str {
+    match errno {
+        1 => "EPERM",
+        2 => "ENOENT",
+        4 => "EINTR",
+        5 => "EIO",
+        6 => "ENXIO",
+        7 => "E2BIG",
+        9 => "EBADF",
+        11 => "EDEADLK",
+        12 => "ENOMEM",
+        13 => "EACCES",
+        14 => "EFAULT",
+        16 => "EBUSY",
+        17 => "EEXIST",
+        18 => "EXDEV",
+        19 => "ENODEV",
+        20 => "ENOTDIR",
+        21 => "EISDIR",
+        22 => "EINVAL",
+        23 => "ENFILE",
+        24 => "EMFILE",
+        26 => "ETXTBSY",
+        27 => "EFBIG",
+        28 => "ENOSPC",
+        29 => "ESPIPE",
+        30 => "EROFS",
+        31 => "EMLINK",
+        32 => "EPIPE",
+        34 => "ERANGE",
+        35 => "EAGAIN",
+        36 => "EINPROGRESS",
+        48 => "EADDRINUSE",
+        49 => "EADDRNOTAVAIL",
+        50 => "ENETDOWN",
+        51 => "ENETUNREACH",
+        53 => "ECONNABORTED",
+        54 => "ECONNRESET",
+        57 => "ENOTCONN",
+        60 => "ETIMEDOUT",
+        61 => "ECONNREFUSED",
+        62 => "ELOOP",
+        63 => "ENAMETOOLONG",
+        65 => "EHOSTUNREACH",
+        66 => "ENOTEMPTY",
+        69 => "EDQUOT",
+        70 => "ESTALE",
         _ => "UNKNOWN",
     }
 }
@@ -213,6 +269,17 @@ mod tests {
         assert_eq!(os_code(&err), "EEXIST");
         let err = fs::remove_dir(&dir).unwrap_err();
         assert_eq!(os_code(&err), "ENOTEMPTY");
+    }
+
+    /// The table is per platform because errno numbers are: this one is the
+    /// Darwin table (the test for it can only run where it is compiled).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn darwin_numbers_are_not_linux_numbers() {
+        assert_eq!(unix_spelling(35), "EAGAIN");
+        assert_eq!(unix_spelling(11), "EDEADLK");
+        assert_eq!(unix_spelling(66), "ENOTEMPTY");
+        assert_eq!(unix_spelling(60), "ETIMEDOUT");
     }
 
     #[test]
