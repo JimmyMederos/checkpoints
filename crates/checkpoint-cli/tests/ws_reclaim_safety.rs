@@ -1,0 +1,175 @@
+//! What `ckpt ws reclaim` must not delete, proven through the compiled binary
+//! on the paths a plain walk of the tree does not see: version-control
+//! metadata and tracked files beneath `.ckptignore`d directories, and writes
+//! that land after the rescue was verified. (Mount points are in
+//! `ws_reclaim_mounts.rs`; crash windows in `ws_reclaim_crash.rs`.)
+//!
+//! Each test names a way data was lost, or could have been, and states what
+//! is expected instead.
+//!
+//! Linux only, like the rest of the reclaim tests.
+#![cfg(target_os = "linux")]
+#![allow(dead_code)]
+
+#[path = "cli/ws_sandbox.rs"]
+mod ws_sandbox;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use checkpoint_format::JsonValue;
+use ws_sandbox::{get, git, git_available, int, json, text, write, Sandbox};
+
+fn blocker_codes(doc: &JsonValue) -> Vec<String> {
+    get(doc, &["blockers"])
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| text(b, &["code"]).to_string())
+        .collect()
+}
+
+fn blocker_messages(doc: &JsonValue) -> String {
+    get(doc, &["blockers"])
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| text(b, &["message"]).to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A workspace `alpha` whose `.ckptignore` also ignores `third_party/`.
+fn world(tag: &str) -> (Sandbox, PathBuf, String) {
+    let sb = Sandbox::new(tag);
+    let tree = sb.tree("alpha");
+    write(&tree, ".ckptignore", "target/\nthird_party/\n");
+    let id = sb.adopt(&tree);
+    (sb, tree, id)
+}
+
+fn commit_in(dir: &Path) {
+    fs::create_dir_all(dir).unwrap();
+    git(dir, &["init", "-q", "-b", "main"]);
+    write(dir, "lib.rs", "pub fn only_here() {}\n");
+    git(dir, &["add", "-A"]);
+    git(
+        dir,
+        &["commit", "-q", "-m", "a commit that exists nowhere else"],
+    );
+}
+
+// ---------------------------------------------------------------------
+// H2: a repository inside an ignored directory
+// ---------------------------------------------------------------------
+
+#[test]
+fn a_repository_inside_an_ignored_directory_is_refused_not_deleted() {
+    if !git_available() {
+        return;
+    }
+    let (sb, tree, id) = world("ig-repo");
+    // `third_party/` is ignored, so the walk never lists it: the repository
+    // with a local-only commit is invisible to a status of the tree.
+    commit_in(&tree.join("third_party/lib"));
+
+    let dry = sb.ckpt(&["ws", "reclaim", "alpha", "--dry-run", "--json"]);
+    let doc = json(&dry);
+    assert_eq!(dry.code, 1, "{}{}", dry.stdout, dry.stderr);
+    assert!(
+        blocker_codes(&doc).contains(&"ws/nested-vcs-ignored".to_string()),
+        "{}",
+        dry.stdout
+    );
+    assert!(
+        blocker_messages(&doc).contains("third_party/lib/.git"),
+        "the path is named: {}",
+        dry.stdout
+    );
+
+    let out = sb.ckpt(&["ws", "reclaim", "alpha", "--yes", "--json"]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.contains("ws/nested-vcs-ignored"),
+        "{}",
+        out.stderr
+    );
+    // Nothing was touched: the repository and its only commit are intact.
+    assert!(tree.join("third_party/lib/.git").exists());
+    let log = git(&tree.join("third_party/lib"), &["log", "--format=%s"]);
+    assert!(log.contains("exists nowhere else"), "{log}");
+    assert_eq!(text(&sb.record(&id), &["state"]), "ready");
+    assert!(!sb.ws_dir().join(".ckpt-trash").exists());
+}
+
+#[test]
+fn every_kind_of_protected_metadata_inside_an_ignored_directory_is_refused() {
+    // (what to create inside the ignored directory, how, the path that must
+    // be named in the refusal)
+    let cases: [(&str, &str, &str); 6] = [
+        ("third_party/a/.git", "file", "third_party/a/.git"),
+        ("third_party/b/.jj/repo/store", "file", "third_party/b/.jj"),
+        ("third_party/c/.sl/store", "file", "third_party/c/.sl"),
+        (
+            "third_party/d/.checkpoint-workspace",
+            "file",
+            "third_party/d/.checkpoint-workspace",
+        ),
+        ("third_party/e/.git/HEAD", "file", "third_party/e/.git"),
+        // A Checkpoints store: store.json beside heads/, records/, objects/.
+        ("third_party/f/store.json", "store", "third_party/f"),
+    ];
+    for (path, how, named) in cases {
+        let (sb, tree, id) = world("ig-kinds");
+        match how {
+            "store" => {
+                let dir = tree.join(path).parent().unwrap().to_path_buf();
+                write(&dir, "store.json", "{}");
+                for sub in ["heads", "records", "objects"] {
+                    fs::create_dir_all(dir.join(sub)).unwrap();
+                }
+            }
+            _ => write(&tree, path, "x"),
+        }
+        let out = sb.ckpt(&["ws", "reclaim", "alpha", "--yes", "--json"]);
+        assert_eq!(out.code, 1, "{path}: {}{}", out.stdout, out.stderr);
+        assert!(
+            out.stderr.contains("ws/nested-vcs-ignored"),
+            "{path}: {}",
+            out.stderr
+        );
+        assert!(
+            out.stderr.contains(named),
+            "{path}: the offending path is named: {}",
+            out.stderr
+        );
+        assert!(tree.join(path).exists(), "{path} was deleted");
+        assert_eq!(text(&sb.record(&id), &["state"]), "ready");
+    }
+}
+
+#[test]
+fn ws_status_lists_metadata_hidden_under_an_ignored_directory() {
+    let (sb, tree, _id) = world("ig-status");
+    write(&tree, "third_party/lib/.git/HEAD", "ref: refs/heads/main\n");
+    let out = sb.ckpt(&[
+        "ws",
+        "status",
+        tree.to_str().unwrap(),
+        "--store",
+        sb.store().to_str().unwrap(),
+        "--json",
+    ]);
+    let doc = json(&out);
+    let paths: Vec<&str> = get(&doc, &["protected", "paths"])
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_str().unwrap())
+        .collect();
+    assert!(
+        paths.contains(&"third_party/lib/.git"),
+        "status hides a repository: {paths:?}"
+    );
+    assert!(int(&doc, &["protected", "count"]) >= 1);
+}

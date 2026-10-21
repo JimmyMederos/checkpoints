@@ -402,3 +402,38 @@ fn a_project_below_the_repository_top_is_classified_by_its_own_paths() {
         fs::canonicalize(temp.path()).unwrap()
     );
 }
+
+#[test]
+fn protected_metadata_beneath_an_ignored_directory_is_found_and_listed() {
+    let temp = TempDir::new("ignored-metadata");
+    temp.write(".ckptignore", b"third_party/\n");
+    temp.write("src/lib.rs", b"1");
+    // The walk prunes `third_party/` without listing it; the measuring pass
+    // looks at every name it counts.
+    temp.write("third_party/lib/.git/HEAD", b"ref: refs/heads/main\n");
+    temp.write("third_party/other/.jj/repo", b"x");
+    temp.write("third_party/deep/er/.sl/store", b"x");
+    temp.write("third_party/plain/readme.md", b"x");
+    temp.write("third_party/inner/.checkpoint-workspace", b"{}");
+    // A store: store.json beside heads/, records/ and objects/.
+    temp.write("third_party/kept/store.json", b"{}");
+    for sub in ["heads", "records", "objects"] {
+        fs::create_dir_all(temp.path().join("third_party/kept").join(sub)).unwrap();
+    }
+    let status = status_of(&temp);
+    assert_eq!(
+        status.protected_in_ignored,
+        [
+            "third_party/deep/er/.sl",
+            "third_party/inner/.checkpoint-workspace",
+            "third_party/kept",
+            "third_party/lib/.git",
+            "third_party/other/.jj",
+        ]
+    );
+    // Also in the general protected list, and none of it is project data.
+    for path in &status.protected_in_ignored {
+        assert!(status.protected.contains(path), "{path}");
+    }
+    assert_eq!(status.classification.project_data.files, 2);
+}

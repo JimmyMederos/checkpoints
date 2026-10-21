@@ -13,7 +13,12 @@
 //! threads. That measurement only counts: it reads no file content,
 //! `read_dir`/`DirEntry::file_type` do not follow links, and a failure to
 //! read any directory beneath is reported as `cannot_tell` for that path
-//! rather than skipped. It uses ordinary path-based calls rather than the
+//! rather than skipped. The same pass looks at every NAME it lists for
+//! protected metadata (`.git`, `.jj`, `.sl`, a workspace marker, a Checkpoints
+//! store): the walk prunes an ignored directory without listing it, so a
+//! repository inside `third_party/` is invisible to it, and reclaim deletes
+//! what it cannot see. They are returned in [`Walked::protected_in_ignored`].
+//! It uses ordinary path-based calls rather than the
 //! rooted authority because it takes no action and shares no result with
 //! anything that does; the same reasoning keeps the stat cache's probe
 //! path-based.
@@ -46,6 +51,12 @@ pub struct Walked {
     /// Mount points the walk did not enter (relative, sorted): another
     /// filesystem's data, shown in the tree but not part of it.
     pub mounts: Vec<String>,
+    /// Protected metadata found INSIDE an ignored path (relative, sorted):
+    /// a nested repository's `.git`, a `.jj`, `.sl`, a workspace marker or a
+    /// Checkpoints store that the walk never listed because it prunes the
+    /// ignored directory above it. Measured, never saved, and its history
+    /// exists nowhere else unless the owner says so.
+    pub protected_in_ignored: Vec<String>,
 }
 
 impl Walked {
@@ -101,7 +112,7 @@ fn observe_inner(
             extra_protected_names: &EXTRA_PROTECTED_NAMES,
         },
     )?;
-    let (ignored_roots, mut cannot_tell) = match measure_under {
+    let (ignored_roots, mut cannot_tell, protected_in_ignored) = match measure_under {
         Some(root) => measure_ignored(root, &observed.ignored),
         None => (
             observed
@@ -113,6 +124,7 @@ fn observe_inner(
                     bytes: 0,
                 })
                 .collect(),
+            Vec::new(),
             Vec::new(),
         ),
     };
@@ -132,6 +144,7 @@ fn observe_inner(
         protected: observed.protected,
         cannot_tell,
         mounts: observed.walk.mounts,
+        protected_in_ignored,
     })
 }
 
@@ -149,6 +162,31 @@ struct Shared {
     files: Vec<AtomicU64>,
     bytes: Vec<AtomicU64>,
     errors: Mutex<Vec<CannotTell>>,
+    /// Protected metadata met beneath an ignored root.
+    metadata: Mutex<Vec<String>>,
+}
+
+/// Names that are version-control or workspace metadata wherever they sit.
+fn is_metadata_name(name: &str) -> bool {
+    checkpoint_format::layout::VCS_METADATA_NAMES.contains(&name)
+        || name == crate::registry::MARKER_FILE
+}
+
+/// Does a directory holding exactly these entries look like a Checkpoints
+/// store (`store.json` beside `heads/`, `records/` and `objects/`)? A store
+/// holds checkpoints that exist nowhere else.
+pub(crate) fn looks_like_store<'a>(names: impl Iterator<Item = (&'a str, bool)>) -> bool {
+    let (mut config, mut heads, mut records, mut objects) = (false, false, false, false);
+    for (name, is_dir) in names {
+        match (name, is_dir) {
+            ("store.json", false) => config = true,
+            ("heads", true) => heads = true,
+            ("records", true) => records = true,
+            ("objects", true) => objects = true,
+            _ => {}
+        }
+    }
+    config && heads && records && objects
 }
 
 impl Shared {
@@ -177,8 +215,12 @@ fn join_rel(root: &Path, rel: &str) -> PathBuf {
     path
 }
 
-/// Count files and bytes beneath each pruned path.
-fn measure_ignored(root: &Path, pruned: &[PrunedRow]) -> (Vec<IgnoredRoot>, Vec<CannotTell>) {
+/// Count files and bytes beneath each pruned path, and note any protected
+/// metadata beneath them.
+fn measure_ignored(
+    root: &Path,
+    pruned: &[PrunedRow],
+) -> (Vec<IgnoredRoot>, Vec<CannotTell>, Vec<String>) {
     let mut roots: Vec<IgnoredRoot> = pruned
         .iter()
         .map(|row| IgnoredRoot {
@@ -218,7 +260,7 @@ fn measure_ignored(root: &Path, pruned: &[PrunedRow]) -> (Vec<IgnoredRoot>, Vec<
         }
     }
     if dirs.is_empty() {
-        return (roots, cannot_tell);
+        return (roots, cannot_tell, Vec::new());
     }
 
     let shared = Shared {
@@ -227,6 +269,7 @@ fn measure_ignored(root: &Path, pruned: &[PrunedRow]) -> (Vec<IgnoredRoot>, Vec<
         files: roots.iter().map(|_| AtomicU64::new(0)).collect(),
         bytes: roots.iter().map(|_| AtomicU64::new(0)).collect(),
         errors: Mutex::new(Vec::new()),
+        metadata: Mutex::new(Vec::new()),
     };
     for job in dirs {
         shared.push(job);
@@ -250,7 +293,12 @@ fn measure_ignored(root: &Path, pruned: &[PrunedRow]) -> (Vec<IgnoredRoot>, Vec<
             .into_inner()
             .unwrap_or_else(|p| p.into_inner()),
     );
-    (roots, cannot_tell)
+    let mut metadata = shared
+        .metadata
+        .into_inner()
+        .unwrap_or_else(|p| p.into_inner());
+    metadata.sort_by(|a, b| checkpoint_capture::utf16_code_unit_cmp(a, b));
+    (roots, cannot_tell, metadata)
 }
 
 fn worker(shared: &Shared) {
@@ -275,6 +323,7 @@ fn scan_dir(shared: &Shared, job: &Job) {
     };
     let mut files = 0_u64;
     let mut bytes = 0_u64;
+    let mut names: Vec<(String, bool)> = Vec::new();
     for entry in listing {
         let entry = match entry {
             Ok(entry) => entry,
@@ -283,7 +332,8 @@ fn scan_dir(shared: &Shared, job: &Job) {
                 continue;
             }
         };
-        let rel = format!("{}/{}", job.rel, entry.file_name().to_string_lossy());
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let rel = format!("{}/{name}", job.rel);
         let kind = match entry.file_type() {
             Ok(kind) => kind,
             Err(err) => {
@@ -291,6 +341,14 @@ fn scan_dir(shared: &Shared, job: &Job) {
                 continue;
             }
         };
+        if is_metadata_name(&name) {
+            shared
+                .metadata
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(rel.clone());
+        }
+        names.push((name, kind.is_dir()));
         if kind.is_dir() {
             shared.push(Job {
                 root_index: job.root_index,
@@ -307,6 +365,55 @@ fn scan_dir(shared: &Shared, job: &Job) {
             }
         }
     }
+    if looks_like_store(names.iter().map(|(name, is_dir)| (name.as_str(), *is_dir))) {
+        shared
+            .metadata
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(job.rel.clone());
+    }
     shared.files[job.root_index].fetch_add(files, Ordering::AcqRel);
     shared.bytes[job.root_index].fetch_add(bytes, Ordering::AcqRel);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_store_is_recognised_by_its_four_parts_and_nothing_less() {
+        let all = [
+            ("store.json", false),
+            ("heads", true),
+            ("records", true),
+            ("objects", true),
+        ];
+        assert!(looks_like_store(all.iter().copied()));
+        // Extra entries do not matter; a missing part does.
+        assert!(looks_like_store(all.iter().copied().chain([("tmp", true)])));
+        for skip in 0..all.len() {
+            let partial = all.iter().copied().enumerate().filter(|(i, _)| *i != skip);
+            assert!(!looks_like_store(partial.map(|(_, entry)| entry)));
+        }
+        // A FILE named `heads` is not a directory of heads.
+        assert!(!looks_like_store(
+            [
+                ("store.json", false),
+                ("heads", false),
+                ("records", true),
+                ("objects", true)
+            ]
+            .into_iter()
+        ));
+    }
+
+    #[test]
+    fn metadata_names_are_the_vcs_ones_and_the_workspace_marker() {
+        for name in [".git", ".jj", ".sl", ".checkpoint-workspace"] {
+            assert!(is_metadata_name(name), "{name}");
+        }
+        for name in [".gitignore", ".github", "git", ".ckptignore", "jj"] {
+            assert!(!is_metadata_name(name), "{name}");
+        }
+    }
 }

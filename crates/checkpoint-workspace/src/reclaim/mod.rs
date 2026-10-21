@@ -255,11 +255,34 @@ pub fn plan(
             ),
         ));
     }
+    // Protected metadata beneath an IGNORED path: the walk prunes the
+    // directory above it, so a nested repository there is never listed and
+    // would be deleted with its history. Its own refusal, naming the path.
+    if !status.protected_in_ignored.is_empty() {
+        blockers.push(Blocker::verdict(
+            "ws/nested-vcs-ignored",
+            format!(
+                "version-control metadata inside an ignored directory would be deleted \
+                 without rescue, and its history exists nowhere else unless you know it \
+                 does: {}. `.ckptignore` ignores the directory above it, so it is neither \
+                 saved nor looked at; push or move the repository out, or stop ignoring \
+                 its directory",
+                status
+                    .protected_in_ignored
+                    .iter()
+                    .take(5)
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        ));
+    }
     // Other protected metadata would be deleted without rescue.
     let nested: Vec<&str> = status
         .protected
         .iter()
         .map(String::as_str)
+        .filter(|p| !status.protected_in_ignored.iter().any(|q| q == p))
         .filter(|p| {
             // The root's own `.git` and marker are handled elsewhere (the
             // VCS probe, the marker check); another workspace's marker is

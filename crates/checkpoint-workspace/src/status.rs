@@ -89,6 +89,11 @@ pub struct WorkspaceStatus {
     pub store: PathBuf,
     pub classification: Classification,
     pub protected: Vec<String>,
+    /// The part of `protected` that lies beneath an ignored path, where the
+    /// walk does not look: a nested repository's `.git`, a store, a marker.
+    /// Found by the pass that measures the ignored bytes. Reclaim refuses on
+    /// these: their history is neither saved nor visible.
+    pub protected_in_ignored: Vec<String>,
     /// Mount points inside the tree (a bind mount, another filesystem, a
     /// container volume): not entered, not counted, never saved. Reclaim
     /// refuses a tree that has one.
@@ -374,6 +379,7 @@ pub fn workspace_status_against(
             store: store_root,
             classification,
             protected: Vec::new(),
+            protected_in_ignored: Vec::new(),
             mounts: Vec::new(),
             vcs,
             saved: Saved::CannotTell {
@@ -407,6 +413,10 @@ pub fn workspace_status_against(
     };
     let files = walked.files();
     let classification = classify(&files, view, walked.ignored_roots, walked.cannot_tell);
+    let protected_in_ignored = walked.protected_in_ignored.clone();
+    walked
+        .protected
+        .extend(protected_in_ignored.iter().cloned());
     walked
         .protected
         .sort_by(|a, b| checkpoint_capture::utf16_code_unit_cmp(a, b));
@@ -415,6 +425,7 @@ pub fn workspace_status_against(
         store: store_root,
         classification,
         protected: walked.protected,
+        protected_in_ignored,
         mounts: walked.mounts,
         vcs,
         saved,
