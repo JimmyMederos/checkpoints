@@ -621,8 +621,12 @@ fn a_gone_tree_with_a_broken_rescue_is_damaged_never_reclaimed() {
         crash_in_deleting(&sb);
         // The tree in the trash is removed by hand, and something else now
         // stands at the original path.
-        fs::remove_dir_all(trash_tree(&sb)).unwrap();
+        // The replacement is created BEFORE the trash copy is removed, so the
+        // two never share an inode: on ext4 a freed directory inode is reused
+        // at once, and a replacement that inherited the recorded identity
+        // would be (correctly) judged to be the workspace's own tree.
         write(&tree, "someone-elses.txt", "not the workspace's tree\n");
+        fs::remove_dir_all(trash_tree(&sb)).unwrap();
         match how {
             "head-missing" => fs::remove_file(head_file(&sb, &id)).unwrap(),
             _ => {
