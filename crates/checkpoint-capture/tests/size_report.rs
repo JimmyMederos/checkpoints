@@ -134,6 +134,11 @@ fn ignore_boundary_limit_and_empty_shape_are_owned_by_capture() {
     assert!(report.suggestions.is_empty());
 }
 
+// Unix only: the fixture is 8192 files of 1 TiB made with `set_len`, which is
+// sparse on ext4/xfs/btrfs/tmpfs but is real allocation on NTFS (a file is not
+// sparse until FSCTL_SET_SPARSE marks it), where it fails with "not enough
+// space on the disk". The rounding arithmetic itself is platform-independent.
+#[cfg(unix)]
 #[test]
 fn sparse_large_totals_follow_javascript_addition_rounding() {
     let temp = TempDir::new("large-number");

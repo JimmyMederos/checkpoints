@@ -165,7 +165,12 @@ fn heads_list_current_and_missing() {
     let paths = paths_of(&root);
     let chain = mint_chain(&paths, 2, "heads");
     write_head(&paths, "b", &chain[0].id, false, None, T0);
-    write_head(&paths, "A", &chain[1].id, true, None, T0);
+    // `a` and `A` are one file on a case-insensitive volume (NTFS, default
+    // macOS), so the tie-break order is only observable where they can coexist.
+    let case_sensitive = !cfg!(windows);
+    if case_sensitive {
+        write_head(&paths, "A", &chain[1].id, true, None, T0);
+    }
     write_head(&paths, "a", &chain[1].id, false, Some("b"), T0);
     let heads = HeadStoreReader::new(&paths.heads_dir, &paths.current_file);
 
@@ -175,7 +180,12 @@ fn heads_list_current_and_missing() {
         .iter()
         .map(|h| h.g("name").as_str().unwrap())
         .collect();
-    assert_eq!(names, vec!["a", "A", "b"]);
+    let expected: Vec<&str> = if case_sensitive {
+        vec!["a", "A", "b"]
+    } else {
+        vec!["a", "b"]
+    };
+    assert_eq!(names, expected);
 
     // No current-head file → Absent (null).
     assert_eq!(heads.current().unwrap(), CurrentHead::Absent);
