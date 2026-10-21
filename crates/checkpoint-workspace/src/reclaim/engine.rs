@@ -1,0 +1,885 @@
+//! The reclaim state machine: rescue, verify, record the intent, move the
+//! tree to the trash area, verify again, delete, witness, clean up, record.
+//!
+//! Every step either leaves the tree where it was or leaves the tree in the
+//! trash area with the registry record saying `reclaiming` and naming the
+//! operation, so a crash (or a failure) at any point is finished or
+//! reported by the next `ckpt ws reclaim <ws> --yes`. The order, with the
+//! crash seam that follows each step:
+//!
+//! 1. Open the tree through a handle, check the marker against the record,
+//!    witness the directory identity, check the trash area is on the same
+//!    volume. Nothing is written yet except an empty trash directory.
+//! 2. **Rescue**: save the tree onto the workspace head and verify it by
+//!    reading every object back and re-comparing the tree with the head
+//!    (`ws-reclaim:rescue-saved-unverified`, then
+//!    `ws-reclaim:rescue-verified-intent-unwritten`).
+//! 3. **Intent**: write `state: reclaiming, phase: intent` with the op id,
+//!    trash path and directory identity (`...:intent-recorded-tree-in-place`).
+//! 4. **Rename** the tree into `<parent>/.ckpt-trash/<op>`: the path is free
+//!    at once (`...:renamed-to-trash-unverified`).
+//! 5. **Verify again in the trash**: whatever a still-running process wrote
+//!    between the first check and the rename is saved by a delta rescue; a
+//!    tree that will not hold still is moved back and nothing is deleted
+//!    (`...:trash-verified-rescue-unstamped`).
+//! 6. **Stamp** the head as the workspace's rescue (`rescue: true`, with
+//!    `reclaimed_at`), the moment GC retention starts
+//!    (`...:rescue-stamped-deleting-unrecorded`).
+//! 7. Record `phase: deleting` (`...:deleting-recorded-nothing-deleted`).
+//!    From here the rescue is final and a resume only deletes.
+//! 8. **Delete** through the open handle (`...:mid-delete`,
+//!    `...:contents-deleted-root-standing`), remove the root, and witness
+//!    its absence (`...:tree-gone-record-unfinished`).
+//! 9. Remove the git worktree registration, if any
+//!    (`...:vcs-cleaned-record-unfinished`).
+//! 10. Record `state: reclaimed` with the bytes freed.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use checkpoint_format::error::refusal;
+use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
+use checkpoint_fs::{HandleIdentity, PlatformRootedDir};
+use checkpoint_store::seam::crash_point;
+use checkpoint_store::{HeadStore, Publisher};
+
+use super::delete::{remove_contents, Removed};
+use super::rescue::{check_tree, marker_agrees, save_and_tag, verify_objects, StoreIdentity};
+use super::vcs::{Storage, VcsReclaim};
+use super::{Plan, ReclaimPlan, ResumePlan, TRASH_DIR};
+use crate::registry::{
+    canonical_tree, now_iso, ReclaimInfo, Record, Registry, VcsCleanup, PHASE_DELETING, PHASE_DONE,
+    PHASE_INTENT, STATE_READY, STATE_RECLAIMED, STATE_RECLAIMING,
+};
+use crate::saved::Saved;
+
+/// How many times a rescue is repeated for a tree that keeps changing under
+/// it before the reclaim gives up (and, once the tree is in the trash,
+/// moves it back).
+const MAX_ROUNDS: u32 = 3;
+
+/// What a reclaim did.
+#[derive(Debug, Clone)]
+pub struct ReclaimReport {
+    pub record: Record,
+    /// The workspace had already been reclaimed; nothing was done.
+    pub already_reclaimed: bool,
+    /// This run finished a reclaim an earlier run began.
+    pub resumed: bool,
+    pub rescue_head: String,
+    pub rescue_checkpoint: Option<String>,
+    /// A rescue checkpoint was written by this run (false: the head already
+    /// held the tree).
+    pub wrote_checkpoint: bool,
+    /// Delta rescues made after the tree was in the trash.
+    pub delta_rescues: u32,
+    pub objects_verified: u64,
+    pub bytes_verified: u64,
+    pub bytes_freed: u64,
+}
+
+fn count(value: u64) -> JsonValue {
+    JsonValue::Int(i64::try_from(value).unwrap_or(i64::MAX))
+}
+
+impl ReclaimReport {
+    /// The `ws reclaim --json` document body for a completed reclaim.
+    pub fn to_json(&self) -> JsonValue {
+        let info = self.record.reclaim.as_ref();
+        let mut o = JsonObject::new();
+        o.set("rescue_head", JsonValue::from(self.rescue_head.as_str()));
+        o.set(
+            "rescue_checkpoint",
+            self.rescue_checkpoint
+                .as_deref()
+                .map_or(JsonValue::Null, JsonValue::from),
+        );
+        o.set("wrote_checkpoint", JsonValue::Bool(self.wrote_checkpoint));
+        o.set("delta_rescues", count(u64::from(self.delta_rescues)));
+        o.set("objects_verified", count(self.objects_verified));
+        o.set("bytes_verified", count(self.bytes_verified));
+        o.set("bytes_freed", count(self.bytes_freed));
+        o.set("resumed", JsonValue::Bool(self.resumed));
+        o.set("already_reclaimed", JsonValue::Bool(self.already_reclaimed));
+        o.set(
+            "saved",
+            JsonValue::Object(JsonObject::from([
+                ("files", count(info.map_or(0, |i| i.saved_files))),
+                ("bytes", count(info.map_or(0, |i| i.saved_bytes))),
+            ])),
+        );
+        o.set(
+            "ignored_freed",
+            JsonValue::Object(JsonObject::from([
+                ("files", count(info.map_or(0, |i| i.ignored_files))),
+                ("bytes", count(info.map_or(0, |i| i.ignored_bytes))),
+            ])),
+        );
+        o.set(
+            "vcs_cleanup",
+            info.and_then(|i| i.vcs_cleanup.as_ref())
+                .map_or(JsonValue::Null, VcsCleanup::to_json),
+        );
+        JsonValue::Object(o)
+    }
+}
+
+pub(crate) fn identity_text(identity: HandleIdentity) -> String {
+    format!("{}:{}", identity.device, identity.inode)
+}
+
+fn stopped(record: &Record, why: impl Into<String>, code: &'static str) -> CheckpointError {
+    refusal(
+        code,
+        format!(
+            "{} (the reclaim of {} stopped here; its record says `reclaiming`, and \
+             `ckpt ws reclaim {} --yes` finishes or reports it)",
+            why.into(),
+            record.name,
+            record.name
+        ),
+        JsonObject::from([(
+            "workspace_id",
+            JsonValue::from(record.workspace_id.as_str()),
+        )]),
+    )
+}
+
+/// Run a reclaim. The plan must have no blockers (the caller refuses first).
+pub fn execute(
+    registry: &Registry,
+    ident: &StoreIdentity,
+    plan: Plan,
+) -> Result<ReclaimReport, CheckpointError> {
+    match plan {
+        Plan::AlreadyReclaimed(record) => Ok(already(*record)),
+        Plan::Fresh(plan) => {
+            if let Some(blocker) = plan.blockers.first() {
+                return Err(refusal(
+                    blocker.code,
+                    blocker.message.clone(),
+                    JsonObject::new(),
+                ));
+            }
+            Run::new(registry, ident, &plan.record, &plan.op).fresh(&plan)
+        }
+        Plan::Resume(plan) => {
+            let op = plan
+                .record
+                .reclaim
+                .as_ref()
+                .map(|i| i.op.clone())
+                .unwrap_or_default();
+            Run::new(registry, ident, &plan.record, &op).resume(&plan)
+        }
+    }
+}
+
+fn already(record: Record) -> ReclaimReport {
+    let info = record.reclaim.clone();
+    ReclaimReport {
+        rescue_head: record.rescue_head.clone().unwrap_or_default(),
+        rescue_checkpoint: info.as_ref().and_then(|i| i.rescue_checkpoint.clone()),
+        bytes_freed: info.as_ref().and_then(|i| i.bytes_freed).unwrap_or(0),
+        record,
+        already_reclaimed: true,
+        resumed: false,
+        wrote_checkpoint: false,
+        delta_rescues: 0,
+        objects_verified: 0,
+        bytes_verified: 0,
+    }
+}
+
+struct Run<'a> {
+    registry: &'a Registry,
+    ident: &'a StoreIdentity,
+    store: PathBuf,
+    record: Record,
+    head: String,
+    op: String,
+    proven: HashSet<String>,
+    objects_verified: u64,
+    bytes_verified: u64,
+    wrote_checkpoint: bool,
+    delta_rescues: u32,
+    /// The identity of the tree's root directory, witnessed through a handle.
+    identity: Option<HandleIdentity>,
+}
+
+/// Where the tree is while it is being reclaimed.
+struct Trash {
+    /// The tree's original parent directory (it holds `.ckpt-trash`).
+    parent: PlatformRootedDir,
+    /// The directory entry name the tree had.
+    name: String,
+    /// `<parent>/.ckpt-trash`, as an authority.
+    root: PlatformRootedDir,
+    op: String,
+    path: PathBuf,
+}
+
+impl Trash {
+    fn rel(&self) -> String {
+        format!("{TRASH_DIR}/{}", self.op)
+    }
+}
+
+impl<'a> Run<'a> {
+    fn new(registry: &'a Registry, ident: &'a StoreIdentity, record: &Record, op: &str) -> Run<'a> {
+        Run {
+            registry,
+            ident,
+            store: registry.store().to_path_buf(),
+            head: super::rescue::head_name(&record.workspace_id).to_string(),
+            record: record.clone(),
+            op: op.to_string(),
+            proven: HashSet::new(),
+            objects_verified: 0,
+            bytes_verified: 0,
+            wrote_checkpoint: false,
+            delta_rescues: 0,
+            identity: None,
+        }
+    }
+
+    // ---- step 1 to 3 ------------------------------------------------
+
+    fn fresh(mut self, plan: &ReclaimPlan) -> Result<ReclaimReport, CheckpointError> {
+        let record = plan.record.clone();
+        let canonical = canonical_tree(Path::new(&record.path))?;
+        if canonical.to_str() != Some(record.path.as_str()) {
+            return Err(refusal(
+                "ws/path-moved",
+                format!(
+                    "{} now resolves to {}, not the registered {}; `ckpt ws adopt` the new \
+                     location first",
+                    record.path,
+                    canonical.display(),
+                    record.path
+                ),
+                JsonObject::new(),
+            ));
+        }
+        let tree = PlatformRootedDir::open(&canonical)?;
+        if !marker_agrees(&tree, &record) {
+            return Err(refusal(
+                "ws/marker-mismatch",
+                format!(
+                    "the marker in {} does not match the registry record for {}",
+                    record.path, record.workspace_id
+                ),
+                JsonObject::new(),
+            ));
+        }
+        let identity = tree.identity();
+        self.identity = Some(identity);
+        let trash = self.open_trash_area(&canonical, identity)?;
+
+        // 2. rescue in place, verified.
+        let (tip, files, bytes) = self.rescue(&canonical)?;
+        crash_point("ws-reclaim:rescue-verified-intent-unwritten");
+
+        // 3. intent.
+        let totals = plan.status.as_ref().map(|s| s.classification.ignored);
+        let info = ReclaimInfo {
+            op: self.op.clone(),
+            phase: PHASE_INTENT.to_string(),
+            trash_path: trash.path.to_string_lossy().into_owned(),
+            dir_identity: Some(identity_text(identity)),
+            rescue_checkpoint: Some(tip.clone()),
+            started_at: now_iso(),
+            reclaimed_at: None,
+            keep_branch: plan.keep_branch,
+            saved_files: files,
+            saved_bytes: bytes,
+            ignored_files: totals.map_or(0, |t| t.files),
+            ignored_bytes: totals.map_or(0, |t| t.bytes),
+            bytes_freed: None,
+            vcs_cleanup: cleanup_for(&plan.vcs, &canonical),
+            note: None,
+        };
+        self.write_intent(info)?;
+        crash_point("ws-reclaim:intent-recorded-tree-in-place");
+
+        // 4. rename.
+        drop(tree);
+        if let Err(err) = trash.parent.rename_noreplace(&trash.name, &trash.rel()) {
+            let rolled = self.rollback_intent();
+            return Err(refusal(
+                "ws/trash-rename-failed",
+                format!(
+                    "could not move {} into the trash area: {}. The tree was left in place{}. \
+                     (On Windows a process holding files open in the tree is the usual cause: \
+                     close it and retry.)",
+                    record.path,
+                    err.message,
+                    if rolled.is_ok() {
+                        ""
+                    } else {
+                        "; its record could not be reset, `ckpt ws reclaim --yes` retries"
+                    }
+                ),
+                JsonObject::from([("code", JsonValue::from(err.code))]),
+            ));
+        }
+        let in_trash = match trash.root.open_child_root(&trash.op) {
+            Ok(dir) if dir.identity() == identity => dir,
+            Ok(_) => {
+                return Err(self.undo_rename(
+                    &trash,
+                    "the directory in the trash area is not the one that was checked",
+                ));
+            }
+            Err(err) => {
+                return Err(self.undo_rename(
+                    &trash,
+                    &format!("the moved tree could not be reopened: {}", err.message),
+                ));
+            }
+        };
+        crash_point("ws-reclaim:renamed-to-trash-unverified");
+        let mut report = self.in_trash(trash, in_trash, PHASE_INTENT, tip)?;
+        report.resumed = plan.resumed_in_place;
+        Ok(report)
+    }
+
+    // ---- the rescue -------------------------------------------------
+
+    /// Save `tree` onto the head, prove it, and repeat for a tree that
+    /// changed in between. Returns the tip and what it covers.
+    fn rescue(&mut self, tree: &Path) -> Result<(String, u64, u64), CheckpointError> {
+        for round in 0..MAX_ROUNDS {
+            let receipt = save_and_tag(self.registry, self.ident, &self.record.workspace_id, tree)?;
+            if round == 0 {
+                crash_point("ws-reclaim:rescue-saved-unverified");
+            }
+            if !receipt.unchanged {
+                self.wrote_checkpoint = true;
+            }
+            let proven = verify_objects(&self.store, &receipt.checkpoint_id, &mut self.proven)?;
+            self.objects_verified += proven.objects;
+            self.bytes_verified += proven.bytes;
+            let check = check_tree(&self.store, tree, &self.head, self.identity)?;
+            match check.saved {
+                Saved::Saved { checkpoint, .. } if checkpoint == receipt.checkpoint_id => {
+                    let files = check.walked.entries.len() as u64;
+                    let bytes = check
+                        .walked
+                        .files()
+                        .iter()
+                        .map(|f| f.bytes)
+                        .fold(0_u64, u64::saturating_add);
+                    return Ok((receipt.checkpoint_id, files, bytes));
+                }
+                Saved::CannotTell { reason } => {
+                    return Err(refusal(
+                        "ws/cannot-tell",
+                        format!("the rescue cannot be verified: {reason}"),
+                        JsonObject::new(),
+                    ));
+                }
+                // The tree changed between the save and the check: save again.
+                _ => {}
+            }
+        }
+        Err(refusal(
+            "ws/tree-changing",
+            format!(
+                "{} kept changing while it was being saved ({MAX_ROUNDS} attempts); stop \
+                 whatever is writing in it and retry. Nothing was deleted",
+                self.record.path
+            ),
+            JsonObject::new(),
+        ))
+    }
+
+    fn write_intent(&self, info: ReclaimInfo) -> Result<(), CheckpointError> {
+        let op = self.op.clone();
+        self.registry
+            .update("ws-reclaim", &self.record.workspace_id, |r| {
+                let mine =
+                    r.state == STATE_RECLAIMING && r.reclaim.as_ref().is_some_and(|i| i.op == op);
+                if r.state != STATE_READY && !mine {
+                    return Err(refusal(
+                        "ws/busy",
+                        format!(
+                            "{} is {}; another reclaim has it. Run `ckpt ws list`",
+                            r.name, r.state
+                        ),
+                        JsonObject::new(),
+                    ));
+                }
+                r.state = STATE_RECLAIMING.to_string();
+                r.rescue_head = Some(self.head.clone());
+                r.last_seen_at = now_iso();
+                r.reclaim = Some(info.clone());
+                Ok(())
+            })
+            .map(|_| ())
+    }
+
+    /// Put the record back to `ready` after a rename that did not happen.
+    fn rollback_intent(&self) -> Result<(), CheckpointError> {
+        let op = self.op.clone();
+        self.registry
+            .update("ws-reclaim", &self.record.workspace_id, |r| {
+                if r.reclaim.as_ref().is_some_and(|i| i.op == op) {
+                    r.state = STATE_READY.to_string();
+                    r.reclaim = None;
+                }
+                Ok(())
+            })
+            .map(|_| ())
+    }
+
+    fn open_trash_area(
+        &self,
+        canonical: &Path,
+        identity: HandleIdentity,
+    ) -> Result<Trash, CheckpointError> {
+        let parent_path = canonical.parent().ok_or_else(|| {
+            refusal(
+                "ws/trash-unavailable",
+                format!(
+                    "{} has no parent directory to hold a trash area",
+                    canonical.display()
+                ),
+                JsonObject::new(),
+            )
+        })?;
+        let name = canonical
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| {
+                refusal(
+                    "ws/path-not-utf8",
+                    "the tree's name is not UTF-8",
+                    JsonObject::new(),
+                )
+            })?
+            .to_string();
+        let parent = PlatformRootedDir::open(parent_path)?;
+        // The name must still denote the inode that was checked.
+        let bound = parent.open_child_root(&name)?;
+        if bound.identity() != identity {
+            return Err(refusal(
+                "ws/identity-changed",
+                format!(
+                    "{} was replaced while it was being opened",
+                    canonical.display()
+                ),
+                JsonObject::new(),
+            ));
+        }
+        drop(bound);
+        if parent.identity().device != identity.device {
+            return Err(refusal(
+                "ws/trash-cross-volume",
+                format!(
+                    "{} is a separate volume from its parent directory, so the tree cannot be \
+                     renamed into a trash area beside it; nothing was changed",
+                    canonical.display()
+                ),
+                JsonObject::new(),
+            ));
+        }
+        parent.ensure_dir_all(TRASH_DIR).map_err(|err| {
+            refusal(
+                "ws/trash-unavailable",
+                format!(
+                    "cannot create {TRASH_DIR} in {}: {}",
+                    parent_path.display(),
+                    err.message
+                ),
+                JsonObject::new(),
+            )
+        })?;
+        let root = parent.open_child_root(TRASH_DIR)?;
+        let trash = Trash {
+            path: parent_path.join(TRASH_DIR).join(&self.op),
+            parent,
+            name,
+            root,
+            op: self.op.clone(),
+        };
+        if trash.root.metadata(&trash.op)?.is_some() {
+            return Err(refusal(
+                "ws/trash-occupied",
+                format!("{} already exists", trash.path.display()),
+                JsonObject::new(),
+            ));
+        }
+        Ok(trash)
+    }
+
+    // ---- steps 5 to 10 -----------------------------------------------
+
+    /// With the tree in the trash area: verify, stamp, delete, clean up,
+    /// record. `phase` is where the record stands (`intent`: verification
+    /// still to do; `deleting`: the rescue is final).
+    fn in_trash(
+        mut self,
+        trash: Trash,
+        tree: PlatformRootedDir,
+        phase: &str,
+        mut tip: String,
+    ) -> Result<ReclaimReport, CheckpointError> {
+        let resumed_deleting = phase == PHASE_DELETING;
+        if !resumed_deleting {
+            tip = self.verify_in_trash(&trash, &tip)?;
+            crash_point("ws-reclaim:trash-verified-rescue-unstamped");
+        }
+        self.stamp()?;
+        crash_point("ws-reclaim:rescue-stamped-deleting-unrecorded");
+        let planned_bytes = self
+            .record
+            .reclaim
+            .as_ref()
+            .map_or(0, |i| i.saved_bytes.saturating_add(i.ignored_bytes));
+        if !resumed_deleting {
+            let tip_now = tip.clone();
+            let (updated, ()) =
+                self.registry
+                    .update("ws-reclaim", &self.record.workspace_id, |r| {
+                        match r.reclaim.as_mut() {
+                            Some(info) if info.op == self.op => {
+                                info.phase = PHASE_DELETING.to_string();
+                                info.rescue_checkpoint = Some(tip_now.clone());
+                                Ok(())
+                            }
+                            _ => Err(refusal(
+                                "ws/busy",
+                                "the reclaim record changed under this run",
+                                JsonObject::new(),
+                            )),
+                        }
+                    })?;
+            self.record = updated;
+        }
+        crash_point("ws-reclaim:deleting-recorded-nothing-deleted");
+
+        let removed = self.delete(&trash, tree)?;
+        crash_point("ws-reclaim:tree-gone-record-unfinished");
+
+        // A resumed deletion only saw what was left; the figure measured
+        // before it began is the honest one.
+        let measured = if resumed_deleting {
+            planned_bytes
+        } else {
+            removed.bytes
+        };
+        self.finish(measured)
+    }
+
+    fn current(&self) -> Record {
+        self.registry
+            .list()
+            .ok()
+            .and_then(|l| {
+                l.records
+                    .into_iter()
+                    .find(|r| r.workspace_id == self.record.workspace_id)
+            })
+            .unwrap_or_else(|| self.record.clone())
+    }
+
+    /// Compare the tree in the trash with the rescue; save what a still
+    /// running process added; give up (moving the tree back) for one that
+    /// will not hold still. Returns the final tip.
+    fn verify_in_trash(&mut self, trash: &Trash, tip: &str) -> Result<String, CheckpointError> {
+        let mut tip = tip.to_string();
+        for _ in 0..MAX_ROUNDS {
+            let check = check_tree(&self.store, &trash.path, &self.head, self.identity)?;
+            match check.saved {
+                Saved::Saved { checkpoint, .. } => return Ok(checkpoint),
+                Saved::CannotTell { reason } => {
+                    return Err(self.undo_rename(
+                        trash,
+                        &format!("the tree in the trash area cannot be verified: {reason}"),
+                    ));
+                }
+                _ => {
+                    // Written to after the rescue: a delta rescue from here.
+                    let receipt = save_and_tag(
+                        self.registry,
+                        self.ident,
+                        &self.record.workspace_id,
+                        &trash.path,
+                    )?;
+                    self.delta_rescues += 1;
+                    if !receipt.unchanged {
+                        self.wrote_checkpoint = true;
+                    }
+                    let proven =
+                        verify_objects(&self.store, &receipt.checkpoint_id, &mut self.proven)?;
+                    self.objects_verified += proven.objects;
+                    self.bytes_verified += proven.bytes;
+                    tip = receipt.checkpoint_id;
+                }
+            }
+        }
+        let _ = tip;
+        Err(self.undo_rename(
+            trash,
+            &format!(
+                "the tree kept changing after it was moved ({MAX_ROUNDS} delta rescues); a \
+                 process is still writing in it"
+            ),
+        ))
+    }
+
+    /// Move the tree back to its own path and set the record to `ready`, or
+    /// say exactly where things stand. Always returns the refusal to give.
+    fn undo_rename(&self, trash: &Trash, why: &str) -> CheckpointError {
+        let back = trash.parent.rename_noreplace(&trash.rel(), &trash.name);
+        match back {
+            Ok(()) => match self.rollback_intent() {
+                Ok(()) => refusal(
+                    "ws/tree-changing",
+                    format!(
+                        "{why}. The tree was moved back to {} and nothing was deleted",
+                        self.record.path
+                    ),
+                    JsonObject::new(),
+                ),
+                Err(err) => stopped(
+                    &self.record,
+                    format!(
+                        "{why}; the tree is back in place but its record could not be reset: {}",
+                        err.message
+                    ),
+                    "ws/tree-changing",
+                ),
+            },
+            Err(err) => stopped(
+                &self.record,
+                format!(
+                    "{why}; moving the tree back to {} failed ({}), so it stays at {}",
+                    self.record.path,
+                    err.message,
+                    trash.path.display()
+                ),
+                "ws/tree-changing",
+            ),
+        }
+    }
+
+    fn stamp(&self) -> Result<(), CheckpointError> {
+        let workspace = self.record.workspace_id.clone();
+        let head = self.head.clone();
+        self.registry.locked("ws-reclaim", || {
+            let publisher = Publisher::open(&self.store)?;
+            HeadStore::new(&publisher).stamp_workspace_rescue(&head, &workspace)?;
+            Ok(())
+        })
+    }
+
+    /// Delete the tree's contents and root, and witness that it is gone.
+    fn delete(&self, trash: &Trash, tree: PlatformRootedDir) -> Result<Removed, CheckpointError> {
+        let removed = remove_contents(&tree, &mut |n| {
+            if n == 1 {
+                crash_point("ws-reclaim:mid-delete");
+            }
+        })
+        .map_err(|err| {
+            stopped(
+                &self.record,
+                format!("deleting the tree failed: {}", err.message),
+                "ws/delete-failed",
+            )
+        })?;
+        crash_point("ws-reclaim:contents-deleted-root-standing");
+        drop(tree);
+        trash.root.remove_empty_dir(&trash.op).map_err(|err| {
+            stopped(
+                &self.record,
+                format!("removing the emptied tree failed: {}", err.message),
+                "ws/delete-failed",
+            )
+        })?;
+        if trash.root.metadata(&trash.op)?.is_some() {
+            return Err(stopped(
+                &self.record,
+                format!("{} is still there after its removal", trash.path.display()),
+                "ws/delete-failed",
+            ));
+        }
+        Ok(removed)
+    }
+
+    /// Steps 9 and 10: the VCS bookkeeping and the final record.
+    fn finish(self, measured_freed: u64) -> Result<ReclaimReport, CheckpointError> {
+        // The stamp is idempotent; a run resumed after the tree is gone
+        // still owes it.
+        self.stamp()?;
+        let current = self.current();
+        let cleanup = current
+            .reclaim
+            .as_ref()
+            .and_then(|i| i.vcs_cleanup.clone())
+            .map(|c| super::cleanup::run(&c));
+        crash_point("ws-reclaim:vcs-cleaned-record-unfinished");
+        let now = now_iso();
+        let freed = measured_freed;
+        let (record, ()) = self
+            .registry
+            .update("ws-reclaim", &self.record.workspace_id, |r| {
+                match r.reclaim.as_mut() {
+                    Some(info) if info.op == self.op => {
+                        info.phase = PHASE_DONE.to_string();
+                        info.reclaimed_at = Some(now.clone());
+                        info.bytes_freed = Some(freed);
+                        info.vcs_cleanup = cleanup.clone();
+                        r.state = STATE_RECLAIMED.to_string();
+                        r.last_seen_at = now.clone();
+                        Ok(())
+                    }
+                    _ => Err(refusal(
+                        "ws/busy",
+                        "the reclaim record changed under this run",
+                        JsonObject::new(),
+                    )),
+                }
+            })?;
+        tidy(&record);
+        let info = record.reclaim.clone();
+        Ok(ReclaimReport {
+            rescue_head: self.head.clone(),
+            rescue_checkpoint: info.as_ref().and_then(|i| i.rescue_checkpoint.clone()),
+            bytes_freed: freed,
+            record,
+            already_reclaimed: false,
+            resumed: false,
+            wrote_checkpoint: self.wrote_checkpoint,
+            delta_rescues: self.delta_rescues,
+            objects_verified: self.objects_verified,
+            bytes_verified: self.bytes_verified,
+        })
+    }
+
+    // ---- resume ------------------------------------------------------
+
+    fn resume(mut self, plan: &ResumePlan) -> Result<ReclaimReport, CheckpointError> {
+        let record = plan.record.clone();
+        let Some(info) = record.reclaim.clone() else {
+            return Err(refusal(
+                "ws/reclaim-record-damaged",
+                format!(
+                    "{} is reclaiming but its record names no operation",
+                    record.name
+                ),
+                JsonObject::new(),
+            ));
+        };
+        self.op = info.op.clone();
+        let mut report = if plan.location == super::Location::InTrash {
+            let trash = self.reopen_trash(&record, &info)?;
+            let in_trash = trash.root.open_child_root(&trash.op)?;
+            if let Some(want) = &info.dir_identity {
+                if &identity_text(in_trash.identity()) != want {
+                    return Err(refusal(
+                        "ws/trash-mismatch",
+                        format!(
+                            "{} is not the directory this reclaim moved there (identity {} \
+                             recorded, {} found); it was not touched",
+                            trash.path.display(),
+                            want,
+                            identity_text(in_trash.identity())
+                        ),
+                        JsonObject::new(),
+                    ));
+                }
+            }
+            if info.phase == PHASE_INTENT && !marker_agrees(&in_trash, &record) {
+                return Err(refusal(
+                    "ws/marker-mismatch",
+                    format!(
+                        "the marker in {} does not match the registry record for {}; it was \
+                         not touched",
+                        trash.path.display(),
+                        record.workspace_id
+                    ),
+                    JsonObject::new(),
+                ));
+            }
+            let tip = info.rescue_checkpoint.clone().unwrap_or_default();
+            self.identity = Some(in_trash.identity());
+            let phase = info.phase.clone();
+            self.in_trash(trash, in_trash, &phase, tip)?
+        } else {
+            // The tree is gone from the trash area and from its path (the
+            // deletion finished, or something else removed it): what is
+            // left is the stamp, the VCS cleanup and the record.
+            let measured = info.saved_bytes.saturating_add(info.ignored_bytes);
+            self.finish(measured)?
+        };
+        report.resumed = true;
+        Ok(report)
+    }
+
+    fn reopen_trash(&self, record: &Record, info: &ReclaimInfo) -> Result<Trash, CheckpointError> {
+        let path = PathBuf::from(&info.trash_path);
+        let parent_path = Path::new(&record.path).parent().ok_or_else(|| {
+            refusal(
+                "ws/trash-mismatch",
+                "the recorded path has no parent",
+                JsonObject::new(),
+            )
+        })?;
+        let expect = parent_path.join(TRASH_DIR).join(&info.op);
+        if path != expect {
+            return Err(refusal(
+                "ws/trash-mismatch",
+                format!(
+                    "the recorded trash path {} is not {}",
+                    path.display(),
+                    expect.display()
+                ),
+                JsonObject::new(),
+            ));
+        }
+        let name = Path::new(&record.path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let parent = PlatformRootedDir::open(parent_path)?;
+        let root = parent.open_child_root(TRASH_DIR)?;
+        Ok(Trash {
+            parent,
+            name,
+            root,
+            op: info.op.clone(),
+            path,
+        })
+    }
+}
+
+fn cleanup_for(vcs: &VcsReclaim, root: &Path) -> Option<VcsCleanup> {
+    let VcsReclaim::Git(git) = vcs else {
+        return None;
+    };
+    if git.storage != Storage::Outside || !git.linked {
+        return None;
+    }
+    Some(VcsCleanup {
+        kind: "git-worktree".to_string(),
+        admin_dir: git.git_dir.to_string_lossy().into_owned(),
+        common_dir: git.common_dir.to_string_lossy().into_owned(),
+        gitdir_expect: root.join(".git").to_string_lossy().into_owned(),
+        state: "pending".to_string(),
+        detail: None,
+    })
+}
+
+/// Remove an emptied `.ckpt-trash` (best effort: another reclaim may be
+/// using it).
+fn tidy(record: &Record) {
+    let Some(parent) = Path::new(&record.path).parent() else {
+        return;
+    };
+    if let Ok(dir) = PlatformRootedDir::open(parent) {
+        let _ = dir.remove_empty_dir(TRASH_DIR);
+    }
+}

@@ -28,6 +28,7 @@
 pub mod classify;
 pub mod git;
 pub mod observe;
+pub mod reclaim;
 pub mod registry;
 pub mod saved;
 pub mod starter;
@@ -40,4 +41,4 @@ pub use classify::{
 pub use git::{GitFacts, Vcs};
 pub use saved::{Saved, Unsaved};
 pub use starter::{write_starter, Starter};
-pub use status::{workspace_status, WorkspaceStatus, STATUS_SCHEMA};
+pub use status::{workspace_status, workspace_status_against, WorkspaceStatus, STATUS_SCHEMA};

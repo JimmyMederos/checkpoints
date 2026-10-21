@@ -1,0 +1,558 @@
+//! What reclaim must know about a tree's version control before it may
+//! delete the tree, and the refusals that follow.
+//!
+//! The question is never "is the work committed" (uncommitted and untracked
+//! files are ordinary project data and are rescued) but "does deleting this
+//! directory destroy history that exists nowhere else". Where the history
+//! lives decides the answer:
+//!
+//! - **A linked git worktree** (its `.git` is a file; the repository is
+//!   elsewhere). Commits live in the shared repository and survive the
+//!   deletion. Commits on the worktree's branch that no remote has are
+//!   still safe there, but the owner must say so (`--keep-branch`). A
+//!   detached HEAD with commits that no branch, tag or remote holds is the
+//!   exception: the worktree's own HEAD is the only thing naming them, and
+//!   removing the worktree registration makes them unreachable, so that
+//!   refuses whatever the flag says. Stashes are repository-wide and safe.
+//! - **A standalone clone** (the repository is the tree's own `.git`).
+//!   Everything in it, local branches, tags, stashes and every linked
+//!   worktree registered with it, is deleted with the tree, so unpushed
+//!   commits, stashes and other worktrees refuse, and `--keep-branch` cannot
+//!   help: nothing can be kept in a directory that is being deleted.
+//! - A merge, rebase, cherry-pick, revert or bisect in progress refuses in
+//!   both: its state lives in git's directory for the tree and would go
+//!   with it.
+//! - Anything the tool cannot see into (jj, Sapling, a subdirectory of a
+//!   bigger repository, a git that will not answer) refuses: "cannot tell"
+//!   is never read as "nothing to lose".
+//!
+//! [`blockers`] is a pure function over the facts, unit-tested without git;
+//! [`probe`] gathers the facts by running `git`.
+
+use std::path::{Path, PathBuf};
+
+use crate::git::{in_progress, run, GitError};
+
+/// Why a reclaim refuses, as data (the CLI prints it, `--json` carries it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Blocker {
+    /// A stable `ws/...` code.
+    pub code: &'static str,
+    pub message: String,
+    /// `true` when the refusal is "cannot tell" (exit 3), not a verdict.
+    pub cannot_tell: bool,
+}
+
+impl Blocker {
+    pub(crate) fn verdict(code: &'static str, message: impl Into<String>) -> Blocker {
+        Blocker {
+            code,
+            message: message.into(),
+            cannot_tell: false,
+        }
+    }
+
+    pub(crate) fn cannot_tell(code: &'static str, message: impl Into<String>) -> Blocker {
+        Blocker {
+            code,
+            message: message.into(),
+            cannot_tell: true,
+        }
+    }
+}
+
+/// Where a git repository's own storage lives relative to the tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Storage {
+    /// Inside the tree (a standalone clone): deleted with it.
+    InsideTree,
+    /// Outside the tree (a linked worktree or a submodule): survives.
+    Outside,
+}
+
+/// The facts about a git tree that reclaim decides on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitReclaim {
+    pub storage: Storage,
+    /// `git_dir != common_dir`: a linked worktree.
+    pub linked: bool,
+    /// This worktree's git directory (absolute, resolved).
+    pub git_dir: PathBuf,
+    /// The repository's shared git directory (absolute, resolved).
+    pub common_dir: PathBuf,
+    pub branch: Option<String>,
+    pub detached: bool,
+    pub head: Option<String>,
+    /// Commits of HEAD that no remote-tracking ref holds.
+    pub unpushed_head: u64,
+    /// Standalone only: commits of any local branch, tag or HEAD that no
+    /// remote-tracking ref holds.
+    pub unpushed_all: u64,
+    /// Detached only: commits of HEAD that no branch, tag or remote holds.
+    pub unheld_head: u64,
+    pub stashes: u64,
+    pub in_progress: Option<&'static str>,
+    /// Standalone only: other worktrees registered with this repository.
+    pub other_worktrees: u64,
+    /// Linked only: `git worktree lock` was used.
+    pub locked: bool,
+}
+
+/// What is known about the tree's version control.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VcsReclaim {
+    /// git says this is not a repository.
+    None,
+    Git(Box<GitReclaim>),
+    /// A VCS this tool cannot inspect, or a layout it will not reason about.
+    Unsupported {
+        kind: String,
+        reason: String,
+    },
+    /// The facts could not be obtained.
+    Unknown {
+        reason: String,
+    },
+}
+
+/// The refusals the facts imply. `keep_branch` is the owner's statement
+/// that commits left on a branch in a shared repository are intended.
+pub fn blockers(vcs: &VcsReclaim, keep_branch: bool) -> Vec<Blocker> {
+    let mut out = Vec::new();
+    let git = match vcs {
+        VcsReclaim::None => return out,
+        VcsReclaim::Unsupported { kind, reason } => {
+            out.push(Blocker::verdict(
+                "ws/vcs-unsupported",
+                format!(
+                    "this tree uses {kind}, which reclaim cannot inspect for work that exists \
+                     nowhere else: {reason}"
+                ),
+            ));
+            return out;
+        }
+        VcsReclaim::Unknown { reason } => {
+            out.push(Blocker::cannot_tell(
+                "ws/vcs-unknown",
+                format!("the version-control state could not be read: {reason}"),
+            ));
+            return out;
+        }
+        VcsReclaim::Git(git) => git,
+    };
+    if let Some(kind) = git.in_progress {
+        out.push(Blocker::verdict(
+            "ws/vcs-in-progress",
+            format!(
+                "a {kind} is in progress; its state would be deleted with the tree. Finish or \
+                 abort it first"
+            ),
+        ));
+    }
+    match git.storage {
+        Storage::InsideTree => {
+            if git.unpushed_all > 0 {
+                out.push(Blocker::verdict(
+                    "ws/clone-unpushed-commits",
+                    format!(
+                        "this clone holds {} commit(s) no remote has, and its repository is \
+                         inside the tree that reclaim deletes: --keep-branch cannot keep \
+                         anything here. Push them first",
+                        git.unpushed_all
+                    ),
+                ));
+            }
+            if git.stashes > 0 {
+                out.push(Blocker::verdict(
+                    "ws/clone-stashes",
+                    format!(
+                        "this clone has {} stash entr{} in its own repository, which reclaim \
+                         deletes. Apply or drop them first",
+                        git.stashes,
+                        if git.stashes == 1 { "y" } else { "ies" }
+                    ),
+                ));
+            }
+            if git.other_worktrees > 0 {
+                out.push(Blocker::verdict(
+                    "ws/clone-has-worktrees",
+                    format!(
+                        "{} other git worktree(s) are registered with this clone and would be \
+                         orphaned. Reclaim them first",
+                        git.other_worktrees
+                    ),
+                ));
+            }
+        }
+        Storage::Outside => {
+            if git.locked {
+                out.push(Blocker::verdict(
+                    "ws/worktree-locked",
+                    "this git worktree is locked (`git worktree lock`); unlock it to reclaim it",
+                ));
+            }
+            if git.detached && git.unheld_head > 0 {
+                out.push(Blocker::verdict(
+                    "ws/detached-commits",
+                    format!(
+                        "HEAD is detached with {} commit(s) that no branch, tag or remote holds; \
+                         removing the worktree would make them unreachable and --keep-branch \
+                         has no branch to keep. Create a branch (`git branch <name>`) or push",
+                        git.unheld_head
+                    ),
+                ));
+            } else if git.unpushed_head > 0 && !keep_branch {
+                let place = match &git.branch {
+                    Some(branch) => format!("branch {branch}"),
+                    None => "the commits of this detached HEAD".to_string(),
+                };
+                out.push(Blocker::verdict(
+                    "ws/unpushed-commits",
+                    format!(
+                        "{} commit(s) are not on any remote. They live in the shared \
+                         repository, so reclaim does not delete them: push, or pass \
+                         --keep-branch to keep {place} where it is",
+                        git.unpushed_head
+                    ),
+                ));
+            }
+        }
+    }
+    out
+}
+
+fn text(out: Vec<u8>) -> String {
+    String::from_utf8_lossy(&out).trim().to_string()
+}
+
+fn count(root: &Path, args: &[&str]) -> Result<u64, String> {
+    let out = run(root, args).map_err(|e| e.reason())?;
+    text(out)
+        .parse::<u64>()
+        .map_err(|_| format!("git {} gave no number", args.join(" ")))
+}
+
+/// Resolve what git printed as a path (it may be relative to `root`).
+fn resolved(root: &Path, printed: &str) -> PathBuf {
+    let path = Path::new(printed);
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    };
+    std::fs::canonicalize(&joined).unwrap_or(joined)
+}
+
+/// Gather the facts about the tree at `root` (already canonical).
+pub fn probe(root: &Path) -> VcsReclaim {
+    for name in [".jj", ".sl"] {
+        if std::fs::symlink_metadata(root.join(name)).is_ok() {
+            return VcsReclaim::Unsupported {
+                kind: name.trim_start_matches('.').to_string(),
+                reason: format!("`{name}` is present at the tree's root"),
+            };
+        }
+    }
+    let top = match run(
+        root,
+        &[
+            "rev-parse",
+            "--absolute-git-dir",
+            "--git-common-dir",
+            "--show-toplevel",
+        ],
+    ) {
+        Ok(out) => text(out),
+        Err(GitError::Failed { stderr }) if stderr.contains("not a git repository") => {
+            return VcsReclaim::None
+        }
+        Err(err) => {
+            return VcsReclaim::Unknown {
+                reason: err.reason(),
+            }
+        }
+    };
+    let mut lines = top.lines();
+    let (Some(git_dir), Some(common_dir), Some(toplevel)) =
+        (lines.next(), lines.next(), lines.next())
+    else {
+        return VcsReclaim::Unknown {
+            reason: "git did not say where the repository is".to_string(),
+        };
+    };
+    let git_dir = resolved(root, git_dir);
+    let common_dir = resolved(root, common_dir);
+    let toplevel = resolved(root, toplevel);
+    if toplevel != root {
+        return VcsReclaim::Unsupported {
+            kind: "git (subdirectory)".to_string(),
+            reason: format!(
+                "the tree is a subdirectory of the repository at {}; deleting it would show as \
+                 deletions in that repository's working tree",
+                toplevel.display()
+            ),
+        };
+    }
+    let storage = if common_dir.starts_with(root) {
+        Storage::InsideTree
+    } else {
+        Storage::Outside
+    };
+    let linked = git_dir != common_dir;
+
+    let unreadable = |what: &str, why: String| VcsReclaim::Unknown {
+        reason: format!("{what}: {why}"),
+    };
+    let head = match run(root, &["rev-parse", "-q", "--verify", "HEAD"]) {
+        Ok(out) => Some(text(out)),
+        // Unborn: no commits yet.
+        Err(GitError::Failed { .. }) => None,
+        Err(err) => return unreadable("HEAD", err.reason()),
+    };
+    let branch = match run(root, &["symbolic-ref", "-q", "--short", "HEAD"]) {
+        Ok(out) => Some(text(out)),
+        Err(GitError::Failed { .. }) => None,
+        Err(err) => return unreadable("the branch", err.reason()),
+    };
+    let detached = head.is_some() && branch.is_none();
+
+    let (mut unpushed_head, mut unpushed_all, mut unheld_head) = (0, 0, 0);
+    if head.is_some() {
+        unpushed_head = match count(root, &["rev-list", "--count", "HEAD", "--not", "--remotes"]) {
+            Ok(n) => n,
+            Err(why) => return unreadable("unpushed commits", why),
+        };
+        if storage == Storage::InsideTree {
+            unpushed_all = match count(
+                root,
+                &[
+                    "rev-list",
+                    "--count",
+                    "--branches",
+                    "--tags",
+                    "HEAD",
+                    "--not",
+                    "--remotes",
+                ],
+            ) {
+                Ok(n) => n,
+                Err(why) => return unreadable("unpushed commits on local branches", why),
+            };
+        }
+        if detached {
+            unheld_head = match count(
+                root,
+                &[
+                    "rev-list",
+                    "--count",
+                    "HEAD",
+                    "--not",
+                    "--branches",
+                    "--tags",
+                    "--remotes",
+                ],
+            ) {
+                Ok(n) => n,
+                Err(why) => return unreadable("commits held only by HEAD", why),
+            };
+        }
+    } else if storage == Storage::InsideTree {
+        // An unborn HEAD can still sit beside other local branches.
+        unpushed_all = match count(
+            root,
+            &[
+                "rev-list",
+                "--count",
+                "--branches",
+                "--tags",
+                "--not",
+                "--remotes",
+            ],
+        ) {
+            Ok(n) => n,
+            Err(why) => return unreadable("unpushed commits on local branches", why),
+        };
+    }
+    let stashes = match run(root, &["stash", "list"]) {
+        Ok(out) => text(out).lines().filter(|l| !l.trim().is_empty()).count() as u64,
+        Err(err) => return unreadable("stashes", err.reason()),
+    };
+    let other_worktrees = if storage == Storage::InsideTree {
+        match run(root, &["worktree", "list", "--porcelain"]) {
+            Ok(out) => (text(out)
+                .lines()
+                .filter(|l| l.starts_with("worktree "))
+                .count() as u64)
+                .saturating_sub(1),
+            Err(err) => return unreadable("worktrees", err.reason()),
+        }
+    } else {
+        0
+    };
+    let locked = linked && std::fs::symlink_metadata(git_dir.join("locked")).is_ok();
+    VcsReclaim::Git(Box::new(GitReclaim {
+        storage,
+        linked,
+        in_progress: in_progress(&git_dir),
+        git_dir,
+        common_dir,
+        branch,
+        detached,
+        head,
+        unpushed_head,
+        unpushed_all,
+        unheld_head,
+        stashes,
+        other_worktrees,
+        locked,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn linked() -> GitReclaim {
+        GitReclaim {
+            storage: Storage::Outside,
+            linked: true,
+            git_dir: "/repo/.git/worktrees/w".into(),
+            common_dir: "/repo/.git".into(),
+            branch: Some("feature".into()),
+            detached: false,
+            head: Some("a".repeat(40)),
+            unpushed_head: 0,
+            unpushed_all: 0,
+            unheld_head: 0,
+            stashes: 0,
+            in_progress: None,
+            other_worktrees: 0,
+            locked: false,
+        }
+    }
+
+    fn clone_facts() -> GitReclaim {
+        GitReclaim {
+            storage: Storage::InsideTree,
+            linked: false,
+            git_dir: "/ws/c/.git".into(),
+            common_dir: "/ws/c/.git".into(),
+            ..linked()
+        }
+    }
+
+    fn codes(vcs: &VcsReclaim, keep: bool) -> Vec<&'static str> {
+        blockers(vcs, keep).iter().map(|b| b.code).collect()
+    }
+
+    fn git(facts: GitReclaim) -> VcsReclaim {
+        VcsReclaim::Git(Box::new(facts))
+    }
+
+    #[test]
+    fn a_clean_tree_and_a_tree_without_git_have_no_blockers() {
+        assert!(codes(&VcsReclaim::None, false).is_empty());
+        assert!(codes(&git(linked()), false).is_empty());
+        assert!(codes(&git(clone_facts()), false).is_empty());
+    }
+
+    #[test]
+    fn unpushed_commits_on_a_linked_worktree_need_keep_branch() {
+        let facts = GitReclaim {
+            unpushed_head: 2,
+            ..linked()
+        };
+        assert_eq!(codes(&git(facts.clone()), false), ["ws/unpushed-commits"]);
+        assert!(codes(&git(facts), true).is_empty());
+    }
+
+    #[test]
+    fn a_detached_head_with_unheld_commits_refuses_even_with_keep_branch() {
+        let facts = GitReclaim {
+            branch: None,
+            detached: true,
+            unpushed_head: 3,
+            unheld_head: 3,
+            ..linked()
+        };
+        assert_eq!(codes(&git(facts.clone()), true), ["ws/detached-commits"]);
+        assert_eq!(codes(&git(facts), false), ["ws/detached-commits"]);
+        // Detached but every commit is held by some branch: an ordinary
+        // unpushed case that --keep-branch settles.
+        let held = GitReclaim {
+            branch: None,
+            detached: true,
+            unpushed_head: 3,
+            unheld_head: 0,
+            ..linked()
+        };
+        assert_eq!(codes(&git(held.clone()), false), ["ws/unpushed-commits"]);
+        assert!(codes(&git(held), true).is_empty());
+    }
+
+    #[test]
+    fn a_standalone_clone_cannot_keep_anything_so_keep_branch_does_not_help() {
+        let facts = GitReclaim {
+            unpushed_all: 1,
+            unpushed_head: 1,
+            ..clone_facts()
+        };
+        assert_eq!(
+            codes(&git(facts.clone()), false),
+            ["ws/clone-unpushed-commits"]
+        );
+        assert_eq!(codes(&git(facts), true), ["ws/clone-unpushed-commits"]);
+    }
+
+    #[test]
+    fn clone_stashes_and_worktrees_refuse_but_linked_stashes_do_not() {
+        let facts = GitReclaim {
+            stashes: 2,
+            other_worktrees: 1,
+            ..clone_facts()
+        };
+        assert_eq!(
+            codes(&git(facts), false),
+            ["ws/clone-stashes", "ws/clone-has-worktrees"]
+        );
+        // Stashes are repository-wide: a linked worktree's removal keeps them.
+        let shared = GitReclaim {
+            stashes: 4,
+            ..linked()
+        };
+        assert!(codes(&git(shared), false).is_empty());
+    }
+
+    #[test]
+    fn in_progress_operations_and_locks_refuse_in_both_layouts() {
+        for facts in [linked(), clone_facts()] {
+            let busy = GitReclaim {
+                in_progress: Some("rebase"),
+                ..facts
+            };
+            assert_eq!(codes(&git(busy), true), ["ws/vcs-in-progress"]);
+        }
+        let locked = GitReclaim {
+            locked: true,
+            ..linked()
+        };
+        assert_eq!(codes(&git(locked), false), ["ws/worktree-locked"]);
+    }
+
+    #[test]
+    fn what_cannot_be_inspected_refuses_and_unknown_is_cannot_tell() {
+        let jj = VcsReclaim::Unsupported {
+            kind: "jj".into(),
+            reason: "`.jj` is present".into(),
+        };
+        let found = blockers(&jj, true);
+        assert_eq!(found[0].code, "ws/vcs-unsupported");
+        assert!(!found[0].cannot_tell);
+        let unknown = VcsReclaim::Unknown {
+            reason: "git failed".into(),
+        };
+        let found = blockers(&unknown, true);
+        assert_eq!(found[0].code, "ws/vcs-unknown");
+        assert!(found[0].cannot_tell);
+    }
+}

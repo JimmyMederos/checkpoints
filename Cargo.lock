@@ -293,6 +293,7 @@ name = "checkpoint-workspace"
 version = "0.0.0"
 dependencies = [
  "checkpoint-capture",
+ "checkpoint-cas",
  "checkpoint-format",
  "checkpoint-fs",
  "checkpoint-history",

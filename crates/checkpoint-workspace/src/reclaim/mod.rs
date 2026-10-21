@@ -1,0 +1,615 @@
+//! `ckpt ws save` and `ckpt ws reclaim`: Workspaces v1 build-order step 4.
+//!
+//! Reclaiming a workspace is the one act in this tool that deletes a whole
+//! working tree, so it is built as rescue-before-destroy with a durable,
+//! resumable record. In one line: save everything valuable to the
+//! workspace's own head, verify the save, record the intent, rename the
+//! tree into a trash area on the same volume (freeing its path at once),
+//! verify again, delete it through an open handle, witness that it is gone,
+//! and record the bytes freed. The steps and their crash seams are in
+//! [`engine`]; the content classes are the ones `ws status` reports:
+//!
+//! - project data (and git-tracked files) are saved, then removed;
+//! - what `.ckptignore` names is removed without rescue, and its bytes are
+//!   reported first;
+//! - a path that cannot be read refuses the whole reclaim (exit 3);
+//! - what version control would lose refuses it (see [`vcs`]).
+//!
+//! # The two-part API
+//!
+//! [`plan`] only looks: it classifies the tree, asks git, and returns what
+//! a reclaim would do and every reason it would refuse ([`Blocker`]). It
+//! writes nothing, so `--dry-run` and the consequence-first refusal share it.
+//! [`execute`] acts on a plan that has no blockers.
+//!
+//! # Trash area
+//!
+//! `<parent of the tree>/.ckpt-trash/<op id>`. The parent is on the tree's
+//! own volume by construction (checked: a tree that is a mount point of its
+//! own refuses before anything is written), so the rename is atomic and the
+//! original path is free the moment it lands.
+
+pub mod cleanup;
+pub mod delete;
+mod engine;
+mod rescue;
+pub mod vcs;
+
+use std::path::{Path, PathBuf};
+
+use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
+use checkpoint_fs::PlatformRootedDir;
+use checkpoint_store::{random_bytes_from, GetrandomSource};
+
+pub use engine::{execute, ReclaimReport};
+pub use rescue::{
+    head_name, save_workspace, ObjectsVerified, SaveNotice, SaveOutcome, SaveReceipt, StoreIdentity,
+};
+pub use vcs::{blockers as vcs_blockers, Blocker, GitReclaim, Storage, VcsReclaim};
+
+use crate::registry::{Record, Registry, STATE_READY, STATE_RECLAIMED, STATE_RECLAIMING};
+use crate::saved::Saved;
+use crate::status::{workspace_status_against, WorkspaceStatus};
+
+/// The trash directory created beside a tree being reclaimed.
+pub const TRASH_DIR: &str = ".ckpt-trash";
+
+/// Document schema of the plan and report JSON.
+pub const RECLAIM_SCHEMA: i64 = 1;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReclaimOptions {
+    /// The owner's statement that commits left on a branch in a shared
+    /// repository are intended (see [`vcs`]).
+    pub keep_branch: bool,
+}
+
+/// What the rescue will have to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RescueState {
+    /// The workspace head already holds the tree exactly.
+    Already { checkpoint: String },
+    /// The head holds an older state: a new checkpoint will be written.
+    New {
+        added: u64,
+        modified: u64,
+        removed: u64,
+        sample: Vec<String>,
+    },
+    /// The workspace has never been saved: its first checkpoint.
+    First,
+    /// The comparison could not be completed.
+    Unknown { reason: String },
+}
+
+/// A fresh reclaim (or one resumed with the tree still in place), planned.
+#[derive(Debug, Clone)]
+pub struct ReclaimPlan {
+    pub record: Record,
+    /// The operation id this reclaim will run under (an earlier one when
+    /// resuming in place).
+    pub op: String,
+    pub resumed_in_place: bool,
+    pub keep_branch: bool,
+    /// The workspace's head: where the rescue goes.
+    pub head: String,
+    /// `None` only when the tree could not even be opened.
+    pub status: Option<WorkspaceStatus>,
+    pub rescue: RescueState,
+    pub vcs: VcsReclaim,
+    pub trash_path: PathBuf,
+    pub blockers: Vec<Blocker>,
+}
+
+/// Where a reclaim that already began stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Location {
+    /// The tree is in the trash area.
+    InTrash,
+    /// The tree is in neither place: it was deleted, or removed by hand.
+    Gone,
+}
+
+/// A reclaim that already began and has no tree left in place.
+#[derive(Debug, Clone)]
+pub struct ResumePlan {
+    pub record: Record,
+    pub location: Location,
+    pub note: String,
+}
+
+/// What `plan` found.
+#[derive(Debug, Clone)]
+pub enum Plan {
+    Fresh(Box<ReclaimPlan>),
+    Resume(Box<ResumePlan>),
+    AlreadyReclaimed(Box<Record>),
+}
+
+fn new_op() -> Result<String, CheckpointError> {
+    let bytes = random_bytes_from(&GetrandomSource, 8)?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn paths_overlap_inside(tree: &Path, other: &str) -> bool {
+    let other = Path::new(other);
+    other != tree && other.starts_with(tree)
+}
+
+/// Look at `record` and say what reclaiming it would do. Writes nothing.
+pub fn plan(
+    registry: &Registry,
+    record: Record,
+    options: &ReclaimOptions,
+) -> Result<Plan, CheckpointError> {
+    match record.state.as_str() {
+        STATE_RECLAIMED => return Ok(Plan::AlreadyReclaimed(Box::new(record))),
+        STATE_RECLAIMING => {
+            if let Some(resume) = resume_location(&record)? {
+                return Ok(Plan::Resume(Box::new(resume)));
+            }
+        }
+        _ => {}
+    }
+    let existing_op = match (&record.state[..], &record.reclaim) {
+        (STATE_RECLAIMING, Some(info)) => Some(info.op.clone()),
+        _ => None,
+    };
+    let op = match &existing_op {
+        Some(op) => op.clone(),
+        None => new_op()?,
+    };
+    let head = head_name(&record.workspace_id).to_string();
+    let tree = PathBuf::from(&record.path);
+    let trash_path = tree
+        .parent()
+        .map(|p| p.join(TRASH_DIR).join(&op))
+        .unwrap_or_else(|| PathBuf::from(TRASH_DIR).join(&op));
+    let mut blockers: Vec<Blocker> = Vec::new();
+    let mut plan = ReclaimPlan {
+        resumed_in_place: existing_op.is_some(),
+        keep_branch: options.keep_branch,
+        head: head.clone(),
+        status: None,
+        rescue: RescueState::Unknown {
+            reason: "not looked at".to_string(),
+        },
+        vcs: VcsReclaim::None,
+        trash_path,
+        blockers: Vec::new(),
+        op,
+        record: record.clone(),
+    };
+
+    if let Err(err) = rescue::require_live(&record) {
+        blockers.push(Blocker::verdict(err.code, err.message));
+        plan.blockers = blockers;
+        return Ok(Plan::Fresh(Box::new(plan)));
+    }
+    let store = registry.store();
+    let status = workspace_status_against(&tree, store, Some(&head))?;
+
+    // Cannot tell: any unreadable path (or a head that cannot be compared).
+    if status.classification.is_cannot_tell() {
+        let first: Vec<String> = status
+            .classification
+            .cannot_tell
+            .iter()
+            .take(3)
+            .map(|p| format!("{} ({})", p.path, p.code))
+            .collect();
+        blockers.push(Blocker::cannot_tell(
+            "ws/cannot-tell",
+            format!(
+                "{} path(s) could not be read or classified, so the tree cannot be shown to be \
+                 safe to delete: {}",
+                status.classification.cannot_tell.len(),
+                first.join(", ")
+            ),
+        ));
+    }
+    plan.rescue = match &status.saved {
+        Saved::Saved { checkpoint, .. } => RescueState::Already {
+            checkpoint: checkpoint.clone(),
+        },
+        Saved::Unsaved(unsaved) => RescueState::New {
+            added: unsaved.added,
+            modified: unsaved.modified,
+            removed: unsaved.removed,
+            sample: unsaved.sample.clone(),
+        },
+        Saved::NoHead => RescueState::First,
+        Saved::NoStore => {
+            blockers.push(Blocker::verdict(
+                "ws/no-store",
+                format!("there is no checkpoint store at {}", store.display()),
+            ));
+            RescueState::Unknown {
+                reason: "no store".to_string(),
+            }
+        }
+        Saved::CannotTell { reason } => {
+            if !status.classification.is_cannot_tell() {
+                blockers.push(Blocker::cannot_tell(
+                    "ws/cannot-tell",
+                    format!("the saved state cannot be compared: {reason}"),
+                ));
+            }
+            RescueState::Unknown {
+                reason: reason.clone(),
+            }
+        }
+    };
+
+    // The store must not be inside what is about to be deleted.
+    let store_abs = checkpoint_fs::lexical_resolve(store);
+    let store_real = std::fs::canonicalize(store).unwrap_or(store_abs);
+    if store_real.starts_with(&tree) {
+        blockers.push(Blocker::verdict(
+            "ws/store-inside-tree",
+            format!(
+                "the checkpoint store {} is inside this tree: reclaiming it would delete the \
+                 rescue with it",
+                store_real.display()
+            ),
+        ));
+    }
+    // Other protected metadata would be deleted without rescue.
+    let nested: Vec<&str> = status
+        .protected
+        .iter()
+        .map(String::as_str)
+        .filter(|p| {
+            !matches!(*p, ".git" | ".jj" | ".sl" | crate::registry::MARKER_FILE)
+                && !store_real.starts_with(tree.join(p))
+        })
+        .collect();
+    if !nested.is_empty() {
+        blockers.push(Blocker::verdict(
+            "ws/nested-vcs",
+            format!(
+                "protected version-control metadata deeper in the tree would be deleted without \
+                 rescue (a nested repository's history is not saved): {}",
+                nested
+                    .iter()
+                    .take(5)
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        ));
+    }
+    // Another registered workspace living inside this one.
+    let inner: Vec<String> = registry
+        .list()?
+        .records
+        .into_iter()
+        .filter(|r| {
+            r.workspace_id != record.workspace_id
+                && r.state != STATE_RECLAIMED
+                && paths_overlap_inside(&tree, &r.path)
+        })
+        .map(|r| r.name)
+        .collect();
+    if !inner.is_empty() {
+        blockers.push(Blocker::verdict(
+            "ws/contains-workspace",
+            format!(
+                "registered workspace(s) live inside this tree: {}. Reclaim them first",
+                inner.join(", ")
+            ),
+        ));
+    }
+    // Version control.
+    plan.vcs = vcs::probe(&tree);
+    blockers.extend(vcs::blockers(&plan.vcs, options.keep_branch));
+
+    plan.status = Some(status);
+    plan.blockers = blockers;
+    Ok(Plan::Fresh(Box::new(plan)))
+}
+
+/// For a `reclaiming` record: where the tree is. `None` means it is still at
+/// its own path (resume as a fresh reclaim, re-planned).
+fn resume_location(record: &Record) -> Result<Option<ResumePlan>, CheckpointError> {
+    let Some(info) = &record.reclaim else {
+        return Ok(None);
+    };
+    let in_trash = std::fs::symlink_metadata(&info.trash_path).is_ok();
+    if in_trash {
+        return Ok(Some(ResumePlan {
+            record: record.clone(),
+            location: Location::InTrash,
+            note: format!(
+                "the tree is in the trash area at {} ({} phase)",
+                info.trash_path, info.phase
+            ),
+        }));
+    }
+    // Not in the trash: is the original path still the tree this reclaim
+    // started with?
+    let original = Path::new(&record.path);
+    if let Ok(meta) = std::fs::symlink_metadata(original) {
+        if meta.is_dir() {
+            let same = match (&info.dir_identity, PlatformRootedDir::open(original)) {
+                (Some(want), Ok(dir)) => &engine::identity_text(dir.identity()) == want,
+                (None, Ok(_)) => true,
+                (_, Err(_)) => false,
+            };
+            if same {
+                return Ok(None);
+            }
+            return Ok(Some(ResumePlan {
+                record: record.clone(),
+                location: Location::Gone,
+                note: format!(
+                    "{} is now a different directory than the one this reclaim moved; it will \
+                     not be touched",
+                    record.path
+                ),
+            }));
+        }
+    }
+    Ok(Some(ResumePlan {
+        record: record.clone(),
+        location: Location::Gone,
+        note: "the tree is already gone (deleted by an earlier run, or removed by hand)"
+            .to_string(),
+    }))
+}
+
+// ---------------------------------------------------------------------
+// JSON
+// ---------------------------------------------------------------------
+
+fn count(value: u64) -> JsonValue {
+    JsonValue::Int(i64::try_from(value).unwrap_or(i64::MAX))
+}
+
+fn totals(files: u64, bytes: u64) -> JsonValue {
+    JsonValue::Object(JsonObject::from([
+        ("files", count(files)),
+        ("bytes", count(bytes)),
+    ]))
+}
+
+fn text_or_null(text: Option<&str>) -> JsonValue {
+    text.map_or(JsonValue::Null, JsonValue::from)
+}
+
+impl ReclaimPlan {
+    /// Why the plan would be refused, as the verdict the CLI exits on:
+    /// `ok`, `refused` or `cannot_tell`.
+    pub fn verdict(&self) -> &'static str {
+        if self.blockers.iter().any(|b| b.cannot_tell) {
+            "cannot_tell"
+        } else if self.blockers.is_empty() {
+            "ok"
+        } else {
+            "refused"
+        }
+    }
+
+    /// The valuable data the store will hold: every non-ignored file.
+    pub fn saved_totals(&self) -> (u64, u64) {
+        self.status.as_ref().map_or((0, 0), |s| {
+            let c = &s.classification;
+            (
+                c.project_data.files + c.vcs_tracked.files,
+                c.project_data.bytes + c.vcs_tracked.bytes,
+            )
+        })
+    }
+
+    /// The `ws reclaim --dry-run --json` document (schema 1).
+    ///
+    /// ```text
+    /// { "schema": 1, "action": "reclaim", "dry_run": bool, "executed": false,
+    ///   "verdict": "ok" | "refused" | "cannot_tell",
+    ///   "workspace": { <registry record without marker_nonce> },
+    ///   "head": "<workspace head>",
+    ///   "rescue": { "state": "already_saved" | "new_checkpoint" | "first_save" | "unknown",
+    ///               "checkpoint": "<id>"?, "added", "modified", "removed", "sample": [..],
+    ///               "reason": ".."? },
+    ///   "saved": { "files", "bytes" },              // held by the store afterwards
+    ///   "classes": { "project_data": {..}, "vcs_tracked": {..} },
+    ///   "ignored": { "files", "bytes", "roots", "largest": [..] },  // freed, not rescued
+    ///   "vcs": { "kind": ..., ... }, "trash": "<path>", "keep_branch": bool,
+    ///   "blockers": [ { "code", "message", "cannot_tell" } ] }
+    /// ```
+    pub fn to_json(&self, dry_run: bool) -> JsonValue {
+        let mut o = JsonObject::new();
+        o.set("schema", JsonValue::Int(RECLAIM_SCHEMA));
+        o.set("action", JsonValue::from("reclaim"));
+        o.set("dry_run", JsonValue::Bool(dry_run));
+        o.set("executed", JsonValue::Bool(false));
+        o.set("verdict", JsonValue::from(self.verdict()));
+        o.set("workspace", JsonValue::Object(public_record(&self.record)));
+        o.set("head", JsonValue::from(self.head.as_str()));
+        o.set("operation", JsonValue::from(self.op.as_str()));
+        o.set("resumed_in_place", JsonValue::Bool(self.resumed_in_place));
+        let mut rescue = JsonObject::new();
+        match &self.rescue {
+            RescueState::Already { checkpoint } => {
+                rescue.set("state", JsonValue::from("already_saved"));
+                rescue.set("checkpoint", JsonValue::from(checkpoint.as_str()));
+            }
+            RescueState::New {
+                added,
+                modified,
+                removed,
+                sample,
+            } => {
+                rescue.set("state", JsonValue::from("new_checkpoint"));
+                rescue.set("added", count(*added));
+                rescue.set("modified", count(*modified));
+                rescue.set("removed", count(*removed));
+                rescue.set(
+                    "sample",
+                    JsonValue::Array(sample.iter().map(|p| JsonValue::from(p.as_str())).collect()),
+                );
+            }
+            RescueState::First => rescue.set("state", JsonValue::from("first_save")),
+            RescueState::Unknown { reason } => {
+                rescue.set("state", JsonValue::from("unknown"));
+                rescue.set("reason", JsonValue::from(reason.as_str()));
+            }
+        }
+        o.set("rescue", JsonValue::Object(rescue));
+        let (files, bytes) = self.saved_totals();
+        o.set("saved", totals(files, bytes));
+        if let Some(status) = &self.status {
+            let c = &status.classification;
+            o.set(
+                "classes",
+                JsonValue::Object(JsonObject::from([
+                    (
+                        "project_data",
+                        totals(c.project_data.files, c.project_data.bytes),
+                    ),
+                    (
+                        "vcs_tracked",
+                        totals(c.vcs_tracked.files, c.vcs_tracked.bytes),
+                    ),
+                ])),
+            );
+            o.set(
+                "ignored",
+                JsonValue::Object(JsonObject::from([
+                    ("files", count(c.ignored.files)),
+                    ("bytes", count(c.ignored.bytes)),
+                    ("roots", count(c.ignored_roots.len() as u64)),
+                    (
+                        "largest",
+                        JsonValue::Array(
+                            c.ignored_roots
+                                .iter()
+                                .take(5)
+                                .map(|row| {
+                                    JsonValue::Object(JsonObject::from([
+                                        ("path", JsonValue::from(row.path.as_str())),
+                                        ("files", count(row.files)),
+                                        ("bytes", count(row.bytes)),
+                                    ]))
+                                })
+                                .collect(),
+                        ),
+                    ),
+                ])),
+            );
+        }
+        o.set("vcs", vcs_json(&self.vcs, self.keep_branch));
+        o.set(
+            "trash",
+            JsonValue::from(self.trash_path.to_string_lossy().as_ref()),
+        );
+        o.set("keep_branch", JsonValue::Bool(self.keep_branch));
+        o.set(
+            "blockers",
+            JsonValue::Array(
+                self.blockers
+                    .iter()
+                    .map(|b| {
+                        JsonValue::Object(JsonObject::from([
+                            ("code", JsonValue::from(b.code)),
+                            ("message", JsonValue::from(b.message.as_str())),
+                            ("cannot_tell", JsonValue::Bool(b.cannot_tell)),
+                        ]))
+                    })
+                    .collect(),
+            ),
+        );
+        JsonValue::Object(o)
+    }
+}
+
+impl ResumePlan {
+    pub fn to_json(&self, dry_run: bool) -> JsonValue {
+        JsonValue::Object(JsonObject::from([
+            ("schema", JsonValue::Int(RECLAIM_SCHEMA)),
+            ("action", JsonValue::from("resume")),
+            ("dry_run", JsonValue::Bool(dry_run)),
+            ("executed", JsonValue::Bool(false)),
+            ("verdict", JsonValue::from("ok")),
+            ("workspace", JsonValue::Object(public_record(&self.record))),
+            (
+                "location",
+                JsonValue::from(match self.location {
+                    Location::InTrash => "in_trash",
+                    Location::Gone => "gone",
+                }),
+            ),
+            ("note", JsonValue::from(self.note.as_str())),
+            ("blockers", JsonValue::Array(Vec::new())),
+        ]))
+    }
+}
+
+/// The record as shown to users: everything but the marker nonce.
+pub fn public_record(record: &Record) -> JsonObject {
+    let mut object = record.to_json().into_object().unwrap_or_default();
+    object.remove("marker_nonce");
+    object
+}
+
+fn vcs_json(vcs: &VcsReclaim, keep_branch: bool) -> JsonValue {
+    let mut o = JsonObject::new();
+    match vcs {
+        VcsReclaim::None => o.set("kind", JsonValue::from("none")),
+        VcsReclaim::Unsupported { kind, reason } => {
+            o.set("kind", JsonValue::from("unsupported"));
+            o.set("system", JsonValue::from(kind.as_str()));
+            o.set("reason", JsonValue::from(reason.as_str()));
+        }
+        VcsReclaim::Unknown { reason } => {
+            o.set("kind", JsonValue::from("unknown"));
+            o.set("reason", JsonValue::from(reason.as_str()));
+        }
+        VcsReclaim::Git(git) => {
+            o.set("kind", JsonValue::from("git"));
+            o.set(
+                "layout",
+                JsonValue::from(match (git.storage, git.linked) {
+                    (Storage::InsideTree, _) => "standalone_clone",
+                    (Storage::Outside, true) => "linked_worktree",
+                    (Storage::Outside, false) => "external_repository",
+                }),
+            );
+            o.set("branch", text_or_null(git.branch.as_deref()));
+            o.set("detached", JsonValue::Bool(git.detached));
+            o.set("head", text_or_null(git.head.as_deref()));
+            o.set("unpushed", count(git.unpushed_head));
+            o.set("unpushed_all", count(git.unpushed_all));
+            o.set("unheld", count(git.unheld_head));
+            o.set("stashes", count(git.stashes));
+            o.set("in_progress", text_or_null(git.in_progress));
+            o.set(
+                "repository",
+                JsonValue::from(git.common_dir.to_string_lossy().as_ref()),
+            );
+            o.set(
+                "commits_kept_in_repository",
+                JsonValue::Bool(git.storage == Storage::Outside && git.unpushed_head > 0),
+            );
+            o.set("keep_branch", JsonValue::Bool(keep_branch));
+            o.set(
+                "removes_worktree_registration",
+                JsonValue::Bool(git.storage == Storage::Outside && git.linked),
+            );
+        }
+    }
+    JsonValue::Object(o)
+}
+
+/// What `reclaim` is told about the store it works in.
+pub fn identity_from(project_id: Option<&str>, root_id: Option<&str>) -> StoreIdentity {
+    StoreIdentity {
+        project_id: project_id.unwrap_or("").to_string(),
+        root_id: root_id.unwrap_or("").to_string(),
+    }
+}
+
+/// Is this record's state `ready` (savable, reclaimable from scratch)?
+pub fn is_ready(record: &Record) -> bool {
+    record.state == STATE_READY
+}
