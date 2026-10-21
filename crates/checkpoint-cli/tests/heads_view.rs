@@ -168,3 +168,67 @@ fn a_workspace_head_shows_the_workspace_name_and_its_rescue_is_hidden_after_recl
         .expect("listed with --all");
     assert!(row.contains("(agent-one)"), "{row}");
 }
+
+fn rescue_name(w: &World) -> String {
+    let out = w.run(&["heads", "--all", "--json"]);
+    let doc = checkpoint_format::parse_json(&out.stdout).unwrap();
+    doc.as_object()
+        .and_then(|d| d.get("heads"))
+        .and_then(|h| h.as_array())
+        .unwrap()
+        .iter()
+        .filter_map(|h| h.as_object().unwrap().get("name").and_then(|n| n.as_str()))
+        .find(|n| n.starts_with("pre-load-"))
+        .expect("a rescue head")
+        .to_string()
+}
+
+#[test]
+fn the_current_head_is_never_hidden_even_when_it_is_a_rescue_head() {
+    let w = World::with_a_rescue_head("current");
+    let rescue = rescue_name(&w);
+    let out = w.run(&["load", &rescue, "--yes"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let heads = w.run(&["heads"]);
+    let row = heads
+        .stdout
+        .lines()
+        .find(|l| l.contains(&rescue))
+        .unwrap_or_else(|| {
+            panic!(
+                "the head the next save lands on is hidden:
+{}",
+                heads.stdout
+            )
+        });
+    assert!(row.starts_with('*'), "{row}");
+}
+
+#[test]
+fn a_rescue_head_that_was_saved_onto_is_never_hidden() {
+    let w = World::with_a_rescue_head("moved");
+    let rescue = rescue_name(&w);
+    assert_eq!(w.run(&["load", &rescue, "--yes"]).code, 0);
+    fs::write(
+        w.proj().join("README.md"),
+        "work done on the rescue head
+",
+    )
+    .unwrap();
+    let saved = w.run(&["save"]);
+    assert_eq!(saved.code, 0, "{}{}", saved.stdout, saved.stderr);
+    assert!(
+        saved.stdout.contains(&format!("onto head {rescue}")),
+        "{}",
+        saved.stdout
+    );
+    // Back on main: the rescue head now holds someone's work.
+    assert_eq!(w.run(&["load", "main", "--yes"]).code, 0);
+    let heads = w.run(&["heads"]);
+    assert!(
+        heads.stdout.lines().any(|l| l.contains(&rescue)),
+        "a head that was saved onto is hidden:
+{}",
+        heads.stdout
+    );
+}

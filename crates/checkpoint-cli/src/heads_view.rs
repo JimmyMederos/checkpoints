@@ -23,9 +23,24 @@ fn field<'a>(value: &'a JsonValue, key: &str) -> Option<&'a JsonValue> {
     value.as_object().and_then(|object| object.get(key))
 }
 
-/// Names of the heads stamped as safety heads. A store whose heads cannot be
-/// listed hides nothing.
-fn safety_heads(opened: &OpenedStore) -> HashSet<String> {
+/// A stamped head that nobody has saved onto since ckpt made it. ckpt makes
+/// one with a single move (from the point it forked at to the copy it took,
+/// or none at all), so its last recorded move either does not exist or starts
+/// where it forked. A head that moved again holds someone's work.
+fn untouched_since_stamped(head: &JsonValue) -> bool {
+    let previous = field(head, "previous_checkpoint_id").and_then(JsonValue::as_str);
+    let forked = field(head, "forked_from").and_then(JsonValue::as_str);
+    match previous {
+        None => true,
+        Some(previous) => forked == Some(previous),
+    }
+}
+
+/// Names of the heads that are safety heads and may be left out of the
+/// listing: stamped, and not saved onto since. A store whose heads cannot be
+/// listed hides nothing. A workspace's rescue is hidden by its stamp alone: a
+/// reclaimed workspace takes no more saves.
+fn safety_heads(opened: &OpenedStore, workspaces: &HashMap<String, String>) -> HashSet<String> {
     opened
         .store
         .heads
@@ -33,8 +48,11 @@ fn safety_heads(opened: &OpenedStore) -> HashSet<String> {
         .unwrap_or_default()
         .iter()
         .filter(|head| field(head, "rescue") == Some(&JsonValue::Bool(true)))
-        .filter_map(|head| field(head, "name").and_then(JsonValue::as_str))
-        .map(str::to_string)
+        .filter_map(|head| {
+            let name = field(head, "name").and_then(JsonValue::as_str)?;
+            (workspaces.contains_key(name) || untouched_since_stamped(head))
+                .then(|| name.to_string())
+        })
         .collect()
 }
 
@@ -53,8 +71,8 @@ fn workspace_names(opened: &OpenedStore) -> HashMap<String, String> {
 }
 
 pub(crate) fn heads_lines(opened: &OpenedStore, listing: &JsonValue, all: bool) -> Vec<String> {
-    let safety = safety_heads(opened);
     let aliases = workspace_names(opened);
+    let safety = safety_heads(opened, &aliases);
     let mut hidden = 0usize;
     let mut shown = Vec::new();
     for head in field(listing, "heads")
@@ -64,7 +82,9 @@ pub(crate) fn heads_lines(opened: &OpenedStore, listing: &JsonValue, all: bool) 
         let name = field(head, "name")
             .and_then(JsonValue::as_str)
             .unwrap_or("");
-        if !all && safety.contains(name) {
+        // The head the next save lands on is never left out.
+        let current = field(head, "current") == Some(&JsonValue::Bool(true));
+        if !all && !current && safety.contains(name) {
             hidden += 1;
             continue;
         }
