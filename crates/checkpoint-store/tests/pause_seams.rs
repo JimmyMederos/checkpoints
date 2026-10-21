@@ -330,6 +330,7 @@ fn main() {
                 && !checkpoint_format::seam::GC_PAUSE_POINTS.contains(&name.as_str())
                 && !checkpoint_format::seam::CAS_PAUSE_POINTS.contains(&name.as_str())
                 && !checkpoint_format::seam::SAVE_PAUSE_POINTS.contains(&name.as_str())
+                && !checkpoint_format::seam::LOCK_TAKEOVER_PAUSE_POINTS.contains(&name.as_str())
         })
         .collect();
     declared.sort();

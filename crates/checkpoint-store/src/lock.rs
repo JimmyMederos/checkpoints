@@ -53,6 +53,28 @@
 //! `lawEveryMutatingVerbTakesTheStoreLock` gate demands ("no re-entrancy
 //! exemption, and there must not be").
 //!
+//! # Mutual exclusion of the name changes (the guard)
+//!
+//! `lock.json` is created by `link()` and removed by a witnessed rename. The
+//! removal checks, by inode, that the name still denotes the file that was
+//! judged stale (or is ours) and then renames it: two steps, so a waiter that
+//! judged the same dead lock could be descheduled between them, wake after
+//! another waiter had installed its FRESH lock, and rename that one away
+//! (two holders). Every CHANGE to the name therefore happens while holding an
+//! OS advisory lock (`flock` on Unix, `LockFileEx` on Windows, through
+//! `File::try_lock`) on a second, never-renamed, never-removed file,
+//! `lock.guard`. The three changes are the claim (`link`), the stale reclaim
+//! and the release. The proof: the guard is exclusive among every process
+//! that runs this code, it is released by the kernel when its holder dies
+//! (no stale guard exists), and it is held only across the check-and-act of
+//! a change, so while one process holds it the name cannot change under it:
+//! the inode check and the rename are atomic with respect to every other
+//! change. A waiter that judged a stale lock earlier simply finds, under the
+//! guard, a different inode at the name and loses (retries). The JSON lock
+//! file remains the holder record, the foreign-host signal and what other
+//! tools read. Binaries from before the guard do not take it, so a fleet that
+//! mixes them keeps the old, narrow window until every writer is upgraded.
+//!
 //! Bootstrap contention retry (JS `store.mjs:1410-1440`) lives at its call
 //! site in [`crate::init`]: bounded wait (5 s), retry ONLY `lock/held`,
 //! 25 ms backoff, config RE-READ between attempts.
@@ -124,6 +146,58 @@ pub const LOCK_FILE: &str = "lock.json";
 /// Default bounded bootstrap contention wait (`bootstrapWaitMs ?? 5_000`,
 /// `store.mjs:1414`).
 pub(crate) const DEFAULT_BOOTSTRAP_WAIT_MS: u64 = 5_000;
+
+/// The never-renamed file whose OS lock serialises changes to `lock.json`.
+pub const GUARD_FILE: &str = "lock.guard";
+/// A guard is held for the length of one inode check and one rename; a holder
+/// that does not let go in this long is stuck, and the caller refuses
+/// `lock/held` (which the waiting acquire retries) rather than hang.
+const GUARD_WAIT: Duration = Duration::from_secs(10);
+
+/// The held OS lock on [`GUARD_FILE`]; released on drop (and by the kernel if
+/// the process dies first).
+struct Guard(std::fs::File);
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// Take the guard through `authority` (the same rooted handle the lock file
+/// is changed through, so a swapped store root cannot redirect it).
+fn take_guard(authority: &PlatformRootedDir) -> Result<Guard, CheckpointError> {
+    // Create it once, ever; losing the creation race is fine.
+    authority.create_file_exclusive_durable(GUARD_FILE, b"")?;
+    let file = authority.open_regular_file(GUARD_FILE)?.ok_or_else(|| {
+        refusal(
+            "lock/custody-uncertain",
+            "the store's lock guard vanished while it was being opened",
+            JsonObject::new(),
+        )
+    })?;
+    let started = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Guard(file)),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if started.elapsed() >= GUARD_WAIT {
+                    return Err(lock_held(
+                        "another process is changing the store lock and did not finish",
+                        [
+                            ("reclaimable", JsonValue::Bool(false)),
+                            ("reason", JsonValue::from("guard-busy")),
+                        ],
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(io_err(error, "lock the store guard", GUARD_FILE));
+            }
+        }
+    }
+}
 
 /// How long a verb waits for a busy store lock when its caller does not say:
 /// the `ckpt` default (`--lock-timeout`, `CKPT_LOCK_TIMEOUT`).
@@ -536,6 +610,9 @@ impl StoreLock {
             "tmp/{}",
             try_staging_name(default_source().as_ref(), "lock-release")?
         );
+        // The check and the rename of the removal are atomic only against
+        // other changes made under the guard.
+        let _guard = take_guard(&authority)?;
         match authority.stage_witnessed_removal(LOCK_FILE, &transition, &witness) {
             Ok(Some(staged)) => {
                 authority.finish_staged_removal(&staged)?;
@@ -654,6 +731,10 @@ impl StoreLock {
             "tmp/{}",
             try_staging_name(default_source().as_ref(), "lock-reclaim")?
         );
+        // Under the guard no other change to the name can fall between the
+        // inode check and the rename: a contender that judged the same lock
+        // earlier and lost the race finds a different inode here and loses.
+        let _guard = take_guard(&authority)?;
         match authority.stage_witnessed_removal(LOCK_FILE, &transition, &witness) {
             Ok(Some(staged)) => {
                 authority.finish_staged_removal(&staged)?;
@@ -673,6 +754,7 @@ impl StoreLock {
     fn claim(&mut self, payload: &[u8]) -> Result<ClaimOutcome, CheckpointError> {
         if let Some(authority) = &self.authority {
             authority.revalidate_binding()?;
+            let _guard = take_guard(authority)?;
             return if let Some(witness) =
                 authority.create_file_exclusive_durable(LOCK_FILE, payload)?
             {
@@ -694,6 +776,7 @@ impl StoreLock {
         // the effect runs through std on paths inside the witnessed root —
         // the source name was minted and fsynced THROUGH the authority.
         let staging_path = self.root.join("tmp").join(staged.staging_name());
+        let _guard = take_guard(&authority)?;
         let claimed = std::fs::hard_link(&staging_path, &self.file);
         match claimed {
             Ok(()) => {
@@ -802,6 +885,7 @@ impl StoreLock {
                 "tmp/{}",
                 try_staging_name(default_source().as_ref(), "lock-release")?
             );
+            let _guard = take_guard(authority)?;
             let staged = authority
                 .stage_witnessed_removal(LOCK_FILE, &transition, &witness)?
                 .ok_or_else(|| {

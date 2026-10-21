@@ -259,11 +259,25 @@ pub const PAUSE_POINTS: &[&str] = &[
     // sweep an object the capture decided it already held; proven through
     // the compiled CLI (checkpoint-cli/tests/store_races.rs).
     "save:captured-before-lock",
+    // The store lock's takeover window, inside the witnessed removal that a
+    // stale reclaim and a release both use: the name was just verified to
+    // denote the witnessed inode / the entry was just renamed away and not
+    // yet verified. Two real processes are interleaved at them in
+    // checkpoint-store/tests/lock_takeover.rs.
+    "fs:removal-identity-checked-before-rename",
+    "fs:removal-renamed-before-verify",
 ];
 
 /// The CAS repair's pause-seam slice of [`PAUSE_POINTS`], proven through the
 /// store engine (`crates/checkpoint-store/tests/cas_repair.rs`).
 pub const CAS_PAUSE_POINTS: &[&str] = &["cas:quarantined-before-republish"];
+
+/// The lock-takeover slice of [`PAUSE_POINTS`], proven in
+/// `crates/checkpoint-store/tests/lock_takeover.rs`.
+pub const LOCK_TAKEOVER_PAUSE_POINTS: &[&str] = &[
+    "fs:removal-identity-checked-before-rename",
+    "fs:removal-renamed-before-verify",
+];
 
 /// The save path's pause-seam slice of [`PAUSE_POINTS`]: the unlocked window
 /// between capture and the store lock, proven through the compiled CLI.
@@ -318,13 +332,21 @@ pub fn pause_point(name: &str) {
     let Ok(target) = std::env::var("CHECKPOINT_PAUSE_AT") else {
         return;
     };
+    // LIST MODE: `a,b` pauses at each named point in turn. Each point has
+    // its own rendezvous, `<SIGNAL>.<point>` and `<RELEASE>.<point>`, so a
+    // harness can hold one process in two windows of one operation. A
+    // single name keeps the plain `<SIGNAL>` / `<RELEASE>` paths.
+    let targets: Vec<&str> = target.split(',').collect();
+    let list_mode = targets.len() > 1;
     // But an ARMED process has declared an interleaving it wants named; a
     // misspelled target would silently never pause anywhere, and the harness
     // would report an interleaving it never had. Refuse loudly (JS law).
-    if !PAUSE_POINTS.contains(&target.as_str()) {
-        panic!("unknown pause point: {target}");
+    for each in &targets {
+        if !PAUSE_POINTS.contains(each) {
+            panic!("unknown pause point: {each}");
+        }
     }
-    if target != name {
+    if !targets.contains(&name) {
         return;
     }
     let Ok(release) = std::env::var("CHECKPOINT_PAUSE_RELEASE") else {
@@ -336,7 +358,17 @@ pub fn pause_point(name: &str) {
     // failed announce must be LOUD (the JS writeFileSync throws): a seam
     // that silently skips it hands back a result the test believes was
     // produced under its interleaving.
+    let release = if list_mode {
+        format!("{release}.{name}")
+    } else {
+        release
+    };
     if let Ok(signal) = std::env::var("CHECKPOINT_PAUSE_SIGNAL") {
+        let signal = if list_mode {
+            format!("{signal}.{name}")
+        } else {
+            signal
+        };
         std::fs::write(
             &signal,
             format!("{{\"event\":\"pause-point-engaged\",\"point\":\"{name}\"}}\n"),

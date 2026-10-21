@@ -48,3 +48,7 @@ harness = false
 [[test]]
 name = "pause_seams"
 harness = false
+
+[[test]]
+name = "lock_takeover"
+harness = false

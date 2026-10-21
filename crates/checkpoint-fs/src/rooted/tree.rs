@@ -179,6 +179,7 @@ impl<D: DirHandle> RootedDir<D> {
             ));
         }
         let _keep_witness_alive = &witness.file;
+        checkpoint_format::seam::pause_point("fs:removal-identity-checked-before-rename");
         dir.rename_noreplace(OsStr::new(last), &staged_dir, OsStr::new(staged_last))
             .map_err(|e| {
                 if e.kind() == io::ErrorKind::AlreadyExists {
@@ -194,6 +195,7 @@ impl<D: DirHandle> RootedDir<D> {
                     io_err(e, "stage witnessed removal", rel)
                 }
             })?;
+        checkpoint_format::seam::pause_point("fs:removal-renamed-before-verify");
         dir.sync_dir()
             .map_err(|e| io_err(e, "sync removal source parent", rel))?;
         staged_dir
