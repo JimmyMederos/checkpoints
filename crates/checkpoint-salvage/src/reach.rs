@@ -18,8 +18,8 @@
 //! - **Lane knowledge is hard-coded to the v1 built-ins** (`files`,
 //!   `env`, `state`) rather than a registry: files manifests enumerate
 //!   `payload.entries[].hash` where `kind == "file"`
-//! env and state declare empty blob graphs
-//! Any other lane is
+//!   env and state declare empty blob graphs
+//!   Any other lane is
 //!   `lane-unknown` — an unknown graph, never "nothing to keep"
 
 use std::collections::{BTreeMap, BTreeSet};

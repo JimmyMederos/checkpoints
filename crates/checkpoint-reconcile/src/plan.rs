@@ -27,7 +27,7 @@
 //!   (manifest carries no integer mode), `unenforceable` (platform cannot
 //!   observe modes), `match`, `differs`. Only `differs` produces a plan row.
 //! - **link on disk** → rewritten unconditionally at execute time
-//! the plan could otherwise emit *no* row for an
+//!   the plan could otherwise emit *no* row for an
 //!   on-disk link. The plan names the rewrite
 //!   (`Effect::RewriteLink`) and carries `prior_target`, closing the data gap
 //!   where a retargeted link is invisible to the tree-form diff — see
@@ -43,7 +43,7 @@
 //!   silent otherwise. A scoped restore never deletes: the
 //!   delete class is disarmed structurally, not by policy.
 //! - **matches the manifest's captured ignore set** → `protected_by_ignore`
-//! The ignore patterns used are the ones captured *with the
+//!   The ignore patterns used are the ones captured *with the
 //!   manifest*, never the machine's current ignore configuration
 //! - **otherwise** → `delete`.
 //!

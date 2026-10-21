@@ -68,7 +68,7 @@
 //!   snapshot's `current` pointer — making a head current cannot
 //!   CREATE a dangle, and refusing would make an ordinary undo of a load
 //!   impossible. Corrupt-but-present records are also out of scope
-//! the guard asks EXISTENCE (`records.has`, which rethrows an
+//!   the guard asks EXISTENCE (`records.has`, which rethrows an
 //!   unreadable record rather than reporting it absent), never integrity.
 //!
 //! # Composition with the lock

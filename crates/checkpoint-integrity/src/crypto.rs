@@ -19,8 +19,8 @@
 //!   reduced-strength accept (the whole reason the
 //!   sizes are checked before any byte reaches the cipher);
 //! - key-stretch defaults `DEFAULT_SCRYPT {N:32768, r:8, p:1}`
-//! memory far below a 512 MiB `maxmem`
-//! 128·r·N·p = 32 MiB.
+//!   memory far below a 512 MiB `maxmem`
+//!   128·r·N·p = 32 MiB.
 //!
 //! Failure doctrine: every authentication failure —
 //! wrong key, rotated key, tampering, replayed envelope — collapses to ONE

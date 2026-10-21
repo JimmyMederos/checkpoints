@@ -5,7 +5,7 @@
 //! # Forms
 //!
 //! - **checkpoint** ([`diff_checkpoints`]): two save files compared head-on
-//! Two manifests, set
+//!   Two manifests, set
 //!   arithmetic; no content is read until hunks are asked for.
 //! - **fork** ([`diff_since_fork`]): the three-way picture. Base manifest
 //!   from the first-parent fork

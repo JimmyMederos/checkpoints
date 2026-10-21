@@ -132,7 +132,7 @@ pub fn key_from_passphrase(
 /// value})` — the wire-compatible SEAL path:
 ///
 /// 1. refuse `env/no-capture-id` unless captureId is a non-empty string
-/// — the capture identity is bound into every envelope;
+///    — the capture identity is bound into every envelope;
 /// 2. require the master key via the provider (missing →
 ///    `env/key-missing`, wrong length → `env/bad-key-length`);
 /// 3. fresh random salt (16 B) AND nonce (12 B) per entry —

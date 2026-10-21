@@ -1,18 +1,18 @@
 //! Promote hardening:
 //!
 //! 1. The post-promote verification must prove the file at the
-//! promoted name IS the staged inode (identity leg) and, when the caller
-//! supplies a `ContentExpectation`, holds the staged BYTES (content leg,
-//! stream-hashed through the no-follow opened handle under the caller's
-//! role budget). A swap of any kind between rename and verification earns
-//! a typed refusal (`fs/promote-unverified` with machine-readable
-//! `reason`), never a success receipt.
+//!    promoted name IS the staged inode (identity leg) and, when the caller
+//!    supplies a `ContentExpectation`, holds the staged BYTES (content leg,
+//!    stream-hashed through the no-follow opened handle under the caller's
+//!    role budget). A swap of any kind between rename and verification earns
+//!    a typed refusal (`fs/promote-unverified` with machine-readable
+//!    `reason`), never a success receipt.
 //!
 //! 2. The root NAME binding is revalidated once more after dest
-//! sync and immediately before the receipt: bytes may be published AND
-//! durable, yet a root swapped mid-flight refuses the RECEIPT
-//! (`fs/root-identity-changed`) because the truth is unreachable through
-//! the operator's store path.
+//!    sync and immediately before the receipt: bytes may be published AND
+//!    durable, yet a root swapped mid-flight refuses the RECEIPT
+//!    (`fs/root-identity-changed`) because the truth is unreachable through
+//!    the operator's store path.
 //!
 //! All races are injected deterministically through the test-only
 //! observers (`on_boundary` / none needed here beyond boundaries); there
