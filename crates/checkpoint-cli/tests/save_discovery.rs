@@ -1,0 +1,582 @@
+//! `ckpt save` with no flags, and the other verbs that look for a store:
+//! the project is found the way git finds `.git`, and a wrong answer must be
+//! impossible to act on.
+//!
+//! These are the proofs for docs/HAZARDS.md H43-H49. Each runs the real
+//! binary in a scratch "home": `HOME` is set to a directory inside the
+//! scratch area, so the walk's stop above `$HOME` is exercised and nothing on
+//! the host can be found by accident.
+#![cfg(unix)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const BIN: &str = env!("CARGO_BIN_EXE_ckpt");
+
+struct Out {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+/// `<base>/home/proj` is the project; `<base>/home` is `$HOME`.
+struct World {
+    base: PathBuf,
+}
+
+impl World {
+    fn new(tag: &str) -> World {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let base = std::env::temp_dir().join(format!(
+            "ckpt-find-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("home/proj/src/deep")).unwrap();
+        let world = World {
+            base: fs::canonicalize(&base).unwrap(),
+        };
+        fs::write(world.proj().join("README.md"), "the project\n").unwrap();
+        fs::write(world.proj().join("src/lib.rs"), "pub fn a() {}\n").unwrap();
+        fs::write(world.proj().join("src/deep/x.txt"), "deep\n").unwrap();
+        world
+    }
+
+    fn home(&self) -> PathBuf {
+        self.base.join("home")
+    }
+
+    fn proj(&self) -> PathBuf {
+        self.base.join("home/proj")
+    }
+
+    fn store(&self) -> PathBuf {
+        self.proj().join(".checkpoints")
+    }
+
+    fn command(&self, cwd: &Path, args: &[&str]) -> Command {
+        let mut command = Command::new(BIN);
+        command
+            .current_dir(cwd)
+            .args(args)
+            .env("HOME", self.home())
+            .env_remove("CHECKPOINT_ENV_KEY")
+            .env_remove("CHECKPOINT_RS_NOW_MS")
+            .env_remove("CHECKPOINT_ALLOW_CRASH_POINTS")
+            .env_remove("CHECKPOINT_CRASH_AT");
+        command
+    }
+
+    fn run(&self, cwd: &Path, args: &[&str]) -> Out {
+        let output = self.command(cwd, args).output().expect("spawn ckpt");
+        Out {
+            code: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }
+    }
+
+    /// `ckpt init` in the project, then the first `ckpt save` with no flags.
+    fn initialised_and_saved(tag: &str) -> World {
+        let world = World::new(tag);
+        let out = world.run(&world.proj(), &["init", "--project", "demo"]);
+        assert_eq!(out.code, 0, "{}", out.stderr);
+        let out = world.run(&world.proj(), &["save"]);
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        world
+    }
+
+    /// The heads document of the store that `cwd` finds.
+    fn heads(&self, cwd: &Path) -> String {
+        let out = self.run(cwd, &["heads", "--json"]);
+        assert_eq!(out.code, 0, "{}", out.stderr);
+        out.stdout
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        let _ = Command::new("chmod")
+            .args(["-R", "u+rwx"])
+            .arg(&self.base)
+            .output();
+        let _ = fs::remove_dir_all(&self.base);
+    }
+}
+
+fn root_line(proj: &Path) -> String {
+    format!("(root {})", proj.display())
+}
+
+// ---------------------------------------------------------------- the basics
+
+#[test]
+fn save_needs_no_flags_and_says_what_it_saved_from_where() {
+    let w = World::new("noflags");
+    assert_eq!(w.run(&w.proj(), &["init", "--project", "demo"]).code, 0);
+    let out = w.run(&w.proj(), &["save"]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let first = out.stdout.lines().next().unwrap();
+    assert!(first.starts_with("saved "), "{first}");
+    assert!(first.contains("onto head main"), "{first}");
+    assert!(first.contains(&root_line(&w.proj())), "{first}");
+    // The old spelling still works and means the same thing.
+    let again = w.run(&w.proj(), &["save", "--files", "--root", "."]);
+    assert_eq!(again.code, 0, "{}", again.stderr);
+    assert!(
+        again.stdout.contains("nothing changed since"),
+        "{}",
+        again.stdout
+    );
+    // --json carries the root too.
+    let json = w.run(&w.proj(), &["save", "--json"]);
+    assert!(json
+        .stdout
+        .contains(&format!("\"root\": \"{}\"", w.proj().display())));
+}
+
+#[test]
+fn with_no_store_anywhere_save_refuses_in_plain_words_and_creates_nothing() {
+    let w = World::new("nostore");
+    let out = w.run(&w.proj().join("src"), &["save"]);
+    assert_eq!(out.code, 1);
+    assert!(
+        out.stderr.starts_with("REFUSED [cli/no-project] "),
+        "{}",
+        out.stderr
+    );
+    assert!(out.stderr.contains("ckpt init"), "{}", out.stderr);
+    assert!(!out.stderr.contains("checkpoint init"), "{}", out.stderr);
+    assert!(!w.store().exists(), "a save must never create a store");
+    assert!(!w.proj().join("src/.checkpoints").exists());
+}
+
+// -------------------------------------------------- H43: cwd in a subdirectory
+
+#[test]
+fn h43_saving_from_a_subdirectory_saves_the_project_root_not_the_subdirectory() {
+    let w = World::initialised_and_saved("subdir");
+    let deep = w.proj().join("src/deep");
+    // Nothing changed, so a save from the subdirectory must say so about the
+    // PROJECT: had it captured src/deep it would differ and be refused.
+    let out = w.run(&deep, &["save"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let first = out.stdout.lines().next().unwrap();
+    assert!(first.starts_with("nothing changed since"), "{first}");
+    assert!(first.contains(&root_line(&w.proj())), "{first}");
+    // A change anywhere in the project is picked up from the subdirectory.
+    fs::write(w.proj().join("README.md"), "changed\n").unwrap();
+    let out = w.run(&deep, &["save"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.starts_with("saved "), "{}", out.stdout);
+    assert!(out.stdout.contains(&root_line(&w.proj())), "{}", out.stdout);
+}
+
+// ------------------------------------------------------ H44: nested projects
+
+#[test]
+fn h44_a_nested_project_saves_into_its_own_store_never_the_outer_one() {
+    let w = World::initialised_and_saved("nested");
+    let inner = w.proj().join("inner");
+    fs::create_dir_all(inner.join("sub")).unwrap();
+    fs::write(inner.join("a.txt"), "inner file\n").unwrap();
+    assert_eq!(w.run(&inner, &["init", "--project", "inner"]).code, 0);
+    let outer_before = w.heads(&w.proj());
+    let out = w.run(&inner.join("sub"), &["save"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains(&root_line(&inner)), "{}", out.stdout);
+    assert!(inner.join(".checkpoints/heads").is_dir());
+    assert_eq!(
+        w.heads(&w.proj()),
+        outer_before,
+        "the outer project's heads moved when the inner project was saved"
+    );
+    assert!(w.heads(&inner.join("sub")).contains("\"main\""));
+}
+
+// ------------------------------------------------------ H45: symlinked cwd
+
+#[test]
+fn h45_a_symlinked_working_directory_saves_the_directory_it_really_is() {
+    let w = World::initialised_and_saved("symlink");
+    let link = w.base.join("link");
+    std::os::unix::fs::symlink(w.proj().join("src"), &link).unwrap();
+    let out = w.run(&link, &["save"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let first = out.stdout.lines().next().unwrap();
+    assert!(first.starts_with("nothing changed since"), "{first}");
+    assert!(first.contains(&root_line(&w.proj())), "{first}");
+}
+
+// ----------------------------------------- H46: where the walk is not allowed
+
+#[test]
+fn h46_the_walk_stops_above_home_and_does_not_look_in_its_parent() {
+    let w = World::new("home");
+    // A store beside $HOME, not inside it.
+    assert_eq!(w.run(&w.base, &["init", "--project", "outside"]).code, 0);
+    let out = w.run(&w.proj().join("src"), &["save"]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.starts_with("REFUSED [cli/no-project]"),
+        "{}",
+        out.stderr
+    );
+    assert!(out.stderr.contains("home directory"), "{}", out.stderr);
+    // A store in $HOME itself is found.
+    assert_eq!(w.run(&w.home(), &["init", "--project", "athome"]).code, 0);
+    let out = w.run(&w.proj().join("src"), &["save"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains(&root_line(&w.home())), "{}", out.stdout);
+}
+
+#[test]
+fn h46_a_nearest_dot_checkpoints_that_is_not_a_store_is_refused_not_skipped() {
+    let w = World::initialised_and_saved("stray");
+    fs::create_dir_all(w.proj().join("src/.checkpoints")).unwrap();
+    let before = w.heads(&w.proj());
+    let out = w.run(&w.proj().join("src/deep"), &["save"]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.starts_with("REFUSED [cli/no-project]"),
+        "{}",
+        out.stderr
+    );
+    assert_eq!(w.heads(&w.proj()), before, "the outer store was written to");
+}
+
+fn mounts_available(test: &str) -> bool {
+    let ok = Command::new("sudo")
+        .args(["-n", "true"])
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if !ok {
+        println!("SKIPPED (needs passwordless sudo): {test}");
+        eprintln!("SKIPPED (needs passwordless sudo): {test}");
+    }
+    ok
+}
+
+fn sh_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// Run `script` as root in a private mount namespace; its output and the
+/// last `RC=` line come back.
+fn in_private_mounts(script: &str) -> (i32, String) {
+    let output = Command::new("sudo")
+        .args([
+            "-n",
+            "unshare",
+            "--mount",
+            "--propagation",
+            "private",
+            "/bin/sh",
+            "-c",
+            script,
+        ])
+        .output()
+        .expect("spawn sudo unshare");
+    let all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rc = all
+        .lines()
+        .rev()
+        .find_map(|l| l.strip_prefix("RC="))
+        .unwrap_or_else(|| panic!("no RC= line:\n{all}"))
+        .trim()
+        .parse()
+        .unwrap();
+    (rc, all)
+}
+
+fn user_name() -> String {
+    let out = Command::new("id").arg("-un").output().expect("id -un");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn ckpt_as_user(w: &World, cwd: &Path, args: &[&str]) -> String {
+    let args: String = args.iter().map(|a| format!(" {}", sh_quote(a))).collect();
+    format!(
+        "cd {cwd} && {{ sudo -n -u {user} env HOME={home} {bin}{args} 2>&1; echo \"RC=$?\"; }}",
+        cwd = sh_quote(cwd.to_str().unwrap()),
+        user = sh_quote(&user_name()),
+        home = sh_quote(w.home().to_str().unwrap()),
+        bin = sh_quote(BIN),
+    )
+}
+
+#[test]
+fn h46_the_walk_never_climbs_out_of_a_mounted_filesystem() {
+    if !mounts_available("h46_the_walk_never_climbs_out_of_a_mounted_filesystem") {
+        return;
+    }
+    let w = World::initialised_and_saved("mount");
+    fs::create_dir_all(w.proj().join("mnt")).unwrap();
+    fs::create_dir_all(w.proj().join("other/files")).unwrap();
+    fs::write(w.proj().join("other/files/o.txt"), "someone else's\n").unwrap();
+    fs::create_dir_all(w.proj().join("bound")).unwrap();
+    let user = user_name();
+    let before = w.heads(&w.proj());
+    // A tmpfs (a different device) and a bind mount of a directory of the
+    // SAME filesystem (the same st_dev: only the mount table shows it).
+    let script = format!(
+        "mount -t tmpfs tmpfs {mnt} || exit 99\n\
+         mkdir {mnt}/dir && chown {user} {mnt}/dir {mnt}\n\
+         mount --bind {other} {bound} || exit 98\n\
+         {tmpfs_save}\n\
+         {bind_save}\n",
+        mnt = sh_quote(w.proj().join("mnt").to_str().unwrap()),
+        other = sh_quote(w.proj().join("other").to_str().unwrap()),
+        bound = sh_quote(w.proj().join("bound").to_str().unwrap()),
+        tmpfs_save = ckpt_as_user(&w, &w.proj().join("mnt/dir"), &["save"]).replace("RC=", "RC1="),
+        bind_save = ckpt_as_user(&w, &w.proj().join("bound/files"), &["save"]),
+    );
+    let (rc, all) = in_private_mounts(&script);
+    assert_eq!(
+        rc, 1,
+        "the bind-mounted directory must not find the project's store:\n{all}"
+    );
+    assert!(
+        all.contains("RC1=1"),
+        "the tmpfs directory found a store above its mount:\n{all}"
+    );
+    assert_eq!(all.matches("REFUSED [cli/no-project]").count(), 2, "{all}");
+    assert!(
+        all.contains("mount"),
+        "the refusal says why the search stopped:\n{all}"
+    );
+    assert_eq!(
+        w.heads(&w.proj()),
+        before,
+        "the project's store was written to"
+    );
+    assert!(
+        !w.proj().join("other/files/.checkpoints").exists()
+            && !w.proj().join("mnt/dir/.checkpoints").exists()
+    );
+}
+
+// ----------------------------------------- H47: a workspace tree is not the project
+
+#[test]
+fn h47_a_workspace_tree_is_never_saved_onto_the_projects_head() {
+    let w = World::initialised_and_saved("workspace");
+    let tree = w.proj().join("trees/ws1");
+    fs::create_dir_all(tree.join("src")).unwrap();
+    fs::write(tree.join("src/lib.rs"), "pub fn ws() {}\n").unwrap();
+    let adopt = w.run(
+        &w.proj(),
+        &["ws", "adopt", tree.to_str().unwrap(), "--name", "ws1"],
+    );
+    assert_eq!(adopt.code, 0, "{}{}", adopt.stdout, adopt.stderr);
+    assert!(tree.join(".checkpoint-workspace").exists());
+    let before = w.heads(&w.proj());
+
+    // From inside the tree, with the store found above it.
+    let out = w.run(&tree.join("src"), &["save"]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.starts_with("REFUSED [save/workspace-tree]"),
+        "{}",
+        out.stderr
+    );
+    assert!(out.stderr.contains("ckpt ws save"), "{}", out.stderr);
+    // Naming the tree as the root does not get round it, nor does naming both.
+    for args in [
+        vec!["save", "--root", tree.to_str().unwrap()],
+        vec![
+            "save",
+            "--root",
+            tree.to_str().unwrap(),
+            "--store",
+            w.store().to_str().unwrap(),
+        ],
+    ] {
+        let out = w.run(&w.proj(), &args);
+        assert_eq!(out.code, 1, "{args:?}: {}{}", out.stdout, out.stderr);
+        assert!(
+            out.stderr.starts_with("REFUSED [save/workspace-tree]"),
+            "{}",
+            out.stderr
+        );
+    }
+    assert_eq!(w.heads(&w.proj()), before, "the project's head moved");
+    // The command it names is the one that works.
+    let ws = w.run(&w.proj(), &["ws", "save", "ws1"]);
+    assert_eq!(ws.code, 0, "{}{}", ws.stdout, ws.stderr);
+}
+
+#[test]
+fn h47_the_project_directory_itself_may_be_adopted_as_a_workspace_and_still_saves() {
+    // Saving the project directory onto the project's head is the project
+    // save, whatever else is registered about that directory.
+    let w = World::initialised_and_saved("workspace-root");
+    let adopt = w.run(&w.proj(), &["ws", "adopt", "."]);
+    assert_eq!(adopt.code, 0, "{}{}", adopt.stdout, adopt.stderr);
+    assert!(w.proj().join(".checkpoint-workspace").exists());
+    fs::write(
+        w.proj().join("README.md"),
+        "changed
+",
+    )
+    .unwrap();
+    let out = w.run(&w.proj().join("src"), &["save"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.starts_with("saved "), "{}", out.stdout);
+}
+
+// ------------------------------- H48: the directory must be the one that was saved
+
+#[test]
+fn h48_a_copied_project_does_not_save_into_the_original_store_unless_told_to() {
+    let w = World::initialised_and_saved("copied");
+    let copy = w.home().join("proj-copy");
+    let status = Command::new("cp")
+        .arg("-a")
+        .arg(w.proj())
+        .arg(&copy)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    fs::write(copy.join("README.md"), "edited in the copy\n").unwrap();
+    let before = w.heads(&copy);
+    let out = w.run(&copy.join("src"), &["save"]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.starts_with("REFUSED [save/root-mismatch]"),
+        "{}",
+        out.stderr
+    );
+    assert!(
+        out.stderr
+            .contains("--root <dir> together with --store <dir>"),
+        "{}",
+        out.stderr
+    );
+    assert_eq!(w.heads(&copy), before, "a refused save moved a head");
+    // An explicit root with a found store is still a guess: refused too.
+    let out = w.run(
+        &copy,
+        &["save", "--root", copy.join("src").to_str().unwrap()],
+    );
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.starts_with("REFUSED [save/root-mismatch]"),
+        "{}",
+        out.stderr
+    );
+    // Stating both is the person taking responsibility for the pairing.
+    let out = w.run(
+        &copy,
+        &[
+            "save",
+            "--root",
+            copy.to_str().unwrap(),
+            "--store",
+            copy.join(".checkpoints").to_str().unwrap(),
+        ],
+    );
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains(&root_line(&copy)), "{}", out.stdout);
+    // ...and after that the copy is the project of its store.
+    let out = w.run(&copy.join("src"), &["save"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stdout.starts_with("nothing changed since"),
+        "{}",
+        out.stdout
+    );
+}
+
+#[test]
+fn h48_a_store_named_by_flag_alone_still_has_its_directory_confirmed() {
+    let w = World::initialised_and_saved("storeflag");
+    let elsewhere = w.home().join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    // The store is named, the root is worked out from it (its parent), and
+    // that is confirmed against the head: the project itself passes...
+    let out = w.run(
+        &elsewhere,
+        &["save", "--store", w.store().to_str().unwrap()],
+    );
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains(&root_line(&w.proj())), "{}", out.stdout);
+    // ...and a store not named .checkpoints says it cannot work the root out.
+    let odd = w.home().join("odd-store");
+    let status = Command::new("cp")
+        .arg("-a")
+        .arg(w.store())
+        .arg(&odd)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let out = w.run(&elsewhere, &["save", "--store", odd.to_str().unwrap()]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.starts_with("REFUSED [save/no-root]"),
+        "{}",
+        out.stderr
+    );
+}
+
+// ------------------------------- H49: restore verbs keep their explicit root
+
+#[test]
+fn h49_restore_verbs_found_from_a_subdirectory_never_act_on_the_wrong_directory() {
+    let w = World::initialised_and_saved("restore");
+    fs::write(w.proj().join("README.md"), "changed after the save\n").unwrap();
+    fs::write(w.proj().join("src/deep/new.txt"), "not in the checkpoint\n").unwrap();
+    let deep = w.proj().join("src/deep");
+    let snapshot = |dir: &Path| -> Vec<(String, String)> {
+        let mut rows = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(here) = stack.pop() {
+            for entry in fs::read_dir(&here).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_name() == ".checkpoints" {
+                    continue;
+                }
+                if entry.file_type().unwrap().is_dir() {
+                    stack.push(entry.path());
+                } else {
+                    rows.push((
+                        entry.path().display().to_string(),
+                        fs::read_to_string(entry.path()).unwrap_or_default(),
+                    ));
+                }
+            }
+        }
+        rows.sort();
+        rows
+    };
+    let before = snapshot(&w.proj());
+    for args in [
+        vec!["load", "main", "--yes"],
+        vec!["restore-files", "main", "--yes"],
+        vec!["take", "main", "--yes", "--", "README.md"],
+    ] {
+        let out = w.run(&deep, &args);
+        assert_eq!(out.code, 1, "{args:?}: {}{}", out.stdout, out.stderr);
+        assert!(
+            out.stderr.contains("root-mismatch"),
+            "{args:?}: {}",
+            out.stderr
+        );
+        assert_eq!(snapshot(&w.proj()), before, "{args:?} changed files");
+    }
+    // The project root itself still restores, with the usual consent.
+    fs::remove_file(w.proj().join("src/deep/new.txt")).unwrap();
+    let out = w.run(&w.proj(), &["restore-files", "main", "--yes"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(
+        fs::read_to_string(w.proj().join("README.md")).unwrap(),
+        "the project\n"
+    );
+}

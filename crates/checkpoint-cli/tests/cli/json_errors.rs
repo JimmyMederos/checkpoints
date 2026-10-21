@@ -283,9 +283,9 @@ const REFUSALS: &[(&str, &[&str], Option<&str>, i32)] = &[
     ),
     // Refusals that come from the verb itself, with a store.
     (
-        "save without root",
-        &["save", "--files"],
-        Some("save/no-root"),
+        "save of a directory that is not the saved project",
+        &["save", "--root", "{PROJECT}/nowhere"],
+        Some("save/root-mismatch"),
         1,
     ),
     (

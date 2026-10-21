@@ -1,0 +1,306 @@
+//! Finding the store, and the project directory it belongs to, the way git
+//! finds `.git`: walk up from the working directory to the nearest directory
+//! that holds a `.checkpoints`.
+//!
+//! A wrong answer here means saving or restoring the wrong directory, so the
+//! walk is deliberately timid (docs/HAZARDS.md H43-H47):
+//!
+//! * the nearest store wins, so a project nested inside another saves into its
+//!   own store and never into the outer one;
+//! * it never climbs out of a filesystem: a directory that is a mount point,
+//!   or sits on a different device than its parent, is the top;
+//! * it never looks above the directory that contains `$HOME`'s parent, so a
+//!   stray `/home/.checkpoints` cannot capture every user's work;
+//! * a nearest `.checkpoints` that is not a usable store ends the search with
+//!   a refusal; it is never skipped in favour of an outer one;
+//! * the walk follows the real path of the working directory, so a symlinked
+//!   cwd finds the store of the directory it really is.
+
+use std::path::{Path, PathBuf};
+
+use checkpoint_format::error::refusal;
+use checkpoint_format::layout::WORKSPACE_MARKER;
+use checkpoint_format::{JsonObject, JsonValue};
+
+use crate::store::{CliError, DEFAULT_STORE_DIR};
+
+/// Why a climb stopped without finding a store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Stopped {
+    /// Reached `/` (or a drive root).
+    TopOfFilesystem,
+    /// The next directory up is the parent of `$HOME`.
+    AboveHome(PathBuf),
+    /// This directory is a mount point, or is on another device than its
+    /// parent.
+    MountBoundary(PathBuf),
+    /// The mount table could not be read, so the walk would not guess.
+    MountTableUnreadable(PathBuf, String),
+}
+
+impl Stopped {
+    fn describe(&self) -> String {
+        match self {
+            Stopped::TopOfFilesystem => "the top of the filesystem".to_string(),
+            Stopped::AboveHome(home_parent) => format!(
+                "your home directory (it does not look in {})",
+                home_parent.display()
+            ),
+            Stopped::MountBoundary(dir) => format!(
+                "{}, which is the top of its filesystem (it does not cross into another one)",
+                dir.display()
+            ),
+            Stopped::MountTableUnreadable(dir, why) => format!(
+                "{} (the mount table could not be read: {why})",
+                dir.display()
+            ),
+        }
+    }
+}
+
+/// A `.checkpoints` found by the walk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Found {
+    /// The directory holding the store: the project root.
+    pub holder: PathBuf,
+    pub store: PathBuf,
+    /// The nearest directory on the way up, the start included, that carries
+    /// a `.checkpoint-workspace` marker: the start is inside a workspace tree.
+    pub workspace_tree: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Search {
+    Found(Found),
+    NotFound { start: PathBuf, stopped: Stopped },
+}
+
+/// `$HOME` (or `%USERPROFILE%`), resolved. `None` when unset or unresolvable:
+/// then only the filesystem boundary limits the climb.
+pub(crate) fn home_dir() -> Option<PathBuf> {
+    let raw = std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))?;
+    std::fs::canonicalize(PathBuf::from(raw)).ok()
+}
+
+#[cfg(unix)]
+fn device(path: &Path) -> std::io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).map(|meta| meta.dev())
+}
+
+#[cfg(not(unix))]
+fn device(_path: &Path) -> std::io::Result<u64> {
+    Ok(0)
+}
+
+/// Is `dir` the top of its filesystem? A different device than the parent
+/// says so on every unix; the mount table adds the same-device bind mount.
+fn top_of_filesystem(dir: &Path, parent: &Path) -> Option<Stopped> {
+    let differs = match (device(dir), device(parent)) {
+        (Ok(a), Ok(b)) => a != b,
+        // A directory we cannot even stat is not one to climb out of.
+        _ => true,
+    };
+    if differs {
+        return Some(Stopped::MountBoundary(dir.to_path_buf()));
+    }
+    match checkpoint_fs::mounts::is_mount_point(dir) {
+        Ok(true) => Some(Stopped::MountBoundary(dir.to_path_buf())),
+        Ok(false) => None,
+        Err(why) => Some(Stopped::MountTableUnreadable(
+            dir.to_path_buf(),
+            why.to_string(),
+        )),
+    }
+}
+
+/// Walk up from `start` (an absolute directory) looking for a `.checkpoints`.
+pub(crate) fn search(start: &Path, home: Option<&Path>) -> Result<Search, CliError> {
+    let home_parent = home.and_then(Path::parent);
+    let mut dir = start.to_path_buf();
+    let mut workspace_tree: Option<PathBuf> = None;
+    loop {
+        if workspace_tree.is_none() && std::fs::symlink_metadata(dir.join(WORKSPACE_MARKER)).is_ok()
+        {
+            workspace_tree = Some(dir.clone());
+        }
+        let candidate = dir.join(DEFAULT_STORE_DIR);
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(_) => {
+                return Ok(Search::Found(Found {
+                    holder: dir,
+                    store: candidate,
+                    workspace_tree,
+                }))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(refusal(
+                    "cli/no-project",
+                    format!("cannot look for a store in {}: {err}", dir.display()),
+                    JsonObject::from([("searched", JsonValue::from(dir.display().to_string()))]),
+                )
+                .into())
+            }
+        }
+        let Some(parent) = dir.parent().map(Path::to_path_buf) else {
+            return Ok(Search::NotFound {
+                start: start.to_path_buf(),
+                stopped: Stopped::TopOfFilesystem,
+            });
+        };
+        if home_parent == Some(parent.as_path()) {
+            return Ok(Search::NotFound {
+                start: start.to_path_buf(),
+                stopped: Stopped::AboveHome(parent),
+            });
+        }
+        if let Some(stopped) = top_of_filesystem(&dir, &parent) {
+            return Ok(Search::NotFound {
+                start: start.to_path_buf(),
+                stopped,
+            });
+        }
+        dir = parent;
+    }
+}
+
+/// Where a command's store came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Origin {
+    /// `--store`.
+    Flag,
+    /// Found by walking up from the working directory.
+    Found(Found),
+    /// Nothing found: the old default, `.checkpoints` in the working
+    /// directory, which will then fail to open with `cli/no-project`.
+    Default,
+}
+
+pub(crate) struct StoreLocation {
+    pub path: PathBuf,
+    pub origin: Origin,
+    /// Set when the search ended without finding a store.
+    pub not_found: Option<(PathBuf, Stopped)>,
+}
+
+/// The refusal for a search that found nothing.
+pub(crate) fn not_found_refusal(start: &Path, stopped: &Stopped) -> CliError {
+    refusal(
+        "cli/no-project",
+        format!(
+            "no store found in {} or the directories above it (the search stopped at {}) \
+             — run `ckpt init --project <id>` in the project directory first, or pass --store <dir>",
+            start.display(),
+            stopped.describe()
+        ),
+        JsonObject::from([
+            ("searched_from", JsonValue::from(start.display().to_string())),
+            ("store", JsonValue::from(start.join(DEFAULT_STORE_DIR).display().to_string())),
+        ]),
+    )
+    .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new(tag: &str) -> Temp {
+            let path = std::env::temp_dir().join(format!(
+                "ckpt-discover-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Temp(std::fs::canonicalize(path).unwrap())
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn found(search: Search) -> Found {
+        match search {
+            Search::Found(found) => found,
+            other => panic!("expected a store, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_nearest_store_wins_so_a_nested_project_never_saves_into_the_outer_one() {
+        let t = Temp::new("nested");
+        std::fs::create_dir_all(t.0.join(".checkpoints")).unwrap();
+        std::fs::create_dir_all(t.0.join("inner/src/deep")).unwrap();
+        std::fs::create_dir_all(t.0.join("inner/.checkpoints")).unwrap();
+        let from_inner = found(search(&t.0.join("inner/src/deep"), None).unwrap());
+        assert_eq!(from_inner.holder, t.0.join("inner"));
+        let from_outer = found(search(&t.0, None).unwrap());
+        assert_eq!(from_outer.holder, t.0);
+    }
+
+    #[test]
+    fn the_walk_finds_the_store_from_a_subdirectory() {
+        let t = Temp::new("sub");
+        std::fs::create_dir_all(t.0.join(".checkpoints")).unwrap();
+        std::fs::create_dir_all(t.0.join("a/b/c")).unwrap();
+        let hit = found(search(&t.0.join("a/b/c"), None).unwrap());
+        assert_eq!(hit.holder, t.0);
+        assert_eq!(hit.store, t.0.join(".checkpoints"));
+        assert_eq!(hit.workspace_tree, None);
+    }
+
+    #[test]
+    fn the_walk_never_looks_in_the_parent_of_home() {
+        let t = Temp::new("home");
+        // A store beside the "home" directory, not inside it.
+        std::fs::create_dir_all(t.0.join(".checkpoints")).unwrap();
+        std::fs::create_dir_all(t.0.join("home/work/app")).unwrap();
+        let home = t.0.join("home");
+        match search(&t.0.join("home/work/app"), Some(&home)).unwrap() {
+            Search::NotFound { stopped, .. } => {
+                assert_eq!(stopped, Stopped::AboveHome(t.0.clone()))
+            }
+            other => panic!("climbed above home: {other:?}"),
+        }
+        // But a store in $HOME itself is found.
+        std::fs::create_dir_all(home.join(".checkpoints")).unwrap();
+        assert_eq!(
+            found(search(&t.0.join("home/work/app"), Some(&home)).unwrap()).holder,
+            home
+        );
+    }
+
+    #[test]
+    fn a_workspace_marker_on_the_way_up_is_reported() {
+        let t = Temp::new("marker");
+        std::fs::create_dir_all(t.0.join(".checkpoints")).unwrap();
+        std::fs::create_dir_all(t.0.join("trees/ws1/src")).unwrap();
+        std::fs::write(t.0.join("trees/ws1").join(WORKSPACE_MARKER), "{}").unwrap();
+        let hit = found(search(&t.0.join("trees/ws1/src"), None).unwrap());
+        assert_eq!(hit.holder, t.0);
+        assert_eq!(hit.workspace_tree, Some(t.0.join("trees/ws1")));
+    }
+
+    #[test]
+    fn a_nearest_dot_checkpoints_that_is_not_a_store_still_ends_the_search_there() {
+        // The caller opens it and refuses; the walk does not skip past it to
+        // an outer project's store.
+        let t = Temp::new("stray");
+        std::fs::create_dir_all(t.0.join(".checkpoints")).unwrap();
+        std::fs::create_dir_all(t.0.join("inner/.checkpoints")).unwrap();
+        let hit = found(search(&t.0.join("inner"), None).unwrap());
+        assert_eq!(hit.holder, t.0.join("inner"));
+    }
+}

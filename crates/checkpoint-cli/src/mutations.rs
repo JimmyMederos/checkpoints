@@ -24,8 +24,13 @@ use checkpoint_store::save::{
 use checkpoint_store::Publisher;
 
 use crate::args::ParsedArgs;
+use crate::discover::{Origin, StoreLocation};
 use crate::emit::emit;
-use crate::store::{init_hint, preflight_key_input, resolve_store, resolve_store_root, CliError};
+use crate::store::{
+    explicit_store_root, init_hint, locate_store, preflight_key_input, resolve_store, CliError,
+    OpenedStore, DEFAULT_STORE_DIR,
+};
+use checkpoint_format::layout::WORKSPACE_MARKER;
 
 /// The mutation verbs' default head — the same name the JS engine uses.
 const DEFAULT_HEAD: &str = "main";
@@ -48,18 +53,6 @@ fn lexical_root(raw: &str) -> PathBuf {
     checkpoint_capture::walk::lexical_resolve(Path::new(raw))
 }
 
-/// A root-taking mutation verb never invents where to act from cwd.
-fn no_root_refusal(code: &'static str) -> CheckpointError {
-    refusal(
-        code,
-        format!(
-            "{code} — this verb takes the directory to act on from --root <dir>; \
-             it is NEVER inferred from the working directory"
-        ),
-        JsonObject::new(),
-    )
-}
-
 // ---------------------------------------------------------------------------
 // init
 // ---------------------------------------------------------------------------
@@ -69,7 +62,9 @@ fn no_root_refusal(code: &'static str) -> CheckpointError {
 /// store's stamped root identity byte-for-byte. External key bytes are read
 /// before any init effect and derived against the winning stored KDF.
 pub fn cmd_init(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
-    let store_root = resolve_store_root(parsed)?;
+    // `init` creates a store where it stands (or where --store says): it
+    // never adopts a store found further up.
+    let store_root = explicit_store_root(parsed)?;
     let key_input = preflight_key_input(parsed)?;
     let hint = init_hint(&store_root)?;
     let project = parsed
@@ -205,19 +200,11 @@ fn offer_starter_ignore(
 /// the current-head fallback. The verb takes its own real store lock — this
 /// CLI layer holds NO outer lock, because a nested lock is refused by design.
 pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
-    if !parsed.flag_bool("files") {
-        return Err(refusal(
-            "cli/usage",
-            "save captures files only with --files (`ckpt save --files --root <dir>`)",
-            JsonObject::from([("flag", JsonValue::from("files"))]),
-        )
-        .into());
-    }
-    let raw_root = match parsed.flag("root") {
-        Some(root) if !root.trim().is_empty() => root.to_string(),
-        _ => return Err(no_root_refusal("save/no-root").into()),
-    };
+    // `--files` is accepted and means nothing: the files lane is what a save
+    // captures. (Scripts written when it was required keep working.)
+    let location = locate_store(parsed)?;
     let opened = resolve_store(parsed)?;
+    let tree = save_root(parsed, &location, &opened)?;
     let publisher = Publisher::open(&opened.root)?;
     let project_id = opened.config.project_id().unwrap_or("").to_string();
     let root_id = opened.config.root_id().unwrap_or("").to_string();
@@ -229,7 +216,6 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
         store_root: Some(opened.root.clone()),
         ..CaptureRequest::default()
     };
-    let tree = lexical_root(&raw_root);
     let (files_payload, file_notices) =
         captured_files_lane_with_notices(&publisher, &tree, &request)?;
 
@@ -270,10 +256,18 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
         .unwrap_or(DEFAULT_HEAD)
         .to_string();
 
+    // One line that names what was saved from where, so a wrong directory is
+    // visible at once.
     let mut lines = vec![if receipt.unchanged {
-        format!("nothing changed since {serial} on head {head_name}; no checkpoint written")
+        format!(
+            "nothing changed since {serial} on head {head_name}; no checkpoint written (root {})",
+            tree.display()
+        )
     } else {
-        format!("saved {serial} onto head {head_name}")
+        format!(
+            "saved {serial} onto head {head_name} (root {})",
+            tree.display()
+        )
     }];
     if let Some(rescue) = &receipt.rescue_head {
         // A rewound-head overwrite displaced an earlier line; name BOTH the
@@ -332,6 +326,7 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
         ("head", JsonValue::Object(receipt.head.clone())),
         ("checkpoint_id", JsonValue::from(record_id.as_str())),
         ("unchanged", JsonValue::Bool(receipt.unchanged)),
+        ("root", JsonValue::from(tree.display().to_string())),
     ]);
     if let Some(rescue) = &receipt.rescue_head {
         payload.set("rescue_head", JsonValue::from(rescue.as_str()));
@@ -344,6 +339,176 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
     }
     emit(parsed, &JsonValue::Object(payload), &lines, stdout)?;
     Ok(0)
+}
+
+/// The directory to save, and proof that it is the right one.
+///
+/// Saving the wrong directory is the worst thing `save` can do: the next
+/// `load` would treat it as the project and delete what is not in it. So:
+///
+/// * `--root` and `--store` both given: the person stated the pairing, and it
+///   is taken as stated (as `save --files --root <dir>` always was);
+/// * otherwise the pairing is inferred (the store found by walking up holds
+///   the project; or `--root` is checked against the store found), and an
+///   inferred pairing must match the root identity the store's current head
+///   was captured from, or nothing is saved;
+/// * a workspace tree is never saved onto the project's head.
+fn save_root(
+    parsed: &ParsedArgs,
+    location: &StoreLocation,
+    opened: &OpenedStore,
+) -> Result<PathBuf, CliError> {
+    let root_flag = parsed.flag("root").filter(|raw| !raw.trim().is_empty());
+    let stated = matches!(location.origin, Origin::Flag) && root_flag.is_some();
+    let found = match &location.origin {
+        Origin::Found(found) => Some(found),
+        _ => None,
+    };
+    let root = match (root_flag, &location.origin) {
+        (Some(raw), _) => lexical_root(raw),
+        (None, Origin::Found(found)) => found.holder.clone(),
+        (None, _) => match location.path.parent() {
+            Some(parent)
+                if location.path.file_name().and_then(|n| n.to_str())
+                    == Some(DEFAULT_STORE_DIR) =>
+            {
+                lexical_root(&parent.to_string_lossy())
+            }
+            _ => {
+                return Err(refusal(
+                    "save/no-root",
+                    format!(
+                        "the store {} is not named {DEFAULT_STORE_DIR}, so the directory to save \
+                         cannot be worked out from it; pass --root <dir>",
+                        location.path.display()
+                    ),
+                    JsonObject::from([(
+                        "store",
+                        JsonValue::from(location.path.display().to_string()),
+                    )]),
+                )
+                .into())
+            }
+        },
+    };
+
+    // A workspace tree has its own head and its own registry entry; saving
+    // it onto the project's head would record the wrong directory there. The
+    // one tree that is allowed to carry the marker is the project directory
+    // itself (the store's own parent): saving that onto the project's head
+    // is just the project save, and the identity check below applies to it.
+    let project_dir = location
+        .path
+        .parent()
+        .filter(|_| location.path.file_name().and_then(|n| n.to_str()) == Some(DEFAULT_STORE_DIR))
+        .and_then(|parent| std::fs::canonicalize(parent).ok());
+    let same_dir =
+        |tree: &Path| project_dir.is_some() && std::fs::canonicalize(tree).ok() == project_dir;
+    let marked = found
+        .and_then(|found| found.workspace_tree.clone())
+        .or_else(|| {
+            std::fs::symlink_metadata(root.join(WORKSPACE_MARKER))
+                .ok()
+                .map(|_| root.clone())
+        })
+        .filter(|tree| !same_dir(tree));
+    if let Some(tree) = marked {
+        return Err(refusal(
+            "save/workspace-tree",
+            format!(
+                "{} is a workspace tree (it has a {WORKSPACE_MARKER} marker). Saving it onto the \
+                 project's head would record the wrong directory there. Use `ckpt ws save <name>` \
+                 (`ckpt ws list` shows the names): it saves the tree onto the workspace's own head.",
+                tree.display()
+            ),
+            JsonObject::from([("tree", JsonValue::from(tree.display().to_string()))]),
+        )
+        .into());
+    }
+
+    if !stated {
+        if let Some(recorded) = recorded_root_id(opened)? {
+            let wanted = checkpoint_capture::root_identity(&root);
+            if checkpoint_capture::is_legacy_root_identity(&recorded) {
+                return Err(refusal(
+                    "save/root-unconfirmed",
+                    format!(
+                        "this store's last save was made by an older version of ckpt, whose \
+                         directory identity cannot confirm that {} is the same project. Nothing \
+                         was saved. If it is, pass --root <dir> together with --store <dir> to \
+                         state the pairing yourself.",
+                        root.display()
+                    ),
+                    JsonObject::from([("root", JsonValue::from(root.display().to_string()))]),
+                )
+                .into());
+            }
+            if recorded != wanted {
+                return Err(refusal(
+                    "save/root-mismatch",
+                    format!(
+                        "{} is not the directory this store's latest save was captured from \
+                         (the store is {}). Nothing was saved. If the project moved, pass \
+                         --root <dir> together with --store <dir> to state the pairing yourself.",
+                        root.display(),
+                        opened.root.display()
+                    ),
+                    JsonObject::from([
+                        ("root", JsonValue::from(root.display().to_string())),
+                        ("store", JsonValue::from(opened.root.display().to_string())),
+                    ]),
+                )
+                .into());
+            }
+        }
+    }
+    Ok(root)
+}
+
+/// The root identity the current head's latest checkpoint was captured
+/// from, or `None` when the store has no head yet (nothing to compare with).
+/// A head whose checkpoint cannot be read is an error, never "no identity".
+fn recorded_root_id(opened: &OpenedStore) -> Result<Option<String>, CliError> {
+    let resolved = match opened.store.resolve(None) {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            let err = CliError::from(err);
+            if err.checkpoint().map(|c| c.code) == Some("store/empty") {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+    };
+    let record_id = checkpoint_format::RecordId::new(&resolved.id)?;
+    let tip = opened
+        .store
+        .records
+        .read_if_present(&record_id)
+        .map_err(flatten)?;
+    let Some(record) = tip.record else {
+        return Err(refusal(
+            "record/missing",
+            format!(
+                "the current head's checkpoint {} is absent, so the directory to save cannot \
+                 be confirmed; pass --root <dir> together with --store <dir>",
+                resolved.id.chars().take(8).collect::<String>()
+            ),
+            JsonObject::new(),
+        )
+        .into());
+    };
+    let payload = read_manifest(
+        &opened.store.blobs,
+        &opened.store.registry,
+        &record,
+        FILES_LANE,
+    )
+    .map_err(flatten)?;
+    Ok(payload
+        .as_object()
+        .and_then(|object| object.get("root_id"))
+        .and_then(JsonValue::as_str)
+        .map(str::to_string))
 }
 
 // ---------------------------------------------------------------------------

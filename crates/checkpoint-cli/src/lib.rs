@@ -40,6 +40,7 @@
 pub mod answers;
 pub mod args;
 mod diff_verb;
+mod discover;
 pub mod emit;
 mod file_verbs;
 mod gc_verb;

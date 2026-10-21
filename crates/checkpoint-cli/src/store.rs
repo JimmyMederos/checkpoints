@@ -18,6 +18,7 @@ use checkpoint_integrity::envelope::{
 };
 
 use crate::args::ParsedArgs;
+use crate::discover::{self, Origin, Search, StoreLocation};
 
 pub const DEFAULT_STORE_DIR: &str = ".checkpoints";
 pub const KEY_ID: &str = "checkpoint-env";
@@ -33,8 +34,11 @@ pub const ENV_KEY_VAR: &str = "CHECKPOINT_ENV_KEY";
 pub const NOW_VAR: &str = "CHECKPOINT_RS_NOW_MS";
 
 /// `path.resolve(store ?? ".checkpoints")` — lexical only (no symlink
-/// resolution), relative to the process cwd.
-pub fn resolve_store_root(flags: &ParsedArgs) -> std::io::Result<PathBuf> {
+/// resolution), relative to the process cwd. This is the store a command
+/// uses when nothing is searched for: `--store`, else `.checkpoints` in the
+/// working directory. `ckpt init` is the one command that always takes this
+/// answer, because it creates a store where it stands.
+pub fn explicit_store_root(flags: &ParsedArgs) -> std::io::Result<PathBuf> {
     let raw = flags.flag("store").unwrap_or(DEFAULT_STORE_DIR);
     let path = PathBuf::from(raw);
     let joined = if path.is_absolute() {
@@ -56,6 +60,42 @@ pub fn resolve_store_root(flags: &ParsedArgs) -> std::io::Result<PathBuf> {
         }
     }
     Ok(normalized)
+}
+
+/// Which store a command works on, and how it was chosen.
+///
+/// `--store` is taken as written. Without it the store is the nearest
+/// `.checkpoints` found by walking up from the working directory (see
+/// [`crate::discover`] for where the walk stops), and when there is none the
+/// answer is the old default, `.checkpoints` in the working directory, with
+/// `not_found` saying what was searched.
+pub(crate) fn locate_store(flags: &ParsedArgs) -> Result<StoreLocation, CliError> {
+    if flags.flag("store").is_some() {
+        return Ok(StoreLocation {
+            path: explicit_store_root(flags)?,
+            origin: Origin::Flag,
+            not_found: None,
+        });
+    }
+    let cwd = std::env::current_dir()?;
+    match discover::search(&cwd, discover::home_dir().as_deref())? {
+        Search::Found(found) => Ok(StoreLocation {
+            path: found.store.clone(),
+            origin: Origin::Found(found),
+            not_found: None,
+        }),
+        Search::NotFound { start, stopped } => Ok(StoreLocation {
+            path: explicit_store_root(flags)?,
+            origin: Origin::Default,
+            not_found: Some((start, stopped)),
+        }),
+    }
+}
+
+/// The store path a command works on (see [`locate_store`]). Never fails for
+/// a missing store; opening it does.
+pub fn resolve_store_root(flags: &ParsedArgs) -> Result<PathBuf, CliError> {
+    Ok(locate_store(flags)?.path)
 }
 
 /// The injected clock: the test hook when set, else the wall clock.
@@ -197,7 +237,11 @@ impl KeyInput {
 /// verb this binary carries requires a project, so the hint-read and refusal
 /// are unconditional.
 pub fn resolve_store(flags: &ParsedArgs) -> Result<OpenedStore, CliError> {
-    let root = resolve_store_root(flags)?;
+    let location = locate_store(flags)?;
+    if let Some((start, stopped)) = &location.not_found {
+        return Err(discover::not_found_refusal(start, stopped));
+    }
+    let root = location.path;
     let root_display = root.to_string_lossy().to_string();
 
     // The config is a store member: read it through the rooted handle under

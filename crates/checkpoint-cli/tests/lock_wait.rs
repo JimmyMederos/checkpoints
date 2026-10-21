@@ -296,7 +296,7 @@ fn a_holder_on_another_host_is_never_judged_stale() {
 #[test]
 fn other_refusals_keep_exit_1_and_the_timeout_is_documented() {
     let sb = Sandbox::bare("lock-wait-exit");
-    let out = sb.ckpt(&["save", "--files"]);
+    let out = sb.ckpt(&["load", "nope", "--yes"]);
     assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
     let help = sb.ckpt(&["help"]);
     let text = format!("{}{}", help.stdout, help.stderr);
