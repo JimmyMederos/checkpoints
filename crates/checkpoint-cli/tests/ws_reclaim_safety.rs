@@ -18,7 +18,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use checkpoint_format::JsonValue;
-use ws_sandbox::{get, git, git_available, int, json, text, write, Sandbox};
+use ws_sandbox::{get, git, git_available, int, json, repo, text, with_origin, write, Sandbox};
 
 fn blocker_codes(doc: &JsonValue) -> Vec<String> {
     get(doc, &["blockers"])
@@ -172,4 +172,84 @@ fn ws_status_lists_metadata_hidden_under_an_ignored_directory() {
         "status hides a repository: {paths:?}"
     );
     assert!(int(&doc, &["protected", "count"]) >= 1);
+}
+
+// ---------------------------------------------------------------------
+// H3: tracked files beneath an ignored path
+// ---------------------------------------------------------------------
+
+/// A standalone clone, everything pushed (so only the files matter), whose
+/// `.ckptignore` ignores `vendor/` and which TRACKS `vendor/dep.c`.
+fn tracked_vendor(tag: &str) -> (Sandbox, PathBuf, String) {
+    let sb = Sandbox::new(tag);
+    let dir = repo(&sb, "main");
+    write(&dir, ".ckptignore", "target/\nvendor/\n");
+    write(&dir, "vendor/dep.c", "int dep(void) { return 1; }\n");
+    write(
+        &dir,
+        "vendor/more/other.c",
+        "int other(void) { return 2; }\n",
+    );
+    git(&dir, &["add", "-A"]);
+    git(&dir, &["commit", "-q", "-m", "vendor the dependency"]);
+    with_origin(&sb, &dir, "main");
+    let id = sb.adopt(&dir);
+    (sb, dir, id)
+}
+
+#[test]
+fn an_uncommitted_edit_to_a_tracked_file_under_an_ignored_path_is_refused() {
+    if !git_available() {
+        return;
+    }
+    for how in ["unstaged", "staged", "new-and-added"] {
+        let (sb, dir, id) = tracked_vendor("ig-tracked");
+        let edited = "int dep(void) { return 42; /* my local fix */ }\n";
+        let (path, body) = match how {
+            "new-and-added" => ("vendor/added.c", "int added(void);\n"),
+            _ => ("vendor/dep.c", edited),
+        };
+        write(&dir, path, body);
+        if how != "unstaged" {
+            git(&dir, &["add", path]);
+        }
+
+        let dry = sb.ckpt(&["ws", "reclaim", "main", "--dry-run", "--json"]);
+        let doc = json(&dry);
+        assert_eq!(dry.code, 1, "{how}: {}{}", dry.stdout, dry.stderr);
+        assert!(
+            blocker_codes(&doc).contains(&"ws/modified-tracked-ignored".to_string()),
+            "{how}: {}",
+            dry.stdout
+        );
+        assert!(
+            blocker_messages(&doc).contains(path),
+            "{how}: {}",
+            dry.stdout
+        );
+
+        let out = sb.ckpt(&["ws", "reclaim", "main", "--yes", "--json"]);
+        assert_eq!(out.code, 1, "{how}: {}{}", out.stdout, out.stderr);
+        assert!(
+            out.stderr.contains("ws/modified-tracked-ignored"),
+            "{how}: {}",
+            out.stderr
+        );
+        // The edit is still on disk.
+        assert_eq!(fs::read_to_string(dir.join(path)).unwrap(), body, "{how}");
+        assert_eq!(text(&sb.record(&id), &["state"]), "ready", "{how}");
+    }
+}
+
+#[test]
+fn a_committed_unmodified_tracked_file_under_an_ignored_path_is_safe_to_reclaim() {
+    if !git_available() {
+        return;
+    }
+    // Git has these files, pushed: deleting them loses nothing.
+    let (sb, dir, id) = tracked_vendor("ig-tracked-clean");
+    let out = sb.ckpt(&["ws", "reclaim", "main", "--yes", "--json"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(!dir.exists());
+    assert_eq!(text(&sb.record(&id), &["state"]), "reclaimed");
 }

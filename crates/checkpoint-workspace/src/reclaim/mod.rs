@@ -48,6 +48,7 @@ pub use rescue::{
 };
 pub use vcs::{blockers as vcs_blockers, Blocker, GitReclaim, Storage, VcsReclaim};
 
+use crate::git::Vcs;
 use crate::registry::{Record, Registry, STATE_READY, STATE_RECLAIMED, STATE_RECLAIMING};
 use crate::saved::Saved;
 use crate::status::{workspace_status_against, WorkspaceStatus};
@@ -307,6 +308,47 @@ pub fn plan(
                     .join(", ")
             ),
         ));
+    }
+    // A file git tracks, beneath an ignored path, with uncommitted changes.
+    // Ignored content is removed without rescue because git (or nobody) has
+    // it; a tracked file whose working copy differs from the commit is the
+    // one case where the working copy is the only copy. Git status is
+    // already in hand, so cross-reference it with the ignored roots.
+    if let Vcs::Git(facts) = &status.vcs {
+        let under_ignored = |path: &str| {
+            let roots = &status.classification.ignored_roots;
+            roots.iter().any(|root| {
+                path == root.path
+                    || path
+                        .strip_prefix(root.path.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
+        };
+        let mut edited: Vec<&str> = facts
+            .view
+            .modified
+            .iter()
+            .map(String::as_str)
+            .filter(|path| under_ignored(path))
+            .collect();
+        edited.sort_unstable();
+        if !edited.is_empty() {
+            blockers.push(Blocker::verdict(
+                "ws/modified-tracked-ignored",
+                format!(
+                    "{} tracked file(s) under an ignored path have changes git does not hold, \
+                     and `.ckptignore` keeps them out of the rescue, so deleting the tree \
+                     would lose them: {}. Commit them, or stop ignoring their directory",
+                    edited.len(),
+                    edited
+                        .iter()
+                        .take(5)
+                        .copied()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            ));
+        }
     }
     // Another registered workspace living inside this one.
     let inner: Vec<String> = registry
