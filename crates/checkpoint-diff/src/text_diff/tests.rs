@@ -355,7 +355,7 @@ fn binary_sniff_invalid_utf8_anywhere() {
 fn sniff_window_is_a_heuristic_nul_beyond_it_reads_as_text() {
     // A NUL past byte 8000 in an otherwise valid UTF-8 body reads as
     // text and its hunks will contain that NUL — stated, not pretended
-    // away (text-diff.mjs:32-40).
+    // away.
     let mut bytes = vec![b'a'; BINARY_SNIFF_BYTES];
     bytes.push(0);
     let classified = classify_content(&bytes);
@@ -408,7 +408,7 @@ fn split_lines_final_newline_facts() {
 #[test]
 fn crlf_carriage_return_stays_in_the_line() {
     // ON "\n" ONLY: a CRLF file rewritten LF has genuinely changed, so
-    // the CR stays visible in the row text (text-diff.mjs:146-152).
+    // the CR stays visible in the row text.
     let (lines_out, _) = split_lines("a\r\nb\r\n");
     assert_eq!(lines_out, vec!["a\r".to_string(), "b\r".to_string()]);
     let a = lines(&["a\r", "tail"]);

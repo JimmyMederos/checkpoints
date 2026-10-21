@@ -1,27 +1,26 @@
 //! The TREE form of diff — `diff <ref>` against the live working tree
-//! (`againstTree`, diff-verb.mjs:379-440), per
-//! rust-campaign/GATE2-WAVE2-INTERFACES.md §Tree-form diff pins.
+//! (`ckpt diff <ref>`).
 //!
 //! # One derivation, read backwards
 //!
 //! This form does NOT walk the tree with its own idea of what counts. It
 //! feeds the shared reconciliation planner ([`checkpoint_reconcile`]) —
 //! the same decision logic `restore-files` and `take` plan with — and reads
-//! the answer backwards (the R-1 RATIFIED MAPPING):
+//! the answer backwards (the mapping below):
 //!
 //! - [`Effect::CreateFile`] / [`Effect::CreateLink`] → row `removed`
 //!   (observed:false — no tree descriptor is claimed for a path the plan
-//!   would create, diff-verb.mjs:412);
+//!   would create);
 //! - [`Effect::Delete`] → row `added`;
 //! - [`Effect::WriteFile`] → row `changed`;
 //! - [`Effect::Chmod`] → row `mode-only`;
 //! - [`Effect::RewriteLink { prior_target, target }`] → row `changed` IFF
-//!   `prior_target != target`; equal targets emit NOTHING (R-1). A file
+//!   `prior_target != target`; equal targets emit NOTHING. A file
 //!   sitting where a link belongs carries `prior_target: ""`, which is
 //!   always unequal — so kind flips collapse into ONE changed row for free.
 //!
-//! Planner conflicts surface as NOTICES (`NotClaimed`, `Unaddressable`,
-//! R-2), never rows; `ProtectedByIgnore` populates `ignored_at_capture`
+//! Planner conflicts surface as NOTICES (`NotClaimed`, `Unaddressable`),
+//! never rows; `ProtectedByIgnore` populates `ignored_at_capture`
 //! accounting: a path present here but ignored at capture is counted, not
 //! reported as something you added.
 //!
@@ -35,7 +34,7 @@
 //! nothing writes.
 //!
 //! A ROOT MISMATCH IS A LOUD NOTICE naming `--accept-different-root`,
-//! never a refusal (diff-verb.mjs:396-407): the refusal belongs to the act,
+//! never a refusal: the refusal belongs to the act,
 //! and this verb performs none.
 
 use std::collections::HashMap;
@@ -68,11 +67,11 @@ use crate::model::{
 use crate::response::{fit_to_budget, summarize};
 use crate::selection::{in_selection, normalize_selectors, utf16_cmp};
 
-/// Which question was asked (`DIFF_FORM_TREE`, diff-verb.mjs:123).
+/// Which question was asked.
 pub const DIFF_FORM_TREE: &str = "tree";
 
 /// `diff <ref>` against the live working tree at `root`. The root is NEVER
-/// inferred here (diff-verb.mjs:198-202): the caller names the directory
+/// inferred here: the caller names the directory
 /// this verb then goes and reads.
 ///
 /// Refusals: `diff/bad-detail`, `diff/bad-budget`, `diff/bad-context`,
@@ -116,7 +115,7 @@ pub(crate) fn diff_tree_with_budget(
     // ---- PLANNER INVERSION -------------------------------------------------
     let source_manifest = TreeManifest::from_payload(&from_payload)?;
     let policy = ReconcilePolicy {
-        // NEVER REFUSED FOR A ROOT MISMATCH (diff-verb.mjs:400): this verb
+        // NEVER REFUSED FOR A ROOT MISMATCH: this verb
         // writes nothing, so it compares anyway — and SAYS SO below.
         accept_different_root: true,
         store_prefix: relative_prefix(&root_path, &store.paths.root),
@@ -129,7 +128,6 @@ pub(crate) fn diff_tree_with_budget(
 
     if let Some(override_) = &plan.root_override {
         // LOUD, NAMING THE FLAG THE WRITING VERBS WOULD DEMAND
-        // (diff-verb.mjs:402-407).
         let mut notice = JsonObject::new();
         notice.set("level", JsonValue::from("loud"));
         notice.set(
@@ -147,7 +145,7 @@ pub(crate) fn diff_tree_with_budget(
         notices.push(notice);
     }
 
-    // PLANNER CONFLICTS ARE NOTICES, NEVER ROWS (R-2). Only the two classes
+    // PLANNER CONFLICTS ARE NOTICES, NEVER ROWS. Only the two classes
     // that name something a person might have expected an opinion about;
     // protected/left-alone/ignore classes are accounted, not narrated.
     for conflict in &plan.conflicts {
@@ -181,7 +179,7 @@ pub(crate) fn diff_tree_with_budget(
     for effect in &plan.effects {
         match effect {
             // What a restore would CREATE is what this tree is MISSING
-            // (diff-verb.mjs:24-30); observed:false — no tree facts are
+            // observed:false — no tree facts are
             // claimed for a path that does not exist here.
             Effect::CreateFile { path, .. } | Effect::CreateLink { path, .. } => {
                 rows.push(two_way_row(
@@ -203,7 +201,7 @@ pub(crate) fn diff_tree_with_budget(
                 manifest_entry(path),
                 tree_side(&view.dest, &view.unreadable, path),
             )),
-            // R-1 RATIFIED MAPPING: equal targets emit nothing; unequal ones
+            // Mapping: equal targets emit nothing; unequal ones
             // (including "" — a non-link sitting where the link belongs) are
             // one changed row.
             Effect::RewriteLink {
@@ -230,7 +228,7 @@ pub(crate) fn diff_tree_with_budget(
         }
     }
 
-    // EVERY PATH EITHER SIDE HOLDS (diff-verb.mjs:429-430), so a selector
+    // EVERY PATH EITHER SIDE HOLDS, so a selector
     // naming none of them can be called a typo rather than answered with a
     // confident "nothing changed". Ignored paths count as known: the
     // checkpoint had no opinion about them, which is itself an answer.
@@ -285,14 +283,14 @@ pub(crate) fn diff_tree_with_budget(
         notices.push(notice);
     }
 
-    // THE COUNTS, taken from the MATCHED rows (diff-verb.mjs:314-318).
+    // THE COUNTS, taken from the MATCHED rows.
     let mut summary = summarize(&matched, &manifest.order.clone(), &selectors);
     let ignored_in_scope = ignored_paths
         .iter()
         .filter(|candidate| selectors.is_empty() || in_selection(&selectors, candidate))
         .count();
     // Overwritten IN PLACE: key order survives, and unlike a checkpoint pair
-    // a live tree HAS an ignored class (diff-verb.mjs:856).
+    // a live tree HAS an ignored class.
     summary.set(
         "ignored_at_capture",
         JsonValue::Int(ignored_in_scope as i64),
@@ -334,7 +332,7 @@ pub(crate) fn diff_tree_with_budget(
         }
     }
 
-    // Top-level key order mirrors the JS literal at diff-verb.mjs:306-321.
+    // Top-level key order is part of the answer's shape.
     let mut payload = JsonObject::new();
     payload.set("schema", JsonValue::Int(DIFF_SCHEMA_VERSION));
     payload.set("form", JsonValue::from(DIFF_FORM_TREE));
@@ -354,7 +352,7 @@ pub(crate) fn diff_tree_with_budget(
     from_descriptor.set("defaulted", JsonValue::Bool(from.is_none()));
     payload.set("from", JsonValue::Object(from_descriptor));
 
-    // to:{kind:"tree", root, ref:null, id:null} (diff-verb.mjs:426).
+    // to:{kind:"tree", root, ref:null, id:null}.
     let mut to_descriptor = JsonObject::new();
     to_descriptor.set("kind", JsonValue::from("tree"));
     to_descriptor.set(
@@ -414,7 +412,7 @@ struct TreeView {
 /// anything else, exactly as capture walks it. The user's ignore set is
 /// deliberately NOT applied here: the planner classifies stray paths against
 /// the ignore patterns CAPTURED WITH THE MANIFEST (`Conflict::
-/// ProtectedByIgnore`, files-lane.mjs:871-886) — which is precisely where
+/// ProtectedByIgnore`) — which is precisely where
 /// `ignored_at_capture` accounting comes from. A walk that pre-filtered
 /// would make ignored paths invisible and the count a permanent zero.
 ///
@@ -489,7 +487,7 @@ fn observe_tree(store: &StoreReader, record_id: &str, root_path: &Path) -> Resul
                         None
                     }
                     Err(error) => {
-                        // CheckpointError io codes ARE the Node errno
+                        // CheckpointError io codes ARE the errno
                         // spellings ("EACCES", …) — the pinned vocabulary of
                         // checkpoint-format's os_code table.
                         unreadable.insert(entry.path.clone(), error.code.to_string());
@@ -521,9 +519,9 @@ fn observe_tree(store: &StoreReader, record_id: &str, root_path: &Path) -> Resul
 
 /// Declared state-lane floors. A checkpoint WITHOUT a state lane declares no
 /// floors; a state lane that is present but unreadable is an ERROR, not an
-/// empty set (the JS `.catch(() => null)` this once mirrored dropped the
-/// protections a corrupt lane carried — diff-verb.mjs:387 is not the law
-/// here). A readable payload with no usable `floors` array declares none,
+/// empty set (a lenient read here once dropped the
+/// protections a corrupt lane carried). A readable payload with no usable
+/// `floors` array declares none,
 /// as before.
 fn state_floor_paths(store: &StoreReader, record_id: &str) -> Result<Vec<PathBuf>, Error> {
     let id = RecordId::new(record_id.to_string())?;
@@ -552,7 +550,7 @@ fn state_floor_paths(store: &StoreReader, record_id: &str) -> Result<Vec<PathBuf
 // Rows' tree sides + hunks
 // ---------------------------------------------------------------------------
 
-/// The tree's own facts about one path (diff-verb.mjs:691-736): NO HASH until
+/// The tree's own facts about one path: NO HASH until
 /// the hunks read the content — null there means NOT COMPUTED, a different
 /// fact from a manifest entry with no hash, and `source:"tree"` is what tells
 /// them apart. Where the content could not even be hashed at observation
@@ -562,7 +560,7 @@ fn tree_side(
     unreadable: &HashMap<String, String>,
     path: &str,
 ) -> SideEntry {
-    // JS parity (:733): an unreadable observation is a SEPARATE key on an
+    // An unreadable observation is a SEPARATE key on an
     // otherwise-null side — never a hash marker ("absent is not unreadable"
     // is this package's oldest law). A present entry's hash stays null until
     // the hunk leg actually reads its bytes.
@@ -581,7 +579,7 @@ fn tree_side(
             kind: "file".to_string(),
             size: Some(i64::try_from(*size).unwrap_or(i64::MAX)),
             hash: None,
-            mode: None, // the JS tree side carries no mode fact
+            mode: None, // the tree side carries no mode fact
             target: None,
             source: SideSource::Tree,
             unreadable: None,
@@ -606,7 +604,7 @@ fn tree_side(
     }
 }
 
-/// The hunks for one tree-form row (`hunksFor`, diff-verb.mjs:746-791, tree
+/// The hunks for one tree-form row (`hunksFor`, tree
 /// arms included): every failure to read is its own verdict. The manifest
 /// side reads through the CAS; the tree side reads through rooted authority,
 /// and its hash is recorded ONLY because the bytes were read anyway
@@ -661,7 +659,6 @@ fn fill_tree_row_hunks(
     {
         // An unreadable tree fact was recorded at observation time: the read
         // verdict says so WITHOUT attempting a second look
-        // (diff-verb.mjs:758-760).
         if let Some(code) = view.unreadable.get(path.as_str()) {
             holder.assign_envelope(unreadable_envelope(&format!(
                 "{path} could not be read from the tree ({code})"
@@ -739,7 +736,7 @@ fn relative_prefixes(root: &Path, candidates: &[PathBuf]) -> Vec<String> {
         .collect()
 }
 
-/// `String(x ?? "").slice(0, 12)` — the root-id truncation the JS notice uses.
+/// `String(x ?? "").slice(0, 12)` — the root-id truncation the notice uses.
 fn slice12(value: Option<&str>) -> String {
     value
         .unwrap_or_default()

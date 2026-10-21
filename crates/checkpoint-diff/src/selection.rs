@@ -2,11 +2,11 @@
 //!
 //! These operations form one policy boundary: normalize user selectors to
 //! manifest shape, decide exact/subtree membership, and order paths as the
-//! JavaScript authority does.
+//! diff answer orders them.
 
 pub(crate) use checkpoint_capture::in_selection;
 
-/// UTF-16 code-unit order — the JavaScript string ordering used by diff.
+/// UTF-16 code-unit order — the string ordering used by diff.
 pub(crate) fn utf16_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     a.encode_utf16().cmp(b.encode_utf16())
 }
@@ -68,8 +68,8 @@ mod tests {
     }
 
     #[test]
-    fn utf16_order_matches_javascript_for_astral_code_points() {
-        // JavaScript compares UTF-16 code units. U+10000 begins with D800 and
+    fn utf16_order_differs_from_scalar_order_for_astral_code_points() {
+        // UTF-16 code units are compared. U+10000 begins with D800 and
         // therefore sorts before U+E000; Unicode scalar ordering is opposite.
         assert!(utf16_cmp("\u{10000}", "\u{e000}").is_lt());
     }

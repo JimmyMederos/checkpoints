@@ -1,4 +1,4 @@
-//! Gate 2 acceptance: the three blocked conformance rows
+//! Acceptance: the three conformance rows
 //! (`diff_c1_to_c2_files`, `diff_c1_to_c2_hunks`, `diff_since_fork`) must be
 //! STRUCTURALLY EQUAL — `checkpoint-conformance/src/compare.rs` semantics,
 //! object key order ignored — to the committed expected answers, computed from
@@ -91,7 +91,7 @@ fn assert_answer(key: &str, produced: Result<JsonValue, checkpoint_history::erro
         .unwrap_or_else(|| panic!("expected doc lacks key {key}"));
     let actual = match produced {
         Ok(value) => value,
-        Err(error) => panic!("{key}: the port refused where the JS answered: {error}"),
+        Err(error) => panic!("{key}: the port refused where the reference answered: {error}"),
     };
     // The generator normalized nothing here (no $STORE paths in diff answers).
     match first_mismatch(expected, &actual, key) {

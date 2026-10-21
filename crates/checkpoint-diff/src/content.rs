@@ -51,9 +51,8 @@ pub(crate) fn fill_row_hunks(
             ..
         } => {
             // THE FORK FORM DIFFS EACH SIDE AGAINST THE BASE
-            // (diff-verb.mjs:268-293). BOTH SIDES OF AN IDENTICAL CHANGE ARE
+            // BOTH SIDES OF AN IDENTICAL CHANGE ARE
             // THE SAME DIFF, PROVABLY — copied instead of recomputed
-            // (diff-verb.mjs:281-292).
             let mut first: Option<Envelope> = None;
             for holder in a.iter_mut().chain(b.iter_mut()) {
                 if holder.status_kind() == Some(STATUS_MODE_ONLY) {
@@ -76,7 +75,7 @@ pub(crate) fn fill_row_hunks(
     }
 }
 /// The hunks for one row, reading each side's bytes from its manifest hash
-/// (`hunksFor`). Link sides diff as target text + "\n"; every failure names
+/// Link sides diff as target text + "\n"; every failure names
 /// itself in the state rather than rendering as an absence.
 fn hunks_for(
     store: &StoreReader,
@@ -106,7 +105,7 @@ fn hunks_for(
             }
         }
     }
-    // (The tree-source and unreadable arms of the JS belong to the tree form,
+    // (The tree-source and unreadable arms belong to the tree form,
     // which lives in `tree.rs` and reuses `blob_bytes` for its manifest side.)
     let mut to_bytes: Option<Vec<u8>> = None;
     if !matches!(to, SideEntry::Absent) {
@@ -145,7 +144,7 @@ fn hunks_for(
 }
 
 /// A blob, or the reason its bytes are not here — never an empty buffer
-/// (`blobBytes`, diff-verb.mjs:794-810). Outer `Err` propagates; inner
+/// Outer `Err` propagates; inner
 /// `Err(state, detail)` becomes the row's hunk verdict. Shared with the tree
 /// form's manifest-side reads.
 pub(crate) fn blob_bytes(
@@ -162,7 +161,7 @@ pub(crate) fn blob_bytes(
     match store.blobs.read_bytes(&address) {
         Ok(bytes) => Ok(Ok(bytes)),
         // HANDLER: rethrows — only a MISSING object is answered here, and it
-        // is answered with the sweep's own explanation (diff-verb.mjs:800-808).
+        // is answered with the sweep's own explanation.
         Err(error) if error.code == "cas/missing-object" => {
             let fs = StoreFs::open(&store.paths.root);
             let gone = explain_missing_object(&fs, &store.paths.root, "blob", hash);
@@ -183,7 +182,7 @@ pub(crate) fn blob_bytes(
 // ---------------------------------------------------------------------------
 
 /// The files lane of one side, with the two failures told apart
-/// (`readFilesLane`, diff-verb.mjs:354-368): "this checkpoint has no files
+/// "this checkpoint has no files
 /// lane" is translated; every other read failure propagates with its own code
 /// rather than being flattened into a friendlier and less true one. Shared
 /// with the tree form.

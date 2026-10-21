@@ -6,7 +6,7 @@ use checkpoint_format::value::{JsonObject, JsonValue};
 
 use crate::config::{HUNKS_DROPPED_BY_BUDGET, HUNKS_NO_CONTENT_CHANGE};
 
-/// One `hunksFor` result (diff-verb.mjs:746-791): every failure to read is its
+/// One `hunksFor` result: every failure to read is its
 /// own verdict.
 #[derive(Debug, Clone)]
 pub(crate) struct Envelope {
@@ -15,7 +15,7 @@ pub(crate) struct Envelope {
     pub(crate) more_changes: Option<i64>,
     pub(crate) detail: Option<String>,
     /// CARRIED FROM THE CLASSIFIER, never re-derived from the state
-    /// (diff-verb.mjs:784-788): a file never classified answers null.
+    /// a file never classified answers null.
     pub(crate) content: Option<&'static str>,
     pub(crate) final_newline: Option<(bool, bool)>,
 }
@@ -24,11 +24,9 @@ pub(crate) struct Envelope {
 // ---------------------------------------------------------------------------
 
 /// One side of one row: the manifest's own facts about a path at one end.
-/// `Absent` renders as `null`, never `{}` (`sideFromEntry`,
-/// diff-verb.mjs:682-689).
-/// Which side of reality a descriptor describes (`sideFromEntry`'s
-/// `source:"manifest"` vs the tree form's `source:"tree"`,
-/// diff-verb.mjs:685/:719).
+/// `Absent` renders as `null`, never `{}`.
+/// Which side of reality a descriptor describes (`source:"manifest"` vs the
+/// tree form's `source:"tree"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SideSource {
     Manifest,
@@ -56,7 +54,7 @@ pub(crate) enum SideEntry {
         /// The checkpoint pair/fork forms only ever describe manifests; the
         /// tree form constructs its sides with [`SideSource::Tree`].
         source: SideSource,
-        /// JS tree-side race fact (:733): a path that vanished between plan
+        /// Tree-side race fact: a path that vanished between plan
         /// and read is described as UNREADABLE with its code — never absent.
         /// Manifest sides never carry it. Wire shape: separate key, not a
         /// hash marker ("absent is not unreadable" law).
@@ -88,7 +86,7 @@ impl SideEntry {
                         .unwrap_or(JsonValue::Null),
                 );
                 side.set("source", JsonValue::from(source.as_str()));
-                // JS tree-side race fact (:733): a separate `unreadable` key
+                // Tree-side race fact: a separate `unreadable` key
                 // on an otherwise-null side. Manifest sides never carry it.
                 if source == &SideSource::Tree {
                     if let Some(code) = unreadable {
@@ -140,7 +138,7 @@ impl SideEntry {
         }
     }
 
-    /// A link side diffs as its target text + "\n" (diff-verb.mjs:750, :761).
+    /// A link side diffs as its target text + "\n".
     pub(crate) fn link_bytes(&self) -> Option<Vec<u8>> {
         match self {
             SideEntry::Present { kind, target, .. } if kind == "link" => {
@@ -151,7 +149,6 @@ impl SideEntry {
     }
 
     /// Did both lines end up with the same thing? Two deletions count as yes
-    /// (`sameOutcome`, diff-verb.mjs:662-667).
     pub(crate) fn same_outcome(a: &SideEntry, b: &SideEntry) -> bool {
         match (a, b) {
             (SideEntry::Absent, SideEntry::Absent) => true,
@@ -167,8 +164,8 @@ impl SideEntry {
 }
 
 /// A manifest payload's entries keyed by path, PRESERVING the entries array
-/// order (`manifestMap` + JS Map iteration order, diff-verb.mjs:477-480):
-/// rows are emitted in before-side order first, then after-only additions.
+/// order: rows are emitted in before-side order first, then after-only
+/// additions.
 pub(crate) struct ManifestMap<'a> {
     pub(crate) order: Vec<String>,
     pub(crate) entries: HashMap<String, &'a JsonObject>,
@@ -217,11 +214,11 @@ pub(crate) fn entry_side(entry: &JsonObject) -> SideEntry {
         size: entry.get("size").and_then(JsonValue::as_int),
         hash: field_str("hash").map(str::to_string),
         // Number.isInteger(entry.mode) gates the mode field entirely
-        // (diff-verb.mjs:686); JsonValue has no float variant so as_int IS
+        // JsonValue has no float variant so as_int IS
         // that gate.
         mode: entry.get("mode").and_then(JsonValue::as_int),
         target: field_str("target").map(str::to_string),
-        // JS manifest sides never carry the tree race fact (:733).
+        // Manifest sides never carry the tree race fact.
         unreadable: None,
         source: SideSource::Manifest,
     }
@@ -232,7 +229,7 @@ pub(crate) fn entry_side(entry: &JsonObject) -> SideEntry {
 // ---------------------------------------------------------------------------
 
 /// Where a row's hunk envelope lives: the row itself (two-way) or each changed
-/// side (fork). Mirrors `hunkHolders` (diff-verb.mjs:332-334).
+/// side (fork). Mirrors `hunkHolders`.
 #[derive(Debug, Clone)]
 pub(crate) enum HolderKind {
     Row,
@@ -242,8 +239,8 @@ pub(crate) enum HolderKind {
 /// One hunk envelope holder. `extra` records whether the appended keys
 /// (`hunks_detail`, `content`, `final_newline`) exist yet — a holder never
 /// assigned by [`hunks_for`] (files detail, mode-only) carries none of them,
-/// which is a different wire fact from carrying nulls (the JS appends keys
-/// only where `Object.assign` ran).
+/// which is a different wire fact from carrying nulls (keys are appended
+/// only where the hunks were assigned).
 #[derive(Debug, Clone)]
 pub(crate) struct Holder {
     pub(crate) kind: HolderKind,
@@ -294,7 +291,7 @@ impl Holder {
     }
 
     /// `Object.assign(holder, hunksFor-result)` — existing keys replaced IN
-    /// PLACE, new keys appended in the literal's order (diff-verb.mjs:779-790).
+    /// PLACE, new keys appended in the literal's order.
     /// Shared with the tree form's hunk pipeline.
     pub(crate) fn assign_envelope(&mut self, env: Envelope) {
         self.hunks = env.hunks;
@@ -308,7 +305,7 @@ impl Holder {
     }
 
     /// The identical-change copy path: five fields, NO final_newline — exactly
-    /// what `structuredClone(first)` carries (diff-verb.mjs:287-292).
+    /// what `structuredClone(first)` carries.
     pub(crate) fn assign_cloned(&mut self, first: &Envelope) {
         self.hunks = first.hunks.clone();
         self.hunks_state = Some(first.state.to_string());
@@ -322,7 +319,7 @@ impl Holder {
 
     /// Set the mode-only verdict: equal content by definition — there is
     /// nothing to show and saying "no hunks" about it would read as a failure
-    /// to look (diff-verb.mjs:274-280). Shared with the tree form.
+    /// to look. Shared with the tree form.
     pub(crate) fn set_mode_only(&mut self) {
         self.hunks = Vec::new();
         self.hunks_state = Some(HUNKS_NO_CONTENT_CHANGE.to_string());
@@ -333,8 +330,7 @@ impl Holder {
     }
 
     /// Strip to the budget's empty shape, SAYING WHY. Extra keys survive the
-    /// spread, exactly as the JS `{...holder, ...empty}` does
-    /// (diff-verb.mjs:985-993).
+    /// spread, exactly as `{...holder, ...empty}` would
     fn strip(&mut self) {
         self.hunks = Vec::new();
         self.hunks_state = Some(HUNKS_DROPPED_BY_BUDGET.to_string());
@@ -385,8 +381,7 @@ impl Holder {
     }
 }
 
-/// One row, either shape (two-way `manifestRow` diff-verb.mjs:670-680; fork
-/// row diff-verb.mjs:579-587).
+/// One row, either shape (two-way checkpoint diff, or fork row).
 #[derive(Debug, Clone)]
 pub(crate) struct Row {
     pub(crate) path: String,
@@ -461,7 +456,6 @@ impl Row {
     }
 
     /// Does this row hold any lines at all? Either shape, one answer
-    /// (`carriesHunks`, diff-verb.mjs:973-975).
     pub(crate) fn carries_hunks(&self) -> bool {
         match &self.body {
             RowBody::TwoWay { holder, .. } => holder.carries_hunks(),
@@ -475,7 +469,7 @@ impl Row {
 
     /// A fork row loses BOTH sides together. Dropping one side of a diverged
     /// file and keeping the other would render a conflict as a one-sided edit
-    /// (`stripHunks`). MUTANT:fork-budget-drops-one-side-of-a-conflict
+    /// MUTANT:fork-budget-drops-one-side-of-a-conflict
     pub(crate) fn strip_hunks(&mut self) {
         match &mut self.body {
             RowBody::TwoWay { holder, .. } => holder.strip(),

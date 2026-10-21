@@ -148,7 +148,7 @@ fn mutate_golden(base: &Path) {
     std::fs::remove_file(base.join("flip.txt")).unwrap();
     symlink(base, "flip.txt", "kept.txt"); // kind flip → ONE changed row
     std::fs::remove_file(base.join("ln_flip")).unwrap();
-    symlink(base, "ln_flip", "changed.txt"); // retarget → changed (R-1)
+    symlink(base, "ln_flip", "changed.txt"); // retarget → changed
     put(base, "ignored.log", b"ignored\n", 0o644); // → ignored_at_capture
 }
 
@@ -338,7 +338,7 @@ fn golden_tree_form_matches_hand_built_expected() {
         ("files_differing", JsonValue::Int(6)),
         // from_files = .ckptignore, kept, gone, changed, mode, flip,
         // ln_same, ln_flip = 8; unchanged = 8 - 5 non-added rows = 3
-        // (.ckptignore, kept, ln_same — ln_same emits NO row under R-1).
+        // (.ckptignore, kept, ln_same — ln_same emits NO row).
         ("unchanged", JsonValue::Int(3)),
         ("ignored_at_capture", JsonValue::Int(1)),
         ("from_files", JsonValue::Int(8)),
@@ -564,7 +564,7 @@ fn unreadable_tree_content_is_named_not_silently_empty() {
         row.get("status").and_then(JsonValue::as_str),
         Some("changed")
     );
-    // JS parity (:733): the race fact rides a SEPARATE `unreadable` key on an
+    // The race fact rides a SEPARATE `unreadable` key on an
     // otherwise-null tree side — never a hash marker ("absent is not
     // unreadable" law).
     let to = row.get("to").and_then(|t| t.as_object()).unwrap();

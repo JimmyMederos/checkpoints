@@ -9,12 +9,12 @@ use crate::model::{Row, SideEntry};
 use crate::selection::in_selection;
 
 // ---------------------------------------------------------------------------
-// Summaries (diff-verb.mjs:842-885)
+// Summaries
 // ---------------------------------------------------------------------------
 
 /// The two-way counts (`summarize`). ONE DERIVATION: a path the FROM side
 /// holds and no row reports on did not change. Callers append
-/// `files_listed`/`files_dropped` last (diff-verb.mjs:316-317). The tree form
+/// `files_listed`/`files_dropped` last. The tree form
 /// reuses this and overwrites `ignored_at_capture` IN PLACE (key order kept).
 pub(crate) fn summarize(
     matched: &[Row],
@@ -47,13 +47,13 @@ pub(crate) fn summarize(
     summary.set("mode_only", JsonValue::Int(count(STATUS_MODE_ONLY) as i64));
     summary.set("files_differing", JsonValue::Int(matched.len() as i64));
     summary.set("unchanged", JsonValue::Int(unchanged as i64));
-    // A CHECKPOINT PAIR HAS NO IGNORED CLASS AT ALL (diff-verb.mjs:496-499).
+    // A CHECKPOINT PAIR HAS NO IGNORED CLASS AT ALL.
     summary.set("ignored_at_capture", JsonValue::Null);
     summary.set("from_files", JsonValue::Int(from_in_scope as i64));
     summary
 }
 
-/// The fork form's counts (`summarizeFork`, diff-verb.mjs:868-885), with the
+/// The fork form's counts, with the
 /// BASE standing in as the from side.
 /// MUTANT:fork-summary-folds-same-edits-into-diverged /
 /// MUTANT:fork-summary-counts-unchanged-outside-the-selection
@@ -121,18 +121,17 @@ pub(crate) fn summarize_fork(
     summary.set("files_differing", JsonValue::Int(matched.len() as i64));
     summary.set("unchanged", JsonValue::Int(unchanged as i64));
     // NO `ignored_at_capture` HERE and it is null rather than zero
-    // (diff-verb.mjs:879-882).
     summary.set("ignored_at_capture", JsonValue::Null);
     summary.set("from_files", JsonValue::Int(base_in_scope as i64));
     summary
 }
 
 // ---------------------------------------------------------------------------
-// Budget fitting (diff-verb.mjs:887-970)
+// Budget fitting
 // ---------------------------------------------------------------------------
 
-/// Fit the payload to its byte budget by DROPPING HUNKS, NEVER ROWS
-/// (`fitToBudget`). End-of-path-order first, then a refill pass, then the
+/// Fit the payload to its byte budget by DROPPING HUNKS, NEVER ROWS:
+/// end-of-path-order first, then a refill pass, then the
 /// corrective pass (`CORRECTION_LIMIT` = 8); below the all-stripped floor the
 /// receipt publishes honestly with `met:false`. Shared with the tree form.
 pub(crate) fn fit_to_budget(
@@ -263,7 +262,6 @@ pub(crate) fn fit_to_budget(
 }
 
 /// The runaway backstop, not the mechanism — the estimate settles in one pass
-/// (`CORRECTION_LIMIT`, diff-verb.mjs:963).
 const CORRECTION_LIMIT: usize = 8;
 
 fn stringify_len(object: &JsonObject) -> i64 {

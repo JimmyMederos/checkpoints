@@ -1,15 +1,14 @@
-//! WHAT CHANGED, AT TWO ZOOM LEVELS — port of the frozen JS `diff-verb.mjs`
-//! (tree `9005218a7c0f6a4964bfa07389c97477eaab1f42`), save-vs-save and
+//! WHAT CHANGED, AT TWO ZOOM LEVELS: save-vs-save and
 //! since-fork forms. Live-tree diff is implemented separately by
 //! [`crate::tree::diff_tree`] because it requires an explicit filesystem root.
 //!
-//! # Forms shipped in Gate 2
+//! # Forms
 //!
 //! - **checkpoint** ([`diff_checkpoints`]): two save files compared head-on
-//!   (`againstCheckpoint`, diff-verb.mjs:483-502). Two manifests, set
+//! Two manifests, set
 //!   arithmetic; no content is read until hunks are asked for.
-//! - **fork** ([`diff_since_fork`]): the three-way picture (`againstFork`,
-//!   diff-verb.mjs:534-619). Base manifest from the ported first-parent fork
+//! - **fork** ([`diff_since_fork`]): the three-way picture. Base manifest
+//!   from the first-parent fork
 //!   walk (`checkpoint_history::find_fork_point` — REUSED, not
 //!   reimplemented), each side diffed against it. Detection only, NO merge.
 //!
@@ -19,9 +18,8 @@
 //! detail_requested, selectors, summary, files, notices[, budget]}`; row and
 //! side object shapes are pinned by `expected/diff-and-fork.json`. Object key
 //! ORDER matters beyond structure: `budget.actual_bytes` is the byte length of
-//! the serialized answer measured over insertion order (JS `JSON.stringify`
-//! semantics), so every object below is built in the exact key order the
-//! frozen verb constructs it.
+//! the serialized answer measured over insertion order, so every object
+//! below is built in the exact key order the answer pins.
 
 use checkpoint_format::value::{JsonObject, JsonValue};
 use checkpoint_history::error::Error;
@@ -74,7 +72,6 @@ pub fn diff_checkpoints(
 
 /// What EACH LINE did since they parted (`--since-fork`): the three-way
 /// detection form. A missing second ref names the head you are standing on
-/// (diff-verb.mjs:230-233).
 pub fn diff_since_fork(
     store: &StoreReader,
     from: Option<&str>,
@@ -103,7 +100,7 @@ pub(crate) fn run(
     options: &DiffOptions,
     budget: ResponseBudget,
 ) -> Result<JsonValue, Error> {
-    // RESOLVED ONCE (diff-verb.mjs:213-215): a ref resolved twice can name two
+    // RESOLVED ONCE: a ref resolved twice can name two
     // different records if a head moves under the verb.
     let from_ref = store.resolve(from)?;
     let from_label = display_label(from, &from_ref);
@@ -131,9 +128,8 @@ pub(crate) fn run(
         ),
     };
 
-    // Selector filter then sort by UTF-16 code-unit order (the conductor pin;
-    // the JS sorts with localeCompare, whose behavior agrees on every corpus
-    // path). MUTANT:diff-lists-nothing
+    // Selector filter then sort by UTF-16 code-unit order.
+    // MUTANT:diff-lists-nothing
     let mut matched: Vec<Row> = sides
         .rows
         .into_iter()
@@ -142,10 +138,10 @@ pub(crate) fn run(
     matched.sort_by(|a, b| utf16_cmp(&a.path, &b.path));
 
     // A SELECTOR THAT NAMES NOTHING AT ALL IS A TYPO, AND IT IS SAID — but it
-    // is a NOTICE and never a refusal (diff-verb.mjs:243-253). Only a selector
+    // is a NOTICE and never a refusal. Only a selector
     // that matches no path on EITHER side is worth mentioning, because that
     // one cannot be a question about anything. Pushed BEFORE the ceiling
-    // notice, matching the JS construction order.
+    // notice, in this construction order.
     for selector in &selectors {
         if selector.is_empty() {
             continue;
@@ -169,7 +165,7 @@ pub(crate) fn run(
     }
 
     // THE COUNTS, taken from the MATCHED rows rather than the view
-    // (diff-verb.mjs:314-318): "how many files changed" must not change
+    // "how many files changed" must not change
     // because a budget dropped some hunks or a ceiling dropped some rows.
     let mut summary = if form == DIFF_FORM_FORK {
         summarize_fork(&matched, &sides.from_paths, &selectors)
@@ -178,7 +174,7 @@ pub(crate) fn run(
     };
 
     // THE ROW CEILING, applied before any content is read
-    // (diff-verb.mjs:255-261). MUTANT:diff-file-row-ceiling-removed
+    // MUTANT:diff-file-row-ceiling-removed
     let total_matched = matched.len();
     let mut rows: Vec<Row> = std::mem::take(&mut matched);
     let rows_dropped = total_matched.saturating_sub(MAX_FILE_ROWS);
@@ -197,7 +193,7 @@ pub(crate) fn run(
     summary.set("files_listed", JsonValue::Int(rows.len() as i64));
     summary.set("files_dropped", JsonValue::Int(rows_dropped as i64));
 
-    // THE HUNKS ARE READ ONLY WHEN ASKED FOR (diff-verb.mjs:263-303).
+    // THE HUNKS ARE READ ONLY WHEN ASKED FOR.
     if options.detail == Detail::Hunks {
         for row in &mut rows {
             fill_row_hunks(store, row, options)?;
@@ -212,7 +208,7 @@ pub(crate) fn run(
         }
     }
 
-    // Top-level key order mirrors the JS literal at diff-verb.mjs:306-321;
+    // Top-level key order is part of the answer's shape;
     // fit_to_budget appends `budget` last, after `notices`.
     let mut payload = JsonObject::new();
     payload.set("schema", JsonValue::Int(DIFF_SCHEMA_VERSION));

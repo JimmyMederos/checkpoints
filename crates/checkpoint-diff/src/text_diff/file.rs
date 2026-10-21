@@ -18,14 +18,14 @@ pub struct FileDiff {
     pub more_changes: Option<usize>,
     pub detail: Option<String>,
     /// CARRIED FROM THE CLASSIFIER, never re-derived from the state
-    /// (diff-verb.mjs:784-788): a file never classified answers null.
+    /// a file never classified answers null.
     pub content: Option<&'static str>,
     /// The standard "\ No newline at end of file" fact, per side.
     pub final_newline: Option<(bool, bool)>,
 }
 
 /// One file's line diff, end to end: classify, split, diff, hunk
-/// (`diffFileContent`). The size ceiling is checked against the BYTES rather
+/// The size ceiling is checked against the BYTES rather
 /// than the decoded text, because the bytes are what was read.
 pub fn diff_file_content(
     from_bytes: &[u8],
@@ -70,7 +70,6 @@ pub fn diff_file_content(
     match script.reason {
         Some(HUNKS_TOO_DIFFERENT) => {
             // Turned into a REPLACEMENT view before it can reach a row
-            // (diff-verb.mjs:1187-1191).
             let built = replacement_view(&from_lines, &to_lines, max_rows);
             FileDiff {
                 hunks: built.hunks,

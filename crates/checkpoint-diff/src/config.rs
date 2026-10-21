@@ -9,7 +9,7 @@ use crate::text_diff::{DEFAULT_CONTEXT_LINES, MAX_ROWS_PER_FILE};
 pub const DIFF_DETAIL_FILES: &str = "files";
 /// Changed paths with bounded line hunks. This is the default detail.
 pub const DIFF_DETAIL_HUNKS: &str = "hunks";
-/// Default serialized-answer budget from `diff-verb.mjs`.
+/// Default serialized-answer budget.
 pub const DEFAULT_DIFF_BUDGET_BYTES: i64 = 256 * 1024;
 /// Direct checkpoint-to-checkpoint answer form.
 pub const DIFF_FORM_CHECKPOINT: &str = "checkpoint";
@@ -48,7 +48,7 @@ pub enum Detail {
 }
 
 impl Detail {
-    /// Frozen wire spelling used in `detail_requested`.
+    /// Wire spelling used in `detail_requested`.
     pub fn as_str(self) -> &'static str {
         match self {
             Detail::Files => DIFF_DETAIL_FILES,
@@ -56,10 +56,10 @@ impl Detail {
         }
     }
 
-    /// Parse the two frozen detail spellings.
+    /// Parse the two detail spellings.
     ///
     /// Refuses with `diff/bad-detail` and the allowed values for every other
-    /// input, matching `diff-verb.mjs`.
+    /// input.
     pub fn parse(text: &str) -> Result<Self, Error> {
         match text {
             DIFF_DETAIL_FILES => Ok(Detail::Files),
@@ -84,7 +84,7 @@ impl Detail {
 
 /// Shared options for checkpoint, fork, and live-tree diff forms.
 ///
-/// Defaults match the frozen JavaScript verb. Budgets and row ceilings are
+/// Defaults are the documented ones. Budgets and row ceilings are
 /// explicit so callers may lower presentation cost without changing the
 /// underlying comparison.
 pub struct DiffOptions {

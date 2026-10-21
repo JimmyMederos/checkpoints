@@ -1,4 +1,4 @@
-//! THE LINES THAT CHANGED, IN HOUSE — full port of frozen text-diff.mjs.
+//! THE LINES THAT CHANGED, IN HOUSE: the line diff behind hunks.
 
 mod classification;
 mod config;

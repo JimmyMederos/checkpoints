@@ -1,6 +1,6 @@
-//! Frozen CLI-shaped diff request boundary.
+//! CLI-shaped diff request boundary.
 //!
-//! This is the only surface that admits JavaScript `Number` budget/context
+//! This is the only surface that admits floating-point budget/context
 //! inputs. Existing integer [`crate::DiffOptions`] entry points remain exact
 //! compatibility wrappers over the same private orchestration and fitting.
 
@@ -15,7 +15,7 @@ use crate::config::{Detail, DiffOptions};
 use crate::text_diff::{MAX_DIFF_LINES, MAX_ROWS_PER_FILE};
 use crate::verb::{self, Request};
 
-/// Which frozen diff question the command asks.
+/// Which diff question the command asks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiffCommandForm {
     /// Compare one checkpoint with a rooted live tree.
@@ -26,7 +26,7 @@ pub enum DiffCommandForm {
     SinceFork { to: Option<String> },
 }
 
-/// Complete command-level request with finite JavaScript numeric inputs.
+/// Complete command-level request with finite numeric inputs.
 #[derive(Debug, Clone)]
 pub struct DiffCommandRequest {
     /// Typed or defaulted source reference.
@@ -37,9 +37,9 @@ pub struct DiffCommandRequest {
     pub paths: Vec<String>,
     /// File map or bounded line hunks.
     pub detail: Detail,
-    /// Original finite positive JavaScript response-byte budget.
+    /// Original finite positive response-byte budget.
     pub budget_bytes: ApiNumber,
-    /// Original finite, nonnegative integral JavaScript context value.
+    /// Original finite, nonnegative integral context value.
     pub context: ApiNumber,
 }
 

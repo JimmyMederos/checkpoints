@@ -14,7 +14,7 @@ struct FlatRow {
     new: Option<usize>,
 }
 
-/// `buildHunks`' answer (`text-diff.mjs:398-408`).
+/// `buildHunks`' answer.
 pub struct BuiltHunks {
     pub hunks: Vec<JsonValue>,
     pub state: &'static str,
@@ -24,7 +24,7 @@ pub struct BuiltHunks {
     pub rows: usize,
 }
 
-/// Turn an edit script into HUNKS (`buildHunks`, text-diff.mjs:327-408).
+/// Turn an edit script into HUNKS.
 ///
 /// Line numbers are 1-BASED on both sides. A row carries the number for the
 /// side it exists on and omits the other. THE ROW BUDGET IS ENFORCED HERE and
@@ -62,7 +62,7 @@ pub fn build_hunks(
 
     // Group changes within 2×context of each other into one hunk: any closer
     // and the two hunks' context regions would overlap and print the same
-    // lines twice (text-diff.mjs:340-350). MUTANT:hunks-never-merge
+    // lines twice. MUTANT:hunks-never-merge
     let mut groups: Vec<(usize, usize)> = Vec::new(); // (first, last)
     let mut open: Option<(usize, usize)> = None;
     for (index, row) in flat.iter().enumerate() {
@@ -90,7 +90,7 @@ pub fn build_hunks(
         let end = (*last + context).min(flat.len() - 1);
         let mut slice: Vec<FlatRow> = flat[start..=end].to_vec();
         // THE CUT IS TAKEN HERE AND THE HEADER IS COMPUTED FROM WHAT SURVIVED
-        // IT (text-diff.mjs:360-372). MUTANT:hunk-row-budget-removed
+        // IT. MUTANT:hunk-row-budget-removed
         if rows + slice.len() > max_rows {
             slice.truncate(max_rows.saturating_sub(rows));
             truncated = true;
@@ -120,7 +120,6 @@ pub fn build_hunks(
         let new_count = slice.iter().filter(|row| row.new.is_some()).count();
         // A hunk that is pure addition sits AFTER old line `oldStart`, the
         // 0-length convention every unified diff reader already knows
-        // (text-diff.mjs:382-385).
         let old_start = if old_count == 0 {
             first_old_before(&flat, start)
         } else {
@@ -177,7 +176,7 @@ pub fn build_hunks(
 }
 
 /// Two files that share almost nothing, shown as the replacement they are
-/// (`replacementView`, text-diff.mjs:423-453). Built directly rather than
+/// Built directly rather than
 /// through [`build_hunks`] because the input is by definition the whole of
 /// both files — this loop stops at `max_rows` no matter how large they are.
 pub(super) fn replacement_view(
@@ -208,7 +207,6 @@ pub(super) fn replacement_view(
     }
     let total = from_lines.len() + to_lines.len();
     // THE HEADER COUNTS WHAT IS BENEATH IT, not what the file holds
-    // (text-diff.mjs:431-443).
     let old_shown = from_lines.len().min(lines.len());
     let new_shown = lines.len() - old_shown;
     let hunks = if lines.is_empty() {
@@ -241,7 +239,6 @@ pub(super) fn replacement_view(
 }
 
 /// The old-side line a pure-addition hunk sits after (0 when it is at the top)
-/// (`firstOldBefore`, text-diff.mjs:456-461).
 fn first_old_before(flat: &[FlatRow], start: usize) -> usize {
     for index in (0..start).rev() {
         if let Some(old) = flat[index].old {
@@ -252,7 +249,6 @@ fn first_old_before(flat: &[FlatRow], start: usize) -> usize {
 }
 
 /// The new-side twin of [`first_old_before`], for a hunk that is pure deletion
-/// (`firstNewBefore`, text-diff.mjs:464-469).
 fn first_new_before(flat: &[FlatRow], start: usize) -> usize {
     for index in (0..start).rev() {
         if let Some(new) = flat[index].new {

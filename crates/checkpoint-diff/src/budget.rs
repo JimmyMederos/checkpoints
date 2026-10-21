@@ -1,9 +1,7 @@
-//! A BYTE RECEIPT THE CALLER CAN CHECK — port of the frozen JS `budget.mjs`
-//! (tree `9005218a7c0f6a4964bfa07389c97477eaab1f42`), which was lifted out of
-//! `graph.mjs` so that a second bounded view cannot grow a second idea of what
-//! "it fits" means. The graph tier keeps its own private copy of the same
-//! algorithm (`crates/checkpoint-history/src/graph.rs`); this crate mirrors the
-//! JS sharing structure one layer down.
+//! A BYTE RECEIPT THE CALLER CAN CHECK. The budget logic is shared between
+//! the diff answers so that a second bounded view cannot grow a second idea
+//! of what "it fits" means. The graph tier keeps its own private copy of the
+//! same algorithm (`crates/checkpoint-history/src/graph.rs`).
 //!
 //! THE SELF-REFERENCE IS THE WHOLE PROBLEM AND IT IS RESOLVED BY FIXED POINT.
 //! Stamping the size onto the payload changes the payload's size by the width
@@ -22,8 +20,8 @@ use checkpoint_format::value::{JsonObject, JsonValue};
 /// Engine-owned response-budget representation.
 ///
 /// Compatibility callers retain an integer wire value. The command boundary
-/// retains the original finite JavaScript Number as an API-only leaf while
-/// fitting against its integral floor.
+/// retains the original finite floating-point number as an API-only leaf
+/// while fitting against its integral floor.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ResponseBudget {
     requested: RequestedBudget,
@@ -70,17 +68,17 @@ impl ResponseBudget {
 }
 
 /// The fixed point of "how many bytes is the thing that contains this number"
-/// (`exactBytes`, budget.mjs:37-45). The serializer's own refusals
+/// The serializer's own refusals
 /// (`canonical/unsafe-integer` — reachable only on hand-built values)
 /// propagate; every value this crate builds is in range by construction.
 pub use checkpoint_format::exact_bytes;
 
-/// Stamp the exact byte length of the payload onto the payload
-/// (`sealBudget`, budget.mjs:25-28). `result.budget` must already exist with
+/// Stamp the exact byte length of the payload onto the payload.
+/// `result.budget` must already exist with
 /// `actual_bytes` and `met` present — their WIDTH is part of what is measured,
 /// so a payload that grows those fields at the last moment would be measured
-/// before it was whole. The stamped values replace IN PLACE (JS object
-/// semantics), keeping key order stable across rounds.
+/// before it was whole. The stamped values replace IN PLACE, keeping key
+/// order stable across rounds.
 pub fn seal_budget(
     mut result: JsonObject,
     budget_bytes: i64,
@@ -106,7 +104,7 @@ pub fn seal_budget(
     Ok(result)
 }
 
-/// Seal a command response while retaining its original JavaScript Number.
+/// Seal a command response while retaining its original numeric budget.
 pub(crate) fn seal_response_budget(
     mut result: JsonObject,
     budget: ResponseBudget,

@@ -35,7 +35,7 @@ pub(crate) struct Sides {
 }
 
 /// Two manifests, set arithmetic, NOT ONE BYTE OF CONTENT READ
-/// (`compareManifests`, diff-verb.mjs:451-475). SHARED WITH THE FORK FORM ON
+/// SHARED WITH THE FORK FORM ON
 /// PURPOSE: that form asks this same question twice, base against each tip.
 fn compare_manifests(before: &ManifestMap, after: &ManifestMap) -> Vec<Row> {
     let mut rows = Vec::new();
@@ -46,9 +46,9 @@ fn compare_manifests(before: &ManifestMap, after: &ManifestMap) -> Vec<Row> {
             continue;
         };
         let other = entry_side(other);
-        // KIND FIRST (diff-verb.mjs:459-465): a file that became a symlink is
-        // ONE `changed` row, never split. Null-normalized target comparison —
-        // undefined !== undefined is false in the JS.
+        // KIND FIRST: a file that became a symlink is
+        // ONE `changed` row, never split. Null-normalized target comparison:
+        // an absent target equals an absent target.
         // MUTANT:manifest-diff-ignores-the-hash
         if entry.kind_str() != other.kind_str()
             || entry.hash_str() != other.hash_str()
@@ -71,7 +71,7 @@ fn compare_manifests(before: &ManifestMap, after: &ManifestMap) -> Vec<Row> {
     rows
 }
 
-/// `againstCheckpoint` (diff-verb.mjs:483-502).
+/// `againstCheckpoint`.
 pub(crate) fn against_checkpoint(
     store: &StoreReader,
     _from_ref: &Resolution,
@@ -84,7 +84,7 @@ pub(crate) fn against_checkpoint(
     let after = ManifestMap::new(&to_payload);
     let rows = compare_manifests(&before, &after);
 
-    // Descriptor shape per diff-verb.mjs:492.
+    // Descriptor shape: the `to` side of a checkpoint-to-checkpoint diff.
     let mut to_descriptor = JsonObject::new();
     to_descriptor.set("kind", JsonValue::from(to_ref.kind.as_str()));
     to_descriptor.set("ref", JsonValue::from(to));
@@ -98,7 +98,7 @@ pub(crate) fn against_checkpoint(
             .unwrap_or(JsonValue::Null),
     );
 
-    // EVERY PATH EITHER SIDE HOLDS (diff-verb.mjs:494).
+    // EVERY PATH EITHER SIDE HOLDS.
     let mut known: Vec<String> = Vec::new();
     known.extend(before.order.iter().cloned());
     for path in &after.order {
@@ -116,7 +116,7 @@ pub(crate) fn against_checkpoint(
     })
 }
 
-/// `againstFork` (diff-verb.mjs:534-619) — the three-way detection picture,
+/// `againstFork` — the three-way detection picture,
 /// built out of two ordinary two-way diffs against the base.
 pub(crate) fn against_fork(
     store: &StoreReader,
@@ -130,7 +130,7 @@ pub(crate) fn against_fork(
     let to_label = display_label(to, &to_ref);
     let to_payload = read_files_lane(store, &to_ref, &to_label)?;
 
-    // REUSED from the history crate's port of graph.mjs findForkPoint — the
+    // REUSED from the history crate's fork-point walk (`find_fork_point`) — the
     // same interleaved first-parent walk the graph verb assigns lines by.
     let fork = checkpoint_history::find_fork_point(
         &store.records,
@@ -167,7 +167,7 @@ pub(crate) fn against_fork(
     if relationship == Some("cannot-tell") {
         // NOT "unrelated": a chain that ran out of readable records cannot
         // report absence. Naming the record that stopped it is what turns this
-        // from a shrug into something actionable (diff-verb.mjs:547-555).
+        // from a shrug into something actionable.
         let unreadable = fork_obj
             .get("unreadable")
             .cloned()
@@ -200,7 +200,6 @@ pub(crate) fn against_fork(
         .unwrap_or_default();
 
     // THE BASE MANIFEST IS OFTEN ONE OF THE TWO WE ALREADY HOLD
-    // (diff-verb.mjs:557-564).
     let base_payload = if base_id == from_ref.id.as_str() {
         from_payload.clone()
     } else if base_id == to_ref.id.as_str() {
@@ -215,7 +214,7 @@ pub(crate) fn against_fork(
     let a_rows = compare_manifests(&base, &a_map);
     let b_rows = compare_manifests(&base, &b_map);
 
-    // Union in a-then-b insertion order (JS Set iteration, diff-verb.mjs:571).
+    // Union in a-then-b insertion order.
     // MUTANT:fork-lists-nothing
     let mut order: Vec<String> = Vec::new();
     for row in a_rows.iter().chain(b_rows.iter()) {
@@ -233,7 +232,7 @@ pub(crate) fn against_fork(
         let on_a = a_by_path.get(path.as_str()).copied();
         let on_b = b_by_path.get(path.as_str()).copied();
         // BOTH SIDES ENDED UP THE SAME is decided from the manifests
-        // (diff-verb.mjs:574-578). Two lines that both DELETED it are equal
+        // Two lines that both DELETED it are equal
         // here too: null and null. MUTANT:fork-same-edit-counts-as-a-conflict
         let identical_change = match (on_a, on_b) {
             (Some(a), Some(b)) => {
@@ -244,7 +243,7 @@ pub(crate) fn against_fork(
             _ => None,
         };
         // changed_on: ["a","b"] is the raw fact; diverged is the judgement
-        // (diff-verb.mjs:517-525). MUTANT:fork-never-diverges
+        // MUTANT:fork-never-diverges
         let mut changed_on: Vec<&'static str> = Vec::new();
         if on_a.is_some() {
             changed_on.push("a");
@@ -279,7 +278,7 @@ pub(crate) fn against_fork(
 
     if fork_obj.get("complete").and_then(JsonValue::as_bool) != Some(true) {
         // A BASE WAS FOUND AND THE WALK STILL COULD NOT BE FINISHED
-        // (diff-verb.mjs:590-596). MUTANT:fork-incomplete-walk-is-silent
+        // MUTANT:fork-incomplete-walk-is-silent
         let unreadable = fork_obj
             .get("unreadable")
             .cloned()
@@ -296,8 +295,8 @@ pub(crate) fn against_fork(
         notices.push(notice);
     }
 
-    // Fork block, renamed `reads` -> `records_read` (diff-verb.mjs:601-609;
-    // GATE2-INTERFACES.md §Diff pins — do NOT unify with fork_point_*).
+    // Fork block, renamed `reads` -> `records_read` (do NOT unify with
+    // fork_point_*).
     let mut fork_block = JsonObject::new();
     fork_block.set(
         "relationship",
@@ -340,7 +339,7 @@ pub(crate) fn against_fork(
     );
     fork_block.set("records_read", JsonValue::Int(reads));
 
-    // Descriptor shape per diff-verb.mjs:600.
+    // Descriptor shape: the `to` side of a since-fork diff.
     let mut to_descriptor = JsonObject::new();
     to_descriptor.set("kind", JsonValue::from(to_ref.kind.as_str()));
     to_descriptor.set("ref", JsonValue::from(to_label.as_str()));
@@ -390,7 +389,7 @@ fn js_slice_12_list(value: &JsonValue) -> String {
 }
 
 /// The fork point's manifest — and the two ways it can fail to have one
-/// (`readForkBase`, diff-verb.mjs:635-654). FOUND IS NOT READ: the walk
+/// FOUND IS NOT READ: the walk
 /// locates the base by following a PARENT POINTER onto it, so a base whose
 /// record the collector has taken is found perfectly and then cannot be read.
 fn read_fork_base(

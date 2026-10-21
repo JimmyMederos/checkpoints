@@ -23,8 +23,7 @@ pub struct LineScript {
     pub changed_lines: Option<usize>,
 }
 
-/// The edit script between two line arrays, as RUNS (`diffLines`,
-/// text-diff.mjs:177-236).
+/// The edit script between two line arrays, as RUNS.
 pub fn diff_lines(a: &[String], b: &[String]) -> LineScript {
     diff_lines_bounded(a, b, MAX_EDIT_DISTANCE, MAX_DIFF_LINES)
 }
@@ -47,7 +46,7 @@ pub fn diff_lines_bounded(
     }
 
     // COMMON PREFIX AND SUFFIX FIRST — a measured optimization carrying no
-    // behavioural claim (text-diff.mjs:182-197): over the whole file the script
+    // behavioural claim: over the whole file the script
     // is still correct without it; what is lost is speed.
     let mut head = 0usize;
     while head < a.len() && head < b.len() && a[head] == b[head] {
@@ -65,7 +64,7 @@ pub fn diff_lines_bounded(
     let mid_b: Vec<&String> = b[head..b.len() - tail].iter().collect();
 
     // Interned to integers so the inner loop compares machine words; the table
-    // is shared across both sides, which is the whole point (text-diff.mjs:199-210).
+    // is shared across both sides, which is the whole point.
     fn intern_slice(
         ids: &mut std::collections::HashMap<String, i64>,
         lines: &[&String],
@@ -98,7 +97,6 @@ pub fn diff_lines_bounded(
     };
 
     // Assemble runs, merging consecutive runs of the same type
-    // (text-diff.mjs:217-232).
     let mut runs: Vec<Run> = Vec::new();
     let push = |runs: &mut Vec<Run>,
                 t: &'static str,
@@ -183,7 +181,7 @@ struct MyersResult {
     steps: Vec<Step>,
 }
 
-/// Greedy Myers, bounded (`myers`, text-diff.mjs:251-274). The bound IS the
+/// Greedy Myers, bounded. The bound IS the
 /// loop's own limit: exceeding `max_d` costs exactly the work already done and
 /// returns `None`. There is no arm here that returns a script it did not finish
 /// finding.
@@ -226,7 +224,7 @@ fn myers(a: &[i64], b: &[i64], max_d: usize) -> Option<MyersResult> {
 }
 
 /// Walk the recorded traces back into an ordered edit script of steps
-/// (`backtrack`, text-diff.mjs:277-311). Adjacent same-type emissions merge
+/// Adjacent same-type emissions merge
 /// into one run whose start indices track backward.
 fn backtrack(trace: &[Vec<i32>], offset: usize, n: usize, m: usize) -> Vec<Step> {
     let mut reversed: Vec<Step> = Vec::new();

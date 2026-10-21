@@ -1,12 +1,10 @@
 //! checkpoint-diff — diff, hunks, and since-fork.
 //!
-//! Ports the frozen JS `diff-verb.mjs` + `text-diff.mjs` + `budget.mjs`
-//! (tree `9005218a7c0f6a4964bfa07389c97477eaab1f42`) per
-//! rust-campaign/GATE2-INTERFACES.md §Diff pins. Machine JSON shapes must
-//! structurally match `checkpoint-conformance/expected/diff-and-fork.json`
-//! (keys `diff_c1_to_c2_files`, `diff_c1_to_c2_hunks`, `diff_since_fork` —
-//! compare.rs semantics, key order ignored but `budget.actual_bytes` measured
-//! over the frozen verb's own insertion order).
+//! Machine JSON shapes are pinned by
+//! `checkpoint-conformance/expected/diff-and-fork.json` (keys
+//! `diff_c1_to_c2_files`, `diff_c1_to_c2_hunks`, `diff_since_fork`); key
+//! order is ignored in the comparison, but `budget.actual_bytes` is
+//! measured over the verb's own insertion order.
 //!
 //! Shipped forms: [`verb::diff_checkpoints`] (save-vs-save),
 //! [`verb::diff_since_fork`] (three-way detection, no merge) and

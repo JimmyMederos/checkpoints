@@ -40,7 +40,7 @@ pub fn classify_content(bytes: &[u8]) -> Classified {
 }
 
 /// Split a decoded body into lines ON "\n" ONLY; a trailing "\r" STAYS IN THE
-/// LINE (`splitLines`, text-diff.mjs:156-162). Returns `(lines, final_newline)`.
+/// LINE. Returns `(lines, final_newline)`.
 /// An empty body has no lines and therefore no missing terminator.
 pub fn split_lines(text: &str) -> (Vec<String>, bool) {
     if text.is_empty() {
