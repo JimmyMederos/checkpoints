@@ -17,9 +17,13 @@ fn copy_tree(from: &Path, to: &Path) {
 }
 
 pub fn fixture() -> PathBuf {
+    // The counter makes the name unique: the clock alone is not (a coarse
+    // Windows timer gave two tests one fixture directory, and they trampled it).
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let root = std::env::temp_dir().join(format!(
-        "checkpoint-gc-{}-{}",
+        "checkpoint-gc-{}-{}-{}",
         std::process::id(),
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
