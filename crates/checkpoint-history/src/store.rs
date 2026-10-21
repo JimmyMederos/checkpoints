@@ -1,6 +1,6 @@
 //! `StoreReader` — the read-only composition over the store layout, wiring
-//! the pieces exactly as `store.mjs` does: `resolve`, `log`, `graph`,
-//! `roots` (with the RULED horizon wired in), `reachable`.
+//! the pieces together: `resolve`, `log`, `graph`,
+//! `roots` (with the horizon wired in), `reachable`.
 //!
 //! Read-only nucleus: nothing here writes, nothing takes the lock.
 
@@ -259,11 +259,11 @@ impl StoreReader {
     ) -> Result<WalkOutcome<CollectedRoots>, Error> {
         let horizon = JournalHorizon::for_journal(&self.journal, now, None)?; // MUTANT:roots-product-wires-a-horizon
         let read_intent = || -> Result<Option<JsonValue>, Error> {
-            // store.mjs: <root>/restore/restore-intent.json — ENOENT is a
+            // <root>/restore/restore-intent.json — ENOENT is a
             // recognized absence; an intent file that EXISTS and cannot be
             // read is a root we cannot enumerate. Read through the rooted
             // handle under the restore-intent budget: a symlinked intent is
-            // a typed refusal, never followed (F-4).
+            // a typed refusal, never followed.
             match self.fs.read_file(
                 "restore/restore-intent.json",
                 checkpoint_fs::ByteBudget::RESTORE_INTENT,

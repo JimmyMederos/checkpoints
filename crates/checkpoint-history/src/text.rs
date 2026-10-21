@@ -1,18 +1,18 @@
 //! Text ordering and timestamp parsing — the ECMA-262 string behaviors the
-//! frozen engine relies on, none of which are Rust defaults: UTF-16
+//! format relies on, none of which are Rust defaults: UTF-16
 //! code-unit ordering, `localeCompare` (ICU root) for the few user-visible
-//! orderings, and strict-ISO timestamp parsing. Crate-private: these are JS
-//! runtime shims, not public API. Each helper names the JS construct it
-//! ports.
+//! orderings, and strict-ISO timestamp parsing. Crate-private: these are
+//! ECMAScript-semantics shims, not public API. Each helper names the
+//! ECMAScript construct it implements.
 
 // ---------------------------------------------------------------------------
 // Ordering
 // ---------------------------------------------------------------------------
 
-/// JS `String.prototype.slice(0, n)` — the first `n` UTF-16 code units.
+/// ECMAScript `String.prototype.slice(0, n)` — the first `n` UTF-16 code units.
 /// Ids and prefixes in scope are ASCII, but filenames on disk are arbitrary;
-/// slicing by BYTE index could split a UTF-8 sequence and panic where JS
-/// would not. A slice that splits a surrogate pair decodes lossy (Rust
+/// slicing by BYTE index could split a UTF-8 sequence and panic where
+/// ECMAScript would not. A slice that splits a surrogate pair decodes lossy (Rust
 /// strings cannot hold lone surrogates); that path is unreachable for any
 /// id the store itself minted.
 pub(crate) fn utf16_prefix(s: &str, n: usize) -> String {
@@ -20,7 +20,7 @@ pub(crate) fn utf16_prefix(s: &str, n: usize) -> String {
     String::from_utf16_lossy(&units)
 }
 
-/// JS `Array.prototype.sort` default comparison: UTF-16 code-unit order.
+/// ECMAScript `Array.prototype.sort` default comparison: UTF-16 code-unit order.
 /// (NOT byte order — they diverge for astral characters; see the format
 /// crate's canonical key sort. Ids/head names in scope are ASCII, where the
 /// two agree, but the comparator is spelled correctly anyway.)
@@ -28,7 +28,7 @@ pub(crate) fn utf16_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     a.encode_utf16().cmp(b.encode_utf16())
 }
 
-/// `String.prototype.localeCompare` with the JS default (ICU root) locale,
+/// `String.prototype.localeCompare` with the ECMAScript default (ICU root) locale,
 /// EXACT for the legal head-name alphabet `[A-Za-z0-9._/-]`.
 ///
 /// The collation is pinned against node v24's ICU in the oracle tests (the

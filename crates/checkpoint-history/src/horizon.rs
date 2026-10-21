@@ -1,6 +1,6 @@
-//! The 90-day rooting horizon — `journal-horizon.mjs`.
+//! The 90-day rooting horizon.
 //!
-//! Two rulings: EVERYTHING REACHABLE FROM ANY HEAD IS PERMANENT (heads are
+//! Two rules: EVERYTHING REACHABLE FROM ANY HEAD IS PERMANENT (heads are
 //! enumerated by `collect_roots` before the journal is ever consulted, so a
 //! horizon here can only ever decline a JOURNAL root), and UNDO HISTORY
 //! RETIRES AT 90 DAYS. The horizon is age PLUS a floor, and the floor wins
@@ -54,10 +54,10 @@ impl KeptClass {
 /// The seqs the product can still reach, read off the product's own doors:
 /// `undoTarget()`, `redoTarget()`, and `picker()` called with NO arguments —
 /// the picker's default limit is the limit the escalation refusals actually
-/// use (`offeredSeqs`).
+/// use.
 pub fn offered_seqs(journal: &JournalReader) -> Result<HashSet<i64>, Error> {
     let mut offered = HashSet::new();
-    // `take` only admits JS integers (safe-range; the parser guarantees it).
+    // `take` only admits ECMAScript integers (safe-range; the parser guarantees it).
     let mut take = |entry: Option<&JsonValue>| {
         if let Some(seq) = entry.and_then(|e| JournalRow::of(e).seq()) {
             if let Some(n) = seq.as_int() {
@@ -73,7 +73,7 @@ pub fn offered_seqs(journal: &JournalReader) -> Result<HashSet<i64>, Error> {
     Ok(offered)
 }
 
-/// Why this entry roots, or why it does not (`classifyJournalEntry`).
+/// Why this entry roots, or why it does not.
 ///
 /// THE ORDER OF THESE BRANCHES IS THE SAFETY PROPERTY: the offer floor is
 /// tested FIRST, before any arithmetic touches the clock. The boundary is
@@ -123,7 +123,7 @@ pub fn classify_journal_entry(
 }
 
 /// The predicate `collect_roots` consumes, built ONCE per collection and
-/// closed over the offer floor (`journalHorizonFor`): every entry in a
+/// closed over the offer floor: every entry in a
 /// single walk is judged against the SAME floor.
 pub struct JournalHorizon {
     now: f64,
@@ -170,7 +170,7 @@ impl JournalHorizon {
 }
 
 /// The sentence a person reads when a collection declined to root old
-/// history (`renderJournalHorizon`). Silent when the horizon retired
+/// history. Silent when the horizon retired
 /// nothing — which is every store younger than 90 days.
 pub fn render_journal_horizon(journal: &JsonObject) -> Vec<String> {
     let horizoned = journal

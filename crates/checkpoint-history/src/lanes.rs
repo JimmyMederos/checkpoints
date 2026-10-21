@@ -1,8 +1,7 @@
-//! Lane manifests — the read side of `lanes.mjs` plus the three pinned lane
-//! codecs' `decode`/`blobRefs` (`files-lane.mjs`, `env-lane.mjs`,
-//! `state-lane.mjs`).
+//! Lane manifests — the read side of the lane registry plus the three pinned
+//! lane codecs' `decode`/`blobRefs` (files, env, state).
 //!
-//! SCOPE (lane rules): manifest DECODING only, for the reachability walk.
+//! SCOPE: manifest DECODING only, for the reachability walk.
 //! No restore planning execution, no capture, no `writeManifest`.
 //! `plan_restore` is included as the pure SHAPE (which lanes a restore may
 //! apply and why the rest were left out) — it performs no I/O and plans
@@ -39,8 +38,8 @@ pub struct Lane {
     pub capabilities: LaneCapabilities,
 }
 
-/// The engine's lane registry, read side. The port registers exactly the
-/// three lanes the frozen engine ships; an unknown lane is an unknown graph
+/// The engine's lane registry, read side. It registers exactly the
+/// three lanes the engine ships; an unknown lane is an unknown graph
 /// and every consumer fails closed on it.
 pub struct LaneRegistryReader {
     lanes: Vec<Lane>,
@@ -48,7 +47,7 @@ pub struct LaneRegistryReader {
 
 impl LaneRegistryReader {
     /// The pinned registry: files, env, state (all codec v1), in the order
-    /// `store.mjs` constructs them.
+    /// the store constructs them.
     pub fn engine_lanes() -> Self {
         LaneRegistryReader {
             lanes: vec![
@@ -67,11 +66,11 @@ impl LaneRegistryReader {
                     capabilities: LaneCapabilities {
                         restorable: true,
                         report_only: false,
-                        // Parity (D-1, Gate 2): the frozen engine's registry
+                        // The registry
                         // snapshot carries the env authority scopes into
-                        // store.json (`env-lane.mjs:198`, `SCOPES` at :30);
-                        // an empty list here wrote a different config byte
-                        // shape than every JS-written store.
+                        // store.json; an empty list here would write a
+                        // different config byte shape than every existing
+                        // store carries.
                         scopes: vec![
                             "process".into(),
                             "shell".into(),
@@ -126,7 +125,7 @@ impl Default for LaneRegistryReader {
 }
 
 /// A codec version as the format states it: an INTEGER >= 1. The old
-/// JS-style `>` comparison let a missing, null or string version sail past
+/// ECMAScript-style `>` comparison let a missing, null or string version sail past
 /// the too-new check as "not greater", so corruption of the one field that
 /// says which codec wrote a lane passed unseen. `code` is the refusal to
 /// raise (record entry vs manifest spell it differently).
@@ -160,14 +159,14 @@ fn record_codec_version(entry: &JsonValue, lane_name: &str) -> Result<i64, Error
     )
 }
 
-/// Read and decode a lane payload out of a record (`readManifest`).
+/// Read and decode a lane payload out of a record.
 ///
 /// - record carries no such lane → `lane/absent`;
 /// - unknown lane → `lane/unknown`;
 /// - `entry.codec_version > lane.codec_version` → `lane/codec-too-new`;
 /// - manifest blob read/hash-verify via the CAS reader (its own codes);
-/// - malformed manifest JSON → the `json/*` spelling of the JS raw
-///   `SyntaxError` (register #16).
+/// - malformed manifest JSON → the `json/*` spelling of a raw
+///   `SyntaxError`.
 pub fn read_manifest(
     blobs: &BlobReader,
     registry: &LaneRegistryReader,
@@ -415,7 +414,7 @@ fn decode_state_payload(payload: Option<JsonValue>) -> Result<JsonValue, Error> 
 /// The lane codec's `blobRefs`: every content object the lane put in the
 /// store, read FROM THE MANIFEST ENTRY, never by resolving a hash.
 ///
-/// Returns `Ok(None)` where the JS returns `null` — the lane saying it could
+/// Returns `Ok(None)` for `null` — the lane saying it could
 /// not tell from what it was given (the walk turns that into cannot-tell).
 /// env and state DECLARE empty: they store no content objects at all, and a
 /// declared-empty is a different fact from an absent declaration.
@@ -450,8 +449,8 @@ pub fn lane_blob_refs(lane_name: &str, payload: &JsonValue) -> Result<Option<Vec
 }
 
 /// `normalizeScopeSelectors` — the selector list a capture/plan is scoped
-/// by. REFUSES rather than narrowing to nothing. Ported for decode-side
-/// validation (the result is discarded there, exactly as in the JS decode).
+/// by. REFUSES rather than narrowing to nothing. Used for decode-side
+/// validation (the result is discarded there).
 pub fn normalize_scope_selectors(scope: Option<JsonValue>) -> Result<Option<Vec<String>>, Error> {
     let Some(scope) = scope else {
         return Ok(None);
@@ -514,16 +513,16 @@ pub fn normalize_scope_selectors(scope: Option<JsonValue>) -> Result<Option<Vec<
     Ok(Some(selectors))
 }
 
-/// JS `/(^|\/)\.\.(\/|$)/u` — a `..` path segment anywhere.
+/// ECMAScript `/(^|\/)\.\.(\/|$)/u` — a `..` path segment anywhere.
 fn has_dotdot_segment(path: &str) -> bool {
     path.split('/').any(|segment| segment == "..")
 }
 
 /// Which lanes a restore may actually apply, and why the rest were left out
-/// (`planRestore` — SHAPE ONLY: pure over the record, no I/O, no execution).
-/// Iterates lane entries in the JS order: `Object.entries(lanes).sort()` —
+/// (SHAPE ONLY: pure over the record, no I/O, no execution).
+/// Iterates lane entries in the order `Object.entries(lanes).sort()` gives —
 /// default pair-string sort, which for unique keys degenerates to a UTF-16
-/// code-unit key sort (ambiguity register #4).
+/// code-unit key sort.
 pub fn plan_restore(
     record: &CheckpointRecord,
     registry: &LaneRegistryReader,

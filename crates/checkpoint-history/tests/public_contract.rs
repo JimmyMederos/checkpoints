@@ -1,4 +1,4 @@
-//! Executable Wave 5 graph API, data-shape, and protocol-code snapshot.
+//! Executable graph API, data-shape, and protocol-code snapshot.
 
 use std::collections::BTreeSet;
 use std::fs;

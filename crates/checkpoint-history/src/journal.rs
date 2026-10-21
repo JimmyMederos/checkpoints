@@ -1,11 +1,11 @@
-//! `JournalReader` — the read side of `journal.mjs` (`journal.jsonl`).
+//! `JournalReader` — the read side of `journal.jsonl`.
 //!
 //! The torn-line law: a crash can tear only the LAST line. A torn final line
 //! is tolerated and RETURNED as `torn`; a torn INTERIOR line refuses
 //! `journal/torn-interior` (something rewrote the file). An absent file is an
 //! empty journal; an unreadable file propagates — never reads as empty.
 //!
-//! Also ported: the undo/redo target algebra, the anti-crutch checks, the
+//! Also here: the undo/redo target algebra, the anti-crutch checks, the
 //! rendered history view (limit selection FIRST, then the 30-day hide
 //! window — the order is what makes the announced count true), and the
 //! `describe_entry`/`human_age` rendering.
@@ -34,14 +34,14 @@ pub const JOURNAL_FILE: &str = "journal.jsonl";
 
 /// The journal's §8 read budget: "stream per line; 16 MiB per line"
 /// (CALIBRATED — rows embed full head-state snapshots, so they scale with
-/// head count, `src/store.mjs:843-849`). The role now lives in
-/// checkpoint-fs (`ByteBudget::JOURNAL_LINE`, ac2b5ef1); this constant is a
+/// head count). The role lives in
+/// checkpoint-fs (`ByteBudget::JOURNAL_LINE`); this constant is a
 /// pure alias kept so the call sites and the exported name do not move. A
-/// line past it refuses typed `fs/budget-exceeded` — carrying the F-6
-/// override hint — instead of buffering unboundedly (F-12).
+/// line past it refuses typed `fs/budget-exceeded` — carrying the
+/// override hint — instead of buffering unboundedly.
 pub const JOURNAL_LINE_BUDGET: ByteBudget = ByteBudget::JOURNAL_LINE;
 
-/// The journal row `kind`, classified the way the JS `=== "undo" | "redo" |
+/// The journal row `kind`, classified the way the ECMAScript `=== "undo" | "redo" |
 /// "command"` comparisons do. `Other` carries any unknown string — a
 /// hand-crafted `kind: "x"` is neither a rewind nor a command — and the raw
 /// value is always re-read from the row for rendering, so unknown kinds
@@ -141,7 +141,7 @@ impl<'a> JournalRow<'a> {
         js_field(self.raw, "kind")
     }
 
-    /// The row's `kind`, classified the way the JS `===` comparisons do.
+    /// The row's `kind`, classified the way the ECMAScript `===` comparisons do.
     pub fn kind(self) -> JournalKind {
         JournalKind::of(self.kind_raw())
     }
@@ -166,7 +166,7 @@ pub struct HistoryView {
 
 /// The read side of `CommandJournal`. No append: the read-only nucleus.
 /// Reads go through [`StoreFs`]: a symlinked `journal.jsonl` is a typed
-/// `fs/type-mismatch` refusal, never followed (F-4) — it can no longer be
+/// `fs/type-mismatch` refusal, never followed — it can no longer be
 /// swallowed as a torn tail.
 pub struct JournalReader {
     fs: StoreFs,
@@ -197,7 +197,7 @@ impl JournalReader {
 
     /// Parse the log, tolerating the ONE torn line a crash can leave. The
     /// file streams line-by-line under [`JOURNAL_LINE_BUDGET`] (§8); a line
-    /// past the budget refuses `fs/budget-exceeded` (F-12).
+    /// past the budget refuses `fs/budget-exceeded`.
     pub fn scan(&self) -> Result<JournalScan, Error> {
         let raw_lines = match self.fs.stream_lines(JOURNAL_FILE, JOURNAL_LINE_BUDGET)? {
             Some(lines) => lines,
@@ -277,7 +277,7 @@ impl JournalReader {
     }
 
     /// The entry an `undo` would reverse: the newest reversible command that
-    /// has not already been undone (`undoTarget`).
+    /// has not already been undone.
     pub fn undo_target(&self) -> Result<Option<JsonValue>, Error> {
         let entries = self.entries()?;
         let mut undone: Vec<String> = Vec::new(); // js_map_key set
@@ -317,7 +317,6 @@ impl JournalReader {
     }
 
     /// The entry a `redo` would re-apply: the most recently undone command
-    /// (`redoTarget`).
     pub fn redo_target(&self) -> Result<Option<JsonValue>, Error> {
         let entries = self.entries()?;
         let mut undone: Vec<JsonValue> = Vec::new();
@@ -369,7 +368,7 @@ impl JournalReader {
     }
 
     /// ANTI-CRUTCH, the redo half: the real store commands that have run
-    /// since the most recent rewind (`interveningCommands`).
+    /// since the most recent rewind.
     pub fn intervening_commands(&self) -> Result<Vec<JsonValue>, Error> {
         let entries = self.entries()?;
         let mut rewind_at: Option<usize> = None;
@@ -404,7 +403,7 @@ impl JournalReader {
         for entry in entries[start..].iter().rev() {
             let viewed = JournalRow::of(entry);
             let mut row = JsonObject::new();
-            // JS builds {seq, ts, kind, command: ?? null, summary,
+            // The row is {seq, ts, kind, command: ?? null, summary,
             // reversible, rewind} — keys whose value is `undefined` are
             // OMITTED by JSON.stringify downstream, so they are omitted here.
             if let Some(seq) = viewed.seq() {
@@ -451,7 +450,7 @@ impl JournalReader {
         let mut rows = Vec::new();
         for entry in commands[start..].iter().rev() {
             let viewed = JournalRow::of(entry);
-            // JS: {seq, ts, command, summary, reversible} — note `command`
+            // The row is {seq, ts, command, summary, reversible} — note `command`
             // has NO `?? null` here (unlike `history`); a missing key is
             // undefined and omitted downstream.
             let mut row = JsonObject::new();
@@ -478,14 +477,14 @@ impl JournalReader {
 }
 
 /// "undo: overwrite of main, 2m ago" — the named form the spec asks for
-/// (`describeEntry`). `now` is epoch milliseconds.
+/// `now` is epoch milliseconds.
 ///
-/// `new Date(entry.ts)` is ported with the strict-ISO parser (register #24
-/// fail-closed ruling): an unparseable or absent `ts` is NaN, `Math.max(0,
+/// `new Date(entry.ts)` is evaluated with the strict-ISO parser (an
+/// unparseable or absent `ts` fails closed): it is NaN, `Math.max(0,
 /// NaN)` is NaN, and the age ladder renders `"NaNd"` — the same degradation
-/// the JS produces for a row it cannot date.
+/// ECMAScript produces for a row it cannot date.
 pub fn describe_entry(entry: Option<&JsonValue>, now_ms: f64) -> String {
-    // JS guard is `if (!entry)` — falsy, not null-only.
+    // The guard is `if (!entry)` — falsy, not null-only.
     let Some(entry) = entry.filter(|e| js_truthy(e)) else {
         return "nothing to undo".to_string();
     };
@@ -502,7 +501,7 @@ pub fn describe_entry(entry: Option<&JsonValue>, now_ms: f64) -> String {
     format!("{summary} ({} ago)", human_age(age_ms))
 }
 
-/// The age ladder (`humanAge`). `Math.round` semantics (half toward
+/// The age ladder. `Math.round` semantics (half toward
 /// +Infinity, NaN falls through every comparison to the day branch —
 /// `"NaNd"`), never a refusal.
 pub fn human_age(ms: f64) -> String {
@@ -585,11 +584,11 @@ mod pure_tests {
             describe_entry(Some(&entry), 120_000.0),
             "overwrite of main (2m ago)"
         );
-        // A row without a usable ts ages as NaN, exactly as the JS renders it.
+        // A row without a usable ts ages as NaN.
         let undated = JsonValue::Object(JsonObject::from([("summary", JsonValue::from("x"))]));
         assert_eq!(describe_entry(Some(&undated), 0.0), "x (NaNd ago)");
         assert_eq!(describe_entry(None, 0.0), "nothing to undo");
-        // Missing summary renders "undefined" — the JS template literal.
+        // Missing summary renders "undefined" — the ECMAScript template literal.
         let bare = JsonValue::Object(JsonObject::from([(
             "ts",
             JsonValue::from("1970-01-01T00:00:00.000Z"),

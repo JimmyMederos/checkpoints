@@ -30,7 +30,7 @@ impl ForkWalker {
 }
 
 /// Where two lines parted, walking both chains one step at a time
-/// (`findForkPoint`). Returns the wire object
+/// Returns the wire object
 /// `{relationship, base, distance_a, distance_b, reads, complete, unreadable}`.
 /// `complete` is false when either chain hit a record that is not in this
 /// store — an incomplete walk never reports a confident `unrelated`.

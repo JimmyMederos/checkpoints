@@ -15,7 +15,7 @@ fn iso_ms(value: &JsonValue) -> Option<f64> {
     parse_iso_ms(value.as_str()?)
 }
 
-/// `store.mjs:captureProvenance` over read-side primitives. The result derives
+/// Capture provenance over read-side primitives. The result derives
 /// from the self-verifying records
 /// themselves, never from a side file — that property survives the port
 /// intact. A record with no `env` entry answers `null`.
@@ -303,7 +303,7 @@ pub fn capture_provenance(
         ("evidence_complete", JsonValue::Bool(evidence_complete)),
         ("notices", JsonValue::Array(notices)),
     ]);
-    // JS sets `shared_with` only in the ambiguous branch; the key is absent
+    // `shared_with` is set only in the ambiguous branch; the key is absent
     // otherwise (and canonicalize would refuse an undefined).
     if let Some(shared_with) = shared_with {
         provenance.set("shared_with", shared_with);

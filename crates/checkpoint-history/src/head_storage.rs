@@ -19,7 +19,7 @@ pub struct HeadStorage {
     pub checkpoints: Option<i64>,
 }
 
-/// Frozen `headStorage`: one collector walk per head; any incomplete walk
+/// Per-head storage: one collector walk per head; any incomplete walk
 /// yields unknown totals for that head, never a guessed zero.
 pub fn head_storage(store: &StoreReader) -> Result<Vec<HeadStorage>, Error> {
     let heads = store.heads.list()?;

@@ -1,7 +1,8 @@
-//! Store-backed behavioral tests: fixture stores written with the JS
+//! Store-backed behavioral tests: fixture stores written with the
 //! engine's exact byte law (see `tests/common`), exercised through the
 //! read-only readers. These pin BEHAVIOR; byte-for-byte agreement with the
-//! frozen JS engine is pinned separately by `tests/oracle.rs`.
+//! original JavaScript implementation was pinned separately by the
+//! `#[ignore]`d `tests/oracle.rs`.
 
 mod common;
 
@@ -125,7 +126,7 @@ fn serial_ambiguity_refuses_with_all_candidates() {
     let records = RecordStoreReader::new(&paths.records_dir);
 
     // Two record FILES sharing an 8-char prefix. Listing paths never parse
-    // content (as in JS), so hand-placed files are enough to pin the
+    // content, so hand-placed files are enough to pin the
     // refusal law; reads of them would fail integrity, which is not what
     // this test exercises.
     let a = "abcdef01".to_string() + &"0".repeat(56);
@@ -176,7 +177,7 @@ fn heads_list_current_and_missing() {
         .collect();
     assert_eq!(names, vec!["a", "A", "b"]);
 
-    // No current-head file → Absent (JS null).
+    // No current-head file → Absent (null).
     assert_eq!(heads.current().unwrap(), CurrentHead::Absent);
     write_current(&paths, "a", T0);
     assert_eq!(
@@ -486,7 +487,7 @@ fn fork_point_classifies_all_six_relationships() {
     assert_eq!(field(&fp, "relationship").as_str(), Some("same"));
     assert_eq!(field(&fp, "base").as_str(), Some(trunk[2].id.as_str()));
 
-    // descendant: a (the tip) sits BELOW b — JS names the relationship of A
+    // descendant: a (the tip) sits BELOW b — the relationship is named from A
     // to B (`parent === b` → a descends from b).
     let fp = find_fork_point(&records, &trunk[2].id, &trunk[0].id, None).unwrap();
     assert_eq!(field(&fp, "relationship").as_str(), Some("descendant"));
@@ -577,7 +578,7 @@ fn read_graph_smoke_and_budget() {
     assert_eq!(graph.g("budget").g("met").as_bool(), Some(false));
     assert_eq!(graph.g("budget").g("requested_bytes").as_int(), Some(10));
     assert!(graph.g("budget").g("actual_bytes").as_int().unwrap() > 10);
-    // Zero budget is the one refusal (JS: <= 0 or non-finite).
+    // Zero budget is the one refusal (<= 0 or non-finite).
     let err = read_graph(&records, &heads, now, "full", 0).unwrap_err();
     assert_eq!(err.code_string(), "graph/bad-budget");
     let err = read_graph(&records, &heads, now, "bogus", 64 * 1024).unwrap_err();
@@ -787,7 +788,7 @@ fn horizon_floor_keeps_offered_entries_at_any_age() {
     );
     assert!(horizon.keeps(entry).unwrap());
 
-    // collect_roots with NO horizon (the JS null) roots everything.
+    // collect_roots with NO horizon (null) roots everything.
     let records = RecordStoreReader::new(&paths.records_dir);
     let heads = HeadStoreReader::new(&paths.heads_dir, &paths.current_file);
     let blobs = checkpoint_cas::BlobReader::new(&paths);
@@ -813,11 +814,9 @@ fn horizon_floor_keeps_offered_entries_at_any_age() {
 
 #[test]
 fn cas_read_all_missing_hash_reports_undefined() {
-    // COMPAT NOTE (doctrine: accidental JS defects are not ported): a
-    // `{kind: "whole"}` descriptor with NO `hash` key is `undefined` in JS,
-    // and `String(undefined)` renders "undefined" — checkpoint-cas (Lane E)
-    // spells the `cas/bad-hash` message that way. The pre-swap local adapter
-    // coerced the missing key to null and said "null". This pins the
+    // A `{kind: "whole"}` descriptor with NO `hash` key is `undefined`,
+    // and `String(undefined)` renders "undefined" — checkpoint-cas
+    // spells the `cas/bad-hash` message that way (it must not say "null"). This pins the
     // CORRECTED byte. (Unreachable through `read_manifest`, which always
     // sets the key.)
     let root = temp_store("cas-undefined");

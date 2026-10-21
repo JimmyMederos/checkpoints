@@ -1,10 +1,10 @@
 //! Shared store-fixture builder for the history crate's tests.
 //!
-//! Everything here writes bytes EXACTLY as the frozen JS engine would:
+//! Everything here writes bytes EXACTLY as the engine does:
 //! records follow the `RecordStore.mint` draft shape and hash law, heads the
 //! `HeadStore.create` shape, journal rows are `canonicalize(row) + "\n"`,
 //! blobs land at `objects/<hh>/<hash>`. The readers under test then see a
-//! store that is indistinguishable from one the JS engine wrote.
+//! store that is indistinguishable from one the engine wrote.
 //!
 //! Compiled into each integration binary, so any one binary sees helpers the
 //! others use as dead code; the allowance is module-wide on purpose.
@@ -107,7 +107,7 @@ pub fn mint_record(
         ("lanes", JsonValue::Object(lanes)),
     ]);
     let id = compute_id(&draft).unwrap().to_string();
-    // mintSerial sees the store BEFORE this record is written, as in JS.
+    // The serial is minted against the store BEFORE this record is written.
     let reader = RecordStoreReader::new(&paths.records_dir);
     let short_serial = reader.mint_serial(&id).unwrap();
     let mut record = draft;
@@ -191,7 +191,7 @@ pub fn append_journal_raw(root: &Path, raw: &str) {
     file.write_all(raw.as_bytes()).unwrap();
 }
 
-/// A journal command row in the shape `store.mjs` commands append.
+/// A journal command row in the shape store commands append.
 pub fn journal_row(
     seq: i64,
     ts: &str,
@@ -216,7 +216,7 @@ pub fn journal_row(
 }
 
 /// A heads-snapshot value (`{heads: {name: {checkpoint_id} | null}}`), the
-/// shape undo/redo inverses carry — the full head object, as `store.mjs`
+/// shape undo/redo inverses carry — the full head object, as the store
 /// snapshots it, or null for a name that did not exist.
 pub fn heads_snapshot(pairs: &[(&str, Option<&str>)]) -> JsonValue {
     let heads: JsonObject = pairs
@@ -243,7 +243,7 @@ pub fn write_blob(paths: &StorePaths, bytes: &[u8]) -> String {
     hash
 }
 
-/// Write a lane manifest blob (`writeManifest`) and return the record's lane
+/// Write a lane manifest blob and return the record's lane
 /// entry `{codec_version, manifest_hash}`.
 pub fn write_manifest(
     paths: &StorePaths,

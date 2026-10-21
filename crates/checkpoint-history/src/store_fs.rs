@@ -1,5 +1,5 @@
 //! `StoreFs` — this crate's one filesystem authority over the store tree
-//! (F-4: the engine's read path goes through `checkpoint-fs`, like
+//! (the engine's read path goes through `checkpoint-fs`, like
 //! `checkpoint-integrity`'s receipts shim and `checkpoint-salvage`'s scans).
 //!
 //! Every store-member read resolves component-by-component from the opened
@@ -8,15 +8,15 @@
 //! `journal.jsonl` is a typed `fs/type-mismatch` refusal, never followed out
 //! of the root. Reads are bounded by the §8 role budgets (B1: a breach is a
 //! typed `fs/budget-exceeded` refusal naming path/role/limit, never silent
-//! truncation). Budgets are CALIBRATED per role (checkpoint-fs `budget.rs`,
-//! F-6) and an operator may RAISE one named role through
+//! truncation). Budgets are CALIBRATED per role (checkpoint-fs `budget.rs`)
+//! and an operator may RAISE one named role through
 //! `CHECKPOINT_RS_BUDGET_OVERRIDES` ([`BudgetPolicy`]); every
 //! `fs/budget-exceeded` refusal surfaced here carries the override hint, so
 //! a valid-but-oversized historical store names its own way through.
 //!
 //! Acquisition failure is recorded, not thrown, so each read site keeps its
-//! JS-paired behavior: an ABSENT store tree (ENOENT at root open) reads as
-//! absent at every member (the JS `ENOENT`-is-an-answer law, C8), while any
+//! paired behavior: an ABSENT store tree (ENOENT at root open) reads as
+//! absent at every member (the ENOENT-is-an-answer law, C8), while any
 //! other acquisition failure is the error every site would have raised.
 //! Mirrors `checkpoint-integrity/src/receipts.rs`'s `StoreFs`.
 
@@ -39,7 +39,7 @@ pub struct StoreFs {
     policy_error: Option<CheckpointError>,
 }
 
-/// A budget refusal names its own override path (F-6): the operator reading
+/// A budget refusal names its own override path: the operator reading
 /// `fs/budget-exceeded` learns exactly how to admit the member. The role
 /// comes from the refusal's own detail; the calibrated limit stays in place
 /// until the operator raises it.
@@ -85,7 +85,7 @@ impl StoreFs {
     /// Acquire the store root handle (the one ambient path resolution, per
     /// FS-THREAT-MODEL §4). Never fails: an acquisition error is recorded and
     /// surfaced at each read site instead. The budget policy comes from
-    /// `CHECKPOINT_RS_BUDGET_OVERRIDES` (F-6 operator override); a malformed
+    /// `CHECKPOINT_RS_BUDGET_OVERRIDES` (operator override); a malformed
     /// spec is recorded like an acquisition error and surfaces, typed, at the
     /// first budgeted read.
     pub fn open(root: &Path) -> Self {
@@ -142,7 +142,7 @@ impl StoreFs {
 
     /// `readFile(rel)` under the role budget: `Ok(None)` = absent. A
     /// symlinked member is `fs/type-mismatch`; an oversized one is
-    /// `fs/budget-exceeded` carrying the operator override hint (F-6); both
+    /// `fs/budget-exceeded` carrying the operator override hint; both
     /// typed, neither followed nor truncated. The operator policy raises the
     /// passed role budget before the read.
     pub fn read_file(
@@ -178,7 +178,7 @@ impl StoreFs {
     /// 16 MiB role is `ByteBudget::JOURNAL_LINE`), so the file itself streams
     /// without a whole-file ceiling while the sink enforces the per-line
     /// bound: a line past `line_budget` aborts the stream AT the breach and
-    /// refuses typed (`fs/budget-exceeded` with the F-6 override hint), never
+    /// refuses typed (`fs/budget-exceeded` with the override hint), never
     /// buffering the hostile line whole. The operator policy raises
     /// `line_budget` before the stream starts.
     pub fn stream_lines(
@@ -276,9 +276,9 @@ impl Write for LineSink {
     }
 }
 
-/// The JS readFile probe on a path that is a DIRECTORY fails EISDIR and the
+/// A read probe on a path that is a DIRECTORY fails EISDIR and the
 /// error propagates raw; reproduce that errno where the rooted handle
-/// reports a directory (Linux errno 21 — the campaign's evidence platform).
+/// reports a directory (Linux errno 21).
 pub(crate) fn eisdir() -> std::io::Error {
     std::io::Error::from_raw_os_error(21)
 }
@@ -286,7 +286,7 @@ pub(crate) fn eisdir() -> std::io::Error {
 /// Split a member directory path into (containing root, first component):
 /// the rooted handle opens at the PARENT so the member directory itself is
 /// walked as a no-follow component — a symlinked `records/` or `heads/`
-/// directory is then a typed refusal, never followed (F-4 repro 2).
+/// directory is then a typed refusal, never followed (repro 2).
 pub(crate) fn split_root(dir: &Path) -> (std::path::PathBuf, String) {
     match dir.file_name() {
         Some(name) => {
@@ -338,7 +338,7 @@ mod tests {
         }
     }
 
-    /// F-6: a member above the calibrated default refuses typed AND the
+    /// a member above the calibrated default refuses typed AND the
     /// refusal names the operator override path.
     #[test]
     fn over_calibrated_bound_refuses_naming_the_override() {
@@ -359,7 +359,7 @@ mod tests {
         assert!(err.detail.get("override").is_some());
     }
 
-    /// F-6: the operator-raised named role reads the same member fine; an
+    /// the operator-raised named role reads the same member fine; an
     /// override below the default cannot weaken the bound (raise-only).
     #[test]
     fn operator_raised_role_reads_and_raise_only_holds() {

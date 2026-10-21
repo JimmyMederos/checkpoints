@@ -1,12 +1,12 @@
-//! JS value coercions — the exact ECMA-262 behaviors the ported algorithms
+//! ECMAScript value coercions — the exact ECMA-262 behaviors the algorithms
 //! rely on when they handle UNVALIDATED stored data: `String()` coercion,
 //! truthiness, strict equality, `Object.keys`, `?.` field access,
 //! SameValueZero map keys, `Math.round`/`Math.max`, and `slice(-limit)`.
-//! Crate-private: a JS runtime shim is not public API. Each helper names the
-//! JS construct it ports.
+//! Crate-private: an ECMAScript runtime shim is not public API. Each helper
+//! names the ECMAScript construct it implements.
 //!
 //! Number rendering is `checkpoint_format::parse::js_number_to_string`
-//! directly (its `n == k` plain-integer case is fixed; lane D owns it).
+//! directly.
 
 use checkpoint_format::error::refusal;
 use checkpoint_format::{JsonObject, JsonValue};
@@ -18,15 +18,15 @@ pub(crate) use checkpoint_format::js::{
 use crate::error::Error;
 use crate::text::utf16_cmp;
 
-/// Sort exactly like JS default `.sort()`: every element is first converted
+/// Sort exactly like ECMAScript default `.sort()`: every element is first converted
 /// with `String(v)`, then compared by UTF-16 code unit.
 pub(crate) fn js_default_sort(values: &mut [JsonValue]) {
     values.sort_by(|a, b| utf16_cmp(&js_string(a), &js_string(b)));
 }
 
-/// JS `Object.keys(v)`: own enumerable keys of an object; a STRING's indices
+/// ECMAScript `Object.keys(v)`: own enumerable keys of an object; a STRING's indices
 /// (as decimal strings, by UTF-16 code unit); anything else `[]`.
-/// (`record.lanes ?? {}` then `Object.keys(...)` in `graph.mjs`/`store.mjs`.)
+/// (`record.lanes ?? {}` then `Object.keys(...)`.)
 pub(crate) fn js_object_keys(value: &JsonValue) -> Vec<String> {
     match value {
         JsonValue::Object(object) => object.keys().map(str::to_string).collect(),
@@ -37,23 +37,23 @@ pub(crate) fn js_object_keys(value: &JsonValue) -> Vec<String> {
     }
 }
 
-/// The key under which a JS `Map`/`Set` would store this value
-/// (SameValueZero), encoded so distinct JS values never collide. Uses the
+/// The key under which a ECMAScript `Map`/`Set` would store this value
+/// (SameValueZero), encoded so distinct ECMAScript values never collide. Uses the
 /// canonical encoding, which is injective over the persisted value model —
-/// with one recorded divergence: JS keys objects by IDENTITY (two equal
+/// with one recorded difference: ECMAScript keys objects by IDENTITY (two equal
 /// objects are distinct keys), and this keys them by value. Only observable
 /// for hand-crafted stores whose record `parents` carry arrays/objects.
 pub(crate) fn js_map_key(value: &JsonValue) -> Result<String, Error> {
     Ok(checkpoint_format::canonicalize(value)?)
 }
 
-/// JS `Math.round`: `floor(x + 0.5)` — half toward +Infinity, NaN stays NaN.
+/// ECMAScript `Math.round`: `floor(x + 0.5)` — half toward +Infinity, NaN stays NaN.
 /// (Rust `f64::round` halves AWAY from zero; they differ on negative halves.)
 pub(crate) fn js_round(x: f64) -> f64 {
     (x + 0.5).floor()
 }
 
-/// JS `Math.max(a, b)`: NaN in, NaN out (Rust `f64::max` discards NaN).
+/// ECMAScript `Math.max(a, b)`: NaN in, NaN out (Rust `f64::max` discards NaN).
 pub(crate) fn js_max(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() {
         f64::NAN
@@ -62,7 +62,7 @@ pub(crate) fn js_max(a: f64, b: f64) -> f64 {
     }
 }
 
-/// JS `arr.slice(-limit)`: the last `limit` elements, with JS's exact edge
+/// ECMAScript `arr.slice(-limit)`: the last `limit` elements, with its exact edge
 /// behavior — `slice(-0)`/`slice(0)` keep everything, and a NEGATIVE limit
 /// (so a positive argument to slice) drops that many from the front.
 pub(crate) fn js_slice_neg_limit_start(len: usize, limit: i64) -> usize {
@@ -73,7 +73,7 @@ pub(crate) fn js_slice_neg_limit_start(len: usize, limit: i64) -> usize {
     }
 }
 
-/// The record `parents[0] ?? null` expression with full JS value semantics:
+/// The record `parents[0] ?? null` expression with full ECMAScript value semantics:
 /// an array yields its first element (or null), a STRING indexes its first
 /// UTF-16 code unit (`"abc"[0] === "a"` — reachable only on hand-crafted
 /// records), anything else is null. Verified records constrain nothing about
@@ -90,8 +90,8 @@ pub(crate) fn first_parent_js(record: &JsonObject) -> Option<JsonValue> {
     }
 }
 
-/// `refuse("record/bad-id", ...)` — the `#pathFor` id gate from
-/// `records.mjs`, shared by every record read path. The JS regex test coerces
+/// `refuse("record/bad-id", ...)` — the id gate shared by every record
+/// read path. The ECMAScript regex test coerces
 /// non-strings (`/…/.test(5)` tests `"5"`), so any non-64-lowercase-hex value
 /// lands here.
 pub(crate) fn bad_id(id: &JsonValue) -> Error {
@@ -153,8 +153,8 @@ mod tests {
     #[test]
     fn number_rendering_matches_js() {
         // Pins `checkpoint_format::parse::js_number_to_string` at the use
-        // site (lane D owns it; the n == k plain-integer case once rendered
-        // "42." — fixed at eada6371, kept pinned here).
+        // site (the n == k plain-integer case once rendered
+        // "42." — fixed, kept pinned here).
         assert_eq!(js_number_to_string(42.0), "42");
         assert_eq!(js_number_to_string(5.0), "5");
         assert_eq!(js_number_to_string(0.0), "0");
@@ -221,7 +221,7 @@ mod tests {
 
     #[test]
     fn slice_neg_limit_start_matches_js() {
-        // entries.slice(-limit): the start index JS computes.
+        // entries.slice(-limit): the start index ECMAScript computes.
         assert_eq!(js_slice_neg_limit_start(3, 10), 0);
         assert_eq!(js_slice_neg_limit_start(10, 3), 7);
         assert_eq!(js_slice_neg_limit_start(0, 3), 0);
@@ -232,7 +232,7 @@ mod tests {
         let record = JsonObject::from([("parents", JsonValue::Array(vec![s("aaa"), s("bbb")]))]);
         assert_eq!(first_parent_js(&record), Some(s("aaa")));
         let empty = JsonObject::from([("parents", JsonValue::Array(vec![]))]);
-        assert_eq!(first_parent_js(&empty), None); // JS: undefined ?? null
+        assert_eq!(first_parent_js(&empty), None); // undefined ?? null
         let absent = JsonObject::new();
         assert_eq!(first_parent_js(&absent), None);
         // A string parents indexes its first UTF-16 unit.

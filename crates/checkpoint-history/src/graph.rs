@@ -1,12 +1,11 @@
-//! The whole save-DAG in one pass — `graph.mjs` read side plus the
-//! `budget.mjs` byte receipt.
+//! The whole save-DAG in one pass, plus the byte receipt.
 //!
-//! Ported behaviors:
+//! Behaviors:
 //! - ONE enumeration of the records directory; every record read EXACTLY
-//!   once (`readAll`). The JS runs this in a bounded-concurrency pool
-//!   (`GRAPH_READ_CONCURRENCY = 32`); the Rust port is synchronous — the
-//!   pool's Map insertion order is completion order in JS and masked by
-//!   re-sorts at every consumer (ambiguity register #47), so the RESULTS and
+//!   once. The original design read in a bounded-concurrency pool
+//!   (`GRAPH_READ_CONCURRENCY = 32`); this implementation is synchronous —
+//!   the pool's insertion order was completion order and masked by
+//!   re-sorts at every consumer, so the RESULTS and
 //!   budget semantics are identical and the constant is kept as pinned.
 //! - `record/missing` on the enumerate-then-read race answers `pruned` via
 //!   the enumerated set; every other read failure propagates — never a
@@ -116,8 +115,8 @@ impl NodeState {
 /// The default byte budget (`DEFAULT_GRAPH_BUDGET_BYTES`).
 pub const DEFAULT_GRAPH_BUDGET_BYTES: u64 = 64 * 1024;
 
-/// The pinned JS read-pool bound. The Rust port is synchronous; the constant
-/// is kept because it is INTERFACES-pinned and consumers may assert it.
+/// The pinned read-pool bound. Reads are synchronous; the constant
+/// is kept because it is part of the public surface and consumers may assert it.
 pub const GRAPH_READ_CONCURRENCY: usize = 32;
 
 /// Which rung of the budget ladder the payload came off. Reported, never
@@ -188,12 +187,12 @@ mod read;
 #[cfg(test)]
 mod tests;
 
-/// The whole DAG, as data (`readGraph`). Read-only; takes no lock.
+/// The whole DAG, as data. Read-only; takes no lock.
 ///
 /// `now` is the injected clock in epoch milliseconds — a view with no clock
 /// refuses (`graph/no-clock`) rather than reading one. `budget_bytes` is the
 /// payload byte ceiling, reported not enforced. Returns the sealed payload
-/// as a JSON value whose key order and byte length match the JS
+/// as a JSON value whose key order and byte length match the
 /// `JSON.stringify` of the same call.
 pub fn read_graph(
     records: &RecordStoreReader,
@@ -206,7 +205,7 @@ pub fn read_graph(
 }
 
 /// Where two lines parted, walking both chains one step at a time
-/// (`findForkPoint`). Returns the wire object
+/// Returns the wire object
 /// `{relationship, base, distance_a, distance_b, reads, complete, unreadable}`.
 /// `complete` is false when either chain hit a record that is not in this
 /// store — an incomplete walk never reports a confident `unrelated`.
@@ -236,7 +235,7 @@ pub struct Divergence {
 }
 
 impl Divergence {
-    /// The JS wire shape `{base, ahead, behind, complete}`.
+    /// The wire shape `{base, ahead, behind, complete}`.
     pub fn to_json(&self) -> JsonValue {
         JsonValue::Object(JsonObject::from([
             ("base", self.base.clone().unwrap_or(JsonValue::Null)),

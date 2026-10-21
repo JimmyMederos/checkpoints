@@ -14,12 +14,12 @@ use super::budget::fit_to_budget;
 use super::model::{compare_nodes, emit_node, order_heads, Node, NodeMap};
 use super::{GraphDetail, NodeState};
 
-/// The whole DAG, as data (`readGraph`). Read-only; takes no lock.
+/// The whole DAG, as data. Read-only; takes no lock.
 ///
 /// `now` is the injected clock in epoch milliseconds — a view with no clock
 /// refuses (`graph/no-clock`) rather than reading one. `budget_bytes` is the
 /// payload byte ceiling, reported not enforced. Returns the sealed payload
-/// as a JSON value whose key order and byte length match the JS
+/// as a JSON value whose key order and byte length match the
 /// `JSON.stringify` of the same call.
 pub(super) fn read_graph(
     records: &RecordStoreReader,
@@ -349,7 +349,7 @@ pub(super) fn read_graph(
 
     let current_json = match &current {
         CurrentHead::Absent => Some(JsonValue::Null),
-        CurrentHead::NoName => None, // JS `undefined`: the key is OMITTED
+        CurrentHead::NoName => None, // ECMAScript `undefined`: the key is OMITTED
         CurrentHead::Name(name) => Some(name.clone()),
     };
 
@@ -365,7 +365,7 @@ pub(super) fn read_graph(
     )
 }
 
-/// JS string `a > b` on timestamp fields: UTF-16 for two strings; two
+/// ECMAScript string `a > b` on timestamp fields: UTF-16 for two strings; two
 /// numbers compare numerically; a mixed pair coerces to NaN and is false.
 fn ts_greater_than(a: &JsonValue, b: &JsonValue) -> bool {
     match (a, b) {

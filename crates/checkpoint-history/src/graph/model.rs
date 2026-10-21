@@ -48,7 +48,7 @@ impl Node {
     }
 }
 
-/// An insertion-ordered map from JS map keys to nodes (JS `Map` insertion
+/// An insertion-ordered map from map keys to nodes (ECMAScript `Map` insertion
 /// order, keyed by [`js_map_key`]). `nodes` itself IS the insertion order,
 /// so no separate order bookkeeping is kept.
 pub(super) struct NodeMap {
@@ -64,7 +64,7 @@ impl NodeMap {
         }
     }
 
-    /// `nodes.get(id) ?? nodes.set(id, placeholder).get(id)` (`nodeFor`).
+    /// `nodes.get(id) ?? nodes.set(id, placeholder).get(id)`.
     pub(super) fn node_for(&mut self, id: &JsonValue) -> Result<&mut Node, Error> {
         let key = js_map_key(id)?;
         if let Some(&at) = self.index.get(&key) {
@@ -93,8 +93,8 @@ impl NodeMap {
 }
 
 /// `orderHeads`: the line that existed FIRST owns the history two lines
-/// share — `created_at` collation, then name. (Both are `localeCompare` in
-/// JS; ported as ICU-root-over-ASCII, which agrees with code-unit order for
+/// share — `created_at` collation, then name. (Both are `localeCompare`
+/// comparisons, implemented as ICU-root-over-ASCII, which agrees with code-unit order for
 /// well-formed ISO timestamps and hex ids, and differs — deliberately — for
 /// mixed-case names.)
 pub(super) fn order_heads(heads: &[JsonValue]) -> Vec<JsonValue> {
@@ -131,7 +131,7 @@ pub(super) fn compare_nodes(a: &Node, b: &Node) -> std::cmp::Ordering {
     let a_ts = js_truthy(&a.ts);
     let b_ts = js_truthy(&b.ts);
     if a_ts && b_ts && !js_strict_eq(&a.ts, &b.ts) {
-        // JS `a.ts < b.ts ? 1 : -1`. Strings compare UTF-16; two numbers
+        // ECMAScript `a.ts < b.ts ? 1 : -1`. Strings compare UTF-16; two numbers
         // compare numerically; a MIXED pair coerces a non-numeric string to
         // NaN and the comparison is false (a first) — reproduced arm by arm.
         let a_before_b = match (&a.ts, &b.ts) {
@@ -155,7 +155,7 @@ pub(super) fn compare_nodes(a: &Node, b: &Node) -> std::cmp::Ordering {
     locale_compare_ascii(&js_string(&a.id), &js_string(&b.id))
 }
 
-/// The wire shape of one node (`emitNode`): `children` does not ship; empty
+/// The wire shape of one node: `children` does not ship; empty
 /// and false fields are omitted.
 pub(super) fn emit_node(node: &Node) -> JsonValue {
     let mut out = JsonObject::from([
@@ -183,8 +183,8 @@ pub(super) fn emit_node(node: &Node) -> JsonValue {
     JsonValue::Object(out)
 }
 
-/// A node the ladder may never drop (`isProtected`), evaluated on the
-/// EMITTED shape exactly as the JS does.
+/// A node the ladder may never drop, evaluated on the
+/// EMITTED shape.
 pub(super) fn is_protected(node: &JsonValue) -> bool {
     // MUTANT:graph-budget-protection
     let heads = js_field(node, "heads").and_then(JsonValue::as_array);

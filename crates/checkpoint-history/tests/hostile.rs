@@ -1,4 +1,4 @@
-//! Hostile-store tests for the rooted read path (gate-1 review F-4 / F-12).
+//! Hostile-store tests for the rooted read path.
 //!
 //! The review's three repros — a symlinked record file opened and parsed, a
 //! symlinked `records/` directory verified on outside bytes, a symlinked
@@ -38,7 +38,7 @@ fn code_of(err: &checkpoint_history::Error) -> String {
     err.code_string()
 }
 
-/// F-4 repro 1: a record file replaced by a symlink out of the root was
+/// repro 1: a record file replaced by a symlink out of the root was
 /// opened, read, and parsed. Now it is a typed refusal, never followed.
 #[cfg(unix)]
 #[test]
@@ -71,7 +71,7 @@ fn symlinked_record_file_is_refused_not_followed() {
     assert_eq!(code_of(&err), "fs/type-mismatch", "has must refuse typed");
 }
 
-/// F-4 repro 2: the whole `records/` directory symlinked to an outside copy
+/// repro 2: the whole `records/` directory symlinked to an outside copy
 /// verified "intact" on outside bytes. Now the walk refuses typed.
 #[cfg(unix)]
 #[test]
@@ -96,7 +96,7 @@ fn symlinked_records_directory_is_refused_not_read() {
     assert_eq!(code_of(&err), "fs/type-mismatch", "list must refuse typed");
 }
 
-/// F-4 repro 3: a symlinked `journal.jsonl` pointing at one-line outside
+/// repro 3: a symlinked `journal.jsonl` pointing at one-line outside
 /// garbage was read through the link and swallowed as a torn tail (journal
 /// "intact", 0 entries). Now it is a typed refusal.
 #[cfg(unix)]
@@ -149,9 +149,9 @@ fn symlinked_current_head_is_refused() {
     );
 }
 
-/// F-12: a record past the 1 MiB record budget refuses typed
+/// a record past the 1 MiB record budget refuses typed
 /// `fs/budget-exceeded` (role `record`) instead of reading unbounded.
-/// F-6: the bound is the CALIBRATED 4 MiB (was the PROPOSED 1 MiB), and the
+/// the bound is the CALIBRATED 4 MiB (was the PROPOSED 1 MiB), and the
 /// refusal names the operator override path.
 #[test]
 fn oversized_record_read_refuses_budget_exceeded() {
@@ -182,7 +182,7 @@ fn oversized_record_read_refuses_budget_exceeded() {
                 e.detail.get("role").and_then(JsonValue::as_str),
                 Some("record")
             );
-            // F-6: the refusal names the override path.
+            // the refusal names the override path.
             assert!(
                 e.message.contains("CHECKPOINT_RS_BUDGET_OVERRIDES"),
                 "{}",
@@ -196,9 +196,9 @@ fn oversized_record_read_refuses_budget_exceeded() {
     assert!(records.has(&id).unwrap());
 }
 
-/// F-6: a record above the OLD 1 MiB default but within the calibrated
-/// 4 MiB bound reads fine under defaults (the JS engine slurps records
-/// whole — `records.mjs:200` — so Rust must not refuse what verify calls
+/// a record above the OLD 1 MiB default but within the calibrated
+/// 4 MiB bound reads fine under defaults (an earlier implementation read
+/// records whole, so the Rust reader must not refuse what verify calls
 /// intact).
 #[test]
 fn record_above_old_default_within_calibrated_bound_reads() {
@@ -232,7 +232,7 @@ fn record_above_old_default_within_calibrated_bound_reads() {
     );
 }
 
-/// F-12: a head file past the head budget refuses typed. F-6: the bound is
+/// a head file past the head budget refuses typed. the bound is
 /// the CALIBRATED 2 MiB (was the PROPOSED 64 KiB).
 #[test]
 fn oversized_head_read_refuses_budget_exceeded() {
@@ -264,7 +264,7 @@ fn oversized_head_read_refuses_budget_exceeded() {
     assert_eq!(code_of(&err), "fs/budget-exceeded");
 }
 
-/// F-12: the journal budget is PER LINE (§8: "stream per line; 16 MiB per
+/// the journal budget is PER LINE (§8: "stream per line; 16 MiB per
 /// line"): one 16 MiB+1 line refuses typed `fs/budget-exceeded`
 /// (role `journal-line`) without buffering the hostile line whole.
 #[test]

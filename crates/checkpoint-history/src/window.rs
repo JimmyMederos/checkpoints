@@ -1,4 +1,4 @@
-//! The 30-day hide window on history views — `history-window.mjs`.
+//! The 30-day hide window on history views.
 //!
 //! The window is a VIEW: nothing is removed from disk, hidden rows are
 //! counted and announced, it is applied AFTER the caller's limit selection
@@ -18,7 +18,7 @@ use crate::text::parse_iso_ms;
 /// config key and no env var.
 pub const HISTORY_HIDE_WINDOW_MS: f64 = 30.0 * 24.0 * 60.0 * 60.0 * 1000.0;
 
-/// How old a row is, as a named verdict (`classifyAge`). The wire strings
+/// How old a row is, as a named verdict. The wire strings
 /// are pinned — they surface as graph summary keys and node `age` labels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AgeVerdict {
@@ -42,11 +42,11 @@ impl AgeVerdict {
     }
 }
 
-/// How old is this row, as a named verdict (`classifyAge`).
+/// How old is this row, as a named verdict.
 ///
 /// The boundary is STRICT (`>`): a row exactly at the window edge is WITHIN.
-/// `ts` is parsed with the strict-ISO port of `Date.parse` (see
-/// `parse_iso_ms` — the register-#24 fail-closed ruling); anything else is
+/// `ts` is parsed with the strict-ISO subset of `Date.parse` (see
+/// `parse_iso_ms` — an unparseable timestamp fails closed); anything else is
 /// undated, and undated is always shown.
 pub fn classify_age(ts: Option<&JsonValue>, now: f64, window_ms: Option<f64>) -> AgeVerdict {
     let window_ms = window_ms.unwrap_or(HISTORY_HIDE_WINDOW_MS);
@@ -64,7 +64,7 @@ pub fn classify_age(ts: Option<&JsonValue>, now: f64, window_ms: Option<f64>) ->
     }
 }
 
-/// The receipt for the cut (`applyHideWindow`'s `window` field), as the JS
+/// The receipt for the cut (the `window` field), as an
 /// object with its exact key order.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WindowReceipt {
@@ -94,7 +94,7 @@ impl WindowReceipt {
 /// the rows to render and the receipt. `all: true` renders everything and
 /// still reports what the cut WOULD have hidden.
 ///
-/// Rows are arbitrary JS values in the engine; the verdict reads `row.ts`
+/// Rows are arbitrary ECMAScript values in the engine; the verdict reads `row.ts`
 /// with `?.` semantics (a non-object row is undated).
 pub fn apply_hide_window(
     rows: &[JsonValue],
@@ -150,7 +150,7 @@ pub fn apply_hide_window(
     ))
 }
 
-/// The sentence a person reads (`renderHideWindow`). Silence when nothing
+/// The sentence a person reads. Silence when nothing
 /// was cut.
 pub fn render_hide_window(window: &WindowReceipt) -> Vec<String> {
     if !window.applied || window.hidden < 1 {

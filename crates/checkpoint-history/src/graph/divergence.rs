@@ -52,16 +52,14 @@ pub(super) fn divergence(
 
     let (a_chain, a_complete) = walk(a_id)?;
     let (b_chain, b_complete) = walk(b_id)?;
-    // bIndex: first occurrence index per id (JS Map.set keeps the FIRST
-    // insertion's position; duplicate ids in a chain keep their earliest
-    // index — `bIndex.set` would overwrite. JS overwrites on duplicates:
-    // `new Map(b.chain.map((id, index) => [id, index]))` keeps the LAST
-    // value for a repeated key. Reproduce exactly.)
+    // bIndex: for a repeated id in a chain the LAST index wins
+    // (`new Map(b.chain.map((id, index) => [id, index]))` semantics: each
+    // `set` overwrites). Reproduce exactly.
     let mut b_index: Vec<(String, usize)> = Vec::new(); // js_map_key → index
     for (index, id) in b_chain.iter().enumerate() {
         let key = js_map_key(id)?;
         match b_index.iter_mut().find(|(k, _)| *k == key) {
-            Some(slot) => slot.1 = index, // last wins, like the JS Map
+            Some(slot) => slot.1 = index, // last wins, like a Map overwrite
             None => b_index.push((key, index)),
         }
     }

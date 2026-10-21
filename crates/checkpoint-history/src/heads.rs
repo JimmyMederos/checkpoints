@@ -1,18 +1,17 @@
-//! `HeadStoreReader` — the read side of `heads.mjs`.
+//! `HeadStoreReader` — the read side of head handling.
 //!
 //! Read-only nucleus: no create/move/setPromoted/delete/setCurrent.
 //!
-//! Ported behaviors:
-//! - `read`/`exists`/`current`: plain `JSON.parse` semantics (the JS does no
+//! Behaviors:
+//! - `read`/`exists`/`current`: plain `JSON.parse` semantics (no
 //!   field validation here); ENOENT is the one recognized absence —
 //!   `head/missing` for `read`, `false` for `exists`, `None` for `current`;
 //!   every other I/O error propagates;
 //! - `list`: every `*.json` file parsed, sorted by
-//!   `name.localeCompare(name)` — ported as `locale_compare_ascii` (ICU
-//!   root collation over ASCII; see the ambiguity register #1/#8 note in the
-//!   crate docs). A head file whose `name` is not a string crashes the JS
-//!   sort with a raw `TypeError`; here it is the typed `head/bad-shape`
-//!   refusal (the Rust spelling of that raw throw, register #16).
+//!   `name.localeCompare(name)` — implemented as `locale_compare_ascii` (ICU
+//!   root collation over ASCII; see the crate docs). A head file whose
+//!   `name` is not a string is the typed `head/bad-shape`
+//!   refusal.
 //!
 //! `divergence` is an ancestry walk over the RECORD DAG, not a head
 //! operation — it lives in [`crate::graph`] with the other DAG walks.
@@ -28,24 +27,24 @@ use crate::js::js_strict_eq;
 use crate::store_fs::{eisdir, member_rel, split_root, StoreFs};
 use crate::text::locale_compare_ascii;
 
-/// What `current-head.json` said, with the JS undefined/null distinction
-/// preserved: an absent FILE reads as `null` in JS (emitted as
+/// What `current-head.json` said, with the ECMAScript undefined/null distinction
+/// preserved: an absent FILE reads as `null` (emitted as
 /// `"current":null`), while a present file with no `name` key yields
 /// `undefined` (the key is OMITTED by `JSON.stringify`). Different bytes —
 /// so different variants here.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CurrentHead {
-    /// No `current-head.json` (JS: `null`).
+    /// No `current-head.json` (`null`).
     Absent,
-    /// The file parsed but carried no usable `name` (JS: `undefined`).
+    /// The file parsed but carried no usable `name` (`undefined`).
     NoName,
-    /// The `name` value, exactly as stored (JS returns it unvalidated).
+    /// The `name` value, exactly as stored (unvalidated).
     Name(JsonValue),
 }
 
 /// The read side of `HeadStore`. All reads go through [`StoreFs`] (the
 /// rooted handle at the store root): a symlinked `heads/` directory, head
-/// file, or `current-head.json` is a typed refusal, never followed (F-4);
+/// file, or `current-head.json` is a typed refusal, never followed;
 /// head bytes are read under `ByteBudget::HEAD`, the current-head file under
 /// `ByteBudget::CURRENT_HEAD` (§8/B1).
 pub struct HeadStoreReader {
@@ -93,9 +92,9 @@ impl HeadStoreReader {
 
     /// `exists`: ENOENT is the one recognized absence; the name-gate refusal
     /// and every other I/O error propagate (this answer is a write
-    /// permission in the full engine — it must not guess). The JS readFile
-    /// probe fails EISDIR on a directory named like a head — reproduced; a
-    /// symlinked head file is the F-4 typed refusal, never followed.
+    /// permission in the full engine — it must not guess). A read
+    /// probe fails EISDIR on a directory named like a head; a
+    /// symlinked head file is the typed refusal, never followed.
     pub fn exists(&self, name: &str) -> Result<bool, Error> {
         let rel = self.rel_for(name)?;
         match self.fs.metadata(&rel)? {
@@ -113,9 +112,9 @@ impl HeadStoreReader {
         }
     }
 
-    /// `read`: plain parse, no field validation (like the JS). ENOENT →
+    /// `read`: plain parse, no field validation. ENOENT →
     /// `head/missing`; malformed JSON propagates as the typed `json/*`
-    /// spelling of the JS raw `SyntaxError`. Read under `ByteBudget::HEAD`.
+    /// spelling of a raw `SyntaxError`. Read under `ByteBudget::HEAD`.
     pub fn read(&self, name: &str) -> Result<JsonValue, Error> {
         let rel = self.rel_for(name)?;
         let bytes = match self.fs.read_file(&rel, ByteBudget::HEAD)? {
@@ -152,8 +151,8 @@ impl HeadStoreReader {
             if !name.ends_with(".json") {
                 continue;
             }
-            // A directory named `*.json` fails the JS readFile probe EISDIR —
-            // reproduce it; a symlinked entry is the F-4 typed refusal.
+            // A directory named `*.json` fails the read probe EISDIR —
+            // reproduce it; a symlinked entry is the typed refusal.
             if entry.kind == EntryKind::Dir {
                 return Err(eisdir().into());
             }
@@ -177,9 +176,9 @@ impl HeadStoreReader {
             })?;
             heads.push(checkpoint_format::parse_json(&text)?);
         }
-        // The JS sort key is `a.name`; a head file whose `name` is not a
-        // string crashes JS with a raw TypeError mid-sort. Spell it typed
-        // (register #16) BEFORE sorting, so the comparator stays total.
+        // The sort key is `a.name`; a head file whose `name` is not a
+        // string is spelled as a typed refusal BEFORE sorting, so the
+        // comparator stays total.
         for head in &heads {
             if crate::js::js_field(head, "name")
                 .and_then(JsonValue::as_str)
@@ -195,12 +194,11 @@ impl HeadStoreReader {
                 ));
             }
         }
-        // JS stable-sorts by a.name.localeCompare(b.name). Rust's sort_by is
+        // ECMAScript stable-sorts by a.name.localeCompare(b.name). Rust's sort_by is
         // stable as well; residual ICU-equal ties are impossible for distinct
         // ASCII names (primary+tertiary distinguish case variants), and for
         // out-of-alphabet names the residual order is the readdir order — the
-        // same unreplicable-across-platforms input JS falls back to
-        // (ambiguity register #8).
+        // same platform-dependent input a locale sort falls back to.
         heads.sort_by(|a, b| {
             let an = crate::js::js_field(a, "name")
                 .and_then(JsonValue::as_str)
@@ -214,10 +212,10 @@ impl HeadStoreReader {
     }
 
     /// `current`: the name in `current-head.json`. Absent file →
-    /// [`CurrentHead::Absent`] (JS `null`); every other error — including a
+    /// [`CurrentHead::Absent`] (ECMAScript `null`); every other error — including a
     /// malformed file — propagates rather than reading as "no current head".
     /// Read under `ByteBudget::CURRENT_HEAD`; a symlinked file is refused
-    /// typed, never followed (F-4).
+    /// typed, never followed.
     pub fn current(&self) -> Result<CurrentHead, Error> {
         let bytes = match self
             .fs
@@ -241,7 +239,7 @@ impl HeadStoreReader {
             )
             .into());
         }
-        // JS: `JSON.parse(...).name` — no validation, undefined if absent.
+        // `JSON.parse(...).name` — no validation, undefined if absent.
         Ok(match crate::js::js_field(&value, "name") {
             Some(name) => CurrentHead::Name(name.clone()),
             None => CurrentHead::NoName,
@@ -250,7 +248,7 @@ impl HeadStoreReader {
 }
 
 /// Shared strict-equality helper for head-name vs current-name comparisons
-/// (`head.name === current`), where `current` carries the JS null/undefined
+/// (`head.name === current`), where `current` carries the ECMAScript null/undefined
 /// distinction.
 pub fn name_is_current(name: &JsonValue, current: &CurrentHead) -> bool {
     match current {

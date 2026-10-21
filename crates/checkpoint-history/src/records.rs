@@ -1,20 +1,20 @@
-//! `RecordStoreReader` — the read side of `records.mjs`.
+//! `RecordStoreReader` — the read side of record handling.
 //!
-//! Read-only nucleus: no mint, no writes. Ported behaviors:
+//! Read-only nucleus: no mint, no writes. Behaviors:
 //! - shard scan (`records/<hh>/<id>.json`); ENOENT directory = empty store,
 //!   every other listing error propagates (absent ≠ unreadable);
-//! - `list_ids` sorted with the JS default (UTF-16 code-unit) comparator;
+//! - `list_ids` sorted by UTF-16 code unit (the ECMAScript default comparator);
 //! - `read` = strict decode via `checkpoint-format` (schema-major gate and
 //!   both hash verifications), ENOENT → `record/missing`;
 //! - `resolve`: full id or lowercase hex serial prefix; ambiguity REFUSES
 //!   with the sorted candidate list, never a best match;
 //! - `traverse`: bounded ancestry walk (default 100) with pruned-parent
-//!   reporting and complete/truncated honesty, exactly as JS;
+//!   reporting and complete/truncated honesty;
 //! - `assert_acyclic_chain`: per-path cycle detection; diamonds are legal.
 //!
 //! `mint_serial` is read-only (it derives a display value from the id
-//! population) and is included for parity with the JS display semantics —
-//! the WRITE path that consumes it belongs to another lane.
+//! population) and is included so the display value is computed in one place;
+//! the WRITE path that consumes it belongs to the store crate.
 
 use std::path::Path;
 
@@ -58,7 +58,7 @@ impl EntryState {
 }
 
 impl ReadEntry {
-    /// The JS wire shape `{id, state, record}`.
+    /// The wire shape `{id, state, record}`.
     pub fn to_json(&self) -> JsonValue {
         JsonValue::Object(JsonObject::from([
             ("id", JsonValue::from(self.id.as_str())),
@@ -76,7 +76,7 @@ impl ReadEntry {
 
 /// The read side of `RecordStore`. All reads go through [`StoreFs`] (the
 /// rooted handle at the store root): a symlinked `records/` directory or
-/// record file is a typed `fs/type-mismatch` refusal, never followed (F-4),
+/// record file is a typed `fs/type-mismatch` refusal, never followed,
 /// and record bytes are read under `ByteBudget::RECORD` (§8/B1).
 pub struct RecordStoreReader {
     fs: StoreFs,
@@ -113,7 +113,7 @@ impl RecordStoreReader {
     /// short (`#idsForPrefix`). ENOENT shard = absent; anything else
     /// propagates — an unreadable shard must never read as an empty one.
     fn ids_for_prefix(&self, prefix: &str) -> Result<Vec<String>, Error> {
-        // prefix.length is a UTF-16 code-unit count in JS; slice likewise.
+        // prefix.length is a UTF-16 code-unit count; slice likewise.
         let shards: Vec<String> = if prefix.encode_utf16().count() >= 2 {
             vec![crate::text::utf16_prefix(prefix, 2)]
         } else {
@@ -126,7 +126,7 @@ impl RecordStoreReader {
                 None => continue,
             };
             for entry in entries {
-                // Node readdir decodes names lossily to UTF-8; mirror that.
+                // Directory names are decoded lossily to UTF-8.
                 let name = entry.name.to_string_lossy().into_owned();
                 if let Some(id) = name.strip_suffix(".json") {
                     ids.push(id.to_string());
@@ -138,7 +138,7 @@ impl RecordStoreReader {
 
     /// Subdirectory names of the records dir (`#shards`); ENOENT = empty. The
     /// enumeration's lstat types replace `file_type().is_dir()`: a symlinked
-    /// shard is skipped exactly as the JS `Dirent.isDirectory()` skips it.
+    /// shard is skipped (a symlink is not a directory entry here).
     fn shards(&self) -> Result<Vec<String>, Error> {
         let entries = match self.fs.read_dir(&self.prefix)? {
             Some(entries) => entries,
@@ -164,7 +164,7 @@ impl RecordStoreReader {
         Ok(names)
     }
 
-    /// All ids, sorted with the JS default comparator (`listIds`).
+    /// All ids, sorted with the ECMAScript default comparator.
     pub fn list_ids(&self) -> Result<Vec<String>, Error> {
         let mut ids = self.ids_for_prefix("")?;
         ids.sort_by(|a, b| utf16_cmp(a, b));
@@ -178,10 +178,9 @@ impl RecordStoreReader {
 
     fn has_value(&self, id: &JsonValue) -> Result<bool, Error> {
         let rel = self.rel_for(id)?;
-        // JS probes with readFile (not stat): a directory named like a record
-        // fails EISDIR and PROPAGATES — reproduced. A SYMLINKED record file
-        // the JS would have followed is the F-4 typed refusal instead; the
-        // rooted lstat never follows it.
+        // Presence is probed with a read (not stat): a directory named like a
+        // record fails EISDIR and PROPAGATES. A SYMLINKED record file is the
+        // typed refusal; the rooted lstat never follows it.
         match self.fs.metadata(&rel)? {
             None => Ok(false),
             Some(meta) => match meta.kind {
@@ -199,15 +198,15 @@ impl RecordStoreReader {
 
     /// Strict read: parse, schema-major gate, both hash verifications
     /// (`read`). ENOENT → `record/missing`; malformed JSON is the typed
-    /// `json/*` spelling of the JS raw `SyntaxError` (see format crate docs).
+    /// `json/*` spelling of a raw `SyntaxError` (see format crate docs).
     /// The bytes are read under `ByteBudget::RECORD` (§8): an oversized
     /// record refuses `fs/budget-exceeded`, a symlinked one `fs/type-mismatch`.
     pub fn read(&self, id: &RecordId) -> Result<CheckpointRecord, Error> {
         self.read_value(&JsonValue::from(id.as_str()))
     }
 
-    /// `read` over a raw JS value — the walks' cursors carry JS value
-    /// semantics (a non-string id hits the same `record/bad-id` gate the JS
+    /// `read` over a raw value — the walks' cursors carry ECMAScript value
+    /// semantics (a non-string id hits the same `record/bad-id` gate the
     /// regex coercion produces).
     pub(crate) fn read_value(&self, id: &JsonValue) -> Result<CheckpointRecord, Error> {
         let rel = self.rel_for(id)?;
@@ -221,8 +220,8 @@ impl RecordStoreReader {
                 ));
             }
         };
-        // Node's readFile(path, "utf8") lossy-decodes; the format crate's
-        // parser refuses invalid UTF-8 instead (pinned divergence).
+        // A lossy UTF-8 read would change content; the format crate's
+        // parser refuses invalid UTF-8 instead.
         let text = String::from_utf8(text).map_err(|_| {
             refusal(
                 "json/invalid-utf8",
@@ -233,7 +232,7 @@ impl RecordStoreReader {
         Ok(decode_record(&text)?)
     }
 
-    /// Byte length of the record file (`sizeOf` in reachability.mjs): lstat
+    /// Byte length of the record file: lstat
     /// through the root handle, never following a symlink. Absent is the
     /// ENOENT-shaped error the walk turns into cannot-tell, never a coerced 0.
     pub fn byte_size(&self, id: &RecordId) -> Result<u64, Error> {
@@ -251,12 +250,12 @@ impl RecordStoreReader {
     }
 
     /// `read`, but a thinned/absent record answers `pruned` instead of
-    /// throwing (`readIfPresent`).
+    /// throwing.
     pub fn read_if_present(&self, id: &RecordId) -> Result<ReadEntry, Error> {
         self.read_if_present_value(&JsonValue::from(id.as_str()))
     }
 
-    /// `read_if_present` over a raw JS value (see [`RecordStoreReader::read_value`]).
+    /// `read_if_present` over a raw ECMAScript value (see [`RecordStoreReader::read_value`]).
     pub(crate) fn read_if_present_value(&self, id: &JsonValue) -> Result<ReadEntry, Error> {
         if !self.has_value(id)? {
             let JsonValue::Str(id) = id else {
@@ -280,7 +279,7 @@ impl RecordStoreReader {
     }
 
     /// The shortest unique display serial for `id`, at least 8 hex chars,
-    /// extended until no OTHER known id shares the prefix (`mintSerial`).
+    /// extended until no OTHER known id shares the prefix.
     /// Read-only: derives a display value from the id population.
     pub fn mint_serial(&self, id: &str) -> Result<String, Error> {
         let siblings: Vec<String> = self
@@ -303,9 +302,8 @@ impl RecordStoreReader {
     /// a refusal listing them all — never a best match (`resolve`).
     ///
     /// The success value is a validated [`RecordId`]. A FOREIGN store could
-    /// keep a non-hex `<name>.json` file the JS would resolve and only then
-    /// refuse downstream at the read gate; this port refuses at resolve with
-    /// the SAME `record/bad-id` code, message, and detail bytes the JS read
+    /// keep a non-hex `<name>.json` file; this crate refuses at resolve with
+    /// the SAME `record/bad-id` code, message, and detail bytes the read
     /// gate produces (`RecordId::new` IS that gate). Unreachable on any
     /// store the engine wrote.
     pub fn resolve(&self, reference: &str) -> Result<RecordId, Error> {
@@ -383,7 +381,7 @@ impl RecordStoreReader {
             let next = if pruned {
                 None
             } else {
-                // parents[0] ?? null — full JS value semantics (a string
+                // parents[0] ?? null — full ECMAScript value semantics (a string
                 // `parents` indexes its first char; see js::first_parent_js).
                 first_parent_js(entry.record.as_ref().expect("present entry").value())
             };
@@ -416,9 +414,9 @@ impl RecordStoreReader {
                 EntryState::Present => {
                     match entry.record.as_ref().and_then(|r| r.value().get("parents")) {
                         Some(JsonValue::Array(parents)) => Some(parents.clone()),
-                        // `record.parents` absent/null → JS yields null → no walk.
+                        // `record.parents` absent/null → no walk.
                         None | Some(JsonValue::Null) => None,
-                        // A non-array, non-null `parents` makes the JS
+                        // A non-array, non-null `parents` makes the iteration
                         // `for (const parent of …)` throw a raw TypeError
                         // (ambiguity register #16: raw surfaces are unpinned);
                         // spelled here with the mint-side refusal that carries
@@ -446,13 +444,13 @@ pub struct TraverseResult {
     pub truncated: bool,
 }
 
-/// Per-path cycle detection over a parent lookup (`assertAcyclicChain`).
+/// Per-path cycle detection over a parent lookup.
 ///
 /// A node reached twice is NOT a cycle — it is a shared ancestor, which a
 /// diamond produces legitimately. Only a node reached again ON THE SAME PATH
-/// is a loop. Nodes are JS values and compared with `===` semantics (ids are
-/// strings on every reachable path; the value generality is for parity with
-/// the pure-JS function's contract).
+/// is a loop. Nodes are ECMAScript values and compared with `===` semantics (ids are
+/// strings on every reachable path; the value generality keeps the
+/// function's contract).
 pub fn assert_acyclic_chain(
     id: &JsonValue,
     parents: &[JsonValue],

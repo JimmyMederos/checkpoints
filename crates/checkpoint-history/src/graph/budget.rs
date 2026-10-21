@@ -7,11 +7,11 @@ use crate::error::{refusal, Error};
 use crate::js::js_field;
 
 // ---------------------------------------------------------------------------
-// budget.mjs
+// Budget ladder
 // ---------------------------------------------------------------------------
 
 /// Stamp the exact byte length of the payload onto the payload
-/// (`sealBudget`). `result.budget` must already exist with `actual_bytes`
+/// `result.budget` must already exist with `actual_bytes`
 /// and `met` present — their WIDTH is part of what is measured.
 fn seal_budget(mut result: JsonObject, budget_bytes: u64) -> Result<JsonObject, Error> {
     let budget = result
@@ -44,9 +44,9 @@ fn seal_budget(mut result: JsonObject, budget_bytes: u64) -> Result<JsonObject, 
 // fitToBudget — the ladder
 // ---------------------------------------------------------------------------
 
-/// Assemble the payload in the JS key order:
+/// Assemble the payload in the pinned key order:
 /// `{nodes, lines, fork_points, unnamed, current, summary}` (the `current`
-/// key omitted when the JS value would be `undefined`), then
+/// key omitted when the value would be `undefined`), then
 /// `detail_requested`, `detail_applied`, `budget`.
 #[allow(clippy::too_many_arguments)]
 fn assemble(
@@ -89,7 +89,7 @@ fn assemble(
     out
 }
 
-/// THE LADDER (`fitToBudget`): floor always rendered; rows dropped
+/// THE LADDER: floor always rendered; rows dropped
 /// oldest-first (the rendered array is newest-first, so the drop walks it
 /// backward); dropped rows refilled newest-first; a corrective pass
 /// reconciles the estimate with the exact receipt; the budget is REPORTED,

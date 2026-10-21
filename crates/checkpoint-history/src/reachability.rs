@@ -1,4 +1,4 @@
-//! Reachability — `reachability.mjs`: what the store must keep.
+//! Reachability: what the store must keep.
 //!
 //! ONE WALK, SHARED: the byte columns and the collector ask the same
 //! question of the same code. The governing asymmetry: the walk may conclude
@@ -78,7 +78,7 @@ impl RootKind {
 pub const JOURNAL_SNAPSHOT_KEYS: [&str; 2] = ["inverse", "forward"];
 
 /// The horizon's arming line (`JOURNAL_HORIZON_ARMED`). Armed means journal
-/// entries can stop being ROOTS — deleting is `sweep.mjs`'s separate
+/// entries can stop being ROOTS — deleting is GC's separate
 /// constant and stays out of this read-only crate entirely.
 pub const JOURNAL_HORIZON_ARMED: bool = true;
 
@@ -115,9 +115,8 @@ pub struct ReachableObject {
 }
 
 impl ReachableObject {
-    /// The JS wire shape `{kind, hash|id, bytes, roots}` — blobs carry their
-    /// id under `hash`, records under `id` (the JS object is built as
-    /// `{kind, id, bytes, roots}` for both; see module report note).
+    /// The wire shape `{kind, hash|id, bytes, roots}` — blobs carry their
+    /// id under `hash`, records under `id`.
     pub fn to_json(&self) -> JsonValue {
         JsonValue::Object(JsonObject::from([
             ("kind", JsonValue::from(self.kind.as_str())),
@@ -159,11 +158,11 @@ fn cannot_tell<T>(reason: &str, detail: JsonObject) -> WalkOutcome<T> {
     }
 }
 
-/// `error?.code` as a JS consumer sees it (`reachability.mjs` reads exactly
-/// that). A `cas/object-unreadable` refusal is checkpoint-cas's typed
-/// stand-in for the raw OS error the JS throws — the JS-observable `.code`
-/// (the Node errno spelling) rides in its `detail.code`, so read it back
-/// out. Every other error's code IS the refusal code, unchanged.
+/// An error's `code` as a consumer sees it. A `cas/object-unreadable`
+/// refusal is checkpoint-cas's typed stand-in for the raw OS error — the
+/// observable `.code` (the errno spelling) rides in its `detail.code`, so
+/// read it back out. Every other error's code IS the refusal code,
+/// unchanged.
 fn js_error_code(err: &Error) -> String {
     if let Error::Checkpoint(e) = err {
         if e.code == "cas/object-unreadable" {
@@ -184,20 +183,20 @@ pub struct CollectedRoots {
     pub journal: JsonObject,
 }
 
-/// The stores the walk reads from — `store` in the JS signatures.
+/// The stores the walk reads from.
 pub struct WalkStores<'a> {
     pub records: &'a RecordStoreReader,
     pub heads: &'a HeadStoreReader,
     pub journal: &'a JournalReader,
     pub blobs: &'a BlobReader,
     pub registry: &'a LaneRegistryReader,
-    /// `paths` in the JS signature. Retained for API stability; record byte
+    /// Store paths. Retained for API stability; record byte
     /// sizes now come from `records.byte_size` through the rooted handle.
     pub records_dir: PathBuf,
 }
 
 /// A head that is not there and a head we could not read are DIFFERENT
-/// facts (`readHeadForRoot`): `head/missing` is the recognized absence;
+/// facts: `head/missing` is the recognized absence;
 /// every other failure is a refusal to answer, never a quietly shorter
 /// root list.
 fn read_head_for_root(
@@ -258,12 +257,12 @@ fn add_root(
 }
 
 /// Every root, enumerated in one place, each carrying why it is one
-/// (`collectRoots`). REFUSES to answer (cannot-tell) rather than returning a
+/// REFUSES to answer (cannot-tell) rather than returning a
 /// short list — a shorter root list is exactly the shape of the accident.
 ///
 /// `read_intent` reads the in-flight restore intent (`None` = no restore
 /// file); `journal_horizon` is the pinned policy predicate (`None` = no
-/// horizon — the JS `null`).
+/// horizon — the ECMAScript `null`).
 ///
 /// `closing_heads` names heads a retention plan is about to close: they are
 /// SKIPPED as `head` roots (the one place a head is a root purely by being a
@@ -323,7 +322,7 @@ pub fn collect_roots(
 
     match stores.heads.current() {
         Ok(current) => {
-            // `if (current)` — JS truthiness on the name value.
+            // `if (current)` — ECMAScript truthiness on the name value.
             let current_name = match &current {
                 crate::heads::CurrentHead::Absent => None,
                 crate::heads::CurrentHead::NoName => None,
@@ -393,7 +392,7 @@ pub fn collect_roots(
                 JsonValue::Bool(_) => "boolean",
                 JsonValue::Int(_) | JsonValue::ApiNumber(_) => "number",
                 JsonValue::Str(_) => "string",
-                JsonValue::Array(_) => "object", // JS typeof [] === "object"
+                JsonValue::Array(_) => "object", // ECMAScript typeof [] === "object"
                 JsonValue::Object(_) => unreachable!(),
             };
             return Ok(cannot_tell(
@@ -512,7 +511,7 @@ pub fn collect_roots(
 }
 
 /// Every object reachable from every root, or an honest refusal to say
-/// (`reachableObjects`). The frontier is (recordId, rootLabel) pairs — a
+/// The frontier is (recordId, rootLabel) pairs — a
 /// record reached from two roots is marked once and carries both labels.
 /// There is deliberately NO bound: a bounded mark set is a wrong answer.
 pub fn reachable_objects(
@@ -585,13 +584,13 @@ fn reachable_objects_with(
 
     // `sizeOf`: an unreadable object size is never coerced to 0 — it is
     // UNREADABLE as its own fact, which the caller turns into cannot-tell.
-    // Sizes come through the contained readers now (F-4): record files via
+    // Sizes come through the contained readers now: record files via
     // the rooted handle's lstat, blobs via `BlobReader::size` (which refuses
     // a symlinked object); neither follows a link out of the store.
 
-    /// `sizeOf` for a blob, keeping the old `fs::metadata` spellings: absent
+    /// Size of a blob, keeping the `fs::metadata` spellings: absent
     /// reads as `ENOENT`; an unreadable/symlinked object carries the errno
-    /// spelling the JS would have thrown (read back out of
+    /// spelling (read back out of
     /// `cas/object-unreadable`'s detail, as `js_error_code` does).
     fn blob_size(blobs: &BlobReader, hash: &ContentHash) -> Result<u64, String> {
         match blobs.size(hash) {
@@ -675,7 +674,7 @@ fn reachable_objects_with(
 
         // The root's id is UNVALIDATED BY DESIGN (a hand-crafted head can
         // name a non-hex id); the walk hits the `record/bad-id` gate
-        // downstream exactly as the JS does — hence the raw-value read.
+        // downstream — hence the raw-value read.
         let entry = match stores
             .records
             .read_if_present_value(&JsonValue::from(id.as_str()))
@@ -749,8 +748,8 @@ fn reachable_objects_with(
                     ]),
                 ));
             };
-            // `store.blobs.pathFor(manifestHash)` is evaluated BEFORE the
-            // note in JS — a `cas/bad-hash` refusal propagates OUT of the
+            // The manifest hash is validated BEFORE the
+            // note — a `cas/bad-hash` refusal propagates OUT of the
             // walk rather than becoming cannot-tell. The hash gate is
             // `ContentHash::new`; `path_for` itself is infallible past it.
             let manifest_hash = ContentHash::new(manifest_hash)?;
@@ -781,8 +780,8 @@ fn reachable_objects_with(
                     ]),
                 ));
             }
-            // (The JS `lane-declares-no-blob-refs` branch is unreachable
-            // here: this port's registry carries exactly the three pinned
+            // (A `lane-declares-no-blob-refs` branch is unreachable
+            // here: the registry carries exactly the three pinned
             // lanes, all of which declare blobRefs.)
 
             let payload = match read_manifest(stores.blobs, stores.registry, record, lane_name) {
@@ -885,13 +884,13 @@ fn reachable_objects_with(
 /// A completed mark set (`{complete: true, objects, records, roots}`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReachableSet {
-    /// Insertion order = first-marking order, as the JS `Map`.
+    /// Insertion order = first-marking order, as the ECMAScript `Map`.
     pub objects: Vec<ReachableObject>,
     pub records: i64,
     pub roots: Vec<Root>,
 }
 
-/// Total bytes of a completed mark set (`totalBytes`). Refuses to total an
+/// Total bytes of a completed mark set. Refuses to total an
 /// incomplete one — `gc/incomplete-mark`.
 pub fn total_bytes(marked: &WalkOutcome<ReachableSet>) -> Result<u64, Error> {
     match marked {
