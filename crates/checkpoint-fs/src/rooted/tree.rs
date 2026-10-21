@@ -527,6 +527,38 @@ impl<D: DirHandle> RootedDir<D> {
         }
     }
 
+    /// Set the permission bits of the DIRECTORY at `rel` (the counterpart of
+    /// [`RootedDir::chmod`], which is for regular files only). It exists so a
+    /// read-only directory (Go's module cache is the common case) can be made
+    /// writable before its entries are removed. The mode is masked to the
+    /// permission bits (`0o7777`). Same no-follow discipline end to end: the
+    /// parent walk refuses symlinked components, a symlink at the name is
+    /// `fs/type-mismatch`, and the mode is applied through a no-follow opened
+    /// handle. `Ok(None)` = absent; a non-directory is `fs/type-mismatch`.
+    pub fn chmod_dir(&self, rel: &str, mode: u32) -> Result<Option<()>, CheckpointError> {
+        let components = validate_rel_path(rel)?;
+        let (dir, last) = match self.walk_parent(&components, rel)? {
+            Some(pair) => pair,
+            None => return Ok(None),
+        };
+        let name = OsStr::new(last);
+        match dir.symlink_metadata(name) {
+            Ok(meta) => {
+                if meta.kind != EntryKind::Dir {
+                    return Err(type_mismatch(rel, "directory", meta.kind.describe()));
+                }
+            }
+            Err(e) if is_absent(&e) => return Ok(None),
+            Err(e) => return Err(io_err(e, "inspect", rel)),
+        }
+        match dir.chmod(name, mode & 0o7777) {
+            Ok(()) => Ok(Some(())),
+            Err(e) if is_absent(&e) => Ok(None),
+            Err(e) if nofollow_refused(&e) => Err(type_mismatch(rel, "directory", "symlink")),
+            Err(e) => Err(io_err(e, "chmod", rel)),
+        }
+    }
+
     /// Walk all `components` to a directory handle. `Ok(None)` = an
     /// intermediate is absent. Every opened component is checked against the
     /// forbidden-identity set BEFORE the walk descends through it (BLOCKER 1
