@@ -186,11 +186,17 @@ pub(crate) fn log_footer(result: &JsonValue) -> Vec<String> {
 }
 
 /// Characters that may not appear in a message or be shown as themselves:
-/// control characters (Cc) other than a newline, and every format (Cf) or
-/// line/paragraph separator (Zl, Zp) character. The Cf ones reorder text
-/// (bidi overrides and isolates U+202A-202E, U+2066-2069, marks U+200E-200F,
-/// U+061C), hide it (zero-width U+200B-200D, U+2060-2064, U+FEFF, tags
-/// U+E0001, U+E0020-E007F, soft hyphen) or break lines (U+2028, U+2029). The
+/// control characters (Cc) other than a newline, line and paragraph
+/// separators (Zl, Zp), and the format (Cf) characters that reorder, hide or
+/// break text: bidi embeddings, overrides and isolates (U+202A-202E,
+/// U+2066-2069 and the deprecated U+206A-206F), the zero-width space U+200B,
+/// the invisible operators U+2060-2064, U+FEFF, the tag characters, and the
+/// few scripts' prefix marks. Kept, because they are part of real text: the
+/// zero-width joiner and non-joiner U+200D and U+200C (emoji sequences;
+/// Persian, Indic and Arabic-script words), the strong direction marks
+/// LRM, RLM and ALM (U+200E, U+200F, U+061C: they set how neutral characters
+/// resolve beside Hebrew or Arabic and neither override nor embed anything),
+/// and the soft hyphen U+00AD (a hyphenation hint that moves nothing). The
 /// table is explicit so it does not depend on a Unicode version.
 pub(crate) fn is_hidden_or_control(c: char) -> bool {
     if c == '\n' {
@@ -201,15 +207,13 @@ pub(crate) fn is_hidden_or_control(c: char) -> bool {
     }
     matches!(
         c as u32,
-        0x00AD
-            | 0x0600..=0x0605
-            | 0x061C
+        0x0600..=0x0605
             | 0x06DD
             | 0x070F
             | 0x0890..=0x0891
             | 0x08E2
             | 0x180E
-            | 0x200B..=0x200F
+            | 0x200B
             | 0x2028..=0x202E
             | 0x2060..=0x2064
             | 0x2066..=0x206F
@@ -630,6 +634,13 @@ mod message_tests {
 
     #[test]
     fn a_stored_message_cannot_reorder_hide_or_break_the_terminal() {
+        // Joiners and direction marks are text and pass through.
+        assert_eq!(
+            one_line(
+                "\u{1F468}\u{200D}\u{1F469} \u{645}\u{200C}\u{6CC} \u{200E}x\u{200F} co\u{AD}op"
+            ),
+            "\u{1F468}\u{200D}\u{1F469} \u{645}\u{200C}\u{6CC} \u{200E}x\u{200F} co\u{AD}op"
+        );
         let hostile = "a\u{202e}b\u{2066}c\u{200b}d\u{feff}e\u{2028}f\u{1b}[31mg\u{e0041}h";
         let shown = one_line(hostile);
         assert!(shown.chars().all(|c| !is_hidden_or_control(c)), "{shown:?}");

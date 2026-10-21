@@ -229,11 +229,6 @@ fn bad_messages_are_refused_before_anything_is_saved() {
             1,
         ),
         (
-            vec!["save", "-m", "soft\u{ad}hyphen"],
-            "save/message-control-characters",
-            1,
-        ),
-        (
             vec!["save", "-m", "tag\u{e0041}"],
             "save/message-control-characters",
             1,
@@ -260,6 +255,19 @@ fn bad_messages_are_refused_before_anything_is_saved() {
         );
     }
     assert_eq!(w.heads(), before, "a refused save moved a head");
+    // Joiners are text, not controls: emoji sequences (ZWJ), Persian and Indic
+    // words (ZWNJ), direction marks beside Hebrew/Arabic, and soft hyphens.
+    for text in [
+        "family \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}",
+        "\u{645}\u{6CC}\u{200C}\u{62E}\u{648}\u{627}\u{647}\u{645} \u{62F}\u{627}\u{646}\u{644}\u{648}\u{62F}",
+        "\u{915}\u{94D}\u{200D}\u{937} \u{200E}\u{5E9}\u{5DC}\u{5D5}\u{5DD}\u{200F}",
+        "co\u{AD}operate",
+    ] {
+        let out = w.run(&["save", "-m", text, "--allow-unchanged"]);
+        assert_eq!(out.code, 0, "{text:?}: {}{}", out.stdout, out.stderr);
+        let show = w.run(&["show"]);
+        assert!(show.stdout.contains(&format!("message: {text}")), "{text:?}: {}", show.stdout);
+    }
     // Ordinary text in any script is fine.
     let out = w.run(&[
         "save",
@@ -278,7 +286,7 @@ fn bad_messages_are_refused_before_anything_is_saved() {
         show.stdout
     );
     let log = w.run(&["log"]);
-    assert_eq!(log.stdout.lines().count(), 2, "{}", log.stdout);
+    assert_eq!(log.stdout.lines().count(), 6, "{}", log.stdout);
     assert!(
         log.stdout.lines().next().unwrap().ends_with("line one ..."),
         "{}",
