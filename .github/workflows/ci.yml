@@ -10,15 +10,21 @@ on:
 permissions:
   contents: read
 
-# A newer push to the same branch or pull request supersedes a running one.
+# A newer push to the same pull request supersedes a running one. Runs on
+# main are never cancelled, so every commit on main gets a full result.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   CARGO_NET_RETRY: "10"
+
+# The toolchain is pinned by rust-toolchain.toml (with clippy and rustfmt), so
+# CI and a developer machine run the same compiler and the same lints. Every
+# cargo call below uses --locked: Cargo.lock is committed and CI must not
+# resolve anything new.
 
 jobs:
   fmt:
@@ -29,7 +35,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal --component rustfmt
+      - run: rustup toolchain install
       - run: cargo fmt --all --check
 
   clippy:
@@ -44,17 +50,28 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal --component clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: clippy
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+  # The unsafe-code policy in docs/FS-THREAT-MODEL.md section 6 is enforced
+  # by the compiler; this check keeps the document and the attributes in step.
+  unsafe-policy:
+    name: unsafe-code policy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: scripts/check-unsafe-policy.sh
 
   # Linux is the supported platform and runs the whole suite, including the
   # privileged tests that make real mounts (docs/HAZARDS.md H1, H28). Those
   # tests detect `sudo -n true` and otherwise print a SKIPPED line and pass,
-  # so the last step fails the job if any test skipped: the mount tests can
-  # never silently stop running.
+  # so the last step fails the job if any test skipped.
   test-linux:
     name: test (ubuntu, real mounts)
     runs-on: ubuntu-latest
@@ -63,8 +80,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: test
       - name: Tools the privileged tests use (btrfs subvolume test)
@@ -74,11 +91,15 @@ jobs:
           sudo -n true
       - name: cargo test --workspace
         shell: bash
+        env:
+          # A passing test's stdout is otherwise discarded, and the SKIPPED
+          # lines are printed by passing tests. The environment variable (and
+          # not a `-- --nocapture` argument) also reaches the tests that run
+          # with `harness = false`, which reject that argument.
+          RUST_TEST_NOCAPTURE: "1"
         run: |
           set -o pipefail
-          # --nocapture: a passing test's stdout is otherwise discarded, and
-          # the SKIPPED lines are printed by passing tests.
-          cargo test --workspace -- --nocapture 2>&1 | tee test.log
+          cargo test --locked --workspace --no-fail-fast 2>&1 | tee test.log
       - name: Fail if any test skipped
         shell: bash
         run: |
@@ -86,14 +107,20 @@ jobs:
             echo "::error::a test printed SKIPPED; the privileged tests must run in CI"
             exit 1
           fi
-          grep -q "a_real_same_device_bind_mount" test.log \
-            || { echo "::error::the real-mount tests did not run at all"; exit 1; }
+          # The privileged tests must have run and passed, not merely exist.
+          for t in \
+            a_real_same_device_bind_mount_is_found_by_every_layer_but_the_device \
+            a_same_device_bind_mount_in_the_tree_is_refused_and_nothing_outside_is_touched \
+            a_mount_that_appears_before_restore_unlinks_is_never_followed
+          do
+            grep -Eq "^test .*${t} \.\.\. ok" test.log \
+              || { echo "::error::${t} did not run and pass"; exit 1; }
+          done
 
-  # The first run of the Windows code paths on a real Windows host. They have
-  # not been exercised before this job existed, so failures are expected and
-  # are tracked in the open instead of hidden: the job is allowed to fail,
-  # and its log is the list of what remains. Remove `continue-on-error` when
-  # it is green.
+  # The first run of the Windows code paths on a real Windows host. The job is
+  # allowed to fail, and its step summary lists exactly which tests did, so the
+  # remaining work is tracked in the open instead of hidden. Remove
+  # `continue-on-error` when it is green.
   test-windows:
     name: test (windows, partial support)
     runs-on: windows-latest
@@ -103,25 +130,51 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: test
-      - run: cargo test --workspace --no-fail-fast
+      - name: cargo test --workspace
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked --workspace --no-fail-fast 2>&1 | tee test.log
+      - name: List the failing tests in the step summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### Windows test failures"
+            echo
+            echo "Failing tests: $(grep -Ec '^test .* \.\.\. FAILED$' test.log || true)"
+            echo
+            echo '```'
+            grep -E '^test .* \.\.\. FAILED$' test.log | sort -u || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
-  # macOS builds and tests. The destructive workspace verbs (`ws reclaim`)
-  # refuse there by design; the tests that need them are Linux-only.
+  # macOS compiles every target, but runs tests only for the crates and
+  # targets that do not need the filesystem backend. The backend there is
+  # fail-closed (every operation refuses with `fs/platform-unavailable`; see
+  # README "Status" and docs/FS-THREAT-MODEL.md section 5 P3), so most tests
+  # cannot pass on macOS yet. Widen this list when macOS support lands; do not
+  # add `cfg(target_os)` gates to tests that should one day run there.
   test-macos:
-    name: test (macos)
+    name: test (macos, build + backend-independent tests)
     runs-on: macos-latest
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: test
-      - run: cargo build --workspace --all-targets
-      - run: cargo test --workspace
+      - run: cargo build --locked --workspace --all-targets
+      - name: Tests that do not need the filesystem backend
+        run: |
+          cargo test --locked --no-fail-fast -p checkpoint-format
+          cargo test --locked --no-fail-fast --lib \
+            -p checkpoint-integrity -p checkpoint-diff -p checkpoint-fs \
+            -p checkpoint-capture -p checkpoint-reconcile
