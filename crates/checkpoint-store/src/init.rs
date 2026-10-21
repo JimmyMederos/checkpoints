@@ -323,6 +323,12 @@ pub fn init_store_with_probe(
                         };
                         match current.take() {
                             None => {
+                                // No config to be found. That is a fresh store
+                                // only if nothing else is here: otherwise it is a
+                                // store that LOST its config, and a new one would
+                                // carry a new KDF salt, making every sealed ENV
+                                // value keyed to the old salt unreadable for good.
+                                refuse_unless_only_an_unfinished_init(&paths.root, &root_str)?;
                                 current = Some(write_config(
                                     &publisher,
                                     &fresh_config(project_id, root_id, now_epoch_ms())?,
@@ -395,6 +401,68 @@ pub fn init_store_with_probe(
         store: InitializedStore { publisher, config },
         created,
     })
+}
+
+/// What a half-finished `init` of its own leaves in a store directory: the
+/// four working directories, empty, scratch files in `tmp/`, and the lock
+/// files it is holding. Anything else means a store that already existed.
+fn refuse_unless_only_an_unfinished_init(
+    root: &Path,
+    root_str: &str,
+) -> Result<(), CheckpointError> {
+    let damaged = |what: String| {
+        checkpoint_format::error::refusal(
+            "store/config-unreadable",
+            format!(
+                "the store at {root_str} has lost its {STORE_FILE} ({what}); it is not a new \
+                 store. Nothing was written. Restore {STORE_FILE} from a backup or from a copy of \
+                 the store: a new one would carry a new key salt and sealed environment values \
+                 could no longer be opened"
+            ),
+            JsonObject::from([
+                ("root", JsonValue::from(root_str)),
+                (
+                    "file",
+                    JsonValue::from(root.join(STORE_FILE).display().to_string()),
+                ),
+            ]),
+        )
+    };
+    let entries = std::fs::read_dir(root)
+        .map_err(|err| damaged(format!("its directory cannot be read: {err}")))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| damaged(format!("its directory cannot be read: {err}")))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let kind = entry
+            .file_type()
+            .map_err(|err| damaged(format!("{name} cannot be examined: {err}")))?;
+        match name.as_str() {
+            crate::lock::LOCK_FILE | crate::lock::GUARD_FILE => {}
+            "tmp" if kind.is_dir() => {
+                // Scratch: plain files only.
+                for scratch in std::fs::read_dir(entry.path())
+                    .map_err(|err| damaged(format!("tmp cannot be read: {err}")))?
+                {
+                    let scratch =
+                        scratch.map_err(|err| damaged(format!("tmp cannot be read: {err}")))?;
+                    let is_file = scratch.file_type().is_ok_and(|t| t.is_file());
+                    if !is_file {
+                        return Err(damaged("tmp holds more than scratch files".to_string()));
+                    }
+                }
+            }
+            "objects" | "records" | "heads" if kind.is_dir() => {
+                // Created empty by init: any entry at all is a store's content.
+                let mut inside = std::fs::read_dir(entry.path())
+                    .map_err(|err| damaged(format!("{name} cannot be read: {err}")))?;
+                if inside.next().is_some() {
+                    return Err(damaged(format!("{name}/ holds data")));
+                }
+            }
+            other => return Err(damaged(format!("{other} is there"))),
+        }
+    }
+    Ok(())
 }
 
 pub use crate::time::iso_ms_utc;

@@ -219,6 +219,19 @@ pub fn decode_config(text: &str, root: &str) -> Result<StoreConfig, CheckpointEr
         )
     })?;
 
+    // JSON that is not an object (`[1,2]`, `7`) is a damaged config, not a
+    // store of an unknown schema.
+    if value.as_object().is_none() {
+        return Err(refusal(
+            "store/config-unreadable",
+            format!("store config at {store_file} is not a JSON object (truncated or corrupt)"),
+            JsonObject::from([
+                ("root", JsonValue::from(root)),
+                ("cause", JsonValue::from("not a JSON object")),
+            ]),
+        ));
+    }
+
     // The only store file that is neither a content address nor a name
     // carries its own hash for exactly that reason.
     let object = value.as_object();
