@@ -922,3 +922,104 @@ fn history_that_appears_between_the_plan_and_the_delete_moves_the_tree_back() {
         }
     }
 }
+
+// ---------------------------------------------------------------------
+// The RESOLVED policy drives every ignored-root decision
+// ---------------------------------------------------------------------
+
+/// A project whose `.ckptignore` is the only policy anywhere (the trees
+/// adopted under it have none of their own).
+fn project_policy_world(tag: &str, policy: &str) -> Sandbox {
+    let sb = Sandbox::new(tag);
+    write(&sb.project(), ".ckptignore", policy);
+    let root = sb.project();
+    let out = sb.ckpt(&["save", "--files", "--root", root.to_str().unwrap()]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    sb
+}
+
+#[test]
+fn an_inherited_policy_drives_the_ignored_root_checks_and_the_delete_witness() {
+    // 1. Nested-VCS detection under an ignored root, where "ignored" comes
+    //    only from the PROJECT's file. Judged by the tree's own (absent)
+    //    file, `third_party/` is project data and the repository inside it
+    //    would be the generic nested-vcs refusal, not this one.
+    let sb = project_policy_world("inherit-vcs", "target/\nthird_party/\n");
+    let tree = sb.ws_dir().join("alpha");
+    write(&tree, "src/lib.rs", "pub fn a() {}\n");
+    write(&tree, "third_party/lib/.git/HEAD", "ref: refs/heads/main\n");
+    sb.adopt(&tree);
+    let out = sb.ckpt(&["ws", "reclaim", "alpha", "--yes", "--json"]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    let envelope = json(&out);
+    assert_eq!(
+        text(&envelope, &["code"]),
+        "ws/nested-vcs-ignored",
+        "{}",
+        out.stdout
+    );
+    assert!(text(&envelope, &["message"]).contains("third_party/lib/.git"));
+    assert!(tree.join("third_party/lib/.git/HEAD").exists());
+
+    // 2. The delete witness and the H29 recheck, under the inherited policy:
+    //    build output arriving late under the project-ignored `target/` is
+    //    freed without stopping; a new file in project data stops it.
+    let sb = project_policy_world("inherit-witness", "target/\n");
+    let tree = sb.ws_dir().join("alpha");
+    write(&tree, "src/lib.rs", "pub fn a() {}\n");
+    write(&tree, "target/debug/app", "binary");
+    let id = sb.adopt(&tree);
+    let mut writer = Writer::start(&tree, "echo obj > target/late.o");
+    let out = reclaim_paused(&sb, || writer.go());
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(text(&sb.record(&id), &["state"]), "reclaimed");
+    // Nothing from the ignored directory was saved (the rescue was made
+    // under the inherited policy), and the source was.
+    let restored = sb.restored(&id, &sb.0.join("restored"));
+    let names: Vec<&str> = restored.iter().map(|(n, _)| n.as_str()).collect();
+    assert!(names.contains(&"src/lib.rs"), "{names:?}");
+    assert!(!names.iter().any(|n| n.starts_with("target/")), "{names:?}");
+
+    let sb = project_policy_world("inherit-witness-stop", "target/\n");
+    let tree = sb.ws_dir().join("alpha");
+    write(&tree, "src/lib.rs", "pub fn a() {}\n");
+    sb.adopt(&tree);
+    let mut writer = Writer::start(&tree, "echo late > src/new.rs");
+    let out = reclaim_paused(&sb, || writer.go());
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(
+        text(&json(&out), &["code"]),
+        "ws/changed-after-verify",
+        "{}",
+        out.stdout
+    );
+}
+
+/// The new refusals leave as envelopes with the exit codes the map gives.
+#[test]
+fn the_new_refusals_are_envelopes_and_cannot_tell_ones_exit_3() {
+    if !git_available() {
+        return;
+    }
+    // ws/hidden-changes-ignored (refused, 1) as an envelope.
+    let (sb, dir, _) = tracked_vendor("env-hidden");
+    git(&dir, &["update-index", "--skip-worktree", "vendor/dep.c"]);
+    let out = sb.ckpt(&["ws", "reclaim", "main", "--yes", "--json"]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    let envelope = json(&out);
+    assert_eq!(get(&envelope, &["ok"]), &JsonValue::Bool(false));
+    assert_eq!(text(&envelope, &["code"]), "ws/hidden-changes-ignored");
+    assert_eq!(int(&envelope, &["exit"]), 1);
+
+    // ws/vcs-unknown (cannot tell): exit 3. The corrupt index is the
+    // reproduction of the review's S2.
+    let (sb, dir, _) = tracked_vendor("env-unknown");
+    fs::write(dir.join(".git/index"), b"not an index").unwrap();
+    let out = sb.ckpt(&["ws", "reclaim", "main", "--yes", "--json"]);
+    assert_eq!(out.code, 3, "{}{}", out.stdout, out.stderr);
+    assert_eq!(
+        checkpoint_cli::refusal::exit_code_for("ws/vcs-unknown"),
+        3,
+        "the map agrees"
+    );
+}

@@ -323,6 +323,28 @@ impl<'a> Run<'a> {
         Ok(policy)
     }
 
+    /// The policy a delete that is already under way must keep judging by:
+    /// the one the rescue was made under, read back from the rescue (the
+    /// tree's own `.ckptignore` may already be deleted).
+    fn rescue_policy(&self, checkpoint: &str) -> Result<ResolvedPolicy, CheckpointError> {
+        let ignore = crate::saved::load_ignore(&StoreReader::new(&self.store), checkpoint)
+            .map_err(|why| {
+                refusal(
+                    "ws/rescue-unverified",
+                    format!("the policy the rescue was made under could not be read back: {why}"),
+                    JsonObject::new(),
+                )
+            })?;
+        Ok(ResolvedPolicy {
+            ignore,
+            source: policy::PolicySource::None,
+            file: None,
+            hash: self.record.policy_hash.clone(),
+            note: Some("read back from the rescue checkpoint".to_string()),
+            warning: None,
+        })
+    }
+
     // ---- step 1 to 3 ------------------------------------------------
 
     fn fresh(mut self, plan: &ReclaimPlan) -> Result<ReclaimReport, CheckpointError> {
@@ -658,7 +680,7 @@ impl<'a> Run<'a> {
         }
         // Prove the tree against the rescue, saving what a still-running
         // process added. The walk that proves it is the delete's accounting.
-        let settled = self.settle(&trash, resumed_deleting)?;
+        let settled = self.settle(&trash, resumed_deleting, &recorded_tip)?;
         let (tip, known) = (settled.tip, settled.known);
         if !resumed_deleting {
             crash_point("ws-reclaim:trash-verified-rescue-unstamped");
@@ -741,11 +763,20 @@ impl<'a> Run<'a> {
     /// delete is already under way (`deleting`) files the rescue holds are
     /// legitimately gone, so that is the one difference allowed; anything
     /// added or changed is saved first, as a second checkpoint.
-    fn settle(&mut self, trash: &Trash, deleting: bool) -> Result<Settled, CheckpointError> {
+    fn settle(
+        &mut self,
+        trash: &Trash,
+        deleting: bool,
+        recorded: &str,
+    ) -> Result<Settled, CheckpointError> {
         // The RESOLVED policy (possibly inherited from the project), not
         // whatever `.ckptignore` the tree itself holds: it decides what is
         // ignored, so it decides what the delete may remove unaccounted.
-        let policy = self.trash_policy(&trash.path)?;
+        let policy = if deleting {
+            self.rescue_policy(recorded)?
+        } else {
+            self.trash_policy(&trash.path)?
+        };
         for _ in 0..MAX_ROUNDS {
             let check = check_tree(&self.store, &trash.path, &self.head, self.identity, &policy)?;
             let proven = match &check.saved {
@@ -853,10 +884,9 @@ impl<'a> Run<'a> {
     fn recheck_history(&self, trash: &Trash) -> Result<(), CheckpointError> {
         // Under the policy this run began with (possibly inherited from the
         // project), never one re-derived from the trashed tree's own files.
-        let policy = match self.trash_policy(&trash.path) {
-            Ok(policy) => policy,
-            Err(err) => return Err(self.undo_rename_as(trash, &err.message, "ws/policy-changed")),
-        };
+        // A changed policy is the policy-changed refusal as it stands (the
+        // tree stays in the trash, with its way out); not a reason to move it.
+        let policy = self.trash_policy(&trash.path)?;
         let status =
             match workspace_status_under(&trash.path, &self.store, Some(&self.head), Some(&policy))
             {

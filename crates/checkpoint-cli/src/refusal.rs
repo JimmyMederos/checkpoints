@@ -32,12 +32,21 @@ const USAGE_CODES: [&str; 4] = [
     "cli/unknown-command",
 ];
 
+/// The refusal codes that mean "I could not find out", not "no": reading
+/// version-control state failed, or the mount table could not be read where
+/// the answer decides whether anything may be deleted.
+const CANNOT_TELL_CODES: [&str; 3] = [
+    "ws/cannot-tell",
+    "ws/vcs-unknown",
+    "files/mount-table-unreadable",
+];
+
 /// The process exit status for a refusal code. `1` unless the code names a
 /// usage error (2), an honest "cannot tell" (3) or a busy store (4).
 pub fn exit_code_for(code: &str) -> i32 {
     if USAGE_CODES.contains(&code) {
         2
-    } else if code == "ws/cannot-tell" {
+    } else if CANNOT_TELL_CODES.contains(&code) {
         3
     } else if code == "lock/timeout" {
         4
@@ -362,6 +371,35 @@ mod tests {
 
     fn argv(tokens: &[&str]) -> Vec<String> {
         tokens.iter().map(|t| t.to_string()).collect()
+    }
+
+    #[test]
+    fn the_reclaim_safety_refusals_exit_as_verdicts_or_as_cannot_tell() {
+        // "Could not find out": exit 3.
+        for code in [
+            "ws/cannot-tell",
+            "ws/vcs-unknown",
+            "files/mount-table-unreadable",
+        ] {
+            assert_eq!(exit_code_for(code), 3, "{code}");
+        }
+        // A verdict about what is there: exit 1.
+        for code in [
+            "ws/nested-vcs-ignored",
+            "ws/hidden-changes-ignored",
+            "ws/modified-tracked-ignored",
+            "ws/nested-mount",
+            "ws/nested-subvolume",
+            "ws/tree-is-mount",
+            "ws/mount-guard-unavailable",
+            "ws/changed-after-verify",
+            "ws/reclaim-damaged",
+            "ws/rescue-unverified",
+            "fs/mount-boundary",
+            "restore/unlink-failed",
+        ] {
+            assert_eq!(exit_code_for(code), 1, "{code}");
+        }
     }
 
     #[test]

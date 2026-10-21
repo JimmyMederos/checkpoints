@@ -384,11 +384,11 @@ fn stamps_for(entries: &[WalkedEntry], paths: &[String]) -> Vec<Option<StatStamp
         .collect()
 }
 
-/// The files manifest of one checkpoint, or why it cannot be read.
-pub(crate) fn load_manifest(
+/// The files lane payload of one checkpoint, or why it cannot be read.
+fn load_payload(
     reader: &StoreReader,
     checkpoint: &str,
-) -> Result<TreeManifest, String> {
+) -> Result<checkpoint_format::JsonValue, String> {
     let id = RecordId::new(checkpoint.to_string())
         .map_err(|err| format!("the head names a malformed checkpoint ({})", err.code))?;
     let record = reader.records.read(&id).map_err(|err| {
@@ -397,20 +397,56 @@ pub(crate) fn load_manifest(
             err.code_string()
         )
     })?;
-    let payload = match read_manifest(&reader.blobs, &reader.registry, &record, FILES_LANE) {
-        Ok(payload) => payload,
+    match read_manifest(&reader.blobs, &reader.registry, &record, FILES_LANE) {
+        Ok(payload) => Ok(payload),
         Err(HistoryError::Checkpoint(err)) if err.code == "lane/absent" => {
-            return Err("the head's checkpoint carries no files lane".to_string())
+            Err("the head's checkpoint carries no files lane".to_string())
         }
-        Err(err) => {
-            return Err(format!(
-                "the head's files manifest could not be read ({})",
-                err.code_string()
-            ))
-        }
-    };
+        Err(err) => Err(format!(
+            "the head's files manifest could not be read ({})",
+            err.code_string()
+        )),
+    }
+}
+
+/// The files manifest of one checkpoint, or why it cannot be read.
+pub(crate) fn load_manifest(
+    reader: &StoreReader,
+    checkpoint: &str,
+) -> Result<TreeManifest, String> {
+    let payload = load_payload(reader, checkpoint)?;
     TreeManifest::from_payload(&payload)
         .map_err(|err| format!("the head's files manifest is malformed ({})", err.code))
+}
+
+/// The ignore set a checkpoint was CAPTURED under (its payload records the
+/// effective patterns, inherited or not). A reclaim whose delete is under way
+/// has already removed the tree's own `.ckptignore` along with the rest of
+/// the project data, so the policy it must keep judging by is the one the
+/// rescue was made under, read back from the rescue itself.
+pub(crate) fn load_ignore(
+    reader: &StoreReader,
+    checkpoint: &str,
+) -> Result<checkpoint_capture::IgnoreSet, String> {
+    let payload = load_payload(reader, checkpoint)?;
+    let ignore = payload
+        .as_object()
+        .and_then(|o| o.get("ignore"))
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| "the rescue records no ignore policy".to_string())?;
+    let patterns = ignore
+        .get("patterns")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "the rescue's ignore policy has no patterns".to_string())?
+        .iter()
+        .map(|p| p.as_str().map(str::to_string))
+        .collect::<Option<Vec<String>>>()
+        .ok_or_else(|| "the rescue's ignore policy is malformed".to_string())?;
+    let source = ignore
+        .get("source")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    Ok(checkpoint_capture::IgnoreSet::explicit(source, patterns))
 }
 
 #[cfg(test)]
