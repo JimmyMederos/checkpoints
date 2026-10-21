@@ -3,8 +3,8 @@
 //! Workspaces v1 (internal/workspaces/WORKSPACES-V1.md) makes one promise
 //! before any workspace is created or reclaimed: the tool can say, for any
 //! working tree, what is valuable and what is rebuildable, and it says
-//! "cannot tell" rather than guess. This crate is that promise and nothing
-//! more: it only looks.
+//! "cannot tell" rather than guess. This crate is that promise, and the
+//! lifecycle built on it: everything but [`reclaim`] only looks.
 //!
 //! - [`classify`]: the pure core. Content policy (`.ckptignore`, protected
 //!   metadata), the four classes and their tally.
@@ -16,12 +16,14 @@
 //!   data, via the stat cache.
 //! - [`status`]: the three together, and the stable `--json` document.
 //! - [`starter`]: the `.ckptignore` that `ckpt init` offers a new project.
+//! - [`reclaim`]: the one part that acts. `ws save` onto the workspace's own
+//!   head, and `ws reclaim`: rescue, verify, move to trash, delete, record,
+//!   as a resumable state machine.
 //!
 //! It is a library crate rather than a module of the CLI or of
-//! `checkpoint-capture` because the registry, `ws save` and `ws reclaim` that
-//! come next need the same classifier without the CLI, and because it sits
-//! above capture, history and reconcile (it reads the store's head) where
-//! capture cannot.
+//! `checkpoint-capture` because the registry, `ws save` and `ws reclaim` need
+//! the same classifier without the CLI, and because it sits above capture,
+//! history and reconcile (it reads the store's head) where capture cannot.
 
 #![forbid(unsafe_code)]
 

@@ -260,7 +260,12 @@ pub fn plan(
         .iter()
         .map(String::as_str)
         .filter(|p| {
-            !matches!(*p, ".git" | ".jj" | ".sl" | crate::registry::MARKER_FILE)
+            // The root's own `.git` and marker are handled elsewhere (the
+            // VCS probe, the marker check); another workspace's marker is
+            // reported as that workspace; the store as the store.
+            !matches!(*p, ".git" | ".jj" | ".sl")
+                && Path::new(p).file_name().and_then(|n| n.to_str())
+                    != Some(crate::registry::MARKER_FILE)
                 && !store_real.starts_with(tree.join(p))
         })
         .collect();
