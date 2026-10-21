@@ -1137,49 +1137,42 @@ impl<'a> Run<'a> {
     /// (unpushed commits, stashes, an operation in progress...). Asked on the
     /// repository alone, so it works with the rest of the tree already gone.
     fn git_gate(&self, tree: &Path, snapshot: Option<&str>) -> Result<(), CheckpointError> {
-        let passed = self
-            .record
-            .reclaim
-            .as_ref()
-            .is_some_and(|info| info.gate_passed);
-        let unreadable = |why: String| {
-            // After the gate has passed, a `.git` that git cannot read is the
-            // remnant of a deletion that was interrupted: finishing it is the
-            // point. Before, it is a repository nobody has looked at.
-            if passed {
-                Ok(())
-            } else {
-                Err(refusal(
-                    "ws/cannot-tell",
-                    format!("the repository's history could not be read: {why}"),
-                    JsonObject::new(),
-                ))
-            }
-        };
+        // WHENEVER the repository cannot be read and compared, for any reason,
+        // the answer is "cannot tell" and `.git` stays. Nothing in the record,
+        // `gate_passed` included, authorises deleting a repository that was not
+        // just looked at: an interrupted deletion is finished by hand (see
+        // `stopped_history`), never on a guess that it is a remnant.
         if let Some(then) = snapshot {
             match crate::git::history_snapshot(tree) {
                 Ok(Some(now)) if now == then => {}
                 Ok(Some(now)) => {
                     // The change is reported once; the snapshot is renewed so
-                    // that a later resume notices what happens AFTER this stop.
-                    // (Unpushed commits and stashes keep refusing below.)
+                    // that a later resume notices what happens AFTER this stop
+                    // (never renewed from an unreadable state: see the Err arm).
+                    // Unpushed commits and stashes keep refusing below.
                     self.renew_snapshot(&now);
                     return Err(refusal(
                         "ws/history-changed",
                         "the repository's refs, stash or HEAD changed while the rest of the tree \
                          was being deleted (a commit, a stash or a branch move); this state is now \
-                         the baseline, and unpushed commits and stashes still refuse",
+                         the baseline, and unpushed commits and stashes still refuse. Commits \
+                         reachable only from reflogs (after a branch reset, say) are NOT counted \
+                         and are deleted with `.git` if you finish: check `git --git-dir \
+                         <trash>/.git reflog` first",
                         JsonObject::new(),
                     ));
                 }
                 Ok(None) => {}
-                Err(why) => return unreadable(why),
+                Err(why) => {
+                    return Err(refusal(
+                        "ws/cannot-tell",
+                        format!("the repository's history could not be read: {why}"),
+                        JsonObject::new(),
+                    ))
+                }
             }
         }
         let facts = super::vcs::probe(tree);
-        if passed && matches!(facts, super::vcs::VcsReclaim::Unknown { .. }) {
-            return Ok(());
-        }
         let blockers = super::vcs::blockers(&facts, self.keep_branch);
         if let Some(primary) = blockers
             .iter()
@@ -1192,8 +1185,8 @@ impl<'a> Run<'a> {
                 JsonObject::new(),
             ));
         }
-        // Passed: from here `.git` is being removed. Recorded first, so that a
-        // crash in the middle leaves a remnant that may be finished.
+        // Recorded for the message of a later stop (information only: it
+        // never authorises anything).
         self.mark_gate_passed();
         Ok(())
     }
@@ -1270,23 +1263,37 @@ impl<'a> Run<'a> {
             .reclaim
             .as_ref()
             .map_or("the trash area", |i| i.trash_path.as_str());
+        let name = &self.record.name;
+        let began_removal = self.record.reclaim.as_ref().is_some_and(|i| i.gate_passed);
         // "Nothing in the repository was deleted" only where it is true: the
         // repository (a `.git` directory with a HEAD, or a `.git` file) stands.
         let git = Path::new(trash).join(".git");
         let intact = git.join("HEAD").is_file()
             || std::fs::symlink_metadata(&git).is_ok_and(|m| m.is_file());
-        let state = if intact {
+        let cannot_read = super::CANNOT_TELL_CODES.contains(&err.code);
+        let state = if cannot_read || !intact {
+            // A repository that cannot be read and compared is NEVER removed
+            // on a guess, whatever an earlier run recorded.
+            format!(
+                "The repository in the trash could not be read and compared, so it was NOT \
+                 deleted{}. At risk is any commit, stash or ref in it that exists nowhere \
+                 else. Look first: `git --git-dir {} log --all --oneline` (or move the tree \
+                 back: `mv {trash} {}`). When you have saved what you need, remove it by hand \
+                 (`rm -rf {}`) and run `ckpt ws reclaim {name} --yes`, which then finishes the \
+                 record (there is nothing left to delete)",
+                if began_removal {
+                    " (an earlier run had started to remove it)"
+                } else {
+                    ""
+                },
+                git.display(),
+                self.record.path,
+                git.display()
+            )
+        } else {
             "Nothing in the repository was deleted. Deal with it (push or save what is in \
              it), then run the command below to finish"
                 .to_string()
-        } else {
-            format!(
-                "The repository in the trash is not readable and may be partly deleted. If you \
-                 have looked at it and accept losing whatever commits it still holds that exist \
-                 nowhere else, remove it by hand (`rm -rf {}`) and run the command below to \
-                 finish; that is exactly what it would lose",
-                git.display()
-            )
         };
         stopped(&self.record, format!("{}. {state}", err.message), err.code)
     }

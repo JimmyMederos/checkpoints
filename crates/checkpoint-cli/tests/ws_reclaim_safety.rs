@@ -1575,52 +1575,166 @@ fn a_resume_compares_the_history_with_the_snapshot_the_record_holds() {
     assert_eq!(done.code, 0, "{}{}", done.stdout, done.stderr);
 }
 
+/// A reclaim killed at the gate in front of `.git` (everything else deleted,
+/// the snapshot recorded, `delete_started` set), with `gate_passed` set by
+/// hand as an earlier run that got further would have left it. Returns the
+/// sandbox, the trashed tree and the workspace id.
+fn killed_at_the_gate(tag: &str) -> (Sandbox, PathBuf, PathBuf, String) {
+    let (sb, dir, id) = tracked_vendor(tag);
+    let parent = dir.parent().unwrap().to_path_buf();
+    let signal = sb.0.join("gate.signal");
+    let release = sb.0.join("gate.release");
+    let mut child = Command::new(ws_sandbox::BIN)
+        .current_dir(sb.project())
+        .args(["ws", "reclaim", "main", "--yes", "--json"])
+        .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
+        .env("CHECKPOINT_PAUSE_AT", PAUSE_GIT_STANDING)
+        .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
+        .env("CHECKPOINT_PAUSE_RELEASE", &release)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn ckpt");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !signal.exists() {
+        assert!(Instant::now() < deadline, "the gate pause never engaged");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    set_true(&sb, &id, "gate_passed");
+    let trash = trash_of(&parent);
+    let left: Vec<String> = fs::read_dir(&trash)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(left, [".git"], "only the repository is left");
+    let record = sb.record(&id);
+    assert_eq!(text(&record, &["reclaim", "history_snapshot"]).len(), 64);
+    (sb, trash, parent, id)
+}
+
+/// A `git` ahead of the real one that does `body`.
+fn fake_git(sb: &Sandbox, body: &str) -> PathBuf {
+    let bin = sb.0.join("fakegit");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(bin.join("git"), format!("#!/bin/sh\n{body}\n")).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    bin
+}
+
 #[test]
-fn a_dot_git_left_half_removed_is_finished_only_after_the_gate_had_passed() {
+fn a_repository_that_cannot_be_read_and_compared_is_never_deleted_whatever_the_record_says() {
     if !git_available() {
         return;
     }
-    for passed in [true, false] {
-        let (sb, dir, id) = tracked_vendor("remnant");
-        let parent = dir.parent().unwrap().to_path_buf();
-        let out = sb.ckpt_crash(
-            "ws-reclaim:deleting-recorded-nothing-deleted",
-            &["ws", "reclaim", "main", "--yes", "--json"],
+    let args = ["ws", "reclaim", "main", "--yes", "--json"];
+    // Each case: a resume after the kill, with gate_passed SET, in a world
+    // where the repository cannot be read. All of them: exit 3, .git stands.
+    for case in [
+        "no-git",
+        "git-times-out",
+        "dubious-ownership",
+        "half-removed",
+    ] {
+        let (sb, trash, _parent, id) = killed_at_the_gate("gate-unreadable");
+        let out = match case {
+            "no-git" => ckpt_env(&sb, &[("PATH", "")], None, &args),
+            "git-times-out" => {
+                let bin = fake_git(&sb, "exec sleep 300");
+                ckpt_env(&sb, &[("CKPT_GIT_TIMEOUT_SECS", "1")], Some(&bin), &args)
+            }
+            "dubious-ownership" => {
+                let bin = fake_git(
+                    &sb,
+                    "echo 'fatal: detected dubious ownership in repository at /x' >&2; exit 128",
+                );
+                ckpt_env(&sb, &[], Some(&bin), &args)
+            }
+            _ => {
+                fs::remove_file(trash.join(".git/HEAD")).unwrap();
+                sb.ckpt(&args)
+            }
+        };
+        assert_eq!(out.code, 3, "{case}: {}{}", out.stdout, out.stderr);
+        assert!(
+            trash.join(".git").exists(),
+            "{case}: the repository was deleted"
+        );
+        assert_eq!(text(&sb.record(&id), &["state"]), "reclaiming", "{case}");
+        let message = text(&json(&out), &["message"]).to_string();
+        // The way forward is spelled out, with what is at risk.
+        let git_dir = trash.join(".git");
+        assert!(
+            message.contains(&format!("rm -rf {}", git_dir.display())),
+            "{case}: {message}"
         );
         assert!(
-            out.stdout.contains("CRASH-POINT"),
-            "{}{}",
-            out.stdout,
-            out.stderr
+            message.contains(&format!(
+                "git --git-dir {} log --all --oneline",
+                git_dir.display()
+            )),
+            "{case}: {message}"
         );
-        let trash = trash_of(&parent);
-        // A crash in the middle of removing .git: its HEAD is already gone.
-        fs::remove_file(trash.join(".git/HEAD")).unwrap();
-        set_true(&sb, &id, "delete_started");
-        if passed {
-            set_true(&sb, &id, "gate_passed");
-        }
-        let out = sb.ckpt(&["ws", "reclaim", "main", "--yes", "--json"]);
-        if passed {
-            assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
-            assert!(!trash.exists());
-        } else {
-            assert_eq!(out.code, 3, "{}{}", out.stdout, out.stderr);
-            let message = text(&json(&out), &["message"]).to_string();
-            let recovery = format!("rm -rf {}", trash.join(".git").display());
-            assert!(message.contains(&recovery), "{message}");
-            assert!(
-                message.contains("lose"),
-                "says what it would lose: {message}"
-            );
-            // And it does not claim what is not true.
-            assert!(
-                !message.contains("Nothing in the repository was deleted"),
-                "{message}"
-            );
-            assert!(trash.join(".git").exists());
-        }
+        assert!(message.contains("exists nowhere else"), "{case}: {message}");
     }
+}
+
+#[test]
+fn a_commit_made_while_the_delete_was_stopped_is_not_deleted_on_resume() {
+    if !git_available() {
+        return;
+    }
+    let (sb, trash, _parent, _id) = killed_at_the_gate("gate-downtime");
+    git(
+        &trash,
+        &["commit", "-q", "--allow-empty", "-m", "SECRET_UNPUSHED"],
+    );
+    let out = sb.ckpt(&["ws", "reclaim", "main", "--yes", "--json"]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(trash.join(".git").exists());
+    let log = git(&trash, &["log", "--format=%s", "-1"]);
+    assert!(log.contains("SECRET_UNPUSHED"), "{log}");
+}
+
+#[test]
+fn removing_the_repository_by_hand_lets_the_record_finish() {
+    if !git_available() {
+        return;
+    }
+    let (sb, trash, parent, id) = killed_at_the_gate("gate-by-hand");
+    fs::remove_file(trash.join(".git/HEAD")).unwrap();
+    let args = ["ws", "reclaim", "main", "--yes", "--json"];
+    let refused = sb.ckpt(&args);
+    assert_eq!(refused.code, 3, "{}{}", refused.stdout, refused.stderr);
+    // The user looks, decides, and does exactly what the message said.
+    fs::remove_dir_all(trash.join(".git")).unwrap();
+    let done = sb.ckpt(&args);
+    assert_eq!(done.code, 0, "{}{}", done.stdout, done.stderr);
+    assert!(!trash.exists());
+    assert!(!parent.join(".ckpt-trash").exists());
+    assert_eq!(text(&sb.record(&id), &["state"]), "reclaimed");
+}
+
+#[test]
+fn a_history_change_stop_warns_about_commits_only_reflogs_hold() {
+    if !git_available() {
+        return;
+    }
+    let (sb, dir, _) = tracked_vendor("gate-reflog");
+    let parent = dir.parent().unwrap().to_path_buf();
+    let out = reclaim_paused_at(&sb, "main", PAUSE_GIT_STANDING, || {
+        let trash = trash_of(&parent);
+        git(&trash, &["commit", "-q", "--allow-empty", "-m", "late"]);
+        git(&trash, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    });
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    let message = text(&json(&out), &["message"]).to_string();
+    assert!(message.contains("reflog"), "{message}");
+    assert!(message.contains("deleted with `.git`"), "{message}");
 }
 
 #[test]

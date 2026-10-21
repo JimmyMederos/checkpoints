@@ -396,29 +396,38 @@ pub fn history_snapshot(root: &Path) -> Result<Option<String>, String> {
         return Ok(None);
     }
     let mut acc = Vec::new();
-    for args in [
+    // (arguments, whether a SILENT failure is a legitimate "no": `rev-parse
+    // -q --verify HEAD` on an unborn HEAD and `symbolic-ref -q HEAD` on a
+    // detached one exit non-zero and print nothing)
+    for (args, silent_no) in [
         // Local history only: a push updates refs/remotes/*, which is what
         // dealing with a stop looks like, not a change to what is at risk.
-        &[
-            "for-each-ref",
-            "--format=%(refname) %(objectname)",
-            "refs/heads",
-            "refs/tags",
-            "refs/stash",
-            "refs/notes",
-        ][..],
-        &["stash", "list", "--format=%gd %H"][..],
-        &["rev-parse", "-q", "--verify", "HEAD"][..],
-        &["symbolic-ref", "-q", "HEAD"][..],
+        (
+            &[
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                "refs/heads",
+                "refs/tags",
+                "refs/stash",
+                "refs/notes",
+            ][..],
+            false,
+        ),
+        (&["stash", "list", "--format=%gd %H"][..], false),
+        (&["rev-parse", "-q", "--verify", "HEAD"][..], true),
+        (&["symbolic-ref", "-q", "HEAD"][..], true),
     ] {
         match run(root, args) {
             Ok(out) => acc.extend_from_slice(&out),
-            // An unborn HEAD or a detached one answers "no" to a question:
-            // that is a fact, part of the snapshot.
-            Err(GitError::Failed { stderr }) => {
-                acc.extend_from_slice(b"failed:");
-                acc.extend_from_slice(stderr.lines().next().unwrap_or("").as_bytes());
+            // An unborn HEAD or a detached one answers "no" to a question,
+            // quietly: that is a fact, part of the snapshot.
+            Err(GitError::Failed { stderr }) if silent_no && stderr.trim().is_empty() => {
+                acc.extend_from_slice(b"no");
             }
+            // Anything else that went wrong (git missing, a deadline, a
+            // refusal such as "dubious ownership", a damaged repository) is
+            // NOT a value: a snapshot built from a failure would compare
+            // equal to the next failure. The repository is unreadable.
             Err(other) => return Err(other.reason()),
         }
         acc.push(0);
