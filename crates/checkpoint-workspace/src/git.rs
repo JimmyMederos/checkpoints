@@ -9,8 +9,11 @@
 //!
 //! Read-only by construction: `GIT_OPTIONAL_LOCKS=0` stops `git status` from
 //! refreshing the index on disk, and nothing here runs a command that writes.
-//! Ambient `GIT_DIR`, `GIT_WORK_TREE` and `GIT_INDEX_FILE` are removed so the
-//! answer is about the directory asked about, not about the caller's shell.
+//! Every ambient variable that redirects git (`GIT_DIR`, `GIT_WORK_TREE`,
+//! `GIT_INDEX_FILE`, `GIT_COMMON_DIR`, `GIT_NAMESPACE`, `GIT_OBJECT_DIRECTORY`,
+//! `GIT_CONFIG*`...) is removed so the answer is about the directory asked
+//! about, not about the caller's shell; `core.fsmonitor` is forced off; and a
+//! git that does not answer within a deadline is killed (`GIT_TIMEOUT_ENV`).
 //!
 //! The parsers are separate pure functions over bytes, so the format handling
 //! is unit-tested without a repository.
@@ -63,7 +66,13 @@ pub struct GitFacts {
 pub(crate) enum GitError {
     Missing,
     Io(String),
-    Failed { stderr: String },
+    Failed {
+        stderr: String,
+    },
+    /// git did not answer in time and was killed.
+    TimedOut {
+        seconds: u64,
+    },
 }
 
 impl GitError {
@@ -75,34 +84,116 @@ impl GitError {
                 let line = stderr.lines().next().unwrap_or("").trim();
                 format!("git failed: {line}")
             }
+            GitError::TimedOut { seconds } => format!(
+                "git did not answer within {seconds} s and was stopped (set \
+                 {GIT_TIMEOUT_ENV} to allow longer)"
+            ),
         }
     }
 }
 
+/// How long one git command may take before it is killed and the facts are
+/// "cannot tell": seconds, default 60.
+pub const GIT_TIMEOUT_ENV: &str = "CKPT_GIT_TIMEOUT_SECS";
+const GIT_TIMEOUT_DEFAULT_SECS: u64 = 60;
+
+fn git_timeout_secs() -> u64 {
+    std::env::var(GIT_TIMEOUT_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|s| *s > 0)
+        .unwrap_or(GIT_TIMEOUT_DEFAULT_SECS)
+}
+
+/// Run `git -C root <args>` as a read-only question with a deadline.
+///
+/// The environment git sees is the directory asked about, not the caller's
+/// shell: every variable that redirects the repository, its index, its object
+/// store, its namespaces or its configuration is removed, `core.fsmonitor` is
+/// switched off (a repository's fsmonitor hook is a program of the
+/// repository's choosing, and it can hang), and optional locks are off. A git
+/// that does not answer within the deadline is killed.
 pub(crate) fn run(root: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
-    let output = Command::new("git")
+    use std::io::Read;
+    let mut command = Command::new("git");
+    command
+        .args(["-c", "core.fsmonitor=false"])
         .arg("-C")
         .arg(root)
         .args(args)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("LC_ALL", "C")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
         .stdin(Stdio::null())
-        .output()
-        .map_err(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
-                GitError::Missing
-            } else {
-                GitError::Io(err.to_string())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (name, _) in std::env::vars_os() {
+        let Some(name) = name.to_str() else { continue };
+        if matches!(
+            name,
+            "GIT_DIR"
+                | "GIT_WORK_TREE"
+                | "GIT_INDEX_FILE"
+                | "GIT_COMMON_DIR"
+                | "GIT_NAMESPACE"
+                | "GIT_OBJECT_DIRECTORY"
+                | "GIT_ALTERNATE_OBJECT_DIRECTORIES"
+                | "GIT_PREFIX"
+        ) || name.starts_with("GIT_CONFIG")
+        {
+            command.env_remove(name);
+        }
+    }
+    let mut child = command.spawn().map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            GitError::Missing
+        } else {
+            GitError::Io(err.to_string())
+        }
+    })?;
+    // Drain both pipes on threads so a chatty git cannot block on a full pipe
+    // while this waits for it.
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = out_pipe.as_mut() {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = err_pipe.as_mut() {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let seconds = git_timeout_secs();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    // The pipes close with the child; collect what they hold.
+                    let _ = out_thread.join();
+                    let _ = err_thread.join();
+                    return Err(GitError::TimedOut { seconds });
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
-        })?;
-    if output.status.success() {
-        Ok(output.stdout)
+            Err(err) => return Err(GitError::Io(err.to_string())),
+        }
+    };
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    if status.success() {
+        Ok(stdout)
     } else {
         Err(GitError::Failed {
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
         })
     }
 }

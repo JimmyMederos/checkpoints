@@ -1152,3 +1152,109 @@ fn a_cannot_tell_blocker_after_the_move_wins_the_exit_code_and_all_codes_are_rep
     assert!(dir.join("src/main.rs").exists(), "the tree was moved back");
     assert_eq!(text(&sb.record(&id), &["state"]), "ready");
 }
+
+// ---- git as a subprocess ------------------------------------------------
+
+/// `ckpt` with an environment tweak, from the project directory.
+fn ckpt_env(
+    sb: &Sandbox,
+    env: &[(&str, &str)],
+    path_prefix: Option<&Path>,
+    args: &[&str],
+) -> ws_sandbox::Out {
+    let mut command = Command::new(ws_sandbox::BIN);
+    command.current_dir(sb.project()).args(args);
+    for (k, v) in env {
+        command.env(k, v);
+    }
+    if let Some(prefix) = path_prefix {
+        let path = std::env::var("PATH").unwrap_or_default();
+        command.env("PATH", format!("{}:{path}", prefix.display()));
+    }
+    let output = command.output().expect("spawn ckpt");
+    ws_sandbox::Out {
+        code: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+#[test]
+fn a_git_that_never_answers_is_killed_and_the_facts_are_cannot_tell() {
+    if !git_available() {
+        return;
+    }
+    let (sb, _dir, _) = tracked_vendor("git-hang");
+    // A `git` that hangs, ahead of the real one on PATH.
+    let fake = sb.0.join("fakebin");
+    fs::create_dir_all(&fake).unwrap();
+    fs::write(fake.join("git"), "#!/bin/sh\nexec sleep 300\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(fake.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let started = Instant::now();
+    let out = ckpt_env(
+        &sb,
+        &[("CKPT_GIT_TIMEOUT_SECS", "2")],
+        Some(&fake),
+        &["ws", "reclaim", "main", "--dry-run", "--json"],
+    );
+    assert!(started.elapsed() < Duration::from_secs(60), "it hung");
+    assert_eq!(out.code, 3, "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("did not answer"), "{}", out.stdout);
+}
+
+#[test]
+fn a_repositorys_fsmonitor_hook_is_never_run() {
+    if !git_available() {
+        return;
+    }
+    let (sb, dir, id) = tracked_vendor("git-fsmonitor");
+    let marker = sb.0.join("fsmonitor-ran");
+    let hook = sb.0.join("hook.sh");
+    fs::write(
+        &hook,
+        format!("#!/bin/sh\ntouch {}\nsleep 40\n", marker.display()),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    git(&dir, &["config", "core.fsmonitor", hook.to_str().unwrap()]);
+    let started = Instant::now();
+    let out = sb.ckpt(&["ws", "reclaim", "main", "--dry-run", "--json"]);
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "git ran the repository's fsmonitor hook"
+    );
+    assert!(!marker.exists(), "the hook ran");
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(text(&sb.record(&id), &["state"]), "ready");
+}
+
+#[test]
+fn ambient_git_variables_do_not_redirect_the_questions() {
+    if !git_available() {
+        return;
+    }
+    let (sb, _dir, _) = tracked_vendor("git-env");
+    let elsewhere = sb.0.join("not-a-repo");
+    fs::create_dir_all(&elsewhere).unwrap();
+    let e = elsewhere.to_str().unwrap();
+    let out = ckpt_env(
+        &sb,
+        &[
+            ("GIT_COMMON_DIR", e),
+            ("GIT_NAMESPACE", "other"),
+            ("GIT_OBJECT_DIRECTORY", e),
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", "core.bare"),
+            ("GIT_CONFIG_VALUE_0", "true"),
+        ],
+        None,
+        &["ws", "reclaim", "main", "--dry-run", "--json"],
+    );
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+}
