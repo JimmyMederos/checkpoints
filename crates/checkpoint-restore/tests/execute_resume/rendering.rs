@@ -648,7 +648,8 @@ fn describe_delete_set_measures_the_real_resolved_landing_place() {
     assert_eq!(row.path, "doomed.txt");
     assert_eq!(
         row.resolved,
-        dir.join("doomed.txt"),
+        // The real path: on Windows the verbatim \?\ form of the directory.
+        std::fs::canonicalize(&dir).unwrap().join("doomed.txt"),
         "resolved must be the real absolute landing place"
     );
 }

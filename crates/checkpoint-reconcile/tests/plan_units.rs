@@ -55,8 +55,21 @@ fn observation(entries: Vec<ObservedEntry>) -> TreeObservation {
     }
 }
 
+/// The planner is pure, so these units pin it under the POSIX policy (a case
+/// sensitive destination whose modes are observable), whatever platform runs
+/// them. The platform default differs on Windows (`ReconcilePolicy::default`:
+/// case-insensitive, modes unobservable) and is pinned by the Windows tests
+/// at the end of this file.
+fn posix_policy() -> ReconcilePolicy {
+    ReconcilePolicy {
+        case_insensitive: false,
+        mode_observable: true,
+        ..ReconcilePolicy::default()
+    }
+}
+
 fn plan(source: &TreeManifest, dest: &TreeObservation) -> ReconcilePlan {
-    plan_reconcile(source, dest, &ReconcilePolicy::default()).unwrap()
+    plan_reconcile(source, dest, &posix_policy()).unwrap()
 }
 
 #[test]
@@ -515,7 +528,7 @@ fn case_insensitive_destinations_refuse_folded_collisions() {
     ]);
     let policy = ReconcilePolicy {
         case_insensitive: true,
-        ..ReconcilePolicy::default()
+        ..posix_policy()
     };
     let err = plan_reconcile(&source, &observation(vec![]), &policy).unwrap_err();
     assert_eq!(err.code, "files/case-collision");
@@ -631,4 +644,27 @@ fn other_vcs_metadata_and_the_root_workspace_marker_are_protected_too() {
         .effects
         .iter()
         .any(|effect| matches!(effect, Effect::CreateFile { path, .. } if path == "deep/.checkpoint-workspace")));
+}
+
+/// On Windows the default policy is the platform's: names fold case (NTFS) and
+/// a mode claim is never planned (Windows observes no POSIX modes, so a
+/// "differs" verdict would be invented).
+#[cfg(windows)]
+#[test]
+fn the_windows_default_policy_folds_case_and_ignores_modes() {
+    let policy = ReconcilePolicy::default();
+    assert!(policy.case_insensitive);
+    assert!(!policy.mode_observable);
+
+    let source = manifest(vec![
+        mfile("README", 'a', 3, None),
+        mfile("readme", 'b', 3, None),
+    ]);
+    let err = plan_reconcile(&source, &observation(vec![]), &policy).unwrap_err();
+    assert_eq!(err.code, "files/case-collision");
+
+    let source = manifest(vec![mfile("run.sh", 'a', 3, Some(0o755))]);
+    let dest = observation(vec![ofile("run.sh", 3, Some('a'), Some(0o644))]);
+    let plan = plan_reconcile(&source, &dest, &policy).unwrap();
+    assert!(plan.effects.is_empty(), "no chmod without observable modes");
 }

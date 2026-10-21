@@ -84,7 +84,12 @@ mod write_tests {
             WriteResolution::Ok { resolved, .. } => resolved,
             other => panic!("expected ok, got {other:?}"),
         };
-        assert_eq!(resolved, t.0.join("a/b/c.txt"));
+        // The authority resolves through the real path (on Windows the
+        // verbatim \?\ form); compare against it, not the spelled path.
+        assert_eq!(
+            resolved,
+            std::fs::canonicalize(&t.0).unwrap().join("a/b/c.txt")
+        );
         // The parent chain now REALLY exists and resolves inside.
         assert!(t.0.join("a/b").is_dir());
         assert!(resolved.starts_with(std::fs::canonicalize(&t.0).unwrap()));

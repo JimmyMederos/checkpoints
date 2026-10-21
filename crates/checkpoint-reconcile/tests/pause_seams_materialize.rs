@@ -292,9 +292,12 @@ fn scenario_file_publish_directory_swap(base: &Temp) {
     let tokens: RunTokens = serde_tokens_parse(&out);
     let refusals = tokens.refusals();
     assert!(
+        // Windows refuses a rename of a file over a directory with
+        // ERROR_ACCESS_DENIED (EACCES), its spelling of the same refusal.
         refusals.iter().any(|r| r.contains("type-mismatch")
             || r.contains("EISDIR")
-            || r.contains("IsADirectory")),
+            || r.contains("IsADirectory")
+            || (cfg!(windows) && r.contains("EACCES"))),
         "expected a typed directory-in-the-way refusal, got: {out}"
     );
     assert_eq!(

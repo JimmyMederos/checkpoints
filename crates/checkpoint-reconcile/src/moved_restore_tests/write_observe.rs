@@ -19,7 +19,12 @@ mod write_observe_tests {
         };
         match observe_for_write(&auth, "a/f.txt", None, &[]).unwrap() {
             WriteResolution::Ok { resolved, .. } => {
-                assert_eq!(resolved, dir.join("a/f.txt"))
+                // The authority resolves through the real path (on Windows
+                // that is the \?\ verbatim form), so compare against it.
+                assert_eq!(
+                    resolved,
+                    std::fs::canonicalize(&dir).unwrap().join("a/f.txt")
+                )
             }
             other => panic!("existing parent must observe Ok, got {other:?}"),
         }

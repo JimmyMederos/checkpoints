@@ -388,12 +388,17 @@ fn sweep_stale_residue() {
 fn fixture_dir(base: &TempTree, pkg: &str, body: &str) -> PathBuf {
     let dir = base.child(pkg);
     std::fs::create_dir_all(dir.join("src")).unwrap();
+    // TOML basic strings treat `\` as an escape; Cargo takes `/` on Windows.
+    let slashed = |text: &str| text.replace('\\', "/");
     let toml = FIXTURE_TOML
         .replace("{{PKG}}", pkg)
-        .replace("{{RECONCILE}}", RECONCILE)
-        .replace("{{RESTORE}}", RESTORE_MANIFEST_DIR)
-        .replace("{{FS}}", &format!("{}/../checkpoint-fs", RECONCILE))
-        .replace("{{FORMAT}}", &format!("{}/../checkpoint-format", RECONCILE));
+        .replace("{{RECONCILE}}", &slashed(RECONCILE))
+        .replace("{{RESTORE}}", &slashed(RESTORE_MANIFEST_DIR))
+        .replace("{{FS}}", &slashed(&format!("{}/../checkpoint-fs", RECONCILE)))
+        .replace(
+            "{{FORMAT}}",
+            &slashed(&format!("{}/../checkpoint-format", RECONCILE)),
+        );
     std::fs::write(dir.join("Cargo.toml"), toml).unwrap();
     std::fs::write(dir.join("src/lib.rs"), body).unwrap();
     dir
