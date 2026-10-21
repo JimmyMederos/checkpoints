@@ -285,6 +285,7 @@ pub fn save_journey(journey: &mut SaveJourney<'_>) -> Result<JourneyReceipt, Che
             }
         }
     }
+    let files_root = files_spec.as_ref().map(|spec| spec.root_path.clone());
     if let Some(spec) = files_spec {
         let (name, payload, file_notices) = journey.capture_files_lane(spec)?;
         lanes.push((name, payload));
@@ -313,6 +314,7 @@ pub fn save_journey(journey: &mut SaveJourney<'_>) -> Result<JourneyReceipt, Che
         producer_version: journey.producer_version,
         ts: &(journey.now)(),
         parent: journey.parent,
+        source_tree: files_root.as_deref(),
     };
     let save = save_prefix(
         journey.publisher,

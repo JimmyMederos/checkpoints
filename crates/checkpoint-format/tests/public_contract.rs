@@ -239,6 +239,11 @@ fn verb_pause_surfaces_are_exact() {
     );
     assert!(checkpoint_format::seam::PAUSE_POINTS.contains(&"diff:tree-observed-before-compare"));
     assert_eq!(
+        checkpoint_format::seam::SAVE_PAUSE_POINTS,
+        &["save:captured-before-lock"]
+    );
+    assert!(checkpoint_format::seam::PAUSE_POINTS.contains(&"save:captured-before-lock"));
+    assert_eq!(
         checkpoint_format::seam::GC_PAUSE_POINTS,
         &[
             "gc:authority-opened-before-lock",

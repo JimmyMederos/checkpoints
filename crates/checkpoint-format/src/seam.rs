@@ -235,11 +235,20 @@ pub const PAUSE_POINTS: &[&str] = &[
     // address. A harness kills the process here and proves the address is
     // merely "missing" (never intact) and the next save republishes.
     "cas:quarantined-before-republish",
+    // Save: the capture (and every dedup decision it made) is finished, the
+    // store lock is NOT yet taken. The window in which a collection can
+    // sweep an object the capture decided it already held; proven through
+    // the compiled CLI (checkpoint-cli/tests/store_races.rs).
+    "save:captured-before-lock",
 ];
 
 /// The CAS repair's pause-seam slice of [`PAUSE_POINTS`], proven through the
 /// store engine (`crates/checkpoint-store/tests/cas_repair.rs`).
 pub const CAS_PAUSE_POINTS: &[&str] = &["cas:quarantined-before-republish"];
+
+/// The save path's pause-seam slice of [`PAUSE_POINTS`]: the unlocked window
+/// between capture and the store lock, proven through the compiled CLI.
+pub const SAVE_PAUSE_POINTS: &[&str] = &["save:captured-before-lock"];
 
 /// The materializer's pause-seam slice of [`PAUSE_POINTS`]: deterministic
 /// parent/child proofs run against the scratch consumer in exactly one

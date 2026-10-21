@@ -36,6 +36,7 @@ fn save_project(store: &Path, project: &Path, root_id: Option<String>) {
             parent: None,
             head: None,
             promote: false,
+            source_tree: None,
         },
     )
     .unwrap();

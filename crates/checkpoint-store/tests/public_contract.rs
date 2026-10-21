@@ -191,6 +191,8 @@ fn store_owned_refusal_snapshot_is_exact() {
         "redo/nothing-to-redo",
         "redo/stale",
         "rewind/retired-checkpoint",
+        "save/objects-republished",
+        "save/tree-changed",
         "store/config-unstamped",
         "store/kdf-salt-missing",
         "store/parent-swapped",

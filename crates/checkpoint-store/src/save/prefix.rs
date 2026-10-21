@@ -19,6 +19,12 @@ pub struct SaveArgs<'a> {
     pub producer_version: &'a str,
     pub ts: &'a str,
     pub parent: Option<&'a str>,
+    /// The directory the `files` lane was captured from. When set, the save
+    /// re-checks under the lock that every object that lane names is still
+    /// in the store and republishes any that vanished from this tree (see
+    /// `Publisher::ensure_referenced_objects`). Every caller that captured a
+    /// tree before taking the lock must pass it.
+    pub source_tree: Option<&'a std::path::Path>,
 }
 
 impl<'a> SaveArgs<'a> {
@@ -30,6 +36,7 @@ impl<'a> SaveArgs<'a> {
             producer_version: "0.0.0",
             ts,
             parent: None,
+            source_tree: None,
         }
     }
 }
@@ -42,6 +49,9 @@ pub struct SaveReceipt {
     /// Whether THIS call wrote the record (`false` = identical content was
     /// already stored; the existing read came back).
     pub created: bool,
+    /// Objects the lock-time recheck found missing and republished from the
+    /// source tree (almost always 0).
+    pub republished: usize,
     /// Lane name → `{codec_version, manifest_hash}`, insertion order.
     pub entries: JsonObject,
 }
@@ -82,6 +92,18 @@ pub(super) fn save_prefix_locked(
         }
         None => None,
     };
+
+    // Capture and its dedup decisions ran before the lock; a collection can
+    // have swept an object they relied on. Check, and repair from the tree,
+    // BEFORE anything below names it.
+    let mut republished = 0;
+    if let Some(tree) = args.source_tree {
+        for (name, payload) in &args.lanes {
+            if name == "files" {
+                republished += publisher.ensure_referenced_objects(payload, tree)?;
+            }
+        }
+    }
 
     let mut captured = JsonObject::new();
     for (name, payload) in &args.lanes {
@@ -124,6 +146,7 @@ pub(super) fn save_prefix_locked(
     Ok(SaveReceipt {
         record: minted.record,
         created: minted.created,
+        republished,
         entries: captured,
     })
 }

@@ -30,6 +30,13 @@ pub struct CheckpointArgs<'a> {
     /// Target head name; `None` = current head or the default `"main"`.
     pub head: Option<&'a str>,
     pub promote: bool,
+    /// The directory the `files` lane was captured from, when the caller
+    /// captured one before this call. The save re-checks under the lock that
+    /// every object that lane names is still in the store and republishes
+    /// from this tree any a collection swept in between (see
+    /// `Publisher::ensure_referenced_objects`). `None` only for callers whose
+    /// lanes were not captured from a tree.
+    pub source_tree: Option<&'a std::path::Path>,
 }
 
 impl<'a> CheckpointArgs<'a> {
@@ -43,6 +50,7 @@ impl<'a> CheckpointArgs<'a> {
             parent: None,
             head: None,
             promote: false,
+            source_tree: None,
         }
     }
 }
@@ -83,6 +91,7 @@ pub fn checkpoint<F: VerbClock>(
     args: &CheckpointArgs<'_>,
 ) -> Result<CheckpointReceipt, CheckpointError> {
     let root = publisher.paths().root.clone();
+    crate::seam::pause_point("save:captured-before-lock");
     crate::lock::with_lock(&root, "checkpoint", |lock| {
         // Lock notices lead the receipt's notice list, exactly like the JS
         // `[...lock.notices, ...reuseNotices, ...displacedNotices]`.
@@ -111,6 +120,7 @@ pub fn checkpoint_if_changed<F: VerbClock>(
     args: &CheckpointArgs<'_>,
 ) -> Result<CheckpointReceipt, CheckpointError> {
     let root = publisher.paths().root.clone();
+    crate::seam::pause_point("save:captured-before-lock");
     crate::lock::with_lock(&root, "checkpoint", |lock| {
         let mut receipt =
             checkpoint_locked(publisher, project_id, root_id, now.clone(), args, true)?;
@@ -297,6 +307,7 @@ fn checkpoint_locked<F: VerbClock>(
             producer_version: args.producer_version,
             ts: args.ts,
             parent: parent_id.as_deref(),
+            source_tree: args.source_tree,
         },
     )?;
     let record = save.record;
@@ -306,6 +317,20 @@ fn checkpoint_locked<F: VerbClock>(
     // the window between them leaves the displaced line NAMED and the save
     // simply not taken — the safe direction.
     let mut notices = Vec::new();
+    if save.republished > 0 {
+        let mut notice = JsonObject::new();
+        notice.set("level", JsonValue::from("notice"));
+        notice.set("code", JsonValue::from("save/objects-republished"));
+        notice.set(
+            "message",
+            JsonValue::from(format!(
+                "{} object(s) this save relied on were collected while it ran; they were read \
+                 again from the tree, checked against their hashes and stored again",
+                save.republished
+            )),
+        );
+        notices.push(notice);
+    }
     if let (Some(displaced_id), Some(rescue_name)) = (&displaced, &rescue) {
         let losing = records
             .traverse(displaced_id, Some(REWIND_CONFIRM_LIMIT))

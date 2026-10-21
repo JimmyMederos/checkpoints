@@ -60,6 +60,7 @@ pub(super) fn direct_save(
             parent: None,
             head: None,
             promote: false,
+            source_tree: None,
         },
     )
     .unwrap()

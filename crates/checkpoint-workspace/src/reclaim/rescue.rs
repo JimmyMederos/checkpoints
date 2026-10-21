@@ -132,8 +132,8 @@ pub(crate) fn save_and_tag(
         ignore: Some(policy.ignore.clone()),
         ..CaptureRequest::default()
     };
-    let (payload, notices) =
-        captured_files_lane_with_notices(&publisher, &lexical_resolve(tree), &request)?;
+    let captured = lexical_resolve(tree);
+    let (payload, notices) = captured_files_lane_with_notices(&publisher, &captured, &request)?;
     let ts = now_iso();
     let receipt = checkpoint_if_changed(
         &publisher,
@@ -148,6 +148,7 @@ pub(crate) fn save_and_tag(
             parent: None,
             head: Some(head),
             promote: false,
+            source_tree: Some(&captured),
         },
     )?;
     crash_point("ws-save:saved-head-untagged");
@@ -581,6 +582,7 @@ mod tests {
                     parent: None,
                     head: None,
                     promote: false,
+                    source_tree: None,
                 },
             )
             .unwrap();

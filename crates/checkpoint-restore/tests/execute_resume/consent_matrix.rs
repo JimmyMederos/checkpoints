@@ -30,6 +30,7 @@ fn consent_matrix_every_binding_field_stales_independently() {
             parent: None,
             head: None,
             promote: true,
+            source_tree: None,
         },
     )
     .unwrap();

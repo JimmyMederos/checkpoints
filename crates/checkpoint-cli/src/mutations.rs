@@ -229,8 +229,9 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
         store_root: Some(opened.root.clone()),
         ..CaptureRequest::default()
     };
+    let tree = lexical_root(&raw_root);
     let (files_payload, file_notices) =
-        captured_files_lane_with_notices(&publisher, &lexical_root(&raw_root), &request)?;
+        captured_files_lane_with_notices(&publisher, &tree, &request)?;
 
     // parent/head/promote: None/None/false — derivation, target selection,
     // and rescue all live inside checkpoint().
@@ -255,6 +256,7 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
             parent: None,
             head: None,
             promote: false,
+            source_tree: Some(&tree),
         },
     )?;
 

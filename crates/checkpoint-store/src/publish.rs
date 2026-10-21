@@ -790,6 +790,7 @@ impl Publisher {
 
 mod batch;
 mod packs;
+mod revalidate;
 pub use batch::PublishBatch;
 pub(crate) use packs::Rewrite;
 pub use packs::{plan_merge, MergeReport};

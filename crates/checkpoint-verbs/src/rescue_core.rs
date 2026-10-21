@@ -178,6 +178,9 @@ impl checkpoint_reconcile::RescueSink for StoreRescue {
                 parent: None,
                 head: Some(&name),
                 promote: false,
+                // Captured before the lock: the lock-time recheck republishes
+                // anything a collection swept meanwhile.
+                source_tree: Some(root),
             },
         )?;
         let serial = rescued.record.short_serial().unwrap_or_default();
