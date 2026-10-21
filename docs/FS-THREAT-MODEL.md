@@ -240,6 +240,29 @@ authority.
   one: a lock stranded by a crashed machine costs one full timeout, then names
   the host, and is removed by hand. The policy is per thread (the thread that
   runs the verb takes the lock); the library default is no waiting.
+- CHANGES TO `lock.json` ARE MUTUALLY EXCLUDED (Rust addition). The claim
+  (`link`), the stale reclaim and the release each happen while holding an OS
+  advisory lock on `lock.guard`, a file that is never renamed or removed. The
+  stale reclaim and the release check by inode that the name still denotes
+  the file they mean to remove and then rename it; without the guard those
+  are two steps, and a waiter descheduled between them could rename away a
+  fresh lock another waiter had just installed (two holders). Under the guard
+  nothing else can change the name between the check and the rename, so the
+  loser of a takeover finds a different inode and retries. The kernel drops
+  the guard if its holder dies, and it is held only across one check-and-act.
+  Writers from before the guard do not take it: a fleet mixing them keeps
+  the old window until all are upgraded.
+- A HOLDER IS A PID PLUS ITS START TIME (and, on Linux, its PID namespace).
+  A same-host owner is taken to be dead only when provably so: no such
+  process in our PID namespace, or a live pid whose start time differs from
+  the one recorded (a reused pid). A pid from another PID namespace
+  (containers sharing a store over a bind mount) cannot be looked up here and
+  is never stale; neither is a pid whose probe failed. Stamps from before
+  these fields keep the old rule (a live pid is the holder).
+- PACK MERGING UNDER THE LOCK IS BOUNDED: at most 64 MiB of pack input per
+  save (up to a pack's 256 MiB only once the store holds more than 64
+  packs), so a backlog is worked off over later saves and a merge cannot hold
+  the lock past the writers' wait.
 - THE LOCK COVERS WHAT IS PUBLISHED, NOT WHAT IS CAPTURED. Capture and its
   dedup decisions run before the lock (holding it across a capture would
   serialise every agent's cold save), so a save re-checks UNDER the lock that
