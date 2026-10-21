@@ -75,7 +75,7 @@
 //! at observation 2 is one-inode PROVENANCE documentation whose operative
 //! content is LENGTH agreement (`total == stamp.len`). Consequently a
 //! path-level rename/replace AFTER open is invisible here BY DESIGN — the
-//! protocol is handle-scoped, per GOVERNING-DIRECTION step 4 ("inspect the
+//! protocol is handle-scoped ("inspect the
 //! same handle again"). Path identity movement is caught only when it lands
 //! before/during open (window (a)). A cheap post-hash lstat-by-path identity
 //! cross-check would narrow this residual window; it changes observable
