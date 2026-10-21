@@ -519,6 +519,27 @@ pub fn reachable_objects(
     stores: &WalkStores,
     roots: &[Root],
 ) -> Result<WalkOutcome<ReachableSet>, Error> {
+    reachable_objects_with(stores, roots, false)
+}
+
+/// [`reachable_objects`] for a caller that wants to know what is reached
+/// even when a data blob it names is absent (`verify`, which must tell a
+/// missing object a live record needs from one nothing needs). A reached blob
+/// that is missing is listed with zero bytes instead of ending the walk as
+/// cannot-tell. Every other failure, including a missing record or lane
+/// manifest (whose absence hides what else is reached), still ends it.
+pub fn reachable_objects_lenient(
+    stores: &WalkStores,
+    roots: &[Root],
+) -> Result<WalkOutcome<ReachableSet>, Error> {
+    reachable_objects_with(stores, roots, true)
+}
+
+fn reachable_objects_with(
+    stores: &WalkStores,
+    roots: &[Root],
+    lenient: bool,
+) -> Result<WalkOutcome<ReachableSet>, Error> {
     let mut objects: Vec<ReachableObject> = Vec::new();
     // `${kind}:${id}` -> position in `objects` (insertion order lives in
     // `objects`; the map makes each note O(1), not a scan of everything
@@ -560,7 +581,15 @@ pub fn reachable_objects(
                 }
                 None
             } else {
-                match $size {
+                let size: Result<u64, String> = match $size {
+                    Err(ref code)
+                        if lenient && kind == ObjectKind::Blob && code.as_str() == "ENOENT" =>
+                    {
+                        Ok(0)
+                    }
+                    other => other,
+                };
+                match size {
                     Ok(bytes) => {
                         object_index.insert(key, objects.len());
                         objects.push(ReachableObject {

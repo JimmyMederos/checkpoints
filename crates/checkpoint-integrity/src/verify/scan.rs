@@ -1,6 +1,6 @@
 use super::evidence::{
     account_for_missing, classify_checkpoint_error, classify_error, count_orphans, paths_by_hash,
-    reason, reason_checkpoint, verify_sealed, Recorder, Referenced,
+    reason, reason_checkpoint, verify_sealed, Live, Recorder, Referenced,
 };
 
 use checkpoint_format::value::{JsonObject, JsonValue};
@@ -31,6 +31,7 @@ pub(super) fn verify_store(
 ) -> Result<JsonValue, Error> {
     let started = now();
     let fs = StoreFs::open(&store.paths.root);
+    let live = Live::new(store, started);
     let mut recorder = Recorder::new();
     let mut referenced = Referenced::default();
     let mut bytes_read: u64 = 0;
@@ -163,7 +164,7 @@ pub(super) fn verify_store(
                 }
                 Ok(false) => {}
             }
-            let missing = account_for_missing(&fs, store, OBJECT_RECORD, parent_id);
+            let missing = account_for_missing(&fs, store, &live, OBJECT_RECORD, parent_id);
             recorder.record(
                 missing.state,
                 JsonObject::from([
@@ -414,7 +415,7 @@ pub(super) fn verify_store(
             ),
             Err(error) => {
                 if error.code_string() == "record/missing" {
-                    let missing = account_for_missing(&fs, store, OBJECT_RECORD, at);
+                    let missing = account_for_missing(&fs, store, &live, OBJECT_RECORD, at);
                     recorder.record(
                         missing.state,
                         JsonObject::from([
@@ -564,7 +565,7 @@ pub(super) fn verify_store(
                     recorder.record(VERIFY_CANNOT_TELL, row, true);
                 }
                 Ok(None) => {
-                    let missing = account_for_missing(&fs, store, OBJECT_BLOB, hash);
+                    let missing = account_for_missing(&fs, store, &live, OBJECT_BLOB, hash);
                     let mut row = base("object-present");
                     row.set("gone", missing.gone);
                     row.set("detail", JsonValue::from(missing.detail));
@@ -654,7 +655,7 @@ pub(super) fn verify_store(
                 recorder.record(VERIFY_CANNOT_TELL, row, true);
             }
             Ok(None) => {
-                let missing = account_for_missing(&fs, store, OBJECT_BLOB, hash);
+                let missing = account_for_missing(&fs, store, &live, OBJECT_BLOB, hash);
                 let mut row = base("object-present");
                 row.set("gone", missing.gone);
                 row.set("detail", JsonValue::from(missing.detail));

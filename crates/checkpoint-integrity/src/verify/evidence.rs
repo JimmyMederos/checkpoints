@@ -77,11 +77,60 @@ pub(super) struct MissingAccount {
     pub(super) detail: String,
 }
 
+/// What the collector would treat as LIVE, computed once and only if some
+/// object turns out to be missing: the objects reached from heads, the
+/// current head, promoted pins, the journal within its horizon and an
+/// in-flight restore intent, by the very walk the collector uses. A receipt
+/// can explain why an object is gone; it can never excuse one of these.
+pub(super) struct Live<'a> {
+    store: &'a StoreReader,
+    now: f64,
+    reached: std::cell::OnceCell<Option<std::collections::HashMap<String, Vec<String>>>>,
+}
+
+impl<'a> Live<'a> {
+    pub(super) fn new(store: &'a StoreReader, now: f64) -> Self {
+        Live {
+            store,
+            now,
+            reached: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// `Some(roots)` if a live root reaches `kind:id` (the roots' names),
+    /// `Some(empty)` if none does, `None` if the walk could not be completed.
+    fn reaching(&self, kind: &str, id: &str) -> Option<Vec<String>> {
+        let reached = self.reached.get_or_init(|| {
+            let roots = match self.store.roots_closing(self.now, &[]) {
+                Ok(checkpoint_history::WalkOutcome::Complete(found)) => found.roots,
+                _ => return None,
+            };
+            match self.store.reachable_lenient(&roots) {
+                Ok(checkpoint_history::WalkOutcome::Complete(set)) => Some(
+                    set.objects
+                        .into_iter()
+                        .map(|o| (format!("{}:{}", o.kind.as_str(), o.id), o.roots))
+                        .collect(),
+                ),
+                _ => None,
+            }
+        });
+        reached.as_ref().map(|map| {
+            map.get(&format!("{kind}:{id}"))
+                .cloned()
+                .unwrap_or_default()
+        })
+    }
+}
+
 /// `accountForMissing(store, kind, id)` — quarantine FIRST (physical
-/// evidence about THESE bytes), then the sweep's receipts.
+/// evidence about THESE bytes), then the sweep's receipts, then whether a
+/// live record still needs the object: a missing object that anything live
+/// reaches is DAMAGED whatever the receipts say.
 pub(super) fn account_for_missing(
     fs: &StoreFs,
     store: &StoreReader,
+    live: &Live<'_>,
     kind: &str,
     id: &str,
 ) -> MissingAccount {
@@ -102,10 +151,34 @@ pub(super) fn account_for_missing(
     // An overflowed account is retention too: the pruned run's own ledger
     // row says GC took it, so it counts as retired, with its own `gone`.
     if gone.state == GONE_RETIRED || gone.state == GONE_OVERFLOWED {
-        return MissingAccount {
-            state: VERIFY_RETIRED,
-            gone: JsonValue::from(gone.state),
-            detail,
+        // "Retired" is retention working, and retention only ever takes what
+        // nothing live reaches. Check that, not just the receipts: a record
+        // written after the sweep (or an object the sweep took in error) can
+        // still need it.
+        return match live.reaching(kind, id) {
+            Some(roots) if roots.is_empty() => MissingAccount {
+                state: VERIFY_RETIRED,
+                gone: JsonValue::from(gone.state),
+                detail,
+            },
+            Some(roots) => MissingAccount {
+                state: VERIFY_DAMAGED,
+                gone: JsonValue::from(gone.state),
+                detail: format!(
+                    "{detail} BUT a live record still reaches it (from {}), so it is damaged \
+                     whatever the receipts say: a receipt explains why it is gone, it never \
+                     makes the store intact.",
+                    roots.join(", ")
+                ),
+            },
+            None => MissingAccount {
+                state: VERIFY_CANNOT_TELL,
+                gone: JsonValue::from(gone.state),
+                detail: format!(
+                    "{detail} Whether a live record still reaches it could not be determined \
+                     (the reachability walk did not complete), so retention is not being claimed."
+                ),
+            },
         };
     }
     // R-6, OWNER-RULED 2026-08-20 (rust-campaign/RULINGS.md §"R-6 resolved

@@ -50,6 +50,18 @@ fn fixture_copy(fixture: &str, tag: &str) -> PathBuf {
     dest
 }
 
+/// Leave no live root: no head, no current head, no journal. Records stay,
+/// but nothing the collector would keep reaches them, so an object only they
+/// name is genuinely retirable. (A receipt alone never retires an object that
+/// a head still reaches; `a_live_record_outranks_the_receipts` pins that.)
+fn drop_every_live_root(store_root: &Path) {
+    for entry in std::fs::read_dir(store_root.join("heads")).expect("heads") {
+        std::fs::remove_file(entry.expect("head").path()).expect("remove head");
+    }
+    let _ = std::fs::remove_file(store_root.join("current-head.json"));
+    let _ = std::fs::remove_file(store_root.join("journal.jsonl"));
+}
+
 fn field<'a>(value: &'a JsonValue, key: &str) -> Option<&'a JsonValue> {
     value.as_object().and_then(|object| object.get(key))
 }
@@ -233,11 +245,57 @@ fn quarantined_bytes_are_named_not_a_mystery() {
     let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
 }
 
+/// The receipts of `sweep_receipts_make_a_missing_object_retired_not_damage`,
+/// but the head still reaches the object: it is DAMAGED, whatever any receipt
+/// says, and the sweep's explanation stays in the detail.
+#[test]
+fn a_live_record_outranks_the_receipts() {
+    let store_copy = fixture_copy("single-files", "live-outranks");
+    let (hash, blob) = first_blob(&store_copy);
+    std::fs::remove_file(&blob).expect("remove blob");
+    let run = store_copy.join("gc").join("2026-01-30T00-00-00-000Z");
+    std::fs::create_dir_all(&run).expect("run dir");
+    std::fs::write(
+        run.join("swept.jsonl"),
+        format!("{{\"kind\":\"blob\",\"id\":\"{hash}\",\"present\":true,\"at\":\"2026-01-30T00:00:00.000Z\"}}\n"),
+    )
+    .expect("swept");
+    std::fs::write(
+        run.join("decisions.jsonl"),
+        format!(
+            "{{\"kind\":\"blob\",\"id\":\"{hash}\",\"verdict\":\"collectable\",\"reason\":\"beyond the 90-day horizon\"}}\n"
+        ),
+    )
+    .expect("decisions");
+
+    let store = StoreReader::new(&store_copy);
+    let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+    assert_eq!(state_of(&verdict), VERIFY_DAMAGED);
+    assert_eq!(
+        field(&verdict, "counts")
+            .and_then(|c| field(c, "retired"))
+            .and_then(JsonValue::as_int),
+        Some(0)
+    );
+    let rows = findings(&verdict);
+    let row = rows
+        .iter()
+        .find(|row| field(row, "q").and_then(JsonValue::as_str) == Some("object-present"))
+        .expect("object-present row");
+    let detail = field(row, "detail")
+        .and_then(JsonValue::as_str)
+        .expect("detail");
+    assert!(detail.contains("COLLECTED it"), "{detail}");
+    assert!(detail.contains("still reaches it"), "{detail}");
+    let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
+}
+
 #[test]
 fn sweep_receipts_make_a_missing_object_retired_not_damage() {
     let store_copy = fixture_copy("single-files", "retired");
     let (hash, blob) = first_blob(&store_copy);
     std::fs::remove_file(&blob).expect("remove blob");
+    drop_every_live_root(&store_copy);
     let run = store_copy.join("gc").join("2026-01-30T00-00-00-000Z");
     std::fs::create_dir_all(&run).expect("run dir");
     std::fs::write(
@@ -446,6 +504,7 @@ fn a_torn_final_receipt_line_is_a_crash_artifact_and_tolerated() {
     let store_copy = fixture_copy("single-files", "torn-tail");
     let (hash, blob) = first_blob(&store_copy);
     std::fs::remove_file(&blob).expect("remove blob");
+    drop_every_live_root(&store_copy);
     let run = store_copy.join("gc").join("r1");
     std::fs::create_dir_all(&run).expect("run dir");
     std::fs::write(

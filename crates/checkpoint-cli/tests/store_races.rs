@@ -238,3 +238,40 @@ fn ws_reclaim_rescue_republishes_an_object_collected_after_it_was_deduped() {
     assert_eq!(out.code, 0, "reclaim: {}{}", out.stdout, out.stderr);
     assert_intact(&sb);
 }
+
+/// `verify` must not let a sweep receipt excuse an object a live record still
+/// reaches. The receipts here are real: a collection swept the object while
+/// it was an old orphan; a later save then stored it again and a record names
+/// it; the file is then lost. The receipt explains WHY it is gone, but the
+/// record still needs it, so the store is damaged, not intact.
+#[test]
+fn verify_is_damaged_when_a_live_record_reaches_an_object_the_receipts_say_was_swept() {
+    let sb = bare_project("verify-live");
+    let (pack, loose) = plant_old_orphans(&sb);
+    collect(&sb);
+    assert_swept(&pack, &loose);
+    let out = sb.ckpt(&["save", "--files", "--root", "."]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_verify_clean(&sb);
+    assert!(loose.exists(), "the save stored the large object again");
+    fs::remove_file(&loose).unwrap();
+
+    let out = sb.ckpt(&["verify"]);
+    assert_eq!(
+        out.code, 1,
+        "DAMAGED is exit 1:\n{}{}",
+        out.stdout, out.stderr
+    );
+    assert!(out.stdout.contains("DAMAGED"), "{}", out.stdout);
+    assert!(!out.stdout.contains("INTACT"), "{}", out.stdout);
+    assert!(
+        out.stdout.contains("still reaches it"),
+        "the detail must say a live record needs it:\n{}",
+        out.stdout
+    );
+    // And the claim is the receipts' own: it is still explained, not hidden.
+    assert!(out.stdout.contains("COLLECTED"), "{}", out.stdout);
+    // prove (a real restore) agrees.
+    let prove = sb.ckpt(&["prove", "--no-tree"]);
+    assert_ne!(prove.code, 0, "{}{}", prove.stdout, prove.stderr);
+}
