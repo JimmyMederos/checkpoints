@@ -56,7 +56,8 @@ Sixty seconds in a scratch directory:
 ```sh
 mkdir demo && cd demo && echo hello > a.txt
 ckpt init --project demo          # makes ./.checkpoints (plus a starter .ckptignore for known toolchains)
-ckpt save --files --root .        # a save point; unchanged trees write nothing
+ckpt save -m "first version"      # a save point with a note (plain `ckpt save` works too)
+ckpt log                          # one line per save point, newest first
 ckpt heads                        # the lines of work in this store
 
 echo changed >> a.txt             # work, then look at what differs from the save point

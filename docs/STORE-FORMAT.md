@@ -117,6 +117,14 @@ has no dedicated test **[no test]** beyond the two-majors test above.
   with a missing or unparseable `schema_version` refuses the same way, not as a
   structural error. Tests: `format/src/records.rs :: decode_refuses_malformed_and_unknown_schema`;
   `salvage/tests/hostile.rs :: unknown_schema_major_is_refused_even_with_valid_hashes`.
+- An optional `message` key (a string, written by `ckpt save -m`; at most 1000
+  characters, newlines allowed, control and invisible characters refused at the
+  CLI). It is part of the record body, so it is covered by `id` and `integrity`
+  (R1, R2); in canonical form it sorts between `lanes` and `parents`. A record
+  minted without a message has no `message` key at all, so it is byte-identical
+  to a record from before the key existed, and its id is unchanged. A reader
+  accepts records with or without it. Tests: `store/src/record/tests.rs ::
+  a_message_is_hashed_into_the_id_and_absent_leaves_the_record_unchanged`.
 - `timeline_id` is reserved and must equal `"default"` at mint; a record has at
   most one parent. Tests: `store/src/record/tests.rs :: refusals_carry_the_exact_js_codes`,
   `store/tests/save_journey.rs :: unknown_explicit_parent_refuses_before_anything_publishes`.
@@ -130,7 +138,9 @@ has no dedicated test **[no test]** beyond the two-majors test above.
   what an older binary says when it meets a 2.x store. Test:
   `format/src/config.rs :: unknown_schema_major_refuses`.
 - A parseable but non-object `store.json` (array or scalar) degrades to
-  `store/unknown-schema-major`. **[no test]**
+  `store/unknown-schema-major` in the library's `decode_config`. The CLI and `init`
+  check first and report `store/config-unreadable` (§7.3 N4), so an operator never
+  sees the schema message for it. **[no test]** of the library behaviour alone.
 - An unparseable `store.json` is `store/config-unreadable`. Test:
   `format/src/config.rs :: unreadable_config_refuses_with_cause`.
 - A config naming a different project or root than the one asked for refuses
@@ -422,8 +432,22 @@ Any PRESENT member that fails a checkable invariant:
   store refuses `store/unknown-schema-major` or `store/foreign-store`; the
   conformance runner asserts the refusal CODE, not a damage verdict. Test:
   `format/src/config.rs :: foreign_store_refuses_with_found_and_wanted`.
-- N4. A parseable non-object `store.json` degrades to
-  `store/unknown-schema-major` (see §3.2). **[no test]**
+- N4. A parseable non-object `store.json` (an array or scalar) is
+  `store/config-unreadable`, like a missing or unparseable one (the CLI) and
+  `init` (which also refuses it). Test: `cli/tests/init_damaged.rs ::
+  a_store_json_that_is_not_an_object_is_config_unreadable_from_init_too`.
+- N5. **What `init` may overwrite.** A store directory without a `store.json` is
+  either a store whose config was lost or the leftovers of an `init` that did not
+  finish. `init` writes a config only when the directory holds nothing but what
+  its own half-finished run leaves: the working directories (`objects/`,
+  `records/`, `heads/`) empty, plain scratch files in `tmp/`, and its own
+  `lock.json` / `lock.guard`. Anything else (records, heads or objects, a journal,
+  `workspaces/`, `current-head.json`, a symlink, an unknown entry) means a store
+  that already existed, and `init` refuses `store/config-unreadable` rather than
+  mint a new config with a new key-derivation salt, which would make every sealed
+  ENV value unreadable. Tests: `cli/tests/init_damaged.rs ::
+  init_over_a_store_that_lost_its_config_refuses_and_writes_nothing`,
+  `any_sign_of_an_existing_store_refuses_and_only_an_unfinished_init_does_not`.
 
 ## 8. Conformance checklist
 

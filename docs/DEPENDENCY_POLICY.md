@@ -97,7 +97,10 @@ delete `windows_impl.rs` and the `cfg(windows)` dependency block; the
 `DirHandle` trait is the seam.
 
 **`rustix`** is direct only in `checkpoint-fs` (it was already in the lockfile
-transitively). Feature `fs` only. `checkpoint-fs` stays unsafe-free on Unix.
+transitively). Features `fs` and `process`: `process` is for the effective user id
+that the CLI uses to find the account's home directory in the passwd database
+(store discovery must not trust `$HOME` alone; see `docs/CLI.md`). It adds no
+new package. `checkpoint-fs` stays unsafe-free on Unix.
 
 **`cap-std`** was evaluated as the Linux containment backend and rejected for
 production. It is a sound containment engine, but it adds four transitive crates
