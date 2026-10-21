@@ -50,8 +50,8 @@ pub use journal::{
     JOURNAL_HEAL_CRASH_POINT,
 };
 pub use lock::{
-    lock_wait, set_lock_wait, with_lock, with_lock_waiting, LockNotice, LockStamp, LockWaitGuard,
-    StoreLock, DEFAULT_LOCK_WAIT, UNREADABLE_LOCK_GRACE_MS,
+    lock_wait, set_lock_wait, take_late_warnings, with_lock, with_lock_waiting, LockNotice,
+    LockStamp, LockWaitGuard, StoreLock, DEFAULT_LOCK_WAIT, UNREADABLE_LOCK_GRACE_MS,
 };
 pub use manifest::{write_manifest, LaneSpec, ManifestPublication};
 pub use publish::{PublishedReceipt, Publisher, RepairedObject};

@@ -122,7 +122,7 @@
 //!   released by the `CHECKPOINT_PAUSE_RELEASE` file, announced through
 //!   `CHECKPOINT_PAUSE_SIGNAL`, bounded-wait, loud timeout.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -153,6 +153,9 @@ pub const GUARD_FILE: &str = "lock.guard";
 /// that does not let go in this long is stuck, and the caller refuses
 /// `lock/held` (which the waiting acquire retries) rather than hang.
 const GUARD_WAIT: Duration = Duration::from_secs(10);
+/// A release that finds the guard held waits only this long: the verb's work
+/// is done, and a stuck guard holder must not keep it from reporting.
+const RELEASE_GUARD_WAIT: Duration = Duration::from_secs(2);
 
 /// The held OS lock on [`GUARD_FILE`]; released on drop (and by the kernel if
 /// the process dies first).
@@ -165,23 +168,51 @@ impl Drop for Guard {
 }
 
 /// Take the guard through `authority` (the same rooted handle the lock file
-/// is changed through, so a swapped store root cannot redirect it).
-fn take_guard(authority: &PlatformRootedDir) -> Result<Guard, CheckpointError> {
+/// is changed through, so a swapped store root cannot redirect it), waiting
+/// at most `wait` (the caller caps it at the lock timeout it has left; one
+/// attempt is always made).
+fn take_guard(authority: &PlatformRootedDir, wait: Duration) -> Result<Guard, CheckpointError> {
     // Create it once, ever; losing the creation race is fine.
     authority.create_file_exclusive_durable(GUARD_FILE, b"")?;
-    let file = authority.open_regular_file(GUARD_FILE)?.ok_or_else(|| {
-        refusal(
-            "lock/custody-uncertain",
-            "the store's lock guard vanished while it was being opened",
-            JsonObject::new(),
-        )
-    })?;
+    let file = match authority.open_regular_file(GUARD_FILE) {
+        Ok(Some(file)) => file,
+        Ok(None) => {
+            return Err(refusal(
+                "lock/custody-uncertain",
+                "the store's lock guard vanished while it was being opened",
+                JsonObject::new(),
+            ))
+        }
+        // A symlink, directory or special file where the guard belongs: safe
+        // (nothing is followed or locked) but every writer is stuck until a
+        // person clears it, so say exactly what and how.
+        Err(error) if error.code == "fs/type-mismatch" => {
+            return Err(refusal(
+                "lock/guard-unusable",
+                format!(
+                    "{GUARD_FILE} in the store directory is not a regular file, so the store \
+                     lock cannot be taken"
+                ),
+                JsonObject::from([
+                    ("path", JsonValue::from(GUARD_FILE)),
+                    (
+                        "recover",
+                        JsonValue::from(format!(
+                            "remove {GUARD_FILE} from the store directory if no ckpt process is \
+                             running; it is recreated empty on the next run"
+                        )),
+                    ),
+                ]),
+            ));
+        }
+        Err(error) => return Err(error),
+    };
     let started = Instant::now();
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(Guard(file)),
             Err(std::fs::TryLockError::WouldBlock) => {
-                if started.elapsed() >= GUARD_WAIT {
+                if started.elapsed() >= wait {
                     return Err(lock_held(
                         "another process is changing the store lock and did not finish",
                         [
@@ -208,8 +239,19 @@ const BACKOFF_START: Duration = Duration::from_millis(10);
 const BACKOFF_CAP: Duration = Duration::from_millis(500);
 
 thread_local! {
+    /// Warnings raised after a verb's work was already done (a release that
+    /// could not take the guard); the caller prints them. See
+    /// [`take_late_warnings`].
+    static LATE_WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// The calling thread's lock-wait policy; see [`set_lock_wait`].
     static LOCK_WAIT: Cell<Option<Duration>> = const { Cell::new(None) };
+}
+
+/// Drain the warnings this thread's lock releases raised after the work they
+/// bracketed had succeeded, so the work's result stays the result and the
+/// caller can still say what happened.
+pub fn take_late_warnings() -> Vec<String> {
+    LATE_WARNINGS.with(|warnings| std::mem::take(&mut *warnings.borrow_mut()))
 }
 
 /// The lock-wait policy in force on this thread: `None` refuses a held lock
@@ -322,6 +364,9 @@ pub struct StoreLock {
     notices: Vec<LockNotice>,
     authority: Option<PlatformRootedDir>,
     lock_witness: Option<checkpoint_fs::RemovalWitness>,
+    /// While a waiting acquire is running: when its budget ends. A guard
+    /// wait is capped at what is left of it.
+    deadline: Option<Instant>,
 }
 
 impl StoreLock {
@@ -348,6 +393,7 @@ impl StoreLock {
             notices: Vec::new(),
             authority: None,
             lock_witness: None,
+            deadline: None,
         })
     }
 
@@ -379,6 +425,15 @@ impl StoreLock {
     pub fn with_unreadable_grace_ms(mut self, ms: u64) -> Self {
         self.unreadable_grace = Duration::from_millis(ms);
         self
+    }
+
+    /// How long a guard wait may last now: the usual bound, never more than
+    /// what is left of a waiting acquire's budget.
+    fn guard_wait(&self) -> Duration {
+        match self.deadline {
+            Some(deadline) => GUARD_WAIT.min(deadline.saturating_duration_since(Instant::now())),
+            None => GUARD_WAIT,
+        }
     }
 
     /// The lock file's path.
@@ -548,20 +603,23 @@ impl StoreLock {
             return self.acquire(command);
         };
         let started = Instant::now();
+        self.deadline = Some(started + limit);
         let mut delay = BACKOFF_START;
-        loop {
+        let outcome = loop {
             match self.acquire(command) {
                 Err(busy) if matches!(busy.code, "lock/held" | "lock/contended") => {
                     let waited = started.elapsed();
                     if waited >= limit {
-                        return Err(lock_timeout(&busy, waited, limit));
+                        break Err(lock_timeout(&busy, waited, limit));
                     }
                     std::thread::sleep(jittered(delay).min(limit - waited));
                     delay = (delay * 2).min(BACKOFF_CAP);
                 }
-                other => return other,
+                other => break other,
             }
-        }
+        };
+        self.deadline = None;
+        outcome
     }
 
     /// Release ONLY a lock we still own (`src/lock.mjs:192-203`): the file is
@@ -622,8 +680,18 @@ impl StoreLock {
             try_staging_name(default_source().as_ref(), "lock-release")?
         );
         // The check and the rename of the removal are atomic only against
-        // other changes made under the guard.
-        let _guard = take_guard(&authority)?;
+        // other changes made under the guard. A release that cannot get it
+        // must not turn the verb's finished work into an error: it leaves
+        // the lock file exactly as it is (our own, complete stamp), says so,
+        // and the lock is reclaimed as stale by the next claimant once this
+        // process is gone.
+        let _guard = match take_guard(&authority, RELEASE_GUARD_WAIT) {
+            Ok(guard) => guard,
+            Err(error) => {
+                self.defer_release(&error);
+                return Ok(false);
+            }
+        };
         match authority.stage_witnessed_removal(LOCK_FILE, &transition, &witness) {
             Ok(Some(staged)) => {
                 authority.finish_staged_removal(&staged)?;
@@ -646,6 +714,25 @@ impl StoreLock {
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// A release that could not take the guard: record a notice and a late
+    /// warning, change nothing on disk.
+    fn defer_release(&mut self, error: &CheckpointError) {
+        self.notices.push(LockNotice {
+            kind: "lock-release-deferred",
+            detail: JsonObject::from([
+                ("reason", JsonValue::from(error.code)),
+                ("message", JsonValue::from(error.message.as_str())),
+            ]),
+        });
+        let message = format!(
+            "the store lock could not be released ({}); it is still recorded as held by pid {} \
+             and will be reclaimed as stale once this process has exited",
+            error.message,
+            std::process::id()
+        );
+        LATE_WARNINGS.with(|warnings| warnings.borrow_mut().push(message));
     }
 
     /// The `lock-not-ours-at-release` notice datum (`detail.owner` = who is
@@ -747,7 +834,7 @@ impl StoreLock {
         // Under the guard no other change to the name can fall between the
         // inode check and the rename: a contender that judged the same lock
         // earlier and lost the race finds a different inode here and loses.
-        let _guard = take_guard(&authority)?;
+        let _guard = take_guard(&authority, self.guard_wait())?;
         match authority.stage_witnessed_removal(LOCK_FILE, &transition, &witness) {
             Ok(Some(staged)) => {
                 authority.finish_staged_removal(&staged)?;
@@ -767,7 +854,7 @@ impl StoreLock {
     fn claim(&mut self, payload: &[u8]) -> Result<ClaimOutcome, CheckpointError> {
         if let Some(authority) = &self.authority {
             authority.revalidate_binding()?;
-            let _guard = take_guard(authority)?;
+            let _guard = take_guard(authority, self.guard_wait())?;
             return if let Some(witness) =
                 authority.create_file_exclusive_durable(LOCK_FILE, payload)?
             {
@@ -789,7 +876,14 @@ impl StoreLock {
         // the effect runs through std on paths inside the witnessed root —
         // the source name was minted and fsynced THROUGH the authority.
         let staging_path = self.root.join("tmp").join(staged.staging_name());
-        let _guard = take_guard(&authority)?;
+        let _guard = match take_guard(&authority, self.guard_wait()) {
+            Ok(guard) => guard,
+            Err(error) => {
+                // Our staged stamp must not outlive a claim that never ran.
+                staged.discard();
+                return Err(error);
+            }
+        };
         let claimed = std::fs::hard_link(&staging_path, &self.file);
         match claimed {
             Ok(()) => {
@@ -900,7 +994,7 @@ impl StoreLock {
                 "tmp/{}",
                 try_staging_name(default_source().as_ref(), "lock-release")?
             );
-            let _guard = take_guard(authority)?;
+            let _guard = take_guard(authority, self.guard_wait())?;
             let staged = authority
                 .stage_witnessed_removal(LOCK_FILE, &transition, &witness)?
                 .ok_or_else(|| {
@@ -1016,7 +1110,18 @@ fn lock_timeout(busy: &CheckpointError, waited: Duration, limit: Duration) -> Ch
         let host = o.get("host").and_then(JsonValue::as_str)?;
         Some(format!("pid {pid} on {host}"))
     });
-    let holder = known.unwrap_or_else(|| "a lock file that cannot be read".to_string());
+    let guard_busy = busy.detail.get("reason").and_then(JsonValue::as_str) == Some("guard-busy");
+    // `who still holds its lock`: the lock's holder when the file names one;
+    // a process busy changing the lock when it was the guard that was held
+    // (its pid is not recorded anywhere); otherwise an unreadable file.
+    let holder = if guard_busy {
+        "another process is changing the store lock".to_string()
+    } else {
+        format!(
+            "{} still holds its lock",
+            known.unwrap_or_else(|| "a lock file that cannot be read".to_string())
+        )
+    };
     let mut detail = JsonObject::new();
     if let Some(owner) = owner {
         detail.set("owner", owner);
@@ -1038,8 +1143,8 @@ fn lock_timeout(busy: &CheckpointError, waited: Duration, limit: Duration) -> Ch
     refusal(
         "lock/timeout",
         format!(
-            "the store is busy: {holder} still holds its lock{waited_for}, so nothing was \
-             changed and the command can simply be run again"
+            "the store is busy: {holder}{waited_for}, so nothing was changed and the command \
+             can simply be run again"
         ),
         detail,
     )

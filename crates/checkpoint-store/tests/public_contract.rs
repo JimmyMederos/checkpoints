@@ -180,6 +180,7 @@ fn store_owned_refusal_snapshot_is_exact() {
         "lane/bad-name",
         "lock/contended",
         "lock/custody-uncertain",
+        "lock/guard-unusable",
         "lock/held",
         "lock/timeout",
         "lock/host-unavailable",

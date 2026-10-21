@@ -587,6 +587,16 @@ fn into_io(err: std::io::Error) -> CliError {
 /// refusal envelope (see [`refusal`]) on a refusal. Without `--json` output
 /// streams as it is produced and a refusal is a plain line on stderr.
 pub fn run_with(argv: &[String], stdout: &mut impl Write, stderr: &mut impl Write) -> i32 {
+    let code = run_verb(argv, stdout, stderr);
+    // Warnings raised after a verb's work was done (a lock release that could
+    // not take its guard) never change the result, but they are not silent.
+    for warning in checkpoint_store::take_late_warnings() {
+        let _ = writeln!(stderr, "warning: {warning}");
+    }
+    code
+}
+
+fn run_verb(argv: &[String], stdout: &mut impl Write, stderr: &mut impl Write) -> i32 {
     if !refusal::json_requested(argv) {
         return match dispatch(argv, stdout) {
             Ok(code) => code,
