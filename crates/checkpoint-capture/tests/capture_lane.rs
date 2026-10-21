@@ -1,4 +1,4 @@
-//! Gate 2 CAPTURE-lane integration tests. Disposable temp roots only; the
+//! CAPTURE-lane integration tests. Disposable temp roots only; the
 //! hostile cases (boundaries, links escaping the root, fifos, unreadable
 //! paths, racing writers) all live inside `std::env::temp_dir` and are
 //! removed on drop.
@@ -202,7 +202,7 @@ fn golden_whole_root_payload() {
     );
 }
 
-/// Boundary checked BEFORE the ignore set (`files-lane.mjs:210-218`): even
+/// Boundary checked BEFORE the ignore set: even
 /// patterns written to re-include protected paths cannot pull them back in;
 /// the store root and floor exclusions apply with NO ignore help at all.
 #[test]
@@ -352,9 +352,8 @@ fn escaping_symlink_is_recorded_not_followed() {
     let _ = std::fs::remove_file(&outside);
 }
 
-/// The per-file ceiling refuses by name via an INJECTED smaller limit (the
-/// JS injectable `maxFileBytes` shape), and a file exactly at the limit is
-/// admitted.
+/// The per-file ceiling refuses by name via an INJECTED smaller limit,
+/// and a file exactly at the limit is admitted.
 #[test]
 fn injected_cap_refuses_by_name_and_admits_boundary_size() {
     let base = TempDir::new("cap");
@@ -535,9 +534,8 @@ fn shrink_mid_hash_is_detected_and_retried() {
 
 /// WINDOW (b), DOCUMENTATION PIN — same-length in-place swap injected
 /// between hash end and re-inspection. This is the window the protocol
-/// does NOT detect, BY DESIGN (conductor guidance: internal consistency +
-/// detected-change refusal, never an atomic snapshot; double-read would be
-/// a silent 2x-I/O upgrade requiring conductor approval).
+/// does NOT detect, BY DESIGN (internal consistency + detected-change
+/// refusal, never an atomic snapshot; double-read would cost 2x I/O).
 ///
 /// The test asserts the promise that DOES hold: the published entry is
 /// internally consistent — size equals the stored blob's length and the
@@ -609,9 +607,8 @@ fn same_length_in_place_swap_is_undetected_but_entry_stays_internally_consistent
 /// scope note. The capture succeeds publishing a COMPLETE, internally
 /// consistent image of one inode (the one the handle opened); path-level
 /// identity movement after open is outside the handle-scoped stability
-/// contract (GOVERNING-DIRECTION step 4: "inspect the same handle again").
-/// A post-hash lstat-by-path cross-check remains a proposed strengthening
-/// awaiting conductor ruling.
+/// contract. A post-hash lstat-by-path cross-check remains a possible
+/// strengthening, not implemented.
 #[test]
 fn inode_swap_mid_hash_publishes_one_complete_inode_image() {
     struct InodeSwapProbe {
@@ -905,7 +902,7 @@ fn scope_normalization_refusals_match_js() {
         normalize_scope_selectors(Some(vec![" ./src/ ".into()])).unwrap(),
         Some(vec!["src".to_string()])
     );
-    // The JS quirk preserved: a blank selector normalizes to "" which
+    // A blank selector normalizes to "" which
     // selection reads as the whole root.
     assert_eq!(
         normalize_scope_selectors(Some(vec!["   ".into()])).unwrap(),
@@ -914,7 +911,7 @@ fn scope_normalization_refusals_match_js() {
 }
 
 /// Root identity parity: first 32 hex chars of sha256 over the resolved,
-/// lowercased path string (`rootIdentity`, files-lane.mjs:585-587).
+/// lowercased path string.
 #[test]
 fn root_identity_matches_the_js_recipe() {
     let base = TempDir::new("identity");
@@ -927,7 +924,7 @@ fn root_identity_matches_the_js_recipe() {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
         "{identity} is not lowercase sha256 hex"
     );
-    // Recompute the JS recipe by hand over the same lexical input.
+    // Recompute the legacy recipe by hand over the same lexical input.
     let lowered = base.path().to_string_lossy().to_lowercase();
     assert_eq!(identity, sha256_hex(lowered.as_bytes())[..32].to_string());
 }

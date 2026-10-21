@@ -1,6 +1,4 @@
-//! STATE lane capture tests (Gate 2 Wave 2) — port of the frozen
-//! state-lane pins: test/checkpoint-engine-gate.mjs :976–1148 and the
-//! mutation anchors in test/checkpoint-engine-mutation-check.mjs :102–250.
+//! STATE lane capture tests.
 //! Deterministic: injected clock, disposable temp roots.
 
 use std::path::PathBuf;
@@ -284,7 +282,7 @@ fn window_and_requested_are_recorded() {
     std::fs::write(base.join("w.log"), b"x").unwrap();
     let floors = floors_json(&[("w", base.join("w.log").to_str().unwrap())]);
 
-    // The JS stamps read_at on READABLE rows too (:208), so now() fires per
+    // READABLE rows get a read_at stamp too, so now() fires per
     // floor; a strictly increasing clock keeps expectations stable.
     let idx = std::cell::Cell::new(0u64);
     let now = move || {
@@ -335,8 +333,8 @@ fn hostile_floor_shapes_port_the_js_exactly() {
     std::fs::create_dir(&dir_path).unwrap();
 
     // A DIRECTORY floors stat successfully on Linux (dir metadata carries a
-    // size); the JS records its stat size as a byte-offset cursor without
-    // special-casing. Port exactly.
+    // size); its stat size is recorded as a byte-offset cursor without
+    // special-casing.
     let floors = floors_json(&[("d", dir_path.to_str().unwrap())]);
     let out = capture_floor_cursors(&floors, None, None, &clock, None).unwrap();
     let row = &out
@@ -352,9 +350,8 @@ fn hostile_floor_shapes_port_the_js_exactly() {
     );
 
     // A TRAILING SEPARATOR on a REGULAR FILE is ENOTDIR (POSIX: a trailing
-    // slash requires a directory) — in BOTH engines: Node stat("file.txt/")
-    // rejects exactly like std::fs::metadata. The JS records the catch as
-    // state "unreadable" with reason ENOTDIR; port that honestly.
+    // slash requires a directory). The error is recorded as
+    // state "unreadable" with reason ENOTDIR.
     let file = base.join("t.log");
     std::fs::write(&file, b"x").unwrap();
     let with_sep = format!("{}/", file.display());
@@ -423,7 +420,7 @@ fn injected_reader_replaces_the_default() {
 
 #[test]
 fn fence_constants_match_the_js_registration() {
-    // THE FENCE (state-lane.mjs:302–313): report_only AND not restorable —
+    // THE FENCE: report_only AND not restorable —
     // both flags deliberately, so planRestore can never select this lane.
     const EXPECTED: (bool, bool) = (false, true);
     assert_eq!((STATE_RESTORABLE, STATE_REPORT_ONLY), EXPECTED);

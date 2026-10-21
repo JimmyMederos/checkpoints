@@ -78,7 +78,8 @@ pub struct SizeReportRequest {
     pub floor_paths: Vec<PathBuf>,
     /// Explicit ignore policy, or `None` to read `.ckptignore` from root.
     pub ignore: Option<IgnoreSet>,
-    /// JavaScript `Array.prototype.slice(0, limit)` semantics are applied.
+    /// How many categories are kept: a fraction truncates, a negative limit
+    /// drops that many from the end, NaN keeps none, infinity keeps all.
     pub limit: f64,
     /// Explicit bounded-walk ceilings.
     pub budgets: WalkBudgets,
@@ -101,9 +102,9 @@ impl Default for SizeReportRequest {
 pub struct SizeCategory {
     /// `.` for root files, otherwise the first portable path segment.
     pub path: String,
-    /// JavaScript-number sum of regular-file sizes in this category.
+    /// Numeric sum of regular-file sizes in this category.
     pub bytes: ApiNumber,
-    /// JavaScript-number count of regular files plus links in this category.
+    /// Numeric count of regular files plus links in this category.
     pub files: ApiNumber,
 }
 
@@ -112,9 +113,9 @@ pub struct SizeCategory {
 pub struct SizeSuggestion {
     /// Top-level category rendered with a trailing slash.
     pub pattern: String,
-    /// The category's JavaScript-number byte sum.
+    /// The category's numeric byte sum.
     pub bytes: ApiNumber,
-    /// The category's JavaScript-number file/link count.
+    /// The category's numeric file/link count.
     pub files: ApiNumber,
     /// Why this directory is suggested: what kind of build output it is.
     pub reason: &'static str,
@@ -125,11 +126,11 @@ pub struct SizeSuggestion {
 pub struct SizeReport {
     /// Stable identity of the lexically resolved live root.
     pub root_id: String,
-    /// JavaScript-number sum of all walked regular-file sizes.
+    /// Numeric sum of all walked regular-file sizes.
     pub total_bytes: ApiNumber,
-    /// JavaScript-number count of all walked regular files plus links.
+    /// Numeric count of all walked regular files plus links.
     pub total_files: ApiNumber,
-    /// Selected top-level categories in frozen report order.
+    /// Selected top-level categories in report order.
     pub directories: Vec<SizeCategory>,
     /// Advisory ignore candidates derived from `directories`.
     pub suggestions: Vec<SizeSuggestion>,

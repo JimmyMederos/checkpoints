@@ -1,12 +1,11 @@
-//! Payload envelope assembly — port of `captureFiles`
-//! (`packages/checkpoint-engine/src/files-lane.mjs:441-517`), producing a
+//! Payload envelope assembly: produces a
 //! [`JsonValue`] in checkpoint-format's value model plus STRUCTURED notices
 //! for the CLI to render.
 //!
-//! Envelope shape (key order mirrors JS; canonicalization sorts keys anyway):
+//! Envelope shape (canonicalization sorts keys):
 //! `{root_id, captured_at, ignore:{source,patterns}, scope?, entries,
 //! skipped}` where:
-//! - `scope` is OMITTED ENTIRELY when the capture was whole-root (`:504-508`)
+//! - `scope` is OMITTED ENTIRELY when the capture was whole-root
 //!   so an unscoped manifest is byte-identical to pre-scope manifests;
 //! - entries carry `{path, kind:"file", size, hash}` (+ `mode` ONLY when the
 //!   platform observed one, `:486-487`) or `{path, kind:"link", target}`;
@@ -61,8 +60,7 @@ pub trait CaptureSink {
 }
 
 /// A memory-buffering sink for tests and tiny tools: every blob lands in a
-/// map keyed by its sha256 hex (the JS default when no store is supplied,
-/// `files-lane.mjs:481`).
+/// map keyed by its sha256 hex.
 #[derive(Debug, Default)]
 pub struct MemorySink {
     pub blobs: BTreeMap<String, Vec<u8>>,
@@ -85,7 +83,7 @@ impl CaptureSink for MemorySink {
     }
 }
 
-/// The prefix of a current root identity. A legacy identity (the JS recipe,
+/// The prefix of a current root identity. A legacy identity (the original recipe,
 /// [`legacy_root_identity`]) is 32 bare hex characters and never has it, so
 /// the two can never be equal and a legacy id is recognisable.
 pub const ROOT_ID_PREFIX: &str = "r2-";
@@ -130,8 +128,7 @@ fn path_bytes(path: &Path) -> Vec<u8> {
 }
 
 /// The identity older versions wrote: the first 32 hex characters of sha256
-/// over the lexically resolved, LOWERCASED path (`rootIdentity`,
-/// `files-lane.mjs:585-587`). Kept to recognise old stores, never to compare
+/// over the lexically resolved, LOWERCASED path. Kept to recognise old stores, never to compare
 /// against: see [`is_legacy_root_identity`].
 pub fn legacy_root_identity(root_path: &Path) -> String {
     let resolved = crate::walk::lexical_resolve(root_path);
@@ -156,8 +153,7 @@ pub fn is_legacy_root_identity(id: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// ISO-8601 UTC with millisecond precision — the shape JS `Date#toISOString`
-/// produces (`2026-08-22T12:34:56.789Z`). Hand-rolled civil-from-days date
+/// ISO-8601 UTC with millisecond precision (`2026-08-22T12:34:56.789Z`). Hand-rolled civil-from-days date
 /// math keeps the lane dependency-free.
 pub fn iso8601_utc(t: SystemTime) -> String {
     let dur = t.duration_since(UNIX_EPOCH).unwrap_or_default();
@@ -167,7 +163,7 @@ pub fn iso8601_utc(t: SystemTime) -> String {
 
 /// Normalize the caller's scope selectors, refusing rather than narrowing to
 /// nothing — the exact `normalizeScopeSelectors` port
-/// (`files-lane.mjs:979-998`). `None` = whole root. A blank selector stays
+/// `None` = whole root. A blank selector stays
 /// `""`, which [`in_selection`] reads as "the whole root" (the honest
 /// reading of `take <ref> -- .`) — quirk preserved deliberately.
 pub fn normalize_scope_selectors(
@@ -223,7 +219,7 @@ pub struct NoticeRow {
 }
 
 /// A structured notice for the CLI to render. The library returns DATA, not
-/// sentences (`captureNotices` doctrine, `files-lane.mjs:256-279`): the
+/// sentences: the
 /// count in whatever message the CLI prints and the rows it lists cannot
 /// disagree because both come from here.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -237,7 +233,7 @@ pub struct Notice {
 }
 
 /// The capture's own notices, derived from what the walk could not claim.
-/// Empty exactly when nothing was skipped (`files-lane.mjs:265-279`).
+/// Empty exactly when nothing was skipped.
 pub fn capture_notices(skipped: &[crate::walk::SkippedRow]) -> Vec<Notice> {
     if skipped.is_empty() {
         return Vec::new();
@@ -299,7 +295,7 @@ pub struct CaptureRequest {
     pub root_id: Option<String>,
     /// Per-file ceiling; production never lowers the shipped law.
     pub max_file_bytes: u64,
-    /// Explicit walk budgets (conductor correction).
+    /// Explicit walk budgets.
     pub budgets: WalkBudgets,
     /// Override for `captured_at`; wall clock when absent.
     pub captured_at: Option<String>,
@@ -332,7 +328,7 @@ pub struct CaptureOutcome {
 /// exactly once; the envelope is assembled as data for the STORE lane to
 /// publish.
 ///
-/// Out-of-scope is NOT `skipped` (`files-lane.mjs:466-471`): the walk runs
+/// Out-of-scope is NOT `skipped`: the walk runs
 /// whole (so boundaries stay enforced and budgets bounded), then selection
 /// narrows what gets READ.
 pub fn capture_files<D, S, P>(
@@ -404,7 +400,7 @@ where
 
     let walked_all = walk_tree(root, &boundary, &ignore, request.budgets)?;
     let selectors = normalize_scope_selectors(request.scope_selectors)?;
-    // Out-of-scope paths are filtered BEFORE reading (`files-lane.mjs:471`);
+    // Out-of-scope paths are filtered BEFORE reading;
     // the scope itself is the record and goes into the manifest below.
     let selected: Vec<&crate::walk::WalkedEntry> = match &selectors {
         None => walked_all.entries.iter().collect(),
@@ -418,8 +414,7 @@ where
     // Phase A: cheap probe of every selected file against the stat cache
     // (open + fstat, parallel). Phase B reads what the probe could not
     // vouch for, in bounded parallel batches, and feeds the sink in walk
-    // order. The final UTF-16 sort happens after reading, exactly where JS
-    // sorts (`files-lane.mjs:490`).
+    // order. The final UTF-16 sort happens after reading.
     let cache_identity = root_identity(root_path);
     let old_cache = cache.map(|options| StatCache::load(options, &cache_identity));
     let file_entries: Vec<&str> = selected
@@ -513,8 +508,7 @@ where
             let index = to_read[position];
             // The first failure in walk order wins, deterministically.
             let buffered = result?;
-            // THE SIZE RECORDED IS THE LENGTH ACTUALLY HASHED (the
-            // conductor correction), not the walk-time belief.
+            // THE SIZE RECORDED IS THE LENGTH ACTUALLY HASHED, not the walk-time belief.
             let size = buffered.bytes.len() as u64;
             // Capture hashed exactly these bytes while it read them; the
             // sink must not hash them a second time.
@@ -562,7 +556,7 @@ where
                 ]);
                 // `mode` is included ONLY when the platform observed one —
                 // an entry either carries a claim or carries none
-                // (`files-lane.mjs:482-487`). NEVER folded into the hash;
+                // NEVER folded into the hash;
                 // NO mtime anywhere. The mode comes from the WALK's lstat,
                 // never from the cache.
                 if let Some(mode) = mode {
@@ -586,7 +580,7 @@ where
     let mut skipped_sorted = walked_all.skipped;
     skipped_sorted.sort_by(|a, b| utf16_code_unit_cmp(&a.path, &b.path));
     // RECORDED IN THE MANIFEST, sorted so two captures of the same tree
-    // produce the same bytes (`files-lane.mjs:510-515`).
+    // produce the same bytes.
     let skipped: Vec<JsonValue> = skipped_sorted
         .iter()
         .map(|row| {
@@ -628,7 +622,7 @@ where
         ),
     );
     payload.set("ignore", JsonValue::Object(ignore_object));
-    // OMITTED ENTIRELY WHEN THE CAPTURE WAS WHOLE-ROOT (`:504-508`): `scope`
+    // OMITTED ENTIRELY WHEN THE CAPTURE WAS WHOLE-ROOT: `scope`
     // present always means a real narrowing, never a default to read past.
     if let Some(selectors) = &selectors {
         let mut scope_object = JsonObject::new();

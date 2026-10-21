@@ -1,19 +1,17 @@
-//! checkpoint-capture — stable FILES capture (Gate 2 CAPTURE lane).
+//! checkpoint-capture — stable FILES capture.
 //!
 //! Walks a project root through [`checkpoint_fs::RootedDir`] rooted
-//! authority and produces the FILES lane payload envelope, ported from the
-//! frozen JS `packages/checkpoint-engine/src/files-lane.mjs` per
-//! `rust-campaign/GATE2-INTERFACES.md` §FILES capture pins.
+//! authority and produces the FILES lane payload envelope.
 //!
-//! Preserved exactly from JS:
+//! Guarantees:
 //! - `.ckptignore` parse + match semantics (`ignore` module; NOT gitignore).
 //! - boundary-before-ignore precedence: store-root containment, declared
 //!   floor paths and any `.git` path segment are excluded BEFORE the user's
 //!   ignore set is consulted, so an ignore negation can never pull a
-//!   protected path back into a capture (`files-lane.mjs:210-218`).
+//!   protected path back into a capture.
 //! - links captured as `{path, kind:"link", target}` never followed; special
-//!   files named in `skipped` with their WHAT (`fifo`/`socket`/…,
-//!   `files-lane.mjs:219-254`); no directory entries anywhere.
+//!   files named in `skipped` with their WHAT (`fifo`/`socket`/…); no
+//!   directory entries anywhere.
 //! - mode captured only where observable, masked `0o7777`
 //!   ([`checkpoint_fs::MODE_MASK`]), NEVER folded into any digest; NO mtime.
 //! - 256 MiB per-file cap checked against the FRESH handle stat before read
@@ -23,18 +21,16 @@
 //!   scope? (omitted entirely when whole-root), entries, skipped}` with
 //!   entries/skipped sorted by path.
 //!
-//! Conductor corrections over JS (GATE2-INTERFACES §FILES capture pins —
-//! contract-compatible safety corrections that weaken no promise):
+//! Safety properties beyond the basic walk:
 //! - **stable capture** ([`stable_read`]): open through rooted authority →
 //!   inspect handle identity/type/size → stream-hash under the ceiling →
 //!   re-inspect THE SAME HANDLE → retry up to 3 times → refuse
 //!   `files/changed-during-capture`. The recorded size is the length
-//!   actually hashed. Unreachable on quiescent inputs; JS publishes walk-time
-//!   size beside later-read bytes with no detection at all.
-//! - **bounded walk** ([`walk`]): JS walkTree has no depth/count budget;
-//!   Rust carries explicit budgets whose breach refuses
-//!   `files/walk-budget-exceeded`.
-//! - **UTF-16 sort order** pins what JS left to `localeCompare`'s mercy: both
+//!   actually hashed, never the walk-time size. Unreachable on quiescent
+//!   inputs.
+//! - **bounded walk** ([`walk`]): explicit depth/count budgets whose breach
+//!   refuses `files/walk-budget-exceeded`.
+//! - **UTF-16 sort order**, independent of any locale: both
 //!   `entries` and `skipped` sort by UTF-16 code-unit order
 //!   ([`utf16_code_unit_cmp`]).
 
@@ -74,10 +70,8 @@ pub use walk::{
     SkippedRow, UnreadableRow, WalkBudgets, WalkEntryKind, WalkOutput, WalkedEntry,
 };
 
-/// Sort two paths by UTF-16 code-unit order — the pinned Rust spelling of
-/// what the JS leaves to `localeCompare` (`files-lane.mjs:490,515`). UTF-16
-/// code units are the order JS string comparison would have if the locale
-/// were stripped out; it is also the order every JSON consumer comparing
+/// Sort two paths by UTF-16 code-unit order, independent of any locale. It
+/// is also the order every JSON consumer comparing
 /// byte-wise canonical encodings sees. Non-ASCII names therefore sort by
 /// code point, not by collation ("Z" < "a" < "ä" < "文").
 pub fn utf16_code_unit_cmp(a: &str, b: &str) -> std::cmp::Ordering {

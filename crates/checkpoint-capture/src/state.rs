@@ -1,21 +1,19 @@
 //! STATE lane capture — floor cursors, and the honesty about how they were
-//! taken. Rust port of the frozen `src/state-lane.mjs` (Gate 2 Wave 2; see
-//! rust-campaign/GATE2-WAVE2-INTERFACES.md §STATE lane pins).
+//! taken.
 //!
-//! THE FENCE (state-lane.mjs:11–22): this module is a READER and nothing
+//! THE FENCE: this module is a READER and nothing
 //! else. There is no writer, no restorer, no executor of any kind — the
 //! lane's read-only-ness is the absence of a writer, not a flag on top of
 //! one. The exported capability constants carry
 //! `{restorable: false, report_only: true}` for the registry story.
 //!
-//! BARRIER STRENGTH IS DERIVED, NEVER CONSTANT (:70–80): one source AND a
+//! BARRIER STRENGTH IS DERIVED, NEVER CONSTANT: one source AND a
 //! transaction token earns `snapshot`; everything else is an `assemblage`
 //! carrying its window.
 //!
-//! Floor observation authority (conductor decision,
-//! GATE2-WAVE2-INTERFACES §STATE): operator-declared paths are observed by
-//! stat-class metadata FOLLOWING symlinks exactly as the JS `stat` does
-//! (:262) for cross-language cursor parity; content is NEVER read.
+//! Floor observation authority: operator-declared paths are observed by
+//! stat-class metadata FOLLOWING symlinks (like `stat(2)`); content is
+//! NEVER read.
 
 use std::path::Path;
 
@@ -24,7 +22,7 @@ use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 
 use crate::walk::lexical_resolve;
 
-/// The STATE lane name (`STATE_LANE`, state-lane.mjs:45).
+/// The STATE lane name.
 pub const STATE_LANE: &str = "state";
 /// Codec version (`STATE_CODEC_VERSION`, :46).
 pub const STATE_CODEC_VERSION: i64 = 1;
@@ -37,7 +35,7 @@ pub const FLOOR_READ: &str = "read";
 /// A floor we merely FAILED to read (`FLOOR_UNREADABLE`, :68).
 pub const FLOOR_UNREADABLE: &str = "unreadable";
 
-/// The registered capabilities of the STATE lane (state-lane.mjs:310):
+/// The registered capabilities of the STATE lane:
 /// the fence that keeps `planRestore` from ever selecting it. Both flags,
 /// deliberately — `restorable: false` alone would leave a future refactor
 /// one boolean away from arming a lane that renders history over live truth.
@@ -45,7 +43,7 @@ pub const STATE_RESTORABLE: bool = false;
 pub const STATE_REPORT_ONLY: bool = true;
 
 /// One caller-declared floor: `{name, path}` plus an optional `source`
-/// identity used for barrier derivation (:255–258).
+/// identity used for barrier derivation.
 #[derive(Debug, Clone)]
 pub struct FloorRequest {
     pub name: String,
@@ -55,7 +53,7 @@ pub struct FloorRequest {
 }
 
 /// A cursor reading function — injectable so a future PG source can supply
-/// an LSN from inside a transaction instead of a byte offset (:188–191).
+/// an LSN from inside a transaction instead of a byte offset.
 /// Returns `(kind, value)`.
 pub type ReadCursor<'a> =
     &'a (dyn Fn(&FloorRequest) -> Result<(String, u64), CheckpointError> + 'a);
@@ -68,8 +66,8 @@ fn field<'a>(value: &'a JsonValue, key: &str) -> Option<&'a JsonValue> {
     value.as_object().and_then(|o| o.get(key))
 }
 
-/// Parse the raw JSON floors argument into typed requests, applying the JS
-/// refusal-first validation order EXACTLY (planFloorCapture :97–177):
+/// Parse the raw JSON floors argument into typed requests, applying the
+/// refusal-first validation order EXACTLY:
 ///
 /// 1. non-array → `state/floors-not-a-list` (the PowerShell hint rides
 ///    along — a ONE-ELEMENT array rendered as an object is the most likely
@@ -128,7 +126,7 @@ pub fn plan_floor_capture(
 
         // Names collide case-insensitively: the cursor set is keyed by NAME,
         // so "messages" and "Messages" would silently overwrite each other's
-        // cursor downstream (:129–139).
+        // cursor downstream.
         let key = name.to_lowercase();
         if let Some((_, prior)) = seen.iter().find(|(k, _)| *k == key) {
             return Err(refusal(
@@ -144,7 +142,7 @@ pub fn plan_floor_capture(
 
         // A floor inside the store invalidates its own reading: the capture
         // writes to the store as it runs, so the cursor is already stale by
-        // the time the record carrying it is minted (:159–172).
+        // the time the record carrying it is minted.
         if let Some(root) = store_root {
             if is_inside(root, Path::new(path)) {
                 return Err(refusal(
@@ -180,7 +178,7 @@ fn json_type_name(value: &JsonValue) -> &'static str {
 }
 
 /// Containment computed lexically after resolution, mirroring
-/// `isInside` (:179–182) via path.relative semantics: identical root,
+/// `isInside` via path.relative semantics: identical root,
 /// or a relative remainder that neither escapes nor is absolute.
 pub fn is_inside(root: &Path, candidate: &Path) -> bool {
     let root = lexical_resolve(root);
@@ -190,8 +188,7 @@ pub fn is_inside(root: &Path, candidate: &Path) -> bool {
 
 /// The default cursor reader (`defaultReadCursor`, :260–264): a floor's
 /// cursor is its byte length — these are append-only floors, so a length IS
-/// a position. Stat follows symlinks exactly like the JS, for cross-language
-/// cursor-value parity.
+/// a position. Stat follows symlinks, so cursor values agree with `stat(2)`.
 fn default_read_cursor(floor: &FloorRequest) -> Result<(String, u64), CheckpointError> {
     if floor.path.is_empty() {
         return Err(refusal(
@@ -217,8 +214,8 @@ fn floor_json(floor: &FloorRequest) -> JsonValue {
     ]))
 }
 
-/// The JS reads `error.code ?? error.message ?? "unknown"` (:226). Our
-/// `CheckpointError::io` puts the Node errno spelling ("ENOENT", "EACCES")
+/// The reason is the error's code, else its message, else "unknown".
+/// `CheckpointError::io` puts the errno spelling ("ENOENT", "EACCES")
 /// in BOTH code and detail["code"], and typed refusals carry their
 /// area/subarea codes — so the code itself is the reason.
 fn reason_string(error: &CheckpointError) -> String {
@@ -265,8 +262,7 @@ pub fn capture_floor_cursors(
         };
         let row = match reader(floor) {
             Ok((kind, value)) => {
-                // JS parity (:208): READABLE rows carry `read_at` too — the
-                // D-3 conformance divergence proved this port omitted it.
+                // READABLE rows carry `read_at` too.
                 let read_at = now();
                 JsonValue::Object(JsonObject::from([
                     ("name", JsonValue::from(floor.name.as_str())),
@@ -316,7 +312,7 @@ pub fn capture_floor_cursors(
             sources.push(id);
         }
     }
-    // deriveBarrier (:77–80): one source AND a transaction token is the only
+    // deriveBarrier: one source AND a transaction token is the only
     // shape that earns snapshot. MUTANT anchor barrier-strength-constant.
     let barrier = if sources.len() == 1 && transaction.is_some() {
         BARRIER_SNAPSHOT

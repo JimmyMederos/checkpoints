@@ -1,22 +1,19 @@
-//! THE CORE CORRECTION — stable per-file capture
-//! (GATE2-INTERFACES §FILES capture pins, "stable capture is a
-//! contract-compatible safety correction").
+//! Stable per-file capture.
 //!
-//! JS `readForCapture` (`packages/checkpoint-engine/src/files-lane.mjs:407-439`)
-//! opens the file, checks the size ONCE, and reads whatever is there by the
-//! time `readFile` lands — then publishes the WALK-time `size` beside bytes
-//! read later. A file that changes between walk and read (or while being
-//! read) ships a manifest entry whose size and hash describe DIFFERENT
-//! content; nothing detects it (archaeology §5).
+//! A naive capture opens the file, checks the size ONCE, and reads whatever
+//! is there by the time the read lands — then publishes the WALK-time `size`
+//! beside bytes read later. A file that changes between walk and read (or
+//! while being read) would ship a manifest entry whose size and hash
+//! describe DIFFERENT content, and nothing would detect it.
 //!
-//! Rust MUST NOT publish inconsistent size/hash metadata, so each file goes
+//! We must not publish inconsistent size/hash metadata, so each file goes
 //! through a bounded stability protocol:
 //!
 //! 1. open through the rooted authority ([`checkpoint_fs::RootedDir`],
 //!    no-follow on every component);
 //! 2. INSPECT the fresh handle: type + identity + size;
 //! 3. enforce the 256 MiB cap against THIS observation — a guard that can
-//!    be outrun by an ordinary `cp` is not a guard (`files-lane.mjs:398-405`);
+//!    be outrun by an ordinary `cp` is not a guard;
 //! 4. stream-hash the bytes under the ceiling;
 //! 5. RE-INSPECT THE SAME HANDLE: identity unchanged, type unchanged,
 //!    final size == bytes actually hashed;
@@ -27,23 +24,15 @@
 //! The recorded size is the length ACTUALLY HASHED — never a stat, never a
 //! walk-time belief.
 //!
-//! # The precise promise (conductor-ratified wording)
+//! # The precise promise
 //!
 //! FILES capture publishes internally consistent entries: size equals the
 //! number of bytes hashed, hash equals those bytes, observed through one
 //! handle with identity+length stability checks and bounded retry. It does
 //! NOT claim a point-in-time snapshot of concurrently-modified files.
 //!
-//! Governing protocol: `rust-campaign/GOVERNING-DIRECTION.md`
-//! §"Stable capture" steps 1-7 (open through rooted authority → inspect
-//! handle identity/size/type → stream-hash under a hard ceiling → inspect
-//! the SAME handle → verify stability → bounded retry or refuse
-//! `files/changed-during-capture` → record the length actually hashed),
-//! executed per `rust-campaign/GATE2-INTERFACES.md` §FILES capture pins.
-//! The law's promise is INTERNAL CONSISTENCY plus detected-change refusal —
-//! deliberately weaker than an atomic single-instant snapshot, and strictly
-//! stronger than the JS engine, which detects nothing at all
-//! (archaeology §5).
+//! The promise is INTERNAL CONSISTENCY plus detected-change refusal —
+//! deliberately weaker than an atomic single-instant snapshot.
 //!
 //! # Adversarial window analysis — what a published entry means
 //!
@@ -65,7 +54,7 @@
 //!     WERE READ. It does NOT claim "the bytes present throughout the
 //!     capture", nor the file's content at publish time. Closing this
 //!     window needs a second full read (double-hash equality) — 2x I/O on
-//!     EVERY capture — which is a conductor decision, not a silent upgrade.
+//!     EVERY capture — a cost the default does not pay.
 //!     Pinned honestly by the hostile test suite (see tests/capture_lane.rs).
 //!
 //! (c) Change AFTER close / BEFORE publish (blob write, envelope mint).
@@ -90,24 +79,23 @@
 //! same handle again"). Path identity movement is caught only when it lands
 //! before/during open (window (a)). A cheap post-hash lstat-by-path identity
 //! cross-check would narrow this residual window; it changes observable
-//! behavior and awaits conductor approval (see module tail).
+//! behavior and is not implemented (see the options below).
 
-//! # Cheap strengthenings EVALUATED — none landed without conductor approval
+//! # Strengthenings considered, none implemented
 //!
 //! 1. Second-pass hash equality (re-open + re-hash, compare digests).
 //!    Closes window (b) entirely. Cost: 2x read I/O and hashing on EVERY
 //!    file of every capture (and doubles the ceiling race surface).
-//!    VERDICT: the only complete fix for (b); requires conductor approval
-//!    per binding guidance ("do NOT silently upgrade to double-read").
-//!    Recommendation: present to conductor as opt-in or capture-mode flag.
+//!    VERDICT: the only complete fix for (b); not implemented because it
+//!    doubles the I/O of every capture. Could be an opt-in capture mode.
 //! 2. Post-hash path lstat cross-check (`root.metadata(rel)` dev/ino vs the
 //!    held handle's stamp). Closes the rename/replace-after-open residual
 //!    named in the scope note. Cost: ONE stat per file (~negligible; no
 //!    extra byte I/O). Caveats: still TOCTOU (swap can land after the
 //!    check), win32 has no POSIX inode (length-only there anyway). Changes
-//!    observable behavior (new refusal class on live-rename workloads) →
-//!    conductor ruling needed. Recommendation: strongest cost/benefit IF a
-//!    typed refusal is acceptable.
+//!    observable behavior (new refusal class on live-rename workloads), so
+//!    it is not implemented. Best cost/benefit IF a typed refusal is
+//!    acceptable.
 //! 3. mtime/btime heuristics. REJECTED: mtime is coarse (1s–100ns granular
 //!    depending on fs), settable by any writer (utimensat), btime is not
 //!    portably observable, and the GATE2 pins mandate "NO mtime anywhere" —
@@ -124,15 +112,14 @@ use crate::ignore::IGNORE_FILE;
 use crate::payload::CaptureSink;
 use crate::stat_cache::{Learned, StatStamp};
 
-/// The largest file this lane will read into memory — 256 MiB, the SHIPPED
-/// LAW (`MAX_CAPTURE_FILE_BYTES = 256 * 1024 * 1024`,
-/// `files-lane.mjs:60`). It bounds ONE file's allocation, it is a FILES-lane
-/// cap and NEVER a global CAS cap, and the gate pins the CONSTANT as well as
+/// The largest file this lane will read into memory: 256 MiB. It bounds ONE
+/// file's allocation, it is a FILES-lane
+/// cap and NEVER a global CAS cap, and tests pin the CONSTANT as well as
 /// the behavior.
 pub const MAX_CAPTURE_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Total observation rounds before refusal (conductor correction pin:
-/// "retry a bounded number of times (3), then refuse"). Attempt 3 is the
+/// Total observation rounds before refusal (retry a bounded number of
+/// times (3), then refuse). Attempt 3 is the
 /// last chance; a fourth instability never happens because the capture has
 /// already refused.
 pub const MAX_STABILITY_ATTEMPTS: u32 = 3;
@@ -252,8 +239,8 @@ where
     for _attempt in 1..=MAX_STABILITY_ATTEMPTS {
         // Open through rooted authority; every raw open failure becomes the
         // typed unreadable-file refusal naming path + errno + remedy
-        // (`files-lane.mjs:410-424`) — absence included, because JS's open
-        // of a vanished file refuses the same way with ENOENT.
+        // — absence included: a vanished file refuses the same way with
+        // ENOENT.
         let mut file = match root.open_regular_file(rel) {
             Ok(Some(file)) => file,
             Ok(None) => return Err(unreadable_file(rel, "ENOENT", "the file does not exist")),
@@ -270,7 +257,7 @@ where
         probe.on_observed(rel);
 
         // Observation 1: the handle we are about to read (C4 — never a
-        // stale walk belief, `files-lane.mjs:398-405`).
+        // stale walk belief).
         let first = file.metadata().map_err(|e| {
             let typed = CheckpointError::io(e, format!("cannot fstat {rel:?}"), JsonObject::new());
             let cause = typed.message.clone();
@@ -286,7 +273,7 @@ where
         let stamp = stamp_of(&first);
         if stamp.len > max_bytes {
             // Checked against the FRESH handle stat BEFORE a single byte is
-            // read (`files-lane.mjs:426-434`): a sparse oversized file never
+            // read: a sparse oversized file never
             // allocates or reads its nominal size.
             return Err(file_too_large(rel, stamp.len, max_bytes));
         }

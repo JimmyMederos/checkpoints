@@ -1,9 +1,7 @@
-//! The bounded recursive walk — port of `walkTree`
-//! (`packages/checkpoint-engine/src/files-lane.mjs:180-236`) through the
-//! [`checkpoint_fs::RootedDir`] rooted authority, plus the two conductor
-//! corrections pinned in `rust-campaign/GATE2-INTERFACES.md`:
+//! The bounded recursive walk through the
+//! [`checkpoint_fs::RootedDir`] rooted authority, with these rules:
 //!
-//! - **boundary BEFORE ignore** (`files-lane.mjs:210-218`): a candidate
+//! - **boundary BEFORE ignore**: a candidate
 //!   inside the declared store root ("checkpoint-store"), inside a declared
 //!   floor path ("state-lane-floor"), or under any `.git` segment is
 //!   excluded from the walk before `.ckptignore` is consulted — a user
@@ -11,11 +9,10 @@
 //!   control tools' metadata directories (`.jj`, `.sl`) are protected exactly
 //!   like `.git`: they are not project data and are never captured.
 //! - links are recorded AS LINKS (`{path, kind:"link", target}`) and never
-//!   followed (`:219-221`); directories recurse WITHOUT emitting dir rows;
+//!   followed; directories recurse WITHOUT emitting dir rows;
 //!   files carry `{path, kind:"file", size, mode}` where mode is `Some`
-//!   only where the platform observes POSIX modes (win32: `None`, the JS
-//!   field-omitted shape); special types are named into `skipped`
-//!   (`:227-254`).
+//!   only where the platform observes POSIX modes (win32: `None`, the
+//!   field omitted); special types are named into `skipped`.
 //! - an unreadable directory refuses the WHOLE capture
 //!   (`files/unreadable-directory`, detail `{path, code, remedy}` naming
 //!   `.ckptignore`, `:184-209`) — nothing is swallowed, no partial
@@ -31,7 +28,7 @@
 //!   [`WalkOutput::mounts`], never silently dropped. A mount table that
 //!   cannot be read refuses a capture (`files/mount-table-unreadable`) and is
 //!   an unreadable path to an observation.
-//! - budgets (conductor correction): explicit depth + total-entry ceilings;
+//! - budgets: explicit depth + total-entry ceilings;
 //!   breach refuses `files/walk-budget-exceeded`. Valid small trees are
 //!   unaffected.
 //!
@@ -61,8 +58,7 @@ use crate::utf16_code_unit_cmp;
 /// The remedy every walk refusal names: the user's own ignore file.
 pub const REMEDY: &str = IGNORE_FILE;
 
-/// Explicit walk ceilings (conductor correction — GATE2-INTERFACES §FILES
-/// capture pins). Defaults: 512 depth = [`checkpoint_fs::MAX_PATH_COMPONENTS`];
+/// Explicit walk ceilings. Defaults: 512 depth = [`checkpoint_fs::MAX_PATH_COMPONENTS`];
 /// 4 Mi entries, enough for a million-file monorepo several times over and
 /// still a bound against a runaway walk. An entry costs roughly 200 bytes
 /// plus its path while the walk holds it, so the ceiling is a few hundred
@@ -95,7 +91,7 @@ pub enum WalkEntryKind {
     File {
         size: u64,
         /// Permission bits masked `0o7777`, `None` where unobservable
-        /// (win32) — exactly the JS `observedMode` shape.
+        /// (win32).
         mode: Option<u32>,
     },
 }
@@ -111,8 +107,7 @@ pub struct WalkedEntry {
     pub stamp: Option<StatStamp>,
 }
 
-/// WHAT was skipped, not merely that something was (`specialKind`,
-/// `files-lane.mjs:248-254`).
+/// WHAT was skipped, not merely that something was.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkippedRow {
     pub path: String,
@@ -174,10 +169,8 @@ pub struct ObservedWalk {
 }
 
 /// The capture boundary: containment-computed, never string-prefixed, and
-/// checked BEFORE the user's ignore set (`isProtectedPath`,
-/// `files-lane.mjs:637-650`). All paths are normalized lexically at
-/// construction — `path.resolve` semantics, NOT symlink resolution (the JS
-/// never resolves symlinks here either).
+/// checked BEFORE the user's ignore set. All paths are normalized lexically at
+/// construction — NOT symlink resolution (symlinks are never resolved here).
 #[derive(Debug, Clone)]
 pub struct Boundary {
     /// The capture root, lexically resolved.
@@ -211,19 +204,18 @@ impl Boundary {
     }
 }
 
-/// Lexically resolve a path the way JS `path.resolve` does: absolutize
-/// against cwd, collapse `.`/`..`/duplicate separators. NEVER touches the
-/// filesystem (no symlink resolution) — mirroring the JS boundary math
-/// exactly (`isInsideDir`, `files-lane.mjs:669-672`).
+/// Lexically resolve a path: absolutize against cwd, collapse
+/// `.`/`..`/duplicate separators. NEVER touches the filesystem (no symlink
+/// resolution).
 pub use checkpoint_fs::lexical_resolve;
 
-/// Lexical containment (`isInsideDir`): answers true for the path ITSELF,
+/// Lexical containment: answers true for the path ITSELF,
 /// which is the ordinary case — a floor is usually a file.
 pub fn is_inside_dir(dir: &Path, candidate: &Path) -> bool {
     candidate.strip_prefix(dir).is_ok()
 }
 
-/// Which boundary protects this relative path, if any? Order mirrors JS:
+/// Which boundary protects this relative path, if any? Order:
 /// store root first, then floors, then the VCS-metadata name scan
 /// ([`VCS_METADATA_NAMES`]) over the RELATIVE components (so a directory
 /// literally named `.git`, `.jj` or `.sl` anywhere in the tree is
@@ -255,8 +247,7 @@ fn join_rel(root: &Path, rel: &str) -> PathBuf {
 
 /// Walk the whole tree rooted at the authority, honoring the ignore set and
 /// the boundary, under explicit budgets. Returns entries + skipped, both
-/// sorted by UTF-16 code-unit order of their paths (the pinned spelling of
-/// the JS final `localeCompare` sorts).
+/// sorted by UTF-16 code-unit order of their paths.
 pub fn walk_tree<D: DirHandle + Sync>(
     root: &RootedDir<D>,
     boundary: &Boundary,
@@ -498,7 +489,7 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
     }
 
     /// The path as the operator wrote it, or the root itself when the walk
-    /// failed at the top (`describeRel`, `files-lane.mjs:239-242`).
+    /// failed at the top.
     fn describe(&self, prefix: Option<&str>) -> String {
         match prefix {
             None => format!("{} (the capture root itself)", self.boundary.root.display()),
@@ -545,7 +536,7 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
     }
 
     /// Enumerate one directory through its open handle. An unreadable
-    /// listing refuses the WHOLE capture (`files-lane.mjs:184-209`): a
+    /// listing refuses the WHOLE capture: a
     /// partial capture that skipped what it could not read would be a
     /// manifest claiming authority over a tree it never saw. The
     /// per-directory cardinality budget ([`WALK_DIR_ENTRIES`]) propagates
@@ -582,8 +573,7 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
     }
 
     /// A path that existed at listing time and is gone by lstat/readlink
-    /// time. The JS walk's unguarded `lstat`/`readlink` throw the raw errno
-    /// and abort the capture; this is the typed equivalent (C8).
+    /// time. It is a typed error (not a raw errno) naming the path.
     fn absent_race(&self, rel: &str) -> CheckpointError {
         use std::io;
         CheckpointError::io(
@@ -695,7 +685,7 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
                 continue;
             }
             // CHECKED BEFORE THE IGNORE SET, DELIBERATELY
-            // (files-lane.mjs:210-218): a `.ckptignore` negation must not
+            // a `.ckptignore` negation must not
             // be able to pull a protected path back into the capture.
             if self.protection.protects(name, &rel) {
                 if self.observe.is_some() {
@@ -751,11 +741,9 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
                 }
             }
             EntryKind::Unknown | EntryKind::Other => {
-                // Refine through lstat exactly where Node falls back for
-                // DT_UNKNOWN dirents: the cheap type may be a lie or a
-                // guess; lstat decides, and races surface as ENOENT-shaped
-                // typed errors (the JS lstat at :232 throws raw, killing
-                // the capture — parity).
+                // Refine through lstat for DT_UNKNOWN dirents: the cheap
+                // type may be a lie or a guess; lstat decides, and races
+                // surface as ENOENT-shaped typed errors.
                 let meta = match self.root.walk_metadata(dir, &rel[name_at..], &rel) {
                     Ok(Some(meta)) => meta,
                     Ok(None) => {
@@ -786,7 +774,7 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
         Ok(())
     }
 
-    /// Links FIRST, never followed (files-lane.mjs:219-221). A target
+    /// Links FIRST, never followed. A target
     /// escaping the root is recorded verbatim as data.
     fn record_link(&mut self, dir: &D, rel: String, name_at: usize) -> Result<(), CheckpointError> {
         let target = match self.root.walk_read_link(dir, &rel[name_at..], &rel) {
@@ -853,8 +841,7 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
                 return Ok(());
             }
             // The directory vanished between its parent's listing and this
-            // open: JS's readdir throws raw ENOENT and kills the capture
-            // (`:183-209`) — parity, via the typed IO shape.
+            // open: this is a typed IO error, not a raw ENOENT.
             Ok(None) => {
                 let err = self.absent_race(rel);
                 return self.tolerate(rel, err);

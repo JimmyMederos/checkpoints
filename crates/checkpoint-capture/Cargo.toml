@@ -8,9 +8,8 @@ publish = false
 [dependencies]
 checkpoint-format = { path = "../checkpoint-format" }
 checkpoint-fs = { path = "../checkpoint-fs" }
-# Already admitted at workspace level (Gate 0); used here ONLY for
-# `rootIdentity` parity (sha256 of the resolved root path,
-# `src/files-lane.mjs:585-587`) and the test/dev memory sink.
+# Already admitted at workspace level; used here ONLY for root identity
+# (sha256 of the resolved root path) and the test/dev memory sink.
 sha2 = { workspace = true }
 
 [dev-dependencies]

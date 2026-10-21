@@ -1,11 +1,10 @@
-//! `.ckptignore` — parse + match semantics ported EXACTLY from the frozen
-//! JS (`packages/checkpoint-engine/src/files-lane.mjs:26-137`). This is NOT
+//! `.ckptignore` — parse + match semantics. This is NOT
 //! gitignore and deliberately smaller:
 //!
 //! - a leading `/` anchors the pattern to the capture root;
 //! - a trailing `/` means the thing AND everything beneath it — and because
-//!   the JS folds this into an `(?:/.*)?` tail, `build` and `build/` are the
-//!   SAME pattern here (`files-lane.mjs:125-130`);
+//!   this is folded into an `(?:/.*)?` tail, `build` and `build/` are the
+//!   SAME pattern here;
 //! - `*` matches within one segment, `**` matches across segments
 //!   (including mid-segment: `a**b` → `a.*b`, which can span `/`);
 //! - there is NO negation: a leading `!` is an ordinary literal character.
@@ -14,8 +13,8 @@
 //!   into a capture. (Boundary protection does not rely on this; see
 //!   [`crate::walk`] for the boundary-before-ignore precedence.)
 //!
-//! The matcher below reproduces the JS regex construction
-//! (`files-lane.mjs:104-132`) without pulling in a regex engine: the
+//! The matcher below implements the equivalent regex construction
+//! without pulling in a regex engine: the
 //! generated grammar is only literals, `[^/]*`, `.*` and `/`, so a small
 //! NFA over parsed tokens is exact and polynomially bounded.
 
@@ -24,14 +23,13 @@ use checkpoint_fs::{ByteBudget, RootedDir};
 
 use checkpoint_format::CheckpointError;
 
-/// The one ignore file this lane reads (`IGNORE_FILE`,
-/// `files-lane.mjs:26`). Never gitignore, never a global config.
+/// The one ignore file this lane reads. Never gitignore, never a global config.
 pub const IGNORE_FILE: &str = ".ckptignore";
 
 /// An ignore set: where it came from and its patterns. `source` is
 /// `Some(IGNORE_FILE)` when read from the root and whatever the caller
 /// supplied otherwise; `None` + empty patterns is "no ignore file", which is
-/// a real absence, never a silent empty set (`files-lane.mjs:84-93`).
+/// a real absence, never a silent empty set.
 ///
 /// The patterns are compiled once, when the set is built, so the per-entry
 /// walk never re-parses them. The fields are private so the compiled form
@@ -53,7 +51,7 @@ impl PartialEq for IgnoreSet {
 impl Eq for IgnoreSet {}
 
 impl IgnoreSet {
-    /// The `{source: null, patterns: []}` shape JS returns when the root has
+    /// The `{source: null, patterns: []}` shape used when the root has
     /// no `.ckptignore`.
     pub fn none() -> Self {
         Self::explicit(None, Vec::new())
@@ -64,7 +62,7 @@ impl IgnoreSet {
         Self::explicit(Some(IGNORE_FILE.to_string()), parse_ignore(text))
     }
 
-    /// A caller-supplied set (the JS `captureFiles({ignore})` parameter).
+    /// A caller-supplied set.
     pub fn explicit(source: Option<String>, patterns: Vec<String>) -> Self {
         let compiled = patterns.iter().map(|p| Compiled::new(p)).collect();
         IgnoreSet {
@@ -85,8 +83,7 @@ impl IgnoreSet {
     }
 }
 
-/// Parse an ignore-file body into patterns (`parseIgnore`,
-/// `files-lane.mjs:76-81`): lines split on `\r?\n`, each trimmed; blank
+/// Parse an ignore-file body into patterns: lines split on `\r?\n`, each trimmed; blank
 /// lines and `#` comments dropped. No other magic — in particular `!` has no
 /// meaning here.
 pub fn parse_ignore(text: &str) -> Vec<String> {
@@ -99,13 +96,12 @@ pub fn parse_ignore(text: &str) -> Vec<String> {
 }
 
 /// Read the ignore file at a rooted authority, or an empty set when absent
-/// (`readIgnore`, `files-lane.mjs:84-93`). ENOENT is a real absence
+/// ENOENT is a real absence
 /// ([`IgnoreSet::none`]); every OTHER error propagates typed rather than
 /// silently restoring an empty ignore set. The read runs under an explicit
-/// 1 MiB budget (`fs/budget-exceeded` on breach) — Rust hardening the JS's
-/// unbounded `readFile` lacks; a megabyte of ignore file is pathological.
-/// Invalid UTF-8 decodes lossily, exactly what Node's utf8 `readFile` does
-/// with replacement characters.
+/// 1 MiB budget (`fs/budget-exceeded` on breach); a megabyte of ignore
+/// file is pathological. Invalid UTF-8 decodes lossily, with replacement
+/// characters.
 pub fn read_ignore<D: DirHandle>(root: &RootedDir<D>) -> Result<IgnoreSet, CheckpointError> {
     match read_ignore_bytes(root)? {
         None => Ok(IgnoreSet::none()),
@@ -123,16 +119,14 @@ pub fn read_ignore_bytes<D: DirHandle>(
     root.read_file_bounded(IGNORE_FILE, IGNORE_BUDGET)
 }
 
-/// Does a repo-relative POSIX path match one ignore pattern? The exact port
-/// of `ignoreMatches` (`files-lane.mjs:104-132`); see the module docs for
+/// Does a repo-relative POSIX path match one ignore pattern? See the module docs for
 /// the semantics. This compiles the pattern on every call; anything that
 /// tests many paths should build an [`IgnoreSet`] and use [`is_ignored`].
 pub fn ignore_matches(rel_path: &str, pattern: &str) -> bool {
     Compiled::new(pattern).matches(rel_path)
 }
 
-/// Is this path covered by the given ignore set? (`isIgnored`,
-/// `files-lane.mjs:135-137`.)
+/// Is this path covered by the given ignore set?
 pub fn is_ignored(rel_path: &str, ignore: &IgnoreSet) -> bool {
     ignore
         .compiled
@@ -290,7 +284,7 @@ fn has_line_terminator(bytes: &[u8]) -> bool {
 
 /// A pattern with no `*`: the thing named by `lit` (plus everything below
 /// it). Unanchored, it may begin at the start of the path or after any `/`
-/// that is not preceded by a line terminator (the frozen `(?:.*/)?` prefix
+/// that is not preceded by a line terminator (the `(?:.*/)?` prefix
 /// cannot cross one), and it must end at the end of the path or at a `/`
 /// with no line terminator after it (the `(?:/.*)?` tail). Matching bytes is
 /// matching code points: UTF-8 is self-synchronizing and every start tried is
@@ -345,7 +339,7 @@ fn compile_body(body: &str) -> Vec<Tok> {
             if run == 1 {
                 toks.push(Tok::Star);
             } else {
-                // JS tokenizes pairs as `.*`; adjacent `.*` pieces are
+                // Pairs tokenize as `.*`; adjacent `.*` pieces are
                 // identical to one. An odd run leaves one final `[^/]*`,
                 // whose line-terminator behavior remains significant.
                 toks.push(Tok::Globstar);
@@ -473,8 +467,7 @@ fn wild_matches<U: Unit>(
 #[cfg(test)]
 /// The pre-compilation matcher, kept verbatim as the differential oracle.
 mod oracle {
-    /// Does a repo-relative POSIX path match one ignore pattern? The exact port
-    /// of `ignoreMatches` (`files-lane.mjs:104-132`); see the module docs for
+    /// Does a repo-relative POSIX path match one ignore pattern? See the module docs for
     /// the semantics.
     pub fn oracle_matches(rel_path: &str, pattern: &str) -> bool {
         let anchored = pattern.starts_with('/');
@@ -505,7 +498,7 @@ mod oracle {
         let start_offsets: Vec<usize> = if anchored {
             vec![0]
         } else {
-            // The frozen prefix is `(?:.*/)?`, and JavaScript `.` without
+            // The prefix is `(?:.*/)?`, and a regex `.` without
             // dotAll cannot cross any of its four line terminators.
             (0..=subject.len())
                 .take_while(|&j| j == 0 || !is_line_terminator(subject[j - 1]))
@@ -551,7 +544,7 @@ mod oracle {
                 if run == 1 {
                     toks.push(Tok::Star);
                 } else {
-                    // JS tokenizes pairs as `.*`; adjacent `.*` pieces are
+                    // Pairs tokenize as `.*`; adjacent `.*` pieces are
                     // identical to one. An odd run leaves one final `[^/]*`,
                     // whose line-terminator behavior remains significant.
                     toks.push(Tok::Globstar);
@@ -619,8 +612,8 @@ mod oracle {
 mod tests {
     use super::*;
 
-    /// Table test: (pattern, path, expected). Every row mirrors what the JS
-    /// regex construction yields.
+    /// Table test: (pattern, path, expected). Every row is what the regex
+    /// construction yields.
     #[test]
     fn matcher_table() {
         let rows = [
@@ -650,7 +643,7 @@ mod tests {
             ("src/*.rs", "src/a/lib.rs", false),
             // ** across segments. Note "**/temp" does NOT match a root-level
             // "temp": the compiled regex carries a mandatory `/` before the
-            // last segment (`files-lane.mjs:116-130`) — parity over
+            // last segment — parity over
             // gitignore familiarity.
             ("**/temp", "a/temp", true),
             ("**/temp", "a/b/temp", true),
