@@ -19,9 +19,25 @@ reclaim that was interrupted says so and is finished by running it again. Exit
 3 means the answer is unknown, not "fine": treat it as a failure to confirm.
 
 The mapping from a refusal code to an exit code lives in one function,
-`checkpoint_cli::refusal::exit_code_for`. Codes `cli/usage`,
-`cli/flag-missing-value`, `cli/unknown-flag` and `cli/unknown-command` exit 2,
-`ws/cannot-tell` exits 3, `lock/timeout` exits 4, every other refusal exits 1.
+`checkpoint_cli::refusal::exit_code_for`, and a test keeps the lists below equal
+to it.
+
+<!-- exit-codes: 2 -->
+Exit 2, a usage error: `cli/usage`, `cli/flag-missing-value`,
+`cli/unknown-flag`, `cli/unknown-command`, `cli/argument-not-utf8`.
+<!-- /exit-codes -->
+
+<!-- exit-codes: 3 -->
+Exit 3, cannot tell: `files/mount-table-unreadable`, `store/config-unreadable`,
+`ws/cannot-tell`, `ws/vcs-unknown`, `ws/marker-unreadable`,
+`ws/path-unreadable`, `ws/policy-unreadable`.
+<!-- /exit-codes -->
+
+<!-- exit-codes: 4 -->
+Exit 4, store busy: `lock/timeout`.
+<!-- /exit-codes -->
+
+Every other refusal exits 1.
 
 Every verb that takes the store lock waits for it: it retries with exponential
 backoff (10 ms doubling to 500 ms, jittered) until the timeout, then refuses
@@ -38,10 +54,158 @@ network filesystems (NFS, SMB, some FUSE mounts): they may silently fail to
 exclude another writer. Keep a store on a local disk; to work on one tree from
 several machines, give each machine its own store.
 
+## Which store, and which directory
+
+Like git finds `.git`, a command that is not given `--store` walks up from the
+working directory to the nearest directory that holds a `.checkpoints`.
+
+- **The nearest wins, even when unusable.** A project nested inside another
+  uses its own store. If the nearest `.checkpoints` is not a usable store the
+  search ends there with a refusal (`store/config-unreadable`, below); it is
+  never skipped in favour of an outer one.
+- **The walk follows the real path** of the working directory (a symlinked
+  working directory finds the store of the directory it really is).
+- **It stops at the top of a filesystem.** A directory that is a mount point
+  (Linux: the mount table, which also catches a same-device bind mount), or sits
+  on a different device or Windows volume than its parent, is the top: the walk
+  does not cross into another filesystem. An unreadable mount table stops it too.
+  Off Linux only the device or volume check applies.
+- **It never looks above home.** The parent of a home directory is not searched,
+  so a stray `/home/.checkpoints` cannot capture every user's work. Home is
+  `$HOME`, `%USERPROFILE%` (and `%HOMEDRIVE%%HOMEPATH%`), and the account
+  database's entry for the effective user (a plain read of `/etc/passwd`; names
+  served by NSS, such as LDAP, are not found and read as "home not known"), each resolved to a real directory, so
+  a missing or wrong `$HOME` (cron, systemd, `sudo`) does not turn the real home
+  into an ordinary project. Homes are compared by directory identity, not by
+  path: a bind mount of home somewhere else is home too.
+- **A store in home is not adopted from below.** If the store found is in a home
+  directory (including a bind of it) or at the root `/` of the filesystem, and the
+  working directory is not that directory, the command refuses
+  `cli/discovered-home` and does nothing. The same refusal applies when no home
+  directory can be resolved at all, since nothing then says the store is not
+  home's. Use the store from its own directory, run `ckpt init` here, or pass
+  `--store` (and `--root` for `save`). A store at the root of another volume (a
+  project on its own disk, a Docker bind of the working directory) is ordinary
+  and is used from below.
+- **A mutating verb says which store it changed** when it was found above the
+  working directory: text output ends with `store: <path>` and `--json` documents
+  carry `store`. The mutating verbs are `save`, `fork`, `delete`, `overwrite`,
+  `undo`, `redo`, `load`, `take`, `restore-files`, `gc`, `upgrade`, and
+  `ws adopt`, `ws save` and `ws reclaim`.
+- **`init` never discovers.** It creates a store where it stands, or where
+  `--store` says, and never adopts one further up.
+- **Restore verbs do not follow the store's directory.** `load`, `take` and
+  `restore-files` act on `--root` or the working directory only. Run from a
+  subdirectory of a project, they are refused `files/root-mismatch` by the root
+  identity guard before anything is deleted.
+- With no store found, the refusal is `cli/no-project`, naming where the search
+  started and why it stopped.
+
+Two test hooks, `CHECKPOINT_ALLOW_TEST_HOOKS=1` and `CHECKPOINT_RS_PASSWD_FILE`
+(a file read in place of `/etc/passwd`), exist for the test suite. They replace
+real system state and are not an operator interface.
+
+## `ckpt save`
+
+```
+ckpt save [-m <message>] [--allow-unchanged] [--root <dir>] [--store <dir>]
+```
+
+`save` needs no flags: it saves the project directory (the one holding the
+store) as a new checkpoint on the current head. `--files` is still accepted and
+does nothing. Its first line is `saved <id> onto head <head> (root <dir>)`, and
+`--json` carries the same directory as `root`. A tree identical to the head's tip
+writes nothing (`nothing changed since <id> ...`) unless `--allow-unchanged`, and
+a message given then is not recorded.
+
+**It checks that it is saving the right directory.** Saving the wrong one would
+make the next `load` delete what is not in it.
+
+- When the pairing is inferred (the store was found by walking up, or `--root` or
+  `--store` alone was given), the directory must match the root identity the
+  store's current head was captured from, or nothing is saved:
+  `save/root-mismatch` (a moved or copied project), or `save/root-unconfirmed`
+  when the recorded identity is from an older version and cannot confirm it.
+- The check applies to the first save too. A store with no head yet confirms only
+  its own directory: any other directory is `save/root-unconfirmed`.
+- Giving both `--root` and `--store` states the pairing, and it is taken as
+  stated.
+- A store not named `.checkpoints`, with no `--root`, has no directory to infer:
+  `save/no-root`.
+- A workspace tree (one carrying the `.checkpoint-workspace` marker, or
+  registered by path) is never saved onto the project's head:
+  `save/workspace-tree`, which names `ckpt ws save <name>`. The project directory
+  itself may carry the marker and still saves.
+
+**`-m` / `--message <text>`** stores a note on the checkpoint, shown by `ckpt log`
+and `ckpt show`.
+
+- Leading and trailing whitespace is trimmed; a message that is blank after
+  trimming is `cli/usage`.
+- At most 1000 characters (`save/message-too-long`).
+- A newline is allowed. Other control characters (Cc) and the invisible or
+  direction-changing format and separator characters (Cf, Zl, Zp) are refused,
+  `save/message-control-characters`, except the zero-width joiner and non-joiner
+  (U+200D, U+200C), the direction marks LRM, RLM and ALM (U+200E, U+200F,
+  U+061C) and the soft hyphen (U+00AD), which real text needs.
+- The message is part of the record, and so of the record's id (see
+  [`STORE-FORMAT.md`](STORE-FORMAT.md) §3.1). The same tree saved with a different
+  message is a different checkpoint.
+
+## Other commands
+
+- **`log`** prints one line per checkpoint: short id, age, files changed against
+  its parent, the heads naming it, and the first line of the message
+  (`3fa9c1d2  3h ago    1 file changed        (main)  before the refactor`). It
+  shows the newest 20 entries within a 30-day window; `--all` lifts the window,
+  `--limit` shortens the list and says so. `--json` is unchanged apart from a
+  `message` key on entries that have one.
+- **`heads`** leaves out safety heads: the ones ckpt makes before it overwrites
+  something (`pre-load-*`, `pre-take-*`, `pre-restore-*`, a reclaimed workspace's
+  rescue). A head counts as one only by the `rescue` stamp ckpt wrote, never by
+  its name, and only while nothing has been saved onto it since; a line says how
+  many are hidden and `--all` lists them. The `--json` document and `gc`'s
+  retention are unaffected.
+- **`ws adopt <path>`** requires the path (`cli/usage`, exit 2, when it is
+  missing) and refuses the project directory itself, `ws/adopt-project-root`.
+- **`gc`** without `--yes` is a preview: its first line says so, it deletes
+  nothing, and its last lines say how much `ckpt gc --yes` would free.
+- **`load`** reports `rescue_ref` as `null` (with `rescue_head`) when the
+  directory held nothing to rescue. The refusal for an unfinished earlier restore
+  (`restore/incomplete-restore-present`) names the tree that restore was into
+  (`details.root` in `--json`) and says it blocks every restore from this store,
+  into any directory, until resolved.
+- **`size-report`** suggests `.ckptignore` lines only for directories that look
+  like build output (`target/`, `node_modules/`, `dist/`, ...), and says why.
+
+## Help
+
+`ckpt --help` lists the commands. `ckpt help <command>` and `ckpt <command> --help`
+print a command's page (usage, flags, examples); `ckpt help ws` describes the
+workspace commands, and `ckpt help options` the options every command that opens a
+store accepts (`--store`, `--json`, `--lock-timeout`, `--project`, `--key-file`).
+
+## Corrupt or missing `store.json`
+
+Inside an existing `.checkpoints`, a `store.json` that is missing, not valid JSON,
+or not a JSON object makes **every verb** refuse `store/config-unreadable`, exit 3
+(cannot tell), naming the file and saying to restore it from a backup or from a
+copy of the store. This includes `init`: it writes a new config only over a store
+directory that holds nothing but what a half-finished `init` of its own leaves
+(the working directories empty, scratch files in `tmp/`, its own lock files).
+Anything else, such as records, heads, objects, a journal, workspaces or an
+unknown entry, means a store that already existed, and `init` refuses rather than
+write a config with a new key salt that would make sealed values unreadable. No
+refusal ever suggests running `init` to fix a damaged store.
+
 ## Usage errors
 
 An unknown command or flag is refused in one short line with a pointer, and
-the usage text is not printed:
+the usage text is not printed. Flags are checked **per command**: a flag the
+command does not take (`ckpt heads --state x`; `--head` and `--state` no longer
+exist anywhere) is `cli/unknown-flag`, exit 2. An argument that is not valid
+UTF-8 is `cli/argument-not-utf8`, exit 2: ckpt takes text arguments only, and
+nothing is done.
 
 ```
 $ ckpt bogus
