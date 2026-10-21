@@ -115,6 +115,7 @@ pub fn assess_with<D: DirHandle>(
     verdict.fold(&scan.objects_dir.state);
     verdict.fold(&scan.journal.state);
     verdict.fold(&scan.restore_intent);
+    verdict.fold(&scan.unknown_members_state);
     for head in &scan.heads {
         verdict.fold(&head.state);
     }
@@ -376,6 +377,14 @@ pub fn render_json(report: &RecoveryReport) -> String {
         ),
     );
     doc.set("quarantine", JsonValue::Object(quarantine));
+    if !matches!(scan.unknown_members_state, State::Intact) {
+        // The root could not be listed: the list below is not a complete
+        // answer, so say so rather than present it as "none".
+        doc.set(
+            "unknown_members_check",
+            JsonValue::Object(states_row(&scan.unknown_members_state)),
+        );
+    }
     doc.set(
         "unknown_members",
         JsonValue::Array(

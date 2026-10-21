@@ -378,6 +378,7 @@ fn cyclic_frontier_cannot_loop_the_walk() {
         quarantine: State::Absent,
         quarantine_files: vec![],
         unknown_members: vec![],
+        unknown_members_state: State::Intact,
         authentic_records: [(a.clone(), 0), (b.clone(), 1)].into_iter().collect(),
     };
     let (roots, failure) = collect_roots(&scan);

@@ -14,7 +14,8 @@ use std::collections::BTreeMap;
 use checkpoint_format::heads::decode_current_head;
 use checkpoint_format::records::{assert_supported_schema, verify_record};
 use checkpoint_format::{
-    decode_config, decode_head, parse_json_bytes, CheckpointError, Head, JsonValue, StoreConfig,
+    decode_config, decode_head, parse_json_bytes, CheckpointError, Head, JsonObject, JsonValue,
+    StoreConfig,
 };
 use checkpoint_fs::backend::DirHandle;
 use checkpoint_fs::{ByteBudget, RootedDir};
@@ -128,6 +129,10 @@ pub struct StoreScan {
     /// Members of the store root this tool does not know: reported, never
     /// read as damage (unknown files are not a store member class).
     pub unknown_members: Vec<String>,
+    /// Whether the root could be listed at all. `Intact` when it was; an
+    /// unreadable root or a listing past the `dir-entries` budget is
+    /// cannot-tell, and `unknown_members` is then not a complete answer.
+    pub unknown_members_state: State,
     /// Authentic records by verified id, for the reachability walk.
     pub authentic_records: BTreeMap<String, usize>,
     /// Where each authentic PACKED object's bytes sit (first location).
@@ -211,7 +216,7 @@ pub fn scan_store_with<D: DirHandle>(root: &RootedDir<D>, policy: &BudgetPolicy)
     let journal = scan_journal_with(root, policy, false);
     let (restore_intent, restore_intent_value) = scan_restore_intent(root, policy);
     let (quarantine, quarantine_files) = scan_quarantine(root);
-    let unknown_members = scan_unknown_members(root);
+    let (unknown_members_state, unknown_members) = scan_unknown_members(root, policy);
 
     let authentic_records = records
         .iter()
@@ -236,6 +241,7 @@ pub fn scan_store_with<D: DirHandle>(root: &RootedDir<D>, policy: &BudgetPolicy)
         quarantine,
         quarantine_files,
         unknown_members,
+        unknown_members_state,
         authentic_records,
         packed_sources,
     }
@@ -607,11 +613,45 @@ fn scan_quarantine<D: DirHandle>(root: &RootedDir<D>) -> (State, Vec<String>) {
     }
 }
 
-fn scan_unknown_members<D: DirHandle>(root: &RootedDir<D>) -> Vec<String> {
+fn scan_unknown_members<D: DirHandle>(
+    root: &RootedDir<D>,
+    policy: &BudgetPolicy,
+) -> (State, Vec<String>) {
     // The rooted authority refuses `read_dir(".")` (every relative path
     // must name a component), so the root is listed through its own handle.
-    let Some(entries) = root.walk_root().ok().and_then(|dir| dir.entries().ok()) else {
-        return Vec::new();
+    // The listing is bounded by the `dir-entries` role like every other
+    // enumeration of a store member, and a failure is an answer (cannot-tell),
+    // never an empty list that reads as "no unknown members".
+    let budget = policy.apply(ByteBudget::DIR_ENTRIES);
+    let listing = root.walk_root().and_then(|dir| {
+        dir.entries_limited(budget.bytes).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::QuotaExceeded {
+                checkpoint_fs::error::budget_exceeded(
+                    ".",
+                    budget.role,
+                    budget.bytes + 1,
+                    budget.bytes,
+                )
+            } else {
+                CheckpointError::io(
+                    error,
+                    "read_dir failed for the store root",
+                    JsonObject::new(),
+                )
+            }
+        })
+    });
+    unknown_members_of(listing)
+}
+
+/// Classify a listing of the store root. A listing that failed is a statement
+/// about access (cannot-tell), never an empty list.
+fn unknown_members_of(
+    listing: Result<Vec<checkpoint_fs::DirEntryInfo>, CheckpointError>,
+) -> (State, Vec<String>) {
+    let entries = match listing {
+        Ok(entries) => entries,
+        Err(error) => return (classify_error(&error), Vec::new()),
     };
     let mut unknown: Vec<String> = entries
         .iter()
@@ -619,12 +659,32 @@ fn scan_unknown_members<D: DirHandle>(root: &RootedDir<D>) -> Vec<String> {
         .filter(|name| !KNOWN_ROOT_MEMBERS.contains(&name.as_str()))
         .collect();
     unknown.sort();
-    unknown
+    (State::Intact, unknown)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_root_listing_that_failed_is_cannot_tell_not_no_unknown_members() {
+        let eacces = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let error = CheckpointError::io(eacces, "read_dir failed", JsonObject::new());
+        let (state, members) = unknown_members_of(Err(error));
+        assert!(members.is_empty());
+        assert!(matches!(state, State::Unreadable { .. }), "got {state:?}");
+        let mut verdict = crate::verdict::Verdict::Intact;
+        verdict.fold(&state);
+        assert_eq!(verdict, crate::verdict::Verdict::CannotTell);
+    }
+
+    #[test]
+    fn a_root_listing_over_the_budget_is_cannot_tell() {
+        let error = checkpoint_fs::error::budget_exceeded(".", "dir-entries", 65_537, 65_536);
+        let (state, members) = unknown_members_of(Err(error));
+        assert!(members.is_empty());
+        assert!(matches!(state, State::Unreadable { .. }), "got {state:?}");
+    }
 
     #[test]
     fn the_lock_guard_is_a_known_member_of_the_store_root() {
