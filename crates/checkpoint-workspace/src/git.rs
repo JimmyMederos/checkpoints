@@ -397,7 +397,16 @@ pub fn history_snapshot(root: &Path) -> Result<Option<String>, String> {
     }
     let mut acc = Vec::new();
     for args in [
-        &["for-each-ref", "--format=%(refname) %(objectname)"][..],
+        // Local history only: a push updates refs/remotes/*, which is what
+        // dealing with a stop looks like, not a change to what is at risk.
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/heads",
+            "refs/tags",
+            "refs/stash",
+            "refs/notes",
+        ][..],
         &["stash", "list", "--format=%gd %H"][..],
         &["rev-parse", "-q", "--verify", "HEAD"][..],
         &["symbolic-ref", "-q", "HEAD"][..],

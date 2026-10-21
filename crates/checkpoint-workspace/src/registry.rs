@@ -129,6 +129,14 @@ pub struct ReclaimInfo {
     /// history: once true, files are gone from the tree and a resume must not
     /// read their absence as edits.
     pub delete_started: bool,
+    /// The history snapshot (refs, stash, HEAD) taken at the last look, and
+    /// renewed whenever the gate in front of `.git` stops on a change: what a
+    /// resume compares the repository against before `.git` may go.
+    pub history_snapshot: Option<String>,
+    /// Set just before the root `.git` starts to be removed, after the gate
+    /// passed. A `.git` left half-removed by a crash is then a remnant that
+    /// finishing may remove, instead of an unreadable repository to refuse.
+    pub gate_passed: bool,
     /// The checkpoint the verified rescue ended at.
     pub rescue_checkpoint: Option<String>,
     pub started_at: String,
@@ -262,6 +270,8 @@ impl ReclaimInfo {
         o.set("dir_identity", opt(&self.dir_identity));
         o.set("ignore_digest", opt(&self.ignore_digest));
         o.set("delete_started", JsonValue::Bool(self.delete_started));
+        o.set("history_snapshot", opt(&self.history_snapshot));
+        o.set("gate_passed", JsonValue::Bool(self.gate_passed));
         o.set("rescue_checkpoint", opt(&self.rescue_checkpoint));
         o.set("started_at", JsonValue::from(self.started_at.as_str()));
         o.set("reclaimed_at", opt(&self.reclaimed_at));
@@ -308,6 +318,8 @@ impl ReclaimInfo {
             dir_identity: maybe("dir_identity"),
             ignore_digest: maybe("ignore_digest"),
             delete_started: o.get("delete_started") == Some(&JsonValue::Bool(true)),
+            history_snapshot: maybe("history_snapshot"),
+            gate_passed: o.get("gate_passed") == Some(&JsonValue::Bool(true)),
             rescue_checkpoint: maybe("rescue_checkpoint"),
             started_at: req("started_at")?,
             reclaimed_at: maybe("reclaimed_at"),

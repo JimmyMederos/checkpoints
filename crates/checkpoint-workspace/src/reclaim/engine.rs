@@ -338,12 +338,34 @@ impl<'a> Run<'a> {
         // The rescue's own account of its policy must be the one this
         // record says it began under; otherwise it is not the rescue the
         // record describes, and the delete cannot be judged by it.
-        if let Some(want) = self
+        let want = self
             .record
             .reclaim
             .as_ref()
-            .and_then(|info| info.ignore_digest.as_deref())
-        {
+            .and_then(|info| info.ignore_digest.as_deref());
+        if want.is_none() {
+            // A record written before the digest existed cannot be checked
+            // against its rescue: that is "cannot tell", never "fine".
+            let trash = self
+                .record
+                .reclaim
+                .as_ref()
+                .map_or("the trash area", |i| i.trash_path.as_str());
+            return Err(refusal(
+                "ws/cannot-tell",
+                format!(
+                    "the record of {} predates the ignore-policy digest, so the policy the \
+                     rescue was made under cannot be checked against it; nothing more was \
+                     deleted. To finish by hand: confirm the rescue restores \
+                     (`ckpt restore-files {} --root <empty dir> --accept-different-root \
+                     --dry-run`), then remove `{trash}` yourself",
+                    self.record.name,
+                    self.record.rescue_head.as_deref().unwrap_or("<head>")
+                ),
+                JsonObject::new(),
+            ));
+        }
+        if let Some(want) = want {
             let found = crate::saved::ignore_digest(&ignore);
             if found != want {
                 return Err(refusal(
@@ -439,6 +461,8 @@ impl<'a> Run<'a> {
                 .as_ref()
                 .map(|p| crate::saved::ignore_digest(&p.ignore)),
             delete_started: false,
+            history_snapshot: None,
+            gate_passed: false,
             rescue_checkpoint: Some(tip.clone()),
             started_at: now_iso(),
             reclaimed_at: None,
@@ -767,10 +791,15 @@ impl<'a> Run<'a> {
             .as_ref()
             .is_some_and(|info| info.delete_started);
         let snapshot = if began {
-            None
+            // A resume compares against what the record holds: the snapshot
+            // of the last look, renewed at every stop of the gate.
+            self.record
+                .reclaim
+                .as_ref()
+                .and_then(|info| info.history_snapshot.clone())
         } else {
             let snapshot = self.last_look(&trash)?;
-            self.mark_delete_started()?;
+            self.mark_delete_started(snapshot.as_deref())?;
             snapshot
         };
 
@@ -1108,27 +1137,49 @@ impl<'a> Run<'a> {
     /// (unpushed commits, stashes, an operation in progress...). Asked on the
     /// repository alone, so it works with the rest of the tree already gone.
     fn git_gate(&self, tree: &Path, snapshot: Option<&str>) -> Result<(), CheckpointError> {
+        let passed = self
+            .record
+            .reclaim
+            .as_ref()
+            .is_some_and(|info| info.gate_passed);
+        let unreadable = |why: String| {
+            // After the gate has passed, a `.git` that git cannot read is the
+            // remnant of a deletion that was interrupted: finishing it is the
+            // point. Before, it is a repository nobody has looked at.
+            if passed {
+                Ok(())
+            } else {
+                Err(refusal(
+                    "ws/cannot-tell",
+                    format!("the repository's history could not be read: {why}"),
+                    JsonObject::new(),
+                ))
+            }
+        };
         if let Some(then) = snapshot {
             match crate::git::history_snapshot(tree) {
                 Ok(Some(now)) if now == then => {}
-                Ok(_) => {
+                Ok(Some(now)) => {
+                    // The change is reported once; the snapshot is renewed so
+                    // that a later resume notices what happens AFTER this stop.
+                    // (Unpushed commits and stashes keep refusing below.)
+                    self.renew_snapshot(&now);
                     return Err(refusal(
                         "ws/history-changed",
                         "the repository's refs, stash or HEAD changed while the rest of the tree \
-                         was being deleted (a commit, a stash or a branch move)",
+                         was being deleted (a commit, a stash or a branch move); this state is now \
+                         the baseline, and unpushed commits and stashes still refuse",
                         JsonObject::new(),
-                    ))
+                    ));
                 }
-                Err(why) => {
-                    return Err(refusal(
-                        "ws/cannot-tell",
-                        format!("the repository's history could not be read: {why}"),
-                        JsonObject::new(),
-                    ))
-                }
+                Ok(None) => {}
+                Err(why) => return unreadable(why),
             }
         }
         let facts = super::vcs::probe(tree);
+        if passed && matches!(facts, super::vcs::VcsReclaim::Unknown { .. }) {
+            return Ok(());
+        }
         let blockers = super::vcs::blockers(&facts, self.keep_branch);
         if let Some(primary) = blockers
             .iter()
@@ -1141,11 +1192,42 @@ impl<'a> Run<'a> {
                 JsonObject::new(),
             ));
         }
+        // Passed: from here `.git` is being removed. Recorded first, so that a
+        // crash in the middle leaves a remnant that may be finished.
+        self.mark_gate_passed();
         Ok(())
     }
 
+    fn renew_snapshot(&self, now: &str) {
+        let op = self.op.clone();
+        let _ = self
+            .registry
+            .update("ws-reclaim", &self.record.workspace_id, |r| {
+                if let Some(info) = r.reclaim.as_mut() {
+                    if info.op == op {
+                        info.history_snapshot = Some(now.to_string());
+                    }
+                }
+                Ok(())
+            });
+    }
+
+    fn mark_gate_passed(&self) {
+        let op = self.op.clone();
+        let _ = self
+            .registry
+            .update("ws-reclaim", &self.record.workspace_id, |r| {
+                if let Some(info) = r.reclaim.as_mut() {
+                    if info.op == op {
+                        info.gate_passed = true;
+                    }
+                }
+                Ok(())
+            });
+    }
+
     /// Record that the first unlink is about to happen (see `last_look`).
-    fn mark_delete_started(&mut self) -> Result<(), CheckpointError> {
+    fn mark_delete_started(&mut self, snapshot: Option<&str>) -> Result<(), CheckpointError> {
         let op = self.op.clone();
         let (updated, ()) = self
             .registry
@@ -1153,6 +1235,7 @@ impl<'a> Run<'a> {
                 match r.reclaim.as_mut() {
                     Some(info) if info.op == op => {
                         info.delete_started = true;
+                        info.history_snapshot = snapshot.map(str::to_string);
                         Ok(())
                     }
                     _ => Err(refusal(
@@ -1182,19 +1265,30 @@ impl<'a> Run<'a> {
                 }
                 Ok(())
             });
-        stopped(
-            &self.record,
+        let trash = self
+            .record
+            .reclaim
+            .as_ref()
+            .map_or("the trash area", |i| i.trash_path.as_str());
+        // "Nothing in the repository was deleted" only where it is true: the
+        // repository (a `.git` directory with a HEAD, or a `.git` file) stands.
+        let git = Path::new(trash).join(".git");
+        let intact = git.join("HEAD").is_file()
+            || std::fs::symlink_metadata(&git).is_ok_and(|m| m.is_file());
+        let state = if intact {
+            "Nothing in the repository was deleted. Deal with it (push or save what is in \
+             it), then run the command below to finish"
+                .to_string()
+        } else {
             format!(
-                "{}. Nothing in the repository was deleted. Deal with it (push or save what is \
-                 in {}), then run the command below to finish",
-                err.message,
-                self.record
-                    .reclaim
-                    .as_ref()
-                    .map_or("the trash area", |i| i.trash_path.as_str())
-            ),
-            err.code,
-        )
+                "The repository in the trash is not readable and may be partly deleted. If you \
+                 have looked at it and accept losing whatever commits it still holds that exist \
+                 nowhere else, remove it by hand (`rm -rf {}`) and run the command below to \
+                 finish; that is exactly what it would lose",
+                git.display()
+            )
+        };
+        stopped(&self.record, format!("{}. {state}", err.message), err.code)
     }
 
     /// The delete found a file the rescue does not account for. Record why in

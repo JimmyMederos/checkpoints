@@ -1520,3 +1520,144 @@ fn a_git_file_pointing_into_the_tree_is_cannot_tell_not_a_repository_to_delete_h
     assert!(dir.join("gd").is_dir() && dir.join(".git").exists());
     assert_eq!(text(&sb.record(&id), &["state"]), "ready");
 }
+
+/// Flip `"<key>": false` to `true` in a workspace record.
+fn set_true(sb: &Sandbox, id: &str, key: &str) {
+    let path = sb.store().join("workspaces").join(format!("{id}.json"));
+    let body = fs::read_to_string(&path).unwrap();
+    // The record is written compact or pretty depending on the writer.
+    let edited = ["\"{key}\":false", "\"{key}\": false"]
+        .iter()
+        .map(|pattern| pattern.replace("{key}", key))
+        .find(|from| body.contains(from.as_str()))
+        .map(|from| body.replace(&from, &format!("\"{key}\":true")))
+        .unwrap_or_else(|| panic!("{key} is in the record: {body}"));
+    fs::write(&path, edited).unwrap();
+}
+
+#[test]
+fn a_resume_compares_the_history_with_the_snapshot_the_record_holds() {
+    if !git_available() {
+        return;
+    }
+    let (sb, dir, id) = tracked_vendor("snapshot-resume");
+    let parent = dir.parent().unwrap().to_path_buf();
+    // Stop at the gate: a commit lands while the rest is deleted. The commit
+    // is pushed at once, so the plan's own questions have nothing to say; only
+    // the snapshot can notice what happens next.
+    let out = reclaim_paused_at(&sb, "main", PAUSE_GIT_STANDING, || {
+        let trash = trash_of(&parent);
+        git(
+            &trash,
+            &["commit", "-q", "--allow-empty", "-m", "during the delete"],
+        );
+        git(&trash, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    });
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("ws/history-changed"), "{}", out.stdout);
+    let trash = trash_of(&parent);
+    assert!(text(&sb.record(&id), &["reclaim", "history_snapshot"]).len() >= 64);
+
+    // While the delete is stopped, a branch appears (nothing unpushed, no
+    // stash): a resume with no snapshot would sail through.
+    git(&trash, &["branch", "made-while-stopped"]);
+    let again = sb.ckpt(&["ws", "reclaim", "main", "--yes", "--json"]);
+    assert_eq!(again.code, 1, "{}{}", again.stdout, again.stderr);
+    assert!(
+        again.stdout.contains("ws/history-changed"),
+        "{}",
+        again.stdout
+    );
+    assert!(trash.join(".git").exists());
+
+    // The stop renewed the baseline, so with nothing further it finishes.
+    let done = sb.ckpt(&["ws", "reclaim", "main", "--yes", "--json"]);
+    assert_eq!(done.code, 0, "{}{}", done.stdout, done.stderr);
+}
+
+#[test]
+fn a_dot_git_left_half_removed_is_finished_only_after_the_gate_had_passed() {
+    if !git_available() {
+        return;
+    }
+    for passed in [true, false] {
+        let (sb, dir, id) = tracked_vendor("remnant");
+        let parent = dir.parent().unwrap().to_path_buf();
+        let out = sb.ckpt_crash(
+            "ws-reclaim:deleting-recorded-nothing-deleted",
+            &["ws", "reclaim", "main", "--yes", "--json"],
+        );
+        assert!(
+            out.stdout.contains("CRASH-POINT"),
+            "{}{}",
+            out.stdout,
+            out.stderr
+        );
+        let trash = trash_of(&parent);
+        // A crash in the middle of removing .git: its HEAD is already gone.
+        fs::remove_file(trash.join(".git/HEAD")).unwrap();
+        set_true(&sb, &id, "delete_started");
+        if passed {
+            set_true(&sb, &id, "gate_passed");
+        }
+        let out = sb.ckpt(&["ws", "reclaim", "main", "--yes", "--json"]);
+        if passed {
+            assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+            assert!(!trash.exists());
+        } else {
+            assert_eq!(out.code, 3, "{}{}", out.stdout, out.stderr);
+            let message = text(&json(&out), &["message"]).to_string();
+            let recovery = format!("rm -rf {}", trash.join(".git").display());
+            assert!(message.contains(&recovery), "{message}");
+            assert!(
+                message.contains("lose"),
+                "says what it would lose: {message}"
+            );
+            // And it does not claim what is not true.
+            assert!(
+                !message.contains("Nothing in the repository was deleted"),
+                "{message}"
+            );
+            assert!(trash.join(".git").exists());
+        }
+    }
+}
+
+#[test]
+fn the_history_stop_message_only_says_nothing_was_deleted_when_that_is_true() {
+    if !git_available() {
+        return;
+    }
+    let (sb, dir, _) = tracked_vendor("honest-message");
+    let parent = dir.parent().unwrap().to_path_buf();
+    let out = reclaim_paused_at(&sb, "main", PAUSE_GIT_STANDING, || {
+        let trash = trash_of(&parent);
+        git(&trash, &["commit", "-q", "--allow-empty", "-m", "late"]);
+    });
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(
+        text(&json(&out), &["message"]).contains("Nothing in the repository was deleted"),
+        "{}",
+        out.stdout
+    );
+}
+
+#[test]
+fn a_record_without_a_policy_digest_is_cannot_tell_on_resume() {
+    let sb = Sandbox::new("resume-no-digest");
+    let tree = sb.tree("alpha");
+    let id = sb.adopt(&tree);
+    crash_in_deleting(&sb);
+    null_out(&sb, &id, "ignore_digest");
+    let trash = trash_tree(&sb);
+    let out = sb.ckpt(&["ws", "reclaim", "alpha", "--yes", "--json"]);
+    assert_eq!(out.code, 3, "{}{}", out.stdout, out.stderr);
+    let envelope = json(&out);
+    assert_eq!(text(&envelope, &["code"]), "ws/cannot-tell");
+    assert!(
+        text(&envelope, &["message"]).contains("restore-files"),
+        "{}",
+        out.stdout
+    );
+    assert!(trash.join("src/lib.rs").exists(), "nothing was deleted");
+}
