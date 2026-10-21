@@ -309,6 +309,15 @@ pub fn resolve_store(flags: &ParsedArgs) -> Result<OpenedStore, CliError> {
         // "no store here yet" (the same absent-vs-unreadable law the head
         // store carries).
         Ok(None) => {
+            // A directory that is there but holds no config is a damaged (or
+            // half-made) store, not an absent one: it must never send the
+            // person to `init`, which would not mend it.
+            if std::fs::symlink_metadata(&root).is_ok() {
+                return Err(config_unreadable(
+                    &root,
+                    "there is no store.json in it (the store is damaged or was never finished)",
+                ));
+            }
             return Err(refusal(
                 "cli/no-project",
                 "no store here yet — run `ckpt init --project <id>` first",
@@ -319,30 +328,27 @@ pub fn resolve_store(flags: &ParsedArgs) -> Result<OpenedStore, CliError> {
         Err(err) => return Err(err.into()),
     };
 
-    // The project-id HINT tolerates an unparseable file exactly as the JS
-    // catch does; `decode_config` below then refuses the same file loudly,
-    // so the tolerance cannot turn a corrupt store into a usable one.
-    let hinted = checkpoint_format::parse_json(&text).ok();
+    // A config that is not JSON is `store/config-unreadable` (decode_config
+    // says so); one that is JSON but not an object, or names no project, is
+    // the same damage and gets the same refusal, whatever `--project` says.
+    let hinted = match checkpoint_format::parse_json(&text) {
+        Ok(value) => value,
+        Err(_) => {
+            decode_config(&text, &root_display)?;
+            return Err(config_unreadable(&root, "it is not valid JSON"));
+        }
+    };
+    let Some(object) = hinted.as_object() else {
+        return Err(config_unreadable(&root, "it is not a JSON object"));
+    };
+    let Some(stored_project) = object.get("project_id").and_then(JsonValue::as_str) else {
+        return Err(config_unreadable(&root, "it names no project_id"));
+    };
     let project_id = flags
         .flag("project")
-        .map(str::to_string)
-        .or_else(|| {
-            hinted
-                .as_ref()
-                .and_then(JsonValue::as_object)
-                .and_then(|o| o.get("project_id"))
-                .and_then(JsonValue::as_str)
-                .map(str::to_string)
-        })
-        .ok_or_else(|| {
-            refusal(
-                "cli/no-project",
-                "no store here yet — run `ckpt init --project <id>` first",
-                JsonObject::from([("store", JsonValue::from(root_display.as_str()))]),
-            )
-        })?;
-
+        .map_or_else(|| stored_project.to_string(), str::to_string);
     let config = decode_config(&text, &root_display)?;
+
     // OWNERSHIP ON THE READ SIDE. The JS CLI opens with `rootId = projectId`
     // and so refuses any store minted with a distinct root id — including the
     // conformance corpus, whose generator passed `conformance/root`
@@ -366,6 +372,28 @@ pub fn resolve_store(flags: &ParsedArgs) -> Result<OpenedStore, CliError> {
         config,
         root,
     })
+}
+
+/// `store/config-unreadable` for a store directory whose `store.json` cannot
+/// be used: names the file, says why, and says what to do (never `init`).
+fn config_unreadable(root: &Path, why: &str) -> CliError {
+    let file = root.join(STORE_FILE);
+    refusal(
+        "store/config-unreadable",
+        format!(
+            "the store at {} is damaged: {} — {why}. Nothing was done. Restore {} from a \
+             backup or from a copy of the store; `ckpt verify --store <copy>` tells whether \
+             a copy is intact",
+            root.display(),
+            file.display(),
+            STORE_FILE
+        ),
+        JsonObject::from([
+            ("root", JsonValue::from(root.display().to_string())),
+            ("file", JsonValue::from(file.display().to_string())),
+        ]),
+    )
+    .into()
 }
 
 /// `loadKeyProvider(flags, kdf)`: exactly 32 raw bytes is a real key;

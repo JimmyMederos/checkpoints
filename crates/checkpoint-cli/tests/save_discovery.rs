@@ -257,9 +257,9 @@ fn h63_a_nearest_dot_checkpoints_that_is_not_a_store_is_refused_not_skipped() {
     fs::create_dir_all(w.proj().join("src/.checkpoints")).unwrap();
     let before = w.heads(&w.proj());
     let out = w.run(&w.proj().join("src/deep"), &["save"]);
-    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.code, 3, "{}{}", out.stdout, out.stderr);
     assert!(
-        out.stderr.starts_with("REFUSED [cli/no-project]"),
+        out.stderr.starts_with("REFUSED [store/config-unreadable]"),
         "{}",
         out.stderr
     );

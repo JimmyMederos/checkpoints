@@ -38,7 +38,7 @@ const USAGE_CODES: [&str; 5] = [
 /// the answer decides whether anything may be deleted.
 /// (The workspace crate owns the `ws/` ones, so a blocker and an exit code
 /// can never disagree.)
-const CANNOT_TELL_CODES: [&str; 1] = ["files/mount-table-unreadable"];
+const CANNOT_TELL_CODES: [&str; 2] = ["files/mount-table-unreadable", "store/config-unreadable"];
 
 /// The process exit status for a refusal code. `1` unless the code names a
 /// usage error (2), an honest "cannot tell" (3) or a busy store (4).
