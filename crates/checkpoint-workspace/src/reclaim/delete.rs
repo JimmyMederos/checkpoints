@@ -64,8 +64,16 @@ pub struct Removed {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Witness {
     /// The walk's stat tuple (size, mtime, ctime, birth time, inode, device,
-    /// mode): equal means the file was not written, replaced or re-linked.
-    Stamp(StatStamp),
+    /// mode): equal means the file was not written or replaced. `hash` is
+    /// the digest the rescue manifest holds for the path, used when the stamp
+    /// alone cannot prove it (see [`still_verified`]). `racy`: the file was
+    /// modified within the racy margin of the verifying walk, so a write in
+    /// the same timestamp tick would have left the stamp as it is.
+    Stamp {
+        stamp: StatStamp,
+        hash: Option<String>,
+        racy: bool,
+    },
     /// A link, recognised by its target.
     Link { target: String },
     /// Where the platform gives no stat tuple (Windows): the content hash the
@@ -91,19 +99,30 @@ pub struct Known {
 
 impl Known {
     /// The accounting for a tree that was just proven against its rescue.
-    /// `hashes` maps a path to the digest the rescue manifest holds for it,
-    /// for the files the platform gives no stat tuple for. A file with
-    /// neither can never be proven unchanged and so is never in the set: the
-    /// delete stops on it rather than removing it blind.
+    /// `hashes` maps a path to the digest the rescue manifest holds for it:
+    /// the proof for files the platform gives no stat tuple for, and the
+    /// re-check for files whose stamp cannot settle it (a hard link whose
+    /// sibling went, a modification inside the racy margin). A file that
+    /// would need a proof it has none of stops the delete rather than being
+    /// removed blind.
     pub fn from_walk(walked: &Walked, hashes: &HashMap<String, String>) -> Known {
         let mut known = Known::default();
+        // Taken after the walk: no stat in it is later than this.
+        let walked_at_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(i128::MAX, |d| d.as_nanos() as i128);
+        let margin_ns = checkpoint_capture::stat_cache::DEFAULT_RACY_MARGIN.as_nanos() as i128;
         for entry in &walked.entries {
             let witness = match &entry.kind {
                 WalkEntryKind::Link { target } => Some(Witness::Link {
                     target: target.clone(),
                 }),
                 WalkEntryKind::File { size, .. } => match entry.stamp {
-                    Some(stamp) => Some(Witness::Stamp(stamp)),
+                    Some(stamp) => Some(Witness::Stamp {
+                        stamp,
+                        hash: hashes.get(&entry.path).cloned(),
+                        racy: stamp.mtime_ns() >= walked_at_ns - margin_ns,
+                    }),
                     None => hashes.get(&entry.path).map(|hash| Witness::Content {
                         hash: hash.clone(),
                         size: *size,
@@ -264,12 +283,36 @@ fn still_verified(
     witness: &Witness,
 ) -> Result<bool, CheckpointError> {
     Ok(match witness {
-        Witness::Stamp(want) => {
-            meta.kind == EntryKind::File
-                && meta
-                    .facts
-                    .and_then(|facts| StatStamp::from_facts(meta.len, &facts))
-                    == Some(*want)
+        Witness::Stamp { stamp, hash, racy } => {
+            if meta.kind != EntryKind::File {
+                return Ok(false);
+            }
+            let Some(now) = meta
+                .facts
+                .and_then(|facts| StatStamp::from_facts(meta.len, &facts))
+            else {
+                return Ok(false);
+            };
+            // Same observation: not written, replaced or re-linked, unless it
+            // was modified inside the racy margin of the walk, where a write
+            // in the same tick leaves the stamp as it was. Different only in
+            // the change time: the time moves when ANOTHER NAME of a hard
+            // link is unlinked (or on a chmod), which says nothing about the
+            // content. Neither is accepted on the stamp alone where the stamp
+            // cannot settle it: the content is re-read against the digest the
+            // rescue holds. No digest, no proof, no delete.
+            let same = now == *stamp;
+            if same && !*racy {
+                return Ok(true);
+            }
+            if !same && !stamp.same_apart_from_ctime(&now) {
+                return Ok(false);
+            }
+            let Some(hash) = hash else {
+                return Ok(false);
+            };
+            dir.hash_file_streaming(name, ByteBudget::FILES_CONTENT)?
+                .is_some_and(|(_, current)| &current == hash)
         }
         Witness::Link { target } => {
             meta.kind == EntryKind::Symlink
@@ -854,5 +897,152 @@ mod known_tests {
             left(&t).contains(&"src/lib.rs".to_string())
                 || left(&t).contains(&"docs/notes.md".to_string())
         );
+    }
+}
+
+/// Hard links, the change time and the racy margin.
+#[cfg(all(test, unix))]
+mod witness_tests {
+    use super::*;
+    use crate::classify::Policy;
+    use crate::observe::observe_files;
+    use checkpoint_capture::{Boundary, IgnoreSet};
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, SystemTime};
+
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new(label: &str) -> Temp {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "ckpt-ws-witness-{label}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Temp(path)
+        }
+
+        /// `age`: how long ago the mtime is set (None: leave it fresh).
+        fn write(&self, rel: &str, body: &str, age: Option<u64>) {
+            let path = self.0.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, body).unwrap();
+            if let Some(secs) = age {
+                set_mtime(&path, SystemTime::now() - Duration::from_secs(secs));
+            }
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn set_mtime(path: &Path, when: SystemTime) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+    }
+
+    fn walk(root: &Path) -> Walked {
+        let rooted = PlatformRootedDir::open(root).unwrap();
+        let policy = Policy {
+            ignore: IgnoreSet::none(),
+            boundary: Boundary::new(root),
+        };
+        observe_files(&rooted, &policy).unwrap()
+    }
+
+    fn digests(files: &[(&str, &str)]) -> HashMap<String, String> {
+        files
+            .iter()
+            .map(|(p, body)| {
+                (
+                    p.to_string(),
+                    checkpoint_format::sha256_hex(body.as_bytes()),
+                )
+            })
+            .collect()
+    }
+
+    fn run(temp: &Temp, known: &Known) -> Result<Removed, CheckpointError> {
+        let dir = PlatformRootedDir::open(&temp.0).unwrap();
+        remove_known(&dir, known, &mut |_| {})
+    }
+
+    #[test]
+    fn every_name_of_a_hard_linked_file_is_removed_though_each_unlink_moves_the_others_ctime() {
+        let t = Temp::new("hardlink");
+        t.write("a.txt", "shared\n", Some(3600));
+        for n in 0..4 {
+            std::fs::hard_link(t.0.join("a.txt"), t.0.join(format!("l{n}.txt"))).unwrap();
+        }
+        let hashes = digests(&[("a.txt", "shared\n")]);
+        let mut all = hashes.clone();
+        for n in 0..4 {
+            all.insert(format!("l{n}.txt"), hashes["a.txt"].clone());
+        }
+        let known = Known::from_walk(&walk(&t.0), &all);
+        let removed = run(&t, &known).unwrap();
+        assert_eq!(removed.files, 5);
+        assert_eq!(std::fs::read_dir(&t.0).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn without_a_digest_a_hard_link_sibling_cannot_be_proven_and_stops_the_delete() {
+        let t = Temp::new("hardlink-nohash");
+        t.write("a.txt", "shared\n", Some(3600));
+        std::fs::hard_link(t.0.join("a.txt"), t.0.join("b.txt")).unwrap();
+        let known = Known::from_walk(&walk(&t.0), &HashMap::new());
+        let err = run(&t, &known).unwrap_err();
+        assert_eq!(err.code, "ws/changed-after-verify");
+        // The first name went (its stamp was whole); the other is kept.
+        assert_eq!(std::fs::read_dir(&t.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_same_size_write_that_keeps_the_mtime_is_caught_by_re_reading_the_content() {
+        // Only the change time moves: the stamp alone would have to be
+        // trusted. The digest settles it.
+        let t = Temp::new("same-tick");
+        t.write("notes.md", "notes\n", Some(3600));
+        let mtime = std::fs::metadata(t.0.join("notes.md"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let known = Known::from_walk(&walk(&t.0), &digests(&[("notes.md", "notes\n")]));
+        std::fs::write(t.0.join("notes.md"), "NOTES\n").unwrap();
+        set_mtime(&t.0.join("notes.md"), mtime);
+        let err = run(&t, &known).unwrap_err();
+        assert_eq!(err.code, "ws/changed-after-verify");
+        assert_eq!(
+            std::fs::read_to_string(t.0.join("notes.md")).unwrap(),
+            "NOTES\n"
+        );
+    }
+
+    #[test]
+    fn a_file_modified_inside_the_racy_margin_is_re_read_and_must_match() {
+        // Fresh files: their mtime is within the margin of the walk.
+        let t = Temp::new("racy");
+        t.write("fresh.txt", "fresh\n", None);
+        let known = Known::from_walk(&walk(&t.0), &digests(&[("fresh.txt", "fresh\n")]));
+        // Unchanged: the re-read agrees and the file goes.
+        run(&t, &known).unwrap();
+        assert_eq!(std::fs::read_dir(&t.0).unwrap().count(), 0);
+
+        // No digest to re-read against: a racy file is never removed blind.
+        let t = Temp::new("racy-nohash");
+        t.write("fresh.txt", "fresh\n", None);
+        let known = Known::from_walk(&walk(&t.0), &HashMap::new());
+        let err = run(&t, &known).unwrap_err();
+        assert_eq!(err.code, "ws/changed-after-verify");
+        assert!(t.0.join("fresh.txt").exists());
     }
 }

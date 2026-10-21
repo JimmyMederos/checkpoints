@@ -201,6 +201,27 @@ impl StatStamp {
         self.size
     }
 
+    /// The modification time, nanoseconds since the Unix epoch.
+    pub fn mtime_ns(&self) -> i128 {
+        i128::from(self.mtime_ns)
+    }
+
+    /// Is `other` this same observation apart from the change time? A change
+    /// time moves for reasons that leave the content alone (another name of a
+    /// hard link unlinked, a chmod, a chown); everything else here (size,
+    /// modification time, inode, birth time, device, mode) moves when the
+    /// file is written or replaced. Equality of the rest is NOT proof the
+    /// content is the same (a write inside one timestamp tick keeps them), so
+    /// a caller that acts on it re-reads the content.
+    pub fn same_apart_from_ctime(&self, other: &StatStamp) -> bool {
+        StatStamp {
+            ctime_ns: other.ctime_ns,
+            present: self.present,
+            ..*self
+        } == *other
+            && self.present == other.present
+    }
+
     /// The newest timestamp in the tuple: what the racy rule compares.
     fn newest_ns(&self) -> i128 {
         let ctime = if self.present & HAS_CTIME != 0 {

@@ -714,3 +714,31 @@ fn a_repository_whose_git_status_fails_is_cannot_tell_never_ok() {
         assert_eq!(text(&sb.record(&id), &["state"]), "ready");
     }
 }
+
+#[test]
+fn hard_linked_files_do_not_stop_the_delete() {
+    let sb = Sandbox::new("hardlinks");
+    let tree = sb.tree("alpha");
+    // A pnpm-style store: several names for one inode. Unlinking one name
+    // changes the others' ctime, which says nothing about their content.
+    for n in 0..5 {
+        fs::hard_link(
+            tree.join("docs/notes.md"),
+            tree.join(format!("docs/link{n}.md")),
+        )
+        .unwrap();
+    }
+    let id = sb.adopt(&tree);
+    let out = sb.ckpt(&["ws", "reclaim", "alpha", "--yes", "--json"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(text(&sb.record(&id), &["state"]), "reclaimed");
+    let restored = sb.restored(&id, &sb.0.join("restored"));
+    assert_eq!(
+        restored
+            .iter()
+            .filter(|(n, _)| n.starts_with("docs/"))
+            .count(),
+        6,
+        "{restored:?}"
+    );
+}

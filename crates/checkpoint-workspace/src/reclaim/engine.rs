@@ -775,10 +775,13 @@ impl<'a> Run<'a> {
     /// platform gives no stat identity for are recognised by the digest the
     /// rescue manifest holds for them.
     fn known_from(&self, walked: &Walked, tip: &str) -> Result<Known, CheckpointError> {
+        // The digests are the re-check for files a stamp cannot settle (hard
+        // links, the racy margin), so they are read for every tree that has a
+        // file.
         let needs_digests = walked
             .entries
             .iter()
-            .any(|e| matches!(e.kind, WalkEntryKind::File { .. }) && e.stamp.is_none());
+            .any(|e| matches!(e.kind, WalkEntryKind::File { .. }));
         let mut hashes = HashMap::new();
         if needs_digests {
             let manifest = load_manifest(&StoreReader::new(&self.store), tip).map_err(|why| {
