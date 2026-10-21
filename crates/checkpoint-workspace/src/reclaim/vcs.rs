@@ -33,6 +33,16 @@ use std::path::{Path, PathBuf};
 
 use crate::git::{in_progress, run, GitError};
 
+/// The refusal codes that mean "could not find out", not "found a problem":
+/// they exit 3 (cannot tell) wherever they surface.
+pub const CANNOT_TELL_CODES: [&str; 5] = [
+    "ws/cannot-tell",
+    "ws/vcs-unknown",
+    "ws/marker-unreadable",
+    "ws/path-unreadable",
+    "ws/policy-unreadable",
+];
+
 /// Why a reclaim refuses, as data (the CLI prints it, `--json` carries it).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Blocker {
@@ -44,6 +54,16 @@ pub struct Blocker {
 }
 
 impl Blocker {
+    /// A blocker built from a refusal code: "could not find out" codes are
+    /// cannot-tell, anything else is a verdict.
+    pub(crate) fn from_code(code: &'static str, message: impl Into<String>) -> Blocker {
+        if CANNOT_TELL_CODES.contains(&code) {
+            Blocker::cannot_tell(code, message)
+        } else {
+            Blocker::verdict(code, message)
+        }
+    }
+
     pub(crate) fn verdict(code: &'static str, message: impl Into<String>) -> Blocker {
         Blocker {
             code,

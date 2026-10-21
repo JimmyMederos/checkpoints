@@ -584,8 +584,16 @@ fn a_resume_in_the_trash_with_no_recorded_identity_is_cannot_tell_not_skipped() 
     // An impostor would have been deleted: the identity check was skipped.
     let out = sb.ckpt(&["ws", "reclaim", "alpha", "--yes", "--json"]);
     assert_eq!(out.code, 3, "{}{}", out.stdout, out.stderr);
-    assert!(out.stdout.contains("ws/cannot-tell"), "{}", out.stdout);
-    assert!(out.stdout.contains("identity"), "{}", out.stdout);
+    // One envelope on stdout, like every other refusal; not REFUSED text.
+    let envelope = json(&out);
+    assert_eq!(get(&envelope, &["ok"]), &JsonValue::Bool(false));
+    assert_eq!(text(&envelope, &["code"]), "ws/cannot-tell");
+    assert_eq!(int(&envelope, &["exit"]), 3);
+    assert!(
+        text(&envelope, &["message"]).contains("identity"),
+        "{}",
+        out.stdout
+    );
     assert!(trash.join("src/lib.rs").exists(), "nothing was touched");
     assert_eq!(text(&sb.record(&id), &["state"]), "reclaiming");
 }
@@ -1084,4 +1092,63 @@ fn another_vcs_directory_at_the_root_is_cannot_tell_not_ignored() {
         assert_eq!(out.code, 3, "{name}: {}{}", out.stdout, out.stderr);
         assert!(tree.join(name).exists(), "{name} was deleted");
     }
+}
+
+#[test]
+fn a_marker_that_cannot_be_read_is_cannot_tell_exit_3() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new("marker-unreadable");
+    let tree = sb.tree("alpha");
+    sb.adopt(&tree);
+    let marker = tree.join(".checkpoint-workspace");
+    fs::set_permissions(&marker, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&marker).is_ok() {
+        return; // running as root: permissions do not apply
+    }
+    let dry = sb.ckpt(&["ws", "reclaim", "alpha", "--dry-run", "--json"]);
+    let out = sb.ckpt(&["ws", "reclaim", "alpha", "--yes", "--json"]);
+    fs::set_permissions(&marker, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(dry.code, 3, "{}{}", dry.stdout, dry.stderr);
+    assert_eq!(out.code, 3, "{}{}", out.stdout, out.stderr);
+    assert!(tree.join("src/lib.rs").exists());
+}
+
+#[test]
+fn a_cannot_tell_blocker_after_the_move_wins_the_exit_code_and_all_codes_are_reported() {
+    if !git_available() {
+        return;
+    }
+    let (sb, dir, id) = tracked_vendor("recheck-multi");
+    let out = sb.ckpt_crash(
+        "ws-reclaim:renamed-to-trash-unverified",
+        &["ws", "reclaim", "main", "--yes", "--json"],
+    );
+    assert!(
+        out.stdout.contains("CRASH-POINT"),
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    let trash = trash_of(dir.parent().unwrap());
+    // One verdict (a repository under an ignored path) and one "could not
+    // find out" (git cannot read the index).
+    fs::create_dir_all(trash.join("vendor/inner")).unwrap();
+    git(&trash.join("vendor/inner"), &["init", "-q", "-b", "main"]);
+    fs::write(trash.join(".git/index"), b"not an index").unwrap();
+    let out = sb.ckpt(&["ws", "reclaim", "main", "--yes", "--json"]);
+    assert_eq!(out.code, 3, "{}{}", out.stdout, out.stderr);
+    let envelope = json(&out);
+    assert_eq!(
+        text(&envelope, &["code"]),
+        "ws/vcs-unknown",
+        "{}",
+        out.stdout
+    );
+    let message = text(&envelope, &["message"]);
+    assert!(
+        message.contains("ws/nested-vcs-ignored"),
+        "every code is reported: {message}"
+    );
+    assert!(dir.join("src/main.rs").exists(), "the tree was moved back");
+    assert_eq!(text(&sb.record(&id), &["state"]), "ready");
 }

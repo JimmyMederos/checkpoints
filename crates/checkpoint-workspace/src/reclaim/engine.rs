@@ -787,10 +787,11 @@ impl<'a> Run<'a> {
                     Some(unsaved.checkpoint.clone())
                 }
                 Saved::CannotTell { reason } => {
-                    return Err(self.give_up(
+                    return Err(self.give_up_as(
                         trash,
                         deleting,
                         &format!("the tree in the trash area cannot be verified: {reason}"),
+                        "ws/cannot-tell",
                     ));
                 }
                 _ => None,
@@ -871,10 +872,22 @@ impl<'a> Run<'a> {
     /// The tree cannot be proven or will not hold still. Before any delete it
     /// is moved back; with one under way it stays in the trash, reported.
     fn give_up(&self, trash: &Trash, deleting: bool, why: &str) -> CheckpointError {
+        self.give_up_as(trash, deleting, why, "ws/tree-changing")
+    }
+
+    /// [`Self::give_up`] with the refusal code that fits (a verification that
+    /// could not be made is `ws/cannot-tell`, exit 3, not a changing tree).
+    fn give_up_as(
+        &self,
+        trash: &Trash,
+        deleting: bool,
+        why: &str,
+        code: &'static str,
+    ) -> CheckpointError {
         if deleting {
-            stopped(&self.record, why, "ws/tree-changing")
+            stopped(&self.record, why, code)
         } else {
-            self.undo_rename(trash, why)
+            self.undo_rename_as(trash, why, code)
         }
     }
 
@@ -903,18 +916,26 @@ impl<'a> Run<'a> {
                 }
             };
         let (blockers, _) = super::history_blockers(&trash.path, &status, self.keep_branch);
-        match blockers.first() {
-            None => Ok(()),
-            Some(blocker) => Err(self.undo_rename_as(
-                trash,
-                &format!(
-                    "{} (this appeared after the plan was made, while the tree was being \
-                     saved and moved)",
-                    blocker.message
-                ),
-                blocker.code,
-            )),
-        }
+        // A "could not find out" outranks a verdict for the exit code (it is
+        // the less certain answer); every code that fired is in the message.
+        let Some(primary) = blockers
+            .iter()
+            .find(|b| b.cannot_tell)
+            .or_else(|| blockers.first())
+        else {
+            return Ok(());
+        };
+        let all: Vec<&str> = blockers.iter().map(|b| b.code).collect();
+        Err(self.undo_rename_as(
+            trash,
+            &format!(
+                "{} (this appeared after the plan was made, while the tree was being saved \
+                 and moved; everything that now refuses: {})",
+                primary.message,
+                all.join(", ")
+            ),
+            primary.code,
+        ))
     }
 
     /// Move the tree back to its own path and set the record to `ready`, or

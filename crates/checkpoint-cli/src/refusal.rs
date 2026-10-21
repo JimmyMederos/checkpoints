@@ -35,18 +35,18 @@ const USAGE_CODES: [&str; 4] = [
 /// The refusal codes that mean "I could not find out", not "no": reading
 /// version-control state failed, or the mount table could not be read where
 /// the answer decides whether anything may be deleted.
-const CANNOT_TELL_CODES: [&str; 3] = [
-    "ws/cannot-tell",
-    "ws/vcs-unknown",
-    "files/mount-table-unreadable",
-];
+/// (The workspace crate owns the `ws/` ones, so a blocker and an exit code
+/// can never disagree.)
+const CANNOT_TELL_CODES: [&str; 1] = ["files/mount-table-unreadable"];
 
 /// The process exit status for a refusal code. `1` unless the code names a
 /// usage error (2), an honest "cannot tell" (3) or a busy store (4).
 pub fn exit_code_for(code: &str) -> i32 {
     if USAGE_CODES.contains(&code) {
         2
-    } else if CANNOT_TELL_CODES.contains(&code) {
+    } else if CANNOT_TELL_CODES.contains(&code)
+        || checkpoint_workspace::reclaim::CANNOT_TELL_CODES.contains(&code)
+    {
         3
     } else if code == "lock/timeout" {
         4
@@ -379,6 +379,9 @@ mod tests {
         for code in [
             "ws/cannot-tell",
             "ws/vcs-unknown",
+            "ws/marker-unreadable",
+            "ws/path-unreadable",
+            "ws/policy-unreadable",
             "files/mount-table-unreadable",
         ] {
             assert_eq!(exit_code_for(code), 3, "{code}");

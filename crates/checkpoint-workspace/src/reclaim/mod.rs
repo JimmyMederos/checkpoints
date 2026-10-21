@@ -54,7 +54,9 @@ pub use engine::{execute, ReclaimReport};
 pub use rescue::{
     head_name, save_workspace, ObjectsVerified, SaveNotice, SaveOutcome, SaveReceipt, StoreIdentity,
 };
-pub use vcs::{blockers as vcs_blockers, Blocker, GitReclaim, Storage, VcsReclaim};
+pub use vcs::{
+    blockers as vcs_blockers, Blocker, GitReclaim, Storage, VcsReclaim, CANNOT_TELL_CODES,
+};
 
 use crate::git::Vcs;
 use crate::registry::{
@@ -214,7 +216,7 @@ pub fn plan(
     };
 
     if let Err(err) = rescue::require_live(&record) {
-        blockers.push(Blocker::verdict(err.code, err.message));
+        blockers.push(Blocker::from_code(err.code, err.message));
         plan.blockers = blockers;
         return Ok(Plan::Fresh(Box::new(plan)));
     }

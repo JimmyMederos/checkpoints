@@ -272,13 +272,9 @@ pub(crate) fn cmd_ws_reclaim(
                     )?;
                     Ok(0)
                 }
-                // Same as a fresh run: a tree or record that cannot be shown
-                // to be the right one is "cannot tell" (3), not a failure.
-                Err(err) if err.code == "ws/cannot-tell" => {
-                    writeln!(stdout, "REFUSED [{}] {}", err.code, err.message)
-                        .map_err(CliError::from)?;
-                    Ok(3)
-                }
+                // A tree or record that cannot be shown to be the right one is
+                // "cannot tell": it leaves as the envelope and exits 3 through
+                // `refusal::exit_code_for`, exactly like a fresh run.
                 Err(err) => Err(err.into()),
             }
         }
