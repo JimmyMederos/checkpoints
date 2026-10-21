@@ -37,7 +37,7 @@ fn json_answers_match_the_corpus() {
         let store = work.join("store");
         copy_dir(&corpus.join("fixtures").join(fixture), &store);
 
-        // ids — the lane C `records` answer shape.
+        // ids — the `records` answer shape.
         let outcome = run_cli_at(&store, now, &["ids", "--json"]);
         check_answer(&doc, "records", &outcome, &store);
 
