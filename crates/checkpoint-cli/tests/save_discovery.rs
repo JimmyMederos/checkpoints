@@ -63,6 +63,8 @@ impl World {
             .current_dir(cwd)
             .args(args)
             .env("HOME", self.home())
+            // A shell sets PWD to the path as typed, links included.
+            .env("PWD", cwd)
             .env_remove("CHECKPOINT_ENV_KEY")
             .env_remove("CHECKPOINT_RS_NOW_MS")
             .env_remove("CHECKPOINT_ALLOW_CRASH_POINTS")
@@ -204,11 +206,27 @@ fn h62_a_symlinked_working_directory_saves_the_directory_it_really_is() {
     let w = World::initialised_and_saved("symlink");
     let link = w.base.join("link");
     std::os::unix::fs::symlink(w.proj().join("src"), &link).unwrap();
+    // The harness sets PWD to the link, as a shell would: the walk must use
+    // the real directory (getcwd), not the logical path in $PWD.
     let out = w.run(&link, &["save"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     let first = out.stdout.lines().next().unwrap();
     assert!(first.starts_with("nothing changed since"), "{first}");
     assert!(first.contains(&root_line(&w.proj())), "{first}");
+    assert!(!first.contains("/link"), "{first}");
+    // Not finding a store through the link is also right, never a wrong one:
+    // a link to a directory outside every project has no store above it.
+    let outside = w.base.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let out_link = w.base.join("out-link");
+    std::os::unix::fs::symlink(&outside, &out_link).unwrap();
+    let out = w.run(&out_link, &["save"]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.starts_with("REFUSED [cli/no-project]"),
+        "{}",
+        out.stderr
+    );
 }
 
 // ----------------------------------------- H63: where the walk is not allowed
