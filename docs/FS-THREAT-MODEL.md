@@ -230,6 +230,24 @@ authority.
   10 s grace ⇒ reclaim with notice; two attempts then `lock/contended`).
   Bootstrap additionally re-reads the config UNDER the lock
   (`src/store.mjs:1434-1440`).
+- WAITING (Rust addition): a verb that finds the lock held retries `lock/held`
+  and `lock/contended` with exponential backoff (10 ms doubling to a 500 ms
+  cap, jittered) until `--lock-timeout <secs>` / `CKPT_LOCK_TIMEOUT` (default
+  30 s; 0 = do not wait) has passed, then refuses `lock/timeout` and the
+  process exits 4 ("store busy, run it again"; 1 is refused, 3 cannot tell).
+  A dead same-host owner is reclaimed by the first attempt, no waiting. A
+  foreign-host owner is never judged stale, so it is waited out like a live
+  one: a lock stranded by a crashed machine costs one full timeout, then names
+  the host, and is removed by hand. The policy is per thread (the thread that
+  runs the verb takes the lock); the library default is no waiting.
+- THE LOCK COVERS WHAT IS PUBLISHED, NOT WHAT IS CAPTURED. Capture and its
+  dedup decisions run before the lock (holding it across a capture would
+  serialise every agent's cold save), so a save re-checks UNDER the lock that
+  every blob its record will name is still in the store, and republishes from
+  the captured tree any that a collection swept in between, or refuses
+  `save/tree-changed` when the file no longer holds the captured bytes
+  (`Publisher::ensure_referenced_objects`). Pack merging runs under the same
+  lock, after the record is published.
 - WITNESSES bound: the stamp written, config re-read under lock, head tips
   read under lock for tip-sensitive operations (`assertTipUnmoved`,
   `src/heads.mjs:47-54`).
