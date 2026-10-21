@@ -8,6 +8,8 @@
 //! (`checkpoint_reconcile::plan_reconcile`). No new tree-write mechanics are
 //! introduced here.
 
+#![forbid(unsafe_code)]
+
 pub mod consequence_wrap;
 mod history_error;
 pub mod load;
