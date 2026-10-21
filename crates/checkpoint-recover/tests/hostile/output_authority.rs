@@ -527,7 +527,11 @@ fn store_rename_swap_beneath_out_never_writes_into_the_store() {
     // test load), and a StoreRoot::open failure is neither outcome. The
     // attempt cap keeps a pathological scheduler from spinning forever.
     let mut attempts = 0;
-    while refused + written < 200 && attempts < 4000 {
+    // Keep going past 200 until both outcomes have been seen: how often the
+    // swap lands inside a recovery depends on the scheduler (a slow two-core
+    // CI runner sampled only one state in 200 runs), and the assertions below
+    // still demand both.
+    while (refused + written < 200 || refused == 0 || written == 0) && attempts < 4000 {
         attempts += 1;
         match recover(&store, ID, Some(&out), false, &policy, false) {
             Ok(outcome) => {
@@ -590,7 +594,7 @@ fn store_rename_swap_beneath_out_never_writes_into_the_store() {
         "the source store was mutated across 200 raced recoveries"
     );
     assert_eq!(
-        refused + written,
+        (refused + written).min(200),
         200,
         "the attempt cap exhausted before 200 recoveries completed (refused={refused}, written={written}, transient={transient})"
     );
