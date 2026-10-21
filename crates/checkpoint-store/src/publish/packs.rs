@@ -25,7 +25,10 @@
 //! total stays within [`PACK_TARGET_BYTES`]. That is geometric: a pack is
 //! rewritten only when merged with peers of comparable size, so write
 //! amplification is O(log) and the pack count stays O(log(total/min) +
-//! total/target). One call merges at most ~[`PACK_TARGET_BYTES`] of input.
+//! total/target). One call merges at most [`PACK_MERGE_BYTES_PER_SAVE`] (64
+//! MiB) of input, because it runs under the store lock that every writer
+//! waits for; only a backlog past [`PACK_MERGE_HARD_LIMIT`] packs may spend up
+//! to [`PACK_TARGET_BYTES`] in one call.
 //! Every entry is REHASHED on the way through; a merge that meets a corrupt
 //! entry is abandoned (nothing is propagated, nothing removed), the pack is
 //! reported and left in place, and the other packs are merged without it.
@@ -47,6 +50,17 @@ use sha2::Digest;
 use super::*;
 
 const WRITE_BUFFER: usize = 256 * 1024;
+
+/// The most pack input one call of [`Publisher::consolidate_packs`] reads,
+/// rehashes and rewrites. A save runs it while it holds the store lock, and
+/// the other writers wait for that lock (30 s by default), so the work done
+/// under it has a ceiling: 64 MiB is well under a second of I/O. A backlog
+/// is worked off over the following saves.
+pub const PACK_MERGE_BYTES_PER_SAVE: u64 = 64 * 1024 * 1024;
+
+/// Past this many packs the backlog is itself the problem (every command
+/// loads every index), and one call may merge up to [`PACK_TARGET_BYTES`].
+pub const PACK_MERGE_HARD_LIMIT: usize = 4 * PACK_MERGE_TRIGGER;
 
 /// Milliseconds since the Unix epoch (0 if the clock is before it).
 pub(super) fn now_ms() -> u64 {
@@ -207,12 +221,19 @@ pub struct MergeReport {
 /// Which packs to merge: indices into `sizes` (pack file lengths), or
 /// `None`. Pure; see the module doc for the geometric rule.
 pub fn plan_merge(sizes: &[(usize, u64)]) -> Option<Vec<usize>> {
+    plan_merge_within(sizes, PACK_TARGET_BYTES)
+}
+
+/// [`plan_merge`] with the group's total input capped at `cap` bytes (never
+/// above [`PACK_TARGET_BYTES`], the size of a pack).
+pub fn plan_merge_within(sizes: &[(usize, u64)], cap: u64) -> Option<Vec<usize>> {
+    let cap = cap.min(PACK_TARGET_BYTES);
     let mut sorted: Vec<(usize, u64)> = sizes.to_vec();
     sorted.sort_by_key(|&(_, len)| len);
     let mut group: Vec<usize> = Vec::new();
     let mut sum: u64 = 0;
     for (i, (index, len)) in sorted.iter().enumerate() {
-        let fits = sum.saturating_add(*len) <= PACK_TARGET_BYTES;
+        let fits = sum.saturating_add(*len) <= cap;
         let geometric = i < 2 || *len <= sum.saturating_mul(2);
         if !(fits && geometric) {
             break;
@@ -325,7 +346,9 @@ impl Publisher {
             return Ok(report);
         }
         let reader = self.blob_reader()?;
-        let mut budget = PACK_TARGET_BYTES;
+        // Fixed at the first pass, from how big the backlog is, and spent
+        // down by every merge of this call.
+        let mut budget: Option<u64> = None;
         let mut left_alone: HashSet<String> = HashSet::new();
         loop {
             let set = reader.refresh_pack_set()?;
@@ -339,14 +362,16 @@ impl Publisher {
                 .filter(|(_, p)| !left_alone.contains(&p.name))
                 .map(|(i, p)| (i, p.index.file_len))
                 .collect();
-            let Some(group) = plan_merge(&sizes) else {
+            let allowed = *budget.get_or_insert(if set.packs().len() > PACK_MERGE_HARD_LIMIT {
+                PACK_TARGET_BYTES
+            } else {
+                PACK_MERGE_BYTES_PER_SAVE
+            });
+            let Some(group) = plan_merge_within(&sizes, allowed) else {
                 break;
             };
             let total: u64 = group.iter().map(|&i| set.packs()[i].index.file_len).sum();
-            if report.merges > 0 && total > budget {
-                break;
-            }
-            budget = budget.saturating_sub(total);
+            budget = Some(allowed.saturating_sub(total));
             match self.merge_group(&set, &group)? {
                 MergeStep::Merged { removed } => {
                     report.merges += 1;

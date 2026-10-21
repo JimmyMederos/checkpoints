@@ -198,3 +198,60 @@ fn parallel_saves_and_collections_lose_nothing_and_keep_the_pack_set_small() {
         .unwrap();
     assert_eq!(records.len(), WRITERS * SAVES);
 }
+
+/// A merge runs under the store lock that every writer waits for, so one
+/// call is bounded (64 MiB of input) and a backlog is worked off over the
+/// next saves. 36 packs of ~4.3 MiB are 154 MiB: far more than one call may
+/// touch, yet well under the hard limit that would lift the bound.
+#[test]
+fn one_save_merges_a_bounded_amount_and_later_saves_finish_the_job() {
+    const PACKS: usize = 36;
+    const BLOBS: usize = 5;
+    const BLOB_BYTES: usize = 900_000;
+    let root = TempRoot::new("bounded");
+    let store = root.0.join("store");
+    let outcome = init_store(&store, "proj", "root", || FIXED_MS).unwrap();
+    let publisher = outcome.store.publisher();
+    let big = |pack: usize, i: usize| -> Vec<u8> {
+        let mut bytes = vec![(i % 251) as u8; BLOB_BYTES];
+        let tag = format!("{pack:08}{i:08}");
+        bytes[..16].copy_from_slice(tag.as_bytes());
+        bytes
+    };
+    for pack in 0..PACKS {
+        let blobs: Vec<Vec<u8>> = (0..BLOBS).map(|i| big(pack, i)).collect();
+        write_blobs(publisher, &blobs);
+    }
+    assert_eq!(pack_count(&store), PACKS);
+    // Below the backlog limit that lifts the bound.
+    const { assert!(PACKS <= 4 * PACK_MERGE_TRIGGER) };
+
+    let merge = || {
+        with_lock(&store, "merge", |lock| publisher.consolidate_packs(lock))
+            .unwrap()
+            .removed_inputs
+    };
+    let first = merge();
+    let cap = 64 * 1024 * 1024;
+    assert!(first > 0, "the first call makes progress");
+    assert!(
+        first * BLOBS * BLOB_BYTES <= cap,
+        "one call merged {first} packs ({} bytes), over the {cap}-byte bound",
+        first * BLOBS * BLOB_BYTES
+    );
+    let mut calls = 1;
+    while pack_count(&store) > PACK_MERGE_TRIGGER {
+        assert!(calls < 8, "the backlog is not being worked off");
+        merge();
+        calls += 1;
+    }
+    assert!(calls > 1, "the backlog took more than one save");
+    let reader = BlobReader::new(&layout(&store));
+    for pack in 0..PACKS {
+        for i in 0..BLOBS {
+            let bytes = big(pack, i);
+            let hash = ContentHash::new(sha256_hex(&bytes)).unwrap();
+            assert_eq!(reader.read_bytes(&hash).unwrap(), bytes, "blob {pack}/{i}");
+        }
+    }
+}

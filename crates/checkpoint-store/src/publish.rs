@@ -801,7 +801,9 @@ mod repack;
 mod revalidate;
 pub use batch::PublishBatch;
 pub(crate) use packs::Rewrite;
-pub use packs::{plan_merge, MergeReport};
+pub use packs::{
+    plan_merge, plan_merge_within, MergeReport, PACK_MERGE_BYTES_PER_SAVE, PACK_MERGE_HARD_LIMIT,
+};
 pub use repack::RepackReport;
 
 #[cfg(test)]
