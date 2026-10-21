@@ -1,7 +1,7 @@
-//! The journal scan — an independent re-derivation of the torn-line law in
-//! `journal.mjs`, streaming per line instead of reading the file whole.
+//! The journal scan — an independent derivation of the torn-line law,
+//! streaming per line instead of reading the file whole.
 //!
-//! The law (`journal.mjs` `#scan`, `VALID-V1-STORE.md` §5 V9):
+//! The law (`STORE-FORMAT.md` §5 V9):
 //!
 //! - absent file = empty journal; unreadable file propagates (cannot-tell),
 //!   never reads as empty;
@@ -12,7 +12,8 @@
 //! - rows are otherwise unvalidated on read: unknown kinds and fields pass
 //!   through.
 //!
-//! Streaming + retention discipline (`FS-THREAT-MODEL.md` §8, seventh-audit
+//! Streaming + retention discipline (`FS-THREAT-MODEL.md` §8):
+//! the file is consumed in 64 KiB chunks under a TOTAL byte cap
 //! seam 2): the file is consumed in 64 KiB chunks under a TOTAL byte cap
 //! (`journal-bytes`, enforced by the stream itself) and each LINE is bounded
 //! (`journal-line`). Aggregate bounds close the many-small-rows gap a
@@ -24,7 +25,7 @@
 //! the payload bytes: intact lines, newline-terminated) is rolled
 //! incrementally while streaming — no line bytes are ever retained for it.
 //! A breach of a hard cap is cannot-tell (a budget is a statement about us,
-//! §8 B2) with the operator override path named (F-6).
+//! §8 B2) with the operator override path named.
 
 use std::io::Write;
 
@@ -36,11 +37,11 @@ use checkpoint_fs::{ByteBudget, RootedDir};
 use crate::verdict::{classify_error, State};
 
 /// The default per-line budget: the calibrated checkpoint-fs role
-/// (`FS-THREAT-MODEL.md` §8 journal row, F-6). A `BudgetPolicy` can raise it
+/// (`FS-THREAT-MODEL.md` §8 journal row). A `BudgetPolicy` can raise it
 /// per store; this constant is where the default lives.
 pub const JOURNAL_LINE_BUDGET: ByteBudget = ByteBudget::JOURNAL_LINE;
 
-/// The budget set one journal scan runs under (seventh-audit seam 2). The
+/// The budget set one journal scan runs under. The
 /// total stream byte cap (`journal-bytes`) is enforced by the streaming
 /// read itself, not held here.
 #[derive(Debug, Clone)]
@@ -177,7 +178,7 @@ impl LineScan {
         }
     }
 
-    /// The per-line budget refusal (cannot-tell, override path named — F-6).
+    /// The per-line budget refusal (cannot-tell, override path named).
     fn over_budget(&self) -> State {
         State::Unreadable {
             code: "recover/journal-line-too-large".to_string(),
@@ -296,8 +297,9 @@ impl LineScan {
         }
         self.total_lines += 1;
         // A following non-blank line convicts the held torn candidate: it
-        // was interior. This is `index === lines.length - 1` in the JS,
-        // decided one line late because streaming cannot see the future.
+        // was interior: a line is the torn tail only if it is the last
+        // non-blank line, which streaming can only decide one line late
+        // because it cannot see the future.
         if let Some(torn) = self.torn_tail.take() {
             self.failure = Some(State::Damaged {
                 code: "journal/torn-interior".to_string(),
@@ -362,7 +364,7 @@ pub fn scan_journal<D: DirHandle>(root: &RootedDir<D>) -> JournalScan {
     scan_journal_with(root, &BudgetPolicy::new(), false)
 }
 
-/// Scan the journal under `policy` (every `journal-*` role, F-6). `witness`
+/// Scan the journal under `policy` (every `journal-*` role). `witness`
 /// arms the republish payload buffer — the reconstruct pass, which needs the
 /// verbatim bytes to re-publish after the count+digest witness verifies.
 pub fn scan_journal_with<D: DirHandle>(
@@ -643,7 +645,7 @@ mod tests {
                 ref detail,
             } => {
                 assert_eq!(code, "recover/journal-line-too-large");
-                // F-6: the refusal names the operator override path.
+                // the refusal names the operator override path.
                 assert!(
                     detail.contains("CHECKPOINT_RS_BUDGET_OVERRIDES"),
                     "{detail}"

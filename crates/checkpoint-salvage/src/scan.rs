@@ -1,9 +1,9 @@
 //! The store scan: enumerate every member class on disk and authenticate
-//! each one from first principles — record ids and integrity hashes
-//! (`records.mjs`), blob content addresses (`cas.mjs`), the config stamp
-//! (`store.mjs`) — through the rooted, no-follow, budget-bounded reads of
+//! each one from first principles — record ids and integrity hashes,
+//! blob content addresses, the config stamp
+//! — through the rooted, no-follow, budget-bounded reads of
 //! checkpoint-fs. Nothing here writes to the source store; the read-only
-//! nucleus does NOT quarantine (`INTERFACES.md` §"CAS laws").
+//! nucleus does NOT quarantine (see `checkpoint-cas`).
 //!
 //! Authentication is independent of checkpoint-cas / checkpoint-history /
 //! checkpoint-integrity by construction: everything is re-derived from
@@ -170,7 +170,7 @@ fn dir_state(result: &State) -> DirScan {
 /// silently skipped: an inventory that drops what it cannot classify is the
 /// lie this tool exists to refute.
 ///
-/// Calibrated default budgets (F-6); the operator override path is
+/// Calibrated default budgets; the operator override path is
 /// [`scan_store_with`].
 pub fn scan_store<D: DirHandle>(root: &RootedDir<D>) -> StoreScan {
     scan_store_with(root, &BudgetPolicy::new())
@@ -179,7 +179,7 @@ pub fn scan_store<D: DirHandle>(root: &RootedDir<D>) -> StoreScan {
 /// [`scan_store`] under an explicit operator budget policy: each member
 /// class reads under `policy.apply(<role default>)`, so a valid historical
 /// member over the calibrated default is admitted by the operator's named
-/// raise, never by a weakened system (F-6).
+/// raise, never by a weakened system.
 pub fn scan_store_with<D: DirHandle>(root: &RootedDir<D>, policy: &BudgetPolicy) -> StoreScan {
     let (config, config_value) = scan_config_value_with(root, policy);
     let (current_head, current_name) = scan_current_head(root, policy);
@@ -248,7 +248,7 @@ pub fn scan_config_value<D: DirHandle>(root: &RootedDir<D>) -> (State, Option<St
     scan_config_value_with(root, &BudgetPolicy::new())
 }
 
-/// [`scan_config_value`] under an explicit operator budget policy (F-6).
+/// [`scan_config_value`] under an explicit operator budget policy.
 pub fn scan_config_value_with<D: DirHandle>(
     root: &RootedDir<D>,
     policy: &BudgetPolicy,
@@ -432,7 +432,7 @@ fn scan_records<D: DirHandle>(
 }
 
 /// Authenticate one record's bytes: parse → schema major → both hashes —
-/// the exact `RecordStore.read` pipeline (`records.mjs:209-212`), rebuilt
+/// the exact `RecordStore.read` pipeline, rebuilt
 /// from checkpoint-format primitives. Read tolerance R4 is inherited:
 /// non-canonical bytes verify when the parsed content's hashes match.
 fn authenticate_record(

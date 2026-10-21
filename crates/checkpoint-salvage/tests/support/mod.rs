@@ -157,7 +157,7 @@ pub fn run_binary(store: &Path, dest: Option<&Path>) -> (i32, JsonValue) {
     run_binary_with(store, dest, &[], &[])
 }
 
-/// [`run_binary`] with extra CLI args and extra environment — the F-6
+/// [`run_binary`] with extra CLI args and extra environment — the
 /// operator override surfaces (`--budget role=bytes`,
 /// `CHECKPOINT_RS_BUDGET_OVERRIDES`) are exercised through the real binary.
 pub fn run_binary_with(

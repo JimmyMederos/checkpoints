@@ -199,8 +199,8 @@ fn misfiled_record_is_reported_and_refiled_under_its_verified_id() {
     assert_eq!(get_str(record, "state"), "authentic");
     assert_eq!(get(record, "misfiled"), &JsonValue::Bool(true));
     assert_eq!(get_str(record, "id"), id.as_str());
-    // The head names the verified id, so the walk still resolves (the JS
-    // reads records by path and answers the CONTENT's id).
+    // The head names the verified id, so the walk still resolves (records
+    // are read by path and answer the CONTENT's id).
     assert_eq!(verdict_of(&report), "intact");
     assert_eq!(code, 0);
 
@@ -401,7 +401,7 @@ fn cyclic_frontier_cannot_loop_the_walk() {
 #[cfg(unix)]
 #[test]
 fn unreadable_member_is_cannot_tell_never_damage() {
-    // FAIL HARD as root (F-10): chmod 000 does not deny root, so a root run
+    // FAIL HARD as root: chmod 000 does not deny root, so a root run
     // cannot produce this evidence — say so red, never green.
     assert!(
         !running_as_root(),

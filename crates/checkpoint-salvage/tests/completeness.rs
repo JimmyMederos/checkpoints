@@ -164,7 +164,7 @@ fn untouched_store_reconstructs_complete_and_exits_zero() {
 }
 
 // ---------------------------------------------------------------------------
-// Journal witness drills (Gate-1 re-review D1): republication is pinned to
+// Journal witness drills: republication is pinned to
 // the scan-time witness — row count + digest of the exact republish
 // payload. Degradation that stays within State::Intact is still a mutation
 // after scan: the journal is named, nothing is published, exit is 1.

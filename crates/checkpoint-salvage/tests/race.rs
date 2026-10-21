@@ -1,4 +1,4 @@
-//! The adversarial destination race (Gate-1 P0): the destination NAME is
+//! The adversarial destination race: the destination NAME is
 //! swapped to hostile symlinks — an outside sentinel directory, and the
 //! source store itself — before, during, and after reconstruction, across
 //! many iterations and mid-reconstruction. The law however the race

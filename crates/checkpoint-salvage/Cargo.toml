@@ -1,6 +1,4 @@
-# checkpoint-salvage — store salvage/reconstruction executable. Lane-owned
-# directory; workspace membership is conductor-owned. Gate 1 evidence:
-# "recovery reconstructs JS stores independently" (GOVERNING-DIRECTION).
+# checkpoint-salvage — store salvage/reconstruction executable.
 [package]
 name = "checkpoint-salvage"
 version.workspace = true

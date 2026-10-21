@@ -1,31 +1,26 @@
-//! Reachability — an independent re-derivation of `reachability.mjs`
-//! (`collectRoots` + `reachableObjects`) over the scan, sharing its
-//! vocabulary and its governing asymmetry: this walk may conclude
+//! Reachability — an independent derivation over the scan, sharing the
+//! engine's vocabulary and its governing asymmetry: this walk may conclude
 //! "reachable" from evidence and "unreachable" only from a COMPLETE walk.
 //!
-//! Deliberate, safe-direction divergences from the frozen JS, each recorded
-//! in the lane report:
+//! Deliberate, safe-direction differences from the engine's own walk:
 //!
 //! - **The walk CONTINUES past the first unreadable object** instead of
-//!   returning at it (`reachableObjects` returns `cannotTell(...)` on the
-//!   first failure, `reachability.mjs:199-209`). Recovery needs the whole
+//!   returning at it. Recovery needs the whole
 //!   picture: every failure is collected into `reasons` (bounded), the walk
 //!   stays `complete: false`, and the partial object set is honestly
-//!   labeled. `reason` carries the FIRST failure, JS-parity for corpus
-//!   comparison. A continued incomplete walk never claims completeness.
-//! - **No journal horizon.** `collectRoots` takes a `journalHorizon`
-//!   predicate (`reachability.mjs:306`; armed per
-//!   `JOURNAL_HORIZON_ARMED = true`, `reachability.mjs:91`). The horizon is
+//!   labeled. `reason` carries the FIRST failure. A continued incomplete
+//!   walk never claims completeness.
+//! - **No journal horizon.** The engine's walk takes a journal-horizon
+//!   predicate. The horizon is
 //!   a retention decision — what a consented sweep may free. Recovery is
 //!   not a sweep: declining to root old undo history would only ever lose
 //!   data here. Every journal snapshot roots.
 //! - **Lane knowledge is hard-coded to the v1 built-ins** (`files`,
 //!   `env`, `state`) rather than a registry: files manifests enumerate
 //!   `payload.entries[].hash` where `kind == "file"`
-//!   (`files-lane.mjs:1072-1079`); env and state declare empty blob graphs
-//!   (`env-lane.mjs:189`, `state-lane.mjs:297`). Any other lane is
+//! env and state declare empty blob graphs
+//! Any other lane is
 //!   `lane-unknown` — an unknown graph, never "nothing to keep"
-//!   (`reachability.mjs:236`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -48,7 +43,7 @@ pub const ROOT_PROMOTED: &str = "promoted-pin";
 pub const ROOT_JOURNAL: &str = "journal";
 pub const ROOT_RESTORE_INTENT: &str = "restore-intent";
 
-/// `JOURNAL_SNAPSHOT_KEYS` — both halves, always (`reachability.mjs:66`).
+/// `JOURNAL_SNAPSHOT_KEYS` — both halves, always.
 pub const JOURNAL_SNAPSHOT_KEYS: [&str; 2] = ["inverse", "forward"];
 
 /// The cap on collected cannot-tell reasons: the walk continues past
@@ -84,7 +79,7 @@ pub struct CannotTell {
 #[derive(Debug, Default)]
 pub struct Reachability {
     pub complete: bool,
-    /// First failure, JS-parity (`reachableObjects` returns at the first).
+    /// First failure (the walk continues past it; see the module docs).
     pub reason: Option<String>,
     pub reason_detail: Option<JsonObject>,
     /// Every failure, bounded at MAX_REASONS.
@@ -114,7 +109,7 @@ impl Reachability {
     }
 }
 
-/// `collectRoots` (`reachability.mjs:306-438`) over the scan: heads (+ their
+/// `collectRoots` over the scan: heads (+ their
 /// promoted pins), current-head, journal inverse+forward snapshots, and the
 /// restore intent's rescue head. Unreadable enumerations make the ROOT SET
 /// itself cannot-tell, never shorter.
@@ -136,7 +131,7 @@ pub fn collect_roots(scan: &StoreScan) -> (Vec<Root>, Option<CannotTell>) {
     };
 
     // Heads enumeration. An unreadable heads dir is an unknown store, not
-    // an empty one (`heads.mjs:119`; MUTANT:head-list-swallows-unreadable).
+    // an empty one (MUTANT:head-list-swallows-unreadable).
     if scan.heads_dir.state.is_unreadable() {
         return (
             roots,
@@ -154,9 +149,8 @@ pub fn collect_roots(scan: &StoreScan) -> (Vec<Root>, Option<CannotTell>) {
                     add(ROOT_PROMOTED, &decoded.name, &decoded.checkpoint_id);
                 }
             }
-            // A head that is present but does not parse: the JS `list()`
-            // throws on it, so the whole enumeration is unreadable
-            // (`reachability.mjs:323-329`). Missing head files are not a
+            // A head that is present but does not parse makes the whole
+            // enumeration unreadable. Missing head files are not a
             // state: heads on disk are the enumeration.
             (state, _) if state.is_damaged() || state.is_unreadable() => {
                 return (
@@ -169,10 +163,9 @@ pub fn collect_roots(scan: &StoreScan) -> (Vec<Root>, Option<CannotTell>) {
     }
 
     // current-head: absent is a real state; damaged/unreadable is
-    // cannot-tell (`reachability.mjs:344-354`). A current name whose head is
+    // cannot-tell. A current name whose head is
     // genuinely absent is a real state too (dangling) and contributes
     // nothing — only an UNREADABLE named head is cannot-tell
-    // (`readHeadForRoot`, `reachability.mjs:117-127`).
     match (&scan.current_head, &scan.current_name) {
         (State::Intact, Some(name)) => {
             match scan
@@ -224,7 +217,7 @@ pub fn collect_roots(scan: &StoreScan) -> (Vec<Root>, Option<CannotTell>) {
             }
             for entry in &scan.journal.rows {
                 let Some(object) = entry.as_object() else {
-                    // `journal-entry-malformed` (reachability.mjs:383-385).
+                    // `journal-entry-malformed`.
                     return (
                         roots,
                         Some(cannot_tell(
@@ -240,7 +233,7 @@ pub fn collect_roots(scan: &StoreScan) -> (Vec<Root>, Option<CannotTell>) {
                 for key in JOURNAL_SNAPSHOT_KEYS {
                     let snapshot = object.get(key);
                     match snapshot {
-                        // Recognized absence (`reachability.mjs:401`).
+                        // Recognized absence.
                         None | Some(JsonValue::Null) => continue,
                         Some(JsonValue::Object(snapshot)) => {
                             let Some(heads) = snapshot.get("heads").and_then(JsonValue::as_object)
@@ -300,7 +293,6 @@ pub fn collect_roots(scan: &StoreScan) -> (Vec<Root>, Option<CannotTell>) {
     }
 
     // A restore still in flight roots its rescue head
-    // (`reachability.mjs:422-436`).
     match (&scan.restore_intent, &scan.restore_intent_value) {
         (State::Intact, Some(intent)) => {
             if let Some(rescue) = intent.get("rescue_head").and_then(JsonValue::as_str) {
@@ -340,7 +332,7 @@ pub fn collect_roots(scan: &StoreScan) -> (Vec<Root>, Option<CannotTell>) {
     (roots, None)
 }
 
-/// `reachableObjects` (`reachability.mjs:138-290`) over the scan, continued
+/// `reachableObjects` over the scan, continued
 /// past failures (module docs). `root` is needed to read lane manifests —
 /// the manifest bytes are data, not scan members.
 pub fn reachable_objects<D: DirHandle>(
@@ -363,16 +355,16 @@ pub fn reachable_objects<D: DirHandle>(
     let mut counted: BTreeSet<String> = BTreeSet::new();
 
     while let Some((id, label)) = frontier.pop() {
-        // The JS seen-key is (id, label): a record is re-entered once per
+        // The seen-key is (id, label): a record is re-entered once per
         // root that reaches it so its objects collect every reason they are
-        // kept (`reachability.mjs:191-193`). This also bounds any cycle.
+        // kept. This also bounds any cycle.
         if !seen.insert((id.clone(), label.clone())) {
             continue;
         }
         // Resolve the reference: by verified id (authentic_records), or by
-        // filed id when the filed record is authentic-but-misfiled (the JS
-        // `readRecord(id)` verifies CONTENT hashes and answers the content's
-        // id — a record at the wrong filename still reads).
+        // filed id when the filed record is authentic-but-misfiled (records
+        // are verified by CONTENT hash, so a record at the wrong filename
+        // still reads).
         let resolved = scan.authentic_records.get(&id).copied().or_else(|| {
             scan.records
                 .iter()
@@ -380,7 +372,7 @@ pub fn reachable_objects<D: DirHandle>(
         });
         let Some(index) = resolved else {
             // Absent vs present-but-unreadable/damaged are different facts
-            // (`reachability.mjs:199-209`). And both differ from a third:
+            // And both differ from a third:
             // when the records DIR never enumerated, "not in the scan" is
             // not absence, it is not-looking — record-unreadable, never
             // record-pruned-or-absent.
@@ -444,7 +436,7 @@ pub fn reachable_objects<D: DirHandle>(
                 };
                 note_blob_ref(scan, &mut walk, manifest_hash, &label);
 
-                // An unknown lane is an unknown graph (`reachability.mjs:236`).
+                // An unknown lane is an unknown graph.
                 let known = matches!(lane_name, "files" | "env" | "state");
                 if !known {
                     walk.fail(
@@ -467,11 +459,10 @@ pub fn reachable_objects<D: DirHandle>(
                     }
                 }
                 // env/state declare explicitly empty blob graphs
-                // (`env-lane.mjs:189`, `state-lane.mjs:297`).
             }
         }
 
-        // EVERY parent (`reachability.mjs:278-282`); per-path revisits are
+        // EVERY parent; per-path revisits are
         // stopped by the seen-set, diamonds are legal, and an authentic
         // cycle is unconstructible (a record's parents feed its id), so the
         // walk is finite by construction on authentic data.
@@ -490,7 +481,7 @@ pub fn reachable_objects<D: DirHandle>(
 }
 
 /// Read a FILES manifest blob and enumerate its content refs
-/// (`files-lane.mjs:1072-1079`: only `kind == "file"` entries with a string
+/// (only `kind == "file"` entries with a string
 /// hash). The blob is re-hashed on read exactly like a CAS read — a corrupt
 /// manifest is `lane-manifest-unreadable`, never trusted.
 fn read_files_manifest_blob_refs<D: DirHandle>(
@@ -539,7 +530,7 @@ fn read_files_manifest_blob_refs<D: DirHandle>(
     };
     // The walk already noted this blob; re-hash anyway because the note
     // only covers what is on disk under the name, and a corrupt manifest
-    // must not be parsed as if it were the named one (cas.mjs:134).
+    // must not be parsed as if it were the named one.
     if sha256_hex(&bytes) != manifest_hash {
         return Err(detail_with("cas/corrupt-object"));
     }
@@ -556,7 +547,7 @@ fn read_files_manifest_blob_refs<D: DirHandle>(
     };
     let Some(entries) = payload.get("entries").and_then(JsonValue::as_array) else {
         // blobRefs returns null for an unreadable payload shape
-        // (`files-lane.mjs:1073`) → lane-cannot-enumerate.
+        // → lane-cannot-enumerate.
         return Err(JsonObject::from([
             ("lane", JsonValue::from("files")),
             ("manifest_hash", JsonValue::from(manifest_hash)),
@@ -584,9 +575,8 @@ fn read_files_manifest_blob_refs<D: DirHandle>(
 }
 
 /// Note a blob reference: present on disk → marked with its size; absent →
-/// `object-unreadable` with ENOENT, exactly the JS (`sizeOf`,
-/// `reachability.mjs:147-158` — an unreadable object size is never coerced
-/// to 0). A blob on disk that failed authentication still carries its size
+/// `object-unreadable` with ENOENT (an unreadable object size is never
+/// coerced to 0). A blob on disk that failed authentication still carries its size
 /// and is marked reachable (the walk's job is to name what must be KEPT,
 /// and corrupt bytes at a referenced address are still the only copy), but
 /// the failure is recorded: the mark set is not proof of integrity.

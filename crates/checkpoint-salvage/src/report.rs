@@ -2,9 +2,9 @@
 //! on disk holds, what of it is authentic, what the heads point at, what is
 //! reachable from the roots, and what a safe reconstruction contains.
 //!
-//! Rendering uses `checkpoint_format::stringify_json` — insertion-order JS
-//! `JSON.stringify`, the pinned serializer for non-authoritative JSON
-//! (checkpoint-format cross-lane pin). No report byte is ever hashed, so
+//! Rendering uses `checkpoint_format::stringify_json` — insertion-order
+//! `JSON.stringify`-style output, the serializer for non-authoritative JSON.
+//! No report byte is ever hashed, so
 //! canonicalization is not required here.
 
 use std::path::Path;
@@ -36,13 +36,13 @@ pub struct RecoveryReport {
 }
 
 /// Scan and assess the store at `root` (already opened under containment).
-/// Calibrated default budgets (F-6); the operator override path is
+/// Calibrated default budgets; the operator override path is
 /// [`assess_with`].
 pub fn assess<D: DirHandle>(root: &RootedDir<D>, store_path: &Path) -> RecoveryReport {
     assess_with(root, store_path, &BudgetPolicy::new())
 }
 
-/// [`assess`] under an explicit operator budget policy (F-6): scan,
+/// [`assess`] under an explicit operator budget policy: scan,
 /// reachability walk and reconstruction plan all read under the SAME
 /// policy, so a member admitted by the operator is consistent end to end.
 pub fn assess_with<D: DirHandle>(
@@ -106,7 +106,7 @@ pub fn assess_with<D: DirHandle>(
 
     // The store verdict: worst of every member state, plus the reachability
     // facts that are statements about MISSING bytes. Ordering follows
-    // verify-verb.mjs VERIFY_STATES: damaged before cannot-tell.
+    // Verdict order: damaged before cannot-tell.
     let mut verdict = Verdict::Intact;
     verdict.fold(&scan.config);
     verdict.fold(&scan.current_head);

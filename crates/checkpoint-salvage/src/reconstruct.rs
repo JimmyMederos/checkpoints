@@ -12,7 +12,7 @@
 //!   verbatim; misplaced content (bad filename/shard) is re-filed under the
 //!   hash its bytes actually produce — content-addressing means the name
 //!   was never the authority, the hash is. Corrupt bytes are NEVER copied
-//!   (the never-serve-corrupt law, `cas.mjs:134-142`).
+//!   (the never-serve-corrupt law).
 //! - **heads / current-head**: verbatim when they parse (heads carry no
 //!   identity hash; V10 accepts name/filename drift).
 //! - **store.json**: verbatim when its integrity hash verifies. A tampered
@@ -20,7 +20,7 @@
 //!   claim, and minting is a writer act recovery does not have. The report
 //!   says the destination needs re-bootstrap.
 //! - **journal**: the intact rows, verbatim, with a tolerated torn tail
-//!   dropped (exactly the heal-on-next-append of `journal.mjs:118-120`). A
+//!   dropped (exactly what the next append would heal). A
 //!   torn INTERIOR means the file was rewritten — the journal is excluded
 //!   wholesale and the reason named.
 //! - **never copied**: `tmp/` orphans, `quarantine/`, `lock.json`,
@@ -32,7 +32,7 @@
 //! freshly created by this call or witnessed empty by enumeration under a
 //! rooted handle; the root identity is revalidated before the first write;
 //! every write is a durable stage→fsync→rename→dir-fsync publication
-//! (`durable.mjs:68-91` via checkpoint-fs `RootedDir::durable_write`).
+//! (via checkpoint-fs `RootedDir::durable_write`).
 
 use std::path::Path;
 
@@ -103,7 +103,7 @@ pub enum JournalPlan {
 }
 
 /// Derive the reconstruction plan from a scan. Pure: no I/O, no clock.
-/// Calibrated default budgets (F-6); the operator override path is
+/// Calibrated default budgets; the operator override path is
 /// [`plan_reconstruction_with`].
 pub fn plan_reconstruction(scan: &StoreScan) -> ReconstructionPlan {
     plan_reconstruction_with(scan, &BudgetPolicy::new())
@@ -112,7 +112,7 @@ pub fn plan_reconstruction(scan: &StoreScan) -> ReconstructionPlan {
 /// [`plan_reconstruction`] under an explicit operator budget policy: every
 /// planned re-read carries the SAME policy-applied budget the scan read
 /// under, so a member the operator admitted at scan time is still readable
-/// at copy time (F-6 — the scan/copy budgets can never disagree).
+/// at copy time (the scan/copy budgets can never disagree).
 pub fn plan_reconstruction_with(scan: &StoreScan, policy: &BudgetPolicy) -> ReconstructionPlan {
     let mut plan = ReconstructionPlan::default();
 
@@ -284,7 +284,7 @@ pub struct ReconstructAuthority<D: DirHandle> {
 
 impl<D: DirHandle> ReconstructAuthority<D> {
     /// Acquire the destination as a CONTINUOUS, handle-relative witness
-    /// (FS-THREAT-MODEL §4.3; the P0 TOCTOU fix): one ambient acquisition
+    /// (FS-THREAT-MODEL §4.3; closes the TOCTOU window): one ambient acquisition
     /// (the parent, §4) and everything after it through opened handles.
     ///
     /// 1. Open the PARENT once.
@@ -361,7 +361,7 @@ impl<D: DirHandle> ReconstructAuthority<D> {
         Ok(ReconstructAuthority { root: child })
     }
 
-    /// The witnessed identity of the destination root (audit hook).
+    /// The witnessed identity of the destination root (inspection hook).
     pub fn identity(&self) -> HandleIdentity {
         self.root.identity()
     }

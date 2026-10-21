@@ -1,17 +1,16 @@
 //! The three-state honesty vocabulary every recovery answer is built from.
 //!
 //! present / absent / unreadable are distinct facts everywhere
-//! (`INTERFACES.md` §"CAS laws"; `VALID-V1-STORE.md` §7). Uncertainty is
+//! (`STORE-FORMAT.md` §7). Uncertainty is
 //! never collapsed into damaged or intact. This module is the one place that
-//! classifies a [`CheckpointError`] into a recovery [`State`], mirroring
-//! `classifyError` in `verify-verb.mjs`: the closed OS-code set is
+//! classifies a [`CheckpointError`] into a recovery [`State`]: the closed
+//! OS-code set is
 //! cannot-tell, everything else is a statement about the bytes.
 
 use checkpoint_format::{CheckpointError, ErrorKind, JsonObject, JsonValue};
 
 /// The closed cannot-tell OS-code set (`CANNOT_TELL_CODES`,
-/// `verify-verb.mjs:125`; `INTERFACES.md` §"Verify / prove verdict
-/// vocabulary"). Format-locked.
+/// Format-locked; see `STORE-FORMAT.md` §7.1).
 pub const CANNOT_TELL_CODES: [&str; 10] = [
     "EPERM",
     "EACCES",
@@ -66,7 +65,7 @@ impl State {
         matches!(self, State::Unreadable { .. })
     }
 
-    /// Worst-first ordering, matching `VERIFY_STATES` in `verify-verb.mjs:113`:
+    /// Worst-first ordering:
     /// damaged outranks cannot-tell, which outranks a clean answer. Absent
     /// ranks below clean: a store of absent lazy members is a valid store.
     fn rank(&self) -> u8 {
@@ -78,7 +77,7 @@ impl State {
         }
     }
 
-    /// `worst()` from `verify-verb.mjs` over an iterator of states.
+    /// The worst state of an iterator of states.
     pub fn worst<'a>(states: impl IntoIterator<Item = &'a State>) -> Option<State> {
         states.into_iter().max_by_key(|state| state.rank()).cloned()
     }
@@ -125,7 +124,7 @@ impl Verdict {
             State::Unreadable { .. } => Verdict::CannotTell,
             _ => return,
         };
-        // verify-verb.mjs VERIFY_STATES order: damaged before cannot-tell.
+        // Verdict order: damaged before cannot-tell.
         if matches!(
             (&*self, next),
             (Verdict::Intact, _) | (Verdict::CannotTell, Verdict::Damaged)
@@ -135,7 +134,7 @@ impl Verdict {
     }
 }
 
-/// `classifyError` (`verify-verb.mjs:134`): an fs condition we could not see
+/// `classifyError`: an fs condition we could not see
 /// past is cannot-tell; anything else is a statement about the bytes.
 ///
 /// Rust-side additions that land on the cannot-tell side, each classified
@@ -143,11 +142,11 @@ impl Verdict {
 ///
 /// - `fs/type-mismatch` — a member path that is a symlink, directory, or
 ///   special file. checkpoint-fs refuses it under no-follow containment
-///   (C3); JS would have followed the link. We cannot read it AS the member,
-///   so we cannot tell — the same class JS assigns `EISDIR`, which is in the
+///   (C3). We cannot read it AS the member,
+///   so we cannot tell — the same class as `EISDIR`, which is in the
 ///   closed set.
 /// - `fs/budget-exceeded` — a member larger than a read budget. A budget is
-///   a statement about us, not about the bytes (threat model §8 B2). F-6:
+///   a statement about us, not about the bytes (threat model §8 B2).
 ///   the classified detail NAMES the operator override path, so a valid
 ///   historical store over the calibrated default is never a dead end.
 pub fn classify_error(error: &CheckpointError) -> State {
@@ -201,7 +200,7 @@ mod tests {
     #[test]
     fn io_codes_classify_like_verify() {
         // The fs layer wraps raw OS errors via CheckpointError::io, which
-        // stamps the Node errno spelling as the code (Linux errnos).
+        // stamps the errno spelling as the code (Linux errnos).
         for errno in [1, 13, 16, 24, 23, 11, 5, 110, 21] {
             let raw = std::io::Error::from_raw_os_error(errno);
             let err = CheckpointError::io(raw, "m", JsonObject::new());

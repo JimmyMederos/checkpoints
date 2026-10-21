@@ -1,10 +1,10 @@
-//! F-6 budget calibration regressions, end to end through the real binary.
+//! budget calibration regressions, end to end through the real binary.
 //!
 //! Three laws, each pinned by a test below:
 //!
 //! 1. A valid member ABOVE the old PROPOSED defaults (store-config/record
 //!    1 MiB, head 64 KiB) but within the CALIBRATED bounds reads and
-//!    reconstructs under defaults — the F-6 asymmetry ("intact to verify,
+//!    reconstructs under defaults — the asymmetry ("intact to verify,
 //!    unreadable to salvage") is closed.
 //! 2. A valid member above the CALIBRATED bound is a typed cannot-tell
 //!    whose detail NAMES the operator override path — never damage, never a
@@ -13,11 +13,11 @@
 //!    `CHECKPOINT_RS_BUDGET_OVERRIDES`) admits that same member, through
 //!    report AND reconstruct.
 //!
-//! The members are minted with checkpoint-format primitives exactly as the
-//! JS oracle probe minted them (pad field, re-derived id/integrity), so
+//! The members are minted with checkpoint-format primitives (pad field,
+//! re-derived id/integrity), so
 //! "valid" is proven by construction, not by assertion.
 //!
-//! Seventh-audit seam 2 adds the journal AGGREGATE roles, exercised below
+//! The journal AGGREGATE roles are exercised below
 //! with the two hostile shapes a per-line bound leaves open: millions of
 //! small valid rows (count) and a byte-heavy journal (total bytes, retained
 //! rows, republish payload).
@@ -30,8 +30,8 @@ use support::*;
 
 /// Mint an authentic record whose canonical bytes exceed `pad` size. The pad
 /// rides in an unknown top-level key: record verification is id + integrity
-/// over the canonical form, and unknown keys round-trip (the JS engine reads
-/// the same bytes fine — probe evidence in the lane report).
+/// over the canonical form, and unknown keys round-trip (the engine reads
+/// the same bytes fine).
 fn mint_padded_record(pad: usize) -> JsonObject {
     let mut record = mint_record("2026-01-05T00:00:00.000Z", vec![], JsonObject::new());
     record.set("probe_pad", JsonValue::from("r".repeat(pad)));
@@ -57,7 +57,7 @@ fn store_with_padded_record(pad: usize) -> (TempDir, String) {
 }
 
 /// Re-stamp the minted store.json with a pad key (integrity recomputed —
-/// the same mint the adversarial review's F-6 repro and the JS probe used).
+/// the same mint the engine reads).
 fn pad_config(root: &std::path::Path, pad: usize) {
     let path = root.join("store.json");
     let text = std::fs::read_to_string(&path).unwrap();

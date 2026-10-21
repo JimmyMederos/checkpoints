@@ -1,9 +1,9 @@
 //! checkpoint-salvage — store salvage/reconstruction executable (CLI half).
 //!
-//! "Independent" is scoped per audit correction 7: this crate shares
+//! "Independent" is scoped: this crate shares
 //! `checkpoint-format` (identity bytes) and `checkpoint-fs` (containment)
 //! by justification, derives store semantics on its own, and is drilled
-//! against the frozen JS oracle — it is not yet platform/fault-independent
+//! against the conformance corpus — it is not yet platform/fault-independent
 //! recovery evidence.
 //!
 //! Usage:
@@ -21,7 +21,7 @@
 //! reconstruction complete, 1 damaged / partial / incomplete, 3
 //! cannot-tell, 2 usage or destination refusal.
 //!
-//! Budgets (F-6): every member class reads under a CALIBRATED role budget
+//! Budgets: every member class reads under a CALIBRATED role budget
 //! (checkpoint-fs `budget.rs`). A valid historical member over the default
 //! is admitted by an explicit operator raise of that ONE named role:
 //! `--budget record=16MiB` (repeatable, comma-lists accepted) or
@@ -129,7 +129,7 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
 
-    // Operator budget policy (F-6): the environment supplies the base, each
+    // Operator budget policy: the environment supplies the base, each
     // `--budget` raises one named role on top. A malformed spec — env or
     // flag — is a loud typed refusal, never a silently ignored instruction.
     let policy = match BudgetPolicy::from_env() {

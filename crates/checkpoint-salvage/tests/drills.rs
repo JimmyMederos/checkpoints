@@ -11,7 +11,7 @@
 //! byte-comparing documents:
 //!
 //! - expected `verify.counts` → overall verdict (damaged > cannot-tell >
-//!   intact, `verify-verb.mjs` VERIFY_STATES order);
+//!   intact);
 //! - expected `verify.findings` → the same members must be damaged /
 //!   cannot-tell here (`object-verifies` → damaged blob; `record-verifies`
 //!   → damaged record; `head-resolves` → head whose target is not
@@ -46,7 +46,7 @@ fn answers(doc: &JsonValue) -> &JsonObject {
     get(doc, "answers").as_object().expect("answers object")
 }
 
-/// Gate-2 writer-journey fixtures carry only their writer_* keys; drills that
+/// Writer-journey fixtures carry only their writer_* keys; drills that
 /// need a specific recorded answer skip those (their gating lives in
 /// checkpoint-conformance).
 fn doc_has_answer(name: &str, key: &str) -> bool {
@@ -376,7 +376,7 @@ fn store_member_files(root: &Path) -> BTreeSet<String> {
 fn drill_all_fixtures_undamaged_reports_match_ground_truth() {
     for name in fixture_names() {
         assert_fixture_hash_gate(&name);
-        // Ground-truth comparison needs answers.verify; Gate-2 writer-journey
+        // Ground-truth comparison needs answers.verify; writer-journey
         // fixtures carry only their writer_* keys and are gated in
         // checkpoint-conformance.
         if !doc_has_answer(&name, "verify") {
