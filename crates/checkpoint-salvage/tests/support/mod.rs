@@ -46,9 +46,14 @@ pub struct TempDir {
 
 impl TempDir {
     pub fn new(tag: &str) -> TempDir {
+        // A process-wide counter, because the clock alone is not unique: two
+        // tests starting in the same clock tick of a coarse (Windows) timer got
+        // one directory and removed it from under each other.
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
-            "checkpoint-salvage-test-{tag}-{}-{}",
+            "checkpoint-salvage-test-{tag}-{}-{}-{}",
             std::process::id(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos())
