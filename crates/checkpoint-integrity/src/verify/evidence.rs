@@ -85,7 +85,17 @@ pub(super) struct MissingAccount {
 pub(super) struct Live<'a> {
     store: &'a StoreReader,
     now: f64,
-    reached: std::cell::OnceCell<Option<std::collections::HashMap<String, Vec<String>>>>,
+    reached: std::cell::OnceCell<Option<Reach>>,
+}
+
+/// The completed lenient walk, indexed.
+struct Reach {
+    /// `"{kind}:{id}"` -> the roots that reach it.
+    roots: std::collections::HashMap<String, Vec<String>>,
+    /// `"{kind}:{id}"` -> the record that names it.
+    referrers: std::collections::HashMap<String, String>,
+    /// Parts of the live graph that could not be walked.
+    unwalked: Vec<String>,
 }
 
 impl<'a> Live<'a> {
@@ -98,7 +108,10 @@ impl<'a> Live<'a> {
     }
 
     /// `Some(roots)` if a live root reaches `kind:id` (the roots' names),
-    /// `Some(empty)` if none does, `None` if the walk could not be completed.
+    /// `Some(empty)` if none does, `None` if that cannot be said: the walk
+    /// could not be completed, or part of the live graph could not be walked
+    /// (its only way in was a missing record or manifest) and the object is
+    /// not among the ones reached.
     fn reaching(&self, kind: &str, id: &str) -> Option<Vec<String>> {
         let reached = self.reached.get_or_init(|| {
             let roots = match self.store.roots_closing(self.now, &[]) {
@@ -106,20 +119,35 @@ impl<'a> Live<'a> {
                 _ => return None,
             };
             match self.store.reachable_lenient(&roots) {
-                Ok(checkpoint_history::WalkOutcome::Complete(set)) => Some(
-                    set.objects
+                Ok(checkpoint_history::WalkOutcome::Complete(reach)) => Some(Reach {
+                    roots: reach
+                        .set
+                        .objects
                         .into_iter()
                         .map(|o| (format!("{}:{}", o.kind.as_str(), o.id), o.roots))
                         .collect(),
-                ),
+                    referrers: reach.referrers,
+                    unwalked: reach.unwalked,
+                }),
                 _ => None,
             }
         });
-        reached.as_ref().map(|map| {
-            map.get(&format!("{kind}:{id}"))
-                .cloned()
-                .unwrap_or_default()
-        })
+        let reach = reached.as_ref()?;
+        match reach.roots.get(&format!("{kind}:{id}")) {
+            Some(roots) => Some(roots.clone()),
+            None if reach.unwalked.is_empty() => Some(Vec::new()),
+            None => None,
+        }
+    }
+
+    /// The record that names `kind:id`, for the sentence.
+    fn referrer(&self, kind: &str, id: &str) -> Option<String> {
+        self.reached
+            .get()?
+            .as_ref()?
+            .referrers
+            .get(&format!("{kind}:{id}"))
+            .cloned()
     }
 }
 
@@ -165,9 +193,13 @@ pub(super) fn account_for_missing(
                 state: VERIFY_DAMAGED,
                 gone: JsonValue::from(gone.state),
                 detail: format!(
-                    "{detail} BUT a live record still reaches it (from {}), so it is damaged \
+                    "{detail} BUT a live record still reaches it ({}from {}), so it is damaged \
                      whatever the receipts say: a receipt explains why it is gone, it never \
                      makes the store intact.",
+                    match live.referrer(kind, id) {
+                        Some(by) => format!("named by {by}, "),
+                        None => String::new(),
+                    },
                     roots.join(", ")
                 ),
             },
@@ -176,7 +208,9 @@ pub(super) fn account_for_missing(
                 gone: JsonValue::from(gone.state),
                 detail: format!(
                     "{detail} Whether a live record still reaches it could not be determined \
-                     (the reachability walk did not complete), so retention is not being claimed."
+                     (the reachability walk did not complete, or part of the live graph \
+                     could not be walked past a missing record or manifest), so retention is \
+                     not being claimed."
                 ),
             },
         };

@@ -290,6 +290,178 @@ fn a_live_record_outranks_the_receipts() {
     let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
 }
 
+/// The tip's record id and its parent's, from the fixture's own files.
+fn tip_and_parent(store_root: &Path) -> (String, String) {
+    let head = std::fs::read_to_string(store_root.join("heads").join("main.json")).expect("head");
+    let head = checkpoint_format::parse_json(&head).expect("head json");
+    let tip = field(&head, "checkpoint_id")
+        .and_then(JsonValue::as_str)
+        .expect("tip")
+        .to_string();
+    let record = std::fs::read_to_string(
+        store_root
+            .join("records")
+            .join(&tip[..2])
+            .join(format!("{tip}.json")),
+    )
+    .expect("tip record");
+    let record = checkpoint_format::parse_json(&record).expect("record json");
+    let parent = field(&record, "parents")
+        .and_then(JsonValue::as_array)
+        .and_then(|parents| parents.first())
+        .and_then(JsonValue::as_str)
+        .expect("the fixture's tip has a parent")
+        .to_string();
+    (tip, parent)
+}
+
+/// Receipts that say a sweep took `kind:id`, exactly as a real one writes them.
+fn forge_receipts(store_root: &Path, kind: &str, id: &str) {
+    let run = store_root.join("gc").join("2026-01-30T00-00-00-000Z");
+    std::fs::create_dir_all(&run).expect("run dir");
+    std::fs::write(
+        run.join("swept.jsonl"),
+        format!("{{\"kind\":\"{kind}\",\"id\":\"{id}\",\"present\":true,\"at\":\"2026-01-30T00:00:00.000Z\"}}\n"),
+    )
+    .expect("swept");
+    std::fs::write(
+        run.join("decisions.jsonl"),
+        format!(
+            "{{\"kind\":\"{kind}\",\"id\":\"{id}\",\"verdict\":\"collectable\",\"reason\":\"beyond the 90-day horizon\"}}\n"
+        ),
+    )
+    .expect("decisions");
+}
+
+/// Every record whose `parents` name `parent`.
+fn children_of(store_root: &Path, parent: &str) -> Vec<String> {
+    let mut children = Vec::new();
+    for shard in std::fs::read_dir(store_root.join("records")).expect("records") {
+        for file in std::fs::read_dir(shard.expect("shard").path()).expect("shard dir") {
+            let path = file.expect("record").path();
+            let text = std::fs::read_to_string(&path).expect("record text");
+            let record = checkpoint_format::parse_json(&text).expect("record json");
+            let names_it = field(&record, "parents")
+                .and_then(JsonValue::as_array)
+                .is_some_and(|parents| parents.iter().any(|p| p.as_str() == Some(parent)));
+            if names_it {
+                let stem = path
+                    .file_stem()
+                    .expect("stem")
+                    .to_string_lossy()
+                    .into_owned();
+                children.push(stem);
+            }
+        }
+    }
+    assert!(
+        !children.is_empty(),
+        "the fixture has a record under {parent}"
+    );
+    children
+}
+
+fn assert_damaged_naming_the_referrer(verdict: &JsonValue, referrers: &[String]) {
+    assert_eq!(
+        state_of(verdict),
+        VERIFY_DAMAGED,
+        "{}",
+        checkpoint_format::stringify_json(verdict).unwrap_or_default()
+    );
+    let counts = field(verdict, "counts").expect("counts");
+    assert_eq!(
+        field(counts, "retired").and_then(JsonValue::as_int),
+        Some(0),
+        "nothing live may be retired"
+    );
+    let damaged = findings(verdict)
+        .iter()
+        .filter_map(|row| field(row, "detail").and_then(JsonValue::as_str))
+        .find(|detail| detail.contains("still reaches it"))
+        .expect("a finding says a live record still reaches it");
+    assert!(
+        referrers
+            .iter()
+            .any(|referrer| damaged.contains(&format!("named by {referrer}"))),
+        "the finding names one of its referrers {referrers:?}: {damaged}"
+    );
+}
+
+/// A record a live head reaches is gone and a receipt says the sweep took it:
+/// DAMAGED (not cannot-tell, which is what a walk that gives up at the hole
+/// used to produce), naming the record that still refers to it.
+#[test]
+fn a_missing_record_a_live_head_reaches_is_damaged_naming_its_referrer() {
+    let store_copy = fixture_copy("diff-and-fork", "missing-record");
+    let (_tip, parent) = tip_and_parent(&store_copy);
+    let children = children_of(&store_copy, &parent);
+    std::fs::remove_file(
+        store_copy
+            .join("records")
+            .join(&parent[..2])
+            .join(format!("{parent}.json")),
+    )
+    .expect("remove parent record");
+    forge_receipts(&store_copy, "record", &parent);
+
+    let store = StoreReader::new(&store_copy);
+    let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+    assert_damaged_naming_the_referrer(&verdict, &children);
+    let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
+}
+
+/// The same for a lane manifest: the record names it, the head reaches the
+/// record, the blob is gone.
+#[test]
+fn a_missing_lane_manifest_a_live_head_reaches_is_damaged_naming_its_referrer() {
+    let store_copy = fixture_copy("single-files", "missing-manifest");
+    let (manifest_hash, manifest_path) = manifest_blob(&store_copy);
+    std::fs::remove_file(&manifest_path).expect("remove manifest");
+    forge_receipts(&store_copy, "blob", &manifest_hash);
+    let tip = {
+        let head =
+            std::fs::read_to_string(store_copy.join("heads").join("main.json")).expect("head");
+        let head = checkpoint_format::parse_json(&head).expect("head json");
+        field(&head, "checkpoint_id")
+            .and_then(JsonValue::as_str)
+            .expect("tip")
+            .to_string()
+    };
+
+    let store = StoreReader::new(&store_copy);
+    let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+    assert_damaged_naming_the_referrer(&verdict, &[tip]);
+    let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
+}
+
+/// With no live root, the same hole is retention: nothing needs the record.
+#[test]
+fn a_missing_record_nothing_live_reaches_is_still_retired() {
+    let store_copy = fixture_copy("diff-and-fork", "retired-record");
+    let (_tip, parent) = tip_and_parent(&store_copy);
+    std::fs::remove_file(
+        store_copy
+            .join("records")
+            .join(&parent[..2])
+            .join(format!("{parent}.json")),
+    )
+    .expect("remove parent record");
+    forge_receipts(&store_copy, "record", &parent);
+    drop_every_live_root(&store_copy);
+
+    let store = StoreReader::new(&store_copy);
+    let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+    let counts = field(&verdict, "counts").expect("counts");
+    // One finding per child that names the missing parent.
+    assert!(
+        field(counts, "retired").and_then(JsonValue::as_int) >= Some(1),
+        "{}",
+        checkpoint_format::stringify_json(&verdict).unwrap_or_default()
+    );
+    assert_eq!(state_of(&verdict), VERIFY_INTACT);
+    let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
+}
+
 #[test]
 fn sweep_receipts_make_a_missing_object_retired_not_damage() {
     let store_copy = fixture_copy("single-files", "retired");

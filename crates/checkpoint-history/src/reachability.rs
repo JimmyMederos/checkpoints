@@ -519,7 +519,7 @@ pub fn reachable_objects(
     stores: &WalkStores,
     roots: &[Root],
 ) -> Result<WalkOutcome<ReachableSet>, Error> {
-    reachable_objects_with(stores, roots, false)
+    reachable_objects_with(stores, roots, None)
 }
 
 /// [`reachable_objects`] for a caller that wants to know what is reached
@@ -531,14 +531,47 @@ pub fn reachable_objects(
 pub fn reachable_objects_lenient(
     stores: &WalkStores,
     roots: &[Root],
-) -> Result<WalkOutcome<ReachableSet>, Error> {
-    reachable_objects_with(stores, roots, true)
+) -> Result<WalkOutcome<LenientReach>, Error> {
+    let mut side = LenientSide::default();
+    match reachable_objects_with(stores, roots, Some(&mut side))? {
+        WalkOutcome::Complete(set) => Ok(WalkOutcome::Complete(LenientReach {
+            set,
+            referrers: side.referrers,
+            unwalked: side.unwalked,
+        })),
+        WalkOutcome::CannotTell { reason, detail } => {
+            Ok(WalkOutcome::CannotTell { reason, detail })
+        }
+    }
+}
+
+/// What the lenient walk reached: everything [`reachable_objects`] would have
+/// listed, plus reached objects that are missing (blobs, and the records and
+/// lane manifests whose absence the strict walk treats as ending it), who
+/// referred to each, and what could not be walked because its only way in
+/// was missing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LenientReach {
+    /// Reached objects; a missing one is listed with zero bytes.
+    pub set: ReachableSet,
+    /// `"{kind}:{id}"` of a reached object -> the first record (or, for a
+    /// root's own record, the root label) that names it.
+    pub referrers: std::collections::HashMap<String, String>,
+    /// Parts of the live graph that could not be walked ("parents of record
+    /// X", "lane L of record R"): nothing beyond them is known.
+    pub unwalked: Vec<String>,
+}
+
+#[derive(Default)]
+struct LenientSide {
+    referrers: std::collections::HashMap<String, String>,
+    unwalked: Vec<String>,
 }
 
 fn reachable_objects_with(
     stores: &WalkStores,
     roots: &[Root],
-    lenient: bool,
+    mut lenient: Option<&mut LenientSide>,
 ) -> Result<WalkOutcome<ReachableSet>, Error> {
     let mut objects: Vec<ReachableObject> = Vec::new();
     // `${kind}:${id}` -> position in `objects` (insertion order lives in
@@ -583,7 +616,9 @@ fn reachable_objects_with(
             } else {
                 let size: Result<u64, String> = match $size {
                     Err(ref code)
-                        if lenient && kind == ObjectKind::Blob && code.as_str() == "ENOENT" =>
+                        if lenient.is_some()
+                            && kind == ObjectKind::Blob
+                            && code.as_str() == "ENOENT" =>
                     {
                         Ok(0)
                     }
@@ -613,7 +648,8 @@ fn reachable_objects_with(
         }};
     }
 
-    let mut frontier: Vec<(String, String)> = Vec::new();
+    // (record id, root label, who named it: a record id or the root label)
+    let mut frontier: Vec<(String, String, String)> = Vec::new();
     for root in roots {
         if root.checkpoint_id.is_empty() {
             return Ok(cannot_tell(
@@ -625,13 +661,11 @@ fn reachable_objects_with(
                 ]),
             ));
         }
-        frontier.push((
-            root.checkpoint_id.clone(),
-            format!("{}:{}", root.kind.as_str(), root.name),
-        ));
+        let label = format!("{}:{}", root.kind.as_str(), root.name);
+        frontier.push((root.checkpoint_id.clone(), label.clone(), label));
     }
 
-    while let Some((id, label)) = frontier.pop() {
+    while let Some((id, label, referrer)) = frontier.pop() {
         // MUTANT:reach-walk-bounded
         let seen_key = format!("{id}\u{0}{label}");
         if seen_records.contains(&seen_key) {
@@ -660,6 +694,25 @@ fn reachable_objects_with(
         };
         // A PRUNED RECORD STOPS THE OLD WALK AND REFUSES THIS ONE.
         if entry.state == EntryState::Pruned || entry.record.is_none() {
+            // The lenient walk (verify) records the missing record as a
+            // reached object with its referrer and goes on with the rest of
+            // the graph; nothing beyond it can be walked.
+            if let Some(side) = lenient.as_deref_mut() {
+                let key = format!("{}:{}", ObjectKind::Record.as_str(), entry.id.as_str());
+                if !object_index.contains_key(&key) {
+                    object_index.insert(key.clone(), objects.len());
+                    objects.push(ReachableObject {
+                        kind: ObjectKind::Record,
+                        id: entry.id.as_str().to_string(),
+                        bytes: 0,
+                        roots: vec![label.clone()],
+                    });
+                }
+                side.referrers.entry(key).or_insert(referrer);
+                side.unwalked
+                    .push(format!("what record {} names", entry.id.as_str()));
+                continue;
+            }
             // MUTANT:reach-pruned-ends-the-walk
             return Ok(cannot_tell(
                 "record-pruned-or-absent",
@@ -702,6 +755,12 @@ fn reachable_objects_with(
             // `ContentHash::new`; `path_for` itself is infallible past it.
             let manifest_hash = ContentHash::new(manifest_hash)?;
             let manifest_size = blob_size(stores.blobs, &manifest_hash);
+            let manifest_missing = matches!(&manifest_size, Err(code) if code == "ENOENT");
+            if let Some(side) = lenient.as_deref_mut() {
+                side.referrers
+                    .entry(format!("blob:{}", manifest_hash.as_str()))
+                    .or_insert_with(|| record_id.clone());
+            }
             if let Some(failed) = note!(
                 ObjectKind::Blob,
                 manifest_hash.as_str(),
@@ -728,6 +787,15 @@ fn reachable_objects_with(
 
             let payload = match read_manifest(stores.blobs, stores.registry, record, lane_name) {
                 Ok(payload) => payload,
+                Err(_) if manifest_missing && lenient.is_some() => {
+                    // Listed above as a reached, missing blob; its blob refs
+                    // are unknowable.
+                    if let Some(side) = lenient.as_deref_mut() {
+                        side.unwalked
+                            .push(format!("lane {lane_name} of record {record_id}"));
+                    }
+                    continue;
+                }
                 Err(err) => {
                     return Ok(cannot_tell(
                         "lane-manifest-unreadable",
@@ -770,6 +838,11 @@ fn reachable_objects_with(
                 if let Some(failed) = note!(ObjectKind::Blob, hash.as_str(), blob_size, label) {
                     return Ok(failed);
                 }
+                if let Some(side) = lenient.as_deref_mut() {
+                    side.referrers
+                        .entry(format!("blob:{}", hash.as_str()))
+                        .or_insert_with(|| record_id.clone());
+                }
             }
         }
 
@@ -789,7 +862,7 @@ fn reachable_objects_with(
                             ]),
                         ));
                     };
-                    frontier.push((parent_id.to_string(), label.clone()));
+                    frontier.push((parent_id.to_string(), label.clone(), record_id.clone()));
                 }
             }
             Some(_) => {

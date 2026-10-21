@@ -295,7 +295,10 @@ impl StoreReader {
 
     /// [`Self::reachable`] that lists a reached blob even if it is missing
     /// (see [`crate::reachability::reachable_objects_lenient`]).
-    pub fn reachable_lenient(&self, roots: &[Root]) -> Result<WalkOutcome<ReachableSet>, Error> {
+    pub fn reachable_lenient(
+        &self,
+        roots: &[Root],
+    ) -> Result<WalkOutcome<crate::reachability::LenientReach>, Error> {
         crate::reachability::reachable_objects_lenient(&self.walk_stores(), roots)
     }
 
