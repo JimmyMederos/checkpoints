@@ -354,6 +354,36 @@ pub fn plan(
                         .is_some_and(|rest| rest.starts_with('/'))
             })
         };
+        // Files git was told not to watch (skip-worktree, assume-unchanged)
+        // hide their edits from `git status`, so "no modified paths" proves
+        // nothing about them: under an ignored path they are refused as they
+        // stand.
+        let mut hidden: Vec<&str> = facts
+            .hidden
+            .iter()
+            .map(String::as_str)
+            .filter(|path| under_ignored(path))
+            .collect();
+        hidden.sort_unstable();
+        if !hidden.is_empty() {
+            blockers.push(Blocker::verdict(
+                "ws/hidden-changes-ignored",
+                format!(
+                    "{} tracked file(s) under an ignored path are marked skip-worktree or \
+                     assume-unchanged, so git cannot show whether they were edited, and \
+                     `.ckptignore` keeps them out of the rescue: {}. Clear the flag \
+                     (`git update-index --no-skip-worktree` / `--no-assume-unchanged`) and \
+                     commit any edit, or stop ignoring their directory",
+                    hidden.len(),
+                    hidden
+                        .iter()
+                        .take(5)
+                        .copied()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            ));
+        }
         let mut edited: Vec<&str> = facts
             .view
             .modified

@@ -55,6 +55,9 @@ pub struct GitFacts {
     pub in_progress: Option<&'static str>,
     /// The tracked and modified path sets, relative to the project root.
     pub view: VcsView,
+    /// Tracked paths git was told not to watch (`skip-worktree` or
+    /// `assume-unchanged`): an edit to one never shows in `modified`.
+    pub hidden: Vec<String>,
 }
 
 pub(crate) enum GitError {
@@ -152,7 +155,7 @@ pub fn probe(root: &Path, is_protected: &(dyn Fn(&str) -> bool + Sync)) -> Vcs {
 
     // The three questions are independent; ask them side by side.
     let (status, tracked) = std::thread::scope(|scope| {
-        let tracked = scope.spawn(|| run(root, &["ls-files", "-z"]));
+        let tracked = scope.spawn(|| run(root, &["ls-files", "-v", "-z"]));
         let status = run(
             root,
             &[
@@ -173,8 +176,8 @@ pub fn probe(root: &Path, is_protected: &(dyn Fn(&str) -> bool + Sync)) -> Vcs {
             }
         }
     };
-    let tracked = match tracked {
-        Ok(Ok(out)) => parse_nul_paths(&out),
+    let (tracked, hidden) = match tracked {
+        Ok(Ok(out)) => parse_ls_files_v(&out),
         Ok(Err(err)) => {
             return Vcs::Unknown {
                 reason: err.reason(),
@@ -215,7 +218,27 @@ pub fn probe(root: &Path, is_protected: &(dyn Fn(&str) -> bool + Sync)) -> Vcs {
             tracked: tracked.into_iter().collect(),
             modified: status.modified.into_iter().collect(),
         },
+        hidden,
     }))
+}
+
+/// `git ls-files -v -z` output: NUL-terminated `<tag> <path>`. The tag is `H`
+/// for an ordinary cached file; `S` is skip-worktree and a lowercase tag is
+/// assume-unchanged, both of which hide edits from `git status`. Returns every
+/// tracked path and, apart, the ones git has been told not to watch.
+pub fn parse_ls_files_v(out: &[u8]) -> (Vec<String>, Vec<String>) {
+    let (mut tracked, mut hidden) = (Vec::new(), Vec::new());
+    for part in out.split(|byte| *byte == 0).filter(|p| !p.is_empty()) {
+        let (tag, path) = match part {
+            [tag, b' ', path @ ..] => (*tag, String::from_utf8_lossy(path).into_owned()),
+            _ => (b'H', String::from_utf8_lossy(part).into_owned()),
+        };
+        if tag == b'S' || tag.is_ascii_lowercase() {
+            hidden.push(path.clone());
+        }
+        tracked.push(path);
+    }
+    (tracked, hidden)
 }
 
 /// `git ls-files -z` style output: NUL-terminated paths.
@@ -391,6 +414,10 @@ mod tests {
     #[test]
     fn nul_paths_skip_empty_records() {
         assert_eq!(parse_nul_paths(b"a\0dir/b c\0"), ["a", "dir/b c"]);
+        // ls-files -v: H cached, S skip-worktree, lowercase assume-unchanged.
+        let (tracked, hidden) = parse_ls_files_v(b"H a\0S dir/b c\0h d.txt\0H e\0");
+        assert_eq!(tracked, ["a", "dir/b c", "d.txt", "e"]);
+        assert_eq!(hidden, ["dir/b c", "d.txt"]);
         assert!(parse_nul_paths(b"").is_empty());
     }
 

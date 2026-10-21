@@ -778,3 +778,75 @@ fn a_resumed_delete_refuses_when_the_store_can_no_longer_serve_the_rescue() {
     assert!(trash.join("src/lib.rs").exists(), "nothing was deleted");
     assert_eq!(text(&sb.record(&id), &["state"]), "reclaiming");
 }
+
+#[test]
+fn other_version_control_shapes_under_an_ignored_directory_are_refused_too() {
+    let cases: [(&str, &str, &str); 7] = [
+        ("third_party/a/.hg/store/data", "file", "third_party/a/.hg"),
+        ("third_party/b/.svn/wc.db", "file", "third_party/b/.svn"),
+        ("third_party/c/.bzr/branch", "file", "third_party/c/.bzr"),
+        // Case variants (a case-insensitive volume would treat them as the
+        // real names).
+        ("third_party/d/.GIT/HEAD", "file", "third_party/d/.GIT"),
+        ("third_party/e/.Hg/store", "file", "third_party/e/.Hg"),
+        // A bare repository: HEAD beside objects/ and refs/, no .git at all.
+        ("third_party/f/HEAD", "bare", "third_party/f"),
+        (
+            "third_party/g/.Checkpoint-Workspace",
+            "file",
+            "third_party/g/.Checkpoint-Workspace",
+        ),
+    ];
+    for (path, how, named) in cases {
+        let (sb, tree, id) = world("ig-wide");
+        write(&tree, path, "x");
+        if how == "bare" {
+            let dir = tree.join(path).parent().unwrap().to_path_buf();
+            for sub in ["objects", "refs"] {
+                fs::create_dir_all(dir.join(sub)).unwrap();
+            }
+        }
+        let out = sb.ckpt(&["ws", "reclaim", "alpha", "--yes", "--json"]);
+        assert_eq!(out.code, 1, "{path}: {}{}", out.stdout, out.stderr);
+        assert!(
+            out.stderr.contains("ws/nested-vcs-ignored"),
+            "{path}: {}",
+            out.stderr
+        );
+        assert!(out.stderr.contains(named), "{path}: {}", out.stderr);
+        assert!(tree.join(path).exists(), "{path} was deleted");
+        assert_eq!(text(&sb.record(&id), &["state"]), "ready");
+    }
+}
+
+#[test]
+fn tracked_files_git_was_told_not_to_watch_under_an_ignored_path_are_refused() {
+    if !git_available() {
+        return;
+    }
+    for flag in ["--skip-worktree", "--assume-unchanged"] {
+        let (sb, dir, id) = tracked_vendor("ig-hidden");
+        git(&dir, &["update-index", flag, "vendor/dep.c"]);
+        // The edit is invisible to git status: that is the point.
+        write(
+            &dir,
+            "vendor/dep.c",
+            "int dep(void) { return 42; /* local fix */ }\n",
+        );
+        let status = git(&dir, &["status", "--porcelain"]);
+        assert!(!status.contains("vendor"), "{flag}: git sees it: {status}");
+
+        let dry = sb.ckpt(&["ws", "reclaim", "main", "--dry-run", "--json"]);
+        assert_eq!(dry.code, 1, "{flag}: {}{}", dry.stdout, dry.stderr);
+        assert!(
+            blocker_codes(&json(&dry)).contains(&"ws/hidden-changes-ignored".to_string()),
+            "{flag}: {}",
+            dry.stdout
+        );
+        assert!(blocker_messages(&json(&dry)).contains("vendor/dep.c"));
+        let out = sb.ckpt(&["ws", "reclaim", "main", "--yes", "--json"]);
+        assert_eq!(out.code, 1, "{flag}: {}{}", out.stdout, out.stderr);
+        assert!(dir.join("vendor/dep.c").exists());
+        assert_eq!(text(&sb.record(&id), &["state"]), "ready");
+    }
+}

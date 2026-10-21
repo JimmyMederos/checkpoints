@@ -193,10 +193,37 @@ struct Shared {
     mounts_met: Mutex<Vec<String>>,
 }
 
+/// Version-control directories other than the three the capture boundary
+/// protects: finding one under an ignored path means history that exists
+/// nowhere else, just as a `.git` does.
+const OTHER_VCS_NAMES: [&str; 3] = [".hg", ".svn", ".bzr"];
+
 /// Names that are version-control or workspace metadata wherever they sit.
-fn is_metadata_name(name: &str) -> bool {
-    checkpoint_format::layout::VCS_METADATA_NAMES.contains(&name)
-        || name == crate::registry::MARKER_FILE
+/// Compared without regard to ASCII case: on a case-insensitive volume
+/// `.GIT` IS `.git`, and flagging a lookalike on a case-sensitive one costs
+/// only a refusal that names it.
+pub(crate) fn is_metadata_name(name: &str) -> bool {
+    checkpoint_format::layout::VCS_METADATA_NAMES
+        .iter()
+        .chain(OTHER_VCS_NAMES.iter())
+        .chain(std::iter::once(&crate::registry::MARKER_FILE))
+        .any(|known| known.eq_ignore_ascii_case(name))
+}
+
+/// Does a directory holding these entries look like a BARE git repository
+/// (`HEAD` beside `objects/` and `refs/`, no `.git` around it)? Its history
+/// is as unique as a working repository's.
+pub(crate) fn looks_like_bare_repo<'a>(names: impl Iterator<Item = (&'a str, bool)>) -> bool {
+    let (mut head, mut objects, mut refs) = (false, false, false);
+    for (name, is_dir) in names {
+        match (name, is_dir) {
+            ("HEAD", false) => head = true,
+            ("objects", true) => objects = true,
+            ("refs", true) => refs = true,
+            _ => {}
+        }
+    }
+    head && objects && refs
 }
 
 /// Does a directory holding exactly these entries look like a Checkpoints
@@ -425,7 +452,8 @@ fn scan_dir(shared: &Shared, job: &Job) {
             }
         }
     }
-    if looks_like_store(names.iter().map(|(name, is_dir)| (name.as_str(), *is_dir))) {
+    let entries = || names.iter().map(|(name, is_dir)| (name.as_str(), *is_dir));
+    if looks_like_store(entries()) || looks_like_bare_repo(entries()) {
         shared
             .metadata
             .lock()
@@ -464,6 +492,37 @@ mod tests {
                 ("objects", true)
             ]
             .into_iter()
+        ));
+    }
+
+    #[test]
+    fn other_vcs_names_and_case_variants_are_metadata_and_a_bare_repo_is_recognised() {
+        for name in [
+            ".hg",
+            ".svn",
+            ".bzr",
+            ".GIT",
+            ".Hg",
+            ".Checkpoint-Workspace",
+        ] {
+            assert!(is_metadata_name(name), "{name}");
+        }
+        for name in [".github", ".gitmodules", "hg", ".svnignore"] {
+            assert!(!is_metadata_name(name), "{name}");
+        }
+        let bare = [
+            ("HEAD", false),
+            ("objects", true),
+            ("refs", true),
+            ("config", false),
+        ];
+        assert!(looks_like_bare_repo(bare.iter().copied()));
+        // HEAD must be a file, objects and refs directories.
+        assert!(!looks_like_bare_repo(
+            [("HEAD", true), ("objects", true), ("refs", true)].into_iter()
+        ));
+        assert!(!looks_like_bare_repo(
+            [("HEAD", false), ("objects", true)].into_iter()
         ));
     }
 

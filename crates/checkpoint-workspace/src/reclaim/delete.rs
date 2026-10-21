@@ -186,11 +186,6 @@ enum Region {
     Protected,
 }
 
-/// Names that are version-control or workspace metadata wherever they
-/// appear: finding one beneath an ignored root, where the plan found none,
-/// means it arrived after the plan, and its history is not in the rescue.
-const METADATA_NAMES: [&str; 4] = [".git", ".jj", ".sl", crate::registry::MARKER_FILE];
-
 fn failure(why: String, path: &str) -> CheckpointError {
     refusal(
         "ws/delete-failed",
@@ -340,18 +335,18 @@ fn remove_into(
     let entries = dir.root_entries()?;
     // A Checkpoints store that appeared beneath an ignored root after the plan
     // looked: its checkpoints exist nowhere else.
-    if inherited == Region::Ignored
-        && !known.unrestricted
-        && crate::observe::looks_like_store(
+    if inherited == Region::Ignored && !known.unrestricted && {
+        let named = || {
             entries
                 .iter()
-                .filter_map(|e| Some((e.name.to_str()?, e.kind == EntryKind::Dir))),
-        )
-    {
+                .filter_map(|e| Some((e.name.to_str()?, e.kind == EntryKind::Dir)))
+        };
+        crate::observe::looks_like_store(named()) || crate::observe::looks_like_bare_repo(named())
+    } {
         return Err(changed(
             shown.trim_start_matches('/'),
-            "is a Checkpoints store inside an ignored directory, and appeared after the plan \
-             found none",
+            "is a Checkpoints store or a bare repository inside an ignored directory, and \
+             appeared after the plan found none",
         ));
     }
     for entry in entries {
@@ -368,7 +363,10 @@ fn remove_into(
         let here = format!("{shown}/{name}");
         let rel = here.trim_start_matches('/');
         let region = known.region(rel, inherited);
-        if region == Region::Ignored && METADATA_NAMES.contains(&name) && !known.unrestricted {
+        if region == Region::Ignored
+            && crate::observe::is_metadata_name(name)
+            && !known.unrestricted
+        {
             return Err(changed(
                 rel,
                 "is version-control or workspace metadata inside an ignored directory, and \
