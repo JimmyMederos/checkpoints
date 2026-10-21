@@ -268,14 +268,30 @@ impl<'a> Run<'a> {
         }
         let policy = policy::resolve(tree, &self.store)?;
         if policy.hash != self.record.policy_hash {
+            let trash = self
+                .record
+                .reclaim
+                .as_ref()
+                .map_or("", |info| info.trash_path.as_str());
+            let began = self
+                .record
+                .policy_hash
+                .as_deref()
+                .map_or("no ignore file".to_string(), |h| format!("sha256 {h}"));
             return Err(refusal(
                 "ws/policy-changed",
                 format!(
-                    "the ignore policy changed since this reclaim of {} began ({}), so the                      rescue cannot be verified against what was shown; nothing more was deleted",
+                    "the ignore policy changed since this reclaim of {} began ({}), so the rescue cannot be verified against what was shown; nothing more was deleted",
                     self.record.name,
                     policy.describe()
                 ),
-                JsonObject::new(),
+                JsonObject::from([(
+                    "recover",
+                    JsonValue::from(format!(
+                        "put the .ckptignore it began under back ({began}) and run the same command again; or abandon this attempt with `mv {trash} {}` and run `ckpt ws reclaim {} --dry-run` to plan afresh under the policy now in force",
+                        self.record.path, self.record.name
+                    )),
+                )]),
             ));
         }
         Ok(policy)
@@ -314,15 +330,20 @@ impl<'a> Run<'a> {
         self.identity = Some(identity);
         // The policy the plan showed is the policy that rescues.
         let policy = policy::resolve_in(&tree, &canonical, &self.store)?;
-        if plan
-            .status
-            .as_ref()
-            .is_some_and(|s| !s.policy.same_as(&policy))
-        {
+        // No status means no policy was shown, so there is nothing to compare
+        // with: refuse rather than assume.
+        let Some(shown) = plan.status.as_ref().map(|s| &s.policy) else {
+            return Err(refusal(
+                "ws/policy-unconfirmed",
+                "the plan carries no look at the tree, so the ignore policy it would rescue under was never shown; nothing was written or deleted, plan again",
+                JsonObject::new(),
+            ));
+        };
+        if !shown.same_as(&policy) {
             return Err(refusal(
                 "ws/policy-changed",
                 format!(
-                    "the ignore policy changed after the plan was made ({}); nothing was written                      or deleted, run the reclaim again",
+                    "the ignore policy changed after the plan was made ({}); nothing was written or deleted, run the reclaim again",
                     policy.describe()
                 ),
                 JsonObject::new(),

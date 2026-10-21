@@ -316,7 +316,7 @@ fn project_root(tree: &Path, store: &Path) -> Result<Option<PathBuf>, String> {
     // next save of the project records a current identity.
     if captured.is_some_and(is_legacy_root_identity) {
         return Err(format!(
-            "the project was last saved by an older version whose root identity ignores letter              case, so {} cannot be confirmed as the project root (save the project again to              record a current identity)",
+            "the project was last saved by an older version whose root identity ignores letter case, so {} cannot be confirmed as the project root (save the project again to record a current identity)",
             candidate.display()
         ));
     }

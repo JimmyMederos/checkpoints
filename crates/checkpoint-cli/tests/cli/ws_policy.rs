@@ -386,6 +386,24 @@ fn a_resumed_reclaim_refuses_when_the_inherited_policy_changed_since_it_began() 
     );
     assert!(Path::new(&trash).exists(), "nothing may be deleted");
 
+    // The refusal says how to get out: put the policy back, or move the tree
+    // back to its path and reclaim afresh under the policy now in force.
+    assert!(
+        refused
+            .stderr
+            .contains(&format!("mv {trash} {}", tree.display())),
+        "{}",
+        refused.stderr
+    );
+    assert!(
+        refused.stderr.contains(&format!(
+            "sha256 {}",
+            checkpoint_format::sha256_hex(began_under.as_bytes())
+        )),
+        "{}",
+        refused.stderr
+    );
+
     // Put the policy back and the same command finishes the job.
     fs::write(w.policy_file(), &began_under).unwrap();
     let done = w.sb.ckpt(&["ws", "reclaim", "mu", "--yes"]);
@@ -454,4 +472,40 @@ fn restore_refuses_a_case_variant_sibling_of_the_saved_root() {
     ]);
     assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
     assert!(out.stderr.contains("files/root-mismatch"), "{}", out.stderr);
+}
+
+#[test]
+fn the_other_way_out_of_a_policy_change_moves_the_tree_back_and_reclaims_afresh() {
+    let w = World::new("policy-moveback");
+    let tree = w.bare_tree("nu");
+    let id = w.sb.adopt(&tree);
+    let crashed = w.sb.ckpt_crash(
+        "ws-reclaim:renamed-to-trash-unverified",
+        &["ws", "reclaim", "nu", "--yes"],
+    );
+    assert_ne!(crashed.code, 0);
+    let trash = text(&w.sb.record(&id), &["reclaim", "trash_path"]).to_string();
+    fs::write(w.policy_file(), "docs/\n").unwrap();
+    let refused = w.sb.ckpt(&["ws", "reclaim", "nu", "--yes"]);
+    assert!(
+        refused.stderr.contains("ws/policy-changed"),
+        "{}",
+        refused.stderr
+    );
+
+    // Follow the message: move the tree back, then reclaim again.
+    let moved = std::process::Command::new("mv")
+        .arg(&trash)
+        .arg(&tree)
+        .status()
+        .unwrap();
+    assert!(moved.success());
+    let dry = w.sb.ckpt(&["ws", "reclaim", "nu", "--dry-run", "--json"]);
+    assert_eq!(dry.code, 0, "{}{}", dry.stdout, dry.stderr);
+    // The new policy ignores docs/ only, so target/ and node_modules/ are rescued.
+    assert_eq!(int(&json(&dry), &["ignored", "files"]), 1);
+    let done = w.sb.ckpt(&["ws", "reclaim", "nu", "--yes"]);
+    assert_eq!(done.code, 0, "{}{}", done.stdout, done.stderr);
+    assert!(!tree.exists());
+    assert_eq!(text(&w.sb.record(&id), &["state"]), "reclaimed");
 }

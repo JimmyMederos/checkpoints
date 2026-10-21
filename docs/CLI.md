@@ -50,11 +50,19 @@ REFUSED [head/missing] no head named nope
 hint: re-run with --json for the details
 ```
 
-The structured detail is not printed as text; `--json` carries it. A refusal
-that has a loud consequence notice (a ceremony about to overwrite work)
-prints it between the two lines. Verbs that state their consequence before
-asking for `--yes` (`restore-files`, `ws reclaim`) print the measured plan on
-stdout first, then the refusal.
+The structured detail is not printed as text; `--json` carries it. Refusal
+lines always go to stderr: `ws/cannot-tell` used to print its `REFUSED` line on
+stdout, and now, like every other refusal, prints it on stderr and exits 3. A
+refusal that has a loud consequence notice (a ceremony about to overwrite
+work) prints it between the two lines.
+
+Verbs that state their consequence before asking for `--yes` print the
+measured plan on stdout first, then the refusal: `restore-files` and
+`ws reclaim` print their full plan, and `load`, `take`, `overwrite` and `fork`
+print the lines a dry run would (`destructive: yes`, `delete: path (N bytes)`,
+`overwrite: ...`, `!! UNUSUAL ...`). `undo`/`redo` refusals print the history
+to choose from, and `take` refusals the selectors that were not found. Nothing
+else is printed on stdout for a refusal.
 
 ## `--json`
 
@@ -130,3 +138,23 @@ In `--json` documents the same facts are the `policy` object (`source`,
 is the hash of the effective file. A reclaim refuses (`ws/policy-changed`) if
 the policy differs from the one its plan showed, or, when resumed, from the one
 recorded when it began.
+
+## Root identity
+
+A checkpoint records `root_id`, and `restore-files`, `load`, `take` and the
+workspace policy inheritance above refuse a directory whose identity differs
+(`files/root-mismatch`; `--accept-different-root` overrides it for a restore).
+The identity is `r2-` plus 32 hex characters of sha256 over the canonical
+path as the filesystem reports it, with no case folding: a false "same root"
+must be impossible, while a false "different root" only costs the flag.
+Case-insensitivity belongs to a volume, not an OS, so nothing is folded by OS.
+On Windows `canonicalize` returns the on-disk casing, so case variants of one
+directory agree; on macOS a variant spelling may get a different identity,
+which is the safe direction (not run on either platform).
+
+Stores written by earlier versions carry a legacy 32-hex identity that
+lowercased the path, and so also named every case-variant sibling. It never
+equals a current identity: a restore into any directory needs
+`--accept-different-root`, and a project whose current head carries one lends
+no `.ckptignore` ("saved by an older version, save the project again") until
+the next save records the current identity.
