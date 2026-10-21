@@ -532,8 +532,8 @@ where
     let mut ignore_object = JsonObject::new();
     ignore_object.set(
         "source",
-        match &ignore.source {
-            Some(source) => JsonValue::from(source.clone()),
+        match ignore.source() {
+            Some(source) => JsonValue::from(source),
             None => JsonValue::Null,
         },
     );
@@ -541,7 +541,7 @@ where
         "patterns",
         JsonValue::Array(
             ignore
-                .patterns
+                .patterns()
                 .iter()
                 .map(|p| JsonValue::from(p.clone()))
                 .collect(),

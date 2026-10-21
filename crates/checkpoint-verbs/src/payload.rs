@@ -54,5 +54,5 @@ pub(crate) fn ignore_set(
         .filter_map(JsonValue::as_str)
         .map(str::to_string)
         .collect();
-    Ok(IgnoreSet { source, patterns })
+    Ok(IgnoreSet::explicit(source, patterns))
 }

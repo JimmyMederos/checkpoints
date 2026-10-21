@@ -6,8 +6,11 @@
 # Builds the release CLI, then for each run: cold save into a fresh store,
 # no-change save, save after touching one file, materialize the checkpoint
 # into an empty directory (prove --into), and diff on the clean tree. The
-# tree is only read (the one-file change happens in a scratch copy). Prints
-# the median of each measurement. Uses bash's `time` so it runs anywhere bash
+# tree is only read (the one-file change happens in a scratch copy). A second
+# pair of measurements (cold_ign20, nochange_ign20) repeats the cold and
+# no-change saves with a realistic 20-pattern .ckptignore in the root, to
+# show what the ignore matcher costs per entry. Prints the median of each
+# measurement. Uses bash's `time` so it runs anywhere bash
 # does.
 set -euo pipefail
 
@@ -50,9 +53,21 @@ for run in $(seq "$runs"); do
   results[materialize]+="$(measure "$bin" prove --store "$store" --into "$scratch/out-$run" --keep --no-tree)"$'\n'
   results[diff_clean]+="$(cd "$scratch/src" && measure "$bin" diff --store "$store" --root .)"$'\n'
   rm -rf "$store" "$scratch/out-$run"
+  # The same tree under an ordinary 20-pattern .ckptignore: every entry is
+  # tested against all twenty. Removed again so the next run starts from the
+  # same bytes.
+  printf '%s\n' target/ node_modules/ dist/ build/ .next/ .cache/ __pycache__/ \
+    '*.pyc' '*.log' '*.tmp' '*.swp' '*.o' '*.class' .DS_Store Thumbs.db \
+    /coverage .venv/ vendor/bundle/ '*.min.map' '**/generated/tmp' \
+    >"$scratch/src/.ckptignore"
+  store="$scratch/store-ign-$run"
+  "$bin" init --store "$store" --project bench >/dev/null
+  results[cold_ign20]+="$(cd "$scratch/src" && measure "$bin" save --store "$store" --files --root .)"$'\n'
+  results[nochange_ign20]+="$(cd "$scratch/src" && measure "$bin" save --store "$store" --files --root .)"$'\n'
+  rm -rf "$store" "$scratch/src/.ckptignore"
 done
 
 echo "tree: $tree ($files files, ${bytes} KiB), runs: $runs, median seconds"
-for key in cold_save nochange_save onefile_save materialize diff_clean; do
+for key in cold_save nochange_save onefile_save materialize diff_clean cold_ign20 nochange_ign20; do
   printf '  %-14s %s\n' "$key" "$(printf '%s' "${results[$key]}" | median)"
 done

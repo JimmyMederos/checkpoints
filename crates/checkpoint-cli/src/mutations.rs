@@ -420,7 +420,7 @@ fn payload_ignore_set(payload: &JsonValue) -> Result<IgnoreSet, CheckpointError>
             ))
         }
     };
-    Ok(IgnoreSet { source, patterns })
+    Ok(IgnoreSet::explicit(source, patterns))
 }
 
 /// `restore-files [<ref>] [--root <dir>] [--dry-run] [--yes] [--confirm-unusual]`
