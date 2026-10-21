@@ -484,6 +484,49 @@ fn run_verb(argv: &[String], stdout: &mut impl Write, stderr: &mut impl Write) -
     }
 }
 
+/// Run the CLI on the process's raw arguments (without the program name).
+/// An argument that is not UTF-8 cannot be a command, a ref, a path ckpt
+/// records or a message, and Rust's own `args()` would panic on it: it is a
+/// usage error instead, and nothing runs.
+pub fn run_os(args: Vec<std::ffi::OsString>) -> i32 {
+    let mut argv: Vec<String> = Vec::with_capacity(args.len());
+    let mut bad: Option<(usize, String)> = None;
+    for (index, arg) in args.iter().enumerate() {
+        match arg.to_str() {
+            Some(text) => argv.push(text.to_string()),
+            None => {
+                let lossy = arg.to_string_lossy().into_owned();
+                if bad.is_none() {
+                    bad = Some((index + 1, lossy.clone()));
+                }
+                argv.push(lossy);
+            }
+        }
+    }
+    let Some((position, shown)) = bad else {
+        return run(&argv);
+    };
+    let err: CliError = refusal(
+        "cli/argument-not-utf8",
+        format!(
+            "argument {position} is not valid UTF-8 (it reads {shown:?}); ckpt takes text \
+             arguments only. Nothing was done."
+        ),
+        JsonObject::from([
+            ("position", JsonValue::Int(position as i64)),
+            ("lossy", JsonValue::from(shown.as_str())),
+        ]),
+    )
+    .into();
+    let mut stdout = std::io::stdout().lock();
+    let mut stderr = std::io::stderr().lock();
+    if refusal::json_requested(&argv) {
+        refusal::report_json(&err, &[], &mut stdout, &mut stderr)
+    } else {
+        refusal::report_text(&err, &mut stdout, &mut stderr)
+    }
+}
+
 /// Run the CLI against the process streams.
 pub fn run(argv: &[String]) -> i32 {
     let mut stdout = std::io::stdout().lock();

@@ -1,4 +1,4 @@
 fn main() {
-    let argv: Vec<String> = std::env::args().skip(1).collect();
-    std::process::exit(checkpoint_cli::run(&argv));
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    std::process::exit(checkpoint_cli::run_os(args));
 }

@@ -25,7 +25,8 @@ use crate::emit::pretty;
 use crate::store::CliError;
 
 /// The refusal codes that mean "you called it wrongly", not "it refused".
-const USAGE_CODES: [&str; 4] = [
+const USAGE_CODES: [&str; 5] = [
+    "cli/argument-not-utf8",
     "cli/usage",
     "cli/flag-missing-value",
     "cli/unknown-flag",
