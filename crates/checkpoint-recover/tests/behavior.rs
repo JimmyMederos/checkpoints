@@ -1,7 +1,8 @@
 //! Pure-Rust behavioral tests over hand-built stores — no node, no engine.
 //! These run on every `cargo test` and cover the contract points the parity
-//! harness (`parity.rs`, node-gated) then byte-compares against the real
-//! `recover.mjs`: blob verification, ref resolution, containment refusals,
+//! harness (`parity.rs`, `#[ignore]`d, needs the retired script) then
+//! byte-compares against the original script: blob verification, ref
+//! resolution, containment refusals,
 //! symlink failure counting, mode preservation, verify-only discipline, and
 //! the exit-code/usage contract through the real binary.
 
@@ -307,7 +308,7 @@ fn verify_only_counts_and_writes_nothing() {
 
 #[test]
 fn escaping_entry_paths_are_refused_typed_and_counted() {
-    // THE CLASSIFIED DIVERGENCE (contract-compatible correction, C5): the JS
+    // THE SAFETY CORRECTION (contract-compatible, C5): a plain
     // `path.join(out, "../escapee.txt")` writes OUTSIDE the output root; this
     // port refuses the path typed, counts it in `bad`, and recovers the rest.
     let dir = TempDir::new("escape");

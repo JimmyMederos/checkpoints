@@ -11,15 +11,15 @@ use super::races::spawn_swap_attacker;
 use super::support::{build_store, run_bin, ID};
 
 // ---------------------------------------------------------------------------
-// Gate 1 fifth-audit corrections: CL-17 (privileged modes), CL-18 (`--out`
-// authority continuity), CL-19 (source/output relationship + store-subtree
-// protection), and the bounded `dir-entries` enumeration.
+// Privileged modes, `--out`
+// authority continuity, source/output relationship + store-subtree
+// protection, and the bounded `dir-entries` enumeration.
 // ---------------------------------------------------------------------------
 
 /// A store with one checkpoint whose manifest carries one file entry
 /// (`readme.md`, real content-addressed bytes).
 fn store_with_readme() -> TempDir {
-    let dir = TempDir::new("fifth-audit");
+    let dir = TempDir::new("output-authority");
     let store = dir.path().join(".checkpoints");
     let readme = put_blob(&store, b"top level\n");
     let manifest = put_manifest(
@@ -48,7 +48,7 @@ pub(super) fn run_recover(dir: &TempDir, out: &Path, extra: &[&str]) -> (i32, St
     run_bin(&refs, dir.path(), &[])
 }
 
-// --- CL-18: the `--out` authority is bound by handle, never by name. -------
+// the `--out` authority is bound by handle, never by name. -------
 
 #[test]
 fn out_final_component_symlink_is_refused_typed_and_never_followed() {
@@ -147,7 +147,7 @@ fn out_name_swap_race_never_redirects_writes() {
     }
 }
 
-// --- CL-17: setuid/setgid modes strip by default, restore when armed. ------
+// setuid/setgid modes strip by default, restore when armed. ------
 
 #[test]
 fn setuid_mode_is_stripped_by_default_and_restored_when_armed() {
@@ -193,7 +193,7 @@ fn setuid_mode_is_stripped_by_default_and_restored_when_armed() {
     );
 }
 
-// --- CL-19: the source/output relationship, by identity. -------------------
+// the source/output relationship, by identity. -------------------
 
 #[test]
 fn out_is_store_or_beneath_it_is_a_usage_refusal() {
@@ -221,7 +221,7 @@ fn out_is_store_or_beneath_it_is_a_usage_refusal() {
 
 #[test]
 fn out_is_store_is_also_refused_by_handle_identity() {
-    // The authoritative layer (CL-19): the library call refuses by acquired
+    // The authoritative layer: the library call refuses by acquired
     // handle identity even with no CLI string check in front of it.
     let (dir, _manifest) = build_store();
     let store = dir.path().join(".checkpoints");
@@ -252,7 +252,7 @@ fn store_beneath_out_is_allowed_but_its_subtree_is_protected() {
     let out = dir.path().to_path_buf();
     let (code, stdout, stderr) = run_recover(&dir, &out, &[]);
     assert_eq!(code, 1, "stdout: {stdout} stderr: {stderr}");
-    // Sixth-audit BLOCKER 1: the counted refusal is the forbidden-identity
+    // The counted refusal is the forbidden-identity
     // one — the write's own walk entered the store's INODE.
     assert!(stdout.contains("fs/forbidden-identity"), "{stdout}");
     assert!(stdout.contains(".checkpoints/pwned.txt"), "{stdout}");
@@ -317,8 +317,8 @@ fn record_enumeration_above_the_dir_entries_budget_refuses_naming_the_override()
 
 // ---------------------------------------------------------------------------
 // Boundary-review F1 (retained as regression coverage): symlink-aliased
-// spellings of `--out` / `--store` must NOT disengage the CL-19
-// store-subtree protection. Since sixth-audit BLOCKER 1 the enforcement is
+// spellings of `--out` / `--store` must NOT disengage the
+// store-subtree protection. Since the enforcement is
 // forbidden-identity in the effect's own walk — spelling-independent by
 // construction — so these tests prove the aliased spellings stay protected
 // end to end (the counted refusal, the byte-identical store, the recovered
@@ -394,7 +394,7 @@ fn aliased_store_spelling_keeps_the_store_subtree_protected() {
 #[test]
 fn aliased_out_spelling_keeps_the_store_subtree_protected() {
     // `--out` spelled through a symlinked PARENT (the final component must
-    // be a real directory — CL-18 refuses a symlink AT it): `link/project`
+    // be a real directory — refuses a symlink AT it): `link/project`
     // where `link` aliases the project base. `--store` is direct.
     let (base, project, store, store_tree) = f1_fixture();
     let link_base = TempDir::new("f1-out-link");
@@ -428,7 +428,7 @@ fn both_spellings_aliased_keep_the_store_subtree_protected() {
 }
 
 // ---------------------------------------------------------------------------
-// Gate 1 sixth-audit BLOCKER 1: the cached store_prefix is gone; enforcement
+// The cached store_prefix is gone; enforcement
 // is forbidden-identity inside every effect's own walk. The deterministic
 // half lives in checkpoint-fs (rooted.rs tests: authority acquired, store
 // renamed beneath pending FILE and LINK paths, every effect refuses by

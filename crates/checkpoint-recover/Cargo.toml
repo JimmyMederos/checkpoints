@@ -1,8 +1,6 @@
-# checkpoint-recover — recover.mjs parity executable (selected checkpoint ->
-# project FILES recovery). Lane-owned directory; workspace membership is
-# conductor-owned. Gate 1 exit-audit correction 1: behavioral parity with the
-# shipped standalone packages/checkpoint-engine/recover.mjs, NOT the same tool
-# as checkpoint-salvage (store salvage/reconstruction of damaged stores).
+# checkpoint-recover — engine-independent recovery executable (selected
+# checkpoint -> project FILES recovery). NOT the same tool as
+# checkpoint-salvage (store salvage/reconstruction of damaged stores).
 [package]
 name = "checkpoint-recover"
 version.workspace = true

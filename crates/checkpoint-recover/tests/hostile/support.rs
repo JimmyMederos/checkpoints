@@ -1,10 +1,10 @@
-//! Hostile-store tests for the containment + bounded-read correction (Gate 1
-//! fourth-audit P0): the store is acquired once under rooted filesystem
+//! Hostile-store tests for the containment + bounded-read rules: the
+//! store is acquired once under rooted filesystem
 //! authority, so a symlink ANYWHERE in the store-side path (`records/`, a
 //! shard, a record file, `objects/`, an object shard, a manifest, a content
 //! blob) fails typed and is NEVER followed, a malformed content address is a
 //! typed refusal before any path is constructed, and every read is bounded
-//! by its calibrated F-6 role budget.
+//! by its calibrated role budget.
 //!
 //! Every symlink test PROVES the containment: the real bytes live ONLY in a
 //! sentinel OUTSIDE the store root, so a read that followed the symlink

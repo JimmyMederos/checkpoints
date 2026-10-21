@@ -1,17 +1,15 @@
-//! Store-side reads for the recovery tool, derived from `recover.mjs` and
-//! the frozen store bytes — independently of `checkpoint-salvage`'s readers
-//! (audit correction 7: the record layout, manifest shape, and ref
-//! resolution here are ported from the script, not shared with the engine
-//! port).
+//! Store-side reads for the recovery tool, derived from the on-disk store
+//! format — independently of `checkpoint-salvage`'s readers
+//! (the record layout, manifest shape, and ref
+//! resolution here are derived from the format, not shared with the engine).
 //!
-//! On-disk contract (from `recover.mjs:14-17`):
+//! On-disk contract:
 //!   `<store>/records/<2>/<id>.json`   a JSON record naming its lanes
 //!   `<store>/objects/<2>/<sha256>`    a blob, named by the sha256 of its
 //!                                     bytes
 //!
-//! CLASSIFICATION (contract-compatible safety correction, Gate 1
-//! fourth-audit P0; CL taxonomy — precedent CL-12, the containment
-//! correction on manifest entry paths): the script reads the store with
+//! CLASSIFICATION (contract-compatible safety correction, like the
+//! containment correction on manifest entry paths): a naive reader reads the store with
 //! plain joins under the operator-supplied `--store` and unbounded
 //! whole-file slurps (trust posture "the store is mine"). This port instead
 //! acquires the store ONCE through [`StoreRoot::open`]
@@ -19,10 +17,10 @@
 //! every intermediate and terminal component is no-follow and type-checked
 //! (a symlink ANYWHERE in the store-side path fails typed, never followed),
 //! record ids and blob hashes are validated as 64-lowercase-hex BEFORE any
-//! path is constructed, and every read runs under a calibrated F-6 role
+//! path is constructed, and every read runs under a calibrated role
 //! budget (`record` / `files-manifest` / `files-content`,
 //! `checkpoint-fs/src/budget.rs`). Honest stores read byte-identically — the
-//! parity harness proves it.
+//! (ignored) parity harness proves it.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -36,13 +34,12 @@ use checkpoint_fs::{ByteBudget, PlatformRootedDir};
 
 use crate::{slice12, RecoverError};
 
-/// One discovered record row, mirroring the `{id, ts, lanes, record}` shape
-/// `recover.mjs:listRecords` pushes.
+/// One discovered record row: the `{id, ts, lanes, record}` shape.
 #[derive(Debug, Clone)]
 pub struct RecordRow {
     pub id: String,
     /// `record.ts`, kept as a JSON value for `String(ts)` rendering. `None`
-    /// = the key is ABSENT (JS `undefined`); JSON `null` stays
+    /// = the key is ABSENT (ECMAScript `undefined`); JSON `null` stays
     /// `Some(JsonValue::Null)` — the two render differently (`"undefined"`
     /// vs `"null"`) and `??` treats both as missing.
     pub ts: Option<JsonValue>,
@@ -55,7 +52,7 @@ pub struct RecordRow {
 /// template literals and sort key rely on.
 ///
 /// `Array` joins its elements' renderings with `,` and `Object` renders
-/// `[object Object]`: JS `String()` does exactly that (with `null` inside an
+/// `[object Object]`: ECMAScript `String()` does exactly that (with `null` inside an
 /// array rendering as the empty string — a fidelity this model does not
 /// need, since minted `ts` values are ISO strings; non-contractual edge).
 pub fn js_display(value: Option<&JsonValue>) -> String {
@@ -75,7 +72,7 @@ pub fn js_display(value: Option<&JsonValue>) -> String {
     }
 }
 
-/// Node's `error.message` for a failed fs call: `<ERRNO>: <uv_strerror>,
+/// The error message for a failed fs call: `<ERRNO>: <uv_strerror>,
 /// <op> '<path>'` (`ENOENT: no such file or directory, open '/x'`).
 ///
 /// The errno SPELLING comes from `checkpoint-format`'s one table (the
@@ -94,7 +91,7 @@ pub fn node_fs_error(op: &str, err: &io::Error, path: &Path) -> String {
 }
 
 /// [`node_fs_error`] with the errno spelling already in hand — the shared
-/// crates report raw OS failures as [`ErrorKind::Io`] with the Node errno
+/// crates report raw OS failures as [`ErrorKind::Io`] with the errno
 /// spelling as `code` (C8), so a store-side failure through the rooted
 /// authority renders the same message the raw-io path did.
 fn node_fs_message(code: &str, detail: &str, op: &str, path: &str) -> String {
@@ -116,20 +113,20 @@ fn node_fs_message(code: &str, detail: &str, op: &str, path: &str) -> String {
 }
 
 /// The message for a store member that vanished between enumeration and
-/// read (R3): the JS meets this as a failed `open`/`read`, so the answer is
+/// read (R3): this is a failed `open`/`read`, so the answer is
 /// the ENOENT spelling, not silence.
 fn absent_member_error(op: &str, path: &str) -> RecoverError {
     RecoverError::new(node_fs_message("ENOENT", "", op, path))
 }
 
 /// Flatten a store-read failure from the rooted authority to the contract
-/// message. Raw OS failures ([`ErrorKind::Io`]) render their Node `op`/
+/// message. Raw OS failures ([`ErrorKind::Io`]) render their `op`/
 /// errno spelling byte-exactly; typed refusals (`fs/type-mismatch` for a
 /// symlink met under no-follow, `fs/budget-exceeded`, `fs/path-invalid`)
-/// flatten to their display text — the JS has no analog for a contained
+/// flatten to their display text — a naive reader has no analog for a contained
 /// hostile store (classified: contract-compatible safety correction, same
 /// exit path 1). A budget refusal additionally NAMES its safe operator
-/// override, mirroring checkpoint-salvage's refusal text (F-6).
+/// override, mirroring checkpoint-salvage's refusal text.
 fn fs_read_error(err: &CheckpointError, op: &str, path: &str) -> RecoverError {
     if err.kind == ErrorKind::Io {
         return RecoverError::new(node_fs_message(err.code, &err.message, op, path));
@@ -147,9 +144,9 @@ fn fs_read_error(err: &CheckpointError, op: &str, path: &str) -> RecoverError {
 }
 
 /// A 64-lowercase-hex content address — the shape of a record id and of a
-/// blob hash (`recover.mjs` files both under `<2-hex>/<64-hex>`; the
+/// blob hash (both are filed under `<2-hex>/<64-hex>`; the
 /// engine's ids and object names are sha256 hex). Derived here, not shared
-/// with checkpoint-salvage's copy (audit correction 7).
+/// with checkpoint-salvage's copy.
 fn is_hex_address(name: &str) -> bool {
     name.len() == 64
         && name
@@ -160,7 +157,7 @@ fn is_hex_address(name: &str) -> bool {
 /// Validate a content-address component BEFORE any path is built from it
 /// (the containment correction's other half: a malformed id/hash —
 /// separators, `..`, traversal, wrong charset or length — is a typed
-/// refusal, never a pathname traversal attempt). The JS would join the
+/// refusal, never a pathname traversal attempt). A naive reader would join the
 /// string blindly; on a minted store every id/hash is 64 lowercase hex, so
 /// this refusal is unreachable on honest input (format-locked), and on
 /// hostile input it fires before the store is touched at the derived path.
@@ -174,14 +171,14 @@ fn require_address(kind: &str, value: &str) -> Result<(), RecoverError> {
     )))
 }
 
-/// The operation-wide traversal budget (Gate 1 sixth-audit BLOCKER 2): ONE
+/// The operation-wide traversal budget: ONE
 /// tracker shared across the whole record walk — directories visited,
 /// entries examined, accepted records, cumulative retained record bytes —
 /// so a hostile store cannot defeat a PER-DIRECTORY bound by sharding the
 /// damage across many small directories. Every step checks its calibrated
 /// GLOBAL role (`walk-dirs` / `walk-entries` / `walk-records` /
 /// `walk-record-bytes`); the refusal is `fs/budget-exceeded`-shaped, names
-/// the exhausted global role, and carries the F-6 operator override hint.
+/// the exhausted global role, and carries the operator override hint.
 struct WalkTracker {
     dirs: u64,
     entries: u64,
@@ -256,7 +253,7 @@ impl WalkTracker {
 /// The store under rooted filesystem authority: one `PlatformRootedDir` handle,
 /// acquired once at [`StoreRoot::open`] and carried through record
 /// discovery, record reads, manifest reads, and blob reads. `display` is
-/// the operator-supplied path kept ONLY for byte-exact Node-style error
+/// the operator-supplied path kept ONLY for byte-exact error
 /// rendering — no access ever goes through it.
 pub struct StoreRoot {
     root: PlatformRootedDir,
@@ -269,8 +266,8 @@ pub struct StoreRoot {
 impl StoreRoot {
     /// Acquire the store root (FS-THREAT-MODEL §4: the one ambient path
     /// resolution; a symlinked `--store` itself resolves exactly as the
-    /// JS `path.resolve` + open would — everything after is
-    /// handle-relative). A failure renders as the script's named
+    /// `path.resolve` + open would — everything after is
+    /// handle-relative). A failure renders as the named
     /// `cannot read <records>: …` error: `listRecords`' readdir of
     /// `<store>/records` is the script's first store touch on BOTH the
     /// `--list` and the recover path, so every acquisition failure lands
@@ -287,7 +284,7 @@ impl StoreRoot {
     }
 
     /// The rooted store handle itself, for identity comparison by the
-    /// output-side authority (CL-19: the source/output relationship is
+    /// output-side authority (the source/output relationship is
     /// revalidated by handle identity, not path strings).
     pub fn handle(&self) -> &PlatformRootedDir {
         &self.root
@@ -304,12 +301,12 @@ impl StoreRoot {
     /// - Shard and file enumeration keep the OS read order, like `readdir`
     ///   (both sides are thin wrappers over `getdents`; ties in the
     ///   timestamp sort then break identically), bounded per directory by
-    ///   the calibrated `dir-entries` role budget (F-6 operator-raisable).
+    ///   the calibrated `dir-entries` role budget (operator-raisable).
     /// - Entries not ending in `.json` are skipped; the id is the filename
     ///   minus `.json`, validated as a content address before the record
     ///   path is constructed.
     /// - Each record reads under the calibrated `record` role budget
-    ///   (operator-raisable, F-6).
+    ///   (operator-raisable).
     /// - Rows are stably sorted by `String(ts).localeCompare(String(b.ts))`.
     ///   CLASSIFICATION (non-contractual implementation detail): code-unit
     ///   ordering is used for the ICU `localeCompare`. For the fixed-width
@@ -341,18 +338,18 @@ impl StoreRoot {
         walk.examine_entries(shards.len(), &records_dir)?;
         let mut rows = Vec::new();
         for shard in shards {
-            // Node decodes filenames lossily to UTF-8; `to_string_lossy`
+            // Filenames are decoded lossily to UTF-8; `to_string_lossy`
             // matches that (non-contractual edge: invalid-UTF-8 names).
             let shard_name = shard.name.to_string_lossy().into_owned();
             let shard_rel = format!("records/{shard_name}");
             let shard_display = format!("{records_dir}/{shard_name}");
             let files = match self.root.read_dir_bounded(&shard_rel, dir_budget) {
                 Ok(Some(files)) => files,
-                // Vanished between the two readdirs (R3): the JS meets
-                // ENOENT from the inner readdir, uncaught.
+                // Vanished between the two readdirs (R3): the inner readdir
+                // meets ENOENT, uncaught.
                 Ok(None) => return Err(absent_member_error("scandir", &shard_display)),
-                // A non-directory shard entry fails the inner readdir in JS
-                // with ENOTDIR, uncaught; under the containment correction
+                // A non-directory shard entry fails the inner readdir
+                // with ENOTDIR, uncaught; under the containment rule
                 // the no-follow walk answers typed (`fs/type-mismatch`,
                 // covering both the ENOTDIR and the hostile-symlink cases),
                 // same exit path.
@@ -380,11 +377,11 @@ impl StoreRoot {
                     Err(err) => return Err(fs_read_error(&err, "read", &record_display)),
                 };
                 // CLASSIFICATION (contract-compatible correction, format-locked):
-                // the script's permissive `JSON.parse` is answered by the
-                // campaign's restricted-value-model parser (`checkpoint-format`),
+                // a permissive `JSON.parse` is answered by the
+                // restricted-value-model parser (`checkpoint-format`),
                 // which refuses floats, lone surrogates, invalid UTF-8, and depth
-                // past 1024 — inputs no engine-minted record contains. The JS
-                // failure for malformed JSON is an uncaught SyntaxError (exit 1,
+                // past 1024 — inputs no engine-minted record contains. A
+                // malformed JSON failure is an uncaught SyntaxError (exit 1,
                 // no receipt); the refusal here takes the same exit path with a
                 // typed `json/*` spelling.
                 let value =
@@ -406,7 +403,7 @@ impl StoreRoot {
     /// manifest is parsed whole by the script (`JSON.parse` over the
     /// slurp), so a bounded whole-file read under the calibrated
     /// `files-manifest` role budget buys the same thing the script had —
-    /// minus the unbounded allocation (F-6: the role is operator-raisable,
+    /// minus the unbounded allocation (the role is operator-raisable,
     /// never disabled).
     pub fn read_manifest(
         &self,
@@ -512,13 +509,13 @@ fn blob_rel(hash: &str) -> String {
 }
 
 /// The `BLOB CORRUPT` refusal, message preserved byte-exactly from the
-/// script (`recover.mjs:80`).
+/// script.
 fn blob_corrupt(hash: &str, actual: &str) -> RecoverError {
     RecoverError::new(format!("BLOB CORRUPT: {hash} hashes to {actual}"))
 }
 
 /// The named error for an unreadable store/records tree
-/// (`recover.mjs:93`): `cannot read <records>: <node fs message>`.
+/// `cannot read <records>: <node fs message>`.
 fn cannot_read_records(store: &Path, err: &CheckpointError) -> RecoverError {
     let records_dir = format!("{}/records", store.display());
     let detail = match err.kind {
@@ -573,13 +570,13 @@ impl io::Write for CollectHashSink {
 /// The `{id, ts, lanes, record}` row for one parsed record file.
 fn record_row(id: &str, value: JsonValue) -> Result<RecordRow, RecoverError> {
     match value {
-        // JS `record.ts` on null throws `Cannot read properties of null
+        // `record.ts` on null throws `Cannot read properties of null
         // (reading 'ts')`, uncaught — mirror the message, same exit path.
         JsonValue::Null => Err(RecoverError::new(
             "Cannot read properties of null (reading 'ts')",
         )),
         // A non-object, non-null record (array, string, number) reads `ts`
-        // and `lanes` as undefined in JS; treat it as an empty object.
+        // and `lanes` as undefined; treat it as an empty object.
         // (Format-locked edge: minted records are objects.)
         JsonValue::Object(record) => Ok(row_from_object(id, &record)),
         _ => Ok(RecordRow {
@@ -594,8 +591,8 @@ fn record_row(id: &str, value: JsonValue) -> Result<RecordRow, RecoverError> {
 fn row_from_object(id: &str, record: &JsonObject) -> RecordRow {
     let ts = record.get("ts").cloned();
     // `Object.keys(record.lanes ?? {})`: an absent or null `lanes` yields no
-    // keys. A NON-object lanes (format-locked away) would yield index keys in
-    // JS (`Object.keys("ab") === ["0","1"]`); classified non-contractual and
+    // keys. A NON-object lanes (format-locked away) would yield index keys
+    // (`Object.keys("ab") === ["0","1"]`); classified non-contractual and
     // answered with no keys here.
     let lanes = record
         .get("lanes")

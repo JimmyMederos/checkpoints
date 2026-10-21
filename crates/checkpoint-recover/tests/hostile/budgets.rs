@@ -10,7 +10,7 @@ use super::support::{run_bin, store_args, CONTENT_BUDGET, ID, MANIFEST_BUDGET, R
 
 // ---------------------------------------------------------------------------
 // Calibrated role budgets: below and AT pass, ABOVE refuses typed and names
-// the operator override (F-6).
+// the operator override.
 // ---------------------------------------------------------------------------
 
 /// A record JSON of EXACTLY `exact` bytes (the pad rides in an unknown key;
@@ -112,7 +112,7 @@ fn manifest_budget_below_and_at_pass_above_refuses_naming_the_override() {
             .unwrap_or_else(|err| panic!("size {size}: {err}"));
         assert_eq!(bytes.len(), size);
     }
-    // ABOVE: typed refusal naming the operator override (F-6) — the fstat
+    // ABOVE: typed refusal naming the operator override — the fstat
     // gate refuses before a byte moves.
     let (_dir, store) = store_with_sized_manifest(MANIFEST_BUDGET + 1);
     let err = recover(&store, ID, None, false, &BudgetPolicy::new(), false).unwrap_err();

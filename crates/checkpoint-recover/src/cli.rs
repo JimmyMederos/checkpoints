@@ -1,12 +1,12 @@
-//! CLI front end: the script's Map-based argument parse, `path.resolve`
+//! CLI front end: a Map-based argument parse, `path.resolve`
 //! semantics, and the exit-code contract (0 reconstructed / listed, 1
 //! something did not, 2 bad usage).
 //!
-//! The parse mirrors `recover.mjs:50-58` exactly: every `--key` consumes the
+//! The parse: every `--key` consumes the
 //! next argv element as its value UNLESS that element is itself `--`-shaped
 //! (or absent), in which case the value is the string `"true"`. A repeated
 //! key overwrites (Map.set). Non-`--` argv elements are ignored. Unknown
-//! keys are stored and never read — tolerated, exactly like the script.
+//! keys are stored and never read — tolerated.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -39,7 +39,7 @@ impl Args {
         self.get("store").unwrap_or(".checkpoints")
     }
 
-    /// `args.get("ref")` — `""` is falsy in JS and handled by the caller's
+    /// `args.get("ref")` — `""` is falsy and handled by the caller's
     /// usage check; a value-less `--ref` yields `"true"` and is looked up as
     /// a reference literally.
     pub fn reference(&self) -> Option<&str> {
@@ -61,9 +61,9 @@ impl Args {
     }
 
     /// `args.get("allow-privileged-modes") === "true"` — the separately
-    /// armed CL-17 override: manifest setuid/setgid bits are applied
-    /// verbatim instead of stripped. The script tolerates unknown keys, so
-    /// a JS run treats the flag as inert.
+    /// armed override: manifest setuid/setgid bits are applied
+    /// verbatim instead of stripped. Unknown keys are tolerated, so
+    /// an older script treats the flag as inert.
     pub fn allow_privileged_modes(&self) -> bool {
         self.get("allow-privileged-modes") == Some("true")
     }
@@ -74,7 +74,7 @@ impl Args {
     }
 }
 
-/// The Map-based parse (`recover.mjs:50-58`).
+/// The Map-based parse.
 pub fn parse_args(argv: &[String]) -> Args {
     let mut args = Args::default();
     let mut index = 0;
@@ -105,7 +105,7 @@ pub fn parse_args(argv: &[String]) -> Args {
 /// POSIX `path.resolve`: join relative input onto `cwd`, then normalize
 /// lexically — `.` removed, `..` resolved by popping, duplicate separators
 /// and trailing slashes gone, `/..` clamping at the root. The receipt's `out`
-/// member is byte-compared against Node's rendering of this, so the
+/// member is byte-compared against `path.resolve`'s rendering of this, so the
 /// normalization (not just the join) is part of the contract.
 pub fn resolve_path(cwd: &Path, input: &str) -> PathBuf {
     let joined = if Path::new(input).is_absolute() {
@@ -140,14 +140,14 @@ pub fn run(argv: &[String]) -> i32 {
     run_from(argv, &cwd)
 }
 
-/// The operator budget policy (F-6, mirroring checkpoint-salvage): the
+/// The operator budget policy (mirroring checkpoint-salvage): the
 /// `CHECKPOINT_RS_BUDGET_OVERRIDES` environment supplies the base, and
 /// `--budget role=bytes` raises named roles on top (a comma-list is one
 /// value; a REPEATED `--budget` keeps the last, the parser's Map.set
 /// discipline). A malformed spec — env or flag — is a loud typed refusal
 /// (exit 2, usage class), never a silently ignored operator instruction.
-/// The script tolerates and ignores unknown keys, so a JS run treats
-/// `--budget` as inert — parity on the shared flags is untouched.
+/// Unknown keys are tolerated and ignored, so an older script treats
+/// `--budget` as inert — the shared flags are untouched.
 fn budget_policy(args: &Args) -> Result<BudgetPolicy, RecoverError> {
     let mut policy = BudgetPolicy::from_env().map_err(|err| RecoverError::new(err.to_string()))?;
     if let Some(spec) = args.get("budget") {
@@ -194,7 +194,7 @@ pub fn run_from(argv: &[String], cwd: &Path) -> i32 {
     };
 
     let out = args.out_raw().map(|out| resolve_path(cwd, out));
-    // Source/output relationship, usage class (CL-19): the cheap
+    // Source/output relationship, usage class: the cheap
     // string-level refusal, computed over SPELLING-INDEPENDENT paths (F1)
     // so a symlink-aliased `--out` or `--store` cannot slip it. `out` may
     // not exist yet (lazy acquisition); `canonical_spelling` canonicalizes
@@ -249,8 +249,8 @@ pub fn run_from(argv: &[String], cwd: &Path) -> i32 {
     }
 }
 
-/// The script's thrown-error path: message on stderr, exit 1. (Node also
-/// prints a stack trace; the contract — and the JS test battery — matches on
+/// The error path: message on stderr, exit 1. (The original script also
+/// printed a stack trace; the contract matches on
 /// the message text and the exit code, not the trace.)
 fn fail(err: &RecoverError) -> i32 {
     eprintln!("{}", err.message);

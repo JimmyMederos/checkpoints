@@ -9,7 +9,7 @@ use super::output_authority::run_recover;
 use super::support::build_store;
 
 // ---------------------------------------------------------------------------
-// Gate 1 sixth-audit BLOCKER 2: the traversal budget is ONE tracker shared
+// The traversal budget is ONE tracker shared
 // across the whole walk — it must NOT reset per directory. Each test builds
 // shards that are individually under the per-directory `dir-entries` limit
 // but jointly over a global cap. Hard links keep 10⁵-entry fixtures cheap

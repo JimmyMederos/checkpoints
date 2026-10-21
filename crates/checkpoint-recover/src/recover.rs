@@ -1,13 +1,13 @@
-//! The recovery loop — a behavioral port of `recover.mjs:120-194`:
+//! The recovery loop:
 //! resolve the ref, open the files lane's manifest, and bring back every
 //! entry that CAN come back, counting every one that cannot.
 //!
-//! Per-entry failure isolation is the script's central law and is kept
-//! exactly: a blob that is missing or fails its content-address check costs
+//! Per-entry failure isolation is the central law: a blob that is missing
+//! or fails its content-address check costs
 //! exactly that entry (named by PATH, with both hashes), and a symlink that
-//! cannot be created is COUNTED with the Windows hint message — the fix the
-//! audit adoption made over the original's silent `.catch(() => {})`.
-//! Manifest-shape violations, by contrast, propagate like the script's
+//! cannot be created is COUNTED with the Windows hint message (never a
+//! silent `.catch(() => {})`).
+//! Manifest-shape violations, by contrast, propagate like an
 //! uncaught `TypeError`s (exit 1, no receipt).
 
 use std::path::Path;
@@ -31,7 +31,7 @@ pub struct Outcome {
 }
 
 /// The Windows-hint failure message the script counts for a link that could
-/// not be created (`recover.mjs:148`) — byte-exact, because the parity
+/// not be created — byte-exact, because the parity
 /// harness byte-compares receipts over a real EEXIST obstruction.
 fn link_failure_message(code_or_message: &str) -> String {
     format!(
@@ -40,9 +40,9 @@ fn link_failure_message(code_or_message: &str) -> String {
 }
 
 /// `error.code ?? error.message` for a `CheckpointError`: raw OS failures
-/// carry the Node errno spelling as their code (which is exactly where JS
-/// callers read it); typed refusals degrade to their full display text
-/// (the JS has no analog — classified non-contractual).
+/// carry the errno spelling as their code (which is exactly where callers
+/// read it); typed refusals degrade to their full display text
+/// (non-contractual).
 fn code_or_message(err: &checkpoint_format::CheckpointError) -> String {
     match err.kind {
         ErrorKind::Io => err.code.to_string(),
@@ -58,14 +58,14 @@ fn code_or_message(err: &checkpoint_format::CheckpointError) -> String {
 /// store-side read goes through that handle, bounded by the operator budget
 /// `policy` (the contract-compatible safety correction classified in
 /// `store.rs`). The `--out` side is contained (C5) AND continuously
-/// acquired (CL-18): one shared helper binds the final component by handle
+/// acquired: one shared helper binds the final component by handle
 /// with no-follow, refuses an output that IS or is BENEATH the source store
 /// by handle identity, and — when the store sits beneath `out` — registers
 /// the store's identity as FORBIDDEN on the output handle, so every
 /// effect's own walk refuses the store's inode under ANY name, mid-run
-/// renames included (CL-19). Manifest modes are
+/// renames included. Manifest modes are
 /// stripped of setuid/setgid unless the operator armed
-/// `--allow-privileged-modes` (CL-17).
+/// `--allow-privileged-modes`.
 #[allow(clippy::too_many_arguments)]
 pub fn recover(
     store: &Path,
@@ -96,11 +96,11 @@ pub fn recover(
         )));
     };
 
-    // A lane entry without a string manifest_hash is a format violation the
-    // JS meets as `undefined.slice` → uncaught TypeError (exit 1, no
-    // receipt). The missing-key message is mirrored byte-exact; a non-string
-    // hash gets a typed message (format-locked: minted lane entries always
-    // carry the hash string).
+    // A lane entry without a string manifest_hash is a format violation
+    // (the original script met it as an uncaught `undefined.slice`
+    // TypeError: exit 1, no receipt). The missing-key message is kept
+    // byte-exact; a non-string hash gets a typed message (format-locked:
+    // minted lane entries always carry the hash string).
     let manifest_hash = match files_lane.get("manifest_hash") {
         None => {
             return Err(RecoverError::new(
@@ -115,11 +115,11 @@ pub fn recover(
     // The manifest blob read is NOT per-entry isolated in the script: a
     // missing/corrupt manifest blob propagates (exit 1, no receipt).
     let manifest_bytes = store_root.read_manifest(policy, manifest_hash)?;
-    // CLASSIFICATION (contract-compatible correction): the script's
+    // CLASSIFICATION (contract-compatible correction): a permissive
     // `JSON.parse(Buffer.toString("utf8"))` lossy-decodes invalid UTF-8 and
     // accepts floats/lone surrogates; the restricted-value-model parser
-    // refuses those. No minted manifest contains them. Same exit path as the
-    // JS SyntaxError for genuinely malformed bytes: exit 1, no receipt.
+    // refuses those. No minted manifest contains them. Same exit path as a
+    // `SyntaxError` for genuinely malformed bytes: exit 1, no receipt.
     let manifest =
         parse_json_bytes(&manifest_bytes).map_err(|err| RecoverError::new(err.to_string()))?;
     let payload = manifest
@@ -127,14 +127,15 @@ pub fn recover(
         .and_then(|manifest| manifest.get("payload"))
         .and_then(JsonValue::as_object);
     let Some(payload) = payload else {
-        // JS `manifest.payload.entries` with no usable payload: uncaught
-        // TypeError. Mirrored byte-exact for the absent case.
+        // `manifest.payload.entries` with no usable payload: an uncaught
+        // TypeError in the original script. The message is kept byte-exact
+        // for the absent case.
         return Err(RecoverError::new(
             "Cannot read properties of undefined (reading 'entries')",
         ));
     };
     let entries = match payload.get("entries") {
-        // JS `for (const entry of undefined)`: uncaught TypeError, mirrored.
+        // ECMAScript `for (const entry of undefined)`: uncaught TypeError, mirrored.
         None => return Err(RecoverError::new("undefined is not iterable")),
         Some(JsonValue::Array(entries)) => entries,
         // Format-locked away (entries is always an array); typed, same exit path.
@@ -166,7 +167,7 @@ pub fn recover(
 
     for entry in entries {
         let Some(entry) = entry.as_object() else {
-            // Format-locked away (entries are objects); the JS meets this as
+            // Format-locked away (entries are objects); the original met this as
             // a property read on a primitive. Typed, same exit path.
             return Err(RecoverError::new(
                 "recover/bad-manifest: a manifest entry is not an object",
@@ -181,9 +182,9 @@ pub fn recover(
                 continue;
             }
             let entry_path = usable_path(entry_path)?;
-            // CONTAINMENT CORRECTION (pre-classified contract-compatible
-            // correction, C5): the JS `path.join(out, entry.path)` lets `..`
-            // escape the output root; this port refuses the escaping path
+            // CONTAINMENT CORRECTION (contract-compatible, C5): a plain
+            // `path.join(out, entry.path)` lets `..`
+            // escape the output root; this crate refuses the escaping path
             // typed via `checkpoint-fs` validation and counts it per-entry
             // (the recovery law: one bad entry must not cost the rest).
             let components = match validate_rel_path(entry_path) {
@@ -204,8 +205,8 @@ pub fn recover(
             continue;
         }
 
-        // File entry. A missing/non-string hash is a format violation the JS
-        // meets as `undefined.slice` — uncaught. Same handling as the lane
+        // File entry. A missing/non-string hash is a format violation the
+        // original met as `undefined.slice` — uncaught. Same handling as the lane
         // entry's manifest_hash above.
         let hash = match entry.get("hash") {
             None => {
@@ -231,7 +232,7 @@ pub fn recover(
             }
         };
         // A size mismatch is RECORDED but the file is still counted and
-        // written (`recover.mjs:164`): the bytes are what the address says
+        // written: the bytes are what the address says
         // they are, and the manifest's claim is what's wrong.
         let size_field = entry.get("size");
         if size_field.and_then(JsonValue::as_int) != Some(content.len() as i64) {
@@ -283,7 +284,7 @@ pub fn recover(
                                 "recover/bad-manifest: an entry mode is not a non-negative integer",
                             )
                         })?;
-                    // CL-17 (contract-compatible safety correction): setuid and
+                    // (contract-compatible safety correction): setuid and
                     // setgid bits are STRIPPED by default — a recovered tree must
                     // not hand the operator privileged executables from a store
                     // they did not mint. Sticky (0o1000) stays. The separately
@@ -302,18 +303,18 @@ pub fn recover(
             };
             #[cfg(windows)]
             let applied_mode: Option<u32> = None;
-            // `durable_write` mirrors the engine's own restore content write
+            // `durable_write` is the engine's own restore content write
             // (atomic staging, `CONTENT_WRITE_FSYNC = false`) and creates the
-            // parent chain like the script's `mkdir -p`. A mode-carrying
-            // entry goes through `durable_write_with_mode` (sixth-audit
-            // follow-up A-F1): the mode is fchmod'd onto the STAGING inode
-            // BEFORE the publish rename, so the write→chmod window the JS
-            // has — in which a hardlink swap onto the published name could
-            // land the chmod on a store blob's inode — does not exist here;
-            // the published bytes+mode are identical to the JS outcome.
-            // A write failure propagates uncaught in the JS; same here
+            // parent chain like `mkdir -p`. A mode-carrying
+            // entry goes through `durable_write_with_mode`: the mode is
+            // fchmod'd onto the STAGING inode
+            // BEFORE the publish rename, so the write→chmod window a naive
+            // writer has — in which a hardlink swap onto the published name
+            // could land the chmod on a store blob's inode — does not exist
+            // here; the published bytes+mode are identical.
+            // A write failure propagates uncaught in the original; same here
             // (exit 1, no receipt) — EXCEPT `fs/forbidden-identity`
-            // (sixth-audit BLOCKER 1): an entry whose walk entered the
+            // an entry whose walk entered the
             // source store's INODE is a COUNTED per-entry failure (the
             // recovery law: one hostile entry must not cost the rest) — the
             // same counting discipline `recover/out-intersects-store` had,
@@ -371,13 +372,13 @@ pub fn recover(
         Some(JsonValue::Str(serial)) => serial.clone(),
         // `short_serial ?? id.slice(0, 12)` — null falls through like absent.
         None | Some(JsonValue::Null) => slice12(&found.id).to_string(),
-        // Format-locked away (serials are strings); rendered JS-style.
+        // Format-locked away (serials are strings); rendered ECMAScript-style.
         Some(other) => js_display(Some(other)),
     };
-    // Sixth-audit BLOCKER 2, receipt visibility: an ARMED operator override
+    // Receipt visibility: an ARMED operator override
     // for an operation-wide walk role is recorded on the receipt
-    // (conditional member, the CL-17 pattern — absent on honest runs, so
-    // the script-parity byte stream is untouched).
+    // (conditional member — absent on honest runs, so
+    // the honest-run byte stream is untouched).
     let budget_overrides: Vec<(String, u64)> = [
         ByteBudget::WALK_DIRS,
         ByteBudget::WALK_ENTRIES,
@@ -418,23 +419,23 @@ pub fn recover(
 }
 
 /// `entry.path` when it must be usable — the script reads it only on the
-/// write/error paths, so verify-only over a pathless entry still succeeds in
-/// JS. A missing/non-string path on a USED path is a format violation the JS
-/// meets as a path.join TypeError; typed here, same exit path (format-locked:
+/// write/error paths, so verify-only over a pathless entry still succeeds. A
+/// missing/non-string path on a USED path is a format violation (the original
+/// met it as a path.join TypeError); typed here, same exit path (format-locked:
 /// minted entries always carry a string path).
 fn usable_path(entry_path: Option<&str>) -> Result<&str, RecoverError> {
     entry_path
         .ok_or_else(|| RecoverError::new("recover/bad-manifest: an entry path is not a string"))
 }
 
-/// The `--out` authority (CL-18, contract-compatible safety correction):
+/// The `--out` authority (contract-compatible safety correction):
 /// the rooted output handle, bound to the FINAL component of `out` by
 /// no-follow open so the authority pins the witnessed inode — replacing the
 /// out NAME after acquisition cannot redirect a single write, and a symlink
 /// AT the final component fails typed instead of being followed (the
 /// demanded behavior change over `create_dir_all` + a following open).
 /// The source store's identity is registered FORBIDDEN on the handle
-/// (CL-19, sixth-audit BLOCKER 1): every effect's own component walk
+/// every effect's own component walk
 /// re-witnesses each opened directory and refuses the moment it ENTERS the
 /// store's inode — by identity, not by any name-derived prefix, so a
 /// mid-recovery rename of the store beneath `out` is caught wherever it
@@ -479,7 +480,7 @@ fn ensure_out_authority<'a>(
 ///    store's identity is registered FORBIDDEN on the bound handle
 ///    (`RootedDir::forbid_identity`), so every later effect refuses the
 ///    moment its own walk enters the store's inode, under ANY name
-///    (sixth-audit BLOCKER 1: no cached prefix to go stale).
+///    (no cached prefix to go stale).
 fn acquire_out_authority(
     out: &Path,
     store_root: &PlatformRootedDir,
@@ -551,14 +552,14 @@ fn acquire_out_authority(
                     .map_err(|err| RecoverError::new(err.to_string()))?;
             }
             // A symlink (or non-directory) at a component — the final one
-            // included — is a typed refusal, never followed (CL-18).
+            // included — is a typed refusal, never followed.
             Err(err) => return Err(RecoverError::new(err.to_string())),
         }
     }
     // The bound handle must never act THROUGH the source store's inode,
     // wherever a rename may move it mid-recovery: register the identity as
     // forbidden. Enforcement now lives in every effect's own component walk
-    // (checkpoint-fs, BLOCKER 1) — there is no name-derived prefix to
+    // (checkpoint-fs) — there is no name-derived prefix to
     // confirm or to go stale.
     cur.forbid_identity(store_id);
     Ok(OutAuthority { root: cur })
@@ -629,9 +630,9 @@ fn place_link(
         .get("target")
         .and_then(JsonValue::as_str)
         .ok_or_else(|| {
-            // JS `symlink(undefined, …)` → TypeError, but the script's catch
+            // `symlink(undefined, …)` → TypeError, but the catch
             // counts ANY error from the try, so this too is a counted failure;
-            // `Received undefined` is the Node message body.
+            // `Received undefined` is the message body.
             link_failure_message(
                 "The \"target\" argument must be of type string. Received undefined",
             )
@@ -642,7 +643,7 @@ fn place_link(
     let counted: Result<(), String> = (|| {
         let authority =
             ensure_out_authority(out, store_root, out_authority).map_err(|err| err.message)?;
-        // Store-subtree protection (CL-19, BLOCKER 1) needs NO string check
+        // Store-subtree protection needs NO string check
         // here: the forbidden-identity enforcement lives in the walks these
         // very calls perform, and a typed refusal joins every other counted
         // failure below.
@@ -656,7 +657,7 @@ fn place_link(
             .map_err(|err| code_or_message(&err))?
             .is_some()
         {
-            // Anything occupying the path: the script's symlink() fails
+            // Anything occupying the path: symlink() fails
             // EEXIST. Synthesized with the errno spelling, like Node.
             return Err("EEXIST".to_string());
         }

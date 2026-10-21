@@ -9,8 +9,8 @@ use super::common::{self, put_blob, put_manifest, put_record, record_json, TempD
 use super::support::ID;
 
 // ---------------------------------------------------------------------------
-// Gate 1 sixth-audit follow-up A-F1: the mode is fchmod'd onto the STAGING
-// inode BEFORE the publish rename (`durable_write_with_mode`), so the JS
+// The mode is fchmod'd onto the STAGING
+// inode BEFORE the publish rename (`durable_write_with_mode`), so the
 // write→chmod window — in which a hardlink swap onto the published name
 // lands the chmod on a STORE BLOB's inode — does not exist. The drill ports
 // the reviewer's attack shape (a 0o444 store blob hardlinked and swept onto

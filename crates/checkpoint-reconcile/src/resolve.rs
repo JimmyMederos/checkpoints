@@ -17,8 +17,7 @@ use std::path::{Component, Path, PathBuf};
 
 use checkpoint_fs::backend::HandleIdentity;
 
-/// Protected directory segments (
-/// git-agnostic:ratified-path-boundary): ANY path segment matching one of
+/// Protected directory segments: ANY path segment matching one of
 /// these names is a boundary, wherever it sits under the root.
 pub const PROTECTED_DIR_NAMES: &[&str] = &checkpoint_format::layout::VCS_METADATA_NAMES;
 
