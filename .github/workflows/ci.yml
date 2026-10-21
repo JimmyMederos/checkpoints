@@ -143,13 +143,16 @@ jobs:
         if: always()
         shell: bash
         run: |
+          # The test harness may colour its output; strip colour and CRs first.
+          sed -E 's/\x1b\[[0-9;]*m//g; s/\r$//' test.log > plain.log
+          failed=$(grep -E '^test .* \.\.\. FAILED$' plain.log | sort -u || true)
           {
             echo "### Windows test failures"
             echo
-            echo "Failing tests: $(grep -Ec '^test .* \.\.\. FAILED$' test.log || true)"
+            echo "Failing tests: $(printf '%s\n' "$failed" | grep -c . || true)"
             echo
             echo '```'
-            grep -E '^test .* \.\.\. FAILED$' test.log | sort -u || true
+            printf '%s\n' "$failed"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
