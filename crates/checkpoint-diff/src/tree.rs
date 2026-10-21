@@ -120,6 +120,9 @@ pub(crate) fn diff_tree_with_budget(
         accept_different_root: true,
         store_prefix: relative_prefix(&root_path, &store.paths.root),
         floor_prefixes: relative_prefixes(&root_path, &view.floor_paths.clone()),
+        // Nothing is created here, so a name Windows cannot create is only a
+        // name to report, never a reason not to compare.
+        ntfs_names: false,
         ..Default::default()
     };
     let plan = plan_reconcile(&source_manifest, &view.dest, &policy)?;

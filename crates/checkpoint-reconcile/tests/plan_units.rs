@@ -63,6 +63,7 @@ fn observation(entries: Vec<ObservedEntry>) -> TreeObservation {
 fn posix_policy() -> ReconcilePolicy {
     ReconcilePolicy {
         case_insensitive: false,
+        ntfs_names: false,
         mode_observable: true,
         ..ReconcilePolicy::default()
     }
@@ -562,6 +563,82 @@ fn the_case_collision_refusal_names_the_same_pairs_in_any_manifest_order() {
         );
     }
     assert!(seen.windows(2).all(|w| w[0] == w[1]), "{seen:?}");
+}
+
+/// F3 of the PR #3 review: NTFS pairs Σ with σ wherever they sit; the old
+/// `str::to_lowercase` fold turned a word-final Σ into ς, so `ΑΣ` and `ασ`
+/// were planned as two files and written over one another.
+#[test]
+fn a_final_sigma_collides_with_the_small_sigma_as_on_ntfs() {
+    let policy = ReconcilePolicy {
+        case_insensitive: true,
+        ..posix_policy()
+    };
+    for (a, b) in [("ΑΣ", "ασ"), ("ΑΣ", "ας"), ("dir/ΟΔΥΣΣΕΥΣ", "dir/οδυσσευς")]
+    {
+        let source = manifest(vec![mfile(a, 'a', 3, None), mfile(b, 'b', 3, None)]);
+        let err = plan_reconcile(&source, &observation(vec![]), &policy)
+            .expect_err(&format!("{a} and {b} are one name on NTFS"));
+        assert_eq!(err.code, "files/case-collision", "{a} / {b}");
+    }
+    // Two different names stay two files.
+    let source = manifest(vec![mfile("ΑΣ", 'a', 3, None), mfile("ΑΤ", 'b', 3, None)]);
+    assert_eq!(
+        plan_reconcile(&source, &observation(vec![]), &policy)
+            .unwrap()
+            .summary
+            .creates,
+        2
+    );
+}
+
+/// F2 of the PR #3 review: a checkpoint captured on Linux may hold names
+/// NTFS cannot create. On a Windows destination the planner refuses the whole
+/// restore, naming every path, before anything is changed.
+#[test]
+fn an_ntfs_destination_refuses_names_windows_cannot_create_naming_all_of_them() {
+    let source = manifest(vec![
+        mfile("a.txt", 'a', 3, None),
+        mfile("z_pipe|x", 'b', 3, None),
+        mfile("sub/q?mark", 'c', 3, None),
+        mfile("s*tar", 'd', 3, None),
+        mfile("lt<x", 'e', 3, None),
+        mfile("ctl\u{1}x", 'f', 3, None),
+        mfile("dq\"x", 'g', 3, None),
+    ]);
+    let policy = ReconcilePolicy {
+        ntfs_names: true,
+        ..posix_policy()
+    };
+    let err = plan_reconcile(&source, &observation(vec![]), &policy).unwrap_err();
+    assert_eq!(err.code, "files/names-unwritable-on-windows");
+    let paths: Vec<String> = err
+        .detail
+        .get("paths")
+        .and_then(|p| p.as_array())
+        .unwrap()
+        .iter()
+        .map(|row| {
+            row.as_object()
+                .and_then(|o| o.get("path"))
+                .and_then(|p| p.as_str())
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(paths.len(), 6, "{paths:?}");
+    assert!(!paths.iter().any(|p| p == "a.txt"));
+    for p in &paths {
+        let shown = p.escape_debug().to_string();
+        assert!(
+            err.message.contains(&shown),
+            "{p:?} missing from the message"
+        );
+    }
+    assert!(err.message.contains("restore-files"), "{}", err.message);
+    // A POSIX destination plans every one of them.
+    let plan = plan(&source, &observation(vec![]));
+    assert_eq!(plan.summary.creates, 7);
 }
 
 #[test]

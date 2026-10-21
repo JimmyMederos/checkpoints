@@ -255,7 +255,10 @@ fn guard_write(site: &Site<'_>, rel: &str) -> Result<(), CheckpointError> {
 /// or sits beneath another's (compared case-folded, so a case-insensitive
 /// filesystem cannot turn two names into one racing file).
 fn run_is_disjoint(run: &[&ManifestEntry]) -> bool {
-    let key = |rel: &str| rel.replace('\\', "/").trim_matches('/').to_lowercase();
+    // The same fold the planner refuses collisions with (NTFS's, per code
+    // point), so the two checks cannot disagree about which names are one.
+    let key =
+        |rel: &str| checkpoint_fs::ntfs::fold_for_ntfs(rel.replace('\\', "/").trim_matches('/'));
     let mut seen = std::collections::HashSet::with_capacity(run.len());
     for entry in run {
         if !seen.insert(key(entry.path())) {

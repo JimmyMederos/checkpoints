@@ -34,6 +34,7 @@ pub mod backend;
 pub mod budget;
 pub mod error;
 pub mod mounts;
+pub mod ntfs;
 pub mod path;
 pub mod rooted;
 

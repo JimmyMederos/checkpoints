@@ -11,122 +11,13 @@
 // `set_readonly(false)` warns about Unix world-writability; this file is Windows-only.
 #![allow(clippy::permissions_set_readonly_false)]
 
+mod windows_common;
+
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// A scratch directory. Dropping it removes the junctions it knows about
-/// (with `remove_dir`, which removes a junction and never what it points at)
-/// and only then the tree, so cleanup cannot recurse into a junction target.
-struct Scratch {
-    dir: PathBuf,
-    junctions: std::cell::RefCell<Vec<PathBuf>>,
-}
-
-impl Scratch {
-    fn new(tag: &str) -> Scratch {
-        let dir = std::env::temp_dir().join(format!(
-            "checkpoint-cli-windows-destructive-{}-{tag}",
-            std::process::id()
-        ));
-        if dir.exists() {
-            panic!("scratch directory {dir:?} already exists");
-        }
-        std::fs::create_dir_all(&dir).unwrap();
-        Scratch {
-            dir,
-            junctions: Default::default(),
-        }
-    }
-
-    fn path(&self, rel: &str) -> PathBuf {
-        self.dir.join(rel)
-    }
-
-    /// `mklink /J link target`: a real junction (no privilege needed).
-    fn junction(&self, link: &Path, target: &Path) {
-        let status = Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(link)
-            .arg(target)
-            .output()
-            .expect("run mklink");
-        assert!(
-            status.status.success(),
-            "mklink /J failed: {}",
-            String::from_utf8_lossy(&status.stdout)
-        );
-        self.junctions.borrow_mut().push(link.to_path_buf());
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        for junction in self.junctions.borrow().iter() {
-            let _ = std::fs::remove_dir(junction);
-        }
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-struct Outcome {
-    code: i32,
-    stdout: String,
-    stderr: String,
-}
-
-impl Outcome {
-    fn text(&self) -> String {
-        format!("exit {}\n{}{}", self.code, self.stdout, self.stderr)
-    }
-}
-
-fn ckpt(cwd: &Path, args: &[&str]) -> Outcome {
-    let output = Command::new(env!("CARGO_BIN_EXE_ckpt"))
-        .args(args)
-        .current_dir(cwd)
-        .env_remove("CHECKPOINT_ENV_KEY")
-        .output()
-        .expect("spawn ckpt");
-    Outcome {
-        code: output.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-    }
-}
-
-fn must_succeed(outcome: Outcome) -> Outcome {
-    assert_eq!(outcome.code, 0, "{}", outcome.text());
-    outcome
-}
-
-/// `init` + `save` a project that already holds `files`.
-fn project_with(scratch: &Scratch, name: &str, files: &[(&str, &str)]) -> PathBuf {
-    let project = scratch.path(name);
-    std::fs::create_dir_all(&project).unwrap();
-    for (rel, text) in files {
-        let path = project.join(rel);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, text).unwrap();
-    }
-    must_succeed(ckpt(&project, &["init"]));
-    must_succeed(ckpt(&project, &["save", "-m", "first"]));
-    project
-}
-
-fn read(path: impl AsRef<Path>) -> String {
-    std::fs::read_to_string(path).unwrap()
-}
-
-/// Names under `dir`, sorted, as the directory spells them.
-fn names(dir: &Path) -> Vec<String> {
-    let mut out: Vec<String> = std::fs::read_dir(dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    out.sort();
-    out
-}
+use windows_common::{ckpt, must_succeed, names, project_with, read, Outcome, Scratch};
 
 // ---------------------------------------------------------------------------
 // Junctions (reparse points): never followed, never deleted through.

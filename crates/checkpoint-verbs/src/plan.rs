@@ -106,12 +106,12 @@ pub fn near_misses(entries_paths: &[String], selector: &str) -> Vec<String> {
     // the Windows answer compares lowercased
     // entry paths against the lowercased selector for equality AND the
     // dir-prefix arm alike.
-    let folded = selector.to_lowercase();
+    let folded = checkpoint_fs::ntfs::fold_for_ntfs(selector);
     let dir_prefix = format!("{folded}/");
     entries_paths
         .iter()
         .filter(|candidate| {
-            let lower = candidate.to_lowercase();
+            let lower = checkpoint_fs::ntfs::fold_for_ntfs(candidate);
             lower == folded || lower.starts_with(&dir_prefix)
         })
         .take(5)

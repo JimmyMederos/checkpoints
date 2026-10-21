@@ -184,12 +184,16 @@ fn unix_spelling(errno: i32) -> &'static str {
 #[cfg(windows)]
 fn win32_spelling(code: i32) -> &'static str {
     match code {
-        2 | 3 => "ENOENT",    // ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND
-        5 => "EACCES",        // ERROR_ACCESS_DENIED (dosmaperr)
-        32 => "EACCES",       // ERROR_SHARING_VIOLATION (dosmaperr)
-        33 => "EACCES",       // ERROR_LOCK_VIOLATION (dosmaperr)
-        80 => "EEXIST",       // ERROR_FILE_EXISTS (dosmaperr)
-        87 => "EINVAL",       // ERROR_INVALID_PARAMETER
+        2 | 3 => "ENOENT", // ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND
+        5 => "EACCES",     // ERROR_ACCESS_DENIED (dosmaperr)
+        32 => "EACCES",    // ERROR_SHARING_VIOLATION (dosmaperr)
+        33 => "EACCES",    // ERROR_LOCK_VIOLATION (dosmaperr)
+        80 => "EEXIST",    // ERROR_FILE_EXISTS (dosmaperr)
+        87 => "EINVAL",    // ERROR_INVALID_PARAMETER
+        // ERROR_INVALID_NAME (also STATUS_OBJECT_NAME_INVALID, 0xC0000033, through
+        // RtlNtStatusToDosError) and ERROR_BAD_PATHNAME: a name NTFS will not create
+        // (`a|b`, `a?`, a control character). Spelled UNKNOWN until PR #3 review F2.
+        123 | 161 => "EINVAL",
         39 | 112 => "ENOSPC", // ERROR_HANDLE_DISK_FULL / ERROR_DISK_FULL (dosmaperr)
         267 => "ENOTDIR",     // ERROR_DIRECTORY: a file used as a directory, which is also
         // what the filesystem backend reports for a wrong type
@@ -245,6 +249,20 @@ mod tests {
         fs::write(&file, b"x").unwrap();
         let err = fs::read(file.join("child")).unwrap_err();
         assert_eq!(os_code(&err), "ENOTDIR");
+    }
+
+    // PR #3 review F2: a restore that reached a name NTFS cannot create
+    // failed as "UNKNOWN: rename failed". Real OS errors, not numbers made up.
+    #[cfg(windows)]
+    #[test]
+    fn windows_spells_an_invalid_name_as_einval_not_unknown() {
+        let dir = tempdir("invalid-name-win");
+        for bad in ["a|b", "a?b", "a*b", "a<b", "a\"b"] {
+            let err = fs::write(dir.join(bad), b"x").unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(123), "{bad}");
+            assert_eq!(os_code(&err), "EINVAL", "{bad}");
+        }
+        assert_eq!(os_code(&std::io::Error::from_raw_os_error(161)), "EINVAL");
     }
 
     #[cfg(windows)]

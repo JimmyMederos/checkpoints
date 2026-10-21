@@ -432,3 +432,64 @@ fn unlinking_a_file_held_without_share_delete_fails_and_leaves_it_whole() {
     rooted.remove_entry("p.bin").unwrap();
     assert!(rooted.metadata("p.bin").unwrap().is_none());
 }
+
+/// F3 of the PR #3 review, against the real volume. NTFS decides which names
+/// are one file by its `$UpCase` table; this asks it. Every BMP character is
+/// created as `q<c>` with its own spelling as the content; when the create
+/// finds the name already taken, the content says which earlier character it
+/// is the same file as. Every such pair NTFS pairs must also fold together
+/// under `fold_for_ntfs`, or the planner would write two "different" names
+/// into one file. (The fold may pair MORE than NTFS: that only refuses a
+/// restore that would have worked.)
+#[test]
+fn every_pair_of_names_this_ntfs_volume_treats_as_one_folds_together() {
+    use std::io::Write;
+    let tmp = TempDir::new("ntfs-aliases");
+    let dir = tmp.path().join("aliases");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut aliases: Vec<(char, char)> = Vec::new();
+    let mut created = 0usize;
+    for unit in 0x20u32..=0xFFFF {
+        // Surrogates are not characters; the names NTFS refuses are skipped.
+        let Some(c) = char::from_u32(unit) else {
+            continue;
+        };
+        if checkpoint_fs::ntfs::unwritable_reason(&format!("q{c}")).is_some() {
+            continue;
+        }
+        let path = dir.join(format!("q{c}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                write!(file, "{c}").unwrap();
+                created += 1;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let first = std::fs::read_to_string(&path).unwrap();
+                let first = first.chars().next().expect("the file holds its creator");
+                aliases.push((first, c));
+            }
+            Err(_) => {} // a name this volume refuses for another reason
+        }
+    }
+    assert!(created > 60_000, "only {created} names were created");
+    assert!(
+        aliases.len() > 500,
+        "NTFS paired only {} characters; the experiment did not run",
+        aliases.len()
+    );
+    // The review's pair is among them on any volume with the standard table.
+    assert!(aliases.contains(&('\u{3c3}', '\u{3a3}')) || aliases.contains(&('\u{3a3}', '\u{3c3}')));
+    for (a, b) in aliases {
+        assert_eq!(
+            checkpoint_fs::ntfs::fold_for_ntfs(&format!("q{a}")),
+            checkpoint_fs::ntfs::fold_for_ntfs(&format!("q{b}")),
+            "NTFS treats {a:?} (U+{:04X}) and {b:?} (U+{:04X}) as one name; the fold keeps them apart",
+            a as u32,
+            b as u32
+        );
+    }
+}

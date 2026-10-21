@@ -391,13 +391,75 @@ pub fn plan_reconcile(
         });
     }
 
+    // Only what this run would write is judged by the two name checks below:
+    // a scoped restore (`take`) is judged on its selection, which is how the
+    // person gets round a name Windows cannot hold.
+    let is_written =
+        |e: &&ManifestEntry| scope.is_none_or(|selectors| in_selection(selectors, e.path()));
+
+    // --- an NTFS destination cannot hold a name Windows will not create.
+    // Judged here, before the first effect: the restore that used to start
+    // anyway wrote part of the tree and then stopped on the first such name
+    // (`UNKNOWN: rename failed`), leaving an interrupted restore behind
+    // (docs/HAZARDS.md W5, W4).
+    if policy.ntfs_names {
+        let mut unwritable: Vec<(&str, &'static str)> = source
+            .entries()
+            .iter()
+            .filter(|e| is_written(e))
+            .filter_map(|e| {
+                checkpoint_fs::ntfs::unwritable_path_reason(e.path()).map(|why| (e.path(), why))
+            })
+            .collect();
+        if !unwritable.is_empty() {
+            unwritable.sort_by(|a, b| utf16_cmp(a.0, b.0));
+            let rows: Vec<JsonValue> = unwritable
+                .iter()
+                .map(|(path, why)| {
+                    JsonValue::Object(JsonObject::from([
+                        ("path", JsonValue::Str((*path).to_string())),
+                        ("reason", JsonValue::Str((*why).to_string())),
+                    ]))
+                })
+                .collect();
+            let shown: Vec<String> = unwritable
+                .iter()
+                .take(20)
+                .map(|(path, why)| format!("  {}  ({why})", path.escape_debug()))
+                .collect();
+            let more = if unwritable.len() > 20 {
+                format!(
+                    "\n  ...and {} more (all are in --json)",
+                    unwritable.len() - 20
+                )
+            } else {
+                String::new()
+            };
+            return Err(error::refusal(
+                "files/names-unwritable-on-windows",
+                format!(
+                    "this checkpoint holds {} path(s) Windows cannot create, so nothing was changed:\n{}{}\n\
+                     to go on, either copy out only the part Windows can hold with `ckpt take <head> -- <path>...` \
+                     (paths that do not include these; load and restore-files restore everything and cannot be used \
+                     on this checkpoint), or rename these on the machine that made it, save there, and restore that save",
+                    unwritable.len(),
+                    shown.join("\n"),
+                    more
+                ),
+                JsonObject::from([("paths", JsonValue::Array(rows))]),
+            ));
+        }
+    }
+
     // --- case-insensitive destinations cannot hold manifest paths that fold
-    // to the same name.
+    // to the same name. The fold is NTFS's, per code point (see
+    // `checkpoint_fs::ntfs::fold_for_ntfs`): `str::to_lowercase` is not it.
     if policy.case_insensitive {
         let mut folded: Vec<(String, &str)> = source
             .entries()
             .iter()
-            .map(|e| (e.path().to_lowercase(), e.path()))
+            .filter(|e| is_written(e))
+            .map(|e| (checkpoint_fs::ntfs::fold_for_ntfs(e.path()), e.path()))
             .collect();
         // Ties on the folded name break on the original spelling, so the
         // refusal names the same pairs whatever order the manifest listed them.

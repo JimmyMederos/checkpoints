@@ -31,6 +31,12 @@ pub struct ReconcilePolicy {
     /// whose paths collide after case folding.
     /// Defaults to `cfg!(windows)`.
     pub case_insensitive: bool,
+    /// The destination is NTFS: refuse, before anything is changed, a
+    /// manifest that names a path Windows cannot create (`<>"|?*`, control
+    /// characters, a trailing dot or space, a device name, `:`).
+    /// Defaults to `cfg!(windows)`; Linux captures may hold such names, so
+    /// the check belongs to the destination, never to the capture.
+    pub ntfs_names: bool,
     /// Whether the destination platform exposes observable modes
     /// (`MODE_OBSERVABLE = !win32`). When false the mode
     /// verdict is always `unenforceable` and no chmod is ever planned.
@@ -51,6 +57,7 @@ impl Default for ReconcilePolicy {
             expect_root_id: None,
             root_override_captured_for: None,
             case_insensitive: cfg!(windows),
+            ntfs_names: cfg!(windows),
             mode_observable: !cfg!(windows),
             store_prefix: None,
             floor_prefixes: Vec::new(),
