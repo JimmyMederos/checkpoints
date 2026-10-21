@@ -13,7 +13,14 @@
 //! - what `.ckptignore` names is removed without rescue, and its bytes are
 //!   reported first;
 //! - a path that cannot be read refuses the whole reclaim (exit 3);
-//! - what version control would lose refuses it (see [`vcs`]).
+//! - what version control would lose refuses it (see [`vcs`]), including
+//!   repositories hidden under an ignored path and uncommitted edits to
+//!   tracked files there;
+//! - a mount point anywhere in the tree refuses it ([`mounts`]), and the
+//!   delete never crosses one;
+//! - the delete removes only what the verified rescue accounts for, so a
+//!   write that lands after the last verification stops it instead of being
+//!   lost ([`delete`]).
 //!
 //! # The two-part API
 //!

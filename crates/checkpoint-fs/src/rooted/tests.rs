@@ -398,8 +398,13 @@ fn inner_bind_mount_is_refused_by_the_kernel() {
         outside.identity(),
         "it is the mounted dir"
     );
-    // The kernel's own attribute says so...
-    assert_eq!(parent.child_is_mount_root(name).unwrap(), Some(true));
+    // The kernel's own attribute says so where it reports one (Linux 5.8);
+    // an older kernel says nothing, which is never "not a mount".
+    let attr = parent.child_is_mount_root(name).unwrap();
+    assert!(matches!(attr, Some(true) | None), "{attr:?}");
+    let path_attr = crate::mounts::path_is_mount_root(&at).unwrap();
+    assert!(matches!(path_attr, Some(true) | None), "{path_attr:?}");
+    assert_eq!(attr, path_attr, "the handle and path forms agree");
     // ...and the no-cross open refuses with a typed code.
     let err = parent.open_child_root_no_xdev(name).err().unwrap();
     assert_eq!(err.code, "fs/mount-boundary", "{}", err.message);
