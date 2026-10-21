@@ -274,6 +274,9 @@ pub const PAUSE_POINTS: &[&str] = &[
     // `crates/checkpoint-cli/tests/ws_reclaim_safety.rs` and
     // `ws_reclaim_mounts.rs` (see WS_PAUSE_POINTS).
     "ws-reclaim:deleting-recorded-before-delete",
+    // Everything but the root `.git` has been deleted; the history is about
+    // to be looked at one last time and `.git` has not been touched.
+    "ws-reclaim:contents-deleted-git-standing",
     // restore-files: a path has been resolved for unlinking and the unlink
     // has not happened. A harness that makes a mount appear here proves the
     // unlink does not follow the path into it (see RESTORE_PAUSE_POINTS).
@@ -287,7 +290,10 @@ pub const RESTORE_PAUSE_POINTS: &[&str] = &["restore:resolved-before-unlink"];
 /// The `ws reclaim` pause-seam slice of [`PAUSE_POINTS`]: the window between
 /// the last verification and the first removal, proven through the compiled
 /// CLI.
-pub const WS_PAUSE_POINTS: &[&str] = &["ws-reclaim:deleting-recorded-before-delete"];
+pub const WS_PAUSE_POINTS: &[&str] = &[
+    "ws-reclaim:deleting-recorded-before-delete",
+    "ws-reclaim:contents-deleted-git-standing",
+];
 
 /// The CAS repair's pause-seam slice of [`PAUSE_POINTS`], proven through the
 /// store engine (`crates/checkpoint-store/tests/cas_repair.rs`).

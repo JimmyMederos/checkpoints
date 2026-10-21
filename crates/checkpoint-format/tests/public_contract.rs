@@ -250,7 +250,10 @@ fn verb_pause_surfaces_are_exact() {
     assert!(checkpoint_format::seam::PAUSE_POINTS.contains(&"restore:resolved-before-unlink"));
     assert_eq!(
         checkpoint_format::seam::WS_PAUSE_POINTS,
-        &["ws-reclaim:deleting-recorded-before-delete"]
+        &[
+            "ws-reclaim:deleting-recorded-before-delete",
+            "ws-reclaim:contents-deleted-git-standing"
+        ]
     );
     assert!(checkpoint_format::seam::PAUSE_POINTS
         .contains(&"ws-reclaim:deleting-recorded-before-delete"));

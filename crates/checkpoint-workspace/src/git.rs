@@ -350,6 +350,37 @@ pub fn probe(root: &Path, is_protected: &(dyn Fn(&str) -> bool + Sync)) -> Vcs {
     }))
 }
 
+/// A digest of everything that would make a commit, a stash or a branch move
+/// visible: every ref and its object, the stash list, HEAD. `None` where there
+/// is no `.git` DIRECTORY at the root (a linked worktree's history lives in a
+/// shared repository this tree does not own). Cheap: no tree walk.
+pub fn history_snapshot(root: &Path) -> Result<Option<String>, String> {
+    let is_dir = std::fs::symlink_metadata(root.join(".git")).is_ok_and(|m| m.is_dir());
+    if !is_dir {
+        return Ok(None);
+    }
+    let mut acc = Vec::new();
+    for args in [
+        &["for-each-ref", "--format=%(refname) %(objectname)"][..],
+        &["stash", "list", "--format=%gd %H"][..],
+        &["rev-parse", "-q", "--verify", "HEAD"][..],
+        &["symbolic-ref", "-q", "HEAD"][..],
+    ] {
+        match run(root, args) {
+            Ok(out) => acc.extend_from_slice(&out),
+            // An unborn HEAD or a detached one answers "no" to a question:
+            // that is a fact, part of the snapshot.
+            Err(GitError::Failed { stderr }) => {
+                acc.extend_from_slice(b"failed:");
+                acc.extend_from_slice(stderr.lines().next().unwrap_or("").as_bytes());
+            }
+            Err(other) => return Err(other.reason()),
+        }
+        acc.push(0);
+    }
+    Ok(Some(checkpoint_format::sha256_hex(&acc)))
+}
+
 /// `git ls-files -v -z` output: NUL-terminated `<tag> <path>`. The tag is `H`
 /// for an ordinary cached file; `S` is skip-worktree and a lowercase tag is
 /// assume-unchanged, both of which hide edits from `git status`. Returns every

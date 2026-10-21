@@ -423,8 +423,12 @@ fn reclaim_paused(sb: &Sandbox, during: impl FnOnce()) -> ws_sandbox::Out {
 /// misspelt or retired name cannot leave the interleaving silently untested.
 #[test]
 fn the_declared_ws_pause_points_are_exactly_the_one_these_suites_arm() {
-    assert_eq!(checkpoint_format::seam::WS_PAUSE_POINTS, &[PAUSE]);
+    assert_eq!(
+        checkpoint_format::seam::WS_PAUSE_POINTS,
+        &[PAUSE, PAUSE_GIT_STANDING]
+    );
     assert!(checkpoint_format::seam::PAUSE_POINTS.contains(&PAUSE));
+    assert!(checkpoint_format::seam::PAUSE_POINTS.contains(&PAUSE_GIT_STANDING));
 }
 
 fn trash_tree(sb: &Sandbox) -> PathBuf {
@@ -533,8 +537,11 @@ fn a_nested_repository_that_appears_late_in_an_ignored_root_stops_the_delete() {
     );
     let out = reclaim_paused(&sb, || writer.go());
     assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    // The last look before the first unlink now sees it (it used to be the
+    // delete's own walk that stopped on it, as ws/changed-after-verify):
+    // either way nothing is deleted and the repository stays.
     assert!(
-        out.stderr.contains("ws/changed-after-verify"),
+        out.stderr.contains("ws/nested-vcs-ignored"),
         "{}",
         out.stderr
     );
@@ -1296,4 +1303,162 @@ fn a_rescue_whose_recorded_policy_digest_disagrees_is_cannot_tell() {
         out.stdout
     );
     assert!(trash.join("src/lib.rs").exists(), "nothing was deleted");
+}
+
+// ---------------------------------------------------------------------
+// Second review: the history is looked at last, and .git goes last
+// ---------------------------------------------------------------------
+
+const PAUSE_GIT_STANDING: &str = "ws-reclaim:contents-deleted-git-standing";
+
+/// `ws reclaim <workspace> --yes` paused at `pause`; `during` runs while it
+/// waits there.
+fn reclaim_paused_at(
+    sb: &Sandbox,
+    workspace: &str,
+    pause: &str,
+    during: impl FnOnce(),
+) -> ws_sandbox::Out {
+    let signal =
+        sb.0.join(format!("pause-{}.signal", pause.replace([':', '/'], "_")));
+    let release =
+        sb.0.join(format!("pause-{}.release", pause.replace([':', '/'], "_")));
+    let child = Command::new(ws_sandbox::BIN)
+        .current_dir(sb.project())
+        .args(["ws", "reclaim", workspace, "--yes", "--json"])
+        .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
+        .env("CHECKPOINT_PAUSE_AT", pause)
+        .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
+        .env("CHECKPOINT_PAUSE_RELEASE", &release)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ckpt");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !signal.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the pause seam {pause} never engaged"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    during();
+    fs::write(&release, b"go\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    ws_sandbox::Out {
+        code: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+#[test]
+fn history_made_at_the_last_moment_before_the_first_unlink_stops_the_delete() {
+    if !git_available() {
+        return;
+    }
+    for what in ["commit", "stash"] {
+        let (sb, dir, id) = tracked_vendor("last-look");
+        let parent = dir.parent().unwrap().to_path_buf();
+        // The pause is AFTER the rescue is verified and stamped and the
+        // record says deleting: everything the earlier re-check could have
+        // seen is already behind us.
+        let out = reclaim_paused_at(&sb, "main", PAUSE, || {
+            let trash = trash_of(&parent);
+            // No file changes: the tree still matches the rescue exactly, so
+            // only a look at the HISTORY can notice.
+            match what {
+                "commit" => {
+                    git(
+                        &trash,
+                        &["commit", "-q", "--allow-empty", "-m", "last moment"],
+                    );
+                }
+                _ => {
+                    // A stash commit has two parents: HEAD and the index.
+                    let index = git(
+                        &trash,
+                        &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "index"],
+                    );
+                    let wip = git(
+                        &trash,
+                        &[
+                            "commit-tree",
+                            "HEAD^{tree}",
+                            "-p",
+                            "HEAD",
+                            "-p",
+                            index.trim(),
+                            "-m",
+                            "wip",
+                        ],
+                    );
+                    git(&trash, &["stash", "store", "-m", "last moment", wip.trim()]);
+                }
+            }
+        });
+        assert_eq!(out.code, 1, "{what}: {}{}", out.stdout, out.stderr);
+        let want = if what == "commit" {
+            "ws/clone-unpushed-commits"
+        } else {
+            "ws/clone-stashes"
+        };
+        assert!(out.stdout.contains(want), "{what}: {}", out.stdout);
+        // Nothing was deleted: the whole tree, its .git and the history stand.
+        let trash = trash_of(&parent);
+        assert!(trash.join(".git").exists(), "{what}");
+        assert!(trash.join("vendor/dep.c").exists(), "{what}");
+        assert!(trash.join("src").exists(), "{what}");
+        let log = git(&trash, &["log", "--format=%s", "-1"]);
+        let stashes = git(&trash, &["stash", "list"]);
+        assert!(
+            log.contains("last moment") || stashes.contains("stash@{0}"),
+            "{what}: {log} {stashes}"
+        );
+        assert_eq!(text(&sb.record(&id), &["state"]), "reclaiming", "{what}");
+        // Asking again is refused for the same reason, not "finished".
+        let again = sb.ckpt(&["ws", "reclaim", "main", "--yes", "--json"]);
+        assert_eq!(again.code, 1, "{what}: {}{}", again.stdout, again.stderr);
+        assert!(trash.join(".git").exists());
+    }
+}
+
+#[test]
+fn history_made_while_the_rest_was_deleted_stops_before_the_dot_git_goes() {
+    if !git_available() {
+        return;
+    }
+    let (sb, dir, id) = tracked_vendor("git-last");
+    let parent = dir.parent().unwrap().to_path_buf();
+    // Paused with everything but `.git` already deleted.
+    let out = reclaim_paused_at(&sb, "main", PAUSE_GIT_STANDING, || {
+        let trash = trash_of(&parent);
+        let left: Vec<String> = fs::read_dir(&trash)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, [".git"], "only the repository is left at this point");
+        git(
+            &trash,
+            &[
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "made during the delete",
+            ],
+        );
+    });
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("ws/history-changed"), "{}", out.stdout);
+    let trash = trash_of(&parent);
+    let log = git(&trash, &["log", "--format=%s", "-1"]);
+    assert!(log.contains("made during the delete"), "{log}");
+    assert_eq!(text(&sb.record(&id), &["state"]), "reclaiming");
+    assert!(text(&sb.record(&id), &["reclaim", "note"]).contains("changed"));
+    // With the commit safe elsewhere (pushed), finishing completes.
+    git(&trash, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    let done = sb.ckpt(&["ws", "reclaim", "main", "--yes", "--json"]);
+    assert_eq!(done.code, 0, "{}{}", done.stdout, done.stderr);
+    assert!(!parent.join(".ckpt-trash").exists());
 }

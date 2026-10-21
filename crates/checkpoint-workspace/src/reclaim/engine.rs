@@ -52,7 +52,7 @@ use checkpoint_reconcile::manifest::ManifestEntry;
 use checkpoint_store::seam::{crash_point, pause_point};
 use checkpoint_store::{HeadStore, Publisher};
 
-use super::delete::{remove_known, Known, Removed};
+use super::delete::{remove_known_gated, Known, Removed};
 use super::rescue::{check_tree, marker_agrees, save_and_tag, verify_objects, StoreIdentity};
 use super::vcs::{Storage, VcsReclaim};
 use super::{Plan, ReclaimPlan, ResumePlan, TRASH_DIR};
@@ -438,6 +438,7 @@ impl<'a> Run<'a> {
                 .policy
                 .as_ref()
                 .map(|p| crate::saved::ignore_digest(&p.ignore)),
+            delete_started: false,
             rescue_checkpoint: Some(tip.clone()),
             started_at: now_iso(),
             reclaimed_at: None,
@@ -755,7 +756,25 @@ impl<'a> Run<'a> {
         crash_point("ws-reclaim:deleting-recorded-nothing-deleted");
         pause_point("ws-reclaim:deleting-recorded-before-delete");
 
-        let removed = self.delete(&trash, tree, &known)?;
+        // THE LAST LOOK, immediately before the first unlink (everything
+        // above, the walk, the hashing, the rescue, the stamp, the record,
+        // takes time in which a commit, a stash or an edit can land). Once the
+        // delete has begun (`delete_started`) files are gone and their
+        // absence must not be read as edits, so the look is made only before.
+        let began = self
+            .record
+            .reclaim
+            .as_ref()
+            .is_some_and(|info| info.delete_started);
+        let snapshot = if began {
+            None
+        } else {
+            let snapshot = self.last_look(&trash)?;
+            self.mark_delete_started()?;
+            snapshot
+        };
+
+        let removed = self.delete(&trash, tree, &known, snapshot)?;
         crash_point("ws-reclaim:tree-gone-record-unfinished");
 
         // A resumed deletion only saw what was left; the figure measured
@@ -1042,6 +1061,142 @@ impl<'a> Run<'a> {
         )
     }
 
+    /// The last look before the first unlink: the full history questions (the
+    /// plan's, under the policy this run began with) asked of the tree as it
+    /// stands, plus a snapshot of its refs, stash and HEAD for the gate before
+    /// `.git`. A refusal here leaves the tree in the trash under the
+    /// reclaiming record (the rescue is already final) and says so.
+    fn last_look(&self, trash: &Trash) -> Result<Option<String>, CheckpointError> {
+        let policy = self.trash_policy(&trash.path)?;
+        let status =
+            workspace_status_under(&trash.path, &self.store, Some(&self.head), Some(&policy))
+                .map_err(|err| {
+                    self.stopped_history(&refusal(
+                        "ws/cannot-tell",
+                        format!("the tree could not be looked at again: {}", err.message),
+                        JsonObject::new(),
+                    ))
+                })?;
+        let (blockers, _) = super::history_blockers(&trash.path, &status, self.keep_branch);
+        if let Some(primary) = blockers
+            .iter()
+            .find(|b| b.cannot_tell)
+            .or_else(|| blockers.first())
+        {
+            let all: Vec<&str> = blockers.iter().map(|b| b.code).collect();
+            return Err(self.stopped_history(&refusal(
+                primary.code,
+                format!(
+                    "{} (everything that now refuses: {})",
+                    primary.message,
+                    all.join(", ")
+                ),
+                JsonObject::new(),
+            )));
+        }
+        crate::git::history_snapshot(&trash.path).map_err(|why| {
+            self.stopped_history(&refusal(
+                "ws/cannot-tell",
+                format!("the repository's history could not be read: {why}"),
+                JsonObject::new(),
+            ))
+        })
+    }
+
+    /// The gate in front of the root `.git`: the history is what it was at the
+    /// last look, and the repository still passes the plan's own questions
+    /// (unpushed commits, stashes, an operation in progress...). Asked on the
+    /// repository alone, so it works with the rest of the tree already gone.
+    fn git_gate(&self, tree: &Path, snapshot: Option<&str>) -> Result<(), CheckpointError> {
+        if let Some(then) = snapshot {
+            match crate::git::history_snapshot(tree) {
+                Ok(Some(now)) if now == then => {}
+                Ok(_) => {
+                    return Err(refusal(
+                        "ws/history-changed",
+                        "the repository's refs, stash or HEAD changed while the rest of the tree \
+                         was being deleted (a commit, a stash or a branch move)",
+                        JsonObject::new(),
+                    ))
+                }
+                Err(why) => {
+                    return Err(refusal(
+                        "ws/cannot-tell",
+                        format!("the repository's history could not be read: {why}"),
+                        JsonObject::new(),
+                    ))
+                }
+            }
+        }
+        let facts = super::vcs::probe(tree);
+        let blockers = super::vcs::blockers(&facts, self.keep_branch);
+        if let Some(primary) = blockers
+            .iter()
+            .find(|b| b.cannot_tell)
+            .or_else(|| blockers.first())
+        {
+            return Err(refusal(
+                primary.code,
+                primary.message.clone(),
+                JsonObject::new(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Record that the first unlink is about to happen (see `last_look`).
+    fn mark_delete_started(&mut self) -> Result<(), CheckpointError> {
+        let op = self.op.clone();
+        let (updated, ()) = self
+            .registry
+            .update("ws-reclaim", &self.record.workspace_id, |r| {
+                match r.reclaim.as_mut() {
+                    Some(info) if info.op == op => {
+                        info.delete_started = true;
+                        Ok(())
+                    }
+                    _ => Err(refusal(
+                        "ws/busy",
+                        "the reclaim record changed under this run",
+                        JsonObject::new(),
+                    )),
+                }
+            })?;
+        self.record = updated;
+        Ok(())
+    }
+
+    /// The history changed (or could not be read) between the rescue and the
+    /// delete. The tree stays in the trash, whole or with only its `.git`
+    /// left, and the record says why.
+    fn stopped_history(&self, err: &CheckpointError) -> CheckpointError {
+        let note = format!("the delete stopped: {}", err.message);
+        let op = self.op.clone();
+        let _ = self
+            .registry
+            .update("ws-reclaim", &self.record.workspace_id, |r| {
+                if let Some(info) = r.reclaim.as_mut() {
+                    if info.op == op {
+                        info.note = Some(note.clone());
+                    }
+                }
+                Ok(())
+            });
+        stopped(
+            &self.record,
+            format!(
+                "{}. Nothing in the repository was deleted. Deal with it (push or save what is \
+                 in {}), then run the command below to finish",
+                err.message,
+                self.record
+                    .reclaim
+                    .as_ref()
+                    .map_or("the trash area", |i| i.trash_path.as_str())
+            ),
+            err.code,
+        )
+    }
+
     /// The delete found a file the rescue does not account for. Record why in
     /// the reclaiming record (best effort: the tree and the rescue are what
     /// matter) and say what to do.
@@ -1148,18 +1303,47 @@ impl<'a> Run<'a> {
     }
 
     /// Delete the tree's contents and root, and witness that it is gone.
+    ///
+    /// The root `.git` is removed LAST. Everything else goes first; then the
+    /// history is looked at once more (`git_gate`) against the snapshot taken
+    /// at the last look, and only if nothing changed does `.git` go. A commit
+    /// or stash made while the rest was being deleted is in a `.git` that is
+    /// still whole, and stops the delete there.
+    ///
+    /// THE RESIDUAL WINDOW, stated plainly: a commit made after `git_gate`
+    /// and before (or while) `.git` itself is removed is lost with it. Nothing
+    /// here can close that, because the repository is the only place the
+    /// commit exists and unlinking it is the delete. It is the length of one
+    /// directory removal, not of the reclaim.
     fn delete(
         &self,
         trash: &Trash,
         tree: PlatformRootedDir,
         known: &Known,
+        snapshot: Option<String>,
     ) -> Result<Removed, CheckpointError> {
-        let removed = remove_known(&tree, known, &mut |n| {
-            if n == 1 {
-                crash_point("ws-reclaim:mid-delete");
-            }
-        })
+        let mut before_git = || -> Result<(), CheckpointError> {
+            pause_point("ws-reclaim:contents-deleted-git-standing");
+            self.git_gate(&trash.path, snapshot.as_deref())
+        };
+        let removed = remove_known_gated(
+            &tree,
+            known,
+            &mut |n| {
+                if n == 1 {
+                    crash_point("ws-reclaim:mid-delete");
+                }
+            },
+            &mut before_git,
+        )
         .map_err(|err| {
+            // The history gate's own refusals pass through unchanged: they
+            // name what changed, and the tree (with its `.git`) stays.
+            if err.code.starts_with("ws/")
+                && !matches!(err.code, "ws/delete-failed" | "ws/changed-after-verify")
+            {
+                return self.stopped_history(&err);
+            }
             // A mount in the tree cannot be saved away or waited out: a rerun
             // is refused by the same mount. Say to unmount it.
             let mounts = super::mounts::scan_tree(&trash.path);

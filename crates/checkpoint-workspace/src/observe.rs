@@ -377,6 +377,7 @@ fn measure_ignored(root: &Path, pruned: &[PrunedRow]) -> Measured {
         .into_inner()
         .unwrap_or_else(|p| p.into_inner());
     metadata.sort_by(|a, b| checkpoint_capture::utf16_code_unit_cmp(a, b));
+    metadata.dedup();
     let mounts = shared
         .mounts_met
         .into_inner()

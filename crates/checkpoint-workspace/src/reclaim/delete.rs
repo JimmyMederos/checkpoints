@@ -223,9 +223,28 @@ pub fn remove_known(
     known: &Known,
     after_each: &mut dyn FnMut(u64),
 ) -> Result<Removed, CheckpointError> {
-    remove_with(dir, known, after_each, &|parent, child| {
-        parent.device == child.device
-    })
+    remove_known_gated(dir, known, after_each, &mut || Ok(()))
+}
+
+/// [`remove_known`] that removes the root `.git` LAST and asks `before_git`
+/// first. Everything else in the tree is deleted before the repository is
+/// touched; then `before_git` takes one more look at the history (a commit or
+/// a stash made while the rest was being deleted lives in `.git`, which is
+/// still whole), and an error from it stops the delete with `.git` standing.
+/// The one window left is the deletion of `.git` itself.
+pub fn remove_known_gated(
+    dir: &PlatformRootedDir,
+    known: &Known,
+    after_each: &mut dyn FnMut(u64),
+    before_git: &mut dyn FnMut() -> Result<(), CheckpointError>,
+) -> Result<Removed, CheckpointError> {
+    remove_with(
+        dir,
+        known,
+        after_each,
+        &|parent, child| parent.device == child.device,
+        before_git,
+    )
 }
 
 /// [`remove_known`] with the volume comparison supplied: `same_volume`
@@ -236,18 +255,25 @@ fn remove_with(
     known: &Known,
     after_each: &mut dyn FnMut(u64),
     same_volume: &dyn Fn(HandleIdentity, HandleIdentity) -> bool,
+    before_git: &mut dyn FnMut() -> Result<(), CheckpointError>,
 ) -> Result<Removed, CheckpointError> {
-    let mut removed = Removed::default();
-    remove_into(
-        dir,
-        "",
-        Region::Data,
-        known,
-        &mut removed,
+    let mut walk = Walk {
+        removed: Removed::default(),
         after_each,
         same_volume,
-    )?;
-    Ok(removed)
+        before_git,
+    };
+    remove_into(dir, "", Region::Data, known, &mut walk)?;
+    Ok(walk.removed)
+}
+
+/// What a delete carries down the tree: its running count and the three
+/// callbacks (progress, the volume comparison, the gate before `.git`).
+struct Walk<'a> {
+    removed: Removed,
+    after_each: &'a mut dyn FnMut(u64),
+    same_volume: &'a dyn Fn(HandleIdentity, HandleIdentity) -> bool,
+    before_git: &'a mut dyn FnMut() -> Result<(), CheckpointError>,
 }
 
 /// Remove EVERYTHING beneath `dir`, with no accounting. The same mechanics as
@@ -269,7 +295,13 @@ pub fn remove_contents_with(
     after_each: &mut dyn FnMut(u64),
     same_volume: &dyn Fn(HandleIdentity, HandleIdentity) -> bool,
 ) -> Result<Removed, CheckpointError> {
-    remove_with(dir, &Known::unrestricted(), after_each, same_volume)
+    remove_with(
+        dir,
+        &Known::unrestricted(),
+        after_each,
+        same_volume,
+        &mut || Ok(()),
+    )
 }
 
 /// Is `meta` (the file's stat right now) the file `witness` verified?
@@ -330,11 +362,15 @@ fn remove_into(
     shown: &str,
     inherited: Region,
     known: &Known,
-    removed: &mut Removed,
-    after_each: &mut dyn FnMut(u64),
-    same_volume: &dyn Fn(HandleIdentity, HandleIdentity) -> bool,
+    w: &mut Walk<'_>,
 ) -> Result<(), CheckpointError> {
-    let entries = dir.root_entries()?;
+    let mut entries = dir.root_entries()?;
+    // At the tree's root the repository's own `.git` goes LAST, behind the
+    // gate (see `remove_known_gated`).
+    let at_root = shown.is_empty();
+    if at_root {
+        entries.sort_by_key(|e| e.name == ".git");
+    }
     // A Checkpoints store that appeared beneath an ignored root after the plan
     // looked: its checkpoints exist nowhere else.
     if inherited == Region::Ignored && !known.unrestricted && {
@@ -362,6 +398,9 @@ fn remove_into(
                 shown,
             ));
         };
+        if at_root && name == ".git" && !known.unrestricted {
+            (w.before_git)()?;
+        }
         let here = format!("{shown}/{name}");
         let rel = here.trim_start_matches('/');
         let region = known.region(rel, inherited);
@@ -419,7 +458,7 @@ fn remove_into(
                     }
                 }
             };
-            if !same_volume(dir.identity(), child.identity()) {
+            if !(w.same_volume)(dir.identity(), child.identity()) {
                 return Err(failure(
                     format!(
                         "{here} is on a different volume than the tree (a mount point); it was \
@@ -433,18 +472,10 @@ fn remove_into(
                     dir.chmod_dir(name, mode | 0o700)?;
                 }
             }
-            remove_into(
-                &child,
-                &here,
-                region,
-                known,
-                removed,
-                after_each,
-                same_volume,
-            )?;
+            remove_into(&child, &here, region, known, w)?;
             drop(child);
             match dir.remove_empty_dir(name) {
-                Ok(()) => removed.dirs += 1,
+                Ok(()) => w.removed.dirs += 1,
                 // Gone already (another run finishing the same reclaim).
                 Err(_) if dir.metadata(name)?.is_none() => {}
                 Err(err) => {
@@ -483,10 +514,10 @@ fn remove_into(
             };
             dir.remove_entry(name)
                 .map_err(|err| failure(format!("{here}: {}", err.message), &here))?;
-            removed.files += 1;
-            removed.bytes = removed.bytes.saturating_add(len);
+            w.removed.files += 1;
+            w.removed.bytes = w.removed.bytes.saturating_add(len);
         }
-        after_each(removed.files + removed.dirs);
+        (w.after_each)(w.removed.files + w.removed.dirs);
     }
     Ok(())
 }
