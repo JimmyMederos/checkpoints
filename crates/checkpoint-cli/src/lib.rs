@@ -45,6 +45,7 @@ pub mod emit;
 mod file_verbs;
 mod gc_verb;
 mod head_verbs;
+mod heads_view;
 mod log_view;
 pub mod mutations;
 pub mod refusal;
@@ -324,7 +325,8 @@ fn dispatch(argv: &[String], stdout: &mut impl Write) -> Result<i32, CliError> {
             let (opened, _) = open(&parsed)?;
             let against = parsed.flag("against").unwrap_or("main");
             let listing = answers::list_heads_answer(&opened.store, against)?;
-            emit(&parsed, &listing, &render::heads_lines(&listing), stdout)?;
+            let lines = heads_view::heads_lines(&opened, &listing, parsed.flag_bool("all"));
+            emit(&parsed, &listing, &lines, stdout)?;
             Ok(0)
         }
         "log" => {

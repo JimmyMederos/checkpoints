@@ -136,10 +136,16 @@ pub fn heads_lines(listing: &JsonValue) -> Vec<String> {
         } else {
             ""
         };
+        // A name longer than the column still gets room before the serial.
+        let name_column = if name.encode_utf16().count() >= 28 {
+            format!("{name}  ")
+        } else {
+            pad_end(name, 28)
+        };
         lines.push(format!(
             "{} {}{}{}{}{}",
             if current { "*" } else { " " },
-            pad_end(name, 28),
+            name_column,
             serial_or_state,
             diverged,
             cost,
