@@ -225,12 +225,21 @@ fn head_verbs_load_the_shared_key_before_any_mutation() {
         let journal_before = std::fs::read(world.cwd.join(".checkpoints/journal.jsonl")).unwrap();
         let outcome = run(&world.cwd, &args);
         assert_eq!(outcome.code, 1);
+        #[cfg(not(windows))]
         assert!(
             outcome.stderr.contains("ENOENT")
                 || outcome.stderr.contains("not found")
-                || outcome.stderr.contains("No such file")
-                // Windows' wording for ERROR_PATH_NOT_FOUND.
-                || outcome.stderr.contains("cannot find the path"),
+                || outcome.stderr.contains("No such file"),
+            "{}",
+            outcome.stderr
+        );
+        // Windows spells ERROR_PATH_NOT_FOUND (3) its own way; exact, not a
+        // loosening of the Linux assertion above.
+        #[cfg(windows)]
+        assert!(
+            outcome.stderr.contains(
+                "code: 3, kind: NotFound, message: \"The system cannot find the path specified.\""
+            ),
             "{}",
             outcome.stderr
         );

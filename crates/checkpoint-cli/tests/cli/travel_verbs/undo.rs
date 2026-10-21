@@ -299,11 +299,15 @@ fn undo_loads_key_before_travel_and_invalid_key_leaves_everything_untouched() {
         "/definitely/missing/checkpoint-wave2-key",
     ]);
     assert_eq!(refused.code, 1);
+    #[cfg(not(windows))]
+    assert!(refused.stderr.contains("No such file") || refused.stderr.contains("os error"));
+    // Windows spells ERROR_PATH_NOT_FOUND (3) its own way; exact, not a
+    // loosening of the Linux assertion above.
+    #[cfg(windows)]
     assert!(
-        refused.stderr.contains("No such file")
-            || refused.stderr.contains("os error")
-            // Windows' wording for ERROR_PATH_NOT_FOUND.
-            || refused.stderr.contains("cannot find the path"),
+        refused.stderr.contains(
+            "code: 3, kind: NotFound, message: \"The system cannot find the path specified.\""
+        ),
         "{}",
         refused.stderr
     );

@@ -254,16 +254,18 @@ fn protected_selector_names_boundary_and_resolved_place() {
         err.detail.get("boundary"),
         Some(&checkpoint_format::JsonValue::from(".git"))
     );
-    // Compared as paths: the product joins with the platform separator, the
-    // test spelled the selector with `/`.
-    let resolved = err
-        .detail
-        .get("resolved")
-        .and_then(checkpoint_format::JsonValue::as_str)
-        .expect("resolved is a string");
+    // The product joins the selector onto the root with the platform's
+    // separators, so the expected text is spelled per OS, and compared as
+    // exact text on both (Linux exactly as it was).
+    #[cfg(not(windows))]
+    let expected = w.project_main.join(".git/config");
+    #[cfg(windows)]
+    let expected = w.project_main.join(".git").join("config");
     assert_eq!(
-        std::path::Path::new(resolved),
-        w.project_main.join(".git/config")
+        err.detail.get("resolved"),
+        Some(&checkpoint_format::JsonValue::from(
+            expected.display().to_string()
+        ))
     );
 }
 

@@ -101,7 +101,7 @@ pub fn link_unsupported(path: &str) -> CheckpointError {
             (
                 "hint",
                 JsonValue::from(
-                    "move the link out of the project and run the command again (a line in .ckptignore lets save skip it, but load and restore-files still refuse while it is there)",
+                    "move the link out of the project and run the command again. A line in .ckptignore lets `save` skip it, but `diff`, `load`, `take` and `restore-files` look at the whole tree and still refuse while the link is anywhere in it, ignored or not",
                 ),
             ),
         ]),
