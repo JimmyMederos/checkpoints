@@ -119,3 +119,43 @@ pub fn names(dir: &Path) -> Vec<String> {
     out.sort();
     out
 }
+
+/// Run `ckpt` armed to PAUSE at the named seam, and call `while_paused` once
+/// it has engaged: the deterministic way to play a second program that acts
+/// between two steps of one restore. The pause points need
+/// `CHECKPOINT_ALLOW_PAUSE_POINTS=1`, which only this harness sets.
+pub fn ckpt_paused(cwd: &Path, seam: &str, args: &[&str], while_paused: impl FnOnce()) -> Outcome {
+    let tag = format!("{}-{}", std::process::id(), seam.replace(':', "_"));
+    let signal = cwd.join(format!("pause-signal-{tag}"));
+    let release = cwd.join(format!("pause-release-{tag}"));
+    let child = Command::new(env!("CARGO_BIN_EXE_ckpt"))
+        .args(args)
+        .current_dir(cwd)
+        .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
+        .env("CHECKPOINT_PAUSE_AT", seam)
+        .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
+        .env("CHECKPOINT_PAUSE_RELEASE", &release)
+        .env_remove("CHECKPOINT_ENV_KEY")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn ckpt");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !signal.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "pause seam {seam} did not engage"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    while_paused();
+    std::fs::write(&release, b"release\n").unwrap();
+    let output = child.wait_with_output().expect("wait for ckpt");
+    let _ = std::fs::remove_file(&signal);
+    let _ = std::fs::remove_file(&release);
+    Outcome {
+        code: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}

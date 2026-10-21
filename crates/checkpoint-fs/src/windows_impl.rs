@@ -12,19 +12,22 @@
 //!
 //! ## Invariants (the contract this module owes the crate)
 //!
-//! - I1. Every walking lookup resolves ONE component relative to THIS
-//!   directory's handle (`OBJECT_ATTRIBUTES.RootDirectory` + counted
-//!   `ObjectName`). No absolute path is re-resolved after `open_root` for
-//!   walking, staging, rename, delete, metadata, or chmod (C2/R1). The two
-//!   documented exceptions — enumeration (`FindFirstFileW`) and link
-//!   creation (`CreateSymbolicLinkW`) — have no handle-relative public API;
-//!   they derive the parent's CURRENT path from its handle
-//!   (`GetFinalPathNameByHandleW`) at call time and append exactly one
-//!   component, so a renamed ancestor cannot redirect them to a stale
-//!   location. The residual query→call window (an attacker racing a
-//!   rename-and-replant of the derived path) is recorded honestly here: it
-//!   requires rename authority over the tree itself, and the authority
-//!   layer's witness/revalidate pattern (R2) is the mitigation.
+//! - I1. Every lookup resolves ONE component relative to THIS directory's
+//!   handle (`OBJECT_ATTRIBUTES.RootDirectory` + counted `ObjectName`). No
+//!   absolute path is re-resolved after `open_root` for walking, staging,
+//!   rename, enumeration, delete, metadata, or chmod (C2/R1). A rename is
+//!   `NtSetInformationFile` with `FILE_RENAME_INFORMATION.RootDirectory` set
+//!   to the held destination handle and a relative name; a listing is
+//!   `NtQueryDirectoryFile` on a fresh handle opened relative to the held one.
+//!   (Both used to derive the directory's current path with
+//!   `GetFinalPathNameByHandleW` and could be redirected by a swap between the
+//!   query and the call: docs/HAZARDS.md W14.) The one documented exception is
+//!   link creation (`CreateSymbolicLinkW`): it has no handle-relative form, so
+//!   it derives the parent's CURRENT path from its handle at call time and
+//!   appends exactly one component; the residual query-to-call window needs
+//!   rename authority over the tree itself, creating a link needs a privilege
+//!   Windows withholds, and the authority layer's witness/revalidate pattern
+//!   (R2) is the mitigation.
 //! - I2. No-follow is per-component and kernel-enforced. The win32
 //!   semantics split (measured on the leg machine): `OBJ_DONT_REPARSE`
 //!   REFUSES a symlink/junction/reparse point at any component — the
@@ -78,29 +81,30 @@ use std::ptr;
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    NtCreateFile, FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
-    FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+    FileFullDirectoryInformation, FileRenameInformation, FileRenameInformationEx, NtCreateFile,
+    NtQueryDirectoryFile, NtSetInformationFile, FILE_CREATE, FILE_DIRECTORY_FILE,
+    FILE_FULL_DIR_INFORMATION, FILE_INFORMATION_CLASS, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
+    FILE_OPEN_REPARSE_POINT, FILE_RENAME_INFORMATION, FILE_RENAME_POSIX_SEMANTICS,
+    FILE_RENAME_REPLACE_IF_EXISTS, FILE_SYNCHRONOUS_IO_NONALERT,
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, DuplicateHandle, GetLastError, RtlNtStatusToDosError, DUPLICATE_SAME_ACCESS,
     ERROR_CANT_RESOLVE_FILENAME as WIN_ERROR_CANT_RESOLVE_FILENAME,
-    ERROR_DIRECTORY as WIN_ERROR_DIRECTORY, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER,
-    ERROR_NO_MORE_FILES, FILETIME, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
-    NTSTATUS, STATUS_REPARSE_POINT_ENCOUNTERED, STATUS_STOPPED_ON_SYMLINK, STILL_ACTIVE,
-    UNICODE_STRING,
+    ERROR_DIRECTORY as WIN_ERROR_DIRECTORY, ERROR_INVALID_PARAMETER, FILETIME, GENERIC_READ,
+    GENERIC_WRITE, HANDLE, NTSTATUS, STATUS_REPARSE_POINT_ENCOUNTERED, STATUS_STOPPED_ON_SYMLINK,
+    STILL_ACTIVE, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateSymbolicLinkW, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx, FileIdInfo,
-    FileRenameInfo, FindClose, FindFirstFileW, FindNextFileW, GetFileInformationByHandle,
-    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, SetFileInformationByHandle,
-    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ACCESS_RIGHTS, FILE_ADD_FILE,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+    SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ACCESS_RIGHTS,
+    FILE_ADD_FILE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
     FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
-    FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
-    SYMBOLIC_LINK_FLAG_DIRECTORY, SYNCHRONIZE, WIN32_FIND_DATAW,
+    FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+    FILE_WRITE_ATTRIBUTES, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
+    SYMBOLIC_LINK_FLAG_DIRECTORY, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::Kernel::{OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE};
 use windows_sys::Win32::System::Threading::{
@@ -109,7 +113,10 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
-use super::{DirEntryInfo, DirHandle, EntryKind, EntryMeta, HandleIdentity, PublicationIdentity};
+use super::{
+    DirEntryInfo, DirHandle, EntryKind, EntryMeta, HandleIdentity, PublicationIdentity,
+    ReplaceProbe,
+};
 
 /// What the OS says about a process id (the store lock's liveness probe).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -215,64 +222,113 @@ impl WinDir {
         self.file.as_raw_handle() as HANDLE
     }
 
-    /// The FindFirstFileW/FindNextFileW walk shared by `entries` and
-    /// `entries_limited`. No handle-relative enumeration exists in the
-    /// public API (I1): derive the pinned directory's current path and
-    /// append `\*`. With `Some(limit)`, the walk stops the moment a
-    /// `(limit + 1)`-th entry shows up — incremental, never a slurp.
+    /// Enumerate THROUGH THE HELD DIRECTORY HANDLE (I1): `NtQueryDirectoryFile`
+    /// on a fresh handle to this same directory, opened relative to the held
+    /// one (an empty name opens the directory itself), so no path is derived
+    /// and a renamed or replanted ancestor cannot redirect the listing. The
+    /// fresh handle has its own cursor: concurrent listings, and the
+    /// duplicated handles `RootedDir` hands out, never share one position.
+    /// With `Some(limit)`, the walk stops the moment a `(limit + 1)`-th entry
+    /// shows up: incremental, never a slurp.
     fn find_entries(&self, limit: Option<u64>) -> io::Result<Vec<DirEntryInfo>> {
-        let mut pattern = handle_path(&self.file)?.into_os_string();
-        pattern.push("\\*");
-        let wide = wide(&pattern);
-        let mut data: WIN32_FIND_DATAW = unsafe { zeroed() };
-        // Safety: `wide` and `data` are live, correctly sized buffers.
-        let search = unsafe { FindFirstFileW(wide.as_ptr(), &mut data) };
-        if search == INVALID_HANDLE_VALUE {
-            let e = io::Error::last_os_error();
-            if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) {
-                return Ok(Vec::new()); // empty directory
-            }
-            return Err(e);
-        }
+        let cursor = nt_open(
+            self.raw(),
+            OsStr::new(""),
+            FILE_LIST_DIRECTORY | SYNCHRONIZE,
+            FILE_OPEN,
+            FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+        )?;
+        checkpoint_format::seam::pause_point("fs:enumerate-opened-before-read");
+        // 64 KiB, 8-aligned (the entries are 8-aligned within the buffer).
+        let mut buffer = vec![0u64; 8192];
+        let name_at = std::mem::offset_of!(FILE_FULL_DIR_INFORMATION, FileName);
         let mut out = Vec::new();
+        let mut restart: u8 = 1;
         loop {
-            let len = data
-                .cFileName
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(data.cFileName.len());
-            let name = OsString::from_wide(&data.cFileName[..len]);
-            if name != "." && name != ".." {
-                #[cfg(test)]
-                if limit.is_some() {
-                    ENTRIES_LIMITED_READ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-                if let Some(limit) = limit {
-                    if out.len() as u64 >= limit {
-                        // The (limit + 1)-th entry: stop NOW. Safety: `search`
-                        // is a live find handle.
-                        unsafe { FindClose(search) };
-                        return Err(io::Error::new(
-                            io::ErrorKind::QuotaExceeded,
-                            format!(
-                                "directory holds more than {limit} entries (limit crossed during enumeration)"
-                            ),
-                        ));
-                    }
-                }
-                out.push(DirEntryInfo {
-                    name,
-                    kind: kind_of_attributes(data.dwFileAttributes),
-                });
+            let mut iosb: IO_STATUS_BLOCK = unsafe { zeroed() };
+            // Safety: `buffer` and `iosb` are live, correctly sized out-buffers;
+            // the handle is a valid synchronous directory handle owned by `cursor`.
+            let status = unsafe {
+                NtQueryDirectoryFile(
+                    cursor.as_raw_handle() as HANDLE,
+                    ptr::null_mut(),
+                    None,
+                    ptr::null(),
+                    &mut iosb,
+                    buffer.as_mut_ptr().cast(),
+                    (buffer.len() * 8) as u32,
+                    FileFullDirectoryInformation,
+                    0,
+                    ptr::null(),
+                    restart,
+                )
+            };
+            restart = 0;
+            let code = status as u32;
+            if code == STATUS_NO_MORE_FILES || code == STATUS_NO_SUCH_FILE {
+                return Ok(out);
             }
-            // Safety: `search` is a live find handle; `data` stays valid.
-            if unsafe { FindNextFileW(search, &mut data) } == 0 {
-                let e = io::Error::last_os_error();
-                unsafe { FindClose(search) };
-                if e.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
-                    return Ok(out);
+            if status < 0 {
+                return Err(nt_err(status));
+            }
+            let written = iosb.Information;
+            let bytes = buffer.as_ptr().cast::<u8>();
+            let mut offset = 0usize;
+            loop {
+                // The kernel wrote `written` bytes; never read past them.
+                if offset + name_at > written {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "directory listing entry runs past the returned buffer",
+                    ));
                 }
-                return Err(e);
+                // Safety: `offset + name_at <= written <= buffer size`, entries
+                // begin on 8-byte boundaries, and the struct is plain data.
+                let entry = unsafe { &*(bytes.add(offset).cast::<FILE_FULL_DIR_INFORMATION>()) };
+                let name_len = entry.FileNameLength as usize;
+                if offset + name_at + name_len > written || !name_len.is_multiple_of(2) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "directory listing name runs past the returned buffer",
+                    ));
+                }
+                let mut units = vec![0u16; name_len / 2];
+                // Safety: the range was bounds-checked above; `units` is a
+                // separate allocation of exactly `name_len` bytes.
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        bytes.add(offset + name_at),
+                        units.as_mut_ptr().cast::<u8>(),
+                        name_len,
+                    );
+                }
+                let name = OsString::from_wide(&units);
+                if name != "." && name != ".." {
+                    #[cfg(test)]
+                    if limit.is_some() {
+                        ENTRIES_LIMITED_READ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if let Some(limit) = limit {
+                        if out.len() as u64 >= limit {
+                            // The (limit + 1)-th entry: stop NOW.
+                            return Err(io::Error::new(
+                                io::ErrorKind::QuotaExceeded,
+                                format!(
+                                    "directory holds more than {limit} entries (limit crossed during enumeration)"
+                                ),
+                            ));
+                        }
+                    }
+                    out.push(DirEntryInfo {
+                        name,
+                        kind: kind_of_attributes(entry.FileAttributes),
+                    });
+                }
+                let next = entry.NextEntryOffset as usize;
+                if next == 0 {
+                    break;
+                }
+                offset += next;
             }
         }
     }
@@ -606,16 +662,69 @@ impl DirHandle for WinDir {
         })
     }
 
+    fn probe_replace(&self, name: &OsStr) -> io::Result<Option<ReplaceProbe>> {
+        // Attributes first, through a handle that opens the entry itself (a
+        // link is not followed): the read-only attribute is what makes a
+        // delete or replace fail with an access error, and it is the one
+        // refusal worth naming apart.
+        let probe = match nt_open_reparse(
+            self.raw(),
+            name,
+            FILE_READ_ATTRIBUTES,
+            FILE_OPEN,
+            0,
+            Reparse::OpenTheLink,
+        ) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+        // Safety: `info` is a live out-param of the right size.
+        if unsafe { GetFileInformationByHandle(probe.as_raw_handle() as HANDLE, &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        drop(probe);
+        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            // A directory is never replaced by a restore (and an empty one is
+            // removed by the husk pass, which tolerates failure).
+            return Ok(Some(ReplaceProbe::Free));
+        }
+        if info.dwFileAttributes & FILE_ATTRIBUTE_READONLY != 0 {
+            return Ok(Some(ReplaceProbe::ReadOnly));
+        }
+        // Then the access both a delete and a replace need, with the sharing
+        // another process's handle allows: opened and closed at once, nothing
+        // is marked or renamed.
+        match nt_open_reparse(
+            self.raw(),
+            name,
+            DELETE | SYNCHRONIZE,
+            FILE_OPEN,
+            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+            Reparse::OpenTheLink,
+        ) {
+            Ok(_) => Ok(Some(ReplaceProbe::Free)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            // ERROR_SHARING_VIOLATION: another handle without FILE_SHARE_DELETE.
+            Err(e) if e.raw_os_error() == Some(32) => Ok(Some(ReplaceProbe::HeldOpen)),
+            // ERROR_ACCESS_DENIED.
+            Err(e) if e.raw_os_error() == Some(5) => Ok(Some(ReplaceProbe::Denied)),
+            Err(e) => Err(e),
+        }
+    }
+
     fn entries(&self) -> io::Result<Vec<DirEntryInfo>> {
         self.find_entries(None)
     }
 
     /// The genuinely incremental enumeration:
-    /// `FindFirstFileW`/`FindNextFileW` yield one entry per
-    /// call, so the moment a `(limit + 1)`-th entry arrives the walk STOPS
-    /// (FindClose, QuotaExceeded) — at most `limit` entries are ever
-    /// materialized and the listing beyond the limit is never consumed, the
-    /// same discipline as the std backend's `read_dir` iterator. Without
+    /// `NtQueryDirectoryFile` yields one bounded batch (64 KiB) per call and
+    /// the entries are consumed one at a time, so the moment a `(limit + 1)`-th
+    /// entry arrives the walk STOPS (QuotaExceeded) — at most `limit` entries
+    /// are ever materialized and the listing beyond the limit is never
+    /// consumed, the same discipline as the std backend's `read_dir`
+    /// iterator. Without
     /// this override the trait default would slurp the whole directory and
     /// check after the fact — the memory bound would be a lie.
     fn entries_limited(&self, limit: u64) -> io::Result<Vec<DirEntryInfo>> {
@@ -654,54 +763,6 @@ impl DirHandle for WinDir {
 
     fn rename(&self, from: &OsStr, dest_dir: &Self, to: &OsStr) -> io::Result<()> {
         rename_impl(self, from, dest_dir, to, true)
-        /*
-        // Open the entry no-follow (DELETE access is what rename requires),
-        // then FileRenameInfo on that handle. The RootDirectory-relative
-        // form measured ERROR_INVALID_PARAMETER on the leg machine, so the
-        // destination is the pinned dest handle's CURRENT derived path plus
-        // this one validated component (the documented I1 exception class,
-        // same as entries/create_symlink) — still destination-local in
-        // practice, with the residual rename-and-replant window recorded in
-        // the module docs. ReplaceIfExists matches POSIX rename-over and
-        // the usual atomic replace.
-        let file = nt_open(
-            self.raw(),
-            from,
-            DELETE | SYNCHRONIZE,
-            FILE_OPEN,
-            FILE_SYNCHRONOUS_IO_NONALERT,
-        )?;
-        let target = child_path(dest_dir, to)?;
-        let name_wide: Vec<u16> = target.encode_wide().collect();
-        let byte_len = (name_wide.len() * 2) as u32;
-        // Variable-size struct: header + the counted wide name. The buffer
-        // is u64-allocated so the HANDLE member is properly aligned.
-        let size = size_of::<FILE_RENAME_INFO>() - size_of::<u16>() + byte_len as usize;
-        let mut buf = vec![0u64; size.div_ceil(8)];
-        // Safety: `buf` is aligned and at least the struct size plus the
-        // declared name bytes; fields are written before the call; the name
-        // copy stays within the allocation.
-        unsafe {
-            let info = buf.as_mut_ptr() as *mut FILE_RENAME_INFO;
-            (*info).Anonymous.ReplaceIfExists = 1;
-            (*info).RootDirectory = ptr::null_mut(); // FileName is fully qualified
-            (*info).FileNameLength = byte_len;
-            ptr::copy_nonoverlapping(
-                name_wide.as_ptr(),
-                (*info).FileName.as_mut_ptr(),
-                name_wide.len(),
-            );
-            if SetFileInformationByHandle(
-                file.as_raw_handle() as HANDLE,
-                FileRenameInfo,
-                buf.as_ptr() as *const core::ffi::c_void,
-                size as u32,
-            ) == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        Ok(()) */
     }
 
     fn rename_noreplace(&self, from: &OsStr, dest_dir: &Self, to: &OsStr) -> io::Result<()> {
@@ -840,6 +901,34 @@ impl DirHandle for WinDir {
     }
 }
 
+/// Test hook: force the extended ("POSIX semantics") call of `op`
+/// (`posix-unlink` or `posix-rename`) to fail with this Win32 error code, so
+/// the fallback to the legacy call, and the refusal to fall back on any other
+/// error, can be tested without a volume that lacks the extended call. Set
+/// `CHECKPOINT_RS_FORCE_WIN32_ERROR=<op>=<code>`; it is live ONLY with
+/// `CHECKPOINT_ALLOW_TEST_HOOKS=1` (the gate the other test hooks use), and
+/// can only make a call fail, never succeed.
+fn forced_win32_error(op: &str) -> Option<i32> {
+    if std::env::var_os("CHECKPOINT_ALLOW_TEST_HOOKS").is_none_or(|gate| gate != "1") {
+        return None;
+    }
+    let spec = std::env::var("CHECKPOINT_RS_FORCE_WIN32_ERROR").ok()?;
+    let (name, code) = spec.split_once('=')?;
+    if name != op {
+        return None;
+    }
+    code.parse().ok()
+}
+
+/// The Win32 codes that mean "this volume or this Windows does not know the
+/// extended (POSIX-semantics) call": ERROR_INVALID_FUNCTION (1),
+/// ERROR_NOT_SUPPORTED (50), ERROR_INVALID_PARAMETER (87). Only these fall back
+/// to the legacy call; a sharing violation, an access error or a non-empty
+/// directory is the answer and is returned.
+fn extended_unsupported(code: Option<i32>) -> bool {
+    matches!(code, Some(1 | 50 | 87))
+}
+
 /// Unlink the file or empty directory `file` is a handle to (it must have been
 /// opened with DELETE access).
 ///
@@ -861,24 +950,32 @@ fn mark_deleted(file: &File) -> io::Result<()> {
     let extended = FILE_DISPOSITION_INFO_EX {
         Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
     };
-    // Safety: `extended` is a live struct of the declared size and `file`
-    // owns a valid handle for the call.
-    if unsafe {
-        SetFileInformationByHandle(
-            file.as_raw_handle() as HANDLE,
-            FileDispositionInfoEx,
-            &extended as *const FILE_DISPOSITION_INFO_EX as *const core::ffi::c_void,
-            size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
-        )
-    } != 0
-    {
-        return Ok(());
-    }
-    let error = io::Error::last_os_error();
-    // ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_INVALID_PARAMETER:
-    // the volume or the OS predates the extended disposition.
-    if !matches!(error.raw_os_error(), Some(1 | 50 | 87)) {
-        return Err(error);
+    let first: io::Result<()> = match forced_win32_error("posix-unlink") {
+        Some(code) => Err(io::Error::from_raw_os_error(code)),
+        // Safety: `extended` is a live struct of the declared size and `file`
+        // owns a valid handle for the call.
+        None => {
+            if unsafe {
+                SetFileInformationByHandle(
+                    file.as_raw_handle() as HANDLE,
+                    FileDispositionInfoEx,
+                    &extended as *const FILE_DISPOSITION_INFO_EX as *const core::ffi::c_void,
+                    size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+                )
+            } != 0
+            {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        }
+    };
+    match first {
+        Ok(()) => return Ok(()),
+        // ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_INVALID_PARAMETER:
+        // the volume or the OS predates the extended disposition.
+        Err(error) if !extended_unsupported(error.raw_os_error()) => return Err(error),
+        Err(_) => {}
     }
     let legacy = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     // Safety: `legacy` is a live struct of the declared size.
@@ -896,6 +993,28 @@ fn mark_deleted(file: &File) -> io::Result<()> {
     Ok(())
 }
 
+/// NTSTATUS `STATUS_NO_MORE_FILES` / `STATUS_NO_SUCH_FILE`: the end of a
+/// directory listing.
+const STATUS_NO_MORE_FILES: u32 = 0x8000_0006;
+const STATUS_NO_SUCH_FILE: u32 = 0xC000_000F;
+
+/// Rename the entry `from` of `source` to the single component `to` of
+/// `dest_dir`, RELATIVE TO THE HELD DESTINATION HANDLE (I1): the new name is
+/// `to` and `FILE_RENAME_INFORMATION.RootDirectory` is `dest_dir`'s handle, set
+/// through `NtSetInformationFile` (the Win32 `SetFileInformationByHandle`
+/// refuses a non-null `RootDirectory`, which is why the destination used to be
+/// derived from `GetFinalPathNameByHandle` and could follow a swapped
+/// ancestor). Nothing here resolves a path: both ends are handles.
+///
+/// Replacing uses POSIX semantics (`FILE_RENAME_POSIX_SEMANTICS`, Windows 10
+/// 1809 on NTFS), as the unlink does (W3): the new file takes the name at once
+/// and a program holding the old one open with `FILE_SHARE_DELETE` keeps
+/// reading its bytes, where the legacy replace failed `EACCES` for any open
+/// handle. A holder WITHOUT `FILE_SHARE_DELETE`, and the read-only attribute,
+/// still refuse (a sharing violation / access denied): nothing is replaced.
+/// Only "this volume or OS does not know the extended rename" (the codes of
+/// [`extended_unsupported`]) falls back to the legacy rename, with the legacy
+/// semantics; every other error is returned.
 fn rename_impl(
     source: &WinDir,
     from: &OsStr,
@@ -910,30 +1029,62 @@ fn rename_impl(
         FILE_OPEN,
         FILE_SYNCHRONOUS_IO_NONALERT,
     )?;
-    let target = child_path(dest_dir, to)?;
-    let name_wide: Vec<u16> = target.encode_wide().collect();
-    let byte_len = (name_wide.len() * 2) as u32;
-    let size = size_of::<FILE_RENAME_INFO>() - size_of::<u16>() + byte_len as usize;
+    let name_wide: Vec<u16> = to.encode_wide().collect();
+    let name_bytes = name_wide.len() * 2;
+    let name_at = std::mem::offset_of!(FILE_RENAME_INFORMATION, FileName);
+    let size = name_at + name_bytes;
+    // u64-allocated so the HANDLE member is aligned.
     let mut buf = vec![0u64; size.div_ceil(8)];
-    unsafe {
-        let info = buf.as_mut_ptr() as *mut FILE_RENAME_INFO;
-        (*info).Anonymous.ReplaceIfExists = u8::from(replace);
-        (*info).RootDirectory = ptr::null_mut();
-        (*info).FileNameLength = byte_len;
-        ptr::copy_nonoverlapping(
-            name_wide.as_ptr(),
-            (*info).FileName.as_mut_ptr(),
-            name_wide.len(),
-        );
-        if SetFileInformationByHandle(
-            file.as_raw_handle() as HANDLE,
-            FileRenameInfo,
-            buf.as_ptr() as *const core::ffi::c_void,
-            size as u32,
-        ) == 0
-        {
-            return Err(io::Error::last_os_error());
+    let extended_flags = if replace {
+        FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS
+    } else {
+        0
+    };
+    let mut set = |class: FILE_INFORMATION_CLASS, flags: u32| -> NTSTATUS {
+        // Safety: `buf` is aligned and holds the header plus the counted name;
+        // every field is written before the call and the name copy stays
+        // inside the allocation; the handles are live for the call.
+        unsafe {
+            let info = buf.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
+            (*info).Anonymous.Flags = flags;
+            (*info).RootDirectory = dest_dir.raw();
+            (*info).FileNameLength = name_bytes as u32;
+            ptr::copy_nonoverlapping(
+                name_wide.as_ptr().cast::<u8>(),
+                buf.as_mut_ptr().cast::<u8>().add(name_at),
+                name_bytes,
+            );
+            let mut iosb: IO_STATUS_BLOCK = zeroed();
+            NtSetInformationFile(
+                file.as_raw_handle() as HANDLE,
+                &mut iosb,
+                buf.as_ptr().cast(),
+                size as u32,
+                class,
+            )
         }
+    };
+    checkpoint_format::seam::pause_point("fs:rename-prepared-before-call");
+    let first: io::Result<()> = match forced_win32_error("posix-rename") {
+        Some(code) => Err(io::Error::from_raw_os_error(code)),
+        None => {
+            let status = set(FileRenameInformationEx, extended_flags);
+            if status >= 0 {
+                Ok(())
+            } else {
+                Err(nt_err(status))
+            }
+        }
+    };
+    match first {
+        Ok(()) => return Ok(()),
+        Err(error) if !extended_unsupported(error.raw_os_error()) => return Err(error),
+        Err(_) => {}
+    }
+    // The legacy rename: the first byte of the union is `ReplaceIfExists`.
+    let status = set(FileRenameInformation, u32::from(replace));
+    if status < 0 {
+        return Err(nt_err(status));
     }
     Ok(())
 }

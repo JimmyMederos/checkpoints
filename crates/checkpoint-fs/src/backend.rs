@@ -134,6 +134,24 @@ pub struct DirEntryInfo {
     pub kind: EntryKind,
 }
 
+/// What the filesystem says about replacing or deleting one direct child right
+/// now, asked WITHOUT changing it (Windows only; PR #3 review, F1c). The same
+/// facts that would make the real delete or replace fail part way through a
+/// restore, so the restore can refuse before it changes anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplaceProbe {
+    /// A delete or replace of this entry would be accepted by the OS now.
+    Free,
+    /// The read-only attribute is set: Windows refuses to delete or replace it
+    /// (clearing it is the person's call, never ours).
+    ReadOnly,
+    /// Another handle is open without `FILE_SHARE_DELETE`: a delete or replace
+    /// fails with a sharing violation until it is closed.
+    HeldOpen,
+    /// The OS refuses for another reason (an ACL).
+    Denied,
+}
+
 /// Witnessed identity of an opened handle (R2): device + inode on Unix.
 /// Windows returns `Ok(None)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -274,6 +292,15 @@ pub trait DirHandle: Sized {
             io::ErrorKind::Unsupported,
             "this backend cannot read symlink targets",
         ))
+    }
+
+    /// Whether the direct child `name` could be deleted or replaced right now,
+    /// found by trying to open it with DELETE access (the access both need) and
+    /// reading its attributes; nothing is changed. `None` where the backend has
+    /// nothing to say (every backend but Windows) or the entry is absent.
+    fn probe_replace(&self, name: &OsStr) -> io::Result<Option<ReplaceProbe>> {
+        let _ = name;
+        Ok(None)
     }
 
     /// Enumerate this directory's entries.

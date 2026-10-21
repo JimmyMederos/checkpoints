@@ -69,8 +69,9 @@ pub use announce::{
 pub use checkpoint_fs::SymlinkOutcome;
 pub use consequence_json::{announcement_json, assessment_json, frozen_announcement_json};
 pub use describe::{
-    describe_delete_set, describe_write_set, inspect_intent, record_intent, AnnouncedTotals,
-    RestoreInspection, RestoreIntent, RestorePhase,
+    describe_delete_set, describe_write_set, inspect_intent, interrupted_restore_advice,
+    record_intent, unreadable_intent_advice, AnnouncedTotals, BlockedAdvice, RestoreInspection,
+    RestoreIntent, RestorePhase,
 };
 #[doc(hidden)]
 /// Mechanical same-symbol evidence for the shared-core proofs.

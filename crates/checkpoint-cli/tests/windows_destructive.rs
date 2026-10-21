@@ -17,7 +17,9 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use windows_common::{ckpt, must_succeed, names, project_with, read, Outcome, Scratch};
+use windows_common::{
+    ckpt, ckpt_paused, must_succeed, names, project_with, read, Outcome, Scratch,
+};
 
 // ---------------------------------------------------------------------------
 // Junctions (reparse points): never followed, never deleted through.
@@ -102,8 +104,15 @@ fn take_never_writes_through_a_junction_that_replaced_a_directory() {
     std::fs::remove_dir(project.join("dir")).unwrap();
     scratch.junction(&project.join("dir"), &outside);
 
-    let outcome = ckpt(&project, &["take", "dir/a.txt", "--yes"]);
-    assert_ne!(outcome.code, 0, "{}", outcome.text());
+    // (An earlier version of this test passed `take dir/a.txt --yes`, which is
+    // refused as `take/no-paths` before it looks at the tree: it proved nothing.)
+    let outcome = ckpt(&project, &["take", "main", "--yes", "--", "dir/a.txt"]);
+    assert_eq!(outcome.code, 1, "{}", outcome.text());
+    assert!(
+        outcome.stderr.contains("fs/link-unsupported"),
+        "the observation refuses the junction: {}",
+        outcome.text()
+    );
     assert_eq!(
         read(outside.join("a.txt")),
         "OUTSIDE-A",
@@ -111,6 +120,115 @@ fn take_never_writes_through_a_junction_that_replaced_a_directory() {
         outcome.text()
     );
     assert_eq!(names(&outside), ["a.txt"]);
+}
+
+/// A junction that `.ckptignore` names (a typical build-output link). `save`
+/// skips it. `diff`, `load`, `take` and `restore-files` observe the whole tree
+/// and refuse while it is there, ignored or not, and the hint says exactly
+/// that (it used to name only load and restore-files). Nothing is followed or
+/// written. Checked for a junction at the top level and one inside an ignored
+/// directory.
+#[test]
+fn an_ignored_junction_lets_save_through_and_the_hint_names_every_verb_that_still_refuses() {
+    for (tag, ignore, junction_at) in [
+        ("top", "jn\n", "jn"),
+        ("in-ignored-dir", "build/\n", "build/jn"),
+    ] {
+        let scratch = Scratch::new(&format!("junction-ignored-{tag}"));
+        let outside = scratch.path("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("sentinel.txt"), "OUTSIDE").unwrap();
+        let project = scratch.path("proj");
+        std::fs::create_dir_all(project.join("build")).unwrap();
+        std::fs::write(project.join("a.txt"), "one").unwrap();
+        std::fs::write(project.join(".ckptignore"), ignore).unwrap();
+        must_succeed(ckpt(&project, &["init"]));
+        let link = junction_at
+            .split('/')
+            .fold(project.clone(), |path, part| path.join(part));
+        scratch.junction(&link, &outside);
+
+        // save skips what the ignore file names.
+        must_succeed(ckpt(&project, &["save", "-m", "with an ignored junction"]));
+        std::fs::write(project.join("a.txt"), "two").unwrap();
+
+        for args in [
+            vec!["diff", "main"],
+            vec!["load", "main", "--yes", "--confirm-unusual"],
+            vec!["take", "main", "--yes", "--", "a.txt"],
+            vec!["restore-files", "main", "--yes", "--confirm-unusual"],
+        ] {
+            let out = ckpt(&project, &args);
+            assert_eq!(out.code, 1, "{tag} {args:?}\n{}", out.text());
+            assert!(
+                out.stderr.contains("fs/link-unsupported"),
+                "{tag} {args:?}\n{}",
+                out.text()
+            );
+            assert_eq!(read(project.join("a.txt")), "two", "{tag} {args:?}");
+            assert_eq!(read(outside.join("sentinel.txt")), "OUTSIDE");
+            assert_eq!(names(&outside), ["sentinel.txt"]);
+        }
+        // The hint (shown by `diff`) is the true one.
+        let diff = ckpt(&project, &["diff", "main"]);
+        for verb in ["`save`", "`diff`", "`load`", "`take`", "`restore-files`"] {
+            assert!(
+                diff.stderr.contains(verb),
+                "{verb} missing:\n{}",
+                diff.text()
+            );
+        }
+        assert!(diff.stderr.contains("ignored or not"), "{}", diff.text());
+    }
+}
+
+/// Hazard W1, the layer the test above never reaches. There the junction is
+/// already in place when `take` observes the tree, so the observation refuses
+/// and the open is never tried. Here the directory is a real one when `take`
+/// plans and checks, and becomes a junction AFTER every check, at the pause
+/// just before the file is published. Only the open itself (`NtCreateFile`
+/// with `OBJ_DONT_REPARSE`) can stop the write now; without that flag the
+/// staging file and the rename land in the outside directory.
+#[test]
+fn a_junction_that_appears_after_every_check_is_refused_by_the_open_itself() {
+    let scratch = Scratch::new("junction-after-checks");
+    let outside = scratch.path("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("a.txt"), "OUTSIDE-A").unwrap();
+    let project = project_with(&scratch, "proj", &[("dir/a.txt", "saved")]);
+    std::fs::write(project.join("dir").join("a.txt"), "edited since the save").unwrap();
+
+    let outcome = ckpt_paused(
+        &project,
+        "materialize:before-file-publish",
+        &[
+            "take",
+            "main",
+            "--yes",
+            "--confirm-unusual",
+            "--",
+            "dir/a.txt",
+        ],
+        || {
+            // The real directory moves aside and a junction takes its name.
+            std::fs::rename(project.join("dir"), project.join("dir_real")).unwrap();
+            scratch.junction(&project.join("dir"), &outside);
+        },
+    );
+    assert_eq!(outcome.code, 1, "{}", outcome.text());
+    // Nothing reached the outside directory: not the file, not a staging file.
+    assert_eq!(
+        read(outside.join("a.txt")),
+        "OUTSIDE-A",
+        "{}",
+        outcome.text()
+    );
+    assert_eq!(names(&outside), ["a.txt"], "{}", outcome.text());
+    // The real directory was not written either: the write was refused whole.
+    assert_eq!(
+        read(project.join("dir_real").join("a.txt")),
+        "edited since the save"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -158,84 +276,6 @@ fn a_case_variant_directory_is_restored_with_its_files() {
     ));
     assert_eq!(read(project.join("docs").join("x.txt")), "saved");
     assert!(!project.join("docs").join("y.txt").exists());
-}
-
-// ---------------------------------------------------------------------------
-// Files held open by another process (sharing violations).
-// ---------------------------------------------------------------------------
-
-/// Hazard W2. A file another process holds open without share-delete or
-/// share-write cannot be overwritten or deleted. The restore stops with an
-/// error: the file keeps its bytes (nothing half-replaced), the tree was
-/// rescued first, and the interrupted restore is recorded, so the next restore
-/// refuses (`restore/incomplete-restore-present`) until the person resolves it,
-/// exactly as after any other interrupted restore.
-#[test]
-fn a_file_held_open_by_another_process_is_not_half_replaced() {
-    let scratch = Scratch::new("held-open");
-    let project = project_with(
-        &scratch,
-        "proj",
-        &[("held.txt", "saved text"), ("other.txt", "saved other")],
-    );
-    std::fs::write(project.join("held.txt"), "locally edited").unwrap();
-
-    // read access, no FILE_SHARE_WRITE / FILE_SHARE_DELETE: replacing the
-    // name or deleting it must fail while this handle lives.
-    let holder = std::fs::OpenOptions::new()
-        .read(true)
-        .share_mode(1) // FILE_SHARE_READ only
-        .open(project.join("held.txt"))
-        .unwrap();
-    let outcome = ckpt(&project, &["restore-files", "--yes", "--confirm-unusual"]);
-    assert_ne!(outcome.code, 0, "{}", outcome.text());
-    assert_eq!(read(project.join("held.txt")), "locally edited");
-    drop(holder);
-
-    // The tree as it was is on a rescue head, and the interruption is recorded.
-    let heads = must_succeed(ckpt(&project, &["heads", "--all"]));
-    assert!(heads.stdout.contains("pre-restore"), "{}", heads.text());
-    let again = ckpt(&project, &["restore-files", "--yes", "--confirm-unusual"]);
-    assert_eq!(again.code, 1, "{}", again.text());
-    assert!(
-        again.stderr.contains("restore/incomplete-restore-present"),
-        "{}",
-        again.text()
-    );
-    assert_eq!(read(project.join("held.txt")), "locally edited");
-}
-
-// ---------------------------------------------------------------------------
-// Read-only attribute.
-// ---------------------------------------------------------------------------
-
-/// Hazard W4. A read-only file the restore must overwrite or delete: the
-/// restore does not clear the attribute for the person; it stops, the file
-/// keeps its bytes, the tree was rescued first and the interruption is
-/// recorded (next restore refuses until resolved, as for any interruption).
-#[test]
-fn a_read_only_file_is_refused_not_forced() {
-    let scratch = Scratch::new("read-only");
-    let project = project_with(&scratch, "proj", &[("ro.txt", "saved text")]);
-    std::fs::write(project.join("ro.txt"), "locally edited").unwrap();
-    let mut permissions = std::fs::metadata(project.join("ro.txt"))
-        .unwrap()
-        .permissions();
-    permissions.set_readonly(true);
-    std::fs::set_permissions(project.join("ro.txt"), permissions).unwrap();
-
-    let outcome = ckpt(&project, &["restore-files", "--yes", "--confirm-unusual"]);
-    assert_ne!(outcome.code, 0, "{}", outcome.text());
-    assert_eq!(read(project.join("ro.txt")), "locally edited");
-    let heads = must_succeed(ckpt(&project, &["heads", "--all"]));
-    assert!(heads.stdout.contains("pre-restore"), "{}", heads.text());
-
-    // Clear the attribute so the scratch directory can be cleaned up.
-    let mut permissions = std::fs::metadata(project.join("ro.txt"))
-        .unwrap()
-        .permissions();
-    permissions.set_readonly(false);
-    std::fs::set_permissions(project.join("ro.txt"), permissions).unwrap();
 }
 
 // ---------------------------------------------------------------------------

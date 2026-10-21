@@ -38,7 +38,9 @@ pub mod ntfs;
 pub mod path;
 pub mod rooted;
 
-pub use backend::{DirEntryInfo, EntryKind, EntryMeta, HandleIdentity, SpecialKind, StatFacts};
+pub use backend::{
+    DirEntryInfo, EntryKind, EntryMeta, HandleIdentity, ReplaceProbe, SpecialKind, StatFacts,
+};
 pub use budget::ByteBudget;
 pub use path::{
     lexical_resolve, relative_posix_prefix, validate_child_name, validate_rel_path,

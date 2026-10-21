@@ -191,6 +191,48 @@ fn offer_starter_ignore(
 // save
 // ---------------------------------------------------------------------------
 
+/// `ckpt save` records the tree as it is onto the current head. While a
+/// restore into that tree was interrupted, the tree is half of one checkpoint
+/// and half of another, and saving it would put that mixture on the head with
+/// no word (PR #3 review, F1, S4). So an interrupted restore, or a restore
+/// record that cannot be read, makes `save` refuse with what is half done and
+/// the steps to take by hand. Read before anything is captured. (`save`
+/// never writes the record or clears it: resolving it is the person's.)
+fn refuse_over_interrupted_restore(store_root: &Path) -> Result<(), CliError> {
+    let control_dir = store_root.join("restore");
+    let existing = checkpoint_reconcile::inspect_intent(&control_dir).map_err(|e| {
+        refusal(
+            "restore/intent-inspect-failed",
+            e.to_string(),
+            JsonObject::new(),
+        )
+    })?;
+    let (advice, mut detail) = match &existing {
+        checkpoint_reconcile::RestoreInspection::Incomplete(prior) => (
+            checkpoint_reconcile::interrupted_restore_advice(prior, &control_dir),
+            JsonObject::from([
+                ("root", JsonValue::from(prior.root.as_str())),
+                ("phase", JsonValue::from(prior.phase.as_str())),
+                ("rescue_ref", JsonValue::from(prior.rescue_ref.as_str())),
+                (
+                    "rescue_head",
+                    prior
+                        .rescue_head
+                        .as_deref()
+                        .map_or(JsonValue::Null, JsonValue::from),
+                ),
+            ]),
+        ),
+        checkpoint_reconcile::RestoreInspection::Unreadable { reason } => (
+            checkpoint_reconcile::unreadable_intent_advice(reason, &control_dir),
+            JsonObject::new(),
+        ),
+        _ => return Ok(()),
+    };
+    detail.set("recover", JsonValue::from(advice.recover));
+    Err(refusal("save/interrupted-restore-present", advice.what, detail).into())
+}
+
 /// `save --files --root <dir>`: capture a files lane THE SAME WAY the
 /// journey pipeline captures it, then run it through the FULL production
 /// save verb [`checkpoint`]. Everything the
@@ -205,6 +247,7 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
     let message = save_message(parsed)?;
     let location = locate_store(parsed)?;
     let opened = resolve_store(parsed)?;
+    refuse_over_interrupted_restore(&opened.root)?;
     let tree = save_root(parsed, &location, &opened)?;
     let publisher = Publisher::open(&opened.root)?;
     let project_id = opened.config.project_id().unwrap_or("").to_string();

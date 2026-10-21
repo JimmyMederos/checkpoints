@@ -278,11 +278,33 @@ pub const PAUSE_POINTS: &[&str] = &[
     // has not happened. A harness that makes a mount appear here proves the
     // unlink does not follow the path into it (see RESTORE_PAUSE_POINTS).
     "restore:resolved-before-unlink",
+    // restore: the rescue is made and the intent is not yet recorded. A
+    // harness that opens a file here proves the second preflight refuses
+    // with nothing changed and no interrupted restore on record.
+    "restore:rescued-before-intent",
+    // The Windows backend's two handle-relative operations that used to derive
+    // a path from a handle (PR #3 review, F4): a rename has built its request
+    // and not issued it; a directory listing has opened its cursor and not
+    // read. A harness that swaps the directory's path for a junction here
+    // proves the operation still acts on the held handle (see
+    // FS_BACKEND_PAUSE_POINTS).
+    "fs:rename-prepared-before-call",
+    "fs:enumerate-opened-before-read",
 ];
 
 /// The `restore-files` pause-seam slice of [`PAUSE_POINTS`], proven through
 /// the compiled CLI in `crates/checkpoint-cli/tests/ws_reclaim_mounts.rs`.
-pub const RESTORE_PAUSE_POINTS: &[&str] = &["restore:resolved-before-unlink"];
+pub const RESTORE_PAUSE_POINTS: &[&str] = &[
+    "restore:resolved-before-unlink",
+    "restore:rescued-before-intent",
+];
+
+/// The Windows filesystem backend's slice of [`PAUSE_POINTS`], proven by two
+/// real processes in `crates/checkpoint-fs/tests/windows_leg.rs`.
+pub const FS_BACKEND_PAUSE_POINTS: &[&str] = &[
+    "fs:rename-prepared-before-call",
+    "fs:enumerate-opened-before-read",
+];
 
 /// The `ws reclaim` pause-seam slice of [`PAUSE_POINTS`]: the window between
 /// the last verification and the first removal, proven through the compiled

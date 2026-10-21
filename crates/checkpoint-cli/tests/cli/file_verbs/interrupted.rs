@@ -1,0 +1,197 @@
+//! An interrupted restore blocks the store, and says so truthfully (PR #3
+//! review, F1; docs/HAZARDS.md W4). Real binary, both OSes: the interruption is
+//! made with the existing crash seam, so it is the record a real stop leaves.
+
+use super::support::{initialize, json, run, run_crash, tree_bytes, Outcome, TempDir};
+
+const SAVE: [&str; 6] = ["save", "--root", "./work", "--store", ".checkpoints", "-m"];
+
+fn save(cwd: &std::path::Path, message: &str) -> Outcome {
+    let mut args: Vec<&str> = SAVE.to_vec();
+    args.push(message);
+    run(cwd, &args)
+}
+
+fn log_lines(cwd: &std::path::Path) -> usize {
+    let out = run(cwd, &["log", "--all", "--store", ".checkpoints"]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    out.stdout.lines().count()
+}
+
+const LOAD_YES: [&str; 6] = [
+    "load",
+    "main",
+    "--root",
+    "./work",
+    "--yes",
+    "--confirm-unusual",
+];
+
+/// A project whose restore was interrupted after the rescue and before the
+/// first delete: the record a crash, a read-only file or a held-open file
+/// leaves.
+fn interrupted_project(tag: &str) -> TempDir {
+    let temp = TempDir::new(tag);
+    initialize(&temp.0, false);
+    std::fs::write(temp.0.join("work/one.txt"), b"changed since the save\n").unwrap();
+    let crashed = run_crash(&temp.0, "restore:rescued-nothing-deleted", &LOAD_YES);
+    assert_ne!(crashed.code, 0, "{}", crashed.stderr);
+    assert!(temp
+        .0
+        .join(".checkpoints/restore/restore-intent.json")
+        .exists());
+    temp
+}
+
+/// `ckpt save` used to record the half-restored tree on the old head without a
+/// word. It now refuses before capturing anything, says what is half done, names
+/// the rescue head and the manual steps, and writes no checkpoint.
+#[test]
+fn save_refuses_while_a_restore_is_interrupted_and_writes_nothing() {
+    let temp = interrupted_project("interrupted-save");
+    let before_log = log_lines(&temp.0);
+    let before_tree = tree_bytes(&temp.0.join("work"));
+
+    let out = save(&temp.0, "mixed");
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.contains("save/interrupted-restore-present"),
+        "{}",
+        out.stderr
+    );
+    assert!(
+        out.stderr.contains("pre-load-"),
+        "names the rescue head: {}",
+        out.stderr
+    );
+    assert!(
+        out.stderr.contains("restore-intent.json"),
+        "names the file to delete: {}",
+        out.stderr
+    );
+    assert!(!out.stderr.contains("re-run with resume"), "{}", out.stderr);
+    assert_eq!(log_lines(&temp.0), before_log, "save wrote a checkpoint");
+    assert_eq!(tree_bytes(&temp.0.join("work")), before_tree);
+
+    // The same facts for a script.
+    let mut args: Vec<&str> = SAVE.to_vec();
+    args.push("mixed");
+    args.push("--json");
+    let machine = run(&temp.0, &args);
+    assert_eq!(machine.code, 1, "{}", machine.stderr);
+    let text = format!("{:?}", json(&machine));
+    assert!(text.contains("save/interrupted-restore-present"), "{text}");
+    assert!(text.contains("rescue_head"), "{text}");
+
+    // The manual steps the refusal names work: delete the record, and save is
+    // allowed again.
+    std::fs::remove_file(temp.0.join(".checkpoints/restore/restore-intent.json")).unwrap();
+    let after = save(&temp.0, "after the intent was dealt with");
+    assert_eq!(after.code, 0, "{}{}", after.stdout, after.stderr);
+}
+
+/// The hint on the restore verbs named a flag that does not exist
+/// ("re-run with resume"). It now says what is half done and the steps that
+/// work today, and the steps are true: with the record deleted the restore
+/// runs again (saving the tree as it is on a new rescue head first).
+#[test]
+fn the_restore_refusal_tells_the_truth_and_its_steps_work() {
+    let temp = interrupted_project("interrupted-hint");
+    let before = tree_bytes(&temp.0.join("work"));
+
+    for args in [
+        LOAD_YES.to_vec(),
+        vec!["load", "main", "--root", "./work", "--dry-run"],
+        vec!["restore-files", "main", "--root", "./work", "--dry-run"],
+        vec![
+            "restore-files",
+            "main",
+            "--root",
+            "./work",
+            "--yes",
+            "--confirm-unusual",
+        ],
+        vec!["take", "main", "--root", "./work", "--yes", "--", "one.txt"],
+    ] {
+        let out = run(&temp.0, &args);
+        assert_eq!(out.code, 1, "{args:?}: {}{}", out.stdout, out.stderr);
+        assert!(
+            out.stderr.contains("restore/incomplete-restore-present"),
+            "{args:?}: {}",
+            out.stderr
+        );
+        assert!(
+            !out.stderr.contains("re-run with resume"),
+            "{args:?}: {}",
+            out.stderr
+        );
+        assert!(
+            out.stderr.contains("no verb that resumes or abandons"),
+            "{args:?}: {}",
+            out.stderr
+        );
+        assert!(out.stderr.contains("pre-load-"), "{args:?}: {}", out.stderr);
+        assert_eq!(tree_bytes(&temp.0.join("work")), before, "{args:?}");
+    }
+
+    std::fs::remove_file(temp.0.join(".checkpoints/restore/restore-intent.json")).unwrap();
+    let again = run(&temp.0, &LOAD_YES);
+    assert_eq!(again.code, 0, "{}{}", again.stdout, again.stderr);
+    assert_eq!(
+        std::fs::read(temp.0.join("work/one.txt")).unwrap(),
+        b"saved\n"
+    );
+}
+
+/// A restore record that exists but cannot be read may be the only evidence of
+/// an interrupted restore. A fresh restore used to run straight over it (the
+/// reader says "unreadable blocks too"; admission let it through) and `save`
+/// ignored it. Now both refuse, naming the file, and change nothing.
+#[test]
+fn an_unreadable_restore_record_blocks_restore_and_save_alike() {
+    let temp = TempDir::new("interrupted-unreadable");
+    initialize(&temp.0, false);
+    std::fs::write(temp.0.join("work/one.txt"), b"changed since the save\n").unwrap();
+    std::fs::create_dir_all(temp.0.join(".checkpoints/restore")).unwrap();
+    let record = temp.0.join(".checkpoints/restore/restore-intent.json");
+    std::fs::write(&record, b"{\"phase\":").unwrap();
+    let before = tree_bytes(&temp.0.join("work"));
+    let before_log = log_lines(&temp.0);
+
+    for args in [
+        LOAD_YES.to_vec(),
+        vec![
+            "restore-files",
+            "main",
+            "--root",
+            "./work",
+            "--yes",
+            "--confirm-unusual",
+        ],
+        vec!["take", "main", "--root", "./work", "--yes", "--", "one.txt"],
+    ] {
+        let out = run(&temp.0, &args);
+        assert_eq!(out.code, 1, "{args:?}: {}{}", out.stdout, out.stderr);
+        assert!(
+            out.stderr.contains("restore/intent-unreadable"),
+            "{args:?}: {}",
+            out.stderr
+        );
+        assert!(
+            out.stderr.contains("restore-intent.json"),
+            "{args:?}: {}",
+            out.stderr
+        );
+        assert_eq!(tree_bytes(&temp.0.join("work")), before, "{args:?}");
+    }
+    let out = save(&temp.0, "over unreadable evidence");
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.contains("save/interrupted-restore-present"),
+        "{}",
+        out.stderr
+    );
+    assert_eq!(log_lines(&temp.0), before_log);
+    // The record itself is untouched: the evidence is kept.
+    assert_eq!(std::fs::read(&record).unwrap(), b"{\"phase\":");
+}

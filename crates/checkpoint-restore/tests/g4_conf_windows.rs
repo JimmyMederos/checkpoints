@@ -623,3 +623,119 @@ fn locked_file_replacement_semantics() {
         "staged litter left in the destination: {tmp_litter:?}"
     );
 }
+
+/// PR #3 review F1c at the library door. A caller that reaches `execute_restore`
+/// without the CLI (which previews with a dry run first) still has a read-only
+/// file refused BEFORE the rescue is asked for, before any intent is recorded
+/// and before any other file is touched: `restore/files-blocked`, naming it.
+#[test]
+fn a_read_only_file_stops_a_direct_execute_before_the_rescue_and_any_change() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct CountingRescue(AtomicUsize);
+    impl RescueSink for CountingRescue {
+        fn capture(&self, _root: &Path) -> Result<RescueRef, checkpoint_format::CheckpointError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(RescueRef {
+                ref_: "count@cafe".to_string(),
+                head: Some("count".to_string()),
+            })
+        }
+    }
+
+    let store = TempDir::new("readonly-direct-store");
+    let fresh = b"FRESH";
+    let digest = put_blob(&store.0, fresh);
+    let t = TempDir::new("readonly-direct");
+    std::fs::write(t.0.join("overwrite.txt"), b"OLD").unwrap();
+    std::fs::write(t.0.join("delete.txt"), b"DOOMED").unwrap();
+    std::fs::write(t.0.join("other.txt"), b"OTHER").unwrap();
+    let set_read_only = |name: &str, on: bool| {
+        let mut permissions = std::fs::metadata(t.0.join(name)).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(on);
+        std::fs::set_permissions(t.0.join(name), permissions).unwrap();
+    };
+    set_read_only("overwrite.txt", true);
+    set_read_only("delete.txt", true);
+
+    let plan = RestorePlan {
+        source_tip: None,
+        root_override: None,
+        delete_paths: vec!["delete.txt".into(), "other.txt".into()],
+        entries: vec![
+            ManifestEntry::File {
+                path: "overwrite.txt".into(),
+                digest,
+                size: fresh.len() as u64,
+                mode: None,
+            },
+            ManifestEntry::File {
+                path: "new.txt".into(),
+                digest: put_blob(&store.0, b"NEW"),
+                size: 3,
+                mode: None,
+            },
+        ],
+        store_root_real: None,
+        floor_paths: vec![],
+        protected_by_boundary: vec![],
+        inert_by_boundary: vec![],
+    };
+    let auth = authority(&t.0);
+    let control = t.0.join("control");
+    std::fs::create_dir_all(&control).unwrap();
+    let token = confirm_plan(&auth, &plan, None, DEFAULT_DELETE_THRESHOLDS, true).unwrap();
+    let blobs = checkpoint_cas::BlobReader::new(&checkpoint_format::layout(&store.0));
+    let rescue = CountingRescue(AtomicUsize::new(0));
+    let err = execute_restore::<CountingRescue>(
+        &auth,
+        &plan,
+        &args(&control),
+        Some(&token),
+        Some(&rescue),
+        Some(&blobs),
+        None,
+        DEFAULT_DELETE_THRESHOLDS,
+    )
+    .unwrap_err();
+
+    assert_eq!(err.code, "restore/files-blocked", "{err:?}");
+    assert!(err.message.contains("overwrite.txt"), "{}", err.message);
+    assert!(err.message.contains("delete.txt"), "{}", err.message);
+    assert!(
+        !err.message.contains("other.txt"),
+        "only blocked files are named"
+    );
+    assert_eq!(
+        rescue.0.load(Ordering::SeqCst),
+        0,
+        "no rescue was asked for"
+    );
+    assert!(
+        !control.join("restore-intent.json").exists(),
+        "no interrupted restore may be on record"
+    );
+    assert_eq!(std::fs::read(t.0.join("other.txt")).unwrap(), b"OTHER");
+    assert_eq!(std::fs::read(t.0.join("overwrite.txt")).unwrap(), b"OLD");
+    assert_eq!(std::fs::read(t.0.join("delete.txt")).unwrap(), b"DOOMED");
+    assert!(!t.0.join("new.txt").exists());
+
+    // The dry run says the same.
+    let mut dry = args(&control);
+    dry.dry_run = true;
+    let err = execute_restore::<CountingRescue>(
+        &auth,
+        &plan,
+        &dry,
+        None,
+        None,
+        None,
+        None,
+        DEFAULT_DELETE_THRESHOLDS,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "restore/files-blocked");
+
+    set_read_only("overwrite.txt", false);
+    set_read_only("delete.txt", false);
+}

@@ -615,6 +615,26 @@ impl<D: DirHandle> RootedDir<D> {
         Ok(Some(dir))
     }
 
+    /// Whether the entry at `rel` could be deleted or replaced right now,
+    /// asked of the OS without changing anything (see
+    /// [`ReplaceProbe`](crate::backend::ReplaceProbe)). The parent chain is
+    /// walked no-follow like every effect. `Ok(None)`: nothing to report (the
+    /// entry or a parent is absent, or this platform has no such question).
+    pub fn probe_replace(
+        &self,
+        rel: &str,
+    ) -> Result<Option<crate::backend::ReplaceProbe>, CheckpointError> {
+        let components = validate_rel_path(rel)?;
+        let Some((dir, last)) = self.walk_parent(&components, rel)? else {
+            return Ok(None);
+        };
+        match dir.probe_replace(OsStr::new(last)) {
+            Ok(answer) => Ok(answer),
+            Err(e) if is_absent(&e) => Ok(None),
+            Err(e) => Err(io_err(e, "probe", rel)),
+        }
+    }
+
     /// THE UNLINK EFFECT (the materializer's `Effect::Unlink`): remove the entry at `rel` AS THE THING
     /// IT IS. A link is unlinked as a link — the name goes, the target
     /// stays; a special is removed as a special. A DIRECTORY is a typed

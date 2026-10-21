@@ -17,6 +17,7 @@
 mod admission;
 mod delete_pass;
 mod husk_finalize;
+mod preflight;
 mod rescue_intent;
 mod write_pass;
 
@@ -349,6 +350,21 @@ pub fn execute_restore<S: RescueSink>(
 
     // ---- 0. DRY RUN: what is about to happen, WITHOUT it happening.
     if args.dry_run {
+        // A rehearsal must not promise what the real run will refuse: an
+        // interrupted earlier restore blocks both, and the dry run says so
+        // (with the same steps) instead of printing a plan nobody can run.
+        if !args.resume {
+            let existing = inspect_intent(&args.control_dir).map_err(|e| {
+                refusal(
+                    "restore/intent-inspect-failed",
+                    e.to_string(),
+                    JsonObject::new(),
+                )
+            })?;
+            if let Some(blocked) = admission::blocked_by_record(&existing, &args.control_dir) {
+                return Err(blocked);
+            }
+        }
         return phase_dry_run(authority, plan, captured_paths, thresholds);
     }
 
@@ -366,13 +382,21 @@ pub fn execute_restore<S: RescueSink>(
     // exists ONLY if the recorded root witness and plan digest validated
     // against this run. A fresh run stays pending: its consent is judged
     // after measurement, exactly where the ceremony always fired.
-    let pending = admission::admit(authority, &existing, args.resume, plan)?;
+    let pending = admission::admit(authority, &existing, args.resume, plan, &args.control_dir)?;
 
     // ---- 0b. ANNOUNCEMENT + ASSESSMENT, from the SAME derivation the
     // dry-run uses — computed BEFORE any consent comparison, so the token
     // is judged against what is about to happen, not what once was.
     let announcement = build_announcement(authority, plan)?;
     let assessment = assess_delete_set(&announcement, captured_paths, thresholds);
+
+    // ---- 0c. PREFLIGHT (fresh runs): files the OS will refuse to delete or
+    // replace are found NOW, before consent, rescue or any change. A resumed
+    // run is half done already and is not re-judged here.
+    let fresh = matches!(pending, admission::PendingAdmission::Fresh);
+    if fresh {
+        preflight::refuse_if_blocked(authority, &announcement)?;
+    }
 
     // AUTHORITY ON A RESUME COMES FROM THE READABLE INTENT: binding was
     // validated inside admit; the ORIGINAL evidence below is preserved
@@ -396,6 +420,14 @@ pub fn execute_restore<S: RescueSink>(
 
     // ---- 2. RESCUE FIRST. Nothing below this line may run before it.
     let witnessed = rescue_intent::phase_rescue(&site, rescue, &admission)?;
+
+    // The rescue can take long enough for a program to open a file. Ask again
+    // BEFORE the intent is recorded: a refusal here leaves a spare rescue head
+    // and no interrupted restore (nothing was changed, and nothing blocks).
+    checkpoint_format::seam::pause_point("restore:rescued-before-intent");
+    if fresh {
+        preflight::refuse_if_blocked(authority, &announcement)?;
+    }
 
     // ---- 3. DURABLE INTENT: minted fresh (bound to this receipt) or
     // carried verbatim from the interrupted run.
@@ -475,6 +507,9 @@ fn phase_dry_run(
     // rescue, no control dir. It touches nothing. (The caller checked
     // args.dry_run.)
     let announcement = build_announcement(authority, plan)?;
+    // The rehearsal refuses what the real run would: a plan nobody can run is
+    // not printed as if it could be.
+    preflight::refuse_if_blocked(authority, &announcement)?;
     let assessment = assess_delete_set(&announcement, captured_paths, thresholds);
     Ok(ExecuteOutcome {
         rescue_head: None,

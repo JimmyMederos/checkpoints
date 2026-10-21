@@ -178,9 +178,24 @@ and `ckpt show`.
   nothing, and its last lines say how much `ckpt gc --yes` would free.
 - **`load`** reports `rescue_ref` as `null` (with `rescue_head`) when the
   directory held nothing to rescue. The refusal for an unfinished earlier restore
-  (`restore/incomplete-restore-present`) names the tree that restore was into
-  (`details.root` in `--json`) and says it blocks every restore from this store,
-  into any directory, until resolved.
+  (`restore/incomplete-restore-present`, from `load`, `take`, `restore-files`,
+  their `--dry-run` too) names the tree that restore was into (`details.root`
+  in `--json`), the phase it stopped at, and the head that holds the tree as it
+  was (`details.rescue_head`), and says it blocks every restore from this store,
+  into any directory, and `ckpt save` (`save/interrupted-restore-present`, exit
+  1, nothing captured), until resolved. There is no verb yet that resumes or
+  abandons it: the message gives the steps by hand (fix the cause, delete
+  `restore/restore-intent.json` in the store, run the restore again or `ckpt
+  load <rescue head> --yes`). A restore record that cannot be read blocks the
+  same way (`restore/intent-unreadable`) and is never overwritten.
+- **Windows.** A restore, `load` or `take` that would delete or overwrite a file
+  Windows will not let it (the read-only attribute, or a program holding it open
+  without allowing delete) is refused before anything changes, `--dry-run`
+  included: `restore/files-blocked`, naming each file and what to do. A
+  checkpoint holding a name Windows cannot create (`< > " | ? *`, a control
+  character, a reserved device name, a trailing dot or space, `:`) is refused
+  whole, `files/names-unwritable-on-windows`, naming every path; `take -- <paths
+  that avoid them>` restores the rest.
 - **`size-report`** suggests `.ckptignore` lines only for directories that look
   like build output (`target/`, `node_modules/`, `dist/`, ...), and says why.
 

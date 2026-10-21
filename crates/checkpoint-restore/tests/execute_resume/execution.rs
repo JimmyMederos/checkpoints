@@ -352,3 +352,65 @@ fn store_rescue_mints_a_discoverable_head_and_main_never_moves() {
         "the rescue bytes are RECOVERABLE"
     );
 }
+
+/// A restore record that exists but cannot be read may be the only evidence of
+/// an interrupted restore. The reader says "unreadable blocks too"; admission
+/// used to let a fresh run through (and the run then rewrote the record). A
+/// fresh run, and a dry run of one, now refuse and leave the record as it is.
+#[test]
+fn an_unreadable_intent_refuses_fresh_runs_and_is_left_untouched() {
+    let t = TempRoot::new("unreadable-intent");
+    std::fs::write(t.0.join("f.txt"), b"data").unwrap();
+    let plan = RestorePlan {
+        source_tip: None,
+        root_override: None,
+        delete_paths: vec!["f.txt".into()],
+        entries: vec![],
+        store_root_real: None,
+        floor_paths: vec![],
+        protected_by_boundary: vec![],
+        inert_by_boundary: vec![],
+    };
+    let control = t.0.join("control");
+    std::fs::create_dir_all(&control).unwrap();
+    let record = control.join("restore-intent.json");
+    std::fs::write(&record, b"{\"phase\":").unwrap();
+
+    let err = run(
+        &t,
+        &plan,
+        &args(&control, false),
+        &FakeRescue {
+            panic_if_called: true,
+        },
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "restore/intent-unreadable");
+    assert!(
+        err.message.contains("restore-intent.json"),
+        "{}",
+        err.message
+    );
+    assert!(t.0.join("f.txt").exists(), "the refusal touched nothing");
+    assert_eq!(std::fs::read(&record).unwrap(), b"{\"phase\":");
+
+    let mut dry = args(&control, false);
+    dry.dry_run = true;
+    let auth = authority(&t.0);
+    let err = checkpoint_restore::execute::execute_restore::<FakeRescue>(
+        &auth,
+        &plan,
+        &dry,
+        None,
+        None,
+        None,
+        None,
+        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.code, "restore/intent-unreadable",
+        "a dry run promises nothing the real run refuses"
+    );
+}

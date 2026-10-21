@@ -1,0 +1,260 @@
+//! Files Windows will not let a restore delete or replace (PR #3 review, F1;
+//! docs/HAZARDS.md W2, W4). Real binary, real attributes, real handles with
+//! real share modes, real pause seams. The old behaviour was: stop part way
+//! (earlier files already switched), leave an interrupted restore that blocked
+//! the whole store, and let `ckpt save` record the mixture.
+
+#![cfg(windows)]
+// `set_readonly(false)` warns about Unix world-writability; this file is Windows-only.
+#![allow(clippy::permissions_set_readonly_false)]
+
+mod windows_common;
+
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::Path;
+
+use windows_common::{ckpt, ckpt_paused, must_succeed, project_with, read, Scratch};
+
+fn set_read_only(path: &Path, on: bool) {
+    let mut permissions = std::fs::metadata(path).unwrap().permissions();
+    permissions.set_readonly(on);
+    std::fs::set_permissions(path, permissions).unwrap();
+}
+
+/// Three saved files, all edited afterwards, so that a restore has real work on
+/// every one of them and a half-done restore would be visible.
+fn edited_project(scratch: &Scratch) -> std::path::PathBuf {
+    let project = project_with(
+        scratch,
+        "proj",
+        &[
+            ("a.txt", "saved a"),
+            ("b.txt", "saved b"),
+            ("c.txt", "saved c"),
+        ],
+    );
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        std::fs::write(project.join(name), format!("edited {name}")).unwrap();
+    }
+    project
+}
+
+fn assert_untouched(project: &Path) {
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        assert_eq!(read(project.join(name)), format!("edited {name}"), "{name}");
+    }
+    assert!(
+        !project
+            .join(".checkpoints/restore/restore-intent.json")
+            .exists(),
+        "no interrupted restore may be on record"
+    );
+}
+
+fn no_rescue_head(project: &Path) {
+    let heads = must_succeed(ckpt(project, &["heads", "--all"]));
+    assert!(!heads.stdout.contains("pre-restore"), "{}", heads.text());
+}
+
+const RESTORE: [&str; 3] = ["restore-files", "--yes", "--confirm-unusual"];
+
+/// W4. A read-only file in the way: every verb that would replace it refuses
+/// BEFORE any change, `--dry-run` included, naming the file and the fix. No
+/// other file is touched (the old restore had already switched `a.txt`), no
+/// rescue head, no restore record, so `save` and everything else still work;
+/// once the person clears the attribute the same command completes.
+#[test]
+fn a_read_only_file_is_refused_up_front_and_nothing_is_changed() {
+    let scratch = Scratch::new("blocked-read-only");
+    let project = edited_project(&scratch);
+    set_read_only(&project.join("b.txt"), true);
+
+    for args in [
+        vec!["restore-files", "--dry-run"],
+        RESTORE.to_vec(),
+        vec!["load", "main", "--yes", "--confirm-unusual"],
+        vec!["load", "main", "--dry-run"],
+        vec!["take", "main", "--yes", "--", "b.txt"],
+    ] {
+        let out = ckpt(&project, &args);
+        assert_eq!(out.code, 1, "{args:?}\n{}", out.text());
+        assert!(
+            out.stderr.contains("restore/files-blocked"),
+            "{args:?}\n{}",
+            out.text()
+        );
+        assert!(out.stderr.contains("b.txt"), "{args:?}\n{}", out.text());
+        assert!(out.stderr.contains("attrib -R"), "{args:?}\n{}", out.text());
+        assert!(
+            !out.stderr.contains("a.txt"),
+            "only the blocked file is named"
+        );
+        assert_untouched(&project);
+        no_rescue_head(&project);
+    }
+
+    // `take` of paths that avoid the blocked file is not blocked by it.
+    must_succeed(ckpt(&project, &["take", "main", "--yes", "--", "a.txt"]));
+    assert_eq!(read(project.join("a.txt")), "saved a");
+    assert_eq!(read(project.join("b.txt")), "edited b.txt");
+
+    // The fix the message names, then the same restore completes.
+    set_read_only(&project.join("b.txt"), false);
+    let done = must_succeed(ckpt(&project, &RESTORE));
+    assert!(done.stdout.contains("wrote"), "{}", done.text());
+    for (name, text) in [
+        ("a.txt", "saved a"),
+        ("b.txt", "saved b"),
+        ("c.txt", "saved c"),
+    ] {
+        assert_eq!(read(project.join(name)), text);
+    }
+}
+
+/// W2. A file another program holds open without sharing (here `FILE_SHARE_READ`
+/// only): refused up front, naming the file; closing it lets the restore run.
+#[test]
+fn a_file_held_open_without_sharing_is_refused_up_front_and_nothing_is_changed() {
+    let scratch = Scratch::new("blocked-held-open");
+    let project = edited_project(&scratch);
+    let holder = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1) // FILE_SHARE_READ: no write, no delete
+        .open(project.join("c.txt"))
+        .unwrap();
+
+    for args in [vec!["restore-files", "--dry-run"], RESTORE.to_vec()] {
+        let out = ckpt(&project, &args);
+        assert_eq!(out.code, 1, "{args:?}\n{}", out.text());
+        assert!(
+            out.stderr.contains("restore/files-blocked"),
+            "{}",
+            out.text()
+        );
+        assert!(out.stderr.contains("c.txt"), "{}", out.text());
+        assert!(out.stderr.contains("held open"), "{}", out.text());
+        assert_untouched(&project);
+        no_rescue_head(&project);
+    }
+    // A program that shares delete does not block the restore.
+    drop(holder);
+    let friendly = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(7)
+        .open(project.join("c.txt"))
+        .unwrap();
+    must_succeed(ckpt(&project, &RESTORE));
+    drop(friendly);
+    assert_eq!(read(project.join("c.txt")), "saved c");
+}
+
+/// W2, the race. A program opens `c.txt` AFTER the restore was planned, while
+/// the rescue was being made (the pause is that window). The second preflight,
+/// run before the restore is recorded, refuses: nothing changed, no
+/// interrupted restore, a spare rescue head only. Without it the restore
+/// would have switched `a.txt` and `b.txt` and then stopped.
+#[test]
+fn a_file_opened_during_the_rescue_still_stops_the_restore_before_anything_changes() {
+    let scratch = Scratch::new("blocked-race-rescue");
+    let project = edited_project(&scratch);
+    let mut holder = None;
+    let out = ckpt_paused(&project, "restore:rescued-before-intent", &RESTORE, || {
+        holder = Some(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(project.join("c.txt"))
+                .unwrap(),
+        );
+    });
+    assert_eq!(out.code, 1, "{}", out.text());
+    assert!(
+        out.stderr.contains("restore/files-blocked"),
+        "{}",
+        out.text()
+    );
+    assert!(out.stderr.contains("c.txt"), "{}", out.text());
+    assert_untouched(&project);
+
+    // Nothing is blocked: the restore runs once the holder is gone, and
+    // `save` works (no interrupted restore is on record).
+    drop(holder);
+    must_succeed(ckpt(&project, &RESTORE));
+    assert_eq!(read(project.join("c.txt")), "saved c");
+    must_succeed(ckpt(&project, &["save", "-m", "free to save"]));
+}
+
+/// F1 end to end, the case no preflight can close: a program opens `c.txt`
+/// after the last check, while files are being written. The restore stops part
+/// way and an interrupted restore is recorded. The refusal for every later
+/// restore AND `ckpt save` now says exactly what is half done, names the rescue
+/// head, and the manual steps it gives work.
+#[test]
+fn a_restore_stopped_part_way_by_a_late_holder_is_explained_and_its_steps_work() {
+    let scratch = Scratch::new("blocked-late-holder");
+    let project = edited_project(&scratch);
+    let mut holder = None;
+    // `materialize:before-file-publish` fires as the write pass is about to
+    // publish a file: after both preflights, inside the recorded restore.
+    let out = ckpt_paused(
+        &project,
+        "materialize:before-file-publish",
+        &RESTORE,
+        || {
+            holder = Some(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(1)
+                    .open(project.join("c.txt"))
+                    .unwrap(),
+            );
+        },
+    );
+    assert_eq!(out.code, 1, "{}", out.text());
+    assert!(
+        out.stderr.contains("restore/write-failed"),
+        "{}",
+        out.text()
+    );
+
+    // The restore stopped part way: save refuses, and says what to do.
+    let save = ckpt(&project, &["save", "-m", "mixed"]);
+    assert_eq!(save.code, 1, "{}", save.text());
+    assert!(
+        save.stderr.contains("save/interrupted-restore-present"),
+        "{}",
+        save.text()
+    );
+    assert!(save.stderr.contains("pre-restore-"), "{}", save.text());
+    assert!(
+        save.stderr.contains("restore-intent.json"),
+        "{}",
+        save.text()
+    );
+    assert!(save.stderr.contains("phase \"writing\""), "{}", save.text());
+    let again = ckpt(&project, &RESTORE);
+    assert_eq!(again.code, 1, "{}", again.text());
+    assert!(
+        again.stderr.contains("restore/incomplete-restore-present"),
+        "{}",
+        again.text()
+    );
+    assert!(
+        !again.stderr.contains("re-run with resume"),
+        "{}",
+        again.text()
+    );
+
+    // The manual steps: close the holder, delete the record, run again.
+    drop(holder);
+    std::fs::remove_file(project.join(".checkpoints/restore/restore-intent.json")).unwrap();
+    must_succeed(ckpt(&project, &RESTORE));
+    for (name, text) in [
+        ("a.txt", "saved a"),
+        ("b.txt", "saved b"),
+        ("c.txt", "saved c"),
+    ] {
+        assert_eq!(read(project.join(name)), text);
+    }
+    must_succeed(ckpt(&project, &["save", "-m", "after"]));
+}

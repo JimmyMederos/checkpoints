@@ -22,6 +22,8 @@
 //! exactly which legs executed. A skip is never silent and never a pass.
 
 #![cfg(windows)]
+// `set_readonly(false)` warns about Unix world-writability; this file is Windows-only.
+#![allow(clippy::permissions_set_readonly_false)]
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -492,4 +494,232 @@ fn every_pair_of_names_this_ntfs_volume_treats_as_one_folds_together() {
             b as u32
         );
     }
+}
+
+/// F1c of the PR #3 review: what the OS says about replacing a file, asked
+/// without changing anything. Real attributes, real handles with real share
+/// modes.
+#[test]
+fn the_replace_probe_reports_read_only_held_open_and_free_files_without_changing_them() {
+    use checkpoint_fs::ReplaceProbe;
+    use std::os::windows::fs::OpenOptionsExt;
+    let tmp = TempDir::new("win-probe");
+    let root_path = tmp.path().join("root");
+    std::fs::create_dir_all(root_path.join("sub")).unwrap();
+    for name in [
+        "free.txt",
+        "ro.txt",
+        "held.txt",
+        "shared.txt",
+        "sub/deep.txt",
+    ] {
+        std::fs::write(root_path.join(name), "bytes").unwrap();
+    }
+    let rooted = WinRootedDir::open(&root_path).unwrap();
+
+    let mut permissions = std::fs::metadata(root_path.join("ro.txt"))
+        .unwrap()
+        .permissions();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(root_path.join("ro.txt"), permissions).unwrap();
+    // FILE_SHARE_READ only: no FILE_SHARE_DELETE, so a delete or replace fails.
+    let _holder = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(root_path.join("held.txt"))
+        .unwrap();
+    // Everything shared, FILE_SHARE_DELETE included: a replace is fine.
+    let _friendly = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(7)
+        .open(root_path.join("shared.txt"))
+        .unwrap();
+
+    assert_eq!(
+        rooted.probe_replace("free.txt").unwrap(),
+        Some(ReplaceProbe::Free)
+    );
+    assert_eq!(
+        rooted.probe_replace("sub/deep.txt").unwrap(),
+        Some(ReplaceProbe::Free)
+    );
+    assert_eq!(
+        rooted.probe_replace("ro.txt").unwrap(),
+        Some(ReplaceProbe::ReadOnly)
+    );
+    assert_eq!(
+        rooted.probe_replace("held.txt").unwrap(),
+        Some(ReplaceProbe::HeldOpen)
+    );
+    assert_eq!(
+        rooted.probe_replace("shared.txt").unwrap(),
+        Some(ReplaceProbe::Free)
+    );
+    assert_eq!(
+        rooted.probe_replace("sub").unwrap(),
+        Some(ReplaceProbe::Free)
+    );
+    assert_eq!(rooted.probe_replace("absent.txt").unwrap(), None);
+    assert_eq!(rooted.probe_replace("nodir/absent.txt").unwrap(), None);
+
+    // Nothing was changed by asking: every file still holds its bytes, the
+    // read-only attribute is still set, and the held file is still held.
+    for name in [
+        "free.txt",
+        "ro.txt",
+        "held.txt",
+        "shared.txt",
+        "sub/deep.txt",
+    ] {
+        assert_eq!(
+            std::fs::read_to_string(root_path.join(name)).unwrap(),
+            "bytes"
+        );
+    }
+    assert!(std::fs::metadata(root_path.join("ro.txt"))
+        .unwrap()
+        .permissions()
+        .readonly());
+    assert_eq!(
+        rooted.probe_replace("held.txt").unwrap(),
+        Some(ReplaceProbe::HeldOpen)
+    );
+
+    // Clean up the attribute so the scratch tree can be removed.
+    let mut permissions = std::fs::metadata(root_path.join("ro.txt"))
+        .unwrap()
+        .permissions();
+    permissions.set_readonly(false);
+    std::fs::set_permissions(root_path.join("ro.txt"), permissions).unwrap();
+}
+
+/// F1c/F4 of the PR #3 review. Replacing a file takes the name at once, as the
+/// unlink does (W3): a program that holds the old file open and shares delete
+/// (an editor, a scanner) keeps reading its bytes and does not stop the
+/// restore. The legacy replace failed `EACCES` for any open handle.
+#[test]
+fn replacing_a_file_held_open_with_share_delete_succeeds_and_the_holder_keeps_its_bytes() {
+    use std::io::Read;
+    use std::os::windows::fs::OpenOptionsExt;
+    let tmp = TempDir::new("win-replace-shared");
+    let root_path = tmp.path().join("root");
+    std::fs::create_dir_all(&root_path).unwrap();
+    std::fs::write(root_path.join("target.txt"), "OLD").unwrap();
+    let rooted = WinRootedDir::open(&root_path).unwrap();
+    let mut holder = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(7) // read, write, delete shared
+        .open(root_path.join("target.txt"))
+        .unwrap();
+
+    rooted
+        .durable_write("target.txt", b"NEW", PublishOptions::DURABLE)
+        .unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(root_path.join("target.txt")).unwrap(),
+        "NEW"
+    );
+    let mut kept = String::new();
+    holder.read_to_string(&mut kept).unwrap();
+    assert_eq!(kept, "OLD", "the holder keeps the bytes it opened");
+}
+
+/// The other half: a holder that does NOT share delete still stops the
+/// replace, with nothing changed (the old file whole, no staging litter).
+#[test]
+fn replacing_a_file_held_open_without_share_delete_fails_and_leaves_it_whole() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let tmp = TempDir::new("win-replace-held");
+    let root_path = tmp.path().join("root");
+    std::fs::create_dir_all(&root_path).unwrap();
+    std::fs::write(root_path.join("target.txt"), "OLD").unwrap();
+    let rooted = WinRootedDir::open(&root_path).unwrap();
+    let _holder = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(3) // read and write shared, NOT delete
+        .open(root_path.join("target.txt"))
+        .unwrap();
+
+    let err = rooted
+        .durable_write("target.txt", b"NEW", PublishOptions::DURABLE)
+        .unwrap_err();
+    assert_eq!(err.code, "EACCES", "{err:?}");
+    assert_eq!(
+        std::fs::read_to_string(root_path.join("target.txt")).unwrap(),
+        "OLD"
+    );
+    let litter: Vec<String> = std::fs::read_dir(&root_path)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        litter,
+        vec!["target.txt"],
+        "no staging file may be left behind"
+    );
+}
+
+/// A rename that is not allowed to replace never does: the name is taken, so
+/// it fails `AlreadyExists` and both files are whole (the engine publishes
+/// quarantine and pack names this way).
+#[test]
+fn a_rename_that_may_not_replace_leaves_an_existing_name_alone() {
+    let tmp = TempDir::new("win-rename-noreplace");
+    let root_path = tmp.path().join("root");
+    std::fs::create_dir_all(&root_path).unwrap();
+    std::fs::write(root_path.join("from.txt"), "FROM").unwrap();
+    std::fs::write(root_path.join("to.txt"), "TO").unwrap();
+    let rooted = WinRootedDir::open(&root_path).unwrap();
+    let err = rooted.rename_noreplace("from.txt", "to.txt").unwrap_err();
+    assert_eq!(err.code, "EEXIST", "{err:?}");
+    assert_eq!(
+        std::fs::read_to_string(root_path.join("from.txt")).unwrap(),
+        "FROM"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root_path.join("to.txt")).unwrap(),
+        "TO"
+    );
+    rooted.rename_noreplace("from.txt", "new.txt").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root_path.join("new.txt")).unwrap(),
+        "FROM"
+    );
+    assert!(!root_path.join("from.txt").exists());
+}
+
+/// F2 of the PR #3 review: a name NTFS cannot create is `EINVAL` from the
+/// backend, not `UNKNOWN: rename failed`.
+#[test]
+fn a_rename_to_a_name_ntfs_refuses_reports_einval_not_unknown() {
+    let tmp = TempDir::new("win-rename-badname");
+    let root_path = tmp.path().join("root");
+    std::fs::create_dir_all(&root_path).unwrap();
+    std::fs::write(root_path.join("from.txt"), "FROM").unwrap();
+    let rooted = WinRootedDir::open(&root_path).unwrap();
+    // The path validator refuses `|` only on the way in from the planner; the
+    // backend call is what is asked here, so go below it.
+    use checkpoint_fs::backend::windows_impl::WinDir;
+    use checkpoint_fs::backend::DirHandle;
+    let dir = WinDir::open_root(&root_path).unwrap();
+    for bad in ["a|b", "a?b", "a<b", "a*b"] {
+        let err = dir
+            .rename(
+                std::ffi::OsStr::new("from.txt"),
+                &dir,
+                std::ffi::OsStr::new(bad),
+            )
+            .unwrap_err();
+        assert_eq!(
+            checkpoint_format::os_code::os_code(&err),
+            "EINVAL",
+            "{bad}: {err:?}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(root_path.join("from.txt")).unwrap(),
+        "FROM"
+    );
+    drop(rooted);
 }

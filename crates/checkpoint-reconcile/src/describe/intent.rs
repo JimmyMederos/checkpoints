@@ -414,3 +414,125 @@ fn render_two_space(value: &JsonValue, indent: usize) -> String {
         other => checkpoint_format::stringify_json(other).unwrap_or_else(|_| "null".to_string()),
     }
 }
+
+// ---------------------------------------------------------------------------
+// What a person is told when an interrupted restore blocks the store.
+// ---------------------------------------------------------------------------
+
+/// The text a refusal carries when a restore intent is on disk that was never
+/// completed (or cannot be read): what is half done, where the tree as it was
+/// is saved, and the manual steps that work TODAY. One place, so the restore
+/// verbs and `ckpt save` say the same true thing.
+///
+/// SEAM(resume-design): `ckpt` has no resume or abandon verb yet (the
+/// executor can resume a recorded restore, but no CLI path passes it the plan;
+/// `ExecuteArgs { resume: false }` is hardcoded in `checkpoint-cli` and
+/// `checkpoint-verbs`). Until that design is decided this text names the
+/// manual steps and says plainly that no verb does it. When a verb exists,
+/// this is the one function to change, and `docs/HAZARDS.md` W4 to close.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockedAdvice {
+    /// What happened and what is blocked, in full sentences.
+    pub what: String,
+    /// The manual steps, numbered, that work today.
+    pub recover: String,
+}
+
+/// `\\?\C:\x` is how the backend spells a path; the person typed `C:\x`.
+fn display_root(root: &str) -> &str {
+    root.strip_prefix(r"\\?\").unwrap_or(root)
+}
+
+/// Advice for a readable intent that never reached `complete`. `control_dir`
+/// is the store's `restore` directory (where `restore-intent.json` lives).
+pub fn interrupted_restore_advice(
+    prior: &RestoreIntent,
+    control_dir: &std::path::Path,
+) -> BlockedAdvice {
+    let root = display_root(&prior.root);
+    let intent_file = control_dir.join(RESTORE_INTENT_FILE);
+    let nothing_saved = prior.rescue_ref == crate::NOTHING_TO_RESCUE;
+    let rescue_sentence = if nothing_saved {
+        "That directory held nothing to rescue when the restore began, so there is no rescue \
+         head to go back to"
+            .to_string()
+    } else {
+        match &prior.rescue_head {
+            Some(head) if !head.is_empty() => format!(
+                "The tree as it was before that restore began is saved on head \"{head}\" \
+                 (checkpoint {})",
+                prior.rescue_ref
+            ),
+            _ => format!(
+                "The tree as it was before that restore began is saved as checkpoint {}",
+                prior.rescue_ref
+            ),
+        }
+    };
+    let progress = match prior.phase {
+        RestorePhase::Rescued => "It had saved the tree and not yet changed any file in it",
+        _ => {
+            "It was part way through: some files in that directory are now the checkpoint's and \
+             some are still the earlier ones"
+        }
+    };
+    let what = format!(
+        "an earlier restore into {root} stopped at phase \"{}\" and was never completed (started \
+         {}; it meant to write {} file(s) and delete {}). {progress}. {rescue_sentence}. Until \
+         this is resolved it blocks every restore from this store (load, take, restore-files), \
+         into any directory, and `ckpt save`, which would record a half-switched tree on your \
+         current head. If no other ckpt restore is running, it was interrupted; a restore that \
+         is running now cannot be told apart from one that stopped",
+        prior.phase.as_str(),
+        prior.started_at,
+        prior.planned_writes.len(),
+        prior.planned_deletes.len(),
+    );
+    let go_on = if nothing_saved {
+        "run the restore again".to_string()
+    } else {
+        match &prior.rescue_head {
+            Some(head) if !head.is_empty() => format!(
+                "run the restore again (it first saves the tree as it is now on a new rescue \
+                 head), or put the tree back as it was before with `ckpt load {head} --yes` \
+                 (add --confirm-unusual if it asks)"
+            ),
+            _ => "run the restore again (it first saves the tree as it is now on a new \
+                  rescue head)"
+                .to_string(),
+        }
+    };
+    let recover = format!(
+        "ckpt has no verb that resumes or abandons an interrupted restore yet, so by hand: \
+         (1) find out why it stopped (that run's refusal named the file; on Windows a read-only \
+         attribute is cleared with `attrib -R <file>`, and a file another program holds open \
+         needs that program closed; on Linux a file or directory this user cannot write) and \
+         fix it; \
+         (2) look at the tree; \
+         (3) delete {} (it only records the interruption; saved heads are not touched); \
+         (4) {go_on}. Do not run `ckpt save` before step 3",
+        intent_file.display()
+    );
+    BlockedAdvice { what, recover }
+}
+
+/// Advice for an intent file that exists but cannot be read: it may be the
+/// only record of an interrupted restore, so nothing proceeds over it.
+pub fn unreadable_intent_advice(reason: &str, control_dir: &std::path::Path) -> BlockedAdvice {
+    let intent_file = control_dir.join(RESTORE_INTENT_FILE);
+    BlockedAdvice {
+        what: format!(
+            "the restore record {} exists but cannot be read ({reason}). It may be the only \
+             record of a restore that was interrupted, so every restore from this store (load, \
+             take, restore-files) and `ckpt save` refuse until it is looked at",
+            intent_file.display()
+        ),
+        recover: format!(
+            "by hand: (1) `ckpt heads --all` lists any pre-restore-* head, which holds the tree \
+             as it was before a restore; (2) look at the tree; (3) move {} aside (rename it, \
+             keep it); (4) run the restore again, or `ckpt load <pre-restore head> --yes` to \
+             put the tree back",
+            intent_file.display()
+        ),
+    }
+}

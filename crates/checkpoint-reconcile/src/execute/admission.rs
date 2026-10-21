@@ -63,6 +63,46 @@ pub(crate) fn no_confirmation_error() -> CheckpointError {
     )
 }
 
+/// The refusal a fresh restore (or a dry run of one) meets when the control
+/// directory holds a record that blocks it, or `None` when nothing blocks.
+/// The same text is what `ckpt save` refuses with.
+pub(crate) fn blocked_by_record(
+    existing: &RestoreInspection,
+    control_dir: &Path,
+) -> Option<CheckpointError> {
+    match existing {
+        RestoreInspection::Incomplete(prior) => {
+            let advice = crate::describe::interrupted_restore_advice(prior, control_dir);
+            Some(refuse(
+                "restore/incomplete-restore-present",
+                advice.what,
+                JsonObject::from([
+                    ("recover", JsonValue::from(advice.recover)),
+                    ("root", JsonValue::from(prior.root.as_str())),
+                    ("phase", JsonValue::from(prior.phase.as_str())),
+                    ("rescue_ref", JsonValue::from(prior.rescue_ref.as_str())),
+                    (
+                        "rescue_head",
+                        prior
+                            .rescue_head
+                            .as_deref()
+                            .map_or(JsonValue::Null, JsonValue::from),
+                    ),
+                ]),
+            ))
+        }
+        RestoreInspection::Unreadable { reason } => {
+            let advice = crate::describe::unreadable_intent_advice(reason, control_dir);
+            Some(refuse(
+                "restore/intent-unreadable",
+                advice.what,
+                JsonObject::from([("recover", JsonValue::from(advice.recover))]),
+            ))
+        }
+        RestoreInspection::None | RestoreInspection::Complete(_) => None,
+    }
+}
+
 /// Phase 1 + 1b — classification AND binding, the ONLY constructor of
 /// [`PendingAdmission::Resumed`]. RESUME IS NOT A CONSENT BYPASS: only a
 /// RESUMABLE (incomplete) intent admits resume, and only after the
@@ -74,6 +114,7 @@ pub(crate) fn admit(
     existing: &RestoreInspection,
     resume: bool,
     plan: &RestorePlan,
+    control_dir: &Path,
 ) -> Result<PendingAdmission, CheckpointError> {
     // RESUME IS NOT A CONSENT BYPASS: only a
     // RESUMABLE (incomplete) intent admits resume. None / Complete /
@@ -129,34 +170,11 @@ pub(crate) fn admit(
             ),
             JsonObject::new(),
         )),
-        (RestoreInspection::Incomplete(prior), false) => {
-            let phase = existing.phase().map(|p| p.as_str()).unwrap_or("?");
-            // A restore into a directory that held nothing made no rescue, and
-            // the intent says so: do not send the person to a rescue that was
-            // never made.
-            let recover = if prior.rescue_ref == crate::NOTHING_TO_RESCUE {
-                "the directory held nothing to rescue when that restore began, so there is no \
-                 rescue to recover from. Look at what is in the tree now; when you are satisfied, \
-                 remove restore-intent.json from the store's restore directory and run the \
-                 restore again"
-            } else {
-                "re-run with resume, or recover from the recorded rescue ref"
-            };
-            Err(refuse(
-                "restore/incomplete-restore-present",
-                format!(
-                    "an earlier restore into {} stopped at phase \"{phase}\" and was never \
-                     completed. Until it is resolved it blocks every restore from this store \
-                     (load, take, restore-files), into any directory. If no other ckpt restore \
-                     is running, it was interrupted; a restore that is running now cannot be \
-                     told apart from one that stopped",
-                    prior.root
-                ),
-                JsonObject::from([
-                    ("recover", JsonValue::from(recover)),
-                    ("root", JsonValue::from(prior.root.as_str())),
-                ]),
-            ))
+        // A fresh run over an incomplete or unreadable record refuses, and says
+        // what is half done and what to do by hand (see `interrupted_restore_advice`).
+        (RestoreInspection::Incomplete(_) | RestoreInspection::Unreadable { .. }, false) => {
+            Err(blocked_by_record(existing, control_dir)
+                .expect("an incomplete or unreadable record always blocks"))
         }
         // A fresh run with a clean (or absent) record: consent required —
         // judged AFTER measurement, by verify_consent.

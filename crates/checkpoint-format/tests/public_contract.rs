@@ -249,9 +249,23 @@ fn verb_pause_surfaces_are_exact() {
     assert!(checkpoint_format::seam::PAUSE_POINTS.contains(&"save:captured-before-lock"));
     assert_eq!(
         checkpoint_format::seam::RESTORE_PAUSE_POINTS,
-        &["restore:resolved-before-unlink"]
+        &[
+            "restore:resolved-before-unlink",
+            "restore:rescued-before-intent"
+        ]
     );
+    assert!(checkpoint_format::seam::PAUSE_POINTS.contains(&"restore:rescued-before-intent"));
     assert!(checkpoint_format::seam::PAUSE_POINTS.contains(&"restore:resolved-before-unlink"));
+    assert_eq!(
+        checkpoint_format::seam::FS_BACKEND_PAUSE_POINTS,
+        &[
+            "fs:rename-prepared-before-call",
+            "fs:enumerate-opened-before-read"
+        ]
+    );
+    for name in checkpoint_format::seam::FS_BACKEND_PAUSE_POINTS {
+        assert!(checkpoint_format::seam::PAUSE_POINTS.contains(name));
+    }
     assert_eq!(
         checkpoint_format::seam::WS_PAUSE_POINTS,
         &[
