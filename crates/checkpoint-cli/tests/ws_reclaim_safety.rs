@@ -674,3 +674,43 @@ fn a_gone_tree_with_an_intact_rescue_is_reclaimed_and_the_other_directory_is_lef
         "{restored:?}"
     );
 }
+
+// ---------------------------------------------------------------------
+// Review round: git facts that cannot be obtained
+// ---------------------------------------------------------------------
+
+#[test]
+fn a_repository_whose_git_status_fails_is_cannot_tell_never_ok() {
+    if !git_available() {
+        return;
+    }
+    for with_ignored_edit in [true, false] {
+        let (sb, dir, id) = tracked_vendor("git-broken");
+        if with_ignored_edit {
+            write(
+                &dir,
+                "vendor/dep.c",
+                "int dep(void) { return 42; /* local fix */ }\n",
+            );
+        }
+        // A corrupt index: `git status` and `git ls-files` fail.
+        fs::write(dir.join(".git/index"), b"this is not an index file").unwrap();
+
+        let dry = sb.ckpt(&["ws", "reclaim", "main", "--dry-run", "--json"]);
+        assert_eq!(
+            dry.code, 3,
+            "{with_ignored_edit}: {}{}",
+            dry.stdout, dry.stderr
+        );
+        let doc = json(&dry);
+        assert_eq!(text(&doc, &["verdict"]), "cannot_tell", "{}", dry.stdout);
+        let out = sb.ckpt(&["ws", "reclaim", "main", "--yes", "--json"]);
+        assert_eq!(
+            out.code, 3,
+            "{with_ignored_edit}: {}{}",
+            out.stdout, out.stderr
+        );
+        assert!(dir.join("vendor/dep.c").exists());
+        assert_eq!(text(&sb.record(&id), &["state"]), "ready");
+    }
+}

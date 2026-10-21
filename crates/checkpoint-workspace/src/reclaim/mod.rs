@@ -409,10 +409,35 @@ pub fn plan(
     // Version control.
     plan.vcs = vcs::probe(&tree);
     blockers.extend(vcs::blockers(&plan.vcs, options.keep_branch));
+    // The status's own git facts gate the checks above (H3 reads them). When
+    // they could not be obtained for a tree that is, or appears to be, a
+    // repository (git failing on a corrupt index, say), the tracked-and-edited
+    // question is unanswered, so this is "cannot tell", not "nothing found".
+    if let Vcs::Unknown { reason } = &status.vcs {
+        let git_absent = reason.contains("not found");
+        if (!git_absent || inside_a_repository(&tree))
+            && !blockers.iter().any(|b| b.code == "ws/vcs-unknown")
+        {
+            blockers.push(Blocker::cannot_tell(
+                "ws/vcs-unknown",
+                format!(
+                    "the version-control state could not be read ({reason}), so edits git \
+                     tracks but has not committed cannot be ruled out"
+                ),
+            ));
+        }
+    }
 
     plan.status = Some(status);
     plan.blockers = blockers;
     Ok(Plan::Fresh(Box::new(plan)))
+}
+
+/// Does `tree` or any directory above it hold a `.git`? (Used only to decide
+/// whether git being unavailable matters.)
+fn inside_a_repository(tree: &Path) -> bool {
+    tree.ancestors()
+        .any(|dir| std::fs::symlink_metadata(dir.join(".git")).is_ok())
 }
 
 /// For a `reclaiming` record: where the tree is. `None` means it is still at
