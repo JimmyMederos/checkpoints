@@ -8,6 +8,8 @@
 //!
 //! - [`classify`]: the pure core. Content policy (`.ckptignore`, protected
 //!   metadata), the four classes and their tally.
+//! - [`policy`]: which `.ckptignore` governs a tree: its own, else the
+//!   project's.
 //! - [`observe`]: the tree, through the same walk `save` uses, plus a count
 //!   of what the ignore file keeps out.
 //! - [`registry`]: the registry of adopted working trees and their in-tree marker.
@@ -30,6 +32,7 @@
 pub mod classify;
 pub mod git;
 pub mod observe;
+pub mod policy;
 pub mod reclaim;
 pub mod registry;
 pub mod saved;
@@ -41,6 +44,7 @@ pub use classify::{
     TreeFile, VcsView,
 };
 pub use git::{GitFacts, Vcs};
+pub use policy::{PolicySource, ResolvedPolicy};
 pub use saved::{Saved, Unsaved};
 pub use starter::{write_starter, Starter};
 pub use status::{workspace_status, workspace_status_against, WorkspaceStatus, STATUS_SCHEMA};

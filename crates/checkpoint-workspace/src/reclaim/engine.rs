@@ -47,6 +47,7 @@ use super::delete::{remove_contents, Removed};
 use super::rescue::{check_tree, marker_agrees, save_and_tag, verify_objects, StoreIdentity};
 use super::vcs::{Storage, VcsReclaim};
 use super::{Plan, ReclaimPlan, ResumePlan, TRASH_DIR};
+use crate::policy::{self, ResolvedPolicy};
 use crate::registry::{
     canonical_tree, now_iso, ReclaimInfo, Record, Registry, VcsCleanup, PHASE_DELETING, PHASE_DONE,
     PHASE_INTENT, STATE_READY, STATE_RECLAIMED, STATE_RECLAIMING,
@@ -205,6 +206,9 @@ struct Run<'a> {
     delta_rescues: u32,
     /// The identity of the tree's root directory, witnessed through a handle.
     identity: Option<HandleIdentity>,
+    /// The `.ckptignore` this run rescues, verifies and measures under:
+    /// resolved once, when the run begins.
+    policy: Option<ResolvedPolicy>,
 }
 
 /// Where the tree is while it is being reclaimed.
@@ -240,7 +244,41 @@ impl<'a> Run<'a> {
             wrote_checkpoint: false,
             delta_rescues: 0,
             identity: None,
+            policy: None,
         }
+    }
+
+    /// The policy this run began with.
+    fn policy(&self) -> Result<&ResolvedPolicy, CheckpointError> {
+        self.policy.as_ref().ok_or_else(|| {
+            refusal(
+                "ws/policy-unresolved",
+                "the reclaim has no resolved ignore policy to work under; nothing was deleted",
+                JsonObject::new(),
+            )
+        })
+    }
+
+    /// The policy for checking the tree in the trash area: the one this run
+    /// began with, or, for a resumed run, the one resolved now, which must be
+    /// the one recorded when the reclaim began.
+    fn trash_policy(&self, tree: &Path) -> Result<ResolvedPolicy, CheckpointError> {
+        if let Some(policy) = &self.policy {
+            return Ok(policy.clone());
+        }
+        let policy = policy::resolve(tree, &self.store)?;
+        if policy.hash != self.record.policy_hash {
+            return Err(refusal(
+                "ws/policy-changed",
+                format!(
+                    "the ignore policy changed since this reclaim of {} began ({}), so the                      rescue cannot be verified against what was shown; nothing more was deleted",
+                    self.record.name,
+                    policy.describe()
+                ),
+                JsonObject::new(),
+            ));
+        }
+        Ok(policy)
     }
 
     // ---- step 1 to 3 ------------------------------------------------
@@ -274,6 +312,23 @@ impl<'a> Run<'a> {
         }
         let identity = tree.identity();
         self.identity = Some(identity);
+        // The policy the plan showed is the policy that rescues.
+        let policy = policy::resolve_in(&tree, &canonical, &self.store)?;
+        if plan
+            .status
+            .as_ref()
+            .is_some_and(|s| !s.policy.same_as(&policy))
+        {
+            return Err(refusal(
+                "ws/policy-changed",
+                format!(
+                    "the ignore policy changed after the plan was made ({}); nothing was written                      or deleted, run the reclaim again",
+                    policy.describe()
+                ),
+                JsonObject::new(),
+            ));
+        }
+        self.policy = Some(policy);
         let trash = self.open_trash_area(&canonical, identity)?;
 
         // 2. rescue in place, verified.
@@ -349,8 +404,15 @@ impl<'a> Run<'a> {
     /// Save `tree` onto the head, prove it, and repeat for a tree that
     /// changed in between. Returns the tip and what it covers.
     fn rescue(&mut self, tree: &Path) -> Result<(String, u64, u64), CheckpointError> {
+        let policy = self.policy()?.clone();
         for round in 0..MAX_ROUNDS {
-            let receipt = save_and_tag(self.registry, self.ident, &self.record.workspace_id, tree)?;
+            let receipt = save_and_tag(
+                self.registry,
+                self.ident,
+                &self.record.workspace_id,
+                tree,
+                &policy,
+            )?;
             if round == 0 {
                 crash_point("ws-reclaim:rescue-saved-unverified");
             }
@@ -360,7 +422,7 @@ impl<'a> Run<'a> {
             let proven = verify_objects(&self.store, &receipt.checkpoint_id, &mut self.proven)?;
             self.objects_verified += proven.objects;
             self.bytes_verified += proven.bytes;
-            let check = check_tree(&self.store, tree, &self.head, self.identity)?;
+            let check = check_tree(&self.store, tree, &self.head, self.identity, &policy)?;
             match check.saved {
                 Saved::Saved { checkpoint, .. } if checkpoint == receipt.checkpoint_id => {
                     let files = check.walked.entries.len() as u64;
@@ -396,6 +458,7 @@ impl<'a> Run<'a> {
 
     fn write_intent(&self, info: ReclaimInfo) -> Result<(), CheckpointError> {
         let op = self.op.clone();
+        let policy_hash = self.policy()?.hash.clone();
         self.registry
             .update("ws-reclaim", &self.record.workspace_id, |r| {
                 let mine =
@@ -412,6 +475,7 @@ impl<'a> Run<'a> {
                 }
                 r.state = STATE_RECLAIMING.to_string();
                 r.rescue_head = Some(self.head.clone());
+                r.policy_hash = policy_hash.clone();
                 r.last_seen_at = now_iso();
                 r.reclaim = Some(info.clone());
                 Ok(())
@@ -589,8 +653,9 @@ impl<'a> Run<'a> {
     /// will not hold still. Returns the final tip.
     fn verify_in_trash(&mut self, trash: &Trash, tip: &str) -> Result<String, CheckpointError> {
         let mut tip = tip.to_string();
+        let policy = self.trash_policy(&trash.path)?;
         for _ in 0..MAX_ROUNDS {
-            let check = check_tree(&self.store, &trash.path, &self.head, self.identity)?;
+            let check = check_tree(&self.store, &trash.path, &self.head, self.identity, &policy)?;
             match check.saved {
                 Saved::Saved { checkpoint, .. } => return Ok(checkpoint),
                 Saved::CannotTell { reason } => {
@@ -606,6 +671,7 @@ impl<'a> Run<'a> {
                         self.ident,
                         &self.record.workspace_id,
                         &trash.path,
+                        &policy,
                     )?;
                     self.delta_rescues += 1;
                     if !receipt.unchanged {

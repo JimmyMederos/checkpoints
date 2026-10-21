@@ -85,6 +85,8 @@ fn totals_text(files: u64, size: u64) -> String {
 fn status_lines(status: &WorkspaceStatus) -> Vec<String> {
     let class = &status.classification;
     let mut lines = vec![status.root.display().to_string()];
+    lines.push(status.policy.describe());
+    lines.extend(status.policy.warning_line());
     lines.push(row(
         "project data",
         totals_text(class.project_data.files, class.project_data.bytes),

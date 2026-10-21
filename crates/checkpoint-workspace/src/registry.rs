@@ -30,7 +30,7 @@
 //! { "schema": 1, "workspace_id": "ws-<16 hex>", "name": "<unique name>",
 //!   "path": "<canonical absolute path>", "project_id": "<id>" | null,
 //!   "base": { "checkpoint": "<id>" | null, "vcs_rev": "<rev>" | null },
-//!   "policy_hash": "<sha256 of .ckptignore>" | null,
+//!   "policy_hash": "<sha256 of the effective .ckptignore>" | null,
 //!   "backend": "adopted", "state": "ready",
 //!   "created_at": "<iso>", "last_seen_at": "<iso>",
 //!   "rescue_head": "<head>"?, "marker_nonce": "<32 hex>",
@@ -60,7 +60,7 @@ use std::time::{Duration, Instant};
 
 use checkpoint_format::error::refusal;
 use checkpoint_format::{
-    canonical_bytes, parse_json_bytes, sha256_hex, CheckpointError, JsonObject, JsonValue,
+    canonical_bytes, parse_json_bytes, CheckpointError, JsonObject, JsonValue,
 };
 use checkpoint_fs::{ByteBudget, PlatformRootedDir, PublishOptions};
 use checkpoint_store::{iso_ms_utc, random_bytes_from, with_lock, GetrandomSource};
@@ -83,10 +83,6 @@ const RECORD_BUDGET: ByteBudget = ByteBudget {
 const MARKER_BUDGET: ByteBudget = ByteBudget {
     role: "workspace-marker",
     bytes: 16 * 1024,
-};
-const POLICY_BUDGET: ByteBudget = ByteBudget {
-    role: "workspace-policy",
-    bytes: 4 * 1024 * 1024,
 };
 /// How long a mutation waits for another process's hold of the store lock.
 const LOCK_WAIT: Duration = Duration::from_secs(15);
@@ -953,10 +949,8 @@ impl Registry {
         let id_bytes = random_bytes_from(&GetrandomSource, 8)?;
         let nonce_bytes = random_bytes_from(&GetrandomSource, 16)?;
         let now = now_iso();
-        let policy_hash = match tree_dir.read_file_bounded(".ckptignore", POLICY_BUDGET) {
-            Ok(Some(bytes)) => Some(sha256_hex(&bytes)),
-            _ => None,
-        };
+        // The effective policy: the tree's own file, else the project's.
+        let policy_hash = crate::policy::effective_hash(Path::new(tree_text), store_real);
         let record = Record {
             workspace_id: format!("ws-{}", hex(&id_bytes)),
             name,

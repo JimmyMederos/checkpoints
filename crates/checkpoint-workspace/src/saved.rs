@@ -220,6 +220,13 @@ pub struct Head {
     manifest: TreeManifest,
 }
 
+impl Head {
+    /// The root identity the head's checkpoint was captured from.
+    pub(crate) fn root_id(&self) -> Option<&str> {
+        self.manifest.root_id()
+    }
+}
+
 /// Read the store's current head and its files manifest. This does not
 /// depend on the tree, so a caller can do it while the tree is being walked.
 pub fn load_head(store_root: &Path) -> Loaded {

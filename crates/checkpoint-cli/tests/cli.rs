@@ -29,6 +29,9 @@ mod support;
 #[path = "cli/travel_verbs.rs"]
 mod travel_verbs;
 #[cfg(target_os = "linux")]
+#[path = "cli/ws_policy.rs"]
+mod ws_policy;
+#[cfg(target_os = "linux")]
 #[path = "cli/ws_reclaim.rs"]
 mod ws_reclaim;
 #[path = "cli/ws_registry.rs"]

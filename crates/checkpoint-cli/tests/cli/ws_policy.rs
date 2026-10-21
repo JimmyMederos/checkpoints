@@ -1,0 +1,395 @@
+//! `.ckptignore` inheritance for workspaces, through the compiled binary.
+//!
+//! An adopted git worktree has no `.ckptignore` of its own (the project file
+//! is usually not committed), so without inheritance the first `ws save`
+//! stores `target/` and `node_modules/` as project data and `ws reclaim`
+//! then "rescues" gigabytes of build output. The effective policy of a tree
+//! is its own `.ckptignore`, else the project's at the store's project root.
+//! These tests prove the one policy drives status, save, the reclaim plan,
+//! the rescue and the freed-bytes measurement alike.
+#![cfg(target_os = "linux")]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use checkpoint_format::JsonValue;
+
+use super::ws_sandbox::{get, int, json, text, write, Sandbox};
+
+const PROJECT_POLICY: &str = "# the project's policy\ntarget/\nnode_modules/\n";
+
+/// A project whose saved head carries `.ckptignore`, and a tree with source,
+/// notes and two kinds of build output but no policy file of its own.
+struct World {
+    sb: Sandbox,
+}
+
+impl World {
+    fn new(tag: &str) -> World {
+        let sb = Sandbox::new(tag);
+        write(&sb.project(), ".ckptignore", PROJECT_POLICY);
+        let root = sb.project();
+        let out = sb.ckpt(&["save", "--files", "--root", root.to_str().unwrap()]);
+        assert_eq!(out.code, 0, "{}", out.stderr);
+        World { sb }
+    }
+
+    fn policy_file(&self) -> PathBuf {
+        self.sb.project().join(".ckptignore")
+    }
+
+    /// A tree with no `.ckptignore`: 2 files of project data, 3 ignored files
+    /// (250_000 + 50_000 + 7_000 bytes).
+    fn bare_tree(&self, name: &str) -> PathBuf {
+        let dir = self.sb.ws_dir().join(name);
+        write(&dir, "src/lib.rs", "pub fn a() {}\n");
+        write(&dir, "docs/notes.md", "uncommitted thoughts\n");
+        write(&dir, "target/debug/big.bin", &"x".repeat(250_000));
+        write(&dir, "target/deep/er/y.o", &"y".repeat(50_000));
+        write(&dir, "node_modules/pkg/index.js", &"z".repeat(7_000));
+        dir
+    }
+
+    fn status(&self, tree: &Path) -> super::ws_sandbox::Out {
+        self.sb.ckpt(&[
+            "ws",
+            "status",
+            tree.to_str().unwrap(),
+            "--store",
+            self.sb.store().to_str().unwrap(),
+            "--json",
+        ])
+    }
+}
+
+fn ignored_bytes(doc: &JsonValue) -> i64 {
+    int(doc, &["classes", "ignored", "bytes"])
+}
+
+#[test]
+fn status_applies_the_project_policy_to_a_tree_without_one_and_names_it() {
+    let w = World::new("policy-status");
+    let tree = w.bare_tree("alpha");
+    let out = w.status(&tree);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let doc = json(&out);
+    assert_eq!(ignored_bytes(&doc), 307_000, "{doc:?}");
+    assert_eq!(int(&doc, &["classes", "ignored", "files"]), 3);
+    assert_eq!(int(&doc, &["classes", "project_data", "files"]), 2);
+    assert_eq!(text(&doc, &["policy", "source"]), "project");
+    assert_eq!(
+        text(&doc, &["policy", "file"]),
+        w.policy_file().to_str().unwrap()
+    );
+    assert_eq!(get(&doc, &["policy", "inherited"]), &JsonValue::Bool(true));
+
+    let human = w.sb.ckpt(&[
+        "ws",
+        "status",
+        tree.to_str().unwrap(),
+        "--store",
+        w.sb.store().to_str().unwrap(),
+    ]);
+    assert!(
+        human.stdout.contains(&format!(
+            "policy: {} (inherited from project)",
+            w.policy_file().display()
+        )),
+        "{}",
+        human.stdout
+    );
+}
+
+#[test]
+fn a_trees_own_policy_wins_over_the_project_one() {
+    let w = World::new("policy-own");
+    let tree = w.bare_tree("beta");
+    write(&tree, ".ckptignore", "docs/\n");
+    let doc = json(&w.status(&tree));
+    assert_eq!(text(&doc, &["policy", "source"]), "tree");
+    assert_eq!(get(&doc, &["policy", "inherited"]), &JsonValue::Bool(false));
+    assert_eq!(
+        text(&doc, &["policy", "file"]),
+        tree.join(".ckptignore").to_str().unwrap()
+    );
+    // docs/ is ignored (1 file), target/ and node_modules/ are not.
+    assert_eq!(int(&doc, &["classes", "ignored", "files"]), 1);
+    assert_eq!(int(&doc, &["classes", "project_data", "files"]), 5);
+}
+
+#[test]
+fn an_empty_own_policy_is_a_decision_not_an_absence() {
+    let w = World::new("policy-empty");
+    let tree = w.bare_tree("gamma");
+    write(&tree, ".ckptignore", "");
+    let doc = json(&w.status(&tree));
+    assert_eq!(text(&doc, &["policy", "source"]), "tree");
+    assert_eq!(ignored_bytes(&doc), 0);
+}
+
+#[test]
+fn ws_save_keeps_build_output_out_of_the_store_and_records_the_effective_hash() {
+    let w = World::new("policy-save");
+    let tree = w.bare_tree("delta");
+    let id = w.sb.adopt(&tree);
+    let out = w.sb.ckpt(&["ws", "save", "delta", "--json"]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let doc = json(&out);
+    assert_eq!(text(&doc, &["policy", "source"]), "project");
+    // 2 files of project data plus the marker's neighbours: nothing under
+    // target/ or node_modules/ was saved.
+    let restored = w.sb.restored(&id, &w.sb.0.join("restored"));
+    let names: Vec<&str> = restored.iter().map(|(n, _)| n.as_str()).collect();
+    assert!(
+        names.contains(&"src/lib.rs") && names.contains(&"docs/notes.md"),
+        "{names:?}"
+    );
+    assert!(
+        names
+            .iter()
+            .all(|n| !n.starts_with("target/") && !n.starts_with("node_modules/")),
+        "build output was stored: {names:?}"
+    );
+    // The registry records the hash of the file that actually governed.
+    let record = w.sb.record(&id);
+    let want = checkpoint_format::sha256_hex(PROJECT_POLICY.as_bytes());
+    assert_eq!(text(&record, &["policy_hash"]), want);
+}
+
+#[test]
+fn reclaim_rescues_measures_and_frees_under_the_same_inherited_policy() {
+    let w = World::new("policy-reclaim");
+    let tree = w.bare_tree("eps");
+    let id = w.sb.adopt(&tree);
+
+    let dry = w.sb.ckpt(&["ws", "reclaim", "eps", "--dry-run", "--json"]);
+    assert_eq!(dry.code, 0, "{}{}", dry.stdout, dry.stderr);
+    let plan = json(&dry);
+    // The plan names the policy file...
+    assert_eq!(text(&plan, &["policy", "source"]), "project");
+    assert_eq!(
+        text(&plan, &["policy", "file"]),
+        w.policy_file().to_str().unwrap()
+    );
+    // ...measures what that policy frees without rescue...
+    assert_eq!(int(&plan, &["ignored", "bytes"]), 307_000);
+    assert_eq!(int(&plan, &["ignored", "files"]), 3);
+    let human = w.sb.ckpt(&["ws", "reclaim", "eps", "--dry-run"]);
+    assert!(
+        human.stdout.contains(&format!(
+            "policy: {} (inherited from project)",
+            w.policy_file().display()
+        )),
+        "{}",
+        human.stdout
+    );
+
+    // ...and the real run rescues exactly the rest and frees exactly that.
+    let done = w.sb.ckpt(&["ws", "reclaim", "eps", "--yes", "--json"]);
+    assert_eq!(done.code, 0, "{}{}", done.stdout, done.stderr);
+    assert!(!tree.exists(), "the tree must be gone");
+    let restored = w.sb.restored(&id, &w.sb.0.join("restored"));
+    let names: Vec<&str> = restored.iter().map(|(n, _)| n.as_str()).collect();
+    assert!(
+        names.contains(&"src/lib.rs") && names.contains(&"docs/notes.md"),
+        "{names:?}"
+    );
+    assert!(
+        names
+            .iter()
+            .all(|n| !n.starts_with("target/") && !n.starts_with("node_modules/")),
+        "the rescue held build output: {names:?}"
+    );
+    let record = w.sb.record(&id);
+    assert_eq!(int(&record, &["reclaim", "ignored_bytes"]), 307_000);
+    assert_eq!(int(&record, &["reclaim", "ignored_files"]), 3);
+    assert_eq!(
+        text(&record, &["policy_hash"]),
+        checkpoint_format::sha256_hex(PROJECT_POLICY.as_bytes())
+    );
+}
+
+#[test]
+fn a_store_that_is_not_the_projects_does_not_lend_its_neighbour_policy() {
+    // A copy of the store beside a different .ckptignore: the project head
+    // was saved from another root, so that file is not "the project's".
+    let w = World::new("policy-wrong-root");
+    let elsewhere = w.sb.0.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    write(&elsewhere, ".ckptignore", "everything-here/\ntarget/\n");
+    let copy = std::process::Command::new("cp")
+        .args(["-R"])
+        .arg(w.sb.store())
+        .arg(elsewhere.join(".checkpoints"))
+        .status()
+        .unwrap();
+    assert!(copy.success());
+    let tree = w.bare_tree("zeta");
+    let out = w.sb.ckpt(&[
+        "ws",
+        "status",
+        tree.to_str().unwrap(),
+        "--store",
+        elsewhere.join(".checkpoints").to_str().unwrap(),
+        "--json",
+    ]);
+    let doc = json(&out);
+    assert_eq!(text(&doc, &["policy", "source"]), "none", "{doc:?}");
+    assert_eq!(ignored_bytes(&doc), 0);
+    let note = text(&doc, &["policy", "note"]);
+    assert!(
+        note.contains("different root") || note.contains("not the project"),
+        "{note}"
+    );
+}
+
+#[test]
+fn an_unreadable_project_policy_is_cannot_tell_never_an_empty_policy() {
+    let w = World::new("policy-unreadable");
+    let tree = w.bare_tree("eta");
+    fs::remove_file(w.policy_file()).unwrap();
+    fs::create_dir(w.policy_file()).unwrap();
+    let out = w.status(&tree);
+    assert_eq!(out.code, 3, "{}{}", out.stdout, out.stderr);
+    let doc = json(&out);
+    assert_eq!(text(&doc, &["verdict"]), "cannot_tell");
+    let id = w.sb.adopt(&tree);
+    let saved = w.sb.ckpt(&["ws", "save", "eta"]);
+    assert_ne!(
+        saved.code, 0,
+        "a policy that cannot be read must not save everything"
+    );
+    assert!(
+        w.sb.head(&id).is_none(),
+        "nothing may be written to the workspace head"
+    );
+    let dry = w.sb.ckpt(&["ws", "reclaim", "eta", "--yes"]);
+    assert_ne!(dry.code, 0);
+    assert!(tree.exists(), "nothing may be deleted");
+}
+
+#[test]
+fn no_policy_anywhere_warns_when_the_tree_holds_toolchain_output() {
+    let sb = Sandbox::new("policy-warn");
+    let tree = sb.ws_dir().join("theta");
+    write(&tree, "Cargo.toml", "[package]\nname = \"t\"\n");
+    write(&tree, "src/lib.rs", "pub fn a() {}\n");
+    write(&tree, "target/debug/big.bin", &"x".repeat(1000));
+    let store = sb.store();
+    let out = sb.ckpt(&[
+        "ws",
+        "status",
+        tree.to_str().unwrap(),
+        "--store",
+        store.to_str().unwrap(),
+        "--json",
+    ]);
+    let doc = json(&out);
+    assert_eq!(text(&doc, &["policy", "source"]), "none");
+    let warning = text(&doc, &["policy", "warning"]);
+    assert!(
+        warning.contains("target/") && warning.contains(".ckptignore"),
+        "{warning}"
+    );
+    assert!(!warning.contains('\n'), "one line: {warning}");
+    let human = sb.ckpt(&[
+        "ws",
+        "status",
+        tree.to_str().unwrap(),
+        "--store",
+        store.to_str().unwrap(),
+    ]);
+    assert!(
+        human.stdout.contains("warning:") && human.stdout.contains("target/"),
+        "{}",
+        human.stdout
+    );
+
+    // No toolchain output, no warning.
+    let plain = sb.ws_dir().join("iota");
+    write(&plain, "notes.md", "n\n");
+    let doc = json(&sb.ckpt(&[
+        "ws",
+        "status",
+        plain.to_str().unwrap(),
+        "--store",
+        store.to_str().unwrap(),
+        "--json",
+    ]));
+    assert_eq!(get(&doc, &["policy", "warning"]), &JsonValue::Null);
+    // Toolchain marker but no output directory yet: nothing to warn about.
+    let young = sb.ws_dir().join("kappa");
+    write(&young, "Cargo.toml", "[package]\n");
+    let doc = json(&sb.ckpt(&[
+        "ws",
+        "status",
+        young.to_str().unwrap(),
+        "--store",
+        store.to_str().unwrap(),
+        "--json",
+    ]));
+    assert_eq!(get(&doc, &["policy", "warning"]), &JsonValue::Null);
+}
+
+#[test]
+fn ws_list_status_shows_where_each_policy_came_from() {
+    let w = World::new("policy-list");
+    let tree = w.bare_tree("lambda");
+    w.sb.adopt(&tree);
+    let out = w.sb.ckpt(&["ws", "list", "--status"]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert!(
+        out.stdout.contains(&format!(
+            "policy: {} (inherited from project)",
+            w.policy_file().display()
+        )),
+        "{}",
+        out.stdout
+    );
+    let doc = json(&w.sb.ckpt(&["ws", "list", "--status", "--json"]));
+    let first = &get(&doc, &["workspaces"]).as_array().unwrap()[0];
+    assert_eq!(text(first, &["status", "policy", "source"]), "project");
+}
+
+#[test]
+fn a_resumed_reclaim_refuses_when_the_inherited_policy_changed_since_it_began() {
+    let w = World::new("policy-resume");
+    let tree = w.bare_tree("mu");
+    let id = w.sb.adopt(&tree);
+    // The policy in force when the reclaim begins is not the one at adopt.
+    let began_under = format!("{PROJECT_POLICY}*.log\n");
+    fs::write(w.policy_file(), &began_under).unwrap();
+    let crashed = w.sb.ckpt_crash(
+        "ws-reclaim:renamed-to-trash-unverified",
+        &["ws", "reclaim", "mu", "--yes"],
+    );
+    assert_ne!(crashed.code, 0, "the seam must abort the run");
+    assert!(!tree.exists(), "the tree is in the trash area");
+    let record = w.sb.record(&id);
+    assert_eq!(text(&record, &["state"]), "reclaiming");
+    assert_eq!(
+        text(&record, &["policy_hash"]),
+        checkpoint_format::sha256_hex(began_under.as_bytes()),
+        "the intent records the hash of the policy in force"
+    );
+    let trash = text(&record, &["reclaim", "trash_path"]).to_string();
+
+    // A different policy would verify the rescue against something the
+    // operator was never shown: refuse, and leave the tree where it is.
+    fs::write(w.policy_file(), "docs/\n").unwrap();
+    let refused = w.sb.ckpt(&["ws", "reclaim", "mu", "--yes"]);
+    assert_ne!(refused.code, 0, "{}{}", refused.stdout, refused.stderr);
+    assert!(
+        refused.stderr.contains("ws/policy-changed"),
+        "{}",
+        refused.stderr
+    );
+    assert!(Path::new(&trash).exists(), "nothing may be deleted");
+
+    // Put the policy back and the same command finishes the job.
+    fs::write(w.policy_file(), &began_under).unwrap();
+    let done = w.sb.ckpt(&["ws", "reclaim", "mu", "--yes"]);
+    assert_eq!(done.code, 0, "{}{}", done.stdout, done.stderr);
+    assert!(!Path::new(&trash).exists());
+    assert_eq!(text(&w.sb.record(&id), &["state"]), "reclaimed");
+}

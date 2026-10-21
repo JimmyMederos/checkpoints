@@ -31,6 +31,9 @@
 //!            "modified": n, "untracked": n, "unpushed": n | null,
 //!            "in_progress": "merge" | "rebase" | "cherry-pick" | "revert"
 //!                           | "bisect" | null },
+//!   "policy": { "source": "tree" | "project" | "none", "file": "<path>" | null,
+//!               "inherited": bool, "hash": "<sha256>" | null, "patterns": n,
+//!               "note": "<why>" | null, "warning": "<one line>" | null },
 //!   "saved": { "state": "saved", "head": "<name>" | null, "checkpoint": "<id>" }
 //!          | { "state": "unsaved", "head", "checkpoint", "paths": n,
 //!              "added": n, "modified": n, "removed": n, "sample": [ "<path>" ] }
@@ -49,12 +52,16 @@
 //! project root's. With `vcs.kind` of `unknown` or `none`, `vcs_tracked` is
 //! 0: a path is only ever called tracked on git's word.
 //!
+//! `policy` says which `.ckptignore` the classes above were counted under:
+//! the tree's own, else the project's at the store's project root (see
+//! [`crate::policy`]). An ignore file that exists but cannot be read is a
+//! `cannot_tell` path named by that file, never an empty policy.
+//!
 //! The verdict is `cannot_tell` when any path could not be read or
 //! classified or when `saved.state` is `cannot_tell`; the CLI then exits 3.
 
 use std::path::{Path, PathBuf};
 
-use checkpoint_capture::ignore::read_ignore;
 use checkpoint_capture::{Boundary, IgnoreSet};
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 use checkpoint_fs::{lexical_resolve, PlatformRootedDir};
@@ -62,6 +69,7 @@ use checkpoint_fs::{lexical_resolve, PlatformRootedDir};
 use crate::classify::{classify, CannotTell, Classification, PathVerdict, Policy, Totals};
 use crate::git::{self, Vcs};
 use crate::observe::{observe, Walked};
+use crate::policy::{self, PolicySource, ResolvedPolicy};
 use crate::saved::{self, Saved};
 
 /// `--json` schema version.
@@ -82,6 +90,8 @@ pub struct WorkspaceStatus {
     pub protected: Vec<String>,
     pub vcs: Vcs,
     pub saved: Saved,
+    /// The `.ckptignore` that governed this look, and where it came from.
+    pub policy: ResolvedPolicy,
 }
 
 impl WorkspaceStatus {
@@ -171,6 +181,7 @@ impl WorkspaceStatus {
         );
         root.set("vcs", vcs_json(&self.vcs));
         root.set("saved", saved_json(&self.saved));
+        root.set("policy", self.policy.to_json());
         JsonValue::Object(root)
     }
 }
@@ -285,22 +296,27 @@ pub fn workspace_status_against(
     let rooted = PlatformRootedDir::open(&root)?;
     let boundary = Boundary::new(&root).with_store_root(&store_root);
 
-    let (ignore, ignore_unreadable) = match read_ignore(&rooted) {
-        Ok(ignore) => (ignore, None),
+    let (resolved, ignore_unreadable) = match policy::resolve_in(&rooted, &root, &store_root) {
+        Ok(resolved) => (resolved, None),
         Err(err) => (
-            IgnoreSet::none(),
+            ResolvedPolicy {
+                ignore: IgnoreSet::none(),
+                source: PolicySource::None,
+                file: None,
+                hash: None,
+                note: Some(format!("{} could not be read", err.path)),
+                warning: None,
+            },
             Some(CannotTell {
-                path: checkpoint_capture::IGNORE_FILE.to_string(),
-                code: err
-                    .detail
-                    .get("code")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or(err.code)
-                    .to_string(),
+                path: err.path,
+                code: err.code,
             }),
         ),
     };
-    let policy = Policy { ignore, boundary };
+    let policy = Policy {
+        ignore: resolved.ignore.clone(),
+        boundary,
+    };
     let protected_by_policy = |rel: &str| policy.verdict(rel) == PathVerdict::Protected;
 
     // git, and the store's head with its manifest, are read beside the
@@ -341,6 +357,7 @@ pub fn workspace_status_against(
             saved: Saved::CannotTell {
                 reason: "the ignore file could not be read".to_string(),
             },
+            policy: resolved,
         });
     }
 
@@ -378,5 +395,6 @@ pub fn workspace_status_against(
         protected: walked.protected,
         vcs,
         saved,
+        policy: resolved,
     })
 }

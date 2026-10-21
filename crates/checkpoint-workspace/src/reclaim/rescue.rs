@@ -1,8 +1,9 @@
 //! Saving a workspace's project data into the registry's store, and proving
 //! the save before anything is deleted.
 //!
-//! [`save_workspace`] is `ckpt ws save`: the tree is captured under its own
-//! `.ckptignore` by the same machinery `ckpt save` uses and committed with
+//! [`save_workspace`] is `ckpt ws save`: the tree is captured under its
+//! effective `.ckptignore` (its own, else the project's: see
+//! [`crate::policy`]) by the same machinery `ckpt save` uses and committed with
 //! `checkpoint_if_changed` semantics onto the workspace's own head, named by
 //! the workspace id. An unchanged tree writes nothing. Saving into the
 //! project's store means the workspace's content dedups against the
@@ -24,15 +25,12 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use checkpoint_capture::ignore::read_ignore;
 use checkpoint_capture::payload::CaptureRequest;
 use checkpoint_capture::stat_cache::default_threads;
 use checkpoint_capture::Boundary;
 use checkpoint_cas::BlobReader;
 use checkpoint_format::error::refusal;
-use checkpoint_format::{
-    sha256_hex, CheckpointError, ContentHash, JsonObject, JsonValue, StorePaths,
-};
+use checkpoint_format::{CheckpointError, ContentHash, JsonObject, JsonValue, StorePaths};
 use checkpoint_fs::{lexical_resolve, PlatformRootedDir};
 use checkpoint_history::heads::CurrentHead;
 use checkpoint_history::StoreReader;
@@ -45,6 +43,7 @@ use checkpoint_store::{HeadStore, Publisher};
 
 use crate::classify::Policy;
 use crate::observe::{observe_files, Walked};
+use crate::policy::{self, ResolvedPolicy};
 use crate::registry::{
     liveness, now_iso, read_marker_at, MarkerState, PathState, Record, Registry, STATE_READY,
 };
@@ -120,13 +119,17 @@ pub(crate) fn save_and_tag(
     ident: &StoreIdentity,
     workspace_id: &str,
     tree: &Path,
+    policy: &ResolvedPolicy,
 ) -> Result<SaveReceipt, CheckpointError> {
     let store = registry.store();
     let head = head_name(workspace_id);
     require_project_head(store)?;
     let publisher = Publisher::open(store)?;
+    // The capture applies the policy the caller resolved (the tree's own
+    // file or the inherited one), not whatever it would read from the tree.
     let request = CaptureRequest {
         store_root: Some(store.to_path_buf()),
+        ignore: Some(policy.ignore.clone()),
         ..CaptureRequest::default()
     };
     let (payload, notices) =
@@ -253,6 +256,8 @@ pub struct SaveOutcome {
     /// Files and bytes the save covers (everything not ignored).
     pub files: u64,
     pub bytes: u64,
+    /// The `.ckptignore` the save was made under, and where it came from.
+    pub policy: ResolvedPolicy,
 }
 
 /// `ckpt ws save`: capture the workspace's tree onto its head and record it.
@@ -278,9 +283,10 @@ pub fn save_workspace(
     }
     require_live(record)?;
     let tree = Path::new(&record.path);
-    let receipt = save_and_tag(registry, ident, &record.workspace_id, tree)?;
+    let policy = policy::resolve(tree, registry.store())?;
+    let receipt = save_and_tag(registry, ident, &record.workspace_id, tree, &policy)?;
     crash_point("ws-save:tagged-record-unwritten");
-    let policy_hash = policy_hash_of(tree);
+    let policy_hash = policy.hash.clone();
     let vcs_rev = git_head(tree);
     let checkpoint = receipt.checkpoint_id.clone();
     let head = receipt.head.clone();
@@ -307,6 +313,7 @@ pub fn save_workspace(
         receipt,
         files,
         bytes,
+        policy,
     })
 }
 
@@ -335,17 +342,6 @@ fn covered(store: &Path, _tree: &Path, head: &str) -> Result<(u64, u64), Checkpo
     Ok((files, bytes))
 }
 
-fn policy_hash_of(tree: &Path) -> Option<String> {
-    let dir = PlatformRootedDir::open(tree).ok()?;
-    let bytes = dir
-        .read_file_bounded(
-            ".ckptignore",
-            checkpoint_fs::ByteBudget::custom("workspace-policy", 4 * 1024 * 1024),
-        )
-        .ok()??;
-    Some(sha256_hex(&bytes))
-}
-
 /// The tree's git HEAD, best effort (a tree without git has none).
 fn git_head(tree: &Path) -> Option<String> {
     let out = crate::git::run(tree, &["rev-parse", "-q", "--verify", "HEAD"]).ok()?;
@@ -359,7 +355,7 @@ pub(crate) struct TreeCheck {
     pub walked: Walked,
 }
 
-/// Walk `root` under its own `.ckptignore` and say whether the project data
+/// Walk `root` under `policy` (the one the save used) and say whether the project data
 /// is exactly what `head` holds. The walk is the one `save` uses, so "what is
 /// project data" cannot drift from "what a save captures".
 pub(crate) fn check_tree(
@@ -367,6 +363,7 @@ pub(crate) fn check_tree(
     root: &Path,
     head: &str,
     expect: Option<checkpoint_fs::HandleIdentity>,
+    policy: &ResolvedPolicy,
 ) -> Result<TreeCheck, CheckpointError> {
     let root = lexical_resolve(root);
     let store_root = lexical_resolve(store);
@@ -381,9 +378,8 @@ pub(crate) fn check_tree(
             JsonObject::new(),
         ));
     }
-    let ignore = read_ignore(&rooted)?;
     let policy = Policy {
-        ignore,
+        ignore: policy.ignore.clone(),
         boundary: Boundary::new(&root).with_store_root(&store_root),
     };
     let walked = observe_files(&rooted, &policy)?;
@@ -706,8 +702,9 @@ mod tests {
         let saved_now = save_workspace(&world.registry, &world.ident, &record).unwrap();
         let head = saved_now.receipt.head.clone();
         let tip = saved_now.receipt.checkpoint_id.clone();
+        let policy = policy::resolve(&tree, &world.store()).unwrap();
 
-        let same = check_tree(&world.store(), &tree, &head, None).unwrap();
+        let same = check_tree(&world.store(), &tree, &head, None, &policy).unwrap();
         assert!(
             matches!(&same.saved, Saved::Saved { checkpoint, .. } if *checkpoint == tip),
             "{:?}",
@@ -724,26 +721,26 @@ mod tests {
         // Added, changed and removed files are each drift.
         std::fs::write(tree.join("new.txt"), "n\n").unwrap();
         assert!(matches!(
-            check_tree(&world.store(), &tree, &head, None).unwrap().saved,
+            check_tree(&world.store(), &tree, &head, None, &policy).unwrap().saved,
             Saved::Unsaved(ref u) if u.added == 1
         ));
         std::fs::remove_file(tree.join("new.txt")).unwrap();
         std::fs::write(tree.join("b.txt"), "BEE\n").unwrap();
         assert!(matches!(
-            check_tree(&world.store(), &tree, &head, None).unwrap().saved,
+            check_tree(&world.store(), &tree, &head, None, &policy).unwrap().saved,
             Saved::Unsaved(ref u) if u.modified == 1
         ));
         std::fs::write(tree.join("b.txt"), "bee\n").unwrap();
         std::fs::remove_file(tree.join("src/a.rs")).unwrap();
         assert!(matches!(
-            check_tree(&world.store(), &tree, &head, None).unwrap().saved,
+            check_tree(&world.store(), &tree, &head, None, &policy).unwrap().saved,
             Saved::Unsaved(ref u) if u.removed == 1
         ));
         // Ignored output is not drift.
         std::fs::write(tree.join("src/a.rs"), "fn a() {}\n").unwrap();
         std::fs::write(tree.join("out/more"), "more junk\n").unwrap();
         assert!(matches!(
-            check_tree(&world.store(), &tree, &head, None)
+            check_tree(&world.store(), &tree, &head, None, &policy)
                 .unwrap()
                 .saved,
             Saved::Saved { .. }
@@ -753,7 +750,7 @@ mod tests {
         let other = world.base.join("elsewhere");
         std::fs::create_dir_all(&other).unwrap();
         let wrong = PlatformRootedDir::open(&other).unwrap().identity();
-        let err = check_tree(&world.store(), &tree, &head, Some(wrong))
+        let err = check_tree(&world.store(), &tree, &head, Some(wrong), &policy)
             .err()
             .unwrap();
         assert_eq!(err.code, "ws/identity-changed");

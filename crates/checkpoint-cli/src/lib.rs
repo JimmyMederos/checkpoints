@@ -142,7 +142,8 @@ const USAGE: &str = "ckpt — views over a checkpoint store (immutable records, 
 
   ckpt ws save       <name|id|path> [--store <dir>] [--json]
                      checkpoint the workspace's project data (everything its
-                     own .ckptignore does not name) onto the workspace's head
+                     .ckptignore does not name: the tree's own, else the
+                     project's) onto the workspace's head
                      in the store, with the machinery `ckpt save` uses. An
                      unchanged tree writes nothing. Needs the store to have a
                      current head already (save the project first).

@@ -107,11 +107,20 @@ pub fn parse_ignore(text: &str) -> Vec<String> {
 /// Invalid UTF-8 decodes lossily, exactly what Node's utf8 `readFile` does
 /// with replacement characters.
 pub fn read_ignore<D: DirHandle>(root: &RootedDir<D>) -> Result<IgnoreSet, CheckpointError> {
-    const IGNORE_BUDGET: ByteBudget = ByteBudget::custom("files-ignore", 1024 * 1024);
-    match root.read_file_bounded(IGNORE_FILE, IGNORE_BUDGET)? {
+    match read_ignore_bytes(root)? {
         None => Ok(IgnoreSet::none()),
         Some(bytes) => Ok(IgnoreSet::from_text(&String::from_utf8_lossy(&bytes))),
     }
+}
+
+/// The raw bytes of the ignore file at a rooted authority (`None` when
+/// absent), under the same 1 MiB budget as [`read_ignore`]. For a caller that
+/// also needs the file's hash and so must not read it twice.
+pub fn read_ignore_bytes<D: DirHandle>(
+    root: &RootedDir<D>,
+) -> Result<Option<Vec<u8>>, CheckpointError> {
+    const IGNORE_BUDGET: ByteBudget = ByteBudget::custom("files-ignore", 1024 * 1024);
+    root.read_file_bounded(IGNORE_FILE, IGNORE_BUDGET)
 }
 
 /// Does a repo-relative POSIX path match one ignore pattern? The exact port

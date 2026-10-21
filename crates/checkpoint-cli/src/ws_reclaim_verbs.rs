@@ -94,6 +94,7 @@ pub(crate) fn cmd_ws_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
 ///   "workspace": { <registry record without marker_nonce> },
 ///   "head": "<workspace head>", "checkpoint_id": "<id>", "serial": "<short>",
 ///   "unchanged": bool, "files": n, "bytes": n,
+///   "policy": { "source", "file", "inherited", "hash", .. },  // the .ckptignore used
 ///   "notices": [ { "level", "code", "rows": [ { "path", "kind" } ] } ] }
 /// ```
 fn saved_json(outcome: &SaveOutcome) -> JsonValue {
@@ -121,6 +122,7 @@ fn saved_json(outcome: &SaveOutcome) -> JsonValue {
         ("unchanged", JsonValue::Bool(receipt.unchanged)),
         ("files", count(outcome.files)),
         ("bytes", count(outcome.bytes)),
+        ("policy", outcome.policy.to_json()),
         (
             "notices",
             JsonValue::Array(
@@ -170,6 +172,13 @@ fn saved_lines(outcome: &SaveOutcome) -> Vec<String> {
             bytes(outcome.bytes as f64)
         )
     }];
+    lines.push(outcome.policy.describe());
+    lines.extend(
+        outcome
+            .policy
+            .warning_line()
+            .map(|warning| format!("!! {warning}")),
+    );
     for notice in &receipt.notices {
         lines.push(format!(
             "!! {}: skipped {} entr{}",
@@ -391,6 +400,8 @@ fn plan_lines(plan: &ReclaimPlan, dry_run: bool) -> Vec<String> {
     }
     if let Some(status) = &plan.status {
         let class = &status.classification;
+        lines.push(format!("  {}", status.policy.describe()));
+        lines.extend(status.policy.warning_line().map(|w| format!("  {w}")));
         let rescue = match &plan.rescue {
             RescueState::Already { checkpoint } => format!(
                 "head {} already holds the tree (checkpoint {}); no new checkpoint",

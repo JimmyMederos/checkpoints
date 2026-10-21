@@ -101,3 +101,32 @@ case $rc in
   1|2|3) code=$(printf %s "$out" | jq -r '.code // empty') ;;
 esac
 ```
+
+## Which `.ckptignore` a workspace uses
+
+`ws status`, `ws save`, `ws reclaim` and `ws list --status` all resolve the
+policy the same way, once per operation, and print it:
+
+```
+policy: /work/app/.ckptignore (inherited from project)
+```
+
+1. the tree's own `.ckptignore`, if the file exists (an empty file means
+   "ignore nothing");
+2. else the project's `.ckptignore`, at the project root. The store does not
+   record a path, so the root is the parent of a store named `.checkpoints`
+   (what `ckpt init` creates), confirmed against the store: the project's
+   current head must have been saved from that very directory. A store with
+   no saved project, or one copied beside some other file, does not lend it;
+   `policy: none (...)` says why;
+3. else none, and a warning when the tree holds toolchain output (a
+   `Cargo.toml` and a `target/`, a `package.json` and `node_modules/`, ...)
+   that would be saved as project data.
+
+An ignore file that exists but cannot be read is never an empty policy:
+`ws status` reports cannot tell (exit 3) and `ws save`/`ws reclaim` refuse.
+In `--json` documents the same facts are the `policy` object (`source`,
+`file`, `inherited`, `hash`, `note`, `warning`); the registry's `policy_hash`
+is the hash of the effective file. A reclaim refuses (`ws/policy-changed`) if
+the policy differs from the one its plan showed, or, when resumed, from the one
+recorded when it began.

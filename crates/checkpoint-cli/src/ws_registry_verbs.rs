@@ -418,6 +418,13 @@ fn list_lines(store: &std::path::Path, listing: &Listing, rows: &[Row]) -> Vec<S
         match &row.status {
             Some(Ok(status)) => {
                 let class = &status.classification;
+                lines.push(format!("      {}", status.policy.describe()));
+                lines.extend(
+                    status
+                        .policy
+                        .warning_line()
+                        .map(|warning| format!("      {warning}")),
+                );
                 lines.push(format!(
                     "      data {} / {} files, git-tracked {}, ignored {}  {}",
                     bytes(class.project_data.bytes as f64),

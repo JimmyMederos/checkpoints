@@ -440,6 +440,7 @@ impl ReclaimPlan {
     ///   "rescue": { "state": "already_saved" | "new_checkpoint" | "first_save" | "unknown",
     ///               "checkpoint": "<id>"?, "added", "modified", "removed", "sample": [..],
     ///               "reason": ".."? },
+    ///   "policy": { "source", "file", "inherited", "hash", .. },  // the .ckptignore used
     ///   "saved": { "files", "bytes" },              // held by the store afterwards
     ///   "classes": { "project_data": {..}, "vcs_tracked": {..} },
     ///   "ignored": { "files", "bytes", "roots", "largest": [..] },  // freed, not rescued
@@ -489,6 +490,7 @@ impl ReclaimPlan {
         o.set("saved", totals(files, bytes));
         if let Some(status) = &self.status {
             let c = &status.classification;
+            o.set("policy", status.policy.to_json());
             o.set(
                 "classes",
                 JsonValue::Object(JsonObject::from([

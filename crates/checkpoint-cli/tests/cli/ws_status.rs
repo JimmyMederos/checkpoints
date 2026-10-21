@@ -304,7 +304,8 @@ fn the_json_document_has_the_documented_shape() {
             "classes",
             "protected",
             "vcs",
-            "saved"
+            "saved",
+            "policy"
         ]
     );
     assert_eq!(int(&doc, &["schema"]), 1);
