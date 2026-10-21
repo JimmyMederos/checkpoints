@@ -134,7 +134,7 @@ pub struct StoreScan {
     pub packed_sources: BTreeMap<String, crate::pack::PackedSource>,
 }
 
-const KNOWN_ROOT_MEMBERS: [&str; 11] = [
+const KNOWN_ROOT_MEMBERS: [&str; 12] = [
     // Derived, non-authoritative stat cache (checkpoint-capture); never
     // evidence about the store's members.
     "cache",
@@ -147,6 +147,8 @@ const KNOWN_ROOT_MEMBERS: [&str; 11] = [
     "journal.jsonl",
     "quarantine",
     "lock.json",
+    // The never-renamed file whose OS lock serialises changes to lock.json.
+    "lock.guard",
     "restore",
 ];
 
@@ -616,6 +618,17 @@ fn scan_unknown_members<D: DirHandle>(root: &RootedDir<D>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_lock_guard_is_a_known_member_of_the_store_root() {
+        // lock.json's companion: the never-renamed file whose OS lock
+        // serialises changes to it. (NOTE: `scan_unknown_members` lists the
+        // root with `read_dir(".")`, which the rooted authority refuses, so
+        // today it returns an empty list whatever this table says; fixing
+        // that would start reporting every unlisted member, e.g. `gc`.)
+        assert!(KNOWN_ROOT_MEMBERS.contains(&"lock.guard"));
+        assert!(KNOWN_ROOT_MEMBERS.contains(&"lock.json"));
+    }
 
     #[test]
     fn hex_address_rule() {
