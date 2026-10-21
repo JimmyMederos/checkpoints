@@ -1,0 +1,255 @@
+//! Leftover staging files under `tmp/`.
+//!
+//! Every object, pack and record is written to a private file under `tmp/`
+//! and renamed into place; a crash (or a kill) between the two leaves the
+//! staging file behind, and a pack's can be hundreds of megabytes. Nothing
+//! else removes them, so GC does, under its lock, with three limits:
+//!
+//! * only names the engine's own staging generator produces
+//!   (`<label>-<pid hex>-<16 hex>.tmp`), and never the lock protocol's
+//!   (`lock*`) files, which are recovery input for the lock code;
+//! * only regular files older than [`STALE_AFTER_MS`]. A save captures
+//!   OUTSIDE the store lock, so a live save's staging files can exist while
+//!   GC runs; any write refreshes the mtime, and a day without one is a dead
+//!   writer, not a slow one;
+//! * only through the rooted authority: the file is witnessed no-follow,
+//!   moved to a transition name inside `tmp/` (identity re-checked against
+//!   the witnessed handle), emptied, then unlinked.
+//!
+//! This is housekeeping: a file it cannot remove is reported and left, and
+//! never fails the collection.
+
+use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
+use checkpoint_fs::{ByteBudget, EntryKind, FileObservation, PlatformRootedDir};
+
+/// A staging file this old has no live writer.
+pub(crate) const STALE_AFTER_MS: f64 = 24.0 * 3_600_000.0;
+
+pub(crate) struct Stale {
+    pub name: String,
+    pub bytes: u64,
+    pub age_ms: f64,
+    observed: FileObservation,
+}
+
+#[derive(Default)]
+pub(crate) struct TmpReport {
+    /// Stale staging files found (preview) or removed (sweep).
+    pub stale: Vec<Stale>,
+    /// Names left in place, with the reason.
+    pub skipped: Vec<(String, String)>,
+    pub swept: bool,
+}
+
+impl TmpReport {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.stale.is_empty() && self.skipped.is_empty()
+    }
+
+    fn bytes(&self) -> u64 {
+        self.stale.iter().map(|row| row.bytes).sum()
+    }
+
+    pub(crate) fn payload(&self) -> JsonValue {
+        let files = self
+            .stale
+            .iter()
+            .map(|row| {
+                JsonValue::Object(JsonObject::from([
+                    ("name", JsonValue::from(row.name.as_str())),
+                    ("bytes", JsonValue::Int(row.bytes as i64)),
+                    ("age_ms", JsonValue::Int(row.age_ms as i64)),
+                ]))
+            })
+            .collect();
+        let skipped = self
+            .skipped
+            .iter()
+            .map(|(name, reason)| {
+                JsonValue::Object(JsonObject::from([
+                    ("name", JsonValue::from(name.as_str())),
+                    ("reason", JsonValue::from(reason.as_str())),
+                ]))
+            })
+            .collect();
+        JsonValue::Object(JsonObject::from([
+            ("swept", JsonValue::Bool(self.swept)),
+            ("min_age_ms", JsonValue::Int(STALE_AFTER_MS as i64)),
+            ("files", JsonValue::Array(files)),
+            ("bytes", JsonValue::Int(self.bytes() as i64)),
+            ("skipped", JsonValue::Array(skipped)),
+        ]))
+    }
+
+    pub(crate) fn lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        let hours = (STALE_AFTER_MS / 3_600_000.0) as u64;
+        if !self.stale.is_empty() {
+            lines.push(if self.swept {
+                format!(
+                    "Removed {} leftover staging file(s) from tmp/, {} bytes (older than {hours} hours; a crashed save left them).",
+                    self.stale.len(),
+                    self.bytes(),
+                )
+            } else {
+                format!(
+                    "{} leftover staging file(s) in tmp/, {} bytes, older than {hours} hours; --yes removes them.",
+                    self.stale.len(),
+                    self.bytes(),
+                )
+            });
+        }
+        for (name, reason) in &self.skipped {
+            lines.push(format!("-- kept tmp/{name} ({reason})."));
+        }
+        lines
+    }
+}
+
+/// Is `name` exactly what the engine's staging generator makes:
+/// `<label>-<pid hex>-<16 hex>.tmp`, label non-empty `[a-z0-9-]` and not a
+/// lock-protocol file?
+pub(crate) fn is_engine_staging_name(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".tmp") else {
+        return false;
+    };
+    let mut parts = stem.rsplitn(3, '-');
+    let (Some(random), Some(pid), Some(label)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let lower_hex = |text: &str| {
+        !text.is_empty()
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    random.len() == 16
+        && lower_hex(random)
+        && lower_hex(pid)
+        && pid.len() <= 8
+        && !label.is_empty()
+        && !label.starts_with("lock")
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// The stale staging files of `tmp/`. Never fails: trouble is a `skipped`
+/// row.
+pub(crate) fn find(authority: &PlatformRootedDir, now: f64) -> TmpReport {
+    let mut report = TmpReport::default();
+    let entries = match authority.read_dir_bounded("tmp", ByteBudget::DIR_ENTRIES) {
+        Ok(Some(entries)) => entries,
+        Ok(None) => return report,
+        Err(error) => {
+            report
+                .skipped
+                .push(("tmp".to_string(), format!("unreadable: {}", error.code)));
+            return report;
+        }
+    };
+    let mut names: Vec<String> = entries
+        .into_iter()
+        .filter(|entry| entry.kind == EntryKind::File)
+        .filter_map(|entry| entry.name.into_string().ok())
+        .filter(|name| is_engine_staging_name(name))
+        .collect();
+    names.sort();
+    for name in names {
+        match authority.witness_regular_file(&format!("tmp/{name}")) {
+            Ok(Some(witness)) => {
+                let age_ms = super::plan::age_ms(now, witness.modified_ms());
+                // A clock that cannot be read gives age 0: never stale.
+                if age_ms >= STALE_AFTER_MS {
+                    report.stale.push(Stale {
+                        bytes: witness.len(),
+                        age_ms,
+                        observed: witness.observation(),
+                        name,
+                    });
+                }
+            }
+            Ok(None) => {}
+            Err(error) => report
+                .skipped
+                .push((name, format!("unreadable: {}", error.code))),
+        }
+    }
+    report
+}
+
+fn remove_one(
+    authority: &PlatformRootedDir,
+    row: &Stale,
+    transition: &str,
+) -> Result<bool, CheckpointError> {
+    let rel = format!("tmp/{}", row.name);
+    let Some(witness) = authority.witness_observed(&rel, &row.observed)? else {
+        return Ok(false);
+    };
+    let Some(staged) = authority.stage_witnessed_removal(&rel, transition, &witness)? else {
+        return Ok(false);
+    };
+    authority.finish_staged_removal(&staged)?;
+    let _ = authority.remove_entry(transition);
+    Ok(true)
+}
+
+/// Remove what [`find`] found. Per-file trouble leaves the file and is
+/// reported; losing the store binding is the only error.
+pub(crate) fn sweep(
+    authority: &PlatformRootedDir,
+    mut report: TmpReport,
+) -> Result<TmpReport, CheckpointError> {
+    let mut removed = Vec::new();
+    for row in std::mem::take(&mut report.stale) {
+        authority.revalidate_binding()?;
+        // The transition keeps the engine's staging shape (label `swept`) so
+        // a crash between its steps leaves a husk a later sweep reclaims.
+        let tail = row.name.split_once('-').map_or("", |(_, tail)| tail);
+        let transition = format!("tmp/swept-{tail}");
+        match remove_one(authority, &row, &transition) {
+            Ok(true) => removed.push(row),
+            Ok(false) => {}
+            Err(error) => report
+                .skipped
+                .push((row.name, format!("not removed: {}", error.code))),
+        }
+    }
+    report.stale = removed;
+    report.swept = true;
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_engine_staging_name;
+
+    #[test]
+    fn only_the_engines_staging_names_qualify() {
+        for good in [
+            "pack-1a2b-0123456789abcdef.tmp",
+            "files-3039-ffffffffffffffff.tmp",
+            "big-lane-blob-1-0123456789abcdef.tmp",
+            "write-7f-0123456789abcdef.tmp",
+        ] {
+            assert!(is_engine_staging_name(good), "{good}");
+        }
+        for bad in [
+            "lock-1a2b-0123456789abcdef.tmp",
+            "lock-release-1a2b-0123456789abcdef.tmp",
+            "lock-reclaim-1a2b-0123456789abcdef.tmp",
+            "pack-1a2b-0123456789abcdef",
+            "pack-1a2b-0123456789abcde.tmp",
+            "pack-XYZ-0123456789abcdef.tmp",
+            "-1a2b-0123456789abcdef.tmp",
+            "pack-0123456789abcdef.tmp",
+            "write-probe.tmp",
+            "Pack-1a2b-0123456789abcdef.tmp",
+            "pack-1a2b-0123456789ABCDEF.tmp",
+            "notes.txt",
+        ] {
+            assert!(!is_engine_staging_name(bad), "{bad}");
+        }
+    }
+}

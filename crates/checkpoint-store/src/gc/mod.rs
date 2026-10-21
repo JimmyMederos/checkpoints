@@ -5,6 +5,7 @@ mod prune;
 mod receipts;
 mod render;
 mod rescue;
+mod tmp_sweep;
 
 use std::path::PathBuf;
 
@@ -215,6 +216,7 @@ pub fn garbage_collect(request: GcRequest) -> Result<GcOutcome, CheckpointError>
             .iter()
             .map(|row| row.name.clone())
             .collect();
+        let stale_tmp = tmp_sweep::find(&authority, now_ms());
         let plan = mark_and_plan(
             &request.root,
             authority,
@@ -223,12 +225,16 @@ pub fn garbage_collect(request: GcRequest) -> Result<GcOutcome, CheckpointError>
         )?
         .plan;
         let mut payload = plan.payload();
+        if !stale_tmp.is_empty() {
+            payload.set("tmp_cleanup", stale_tmp.payload());
+        }
         payload.set("rescue_heads", rescue::payload(&rescue_plan, None));
         payload.set("sweep", JsonValue::Null);
         payload.set("consented", JsonValue::Bool(false));
         let mut lines = render::collection(&plan);
         let status = lines.pop();
         lines.extend(rescue::lines(&rescue_plan, None));
+        lines.extend(stale_tmp.lines());
         lines.extend(status);
         lines.push(if plan.collectable.is_empty() && rescue_plan.close.is_empty() {
             "Nothing is collectable, so --yes would free nothing.".to_string()
@@ -298,6 +304,8 @@ pub fn garbage_collect(request: GcRequest) -> Result<GcOutcome, CheckpointError>
         // Receipt retention runs only after the sweep and every pending run
         // are closed, so the newest finished runs it keeps include this one.
         let pruned = prune::prune(&authority, now_ms)?;
+        // Leftovers of crashed saves; housekeeping, never a failure.
+        let cleaned = tmp_sweep::sweep(&authority, tmp_sweep::find(&authority, now_ms()))?;
         let mut sweep = sweep;
         sweep.set("receipt_retention", prune::payload(&pruned));
         let mut payload = plan.payload();
@@ -307,10 +315,14 @@ pub fn garbage_collect(request: GcRequest) -> Result<GcOutcome, CheckpointError>
         );
         payload.set("sweep", JsonValue::Object(sweep.clone()));
         payload.set("consented", JsonValue::Bool(true));
+        if !cleaned.is_empty() {
+            payload.set("tmp_cleanup", cleaned.payload());
+        }
         let mut lines = render::collection(&plan);
         lines.extend(rescue::lines(&rescue_plan, Some(&rescue_outcome)));
         lines.extend(render::sweep(&sweep));
         lines.extend(prune::lines(&pruned));
+        lines.extend(cleaned.lines());
         Ok(GcOutcome { payload, lines })
     })
 }
