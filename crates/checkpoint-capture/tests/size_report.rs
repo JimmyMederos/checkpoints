@@ -137,13 +137,21 @@ fn ignore_boundary_limit_and_empty_shape_are_owned_by_capture() {
 #[test]
 fn sparse_large_totals_follow_javascript_addition_rounding() {
     let temp = TempDir::new("large-number");
-    fs::File::create(temp.path().join("a"))
+    // The true total is 2^53 + 1, which an f64 sum rounds (ties to even) to
+    // 2^53. It is built from 8192 sparse files of 1 TiB plus one byte, because
+    // no single file this size is accepted by every common filesystem (ext4
+    // caps a file at 16 TiB). Every partial sum below the last addition is
+    // exact, so the result does not depend on the walk order.
+    const TIB: u64 = 1 << 40;
+    for i in 0..8192 {
+        fs::File::create(temp.path().join(format!("big-{i:04}")))
+            .unwrap()
+            .set_len(TIB)
+            .unwrap();
+    }
+    fs::File::create(temp.path().join("one"))
         .unwrap()
-        .set_len(9_007_199_254_740_991)
-        .unwrap();
-    fs::File::create(temp.path().join("b"))
-        .unwrap()
-        .set_len(2)
+        .set_len(1)
         .unwrap();
     let root = PlatformRootedDir::open(temp.path()).unwrap();
     let report = size_report(
