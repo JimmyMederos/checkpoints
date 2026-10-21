@@ -33,8 +33,21 @@
 //!   "policy_hash": "<sha256 of .ckptignore>" | null,
 //!   "backend": "adopted", "state": "ready",
 //!   "created_at": "<iso>", "last_seen_at": "<iso>",
-//!   "rescue_head": "<head>"?, "marker_nonce": "<32 hex>" }
+//!   "rescue_head": "<head>"?, "marker_nonce": "<32 hex>",
+//!   "reclaim": { ... }? }
 //! ```
+//!
+//! # Lifecycle (`state`)
+//!
+//! `ready -> reclaiming -> reclaimed`. A `ready` record may carry a
+//! `rescue_head` once `ws save` has run. `reclaiming` is the durable
+//! statement "a reclaim was started": its `reclaim` object names the
+//! operation id, the phase (`intent`: the tree may still be at `path`;
+//! `deleting`: it is in the trash area, verified rescued, and being removed),
+//! the trash path and the directory identity the tree had, so the next
+//! `ws reclaim --yes` finishes the job or reports exactly what it found.
+//! `reclaimed` keeps the record (with the rescue head and the bytes freed)
+//! so the rescue can be found and restored. See `reclaim` for the protocol.
 //!
 //! # Marker (schema 1)
 //!
@@ -60,6 +73,8 @@ pub const REGISTRY_SCHEMA: i64 = 1;
 /// The backend recorded for a tree that was registered rather than created.
 pub const BACKEND_ADOPTED: &str = "adopted";
 pub const STATE_READY: &str = "ready";
+pub const STATE_RECLAIMING: &str = "reclaiming";
+pub const STATE_RECLAIMED: &str = "reclaimed";
 
 const RECORD_BUDGET: ByteBudget = ByteBudget {
     role: "workspace-record",
@@ -95,6 +110,62 @@ pub struct Record {
     pub last_seen_at: String,
     pub rescue_head: Option<String>,
     pub marker_nonce: String,
+    /// Present from the moment a reclaim starts.
+    pub reclaim: Option<ReclaimInfo>,
+}
+
+/// What a reclaim has done and is about to do, durable in the record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReclaimInfo {
+    /// The operation id (also the name of the tree in the trash area).
+    pub op: String,
+    /// [`PHASE_INTENT`], [`PHASE_DELETING`] or [`PHASE_DONE`].
+    pub phase: String,
+    /// Where the tree is moved to, and stays until it is deleted.
+    pub trash_path: String,
+    /// `device:inode` of the tree's root directory, witnessed through the
+    /// open handle before anything moved.
+    pub dir_identity: Option<String>,
+    /// The checkpoint the verified rescue ended at.
+    pub rescue_checkpoint: Option<String>,
+    pub started_at: String,
+    pub reclaimed_at: Option<String>,
+    pub keep_branch: bool,
+    /// What the rescue holds: every non-ignored file.
+    pub saved_files: u64,
+    pub saved_bytes: u64,
+    /// What `.ckptignore` named, freed without rescue.
+    pub ignored_files: u64,
+    pub ignored_bytes: u64,
+    /// Bytes the deletion freed (set when done; after a crash-resume it is
+    /// the figure measured just before the deletion began).
+    pub bytes_freed: Option<u64>,
+    pub vcs_cleanup: Option<VcsCleanup>,
+    pub note: Option<String>,
+}
+
+/// Reclaim began; the tree may still stand at the record's path.
+pub const PHASE_INTENT: &str = "intent";
+/// The tree is in the trash area, verified rescued, and being removed.
+pub const PHASE_DELETING: &str = "deleting";
+pub const PHASE_DONE: &str = "done";
+
+/// The version-control bookkeeping a reclaim removes after the tree: today
+/// the registration of a linked git worktree in its shared repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VcsCleanup {
+    /// `git-worktree`.
+    pub kind: String,
+    /// The worktree's administrative directory inside the shared repository.
+    pub admin_dir: String,
+    /// The shared repository's git directory.
+    pub common_dir: String,
+    /// What `<admin_dir>/gitdir` must say for the entry to be ours: the
+    /// path of the tree's `.git` file at its original place.
+    pub gitdir_expect: String,
+    /// `pending`, `done` or `skipped`.
+    pub state: String,
+    pub detail: Option<String>,
 }
 
 fn opt(value: &Option<String>) -> JsonValue {
@@ -125,6 +196,9 @@ impl Record {
             o.set("rescue_head", opt(&self.rescue_head));
         }
         o.set("marker_nonce", JsonValue::from(self.marker_nonce.as_str()));
+        if let Some(reclaim) = &self.reclaim {
+            o.set("reclaim", reclaim.to_json());
+        }
         JsonValue::Object(o)
     }
 
@@ -164,6 +238,125 @@ impl Record {
             last_seen_at: req("last_seen_at")?,
             rescue_head: maybe("rescue_head"),
             marker_nonce: req("marker_nonce")?,
+            reclaim: match o.get("reclaim") {
+                None | Some(JsonValue::Null) => None,
+                Some(value) => Some(ReclaimInfo::from_json(value)?),
+            },
+        })
+    }
+}
+
+fn count(value: u64) -> JsonValue {
+    JsonValue::Int(i64::try_from(value).unwrap_or(i64::MAX))
+}
+
+impl ReclaimInfo {
+    pub fn to_json(&self) -> JsonValue {
+        let mut o = JsonObject::new();
+        o.set("op", JsonValue::from(self.op.as_str()));
+        o.set("phase", JsonValue::from(self.phase.as_str()));
+        o.set("trash_path", JsonValue::from(self.trash_path.as_str()));
+        o.set("dir_identity", opt(&self.dir_identity));
+        o.set("rescue_checkpoint", opt(&self.rescue_checkpoint));
+        o.set("started_at", JsonValue::from(self.started_at.as_str()));
+        o.set("reclaimed_at", opt(&self.reclaimed_at));
+        o.set("keep_branch", JsonValue::Bool(self.keep_branch));
+        o.set("saved_files", count(self.saved_files));
+        o.set("saved_bytes", count(self.saved_bytes));
+        o.set("ignored_files", count(self.ignored_files));
+        o.set("ignored_bytes", count(self.ignored_bytes));
+        o.set(
+            "bytes_freed",
+            self.bytes_freed.map_or(JsonValue::Null, count),
+        );
+        o.set(
+            "vcs_cleanup",
+            self.vcs_cleanup
+                .as_ref()
+                .map_or(JsonValue::Null, VcsCleanup::to_json),
+        );
+        o.set("note", opt(&self.note));
+        JsonValue::Object(o)
+    }
+
+    pub fn from_json(value: &JsonValue) -> Result<ReclaimInfo, String> {
+        let o = value.as_object().ok_or("reclaim is not a JSON object")?;
+        let req = |key: &str| -> Result<String, String> {
+            o.get(key)
+                .and_then(JsonValue::as_str)
+                .map(str::to_owned)
+                .ok_or(format!("reclaim: missing string field `{key}`"))
+        };
+        let maybe = |key: &str| -> Option<String> {
+            o.get(key).and_then(JsonValue::as_str).map(str::to_owned)
+        };
+        let number = |key: &str| -> Result<u64, String> {
+            o.get(key)
+                .and_then(JsonValue::as_int)
+                .and_then(|n| u64::try_from(n).ok())
+                .ok_or(format!("reclaim: missing count field `{key}`"))
+        };
+        Ok(ReclaimInfo {
+            op: req("op")?,
+            phase: req("phase")?,
+            trash_path: req("trash_path")?,
+            dir_identity: maybe("dir_identity"),
+            rescue_checkpoint: maybe("rescue_checkpoint"),
+            started_at: req("started_at")?,
+            reclaimed_at: maybe("reclaimed_at"),
+            keep_branch: o.get("keep_branch") == Some(&JsonValue::Bool(true)),
+            saved_files: number("saved_files")?,
+            saved_bytes: number("saved_bytes")?,
+            ignored_files: number("ignored_files")?,
+            ignored_bytes: number("ignored_bytes")?,
+            bytes_freed: o
+                .get("bytes_freed")
+                .and_then(JsonValue::as_int)
+                .and_then(|n| u64::try_from(n).ok()),
+            vcs_cleanup: match o.get("vcs_cleanup") {
+                None | Some(JsonValue::Null) => None,
+                Some(value) => Some(VcsCleanup::from_json(value)?),
+            },
+            note: maybe("note"),
+        })
+    }
+}
+
+impl VcsCleanup {
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::Object(JsonObject::from([
+            ("kind", JsonValue::from(self.kind.as_str())),
+            ("admin_dir", JsonValue::from(self.admin_dir.as_str())),
+            ("common_dir", JsonValue::from(self.common_dir.as_str())),
+            (
+                "gitdir_expect",
+                JsonValue::from(self.gitdir_expect.as_str()),
+            ),
+            ("state", JsonValue::from(self.state.as_str())),
+            ("detail", opt(&self.detail)),
+        ]))
+    }
+
+    pub fn from_json(value: &JsonValue) -> Result<VcsCleanup, String> {
+        let o = value
+            .as_object()
+            .ok_or("vcs_cleanup is not a JSON object")?;
+        let req = |key: &str| -> Result<String, String> {
+            o.get(key)
+                .and_then(JsonValue::as_str)
+                .map(str::to_owned)
+                .ok_or(format!("vcs_cleanup: missing string field `{key}`"))
+        };
+        Ok(VcsCleanup {
+            kind: req("kind")?,
+            admin_dir: req("admin_dir")?,
+            common_dir: req("common_dir")?,
+            gitdir_expect: req("gitdir_expect")?,
+            state: req("state")?,
+            detail: o
+                .get("detail")
+                .and_then(JsonValue::as_str)
+                .map(str::to_owned),
         })
     }
 }
@@ -296,7 +489,7 @@ fn detail(pairs: impl IntoIterator<Item = (&'static str, JsonValue)>) -> JsonObj
     o
 }
 
-fn now_iso() -> String {
+pub(crate) fn now_iso() -> String {
     let ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64);
@@ -443,7 +636,7 @@ impl Registry {
         Ok(listing)
     }
 
-    fn write_record(
+    pub(crate) fn write_record(
         &self,
         authority: &PlatformRootedDir,
         record: &Record,
@@ -459,7 +652,7 @@ impl Registry {
     }
 
     /// Run `f` under the store lock, waiting for other holders.
-    fn locked<T>(
+    pub(crate) fn locked<T>(
         &self,
         command: &str,
         mut f: impl FnMut() -> Result<T, CheckpointError>,
@@ -476,6 +669,100 @@ impl Registry {
                 other => return other,
             }
         }
+    }
+
+    /// Find one workspace by id, by name, or by the path of its tree. A live
+    /// record wins over a reclaimed one of the same name. Refuses
+    /// `ws/no-such-workspace` or, when a name is ambiguous among reclaimed
+    /// records, `ws/ambiguous` (use the id).
+    pub fn resolve(&self, selector: &str) -> Result<Record, CheckpointError> {
+        let listing = self.list()?;
+        if let Some(record) = listing.records.iter().find(|r| r.workspace_id == selector) {
+            return Ok(record.clone());
+        }
+        let by_name: Vec<&Record> = listing
+            .records
+            .iter()
+            .filter(|r| r.name == selector)
+            .collect();
+        let live: Vec<&Record> = by_name
+            .iter()
+            .copied()
+            .filter(|r| r.state != STATE_RECLAIMED)
+            .collect();
+        match (live.len(), by_name.len()) {
+            (1, _) => return Ok(live[0].clone()),
+            (0, 1) => return Ok(by_name[0].clone()),
+            (0, 0) => {}
+            _ => {
+                return Err(refusal(
+                    "ws/ambiguous",
+                    format!("more than one workspace is named `{selector}`; use its id"),
+                    detail([(
+                        "ids",
+                        JsonValue::Array(
+                            by_name
+                                .iter()
+                                .map(|r| JsonValue::from(r.workspace_id.as_str()))
+                                .collect(),
+                        ),
+                    )]),
+                ));
+            }
+        }
+        let path = match std::fs::canonicalize(selector) {
+            Ok(canonical) => strip_verbatim(canonical),
+            Err(_) => checkpoint_fs::lexical_resolve(Path::new(selector)),
+        };
+        if let Some(text) = path.to_str() {
+            let mut matches: Vec<&Record> =
+                listing.records.iter().filter(|r| r.path == text).collect();
+            matches.sort_by_key(|r| r.state == STATE_RECLAIMED);
+            if let Some(record) = matches.first() {
+                return Ok((*record).clone());
+            }
+        }
+        Err(refusal(
+            "ws/no-such-workspace",
+            format!("no workspace is registered as `{selector}` (by id, name or path)"),
+            detail([
+                ("selector", JsonValue::from(selector)),
+                (
+                    "damaged_registry_files",
+                    count(listing.damaged.len() as u64),
+                ),
+            ]),
+        ))
+    }
+
+    /// Read-modify-write one record under the store lock. `f` sees the
+    /// record as it is NOW (not as the caller last read it) and may refuse;
+    /// nothing is written then. Refuses `ws/no-such-workspace` when the
+    /// record is gone.
+    pub fn update<T>(
+        &self,
+        command: &str,
+        workspace_id: &str,
+        mut f: impl FnMut(&mut Record) -> Result<T, CheckpointError>,
+    ) -> Result<(Record, T), CheckpointError> {
+        self.locked(command, || {
+            let listing = self.list()?;
+            let mut record = listing
+                .records
+                .into_iter()
+                .find(|r| r.workspace_id == workspace_id)
+                .ok_or_else(|| {
+                    refusal(
+                        "ws/no-such-workspace",
+                        format!("workspace {workspace_id} is no longer registered"),
+                        detail([("workspace_id", JsonValue::from(workspace_id))]),
+                    )
+                })?;
+            let value = f(&mut record)?;
+            let authority = PlatformRootedDir::open(&self.store)?;
+            self.write_record(&authority, &record)?;
+            Ok((record, value))
+        })
     }
 
     /// Register an existing working tree. See the module docs for what it
@@ -553,8 +840,29 @@ impl Registry {
             git_excluded: None,
         };
 
-        // 1. Already registered at this path.
-        if let Some(existing) = listing.records.iter().find(|r| r.path == tree_text) {
+        // A path whose workspace is being reclaimed is not ours to adopt:
+        // its tree is (or is about to be) in the trash area.
+        if let Some(busy) = listing
+            .records
+            .iter()
+            .find(|r| r.path == tree_text && r.state == STATE_RECLAIMING)
+        {
+            return Err(refusal(
+                "ws/reclaiming",
+                format!(
+                    "{} is being reclaimed ({}); finish it with `ckpt ws reclaim {} --yes`",
+                    tree_text, busy.workspace_id, busy.name
+                ),
+                detail([("workspace_id", JsonValue::from(busy.workspace_id.as_str()))]),
+            ));
+        }
+        // 1. Already registered at this path. (A reclaimed record is
+        // history: a new tree at the same path is a new workspace.)
+        if let Some(existing) = listing
+            .records
+            .iter()
+            .find(|r| r.path == tree_text && r.state == STATE_READY)
+        {
             let agrees = matches!(&marker, MarkerRead::Valid(m)
                 if m.workspace_id == existing.workspace_id
                     && m.marker_nonce == existing.marker_nonce);
@@ -576,11 +884,11 @@ impl Registry {
         // 2. The marker names a registered workspace that lives elsewhere.
         let mut kind = AdoptKind::Registered;
         if let MarkerRead::Valid(m) = &marker {
-            if let Some(old) = listing
-                .records
-                .iter()
-                .find(|r| r.workspace_id == m.workspace_id && r.marker_nonce == m.marker_nonce)
-            {
+            if let Some(old) = listing.records.iter().find(|r| {
+                r.workspace_id == m.workspace_id
+                    && r.marker_nonce == m.marker_nonce
+                    && r.state == STATE_READY
+            }) {
                 if liveness(old).is_ok() {
                     // The original still stands: this tree is a copy of it
                     // and gets a fresh identity.
@@ -615,7 +923,13 @@ impl Registry {
         store_real: &Path,
         kind: AdoptKind,
     ) -> Result<AdoptOutcome, CheckpointError> {
-        let taken = |name: &str| listing.records.iter().any(|r| r.name == name);
+        // A reclaimed workspace gives its name back.
+        let taken = |name: &str| {
+            listing
+                .records
+                .iter()
+                .any(|r| r.name == name && r.state != STATE_RECLAIMED)
+        };
         let name = match request.name {
             Some(name) if taken(name) => {
                 return Err(refusal(
@@ -657,6 +971,7 @@ impl Registry {
             last_seen_at: now,
             rescue_head: None,
             marker_nonce: hex(&nonce_bytes),
+            reclaim: None,
         };
         // Marker first: a crash between the two leaves an unclaimed marker,
         // which a later adopt treats as foreign and replaces. The other
@@ -681,6 +996,15 @@ enum MarkerRead {
     Valid(Marker),
     /// Present but not a marker we can read (replaced on adopt).
     Foreign,
+}
+
+/// The marker as read through an open tree handle: `Some` only for a valid
+/// marker, `None` when it is absent or not one of ours.
+pub(crate) fn read_marker_at(tree: &PlatformRootedDir) -> Result<Option<Marker>, CheckpointError> {
+    Ok(match read_marker(tree)? {
+        MarkerRead::Valid(marker) => Some(marker),
+        MarkerRead::Absent | MarkerRead::Foreign => None,
+    })
 }
 
 /// A marker that is a link, a directory or too large is an error, never

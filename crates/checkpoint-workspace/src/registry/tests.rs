@@ -63,9 +63,155 @@ fn record_round_trips_through_json() {
         last_seen_at: "2026-10-20T00:00:00.000Z".into(),
         rescue_head: Some("rescue-1".into()),
         marker_nonce: "n".into(),
+        reclaim: None,
     };
     assert_eq!(Record::from_json(&record.to_json()).unwrap(), record);
     assert!(Record::from_json(&JsonValue::Int(3)).is_err());
+
+    // A record mid-reclaim round-trips with everything the next run needs.
+    let mut reclaiming = record.clone();
+    reclaiming.state = STATE_RECLAIMING.into();
+    reclaiming.reclaim = Some(ReclaimInfo {
+        op: "0123456789abcdef".into(),
+        phase: PHASE_DELETING.into(),
+        trash_path: "/x/.ckpt-trash/0123456789abcdef".into(),
+        dir_identity: Some("64768:1234".into()),
+        rescue_checkpoint: Some("c".repeat(64)),
+        started_at: "2026-10-20T00:00:00.000Z".into(),
+        reclaimed_at: None,
+        keep_branch: true,
+        saved_files: 3,
+        saved_bytes: 99,
+        ignored_files: 7,
+        ignored_bytes: 1 << 40,
+        bytes_freed: None,
+        vcs_cleanup: Some(VcsCleanup {
+            kind: "git-worktree".into(),
+            admin_dir: "/r/.git/worktrees/a".into(),
+            common_dir: "/r/.git".into(),
+            gitdir_expect: "/x/a/.git".into(),
+            state: "pending".into(),
+            detail: None,
+        }),
+        note: None,
+    });
+    assert_eq!(
+        Record::from_json(&reclaiming.to_json()).unwrap(),
+        reclaiming
+    );
+    let mut broken = reclaiming.to_json().into_object().unwrap();
+    broken.set("reclaim", JsonValue::from("nope"));
+    assert!(Record::from_json(&JsonValue::Object(broken)).is_err());
+}
+
+#[test]
+fn resolve_finds_a_workspace_by_id_name_or_path_and_prefers_the_live_one() {
+    let sandbox = Sandbox::new("resolve");
+    let registry = sandbox.registry();
+    let tree = sandbox.tree("alpha");
+    let record = adopt(&registry, &tree).record;
+    assert_eq!(registry.resolve(&record.workspace_id).unwrap(), record);
+    assert_eq!(registry.resolve("alpha").unwrap(), record);
+    assert_eq!(registry.resolve(tree.to_str().unwrap()).unwrap(), record);
+    assert_eq!(
+        registry.resolve("no-such").unwrap_err().code,
+        "ws/no-such-workspace"
+    );
+
+    // Reclaimed history keeps its name for lookups, and a new workspace may
+    // take the name back: the live one wins.
+    registry
+        .update("test", &record.workspace_id, |r| {
+            r.state = STATE_RECLAIMED.into();
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(registry.resolve("alpha").unwrap().state, STATE_RECLAIMED);
+    fs::remove_dir_all(&tree).unwrap();
+    let again = adopt(&registry, &sandbox.tree("alpha"));
+    assert_eq!(again.record.name, "alpha", "a reclaimed name is free again");
+    assert_ne!(again.record.workspace_id, record.workspace_id);
+    assert_eq!(registry.resolve("alpha").unwrap(), again.record);
+    assert_eq!(
+        registry.resolve(&record.workspace_id).unwrap().state,
+        STATE_RECLAIMED
+    );
+}
+
+#[test]
+fn update_applies_to_the_record_as_it_is_now_and_a_refusal_writes_nothing() {
+    let sandbox = Sandbox::new("update");
+    let registry = sandbox.registry();
+    let record = adopt(&registry, &sandbox.tree("beta")).record;
+    let (after, seen) = registry
+        .update("test", &record.workspace_id, |r| {
+            let before = r.state.clone();
+            r.state = STATE_RECLAIMING.into();
+            Ok(before)
+        })
+        .unwrap();
+    assert_eq!(seen, STATE_READY);
+    assert_eq!(after.state, STATE_RECLAIMING);
+    let refused = registry.update("test", &record.workspace_id, |r| {
+        r.state = STATE_READY.into();
+        Err::<(), _>(checkpoint_format::error::refusal(
+            "ws/test",
+            "no",
+            JsonObject::new(),
+        ))
+    });
+    assert!(refused.is_err());
+    assert_eq!(
+        registry.resolve("beta").unwrap().state,
+        STATE_RECLAIMING,
+        "a refused update leaves the record as it was"
+    );
+    assert_eq!(
+        registry
+            .update("test", "ws-ffff", |_| Ok(()))
+            .unwrap_err()
+            .code,
+        "ws/no-such-workspace"
+    );
+}
+
+#[test]
+fn a_reclaimed_workspaces_path_can_be_adopted_afresh_but_a_reclaiming_one_cannot() {
+    let sandbox = Sandbox::new("adopt-reclaimed");
+    let registry = sandbox.registry();
+    let tree = sandbox.tree("gamma");
+    let first = adopt(&registry, &tree).record;
+
+    registry
+        .update("test", &first.workspace_id, |r| {
+            r.state = STATE_RECLAIMING.into();
+            Ok(())
+        })
+        .unwrap();
+    let err = registry
+        .adopt(AdoptRequest {
+            tree: &tree,
+            name: None,
+            project_id: Some("demo"),
+        })
+        .unwrap_err();
+    assert_eq!(err.code, "ws/reclaiming");
+
+    registry
+        .update("test", &first.workspace_id, |r| {
+            r.state = STATE_RECLAIMED.into();
+            Ok(())
+        })
+        .unwrap();
+    // The marker of the reclaimed workspace is still in the tree here; the
+    // new adoption must not resurrect the old record.
+    let second = adopt(&registry, &tree);
+    assert_eq!(second.kind, AdoptKind::Registered);
+    assert_ne!(second.record.workspace_id, first.workspace_id);
+    assert_eq!(
+        registry.resolve(&first.workspace_id).unwrap().state,
+        STATE_RECLAIMED
+    );
 }
 
 #[test]

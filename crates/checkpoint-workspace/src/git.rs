@@ -57,14 +57,14 @@ pub struct GitFacts {
     pub view: VcsView,
 }
 
-enum GitError {
+pub(crate) enum GitError {
     Missing,
     Io(String),
     Failed { stderr: String },
 }
 
 impl GitError {
-    fn reason(&self) -> String {
+    pub(crate) fn reason(&self) -> String {
         match self {
             GitError::Missing => "the git executable was not found".to_string(),
             GitError::Io(message) => format!("git could not be run: {message}"),
@@ -76,7 +76,7 @@ impl GitError {
     }
 }
 
-fn run(root: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
+pub(crate) fn run(root: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
     let output = Command::new("git")
         .arg("-C")
         .arg(root)

@@ -223,6 +223,12 @@ pub struct Head {
 /// Read the store's current head and its files manifest. This does not
 /// depend on the tree, so a caller can do it while the tree is being walked.
 pub fn load_head(store_root: &Path) -> Loaded {
+    load_head_named(store_root, None)
+}
+
+/// [`load_head`] for a named head (a workspace's own save line) instead of
+/// the store's current one. A head that does not exist is `no_head`.
+pub fn load_head_named(store_root: &Path, name: Option<&str>) -> Loaded {
     match StoreFs::open(store_root).read_file(STORE_FILE, ByteBudget::STORE_CONFIG) {
         Ok(Some(_)) => {}
         Ok(None) => return Loaded::Answer(Saved::NoStore),
@@ -231,7 +237,19 @@ pub fn load_head(store_root: &Path) -> Loaded {
         }
     }
     let reader = StoreReader::new(store_root);
-    let head = match reader.resolve(None) {
+    if let Some(name) = name {
+        match reader.heads.exists(name) {
+            Ok(true) => {}
+            Ok(false) => return Loaded::Answer(Saved::NoHead),
+            Err(err) => {
+                return Loaded::Answer(why(
+                    "the workspace head could not be looked up",
+                    &err.code_string(),
+                ));
+            }
+        }
+    }
+    let head = match reader.resolve(name) {
         Ok(head) => head,
         Err(HistoryError::Checkpoint(err)) if err.code == "store/empty" => {
             return Loaded::Answer(Saved::NoHead)
@@ -359,7 +377,11 @@ fn stamps_for(entries: &[WalkedEntry], paths: &[String]) -> Vec<Option<StatStamp
         .collect()
 }
 
-fn load_manifest(reader: &StoreReader, checkpoint: &str) -> Result<TreeManifest, String> {
+/// The files manifest of one checkpoint, or why it cannot be read.
+pub(crate) fn load_manifest(
+    reader: &StoreReader,
+    checkpoint: &str,
+) -> Result<TreeManifest, String> {
     let id = RecordId::new(checkpoint.to_string())
         .map_err(|err| format!("the head names a malformed checkpoint ({})", err.code))?;
     let record = reader.records.read(&id).map_err(|err| {

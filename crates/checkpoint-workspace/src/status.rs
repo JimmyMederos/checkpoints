@@ -270,6 +270,16 @@ pub fn workspace_status(
     root: &Path,
     store_root: &Path,
 ) -> Result<WorkspaceStatus, CheckpointError> {
+    workspace_status_against(root, store_root, None)
+}
+
+/// [`workspace_status`] comparing with the store's head named `head` (a
+/// workspace's own save line) instead of the current one.
+pub fn workspace_status_against(
+    root: &Path,
+    store_root: &Path,
+    head: Option<&str>,
+) -> Result<WorkspaceStatus, CheckpointError> {
     let root = lexical_resolve(root);
     let store_root = lexical_resolve(store_root);
     let rooted = PlatformRootedDir::open(&root)?;
@@ -298,7 +308,7 @@ pub fn workspace_status(
     // them needs the others.
     let (walked, vcs, loaded) = std::thread::scope(|scope| {
         let vcs = scope.spawn(|| git::probe(&root, &protected_by_policy));
-        let loaded = scope.spawn(|| saved::load_head(&store_root));
+        let loaded = scope.spawn(|| saved::load_head_named(&store_root, head));
         let walked = if ignore_unreadable.is_some() {
             Ok(Walked::default())
         } else {

@@ -71,6 +71,24 @@ pub fn observe(
     root: &Path,
     policy: &Policy,
 ) -> Result<Walked, CheckpointError> {
+    observe_inner(rooted, Some(root), policy)
+}
+
+/// [`observe`] without measuring what the walk pruned: the files a save
+/// would capture, and what could not be read, which is all a verification
+/// needs. Ignored roots are listed with zero counts.
+pub fn observe_files(
+    rooted: &PlatformRootedDir,
+    policy: &Policy,
+) -> Result<Walked, CheckpointError> {
+    observe_inner(rooted, None, policy)
+}
+
+fn observe_inner(
+    rooted: &PlatformRootedDir,
+    measure_under: Option<&Path>,
+    policy: &Policy,
+) -> Result<Walked, CheckpointError> {
     let observed = observe_tree(
         rooted,
         &policy.boundary,
@@ -80,7 +98,21 @@ pub fn observe(
             extra_protected_names: &EXTRA_PROTECTED_NAMES,
         },
     )?;
-    let (ignored_roots, mut cannot_tell) = measure_ignored(root, &observed.ignored);
+    let (ignored_roots, mut cannot_tell) = match measure_under {
+        Some(root) => measure_ignored(root, &observed.ignored),
+        None => (
+            observed
+                .ignored
+                .iter()
+                .map(|row| IgnoredRoot {
+                    path: row.path.clone(),
+                    files: 0,
+                    bytes: 0,
+                })
+                .collect(),
+            Vec::new(),
+        ),
+    };
     cannot_tell.extend(observed.unreadable.into_iter().map(|row| CannotTell {
         path: row.path,
         code: row.code,
