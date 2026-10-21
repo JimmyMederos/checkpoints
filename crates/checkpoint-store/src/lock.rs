@@ -96,9 +96,10 @@
 //!     procfs would HIDE a foreign-user process and misread it dead), and
 //!     zombies read as alive. Both err toward "alive" = never steal, the
 //!     safe direction.
-//!   - *windows*: no unsafe and no new deps are permitted here, so
-//!     existence is probed by spawning `tasklist /FI "PID eq <pid>"`; a
-//!     probe FAILURE is classified ALIVE (fail-safe: refuse, never steal).
+//!   - *windows*: `checkpoint_fs::windows_process_probe` (`OpenProcess`,
+//!     `GetExitCodeProcess`, `GetProcessTimes`; the one unsafe module lives in
+//!     checkpoint-fs); a probe FAILURE is classified ALIVE (fail-safe:
+//!     refuse, never steal).
 //!   - *other unix*: `ps -p <pid>` with the same fail-safe classification.
 //! - **dir fsync**: POSIX-real on unix; Windows skips it (there is no
 //!   directory fsync — the same honest `Ok(false)` the fs backend pins).

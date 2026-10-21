@@ -90,18 +90,17 @@ use windows_sys::Win32::Foundation::{
     UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, CreateSymbolicLinkW, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx,
-    FileIdInfo, FileRenameInfo, FindClose, FindFirstFileW, FindNextFileW,
-    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
-    SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ACCESS_RIGHTS,
-    FILE_ADD_FILE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+    CreateSymbolicLinkW, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx, FileIdInfo,
+    FileRenameInfo, FindClose, FindFirstFileW, FindNextFileW, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, SetFileInformationByHandle,
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ACCESS_RIGHTS, FILE_ADD_FILE,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
     FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
     FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING,
-    SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, SYMBOLIC_LINK_FLAG_DIRECTORY, SYNCHRONIZE,
-    WIN32_FIND_DATAW,
+    FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
+    SYMBOLIC_LINK_FLAG_DIRECTORY, SYNCHRONIZE, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::Kernel::{OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE};
 use windows_sys::Win32::System::Threading::{
@@ -490,27 +489,19 @@ impl DirHandle for WinDir {
         // crate. Follows a symlinked root path like an ordinary path
         // resolution + open would (no OPEN_REPARSE_POINT here);
         // FILE_FLAG_BACKUP_SEMANTICS is what permits opening a directory.
-        let wide = wide(path.as_os_str());
-        // Safety: `wide` is a live NUL-terminated buffer for the call.
-        let handle = unsafe {
-            CreateFileW(
-                wide.as_ptr(),
-                GENERIC_READ,
-                SHARE_ALL,
-                ptr::null(),
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS,
-                ptr::null_mut(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
-        }
-        // Safety: a valid handle from a successful CreateFileW; ownership
-        // transfers to the File.
-        Ok(WinDir {
-            file: unsafe { File::from_raw_handle(handle) },
-        })
+        //
+        // Through `std` rather than a raw `CreateFileW`: std prefixes a path
+        // longer than MAX_PATH with `\?\`, so a project whose own path is
+        // over 260 characters opens; the raw call refused it as "not found".
+        // Everything below the root is opened one component at a time relative
+        // to this handle and has no length limit of its own.
+        use std::os::windows::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(SHARE_ALL)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?;
+        Ok(WinDir { file })
     }
 
     /// Refusing to cross a mount is what every Windows open here already

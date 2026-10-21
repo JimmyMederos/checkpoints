@@ -429,6 +429,11 @@ const REFUSALS: &[(&str, &[&str], Option<&str>, i32)] = &[
 fn every_refusal_is_one_envelope_on_stdout_and_one_line_on_stderr() {
     let fixture = Fixture::new("refusals");
     for (name, args, want_code, want_exit) in REFUSALS {
+        // `ckpt ws ...` answers `cli/unsupported-on-windows` on Windows
+        // before any of these checks apply (tests/windows_scope.rs).
+        if cfg!(windows) && args.first() == Some(&"ws") {
+            continue;
+        }
         let json = fixture.run_case(args, true);
         let context = format!("{name} {args:?} --json");
         let doc = one_document(&json, &context);
@@ -554,6 +559,9 @@ const SUCCESSES: &[(&str, &[&str])] = &[
 fn every_success_is_exactly_one_document_on_stdout() {
     let fixture = Fixture::new("successes");
     for (name, args) in SUCCESSES {
+        if cfg!(windows) && args.first() == Some(&"ws") {
+            continue; // refused on Windows (tests/windows_scope.rs)
+        }
         let run = fixture.run_case(args, true);
         let context = format!("{name} {args:?} --json");
         assert_eq!(run.code, 0, "{context}: {}", run.stderr);

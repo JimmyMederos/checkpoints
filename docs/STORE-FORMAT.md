@@ -767,7 +767,9 @@ loose files removed. Every step is idempotent; run it again after a crash.
 
 Known gaps: no compression, and on Windows a pack another process holds open
 cannot be unlinked by a merge (ignored, harmless duplicate) or by GC's staged
-removal (surfaced). The Windows pack paths are compiled and linted but not run.
+removal (surfaced) when that other process opened it without `FILE_SHARE_DELETE`;
+an ordinary reader's handle does not block the unlink (it is done with POSIX
+semantics, HAZARDS.md W3). The Windows pack paths run in CI.
 
 ## 12. Workspace registry
 

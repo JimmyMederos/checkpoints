@@ -39,6 +39,12 @@ Exit 4, store busy: `lock/timeout`.
 
 Every other refusal exits 1.
 
+On Windows every `ckpt ws ...` command refuses `cli/unsupported-on-windows`
+(exit 1) before it looks for a store, takes a lock or reads a tree, and a tree
+that holds a symbolic link or junction is refused `fs/link-unsupported`
+(exit 1) by `save`, `diff`, `load`, `take` and `restore-files`, naming the
+path. See "Windows" in HAZARDS.md.
+
 Every verb that takes the store lock waits for it: it retries with exponential
 backoff (10 ms doubling to 500 ms, jittered) until the timeout, then refuses
 `lock/timeout`. The message is one sentence naming the holder (pid and host);

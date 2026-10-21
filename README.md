@@ -138,7 +138,7 @@ be moved forward with `ckpt upgrade`).
 | Platform | State |
 |---|---|
 | Linux | Supported. The full suite runs, including privileged tests that make real mounts. |
-| Windows | Partial. A handle-relative filesystem backend exists and its tests run, but some behaviour (directory fsync, long paths, lock liveness) is unproven. Treat as experimental. |
+| Windows | NTFS: `init`, `save`, `log`, `heads`, `diff`, `load`, `take`, `restore-files`, `gc`, `verify` and `prove` are supported and tested in CI. Open items are listed in the "Windows" section of `docs/HAZARDS.md` (no alternate data streams or ACLs, 8.3 short names unproven, no directory fsync). A tree that holds a symbolic link or junction is refused, not saved. `ckpt ws ...` is refused: not supported on Windows yet. |
 | macOS | Builds, but not supported: the filesystem backend is fail-closed and refuses every operation at runtime with `fs/platform-unavailable` until a certified one lands. |
 
 ## Layout

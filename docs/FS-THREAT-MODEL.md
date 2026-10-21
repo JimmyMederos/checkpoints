@@ -607,8 +607,10 @@ These are not asserted as guarantees.
 - K1. **Concurrent mount changes off Linux.** The mount defences in §1 are
   Linux-only. Windows and macOS have no equivalent.
 - K2. **Windows long-path policy.** Paths are handled component by component
-  relative to a handle; no `\\?\` prefixing policy or `longPathAware` manifest
-  is asserted, and no test pins it.
+  relative to a handle, and the root is opened through `std`, which prefixes
+  long paths (HAZARDS.md W6, tested). No `longPathAware` manifest is asserted,
+  so a process cannot be started with a working directory over MAX_PATH, and
+  `std::fs` call sites outside the authority are not tested at that length.
 - K3. **Windows lock liveness.** The `GetProcessTimes` probe compiles
   and its tests have run on one Windows image; whether every case matches POSIX
   signal-0 semantics is unproven. A false "alive" only costs a wait; a false "dead" cannot be
@@ -617,8 +619,9 @@ These are not asserted as guarantees.
   proves a directory empty at one instant; a process that populates it between
   the proof and the first write is caught by the first-write revalidation, not
   prevented.
-- K5. **Windows pack removal.** A pack held open by another process cannot be
-  unlinked (STORE-FORMAT §11.6).
+- K5. **Windows pack removal.** A pack held open by another process without
+  `FILE_SHARE_DELETE` cannot be unlinked (STORE-FORMAT §11.6); an ordinary
+  reader does not block it (HAZARDS.md W3).
 - K6. **Network filesystems.** See §4.2; the lock does not exclude reliably there.
 - K7. **Pre-guard writers.** A writer from before `lock.guard` existed does not
   take it (§4.2) and keeps the old two-step window.

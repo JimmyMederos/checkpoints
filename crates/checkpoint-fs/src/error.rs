@@ -74,10 +74,37 @@ pub fn io(err: std::io::Error, op: &'static str, path: &str) -> CheckpointError 
     if is_gap {
         return platform_unavailable(op);
     }
+    // A backend that cannot read a link's target (Windows: symbolic links,
+    // junctions and every other reparse point) says so; name the path and
+    // what to do instead of a bare "readlink failed".
+    if op == "readlink" && err.kind() == std::io::ErrorKind::Unsupported {
+        return link_unsupported(path);
+    }
     CheckpointError::io(
         err,
         format!("{op} failed for {path:?}"),
         JsonObject::from([("op", JsonValue::from(op)), ("path", JsonValue::from(path))]),
+    )
+}
+
+/// `fs/link-unsupported` — the path is a symbolic link, junction or other
+/// reparse point and this platform's backend cannot record or compare it yet.
+/// Nothing is followed and nothing is changed; the person is told how to go on.
+pub fn link_unsupported(path: &str) -> CheckpointError {
+    refusal(
+        "fs/link-unsupported",
+        format!(
+            "{path:?} is a symbolic link, junction or other reparse point; ckpt does not save, compare or restore links on Windows yet, and it never follows one"
+        ),
+        JsonObject::from([
+            ("path", JsonValue::from(path)),
+            (
+                "hint",
+                JsonValue::from(
+                    "move the link out of the project and run the command again (a line in .ckptignore lets save skip it, but load and restore-files still refuse while it is there)",
+                ),
+            ),
+        ]),
     )
 }
 
