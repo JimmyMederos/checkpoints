@@ -1,10 +1,10 @@
-# COMPATIBILITY FACADE (round-8/9): re-exports only — the ENTIRE materializer
+# COMPATIBILITY FACADE: re-exports only — the ENTIRE materializer
 # lives in checkpoint-reconcile, where pub(crate) seals it. This crate's
 # RUNTIME dependency set is exactly one crate; everything below belongs to
-# its legacy test suites only.
+# its test suites only.
 [package]
 name = "checkpoint-restore"
-description = "Gate 4 materializer compatibility facade: pure re-export of checkpoint-reconcile's restore surface (no logic of its own)"
+description = "Compatibility facade: pure re-export of checkpoint-reconcile's restore surface (no logic of its own)"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
@@ -13,7 +13,7 @@ publish.workspace = true
 checkpoint-reconcile = { path = "../checkpoint-reconcile" }
 
 [dev-dependencies]
-# Legacy suites exercise the moved surface through this facade beside the
+# These suites exercise the moved surface through this facade beside the
 # real prove verb and planner fixtures. NONE of these are runtime deps.
 checkpoint-verbs = { path = "../checkpoint-verbs" }
 checkpoint-integrity = { path = "../checkpoint-integrity" }

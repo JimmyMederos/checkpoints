@@ -55,7 +55,7 @@ fn root_override_renders_in_dry_run_and_real_run_lines() {
         .iter()
         .find(|l| l.contains("!! DIFFERENT ROOT"))
         .expect("dry run must render DIFFERENT ROOT");
-    // The frozen renderer shows 12-char identity prefixes.
+    // The renderer shows 12-char identity prefixes.
     assert!(diff_root.contains(&"captured-root-identity-1234"[..12]));
     assert!(diff_root.contains(&"live-root-identity-5678"[..12]));
 
@@ -162,7 +162,7 @@ fn out_of_range_announced_total_refuses_with_typed_code() {
 
 #[test]
 fn canonical_announcement_serialization_is_mutation_complete() {
-    // FIELD-ENUMERATION EVIDENCE (Wave-3 re-review P1): mutating ANY
+    // FIELD-ENUMERATION EVIDENCE: mutating ANY
     // typed field of the announcement changes the canonical JSON. A
     // second projection that drops a field would show up here as an
     // unchanged digest.
@@ -466,7 +466,7 @@ fn canonical_announcement_serialization_is_mutation_complete() {
 
 #[test]
 fn assessment_serialization_matches_frozen_never_captured_semantics() {
-    // ORACLE-VALUE PARITY (Wave-3 re-review round 3): never_captured is
+    // never_captured is
     // the delete targets ABSENT from the captured set — never the whole
     // set, and [] whenever there are no delete targets even when the set
     // could not be read.
@@ -539,7 +539,7 @@ fn assessment_serialization_matches_frozen_never_captured_semantics() {
 
 #[test]
 fn execute_outcome_carries_the_durable_intents_rescue_head() {
-    // READ-BACK (Wave-3 re-review P2): ExecuteOutcome.rescue_head equals
+    // READ-BACK: ExecuteOutcome.rescue_head equals
     // the rescue identity durably recorded in the intent — one rescue,
     // two discoverable spellings.
     let dir = std::env::temp_dir().join(format!("ckpt-outcome-head-{}", std::process::id()));

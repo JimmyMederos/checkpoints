@@ -1,4 +1,4 @@
-//! SHARED-CORE PROOF (Gate 4 Finding 1): mechanical + equivalence evidence
+//! SHARED-CORE PROOF: mechanical + equivalence evidence
 //! that `prove`'s rehearsal and the live destructive restore enter the SAME
 //! effect-application engine — not a shared helper name, the same compiled
 //! symbol.

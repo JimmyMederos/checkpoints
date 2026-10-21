@@ -1,5 +1,5 @@
-//! Kill-seam proofs for the RESTORE PHASES (GATE4-INTERFACES.md Wave 2:
-//! "kill during EVERY phase recovers"). Same protocol as the store's
+//! Kill-seam proofs for the RESTORE PHASES ("kill during EVERY phase
+//! recovers"). Same protocol as the store's
 //! crash_seams suite: this binary is its own crash child; the parent arms
 //! exactly one seam via env, the child runs ONE destructive restore and
 //! dies mid-phase.

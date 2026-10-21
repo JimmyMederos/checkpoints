@@ -1,6 +1,6 @@
 //! checkpoint-restore — COMPATIBILITY FACADE.
 //!
-//! Since the round-8 structural correction, the ENTIRE Gate-4 materializer —
+//! The ENTIRE restore materializer —
 //! the one constructive effect engine, the scratch rehearsal half, and the
 //! COMPLETE live destructive orchestration (`execute_restore`: consent,
 //! rescue, durable intent, plan verification, effects) — lives in

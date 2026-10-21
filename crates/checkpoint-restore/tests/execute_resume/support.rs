@@ -1,4 +1,4 @@
-//! Wave 2 end-to-end proofs for the destructive restore: the full
+//! End-to-end proofs for the destructive restore: the full
 //! happy path, consent gates, resume law, and the StoreRescue minted
 //! against a REAL disposable store.
 

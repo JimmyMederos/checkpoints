@@ -523,7 +523,7 @@ fn moved_source_head_refuses_with_old_token() {
 
 #[test]
 fn legacy_js_intent_is_inspectable_but_not_rust_resumable() {
-    // P2: a frozen-JS intent carries no plan_digest. It reads fine, but
+    // An intent written by an older engine carries no plan_digest. It reads fine, but
     // Rust REFUSES to resume it with a DEDICATED code rather than failing
     // an opaque mismatch.
     let t = TempRoot::new("legacy");
@@ -542,7 +542,7 @@ fn legacy_js_intent_is_inspectable_but_not_rust_resumable() {
         unusual_reasons: vec![],
         planned_deletes: vec!["f.txt".into()],
         planned_writes: vec![],
-        plan_digest: None, // <- frozen JS never wrote one
+        plan_digest: None, // <- older engines never wrote one
         started_at: "t0".into(),
         finished_at: None,
     };

@@ -1,26 +1,19 @@
-//! G4-CONF WINDOWS EXECUTION LEG (Wave-4 correction, host-gated).
+//! WINDOWS EXECUTION LEG (compiled only on Windows).
 //!
 //! The three Windows-only restore behaviors — junction/junction-parent
 //! swaps, case-insensitive collisions ON THE REAL FILESYSTEM, and locked-
 //! file replacement semantics — have no Linux-executable equivalent, so
-//! this lane compiles ONLY on Windows (`#![cfg(windows)]`, the exact
-//! precedent of `crates/checkpoint-fs/tests/windows_leg.rs` from GATE1,
-//! whose three `#![cfg(windows)]` tests are executed on a Windows host and
-//! receipted in rust-campaign/GATE1.md "windows_leg 3/3").
+//! this file compiles ONLY on Windows (`#![cfg(windows)]`, like
+//! `crates/checkpoint-fs/tests/windows_leg.rs`).
 //!
-//! HONEST STATUS (Finding-4 correction): these tests are WRITTEN and
-//! CROSS-COMPILING to x86_64-pc-windows-msvc, with warnings-denied receipts
-//! recorded (`cargo check --workspace --target x86_64-pc-windows-msvc` and
+//! STATUS: these tests cross-compile to x86_64-pc-windows-msvc and pass
 //! `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc
-//! -- -D warnings` — zero warnings; the FULL command outputs are committed
-//! at rust-campaign/board/receipts/windows-msvc-20260826.txt). They are
-//! still NOT EXECUTED: execution requires a real Windows host per Finding
-//! 5, so do not cite this lane as rust-green until a Windows-host receipt
-//! exists.
+//! -- -D warnings`. They run in the CI `test-windows` job; until that job
+//! is green, do not cite this leg as passing.
 //!
 //! What each leg pins (mirroring the Linux lanes in g4_conf.rs):
 //! - junction_parent_swap_refuses: the delete side's swapped-ancestor law
-//!   (R-G4-1). A TRUE junction (`cmd /c mklink /J` — a real mount-point
+//!   A TRUE junction (`cmd /c mklink /J` — a real mount-point
 //!   reparse point, no privilege required) planted where the plan saw a
 //!   real directory must refuse typed (`fs/type-mismatch`) instead of
 //!   being followed outside the root; an outside sentinel stays
@@ -147,7 +140,7 @@ fn plant_junction(target: &Path, link: &Path) {
     );
 }
 
-/// JUNCTION PARENT SWAP REFUSES (delete side, R-G4-1): the plan deletes
+/// JUNCTION PARENT SWAP REFUSES (delete side): the plan deletes
 /// "sub/doomed.txt" under a REAL directory; before execution "sub" becomes
 /// a directory reparse point aimed OUTSIDE the root. The executor refuses
 /// AT EFFECT TIME with the typed shape refusal naming the swapped
@@ -211,8 +204,7 @@ fn junction_parent_swap_refuses() {
 }
 
 // ---------------------------------------------------------------------------
-// PLANNER-LEVEL CASE-COLLISION RUNGS (restore-case-collision.mjs §2a law 5,
-// the multi-entry evidence the Finding-4 review demanded): hand-built
+// PLANNER-LEVEL CASE-COLLISION RUNGS (multi-entry evidence): hand-built
 // manifest payloads WITH colliding entries fed through THE REAL PLANNER
 // (`checkpoint_reconcile::plan_reconcile`, the same door the Linux lane in
 // crates/checkpoint-verbs/tests/g4_conf.rs drives). The refusal must land
