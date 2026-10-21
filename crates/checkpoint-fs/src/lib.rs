@@ -54,6 +54,11 @@ pub type StdRootedDir = RootedDir<backend::std_impl::StdDir>;
 #[cfg(target_os = "linux")]
 pub type CapRootedDir = RootedDir<backend::cap_impl::CapDir>;
 
+/// The Windows process probe (`OpenProcess` / `GetProcessTimes`), for the
+/// store lock's liveness check; it lives in the one scoped-unsafe module.
+#[cfg(windows)]
+pub use backend::windows_impl::{process_probe as windows_process_probe, ProcessProbe};
+
 /// The Windows handle-relative backend (`windows-sys`; the U2 unsafe module).
 #[cfg(windows)]
 pub type WinRootedDir = RootedDir<backend::windows_impl::WinDir>;

@@ -83,11 +83,12 @@ use windows_sys::Wdk::Storage::FileSystem::{
     FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
 };
 use windows_sys::Win32::Foundation::{
-    DuplicateHandle, RtlNtStatusToDosError, DUPLICATE_SAME_ACCESS,
+    CloseHandle, DuplicateHandle, GetLastError, RtlNtStatusToDosError, DUPLICATE_SAME_ACCESS,
     ERROR_CANT_RESOLVE_FILENAME as WIN_ERROR_CANT_RESOLVE_FILENAME,
-    ERROR_DIRECTORY as WIN_ERROR_DIRECTORY, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, FILETIME,
-    GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS,
-    STATUS_REPARSE_POINT_ENCOUNTERED, STATUS_STOPPED_ON_SYMLINK, UNICODE_STRING,
+    ERROR_DIRECTORY as WIN_ERROR_DIRECTORY, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER,
+    ERROR_NO_MORE_FILES, FILETIME, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    NTSTATUS, STATUS_REPARSE_POINT_ENCOUNTERED, STATUS_STOPPED_ON_SYMLINK, STILL_ACTIVE,
+    UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, CreateSymbolicLinkW, FileBasicInfo, FileDispositionInfo, FileIdInfo,
@@ -103,10 +104,67 @@ use windows_sys::Win32::Storage::FileSystem::{
     WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::Kernel::{OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE};
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenProcess,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 use super::{DirEntryInfo, DirHandle, EntryKind, EntryMeta, HandleIdentity, PublicationIdentity};
+
+/// What the OS says about a process id (the store lock's liveness probe).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessProbe {
+    /// No such process (or it has exited).
+    Absent,
+    /// A live process, with its creation time as a decimal count of 100 ns
+    /// ticks (the FILETIME) when it could be read.
+    Present(Option<String>),
+    /// The probe could not run (access denied, ...): callers must treat the
+    /// process as possibly alive, never as dead.
+    Unknown,
+}
+
+/// Probe process `pid` with `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)`,
+/// `GetExitCodeProcess` and `GetProcessTimes`: no child process, no shell,
+/// no locale. `ERROR_INVALID_PARAMETER` from `OpenProcess` is the documented
+/// "no such pid"; every other failure is [`ProcessProbe::Unknown`].
+pub fn process_probe(pid: u32) -> ProcessProbe {
+    // SAFETY: plain Win32 calls on a handle this function opens and closes;
+    // every out-pointer is a local, initialised, correctly sized value.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return if GetLastError() == ERROR_INVALID_PARAMETER {
+                ProcessProbe::Absent
+            } else {
+                ProcessProbe::Unknown
+            };
+        }
+        let mut exit: u32 = 0;
+        if GetExitCodeProcess(handle, &mut exit) == 0 {
+            CloseHandle(handle);
+            return ProcessProbe::Unknown;
+        }
+        // A handle can outlive its process; an exited one is not "alive".
+        if exit != STILL_ACTIVE as u32 {
+            CloseHandle(handle);
+            return ProcessProbe::Absent;
+        }
+        let zero = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+        let got = GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user);
+        CloseHandle(handle);
+        if got == 0 {
+            return ProcessProbe::Present(None);
+        }
+        let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+        ProcessProbe::Present(Some(ticks.to_string()))
+    }
+}
 
 /// Strong identity of one live Windows handle for publication verification.
 pub(crate) fn publication_identity(file: &File) -> io::Result<PublicationIdentity> {

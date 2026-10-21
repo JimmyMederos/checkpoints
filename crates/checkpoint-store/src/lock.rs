@@ -1116,38 +1116,37 @@ fn probe_process(pid: i64) -> Probe {
     }
     #[cfg(windows)]
     {
-        if !probe_by_command(
-            "tasklist",
-            &["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"],
-            &pid.to_string(),
-        ) {
+        // OpenProcess + GetProcessTimes through the fs crate's scoped-unsafe
+        // Windows module: no child process, no PATH, no execution policy,
+        // no locale. A pid that does not fit a u32 cannot be a Windows pid.
+        let Ok(pid) = u32::try_from(pid) else {
             return Probe::Absent;
+        };
+        match checkpoint_fs::windows_process_probe(pid) {
+            checkpoint_fs::ProcessProbe::Absent => Probe::Absent,
+            checkpoint_fs::ProcessProbe::Present(start) => Probe::Present(start),
+            checkpoint_fs::ProcessProbe::Unknown => Probe::Unknown,
         }
-        let start = std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                &format!("(Get-Process -Id {pid}).StartTime.ToFileTimeUtc()"),
-            ])
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
-            .filter(|text| !text.is_empty());
-        Probe::Present(start)
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {
+        // `ps -o lstart=` prints the start time to the SECOND, so a pid
+        // reused within the same second as its former holder's start is not
+        // told apart (a one-second blind spot, far narrower than none), and
+        // its format follows the locale unless forced: LC_ALL=C pins it. Any
+        // output that is not that shape is an unknown start time ("alive,
+        // never stale"), never a mismatch.
         match std::process::Command::new("ps")
             .args(["-o", "lstart=", "-p", &pid.to_string()])
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
             .output()
         {
             Err(_) => Probe::Unknown,
             Ok(output) => {
                 let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
                 if output.status.success() && !text.is_empty() {
-                    Probe::Present(Some(text))
+                    Probe::Present(valid_lstart(&text).then_some(text))
                 } else if output.status.code() == Some(1) {
                     Probe::Absent
                 } else {
@@ -1156,6 +1155,23 @@ fn probe_process(pid: i64) -> Probe {
             }
         }
     }
+}
+
+/// Is `text` a C-locale `ps -o lstart=` value, `Www Mmm dd hh:mm:ss yyyy`?
+/// Anything else (a localised or reformatted line) is not trusted as a start
+/// time. Used by the non-Linux unix probe; checked on every platform.
+#[cfg_attr(any(target_os = "linux", windows), allow(dead_code))]
+fn valid_lstart(text: &str) -> bool {
+    let fields: Vec<&str> = text.split_whitespace().collect();
+    let [weekday, month, day, clock, year] = fields[..] else {
+        return false;
+    };
+    let alpha3 = |s: &str| s.len() == 3 && s.bytes().all(|b| b.is_ascii_alphabetic());
+    let digits = |s: &str, n: std::ops::RangeInclusive<usize>| {
+        n.contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
+    };
+    let clock_ok = clock.split(':').count() == 3 && clock.split(':').all(|p| digits(p, 2..=2));
+    alpha3(weekday) && alpha3(month) && digits(day, 1..=2) && clock_ok && digits(year, 4..=4)
 }
 
 /// This process's PID namespace, where the platform has them.
@@ -1217,24 +1233,6 @@ fn owner_provably_dead(owner: &OwnerStamp) -> bool {
             _ => false,
         },
     }
-}
-
-/// Spawn-probe fallback for platforms without /proc: the pid must appear in
-/// the listing. Probe failure classifies ALIVE (fail-safe).
-#[cfg(windows)]
-fn probe_by_command(program: &str, args: &[&str], needle: &str) -> bool {
-    let Ok(output) = std::process::Command::new(program).args(args).output() else {
-        return true;
-    };
-    if !output.status.success() {
-        return true;
-    }
-    String::from_utf8_lossy(&output.stdout).lines().any(|line| {
-        // Word-boundary containment: "PID eq 123" listings embed the pid
-        // as a delimited field, never as a substring of another number.
-        line.split(|c: char| !(c.is_alphanumeric() || c == '"'))
-            .any(|field| field == needle)
-    })
 }
 
 /// Directory fsync after the claim: real on POSIX, honest no-op on Windows

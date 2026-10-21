@@ -294,3 +294,22 @@ fn with_lock_wraps_work_and_releases_through_inner_refusals() {
     assert_eq!(value, 7);
     assert!(!root.path().join(LOCK_FILE).exists());
 }
+
+#[test]
+fn only_a_c_locale_lstart_is_trusted_as_a_start_time() {
+    // What `LC_ALL=C ps -o lstart=` prints (second resolution).
+    assert!(valid_lstart("Tue Oct 21 04:30:42 2026"));
+    assert!(valid_lstart("Tue Oct  1 04:30:42 2026"));
+    // Localised, reordered or truncated output is an unknown start time,
+    // which the caller treats as alive: never a mismatch.
+    for bad in [
+        "",
+        "mar. oct. 21 04:30:42 2026 extra",
+        "Dienstag 21 Oktober 2026 04:30",
+        "21 Oct 2026 04:30:42",
+        "Tue Oct 21 4:30:42 2026",
+        "Tue Oct 21 04:30:42 26",
+    ] {
+        assert!(!valid_lstart(bad), "{bad:?}");
+    }
+}
