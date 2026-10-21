@@ -88,7 +88,8 @@ fn s(path: &Path) -> &str {
     path.to_str().unwrap()
 }
 
-const NOTHING: &str = "the directory was empty, so there was nothing to rescue";
+const NOTHING: &str =
+    "nothing the restore would replace was present, so there was nothing to rescue";
 
 #[test]
 fn h67_restore_files_into_an_empty_directory_makes_no_rescue_head() {
@@ -468,4 +469,33 @@ fn h67_an_interrupted_restore_into_an_empty_directory_does_not_point_at_a_rescue
         );
         assert!(out.stderr.contains("restore-intent.json"), "{}", out.stderr);
     }
+}
+
+#[test]
+fn h67_the_no_rescue_sentence_is_true_when_the_directory_is_not_empty() {
+    // A .git directory and an empty directory are in the tree but are not
+    // something the restore replaces, so no rescue is made; the sentence must
+    // not claim the directory was empty.
+    let w = World::new("not-empty");
+    let target = w.empty_dir("has-git");
+    fs::create_dir_all(target.join(".git")).unwrap();
+    fs::write(
+        target.join(".git/HEAD"),
+        "ref: refs/heads/main
+",
+    )
+    .unwrap();
+    fs::create_dir_all(target.join("an-empty-dir")).unwrap();
+    let out = w.run(&[
+        "restore-files",
+        "main",
+        "--root",
+        s(&target),
+        "--accept-different-root",
+        "--yes",
+    ]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(!out.stdout.contains("was empty"), "{}", out.stdout);
+    assert!(out.stdout.contains(NOTHING), "{}", out.stdout);
+    assert!(target.join(".git/HEAD").exists() && target.join("an-empty-dir").is_dir());
 }

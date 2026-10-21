@@ -106,9 +106,10 @@ project as missing; `--root` still means exactly that directory.
 
 `load`, `take` and `restore-files` save the directory as it is onto a safety
 head before they delete or overwrite anything. Into a directory that holds
-nothing, that head would hold nothing, so it is not made (the output says "the
-directory was empty, so there was nothing to rescue", and `--json` has
-`rescue_ref: null`). Skipping a safety net is a safety change.
+nothing the restore would replace, that head would hold nothing, so it is not
+made (the output says "nothing the restore would replace was present, so there
+was nothing to rescue", and `--json` has `rescue_ref: null`; a `.git`, an empty
+directory or an ignored path may well be there). Skipping a safety net is a safety change.
 
 | ID | Sev | Hazard | Mitigation | Test | Status |
 |---|---|---|---|---|---|

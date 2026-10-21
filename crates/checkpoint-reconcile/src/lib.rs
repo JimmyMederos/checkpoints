@@ -149,11 +149,12 @@ pub fn rescue_ref_or_none(rescue_ref: Option<String>) -> Option<String> {
 
 /// The sentence a restore-like verb prints about its rescue: where the old
 /// tree went (`what` is `pre-load`, `pre-take` or `pre-restore`; `tail` says
-/// before what), or that the directory was empty and there was none.
+/// before what), or that nothing the restore would replace was present.
 pub fn rescue_sentence(what: &str, rescue_ref: Option<&str>, tail: &str) -> String {
     match rescue_ref {
         Some(rescue_ref) => format!("rescued the {what} tree as checkpoint {rescue_ref} {tail}"),
-        None => "the directory was empty, so there was nothing to rescue".to_string(),
+        None => "nothing the restore would replace was present, so there was nothing to rescue"
+            .to_string(),
     }
 }
 
@@ -429,7 +430,7 @@ mod tests {
         );
         assert_eq!(
             rescue_sentence("pre-load", None, "BEFORE deleting anything"),
-            "the directory was empty, so there was nothing to rescue"
+            "nothing the restore would replace was present, so there was nothing to rescue"
         );
     }
 }
