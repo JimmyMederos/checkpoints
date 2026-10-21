@@ -34,7 +34,10 @@ pub fn home_in_passwd(text: &str, uid: u32) -> Option<PathBuf> {
     })
 }
 
-#[cfg(test)]
+// The account database is a Unix file and its homes are POSIX paths; a
+// `/home/user` is not an absolute path on Windows, so the lookup is Unix-only
+// by design (see the module docs).
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

@@ -230,6 +230,7 @@ pub fn path_is_mount_root(_path: &Path) -> std::io::Result<Option<bool>> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     const TABLE: &[u8] = b"\
 22 28 0:21 / /sys rw,nosuid shared:7 - sysfs sysfs rw\n\
 36 35 98:0 /mnt1 /work/ws/with\\040space\\011tab rw,noatime master:1 - ext3 /dev/root rw\n\
@@ -250,6 +251,9 @@ mod tests {
         assert_eq!(unescape_mount_field(b"\\377"), vec![0xff]);
     }
 
+    // /proc/self/mountinfo is Linux's, and its paths are POSIX paths (the
+    // nesting comparison is component-wise on `/`); Windows has no such table.
+    #[cfg(unix)]
     #[test]
     fn the_table_is_parsed_and_only_mounts_beneath_the_root_are_nested() {
         let points = parse_mountinfo(TABLE).unwrap();
