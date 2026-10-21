@@ -513,6 +513,17 @@ impl DirHandle for WinDir {
         })
     }
 
+    /// Refusing to cross a mount is what every Windows open here already
+    /// does: a volume mount point and a junction are reparse points, and
+    /// `OBJ_DONT_REPARSE` refuses any reparse point at the named component
+    /// (reported as the no-follow refusal, never a descent). So the
+    /// no-cross-mount open IS the no-follow open; there is no weaker one to
+    /// fall back to. (Linux needs `openat2` for the same guarantee because a
+    /// bind mount is not a link.)
+    fn open_subdir_no_xdev(&self, name: &OsStr) -> io::Result<Self> {
+        self.open_subdir(name)
+    }
+
     fn open_subdir(&self, name: &OsStr) -> io::Result<Self> {
         if name == "." {
             // RootedDir's handle-clone idiom. Duplicate the SAME handle:

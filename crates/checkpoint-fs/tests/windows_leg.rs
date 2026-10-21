@@ -294,3 +294,40 @@ fn symlink_to_an_existing_directory_is_a_directory_link() {
         .unwrap()
         .is_dir());
 }
+
+/// The no-cross-mount open on Windows is the no-reparse open: a junction (the
+/// reparse point a volume mount point is made of) is refused where a real
+/// directory is entered, and nothing behind it is touched. Junctions need no
+/// privilege (`mklink /J`); if even that fails the skip is loud.
+#[test]
+fn the_no_cross_mount_open_refuses_a_junction_and_enters_a_real_directory() {
+    let tmp = TempDir::new("win-noxdev");
+    let root_path = tmp.path().join("root");
+    std::fs::create_dir_all(root_path.join("real")).unwrap();
+    let outside_dir = tmp.path().join("outside-dir");
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    std::fs::write(outside_dir.join("inner.txt"), b"INNER-SENTINEL").unwrap();
+    let rooted = WinRootedDir::open(&root_path).unwrap();
+
+    rooted.open_child_root_no_xdev("real").unwrap();
+
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(root_path.join("jct"))
+        .arg(&outside_dir)
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false);
+    if !made {
+        eprintln!("SKIP-LOUD: could not create a junction; the junction leg was not executed");
+        return;
+    }
+    rooted
+        .open_child_root_no_xdev("jct")
+        .err()
+        .expect("a junction is refused, never entered");
+    assert_eq!(
+        std::fs::read(outside_dir.join("inner.txt")).unwrap(),
+        b"INNER-SENTINEL"
+    );
+}

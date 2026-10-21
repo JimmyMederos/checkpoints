@@ -215,6 +215,16 @@ mod tests {
         assert!(parse_mountinfo(b"").unwrap().is_empty());
     }
 
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn there_is_no_table_to_read_off_linux_and_nothing_is_claimed() {
+        // Windows mount points and junctions are reparse points the backend's
+        // no-reparse open refuses; macOS has no certified backend. Neither
+        // has a table, so "none found" is the honest answer here.
+        assert!(nested_mounts(Path::new(".")).unwrap().is_empty());
+        assert_eq!(path_is_mount_root(Path::new(".")).unwrap(), None);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn this_process_can_read_its_own_table() {
