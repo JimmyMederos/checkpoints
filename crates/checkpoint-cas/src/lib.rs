@@ -182,9 +182,38 @@ impl BlobReader {
                     Ok(Some(metadata))
                 }
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                match self.blocked_shard(hash) {
+                    Some(blocked) => Err(blocked),
+                    None => Ok(None),
+                }
+            }
             Err(error) => Err(unreadable_io(hash, &error)),
         }
+    }
+
+    /// Windows answers `file\child` with ERROR_PATH_NOT_FOUND, the same code
+    /// as a path that is simply not there, so a regular file (or a link)
+    /// standing where the shard directory belongs would read as an absent
+    /// object. POSIX says ENOTDIR and the caller refuses; here the shard is
+    /// asked for directly so the answer is the same: cannot-tell, never absent.
+    #[cfg(windows)]
+    fn blocked_shard(&self, hash: &ContentHash) -> Option<CheckpointError> {
+        let shard = self.paths.objects_dir.join(hash.shard());
+        match fs::symlink_metadata(&shard) {
+            Ok(metadata) if !metadata.is_dir() => Some(unreadable(
+                hash,
+                "ENOTDIR",
+                "NotADirectory",
+                "the shard directory is not a directory",
+            )),
+            _ => None,
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn blocked_shard(&self, _hash: &ContentHash) -> Option<CheckpointError> {
+        None
     }
 
     // ------------------------------------------------------------------
