@@ -197,6 +197,52 @@ fn bad_messages_are_refused_before_anything_is_saved() {
             1,
         ),
         (vec!["save", "-m", &too_long], "save/message-too-long", 1),
+        // Format and separator characters reorder or hide text on a terminal.
+        (
+            vec!["save", "-m", "gnp\u{202e}txt.exe"],
+            "save/message-control-characters",
+            1,
+        ),
+        (
+            vec!["save", "-m", "a\u{2066}b\u{2069}"],
+            "save/message-control-characters",
+            1,
+        ),
+        (
+            vec!["save", "-m", "zero\u{200b}width"],
+            "save/message-control-characters",
+            1,
+        ),
+        (
+            vec!["save", "-m", "line\u{2028}sep"],
+            "save/message-control-characters",
+            1,
+        ),
+        (
+            vec!["save", "-m", "para\u{2029}sep"],
+            "save/message-control-characters",
+            1,
+        ),
+        (
+            vec!["save", "-m", "\u{feff}bom"],
+            "save/message-control-characters",
+            1,
+        ),
+        (
+            vec!["save", "-m", "soft\u{ad}hyphen"],
+            "save/message-control-characters",
+            1,
+        ),
+        (
+            vec!["save", "-m", "tag\u{e0041}"],
+            "save/message-control-characters",
+            1,
+        ),
+        (
+            vec!["save", "-m", "del\u{7f}ete"],
+            "save/message-control-characters",
+            1,
+        ),
         (vec!["save", "-m"], "cli/flag-missing-value", 2),
         (
             vec!["save", "-m", "--allow-unchanged"],
@@ -214,8 +260,16 @@ fn bad_messages_are_refused_before_anything_is_saved() {
         );
     }
     assert_eq!(w.heads(), before, "a refused save moved a head");
+    // Ordinary text in any script is fine.
+    let out = w.run(&[
+        "save",
+        "-m",
+        "caf\u{e9} \u{65e5}\u{672c}\u{8a9e} \u{1f642}",
+        "--allow-unchanged",
+    ]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     // A multi-line message is fine and stays multi-line in `show`.
-    let out = w.run(&["save", "-m", "line one\nline two"]);
+    let out = w.run(&["save", "-m", "line one\nline two", "--allow-unchanged"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     let show = w.run(&["show"]);
     assert!(
@@ -224,7 +278,12 @@ fn bad_messages_are_refused_before_anything_is_saved() {
         show.stdout
     );
     let log = w.run(&["log"]);
-    assert_eq!(log.stdout.lines().count(), 1, "{}", log.stdout);
+    assert_eq!(log.stdout.lines().count(), 2, "{}", log.stdout);
+    assert!(
+        log.stdout.lines().next().unwrap().ends_with("line one ..."),
+        "{}",
+        log.stdout
+    );
 }
 
 #[test]

@@ -185,6 +185,46 @@ pub(crate) fn log_footer(result: &JsonValue) -> Vec<String> {
     lines
 }
 
+/// Characters that may not appear in a message or be shown as themselves:
+/// control characters (Cc) other than a newline, and every format (Cf) or
+/// line/paragraph separator (Zl, Zp) character. The Cf ones reorder text
+/// (bidi overrides and isolates U+202A-202E, U+2066-2069, marks U+200E-200F,
+/// U+061C), hide it (zero-width U+200B-200D, U+2060-2064, U+FEFF, tags
+/// U+E0001, U+E0020-E007F, soft hyphen) or break lines (U+2028, U+2029). The
+/// table is explicit so it does not depend on a Unicode version.
+pub(crate) fn is_hidden_or_control(c: char) -> bool {
+    if c == '\n' {
+        return false;
+    }
+    if c.is_control() {
+        return true;
+    }
+    matches!(
+        c as u32,
+        0x00AD
+            | 0x0600..=0x0605
+            | 0x061C
+            | 0x06DD
+            | 0x070F
+            | 0x0890..=0x0891
+            | 0x08E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x2028..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
+}
+
 /// A person's message on one line: control characters (an escape sequence
 /// in a stored message must not drive the terminal) become `?`, and a message
 /// with more lines shows the first and an ellipsis.
@@ -194,7 +234,7 @@ pub(crate) fn one_line(message: &str) -> String {
         .next()
         .unwrap_or("")
         .chars()
-        .map(|c| if c.is_control() { '?' } else { c })
+        .map(|c| if is_hidden_or_control(c) { '?' } else { c })
         .collect();
     if lines.next().is_some() {
         format!("{first} ...")
@@ -212,7 +252,7 @@ fn message_lines(message: &str) -> Vec<String> {
         .map(|(index, line)| {
             let line: String = line
                 .chars()
-                .map(|c| if c.is_control() { '?' } else { c })
+                .map(|c| if is_hidden_or_control(c) { '?' } else { c })
                 .collect();
             if index == 0 {
                 format!("message: {line}")
@@ -582,4 +622,34 @@ pub fn render_graph(graph: &JsonValue) -> Vec<String> {
         ));
     }
     lines
+}
+
+#[cfg(test)]
+mod message_tests {
+    use super::*;
+
+    #[test]
+    fn a_stored_message_cannot_reorder_hide_or_break_the_terminal() {
+        let hostile = "a\u{202e}b\u{2066}c\u{200b}d\u{feff}e\u{2028}f\u{1b}[31mg\u{e0041}h";
+        let shown = one_line(hostile);
+        assert!(shown.chars().all(|c| !is_hidden_or_control(c)), "{shown:?}");
+        assert_eq!(shown, "a?b?c?d?e?f?[31mg?h");
+        let lines = message_lines(hostile);
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0].chars().all(|c| !is_hidden_or_control(c)),
+            "{:?}",
+            lines[0]
+        );
+        // Text in any script, emoji and newlines are kept.
+        assert_eq!(
+            one_line("caf\u{e9} \u{65e5}\u{672c} \u{1f642}"),
+            "caf\u{e9} \u{65e5}\u{672c} \u{1f642}"
+        );
+        assert_eq!(
+            message_lines("one\ntwo"),
+            vec!["message: one", "         two"]
+        );
+        assert_eq!(one_line("one\ntwo"), "one ...");
+    }
 }

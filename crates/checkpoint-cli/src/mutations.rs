@@ -375,10 +375,10 @@ fn save_message(parsed: &ParsedArgs) -> Result<Option<String>, CliError> {
         )
         .into());
     }
-    if message.chars().any(|c| c.is_control() && c != '\n') {
+    if message.chars().any(crate::render::is_hidden_or_control) {
         return Err(refusal(
             "save/message-control-characters",
-            "the message contains control characters (other than newlines); remove them",
+            "the message contains control, invisible or direction-changing characters (newlines are fine); remove them",
             JsonObject::new(),
         )
         .into());
