@@ -331,3 +331,26 @@ fn the_no_cross_mount_open_refuses_a_junction_and_enters_a_real_directory() {
         b"INNER-SENTINEL"
     );
 }
+
+/// The store lock's guard file is claimed with `create_file_exclusive_durable`
+/// and then described through the handle that created it. A creation handle
+/// without `FILE_READ_ATTRIBUTES` made `File::metadata` fail with
+/// ERROR_ACCESS_DENIED, so every store write refused (`EACCES`, "inspect
+/// exclusive file") on Windows.
+#[test]
+fn an_exclusive_claim_can_describe_the_file_it_just_created() {
+    let tmp = TempDir::new("win-exclusive-claim");
+    let root_path = tmp.path().join("root");
+    std::fs::create_dir_all(&root_path).unwrap();
+    let rooted = WinRootedDir::open(&root_path).unwrap();
+
+    let _witness = rooted
+        .create_file_exclusive_durable("lock.guard", b"abc")
+        .expect("the claim must succeed")
+        .expect("the name was absent, so the claim is ours");
+    // A second claim of the same name loses, as an answer and not an error.
+    assert!(rooted
+        .create_file_exclusive_durable("lock.guard", b"abc")
+        .unwrap()
+        .is_none());
+}

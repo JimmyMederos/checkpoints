@@ -651,7 +651,10 @@ impl DirHandle for WinDir {
         nt_open(
             self.raw(),
             name,
-            GENERIC_WRITE | SYNCHRONIZE,
+            // FILE_READ_ATTRIBUTES: the creator describes the file through this
+            // very handle (`File::metadata`, the identity witness); GENERIC_WRITE
+            // does not carry it, and without it every claim failed EACCES.
+            GENERIC_WRITE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
             FILE_CREATE,
             FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
         )
