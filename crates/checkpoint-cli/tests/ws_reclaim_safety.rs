@@ -676,8 +676,10 @@ fn a_gone_tree_with_an_intact_rescue_is_reclaimed_and_the_other_directory_is_lef
     let tree = sb.tree("alpha");
     let id = sb.adopt(&tree);
     crash_in_deleting(&sb);
-    fs::remove_dir_all(trash_tree(&sb)).unwrap();
+    // Create the replacement before removing the trash copy, so the two never
+    // share an inode (ext4 reuses a freed directory inode at once).
     write(&tree, "someone-elses.txt", "not the workspace's tree\n");
+    fs::remove_dir_all(trash_tree(&sb)).unwrap();
 
     let out = sb.ckpt(&["ws", "reclaim", "alpha", "--yes", "--json"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
