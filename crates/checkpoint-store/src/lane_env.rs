@@ -2,7 +2,7 @@
 //! material law.
 //!
 //! Sealing goes ONLY through `checkpoint_integrity`'s envelope (the audited
-//! crates path per); plaintext values never persist anywhere — tests
+//! crypto path); plaintext values never persist anywhere — tests
 //! grep whole store trees for canaries.
 
 use checkpoint_format::error::refusal;

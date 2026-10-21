@@ -442,8 +442,8 @@ impl Publisher {
     /// nothing certified. `Err(fs/root-identity-changed)` = the store path
     /// stopped naming the witnessed inode before/after verification.
     ///
-    /// ROLE-DERIVED PROTOCOL (GOVERNING-DIRECTION §"Streaming and
-    /// role-specific budgets"): `expected_len` is `bytes.len()` — the size
+    /// ROLE-DERIVED PROTOCOL (streaming, role-specific budgets):
+    /// `expected_len` is `bytes.len()` — the size
     /// this very call holds — never a global constant, so idempotency holds
     /// at every payload size.
     fn verified_object_at_address(
