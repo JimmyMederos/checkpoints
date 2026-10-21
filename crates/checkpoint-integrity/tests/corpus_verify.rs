@@ -70,7 +70,17 @@ fn tempdir(tag: &str) -> PathBuf {
 /// (the generator's `$STORE` normalization).
 fn normalize_paths(value: &JsonValue, path: &str, token: &str) -> JsonValue {
     match value {
-        JsonValue::Str(text) => JsonValue::from(text.replace(path, token)),
+        JsonValue::Str(text) => {
+            let replaced = text.replace(path, token);
+            // The corpus spells every path with `/`; a path that carried the
+            // work directory is joined with the platform separator, so
+            // spell the rest of it the corpus way too.
+            if cfg!(windows) && replaced != *text {
+                JsonValue::from(replaced.replace('\\', "/"))
+            } else {
+                JsonValue::from(replaced)
+            }
+        }
         JsonValue::Array(items) => JsonValue::Array(
             items
                 .iter()

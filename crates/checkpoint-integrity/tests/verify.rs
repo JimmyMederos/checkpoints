@@ -174,14 +174,25 @@ fn unreadable_object_is_cannot_tell_never_damage() {
         return;
     }
     let (_hash, blob) = first_blob(&store_copy);
-    #[cfg_attr(windows, allow(unused_mut))] // the mode mutation is unix-only (review F6)
-    let mut perms = std::fs::metadata(&blob).expect("meta").permissions();
+    // Unix: mode 000. Windows has no mode bits to deny a read with; the real
+    // equivalent is another process holding the file open with no sharing
+    // (a sharing violation), which the OS reports as the access family.
+    #[cfg(windows)]
+    let _held_without_sharing = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&blob)
+            .expect("hold the blob open exclusively")
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&blob).expect("meta").permissions();
         perms.set_mode(0o000);
+        std::fs::set_permissions(&blob, perms).expect("chmod");
     }
-    std::fs::set_permissions(&blob, perms).expect("chmod");
 
     let store = StoreReader::new(&store_copy);
     let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
@@ -198,14 +209,15 @@ fn unreadable_object_is_cannot_tell_never_damage() {
         "an EACCES cannot-tell row naming the object: {rows:?}"
     );
     // Restore permissions so the tempdir can be cleaned.
-    #[cfg_attr(windows, allow(unused_mut))] // the mode mutation is unix-only (review F6)
-    let mut perms = std::fs::metadata(&blob).expect("meta").permissions();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&blob).expect("meta").permissions();
         perms.set_mode(0o644);
+        std::fs::set_permissions(&blob, perms).expect("chmod back");
     }
-    std::fs::set_permissions(&blob, perms).expect("chmod back");
+    #[cfg(windows)]
+    drop(_held_without_sharing);
     let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
 }
 
