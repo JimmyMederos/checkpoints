@@ -90,9 +90,16 @@ fn device(path: &Path) -> std::io::Result<u64> {
     std::fs::metadata(path).map(|meta| meta.dev())
 }
 
+/// Off unix the volume is read through the filesystem authority: on Windows
+/// it is the volume serial number of the directory's handle
+/// (`GetFileInformationByHandle`, inside `checkpoint-fs`, which owns the
+/// unsafe code). A directory that cannot be opened reads as an error, which
+/// the caller takes as "the top".
 #[cfg(not(unix))]
-fn device(_path: &Path) -> std::io::Result<u64> {
-    Ok(0)
+fn device(path: &Path) -> std::io::Result<u64> {
+    checkpoint_fs::PlatformRootedDir::open(path)
+        .map(|dir| dir.identity().device)
+        .map_err(|err| std::io::Error::other(err.to_string()))
 }
 
 /// Is `dir` the top of its filesystem? A different device than the parent
