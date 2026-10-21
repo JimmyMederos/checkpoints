@@ -1,6 +1,6 @@
 // checkpoint-conformance/gen/open-rust-store.mjs — JS OPENS A RUST-WRITTEN STORE.
 //
-// The Gate-2 cross-language exit evidence: a store written by the Rust
+// The cross-language evidence: a store written by the Rust
 // `checkpoint-store` crate (init + publish_bytes + save_prefix) is opened and
 // verified here by the FROZEN JavaScript engine, byte-laws intact. Zero
 // dependencies; node builtins plus the frozen engine at

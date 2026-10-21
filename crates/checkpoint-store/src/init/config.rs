@@ -76,7 +76,7 @@ pub(super) fn fresh_config(
 /// scrypt with a fresh public 16-byte salt.
 ///
 /// The salt is OS entropy via `crate::rand` — getrandom exclusively, no
-/// deterministic fallback (wave-1 hardening: the old fallback was ALWAYS
+/// deterministic fallback (the old fallback was ALWAYS
 /// used on Windows, making salts predictable). An unavailable entropy source
 /// refuses typed `random/entropy-unavailable`; a store is never bootstrapped
 /// over a predictable salt.

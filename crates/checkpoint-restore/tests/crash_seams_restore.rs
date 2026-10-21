@@ -4,7 +4,7 @@
 //! exactly one seam via env, the child runs ONE destructive restore and
 //! dies mid-phase.
 //!
-//! KILL => RECOVER (Wave-2 review): each killed scenario is then REOPENED
+//! KILL => RECOVER: each killed scenario is then REOPENED
 //! by a fresh child process, RESUMED without re-capture or re-consent, and
 //! proven to reach the intended final tree while RETAINING THE ORIGINAL
 //! RESCUE REFERENCE.

@@ -677,10 +677,10 @@ fn chmod_staged_file(
 /// A collision-free staging name, mirroring `stagingPath`
 /// `{label}-{pid:x}-{8 random bytes hex}.tmp`.
 ///
-/// Wave-1 hardening: the suffix is OS randomness via getrandom, failing
+/// The suffix is OS randomness via getrandom, failing
 /// closed with a typed error — no /dev/urandom device dependency and no
 /// deterministic fallback anywhere in the write path (the old time-xor-
-/// counter fallback was a wave-1 review finding). Exclusivity itself still
+/// counter fallback was removed). Exclusivity itself still
 /// rests on O_EXCL at create; randomness only keeps collisions rare.
 fn staging_name(label: &str) -> Result<String, CheckpointError> {
     let mut bytes = [0u8; 8];

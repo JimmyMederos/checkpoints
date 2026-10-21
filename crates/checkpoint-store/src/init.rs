@@ -235,7 +235,7 @@ pub fn init_store_with_probe(
     now_epoch_ms: impl Fn() -> u64,
     probe: &impl InitAuthorityProbe,
 ) -> Result<InitOutcome, CheckpointError> {
-    // PINNED PARENT AUTHORITY FIRST (wave-1 hardening): no ambient mutation
+    // PINNED PARENT AUTHORITY FIRST: no ambient mutation
     // happens before a rooted handle pins the parent of the store root.
     let normalized = normalize_absolute_lexical(root)?;
     let store_rooted = acquire_store_root(&normalized, probe)?;

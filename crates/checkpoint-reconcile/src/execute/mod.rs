@@ -52,7 +52,7 @@ pub struct RestorePlan {
     /// Plan-known boundary facts (distinct from runtime discoveries).
     pub protected_by_boundary: Vec<(String, String)>,
     pub inert_by_boundary: Vec<(String, String)>,
-    /// THE DIFFERENT-ROOT FACT (Wave-2 review #4): planned acceptance of
+    /// THE DIFFERENT-ROOT FACT: planned acceptance of
     /// restoring outside the captured root. Part of consent identity and
     /// copied into every announcement — the loudest renderer line must be
     /// bound by the receipt like everything else.
@@ -328,7 +328,7 @@ pub(crate) struct Site<'a> {
 /// Perform the destructive restore.
 ///
 /// The eight-parameter signature is the PUBLIC API (pinned by every
-/// caller and the Wave-2/3 review record); the allow applies to this
+/// caller); the allow applies to this
 /// entry point only — every INTERNAL phase function takes a Site or a
 /// typed outcome struct.
 #[allow(clippy::too_many_arguments)]

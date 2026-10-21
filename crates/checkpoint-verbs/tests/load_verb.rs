@@ -59,7 +59,7 @@ fn load(
 ) -> Result<checkpoint_verbs::load::LoadOutcome, checkpoint_format::CheckpointError> {
     // confirm_unusual=true throughout: the diverged tree deletes a file
     // no checkpoint ever held (extra.txt), which is exactly the
-    // never-captured escalation the Wave-1 review pinned.
+    // never-captured escalation an earlier review pinned.
     load_save_file(
         &world.store.publisher,
         epoch_ms,

@@ -11,8 +11,7 @@ use super::errors::{
 use super::InitAuthorityProbe;
 
 /// Lexically normalize a requested store path into a NORMALIZED ABSOLUTE
-/// path, before any authority acquisition (wave-1 hardening REV 3 blocker
-/// correction).
+/// path, before any authority acquisition (a hardening correction).
 ///
 /// Algorithm:
 ///

@@ -151,7 +151,7 @@ fn renamed_root_after_acquisition_blocks_rescue_and_mutation() {
 
 #[test]
 fn destination_change_after_confirmation_stales_the_token() {
-    // THE RECEIPT IS FOR WHAT WAS MEASURED (Wave-2 review #2): confirm
+    // THE RECEIPT IS FOR WHAT WAS MEASURED: confirm
     // while x.txt is ABSENT (a plain create)...
     let t = TempRoot::new("stale-consequence");
     std::fs::write(t.0.join("doomed.txt"), b"bye").unwrap();
@@ -397,7 +397,7 @@ fn boundary_policy_is_part_of_the_plan_identity() {
 
 #[test]
 fn equal_total_delete_substitution_stales_the_token() {
-    // THE RECEIPT BINDS ROW IDENTITIES, NOT TOTALS (Wave-2 review #3):
+    // THE RECEIPT BINDS ROW IDENTITIES, NOT TOTALS:
     // a.txt and b.txt swap their 100/50-byte contents — every aggregate
     // (count 2, bytes 150) is unchanged while WHICH user file gets
     // destroyed changes. The full-projection receipt must go stale.

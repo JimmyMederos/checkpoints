@@ -212,7 +212,7 @@ fn history_reason(err: &HistoryError) -> String {
 /// A planned restore plus the context the ceremony renders beside it.
 #[derive(Clone)]
 pub struct PlannedRestore {
-    /// The plan the Wave-2 executor consumes. `source_tip` is left `None` —
+    /// The plan the executor consumes. `source_tip` is left `None` —
     /// the caller fills it via `rescue::witness_source`.
     pub plan: RestorePlan,
     /// Scoped strays kept in place, BY NAME (`LeftAlone` conflicts).

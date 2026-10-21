@@ -7,7 +7,7 @@ use super::support::{args, authority, sha, FakeRescue, TempRoot};
 
 #[test]
 fn consent_matrix_every_binding_field_stales_independently() {
-    // TABLE-DRIVEN IDENTITY PROOF (Wave-2 review #4): each entry mutates
+    // TABLE-DRIVEN IDENTITY PROOF: each entry mutates
     // exactly ONE binding field of the confirmed base scenario; execution
     // with the base token MUST refuse restore/stale-confirmation. The
     // matrix is the mechanical proof that consent binds every such field.

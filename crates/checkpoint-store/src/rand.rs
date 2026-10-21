@@ -121,7 +121,7 @@ fn hex(bytes: &[u8]) -> String {
 ///
 /// Fallible and source-threaded: the random suffix comes from `source` —
 /// OS entropy or the typed refusal. There is NO infallible wrapper: every
-/// caller propagates the refusal (wave-1 hardening removed the panicking
+/// caller propagates the refusal (the panicking
 /// `staging_name` compatibility shim along with the deterministic fallback
 /// it guarded against).
 pub(crate) fn try_staging_name(

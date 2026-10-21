@@ -140,7 +140,7 @@ const KEY_PROVIDER = staticKeyProvider({ [KEY_ID]: { [KEY_VERSION]: KEY_BYTES } 
 const DEFAULT_ANSWER_NOW = "2026-02-01T00:00:00.000Z";
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-// ---- writer-basics pins (the JS side of the Gate-2 writer journey) ----------
+// ---- writer-basics pins (the JS side of the writer journey) ----------
 
 // The pinned KDF salt for the writer-basics store.json (see the fixture spec's
 // constants note). "writer-basics-16" is exactly 16 UTF-8 bytes.
@@ -155,7 +155,7 @@ const WRITER_SEEDS = [
   { path: "hello.txt", text: "hello, writer journey\n", mode: 0o644 },
 ];
 
-// The writer-lanes pins (the JS side of the Gate-2 Wave-2 multi-lane journey).
+// The writer-lanes pins (the JS side of the multi-lane writer journey).
 // "writer-lanes-16x" is exactly 16 UTF-8 bytes; the salt is PINNED here per
 // the determinism law, never drawn from the PRNG, so store.json replicates
 // byte-exactly regardless of draw order.
@@ -409,9 +409,8 @@ async function proveAnswer(store, ctx, norm, label, answerNowMs, ref = null) {
   return attempt(() => proveCheckpoint({ store, ref, into, now: () => answerNowMs }));
 }
 
-// The damaged-store `prove` answer (audit correction 6 — a Gate 1 certificate
-// carries zero blocked requirements, so a generator-skip may not hide a real
-// answer). The JS prove verb DOES answer these stores: a refusal record IS
+// The damaged-store `prove` answer (a certificate carries zero blocked requirements, so a
+// generator-skip may not hide a real answer). The JS prove verb DOES answer these stores: a refusal record IS
 // the answer. Capturing it against the committed fixture is still forbidden —
 // prove reads through the real CAS, which QUARANTINES a corrupt blob (a
 // write) — so the capture runs against a throwaway copy, but with
@@ -1102,7 +1101,7 @@ const FIXTURES = [
       });
       // prove DOES answer this store: the prove/no-files-lane refusal, which
       // is also pinned under prove_no_files_lane (same call, same `into`).
-      // The old generator-skip hid a real Gate-1 answer (audit correction 6);
+      // The old generator-skip hid a real answer;
       // the refusal happens before any CAS read, so capturing it against the
       // real fixture writes nothing — prove_no_files_lane proves that.
       answers.prove = await proveAnswer(store, ctx, null, name, answerNowMs);

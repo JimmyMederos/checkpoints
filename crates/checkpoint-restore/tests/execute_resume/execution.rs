@@ -277,7 +277,7 @@ fn store_rescue_mints_a_discoverable_head_and_main_never_moves() {
         other => panic!("expected current main, got {other:?}"),
     }
 
-    // OWNERSHIP + RECOVERABILITY PROOF (Wave-2 review): resolve the head to
+    // OWNERSHIP + RECOVERABILITY PROOF: resolve the head to
     // its record, verify the CONFIGURED ownership, read the files lane, and
     // recover the captured bytes through the CAS.
     let head_value = heads_reader.read(&name).unwrap();

@@ -362,7 +362,7 @@ fn unarmed_flag_runs_to_completion() -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
-// Wave-1 hardening boundary seams — one kill proof per declared name.
+// Hardening boundary seams — one kill proof per declared name.
 //
 // Each proof spawns the boundary child (init UNARMED, then exactly ONE
 // `publish_bytes`), lets it die at the named seam, then INDEPENDENTLY

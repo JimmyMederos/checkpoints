@@ -11,7 +11,7 @@ use super::support::{args, authority, FakeRescue, TempRoot};
 
 #[test]
 fn root_override_renders_in_dry_run_and_real_run_lines() {
-    // OUTCOME-LEVEL PROOF (Wave-2 review #5): the confirmed different-root
+    // OUTCOME-LEVEL PROOF: the confirmed different-root
     // fact is VISIBLE in both the dry run and the destructive run.
     let t = TempRoot::new("override");
     std::fs::write(t.0.join("f.txt"), b"x").unwrap();
@@ -127,7 +127,7 @@ fn cannot_tell_error_detail_changes_the_consequence_receipt() {
 
 #[test]
 fn out_of_range_announced_total_refuses_with_typed_code() {
-    // PUBLIC RESULT PIN (Wave-2 review #6): the numeric refusal code
+    // PUBLIC RESULT PIN: the numeric refusal code
     // survives record_intent — it is NOT flattened into an opaque error.
     let dir = std::env::temp_dir().join(format!("ckpt-oob-intent-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

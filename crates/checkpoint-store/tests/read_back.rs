@@ -137,7 +137,7 @@ fn published_store_reads_back_through_history_and_cas() {
 }
 
 // ---------------------------------------------------------------------------
-// Wave-1 hardening: randomness and pinned-parent init authority (hostile).
+// Hardening: randomness and pinned-parent init authority (hostile).
 // ---------------------------------------------------------------------------
 
 fn salt_of(root: &std::path::Path) -> String {

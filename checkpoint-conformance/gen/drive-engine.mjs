@@ -1,7 +1,7 @@
 // checkpoint-conformance/gen/drive-engine.mjs — G3-CONF CONF-DRIVER-JS.
 //
 // Drives the FROZEN engine's mutating verbs against one disposable store
-// according to a plan file (schema pinned in rust-campaign/G3-CONF-SPEC.md),
+// according to a plan file (the schema is the one the g3 conformance tests write),
 // emitting ONE normalized JSON line per operation plus a FINAL observation
 // line. The normalization projection mirrors checkpoint-conformance's
 // g3norm.rs exactly (spec §Determinism laws): volatile fields stripped,
