@@ -4,7 +4,8 @@
 #   scripts/bench.sh <tree> [runs]
 #
 # Builds the release CLI (or the profile named by CKPT_PROFILE), then for
-# each run: cold save into a fresh store, no-change save, save after touching one file, materialize the checkpoint
+# each run: cold save into a fresh store, no-change save, save after
+# touching one file, materialize the checkpoint
 # into an empty directory (prove --into), and diff on the clean tree. The
 # tree is only read (the one-file change happens in a scratch copy). A second
 # pair of measurements (cold_ign20, nochange_ign20) repeats the cold and

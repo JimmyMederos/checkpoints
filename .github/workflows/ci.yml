@@ -1,0 +1,127 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# Least privilege: no job writes to the repository or to anything else.
+permissions:
+  contents: read
+
+# A newer push to the same branch or pull request supersedes a running one.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "10"
+
+jobs:
+  fmt:
+    name: fmt
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt
+      - run: cargo fmt --all --check
+
+  clippy:
+    name: clippy (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: clippy
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  # Linux is the supported platform and runs the whole suite, including the
+  # privileged tests that make real mounts (docs/HAZARDS.md H1, H28). Those
+  # tests detect `sudo -n true` and otherwise print a SKIPPED line and pass,
+  # so the last step fails the job if any test skipped: the mount tests can
+  # never silently stop running.
+  test-linux:
+    name: test (ubuntu, real mounts)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: test
+      - name: Tools the privileged tests use (btrfs subvolume test)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends btrfs-progs
+          sudo -n true
+      - name: cargo test --workspace
+        shell: bash
+        run: |
+          set -o pipefail
+          # --nocapture: a passing test's stdout is otherwise discarded, and
+          # the SKIPPED lines are printed by passing tests.
+          cargo test --workspace -- --nocapture 2>&1 | tee test.log
+      - name: Fail if any test skipped
+        shell: bash
+        run: |
+          if grep -n "SKIPPED (" test.log; then
+            echo "::error::a test printed SKIPPED; the privileged tests must run in CI"
+            exit 1
+          fi
+          grep -q "a_real_same_device_bind_mount" test.log \
+            || { echo "::error::the real-mount tests did not run at all"; exit 1; }
+
+  # The first run of the Windows code paths on a real Windows host. They have
+  # not been exercised before this job existed, so failures are expected and
+  # are tracked in the open instead of hidden: the job is allowed to fail,
+  # and its log is the list of what remains. Remove `continue-on-error` when
+  # it is green.
+  test-windows:
+    name: test (windows, partial support)
+    runs-on: windows-latest
+    continue-on-error: true
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: test
+      - run: cargo test --workspace --no-fail-fast
+
+  # macOS builds and tests. The destructive workspace verbs (`ws reclaim`)
+  # refuse there by design; the tests that need them are Linux-only.
+  test-macos:
+    name: test (macos)
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: test
+      - run: cargo build --workspace --all-targets
+      - run: cargo test --workspace
