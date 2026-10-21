@@ -288,7 +288,7 @@ fn symlink_to_an_existing_directory_is_a_directory_link() {
 
     // `..`-relative target (resolved against the link's parent directory).
     rooted
-        .create_symlink("nested/up-link", "..\real-dir")
+        .create_symlink("nested/up-link", "..\\real-dir")
         .unwrap();
     assert!(std::fs::metadata(root_path.join("nested").join("up-link"))
         .unwrap()
