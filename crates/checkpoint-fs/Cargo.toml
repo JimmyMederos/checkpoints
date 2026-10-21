@@ -19,7 +19,7 @@ getrandom = { workspace = true }
 cap-std = "3"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
 # REGISTERED UNDER EVALUATION in docs/DEPENDENCY_POLICY.md for

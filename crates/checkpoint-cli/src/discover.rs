@@ -75,13 +75,74 @@ pub(crate) enum Search {
     NotFound { start: PathBuf, stopped: Stopped },
 }
 
-/// `$HOME` (or `%USERPROFILE%`), resolved. `None` when unset or unresolvable:
-/// then only the filesystem boundary limits the climb.
-pub(crate) fn home_dir() -> Option<PathBuf> {
-    let raw = std::env::var_os("HOME")
-        .filter(|value| !value.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))?;
-    std::fs::canonicalize(PathBuf::from(raw)).ok()
+/// Test hook, like `CHECKPOINT_RS_NOW_MS`: read this file instead of
+/// `/etc/passwd` for the account's home directory.
+const PASSWD_FILE_VAR: &str = "CHECKPOINT_RS_PASSWD_FILE";
+
+/// The home directories this process could be said to have, resolved to real
+/// existing directories: `$HOME`, the account database's entry for the
+/// effective user, and on Windows the profile directory. All of them count as
+/// home, so a wrong or missing `$HOME` (cron, systemd, CI, `sudo`) does not
+/// turn the real home directory into an ordinary project. Empty means home
+/// could not be told at all.
+pub(crate) fn home_dirs() -> Vec<PathBuf> {
+    let mut raw: Vec<PathBuf> = Vec::new();
+    for var in ["HOME", "USERPROFILE"] {
+        if let Some(value) = std::env::var_os(var).filter(|value| !value.is_empty()) {
+            raw.push(PathBuf::from(value));
+        }
+    }
+    if let (Some(drive), Some(path)) = (std::env::var_os("HOMEDRIVE"), std::env::var_os("HOMEPATH"))
+    {
+        let mut joined = drive;
+        joined.push(path);
+        raw.push(PathBuf::from(joined));
+    }
+    let passwd = std::env::var_os(PASSWD_FILE_VAR)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/etc/passwd"));
+    if let (Some(uid), Ok(text)) = (
+        checkpoint_fs::account::effective_uid(),
+        std::fs::read_to_string(passwd),
+    ) {
+        raw.extend(checkpoint_fs::account::home_in_passwd(&text, uid));
+    }
+    let mut homes: Vec<PathBuf> = Vec::new();
+    for candidate in raw {
+        if let Ok(real) = std::fs::canonicalize(candidate) {
+            if real.is_dir() && !homes.contains(&real) {
+                homes.push(real);
+            }
+        }
+    }
+    homes
+}
+
+/// The identity of a directory: device and inode (volume serial and file
+/// index on Windows). Two paths with the same identity are the same
+/// directory, however they were reached (a bind mount, a link).
+fn identity(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path)
+            .ok()
+            .map(|meta| (meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        checkpoint_fs::PlatformRootedDir::open(path)
+            .ok()
+            .map(|dir| (dir.identity().device, dir.identity().inode))
+    }
+}
+
+fn same_directory(a: &Path, b: &Path) -> bool {
+    a == b
+        || match (identity(a), identity(b)) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        }
 }
 
 #[cfg(unix)]
@@ -124,8 +185,8 @@ fn top_of_filesystem(dir: &Path, parent: &Path) -> Option<Stopped> {
 }
 
 /// Walk up from `start` (an absolute directory) looking for a `.checkpoints`.
-pub(crate) fn search(start: &Path, home: Option<&Path>) -> Result<Search, CliError> {
-    let home_parent = home.and_then(Path::parent);
+pub(crate) fn search(start: &Path, homes: &[PathBuf]) -> Result<Search, CliError> {
+    let home_parents: Vec<&Path> = homes.iter().filter_map(|home| home.parent()).collect();
     let mut dir = start.to_path_buf();
     let mut workspace_tree: Option<PathBuf> = None;
     loop {
@@ -158,7 +219,7 @@ pub(crate) fn search(start: &Path, home: Option<&Path>) -> Result<Search, CliErr
                 stopped: Stopped::TopOfFilesystem,
             });
         };
-        if home_parent == Some(parent.as_path()) {
+        if home_parents.contains(&parent.as_path()) {
             return Ok(Search::NotFound {
                 start: start.to_path_buf(),
                 stopped: Stopped::AboveHome(parent),
@@ -178,30 +239,43 @@ pub(crate) fn search(start: &Path, home: Option<&Path>) -> Result<Search, CliErr
 /// store, not the store of every directory below it: a new project that has
 /// not been `init`ed would otherwise save, undo, delete and collect in it
 /// without a word. It is used from the directory it is in, or when stated.
-pub(crate) fn home_store_refusal(
-    found: &Found,
-    cwd: &Path,
-    home: Option<&Path>,
-) -> Option<CliError> {
-    let is_home = home == Some(found.holder.as_path());
-    let is_root = found.holder.parent().is_none();
-    if (!is_home && !is_root) || found.holder == cwd {
+pub(crate) fn home_store_refusal(found: &Found, cwd: &Path, homes: &[PathBuf]) -> Option<CliError> {
+    if found.holder == cwd {
         return None;
     }
+    // Home is compared by identity, not path: a bind mount of the home
+    // directory somewhere else is the same store for the same catch-all.
+    let is_home = homes.iter().any(|home| same_directory(home, &found.holder));
+    // The root of a filesystem, or of any mounted one: discovery never climbs
+    // out of a mount, so its root catches everything below it the same way.
+    // (A mount table that cannot be read stops discovery above the cwd, so it
+    // cannot get here.)
+    let is_root = found.holder.parent().is_none()
+        || checkpoint_fs::mounts::is_mount_point(&found.holder).unwrap_or(false);
+    // With no home known at all, nothing says this store is not home's.
+    let unknown = homes.is_empty();
+    if !is_home && !is_root && !unknown {
+        return None;
+    }
+    let what = if is_home {
+        "in your home directory".to_string()
+    } else if is_root {
+        "at the root of a mounted filesystem".to_string()
+    } else {
+        "above you, and ckpt cannot tell where your home directory is (HOME is unset, \
+         empty or not a directory, and the account database does not name one), so it cannot \
+         tell that this is not your home store"
+            .to_string()
+    };
     Some(
         refusal(
             "cli/discovered-home",
             format!(
-                "the only store above {} is {}, in {} — not a store for this directory. \
+                "the only store above {} is {}, {what} — not a store for this directory. \
                  Nothing was done. cd to {} to use it, run `ckpt init` here to make a store \
                  for this directory, or pass --store <dir> (and --root <dir> for save).",
                 cwd.display(),
                 found.store.display(),
-                if is_home {
-                    "your home directory"
-                } else {
-                    "the root of the filesystem"
-                },
                 found.holder.display()
             ),
             JsonObject::from([
@@ -290,9 +364,9 @@ mod tests {
         std::fs::create_dir_all(t.0.join(".checkpoints")).unwrap();
         std::fs::create_dir_all(t.0.join("inner/src/deep")).unwrap();
         std::fs::create_dir_all(t.0.join("inner/.checkpoints")).unwrap();
-        let from_inner = found(search(&t.0.join("inner/src/deep"), None).unwrap());
+        let from_inner = found(search(&t.0.join("inner/src/deep"), &[]).unwrap());
         assert_eq!(from_inner.holder, t.0.join("inner"));
-        let from_outer = found(search(&t.0, None).unwrap());
+        let from_outer = found(search(&t.0, &[]).unwrap());
         assert_eq!(from_outer.holder, t.0);
     }
 
@@ -301,7 +375,7 @@ mod tests {
         let t = Temp::new("sub");
         std::fs::create_dir_all(t.0.join(".checkpoints")).unwrap();
         std::fs::create_dir_all(t.0.join("a/b/c")).unwrap();
-        let hit = found(search(&t.0.join("a/b/c"), None).unwrap());
+        let hit = found(search(&t.0.join("a/b/c"), &[]).unwrap());
         assert_eq!(hit.holder, t.0);
         assert_eq!(hit.store, t.0.join(".checkpoints"));
         assert_eq!(hit.workspace_tree, None);
@@ -314,7 +388,8 @@ mod tests {
         std::fs::create_dir_all(t.0.join(".checkpoints")).unwrap();
         std::fs::create_dir_all(t.0.join("home/work/app")).unwrap();
         let home = t.0.join("home");
-        match search(&t.0.join("home/work/app"), Some(&home)).unwrap() {
+        let homes = vec![home.clone()];
+        match search(&t.0.join("home/work/app"), &homes).unwrap() {
             Search::NotFound { stopped, .. } => {
                 assert_eq!(stopped, Stopped::AboveHome(t.0.clone()))
             }
@@ -323,7 +398,7 @@ mod tests {
         // But a store in $HOME itself is found.
         std::fs::create_dir_all(home.join(".checkpoints")).unwrap();
         assert_eq!(
-            found(search(&t.0.join("home/work/app"), Some(&home)).unwrap()).holder,
+            found(search(&t.0.join("home/work/app"), &homes).unwrap()).holder,
             home
         );
     }
@@ -334,7 +409,7 @@ mod tests {
         std::fs::create_dir_all(t.0.join(".checkpoints")).unwrap();
         std::fs::create_dir_all(t.0.join("trees/ws1/src")).unwrap();
         std::fs::write(t.0.join("trees/ws1").join(WORKSPACE_MARKER), "{}").unwrap();
-        let hit = found(search(&t.0.join("trees/ws1/src"), None).unwrap());
+        let hit = found(search(&t.0.join("trees/ws1/src"), &[]).unwrap());
         assert_eq!(hit.holder, t.0);
         assert_eq!(hit.workspace_tree, Some(t.0.join("trees/ws1")));
     }
@@ -346,9 +421,9 @@ mod tests {
             store: PathBuf::from(holder).join(".checkpoints"),
             workspace_tree: None,
         };
-        let home = PathBuf::from("/home/u");
+        let homes = vec![PathBuf::from("/home/u")];
         let refused = |holder: &str, cwd: &str| {
-            home_store_refusal(&found(holder), Path::new(cwd), Some(&home)).is_some()
+            home_store_refusal(&found(holder), Path::new(cwd), &homes).is_some()
         };
         assert!(refused("/home/u", "/home/u/code/new"));
         assert!(refused("/", "/srv/app"));
@@ -356,8 +431,10 @@ mod tests {
         assert!(!refused("/home/u", "/home/u"));
         assert!(!refused("/", "/"));
         assert!(!refused("/home/u/app", "/home/u/app/src"));
-        // Without a known home only the filesystem root is special.
-        assert!(home_store_refusal(&found("/home/u"), Path::new("/home/u/x"), None).is_none());
+        // With no home known at all nothing can be told apart: refused too,
+        // except from the store's own directory.
+        assert!(home_store_refusal(&found("/home/u"), Path::new("/home/u/x"), &[]).is_some());
+        assert!(home_store_refusal(&found("/home/u"), Path::new("/home/u"), &[]).is_none());
     }
 
     #[test]
@@ -367,7 +444,7 @@ mod tests {
         let t = Temp::new("stray");
         std::fs::create_dir_all(t.0.join(".checkpoints")).unwrap();
         std::fs::create_dir_all(t.0.join("inner/.checkpoints")).unwrap();
-        let hit = found(search(&t.0.join("inner"), None).unwrap());
+        let hit = found(search(&t.0.join("inner"), &[]).unwrap());
         assert_eq!(hit.holder, t.0.join("inner"));
     }
 }

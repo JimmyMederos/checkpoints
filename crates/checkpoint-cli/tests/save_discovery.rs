@@ -852,3 +852,183 @@ fn h68_a_verb_that_changes_a_store_found_above_you_names_it() {
     // Read-only verbs do not add lines.
     assert!(!w.run(&deep, &["heads"]).stdout.contains("store:"));
 }
+
+// ------------- H68: the home store is refused however home is (or is not) found
+
+/// Run with `HOME` set, empty or unset, and a stand-in for the account
+/// database (`CHECKPOINT_RS_PASSWD_FILE`) naming `account_home` for this user
+/// (or nobody, when `None`).
+fn run_as(
+    w: &World,
+    cwd: &Path,
+    args: &[&str],
+    home_env: Option<&str>,
+    account_home: Option<&Path>,
+) -> Out {
+    let uid = String::from_utf8_lossy(&Command::new("id").arg("-u").output().unwrap().stdout)
+        .trim()
+        .to_string();
+    let passwd = w.base.join("passwd");
+    let line = match account_home {
+        Some(home) => format!("someone:x:{uid}:{uid}::{}:/bin/sh\n", home.display()),
+        None => "nobody:x:65534:65534::/nonexistent:/bin/false\n".to_string(),
+    };
+    fs::write(&passwd, line).unwrap();
+    let mut command = Command::new(BIN);
+    command
+        .current_dir(cwd)
+        .args(args)
+        .env("PWD", cwd)
+        .env("CHECKPOINT_RS_PASSWD_FILE", &passwd)
+        .env_remove("CHECKPOINT_ENV_KEY")
+        .env_remove("CHECKPOINT_RS_NOW_MS")
+        .env_remove("USERPROFILE");
+    match home_env {
+        Some(value) => command.env("HOME", value),
+        None => command.env_remove("HOME"),
+    };
+    let output = command.output().expect("spawn ckpt");
+    Out {
+        code: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+#[test]
+fn h68_an_unset_empty_or_nonexistent_home_still_recognises_the_account_home() {
+    let (w, newproj) = home_store("home-unresolved");
+    let before = w.heads(&w.home());
+    for home_env in [None, Some(""), Some("/nonexistent-home-for-ckpt")] {
+        for args in [vec!["save"], vec!["undo"], vec!["gc", "--yes"]] {
+            let out = run_as(&w, &newproj, &args, home_env, Some(&w.home()));
+            assert_eq!(
+                out.code, 1,
+                "HOME={home_env:?} {args:?}: {}{}",
+                out.stdout, out.stderr
+            );
+            assert!(
+                out.stderr.starts_with("REFUSED [cli/discovered-home]"),
+                "HOME={home_env:?} {args:?}: {}",
+                out.stderr
+            );
+            // Recognised as home through the account database, not merely
+            // refused for being unable to tell.
+            assert!(
+                out.stderr.contains("in your home directory"),
+                "HOME={home_env:?} {args:?}: {}",
+                out.stderr
+            );
+        }
+    }
+    assert_eq!(
+        w.heads(&w.home()),
+        before,
+        "something acted on the home store"
+    );
+}
+
+#[test]
+fn h68_with_no_home_known_at_all_a_store_found_above_is_refused() {
+    let (w, newproj) = home_store("home-unknown");
+    let before = w.heads(&w.home());
+    for home_env in [None, Some(""), Some("/nonexistent-home-for-ckpt")] {
+        for args in [
+            vec!["save"],
+            vec!["undo"],
+            vec!["gc", "--yes"],
+            vec!["heads"],
+        ] {
+            let out = run_as(&w, &newproj, &args, home_env, None);
+            assert_eq!(
+                out.code, 1,
+                "HOME={home_env:?} {args:?}: {}{}",
+                out.stdout, out.stderr
+            );
+            assert!(
+                out.stderr.starts_with("REFUSED [cli/discovered-home]"),
+                "{}",
+                out.stderr
+            );
+            assert!(
+                out.stderr
+                    .contains("cannot tell where your home directory is"),
+                "{}",
+                out.stderr
+            );
+        }
+    }
+    assert_eq!(w.heads(&w.home()), before);
+    // A store in the working directory is never in question, home known or not.
+    let here = run_as(&w, &w.home(), &["heads"], None, None);
+    assert_eq!(here.code, 0, "{}{}", here.stdout, here.stderr);
+}
+
+#[test]
+fn h68_a_bind_mount_of_home_and_a_mounted_filesystems_root_are_not_adopted_from_below() {
+    if !mounts_available("h68_a_bind_mount_of_home_and_a_mounted_filesystems_root") {
+        return;
+    }
+    let (w, newproj) = home_store("home-bind");
+    let bind = w.base.join("bind");
+    fs::create_dir_all(&bind).unwrap();
+    let vol = w.base.join("vol");
+    fs::create_dir_all(&vol).unwrap();
+    let user = user_name();
+    let before = w.heads(&w.home());
+    let _ = newproj;
+    // A volume with a store of its own at its root, and a directory below it.
+    let script = format!(
+        "mount --bind {home} {bind} || exit 99\n\
+         mount -t tmpfs tmpfs {vol} || exit 98\n\
+         chown {user} {vol}\n\
+         mkdir -p {vol}/deep/er && chown -R {user} {vol}\n\
+         echo == init-volume\n\
+         {init_vol}\n\
+         echo == bind-undo\n\
+         {bind_undo}\n\
+         echo == bind-gc\n\
+         {bind_gc}\n\
+         echo == volume-below\n\
+         {vol_below}\n\
+         echo == volume-itself\n\
+         {vol_here}\n",
+        home = sh_quote(w.home().to_str().unwrap()),
+        bind = sh_quote(bind.to_str().unwrap()),
+        vol = sh_quote(vol.to_str().unwrap()),
+        init_vol = ckpt_as_user(&w, &vol, &["init", "--project", "vol"]),
+        bind_undo = ckpt_as_user(&w, &bind.join("code/newproj"), &["undo"]),
+        bind_gc = ckpt_as_user(&w, &bind.join("code/newproj"), &["gc", "--yes"]),
+        vol_below = ckpt_as_user(&w, &vol.join("deep/er"), &["save"]),
+        vol_here = ckpt_as_user(&w, &vol, &["heads"]),
+    );
+    let (_, all) = in_private_mounts(&script);
+    let section = |name: &str| -> String {
+        let start = all
+            .find(&format!("== {name}"))
+            .unwrap_or_else(|| panic!("{name}:\n{all}"));
+        let rest = &all[start..];
+        let end = rest[3..].find("\n== ").map_or(rest.len(), |e| e + 3);
+        rest[..end].to_string()
+    };
+    assert!(section("init-volume").contains("RC=0"), "{all}");
+    for name in ["bind-undo", "bind-gc"] {
+        let text = section(name);
+        assert!(
+            text.contains("REFUSED [cli/discovered-home]"),
+            "{name}: {all}"
+        );
+        assert!(text.contains("your home directory"), "{name}: {all}");
+    }
+    // The root of a mounted filesystem is the same catch-everything store.
+    let below = section("volume-below");
+    assert!(below.contains("REFUSED [cli/discovered-home]"), "{all}");
+    assert!(below.contains("root of a mounted filesystem"), "{all}");
+    // From the volume's own root it is simply its store.
+    assert!(section("volume-itself").contains("RC=0"), "{all}");
+    assert_eq!(
+        w.heads(&w.home()),
+        before,
+        "something acted on the home store"
+    );
+}

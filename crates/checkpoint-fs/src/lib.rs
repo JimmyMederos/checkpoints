@@ -29,6 +29,7 @@
 //!   handle-relative `NtCreateFile` opens (Windows; the U2 unsafe module).
 #![deny(unsafe_code)]
 
+pub mod account;
 pub mod backend;
 pub mod budget;
 pub mod error;

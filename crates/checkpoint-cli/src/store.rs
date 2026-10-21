@@ -78,11 +78,10 @@ pub(crate) fn locate_store(flags: &ParsedArgs) -> Result<StoreLocation, CliError
         });
     }
     let cwd = std::env::current_dir()?;
-    match discover::search(&cwd, discover::home_dir().as_deref())? {
+    let homes = discover::home_dirs();
+    match discover::search(&cwd, &homes)? {
         Search::Found(found) => {
-            if let Some(refusal) =
-                discover::home_store_refusal(&found, &cwd, discover::home_dir().as_deref())
-            {
+            if let Some(refusal) = discover::home_store_refusal(&found, &cwd, &homes) {
                 return Err(refusal);
             }
             Ok(StoreLocation {
