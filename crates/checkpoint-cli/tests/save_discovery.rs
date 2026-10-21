@@ -880,6 +880,7 @@ fn run_as(
         .args(args)
         .env("PWD", cwd)
         .env("CHECKPOINT_RS_PASSWD_FILE", &passwd)
+        .env("CHECKPOINT_ALLOW_TEST_HOOKS", "1")
         .env_remove("CHECKPOINT_ENV_KEY")
         .env_remove("CHECKPOINT_RS_NOW_MS")
         .env_remove("USERPROFILE");
@@ -962,6 +963,57 @@ fn h68_with_no_home_known_at_all_a_store_found_above_is_refused() {
     // A store in the working directory is never in question, home known or not.
     let here = run_as(&w, &w.home(), &["heads"], None, None);
     assert_eq!(here.code, 0, "{}{}", here.stdout, here.stderr);
+}
+
+#[test]
+fn h68_the_account_database_hook_is_ignored_without_its_gate() {
+    let (w, newproj) = home_store("home-hook-gate");
+    // The real account database names a home for this user, so with the hook
+    // ignored a home is known (and is not the scratch home).
+    let uid = String::from_utf8_lossy(&Command::new("id").arg("-u").output().unwrap().stdout)
+        .trim()
+        .to_string();
+    let real = fs::read_to_string("/etc/passwd").unwrap_or_default();
+    if !real
+        .lines()
+        .any(|l| l.split(':').nth(2) == Some(uid.as_str()))
+    {
+        println!("SKIPPED (no passwd entry for this user): the hook gate");
+        return;
+    }
+    // An empty database would, if honoured, leave no home known and refuse
+    // ("cannot tell"). Without the gate it must change nothing: the real
+    // database is used, a home is known, and this scratch store is not it.
+    let empty = w.base.join("empty-passwd");
+    fs::write(&empty, "").unwrap();
+    for gate in [None, Some("0"), Some("yes")] {
+        let mut command = Command::new(BIN);
+        command
+            .current_dir(&newproj)
+            .args(["heads"])
+            .env("PWD", &newproj)
+            .env_remove("HOME")
+            .env("CHECKPOINT_RS_PASSWD_FILE", &empty);
+        match gate {
+            Some(value) => command.env("CHECKPOINT_ALLOW_TEST_HOOKS", value),
+            None => command.env_remove("CHECKPOINT_ALLOW_TEST_HOOKS"),
+        };
+        let output = command.output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.contains("cannot tell where your home directory is"),
+            "gate {gate:?}: the hook was honoured: {stderr}"
+        );
+    }
+    // With the gate, the same call is the "no home known" refusal.
+    let gated = run_as(&w, &newproj, &["heads"], None, None);
+    assert!(
+        gated
+            .stderr
+            .contains("cannot tell where your home directory is"),
+        "{}",
+        gated.stderr
+    );
 }
 
 #[test]

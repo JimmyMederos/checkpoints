@@ -75,9 +75,25 @@ pub(crate) enum Search {
     NotFound { start: PathBuf, stopped: Stopped },
 }
 
-/// Test hook, like `CHECKPOINT_RS_NOW_MS`: read this file instead of
-/// `/etc/passwd` for the account's home directory.
+/// Test hook: read this file instead of `/etc/passwd` for the account's home
+/// directory. It REPLACES the real database, so a stray or hostile value
+/// could hide the real home from the home-store guard; it is therefore live
+/// only behind [`TEST_HOOKS_GATE_VAR`] (as crash points are behind
+/// `CHECKPOINT_ALLOW_CRASH_POINTS`) and ignored otherwise.
 const PASSWD_FILE_VAR: &str = "CHECKPOINT_RS_PASSWD_FILE";
+
+/// Must be exactly `1` for test hooks that replace real system state.
+const TEST_HOOKS_GATE_VAR: &str = "CHECKPOINT_ALLOW_TEST_HOOKS";
+
+/// The file the account database is read from: the real one, unless the test
+/// hook is both set and enabled.
+fn passwd_path() -> PathBuf {
+    let enabled = std::env::var_os(TEST_HOOKS_GATE_VAR).is_some_and(|v| v == "1");
+    match std::env::var_os(PASSWD_FILE_VAR) {
+        Some(path) if enabled => PathBuf::from(path),
+        _ => PathBuf::from("/etc/passwd"),
+    }
+}
 
 /// The home directories this process could be said to have, resolved to real
 /// existing directories: `$HOME`, the account database's entry for the
@@ -98,9 +114,7 @@ pub(crate) fn home_dirs() -> Vec<PathBuf> {
         joined.push(path);
         raw.push(PathBuf::from(joined));
     }
-    let passwd = std::env::var_os(PASSWD_FILE_VAR)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/etc/passwd"));
+    let passwd = passwd_path();
     if let (Some(uid), Ok(text)) = (
         checkpoint_fs::account::effective_uid(),
         std::fs::read_to_string(passwd),
