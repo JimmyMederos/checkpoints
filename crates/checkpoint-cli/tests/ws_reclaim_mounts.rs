@@ -498,3 +498,129 @@ fn a_mount_that_appears_before_restore_unlinks_is_never_followed() {
     assert!(all.contains("restore/unlink-failed"), "{all}");
     assert!(all.contains("mount point"), "{all}");
 }
+
+// ---- messages and availability (review round) -------------------------
+
+#[test]
+fn a_mount_over_the_tree_root_is_reported_as_a_mount_before_anything_is_written() {
+    if !mounts_available("a_mount_over_the_tree_root_is_reported_as_a_mount") {
+        return;
+    }
+    let w = world("m-root");
+    // The tree bind-mounted onto itself: its own root is a mount point.
+    let script = format!(
+        "mount --bind {tree} {tree} || exit 99\n{}",
+        w.sb.ckpt_as_user_sh(&[], &["ws", "reclaim", "alpha", "--yes", "--json"]),
+        tree = sh_quote(w.tree.to_str().unwrap()),
+    );
+    let (rc, all) = script_result(&in_private_mounts(&script));
+    assert_eq!(rc, 1, "{all}");
+    assert!(all.contains("ws/tree-is-mount"), "{all}");
+    assert!(
+        !all.contains("Windows"),
+        "no Windows advice for a mount:\n{all}"
+    );
+    assert!(!all.contains("ws/trash-rename-failed"), "{all}");
+    assert!(w.tree.join("src/lib.rs").exists());
+    assert!(
+        !w.sb.ws_dir().join(".ckpt-trash").exists(),
+        "nothing was written"
+    );
+    assert_eq!(text(&w.sb.record(&w.id), &["state"]), "ready");
+}
+
+#[test]
+fn a_late_mount_that_looks_like_a_changed_file_does_not_tell_the_user_to_rerun() {
+    if !mounts_available("a_late_mount_that_looks_like_a_changed_file") {
+        return;
+    }
+    // A file bind-mounted over a known file AFTER verification: the delete
+    // sees a file that differs from the rescued one. Rerunning is blocked by
+    // the mount, so the message must say to unmount first.
+    let w = world("m-late-file");
+    let before = w.outside_files();
+    let during = format!(
+        "TRASH=$(ls -d {}/*/)\nmount --bind {} \"$TRASH\"docs/notes.md || exit 99",
+        sh_quote(w.sb.ws_dir().join(".ckpt-trash").to_str().unwrap()),
+        sh_quote(w.outside.join("precious.txt").to_str().unwrap())
+    );
+    let (rc, all) = reclaim_with_script_during_pause(&w, &during);
+    assert_eq!(w.outside_files(), before, "{all}");
+    assert_eq!(rc, 1, "{all}");
+    assert!(all.contains("mount"), "{all}");
+    assert!(all.to_lowercase().contains("unmount"), "{all}");
+    assert!(
+        !all.contains("saves what changed"),
+        "a mount cannot be saved away; do not promise a rerun fixes it:\n{all}"
+    );
+}
+
+/// Run `script` with /proc replaced by an empty tmpfs (after the mounts it
+/// needs were made), as in a chroot or a minimal container.
+fn without_proc(script: &str) -> String {
+    format!("{{ mount -n -t tmpfs tmpfs /proc || exit 98; }}\n{script}")
+}
+
+#[test]
+fn save_falls_back_when_the_mount_table_is_unreadable_and_says_so() {
+    if !mounts_available("save_falls_back_when_the_mount_table_is_unreadable") {
+        return;
+    }
+    let w = world("m-noproc-save");
+    let project = w.sb.project();
+    std::fs::create_dir_all(project.join("mnt")).unwrap();
+    let script = format!(
+        "mount --bind {} {} || exit 99\n{}",
+        sh_quote(w.outside.to_str().unwrap()),
+        sh_quote(project.join("mnt").to_str().unwrap()),
+        without_proc(&w.sb.ckpt_as_user_sh(
+            &[],
+            &["save", "--files", "--root", project.to_str().unwrap()]
+        )),
+    );
+    let (rc, all) = script_result(&in_private_mounts(&script));
+    // Save is not destructive: it goes on, with one line saying what it lost.
+    assert_eq!(rc, 0, "{all}");
+    assert!(all.contains("files/mount-table-unreadable"), "{all}");
+    assert!(all.contains("bind mounts"), "{all}");
+    // The kernel's own refusal to cross a mount still kept the mount out.
+    let restored = w.sb.restored("main", &w.sb.0.join("restored-project"));
+    assert!(
+        !restored.iter().any(|(n, _)| n.starts_with("mnt/")),
+        "the mounted directory was saved as project data: {restored:?}"
+    );
+}
+
+#[test]
+fn reclaim_and_restore_stay_fail_closed_when_the_mount_table_is_unreadable() {
+    if !mounts_available("reclaim_and_restore_stay_fail_closed") {
+        return;
+    }
+    let w = world("m-noproc-closed");
+    assert_eq!(w.sb.ckpt(&["ws", "save", "alpha"]).code, 0);
+    let script = without_proc(&format!(
+        "{}\necho ====\n{}",
+        w.sb.ckpt_as_user_sh(&[], &["ws", "reclaim", "alpha", "--yes", "--json"]),
+        w.sb.ckpt_as_user_sh(
+            &[],
+            &[
+                "restore-files",
+                &w.id,
+                "--root",
+                w.tree.to_str().unwrap(),
+                "--accept-different-root",
+                "--yes",
+            ]
+        ),
+    ));
+    let (_, all) = script_result(&in_private_mounts(&script));
+    let (reclaim, restore) = all.split_once("====").expect("two outputs");
+    assert!(
+        reclaim.contains("RC=3"),
+        "reclaim is cannot-tell:\n{reclaim}"
+    );
+    assert!(reclaim.contains("mount table"), "{reclaim}");
+    assert!(w.tree.join("src/lib.rs").exists());
+    assert!(!restore.contains("RC=0"), "restore must refuse:\n{restore}");
+    assert!(restore.contains("mount table"), "{restore}");
+}

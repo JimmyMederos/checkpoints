@@ -409,6 +409,17 @@ impl<'a> Run<'a> {
         drop(tree);
         if let Err(err) = trash.parent.rename_noreplace(&trash.name, &trash.rel()) {
             let rolled = self.rollback_intent();
+            if checkpoint_fs::mounts::is_mount_point(&canonical).unwrap_or(false) {
+                return Err(refusal(
+                    "ws/tree-is-mount",
+                    format!(
+                        "{} is a mount point, so it cannot be moved into the trash area; \
+                         unmount it first. The tree was left in place",
+                        record.path
+                    ),
+                    JsonObject::new(),
+                ));
+            }
             return Err(refusal(
                 "ws/trash-rename-failed",
                 format!(
@@ -917,6 +928,43 @@ impl<'a> Run<'a> {
         }
     }
 
+    /// The delete stopped at something a mount explains. Rerunning is refused
+    /// by the mount (`ws/nested-mount`), so the way forward is to unmount.
+    fn stopped_by_mount(
+        &self,
+        what: &str,
+        mounts: &[String],
+        code: &'static str,
+    ) -> CheckpointError {
+        let list = mounts
+            .iter()
+            .take(5)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let note = format!("the delete stopped at a mount point ({list}): {what}");
+        let op = self.op.clone();
+        let _ = self
+            .registry
+            .update("ws-reclaim", &self.record.workspace_id, |r| {
+                if let Some(info) = r.reclaim.as_mut() {
+                    if info.op == op {
+                        info.note = Some(note.clone());
+                    }
+                }
+                Ok(())
+            });
+        stopped(
+            &self.record,
+            format!(
+                "{what}. A mount point is in the tree ({list}); nothing in it was touched and \
+                 nothing further was deleted. Unmount it, then run the command below to finish \
+                 (it is refused while the mount is there)"
+            ),
+            code,
+        )
+    }
+
     /// The delete found a file the rescue does not account for. Record why in
     /// the reclaiming record (best effort: the tree and the rescue are what
     /// matter) and say what to do.
@@ -1035,8 +1083,21 @@ impl<'a> Run<'a> {
             }
         })
         .map_err(|err| {
+            // A mount in the tree cannot be saved away or waited out: a rerun
+            // is refused by the same mount. Say to unmount it.
+            let mounts = super::mounts::scan_tree(&trash.path);
+            if !mounts.mounts.is_empty() && err.code != "ws/delete-failed" {
+                return self.stopped_by_mount(
+                    &err.message,
+                    &mounts.mounts,
+                    "ws/changed-after-verify",
+                );
+            }
             if err.code == "ws/changed-after-verify" {
                 return self.stopped_changed(&err.message);
+            }
+            if err.code == "ws/delete-failed" && !mounts.mounts.is_empty() {
+                return self.stopped_by_mount(&err.message, &mounts.mounts, "ws/delete-failed");
             }
             stopped(
                 &self.record,

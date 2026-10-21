@@ -126,6 +126,10 @@ pub struct WalkOutput {
     /// Mount points the walk did not enter (relative paths, sorted): data
     /// that lives on another filesystem and is not part of this tree.
     pub mounts: Vec<String>,
+    /// Why the mount table could not be read, when a walk that only reads went
+    /// on without it. Bind mounts of the same filesystem may then go
+    /// undetected on a kernel without `openat2`.
+    pub mount_table_unreadable: Option<String>,
 }
 
 /// An outermost path the ignore set matched. The walk does not descend into
@@ -259,7 +263,21 @@ pub fn walk_tree<D: DirHandle + Sync>(
     ignore: &IgnoreSet,
     budgets: WalkBudgets,
 ) -> Result<WalkOutput, CheckpointError> {
-    walk_with(root, boundary, ignore, budgets, None).map(|observed| observed.walk)
+    walk_with(root, boundary, ignore, budgets, None, false).map(|observed| observed.walk)
+}
+
+/// [`walk_tree`] for a reader that ACTS on what it sees (a restore deletes
+/// what the checkpoint does not hold): where the mount table cannot be read
+/// the walk refuses (`files/mount-table-unreadable`) instead of carrying on
+/// with weaker signals. Saving is not destructive and uses [`walk_tree`],
+/// which falls back and says so in [`WalkOutput::mount_table_unreadable`].
+pub fn walk_tree_strict<D: DirHandle + Sync>(
+    root: &RootedDir<D>,
+    boundary: &Boundary,
+    ignore: &IgnoreSet,
+    budgets: WalkBudgets,
+) -> Result<WalkOutput, CheckpointError> {
+    walk_with(root, boundary, ignore, budgets, None, true).map(|observed| observed.walk)
 }
 
 /// The same walk, for a reader that only LOOKS (`ws status`, never a
@@ -277,7 +295,7 @@ pub fn observe_tree<D: DirHandle + Sync>(
     budgets: WalkBudgets,
     options: ObserveOptions<'_>,
 ) -> Result<ObservedWalk, CheckpointError> {
-    walk_with(root, boundary, ignore, budgets, Some(options))
+    walk_with(root, boundary, ignore, budgets, Some(options), true)
 }
 
 fn walk_with<D: DirHandle + Sync>(
@@ -286,6 +304,7 @@ fn walk_with<D: DirHandle + Sync>(
     ignore: &IgnoreSet,
     budgets: WalkBudgets,
     observe: Option<ObserveOptions<'_>>,
+    strict: bool,
 ) -> Result<ObservedWalk, CheckpointError> {
     let mut walker = Walker {
         root,
@@ -298,6 +317,7 @@ fn walk_with<D: DirHandle + Sync>(
         protection: Protection::new(boundary, observe.map_or(&[], |o| o.extra_protected_names)),
         observe,
         mounts: HashSet::new(),
+        table_unreadable: false,
     };
     match checkpoint_fs::mounts::nested_mounts(&boundary.root) {
         Ok(found) => walker.mounts = found.into_iter().collect(),
@@ -305,6 +325,14 @@ fn walk_with<D: DirHandle + Sync>(
             path: ".".to_string(),
             code: format!("mount-table-unreadable: {err}"),
         }),
+        // A capture that only READS (a save) goes on without the table: the
+        // kernel's own refusal to cross a mount, the mount-root attribute and
+        // the device still keep a mount out, except a bind mount of this very
+        // filesystem where the kernel lacks both. It says so (the notice).
+        Err(err) if !strict => {
+            walker.table_unreadable = true;
+            walker.out.walk.mount_table_unreadable = Some(err.to_string());
+        }
         Err(err) => {
             return Err(refusal(
                 "files/mount-table-unreadable",
@@ -443,6 +471,9 @@ struct Walker<'a, D: DirHandle + Sync> {
     protection: Protection<'a>,
     /// Mount points beneath the root, from the kernel's table, relative.
     mounts: HashSet<String>,
+    /// The table could not be read and the walk went on without it: every
+    /// directory is also checked by attribute and device.
+    table_unreadable: bool,
 }
 
 impl<D: DirHandle + Sync> Walker<'_, D> {
@@ -833,6 +864,23 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
                 return self.tolerate(rel, err);
             }
         };
+        if self.table_unreadable {
+            // Without the table, ask each directory: the kernel's mount-root
+            // attribute, then the device against its parent's.
+            let name = &rel[name_at..];
+            let attr = dir
+                .child_is_mount_root(std::ffi::OsStr::new(name))
+                .ok()
+                .flatten();
+            let other_device = match (dir.identity(), child.identity()) {
+                (Ok(parent), Ok(here)) => parent.device != here.device,
+                _ => false,
+            };
+            if attr == Some(true) || other_device {
+                self.out.walk.mounts.push(rel.to_string());
+                return Ok(());
+            }
+        }
         self.walk_dir(&child, Some(rel), depth + 1)
     }
 }

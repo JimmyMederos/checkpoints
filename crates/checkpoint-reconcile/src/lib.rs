@@ -228,7 +228,7 @@ impl LiveTreeAuthority {
         boundary: &checkpoint_capture::walk::Boundary,
         ignore: &checkpoint_capture::ignore::IgnoreSet,
     ) -> Result<checkpoint_capture::walk::WalkOutput, CheckpointError> {
-        checkpoint_capture::walk::walk_tree(
+        checkpoint_capture::walk::walk_tree_strict(
             self.rooted(),
             boundary,
             ignore,

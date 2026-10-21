@@ -162,6 +162,10 @@ pub struct Findings {
     pub unreadable: Option<(String, String)>,
     /// Why the mount table could not be read, if it could not.
     pub table_error: Option<String>,
+    /// The tree's own directory is a mount point (the tree bind-mounted onto
+    /// itself, a volume mounted at the workspace path): it cannot be renamed
+    /// into a trash area, and what is under it is the mount's.
+    pub root_is_mount: bool,
 }
 
 /// Scan `tree` with all three layers (see the module docs).
@@ -171,6 +175,7 @@ pub fn scan_tree(tree: &Path) -> Findings {
         Ok(found) => findings.mounts = found,
         Err(err) => findings.table_error = Some(err.to_string()),
     }
+    findings.root_is_mount = checkpoint_fs::mounts::is_mount_point(tree).unwrap_or(false);
     match find_nested_mounts_with(tree, &device_of, &|path| {
         checkpoint_fs::mounts::path_is_mount_root(path)
     }) {
@@ -206,6 +211,15 @@ impl Findings {
     /// blocker is enough).
     pub fn blockers(&self, tree_already_unreadable: bool) -> Vec<Blocker> {
         let mut out = Vec::new();
+        if self.root_is_mount {
+            out.push(Blocker::verdict(
+                "ws/tree-is-mount",
+                "the tree's own directory is a mount point (a volume or bind mount at the \
+                 workspace path). It cannot be moved into a trash area and what is under it \
+                 is the mount's; unmount it first"
+                    .to_string(),
+            ));
+        }
         if !self.mounts.is_empty() {
             out.push(Blocker::verdict(
                 "ws/nested-mount",

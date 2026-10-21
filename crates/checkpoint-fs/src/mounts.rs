@@ -140,6 +140,59 @@ pub fn nested_mounts(root: &Path) -> Result<Vec<String>, MountTableError> {
     Ok(nested_in(&points, &canonical))
 }
 
+/// Can this system make the kernel refuse to cross a mount (`openat2` with
+/// `RESOLVE_NO_XDEV`, Linux 5.6)? A delete that must not cross one needs it;
+/// asking up front lets a reclaim refuse BEFORE it saves and moves anything,
+/// instead of failing at the first directory. Windows has the equivalent in
+/// its no-reparse open; other platforms have no certified backend.
+#[cfg(target_os = "linux")]
+pub fn can_refuse_to_cross_mounts() -> bool {
+    use rustix::fs::{openat2, Mode, OFlags, ResolveFlags, CWD};
+    use rustix::io::Errno;
+    !matches!(
+        openat2(
+            CWD,
+            ".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::NO_XDEV,
+        ),
+        Err(Errno::NOSYS | Errno::PERM)
+    )
+}
+
+/// See the Linux definition.
+#[cfg(windows)]
+pub fn can_refuse_to_cross_mounts() -> bool {
+    true
+}
+
+/// No certified backend here: nothing deletes on this platform.
+#[cfg(not(any(target_os = "linux", windows)))]
+pub fn can_refuse_to_cross_mounts() -> bool {
+    false
+}
+
+/// Is `path` itself a mount point (its canonical path is in the table)?
+#[cfg(target_os = "linux")]
+pub fn is_mount_point(path: &Path) -> Result<bool, MountTableError> {
+    let canonical = std::fs::canonicalize(path).map_err(|e| {
+        MountTableError(format!(
+            "cannot resolve {} to read the mount table against it: {e}",
+            path.display()
+        ))
+    })?;
+    let table = std::fs::read("/proc/self/mountinfo")
+        .map_err(|e| MountTableError(format!("cannot read /proc/self/mountinfo: {e}")))?;
+    Ok(parse_mountinfo(&table)?.contains(&canonical))
+}
+
+/// There is no mount table to read here: see the module docs.
+#[cfg(not(target_os = "linux"))]
+pub fn is_mount_point(_path: &Path) -> Result<bool, MountTableError> {
+    Ok(false)
+}
+
 /// There is no mount table to read here: see the module docs.
 #[cfg(not(target_os = "linux"))]
 pub fn nested_mounts(_root: &Path) -> Result<Vec<String>, MountTableError> {
@@ -223,6 +276,14 @@ mod tests {
         // has a table, so "none found" is the honest answer here.
         assert!(nested_mounts(Path::new(".")).unwrap().is_empty());
         assert_eq!(path_is_mount_root(Path::new(".")).unwrap(), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn this_kernel_can_refuse_to_cross_a_mount() {
+        // CI and development machines are newer than Linux 5.6; the day one
+        // is not, this fails and says why reclaim refuses there.
+        assert!(can_refuse_to_cross_mounts());
     }
 
     #[cfg(target_os = "linux")]

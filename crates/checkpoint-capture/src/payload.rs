@@ -648,6 +648,20 @@ where
 
     let mut notices = capture_notices(&skipped_sorted);
     notices.extend(mount_notices(&walked_all.mounts));
+    if let Some(why) = &walked_all.mount_table_unreadable {
+        notices.push(Notice {
+            code: "files/mount-table-unreadable",
+            level: "loud",
+            total_skipped: 0,
+            rows: vec![NoticeRow {
+                path: ".".to_string(),
+                kind: format!(
+                    "the mount table could not be read ({why}); bind mounts of this filesystem \
+                     may not be detected, other mounts are still skipped"
+                ),
+            }],
+        });
+    }
     Ok(CaptureOutcome {
         payload: JsonValue::Object(payload),
         notices,

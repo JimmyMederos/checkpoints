@@ -70,8 +70,8 @@ pub use stat_cache::{
     StatStamp, DEFAULT_RACY_MARGIN,
 };
 pub use walk::{
-    observe_tree, walk_tree, Boundary, ObserveOptions, ObservedWalk, PrunedRow, SkippedRow,
-    UnreadableRow, WalkBudgets, WalkEntryKind, WalkOutput, WalkedEntry,
+    observe_tree, walk_tree, walk_tree_strict, Boundary, ObserveOptions, ObservedWalk, PrunedRow,
+    SkippedRow, UnreadableRow, WalkBudgets, WalkEntryKind, WalkOutput, WalkedEntry,
 };
 
 /// Sort two paths by UTF-16 code-unit order — the pinned Rust spelling of

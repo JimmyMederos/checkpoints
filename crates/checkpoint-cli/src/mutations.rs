@@ -289,12 +289,18 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
     // structured in the --json payload) — unchanged rendering.
     let mut notice_rows: Vec<JsonValue> = Vec::new();
     for n in &file_notices {
-        lines.push(format!(
-            "!! {}: skipped {} entr{}",
-            n.code,
-            n.total_skipped,
-            if n.total_skipped == 1 { "y" } else { "ies" }
-        ));
+        if n.code == "files/mount-table-unreadable" {
+            // Not a skip: one line saying what could not be detected.
+            let why = n.rows.first().map_or("", |(_, kind)| kind.as_str());
+            lines.push(format!("!! {}: {why}", n.code));
+        } else {
+            lines.push(format!(
+                "!! {}: skipped {} entr{}",
+                n.code,
+                n.total_skipped,
+                if n.total_skipped == 1 { "y" } else { "ies" }
+            ));
+        }
         lines.extend(notice_detail_lines(
             &n.code,
             n.total_skipped,

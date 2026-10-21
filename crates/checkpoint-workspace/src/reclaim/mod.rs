@@ -343,6 +343,16 @@ pub fn plan(
     // before this is known. The status already said the tree cannot be read
     // when it could not; one such blocker is enough.
     blockers.extend(mounts::scan_tree(&tree).blockers(blockers.iter().any(|b| b.cannot_tell)));
+    // The delete must be able to make the kernel refuse to cross a mount. A
+    // system that cannot says so plainly, before anything is saved or moved.
+    if !checkpoint_fs::mounts::can_refuse_to_cross_mounts() {
+        blockers.push(Blocker::verdict(
+            "ws/mount-guard-unavailable",
+            "this system cannot be made to refuse to cross a mount point while deleting \
+             (the kernel needs openat2 with RESOLVE_NO_XDEV: Linux 5.6 or newer), so reclaim \
+             will not delete a tree here. Nothing was changed",
+        ));
+    }
     // Version control, and the history that sits where the walk does not look.
     let (history, vcs_facts) = history_blockers(&tree, &status, options.keep_branch);
     plan.vcs = vcs_facts;
