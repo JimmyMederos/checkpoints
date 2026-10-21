@@ -295,6 +295,11 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
             n.total_skipped,
             if n.total_skipped == 1 { "y" } else { "ies" }
         ));
+        lines.extend(notice_detail_lines(
+            &n.code,
+            n.total_skipped,
+            n.rows.iter().map(|(path, _)| path.as_str()),
+        ));
         let mut row = JsonObject::from([
             ("level", JsonValue::from(n.level.as_str())),
             ("code", JsonValue::from(n.code.as_str())),
@@ -756,4 +761,25 @@ fn consequence_payload(
         );
     }
     Ok(JsonValue::Object(o))
+}
+
+/// The lines that say WHAT a capture notice skipped, for the notices whose
+/// rows a person must see to act on (a mount point's contents are not saved;
+/// naming the directory is the point). Other notices keep their count line.
+pub(crate) fn notice_detail_lines<'a>(
+    code: &str,
+    total: usize,
+    paths: impl Iterator<Item = &'a str>,
+) -> Vec<String> {
+    if code != "files/mount-point-skipped" {
+        return Vec::new();
+    }
+    let mut lines: Vec<String> = Vec::new();
+    for path in paths {
+        lines.push(format!("   not saved: {path} is a separate filesystem"));
+    }
+    if total > lines.len() {
+        lines.push(format!("   and {} more (see --json)", total - lines.len()));
+    }
+    lines
 }

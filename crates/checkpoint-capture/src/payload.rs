@@ -260,6 +260,29 @@ pub fn capture_notices(skipped: &[crate::walk::SkippedRow]) -> Vec<Notice> {
         .collect()
 }
 
+/// The notice for mount points the walk did not enter: one row per mount,
+/// kind `separate-filesystem`. Empty exactly when there were none. A mount's
+/// contents belong to whoever mounted it, so they are named, not saved, and
+/// never silently dropped.
+pub fn mount_notices(mounts: &[String]) -> Vec<Notice> {
+    if mounts.is_empty() {
+        return Vec::new();
+    }
+    vec![Notice {
+        code: "files/mount-point-skipped",
+        level: "loud",
+        total_skipped: mounts.len(),
+        rows: mounts
+            .iter()
+            .take(8)
+            .map(|path| NoticeRow {
+                path: path.clone(),
+                kind: "separate-filesystem".to_string(),
+            })
+            .collect(),
+    }]
+}
+
 /// Everything a capture needs besides the rooted authority itself.
 pub struct CaptureRequest {
     /// Another tool's store location, if one exists near/inside the root
@@ -623,8 +646,10 @@ where
     payload.set("entries", JsonValue::Array(entries));
     payload.set("skipped", JsonValue::Array(skipped));
 
+    let mut notices = capture_notices(&skipped_sorted);
+    notices.extend(mount_notices(&walked_all.mounts));
     Ok(CaptureOutcome {
         payload: JsonValue::Object(payload),
-        notices: capture_notices(&skipped_sorted),
+        notices,
     })
 }

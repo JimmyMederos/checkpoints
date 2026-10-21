@@ -303,12 +303,15 @@ fn the_json_document_has_the_documented_shape() {
             "verdict",
             "classes",
             "protected",
+            "mounts",
             "vcs",
             "saved",
             "policy"
         ]
     );
     assert_eq!(int(&doc, &["schema"]), 1);
+    // No mount points in an ordinary tree: the key is there, empty.
+    assert_eq!(int(&doc, &["mounts", "count"]), 0);
     assert_eq!(
         keys(get(&doc, &["classes"])),
         ["vcs_tracked", "project_data", "ignored", "cannot_tell"]

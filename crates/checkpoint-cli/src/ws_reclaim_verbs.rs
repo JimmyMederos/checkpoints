@@ -190,6 +190,11 @@ fn saved_lines(outcome: &SaveOutcome) -> Vec<String> {
                 "ies"
             }
         ));
+        lines.extend(crate::mutations::notice_detail_lines(
+            &notice.code,
+            notice.total_skipped,
+            notice.rows.iter().map(|(path, _)| path.as_str()),
+        ));
     }
     lines
 }

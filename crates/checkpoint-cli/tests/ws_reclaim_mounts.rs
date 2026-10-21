@@ -271,6 +271,93 @@ fn a_resumed_reclaim_scans_for_mounts_again() {
     );
 }
 
+// ---- the capture walk -------------------------------------------------
+
+#[test]
+fn save_does_not_descend_into_a_mount_and_says_so() {
+    if !mounts_available("save_does_not_descend_into_a_mount_and_says_so") {
+        return;
+    }
+    let w = world("m-save");
+    let project = w.sb.project();
+    std::fs::create_dir_all(project.join("mnt")).unwrap();
+    let script = format!(
+        "mount --bind {} {} || exit 99\n{}\necho ====\n{}",
+        sh_quote(w.outside.to_str().unwrap()),
+        sh_quote(project.join("mnt").to_str().unwrap()),
+        w.sb.ckpt_as_user_sh(
+            &[],
+            &["save", "--files", "--root", project.to_str().unwrap()]
+        ),
+        w.sb.ckpt_as_user_sh(
+            &[],
+            &[
+                "save",
+                "--files",
+                "--root",
+                project.to_str().unwrap(),
+                "--json"
+            ]
+        ),
+    );
+    let (rc, all) = script_result(&in_private_mounts(&script));
+    assert_eq!(rc, 0, "{all}");
+    let (human, json) = all.split_once("====").expect("two outputs");
+    assert!(human.contains("files/mount-point-skipped"), "{human}");
+    assert!(
+        human.contains("not saved: mnt is a separate filesystem"),
+        "{human}"
+    );
+    // The JSON carries the same notice, with the row.
+    assert!(json.contains("files/mount-point-skipped"), "{json}");
+    assert!(json.contains("separate-filesystem"), "{json}");
+    // What was saved holds the project, not the mounted directory.
+    let restored = w.sb.restored("main", &w.sb.0.join("restored-project"));
+    let names: Vec<&str> = restored.iter().map(|(n, _)| n.as_str()).collect();
+    assert!(names.contains(&"README.md"), "{names:?}");
+    assert!(
+        !names.iter().any(|n| n.starts_with("mnt/")),
+        "the mounted directory's files were saved as project data: {names:?}"
+    );
+}
+
+#[test]
+fn ws_save_and_ws_status_skip_a_mount_and_list_it() {
+    if !mounts_available("ws_save_and_ws_status_skip_a_mount_and_list_it") {
+        return;
+    }
+    let w = world("m-wssave");
+    let script = format!(
+        "mount --bind {} {} || exit 99\n{}\necho ====\n{}\necho ====\n{}",
+        sh_quote(w.outside.to_str().unwrap()),
+        sh_quote(w.tree.join("mnt").to_str().unwrap()),
+        w.sb.ckpt_as_user_sh(&[], &["ws", "save", "alpha"]),
+        w.sb.ckpt_as_user_sh(&[], &["ws", "status", w.tree.to_str().unwrap(), "--json"]),
+        w.sb.ckpt_as_user_sh(&[], &["ws", "status", w.tree.to_str().unwrap()]),
+    );
+    let (_, all) = script_result(&in_private_mounts(&script));
+    let parts: Vec<&str> = all.split("====").collect();
+    let (save, status, human) = (parts[0], parts[1], parts[2]);
+    // Human `ws save` names what was not saved.
+    assert!(save.contains("files/mount-point-skipped"), "{save}");
+    assert!(
+        save.contains("not saved: mnt is a separate filesystem"),
+        "{save}"
+    );
+    // `ws status` lists it (JSON and human) and does not count its files.
+    assert!(status.contains("\"mounts\""), "{status}");
+    assert!(status.contains("\"mnt\""), "{status}");
+    assert!(
+        human.contains("not saved: mnt is a separate filesystem"),
+        "{human}"
+    );
+    let restored = w.sb.restored(&w.id, &w.sb.0.join("restored-ws"));
+    assert!(
+        !restored.iter().any(|(n, _)| n.starts_with("mnt/")),
+        "{restored:?}"
+    );
+}
+
 fn tool_exists(name: &str) -> bool {
     std::process::Command::new("sh")
         .args(["-c", &format!("command -v {name}")])

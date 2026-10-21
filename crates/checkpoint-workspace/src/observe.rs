@@ -43,6 +43,9 @@ pub struct Walked {
     pub protected: Vec<String>,
     /// Paths that could not be read, named or classified.
     pub cannot_tell: Vec<CannotTell>,
+    /// Mount points the walk did not enter (relative, sorted): another
+    /// filesystem's data, shown in the tree but not part of it.
+    pub mounts: Vec<String>,
 }
 
 impl Walked {
@@ -128,6 +131,7 @@ fn observe_inner(
         ignored_roots,
         protected: observed.protected,
         cannot_tell,
+        mounts: observed.walk.mounts,
     })
 }
 

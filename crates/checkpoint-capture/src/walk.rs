@@ -20,6 +20,17 @@
 //!   (`files/unreadable-directory`, detail `{path, code, remedy}` naming
 //!   `.ckptignore`, `:184-209`) — nothing is swallowed, no partial
 //!   manifest is invented.
+//! - a MOUNT POINT is never descended into: a bind mount, another
+//!   filesystem or a container volume mounted inside the tree is somebody
+//!   else's data that merely appears there, and saving it as project data
+//!   would copy a foreign filesystem into the store. The mount points come
+//!   from the kernel's mount table (a same-filesystem bind mount has the
+//!   parent's `st_dev`, so no device comparison finds it), and every
+//!   directory is also opened with the kernel's own refusal to cross a mount
+//!   as a backstop for one that appears mid-walk. Each is reported in
+//!   [`WalkOutput::mounts`], never silently dropped. A mount table that
+//!   cannot be read refuses a capture (`files/mount-table-unreadable`) and is
+//!   an unreadable path to an observation.
 //! - budgets (conductor correction): explicit depth + total-entry ceilings;
 //!   breach refuses `files/walk-budget-exceeded`. Valid small trees are
 //!   unaffected.
@@ -35,6 +46,7 @@
 //! Statting on a thread pool was measured and does not pay on a warm tree
 //! (same CPU, same wall), so files are statted inline, in discovery order.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use checkpoint_format::error::refusal;
@@ -111,6 +123,9 @@ pub struct SkippedRow {
 pub struct WalkOutput {
     pub entries: Vec<WalkedEntry>,
     pub skipped: Vec<SkippedRow>,
+    /// Mount points the walk did not enter (relative paths, sorted): data
+    /// that lives on another filesystem and is not part of this tree.
+    pub mounts: Vec<String>,
 }
 
 /// An outermost path the ignore set matched. The walk does not descend into
@@ -282,7 +297,25 @@ fn walk_with<D: DirHandle + Sync>(
         out: ObservedWalk::default(),
         protection: Protection::new(boundary, observe.map_or(&[], |o| o.extra_protected_names)),
         observe,
+        mounts: HashSet::new(),
     };
+    match checkpoint_fs::mounts::nested_mounts(&boundary.root) {
+        Ok(found) => walker.mounts = found.into_iter().collect(),
+        Err(err) if walker.observe.is_some() => walker.out.unreadable.push(UnreadableRow {
+            path: ".".to_string(),
+            code: format!("mount-table-unreadable: {err}"),
+        }),
+        Err(err) => {
+            return Err(refusal(
+                "files/mount-table-unreadable",
+                format!(
+                    "the mount table could not be read ({err}), so the capture cannot tell \
+                     which directories are mount points whose contents are not this tree's"
+                ),
+                JsonObject::from([("cause", JsonValue::from(err.to_string()))]),
+            ))
+        }
+    }
     let root_dir = match root.walk_root() {
         Ok(handle) => handle,
         Err(err) => {
@@ -303,6 +336,11 @@ fn walk_with<D: DirHandle + Sync>(
         .walk
         .skipped
         .sort_unstable_by(|a, b| utf16_code_unit_cmp(&a.path, &b.path));
+    walker
+        .out
+        .walk
+        .mounts
+        .sort_unstable_by(|a, b| utf16_code_unit_cmp(a, b));
     walker
         .out
         .unreadable
@@ -403,6 +441,8 @@ struct Walker<'a, D: DirHandle + Sync> {
     /// of refusing, and ignored/protected paths are reported.
     observe: Option<ObserveOptions<'a>>,
     protection: Protection<'a>,
+    /// Mount points beneath the root, from the kernel's table, relative.
+    mounts: HashSet<String>,
 }
 
 impl<D: DirHandle + Sync> Walker<'_, D> {
@@ -641,6 +681,12 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
                 }
                 continue;
             }
+            // A mount point of any kind (a file bind-mounted over a file
+            // included) is somebody else's data: named, never entered or read.
+            if !self.mounts.is_empty() && self.mounts.contains(&rel) {
+                self.out.walk.mounts.push(rel);
+                continue;
+            }
             self.path_bytes += rel.len() as u64;
             if self.path_bytes > MAX_PATH_BYTES {
                 return Err(self.path_bytes_refusal(prefix));
@@ -767,8 +813,14 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
                 ]),
             ));
         }
-        let child = match self.root.walk_open_dir(dir, &rel[name_at..], rel) {
+        let child = match self.root.walk_open_dir_no_xdev(dir, &rel[name_at..], rel) {
             Ok(Some(child)) => child,
+            // The kernel refused to cross into a mount that the table did
+            // not list (it appeared after the table was read).
+            Err(e) if e.code == "fs/mount-boundary" => {
+                self.out.walk.mounts.push(rel.to_string());
+                return Ok(());
+            }
             // The directory vanished between its parent's listing and this
             // open: JS's readdir throws raw ENOENT and kills the capture
             // (`:183-209`) — parity, via the typed IO shape.

@@ -119,6 +119,20 @@ fn status_lines(status: &WorkspaceStatus) -> Vec<String> {
             format!("{} (never saved)", names(&status.protected)),
         ));
     }
+    if !status.mounts.is_empty() {
+        lines.push(row(
+            "mounts",
+            format!(
+                "not saved: {} {} a separate filesystem",
+                names(&status.mounts),
+                if status.mounts.len() == 1 {
+                    "is"
+                } else {
+                    "are"
+                }
+            ),
+        ));
+    }
     if class.is_cannot_tell() {
         let shown: Vec<String> = class
             .cannot_tell

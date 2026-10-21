@@ -24,6 +24,7 @@
 //!                       "paths": [ { "path", "code" } ] }               // first 50
 //!   },
 //!   "protected": { "count": n, "paths": [ "<path>" ] },  // .git .jj .sl store; first 20
+//!   "mounts":    { "count": n, "paths": [ "<path>" ] },  // other filesystems; not entered; first 20
 //!   "vcs": { "kind": "none" }
 //!        | { "kind": "unknown", "reason": "<why>" }
 //!        | { "kind": "git", "toplevel": "<dir>", "branch": "<name>" | null,
@@ -88,6 +89,10 @@ pub struct WorkspaceStatus {
     pub store: PathBuf,
     pub classification: Classification,
     pub protected: Vec<String>,
+    /// Mount points inside the tree (a bind mount, another filesystem, a
+    /// container volume): not entered, not counted, never saved. Reclaim
+    /// refuses a tree that has one.
+    pub mounts: Vec<String>,
     pub vcs: Vcs,
     pub saved: Saved,
     /// The `.ckptignore` that governed this look, and where it came from.
@@ -171,6 +176,22 @@ impl WorkspaceStatus {
                     "paths",
                     JsonValue::Array(
                         self.protected
+                            .iter()
+                            .take(LISTED_PROTECTED)
+                            .map(|path| JsonValue::from(path.as_str()))
+                            .collect(),
+                    ),
+                ),
+            ])),
+        );
+        root.set(
+            "mounts",
+            JsonValue::Object(JsonObject::from([
+                ("count", count(self.mounts.len() as u64)),
+                (
+                    "paths",
+                    JsonValue::Array(
+                        self.mounts
                             .iter()
                             .take(LISTED_PROTECTED)
                             .map(|path| JsonValue::from(path.as_str()))
@@ -353,6 +374,7 @@ pub fn workspace_status_against(
             store: store_root,
             classification,
             protected: Vec::new(),
+            mounts: Vec::new(),
             vcs,
             saved: Saved::CannotTell {
                 reason: "the ignore file could not be read".to_string(),
@@ -393,6 +415,7 @@ pub fn workspace_status_against(
         store: store_root,
         classification,
         protected: walked.protected,
+        mounts: walked.mounts,
         vcs,
         saved,
         policy: resolved,
