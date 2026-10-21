@@ -354,3 +354,81 @@ fn an_exclusive_claim_can_describe_the_file_it_just_created() {
         .unwrap()
         .is_none());
 }
+
+/// A name that is unlinked while another handle to the file is open must be
+/// GONE (as on POSIX), not "delete pending". With the legacy delete-on-close
+/// disposition the name stayed listed but un-openable (ERROR_ACCESS_DENIED)
+/// until the last handle closed, so pack merge, GC and restore saw a file
+/// that existed and could not be read or recreated. The disposition now asks
+/// for POSIX semantics, so the open handle keeps its bytes and the name is
+/// free at once.
+#[test]
+fn unlinking_a_file_that_is_open_frees_the_name_at_once() {
+    let tmp = TempDir::new("win-unlink-open");
+    let root_path = tmp.path().join("root");
+    std::fs::create_dir_all(&root_path).unwrap();
+    let rooted = WinRootedDir::open(&root_path).unwrap();
+    rooted
+        .durable_write("p.bin", b"old bytes", PublishOptions::DURABLE)
+        .unwrap();
+
+    // std opens with FILE_SHARE_DELETE, like every well-behaved reader.
+    let mut held = std::fs::File::open(root_path.join("p.bin")).unwrap();
+    rooted.remove_entry("p.bin").expect("unlink while open");
+
+    assert!(
+        rooted.metadata("p.bin").unwrap().is_none(),
+        "the name must be absent, not delete-pending"
+    );
+    assert!(rooted.open_regular_file("p.bin").unwrap().is_none());
+    // The name is free to be recreated immediately.
+    rooted
+        .durable_write("p.bin", b"new bytes", PublishOptions::DURABLE)
+        .expect("recreate over the freed name");
+    assert_eq!(
+        rooted
+            .read_file_bounded("p.bin", ByteBudget::FILES_CONTENT)
+            .unwrap()
+            .unwrap(),
+        b"new bytes"
+    );
+    // The open handle still reads the unlinked file's bytes.
+    let mut seen = String::new();
+    std::io::Read::read_to_string(&mut held, &mut seen).unwrap();
+    assert_eq!(seen, "old bytes");
+}
+
+/// Another process that opened the file WITHOUT share-delete makes the unlink
+/// fail, and the file is left whole: never half-removed.
+#[test]
+fn unlinking_a_file_held_without_share_delete_fails_and_leaves_it_whole() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let tmp = TempDir::new("win-unlink-held");
+    let root_path = tmp.path().join("root");
+    std::fs::create_dir_all(&root_path).unwrap();
+    let rooted = WinRootedDir::open(&root_path).unwrap();
+    rooted
+        .durable_write("p.bin", b"keep me", PublishOptions::DURABLE)
+        .unwrap();
+
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1 | 2) // FILE_SHARE_READ | FILE_SHARE_WRITE, no delete
+        .open(root_path.join("p.bin"))
+        .unwrap();
+    let error = rooted
+        .remove_entry("p.bin")
+        .expect_err("a file held without share-delete must not be unlinked");
+    assert_eq!(error.code, "EACCES", "{error:?}");
+    drop(held);
+    assert_eq!(
+        rooted
+            .read_file_bounded("p.bin", ByteBudget::FILES_CONTENT)
+            .unwrap()
+            .unwrap(),
+        b"keep me"
+    );
+    // And once the holder lets go, the unlink goes through.
+    rooted.remove_entry("p.bin").unwrap();
+    assert!(rooted.metadata("p.bin").unwrap().is_none());
+}

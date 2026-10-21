@@ -90,12 +90,13 @@ use windows_sys::Win32::Foundation::{
     UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, CreateSymbolicLinkW, FileBasicInfo, FileDispositionInfo, FileIdInfo,
-    FileRenameInfo, FindClose, FindFirstFileW, FindNextFileW, GetFileInformationByHandle,
-    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, SetFileInformationByHandle,
-    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ACCESS_RIGHTS, FILE_ADD_FILE,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DISPOSITION_INFO,
+    CreateFileW, CreateSymbolicLinkW, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx,
+    FileIdInfo, FileRenameInfo, FindClose, FindFirstFileW, FindNextFileW,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+    SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ACCESS_RIGHTS,
+    FILE_ADD_FILE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
+    FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
     FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING,
@@ -729,20 +730,7 @@ impl DirHandle for WinDir {
             FILE_DIRECTORY_FILE,
             Reparse::NoFollow,
         )?;
-        let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
-        // Safety: `info` is a live struct of the declared size.
-        if unsafe {
-            SetFileInformationByHandle(
-                file.as_raw_handle() as HANDLE,
-                FileDispositionInfo,
-                &info as *const FILE_DISPOSITION_INFO as *const core::ffi::c_void,
-                size_of::<FILE_DISPOSITION_INFO>() as u32,
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        mark_deleted(&file)
     }
 
     fn remove_file(&self, name: &OsStr) -> io::Result<()> {
@@ -757,20 +745,7 @@ impl DirHandle for WinDir {
             FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
             Reparse::OpenTheLink,
         )?;
-        let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
-        // Safety: `info` is a live struct of the declared size.
-        if unsafe {
-            SetFileInformationByHandle(
-                file.as_raw_handle() as HANDLE,
-                FileDispositionInfo,
-                &info as *const FILE_DISPOSITION_INFO as *const core::ffi::c_void,
-                size_of::<FILE_DISPOSITION_INFO>() as u32,
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        mark_deleted(&file)
     }
 
     fn create_symlink(&self, target: &OsStr, name: &OsStr) -> io::Result<()> {
@@ -872,6 +847,62 @@ impl DirHandle for WinDir {
             inode: ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
         })
     }
+}
+
+/// Unlink the file or empty directory `file` is a handle to (it must have been
+/// opened with DELETE access).
+///
+/// POSIX semantics are asked for first (`FILE_DISPOSITION_FLAG_POSIX_SEMANTICS`,
+/// Windows 10 1709 on NTFS): the name leaves the directory at once even while
+/// other handles are open, those handles keep reading the unlinked file, and
+/// the name can be recreated immediately. The legacy disposition
+/// (`FileDispositionInfo`) leaves the name "delete pending" until the last
+/// handle closes: it stays listed but cannot be opened (ERROR_ACCESS_DENIED),
+/// which made a pack that GC or a merge had just removed unreadable, and
+/// unrecreatable, for as long as any reader held it.
+///
+/// Another process's handle opened WITHOUT FILE_SHARE_DELETE still makes the
+/// DELETE open fail (a sharing violation) before this runs: nothing is
+/// removed. Only "this filesystem does not know the extended disposition"
+/// falls back to the legacy one (the same effect, the old delay); every other
+/// error, a non-empty directory and a read-only file included, is returned.
+fn mark_deleted(file: &File) -> io::Result<()> {
+    let extended = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+    };
+    // Safety: `extended` is a live struct of the declared size and `file`
+    // owns a valid handle for the call.
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle() as HANDLE,
+            FileDispositionInfoEx,
+            &extended as *const FILE_DISPOSITION_INFO_EX as *const core::ffi::c_void,
+            size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+        )
+    } != 0
+    {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    // ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_INVALID_PARAMETER:
+    // the volume or the OS predates the extended disposition.
+    if !matches!(error.raw_os_error(), Some(1 | 50 | 87)) {
+        return Err(error);
+    }
+    let legacy = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    // Safety: `legacy` is a live struct of the declared size.
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle() as HANDLE,
+            FileDispositionInfo,
+            &legacy as *const FILE_DISPOSITION_INFO as *const core::ffi::c_void,
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn rename_impl(
