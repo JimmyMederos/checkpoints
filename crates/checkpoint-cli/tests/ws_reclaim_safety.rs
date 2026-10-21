@@ -335,3 +335,200 @@ fn a_plan_with_nothing_ignored_says_there_is_no_policy_to_name() {
     let out = sb.ckpt(&["ws", "reclaim", "bare", "--dry-run"]);
     assert!(out.stdout.contains("no .ckptignore"), "{}", out.stdout);
 }
+
+// ---------------------------------------------------------------------
+// H5: writes after the last verification
+// ---------------------------------------------------------------------
+
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+const PAUSE: &str = "ws-reclaim:deleting-recorded-before-delete";
+
+/// A process that holds the tree as its working directory and does what it
+/// is told when it is told, so a test can play "a writer that kept running"
+/// at an exact point instead of sleeping and hoping. `script` runs in `sh`
+/// after one line arrives on its stdin; it prints `done` when finished.
+struct Writer {
+    child: Child,
+    lines: BufReader<std::process::ChildStdout>,
+}
+
+impl Writer {
+    fn start(tree: &Path, script: &str) -> Writer {
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(format!("read go; {script}; echo done"))
+            .current_dir(tree)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn the writer");
+        let lines = BufReader::new(child.stdout.take().unwrap());
+        Writer { child, lines }
+    }
+
+    /// Release the writer and wait until it has finished writing.
+    fn go(&mut self) {
+        let stdin = self.child.stdin.as_mut().unwrap();
+        writeln!(stdin, "go").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        self.lines.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "done", "the writer did not finish");
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Run `ws reclaim alpha --yes` paused at the point after the last
+/// verification and before the first removal; `during` runs there.
+fn reclaim_paused(sb: &Sandbox, during: impl FnOnce()) -> ws_sandbox::Out {
+    let signal = sb.0.join("pause.signal");
+    let release = sb.0.join("pause.release");
+    let child = Command::new(ws_sandbox::BIN)
+        .current_dir(sb.project())
+        .args(["ws", "reclaim", "alpha", "--yes", "--json"])
+        .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
+        .env("CHECKPOINT_PAUSE_AT", PAUSE)
+        .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
+        .env("CHECKPOINT_PAUSE_RELEASE", &release)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ckpt");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !signal.exists() {
+        assert!(Instant::now() < deadline, "the pause seam never engaged");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    during();
+    fs::write(&release, b"go\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    ws_sandbox::Out {
+        code: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+fn trash_tree(sb: &Sandbox) -> PathBuf {
+    fs::read_dir(sb.ws_dir().join(".ckpt-trash"))
+        .expect("the tree is in the trash area")
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+}
+
+#[test]
+fn a_file_written_after_the_last_verification_stops_the_delete_and_is_rescued_on_finish() {
+    let sb = Sandbox::new("late-write");
+    let tree = sb.tree("alpha");
+    let id = sb.adopt(&tree);
+    // The writer holds the tree as its cwd, so after the rename into the
+    // trash it is still writing in the SAME directory: a brand-new file and
+    // an append to a file the rescue already holds.
+    let mut writer = Writer::start(&tree, "echo late > late.txt; echo more >> src/lib.rs");
+
+    let out = reclaim_paused(&sb, || writer.go());
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.contains("ws/changed-after-verify"),
+        "{}",
+        out.stderr
+    );
+    assert!(
+        out.stderr.contains("ckpt ws reclaim alpha --yes"),
+        "the message gives the command that finishes it: {}",
+        out.stderr
+    );
+
+    // Nothing that mismatched was deleted: both files are still in the
+    // trash, with the writer's bytes.
+    let trash = trash_tree(&sb);
+    assert_eq!(
+        fs::read_to_string(trash.join("late.txt")).unwrap(),
+        "late\n"
+    );
+    assert_eq!(
+        fs::read_to_string(trash.join("src/lib.rs")).unwrap(),
+        "pub fn a() {}\nmore\n"
+    );
+    let record = sb.record(&id);
+    assert_eq!(text(&record, &["state"]), "reclaiming");
+    assert_eq!(text(&record, &["reclaim", "phase"]), "deleting");
+    assert!(
+        text(&record, &["reclaim", "note"]).contains("after the tree was verified"),
+        "the record says why it stopped"
+    );
+
+    // Finishing re-rescues what changed, then deletes.
+    let out = sb.ckpt(&["ws", "reclaim", "alpha", "--yes", "--json"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(!sb.ws_dir().join(".ckpt-trash").exists());
+    let record = sb.record(&id);
+    assert_eq!(text(&record, &["state"]), "reclaimed");
+    // The rescue is two checkpoints and the record says so.
+    assert!(
+        text(&record, &["reclaim", "note"]).contains("second checkpoint"),
+        "{}",
+        text(&record, &["reclaim", "note"])
+    );
+    let restored = sb.restored(&id, &sb.0.join("restored"));
+    let get_file = |name: &str| {
+        restored
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, body)| body.as_str())
+    };
+    assert_eq!(get_file("late.txt"), Some("late\n"), "{restored:?}");
+    assert_eq!(get_file("src/lib.rs"), Some("pub fn a() {}\nmore\n"));
+}
+
+#[test]
+fn files_written_late_inside_an_ignored_root_are_freed_without_stopping() {
+    let sb = Sandbox::new("late-ignored");
+    let tree = sb.tree("alpha");
+    let id = sb.adopt(&tree);
+    // `target/` is ignored: build output arriving late is exactly what the
+    // plan said would be freed unsaved. A new empty directory carries no
+    // data either.
+    let mut writer = Writer::start(
+        &tree,
+        "echo obj > target/late.o; mkdir target/newdir; echo x > target/newdir/y; mkdir fresh-empty",
+    );
+    let out = reclaim_paused(&sb, || writer.go());
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(!sb.ws_dir().join(".ckpt-trash").exists());
+    assert_eq!(text(&sb.record(&id), &["state"]), "reclaimed");
+}
+
+#[test]
+fn a_nested_repository_that_appears_late_in_an_ignored_root_stops_the_delete() {
+    if !git_available() {
+        return;
+    }
+    let sb = Sandbox::new("late-repo");
+    let tree = sb.tree("alpha");
+    let id = sb.adopt(&tree);
+    let mut writer = Writer::start(
+        &tree,
+        "mkdir -p target/late/lib && git init -q target/late/lib",
+    );
+    let out = reclaim_paused(&sb, || writer.go());
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.contains("ws/changed-after-verify"),
+        "{}",
+        out.stderr
+    );
+    assert!(trash_tree(&sb).join("target/late/lib/.git").exists());
+    assert_eq!(text(&sb.record(&id), &["state"]), "reclaiming");
+}

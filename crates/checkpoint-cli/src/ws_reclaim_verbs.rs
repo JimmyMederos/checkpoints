@@ -613,6 +613,9 @@ fn reclaimed_lines(report: &ReclaimReport) -> Vec<String> {
             ),
         ));
     }
+    if let Some(note) = info.and_then(|i| i.note.as_deref()) {
+        lines.push(row("note", note.to_string()));
+    }
     if report.objects_verified > 0 {
         lines.push(row(
             "verified",

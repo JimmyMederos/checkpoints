@@ -21,7 +21,10 @@
 //! 5. **Verify again in the trash**: whatever a still-running process wrote
 //!    between the first check and the rename is saved by a delta rescue; a
 //!    tree that will not hold still is moved back and nothing is deleted
-//!    (`...:trash-verified-rescue-unstamped`).
+//!    (`...:trash-verified-rescue-unstamped`). The walk that proves the
+//!    rescue also becomes the delete's accounting (see [`super::delete`]):
+//!    the delete removes only the files this walk saw, unchanged, and what
+//!    is ignored on purpose.
 //! 6. **Stamp** the head as the workspace's rescue (`rescue: true`, with
 //!    `reclaimed_at`), the moment GC retention starts
 //!    (`...:rescue-stamped-deleting-unrecorded`).
@@ -29,30 +32,37 @@
 //!    From here the rescue is final and a resume only deletes.
 //! 8. **Delete** through the open handle (`...:mid-delete`,
 //!    `...:contents-deleted-root-standing`), remove the root, and witness
-//!    its absence (`...:tree-gone-record-unfinished`).
+//!    its absence (`...:tree-gone-record-unfinished`). A file the delete finds
+//!    that the rescue does not hold, or one that changed, stops it with
+//!    `ws/changed-after-verify`: the tree stays in the trash under the
+//!    `reclaiming` record and the next run saves what changed first.
 //! 9. Remove the git worktree registration, if any
 //!    (`...:vcs-cleaned-record-unfinished`).
 //! 10. Record `state: reclaimed` with the bytes freed.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use checkpoint_capture::WalkEntryKind;
 use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 use checkpoint_fs::{HandleIdentity, PlatformRootedDir};
+use checkpoint_history::StoreReader;
+use checkpoint_reconcile::manifest::ManifestEntry;
 use checkpoint_store::seam::{crash_point, pause_point};
 use checkpoint_store::{HeadStore, Publisher};
 
-use super::delete::{remove_contents, Removed};
+use super::delete::{remove_known, Known, Removed};
 use super::rescue::{check_tree, marker_agrees, save_and_tag, verify_objects, StoreIdentity};
 use super::vcs::{Storage, VcsReclaim};
 use super::{Plan, ReclaimPlan, ResumePlan, TRASH_DIR};
+use crate::observe::Walked;
 use crate::policy::{self, ResolvedPolicy};
 use crate::registry::{
     canonical_tree, now_iso, ReclaimInfo, Record, Registry, VcsCleanup, PHASE_DELETING, PHASE_DONE,
     PHASE_INTENT, STATE_READY, STATE_RECLAIMED, STATE_RECLAIMING,
 };
-use crate::saved::Saved;
+use crate::saved::{load_manifest, Saved};
 
 /// How many times a rescue is repeated for a tree that keeps changing under
 /// it before the reclaim gives up (and, once the tree is in the trash,
@@ -102,6 +112,11 @@ impl ReclaimReport {
         o.set("bytes_freed", count(self.bytes_freed));
         o.set("resumed", JsonValue::Bool(self.resumed));
         o.set("already_reclaimed", JsonValue::Bool(self.already_reclaimed));
+        o.set(
+            "note",
+            info.and_then(|i| i.note.as_deref())
+                .map_or(JsonValue::Null, JsonValue::from),
+        );
         o.set(
             "saved",
             JsonValue::Object(JsonObject::from([
@@ -209,6 +224,13 @@ struct Run<'a> {
     /// The `.ckptignore` this run rescues, verifies and measures under:
     /// resolved once, when the run begins.
     policy: Option<ResolvedPolicy>,
+}
+
+/// The tree proven against its rescue: the tip it was proven against and what
+/// the delete may remove.
+struct Settled {
+    tip: String,
+    known: Known,
 }
 
 /// Where the tree is while it is being reclaimed.
@@ -608,11 +630,14 @@ impl<'a> Run<'a> {
         trash: Trash,
         tree: PlatformRootedDir,
         phase: &str,
-        mut tip: String,
+        recorded_tip: String,
     ) -> Result<ReclaimReport, CheckpointError> {
         let resumed_deleting = phase == PHASE_DELETING;
+        // Prove the tree against the rescue, saving what a still-running
+        // process added. The walk that proves it is the delete's accounting.
+        let settled = self.settle(&trash, resumed_deleting)?;
+        let (tip, known) = (settled.tip, settled.known);
         if !resumed_deleting {
-            tip = self.verify_in_trash(&trash, &tip)?;
             crash_point("ws-reclaim:trash-verified-rescue-unstamped");
         }
         self.stamp()?;
@@ -622,7 +647,18 @@ impl<'a> Run<'a> {
             .reclaim
             .as_ref()
             .map_or(0, |i| i.saved_bytes.saturating_add(i.ignored_bytes));
-        if !resumed_deleting {
+        // Record the final rescue. A delete under way that had to save files
+        // written during it moves the tip: say so, because that tip holds
+        // only what was left in the tree then.
+        let note = (resumed_deleting && tip != recorded_tip).then(|| {
+            format!(
+                "files changed after the rescue was verified and a delete was already under \
+                 way, so a second checkpoint {tip} saved what was still in the tree then; \
+                 checkpoint {recorded_tip} holds the tree as it was first verified (restore \
+                 both to get everything)"
+            )
+        });
+        if !resumed_deleting || note.is_some() {
             let tip_now = tip.clone();
             let (updated, ()) =
                 self.registry
@@ -631,6 +667,9 @@ impl<'a> Run<'a> {
                             Some(info) if info.op == self.op => {
                                 info.phase = PHASE_DELETING.to_string();
                                 info.rescue_checkpoint = Some(tip_now.clone());
+                                if let Some(note) = &note {
+                                    info.note = Some(note.clone());
+                                }
                                 Ok(())
                             }
                             _ => Err(refusal(
@@ -645,7 +684,7 @@ impl<'a> Run<'a> {
         crash_point("ws-reclaim:deleting-recorded-nothing-deleted");
         pause_point("ws-reclaim:deleting-recorded-before-delete");
 
-        let removed = self.delete(&trash, tree)?;
+        let removed = self.delete(&trash, tree, &known)?;
         crash_point("ws-reclaim:tree-gone-record-unfinished");
 
         // A resumed deletion only saw what was left; the figure measured
@@ -671,50 +710,106 @@ impl<'a> Run<'a> {
     }
 
     /// Compare the tree in the trash with the rescue; save what a still
-    /// running process added; give up (moving the tree back) for one that
-    /// will not hold still. Returns the final tip.
-    fn verify_in_trash(&mut self, trash: &Trash, tip: &str) -> Result<String, CheckpointError> {
-        let mut tip = tip.to_string();
+    /// running process added; give up for one that will not hold still (the
+    /// tree is moved back when nothing has been deleted from it yet).
+    ///
+    /// Returns the final tip and the accounting the delete is held to, built
+    /// from the very walk that proved the tree against that tip. Where a
+    /// delete is already under way (`deleting`) files the rescue holds are
+    /// legitimately gone, so that is the one difference allowed; anything
+    /// added or changed is saved first, as a second checkpoint.
+    fn settle(&mut self, trash: &Trash, deleting: bool) -> Result<Settled, CheckpointError> {
+        // The RESOLVED policy (possibly inherited from the project), not
+        // whatever `.ckptignore` the tree itself holds: it decides what is
+        // ignored, so it decides what the delete may remove unaccounted.
         let policy = self.trash_policy(&trash.path)?;
         for _ in 0..MAX_ROUNDS {
             let check = check_tree(&self.store, &trash.path, &self.head, self.identity, &policy)?;
-            match check.saved {
-                Saved::Saved { checkpoint, .. } => return Ok(checkpoint),
+            let proven = match &check.saved {
+                Saved::Saved { checkpoint, .. } => Some(checkpoint.clone()),
+                Saved::Unsaved(unsaved)
+                    if deleting && unsaved.added == 0 && unsaved.modified == 0 =>
+                {
+                    Some(unsaved.checkpoint.clone())
+                }
                 Saved::CannotTell { reason } => {
-                    return Err(self.undo_rename(
+                    return Err(self.give_up(
                         trash,
+                        deleting,
                         &format!("the tree in the trash area cannot be verified: {reason}"),
                     ));
                 }
-                _ => {
-                    // Written to after the rescue: a delta rescue from here.
-                    let receipt = save_and_tag(
-                        self.registry,
-                        self.ident,
-                        &self.record.workspace_id,
-                        &trash.path,
-                        &policy,
-                    )?;
-                    self.delta_rescues += 1;
-                    if !receipt.unchanged {
-                        self.wrote_checkpoint = true;
-                    }
-                    let proven =
-                        verify_objects(&self.store, &receipt.checkpoint_id, &mut self.proven)?;
-                    self.objects_verified += proven.objects;
-                    self.bytes_verified += proven.bytes;
-                    tip = receipt.checkpoint_id;
-                }
+                _ => None,
+            };
+            if let Some(tip) = proven {
+                let known = self.known_from(&check.walked, &tip)?;
+                return Ok(Settled { tip, known });
             }
+            // Written to after the rescue: a delta rescue from here.
+            let receipt = save_and_tag(
+                self.registry,
+                self.ident,
+                &self.record.workspace_id,
+                &trash.path,
+                &policy,
+            )?;
+            self.delta_rescues += 1;
+            if !receipt.unchanged {
+                self.wrote_checkpoint = true;
+            }
+            let proven = verify_objects(&self.store, &receipt.checkpoint_id, &mut self.proven)?;
+            self.objects_verified += proven.objects;
+            self.bytes_verified += proven.bytes;
         }
-        let _ = tip;
-        Err(self.undo_rename(
+        Err(self.give_up(
             trash,
+            deleting,
             &format!(
                 "the tree kept changing after it was moved ({MAX_ROUNDS} delta rescues); a \
                  process is still writing in it"
             ),
         ))
+    }
+
+    /// What the delete may remove, from the walk that proved `tip`. Files the
+    /// platform gives no stat identity for are recognised by the digest the
+    /// rescue manifest holds for them.
+    fn known_from(&self, walked: &Walked, tip: &str) -> Result<Known, CheckpointError> {
+        let needs_digests = walked
+            .entries
+            .iter()
+            .any(|e| matches!(e.kind, WalkEntryKind::File { .. }) && e.stamp.is_none());
+        let mut hashes = HashMap::new();
+        if needs_digests {
+            let manifest = load_manifest(&StoreReader::new(&self.store), tip).map_err(|why| {
+                refusal(
+                    "ws/rescue-unverified",
+                    format!("the rescue checkpoint's manifest could not be read: {why}"),
+                    JsonObject::new(),
+                )
+            })?;
+            for entry in manifest.entries() {
+                if let ManifestEntry::File {
+                    path,
+                    hash: Some(hash),
+                    ..
+                } = entry
+                {
+                    hashes.insert(path.clone(), hash.clone());
+                }
+            }
+        }
+        Ok(Known::from_walk(walked, &hashes))
+    }
+
+    /// The tree cannot be proven or will not hold still. Before any delete it
+    /// is moved back; with one under way it stays in the trash, reported.
+    fn give_up(&self, trash: &Trash, deleting: bool, why: &str) -> CheckpointError {
+        if deleting {
+            stopped(&self.record, why, "ws/tree-changing")
+        } else {
+            self.undo_rename(trash, why)
+        }
     }
 
     /// Move the tree back to its own path and set the record to `ready`, or
@@ -753,6 +848,34 @@ impl<'a> Run<'a> {
         }
     }
 
+    /// The delete found a file the rescue does not account for. Record why in
+    /// the reclaiming record (best effort: the tree and the rescue are what
+    /// matter) and say what to do.
+    fn stopped_changed(&self, what: &str) -> CheckpointError {
+        let note = format!("the delete stopped: {what}");
+        let op = self.op.clone();
+        let _ = self
+            .registry
+            .update("ws-reclaim", &self.record.workspace_id, |r| {
+                if let Some(info) = r.reclaim.as_mut() {
+                    if info.op == op {
+                        info.note = Some(note.clone());
+                    }
+                }
+                Ok(())
+            });
+        stopped(
+            &self.record,
+            format!(
+                "{what}. The tree changed after the rescue was verified (something is still \
+                 writing in it), so nothing further was deleted and nothing that changed was \
+                 lost. Stop whatever is writing in it; running the command below saves what \
+                 changed and then finishes the delete"
+            ),
+            "ws/changed-after-verify",
+        )
+    }
+
     fn stamp(&self) -> Result<(), CheckpointError> {
         let workspace = self.record.workspace_id.clone();
         let head = self.head.clone();
@@ -764,13 +887,21 @@ impl<'a> Run<'a> {
     }
 
     /// Delete the tree's contents and root, and witness that it is gone.
-    fn delete(&self, trash: &Trash, tree: PlatformRootedDir) -> Result<Removed, CheckpointError> {
-        let removed = remove_contents(&tree, &mut |n| {
+    fn delete(
+        &self,
+        trash: &Trash,
+        tree: PlatformRootedDir,
+        known: &Known,
+    ) -> Result<Removed, CheckpointError> {
+        let removed = remove_known(&tree, known, &mut |n| {
             if n == 1 {
                 crash_point("ws-reclaim:mid-delete");
             }
         })
         .map_err(|err| {
+            if err.code == "ws/changed-after-verify" {
+                return self.stopped_changed(&err.message);
+            }
             stopped(
                 &self.record,
                 format!("deleting the tree failed: {}", err.message),

@@ -1,4 +1,4 @@
-//! Deleting a tree through its open directory handle.
+//! Deleting a tree through its open directory handle, and only what is known.
 //!
 //! Never `rm -rf` by path string. The tree to delete is held as a
 //! [`PlatformRootedDir`] (its identity witnessed when it was opened), and
@@ -9,9 +9,31 @@
 //! mount included) and its entries are unlinked by name, so a directory
 //! swapped for a symlink while the delete runs refuses instead of
 //! redirecting the delete, and a symlink is removed as a link and its target
-//! is never entered. A directory is
-//! removed only when empty (`rmdir`), so the kernel's refusal is the last
-//! guard against deleting anything that was not looked at.
+//! is never entered. A directory is removed only when empty (`rmdir`), so the
+//! kernel's refusal is the last guard against deleting anything that was not
+//! looked at.
+//!
+//! # Only what is known
+//!
+//! The rescue proves a snapshot of the tree; the delete runs afterwards. A
+//! process that kept writing in the tree between the two would have its
+//! newest files deleted unsaved. So the delete is not "everything beneath
+//! this directory": it removes only what it can account for. Every file it
+//! unlinks is either
+//!
+//! - in the verified rescue (a [`Known`] manifest), with a stat identity (size,
+//!   mtime, ctime, inode and the rest of the walk's stamp) that still matches
+//!   what was verified, checked on the file itself right before the unlink; or
+//! - inside a region the plan measured as not saved on purpose: an ignored
+//!   root, or protected version-control metadata the plan already approved.
+//!
+//! Anything else, a file that was not there when the tree was verified or a
+//! known file that changed, stops the delete with `ws/changed-after-verify`
+//! and removes nothing further. Directories carry no data of their own (the
+//! save records none) and are removed when they are empty, so an empty
+//! directory created late costs nothing. What remains is the stat-to-unlink
+//! gap of a single file, a few microseconds, and a write by a process that
+//! holds the file open across it.
 //!
 //! Directories the owner made read-only (Go's module cache is the common
 //! case) cannot have their entries removed; the owner bits are restored
@@ -20,11 +42,16 @@
 //! stays in the trash area, the record says so, and nothing is silently
 //! skipped.
 
+use std::collections::{HashMap, HashSet};
+
+use checkpoint_capture::{StatStamp, WalkEntryKind};
 use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
-use checkpoint_fs::{EntryKind, HandleIdentity, PlatformRootedDir};
+use checkpoint_fs::{ByteBudget, EntryKind, EntryMeta, HandleIdentity, PlatformRootedDir};
 
-/// What a deletion removed.
+use crate::observe::Walked;
+
+/// What the delete may remove.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Removed {
     pub files: u64,
@@ -32,6 +59,118 @@ pub struct Removed {
     /// Bytes of regular files unlinked.
     pub bytes: u64,
 }
+
+/// How a verified file is recognised again right before it is unlinked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Witness {
+    /// The walk's stat tuple (size, mtime, ctime, birth time, inode, device,
+    /// mode): equal means the file was not written, replaced or re-linked.
+    Stamp(StatStamp),
+    /// A link, recognised by its target.
+    Link { target: String },
+    /// Where the platform gives no stat tuple (Windows): the content hash the
+    /// rescue manifest holds for the path, re-computed on the file itself.
+    Content { hash: String, size: u64 },
+}
+
+/// The accounting a delete is held to: the verified files and the regions
+/// that are removed without rescue. Built from the walk that proved the
+/// rescue, never from anything the delete itself finds.
+#[derive(Debug, Clone, Default)]
+pub struct Known {
+    files: HashMap<String, Witness>,
+    /// Ignored roots: removed without rescue, the plan measured their size.
+    ignored: HashSet<String>,
+    /// Protected metadata roots (the root's own `.git`, the marker): removed
+    /// without rescue, the plan's checks approved them.
+    protected: HashSet<String>,
+    /// Remove anything, with no accounting: only for a directory whose
+    /// contents are disposable by nature (see [`remove_contents`]).
+    unrestricted: bool,
+}
+
+impl Known {
+    /// The accounting for a tree that was just proven against its rescue.
+    /// `hashes` maps a path to the digest the rescue manifest holds for it,
+    /// for the files the platform gives no stat tuple for. A file with
+    /// neither can never be proven unchanged and so is never in the set: the
+    /// delete stops on it rather than removing it blind.
+    pub fn from_walk(walked: &Walked, hashes: &HashMap<String, String>) -> Known {
+        let mut known = Known::default();
+        for entry in &walked.entries {
+            let witness = match &entry.kind {
+                WalkEntryKind::Link { target } => Some(Witness::Link {
+                    target: target.clone(),
+                }),
+                WalkEntryKind::File { size, .. } => match entry.stamp {
+                    Some(stamp) => Some(Witness::Stamp(stamp)),
+                    None => hashes.get(&entry.path).map(|hash| Witness::Content {
+                        hash: hash.clone(),
+                        size: *size,
+                    }),
+                },
+            };
+            if let Some(witness) = witness {
+                known.files.insert(entry.path.clone(), witness);
+            }
+        }
+        known.ignored = walked
+            .ignored_roots
+            .iter()
+            .map(|r| r.path.clone())
+            .collect();
+        // Only the protected metadata the plan approved is removable: the
+        // root's own `.git`/`.jj`/`.sl` (the version-control probe decided
+        // those) and a workspace marker (registry metadata, not history). A
+        // nested repository or store the walk meets now was not there when
+        // the plan looked, and its history is in no rescue.
+        known.protected = walked
+            .protected
+            .iter()
+            .filter(|path| {
+                matches!(path.as_str(), ".git" | ".jj" | ".sl")
+                    || path.rsplit('/').next() == Some(crate::registry::MARKER_FILE)
+            })
+            .cloned()
+            .collect();
+        known
+    }
+
+    fn unrestricted() -> Known {
+        Known {
+            unrestricted: true,
+            ..Known::default()
+        }
+    }
+
+    fn region(&self, rel: &str, inherited: Region) -> Region {
+        if inherited != Region::Data {
+            inherited
+        } else if self.ignored.contains(rel) {
+            Region::Ignored
+        } else if self.protected.contains(rel) {
+            Region::Protected
+        } else {
+            Region::Data
+        }
+    }
+}
+
+/// Where in the verified tree an entry sits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Region {
+    /// Project data: only verified files may go.
+    Data,
+    /// Beneath an ignored root.
+    Ignored,
+    /// Beneath protected metadata.
+    Protected,
+}
+
+/// Names that are version-control or workspace metadata wherever they
+/// appear: finding one beneath an ignored root, where the plan found none,
+/// means it arrived after the plan, and its history is not in the rescue.
+const METADATA_NAMES: [&str; 4] = [".git", ".jj", ".sl", crate::registry::MARKER_FILE];
 
 fn failure(why: String, path: &str) -> CheckpointError {
     refusal(
@@ -41,50 +180,138 @@ fn failure(why: String, path: &str) -> CheckpointError {
     )
 }
 
-/// Remove everything beneath `dir` (not `dir` itself). `after_each` is
-/// called with the running count of removed entries after every removal; it
-/// is where the crash seam sits.
+/// The delete found something it cannot account for. Nothing further is
+/// removed; the tree stays in the trash and the next run re-verifies it.
+/// (The engine adds what to do about it.)
+fn changed(rel: &str, what: &str) -> CheckpointError {
+    refusal(
+        "ws/changed-after-verify",
+        format!("{rel} {what}"),
+        JsonObject::from([("path", JsonValue::from(rel))]),
+    )
+}
+
+/// Remove what `known` accounts for beneath `dir` (not `dir` itself).
+/// `after_each` is called with the running count of removed entries after
+/// every removal; it is where the crash seam sits.
 ///
 /// A subdirectory that is a mount point of any kind (a bind mount, tmpfs,
 /// container volume) is never entered: the kernel refuses the open
-/// (`RESOLVE_NO_XDEV`, which does not depend on `st_dev`, so it holds for a
-/// bind mount of the same filesystem) and the delete fails with
-/// `ws/delete-failed`, leaving everything not yet removed where it is
-/// (`rm --one-file-system` refuses to cross; this refuses to continue,
-/// because silently skipping would leave a half-deleted tree that reports
-/// success). A kernel that cannot refuse is itself a failure: the delete does
-/// not go on without the guarantee. The device comparison stays as a second
-/// layer.
-pub fn remove_contents(
+/// (`RESOLVE_NO_XDEV`) and the delete fails `ws/delete-failed`, leaving
+/// everything not yet removed where it is (`rm --one-file-system` refuses to
+/// cross; this refuses to continue, because silently skipping would leave a
+/// half-deleted tree that reports success). A kernel that cannot refuse is
+/// itself a failure: the delete does not go on without the guarantee.
+pub fn remove_known(
     dir: &PlatformRootedDir,
+    known: &Known,
     after_each: &mut dyn FnMut(u64),
 ) -> Result<Removed, CheckpointError> {
-    remove_contents_with(dir, after_each, &|parent, child| {
+    remove_with(dir, known, after_each, &|parent, child| {
         parent.device == child.device
     })
 }
 
-/// [`remove_contents`] with the volume comparison supplied: `same_volume`
+/// [`remove_known`] with the volume comparison supplied: `same_volume`
 /// gets the parent's and the child's directory identities. Production uses
 /// device equality; a test that cannot mount anything injects a verdict.
+fn remove_with(
+    dir: &PlatformRootedDir,
+    known: &Known,
+    after_each: &mut dyn FnMut(u64),
+    same_volume: &dyn Fn(HandleIdentity, HandleIdentity) -> bool,
+) -> Result<Removed, CheckpointError> {
+    let mut removed = Removed::default();
+    remove_into(
+        dir,
+        "",
+        Region::Data,
+        known,
+        &mut removed,
+        after_each,
+        same_volume,
+    )?;
+    Ok(removed)
+}
+
+/// Remove EVERYTHING beneath `dir`, with no accounting. The same mechanics as
+/// [`remove_known`] (handle-relative, no-follow, never across a mount) but
+/// none of its refusal to remove what it cannot account for. Only for a
+/// directory whose contents are disposable by nature (git's administrative
+/// directory for a worktree that is gone), and for the tests of how the delete
+/// walks. Never for a user's tree: that is [`remove_known`].
+pub fn remove_contents(
+    dir: &PlatformRootedDir,
+    after_each: &mut dyn FnMut(u64),
+) -> Result<Removed, CheckpointError> {
+    remove_known(dir, &Known::unrestricted(), after_each)
+}
+
+/// [`remove_contents`] with the volume comparison supplied.
 pub fn remove_contents_with(
     dir: &PlatformRootedDir,
     after_each: &mut dyn FnMut(u64),
     same_volume: &dyn Fn(HandleIdentity, HandleIdentity) -> bool,
 ) -> Result<Removed, CheckpointError> {
-    let mut removed = Removed::default();
-    remove_into(dir, "", &mut removed, after_each, same_volume)?;
-    Ok(removed)
+    remove_with(dir, &Known::unrestricted(), after_each, same_volume)
+}
+
+/// Is `meta` (the file's stat right now) the file `witness` verified?
+fn still_verified(
+    dir: &PlatformRootedDir,
+    name: &str,
+    meta: &EntryMeta,
+    witness: &Witness,
+) -> Result<bool, CheckpointError> {
+    Ok(match witness {
+        Witness::Stamp(want) => {
+            meta.kind == EntryKind::File
+                && meta
+                    .facts
+                    .and_then(|facts| StatStamp::from_facts(meta.len, &facts))
+                    == Some(*want)
+        }
+        Witness::Link { target } => {
+            meta.kind == EntryKind::Symlink
+                && dir.symlink_target(name)?.as_deref() == Some(target.as_str())
+        }
+        Witness::Content { hash, size } => {
+            meta.kind == EntryKind::File
+                && meta.len == *size
+                && dir
+                    .hash_file_streaming(name, ByteBudget::FILES_CONTENT)?
+                    .is_some_and(|(_, now)| &now == hash)
+        }
+    })
 }
 
 fn remove_into(
     dir: &PlatformRootedDir,
     shown: &str,
+    inherited: Region,
+    known: &Known,
     removed: &mut Removed,
     after_each: &mut dyn FnMut(u64),
     same_volume: &dyn Fn(HandleIdentity, HandleIdentity) -> bool,
 ) -> Result<(), CheckpointError> {
-    for entry in dir.root_entries()? {
+    let entries = dir.root_entries()?;
+    // A Checkpoints store that appeared beneath an ignored root after the plan
+    // looked: its checkpoints exist nowhere else.
+    if inherited == Region::Ignored
+        && !known.unrestricted
+        && crate::observe::looks_like_store(
+            entries
+                .iter()
+                .filter_map(|e| Some((e.name.to_str()?, e.kind == EntryKind::Dir))),
+        )
+    {
+        return Err(changed(
+            shown.trim_start_matches('/'),
+            "is a Checkpoints store inside an ignored directory, and appeared after the plan \
+             found none",
+        ));
+    }
+    for entry in entries {
         let Some(name) = entry.name.to_str() else {
             return Err(failure(
                 format!(
@@ -96,6 +323,15 @@ fn remove_into(
             ));
         };
         let here = format!("{shown}/{name}");
+        let rel = here.trim_start_matches('/');
+        let region = known.region(rel, inherited);
+        if region == Region::Ignored && METADATA_NAMES.contains(&name) && !known.unrestricted {
+            return Err(changed(
+                rel,
+                "is version-control or workspace metadata inside an ignored directory, and \
+                 appeared after the plan found none",
+            ));
+        }
         let kind = match entry.kind {
             EntryKind::Unknown => match dir.metadata(name)? {
                 Some(meta) => meta.kind,
@@ -110,7 +346,8 @@ fn remove_into(
                 Err(first) if first.code == "fs/mount-boundary" => {
                     return Err(failure(
                         format!(
-                            "{here} is a mount point (the kernel refused to enter it); it was                              not entered and nothing in it was touched"
+                            "{here} is a mount point (the kernel refused to enter it); it was \
+                             not entered and nothing in it was touched"
                         ),
                         &here,
                     ));
@@ -153,7 +390,15 @@ fn remove_into(
                     dir.chmod_dir(name, mode | 0o700)?;
                 }
             }
-            remove_into(&child, &here, removed, after_each, same_volume)?;
+            remove_into(
+                &child,
+                &here,
+                region,
+                known,
+                removed,
+                after_each,
+                same_volume,
+            )?;
             drop(child);
             match dir.remove_empty_dir(name) {
                 Ok(()) => removed.dirs += 1,
@@ -164,8 +409,33 @@ fn remove_into(
                 }
             }
         } else {
-            let len = match dir.metadata(name)? {
-                Some(meta) if meta.kind == EntryKind::File => meta.len,
+            let meta = match dir.metadata(name)? {
+                Some(meta) => meta,
+                // Gone since the listing: that is the goal.
+                None => continue,
+            };
+            if region == Region::Data && !known.unrestricted {
+                // Project data: only a file the rescue holds, unchanged.
+                match known.files.get(rel) {
+                    None => {
+                        return Err(changed(
+                            rel,
+                            "is not in the rescue (it was created after the tree was verified)",
+                        ))
+                    }
+                    Some(witness) => {
+                        if !still_verified(dir, name, &meta, witness)? {
+                            return Err(changed(
+                                rel,
+                                "differs from the file that was rescued (it was written, \
+                                 replaced or re-linked after the tree was verified)",
+                            ));
+                        }
+                    }
+                }
+            }
+            let len = match meta.kind {
+                EntryKind::File => meta.len,
                 _ => 0,
             };
             dir.remove_entry(name)
@@ -311,5 +581,278 @@ mod tests {
         let err = remove_contents(&dir, &mut |_| {}).unwrap_err();
         assert_eq!(err.code, "ws/delete-failed");
         assert!(root.join(odd).exists(), "it is still there, not skipped");
+    }
+}
+
+/// The accounting: the delete removes only what the verified walk saw,
+/// unchanged, and what is ignored or approved on purpose. Every case here
+/// uses a real tree, a real walk and real files.
+#[cfg(all(test, unix))]
+mod known_tests {
+    use super::*;
+    use crate::classify::Policy;
+    use crate::observe::observe_files;
+    use checkpoint_capture::{Boundary, IgnoreSet};
+    use std::path::{Path, PathBuf};
+
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new(label: &str) -> Temp {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "ckpt-ws-known-{label}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Temp(path)
+        }
+
+        /// Write a file, then age its mtime by an hour, so a later rewrite
+        /// differs from it whatever the filesystem's timestamp granularity
+        /// (a coarse clock would otherwise let a rewrite in the same tick
+        /// look untouched, and the test would flake).
+        fn write(&self, rel: &str, body: &str) {
+            let path = self.0.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, body).unwrap();
+            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The walk a reclaim proves the tree with, over `.ckptignore` = `target/`.
+    fn walk(root: &Path) -> Walked {
+        let rooted = PlatformRootedDir::open(root).unwrap();
+        let policy = Policy {
+            ignore: IgnoreSet::from_text("target/\n"),
+            boundary: Boundary::new(root),
+        };
+        observe_files(&rooted, &policy).unwrap()
+    }
+
+    fn standard(label: &str) -> Temp {
+        let t = Temp::new(label);
+        t.write("src/lib.rs", "pub fn a() {}\n");
+        t.write("docs/notes.md", "notes\n");
+        t.write("target/debug/app", "binary");
+        t.write(".git/HEAD", "ref: refs/heads/main\n");
+        t.write(".checkpoint-workspace", "{}");
+        t
+    }
+
+    fn run(temp: &Temp, known: &Known) -> Result<Removed, CheckpointError> {
+        let dir = PlatformRootedDir::open(&temp.0).unwrap();
+        remove_known(&dir, known, &mut |_| {})
+    }
+
+    fn left(temp: &Temp) -> Vec<String> {
+        let mut out = Vec::new();
+        fn walk_dir(root: &Path, here: &Path, out: &mut Vec<String>) {
+            for entry in std::fs::read_dir(here).unwrap() {
+                let entry = entry.unwrap();
+                let rel = entry
+                    .path()
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                if entry.file_type().unwrap().is_dir() {
+                    walk_dir(root, &entry.path(), out);
+                } else {
+                    out.push(rel);
+                }
+            }
+        }
+        walk_dir(&temp.0, &temp.0, &mut out);
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn exactly_what_was_verified_ignored_or_approved_is_removed() {
+        let t = standard("exact");
+        let known = Known::from_walk(&walk(&t.0), &HashMap::new());
+        let removed = run(&t, &known).unwrap();
+        assert!(left(&t).is_empty());
+        // 2 data files + target/debug/app + .git/HEAD + the marker.
+        assert_eq!(removed.files, 5);
+    }
+
+    #[test]
+    fn a_file_created_after_the_walk_stops_the_delete_and_survives() {
+        let t = standard("created");
+        let known = Known::from_walk(&walk(&t.0), &HashMap::new());
+        t.write("src/new.rs", "written late\n");
+        let err = run(&t, &known).unwrap_err();
+        assert_eq!(err.code, "ws/changed-after-verify");
+        assert!(err.message.contains("src/new.rs"), "{}", err.message);
+        assert!(left(&t).contains(&"src/new.rs".to_string()));
+        assert_eq!(
+            std::fs::read_to_string(t.0.join("src/new.rs")).unwrap(),
+            "written late\n"
+        );
+    }
+
+    #[test]
+    fn a_known_file_that_changed_stops_the_delete_whatever_its_size() {
+        // Same size, so a size check alone would pass it: the stamp's
+        // mtime/ctime/inode catch it.
+        let t = standard("changed");
+        let known = Known::from_walk(&walk(&t.0), &HashMap::new());
+        std::fs::write(t.0.join("docs/notes.md"), "NOTES\n").unwrap();
+        let err = run(&t, &known).unwrap_err();
+        assert_eq!(err.code, "ws/changed-after-verify");
+        assert!(err.message.contains("docs/notes.md"), "{}", err.message);
+        assert_eq!(
+            std::fs::read_to_string(t.0.join("docs/notes.md")).unwrap(),
+            "NOTES\n"
+        );
+    }
+
+    #[test]
+    fn a_known_file_replaced_by_another_with_the_same_content_stops_the_delete() {
+        let t = standard("replaced");
+        let known = Known::from_walk(&walk(&t.0), &HashMap::new());
+        std::fs::remove_file(t.0.join("docs/notes.md")).unwrap();
+        t.write("docs/notes.md", "notes\n");
+        let err = run(&t, &known).unwrap_err();
+        assert_eq!(err.code, "ws/changed-after-verify");
+        assert!(left(&t).contains(&"docs/notes.md".to_string()));
+    }
+
+    #[test]
+    fn a_link_is_recognised_by_its_target() {
+        let t = standard("link");
+        std::os::unix::fs::symlink("src/lib.rs", t.0.join("alias")).unwrap();
+        let known = Known::from_walk(&walk(&t.0), &HashMap::new());
+        std::fs::remove_file(t.0.join("alias")).unwrap();
+        std::os::unix::fs::symlink("elsewhere", t.0.join("alias")).unwrap();
+        let err = run(&t, &known).unwrap_err();
+        assert_eq!(err.code, "ws/changed-after-verify");
+        assert!(err.message.contains("alias"), "{}", err.message);
+        assert!(std::fs::symlink_metadata(t.0.join("alias")).is_ok());
+    }
+
+    #[test]
+    fn anything_beneath_an_ignored_root_goes_without_accounting() {
+        let t = standard("ignored");
+        let known = Known::from_walk(&walk(&t.0), &HashMap::new());
+        t.write("target/late/obj.o", "late build output");
+        std::fs::create_dir_all(t.0.join("target/empty-late")).unwrap();
+        let removed = run(&t, &known).unwrap();
+        assert!(left(&t).is_empty());
+        assert!(removed.files >= 6);
+    }
+
+    #[test]
+    fn a_new_empty_directory_carries_no_data_and_goes() {
+        let t = standard("emptydir");
+        let known = Known::from_walk(&walk(&t.0), &HashMap::new());
+        std::fs::create_dir_all(t.0.join("src/fresh/deeper")).unwrap();
+        run(&t, &known).unwrap();
+        assert!(left(&t).is_empty());
+        assert_eq!(std::fs::read_dir(&t.0).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn metadata_that_arrives_beneath_an_ignored_root_stops_the_delete() {
+        for name in [".git", ".jj", ".sl", ".checkpoint-workspace"] {
+            let t = standard("late-meta");
+            let known = Known::from_walk(&walk(&t.0), &HashMap::new());
+            t.write(&format!("target/late/lib/{name}"), "x");
+            let err = run(&t, &known).unwrap_err();
+            assert_eq!(err.code, "ws/changed-after-verify", "{name}");
+            assert!(
+                err.message.contains(&format!("target/late/lib/{name}")),
+                "{name}"
+            );
+            assert!(
+                t.0.join(format!("target/late/lib/{name}")).exists(),
+                "{name}"
+            );
+        }
+        // A store beneath an ignored root, too.
+        let t = standard("late-store");
+        let known = Known::from_walk(&walk(&t.0), &HashMap::new());
+        t.write("target/late/s/store.json", "{}");
+        for sub in ["heads", "records", "objects"] {
+            std::fs::create_dir_all(t.0.join("target/late/s").join(sub)).unwrap();
+        }
+        let err = run(&t, &known).unwrap_err();
+        assert_eq!(err.code, "ws/changed-after-verify");
+        assert!(err.message.contains("target/late/s"), "{}", err.message);
+    }
+
+    #[test]
+    fn only_the_approved_protected_metadata_is_removable() {
+        // The root's own `.git` and the marker were approved by the plan.
+        // A nested repository the walk meets now was not.
+        let t = standard("protected");
+        t.write("vendor/dep/.git/HEAD", "ref: refs/heads/main\n");
+        t.write("vendor/dep/lib.c", "int x;\n");
+        let known = Known::from_walk(&walk(&t.0), &HashMap::new());
+        let err = run(&t, &known).unwrap_err();
+        assert_eq!(err.code, "ws/changed-after-verify");
+        assert!(left(&t).contains(&"vendor/dep/.git/HEAD".to_string()));
+    }
+
+    #[test]
+    fn without_a_stat_identity_a_file_is_recognised_by_its_digest() {
+        // Where the platform gives no stat tuple (Windows), the digest the
+        // rescue manifest holds stands in for it, re-computed on the file.
+        let t = standard("content");
+        let mut walked = walk(&t.0);
+        for entry in &mut walked.entries {
+            entry.stamp = None;
+        }
+        let digest = |body: &str| checkpoint_format::sha256_hex(body.as_bytes());
+        let hashes: HashMap<String, String> = [
+            ("src/lib.rs".to_string(), digest("pub fn a() {}\n")),
+            ("docs/notes.md".to_string(), digest("notes\n")),
+        ]
+        .into();
+        let known = Known::from_walk(&walked, &hashes);
+        // Unchanged: removed.
+        run(&t, &known).unwrap();
+        assert!(left(&t).is_empty());
+
+        // Same size, different bytes: stopped.
+        let t = standard("content-changed");
+        let mut walked = walk(&t.0);
+        for entry in &mut walked.entries {
+            entry.stamp = None;
+        }
+        let known = Known::from_walk(&walked, &hashes);
+        std::fs::write(t.0.join("docs/notes.md"), "NOTES\n").unwrap();
+        let err = run(&t, &known).unwrap_err();
+        assert_eq!(err.code, "ws/changed-after-verify");
+        assert!(left(&t).contains(&"docs/notes.md".to_string()));
+
+        // No stamp and no digest: it can never be proven, so it is never removed.
+        let t = standard("content-unknown");
+        let mut walked = walk(&t.0);
+        for entry in &mut walked.entries {
+            entry.stamp = None;
+        }
+        let known = Known::from_walk(&walked, &HashMap::new());
+        let err = run(&t, &known).unwrap_err();
+        assert_eq!(err.code, "ws/changed-after-verify");
+        assert!(
+            left(&t).contains(&"src/lib.rs".to_string())
+                || left(&t).contains(&"docs/notes.md".to_string())
+        );
     }
 }
