@@ -1,6 +1,6 @@
 //! Tests for `BlobReader` — deterministic, tempdir-based, never touching a
 //! real `.checkpoints` store. The one exception is the fixture test, which
-//! COPIES a real JS-written blob out of `checkpoint-conformance/fixtures/`
+//! COPIES a real blob out of `checkpoint-conformance/fixtures/`
 //! into its own temp dir before reading (the fixture is never read in place
 //! by a test that could write).
 
@@ -161,9 +161,8 @@ fn corrupt_object_is_reported_and_left_in_place() {
     );
     assert_eq!(error.detail.get("quarantined"), Some(&JsonValue::Null));
 
-    // Read-only divergence from the JS: the bytes are NOT quarantined — the
-    // object is still there, no quarantine dir was created, and a second
-    // read reports cas/corrupt-object again (JS: cas/missing-object).
+    // A read never quarantines: the bytes stay in place, no quarantine dir
+    // is created, and a second read reports cas/corrupt-object again.
     assert!(path.exists());
     assert!(!store.paths.quarantine_dir.exists());
     let second = reader.read_bytes(&hash).unwrap_err();
@@ -203,9 +202,8 @@ fn descriptors_of_any_other_shape_are_refused_by_name() {
     let hash = store.place(b"content");
     let reader = store.reader();
 
-    // The JS matrix (test/checkpoint-engine.test.mjs "content reads back
-    // whole, and a descriptor of any other shape is refused"): chunked,
-    // undefined kind, null — plus every other non-"whole" shape.
+    // Whole-content reads: a descriptor of any other shape is refused
+    // (chunked, undefined kind, null, and every other non-"whole" shape).
     let bad = [
         JsonValue::Object(JsonObject::from([
             ("kind", JsonValue::from("chunked")),
@@ -230,7 +228,7 @@ fn descriptors_of_any_other_shape_are_refused_by_name() {
         );
     }
 
-    // A non-64-hex string hash goes through the JS regex gate verbatim.
+    // A non-64-hex string hash is refused by the hash regex gate verbatim.
     let error = reader
         .read_all(&JsonValue::Object(JsonObject::from([
             ("kind", JsonValue::from("whole")),
@@ -244,7 +242,8 @@ fn descriptors_of_any_other_shape_are_refused_by_name() {
         JsonObject::from([("hash", JsonValue::from("xyz"))])
     );
 
-    // Non-string hashes reproduce the JS String() coercion in the message.
+    // Non-string hashes are rendered in the message as a dynamically typed
+    // host prints them.
     for (value, rendered) in [
         (JsonValue::Null, "null"),
         (JsonValue::Bool(true), "true"),
@@ -270,8 +269,8 @@ fn descriptors_of_any_other_shape_are_refused_by_name() {
         assert_eq!(error.detail, JsonObject::from([("hash", value)]));
     }
 
-    // A missing hash key is `undefined` in JS: the message matches the JS
-    // coercion, the detail carries null (JsonValue has no undefined).
+    // A missing hash key prints `undefined` in the message; the detail
+    // carries null (JsonValue has no undefined).
     let error = reader
         .read_all(&JsonValue::Object(JsonObject::from([(
             "kind",
@@ -294,7 +293,7 @@ fn symlinked_object_file_is_unreadable_never_read_through() {
     let hash = hash_of(bytes);
 
     // A symlink at the object path pointing at bytes that DO hash correctly:
-    // the JS would serve them (stat/open follow symlinks); we fail closed.
+    // an ordinary stat/open would serve them (they follow symlinks); we fail closed.
     let outside = store.root.join("outside.bin");
     fs::write(&outside, bytes).unwrap();
     let object_path = store
@@ -383,7 +382,7 @@ fn unreadable_object_is_cannot_tell_never_absent() {
     let shard_dir = store.paths.objects_dir.join(hash.shard());
 
     // Deny access at the shard directory so even stat fails (a chmod 000
-    // FILE still stats fine; the JS propagates EACCES either way).
+    // FILE still stats fine; EACCES is propagated either way).
     fs::set_permissions(&shard_dir, fs::Permissions::from_mode(0o000)).unwrap();
 
     for error in [
@@ -393,9 +392,9 @@ fn unreadable_object_is_cannot_tell_never_absent() {
     ] {
         assert_eq!(error.kind, ErrorKind::Refusal);
         assert_eq!(error.code, "cas/object-unreadable");
-        // The Node errno spelling, byte-exact: the JS propagates a raw OS
-        // error whose `.code` is "EACCES", and cannot-tell surfaces read
-        // exactly this from detail.code.
+        // The errno spelling, byte-exact: a raw OS error whose code is
+        // "EACCES", and cannot-tell surfaces read exactly this from
+        // detail.code.
         assert_eq!(error.detail.get("code"), Some(&JsonValue::from("EACCES")));
         assert_eq!(
             error.detail.get("io_kind"),
@@ -446,12 +445,12 @@ fn io_error_kind_discriminates_unreadable_causes() {
 
 #[test]
 fn real_js_written_blob_verifies() {
-    // Lane C fixture, READ-ONLY source, copied into our temp dir first.
+    // A committed conformance fixture, read-only, copied into our temp dir first.
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../checkpoint-conformance/fixtures/full-lanes/objects/dd/ddfbf4d52923d9deeab8b358263f2260e9f84b843a28709d318cb68764690886");
     assert!(
         fixture.is_file(),
-        "checkpoint-conformance fixtures not present at {fixture:?} — a vacuous green is false evidence (F-10)"
+        "checkpoint-conformance fixtures not present at {fixture:?} — a vacuous green is false evidence"
     );
     let bytes = fs::read(&fixture).unwrap();
     let hash = ContentHash::new(fixture.file_name().unwrap().to_str().unwrap()).unwrap();
