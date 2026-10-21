@@ -44,6 +44,7 @@ pub(super) fn args(control: &Path) -> ExecuteArgs {
 
 /// Store CAS blob by layout shape (objects/<hh>/<hash>) — read back through
 /// the REAL BlobReader the executor consumes.
+#[cfg_attr(windows, allow(dead_code))] // its one caller is not built on Windows
 pub(super) fn put_blob(store: &Path, bytes: &[u8]) -> String {
     let hash = sha(bytes);
     let shard = checkpoint_format::layout(store)

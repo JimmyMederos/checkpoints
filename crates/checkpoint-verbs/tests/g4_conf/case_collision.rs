@@ -1,9 +1,4 @@
 use checkpoint_format::{JsonObject, JsonValue};
-use checkpoint_restore::announce::ManifestEntry;
-use checkpoint_restore::execute::{confirm_plan, execute_restore, RestorePlan};
-
-use super::common::TempDir;
-use super::support::{args, authority, put_blob, FakeRescue, THRESHOLDS};
 
 // ---------------------------------------------------------------------------
 // CASE COLLISIONS (restore torture law 5). PLANNER RUNGS called DIRECTLY
@@ -176,8 +171,19 @@ fn case_collision_control_plans_ok_keeping_both_distinct() {
 /// EXECUTOR HALF: on THIS (case-sensitive) platform two entries differing
 /// only in case are TWO DISTINCT FILES, each restored BYTE-CORRECT against
 /// ITS OWN digest, through the real executor and the real CAS reader.
+///
+/// Not on Windows: there the two names are one file. The planner refuses such
+/// a manifest there (`files/case-collision`, `plan_units`, `g4_conf_windows`),
+/// so a plan that reaches the executor never holds both.
+#[cfg(not(windows))]
 #[test]
 fn case_collision_stays_distinct_on_case_sensitive_platforms() {
+    use checkpoint_restore::announce::ManifestEntry;
+    use checkpoint_restore::execute::{confirm_plan, execute_restore, RestorePlan};
+
+    use super::common::TempDir;
+    use super::support::{args, authority, put_blob, FakeRescue, THRESHOLDS};
+
     let upper = b"FLAG UPPER BYTES";
     let lower = b"flag lower bytes";
     // A real store holding both blobs; the executor reads content ONLY

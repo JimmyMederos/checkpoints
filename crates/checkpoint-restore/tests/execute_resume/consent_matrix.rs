@@ -176,9 +176,8 @@ fn consent_matrix_every_binding_field_stales_independently() {
         mutate(&mut mutated);
         // The mutation names carry `/`, `:` and the like, which are not file
         // name characters everywhere (`:` is not one on Windows).
-        let control = t
-            .0
-            .join(format!("control-{name}").replace(|c: char| !c.is_ascii_alphanumeric(), "_"));
+        let control =
+            t.0.join(format!("control-{name}").replace(|c: char| !c.is_ascii_alphanumeric(), "_"));
         std::fs::create_dir_all(&control).unwrap();
         let err = checkpoint_restore::execute::execute_restore::<FakeRescue>(
             &auth,

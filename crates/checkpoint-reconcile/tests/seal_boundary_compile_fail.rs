@@ -394,7 +394,10 @@ fn fixture_dir(base: &TempTree, pkg: &str, body: &str) -> PathBuf {
         .replace("{{PKG}}", pkg)
         .replace("{{RECONCILE}}", &slashed(RECONCILE))
         .replace("{{RESTORE}}", &slashed(RESTORE_MANIFEST_DIR))
-        .replace("{{FS}}", &slashed(&format!("{}/../checkpoint-fs", RECONCILE)))
+        .replace(
+            "{{FS}}",
+            &slashed(&format!("{}/../checkpoint-fs", RECONCILE)),
+        )
         .replace(
             "{{FORMAT}}",
             &slashed(&format!("{}/../checkpoint-format", RECONCILE)),
