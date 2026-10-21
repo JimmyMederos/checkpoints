@@ -222,8 +222,9 @@ impl StatStamp {
             && self.present == other.present
     }
 
-    /// The newest timestamp in the tuple: what the racy rule compares.
-    fn newest_ns(&self) -> i128 {
+    /// The newest timestamp in the tuple (the later of modification and
+    /// change time): what the racy rule compares.
+    pub fn newest_ns(&self) -> i128 {
         let ctime = if self.present & HAS_CTIME != 0 {
             i128::from(self.ctime_ns)
         } else {

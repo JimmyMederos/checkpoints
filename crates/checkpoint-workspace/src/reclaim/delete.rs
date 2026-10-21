@@ -107,10 +107,10 @@ impl Known {
     /// removed blind.
     pub fn from_walk(walked: &Walked, hashes: &HashMap<String, String>) -> Known {
         let mut known = Known::default();
-        // Taken after the walk: no stat in it is later than this.
-        let walked_at_ns = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(i128::MAX, |d| d.as_nanos() as i128);
+        // The clock the walk began at (not one read later, after the store
+        // was consulted: that can be seconds after the stats and would let
+        // fewer files count as racy).
+        let walked_at_ns = walked.started_at_ns;
         let margin_ns = checkpoint_capture::stat_cache::DEFAULT_RACY_MARGIN.as_nanos() as i128;
         for entry in &walked.entries {
             let witness = match &entry.kind {
@@ -121,7 +121,9 @@ impl Known {
                     Some(stamp) => Some(Witness::Stamp {
                         stamp,
                         hash: hashes.get(&entry.path).cloned(),
-                        racy: stamp.mtime_ns() >= walked_at_ns - margin_ns,
+                        // As the stat cache's own rule: the NEWEST of the
+                        // two times within the margin of the walk.
+                        racy: stamp.newest_ns() >= walked_at_ns - margin_ns,
                     }),
                     None => hashes.get(&entry.path).map(|hash| Witness::Content {
                         hash: hash.clone(),
@@ -684,6 +686,33 @@ mod known_tests {
         observe_files(&rooted, &policy).unwrap()
     }
 
+    /// The digest of every file under `root` (what the rescue manifest holds).
+    /// Files written moments ago have a fresh change time, which is within the
+    /// racy margin of the walk, so the delete re-reads them against these.
+    fn digests_of(root: &Path) -> HashMap<String, String> {
+        fn visit(root: &Path, here: &Path, out: &mut HashMap<String, String>) {
+            for entry in std::fs::read_dir(here).unwrap() {
+                let entry = entry.unwrap();
+                let kind = entry.file_type().unwrap();
+                if kind.is_dir() {
+                    visit(root, &entry.path(), out);
+                } else if kind.is_file() {
+                    let rel = entry
+                        .path()
+                        .strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned();
+                    let bytes = std::fs::read(entry.path()).unwrap();
+                    out.insert(rel, checkpoint_format::sha256_hex(&bytes));
+                }
+            }
+        }
+        let mut out = HashMap::new();
+        visit(root, root, &mut out);
+        out
+    }
+
     fn standard(label: &str) -> Temp {
         let t = Temp::new(label);
         t.write("src/lib.rs", "pub fn a() {}\n");
@@ -725,7 +754,7 @@ mod known_tests {
     #[test]
     fn exactly_what_was_verified_ignored_or_approved_is_removed() {
         let t = standard("exact");
-        let known = Known::from_walk(&walk(&t.0), &HashMap::new());
+        let known = Known::from_walk(&walk(&t.0), &digests_of(&t.0));
         let removed = run(&t, &known).unwrap();
         assert!(left(&t).is_empty());
         // 2 data files + target/debug/app + .git/HEAD + the marker.
@@ -735,7 +764,7 @@ mod known_tests {
     #[test]
     fn a_file_created_after_the_walk_stops_the_delete_and_survives() {
         let t = standard("created");
-        let known = Known::from_walk(&walk(&t.0), &HashMap::new());
+        let known = Known::from_walk(&walk(&t.0), &digests_of(&t.0));
         t.write("src/new.rs", "written late\n");
         let err = run(&t, &known).unwrap_err();
         assert_eq!(err.code, "ws/changed-after-verify");
@@ -752,7 +781,7 @@ mod known_tests {
         // Same size, so a size check alone would pass it: the stamp's
         // mtime/ctime/inode catch it.
         let t = standard("changed");
-        let known = Known::from_walk(&walk(&t.0), &HashMap::new());
+        let known = Known::from_walk(&walk(&t.0), &digests_of(&t.0));
         std::fs::write(t.0.join("docs/notes.md"), "NOTES\n").unwrap();
         let err = run(&t, &known).unwrap_err();
         assert_eq!(err.code, "ws/changed-after-verify");
@@ -766,7 +795,7 @@ mod known_tests {
     #[test]
     fn a_known_file_replaced_by_another_with_the_same_content_stops_the_delete() {
         let t = standard("replaced");
-        let known = Known::from_walk(&walk(&t.0), &HashMap::new());
+        let known = Known::from_walk(&walk(&t.0), &digests_of(&t.0));
         std::fs::remove_file(t.0.join("docs/notes.md")).unwrap();
         t.write("docs/notes.md", "notes\n");
         let err = run(&t, &known).unwrap_err();
@@ -778,7 +807,7 @@ mod known_tests {
     fn a_link_is_recognised_by_its_target() {
         let t = standard("link");
         std::os::unix::fs::symlink("src/lib.rs", t.0.join("alias")).unwrap();
-        let known = Known::from_walk(&walk(&t.0), &HashMap::new());
+        let known = Known::from_walk(&walk(&t.0), &digests_of(&t.0));
         std::fs::remove_file(t.0.join("alias")).unwrap();
         std::os::unix::fs::symlink("elsewhere", t.0.join("alias")).unwrap();
         let err = run(&t, &known).unwrap_err();
@@ -790,7 +819,7 @@ mod known_tests {
     #[test]
     fn anything_beneath_an_ignored_root_goes_without_accounting() {
         let t = standard("ignored");
-        let known = Known::from_walk(&walk(&t.0), &HashMap::new());
+        let known = Known::from_walk(&walk(&t.0), &digests_of(&t.0));
         t.write("target/late/obj.o", "late build output");
         std::fs::create_dir_all(t.0.join("target/empty-late")).unwrap();
         let removed = run(&t, &known).unwrap();
@@ -801,7 +830,7 @@ mod known_tests {
     #[test]
     fn a_new_empty_directory_carries_no_data_and_goes() {
         let t = standard("emptydir");
-        let known = Known::from_walk(&walk(&t.0), &HashMap::new());
+        let known = Known::from_walk(&walk(&t.0), &digests_of(&t.0));
         std::fs::create_dir_all(t.0.join("src/fresh/deeper")).unwrap();
         run(&t, &known).unwrap();
         assert!(left(&t).is_empty());
@@ -812,7 +841,7 @@ mod known_tests {
     fn metadata_that_arrives_beneath_an_ignored_root_stops_the_delete() {
         for name in [".git", ".jj", ".sl", ".checkpoint-workspace"] {
             let t = standard("late-meta");
-            let known = Known::from_walk(&walk(&t.0), &HashMap::new());
+            let known = Known::from_walk(&walk(&t.0), &digests_of(&t.0));
             t.write(&format!("target/late/lib/{name}"), "x");
             let err = run(&t, &known).unwrap_err();
             assert_eq!(err.code, "ws/changed-after-verify", "{name}");
@@ -827,7 +856,7 @@ mod known_tests {
         }
         // A store beneath an ignored root, too.
         let t = standard("late-store");
-        let known = Known::from_walk(&walk(&t.0), &HashMap::new());
+        let known = Known::from_walk(&walk(&t.0), &digests_of(&t.0));
         t.write("target/late/s/store.json", "{}");
         for sub in ["heads", "records", "objects"] {
             std::fs::create_dir_all(t.0.join("target/late/s").join(sub)).unwrap();
@@ -844,7 +873,7 @@ mod known_tests {
         let t = standard("protected");
         t.write("vendor/dep/.git/HEAD", "ref: refs/heads/main\n");
         t.write("vendor/dep/lib.c", "int x;\n");
-        let known = Known::from_walk(&walk(&t.0), &HashMap::new());
+        let known = Known::from_walk(&walk(&t.0), &digests_of(&t.0));
         let err = run(&t, &known).unwrap_err();
         assert_eq!(err.code, "ws/changed-after-verify");
         assert!(left(&t).contains(&"vendor/dep/.git/HEAD".to_string()));
@@ -1000,8 +1029,9 @@ mod witness_tests {
         let known = Known::from_walk(&walk(&t.0), &HashMap::new());
         let err = run(&t, &known).unwrap_err();
         assert_eq!(err.code, "ws/changed-after-verify");
-        // The first name went (its stamp was whole); the other is kept.
-        assert_eq!(std::fs::read_dir(&t.0).unwrap().count(), 1);
+        // Nothing was removed blind: the files were just written (their
+        // change time is within the racy margin), so each needs its digest.
+        assert_eq!(std::fs::read_dir(&t.0).unwrap().count(), 2);
     }
 
     #[test]
@@ -1042,5 +1072,42 @@ mod witness_tests {
         let err = run(&t, &known).unwrap_err();
         assert_eq!(err.code, "ws/changed-after-verify");
         assert!(t.0.join("fresh.txt").exists());
+    }
+
+    #[test]
+    fn the_racy_margin_is_measured_from_when_the_walk_began_not_from_when_it_is_used() {
+        // The file's newest time is 1 s after the walk began, so it is within
+        // the margin of the walk. The accounting is built "much later" (as
+        // after verifying objects and reading a manifest): measured from that
+        // later clock the file would look old and unchanged by stamp alone.
+        let t = Temp::new("clock");
+        t.write(
+            "fresh.txt",
+            "fresh
+",
+            Some(3600),
+        );
+        let mut walked = walk(&t.0);
+        let entry = walked
+            .entries
+            .iter()
+            .find(|e| e.path == "fresh.txt")
+            .unwrap();
+        let newest = entry.stamp.unwrap().newest_ns();
+        walked.started_at_ns = newest - 1_000_000_000;
+        let known = Known::from_walk(&walked, &HashMap::new());
+        let err = run(&t, &known).unwrap_err();
+        assert_eq!(err.code, "ws/changed-after-verify");
+        assert!(t.0.join("fresh.txt").exists());
+        // With a digest to re-read against it goes, as it should.
+        let known = Known::from_walk(
+            &walked,
+            &digests(&[(
+                "fresh.txt",
+                "fresh
+",
+            )]),
+        );
+        run(&t, &known).unwrap();
     }
 }

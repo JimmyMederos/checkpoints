@@ -58,6 +58,12 @@ pub struct Walked {
     /// ignored directory above it. Measured, never saved, and its history
     /// exists nowhere else unless the owner says so.
     pub protected_in_ignored: Vec<String>,
+    /// The wall clock (ns since the epoch) taken BEFORE the walk made its
+    /// first stat: no stamp in `entries` is older than this. A delete that
+    /// asks "was this file modified within the racy margin of the walk" must
+    /// ask against this, not against a clock read after the store was
+    /// consulted, which can be seconds later.
+    pub started_at_ns: i128,
 }
 
 impl Walked {
@@ -104,6 +110,9 @@ fn observe_inner(
     measure_under: Option<&Path>,
     policy: &Policy,
 ) -> Result<Walked, CheckpointError> {
+    let started_at_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as i128);
     let observed = observe_tree(
         rooted,
         &policy.boundary,
@@ -154,6 +163,7 @@ fn observe_inner(
         cannot_tell,
         mounts,
         protected_in_ignored,
+        started_at_ns,
     })
 }
 
