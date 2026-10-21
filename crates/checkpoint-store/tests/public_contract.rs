@@ -196,11 +196,13 @@ fn store_owned_refusal_snapshot_is_exact() {
         "save/tree-changed",
         "store/config-unstamped",
         "store/kdf-salt-missing",
+        "store/no-config",
         "store/parent-swapped",
         "store/parent-symlink",
         "store/root-symlink",
         "undo/escalate-to-journal",
         "undo/nothing-to-undo",
+        "upgrade/readback-failed",
     ])
     .into_iter()
     .map(str::to_string)

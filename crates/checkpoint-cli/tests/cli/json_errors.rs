@@ -342,6 +342,25 @@ const REFUSALS: &[(&str, &[&str], Option<&str>, i32)] = &[
         Some("ws/no-such-path"),
         1,
     ),
+    // `upgrade`: no store, a misspelt flag, and a busy store.
+    (
+        "upgrade without a store",
+        &["upgrade", "--store", "{NOSTORE}"],
+        Some("cli/no-project"),
+        1,
+    ),
+    (
+        "upgrade misspelt repack",
+        &["upgrade", "--repak"],
+        Some("cli/unknown-flag"),
+        2,
+    ),
+    (
+        "upgrade into a busy store",
+        &["{LOCKED}", "upgrade", "--repack", "--lock-timeout", "0"],
+        Some("lock/timeout"),
+        4,
+    ),
     // A busy store: exit 4, retryable.
     (
         "save into a busy store",

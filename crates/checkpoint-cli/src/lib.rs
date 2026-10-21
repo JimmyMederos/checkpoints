@@ -51,6 +51,7 @@ mod report_verbs;
 mod restore_verb;
 pub mod store;
 mod travel_verbs;
+mod upgrade_verb;
 mod ws_reclaim_verbs;
 mod ws_registry_verbs;
 mod ws_verbs;
@@ -108,6 +109,16 @@ const USAGE: &str = "ckpt — views over a checkpoint store (immutable records, 
                               [--] <paths>...
   ckpt restore       [<ref>] [--scopes <csv>] [--lanes <csv>] [--dry-run]
   ckpt gc            [--dry-run] [--yes]
+  ckpt upgrade       [--store <dir>] [--repack] [--dry-run]
+                     bring a schema 1.x store (loose objects only) to schema
+                     2.0, which may hold packs. Rewrites store.json under the
+                     store lock, durably; --repack also moves the loose objects
+                     smaller than 1 MiB into packs, deleting each loose file
+                     only after the pack is durable and the object has been
+                     read back from it and re-hashed. Safe to interrupt and
+                     run again. Older ckpt binaries REFUSE a 2.0 store, so
+                     upgrade every machine that opens it first. --dry-run
+                     reports what would change and writes nothing.
   ckpt restore-files [<ref>] [--root <dir>] --dry-run   # ALWAYS FIRST
   then, once you have READ the plan:  ... --yes [--confirm-unusual]
 
@@ -304,6 +315,7 @@ fn dispatch(argv: &[String], stdout: &mut impl Write) -> Result<i32, CliError> {
         "diff" => diff_verb::cmd_diff(&parsed, stdout),
         "restore" => restore_verb::cmd_restore(&parsed, stdout),
         "gc" => gc_verb::cmd_gc(&parsed, stdout),
+        "upgrade" => upgrade_verb::cmd_upgrade(&parsed, stdout),
         "ws" => ws_verbs::cmd_ws(&parsed, stdout),
         "restore-files" => mutations::cmd_restore_files(&parsed, stdout),
         "heads" => {

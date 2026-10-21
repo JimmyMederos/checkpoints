@@ -35,6 +35,7 @@ pub mod save;
 pub mod seam;
 mod time;
 pub mod travel;
+pub mod upgrade;
 
 mod rand;
 
@@ -65,6 +66,7 @@ pub use travel::{
     apply_head_state, assert_targets_survive, plan_head_state, redo, undo, ApplyReceipt,
     RedoReceipt, Step, StepAction, UndoReceipt,
 };
+pub use upgrade::{upgrade_store, UpgradeOutcome, UpgradeRequest, UPGRADE_CRASH_POINTS};
 pub use verbs::{
     delete_head, fork, load_head, overwrite_head, rescue_head_name, DeleteReceipt, ForkArgs,
     ForkReceipt, LoadArgs, LoadReceipt, OverwriteArgs, OverwriteReceipt, REWIND_CONFIRM_LIMIT,

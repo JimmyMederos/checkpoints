@@ -89,6 +89,13 @@ pub const CRASH_POINTS: &[&str] = &[
     "gc:pack-replacements-durable-old-present",
     "gc:pack-old-staged-unfinished",
     "gc:pack-old-removed-rows-unwritten",
+    // `ckpt upgrade`: schema bump, pack durable, read-back, loose removal.
+    // Proven in checkpoint-cli's `upgrade_crash.rs` (see UPGRADE_CRASH_POINTS).
+    "upgrade:config-written-nothing-repacked",
+    "upgrade:packs-durable-loose-present",
+    "upgrade:verified-loose-present",
+    "upgrade:loose-mid-removal",
+    "upgrade:loose-removed-dirs-unsynced",
     // Workspaces: `ws save` and the eleven windows of `ws reclaim`. Proven
     // in checkpoint-cli's `ws_reclaim_crash.rs` (see WS_CRASH_POINTS).
     "ws-save:saved-head-untagged",
@@ -104,6 +111,18 @@ pub const CRASH_POINTS: &[&str] = &[
     "ws-reclaim:contents-deleted-root-standing",
     "ws-reclaim:tree-gone-record-unfinished",
     "ws-reclaim:vcs-cleaned-record-unfinished",
+];
+
+/// The `ckpt upgrade` slice of [`CRASH_POINTS`]: proven in exactly one suite
+/// (`crates/checkpoint-cli/tests/upgrade_crash.rs`), through the compiled
+/// binary. At every one of them the store is valid and every object is
+/// readable, and running the upgrade again finishes it.
+pub const UPGRADE_CRASH_POINTS: &[&str] = &[
+    "upgrade:config-written-nothing-repacked",
+    "upgrade:packs-durable-loose-present",
+    "upgrade:verified-loose-present",
+    "upgrade:loose-mid-removal",
+    "upgrade:loose-removed-dirs-unsynced",
 ];
 
 /// The `ws save` / `ws reclaim` slice of [`CRASH_POINTS`]: proven in exactly

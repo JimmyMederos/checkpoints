@@ -797,10 +797,12 @@ impl Publisher {
 
 mod batch;
 mod packs;
+mod repack;
 mod revalidate;
 pub use batch::PublishBatch;
 pub(crate) use packs::Rewrite;
 pub use packs::{plan_merge, MergeReport};
+pub use repack::RepackReport;
 
 #[cfg(test)]
 #[path = "publish/tests.rs"]

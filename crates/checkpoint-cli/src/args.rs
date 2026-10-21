@@ -169,7 +169,7 @@ const TAKES_VALUE: [&str; 17] = [
 /// (the JS behaviour, which its tests pin); [`reject_unknown_flags`] is the
 /// separate check that a flag no verb reads is a typo, not a no-op. A verb
 /// that grows a flag must add it here, or it exits 2.
-const BOOLEAN_FLAGS: [&str; 19] = [
+const BOOLEAN_FLAGS: [&str; 20] = [
     "json",
     "help",
     "yes",
@@ -188,6 +188,7 @@ const BOOLEAN_FLAGS: [&str; 19] = [
     "accept-different-root",
     "status",
     "keep-branch",
+    "repack",
     "stale",
 ];
 

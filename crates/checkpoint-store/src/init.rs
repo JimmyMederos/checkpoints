@@ -219,6 +219,19 @@ pub fn init_store_legacy_loose(
     })
 }
 
+/// Rewrite `store.json` with a new `schema_version`, durably and re-stamped
+/// (`ckpt upgrade`). The caller holds the store lock.
+pub(crate) fn write_schema_version(
+    publisher: &Publisher,
+    current: &StoreConfig,
+    version: &str,
+) -> Result<(), CheckpointError> {
+    let mut object = current.value().clone();
+    object.set("schema_version", JsonValue::from(version));
+    write_config(publisher, &object)?;
+    Ok(())
+}
+
 /// [`init_store`] with an authority-race probe injected (test seam; see
 /// [`InitAuthorityProbe`]). The public contract is identical.
 pub fn init_store_with_probe(
