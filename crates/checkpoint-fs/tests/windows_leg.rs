@@ -723,3 +723,44 @@ fn a_rename_to_a_name_ntfs_refuses_reports_einval_not_unknown() {
     );
     drop(rooted);
 }
+
+/// A file renamed over a directory (empty or not) is refused, nothing changes,
+/// and the refusal keeps the spelling it always had on Windows: access denied
+/// (`EACCES`). The POSIX-semantics replace reports the kernel's
+/// STATUS_FILE_IS_A_DIRECTORY, which the open path maps to ERROR_DIRECTORY
+/// (`ENOTDIR`, a wrong-type answer); for a rename that is a different and
+/// misleading word for the same refusal. Found by CI (the restore materialize
+/// seam test planting a directory where a file is being published).
+#[test]
+fn a_rename_of_a_file_over_a_directory_is_refused_as_access_denied_and_changes_nothing() {
+    use checkpoint_fs::backend::windows_impl::WinDir;
+    use checkpoint_fs::backend::DirHandle;
+    let tmp = TempDir::new("win-rename-over-dir");
+    let root_path = tmp.path().join("root");
+    std::fs::create_dir_all(root_path.join("full")).unwrap();
+    std::fs::create_dir_all(root_path.join("empty")).unwrap();
+    std::fs::write(root_path.join("full").join("inner"), "USER DATA").unwrap();
+    std::fs::write(root_path.join("from.txt"), "FROM").unwrap();
+    let dir = WinDir::open_root(&root_path).unwrap();
+    for target in ["full", "empty"] {
+        let err = dir
+            .rename(
+                std::ffi::OsStr::new("from.txt"),
+                &dir,
+                std::ffi::OsStr::new(target),
+            )
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(5), "{target}: {err:?}");
+        assert_eq!(
+            checkpoint_format::os_code::os_code(&err),
+            "EACCES",
+            "{target}"
+        );
+    }
+    assert_eq!(std::fs::read_to_string(root_path.join("from.txt")).unwrap(), "FROM");
+    assert_eq!(
+        std::fs::read_to_string(root_path.join("full").join("inner")).unwrap(),
+        "USER DATA"
+    );
+    assert!(root_path.join("empty").is_dir());
+}

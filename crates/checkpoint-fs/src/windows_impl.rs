@@ -1072,7 +1072,7 @@ fn rename_impl(
             if status >= 0 {
                 Ok(())
             } else {
-                Err(nt_err(status))
+                Err(rename_err(status))
             }
         }
     };
@@ -1084,9 +1084,22 @@ fn rename_impl(
     // The legacy rename: the first byte of the union is `ReplaceIfExists`.
     let status = set(FileRenameInformation, u32::from(replace));
     if status < 0 {
-        return Err(nt_err(status));
+        return Err(rename_err(status));
     }
     Ok(())
+}
+
+/// A failed rename's error. A file renamed over a directory is
+/// STATUS_FILE_IS_A_DIRECTORY from the POSIX-semantics call, which [`nt_err`]
+/// spells ERROR_DIRECTORY (a wrong-type answer, right for an open). The same
+/// refusal has always read ERROR_ACCESS_DENIED (`EACCES`) from a Windows
+/// rename, and the restore's directory-in-the-way handling and its tests know
+/// it by that spelling, so it keeps it.
+fn rename_err(status: NTSTATUS) -> io::Error {
+    if status as u32 == STATUS_FILE_IS_A_DIRECTORY {
+        return io::Error::from_raw_os_error(5);
+    }
+    nt_err(status)
 }
 
 #[cfg(test)]
