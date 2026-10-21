@@ -503,6 +503,7 @@ fn unknown_parent_lane_is_carried_forward_verbatim() {
                 ts: "2026-01-05T00:00:00.000Z",
                 parents: vec![],
                 timeline_id: None,
+                message: None,
                 lanes: JsonObject::from([(
                     "future-lane",
                     JsonValue::Object(JsonObject::from([

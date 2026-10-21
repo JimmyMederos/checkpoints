@@ -297,6 +297,7 @@ fn promotion_flip_round_trip() {
             head: None,
             promote: true,
             source_tree: None,
+            message: None,
         },
     )
     .unwrap();

@@ -148,6 +148,7 @@ pub(super) fn save(store: &Store, tag: &str, ts: &str) -> checkpoint_store::Chec
             head: None,
             promote: false,
             source_tree: None,
+            message: None,
         },
     )
     .unwrap()
@@ -175,6 +176,7 @@ pub(super) fn save_env(store: &Store, ts: &str) -> checkpoint_store::CheckpointR
             head: None,
             promote: false,
             source_tree: None,
+            message: None,
         },
     )
     .unwrap()
@@ -200,6 +202,7 @@ pub(super) fn save_on(
             head: Some(head),
             promote: false,
             source_tree: None,
+            message: None,
         },
     )
     .unwrap()

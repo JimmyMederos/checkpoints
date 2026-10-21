@@ -121,6 +121,10 @@ pub struct MintArgs<'a> {
     pub parents: Vec<String>,
     pub timeline_id: Option<&'a str>,
     pub lanes: JsonObject,
+    /// An optional human note. Absent from the record when `None`, so a
+    /// record minted without one is byte-identical to what older versions
+    /// wrote, and its id is unchanged.
+    pub message: Option<&'a str>,
 }
 
 impl<'a> MintArgs<'a> {
@@ -135,6 +139,7 @@ impl<'a> MintArgs<'a> {
             ts,
             parents: Vec::new(),
             timeline_id: None,
+            message: None,
             lanes: JsonObject::new(),
         }
     }
@@ -142,7 +147,7 @@ impl<'a> MintArgs<'a> {
     /// The canonical draft WITHOUT derived keys — exactly the object
     /// `computeId` hashes (`src/records.mjs:264-276`).
     pub(crate) fn draft(&self, timeline: &str) -> JsonObject {
-        JsonObject::from([
+        let mut draft = JsonObject::from([
             ("schema_version", JsonValue::from(SCHEMA_VERSION)),
             ("project_id", JsonValue::from(self.project_id)),
             ("root_id", JsonValue::from(self.root_id)),
@@ -165,7 +170,11 @@ impl<'a> MintArgs<'a> {
             ),
             ("timeline_id", JsonValue::from(timeline)),
             ("lanes", JsonValue::Object(self.lanes.clone())),
-        ])
+        ]);
+        if let Some(message) = self.message {
+            draft.set("message", JsonValue::from(message));
+        }
+        draft
     }
 }
 

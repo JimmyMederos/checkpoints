@@ -25,6 +25,8 @@ pub struct SaveArgs<'a> {
     /// `Publisher::ensure_referenced_objects`). Every caller that captured a
     /// tree before taking the lock must pass it.
     pub source_tree: Option<&'a std::path::Path>,
+    /// An optional note stored on the record.
+    pub message: Option<&'a str>,
 }
 
 impl<'a> SaveArgs<'a> {
@@ -37,6 +39,7 @@ impl<'a> SaveArgs<'a> {
             ts,
             parent: None,
             source_tree: None,
+            message: None,
         }
     }
 }
@@ -141,6 +144,7 @@ pub(super) fn save_prefix_locked(
         ts: args.ts,
         parents: args.parent.iter().map(|p| p.to_string()).collect(),
         timeline_id: None,
+        message: args.message,
         lanes,
     })?;
 

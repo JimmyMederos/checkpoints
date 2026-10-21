@@ -279,6 +279,7 @@ fn source_tip_movement_stales_the_token() {
                 head: Some(if i == 0 { "h1" } else { "h2" }),
                 promote: false,
                 source_tree: None,
+                message: None,
             },
         )
         .unwrap();
@@ -468,6 +469,7 @@ fn moved_source_head_refuses_with_old_token() {
                 head: None,    // current tip
                 promote: true, // moves MAIN
                 source_tree: None,
+                message: None,
             },
         )
         .unwrap()

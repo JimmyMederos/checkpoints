@@ -170,45 +170,51 @@ fn log_stop_lines(result: &JsonValue) -> Vec<String> {
     }
 }
 
-/// The `log` case lines.
-pub fn log_lines(result: &JsonValue) -> Vec<String> {
-    let mut lines: Vec<String> = field(result, "entries")
-        .and_then(JsonValue::as_array)
-        .unwrap_or(&[])
-        .iter()
-        .map(|entry| {
-            if field(entry, "state").and_then(JsonValue::as_str) == Some("present") {
-                let lanes = field(entry, "lanes")
-                    .and_then(JsonValue::as_array)
-                    .map(|lanes| {
-                        lanes
-                            .iter()
-                            .map(|lane| lane.as_str().unwrap_or("").to_string())
-                            .collect::<Vec<_>>()
-                            .join(",")
-                    })
-                    .unwrap_or_default();
-                format!(
-                    "{}  {}  [{}]",
-                    tpl_undefined(field(entry, "short_serial")),
-                    tpl_undefined(field(entry, "ts")),
-                    if lanes.is_empty() { "-" } else { &lanes }
-                )
-            } else {
-                format!(
-                    "{}  PRUNED (bytes collected by retention)",
-                    serial(&JsonValue::from(
-                        field(entry, "id").and_then(JsonValue::as_str).unwrap_or("")
-                    ))
-                )
-            }
-        })
-        .collect();
-    lines.extend(log_stop_lines(result));
+/// What follows the `log` rows: why the log stopped, and the 30-day window.
+pub(crate) fn log_footer(result: &JsonValue) -> Vec<String> {
+    let mut lines = log_stop_lines(result);
     if let Some(window) = field(result, "window") {
         lines.extend(render_hide_window(&window_from_json(window)));
     }
     lines
+}
+
+/// A person's message on one line: control characters (an escape sequence
+/// in a stored message must not drive the terminal) become `?`, and a message
+/// with more lines shows the first and an ellipsis.
+pub(crate) fn one_line(message: &str) -> String {
+    let mut lines = message.lines();
+    let first: String = lines
+        .next()
+        .unwrap_or("")
+        .chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
+    if lines.next().is_some() {
+        format!("{first} ...")
+    } else {
+        first
+    }
+}
+
+/// `message: ...` for `show`, every line of it, control characters shown as
+/// `?`.
+fn message_lines(message: &str) -> Vec<String> {
+    message
+        .lines()
+        .enumerate()
+        .map(|(index, line)| {
+            let line: String = line
+                .chars()
+                .map(|c| if c.is_control() { '?' } else { c })
+                .collect();
+            if index == 0 {
+                format!("message: {line}")
+            } else {
+                format!("         {line}")
+            }
+        })
+        .collect()
 }
 
 // ---- journal -----------------------------------------------------------------
@@ -309,6 +315,9 @@ pub fn show_lines(result: &JsonValue) -> Vec<String> {
             }
         ),
     ];
+    if let Some(message) = field(&record, "message").and_then(JsonValue::as_str) {
+        lines.extend(message_lines(message));
+    }
     let capture = field(result, "capture");
     if let Some(capture) = capture.filter(|c| !c.is_null()) {
         lines.push(format!(

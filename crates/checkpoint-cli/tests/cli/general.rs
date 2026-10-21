@@ -346,12 +346,38 @@ fn text_modes_render_from_the_same_payload() {
         outcome.stdout
     );
 
-    // log text: serial + ts + lanes.
+    // log text: one line per checkpoint of the same payload, led by its
+    // serial, with its age and the head that names it.
     let outcome = run_cli_at(&store, now, &["log"]);
     assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    let json = run_cli_at(&store, now, &["log", "--json"]);
+    let doc = checkpoint_format::parse_json(&json.stdout).expect("log --json");
+    let entries = doc
+        .as_object()
+        .and_then(|d| d.get("entries"))
+        .and_then(|e| e.as_array())
+        .expect("entries");
+    assert!(!entries.is_empty());
+    for entry in entries {
+        let serial = entry
+            .as_object()
+            .and_then(|e| e.get("short_serial"))
+            .and_then(|s| s.as_str())
+            .expect("short_serial");
+        assert!(
+            outcome.stdout.lines().any(|l| l.starts_with(serial)),
+            "log text omits {serial}:\n{}",
+            outcome.stdout
+        );
+    }
     assert!(
-        outcome.stdout.contains('['),
-        "log text renders lane brackets:\n{}",
+        outcome.stdout.contains(" ago"),
+        "log text shows ages:\n{}",
+        outcome.stdout
+    );
+    assert!(
+        outcome.stdout.contains("(main)"),
+        "log text names the head at the tip:\n{}",
         outcome.stdout
     );
 

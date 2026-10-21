@@ -591,6 +591,7 @@ pub(super) fn run_writer_lanes_identity(
         ts: &ts,
         parent: None,
         source_tree: None,
+        message: None,
     };
     let receipt = save_prefix(initialized.store.publisher(), &project_id, &root_id, &args)
         .expect("writer-lanes identity: save_prefix");

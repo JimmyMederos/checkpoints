@@ -149,6 +149,7 @@ pub(crate) fn save_and_tag(
             head: Some(head),
             promote: false,
             source_tree: Some(&captured),
+            message: None,
         },
     )?;
     crash_point("ws-save:saved-head-untagged");
@@ -583,6 +584,7 @@ mod tests {
                     head: None,
                     promote: false,
                     source_tree: None,
+                    message: None,
                 },
             )
             .unwrap();

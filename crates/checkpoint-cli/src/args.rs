@@ -145,7 +145,7 @@ fn radix_number(digits: &str, base: u32) -> f64 {
 
 /// The value-pinned allow-list (`takesValue`). A flag missing from it becomes
 /// the boolean `true` and its "value" falls through to the positionals.
-const TAKES_VALUE: [&str; 17] = [
+pub(crate) const TAKES_VALUE: [&str; 18] = [
     "store",
     "project",
     "head",
@@ -163,13 +163,14 @@ const TAKES_VALUE: [&str; 17] = [
     "into",
     "name",
     "lock-timeout",
+    "message",
 ];
 
 /// Every boolean flag some verb reads. `parse_args` still accepts any flag
 /// (the JS behaviour, which its tests pin); [`reject_unknown_flags`] is the
 /// separate check that a flag no verb reads is a typo, not a no-op. A verb
 /// that grows a flag must add it here, or it exits 2.
-const BOOLEAN_FLAGS: [&str; 20] = [
+pub(crate) const BOOLEAN_FLAGS: [&str; 20] = [
     "json",
     "help",
     "yes",
@@ -230,10 +231,15 @@ pub fn parse_args(argv: &[String]) -> Result<ParsedArgs, CheckpointError> {
 
     let mut index = 0;
     while index < argv.len() {
-        let token = &argv[index];
+        // `-m` is the one short flag: git's spelling of `--message`.
+        let token = if argv[index] == "-m" && !operands_only {
+            "--message"
+        } else {
+            argv[index].as_str()
+        };
         if operands_only {
             // MUTANT:separator-does-not-end-the-flags
-            rest.push(token.clone());
+            rest.push(token.to_string());
             index += 1;
             continue;
         }
@@ -243,7 +249,7 @@ pub fn parse_args(argv: &[String]) -> Result<ParsedArgs, CheckpointError> {
             continue;
         }
         if !token.starts_with("--") {
-            positional.push(token.clone());
+            positional.push(token.to_string());
             index += 1;
             continue;
         }
@@ -380,6 +386,26 @@ mod tests {
     }
 
     #[test]
+    fn dash_m_is_the_short_spelling_of_message_and_only_before_the_separator() {
+        let parsed = args(&["save", "-m", "fix the build"]).unwrap();
+        assert_eq!(parsed.command, "save");
+        assert_eq!(parsed.flag("message"), Some("fix the build"));
+        assert!(parsed.positional.is_empty());
+        let long = args(&["save", "--message=a b"]).unwrap();
+        assert_eq!(long.flag("message"), Some("a b"));
+        // After `--` it is operand text, never a flag.
+        let after = args(&["take", "main", "--", "-m"]).unwrap();
+        assert_eq!(after.rest, vec!["-m".to_string()]);
+        assert_eq!(after.flag("message"), None);
+        // No message to take is the usual refusal.
+        let err = args(&["save", "-m"]).unwrap_err();
+        assert_eq!(err.code, "cli/flag-missing-value");
+        assert_eq!(err.message, "--message needs a value");
+        let err = args(&["save", "-m", "--allow-unchanged"]).unwrap_err();
+        assert_eq!(err.code, "cli/flag-missing-value");
+    }
+
+    #[test]
     fn a_flag_where_a_value_should_be_is_named_not_swallowed() {
         let err = args(&["size-report", "--limit", "--root", "x"]).unwrap_err();
         assert_eq!(err.code, "cli/flag-missing-value");
@@ -457,6 +483,7 @@ mod tests {
             "--state=s",
             "--into=i",
             "--name=n",
+            "--message=m",
             "--json",
             "--yes",
             "--dry-run",

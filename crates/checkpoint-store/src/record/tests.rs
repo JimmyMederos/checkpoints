@@ -30,6 +30,57 @@ impl Drop for TempRoot {
     }
 }
 
+/// A message is part of the record: it changes the id (so editing it later is
+/// detected as damage), it is written as `message`, and a record without one
+/// is exactly what older versions wrote.
+#[test]
+fn a_message_is_hashed_into_the_id_and_absent_leaves_the_record_unchanged() {
+    let root = TempRoot::new("message-id");
+    let publisher = root.publisher();
+    let writer = RecordWriter::new(&publisher);
+    let mint = |message: Option<&str>| {
+        writer
+            .mint(&MintArgs {
+                project_id: "p",
+                root_id: "r",
+                producer_app: "t",
+                producer_version: "1",
+                ts: "2026-08-20T00:00:00.000Z",
+                parents: Vec::new(),
+                timeline_id: None,
+                lanes: JsonObject::new(),
+                message,
+            })
+            .unwrap()
+    };
+    let plain = mint(None);
+    assert!(plain.record.value().get("message").is_none());
+    let noted = mint(Some("fix the build"));
+    assert_ne!(plain.record.id(), noted.record.id());
+    assert_eq!(
+        noted.record.value().get("message").and_then(|m| m.as_str()),
+        Some("fix the build")
+    );
+    // UTF-16 key sort puts "message" between "lanes" and "parents".
+    let expected_canonical = concat!(
+        r#"{"lanes":{},"message":"fix the build","parents":[],"#,
+        r#""producer":{"app":"t","version":"1"},"project_id":"p","root_id":"r","#,
+        r#""schema_version":"1.0","timeline_id":"default","ts":"2026-08-20T00:00:00.000Z"}"#
+    );
+    assert_eq!(
+        noted.record.id().as_str(),
+        sha256_hex(expected_canonical.as_bytes())
+    );
+    // Read back, verified: editing the note after the fact does not verify.
+    let text = checkpoint_format::stringify_json(&checkpoint_format::JsonValue::Object(
+        noted.record.value().clone(),
+    ))
+    .unwrap();
+    assert!(checkpoint_format::decode_record(&text).is_ok());
+    let edited = text.replace("fix the build", "fix the buildX");
+    assert!(checkpoint_format::decode_record(&edited).is_err());
+}
+
 /// The persisted-bytes claim, independently computed: the minted id is
 /// sha256 over a HAND-WRITTEN canonical form of the draft (keys sorted,
 /// compact separators) — not over anything this crate produced.
@@ -46,6 +97,7 @@ fn id_matches_an_independently_written_canonical_form() {
         ts: "2026-08-20T00:00:00.000Z",
         parents: Vec::new(),
         timeline_id: None,
+        message: None,
         lanes: JsonObject::new(),
     };
     let minted = writer.mint(&args).unwrap();
@@ -123,6 +175,7 @@ fn refusals_carry_the_exact_js_codes() {
     let err = writer
         .mint(&MintArgs {
             timeline_id: Some("feature-x"),
+            message: None,
             ..MintArgs::new("p", "r", "t")
         })
         .unwrap_err();

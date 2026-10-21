@@ -37,6 +37,9 @@ pub struct CheckpointArgs<'a> {
     /// `Publisher::ensure_referenced_objects`). `None` only for callers whose
     /// lanes were not captured from a tree.
     pub source_tree: Option<&'a std::path::Path>,
+    /// An optional human note stored on the record (`ckpt save -m`). It is
+    /// part of the record's content, so it is covered by the record's id.
+    pub message: Option<&'a str>,
 }
 
 impl<'a> CheckpointArgs<'a> {
@@ -51,6 +54,7 @@ impl<'a> CheckpointArgs<'a> {
             head: None,
             promote: false,
             source_tree: None,
+            message: None,
         }
     }
 }
@@ -312,6 +316,7 @@ fn checkpoint_locked<F: VerbClock>(
             ts: args.ts,
             parent: parent_id.as_deref(),
             source_tree: args.source_tree,
+            message: args.message,
         },
     )?;
     let record = save.record;

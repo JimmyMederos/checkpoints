@@ -241,6 +241,7 @@ fn store_rescue_mints_a_discoverable_head_and_main_never_moves() {
             head: None,
             promote: true,
             source_tree: None,
+            message: None,
         },
     )
     .unwrap();

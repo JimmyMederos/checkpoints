@@ -36,6 +36,7 @@ fn save_project(store: &Path, project: &Path) {
             head: None,
             promote: false,
             source_tree: None,
+            message: None,
         },
     )
     .unwrap();

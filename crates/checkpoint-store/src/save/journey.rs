@@ -315,6 +315,7 @@ pub fn save_journey(journey: &mut SaveJourney<'_>) -> Result<JourneyReceipt, Che
         ts: &(journey.now)(),
         parent: journey.parent,
         source_tree: files_root.as_deref(),
+        message: None,
     };
     let save = save_prefix(
         journey.publisher,

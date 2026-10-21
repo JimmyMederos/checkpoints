@@ -202,6 +202,7 @@ fn offer_starter_ignore(
 pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
     // `--files` is accepted and means nothing: the files lane is what a save
     // captures. (Scripts written when it was required keep working.)
+    let message = save_message(parsed)?;
     let location = locate_store(parsed)?;
     let opened = resolve_store(parsed)?;
     let tree = save_root(parsed, &location, &opened)?;
@@ -243,6 +244,7 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
             head: None,
             promote: false,
             source_tree: Some(&tree),
+            message: message.as_deref(),
         },
     )?;
 
@@ -269,6 +271,9 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
             tree.display()
         )
     }];
+    if receipt.unchanged && message.is_some() {
+        lines.push("the message was not recorded: nothing was saved".to_string());
+    }
     if let Some(rescue) = &receipt.rescue_head {
         // A rewound-head overwrite displaced an earlier line; name BOTH the
         // tip that was displaced and the fork that preserves it.
@@ -339,6 +344,46 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
     }
     emit(parsed, &JsonValue::Object(payload), &lines, stdout)?;
     Ok(0)
+}
+
+/// The longest message `save -m` stores, in characters.
+const MAX_MESSAGE_CHARS: usize = 1000;
+
+/// `-m <message>`, validated. A message is shown in terminals, so it may not
+/// carry control characters other than a newline, and it is kept short.
+fn save_message(parsed: &ParsedArgs) -> Result<Option<String>, CliError> {
+    let Some(raw) = parsed.flag("message") else {
+        return Ok(None);
+    };
+    let message = raw.trim();
+    if message.is_empty() {
+        return Err(refusal(
+            "cli/usage",
+            "-m needs a message that is not blank",
+            JsonObject::new(),
+        )
+        .into());
+    }
+    if message.chars().count() > MAX_MESSAGE_CHARS {
+        return Err(refusal(
+            "save/message-too-long",
+            format!(
+                "the message is {} characters; the limit is {MAX_MESSAGE_CHARS}",
+                message.chars().count()
+            ),
+            JsonObject::new(),
+        )
+        .into());
+    }
+    if message.chars().any(|c| c.is_control() && c != '\n') {
+        return Err(refusal(
+            "save/message-control-characters",
+            "the message contains control characters (other than newlines); remove them",
+            JsonObject::new(),
+        )
+        .into());
+    }
+    Ok(Some(message.to_string()))
 }
 
 /// The directory to save, and proof that it is the right one.

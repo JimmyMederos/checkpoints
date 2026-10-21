@@ -45,6 +45,7 @@ pub mod emit;
 mod file_verbs;
 mod gc_verb;
 mod head_verbs;
+mod log_view;
 pub mod mutations;
 pub mod refusal;
 pub mod render;
@@ -335,7 +336,8 @@ fn dispatch(argv: &[String], stdout: &mut impl Write) -> Result<i32, CliError> {
                 parsed.flag_bool("all"),
                 now_ms(),
             )?;
-            emit(&parsed, &result, &render::log_lines(&result), stdout)?;
+            let lines = log_view::log_lines(&opened.store, &result, now_ms());
+            emit(&parsed, &result, &lines, stdout)?;
             Ok(0)
         }
         "journal" => {

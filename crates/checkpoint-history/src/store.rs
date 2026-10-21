@@ -162,7 +162,7 @@ impl StoreReader {
                         .map(js_object_keys)
                         .unwrap_or_default();
                     lane_keys.sort_by(|a, b| utf16_cmp(a, b));
-                    JsonValue::Object(JsonObject::from([
+                    let mut row = JsonObject::from([
                         ("state", JsonValue::from("present")),
                         ("id", JsonValue::from(entry.id.as_str())),
                         (
@@ -194,7 +194,13 @@ impl StoreReader {
                                 .cloned()
                                 .unwrap_or(JsonValue::Null),
                         ),
-                    ]))
+                    ]);
+                    // A note given to `ckpt save -m`. Records without one add
+                    // no key, so answers for older stores are unchanged.
+                    if let Some(message) = record.value().get("message") {
+                        row.set("message", message.clone());
+                    }
+                    JsonValue::Object(row)
                 }
                 crate::records::EntryState::Pruned => JsonValue::Object(JsonObject::from([
                     ("state", JsonValue::from("pruned")),

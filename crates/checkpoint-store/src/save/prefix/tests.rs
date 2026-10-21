@@ -125,6 +125,7 @@ fn explicit_parent_and_lane_carry_forward() {
             ts: "t2",
             parent: Some(first.record.id().as_str()),
             source_tree: None,
+            message: None,
         },
     )
     .unwrap();
@@ -275,6 +276,7 @@ fn missing_parent_refuses_before_manifests() {
             ts: "t",
             parent: Some(&"a".repeat(64)),
             source_tree: None,
+            message: None,
         },
     )
     .unwrap_err();

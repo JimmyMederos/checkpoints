@@ -31,6 +31,7 @@ fn consent_matrix_every_binding_field_stales_independently() {
             head: None,
             promote: true,
             source_tree: None,
+            message: None,
         },
     )
     .unwrap();
