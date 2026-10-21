@@ -1,7 +1,7 @@
-//! The write twin (`files-restore.mjs:184` resolveForWrite): decide,
+//! The write twin of the unlink resolution: decide,
 //! IMMEDIATELY BEFORE WRITING, where this write may land.
 //!
-//! Laws ported here:
+//! Laws:
 //! - ONE syscall answers both hot-path questions (where the parent really
 //!   is, whether it exists). ENOENT is the ordinary CREATE; an unreadable
 //!   parent is not an absent one and propagates.
@@ -16,7 +16,7 @@
 //! - The landing place is re-resolved BY THE FILESYSTEM after the create,
 //!   never spelled by a join. Containment + boundary are asked of THAT.
 //! - The caller writes without following a link at the final component
-//!   (staged-write + rename law lives with the executor, Wave 2).
+//!   (staged-write + rename law lives with the executor).
 
 use checkpoint_format::{JsonObject, JsonValue};
 
@@ -40,7 +40,7 @@ pub enum WriteResolution {
     /// type mismatch). Per R-G4-1 this SUPERSEDES escaped/protected
     /// classification: the TYPED checkpoint error is preserved verbatim —
     /// machine-readable code + detail, never a formatted string, and never
-    /// a raw errno (exit-review finding 4).
+    /// a raw errno.
     Refused {
         error: checkpoint_format::CheckpointError,
     },
@@ -67,14 +67,14 @@ fn component_boundary(
 
 /// OBSERVE-ONLY resolution (ceremony/dry-run): identical judgement to
 /// `resolve_for_write` but NEVER creates parents — a dry-run cannot have
-/// mkdir side effects before consent (exit-review finding 2).
+/// mkdir side effects before consent.
 pub fn observe_for_write(
     authority: &crate::LiveTreeAuthority,
     rel_path: &str,
     store_root_real: Option<&Path>,
     floor_paths: &[PathBuf],
 ) -> std::io::Result<WriteResolution> {
-    // OBSERVE-ONLY, NO CONVERSION (exit-review correction): resolve_inner's
+    // OBSERVE-ONLY, NO CONVERSION: resolve_inner's
     // absent-parent branch already returns NeedsCreate; an existing-parent
     // observation is a real Ok and must stay one. Converting every Ok to
     // NeedsCreate misreported ordinary writes as creations.
@@ -83,10 +83,10 @@ pub fn observe_for_write(
 
 /// POST-CONSENT parent creation through the owned handle. Re-witnesses every
 /// component on descent; any swap since observation is a TYPED refusal here.
-/// CRATE-PRIVATE (round-9 P1): this MUTATES through the rooted handle, so it
+/// CRATE-PRIVATE: this MUTATES through the rooted handle, so it
 /// is reachable only from this crate's own executor phases — never downstream.
 /// Observe THEN create (post-consent executor convenience): the full
-/// judgement with creation permitted. CRATE-PRIVATE (round-9 P1): the
+/// judgement with creation permitted. CRATE-PRIVATE: the
 /// mutating twin of [`observe_for_write`]; creation is an effect and stays
 /// behind `execute_restore`.
 pub(crate) fn resolve_for_write(
@@ -203,7 +203,7 @@ fn resolve_inner(
         // a parent swap would open.
         if let Err(e) = rooted.ensure_dir_all(&parent_rel) {
             // A swap DURING creation surfaces here as a TYPED refusal,
-            // never an io::Error escape (exit-review finding 4).
+            // never an io::Error escape.
             return Ok(WriteResolution::Refused { error: e });
         }
     }

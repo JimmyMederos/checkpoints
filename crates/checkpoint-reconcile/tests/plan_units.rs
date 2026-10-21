@@ -1,6 +1,5 @@
-//! Planner unit scenarios — one test per decision class of the JS
-//! `planRestoreFiles` (`src/files-lane.mjs:706-955`), exercised against the
-//! pure Rust planner.
+//! Planner unit scenarios — one test per decision class of the planner,
+//! exercised against the pure planner.
 
 use checkpoint_format::ContentHash;
 use checkpoint_reconcile::{
@@ -117,7 +116,6 @@ fn changed_bytes_plan_an_update() {
 #[test]
 fn size_mismatch_plans_an_update_even_with_matching_hash_claim() {
     // The asymmetric predicate: size AND hash must both match
-    // (files-lane.mjs:312-332).
     let source = manifest(vec![mfile("a.txt", 'a', 3, None)]);
     let dest = observation(vec![ofile("a.txt", 99, Some('a'), None)]);
     let plan = plan(&source, &dest);
@@ -136,7 +134,7 @@ fn unproven_destination_file_plans_an_update() {
 #[test]
 fn malformed_manifest_hash_claim_plans_an_update() {
     // Not a /^[0-9a-f]{64}$/ string: the predicate can never match
-    // (files-lane.mjs:316-319), so the plan is always "write it".
+    // so the plan is always "write it".
     let source = manifest(vec![ManifestEntry::File {
         path: "a.txt".to_string(),
         hash: Some("not-a-hash".to_string()),
@@ -185,7 +183,6 @@ fn matching_bytes_with_differing_mode_plan_a_masked_chmod() {
 #[test]
 fn chmod_is_masked_to_permission_bits() {
     // A claim carrying bits outside MODE_MASK is applied masked
-    // (files-restore.mjs:511).
     let source = manifest(vec![mfile("run.sh", 'a', 3, Some(0o100755))]);
     let dest = observation(vec![ofile("run.sh", 3, Some('a'), Some(0o644))]);
     let plan = plan(&source, &dest);
@@ -210,7 +207,7 @@ fn no_mode_claim_never_plans_a_chmod() {
 fn unobservable_modes_never_plan_a_chmod() {
     let source = manifest(vec![mfile("a.txt", 'a', 3, Some(0o755))]);
     // Platform cannot observe modes, or the observer could not read one:
-    // unenforceable, not differs (files-lane.mjs:388-393).
+    // unenforceable, not differs.
     let dest = observation(vec![ofile("a.txt", 3, Some('a'), None)]);
     let plan = plan(&source, &dest);
     assert!(plan.effects.is_empty());
@@ -258,8 +255,8 @@ fn a_link_where_the_manifest_wants_a_file_is_an_update() {
 
 #[test]
 fn a_link_on_disk_is_rewritten_even_when_the_target_matches() {
-    // The JS executor rewrites every manifest link unconditionally
-    // (files-restore.mjs:595-654); the Rust plan names the rewrite.
+    // The executor rewrites every manifest link unconditionally, and
+    // the plan names the rewrite.
     let source = manifest(vec![mlink("ln", "a.txt")]);
     let dest = observation(vec![olink("ln", "a.txt")]);
     let plan = plan(&source, &dest);
@@ -275,8 +272,8 @@ fn a_link_on_disk_is_rewritten_even_when_the_target_matches() {
 
 #[test]
 fn a_retargeted_link_is_visible_in_the_plan() {
-    // The JS tree-form diff loses this (no plan row); the Rust plan carries
-    // the prior target — the data gap flagged in PLAN-NOTES.md.
+    // A retargeted link has no row of its own to notice; the plan carries
+    // the prior target — see PLAN-NOTES.md.
     let source = manifest(vec![mlink("ln", "victim.txt")]);
     let dest = observation(vec![olink("ln", "attacker-controlled")]);
     let plan = plan(&source, &dest);
@@ -451,7 +448,7 @@ fn the_manifest_scope_applies_when_the_policy_carries_none() {
 
 #[test]
 fn policy_scope_overrides_the_manifest_scope() {
-    // files-lane.mjs:707 — caller scope ?? payload.scope.
+    // caller scope ?? payload.scope.
     let source = TreeManifest::new(
         None,
         vec![],
@@ -529,8 +526,8 @@ fn case_insensitive_destinations_refuse_folded_collisions() {
 
 #[test]
 fn unaddressable_dest_paths_are_named_and_never_deleted() {
-    // A colon-named Linux file fails C5; the JS planner would emit a delete
-    // row that fails at execute time. The Rust plan refuses to plan it.
+    // A colon-named Linux file fails C5; a delete row would fail at execute
+    // time. The plan refuses to plan it.
     let source = manifest(vec![]);
     let dest = observation(vec![ofile("weird:name.txt", 1, Some('a'), None)]);
     let plan = plan(&source, &dest);

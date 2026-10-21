@@ -1,9 +1,9 @@
-//! THE ONE CONSTRUCTIVE EFFECT-APPLICATION CORE (Gate 4, conductor
-//! instruction): prove's scratch rehearsal and the live restore's write pass
+//! THE ONE CONSTRUCTIVE EFFECT-APPLICATION CORE: prove's scratch
+//! rehearsal and the live restore's write pass
 //! publish bytes, links, and modes through THIS module — one implementation,
 //! not a shared trait over two independent executors.
 //!
-//! # Authority wall (re-reviews rounds 5–7): STRUCTURAL, by co-location
+//! # Authority wall: STRUCTURAL, by co-location
 //!
 //! THE ENTIRE constructive engine — application function, effect model,
 //! outcomes, and BOTH authority types — lives in THIS ONE CRATE
@@ -63,7 +63,7 @@ use checkpoint_format::{error, CheckpointError, ContentHash, JsonObject, JsonVal
 use checkpoint_fs::backend::DirHandle;
 use checkpoint_fs::{PublishOptions, RootedDir, SymlinkOutcome, MODE_MASK};
 
-/// Whether this platform observes POSIX modes (`files-lane.mjs:366`
+/// Whether this platform observes POSIX modes (a
 /// `MODE_OBSERVABLE`). THE single consolidated constant: scratch defaults
 /// and the live write pass derive from this definition.
 pub const MODE_OBSERVABLE: bool = !cfg!(windows);
@@ -236,7 +236,7 @@ pub(crate) fn apply_effect_internal<D: DirHandle, S: ?Sized + BlobSource>(
     };
     match effect {
         MaterializeEffect::SetMode { path, mode } => {
-            // PAUSE WINDOW (Finding 3): inputs observed, no fs mutation yet.
+            // PAUSE WINDOW: inputs observed, no fs mutation yet.
             checkpoint_format::seam::pause_point("materialize:pre-mode-set");
             // No-follow end to end; the fs layer masks with MODE_MASK.
             // Ok(None) = absent at apply time (C8): reported, not failed.
@@ -287,8 +287,8 @@ pub(crate) fn apply_effect_internal<D: DirHandle, S: ?Sized + BlobSource>(
             claimed_mode,
         } => {
             // A file effect without a well-formed hash can never be written;
-            // the JS executor discovers the same when `cas.read` is handed
-            // `undefined`. Exact frozen spelling.
+            // the failure would otherwise surface when `cas.read` is handed
+            // `undefined`. Exact spelling is pinned.
             let Some(hash) = hash else {
                 return Err(fail(
                     path,

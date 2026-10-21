@@ -1,7 +1,7 @@
 //! Hostile and boundary tests for the scratch materializer. Linux-only:
 //! acquisition runs through `StdRootedDir` and the symlink cases need Unix.
 //!
-//! Every test here is an attack or a failure the JS executor meets in the
+//! Every test here is an attack or a failure the executor meets in the
 //! wild (corrupt store object, missing blob, hostile path, plant between
 //! acquisition and use, concurrent mutation) answered by the typed contract.
 
@@ -322,9 +322,8 @@ fn link_rewrite_over_file_and_over_link_reports_replaced_kind() {
     let hash = blobs.put(b"file-body");
     let auth = authority(&temp);
     let plan = empty_plan(vec![
-        // A file lands first, then a link replaces it (JS rm force +
-        // symlink, files-restore.mjs:1102-1104, unlink-as-the-thing-it-is
-        // at :1041-1043).
+        // A file lands first, then a link replaces it (rm force +
+        // symlink, unlink-as-the-thing-it-is).
         create("x", &hash, 9),
         Effect::RewriteLink {
             path: "x".to_string(),
@@ -507,7 +506,7 @@ fn chmod_on_a_written_file_applies_the_masked_mode_observably() {
 
 #[test]
 fn a_fresh_write_with_a_mode_claim_is_chmodded_before_the_write_is_done() {
-    // files-restore.mjs:1145-1146 — the write is not finished until the
+    // The write is not finished until the
     // file is the file that was captured.
     let temp = TempDir::new("write-mode");
     let mut blobs = MapBlobs::new();
@@ -588,8 +587,8 @@ fn parent_creating_effects_run_before_link_effects_regardless_of_plan_order() {
     // The planner sorts by path, which can place a link before the file
     // write that creates its parent directory ("a/ln" < "a/z.txt"). The
     // materializer's pass order (module docs) is what makes the plan land
-    // anyway: writes first, links second — mirroring the JS executor's
-    // resolveForWrite recursive mkdir (files-restore.mjs:229).
+    // anyway: writes first, links second — like a recursive mkdir in
+    // resolve-for-write.
     let temp = TempDir::new("ordering");
     let mut blobs = MapBlobs::new();
     let hash = blobs.put(b"zzz");
@@ -808,19 +807,18 @@ fn create_fresh_mints_unique_empty_scratches() {
 }
 
 // ---------------------------------------------------------------------------
-// Gate 1 seventh-audit seam 1: a fresh file's mode is fchmod'd onto the
+// A fresh file's mode is fchmod'd onto the
 // STAGING inode before the publish rename (`durable_write_with_mode`), so
 // the write→chmod window — in which a hardlink swap onto the published name
-// lands the chmod on a STORE BLOB's inode — does not exist. Ported from the
+// lands the chmod on a STORE BLOB's inode — does not exist. Mirrors the
 // recover drill (`hardlink_swap_onto_published_names_never_rechmods_a_store_blob`,
-// crates/checkpoint-recover/tests/hostile.rs, fix at d27867e6): a 0o444
+// crates/checkpoint-recover/tests/hostile.rs): a 0o444
 // sentinel (stand-in for a store object) is hardlinked and swept onto every
 // mode-carrying publish name across many windows; its mode AND bytes must
 // never change, and a quiesced final run publishes correct bytes+modes.
 //
-// The audit asked for the regression through prove; prove's wiring lives in
-// checkpoint-integrity (a follow-up lane), so the drill runs at the exact
-// seam the defect lived in — the scratch materializer prove calls.
+// The drill runs at the exact seam the defect lived in — the scratch
+// materializer prove calls.
 // ---------------------------------------------------------------------------
 
 #[test]

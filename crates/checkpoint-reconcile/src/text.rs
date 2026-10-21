@@ -1,7 +1,7 @@
-//! UTF-16 code-unit ordering — the JS default `.sort()` comparator.
+//! UTF-16 code-unit ordering — the ECMAScript default `.sort()` comparator.
 //!
 //! The canonical-JSON law sorts object keys by UTF-16 code unit
-//! (`INTERFACES.md` §"Canonical JSON"); this crate uses the same comparator
+//! (see the format crate's canonical JSON docs); this crate uses the same comparator
 //! for plan ordering so output is deterministic and consistent with the
 //! rest of the workspace. (`checkpoint-history` has an identical helper but
 //! keeps it crate-private; the five lines are duplicated here rather than

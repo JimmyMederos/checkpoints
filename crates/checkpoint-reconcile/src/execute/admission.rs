@@ -75,23 +75,25 @@ pub(crate) fn admit(
     resume: bool,
     plan: &RestorePlan,
 ) -> Result<PendingAdmission, CheckpointError> {
-    // RESUME IS NOT A CONSENT BYPASS (re-review Wave-2 P1): only a
+    // RESUME IS NOT A CONSENT BYPASS: only a
     // RESUMABLE (incomplete) intent admits resume. None / Complete /
     // Unreadable get typed refusals — resume over corrupt evidence would
     // capture a new rescue on top of it.
     match (&existing, resume) {
         // A fresh run over an incomplete restore refuses (the original law).
-        // RESUME BINDING (re-review Wave-2 P1): a resumed execution must
+        // RESUME BINDING: a resumed execution must
         // be bound to the RECORDED root and plan before anything is
         // derived — checked right here, inside the ONLY constructor of
         // Admission::Resumed.
         (RestoreInspection::Incomplete(prior), true) => {
             let root_id = authority.identity_summary();
-            // LEGACY CLASSIFICATION (re-review Wave-2 #3): a frozen-JS intent
+            // LEGACY CLASSIFICATION: an intent written by the original
+            // JavaScript engine
             // carries no plan_digest. It is INSPECTABLE but NOT
-            // Rust-resumable — Rust cannot prove the supplied plan is the one
-            // the JS run recorded. Recovery path: recover from the recorded
-            // rescue ref, or let the JS engine drive its own resume.
+            // resumable here — this engine cannot prove the supplied plan is
+            // the one that run recorded. Recovery path: recover from the
+            // recorded rescue ref, or let the original engine drive its own
+            // resume.
             let Some(recorded_digest) = &prior.plan_digest else {
                 return Err(refuse(
                     "restore/resume-legacy-intent",
@@ -188,7 +190,7 @@ pub(crate) fn verify_consent<'a>(
     {
         let root_id = authority.identity_summary();
         let fresh_consequence = RestorePlan::consequence_digest(announcement, assessment)?;
-        // THE SOURCE WITNESS IS RE-READ HERE (re-review Wave-2 #3): a
+        // THE SOURCE WITNESS IS RE-READ HERE: a
         // moved source head stales the receipt even when the caller keeps
         // presenting the original string.
         if let Some(tip) = &plan.source_tip {
@@ -248,7 +250,7 @@ pub(crate) fn verify_consent<'a>(
 }
 
 /// Re-read the CURRENT record id of `head_name` through THE established
-/// history reader (round-9 P2: byte-identical to the pre-move
+/// history reader (byte-identical to the pre-move
 /// `rescue::resolve_head_record_id` — same types, same refusal family:
 /// source-head-read-failed / source-head-shape; no second parser, no drift).
 fn resolve_head_record_id(store_root: &Path, head_name: &str) -> Result<String, CheckpointError> {

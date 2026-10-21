@@ -66,7 +66,7 @@ mod describe_tests {
     #[test]
     fn manifest_entry_parse_typed_and_strict() {
         use checkpoint_format::parse_json;
-        // Frozen link shape: NO hash, NO size (files-lane.mjs:220).
+        // Link shape: NO hash, NO size.
         let v = parse_json(r#"{"path":"lnk","kind":"link","target":"../real"}"#).unwrap();
         match ManifestEntry::parse(&v).unwrap() {
             ManifestEntry::Link { path, target } => {
@@ -460,7 +460,7 @@ mod describe_tests {
         // Inert entry was NOT classified as a write.
         assert!(!a.creates.iter().any(|p| p == "inert.txt"));
         assert!(!a.overwrites.iter().any(|o| o.path == "inert.txt"));
-        // Renderer speaks both facts in their frozen voices.
+        // Renderer speaks both facts in their own voices.
         let lines =
             render_announcement(&a, &assess_delete_set(&a, None, DEFAULT_DELETE_THRESHOLDS));
         assert!(lines.iter().any(|l| l.contains(
@@ -555,8 +555,8 @@ mod describe_tests {
             write(&with_finish),
             RestoreInspection::Unreadable { .. }
         ));
-        // AND: an UNREADABLE record blocks a fresh restore too (strengthened
-        // over frozen JS): starting fresh could overwrite the only recovery
+        // AND: an UNREADABLE record blocks a fresh restore too: starting
+        // fresh could overwrite the only recovery
         // evidence.
         assert!(RestoreInspection::Unreadable { reason: "x".into() }.blocks_fresh_restore());
     }

@@ -1,6 +1,6 @@
-# checkpoint-reconcile — THE Gate-4 materializer home: pure reconciliation
+# checkpoint-reconcile — THE materializer home: pure reconciliation
 # planner, the ONE constructive effect engine, the scratch rehearsal half,
-# AND (since re-review round 8) the COMPLETE live destructive orchestration
+# AND the COMPLETE live destructive orchestration
 # — execute_restore — because Rust has no friend crates: co-location is the
 # only structural seal. checkpoint-restore remains as a dependency-free
 # compatibility facade re-exporting these names.

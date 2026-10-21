@@ -17,10 +17,10 @@ mod tests {
     #[test]
     fn containment_normalizes_before_judging() {
         let root = Path::new("/work/root");
-        // Interior up-and-over NORMALIZES back inside (JS path.resolve law).
+        // Interior up-and-over NORMALIZES back inside (path.resolve law).
         assert!(is_inside_root(root, Path::new("/work/root/a/../b.txt")));
         assert!(is_inside_root(root, Path::new("/work/root/a/./b")));
-        // Nested escapes refuse — the exit-review P1 shape.
+        // Nested escapes refuse.
         assert!(!is_inside_root(
             root,
             Path::new("/work/root/a/../../escape")

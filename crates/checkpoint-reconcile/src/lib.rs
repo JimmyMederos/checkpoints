@@ -3,30 +3,23 @@
 //! scratch-only materializer that executes a plan under
 //! `ScratchMaterializeAuthority`.
 //!
-//! Interface pin: `rust-campaign/INTERFACES.md` §"Reconciliation planner
-//! and scratch materialization". No live-tree authority exists in Gate 1.
+//! No live-tree authority is exposed by the planner or the scratch
+//! materializer.
 //!
-//! # Archaeology base
+//! # Design
 //!
-//! The semantics are evidence-pinned from the frozen JavaScript engine
-//! (`packages/checkpoint-engine/src/`, tree
-//! `9005218a7c0f6a4964bfa07389c97477eaab1f42`):
-//!
-//! - [`plan::plan_reconcile`] ports the DECISION LOGIC of
-//!   `planRestoreFiles` (`src/files-lane.mjs:706-955`) — the one planner
+//! - [`plan::plan_reconcile`] is the DECISION LOGIC of "what would change if
+//!   this manifest were restored onto this tree" — the one planner
 //!   `restore-files`, `load`, `take`, `diff` (tree form) and `prove` all
-//!   share (`src/diff-verb.mjs:379-440`, `src/prove-verb.mjs:119-125`,
-//!   `src/take-verb.mjs:104-112`, `src/load-verb.mjs:263`). The JS planner
-//!   is impure (it walks and hashes the target tree); the Rust planner is
-//!   PURE — the tree walk and hashing move to the caller, which hands the
-//!   observations in as data ([`manifest::TreeObservation`]). Every
-//!   semantic difference from the JS is classified in `PLAN-NOTES.md`.
+//!   share. The planner is PURE — the tree walk and hashing move to the
+//!   caller, which hands the
+//!   observations in as data ([`manifest::TreeObservation`]). The rules are
+//!   in `PLAN-NOTES.md`.
 //! - [`materialize::scratch_materialize`] is the scratch-only half of the
-//!   shared materializer (GOVERNING-DIRECTION §"Shared reconciliation and
-//!   materialization"). It executes through `checkpoint-fs` `RootedDir`
+//!   shared materializer. It executes through `checkpoint-fs` `RootedDir`
 //!   durable writes only, re-hashes every blob against the plan's
 //!   expectation before a byte lands, and returns per-entry outcome
-//!   RECORDS — data the integrity lane maps onto prove's
+//!   RECORDS — data the integrity crate maps onto prove's
 //!   `matched | wrong-bytes | missing | cannot-tell` vocabulary. This
 //!   crate never invents verdicts, never deletes, never follows a
 //!   symlink, and never touches a live tree.
@@ -38,10 +31,9 @@
 //!   materializer has no delete primitive and refuses a plan whose delete
 //!   effect has a present target.
 //! - Symlink creation and chmod DO execute in the scratch (through
-//!   `checkpoint-fs` `create_symlink`/`chmod`, landed in commit ac2b5ef1),
+//!   `checkpoint-fs` `create_symlink`/`chmod`),
 //!   reported as [`materialize::EntryOutcome::Linked`] /
-//!   `Chmodded` / `ChmodSkipped` — Gate-1 exit-audit correction 4
-//!   (rust-campaign/GATE1.md): prove must rehearse the same effects real
+//!   `Chmodded` / `ChmodSkipped`: prove must rehearse the same effects real
 //!   FILES recovery performs.
 //! - Ignore-file PARSING stays capture-side; rescue CAPTURE's store-backed
 //!   impl (`StoreRescue`) lives in checkpoint-verbs so this crate stays
@@ -158,8 +150,8 @@ pub fn rescue_sentence(what: &str, rescue_ref: Option<&str>, tail: &str) -> Stri
     }
 }
 
-/// The write-authority token for live-tree mutation (GATE4-INTERFACES.md
-/// pin 7). STRUCTURAL WALL, rounds 5–8: this type lives in the SAME crate
+/// The write-authority token for live-tree mutation.
+/// STRUCTURAL WALL: this type lives in the SAME crate
 /// as the constructive effect engine AND the complete destructive facade.
 /// Its public surface grants OBSERVATION ONLY (`walk_observed`,
 /// `hash_file_observed`); every mutator and the engine door are
@@ -301,7 +293,7 @@ impl LiveTreeAuthority {
     }
 }
 
-/// `isInsideRoot` (`files-restore.mjs:65`) under JS `path.resolve`
+/// `is_inside_root` under `path.resolve`
 /// normalization semantics: lexical normalization first, then component-wise
 /// comparison against the root (a sibling-prefix trap refuses).
 pub fn is_inside_root(root: &Path, target: &Path) -> bool {

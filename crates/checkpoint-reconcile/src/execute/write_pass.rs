@@ -1,17 +1,17 @@
 //! Phase 5 — the WRITE PASS: resolve-before-touch, links written as links,
 //! content through staged-write + rename, modes never silently collapsed.
 //!
-//! THE ONE EFFECT ENGINE (Gate 4): the constructive applications below —
+//! THE ONE EFFECT ENGINE: the constructive applications below —
 //! link creation/replacement, content publication (bounded read → digest
 //! revalidation → staged atomic rename-over with pre-rename fchmod), and
 //! mode repairs — go through `checkpoint_reconcile::engine::apply_effect`,
 //! live site minted by this run's authority — the EXACT implementation
 //! prove's scratch rehearsal runs. Everything else
 //! here is live-only policy per the shared-core responsibility map
-//! (rust-campaign/G4-SHARED-CORE-RESPONSIBILITY-MAP.md): containment
+//! containment
 //! resolution before each write, verify-first measurement, mode-verdict
 //! classification, refusal-code wrapping by failure origin, and the crash
-//! seam at its frozen position after each publishing effect.
+//! seam at its pinned position after each publishing effect.
 
 use crate::engine::{BlobSource as EngineBlobSource, MaterializeEffect};
 use checkpoint_cas::BlobReader;
@@ -30,7 +30,7 @@ use crate::engine::MODE_OBSERVABLE;
 /// The blob port for effects that provably never read bytes (link
 /// publishes, mode sets). A file effect can NEVER reach this port: the
 /// `restore/no-blobs` refusal fires first on the file path, preserving the
-/// frozen position of that check. If a future bug routed a file here, the
+/// pinned position of that check. If a future bug routed a file here, the
 /// typed refusal below fails loudly instead of inventing bytes.
 struct NoBlobsAtThisSite;
 
@@ -61,7 +61,7 @@ pub(crate) struct WritePassOutcome {
     pub(crate) written: Vec<String>,
     pub(crate) verified: Vec<String>,
     pub(crate) mode_repaired: Vec<String>,
-    /// THREE MODE NUMBERS, NOT ONE (frozen executor): a path the platform
+    /// THREE MODE NUMBERS, NOT ONE: a path the platform
     /// could not ask about is NEVER reported as verified.
     pub(crate) mode_unclaimed: Vec<String>,
     pub(crate) mode_unenforceable: Vec<String>,
@@ -218,7 +218,7 @@ enum FileOutcome {
 
 /// The FILESYSTEM'S OWN ANSWER, one write away from the syscall: judge where
 /// this write may land, creating missing parents through the owned handle
-/// after the ancestor checks. Every refusal keeps its frozen code.
+/// after the ancestor checks. Every refusal keeps its pinned code.
 fn guard_write(site: &Site<'_>, rel: &str) -> Result<(), CheckpointError> {
     match crate::write::resolve_for_write(
         site.authority,
@@ -376,7 +376,7 @@ enum ModeVerdict {
     Unenforceable,
 }
 
-/// `modeVerdict` (files-lane.mjs:388): three meanings, never collapsed —
+/// `modeVerdict`: three meanings, never collapsed —
 /// repaired / never-recorded / platform-cannot-ask.
 fn mode_verdict(
     entry_mode: Option<u32>,

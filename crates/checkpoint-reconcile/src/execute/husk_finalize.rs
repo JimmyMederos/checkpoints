@@ -47,7 +47,7 @@ pub(crate) fn phase_husk_pass(
         match site.rooted.remove_empty_dir_no_xdev(dir) {
             Ok(()) => {
                 removed_dirs.push(dir.clone());
-                // PER-EFFECT GRANULARITY (adversarial-review correction):
+                // PER-EFFECT GRANULARITY:
                 // the same law mid-delete carries — a kill between two
                 // rmdirs leaves a resumable writing-phase intent, and the
                 // resume re-runs the remaining husks.

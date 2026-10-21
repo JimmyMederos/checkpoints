@@ -88,7 +88,7 @@ mod announce_tests {
     }
 
     #[test]
-    fn orphan_matcher_is_the_exact_frozen_shape_in_any_segment() {
+    fn orphan_matcher_is_the_exact_shape_in_any_segment() {
         // The generated shape: write-<hex>-<16 lowercase hex>.tmp
         assert!(is_orphan_staging("write-deadbeef-0123456789abcdef.tmp"));
         assert!(is_orphan_staging(

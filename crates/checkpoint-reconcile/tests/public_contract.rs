@@ -1,4 +1,4 @@
-//! Executable Wave 7 freeze for the public `describe` surface.
+//! Executable freeze for the public `describe` surface.
 
 use checkpoint_reconcile::announce::ManifestEntry;
 use checkpoint_reconcile::announce::{RefusalKind, RefusedWrite};

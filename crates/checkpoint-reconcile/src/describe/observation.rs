@@ -1,6 +1,6 @@
 //! Handle-relative delete/write observation and classification.
 //!
-//! EVIDENCE LAW (exit-review finding 3): describe APIs take the AUTHORITY
+//! EVIDENCE LAW: describe APIs take the AUTHORITY
 //! plus RELATIVE plan/manifest entries and perform their own handle-
 //! relative observations. Callers cannot hand us pre-measured facts.
 
@@ -18,7 +18,7 @@ use super::measurement::{measure_content, MeasurementFailure};
 /// resolved immediately-before-description through the owned handle. Non-ok
 /// rows are TYPED FIELDS on the announcement — gone/escaped/protected/
 /// directory each render in their own voice; nothing hides in a generic
-/// blocked tuple vector (re-review correction). Orphan staging is filtered
+/// blocked tuple vector. Orphan staging is filtered
 /// from the RESOLVED targets exactly as the oracle does.
 pub fn describe_delete_set(
     authority: &crate::LiveTreeAuthority,
@@ -59,7 +59,7 @@ pub fn describe_delete_set(
             UnlinkResolution::Directory { .. } => {
                 announcement.directory_collisions.push(path.clone())
             }
-            // NO SILENT DROPS (re-review #3): an unmeasurable target is a
+            // NO SILENT DROPS: an unmeasurable target is a
             // named typed row; the ceremony never loses a delete target.
             UnlinkResolution::CannotTell { error } => {
                 announcement.cannot_tell_deletes.push((path.clone(), error))
@@ -70,7 +70,7 @@ pub fn describe_delete_set(
 }
 
 /// Write-side description output: every manifest entry classified
-/// INDEPENDENTLY (re-review correction): one unreadable/raced/vanished
+/// INDEPENDENTLY: one unreadable/raced/vanished
 /// target can never abort the description of the others.
 #[derive(Debug, Clone, Default)]
 pub struct WriteDescription {
@@ -87,7 +87,7 @@ pub struct WriteDescription {
 }
 
 impl WriteDescription {
-    /// COMPOSITION LAW (re-review correction): fields existing independently
+    /// COMPOSITION LAW: fields existing independently
     /// is not evidence the user sees them — this transfers every write-side
     /// measurement into the announcement the renderer speaks.
     pub fn apply_to(&self, announcement: &mut Announcement) {
@@ -109,7 +109,7 @@ impl WriteDescription {
 }
 
 /// Classify each manifest entry against the REAL destination through the
-/// owned handle. KEYED ON THE MANIFEST KIND (re-review correction):
+/// owned handle. KEYED ON THE MANIFEST KIND:
 /// manifest link -> Relink unconditionally; destination link under a file
 /// entry -> Divergent overwrite of that link; Verified requires digest AND
 /// size match; everything else divergent with bytes_at_risk = REAL length.
@@ -124,7 +124,7 @@ pub fn describe_write_set(
     use checkpoint_fs::backend::EntryKind;
     let rooted = authority.rooted();
     let root_real = authority.root_real();
-    // BOUNDARY CONTEXT (re-review #3): plan-known rows are PLAN FACTS,
+    // BOUNDARY CONTEXT: plan-known rows are PLAN FACTS,
     // carried verbatim and rendered as their own skipped lines; runtime
     // boundary hits below become structural write refusals. A manifest
     // entry behind a boundary is never classified as a write.
@@ -189,7 +189,7 @@ pub fn describe_write_set(
                         new_size: None,
                         is_link: true,
                     });
-                    let _ = target; // target compared at execution, Wave 2
+                    let _ = target; // target compared at execution
                     continue;
                 }
                 let digest = match entry {
@@ -253,7 +253,7 @@ pub fn describe_write_set(
                             kind: RefusalKind::ContentUnmeasurableButWritable(err),
                         });
                     }
-                    // RACE LAW (re-review #4): a structural loss between
+                    // RACE LAW: a structural loss between
                     // lstat and open REFUSES — no overwrite row, no promise
                     // that it "will be written".
                     Err(MeasurementFailure::Structural(err)) => {
@@ -262,10 +262,10 @@ pub fn describe_write_set(
                             kind: RefusalKind::StructuralRefusal(err),
                         });
                     }
-                    // VANISHED (re-review #5): confirmed gone by
+                    // VANISHED: confirmed gone by
                     // re-observation. Nothing is at risk and nothing will
                     // be overwritten — the entry is a plain create, exactly
-                    // the frozen verdict.state === "gone" branch.
+                    // the verdict state "gone" branch.
                     Err(MeasurementFailure::Vanished) => {
                         out.creates.push(path.clone());
                         out.classified.push(ClassifiedWrite {
@@ -279,7 +279,7 @@ pub fn describe_write_set(
                 }
             }
             Err(e) => {
-                // STRUCTURAL REFUSAL (re-review #3): handle-walk refusals
+                // STRUCTURAL REFUSAL: handle-walk refusals
                 // mean rooted execution will NOT write here — symlinked
                 // parent, invalid path, forbidden identity, type mismatch.
                 // Never an overwrite, never "treated as CHANGED".

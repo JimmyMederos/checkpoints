@@ -2,15 +2,15 @@
 
 use checkpoint_format::JsonValue;
 
-// THE DURABLE RESTORE INTENT — the FULL frozen contract (files-restore.mjs:
-// 971-993). These fields bind a resume to the prior rescue, plan,
+// THE DURABLE RESTORE INTENT — the FULL contract. These fields bind a
+// resume to the prior rescue, plan,
 // consequence, and consent; omitting any of them breaks crash-detectability.
 // ---------------------------------------------------------------------------
 
 pub const RESTORE_INTENT_FILE: &str = "restore-intent.json";
 pub const RECORD_TYPE: &str = "checkpoint-restore-intent";
 
-/// Frozen durable phases START AT rescued: there is no "planned" intent on
+/// Durable phases START AT rescued: there is no "planned" intent on
 /// disk — writing one would claim a rescue exists before it does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestorePhase {
@@ -61,16 +61,17 @@ pub struct RestoreIntent {
     pub unusual_reasons: Vec<String>,
     pub planned_deletes: Vec<String>,
     pub planned_writes: Vec<String>,
-    /// STRENGTHENING over the frozen record (Wave-2 review): binds the
+    /// STRENGTHENING: binds the
     /// durable evidence to the exact plan identity. Absent on intents
-    /// minted by the frozen JS (optional on read; always written here).
+    /// minted by the original JavaScript engine (optional on read; always
+    /// written here).
     pub plan_digest: Option<String>,
     pub started_at: String,
     pub finished_at: Option<String>,
 }
 
 impl RestoreIntent {
-    /// Key order matches the frozen object literal EXACTLY — byte parity
+    /// Key order is the pinned order EXACTLY — byte parity
     /// with JSON.stringify(intent, null, 2) depends on insertion order.
     /// FALLIBLE NUMERICS: out-of-range totals refuse rather than wrap.
     pub fn to_json(&self) -> Result<JsonValue, checkpoint_format::CheckpointError> {
@@ -150,7 +151,7 @@ impl RestoreIntent {
                 })
                 .collect()
         };
-        // STRICT EVIDENCE (re-review #3): a syntactically valid record with
+        // STRICT EVIDENCE: a syntactically valid record with
         // missing or damaged safety facts is UNREADABLE — never a valid
         // intent with invented zeros, empty arrays, or false consent.
         let announced_obj = obj
@@ -214,7 +215,8 @@ impl RestoreIntent {
             planned_deletes: str_vec("planned_deletes")?,
             planned_writes: str_vec("planned_writes")?,
             started_at: str_field("started_at")?,
-            // Optional on read for frozen-JS interop; the Rust writer
+            // Optional on read for interop with intents written by the
+            // original JavaScript engine; this writer
             // always records it.
             plan_digest: match obj.get("plan_digest") {
                 None | Some(JsonValue::Null) => None,
@@ -229,7 +231,7 @@ impl RestoreIntent {
     }
 }
 
-/// Structural consistency of phase and timestamps (re-review #4):
+/// Structural consistency of phase and timestamps:
 /// complete ⇔ finished_at present. Serialization silently dropping a
 /// non-complete finished_at — or writing null for a complete one — would
 /// manufacture evidence the strict reader then rejects.
@@ -244,7 +246,7 @@ impl RestoreIntent {
     }
 }
 
-/// THE SEMANTIC INSPECTION (re-review #2 correction): callers must NOT have
+/// THE SEMANTIC INSPECTION: callers must NOT have
 /// to reinterpret the phase themselves. Every readable non-complete intent
 /// is Incomplete — the precise illegal state a fresh restore must refuse
 /// over — and the type makes forgetting that impossible.
@@ -258,7 +260,7 @@ pub enum RestoreInspection {
 
 impl RestoreInspection {
     /// A fresh restore may start ONLY from a clean slate. STRENGTHENED over
-    /// the frozen JS (re-review #3, deliberate divergence): an UNREADABLE
+    /// the original engine (deliberately): an UNREADABLE
     /// record blocks too — a corrupt intent may be an interrupted
     /// destructive restore whose rescue ref is the only recovery evidence,
     /// and starting fresh could overwrite it. Repair or recover explicitly
@@ -279,15 +281,15 @@ impl RestoreInspection {
 }
 
 /// Record an intent phase durably (control dir created recursively; two-
-/// space JSON + trailing newline per JS parity). REFUSES to write
-/// internally inconsistent evidence (re-review #4): the strict reader must
+/// space JSON + trailing newline). REFUSES to write
+/// internally inconsistent evidence: the strict reader must
 /// never be the only line of defense against a caller constructing
 /// Complete-without-finished_at or Rescued-with-finished_at.
-/// TYPED FAILURE (re-review Wave-2 #6): the recorded refusal keeps its
+/// TYPED FAILURE: the recorded refusal keeps its
 /// checkpoint code (e.g. restore/consequence-out-of-range) — never
 /// flattened into an opaque io error.
 ///
-/// CAPABILITY NOTE (round-9 public-surface audit): this is NOT a live-tree
+/// CAPABILITY NOTE: this is NOT a live-tree
 /// mutation door — the handle opened here is over the CONTROL DIRECTORY
 /// (store-adjacent bookkeeping, path supplied by the executor), never the
 /// witnessed project root, and it writes exactly one pinned file
@@ -340,7 +342,7 @@ pub fn record_intent(
 /// Inspect the control directory's intent state. ENOENT reads as none; a
 /// torn or malformed record reads UNREADABLE, never as "nothing happening".
 pub fn inspect_intent(control_dir: &std::path::Path) -> std::io::Result<RestoreInspection> {
-    // An absent control directory is a real None (JS parity), not an error.
+    // An absent control directory is a real None, not an error.
     if !control_dir.exists() {
         return Ok(RestoreInspection::None);
     }
@@ -352,7 +354,7 @@ pub fn inspect_intent(control_dir: &std::path::Path) -> std::io::Result<RestoreI
     ) {
         Ok(None) => Ok(RestoreInspection::None),
         Ok(Some(bytes)) => {
-            // STRICT DECODING (re-review #4): from_utf8_lossy turns corrupt
+            // STRICT DECODING: from_utf8_lossy turns corrupt
             // bytes into U+FFFD, which can survive parsing and structural
             // validation — corrupted root IDs, rescue refs, or timestamps
             // must never read as valid evidence.
@@ -381,7 +383,7 @@ pub fn inspect_intent(control_dir: &std::path::Path) -> std::io::Result<RestoreI
     }
 }
 
-/// Two-space JSON rendering — JS JSON.stringify(value, null, 2) shape,
+/// Two-space JSON rendering — the JSON.stringify(value, null, 2) shape,
 /// INCLUDING the empty cases: {} and [] render INLINE, never as blank
 /// interior lines (byte-parity correction).
 fn render_two_space(value: &JsonValue, indent: usize) -> String {

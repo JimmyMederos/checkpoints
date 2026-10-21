@@ -3,8 +3,8 @@
 //! Plain data with a `Default`; validated selectors. The policy carries only
 //! *relative* boundary prefixes — the caller (who knows the absolute store
 //! root and floor paths) converts them to root-relative form before planning,
-//! so the plan itself never names an absolute path (INTERFACES.md Gate-1
-//! pin).
+//! so the plan itself never names an absolute path (a pinned
+//! property).
 
 use checkpoint_format::{error, CheckpointError, JsonObject, JsonValue};
 
@@ -12,33 +12,32 @@ use checkpoint_format::{error, CheckpointError, JsonObject, JsonValue};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReconcilePolicy {
     /// Caller-supplied scope selectors; takes precedence over the scope
-    /// captured with the manifest (`src/commands/lib/files-lane.mjs:707`).
+    /// captured with the manifest.
     /// `None` = use the manifest's scope (or the whole root if neither).
     /// Validate with [`validate_selectors`] before planning.
     pub scope: Option<Vec<String>>,
     /// Accept a destination whose root identity does not match the expected
-    /// root id (`files-lane.mjs:708-739`). When false, a mismatch refuses
+    /// root id. When false, a mismatch refuses
     /// with `files/root-mismatch`.
     pub accept_different_root: bool,
     /// Explicit expected root id; takes precedence over the manifest's
-    /// captured `root_id` (`files-lane.mjs:709` `expectRootId ?? payload.root_id`).
+    /// captured `root_id` (`expectRootId ?? payload.root_id`).
     pub expect_root_id: Option<String>,
     /// Echoed into `RootOverride::captured_for` when an override is accepted
-    /// (`files-restore.mjs:397-400`: `"prove"` for rehearsals, null for
+    /// (`"prove"` for rehearsals, null for
     /// operator overrides).
     pub root_override_captured_for: Option<String>,
     /// Treat the destination filesystem as case-insensitive: refuse manifests
-    /// whose paths collide after case folding (`files-lane.mjs:757-772`).
-    /// Defaults to `cfg!(windows)`, mirroring `files-lane.mjs:756`.
+    /// whose paths collide after case folding.
+    /// Defaults to `cfg!(windows)`.
     pub case_insensitive: bool,
     /// Whether the destination platform exposes observable modes
-    /// (`files-lane.mjs:366` `MODE_OBSERVABLE = !win32`). When false the mode
+    /// (`MODE_OBSERVABLE = !win32`). When false the mode
     /// verdict is always `unenforceable` and no chmod is ever planned.
     pub mode_observable: bool,
     /// Root-relative prefix of the checkpoint store root, if the store lives
     /// inside the planned tree. `Some("")` means the store IS the planned
-    /// root (everything is protected). Checked before floors, mirroring
-    /// `files-lane.mjs:637-650`.
+    /// root (everything is protected). Checked before floors.
     pub store_prefix: Option<String>,
     /// Root-relative prefixes of state floors inside the planned tree.
     pub floor_prefixes: Vec<String>,
@@ -60,7 +59,7 @@ impl Default for ReconcilePolicy {
 }
 
 /// Validate scope selectors, porting `normalizeScopeSelectors`
-/// (`src/commands/lib/files-lane.mjs:979-998`): the empty string selects the
+/// the empty string selects the
 /// whole root; every other selector must be a C5-valid relative path. An
 /// empty selector LIST is refused (`files/empty-scope`).
 pub fn validate_selectors(selectors: &[String]) -> Result<(), CheckpointError> {
@@ -90,7 +89,7 @@ pub fn validate_selectors(selectors: &[String]) -> Result<(), CheckpointError> {
 }
 
 /// Boundary classification, ported from `isProtectedPath`
-/// (`src/commands/lib/files-lane.mjs:637-650`). Checks the store prefix
+/// Checks the store prefix
 /// first, then floor prefixes, then protected directory names; a prefix equal
 /// to the path, or the empty prefix, protects everything beneath it.
 pub(crate) struct BoundaryPolicy<'a> {
@@ -118,7 +117,7 @@ impl<'a> BoundaryPolicy<'a> {
                 return Some(crate::plan::Boundary::StateFloor);
             }
         }
-        // PROTECTED_DIR_NAMES (files-lane.mjs:605): any path segment equal to
+        // PROTECTED_DIR_NAMES: any path segment equal to
         // a protected name protects the whole subtree.
         if let Some(name) = checkpoint_format::layout::protected_metadata_name(rel) {
             return Some(crate::plan::Boundary::ProtectedName(name.to_string()));
@@ -128,8 +127,8 @@ impl<'a> BoundaryPolicy<'a> {
 }
 
 /// `prefix` contains `rel` when it is empty, equal to it, or a path prefix of
-/// it — mirroring the JS string-prefix check after resolve
-/// (`files-lane.mjs:639-648`), which is a plan-time *string* comparison, not
+/// it — mirroring the ECMAScript string-prefix check after resolve
+/// which is a plan-time *string* comparison, not
 /// a realpath comparison.
 fn prefix_contains(prefix: &str, rel: &str) -> bool {
     prefix.is_empty() || rel == prefix || rel.starts_with(&format!("{prefix}/"))

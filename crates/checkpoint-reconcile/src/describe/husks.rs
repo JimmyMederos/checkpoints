@@ -13,7 +13,7 @@ pub fn apply_emptied_report(report: &EmptiedReport, announcement: &mut Announcem
     announcement.kept_dirs = report.1.clone();
 }
 
-/// Faithful to `describeEmptiedDirectories` (`files-restore.mjs:567`):
+/// Faithful to `describeEmptiedDirectories`:
 /// candidates are all proper ancestors of all doomed paths collected up
 /// front, then evaluated deepest-first. A directory holding any manifest
 /// entry survives because the write pass repopulates it. Every question is
@@ -58,7 +58,7 @@ pub fn derive_emptied_directories(
         if survives(&dir) {
             continue;
         }
-        // Fail-safe-by-design (re-review #3): absent/unreadable/refused ->
+        // Fail-safe-by-design: absent/unreadable/refused ->
         // NOT removed, per directory. One bad husk never aborts the report.
         let children = match rooted.read_dir(&dir) {
             Ok(Some(c)) => c,

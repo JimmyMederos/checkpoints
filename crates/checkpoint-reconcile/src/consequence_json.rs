@@ -1,17 +1,17 @@
-//! THE ONE announcement/assessment serialization (Wave-3 re-review P1).
+//! THE ONE announcement/assessment serialization.
 //!
-//! Frozen JS machine contract: files-restore.mjs `describeDeleteSet`
-//! (:427-446), `describeWriteSet` (:531-542), and the assessment's
+//! Machine contract: the delete-set and write-set descriptions, and the
+//! assessment's
 //! never_captured null-vs-array law. BOTH consumers — the consent
 //! consequence receipt (execute.rs) and the ceremony refusal payloads —
 //! serialize through THESE functions, so a second projection cannot
 //! drift. Fallible by the numeric law: any measured value outside the
-//! JS safe-integer range refuses `restore/consequence-out-of-range`.
+//! ECMAScript safe-integer range refuses `restore/consequence-out-of-range`.
 
 use crate::announce::{Announcement, Assessment, RefusalKind};
 use checkpoint_format::{error, JsonObject, JsonValue};
 
-/// JS Number.MAX_SAFE_INTEGER — the canonical safe-integer ceiling.
+/// ECMAScript Number.MAX_SAFE_INTEGER — the canonical safe-integer ceiling.
 const SAFE_INT_MAX: u64 = (1u64 << 53) - 1;
 
 fn int(v: u64) -> Result<JsonValue, CheckpointError> {
@@ -54,12 +54,11 @@ fn strs(items: &[String]) -> JsonValue {
 }
 
 /// The delete-half + write-half machine object, field-complete against
-/// the frozen oracle (`count`/`total_bytes`/`targets`/`top_paths`, the
-/// write half's counts and top rows) plus the Rust strengthenings
-/// (cannot_tell_deletes with FULL error objects; declared in
-/// GATE4-WAVE3-PLAN.md). Every `targets[].resolved` carries the
-/// handle-observed landing place `resolveForUnlink` measured — the
-/// frozen files-restore.mjs:416 field, populated by describe_delete_set.
+/// the pinned shape (`count`/`total_bytes`/`targets`/`top_paths`, the
+/// write half's counts and top rows) plus the strengthening
+/// (cannot_tell_deletes with FULL error objects). Every `targets[].resolved` carries the
+/// handle-observed landing place the unlink resolution measured —
+/// populated by describe_delete_set.
 pub fn announcement_json(a: &Announcement) -> Result<JsonValue, CheckpointError> {
     // Delete half.
     let count = usize_int(a.deletes.len())?;
@@ -69,7 +68,7 @@ pub fn announcement_json(a: &Announcement) -> Result<JsonValue, CheckpointError>
         total_bytes = total_bytes.saturating_add(d.size);
         targets.push(JsonValue::Object(JsonObject::from([
             ("path", JsonValue::from(d.path.as_str())),
-            // THE FROZEN FIELD (files-restore.mjs:416): the
+            // THE FROZEN FIELD: the
             // handle-observed landing place resolveForUnlink measured.
             (
                 "resolved",
@@ -191,7 +190,7 @@ pub fn announcement_json(a: &Announcement) -> Result<JsonValue, CheckpointError>
     }
 
     Ok(JsonValue::Object(JsonObject::from([
-        // DECLARED EXTENSION over the frozen delete-half object: the Rust
+        // DECLARED EXTENSION over the pinned delete-half object: the
         // renderer names the tree the measurement was made against.
         ("root", JsonValue::from(a.root.as_str())),
         ("count", count),
@@ -253,9 +252,9 @@ pub fn announcement_json(a: &Announcement) -> Result<JsonValue, CheckpointError>
     ])))
 }
 
-/// Exact frozen `describeOutcome`/CLI announcement object. The broader Rust
+/// The exact CLI announcement object. The broader
 /// evidence projection above retains safety-expansion rows for library users;
-/// this projection preserves the JavaScript public wire without recomputing
+/// this projection preserves the public wire without recomputing
 /// any measured fact.
 pub fn frozen_announcement_json(
     a: &Announcement,
@@ -367,7 +366,7 @@ fn pairs(items: &[(String, String)]) -> JsonValue {
 }
 
 /// The typed unusual/cannot-tell verdict, serialized with the ASSESSMENT'S
-/// OWN semantics (frozen assessDeleteSet): never_captured lists delete
+/// OWN semantics (the assessment): never_captured lists delete
 /// targets ABSENT from the captured set; it is NULL only when the set
 /// could not be read AND it mattered (cannot_tell). An empty delete set
 /// always yields [] — absence of targets is never an unreadable answer.

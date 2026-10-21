@@ -1,5 +1,4 @@
-//! Resolve-before-touch laws (`files-restore.mjs:98` resolveForUnlink and
-//! its write twin, Wave 1 scope: the unlink resolution).
+//! Resolve-before-touch laws (the unlink resolution and its write twin).
 //!
 //! The subtlety these exist for: checking the target is not enough. A
 //! PARENT swapped for a link moves the target out of the root without
@@ -10,7 +9,7 @@
 //!
 //! Containment AND protected-boundary are asked of the RESOLVED path; both
 //! sit inside the root in ordinary layouts, so either alone was a real
-//! escape (JS 5D, 2026-08-09).
+//! escape.
 
 use checkpoint_format::JsonValue;
 
@@ -18,7 +17,7 @@ use std::path::{Component, Path, PathBuf};
 
 use checkpoint_fs::backend::HandleIdentity;
 
-/// Protected directory segments (`files-lane.mjs:605`,
+/// Protected directory segments (
 /// git-agnostic:ratified-path-boundary): ANY path segment matching one of
 /// these names is a boundary, wherever it sits under the root.
 pub const PROTECTED_DIR_NAMES: &[&str] = &checkpoint_format::layout::VCS_METADATA_NAMES;
@@ -39,7 +38,7 @@ pub enum UnlinkResolution {
     Directory { resolved: PathBuf },
     /// Observation itself failed THROUGH THE HANDLE (unreadable chain,
     /// raced removal mid-walk): the ceremony must NAME what it could not
-    /// measure — never silently drop the target (re-review #3 correction).
+    /// measure — never silently drop the target.
     CannotTell {
         error: checkpoint_format::CheckpointError,
     },
@@ -94,12 +93,12 @@ pub fn is_inside_dir(dir: &Path, candidate: &Path) -> bool {
 /// ALREADY RESOLVED by the same realpath the targets use (a store reached
 /// through a link compares unequal to where the unlink lands).
 ///
-/// HANDLE-RELATIVE OBSERVATION (re-review #3 correction): every existence
+/// HANDLE-RELATIVE OBSERVATION: every existence
 /// and type question is asked of the OWNED rooted handle's component walk —
 /// never ambient std::fs on the root's NAME. A renamed/replaced root after
 /// authority acquisition cannot leak a different tree into the measurement,
 /// because the handle holds the witnessed inode, not a path.
-/// OBSERVATION-ONLY (round-9 audit): pure metadata reads through the owned
+/// OBSERVATION-ONLY: pure metadata reads through the owned
 /// handle — no mkdir/unlink/chmod exists on this path.
 pub fn resolve_for_unlink(
     authority: &crate::LiveTreeAuthority,
@@ -149,10 +148,10 @@ pub fn resolve_for_unlink(
                     )]),
                 ));
             }
-            // RULING (re-review #4, recorded in the receipt): a REGULAR
+            // RULE: a REGULAR
             // FILE or special where an ancestor directory should be makes
             // every deeper child PROVABLY absent under this name — the
-            // frozen realpath(parent) answers ENOTDIR ("no such directory
+            // realpath(parent) answers ENOTDIR ("no such directory
             // here"), which is absence, not "cannot inspect". Nothing can
             // hide outside the root behind a plain file. Gone is deliberate.
             Ok(Some(_)) => return UnlinkResolution::Gone,
@@ -162,7 +161,7 @@ pub fn resolve_for_unlink(
     }
 
     // Boundaries are asked BEFORE existence: a gone file behind a
-    // boundary is still a boundary fact (parity with the frozen resolver).
+    // boundary is still a boundary fact.
     let resolved = display(full_rel);
     if let Some(boundary) = boundary_for(&resolved, root_real, store_root_real, floor_paths) {
         return UnlinkResolution::Protected { resolved, boundary };

@@ -10,12 +10,12 @@ pub enum MeasurementFailure {
     Structural(checkpoint_format::CheckpointError),
     /// The leaf VANISHED between lstat and open, confirmed by
     /// re-observation: nothing is at risk and there is nothing to write
-    /// over — the entry is a FreshCreate (frozen verdict.state === "gone"
-    /// parity; Wave 2 reclassifies immediately before execution).
+    /// over — the entry is a FreshCreate (verdict state "gone"; the executor
+    /// reclassifies immediately before execution).
     Vanished,
 }
 
-/// THE STABLE-OBSERVATION PRIMITIVE (re-review #4): digest one regular
+/// THE STABLE-OBSERVATION PRIMITIVE: digest one regular
 /// file, and on ANY failure RE-OBSERVE through the handle before deciding
 /// what the failure was. A parent swapped to a symlink between the initial
 /// lstat and the open surfaces as fs/type-mismatch during hashing — that
@@ -37,7 +37,7 @@ pub fn measure_content(
         // THE LAW IS "ON ANY FAILURE RE-OBSERVE" — including Ok(None):
         // per checkpoint-fs it means absent/vanished before opening, so
         // routing it into Content here would bypass re-observation and
-        // fabricate bytes-at-risk from stale metadata (re-review #5).
+        // fabricate bytes-at-risk from stale metadata.
         Ok(None) | Err(_) => match rooted.metadata(path) {
             // Confirmed gone under this relative path: a FreshCreate,
             // not content loss, not a refusal.

@@ -1,7 +1,7 @@
-//! PUBLIC-SURFACE AUDIT (re-review round 9, finding 3): a MECHANICAL gate
+//! PUBLIC-SURFACE AUDIT: a MECHANICAL gate
 //! that fails when any `pub fn` in this crate's live-chain modules calls a
 //! filesystem mutation primitive through `rooted()` — so a future helper can
-//! never quietly re-open the bypass that rounds 5–9 kept closing.
+//! never quietly re-open the bypass.
 //!
 //! The audit reads THIS crate's own sources at test time and rejects:
 //!   pub fn ...  { ... rooted() . <MUTATING_PRIMITIVE> ... }
@@ -21,7 +21,7 @@ const MUTATION_PRIMITIVES: &[&str] = &[
     "remove_empty_dir",
 ];
 
-/// EXEMPTIONS ARE EXACT (file, function) SITES (round-10 P2 #3): a name in
+/// EXEMPTIONS ARE EXACT (file, function) SITES: a name in
 /// another file earns no exemption — a future `publish_effect` or
 /// `resolve_for_write` in an unrelated module fails the audit like anything
 /// else. NOTE: the scanner only examines `pub` functions; pub(crate)/private

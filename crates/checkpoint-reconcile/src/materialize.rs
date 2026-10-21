@@ -1,8 +1,7 @@
 //! Scratch materialization: writing a [`ReconcilePlan`] into an empty
 //! scratch directory through checkpoint-fs `RootedDir` containment.
 //!
-//! This is the Gate-1 rehearsal half of the restore executor
-//! (`src/files-restore.mjs` `executeRestoreFiles`): the same
+//! This is the rehearsal half of the restore executor, with the same
 //! write discipline (resolve-for-write, rename-over publish, never follow a
 //! link), applied inside a directory the authority minted and witnessed, so a
 //! proof rehearsal can never touch a byte outside the scratch.
@@ -17,28 +16,27 @@
 //! witnessed at acquisition. Emptiness is re-checked at materialize time
 //! (FS-THREAT-MODEL §4.3: acquisition pins, use re-validates).
 //!
-//! # Discipline carried over from the JS executor
+//! # Discipline shared with the restore executor
 //!
 //! - Content writes publish rename-over with `PublishOptions::ATOMIC_ONLY`,
-//!   mirroring `CONTENT_WRITE_FSYNC = false`
-//!   (`src/files-restore.mjs:305`): restore content writes are
+//!   (`CONTENT_WRITE_FSYNC = false`): restore content writes are
 //!   atomic but not individually fsync'd.
 //! - A blob whose bytes do not hash back to its content address is never
 //!   written — the materializer fails the entry and stops, mirroring the
 //!   store's never-serve-corrupt law (`cas/corrupt-object`) and the prove
-//!   verb's stop-on-first-failure (`prove/restore-refused`,
-//!   `src/prove-verb.mjs`).
+//!   verb's stop-on-first-failure (`prove/restore-refused`).
 //! - Deletes in the plan are answered `AlreadyAbsent` when the entry is
 //!   absent (the common case: the scratch started empty) and refused as
 //!   unsupported otherwise — checkpoint-fs exposes no public delete
-//!   primitive in Gate 1, and a fresh scratch has nothing to delete.
+//!   primitive to this materializer, and a fresh scratch has nothing to
+//!   delete.
 //! - Links are created through `RootedDir::create_symlink`: the target is
 //!   stored verbatim and never resolved (A5), an existing file/link/special
 //!   is unlinked AS THE THING IT IS and replaced
-//!   (`files-restore.mjs:1102-1104` `rm force` + `symlink(target, resolved)`;
-//!   unlink-as-the-thing-it-is at `:1041-1043`), and a directory at the link
+//!   (`rm force` + `symlink(target, resolved)`;
+//!   unlink-as-the-thing-it-is), and a directory at the link
 //!   path is a typed refusal, never a recursive removal. A link failure
-//!   stops the run, exactly as `restore/link-unwritable` stops the JS
+//!   stops the run, exactly as `restore/link-unwritable` stops a live
 //!   restore.
 //! - Modes on FRESH writes are applied by `RootedDir::durable_write_with_mode`:
 //!   the claimed mode is fchmod'd onto the STAGING fd after the bytes land
@@ -46,26 +44,26 @@
 //!   for a hardlink swap onto the published name to swing the chmod onto
 //!   some other inode — the store a prove rehearsal reads from stays
 //!   read-only even against a concurrently manipulated `--into` directory
-//!   (Gate 1 seventh-audit seam 1; the same fix recover took at d27867e6).
+//!   (the same fix checkpoint-recover took).
 //!   Standalone planned `Chmod` effects — a mode repair on an entry the
 //!   plan did not write — go through `RootedDir::chmod` (no-follow end to
 //!   end, masked with `MODE_MASK` inside the fs layer,
-//!   `files-restore.mjs:1130`). On platforms without POSIX modes
-//!   (`MODE_OBSERVABLE = false`) the JS skips chmod entirely; the
+//!   ). On platforms without POSIX modes
+//!   (`MODE_OBSERVABLE = false`) chmod is skipped entirely; the
 //!   materializer does the same under `MaterializeOptions::mode_observable`
 //!   and the outcomes say what actually happened, never what was requested.
 //!
 //! # Execution order
 //!
-//! The JS executor runs one write pass in manifest order and gets away with
-//! it because `resolveForWrite` mkdirs parents recursively
-//! (`files-restore.mjs:229`). checkpoint-fs `create_symlink` deliberately
+//! A single write pass in manifest order would get away with
+//! it only where mkdir of parents is recursive;
+//! checkpoint-fs `create_symlink` deliberately
 //! does NOT auto-create parents — silently growing a chain a plan never
 //! named would widen the effect — so this materializer executes in three
 //! passes, each in plan order:
 //!
 //! 1. file writes and deletes (a write auto-creates its parent chain inside
-//!    `durable_write`, exactly as JS `resolveForWrite` does);
+//!    `durable_write`, as resolve-for-write does);
 //! 2. link effects — each link's own parent chain is created first, inside
 //!    the witnessed scratch, through the same no-follow `ensure_dir_all`
 //!    walk file writes use (manifests record no directories, so a directory
@@ -96,10 +94,10 @@ pub use crate::engine::{BlobSource, DEFAULT_MAX_BLOB_BYTES};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MaterializeOptions {
     pub max_blob_bytes: u64,
-    /// Whether this platform observes POSIX modes (`MODE_OBSERVABLE`,
-    /// `src/files-lane.mjs:366`). When false, fresh-write chmods are skipped
-    /// entirely — the JS executor's `if (Number.isInteger(entry.mode) &&
-    /// MODE_OBSERVABLE)` gate (`files-restore.mjs:1145`) — and
+    /// Whether this platform observes POSIX modes (`MODE_OBSERVABLE`).
+    /// When false, fresh-write chmods are skipped
+    /// entirely — the gate is `if (Number.isInteger(entry.mode) &&
+    /// MODE_OBSERVABLE)` gate — and
     /// `Written::mode_applied` stays `None`, so the report says what
     /// actually happened. Defaults to the engine's consolidated
     /// [`MODE_OBSERVABLE`] (`!cfg!(windows)`).
@@ -133,7 +131,7 @@ impl<D: DirHandle> ScratchMaterializeAuthority<D> {
     ///
     /// The directory must exist and enumerate empty; a non-empty scratch is
     /// refused `reconcile/scratch-not-empty` (mirroring
-    /// `prove/target-not-empty`, `src/prove-verb.mjs:226`).
+    /// `prove/target-not-empty`).
     pub fn from_directory(parent: RootedDir<D>, name: &str) -> Result<Self, CheckpointError> {
         checkpoint_fs::validate_rel_path(name)?;
         let identity = parent.identity();
@@ -259,7 +257,7 @@ pub enum EntryOutcome {
     /// A chmod effect applied. `mode` is the masked mode actually set.
     Chmodded { path: String, mode: u32 },
     /// A chmod effect whose target was absent at materialize time (C8) —
-    /// reported, not failed: the JS `lstat`-then-`chmod` sequence answers
+    /// reported, not failed: the `lstat`-then-`chmod` sequence answers
     /// absence the same way in the scratch case.
     ChmodSkipped { path: String, reason: &'static str },
     /// The effect needs a primitive checkpoint-fs does not expose.
@@ -314,7 +312,7 @@ pub struct MaterializeReport {
 
 /// Materialize `plan` into the authority's scratch, default options.
 ///
-/// The pinned Gate-1 signature: plan, authority, blob source — nothing else.
+/// The pinned signature: plan, authority, blob source — nothing else.
 pub fn scratch_materialize<D: DirHandle>(
     plan: &ReconcilePlan,
     authority: &ScratchMaterializeAuthority<D>,
@@ -459,7 +457,7 @@ fn materialize_driver<D: DirHandle>(
 
     // THE ONE EFFECT ENGINE: every constructive effect below applies through
     // `crate::engine::apply_site_effect` at THIS sealed site — the same implementation the live
-    // restore's write pass runs (Gate 4 conductor instruction; the mechanical
+    // restore's write pass runs (the mechanical
     // same-symbol proof lives in checkpoint-restore's shared_core_proof
     // suite). Scratch-only policy stays HERE: acquisition re-validation and
     // witnessed emptiness above, scratch delete prohibition below, three-pass
@@ -468,8 +466,8 @@ fn materialize_driver<D: DirHandle>(
     let mut stopped = false;
 
     // Execution order (module docs): file writes and deletes first (a write
-    // auto-creates its parent chain inside durable_write, mirroring JS
-    // resolveForWrite's recursive mkdir, files-restore.mjs:229), then links
+    // auto-creates its parent chain inside durable_write, like
+    // resolve-for-write's recursive mkdir), then links
     // (each creates its own parent chain first), then chmods (their files
     // now exist). checkpoint-fs create_symlink does NOT auto-create
     // parents, so the link arm below creates the chain the link's path

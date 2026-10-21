@@ -1,21 +1,21 @@
-//! The ceremony's measured consequence (Wave 1): delete-set assessment and
-//! announcement rendering, ported from `files-restore.mjs:646-795`.
+//! The ceremony's measured consequence: delete-set assessment and
+//! announcement rendering.
 //!
 //! THE RULE THAT MAKES ASSESSMENT NOT DECORATION: a check that reports
 //! "nothing unusual" when it could not look is worse than no check — it
 //! converts ignorance into reassurance. An unenumerable captured-path set
 //! yields `cannot_tell`, and cannot_tell escalates exactly like unusual.
 //!
-//! MANIFEST CONTRACT (re-review correction): frozen files-lane entries are
+//! MANIFEST CONTRACT: files-lane entries are
 //! `{path, kind:"file", size, hash, mode}` OR `{path, kind:"link", target}`
-//! (files-lane.mjs:220) — links carry NO hash and NO size. The typed parser
+//! — links carry NO hash and NO size. The typed parser
 //! returns Result and refuses malformed entries; an invalid entry must never
 //! silently disappear through Option, and never parse as the wrong kind.
 
 use checkpoint_format::JsonValue;
 use std::collections::BTreeSet;
 
-/// Frozen JS defaults (`files-restore.mjs:339`).
+/// ECMAScript-compatible defaults.
 #[derive(Debug, Clone, Copy)]
 pub struct DeleteThresholds {
     pub max_deletes: u64,
@@ -32,8 +32,8 @@ pub const DEFAULT_DELETE_THRESHOLDS: DeleteThresholds = DeleteThresholds {
 #[derive(Debug, Clone)]
 pub struct DeleteRow {
     pub path: String,
-    /// The handle-observed landing place from resolveForUnlink — the
-    /// frozen `targets[].resolved` machine field (files-restore.mjs:416):
+    /// The handle-observed landing place from the unlink resolution — the
+    /// `targets[].resolved` machine field:
     /// what object was measured.
     pub resolved: std::path::PathBuf,
     pub size: u64,
@@ -80,7 +80,7 @@ impl ManifestEntry {
         matches!(self, ManifestEntry::Link { .. })
     }
 
-    /// Parse one files-lane payload entry (files-lane.mjs walkTree output).
+    /// Parse one files-lane payload entry (a capture walk's output).
     /// Malformed entries REFUSE with a typed error; they never vanish into
     /// Option and never parse as the wrong kind.
     pub fn parse(value: &JsonValue) -> Result<ManifestEntry, checkpoint_format::CheckpointError> {
@@ -125,7 +125,7 @@ impl ManifestEntry {
                 }
                 let mode = match o.get("mode") {
                     Some(m) => match m.as_int() {
-                        // STRICT (re-review #3): a malformed mode claim
+                        // STRICT: a malformed mode claim
                         // refuses — it never wraps i64 -> u32.
                         Some(v) if (0..=0o7777).contains(&v) => Some(v as u32),
                         _ => {
@@ -158,7 +158,7 @@ impl ManifestEntry {
 }
 
 /// How a WRITE target relates to the destination. KEYED ON THE MANIFEST
-/// (re-review correction): the executor rewrites every link unconditionally,
+/// the executor rewrites every link unconditionally,
 /// so a manifest LINK is always a relink; a destination symlink where the
 /// checkpoint records a FILE is an overwrite of that link, not a relink.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,7 +186,7 @@ pub struct ClassifiedWrite {
 }
 
 /// A write target standing where the checkpoint records a file, but the
-/// destination is a DIRECTORY: refused, never removed (files-restore.mjs:322).
+/// destination is a DIRECTORY: refused, never removed.
 #[derive(Debug, Clone)]
 pub struct BlockedWrite {
     pub path: String,
@@ -225,7 +225,7 @@ pub struct RootOverride {
     pub actual_root_id: String,
 }
 
-/// THE FROZEN ORPHAN-STAGING MATCHER (files-restore.mjs:357), NOT a substring
+/// THE FROZEN ORPHAN-STAGING MATCHER, NOT a substring
 /// test: `(?:^|\/)write-[0-9a-f]+-[0-9a-f]{16}\.tmp$` in ANY path segment.
 /// A user file named `write-notes.tmp` is the user's, not litter.
 pub fn is_orphan_staging(path: &str) -> bool {
@@ -272,12 +272,12 @@ pub struct Announcement {
     pub boundary_escaped_deletes: Vec<(String, String, std::path::PathBuf)>,
     pub directory_collisions: Vec<String>,
     /// Targets observation could not measure THROUGH THE HANDLE — named,
-    /// never silently dropped (re-review #3).
+    /// never silently dropped.
     pub cannot_tell_deletes: Vec<(String, checkpoint_format::CheckpointError)>,
     /// Our own killed-write staging leftovers, NAMED AS OURS: excluded from
-    /// never-captured escalation but announced (files-restore.mjs:355).
+    /// never-captured escalation but announced.
     pub orphan_staging: Vec<String>,
-    /// PLAN-KNOWN boundary facts (re-review #3): distinct from runtime
+    /// PLAN-KNOWN boundary facts: distinct from runtime
     /// escapes. protected = delete side refused; inert = manifest side
     /// refused. Both render as their own skipped lines.
     pub protected_by_boundary: Vec<(String, String)>,
@@ -342,7 +342,7 @@ pub fn assess_delete_set(
 ) -> Assessment {
     let mut reasons: Vec<(String, String)> = Vec::new();
 
-    // LOAD-BEARING CANNOT-TELL (re-review #4): any PROPOSED delete we could
+    // LOAD-BEARING CANNOT-TELL: any PROPOSED delete we could
     // not measure through the owned handle makes the whole assessment
     // cannot_tell — the renderer's "will REFUSE" line must be backed by the
     // execution door actually refusing. Checked BEFORE the empty-set early
@@ -455,7 +455,7 @@ fn first_twelve(s: &str) -> String {
 }
 
 /// One human sentence per line — §1a heavy-verb style: consequence before
-/// consent. Faithful port of renderAnnouncement (files-restore.mjs:695):
+/// consent. Faithful port of renderAnnouncement:
 /// EVERY safety-relevant field renders or the model is lying.
 pub fn render_announcement(announcement: &Announcement, assessment: &Assessment) -> Vec<String> {
     let overwrite_count = announcement.overwrite_count();

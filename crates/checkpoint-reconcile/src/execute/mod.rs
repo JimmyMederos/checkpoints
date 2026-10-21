@@ -1,4 +1,4 @@
-//! THE DESTRUCTIVE RESTORE (`executeRestoreFiles`, files-restore.mjs:839).
+//! THE DESTRUCTIVE RESTORE.
 //!
 //! Laws carried from the oracle, each load-bearing:
 //! - RESCUE IS REQUIRED and there is no flag beside it.
@@ -41,7 +41,7 @@ use crate::RescueSink;
 #[derive(Clone)]
 pub struct RestorePlan {
     pub delete_paths: Vec<String>,
-    /// THE SOURCE WITNESS (re-review Wave-2 P1): the checkpoint tip being
+    /// THE SOURCE WITNESS: the checkpoint tip being
     /// restored from. Part of the plan identity — a moved tip stales every
     /// outstanding token.
     pub source_tip: Option<String>,
@@ -67,7 +67,7 @@ pub struct RootOverrideEvidence {
 }
 
 impl RestorePlan {
-    /// THE STABLE PLAN IDENTITY (re-review Wave-2 P1): a canonical digest
+    /// THE STABLE PLAN IDENTITY: a canonical digest
     /// over the root witness, the exact planned effects, AND every
     /// effect-bearing boundary policy — store/floor boundaries and plan-
     /// known protected/inert rows decide what executes, so they are part
@@ -113,7 +113,7 @@ impl RestorePlan {
         }
         let mut deletes: Vec<&String> = self.delete_paths.iter().collect();
         deletes.sort();
-        // EFFECT-BEARING POLICY IS IDENTITY TOO (re-review #2): removing an
+        // EFFECT-BEARING POLICY IS IDENTITY TOO: removing an
         // inert row or moving a floor must stale every outstanding token.
         let opt_path = |p: &Option<PathBuf>| {
             p.as_deref()
@@ -183,7 +183,7 @@ impl RestorePlan {
         announcement: &Announcement,
         assessment: &crate::announce::Assessment,
     ) -> Result<String, CheckpointError> {
-        // ONE TRUE SERIALIZATION (Wave-3 re-review round 3): the receipt
+        // ONE TRUE SERIALIZATION: the receipt
         // is EXACTLY the shared canonical objects — no second projection
         // exists to drift. Policy/witness identity is bound separately by
         // plan_digest and root_identity on the token.
@@ -202,7 +202,7 @@ fn opt_path_src(v: &Option<String>) -> JsonValue {
     v.as_deref().map(JsonValue::from).unwrap_or(JsonValue::Null)
 }
 
-/// A TYPED CONFIRMATION RECEIPT (re-review Wave-2 P1): bound to the exact
+/// A TYPED CONFIRMATION RECEIPT: bound to the exact
 /// plan identity and root witness. A plain boolean authorizes whatever is
 /// recomputed later; this token refuses stale plans by construction.
 /// Constructed only through [`confirm_plan`].
@@ -215,7 +215,7 @@ pub struct ConsentToken {
 }
 
 /// Mint a confirmation receipt for THIS OBSERVED CONSEQUENCE against THIS
-/// live authority (re-review Wave-2 P1): the announcement and assessment
+/// live authority: the announcement and assessment
 /// are DERIVED HERE and their digest is bound into the token. A receipt is
 /// for what was measured, never for whatever gets recomputed later.
 pub fn confirm_plan(
@@ -266,7 +266,7 @@ pub struct ExecuteOutcome {
     pub written: Vec<String>,
     pub verified: Vec<String>,
     pub mode_repaired: Vec<String>,
-    /// THREE MODE NUMBERS, NOT ONE (frozen executor): a path the platform
+    /// THREE MODE NUMBERS, NOT ONE: a path the platform
     /// could not ask about is NEVER reported as verified.
     pub mode_unclaimed: Vec<String>,
     pub mode_unenforceable: Vec<String>,
@@ -293,7 +293,7 @@ pub(crate) fn crash_point(name: &str) {
     checkpoint_format::seam::crash_point(name);
 }
 
-/// JS `new Date(epoch_ms).toISOString()` — Hinnant civil-from-days, byte
+/// ECMAScript `new Date(epoch_ms).toISOString()` — Hinnant civil-from-days, byte
 /// identical to checkpoint_store's `iso_ms_utc` (which cannot be imported:
 /// the wall requires reconcile to sit BELOW the {store,integrity} knot).
 pub(crate) fn reconcile_now_iso(epoch_ms: i64) -> String {
@@ -342,11 +342,10 @@ pub fn execute_restore<S: RescueSink>(
     captured_paths: Option<&CapturedPaths>,
     thresholds: DeleteThresholds,
 ) -> Result<ExecuteOutcome, CheckpointError> {
-    // THE ORCHESTRATOR IS A SEQUENCER (Gate 4 Wave 4): every phase body
+    // THE ORCHESTRATOR IS A SEQUENCER: every phase body
     // lives in a typed `phase_*` function in a sibling module, moved
     // verbatim — the order of effects, refusals, intent states, consent
-    // digests, rescue identity, and crash seams is unchanged. See
-    // GATE4-WAVE4-MAP.md.
+    // digests, rescue identity, and crash seams is unchanged.
 
     // ---- 0. DRY RUN: what is about to happen, WITHOUT it happening.
     if args.dry_run {
@@ -421,8 +420,8 @@ pub fn execute_restore<S: RescueSink>(
 
     // ---- 6. THE HUSKS: after writes, never before.
     crash_point("restore:writes-done-husks-pending");
-    // THE HUSK LIST IS ASKED OF THE PLAN, NOT THE MEASUREMENT (adversarial-
-    // review correction): a resumed run's delete targets are ALREADY GONE,
+    // THE HUSK LIST IS ASKED OF THE PLAN, NOT THE MEASUREMENT: a resumed
+    // run's delete targets are ALREADY GONE,
     // so the measured announcement names no delete rows and could never
     // re-derive the remaining husks — an interrupted husk pass would leak
     // empty directories forever. The binding law guarantees the supplied

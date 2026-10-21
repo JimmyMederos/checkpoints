@@ -1,69 +1,66 @@
 //! The pure reconciliation planner: `plan_reconcile(source, dest, policy)`.
 //!
-//! This is the Rust port of the decision logic inside
-//! `src/commands/lib/files-lane.mjs` `planRestoreFiles` (lines 706–955) — the
+//! This is the decision logic of the
 //! "what would change if this manifest were restored onto this tree" question
-//! that `files diff` (tree form), `files prove`, and the Gate-4 restore
+//! that `files diff` (tree form), `files prove`, and the restore
 //! executor all build on. It is deliberately *pure*: no filesystem access, no
 //! store access, no policy hidden in globals. The source manifest and the
 //! destination observation are both plain data.
 //!
-//! # Decision law carried over from the JS planner
+//! # Decision law
 //!
-//! Per manifest entry (`src/commands/lib/files-lane.mjs:716-846`):
+//! Per manifest entry:
 //!
 //! - **protected at plan time** (store root, state floor, protected dir name) →
 //!   `inert_by_boundary` — the manifest *claims* the path but the plan refuses
-//!   to touch it (`:741-744`).
-//! - **absent on disk** → `create` (`:773-785`). A missing parent directory is
-//!   *not* a special case; the executor creates parents (`:774-777` comment).
+//!   to touch it.
+//! - **absent on disk** → `create`. A missing parent directory is
+//!   *not* a special case; the executor creates parents.
 //! - **file on disk, bytes differ** → `update`. Byte-truth only:
-//!   `fileMatchesManifest` (`:312-332`) rehashes the destination file and
+//!   the matcher rehashes the destination file and
 //!   compares size + sha256; metadata (including mode) can prove CHANGED but
 //!   never UNCHANGED. A manifest file entry whose hash is missing or not a
-//!   lowercase sha256 hex string can never match (`:316-319`) and therefore
+//!   lowercase sha256 hex string can never match and therefore
 //!   always plans `update` — the write itself will be refused downstream.
 //! - **file on disk, bytes match, mode differs** → `chmod`, using the
-//!   four-verdict mode comparison of `modeVerdict` (`:388-393`): `no-claim`
+//!   four-verdict mode comparison: `no-claim`
 //!   (manifest carries no integer mode), `unenforceable` (platform cannot
 //!   observe modes), `match`, `differs`. Only `differs` produces a plan row.
 //! - **link on disk** → rewritten unconditionally at execute time
-//!   (`files-restore.mjs:595-654`); the JS planner emits *no* row for an
-//!   on-disk link (`files-lane.mjs:838-841`). The Rust plan names the rewrite
+//! the plan could otherwise emit *no* row for an
+//!   on-disk link. The plan names the rewrite
 //!   (`Effect::RewriteLink`) and carries `prior_target`, closing the data gap
 //!   where a retargeted link is invisible to the tree-form diff — see
 //!   PLAN-NOTES.md.
 //!
-//! Per on-disk destination entry (`files-lane.mjs:848-892`):
+//! Per on-disk destination entry:
 //!
-//! - **protected** → `protected_by_boundary` (`:853-858`). Under a scope the
+//! - **protected** → `protected_by_boundary`. Under a scope the
 //!   row is omitted entirely: the scoped restore must not even *name* paths it
-//!   was not asked about (`:855-857`).
-//! - **named in the manifest** → skip (`:859-861`); handled above.
+//!   was not asked about.
+//! - **named in the manifest** → skip; handled above.
 //! - **scope active** → `left_alone` when the path is inside the selection,
-//!   silent otherwise (`:862-870`). A scoped restore never deletes: the
+//!   silent otherwise. A scoped restore never deletes: the
 //!   delete class is disarmed structurally, not by policy.
 //! - **matches the manifest's captured ignore set** → `protected_by_ignore`
-//!   (`:871-886`). The ignore patterns used are the ones captured *with the
+//! The ignore patterns used are the ones captured *with the
 //!   manifest*, never the machine's current ignore configuration
-//!   (`:871-878`).
-//! - **otherwise** → `delete` (`:887-891`).
+//! - **otherwise** → `delete`.
 //!
-//! # Deliberate divergences (all classified in PLAN-NOTES.md)
+//! # Deliberate rules (all recorded in PLAN-NOTES.md)
 //!
 //! - Manifest paths are C5-validated when the manifest is constructed, so a
 //!   manifest that could not have been written by a valid v1 store is refused
 //!   up front instead of mid-execute (`restore/write-escape`).
 //! - Destination paths that fail C5 validation are named
-//!   `Conflict::Unaddressable` and are *never* planned for deletion; the JS
-//!   planner would emit a `delete` row that only fails at execute time.
-//! - Duplicate manifest paths are refused at construction instead of the JS
-//!   manifest Map's silent last-write-wins (`files-lane.mjs:484-495`).
+//!   `Conflict::Unaddressable` and are *never* planned for deletion (a
+//!   `delete` row would only fail at execute time).
+//! - Duplicate manifest paths are refused at construction instead of a
+//!   silent last-write-wins.
 //! - All plan lists are sorted by (UTF-16 path order, variant rank) so the
-//!   plan is deterministic; the JS lists follow readdir order, which is not
-//!   contractual.
+//!   plan is deterministic (readdir order is not contractual).
 //! - The plan carries no absolute paths and no store/floor policy paths
-//!   (INTERFACES.md Gate-1 pin).
+//!   (a pinned property).
 
 use checkpoint_format::{error, CheckpointError, ContentHash, JsonObject, JsonValue};
 
@@ -73,7 +70,7 @@ use crate::policy::{BoundaryPolicy, ReconcilePolicy};
 use crate::text::utf16_cmp;
 
 /// Kind of an on-disk entry as the plan reports it (`"file"` / `"link"`,
-/// mirroring `src/commands/lib/files-lane.mjs:238-247`).
+/// ).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObservedKind {
     File,
@@ -89,13 +86,13 @@ impl ObservedKind {
     }
 }
 
-/// One planned effect. Mirrors the JS plan rows (`create`, `update`, `chmod`,
-/// `delete`) plus the Rust-named link effects. Paths are relative to the
+/// One planned effect: plan rows (`create`, `update`, `chmod`,
+/// `delete`) plus the named link effects. Paths are relative to the
 /// planned root, normalized forward-slash form.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
-    /// Write a file that is absent on disk. JS `create`
-    /// (`files-lane.mjs:780-784`). `hash`/`size`/`mode` are the manifest's
+    /// Write a file that is absent on disk (`create`).
+    /// `hash`/`size`/`mode` are the manifest's
     /// claims, carried uninterpreted: a missing or malformed claim is the
     /// writer's problem, not the planner's.
     CreateFile {
@@ -104,9 +101,9 @@ pub enum Effect {
         size: Option<u64>,
         mode: Option<u32>,
     },
-    /// Overwrite an on-disk file or link with manifest bytes. JS `update`
-    /// (`files-lane.mjs:787-804`); `prior` records what is being replaced
-    /// (the JS row does not carry the prior kind — the executor discovers it
+    /// Overwrite an on-disk file or link with manifest bytes (`update`).
+    /// `prior` records what is being replaced
+    /// (the row does not carry the prior kind — the executor discovers it
     /// via lstat at write time).
     WriteFile {
         path: String,
@@ -115,27 +112,24 @@ pub enum Effect {
         mode: Option<u32>,
         prior: ObservedKind,
     },
-    /// Bytes already match; only the mode differs. JS `chmod`
-    /// (`files-lane.mjs:806-833`). The mode is the manifest claim masked with
-    /// `MODE_MASK` exactly as the JS executor applies it
-    /// (`files-restore.mjs:511`).
+    /// Bytes already match; only the mode differs (`chmod`).
+    /// The mode is the manifest claim masked with
+    /// `MODE_MASK` exactly as the executor applies it
     Chmod { path: String, mode: u32 },
-    /// Create a symlink that is absent on disk. The JS planner emits a plain
-    /// `create` row with `target`; the Rust plan separates it so the scratch
-    /// materializer can report it as unsupported without conflating it with
-    /// file writes (checkpoint-fs exposes no symlink creation in Gate 1).
+    /// Create a symlink that is absent on disk. The plan separates it from
+    /// file writes so the scratch materializer can report it distinctly.
     CreateLink { path: String, target: String },
-    /// Rewrite a symlink that exists on disk. Invisible in the JS plan (the
+    /// Rewrite a symlink that exists on disk (the
     /// executor rewrites every manifest link unconditionally); named here so
     /// the plan is a complete description of what the executor would do.
-    /// `prior_target` preserves the information the JS tree-form diff loses.
+    /// `prior_target` preserves the information a retargeted link carries.
     RewriteLink {
         path: String,
         target: String,
         prior_target: String,
     },
-    /// Remove an on-disk entry the manifest does not claim. JS `delete`
-    /// (`files-lane.mjs:887-891`). Never emitted for protected, ignored,
+    /// Remove an on-disk entry the manifest does not claim (`delete`).
+    /// Never emitted for protected, ignored,
     /// out-of-selection, or unaddressable paths.
     Delete { path: String, kind: ObservedKind },
 }
@@ -167,7 +161,6 @@ impl Effect {
 }
 
 /// Which boundary a protected path fell inside
-/// (`src/commands/lib/files-lane.mjs:637-650`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Boundary {
     /// A path segment is a protected directory name (`.git`).
@@ -178,7 +171,7 @@ pub enum Boundary {
     StateFloor,
 }
 
-/// A non-effect plan row: something the JS planner reports in its auxiliary
+/// A non-effect plan row: something the planner reports in its auxiliary
 /// lists (`inert_by_boundary`, `protected_by_boundary`, `protected_by_ignore`,
 /// `left_alone`) or a safety row only the Rust planner emits (`NotClaimed`,
 /// `Unaddressable`). Conflicts never mutate anything; they explain why a path
@@ -186,23 +179,21 @@ pub enum Boundary {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Conflict {
     /// The manifest claims this path but it is protected at plan time:
-    /// planned nothing, left exactly as-is. JS `inert_by_boundary`
-    /// (`files-lane.mjs:741-744`).
+    /// planned nothing, left exactly as-is (`inert_by_boundary`).
     InertByBoundary { path: String, boundary: Boundary },
-    /// On disk, not in the manifest, protected: kept regardless of scope. JS
-    /// `protected_by_boundary` (`files-lane.mjs:853-858`). Omitted under a
-    /// scope, matching the JS rule that a scoped plan does not name paths
+    /// On disk, not in the manifest, protected: kept regardless of scope.
+    /// `protected_by_boundary`. Omitted under a
+    /// scope, per the rule that a scoped plan does not name paths
     /// outside its selection.
     ProtectedByBoundary { path: String, boundary: Boundary },
     /// On disk, not in the manifest, matched by the manifest's captured
-    /// ignore set. JS `protected_by_ignore` (`files-lane.mjs:871-886`).
+    /// ignore set (`protected_by_ignore`).
     ProtectedByIgnore { path: String, kind: ObservedKind },
     /// Inside the active selection, on disk, not claimed, not ignored: kept
-    /// (deletes are disarmed under a scope). JS `left_alone`
-    /// (`files-lane.mjs:862-870`).
+    /// (deletes are disarmed under a scope) (`left_alone`).
     LeftAlone { path: String },
     /// On-disk entry of a kind no v1 manifest can claim (fifo, socket,
-    /// device). The JS planner silently drops these from `readTreeManifest`;
+    /// device). A plan that dropped these silently would be wrong;
     /// the Rust observation names them so they are never mistaken for
     /// files/links and never planned for deletion.
     NotClaimed {
@@ -210,8 +201,8 @@ pub enum Conflict {
         kind: crate::manifest::SpecialKind,
     },
     /// On-disk path that fails C5 validation (e.g. contains a colon on
-    /// Linux). Unplannable: the Rust planner refuses to delete what it cannot
-    /// safely name, where the JS planner would emit a `delete` row that only
+    /// Linux). Unplannable: the planner refuses to delete what it cannot
+    /// safely name (a `delete` row would only
     /// fails at execute time.
     Unaddressable { path: String, reason: &'static str },
 }
@@ -240,20 +231,20 @@ impl Conflict {
     }
 }
 
-/// Root-override record, mirroring the JS plan's `root_override`
-/// (`files-lane.mjs:714`, set at `:731-734`).
+/// Root-override record, the plan's `root_override`
+/// .
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RootOverride {
     pub expected_root_id: Option<String>,
     pub actual_root_id: Option<String>,
     /// `prove` when the override comes from a proof rehearsal; `null` for an
-    /// operator override (`files-restore.mjs:397-400`).
+    /// operator override.
     pub captured_for: Option<String>,
 }
 
-/// Plan summary with exactly the JS field meanings
-/// (`files-lane.mjs:925-933`). `protected` counts only
-/// `protected_by_ignore` rows — protected-boundary rows are not in the JS
+/// Plan summary with exactly these field meanings:
+/// `protected` counts only
+/// `protected_by_ignore` rows — protected-boundary rows are not in the
 /// summary and are not counted here.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PlanSummary {
@@ -269,7 +260,7 @@ pub struct PlanSummary {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReconcilePlan {
     /// Root identity the plan was made against (the destination's observed
-    /// identity), echoing the JS plan's `root_id` (`files-lane.mjs:924`).
+    /// identity), echoing the plan's `root_id`.
     pub root_id: Option<String>,
     /// Present when the destination root did not match the expected identity
     /// and the policy accepted the override.
@@ -285,7 +276,6 @@ pub struct ReconcilePlan {
 }
 
 /// The four-verdict mode comparison, ported from `modeVerdict`
-/// (`src/commands/lib/files-lane.mjs:388-393`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModeVerdict {
     /// Manifest carries no integer mode claim.
@@ -314,7 +304,7 @@ fn mode_verdict(claimed: Option<u32>, observed: Option<u32>, mode_observable: bo
 }
 
 /// Byte-truth file comparison, ported from `fileMatchesManifest`
-/// (`src/commands/lib/files-lane.mjs:312-332`). Asymmetric by design: returns
+/// Asymmetric by design: returns
 /// true only when the destination file's size AND sha256 match the manifest's
 /// claims; any deviation (missing/malformed claim, unreadable file, wrong
 /// size, wrong bytes) means "write it".
@@ -327,8 +317,7 @@ fn file_matches(
     let Some(hash) = claimed_hash else {
         return false;
     };
-    // ContentHash::new enforces the /^[0-9a-f]{64}$/ shape of
-    // files-lane.mjs:316-319.
+    // ContentHash::new enforces the /^[0-9a-f]{64}$/ shape.
     if ContentHash::new(hash).is_err() {
         return false;
     }
@@ -353,7 +342,7 @@ fn sort_conflicts(conflicts: &mut [Conflict]) {
 /// `dest` (an observed tree) under `policy`.
 ///
 /// Pure: no I/O, deterministic, total over its inputs. Returns a refusal only
-/// for plan-level mismatches the JS planner refuses on: root mismatch without
+/// for plan-level mismatches: root mismatch without
 /// an override (`files/root-mismatch`) and case-folded manifest collisions on
 /// a case-insensitive destination (`files/case-collision`).
 pub fn plan_reconcile(
@@ -362,17 +351,17 @@ pub fn plan_reconcile(
     policy: &ReconcilePolicy,
 ) -> Result<ReconcilePlan, CheckpointError> {
     // --- effective scope: caller policy first, then the scope captured with
-    // the manifest (files-lane.mjs:707).
+    // the manifest.
     let scope: Option<&[String]> = policy.scope.as_deref().or(source.scope());
     let scoped = scope.is_some();
 
-    // --- root identity check (files-lane.mjs:708-739).
+    // --- root identity check.
     let expected_root_id: Option<&str> = policy.expect_root_id.as_deref().or(source.root_id());
     let actual_root_id: Option<&str> = dest.root_id.as_deref();
     let root_matches = match (expected_root_id, actual_root_id) {
         (None, _) => true,
         (Some(expected), Some(actual)) => expected == actual,
-        // The JS comparison `expected !== actual` treats an unobserved
+        // The ECMAScript comparison `expected !== actual` treats an unobserved
         // destination identity as a mismatch too; so do we.
         (Some(_), None) => false,
     };
@@ -403,7 +392,7 @@ pub fn plan_reconcile(
     }
 
     // --- case-insensitive destinations cannot hold manifest paths that fold
-    // to the same name (files-lane.mjs:757-772).
+    // to the same name.
     if policy.case_insensitive {
         let mut folded: Vec<(String, &str)> = source
             .entries()
@@ -446,7 +435,6 @@ pub fn plan_reconcile(
     let observed = dest.index();
 
     // --- pass 1: every manifest entry, in manifest order
-    // (files-lane.mjs:775-846).
     for entry in source.entries() {
         let path = entry.path().to_string();
 
@@ -503,7 +491,6 @@ pub fn plan_reconcile(
                 {
                     summary.chmods += 1;
                     // The masked claim is what the executor will apply
-                    // (files-restore.mjs:511).
                     effects.push(Effect::Chmod {
                         path,
                         mode: mode.expect("Differs implies a claim") & MODE_MASK,
@@ -518,7 +505,7 @@ pub fn plan_reconcile(
             ) => {
                 // A link sits where the manifest wants a file: the executor
                 // removes the link and writes bytes
-                // (files-restore.mjs:407-442), so this is always an update.
+                // so this is always an update.
                 summary.updates += 1;
                 effects.push(Effect::WriteFile {
                     path,
@@ -532,8 +519,8 @@ pub fn plan_reconcile(
                 ManifestEntry::Link { target, .. },
                 Some(ObservedEntry::Link { target: prior, .. }),
             ) => {
-                // JS plans nothing here; the executor rewrites the link
-                // unconditionally (files-restore.mjs:595-654). Named so the
+                // Nothing is planned here by a naive planner; the executor rewrites the link
+                // unconditionally. Named so the
                 // plan describes the rewrite (and the retarget) explicitly.
                 effects.push(Effect::RewriteLink {
                     path,
@@ -555,14 +542,13 @@ pub fn plan_reconcile(
     }
 
     // --- pass 2: every observed destination entry, in sorted order.
-    // The JS loop order is readdir order; pass 2 runs over a sorted path set
+    // Readdir order is not contractual; pass 2 runs over a sorted path set
     // so the resulting plan is deterministic.
     let mut dest_paths: Vec<&str> = dest.entries.iter().map(|e| e.path()).collect();
     dest_paths.sort_by(|a, b| utf16_cmp(a, b));
 
     for rel in dest_paths {
         // Protected check comes FIRST, before manifest membership
-        // (files-lane.mjs:853-858).
         if let Some(b) = boundary.check(rel) {
             if !scoped {
                 conflicts.push(Conflict::ProtectedByBoundary {
@@ -578,7 +564,6 @@ pub fn plan_reconcile(
         if let Some(selectors) = scope {
             // Scoped restore: deletes disarmed; in-selection strays are
             // named left_alone, out-of-selection strays are not named at all
-            // (files-lane.mjs:862-870).
             if in_selection(selectors, rel) {
                 summary.left_alone += 1;
                 conflicts.push(Conflict::LeftAlone {
@@ -593,7 +578,7 @@ pub fn plan_reconcile(
             None => continue,
         };
         // The ignore set captured WITH THE MANIFEST — never the machine's
-        // current configuration (files-lane.mjs:871-886).
+        // current configuration.
         if is_ignored(rel, source.ignore_patterns()) {
             summary.protected += 1;
             conflicts.push(Conflict::ProtectedByIgnore {

@@ -1,28 +1,26 @@
 //! Typed tree manifests — the planner's inputs.
 //!
-//! The JS planner's inputs are the decoded FILES payload
+//! The planner's inputs are the decoded FILES payload
 //! (`{root_id, captured_at, ignore, scope?, entries, skipped}` —
-//! `captureFiles`, `src/files-lane.mjs:441-517`) and a live walk of the
-//! target tree (`walkTree`, `:180-236`). Both arrive here as DATA:
+//! the capture output) and a live walk of the
+//! target tree. Both arrive here as DATA:
 //!
 //! - [`TreeManifest`] is the checkpoint side: typed entries, validated at
 //!   construction so a [`ReconcilePlan`](crate::plan::ReconcilePlan) can
 //!   never carry a path outside the validated relative form
-//!   (checkpoint-fs C5; INTERFACES.md §"Reconciliation planner").
+//!   (checkpoint-fs C5).
 //! - [`TreeObservation`] is the dest side: what a caller observed walking
-//!   the tree through `checkpoint-fs`. The JS planner hashes dest files
-//!   inside `fileMatchesManifest` (`src/files-lane.mjs:312-332`); here the
-//!   OBSERVER hashes (streaming, under the role budget) and records
+//!   the tree through `checkpoint-fs`. The OBSERVER hashes destination
+//!   files (streaming, under the role budget) and records
 //!   `hash: None` where it could not — the asymmetric predicate
-//!   (laws.md #33: metadata may prove CHANGED, never unchanged) then fails
-//!   closed exactly as the JS `catch → return false` does.
+//!   (metadata may prove CHANGED, never unchanged) then fails
+//!   closed (an unreadable file never matches).
 //!
-//! Entry shape, from the walk and the writer (`src/files-lane.mjs:220`,
-//! `:233`, `:486-488`): a file entry is `{path, kind: "file", size, hash,
+//! Entry shape, from the walk and the writer: a file entry is `{path, kind: "file", size, hash,
 //! mode?}`; a link entry is `{path, kind: "link", target}`. `mode` is
 //! OMITTED (not null) where the platform cannot observe POSIX modes
-//! (`:482-487`); historical entries may carry a `size` that disagrees
-//! with the blob length (VALID-V1-STORE §5 V4) — the planner therefore
+//! historical entries may carry a `size` that disagrees
+//! with the blob length — the planner therefore
 //! treats `size` as a claim that can be absent, never as a fact about the
 //! blob.
 
@@ -31,7 +29,7 @@ use std::collections::HashMap;
 
 use crate::policy::validate_selectors;
 
-/// Permission bits only — `MODE_MASK` (`src/files-lane.mjs:357`). One
+/// Permission bits only — `MODE_MASK`. One
 /// definition, owned by the fs layer (which masks inside `chmod`); the
 /// planner uses the same value when masking a claim into a `Chmod` effect.
 pub const MODE_MASK: u32 = checkpoint_fs::MODE_MASK;
@@ -40,9 +38,9 @@ pub const MODE_MASK: u32 = checkpoint_fs::MODE_MASK;
 ///
 /// `hash` stays a raw `Option<String>` rather than a [`ContentHash`]
 /// because the matcher must distinguish "no hash recorded" and "a hash
-/// recorded that is not a manifest digest" from a valid one — the JS
+/// recorded that is not a manifest digest" from a valid one — the
 /// predicate tests `/^[0-9a-f]{64}$/` and fails closed on anything else
-/// (`MANIFEST_DIGEST`, `src/files-lane.mjs:289,314`), so a hostile or
+/// so a hostile or
 /// corrupt manifest entry degrades to "rewrite it", never to a panic or a
 /// trusted bad value.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,7 +53,7 @@ pub enum ManifestEntry {
         size: Option<u64>,
         mode: Option<u32>,
     },
-    /// A symlink: its identity IS its target (`src/files-lane.mjs:307-308`);
+    /// A symlink: its identity IS its target;
     /// a link has no content object (`blobRefs`, `:1072-1079`).
     Link { path: String, target: String },
 }
@@ -71,12 +69,12 @@ impl ManifestEntry {
 /// What the observer found at one path in the dest tree.
 ///
 /// Files and links only — the two kinds `walkTree` emits
-/// (`src/files-lane.mjs:219-233`). Directories are descended, never
+/// Directories are descended, never
 /// emitted; special files are reported separately as [`SpecialEntry`].
 ///
 /// `hash: None` on a file means NOT PROVEN — either the observer was not
-/// asked to hash (diff's `--detail files` zoom reads no content,
-/// `src/diff-verb.mjs:263-266`) or the file could not be read. The
+/// asked to hash (diff's `--detail files` zoom reads no content)
+/// or the file could not be read. The
 /// planner never treats it as "same" (the asymmetric predicate).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ObservedEntry {
@@ -101,9 +99,9 @@ impl ObservedEntry {
 }
 
 /// What a non-file, non-directory, non-link walk entry was
-/// (`specialKind`, `src/files-lane.mjs:248-254`). Special files are never
+/// Special files are never
 /// claimed by a capture and never deleted by a restore; the planner NAMES
-/// them (see `PLAN-NOTES.md` — the JS plan walk drops them silently).
+/// them (see `PLAN-NOTES.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SpecialKind {
     Fifo,
@@ -126,7 +124,7 @@ impl SpecialKind {
         }
     }
 
-    /// The pinned strings of `specialKind` (`src/files-lane.mjs:248-254`).
+    /// The pinned strings of `specialKind`.
     pub fn as_str(self) -> &'static str {
         match self {
             SpecialKind::Fifo => "fifo",
@@ -151,22 +149,20 @@ pub struct SpecialEntry {
 /// Validation at construction (all refusals typed, nothing half-built):
 ///
 /// - every entry path must satisfy checkpoint-fs C5
-///   (`validate_rel_path`). The JS planner never validates manifest paths;
-///   its executor refuses an escaping write mid-restore
-///   (`restore/write-escape`, `src/files-restore.mjs:1070`). Refusing at
-///   construction is the same answer earlier, before anything is planned
-///   — a contract-compatible correction under "malformed control data
-///   fails safely" (GOVERNING-DIRECTION §"Defect corrections"). Valid
+///   (`validate_rel_path`). Refusing an escaping path at construction is
+///   the same answer as the executor's mid-restore refusal
+///   (`restore/write-escape`), earlier, before anything is planned — a
+///   safety rule: malformed control data fails safely. Valid
 ///   stores never contain such a path: capture mints repo-relative POSIX
 ///   paths only.
-/// - duplicate entry paths refuse (`reconcile/duplicate-path`). The JS
-///   builds `new Map(entries)` and silently keeps the LAST
-///   (`src/files-lane.mjs:789`); capture mints unique paths, so this is
+/// - duplicate entry paths refuse (`reconcile/duplicate-path`). A silent
+///   last-wins is not a behavior worth having: capture mints unique
+///   paths, so this is
 ///   unreachable from a valid store, and silent last-wins is not a
 ///   behavior worth porting.
 /// - the scope, if present, must be a list of validated selectors — the
 ///   decode-side law that an unreadable scope must never widen into full
-///   delete authority (`files/bad-scope`, `src/files-lane.mjs:1022-1038`).
+///   delete authority (`files/bad-scope`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeManifest {
     root_id: Option<String>,
@@ -208,15 +204,14 @@ impl TreeManifest {
     /// Build from a decoded FILES lane payload (`JsonValue`), re-running
     /// the codec's own decode validation so there is exactly one
     /// definition of "is this a files payload"
-    /// (`checkpoint_history::lanes::decode_lane_payload`, mirroring
-    /// `files-lane.mjs` `decode` at `:1029-1040`).
+    /// (`checkpoint_history::lanes::decode_lane_payload`).
     ///
-    /// Entry fields are read tolerantly, mirroring how the JS predicate
+    /// Entry fields are read tolerantly, as the predicate
     /// and planner consume them: a non-integer `size` or an out-of-range
-    /// `mode` becomes NO CLAIM rather than a refusal (the JS comparisons
+    /// `mode` becomes NO CLAIM rather than a refusal (the ECMAScript comparisons
     /// fail closed the same way — `observed.size !== entry.size` is never
     /// equal for a nonsense size, and `Number.isInteger(entry.mode)`
-    /// gates the mode claim, `src/files-lane.mjs:316,389`). A missing or
+    /// gates the mode claim). A missing or
     /// non-string `path`, an unknown `kind`, or a link without a string
     /// `target` refuses `reconcile/bad-entry`: the shipped writer never
     /// mints any of those, and malformed control data fails safe.
@@ -272,7 +267,7 @@ impl TreeManifest {
         &self.ignore_patterns
     }
 
-    /// The capture-time scope (`src/files-lane.mjs:508`); `None` for a
+    /// The capture-time scope; `None` for a
     /// whole-root capture — omitted from the manifest entirely there.
     pub fn scope(&self) -> Option<&[String]> {
         self.scope.as_deref()
@@ -282,8 +277,7 @@ impl TreeManifest {
         &self.entries
     }
 
-    /// Does the manifest hold this path? (`manifest.has(row.path)`,
-    /// `src/files-lane.mjs:870`.)
+    /// Does the manifest hold this path?
     pub fn contains(&self, path: &str) -> bool {
         self.index.contains_key(path)
     }
@@ -292,24 +286,24 @@ impl TreeManifest {
 /// The dest side of a reconciliation: what the caller observed walking
 /// the target tree.
 ///
-/// `root_id` is the JS `rootIdentity` of the target
-/// (`sha256(lowercase(resolved path))[..32]`, `src/files-lane.mjs:586`),
+/// `root_id` is the root identity of the target
+/// (`sha256(lowercase(resolved path))[..32]`),
 /// computed by the CALLER — it needs the absolute path, which a pure
 /// planner never sees. `None` reads as "not computed", which the root
-/// guard treats as not-equal (the JS `actual` is always a string; an
+/// guard treats as not-equal (an actual identity is always a string; an
 /// uncomputed identity can never satisfy an expectation).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TreeObservation {
     pub root_id: Option<String>,
     pub entries: Vec<ObservedEntry>,
-    /// Special files the walk could not claim (`src/files-lane.mjs:229`).
+    /// Special files the walk could not claim.
     /// They are named by the planner and never touched.
     pub specials: Vec<SpecialEntry>,
 }
 
 impl TreeObservation {
     /// An observation of nothing — an empty directory. This is prove's
-    /// scratch case (`src/prove-verb.mjs:207-233`).
+    /// scratch case.
     pub fn empty() -> TreeObservation {
         TreeObservation::default()
     }
@@ -332,7 +326,7 @@ impl TreeObservation {
 }
 
 /// One raw manifest entry → the typed shape. See `from_payload` for the
-/// tolerance rules and their JS citations.
+/// tolerance rules.
 fn parse_entry(raw: &JsonValue) -> Result<ManifestEntry, CheckpointError> {
     let bad = |reason: &str| {
         checkpoint_format::error::refusal(
@@ -353,15 +347,15 @@ fn parse_entry(raw: &JsonValue) -> Result<ManifestEntry, CheckpointError> {
                 .get("hash")
                 .and_then(JsonValue::as_str)
                 .map(str::to_string);
-            // A negative or non-integer size is NO CLAIM: the JS
+            // A negative or non-integer size is NO CLAIM: the
             // comparison `observed.size !== entry.size`
-            // (`src/files-lane.mjs:316`) can only fail closed on it.
+            // can only fail closed on it.
             let size = object
                 .get("size")
                 .and_then(JsonValue::as_int)
                 .and_then(|size| u64::try_from(size).ok());
             // Modes are claimed only in the mask's range
-            // (`MODE_MASK`, `src/files-lane.mjs:357`); anything wider is
+            // anything wider is
             // no-claim rather than a masked guess at a hostile value.
             let mode = object
                 .get("mode")
@@ -395,8 +389,8 @@ fn history_err(err: checkpoint_history::Error) -> CheckpointError {
     err.into_checkpoint("lane payload decode hit a raw OS error")
 }
 
-/// `reconcile/duplicate-path` — Rust-only. The JS folds duplicates into a
-/// `Map` last-wins (`src/files-lane.mjs:789`); capture never mints them.
+/// `reconcile/duplicate-path`. A `Map` would fold duplicates into a
+/// `Map` last-wins; capture never mints them.
 fn duplicate_path(path: &str) -> CheckpointError {
     checkpoint_format::error::refusal(
         "reconcile/duplicate-path",
@@ -482,7 +476,7 @@ mod tests {
 
     #[test]
     fn from_payload_refuses_what_the_codec_refuses() {
-        // No ignore set: the exact JS decode refusal (`files-lane.mjs:1031`).
+        // No ignore set: the exact decode refusal.
         let payload = JsonValue::Object(JsonObject::from([("entries", JsonValue::Array(vec![]))]));
         let err = TreeManifest::from_payload(&payload).unwrap_err();
         assert_eq!(err.code, "files/no-ignore-set");

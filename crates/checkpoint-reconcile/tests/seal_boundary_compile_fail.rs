@@ -1,4 +1,4 @@
-//! COMPILE-FAIL BOUNDARY PROOF (re-review rounds 5–7): every build of this
+//! COMPILE-FAIL BOUNDARY PROOF: every build of this
 //! suite compiles HOSTILE DOWNSTREAM CRATES against checkpoint-reconcile and
 //! checkpoint-restore as ordinary path dependencies, attacking the CURRENT
 //! public APIs.
@@ -10,7 +10,7 @@
 //!   durable-admission vocabulary — must SUCCEED, so negative verdicts are
 //!   meaningful.
 //!
-//! LEAK DISCIPLINE (round-7 P2): all fixture worktrees AND the shared cargo
+//! LEAK DISCIPLINE: all fixture worktrees AND the shared cargo
 //! target dir live under Drop-guarded TempTree owners; guards fire on panic
 //! and on failed positive control alike. A startup sweep also removes any
 //! residue from prior crashed runs of THIS harness (prefix-tagged), so the
@@ -37,10 +37,10 @@ checkpoint-format = { path = "{{FORMAT}}" }
 "#;
 
 // ---------------------------------------------------------------------------
-// CURRENT-API ATTACKS (round-7 reviewer's list)
+// CURRENT-API ATTACKS
 // ---------------------------------------------------------------------------
 
-/// ATTACK 1 — THE DATA-MEDIATED BYPASS (round-7 P1, now structurally dead):
+/// ATTACK 1 — THE DATA-MEDIATED BYPASS (now structurally dead):
 /// write a plausible restore-intent.json and acquire the admitted session,
 /// then apply an arbitrary effect to a planned path. AdmittedRestore no
 /// longer EXISTS publicly; there is no caller-writable evidence file to
@@ -100,7 +100,7 @@ impl EffectHostSeal for Forge {}
 impl<D> EffectSite<D> for Forge {}
 "#;
 
-// Round-11 P2 #1: ONE SYMBOL PER FIXTURE. A fixture naming two missing
+// ONE SYMBOL PER FIXTURE. A fixture naming two missing
 // symbols fails on the FIRST unresolved import and proves nothing about the
 // second; only single-symbol probes give each helper its own independent,
 // diagnostic-VERIFIED refusal (expected code + symbol asserted per probe).
@@ -353,7 +353,7 @@ impl Drop for TempTree {
     }
 }
 
-/// Startup sweep — PID-LIVENESS GUARDED (round-8 review P2): a prior run's
+/// Startup sweep — PID-LIVENESS GUARDED: a prior run's
 /// prefix-tagged tree is removed ONLY when its owning pid is provably dead.
 /// A parallel workspace job or concurrent CI invocation whose process still
 /// lives keeps its active cargo target untouched, so two invocations can

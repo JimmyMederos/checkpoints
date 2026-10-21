@@ -60,8 +60,8 @@ fn random_case(seed: u64) -> Case {
     for _ in 0..rng.below(24) {
         let path = random_path(&mut rng);
         // Skip duplicates and protected/unvalidatable paths: TreeManifest
-        // construction is entitled to refuse those, and the JS never sees
-        // them either (capture never mints them).
+        // construction is entitled to refuse those, and capture never mints
+        // them.
         if source_paths.contains(&path)
             || path.split('/').any(|s| s == ".git")
             || checkpoint_fs::validate_rel_path(&path).is_err()
@@ -186,8 +186,7 @@ fn planner_properties_hold_across_500_seeds() {
 
         // Partition: every manifest path appears AT MOST ONCE across effects
         // and conflicts. Zero rows is legal for exactly one case: an
-        // observed file whose bytes AND mode agree with the claim — the JS
-        // planner emits no row there either (files-lane.mjs:786-846).
+        // observed file whose bytes AND mode agree with the claim.
         for entry in case.source.entries() {
             let in_effects = first
                 .effects
@@ -245,7 +244,7 @@ fn planner_properties_hold_across_500_seeds() {
             );
         }
 
-        // The summary agrees with the lists, with the JS field meanings.
+        // The summary agrees with the lists, with the documented field meanings.
         let count =
             |pred: fn(&Effect) -> bool| first.effects.iter().filter(|e| pred(e)).count() as u64;
         assert_eq!(

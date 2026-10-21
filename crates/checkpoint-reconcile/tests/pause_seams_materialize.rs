@@ -1,7 +1,7 @@
-//! MATERIALIZER PAUSE-SEAM PROOFS (Gate 4 Finding 3): deterministic
+//! MATERIALIZER PAUSE-SEAM PROOFS: deterministic
 //! parent/child interleaving tests against THE shared effect engine's
 //! observation-to-effect windows (`checkpoint_reconcile::engine`), covering
-//! both consumers' shared core. The child arms the frozen seam protocol,
+//! both consumers' shared core. The child arms the seam protocol,
 //! announces engagement via CHECKPOINT_PAUSE_SIGNAL, HOLDS mid-effect, and
 //! the parent — an external process — plants hostile filesystem state at the
 //! exact window. Only then is the child released; both sides assert the
@@ -378,7 +378,7 @@ fn scenario_link_publish_plain_file_control(base: &Temp) {
 /// `materialize:pre-mode-set` — the target VANISHES during the window:
 /// reported absence (C8), never a fake repair, nothing resurrected.
 ///
-/// PARTITION LAW (adversarial-review F3): on platforms that cannot observe
+/// PARTITION LAW: on platforms that cannot observe
 /// modes this seam is unreachable BY CONSTRUCTION, so it is registered
 /// NOT-RUNNABLE HERE and excluded from the declared comparison below —
 /// exactly how RESTORE_CRASH_POINTS partitions platform-gated slices. The
