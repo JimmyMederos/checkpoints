@@ -180,3 +180,32 @@ fn the_upgraded_config_names_schema_2_0_and_keeps_its_integrity() {
     assert!(text.contains("\"schema_version\":\"2.0\""), "{text}");
     checkpoint_format::decode_config(&text, "store").expect("integrity verifies");
 }
+
+/// The line between loose and packed is exact: an object of PACK_OBJECT_LIMIT
+/// - 1 bytes is packed, one of exactly PACK_OBJECT_LIMIT bytes stays loose.
+#[test]
+fn the_pack_limit_is_exact_for_the_repack() {
+    let limit = checkpoint_cas::pack::PACK_OBJECT_LIMIT as usize;
+    let w = Legacy::new("limit");
+    let below = "s".repeat(limit - 1);
+    let exact = "e".repeat(limit);
+    ws_sandbox::write(&w.project(), "edge_below.bin", &below);
+    ws_sandbox::write(&w.project(), "edge_exact.bin", &exact);
+    assert_eq!(w.ckpt(&["save", "--files", "--root", "."]).code, 0);
+    let loose_path = |body: &str| {
+        let hash = checkpoint_format::sha256_hex(body.as_bytes());
+        w.store().join("objects").join(&hash[..2]).join(&hash)
+    };
+    assert!(loose_path(&below).is_file() && loose_path(&exact).is_file());
+    let out = w.ckpt(&["upgrade", "--repack"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(
+        !loose_path(&below).exists(),
+        "an object of LIMIT - 1 bytes is packed"
+    );
+    assert!(
+        loose_path(&exact).is_file(),
+        "an object of exactly LIMIT bytes stays loose"
+    );
+    w.assert_valid("after the repack");
+}
