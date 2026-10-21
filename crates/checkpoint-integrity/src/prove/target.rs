@@ -4,7 +4,7 @@ use checkpoint_format::value::{JsonObject, JsonValue};
 use checkpoint_history::error::{refusal, Error};
 
 use super::{ResolvedTarget, TARGET_INSIDE_STORE, TARGET_NOT_EMPTY};
-/// Where to rehearse (`prove-verb.mjs:207-233`). A non-empty target is
+/// Where to rehearse. A non-empty target is
 /// REFUSED — the executor deletes what the manifest lacks, so pointing this
 /// verb at a directory with anything in it would hand a rehearsal the
 /// authority of the real thing. The inside-store refusal is decided on
@@ -73,8 +73,8 @@ pub(super) fn resolve_target(
             }
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            // An ABSENT directory is a target this verb creates (the JS
-            // `mkdir(recursive)`); anything else propagates, because a target
+            // An ABSENT directory is a target this verb creates
+            // (`mkdir -p`); anything else propagates, because a target
             // we cannot read is not a target we may assume is empty. That
             // assumption is the one that deletes a tree.
             std::fs::create_dir_all(&path)?;

@@ -1,7 +1,6 @@
-//! `verifyStore` — IS MY STORE INTACT? Ported from the frozen
-//! `verify-verb.mjs` (tree 9005218a). Three answers, never two, plus
+//! `verify_store` — IS MY STORE INTACT? Three answers, never two, plus
 //! `retired` for what the sweep's own receipts account for. See the crate
-//! docs for the classified divergences (CL-1 above all).
+//! docs for the classification notes.
 //!
 //! The walk answers five questions, and every failure becomes a VERDICT ROW
 //! about the thing that failed — never silence, never a shortened walk:
@@ -9,7 +8,7 @@
 //! - Q1 every record (the verifying read re-derives both hashes) and what it
 //!   claims to reference: ancestry, lane manifests, sealed ENV values;
 //! - Q2 every head file, ONE AT A TIME (a bulk read would fold one torn
-//!   head into `heads: 0` — the oracle's recorded defect);
+//!   head into `heads: 0`);
 //! - Q3 the journal (unreadable means undo/redo lost their history);
 //! - Q4 every referenced object, RE-HASHED by streaming the bytes itself —
 //!   never through `BlobReader`, whose quarantine side effect would make a
@@ -33,7 +32,7 @@ pub const VERIFY_CANNOT_TELL: &str = "cannot-tell";
 /// Missing, and the sweep's own receipts say the collector took it.
 pub const VERIFY_RETIRED: &str = "retired";
 
-/// An I/O condition is not a corruption verdict (INTERFACES.md pinned set).
+/// An I/O condition is not a corruption verdict (STORE-FORMAT.md §7.1 pinned set).
 pub const CANNOT_TELL_CODES: [&str; 10] = [
     "EPERM",
     "EACCES",
@@ -53,7 +52,7 @@ pub const FINDING_SAMPLE: usize = 12;
 const OBJECT_BLOB: &str = "blob";
 const OBJECT_RECORD: &str = "record";
 
-/// Objects are hashed with no read cap (the JS streams unbounded); the
+/// Objects are hashed with no read cap (streamed unbounded); the
 /// RootedDir law requires a named budget, so this role's ceiling is "what
 /// the store holds".
 const OBJECT_BUDGET: checkpoint_fs::ByteBudget = checkpoint_fs::ByteBudget {
@@ -64,8 +63,8 @@ const OBJECT_BUDGET: checkpoint_fs::ByteBudget = checkpoint_fs::ByteBudget {
 /// Head files: the threat-model's head budget. A head past 64 KiB refuses
 /// `fs/budget-exceeded`, which classifies CANNOT-TELL (FS-THREAT-MODEL §8
 /// B2/B3): a self-chosen budget breach on read is honesty about OUR limit,
-/// never a statement about the bytes — the JS reads and parses that head
-/// fine, so calling it damaged would be a false corruption verdict.
+/// never a statement about the bytes — a head that large would read and
+/// parse fine, so calling it damaged would be a false corruption verdict.
 const HEAD_BUDGET: checkpoint_fs::ByteBudget = checkpoint_fs::ByteBudget::HEAD;
 
 /// Which verdict a bare errno spelling is: an fs condition we could not see

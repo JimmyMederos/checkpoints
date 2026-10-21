@@ -106,7 +106,7 @@ fn open_all_batches_key_failures() {
     );
 }
 
-// ---- Gate-2 seal path (envelope.mjs:82-101) ----------------------------
+// ---- seal path ----------------------------
 
 fn seal_provider() -> StaticKeyProvider {
     StaticKeyProvider::new().insert("k", "1", &[0x07; 32])
@@ -144,7 +144,7 @@ fn seal_then_open_roundtrips() {
 #[test]
 fn sealed_envelope_structure_matches_the_wire_spec() {
     let envelope = sealed_envelope().as_object().expect("object").clone();
-    // Field set and order (envelope.mjs:93-100).
+    // Field set and order.
     let keys: Vec<&str> = envelope.iter().map(|(k, _)| k).collect();
     assert_eq!(
         keys,
@@ -164,7 +164,7 @@ fn sealed_envelope_structure_matches_the_wire_spec() {
             .expect(name)
             .len()
     };
-    // Sizes pinned: salt 16, nonce 12, tag 16 (envelope.mjs:28-36).
+    // Sizes pinned: salt 16, nonce 12, tag 16.
     assert_eq!(size_of("salt"), SALT_BYTES);
     assert_eq!(size_of("nonce"), NONCE_BYTES);
     assert_eq!(size_of("tag"), TAG_BYTES);
@@ -295,8 +295,7 @@ fn key_material_short_kdf_salt_refuses() {
 #[test]
 fn derived_key_wrong_length_refuses_cli_bad_key() {
     // Unreachable through scrypt (dkLen is requested at 32); exercised
-    // through the refusal branch for exact parity with
-    // bin/checkpoint.mjs:168-171.
+    // through the refusal branch.
     let refusal_shape = |length: usize| {
         refusal(
             "cli/bad-key",

@@ -25,9 +25,9 @@ pub(super) fn classify_error_code(code: &str) -> &'static str {
 }
 
 /// The classifier for a typed [`CheckpointError`]. Two folds beyond the
-/// errno table (R-7, extended to verify):
+/// errno table (extended to verify):
 ///
-/// - A wrapper that CARRIES the errno the JS classifier would have seen —
+/// - A wrapper that CARRIES the errno the classifier would have seen —
 ///   `cas/object-unreadable`'s `detail.code` is exactly that spelling — is
 ///   classified on the carried errno, so an EACCES/EISDIR inside the wrapper
 ///   is cannot-tell rather than a false damage verdict.
@@ -57,8 +57,8 @@ pub(super) fn classify_error(error: &Error) -> &'static str {
 }
 
 /// `reason(error)`: `{code}: {message}`. For raw OS errors the message is
-/// Rust's `io::Error` text, not Node's — see the crate's compat notes; the
-/// code (which classification reads) is the exact Node errno spelling.
+/// Rust's `io::Error` text — see the crate's classification notes; the
+/// code (which classification reads) is the exact errno spelling.
 pub(super) fn reason_checkpoint(error: &CheckpointError) -> String {
     format!("{}: {}", error.code, error.message)
 }
@@ -215,12 +215,8 @@ pub(super) fn account_for_missing(
             },
         };
     }
-    // R-6, OWNER-RULED 2026-08-20 (rust-campaign/RULINGS.md §"R-6 resolved
-    // on evidence"): receipts that cannot be READ are an I/O condition, not
-    // a corruption verdict — cannot-tell. This diverges from the frozen JS
-    // deliberately: verify-verb.mjs:212 maps receipts-unreadable to damaged
-    // where sweep.mjs:257's own wording says cannot-tell; the tension is
-    // JS-internal and the three-state honesty doctrine governs over parity.
+    // Receipts that cannot be READ are an I/O condition, not
+    // a corruption verdict — cannot-tell (three-state honesty).
     if gone.state == GONE_UNREADABLE {
         return MissingAccount {
             state: VERIFY_CANNOT_TELL,
@@ -289,7 +285,7 @@ impl Recorder {
     }
 }
 
-/// Insertion-ordered `hash -> sites` map (JS `Map`).
+/// Insertion-ordered `hash -> sites` map (ECMAScript `Map`).
 #[derive(Default)]
 pub(super) struct Referenced {
     pub(super) order: Vec<String>,
@@ -409,12 +405,9 @@ pub(super) fn verify_sealed(
                 .and_then(JsonValue::as_array)
                 .map(|rows| rows.to_vec())
                 .unwrap_or_default();
-            // CL-1 (DOCTRINE-2026-08-20 item 1): the JS checks the DEAD codes
-            // env/unknown-key[-version] here while the envelope actually
-            // throws env/key-missing — so JS keyless verify reads DAMAGED.
-            // Doctrine (three-state honesty) governs: a key this run was not
-            // given is cannot-tell. The detail sentence keeps the JS dead
-            // branch's own wording.
+            // A key this run was not given is cannot-tell, never damage
+            // (three-state honesty): the envelope throws env/key-missing
+            // (or env/unknown-key[-version]) when it cannot open an entry.
             let not_my_key = !failures.is_empty()
                 && failures.iter().all(|row| {
                     matches!(
@@ -482,8 +475,8 @@ pub(super) fn count_orphans(
             }
             let child_rel = format!("{rel}/{name}");
             let child_abs = abs.join(&name);
-            // COMPAT: JS `entry.isDirectory()`; a symlinked directory is NOT
-            // recursed (Dirent.isDirectory is false for links) — and
+            // A symlinked directory is NOT
+            // recursed (a link is not a directory entry) — and
             // RootedDir would refuse to follow it anyway.
             let is_dir = match entry.kind {
                 checkpoint_fs::EntryKind::Dir => true,
@@ -503,7 +496,7 @@ pub(super) fn count_orphans(
                 continue;
             }
             *objects += 1;
-            // COMPAT: JS `stat` follows a symlink; this lstats (a report
+            // This lstats, never following a symlink (a report
             // column, never a verdict input). Failure costs only the size.
             if let Ok(Some(meta)) = fs.metadata(&child_rel) {
                 *bytes += meta.len;

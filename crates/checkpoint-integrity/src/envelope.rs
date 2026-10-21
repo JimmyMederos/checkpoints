@@ -1,19 +1,19 @@
-//! The full `envelope.mjs` surface — sealed ENV values, both directions.
+//! The full envelope surface — sealed ENV values, both directions.
 //!
 //! Wire format (format-locked): `{key_id, key_version, salt, nonce,
 //! ciphertext, tag}`, all base64; key = HKDF-SHA256(master, salt,
 //! `checkpoint-engine/env/v1|<captureId>|<scope>|<name>`); AES-256-GCM with
 //! a 16-byte tag and AAD = canonical bytes of `{key_id, key_version, label,
 //! salt}` where `salt` is the standard-base64 re-encode of the DECODED salt
-//! bytes. Ported field-for-field; the primitives live in [`crate::crypto`]
-//! (established crates per Gate-2 ruling R-4 — the hand-rolled Gate-1
-//! decrypt path retired to test-only cross-check vectors there).
+//! bytes. The primitives live in [`crate::crypto`]
+//! (established crates; the earlier hand-rolled
+//! decrypt path survives only as test-only cross-check vectors there).
 //!
-//! Sealing (`envelope.mjs:82-101`) is the Gate-2 addition: fresh random
+//! Sealing uses fresh random
 //! salt AND nonce per entry ([`crypto::random_bytes`]), per-entry HKDF key
 //! over the caller's master key, AAD-bound label, pinned 16-byte tag.
 //!
-//! Errors keep the JS classes: [`ErrorKind::Key`] (`CheckpointKeyError`)
+//! Errors keep their classes: [`ErrorKind::Key`] (`CheckpointKeyError`)
 //! for every open failure, refusal for provider/length/shape violations,
 //! exactly so `openAll`'s batching discrimination (`error instanceof
 //! CheckpointKeyError`) reproduces. Master and per-entry key material is
@@ -37,8 +37,8 @@ pub(crate) const TAG_BYTES: usize = crypto::TAG_BYTES;
 pub use crate::crypto::{DEFAULT_SCRYPT_N, DEFAULT_SCRYPT_P, DEFAULT_SCRYPT_R};
 
 /// The consumer-supplied key store: `getKey({keyId, keyVersion}) ->
-/// Buffer(32) | null` in the JS. `key_version` arrives as the raw envelope
-/// value (JS number coercion happens at the provider's discretion — the
+/// Buffer(32) | null`. `key_version` arrives as the raw envelope
+/// value (ECMAScript number coercion happens at the provider's discretion — the
 /// reference provider compares on `String(version)`).
 pub trait KeyProvider {
     fn get_key(
@@ -129,25 +129,24 @@ pub fn key_from_passphrase(
 }
 
 /// `sealValue({keyProvider, keyId, keyVersion, name, scope, captureId,
-/// value})` (`envelope.mjs:82-101`) — the wire-compatible SEAL path:
+/// value})` — the wire-compatible SEAL path:
 ///
 /// 1. refuse `env/no-capture-id` unless captureId is a non-empty string
-///    (:83-85) — the capture identity is bound into every envelope;
-/// 2. require the master key via the provider (:86; missing →
+/// — the capture identity is bound into every envelope;
+/// 2. require the master key via the provider (missing →
 ///    `env/key-missing`, wrong length → `env/bad-key-length`);
-/// 3. fresh random salt (16 B) AND nonce (12 B) per entry (:87-88) —
+/// 3. fresh random salt (16 B) AND nonce (12 B) per entry —
 ///    EQUALITY IS NOT LEAKABLE THROUGH DEDUP;
 /// 4. per-entry key = HKDF-SHA256(master, raw salt,
 ///    `"checkpoint-engine/env/v1|" + captureId + "|" + scope + "|" + name`)
-///    (:89 with :46-64);
 /// 5. AES-256-GCM over the UTF-8 plaintext with AAD = canonical JSON bytes
 ///    of `{key_id, key_version, label: "<captureId>|<scope>|<name>",
-///    salt: <std-b64>}` (:90-91);
+///    salt: <std-b64>}`;
 /// 6. envelope `{key_id, key_version, salt, nonce, ciphertext, tag}`, all
-///    base64 fields standard-padded (:93-100).
+///    base64 fields standard-padded.
 ///
-/// The value is accepted as `&str`: JS applies `String(value)` (:92), which
-/// for any caller in this port is already a string — non-strings are a type
+/// The value is accepted as `&str`: the sealed value is `String(value)`, which
+/// for any caller here is already a string — non-strings are a type
 /// error at the call site rather than a runtime coercion.
 pub fn seal_value(
     provider: &dyn KeyProvider,
@@ -182,11 +181,10 @@ pub fn seal_value(
         info.as_bytes(),
         KEY_BYTES,
     ));
-    // The AAD is built from the CALLER's key id/version exactly as the JS
-    // (:91). A non-representable key id (JS `undefined`) refuses from the
-    // canonical writer here, where the uncaught JS would surface a raw
-    // TypeError — typed refusal instead of a stack trace (unreachable
-    // through StaticKeyProvider).
+    // The AAD is built from the CALLER's key id/version exactly as given.
+    // A non-representable key id (ECMAScript `undefined`) refuses from the
+    // canonical writer here — typed refusal instead of a stack trace
+    // (unreachable through StaticKeyProvider).
     let aad = additional_data(key_id, key_version, &label, &salt)?;
     let nonce: [u8; NONCE_BYTES] = nonce.try_into().expect("random nonce length");
     let key: [u8; KEY_BYTES] = key.as_slice().try_into().expect("HKDF length");
@@ -204,14 +202,14 @@ pub fn seal_value(
     ])))
 }
 
-/// `sameSecret(a, b)` (`envelope.mjs:201-205`) — constant-time comparison
+/// `sameSecret(a, b)` — constant-time comparison
 /// over both values' UTF-8 bytes.
 pub fn same_secret(a: &str, b: &str) -> bool {
     crypto::same_secret(a.as_bytes(), b.as_bytes())
 }
 
-/// The derivation an input key material received (`derivation` in the JS
-/// `loadKeyProvider` detail, bin/checkpoint.mjs:142-172).
+/// The derivation an input key material received (the `derivation` in the
+/// key-provider detail).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyDerivation {
     /// Exactly 32 raw bytes used directly as the master key.
@@ -221,19 +219,18 @@ pub enum KeyDerivation {
 }
 
 /// The decision core of `loadKeyProvider(flags, kdf)`
-/// (bin/checkpoint.mjs:142-172): exactly 32 raw bytes is a real key
+/// exactly 32 raw bytes is a real key
 /// ("raw"); ANYTHING ELSE — a base64 string, a typed passphrase — is
 /// stretched with scrypt against the store's own salt ("scrypt"), because
 /// 32 typed characters are not 32 bytes of entropy. Refusals:
 ///
 /// - `env/bad-kdf-salt` when the stored KDF salt is under 16 bytes
-///   (envelope.mjs:184-186);
 /// - `cli/bad-key` when derived material is not 32 bytes — unreachable
 ///   through this helper (scrypt output length is requested at 32), kept
-///   for exact parity with the JS check at bin/checkpoint.mjs:168-171.
+///   as a guard.
 ///
 /// Trimming and base64-decoding of operator input stay at the process
-/// boundary (the CLI), which mirrors the JS ordering there.
+/// boundary (the CLI).
 pub fn key_material_from_input(
     material: &[u8],
     kdf_salt: &[u8],
@@ -265,7 +262,7 @@ pub fn key_material_from_input(
 }
 
 /// `entryLabel(name, scope, captureId)` — feeds BOTH the HKDF info and the
-/// AAD, exactly as the JS routes both bindings through one seam.
+/// AAD, so both bindings go through one seam.
 fn entry_label(name: &JsonValue, scope: &JsonValue, capture_id: Option<&JsonValue>) -> String {
     format!(
         "{}|{}|{}",
@@ -278,7 +275,7 @@ fn entry_label(name: &JsonValue, scope: &JsonValue, capture_id: Option<&JsonValu
 /// `additionalData(...)`: canonical bytes of `{key_id, key_version, label,
 /// salt}`; the salt is re-encoded from the DECODED bytes, so a non-canonical
 /// base64 salt field still authenticates against the same AAD the sealer
-/// used (the JS `salt.toString("base64")` round-trip). Canonical identity
+/// used (a base64 round-trip of the decoded salt). Canonical identity
 /// bytes come from checkpoint-format's canonical writer ONLY (UTF-16
 /// code-unit key sort; `{key_id, key_version, label, salt}` happens to be
 /// alphabetical too — the writer is still the only producer).
@@ -294,10 +291,10 @@ fn additional_data(
         ("label", JsonValue::from(label)),
         ("salt", JsonValue::from(b64::encode_standard(salt))),
     ]);
-    // An absent key id/version is JS `undefined`, which the canonical writer
-    // REFUSES (`canonical/undefined`). openValue's catch re-raises that as
-    // env/authentication-failed (the caller maps it); sealValue in the JS
-    // has no try around setAAD, so the typed error propagates raw — this
+    // An absent key id/version is `undefined`, which the canonical writer
+    // REFUSES (`canonical/undefined`). Opening re-raises that as
+    // env/authentication-failed (the caller maps it); sealing has no
+    // such catch, so the typed error propagates raw — this
     // function propagates it the same way.
     checkpoint_format::canonical_bytes(&JsonValue::Object(object))
 }
@@ -384,11 +381,11 @@ pub fn open_value(
     let key_id = field(envelope, "key_id").unwrap_or(&absent);
     let key_version = field(envelope, "key_version").unwrap_or(&absent);
     // Master key material lives in a zeroizing buffer for the whole open
-    // (`requireKey` result, envelope.mjs:114).
+    // (`requireKey` result).
     let master = Zeroizing::new(require_key(provider, key_id, key_version, name, scope)?);
 
-    // The whole decode body sits inside the JS try: any structural failure
-    // (non-string fields included, which throw TypeError there) is re-raised
+    // The whole decode body sits inside one try: any structural failure
+    // (non-string fields included) is re-raised
     // as env/authentication-failed rather than escaping as a raw error.
     let open = || -> Result<Vec<u8>, CheckpointError> {
         let (Some(salt_t), Some(nonce_t), Some(tag_t), Some(ct_t)) = (
@@ -460,7 +457,7 @@ pub fn open_value(
                 key_version,
                 name,
                 scope,
-                // COMPAT: Node's crypto error text is not reproduced (the
+                // The crypto library's error text is not reproduced (the
                 // code and structured detail are what consumers match on).
                 "aes-256-gcm authentication failed",
             )
@@ -480,7 +477,7 @@ pub struct SealedEntry {
 
 /// `openAll(keyProvider, entries, captureId)` — open many; on key failures
 /// refuse ONCE listing every affected entry (`env/unopenable-entries`).
-/// A non-key error propagates at once, exactly as the JS.
+/// A non-key error propagates at once.
 pub fn open_all(
     provider: &dyn KeyProvider,
     entries: &[SealedEntry],

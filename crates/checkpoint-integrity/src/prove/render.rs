@@ -14,7 +14,7 @@ const HEADLINE_CANNOT_TELL: &str =
     "CANNOT TELL — some entries could not be checked, so nothing is being claimed";
 
 /// `renderProve(result)` — the receipt, rendered FROM the result: one
-/// derivation, terminal and GUI (`prove-verb.mjs:400-426`).
+/// derivation, terminal and GUI.
 pub(super) fn render_prove(result: &JsonValue) -> Vec<String> {
     let object = result.as_object();
     let get = |key: &str| object.and_then(|o| o.get(key));

@@ -1,9 +1,7 @@
-//! `proveCheckpoint` — DOES THIS CHECKPOINT ACTUALLY COME BACK? Ported from
-//! the frozen `prove-verb.mjs` (tree 9005218a). The rehearsal restores one
-//! checkpoint into a scratch directory through the REAL Gate-1 machinery —
+//! DOES THIS CHECKPOINT ACTUALLY COME BACK? The rehearsal restores one
+//! checkpoint into a scratch directory through the REAL materializer —
 //! `TreeManifest` → `plan_reconcile` → `scratch_materialize`, the same
-//! planner/materializer a live restore will run (the JS calls
-//! `planRestoreFiles` + `executeRestoreFiles` for the same reason: anything
+//! planner/materializer a live restore will run (anything
 //! less rehearses the wrong play) — then re-reads every manifest entry off
 //! the disk and re-hashes it HERE, because the materializer's own report is
 //! the claim under test, never the evidence.
@@ -11,24 +9,23 @@
 //! Three verdicts, never two: `proved` | `not-proved` | `cannot-tell`, and
 //! the CLI exit code carries them (0 / 1 / 3).
 //!
-//! ## What this port reuses and what it classifies
+//! ## What this reuses and what it classifies
 //!
 //! - The scratch write pass is `checkpoint_reconcile::scratch_materialize`
 //!   over a witnessed-empty directory (`ScratchMaterializeAuthority`), so a
-//!   rehearsal can never touch a byte outside the scratch — the structural
-//!   property the JS gets from `resolveForWrite`.
+//!   rehearsal can never touch a byte outside the scratch — a structural
+//!   property of the authority.
 //! - A corrupt or missing object surfaces as the FIRST `Failed` outcome with
 //!   a `cas/*` code and becomes `prove/restore-refused` with the cause
-//!   carried whole, exactly as the JS wraps the executor's `cas/*` throws.
-//! - **Links and modes EXECUTE in the rehearsal** (Gate-1 audit correction
-//!   4, materializer half — commit 4ceac09f; the R-1/R-3 `Unsupported`
-//!   interlude is over). Link entries are created with their targets
+//!   carried whole.
+//! - **Links and modes EXECUTE in the rehearsal.** Link entries are created
+//!   with their targets
 //!   verbatim (A5) and fresh-write mode claims are chmod'd on
 //!   (`Written.mode_applied`), so prove now exercises the same effects real
 //!   FILES recovery will perform. Read-back verifies both off the DISK,
 //!   never off the materializer's report: a link is re-read with
 //!   `readlink` and compared verbatim against the manifest's claim
-//!   (`proveLink`, `prove-verb.mjs:316-338`), a mode is re-observed with
+//!   a mode is re-observed with
 //!   the same lstat as before. An `Unsupported` outcome — no effect in the
 //!   current vocabulary produces one — is read back as `cannot-tell` with
 //!   the reason named, NEVER as `missing` (that would call a healthy
@@ -36,40 +33,35 @@
 //!   verdict): a rehearsal that could not exercise an effect the real
 //!   recovery performs says so in the verdict. The conformance corpus
 //!   captures zero links, so no expected answer exercises the link rows.
-//! - **`restore_summary.written` counts files and links**, exactly as the
-//!   JS executor counts link creations in `written`
-//!   (`files-restore.mjs:1111`) — since correction 4 the rehearsal creates
-//!   links, so the JS counting is ported outright. Corpus-safe (zero
+//! - **`restore_summary.written` counts files and links**: the rehearsal
+//!   creates links, and each link creation counts in `written`.
+//!   Corpus-safe (zero
 //!   links): no expected answer changes.
-//! - **The quarantine divergence (lane E's, carried):** the JS CAS read moves
-//!   a corrupt object into `quarantine/`; this read-only nucleus leaves it in
-//!   place, so a `cas/corrupt-object` cause carries `quarantined: null` and
-//!   the message spelling `; not quarantined (read-only nucleus)` where the
-//!   JS has the quarantine path. The corpus comparator tolerates exactly
-//!   those two leaves.
+//! - **No quarantine on read:** the read-only CAS nucleus leaves a corrupt
+//!   object in place, so a `cas/corrupt-object` cause carries
+//!   `quarantined: null` and the message spelling
+//!   `; not quarantined (read-only nucleus)`. The corpus comparator
+//!   tolerates exactly those two leaves.
 //! - **Mode and link-target observation leave the handle layer for one bare
 //!   call each** on the scratch path: `std::fs::symlink_metadata` for the
-//!   mode bits (`EntryMeta` carries kind+len but no mode bits in Gate 1, and
-//!   the JS reads the mode off the same `lstat` it existence-checks with)
+//!   mode bits (`EntryMeta` carries kind+len but no mode bits here, and
+//!   the mode is read off the same `lstat` the existence check uses)
 //!   and `std::fs::read_link` for the link target (checkpoint-fs exposes no
-//!   read-link primitive in Gate 1, and the JS `readlink` follows nothing).
+//!   read-link primitive here, and `readlink` follows nothing).
 //!   The path is authority-owned scratch and the entry path is C5-validated;
 //!   neither call follows the terminal component, so A5 holds. Content reads
 //!   stay fully handle-contained through `RootedDir`.
 //! - **Read-back error spellings:** `RootedDir` refuses `fs/type-mismatch`
-//!   where the JS hits a raw errno — a directory at a file's path maps onto
-//!   the JS `EISDIR`, a non-directory walk component onto `ENOTDIR` (the same
-//!   mapping verify makes for a directory at an object path). A symlink
-//!   planted at a manifest path is `cannot-tell` here where the JS `open`
-//!   would FOLLOW it and hash the target (possibly outside the scratch):
+//!   where a plain filesystem read would hit a raw errno — a directory at a
+//!   file's path maps onto `EISDIR`, a non-directory walk component onto
+//!   `ENOTDIR` (the same mapping verify makes for a directory at an object
+//!   path). A symlink planted at a manifest path is `cannot-tell` here
+//!   rather than followed and hashed (possibly outside the scratch):
 //!   hardening per FS-THREAT-MODEL C3, reachable only on a hostile tree.
-//! - **The `.checkpoint-prove` control directory does not exist here.** The
-//!   JS executor writes restore-intent bookkeeping into it and removes it on
-//!   success; the Gate-1 materializer writes effects only, so there is
-//!   nothing to sweep.
-//! - `captured_for` on the plan's root override mirrors the JS
-//!   `payload.root_id ?? null` (`files-lane.mjs:906`), not the literal
-//!   `"prove"` the reconcile crate's doc comment suggests; the value never
+//! - **No control directory.** The materializer writes effects only, so
+//!   there is nothing to sweep afterwards.
+//! - `captured_for` on the plan's root override is the payload's
+//!   `root_id` (or null); the value never
 //!   reaches the prove result either way.
 
 use std::path::{Path, PathBuf};
@@ -87,7 +79,7 @@ pub const NOT_PROVED: &str = "not-proved";
 /// Something could not be checked, so nothing is being claimed.
 pub const PROVE_CANNOT_TELL: &str = "cannot-tell";
 
-/// Per-entry outcomes (`prove-verb.mjs:78-81`). `matched` is the only one
+/// Per-entry outcomes. `matched` is the only one
 /// that is good news.
 pub const ENTRY_MATCHED: &str = "matched";
 pub const ENTRY_WRONG_BYTES: &str = "wrong-bytes";
@@ -127,7 +119,7 @@ struct ResolvedTarget {
 /// pointed into it is refused, never written (N-1). The scratch is written
 /// through the
 /// witnessed-empty authority and — when temporary and not kept — removed
-/// even when this returns an error (the JS `finally`).
+/// even when this returns an error (the ECMAScript `finally`).
 pub fn prove_checkpoint(
     store: &StoreReader,
     reference: Option<&str>,

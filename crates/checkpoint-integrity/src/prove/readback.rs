@@ -7,8 +7,8 @@ use checkpoint_history::error::Error;
 use checkpoint_reconcile::{EntryOutcome, ManifestEntry, TreeManifest, MODE_MASK};
 
 use super::{ResolvedTarget, ENTRY_CANNOT_TELL, ENTRY_MATCHED, ENTRY_MISSING, ENTRY_WRONG_BYTES};
-/// The read-back tally: rows plus the JS `files`/`links`/`bytes` counters
-/// with their exact increment points (`prove-verb.mjs:241-300`).
+/// The read-back tally: rows plus the `files`/`links`/`bytes` counters
+/// with their exact increment points.
 pub(super) struct ReadBack {
     pub(super) rows: Vec<JsonValue>,
     pub(super) files: u64,
@@ -81,8 +81,7 @@ fn read_back_chunk(
             mode,
         } = entry
         else {
-            // A link entry. `links` counts BEFORE the check, exactly as the
-            // JS increments before `proveLink`.
+            // A link entry. `links` counts BEFORE the check.
             links += 1;
             let (path, claimed) = match entry {
                 ManifestEntry::Link { path, target } => (path.as_str(), target.as_str()),
@@ -97,7 +96,7 @@ fn read_back_chunk(
             continue;
         };
 
-        // The JS lstat: absence is the entry NOT COMING BACK (the failure
+        // The lstat: absence is the entry NOT COMING BACK (the failure
         // this verb exists to catch); anything else is a question it could
         // not answer. Neither becomes a pass.
         match root.metadata(path) {
@@ -126,9 +125,9 @@ fn read_back_chunk(
             }
         }
 
-        // The mode half of the JS lstat (see the module docs for why this
+        // The mode half of the lstat (see the module docs for why this
         // one read leaves the handle layer). Done BEFORE the hash so a
-        // vanished file lands exactly where the JS lstat failure lands.
+        // vanished file lands exactly where an lstat failure lands.
         #[cfg(unix)]
         let mut observed_mode: Option<u32> = None;
         // Off-Unix the mode read answers nothing, so there is nothing to
@@ -182,7 +181,7 @@ fn read_back_chunk(
         let (hashed_bytes, hashed) = match root.hash_file_streaming(path, ByteBudget::FILES_CONTENT)
         {
             Ok(None) => {
-                // Vanished between lstat and open: the JS `open()` ENOENT,
+                // Vanished between lstat and open: the `open()` ENOENT,
                 // which is cannot-tell at THIS step (missing only comes from
                 // the lstat step).
                 rows.push(row(&[
@@ -215,7 +214,7 @@ fn read_back_chunk(
 
         if hash.as_deref() != Some(hashed.as_str()) {
             // `expected: entry.hash` — absent from the JSON when the manifest
-            // carries no hash claim (JS `undefined` is dropped by stringify).
+            // carries no hash claim (ECMAScript `undefined` is dropped by stringify).
             let mut finding = vec![
                 ("path", JsonValue::from(path.as_str())),
                 ("state", JsonValue::from(ENTRY_WRONG_BYTES)),
@@ -269,7 +268,7 @@ fn read_back_chunk(
     }
 }
 
-/// `proveLink` (`prove-verb.mjs:316-338`): read the restored link back
+/// `proveLink`: read the restored link back
 /// WITHOUT following it and compare the target verbatim, as the manifest
 /// stored it — a link that points somewhere else is a restored tree that
 /// behaves differently from the captured one. The verdict comes from the
@@ -314,7 +313,7 @@ fn prove_link(
             ]);
         }
     }
-    // The JS `readlink(full)`: one bare read_link on the authority-owned
+    // `readlink(full)`: one bare read_link on the authority-owned
     // scratch path — the same justified exception as the mode lstat (module
     // docs). The entry path is C5-validated and the terminal component is
     // never followed (A5).
@@ -366,7 +365,7 @@ fn prove_link(
 }
 
 /// A mode this platform cannot observe is not a mode that matched
-/// (`modeVerdictFor`, `prove-verb.mjs:309-314`). The mode verdict never
+/// The mode verdict never
 /// changes the entry's state.
 pub(super) fn mode_verdict(
     entry_mode: Option<u32>,
@@ -391,9 +390,9 @@ pub(super) fn mode_verdict(
     }
 }
 
-/// The Node errno spelling a JS read-back would have carried for this
+/// The errno spelling a plain read-back would have carried for this
 /// error. `CheckpointError::io` already puts the spelling in `code`; the
-/// handle layer's typed refusals map onto the errno the equivalent JS
+/// handle layer's typed refusals map onto the errno the equivalent
 /// `lstat`/`open` would have hit (the same mapping verify makes for a
 /// directory at an object path).
 pub(super) fn readback_code(error: &CheckpointError) -> String {
@@ -408,7 +407,7 @@ pub(super) fn readback_code(error: &CheckpointError) -> String {
 }
 
 /// `hash.slice(0, 12)` — UTF-16 unit slicing; hashes are ASCII, and an
-/// absent claim is JS `String(undefined)`.
+/// absent claim is ECMAScript `String(undefined)`.
 pub(super) fn slice12(hash: Option<&str>) -> String {
     match hash {
         Some(hash) => hash.chars().take(12).collect(),
@@ -416,7 +415,7 @@ pub(super) fn slice12(hash: Option<&str>) -> String {
     }
 }
 
-/// One read-back row from (key, value) pairs in JS insertion order.
+/// One read-back row from (key, value) pairs in ECMAScript insertion order.
 pub(super) fn row(fields: &[(&'static str, JsonValue)]) -> JsonValue {
     let mut object = JsonObject::new();
     for (key, value) in fields {
@@ -425,7 +424,7 @@ pub(super) fn row(fields: &[(&'static str, JsonValue)]) -> JsonValue {
     JsonValue::Object(object)
 }
 
-/// The worst-per-entry tally (`prove-verb.mjs:387-391`), keys in JS order.
+/// The worst-per-entry tally, keys in the pinned order.
 pub(super) fn tally(rows: &[JsonValue]) -> JsonValue {
     let mut matched = 0i64;
     let mut wrong_bytes = 0i64;

@@ -1,6 +1,6 @@
-//! The envelope crypto primitives — Gate-2 ruling R-4 (2026-08-22).
+//! The envelope crypto primitives.
 //!
-//! The Gate-1 hand-rolled decrypt-only implementation has RETIRED: every
+//! The earlier hand-rolled decrypt-only implementation has RETIRED: every
 //! production path here is carried by the established RustCrypto crates
 //! admitted per `docs/DEPENDENCY_POLICY.md` (`aes-gcm`, `hkdf`,
 //! `scrypt`, `getrandom`; `base64` behind [`crate::b64`]; `zeroize` and
@@ -9,25 +9,23 @@
 //! (`legacy`) as an independent cross-check oracle against the crates —
 //! it is compiled nowhere else and is reachable from no production path.
 //!
-//! Wire law (frozen oracle `packages/checkpoint-engine/src/envelope.mjs`):
+//! Wire law:
 //!
 //! - constants: `aes-256-gcm`, KEY=32, SALT=16, NONCE=12, TAG=16 bytes
-//!   (`envelope.mjs:28-36`);
 //! - per-entry key = HKDF-SHA256(master, salt=<raw 16 B envelope salt>,
 //!   info=`checkpoint-engine/env/v1|<captureId>|<scope>|<name>`, dkLen 32)
-//!   (`envelope.mjs:59-64`);
 //! - AES-256-GCM with the tag length PINNED at both construction and
 //!   verification — a truncated tag is structural malformation, never a
-//!   reduced-strength accept (`envelope.mjs:32-36`, the whole reason the
+//!   reduced-strength accept (the whole reason the
 //!   sizes are checked before any byte reaches the cipher);
 //! - key-stretch defaults `DEFAULT_SCRYPT {N:32768, r:8, p:1}`
-//!   (`envelope.mjs:172`), memory far below Node's 512 MiB `maxmem`
-//!   (`envelope.mjs:187`): 128·r·N·p = 32 MiB.
+//! memory far below a 512 MiB `maxmem`
+//! 128·r·N·p = 32 MiB.
 //!
-//! Failure doctrine (unchanged from Gate 1): every authentication failure —
+//! Failure doctrine: every authentication failure —
 //! wrong key, rotated key, tampering, replayed envelope — collapses to ONE
 //! answer ([`gcm256_open`] → `None`) which the caller maps to
-//! `env/authentication-failed` (`envelope.mjs:131-142`). They are
+//! `env/authentication-failed`. They are
 //! indistinguishable BY DESIGN.
 
 use aes_gcm::aead::{Aead, Payload};
@@ -36,16 +34,16 @@ use hkdf::Hkdf;
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 
-/// AES-256 key length (`KEY_BYTES`, `envelope.mjs:29`).
+/// AES-256 key length.
 pub const KEY_BYTES: usize = 32;
-/// Fresh random per-entry salt (`SALT_BYTES`, `envelope.mjs:30`, :87).
+/// Fresh random per-entry salt (`SALT_BYTES`,:87).
 pub const SALT_BYTES: usize = 16;
-/// Fresh random per-seal nonce (`NONCE_BYTES`, `envelope.mjs:31`, :88).
+/// Fresh random per-seal nonce (`NONCE_BYTES`,:88).
 pub const NONCE_BYTES: usize = 12;
-/// GCM tag length, PINNED (`TAG_BYTES`, `envelope.mjs:36`).
+/// GCM tag length, PINNED.
 pub const TAG_BYTES: usize = 16;
 
-/// `DEFAULT_SCRYPT` N (`envelope.mjs:172`: `1 << 15`).
+/// `DEFAULT_SCRYPT` N: `1 << 15`.
 pub const DEFAULT_SCRYPT_N: u64 = 1 << 15;
 /// `DEFAULT_SCRYPT` r.
 pub const DEFAULT_SCRYPT_R: u32 = 8;
@@ -53,7 +51,7 @@ pub const DEFAULT_SCRYPT_R: u32 = 8;
 pub const DEFAULT_SCRYPT_P: u32 = 1;
 
 /// HKDF-SHA256 per RFC 5869 (`hkdfSync("sha256", master, salt, info,
-/// 32)`, `envelope.mjs:63`): extract with `salt`, expand with `info`.
+/// 32)`): extract with `salt`, expand with `info`.
 pub fn hkdf_sha256(ikm: &[u8], salt: &[u8], info: &[u8], out_len: usize) -> Vec<u8> {
     assert!(out_len <= 255 * 32, "HKDF output length bound");
     let hkdf = Hkdf::<Sha256>::new(Some(salt), ikm);
@@ -64,9 +62,9 @@ pub fn hkdf_sha256(ikm: &[u8], salt: &[u8], info: &[u8], out_len: usize) -> Vec<
 }
 
 /// scrypt passphrase stretch — `scryptSync(passphrase, salt, 32, {N, r, p,
-/// maxmem: 512 MiB})` (`envelope.mjs:182-188`). N must be a power of two
-/// greater than 1, exactly as Node requires. Memory use is ~128·r·N·p
-/// bytes (32 MiB at the store defaults) — well inside Node's maxmem.
+/// maxmem: 512 MiB})`-equivalent. N must be a power of two
+/// greater than 1. Memory use is ~128·r·N·p
+/// bytes (32 MiB at the store defaults) — well inside a 512 MiB maxmem.
 pub fn scrypt(passphrase: &[u8], salt: &[u8], n: u64, r: u32, p: u32, out_len: usize) -> Vec<u8> {
     assert!(
         n > 1 && n.is_power_of_two(),
@@ -80,7 +78,7 @@ pub fn scrypt(passphrase: &[u8], salt: &[u8], n: u64, r: u32, p: u32, out_len: u
 }
 
 /// OS randomness for salts/nonces — `randomBytes(SALT_BYTES)` /
-/// `randomBytes(NONCE_BYTES)` (`envelope.mjs:87-88`). Panics if the OS
+/// `randomBytes(NONCE_BYTES)`. Panics if the OS
 /// entropy source fails: sealing MUST NOT fall back to anything weaker.
 pub fn random_bytes(len: usize) -> Vec<u8> {
     let mut buf = vec![0u8; len];
@@ -91,7 +89,7 @@ pub fn random_bytes(len: usize) -> Vec<u8> {
 
 /// AES-256-GCM seal — `createCipheriv(ALGORITHM, key, nonce,
 /// {authTagLength: TAG_BYTES})` + `setAAD` + `update/final/getAuthTag`
-/// (`envelope.mjs:90-99`). Returns `(ciphertext, 16-byte tag)`; the tag
+/// Returns `(ciphertext, 16-byte tag)`; the tag
 /// length is pinned by construction.
 pub fn gcm256_seal(
     key: &[u8; KEY_BYTES],
@@ -120,7 +118,7 @@ pub fn gcm256_seal(
 /// tampering, replayed envelope) — the caller maps it to
 /// `env/authentication-failed`; plaintext is never produced from an
 /// unauthenticated ciphertext. The `aes-gcm` crate performs the tag check
-/// in constant time internally (the JS pins `timingSafeEqual` for the same
+/// in constant time internally (a constant-time comparison is pinned for the same
 /// class of reason); a manual comparison is NOT needed on this path.
 pub fn gcm256_open(
     key: &[u8; KEY_BYTES],
@@ -141,9 +139,9 @@ pub fn gcm256_open(
 }
 
 /// Constant-time secret comparison — `sameSecret(a, b)`
-/// (`envelope.mjs:201-205`, exported so consumers need no second crypto
-/// import). Length is compared first exactly as the JS does
-/// (`timingSafeEqual` throws on unequal lengths). This is the one
+/// (exported so consumers need no second crypto
+/// import). Length is compared first
+/// (a constant-time comparison needs equal lengths). This is the one
 /// production use of `subtle` in the crate: GCM tag checks are carried by
 /// the `aes-gcm` crate itself.
 pub fn same_secret(a: &[u8], b: &[u8]) -> bool {
@@ -151,7 +149,7 @@ pub fn same_secret(a: &[u8], b: &[u8]) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// RETIRED Gate-1 hand-rolled implementations (R-4 mandate).
+// RETIRED hand-rolled implementations (kept as test-only cross-check vectors).
 //
 // Test-only cross-check vectors. Compiled under cfg(test) ONLY; no
 // production path references any item below. Their job is to disagree with

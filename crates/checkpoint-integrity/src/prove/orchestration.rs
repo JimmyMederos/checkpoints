@@ -42,7 +42,7 @@ pub(super) fn prove_inner(
         .and_then(JsonValue::as_str);
     let lanes = record.value().get("lanes").and_then(JsonValue::as_object);
     let files_entry = lanes.and_then(|lanes| lanes.get(FILES_LANE));
-    // JS truthiness: `!record.lanes?.files` refuses on null/false/0/"" too.
+    // ECMAScript truthiness: `!record.lanes?.files` refuses on null/false/0/"" too.
     let carries_files = match files_entry {
         Some(JsonValue::Null) | Some(JsonValue::Bool(false)) | None => false,
         Some(JsonValue::Int(0)) => false,
@@ -83,7 +83,7 @@ pub(super) fn prove_inner(
     let payload = read_manifest(&store.blobs, &store.registry, &record, FILES_LANE)?;
     let target = resolve_target(into, &store.paths.root)?;
 
-    // THE SCRATCH DIRECTORY GOES, AND IT GOES EVEN WHEN THIS THROWS (the JS
+    // THE SCRATCH DIRECTORY GOES, AND IT GOES EVEN WHEN THIS FAILS (a
     // `finally`). A trust verb that leaves a copy of the project behind on
     // every failure is a disk filler with a nice name; `--keep` is the
     // deliberate opposite. An `--into` directory the operator named is never
@@ -146,7 +146,7 @@ fn rehearse(
 ) -> Result<JsonValue, Error> {
     let manifest = TreeManifest::from_payload(payload).map_err(Error::Checkpoint)?;
     // The root override is what makes a rehearsal possible at all, and it is
-    // exactly as consented here as the audit asked: the user typed a verb
+    // exactly as consented here as it can be: the user typed a verb
     // whose entire purpose is to restore somewhere else
     // (MUTANT:prove-refuses-its-own-rehearsal).
     let policy = ReconcilePolicy {
@@ -159,7 +159,7 @@ fn rehearse(
 
     // Authority over the witnessed-empty scratch; every write the
     // materializer makes resolves through this handle (C2/R1). The scratch
-    // itself was created by `resolve_target` (the JS `mkdir -p` / `mkdtemp`).
+    // itself was created by `resolve_target` (`mkdir -p` / `mkdtemp`).
     let parent_path = target
         .path
         .parent()
@@ -195,10 +195,9 @@ fn rehearse(
     .map_err(Error::Checkpoint)?;
 
     // A CORRUPT OBJECT STOPS THE REHEARSAL. The first Failed outcome with a
-    // `cas/*` code is the same refusal the JS raises when the executor's read
-    // path throws one (MUTANT:prove-swallows-the-corrupt-object-refusal); the
-    // cause is carried whole. Anything else propagates as itself, exactly as
-    // the JS rethrows a non-cas failure.
+    // `cas/*` code is the same refusal raised when the executor's read
+    // path fails (MUTANT:prove-swallows-the-corrupt-object-refusal); the
+    // cause is carried whole. Anything else propagates as itself.
     for outcome in &report.outcomes {
         if let EntryOutcome::Failed { error, .. } = outcome {
             if error.code.starts_with("cas/") {
@@ -271,7 +270,7 @@ fn rehearse(
     };
     let elapsed = now() - started;
 
-    // Key order mirrors the JS object literal (`prove-verb.mjs:178-199`);
+    // Key order mirrors the ECMAScript object literal;
     // canonicalization makes order non-contractual, but the --json render
     // prints insertion order.
     Ok(JsonValue::Object(JsonObject::from([
@@ -304,8 +303,7 @@ fn rehearse(
         // The restore's OWN account of what it did, carried beside the
         // verdict and never used to reach it. Over a fresh scratch every
         // counter but `written` is zero; `written` counts files AND links,
-        // exactly as the JS executor counts link creations
-        // (`files-restore.mjs:1111`).
+        // (each link creation counts)
         (
             "restore_summary",
             JsonValue::Object(JsonObject::from([
@@ -330,7 +328,7 @@ fn rehearse(
 }
 
 /// `prove/restore-refused` with the cause carried whole
-/// (`prove-verb.mjs:149-156`), including where the object went (nowhere —
+/// including where the object went (nowhere —
 /// this nucleus never quarantines; the detail says so).
 fn restore_refused(
     id: &str,

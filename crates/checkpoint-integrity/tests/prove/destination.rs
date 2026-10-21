@@ -65,7 +65,7 @@ fn prove_refuses_a_target_inside_the_store() {
 
 #[test]
 fn prove_refuses_a_symlinked_alias_of_the_store() {
-    // F-8 regression: the inside-store check must see through a symlinked
+    // regression: the inside-store check must see through a symlinked
     // alias — `--into alias/scratch` is lexically OUTSIDE the store and
     // physically INSIDE it, and a rehearsal there would write into the
     // store being proved.
@@ -281,7 +281,7 @@ fn prove_sabotage_directory_at_a_files_path_is_cannot_tell_eisdir() {
                 && field(finding, "detail").and_then(JsonValue::as_str)
                     == Some("EISDIR reading the restored file")
         }),
-        "the planted directory is the JS EISDIR row: {findings:?}"
+        "the planted directory is the EISDIR row: {findings:?}"
     );
     let _ = std::fs::remove_dir_all(&work);
 }

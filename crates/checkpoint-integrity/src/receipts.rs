@@ -1,5 +1,6 @@
-//! Why an object this store once held is not on disk — the read-only port
-//! of `sweep.mjs`'s `explainMissingObject` / `whyItIsGone`, plus the
+//! Why an object this store once held is not on disk — the read-only
+//! reader of the sweep's receipts (`explainMissingObject` / `whyItIsGone`),
+//! plus the
 //! quarantine look-aside `verify` asks FIRST (physical evidence about these
 //! bytes before the receipts' record of a decision about them).
 //!
@@ -10,16 +11,16 @@
 //! (a run DECIDED it collectable and never recorded taking it),
 //! `unexplained` (no receipt accounts for it — an alarm),
 //! `receipts-unreadable` (the receipts could not be READ). Sentences are
-//! ported verbatim from `whyItIsGone`, the overflow one is new.
+//! stable; the overflow one is newer.
 //!
 //! All filesystem access goes through [`StoreFs`], the crate's one
 //! `checkpoint_fs::RootedDir` shim. A receipt file obeys the append-only
-//! tear law the journal scan lives by (CL-2/V8): a torn FINAL line is a
+//! tear law the journal scan lives by: a torn FINAL line is a
 //! crash artifact and is tolerated — the rows before it are still evidence —
 //! while a torn line ANYWHERE ELSE refuses `receipts/torn-interior`. A crash
 //! can only tear the last line of an append-only file, so an interior tear
 //! means the file was rewritten and no row in it is the sweep's word; verify
-//! then reads the run as `receipts-unreadable`, which the owner-ruled R-6
+//! then reads the run as `receipts-unreadable`, which
 //! doctrine classifies CANNOT-TELL (an I/O condition is not a corruption
 //! verdict) rather than trusting rewritten evidence.
 
@@ -28,7 +29,7 @@ use std::path::{Path, PathBuf};
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 use checkpoint_fs::{ByteBudget, DirEntryInfo, EntryKind, EntryMeta, PlatformRootedDir, RootedDir};
 
-/// The sweep's run layout (`sweep.mjs`): `gc/<run>/decisions.jsonl` +
+/// The sweep's run layout: `gc/<run>/decisions.jsonl` +
 /// `gc/<run>/swept.jsonl`.
 const GC_RUNS_DIR: &str = "gc";
 const DECISIONS: &str = "decisions.jsonl";
@@ -36,7 +37,7 @@ const PROGRESS: &str = "swept.jsonl";
 /// Append-only ledger of runs whose directories receipt retention pruned.
 const OVERFLOW_LEDGER: &str = "gc/receipt-overflow.jsonl";
 
-/// Receipt files are read unbounded in the JS (`readFile`); the RootedDir
+/// Receipt files need an explicit budget; the RootedDir
 /// law requires an explicit budget, so this role gets a generous one. A
 /// receipt file past 64 MiB is not a receipt file any engine wrote.
 const RECEIPT_BUDGET: ByteBudget = ByteBudget {
@@ -46,8 +47,8 @@ const RECEIPT_BUDGET: ByteBudget = ByteBudget {
 
 /// The crate's one filesystem authority: a `RootedDir` over the store root,
 /// plus the open-time error when acquisition failed, so every later fs site
-/// can reproduce the JS behavior at THAT site — an absent store tree reads
-/// as absent everywhere (JS: ENOENT is an answer at each readdir/readFile),
+/// can reproduce the right behavior at THAT site — an absent store tree reads
+/// as absent everywhere (ENOENT is an answer at each readdir/readFile),
 /// while any other acquisition failure is the error every site would have
 /// raised.
 pub struct StoreFs {
@@ -58,7 +59,7 @@ pub struct StoreFs {
 impl StoreFs {
     /// Acquire the store root handle (the one ambient path resolution, per
     /// FS-THREAT-MODEL §4). Acquisition failure is recorded, not thrown:
-    /// which SITES it degrades is each caller's JS-paired decision.
+    /// which SITES it degrades is each caller's decision.
     pub fn open(root: &Path) -> Self {
         match RootedDir::open(root) {
             Ok(rooted) => StoreFs {
@@ -124,7 +125,7 @@ impl StoreFs {
     }
 }
 
-/// `gone.state` values (`GONE_*` in sweep.mjs).
+/// `gone.state` values.
 pub const GONE_RETIRED: &str = "retired";
 pub const GONE_OVERFLOWED: &str = "receipts-overflowed";
 pub const GONE_PLANNED: &str = "planned";
@@ -155,7 +156,7 @@ impl GoneExplanation {
 
 /// `quarantineCopy(dir, hash)` — the quarantined copy of an object, if this
 /// store has one. ANY failure reading the quarantine directory is `None`
-/// (the JS swallows it deliberately: the verdict is damaged either way, the
+/// (swallowed deliberately: the verdict is damaged either way, the
 /// lookup only makes the sentence specific). Returns the full path for the
 /// detail sentence.
 pub fn quarantine_copy(fs: &StoreFs, store_root: &Path, hash: &str) -> Option<PathBuf> {
@@ -179,7 +180,7 @@ fn read_rows(fs: &StoreFs, rel: &str) -> Result<Vec<JsonValue>, CheckpointError>
     let Some(bytes) = fs.read_file(rel, RECEIPT_BUDGET)? else {
         return Ok(Vec::new());
     };
-    // Node's readFile(path, "utf8") lossy-decodes; the rows that survive are
+    // A lossy UTF-8 read decodes; the rows that survive are
     // still evidence, exactly as a torn last line is.
     let text = String::from_utf8_lossy(&bytes);
     let lines: Vec<&str> = text

@@ -184,7 +184,7 @@ fn links_modes_store(tag: &str) -> (PathBuf, PathBuf) {
 
 #[test]
 fn prove_creates_links_and_applies_modes_for_real() {
-    // Audit correction 4: the rehearsal exercises the SAME effects real
+    // The rehearsal exercises the SAME effects real
     // FILES recovery will perform — links are created with verbatim targets
     // (A5) and fresh-write mode claims are chmod'd on. The verdict comes
     // from the disk, so assert the disk AND the report agree.
@@ -213,8 +213,8 @@ fn prove_creates_links_and_applies_modes_for_real() {
     }
 
     // The report records what ACTUALLY happened: both entries matched, the
-    // link counted as a link, `written` counts file + link (the JS counting
-    // — files-restore.mjs:1111), and no finding survived.
+    // link counted as a link, `written` counts file + link (each link creation
+    //), and no finding survived.
     let counts = field(&result, "counts").expect("counts");
     assert_eq!(
         field(counts, "matched").and_then(JsonValue::as_int),
@@ -276,7 +276,7 @@ fn prove_sabotage_deleted_link_is_not_proved() {
                 && field(finding, "detail").and_then(JsonValue::as_str)
                     == Some("the restore did not produce this link")
         }),
-        "the JS proveLink ENOENT row: {findings:?}"
+        "the proveLink ENOENT row: {findings:?}"
     );
     let _ = std::fs::remove_dir_all(&work);
 }
@@ -284,7 +284,7 @@ fn prove_sabotage_deleted_link_is_not_proved() {
 #[test]
 fn prove_sabotage_retargeted_link_is_wrong_bytes() {
     // A link that points somewhere else is a restored tree that behaves
-    // differently from the captured one (prove-verb.mjs:319-324).
+    // differently from the captured one.
     let (work, store_root) = links_modes_store("sabotage-link-retarget");
     let store = StoreReader::new(&store_root);
     let into = work.join("into");
@@ -319,7 +319,7 @@ fn prove_sabotage_retargeted_link_is_wrong_bytes() {
                 && field(finding, "detail").and_then(JsonValue::as_str)
                     == Some("the restored link points somewhere else")
         }),
-        "the JS proveLink retarget row: {findings:?}"
+        "the proveLink retarget row: {findings:?}"
     );
     let _ = std::fs::remove_dir_all(&work);
 }

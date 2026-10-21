@@ -108,10 +108,9 @@ fn first_blob(store_root: &Path) -> (String, PathBuf) {
 
 #[test]
 fn keyless_sealed_values_are_cannot_tell_not_damaged() {
-    // CL-1 regression (DOCTRINE-2026-08-20 item 1): a key this run was NOT
-    // GIVEN (provider answers null → env/key-missing) is cannot-tell. The
-    // frozen JS reports DAMAGED here because it checks the dead codes
-    // env/unknown-key[-version]; doctrine overrules.
+    // regression: a key this run was NOT
+    // GIVEN (provider answers null → env/key-missing) is cannot-tell, never
+    // damage.
     let store_copy = fixture_copy("full-lanes", "keyless");
     let store = StoreReader::new(&store_copy);
     let wrong_id = StaticKeyProvider::new().insert("some-other-key", "1", &[0x03; 32]);
@@ -546,13 +545,13 @@ fn a_plan_without_a_swept_row_is_not_retirement() {
 
 #[test]
 fn a_torn_interior_receipt_line_means_the_receipts_cannot_be_read() {
-    // F-1 regression (CL-2/V8 tear law, resolving ambiguity #54): a crash
+    // regression (/V8 tear law, resolving ambiguity #54): a crash
     // can only tear the LAST line of an append-only file, so a torn
     // INTERIOR line means the receipt file was rewritten and no row in it
     // is the sweep's word. read_rows refuses `receipts/torn-interior`,
     // which surfaces as `receipts-unreadable` — classified CANNOT-TELL per
-    // the owner-ruled R-6 doctrine (an I/O condition is not a corruption
-    // verdict), NOT damaged as the frozen JS mapped it.
+    // the three-state doctrine (an I/O condition is not a corruption
+    // verdict), NOT damaged.
     let store_copy = fixture_copy("single-files", "torn-interior");
     let (hash, blob) = first_blob(&store_copy);
     std::fs::remove_file(&blob).expect("remove blob");
@@ -604,11 +603,11 @@ fn a_torn_interior_receipt_line_means_the_receipts_cannot_be_read() {
 
 #[test]
 fn unreadable_receipts_are_cannot_tell_not_damage() {
-    // R-6 regression, the I/O-error road in (the torn-interior road is
+    // regression, the I/O-error road in (the torn-interior road is
     // covered above): the gc/ directory itself cannot be READ, so no receipt
     // can account for the missing blob. Owner-ruled: receipts-unreadable is
     // CANNOT-TELL (exit-3 class) — an I/O condition is not a corruption
-    // verdict — where the frozen JS (verify-verb.mjs:212) said damaged.
+    // verdict.
     let store_copy = fixture_copy("single-files", "gc-eacces");
     let (_hash, blob) = first_blob(&store_copy);
     std::fs::remove_file(&blob).expect("remove blob");
@@ -809,7 +808,7 @@ fn a_torn_last_journal_line_is_tolerated_an_interior_tear_is_not() {
 
 #[test]
 fn a_directory_at_an_object_address_is_cannot_tell_eisdir() {
-    // The JS open()+read() fails EISDIR (a CANNOT_TELL_CODE); RootedDir
+    // open()+read() of a directory fails EISDIR (a CANNOT_TELL_CODE); RootedDir
     // refuses fs/type-mismatch — verify maps the verdict back (crate docs).
     let store_copy = fixture_copy("single-files", "eisdir");
     let (_hash, blob) = first_blob(&store_copy);
@@ -861,7 +860,7 @@ fn manifest_blob(store_root: &Path) -> (String, PathBuf) {
 
 #[test]
 fn an_unreadable_lane_manifest_is_cannot_tell_on_both_legs() {
-    // F-2 regression (the R-7 fold extended to verify): the manifest blob is
+    // regression (the fold extended to verify): the manifest blob is
     // unreadable. The decode leg wraps the errno in `cas/object-unreadable`
     // (detail.code = EACCES) and the Q4 re-hash leg raises the bare errno;
     // BOTH must classify cannot-tell — a typed wrapper must never smuggle an
@@ -925,10 +924,10 @@ fn an_unreadable_lane_manifest_is_cannot_tell_on_both_legs() {
 
 #[test]
 fn a_directory_at_the_manifest_address_is_cannot_tell_on_both_legs() {
-    // F-2 regression, second shape: a directory where the manifest blob
+    // regression, second shape: a directory where the manifest blob
     // belongs. The decode leg's read fails EISDIR, wrapped
     // `cas/object-unreadable` (detail.code = EISDIR); the re-hash leg
-    // refuses fs/type-mismatch(directory) and is mapped onto the JS EISDIR
+    // refuses fs/type-mismatch(directory) and is mapped onto the EISDIR
     // row. Both legs are I/O conditions: cannot-tell, never damage.
     let store_copy = fixture_copy("single-files", "manifest-eisdir");
     let (_hash, manifest) = manifest_blob(&store_copy);
@@ -964,12 +963,12 @@ fn a_directory_at_the_manifest_address_is_cannot_tell_on_both_legs() {
 
 #[test]
 fn an_oversized_head_is_cannot_tell_never_damaged() {
-    // F-3 regression: a head past the read budget refuses
+    // regression: a head past the read budget refuses
     // fs/budget-exceeded — honesty about OUR self-chosen limit on read
-    // (FS-THREAT-MODEL §8 B2/B3), not corruption. The JS reads and parses
-    // that head fine, so the verdict must not be damaged. Since the F-6
-    // calibration (656c8883) the HEAD budget is 2 MiB (corpus max 406 B
-    // x 4096), so the pad must cross THAT line; the JS probe verified a
+    // (FS-THREAT-MODEL §8 B2/B3), not corruption. A head that large reads and parses
+    // fine, so the verdict must not be damaged. Since the
+    // calibration the HEAD budget is 2 MiB (corpus max 406 B
+    // x 4096), so the pad must cross THAT line; a
     // 2 MiB head-class member reads intact, which is exactly why the
     // verdict must be cannot-tell (plus the override hint), never damaged.
     let store_copy = fixture_copy("single-files", "big-head");

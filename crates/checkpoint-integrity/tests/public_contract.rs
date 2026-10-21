@@ -1,4 +1,4 @@
-//! Executable Wave 4 public API, privacy, and refusal snapshot.
+//! Executable public API, privacy, and refusal snapshot.
 
 use std::collections::BTreeSet;
 use std::fs;

@@ -1,7 +1,7 @@
-//! The small JS-value shims this crate's port needs.
+//! The small ECMAScript-value shims this crate needs.
 //!
-//! `checkpoint-history` carries the full set crate-private; per the campaign
-//! layout this crate re-implements exactly the three coercions it consumes
+//! `checkpoint-history` carries the full set crate-private; this crate
+//! re-implements exactly the three coercions it consumes
 //! rather than growing a shared internal crate. These are display/label
 //! coercions only — all identity bytes flow through `checkpoint-format`'s
 //! canonical writer, so the "one escaping table" rule is untouched: wherever
@@ -13,8 +13,8 @@ use checkpoint_format::JsonValue;
 pub use checkpoint_format::js::js_field as field;
 
 /// `obj[key]` for the plain-object case: `None` when absent or not an
-/// object (the JS `undefined`).
-/// JS `String(x)` for the values that can reach this crate's coercions:
+/// object (the ECMAScript `undefined`).
+/// ECMAScript `String(x)` for the values that can reach this crate's coercions:
 /// envelope labels (`${captureId}|${scope}|${name}`) and `String(at)` in
 /// receipt sentences. `undefined` (absent) is spelled by
 /// [`js_string_undefined`].
@@ -23,7 +23,7 @@ pub fn js_string(value: &JsonValue) -> String {
         JsonValue::Null => "null".to_string(),
         JsonValue::Bool(b) => if *b { "true" } else { "false" }.to_string(),
         // String(n) for a safe integer is plain decimal; i64 matches inside
-        // that range (INTERFACES.md §"Canonical JSON").
+        // that range (see "Canonical JSON" in the format docs).
         JsonValue::Int(n) => checkpoint_format::parse::js_number_to_string(*n as f64),
         JsonValue::ApiNumber(n) => checkpoint_format::parse::js_number_to_string(n.get()),
         JsonValue::Str(s) => s.clone(),
@@ -35,7 +35,7 @@ pub fn js_string(value: &JsonValue) -> String {
     }
 }
 
-/// `String(x)` where the value may be JS `undefined` (absent key).
+/// `String(x)` where the value may be ECMAScript `undefined` (absent key).
 pub fn js_string_undefined(value: Option<&JsonValue>) -> String {
     value
         .map(js_string)

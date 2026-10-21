@@ -6,16 +6,15 @@ use checkpoint_fs::{ByteBudget, PlatformRootedDir};
 use checkpoint_history::error::Error;
 use checkpoint_reconcile::{ManifestEntry, TreeManifest};
 
-/// AND HOW DOES THIS DIFFER FROM WHAT I HAVE NOW (`compareTree`,
-/// `prove-verb.mjs:365-385`): hash the live tree's copy of each entry. A
+/// AND HOW DOES THIS DIFFER FROM WHAT I HAVE NOW: hash the live tree's copy
+/// of each entry. A
 /// COUNT, not a diff — a file that cannot be read is counted apart from one
 /// that differs, because "you have no such file" and "I could not look" are
-/// not the same news about your tree. Links are not compared (the JS skips
-/// them too).
+/// not the same news about your tree. Links are not compared.
 ///
 /// The live tree is READ through a `RootedDir` like everything else. A
-/// symlink at a manifest path is unreadable here where the JS follows it
-/// and hashes the target (possibly outside the tree) — hardening per
+/// symlink at a manifest path is unreadable here rather than followed
+/// and hashed (possibly outside the tree) — hardening per
 /// FS-THREAT-MODEL C3, and only ever a count, never a verdict input.
 pub(super) fn compare_tree(manifest: &TreeManifest, root: &Path) -> Result<JsonValue, Error> {
     let root_path = lexical_resolve(root)?;
@@ -28,7 +27,7 @@ pub(super) fn compare_tree(manifest: &TreeManifest, root: &Path) -> Result<JsonV
     let tree = match PlatformRootedDir::open(&root_path) {
         Ok(tree) => tree,
         Err(error) => {
-            // The JS never opens the root itself; per-file `open` fails
+            // The root itself is never opened; per-file `open` fails
             // ENOENT for a vanished root (every entry absent) and the raw
             // errno otherwise (every entry unreadable).
             let absent = matches!(error.code, "ENOENT" | "ENOTDIR");

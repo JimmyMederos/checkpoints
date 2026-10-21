@@ -1,24 +1,25 @@
-//! Gate-2 R-4 cross-language and hostile evidence for the ENV seal/open
+//! Cross-language and hostile evidence for the ENV seal/open
 //! surface (`checkpoint_integrity::envelope`, primitives in
 //! `checkpoint_integrity::crypto`).
 //!
 //! Three legs:
 //!
-//! 1. **REAL JS corpus envelopes open in Rust** — the frozen `full-lanes`
-//!    fixture's env manifest (objects/72/72a3c809…), sealed by the JS
-//!    engine with the pinned conformance key (32 × 0x03,
+//! 1. **Real corpus envelopes open in Rust** — the committed `full-lanes`
+//!    fixture's env manifest (objects/72/72a3c809…), sealed by the original
+//!    JavaScript engine with the pinned conformance key (32 × 0x03,
 //!    `conformance-key` v1, capture `conformance-capture-full-lanes-1`),
 //!    opens entry-for-entry with the expected plaintexts.
-//! 2. **JS opens a Rust-sealed envelope** — we SEAL here with the
-//!    crate-backed path and hand the envelope to the frozen oracle
-//!    (`packages/checkpoint-engine/src/envelope.mjs openValue`) via node;
+//! 2. **The original engine opens a Rust-sealed envelope** (`#[ignore]`d,
+//!    needs the retired engine) — we SEAL here with the
+//!    crate-backed path and hand the envelope to the old implementation's
+//!    `openValue` via node;
 //!    the returned plaintext must match. Node is REQUIRED for this leg: if
-//!    it is genuinely unavailable the test skips LOUDLY (never fakes
+//!    it is genuinely unavailable the test fails (never fakes
 //!    green).
 //! 3. **Hostile/tamper vectors** — bit-flips in every field, truncated
 //!    tag, label rebinding (wrong name/scope/captureId), cross-capture
 //!    replay, wrong key_version, short KDF salt, wrong-length keys. The
-//!    failure vocabulary must match the JS exactly.
+//!    failure vocabulary is the documented one.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -62,12 +63,12 @@ fn str_value(text: &str) -> JsonValue {
 }
 
 // ---------------------------------------------------------------------------
-// Leg 1: the frozen JS corpus opens in Rust.
+// Leg 1: the committed corpus (sealed by the original engine) opens in Rust.
 // ---------------------------------------------------------------------------
 
 #[test]
 fn js_corpus_envelopes_open_in_rust() {
-    // Locate the frozen env manifest blob (hash-bracketed directory).
+    // Locate the committed env manifest blob (hash-bracketed directory).
     let shard = conformance_dir()
         .join("fixtures")
         .join("full-lanes")
@@ -117,10 +118,10 @@ fn js_corpus_envelopes_open_in_rust() {
     assert_eq!(sealed.len(), 3, "three sealed entries in the corpus");
 
     let opened = open_all(&provider, &sealed, Some(&str_value(CAPTURE_ID)))
-        .expect("every JS-sealed corpus envelope opens under the pinned key");
+        .expect("every corpus envelope opens under the pinned key");
 
-    // Plaintext expectations extracted from the JS engine itself (node +
-    // envelope.mjs openValue over these exact envelopes).
+    // Plaintext expectations extracted from the original engine itself
+    // over these exact envelopes.
     let expected: &[(&str, &str)] = &[
         ("CONFORMANCE_APP_HOME", "/opt/conformance"),
         ("CONFORMANCE_TOKEN", "s3cr3t-token-value"),
@@ -142,13 +143,13 @@ fn js_corpus_envelopes_open_in_rust() {
 }
 
 // ---------------------------------------------------------------------------
-// Leg 2: node (the frozen oracle) opens what Rust seals.
+// Leg 2: node (the retired oracle) opens what Rust seals.
 // ---------------------------------------------------------------------------
 
 /// The node binary to drive. Overridable ONLY for the no-Node regression
 /// (`CKPT_NODE_BIN=/nonexistent cargo test ...`); production always uses
 /// `node` from PATH. Same mechanism and negative regression as the
-/// cross-open leg (Gate 2 exit correction: an unavailable oracle is never a
+/// cross-open leg (an unavailable oracle is never a
 /// silent pass on a REQUIRED cross-language leg).
 fn node_bin() -> String {
     std::env::var("CKPT_NODE_BIN").unwrap_or_else(|_| "node".to_string())
@@ -208,7 +209,7 @@ fn js_engine_opens_a_rust_sealed_envelope() -> Result<(), String> {
     assert_eq!(size_of("tag"), 16);
     assert_eq!(field(&envelope, "key_id"), Some(&JsonValue::from(key_id)));
 
-    // Hand it to the frozen JS oracle.
+    // Hand it to the retired JS oracle.
     let oracle_js = r#"
 import { pathToFileURL } from "node:url";
 const { openValue } = await import(pathToFileURL(process.env.CKPT_ENVELOPE_MJS));
@@ -293,7 +294,7 @@ try {
 }
 
 /// The no-Node regression: the EXACT failure path of this required leg,
-/// driven with an injected bogus binary. Before the Gate 2 exit correction
+/// driven with an injected bogus binary. Earlier,
 /// this path printed "SKIP-LOUD" and returned Ok — exit 0 on a mandatory
 /// cross-language leg with no oracle. It must be an Err.
 #[test]
@@ -532,7 +533,7 @@ fn short_kdf_salt_and_wrong_length_keys_refuse_exactly() {
     );
 
     // A provider answering a 31-byte key refuses env/bad-key-length before
-    // any crypto runs (envelope.mjs:75-77).
+    // any crypto runs.
     let short = StaticKeyProvider::new().insert("k", "1", &[0x07; 31]);
     let err = open_value(
         &short,

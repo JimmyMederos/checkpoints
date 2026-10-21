@@ -1,14 +1,15 @@
 //! Base64 for the envelope wire format.
 //!
-//! Carried by the `base64` crate per Gate-2 ruling R-4
-//! (docs/DEPENDENCY_POLICY.md); this module is the Node-semantics
+//! Carried by the `base64` crate
+//! (docs/DEPENDENCY_POLICY.md); this module is the lenient-decoding
 //! seam, not a hand-rolled codec. Two directions with two different laws:
 //!
-//! - [`decode_lenient`] mirrors Node's `Buffer.from(text, "base64")` used on
+//! - [`decode_lenient`] is the lenient decoding (Node's
+//!   `Buffer.from(text, "base64")` behavior) used on
 //!   envelope fields: characters outside the alphabet are ignored and
 //!   padding may be missing. (Node's decoder also tolerates interior `=`;
 //!   this implementation stops at the first `=`. Envelope fields written by
-//!   either engine are canonical base64, so the difference is reachable only
+//!   this engine are canonical base64, so the difference is reachable only
 //!   on a malformed envelope — which then fails authentication either way.)
 //! - [`encode_standard`] is the RFC 4648 padded encoding (`Buffer.toString(
 //!   "base64")`), used when the AAD re-encodes the DECODED salt — this must
@@ -39,13 +40,13 @@ fn decode_char(byte: u8) -> Option<u8> {
     }
 }
 
-/// Node-lenient base64 decode: non-alphabet bytes are skipped, decoding
+/// Lenient base64 decode: non-alphabet bytes are skipped, decoding
 /// stops at the first `=` or when the input ends; a trailing partial group
 /// of 2 or 3 sextets still yields its 1 or 2 bytes (a lone trailing sextet
 /// yields nothing, as in Node).
 pub fn decode_lenient(text: &str) -> Vec<u8> {
     // Keep only alphabet characters before the first `=`; everything else
-    // (whitespace, junk) is skipped exactly as Node's decoder does.
+    // (whitespace, junk) is skipped, as a lenient decoder does.
     let mut chars: Vec<u8> = Vec::with_capacity(text.len());
     for byte in text.bytes() {
         if byte == b'=' {
@@ -65,8 +66,8 @@ pub fn decode_lenient(text: &str) -> Vec<u8> {
         .expect("alphabet-only stream of decodable length cannot fail")
 }
 
-/// RFC 4648 standard encoding with padding — the exact bytes JS
-/// `Buffer.toString("base64")` produces for the AAD salt field.
+/// RFC 4648 standard encoding with padding — the exact bytes of the
+/// AAD salt field.
 pub fn encode_standard(bytes: &[u8]) -> String {
     ENGINE.encode(bytes)
 }

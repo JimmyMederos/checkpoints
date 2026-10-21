@@ -277,7 +277,7 @@ pub(crate) mod legacy {
         for j in 0..16 {
             expected_tag[j] ^= s[j];
         }
-        // The one constant-time comparison in the file (envelope.mjs pins
+        // The one constant-time comparison in the file (pinned
         // timingSafeEqual for the same reason).
         let mut diff = 0u8;
         for j in 0..16 {
@@ -301,8 +301,8 @@ pub(crate) mod legacy {
     // ---- scrypt (RFC 7914) -------------------------------------------------------
 
     /// scrypt passphrase stretch — the envelope's `keyFromPassphrase`
-    /// (`scryptSync(pass, salt, 32, {N, r, p})`). N must be a power of two
-    /// greater than 1, exactly as Node requires.
+    /// (`scrypt(pass, salt, 32, {N, r, p})`). N must be a power of two
+    /// greater than 1.
     pub fn scrypt(
         passphrase: &[u8],
         salt: &[u8],
@@ -643,7 +643,7 @@ mod vectors {
 
     #[test]
     fn scrypt_store_defaults_match_between_implementations() {
-        // The DEFAULT_SCRYPT stretch (envelope.mjs:172/:187): N=32768, r=8,
+        // The DEFAULT_SCRYPT stretch: N=32768, r=8,
         // p=1, dkLen=32. Both implementations must derive identical keys —
         // a divergence here would silently break every stored passphrase.
         let passphrase = b"a typed passphrase is not a key";

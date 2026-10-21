@@ -17,11 +17,11 @@ use super::{
     HEAD_BUDGET, OBJECT_BLOB, OBJECT_BUDGET, OBJECT_RECORD, VERIFY_CANNOT_TELL, VERIFY_DAMAGED,
     VERIFY_INTACT, VERIFY_SCHEMA_VERSION,
 };
-/// `verifyStore({store, registry, keyProvider, readData, now})`.
+/// `verify_store({store, registry, keyProvider, readData, now})`.
 ///
 /// The registry is the store's own (`LaneRegistryReader::engine_lanes()`);
-/// the JS takes it as a parameter only because the engine object carries
-/// it. `now` is a millisecond clock (the conformance corpus pins it, which
+/// the registry is not a parameter. `now` is a millisecond clock (the
+/// conformance corpus pins it, which
 /// is why `elapsed_ms` is 0 there).
 pub(super) fn verify_store(
     store: &StoreReader,
@@ -59,7 +59,7 @@ pub(super) fn verify_store(
         let record_id = match RecordId::new(id.as_str()) {
             Ok(record_id) => record_id,
             Err(error) => {
-                // The JS `read(id)` hits the same id gate (`record/bad-id`).
+                // `read(id)` hits the same id gate (`record/bad-id`).
                 recorder.record(
                     classify_checkpoint_error(&error),
                     JsonObject::from([
@@ -129,7 +129,7 @@ pub(super) fn verify_store(
             let parent_rid = match RecordId::new(parent_id) {
                 Ok(parent_rid) => parent_rid,
                 Err(error) => {
-                    // `has(parent)` hits the id gate in the JS too.
+                    // `has(parent)` hits the id gate too.
                     recorder.record(
                         classify_checkpoint_error(&error),
                         JsonObject::from([
@@ -350,7 +350,7 @@ pub(super) fn verify_store(
             },
             Ok(None) => {
                 // Vanished between readdir and read (R3): ENOENT is not in
-                // the cannot-tell set, so this is damaged, as in the JS.
+                // the cannot-tell set, so this is damaged.
                 recorder.record(
                     VERIFY_DAMAGED,
                     JsonObject::from([
@@ -514,8 +514,8 @@ pub(super) fn verify_store(
         where_row.set("references", JsonValue::Int(refs.len() as i64));
         // `blobs.pathFor(hash)`: objects/<hh>/<hash>. A hostile hash that is
         // not a store-shaped name fails RootedDir path validation
-        // (`fs/path-invalid`) instead of escaping the tree (hardening; the
-        // JS path.join would follow it) — classify: damaged.
+        // (`fs/path-invalid`) instead of escaping the tree (hardening) —
+        // classify: damaged.
         let rel = match ContentHash::new(hash.as_str()) {
             Ok(valid) => format!("objects/{}/{}", &valid.as_str()[..2], valid.as_str()),
             Err(_) => match hash.len() >= 2 {
@@ -665,7 +665,7 @@ pub(super) fn verify_store(
                 if error.code == "fs/type-mismatch"
                     && error.detail.get("actual") == Some(&JsonValue::from("directory")) =>
             {
-                // JS: open() of a directory succeeds, the READ fails EISDIR —
+                // open() of a directory succeeds, the READ fails EISDIR —
                 // cannot-tell. RootedDir refuses earlier and typed; the
                 // verdict is mapped back onto the errno fact (crate docs).
                 let mut row = base("object-verifies");

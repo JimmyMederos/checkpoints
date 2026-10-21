@@ -30,7 +30,7 @@ fn prove_matches_the_corpus() {
 
     for fixture in &fixtures {
         let doc = expected_doc(&corpus, fixture);
-        // Gate-2 writer-journey fixtures carry only writer_* keys; prove
+        // Writer-journey fixtures carry only writer_* keys; prove
         // coverage for them is gated in checkpoint-conformance.
         {
             let answers = doc.as_object().and_then(|d| d.get("answers"));
@@ -91,7 +91,7 @@ fn prove_matches_the_corpus() {
             maybe_answer(&doc, "prove_on_copy").and_then(JsonValue::as_object)
         {
             // Run against a throwaway copy, as the generator does: prove
-            // reads through the CAS, and the JS CAS quarantines a corrupt
+            // reads through the CAS, and an engine CAS that quarantines a corrupt
             // blob — a write — so it never runs against the fixture itself.
             // (This nucleus never quarantines, but the law stands.)
             let scratch = work.join(format!("prove-copy-{fixture}"));

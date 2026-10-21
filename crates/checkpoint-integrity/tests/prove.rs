@@ -1,4 +1,4 @@
-//! Cross-check prove behavior against the frozen corpus and hostile filesystems.
+//! Cross-check prove behavior against the committed corpus and hostile filesystems.
 
 #[path = "prove/corpus.rs"]
 mod corpus;
