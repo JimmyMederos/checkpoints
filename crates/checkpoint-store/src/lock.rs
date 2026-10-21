@@ -286,6 +286,12 @@ struct OwnerStamp {
     pid: Option<i64>,
     host: Option<String>,
     started_at: Option<String>,
+    /// The holder's process start time as the OS counts it, when it
+    /// recorded one: a live pid with a DIFFERENT start time is a reused pid.
+    pid_start: Option<String>,
+    /// The holder's pid namespace, when it recorded one (Linux): a pid from
+    /// another namespace cannot be looked up here.
+    pid_ns: Option<String>,
     unreadable: bool,
 }
 
@@ -310,6 +316,9 @@ pub struct StoreLock {
     unreadable_grace: Duration,
     held: bool,
     stamp: Option<LockStamp>,
+    /// The exact bytes this acquire wrote to `lock.json` (the stamp plus the
+    /// process identity); what release must find there to call it ours.
+    payload: Option<Vec<u8>>,
     notices: Vec<LockNotice>,
     authority: Option<PlatformRootedDir>,
     lock_witness: Option<checkpoint_fs::RemovalWitness>,
@@ -335,6 +344,7 @@ impl StoreLock {
             unreadable_grace: Duration::from_millis(UNREADABLE_LOCK_GRACE_MS),
             held: false,
             stamp: None,
+            payload: None,
             notices: Vec::new(),
             authority: None,
             lock_witness: None,
@@ -401,7 +411,7 @@ impl StoreLock {
             command: command.to_string(),
             started_at: crate::init::iso_ms_utc((self.now_epoch_ms)() as i64),
         };
-        let payload = stamp.canonical_bytes()?;
+        let payload = stamp_payload(&stamp)?;
 
         for _attempt in 0..2 {
             match self.claim(&payload)? {
@@ -409,6 +419,7 @@ impl StoreLock {
                     self.held = true;
                     self.lock_witness = witness;
                     self.stamp = Some(stamp);
+                    self.payload = Some(payload);
                     return Ok(());
                 }
                 ClaimOutcome::Held => {}
@@ -467,7 +478,7 @@ impl StoreLock {
             }
 
             let foreign = owner.host.as_deref() != Some(self.host.as_str());
-            let alive = !foreign && owner.pid.is_some_and(process_alive);
+            let alive = !foreign && !owner_provably_dead(&owner);
             if foreign || alive {
                 return Err(lock_held(
                     format!(
@@ -596,7 +607,7 @@ impl StoreLock {
             Some(witness) => Some(witness),
             None => authority.witness_regular_file(LOCK_FILE)?,
         };
-        let payload = own.as_ref().map(LockStamp::canonical_bytes).transpose()?;
+        let payload = self.payload.clone();
         let ours = witness.as_ref().is_some_and(|w| {
             w.read_bounded(STAMP_BUDGET.bytes).ok().as_deref() == payload.as_deref()
         });
@@ -683,6 +694,8 @@ impl StoreLock {
             pid: None,
             host: None,
             started_at: None,
+            pid_start: None,
+            pid_ns: None,
             unreadable: true,
         };
         let authority = PlatformRootedDir::open(&self.root)?;
@@ -832,6 +845,8 @@ impl StoreLock {
                 pid: None,
                 host: None,
                 started_at: None,
+                pid_start: None,
+                pid_ns: None,
                 unreadable: true,
             })),
         }
@@ -866,7 +881,7 @@ impl StoreLock {
                 let owner = parse_stamp(&witness.read_bounded(STAMP_BUDGET.bytes)?);
                 if owner.unreadable
                     || owner.host.as_deref() != Some(self.host.as_str())
-                    || owner.pid.is_some_and(process_alive)
+                    || !owner_provably_dead(&owner)
                 {
                     return Err(refusal(
                         "lock/held",
@@ -1067,35 +1082,145 @@ fn host_name() -> Result<String, CheckpointError> {
     }
 }
 
-/// Is `pid` a LIVE process ON THIS HOST? Fail-safe: an unanswerable probe
-/// classifies as ALIVE (refuse the caller, never steal a maybe-live lock).
-fn process_alive(pid: i64) -> bool {
+/// What the OS says about a pid on this host.
+enum Probe {
+    /// No such process.
+    Absent,
+    /// A process, with its start time when the platform reports one.
+    Present(Option<String>),
+    /// The probe itself failed: say nothing (callers treat it as alive).
+    /// (The Windows probe cannot tell this apart and never builds it.)
+    #[cfg_attr(windows, allow(dead_code))]
+    Unknown,
+}
+
+fn probe_process(pid: i64) -> Probe {
     if pid <= 0 {
-        return false;
+        return Probe::Absent;
     }
     #[cfg(target_os = "linux")]
     {
-        // /proc/<pid> existence is the Linux-honest kill(pid,0)-class
-        // answer available without libc (module doc §divergences).
-        std::fs::symlink_metadata(format!("/proc/{pid}")).is_ok()
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            // Field 22 (starttime, clock ticks since boot). The command name
+            // is field 2 and may hold spaces and parentheses, so count from
+            // the LAST ')': fields 3.. follow it.
+            Ok(text) => Probe::Present(
+                text.rsplit_once(')')
+                    .and_then(|(_, rest)| rest.split_whitespace().nth(19))
+                    .map(str::to_string),
+            ),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Probe::Absent,
+            Err(_) => Probe::Unknown,
+        }
     }
     #[cfg(windows)]
     {
-        probe_by_command(
+        if !probe_by_command(
             "tasklist",
             &["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"],
             &pid.to_string(),
-        )
+        ) {
+            return Probe::Absent;
+        }
+        let start = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!("(Get-Process -Id {pid}).StartTime.ToFileTimeUtc()"),
+            ])
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+            .filter(|text| !text.is_empty());
+        Probe::Present(start)
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {
-        probe_by_command("ps", &["-p", &pid.to_string()], &pid.to_string())
+        match std::process::Command::new("ps")
+            .args(["-o", "lstart=", "-p", &pid.to_string()])
+            .output()
+        {
+            Err(_) => Probe::Unknown,
+            Ok(output) => {
+                let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if output.status.success() && !text.is_empty() {
+                    Probe::Present(Some(text))
+                } else if output.status.code() == Some(1) {
+                    Probe::Absent
+                } else {
+                    Probe::Unknown
+                }
+            }
+        }
+    }
+}
+
+/// This process's PID namespace, where the platform has them.
+fn pid_namespace() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_link("/proc/self/ns/pid")
+            .ok()
+            .map(|link| link.to_string_lossy().into_owned())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// The stamp as written: the four canonical fields plus, when this platform
+/// can state them, the process start time and PID namespace that make the
+/// pid unambiguous.
+fn stamp_payload(stamp: &LockStamp) -> Result<Vec<u8>, CheckpointError> {
+    let mut object = JsonObject::from([
+        ("command", JsonValue::from(stamp.command.as_str())),
+        ("host", JsonValue::from(stamp.host.as_str())),
+        ("pid", JsonValue::Int(stamp.pid)),
+        ("started_at", JsonValue::from(stamp.started_at.as_str())),
+    ]);
+    if let Probe::Present(Some(start)) = probe_process(stamp.pid) {
+        object.set("pid_start", JsonValue::from(start));
+    }
+    if let Some(namespace) = pid_namespace() {
+        object.set("pid_ns", JsonValue::from(namespace));
+    }
+    canonical_bytes(&JsonValue::Object(object))
+}
+
+/// Is the same-host `owner` PROVABLY dead? Only then may its lock be taken
+/// over. Every doubt answers `false` (never steal a maybe-live lock):
+/// - a pid in another PID namespace cannot be looked up here, so "no such
+///   process" would mean nothing (containers sharing a store over a bind
+///   mount share a hostname and not a pid space);
+/// - a probe that failed says nothing;
+/// - a live pid whose start time differs from the one recorded is a REUSED
+///   pid, and its former owner is dead; with no start time recorded (older
+///   stamps) a live pid is taken to be the owner.
+fn owner_provably_dead(owner: &OwnerStamp) -> bool {
+    let Some(pid) = owner.pid else {
+        return true;
+    };
+    if let (Some(theirs), Some(ours)) = (&owner.pid_ns, pid_namespace()) {
+        if *theirs != ours {
+            return false;
+        }
+    }
+    match probe_process(pid) {
+        Probe::Absent => true,
+        Probe::Unknown => false,
+        Probe::Present(now) => match (&owner.pid_start, now) {
+            (Some(recorded), Some(now)) => *recorded != now,
+            _ => false,
+        },
     }
 }
 
 /// Spawn-probe fallback for platforms without /proc: the pid must appear in
 /// the listing. Probe failure classifies ALIVE (fail-safe).
-#[cfg(any(windows, not(target_os = "linux")))]
+#[cfg(windows)]
 fn probe_by_command(program: &str, args: &[&str], needle: &str) -> bool {
     let Ok(output) = std::process::Command::new(program).args(args).output() else {
         return true;
@@ -1134,6 +1259,8 @@ fn parse_stamp(bytes: &[u8]) -> OwnerStamp {
         pid: None,
         host: None,
         started_at: None,
+        pid_start: None,
+        pid_ns: None,
         unreadable: true,
     };
     let Ok(text) = std::str::from_utf8(bytes) else {
@@ -1152,6 +1279,14 @@ fn parse_stamp(bytes: &[u8]) -> OwnerStamp {
         .map(str::to_string);
     owner.started_at = object
         .get("started_at")
+        .and_then(JsonValue::as_str)
+        .map(str::to_string);
+    owner.pid_start = object
+        .get("pid_start")
+        .and_then(JsonValue::as_str)
+        .map(str::to_string);
+    owner.pid_ns = object
+        .get("pid_ns")
         .and_then(JsonValue::as_str)
         .map(str::to_string);
     owner.unreadable = false;
