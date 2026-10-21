@@ -324,6 +324,9 @@ fn prove_default_scratch_refuses_a_tmpdir_inside_the_store() {
         .env_remove("CHECKPOINT_ENV_KEY")
         .env("CHECKPOINT_RS_NOW_MS", format!("{now}"))
         .env("TMPDIR", &store)
+        // Windows' temp directory comes from TMP / TEMP, not TMPDIR.
+        .env("TMP", &store)
+        .env("TEMP", &store)
         .output()
         .expect("spawn ckpt");
     let code = outcome.status.code().unwrap_or(-1);

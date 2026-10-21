@@ -173,7 +173,9 @@ fn root_swapped_after_content_verified_refuses_and_issues_no_dedup_receipt() {
     } else {
         // Windows: the OS would not let the root be swapped under the open
         // object, so nothing was detached and the dedup is genuine.
-        assert!(cfg!(windows));
+        if !cfg!(windows) {
+            panic!("the root swap must succeed off Windows");
+        }
         assert!(result.unwrap().deduped);
     }
 }

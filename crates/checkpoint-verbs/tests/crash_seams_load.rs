@@ -91,7 +91,13 @@ fn spawn(mode: &str, store_root: &Path, project: &Path, seam: Option<&str>) -> i
         cmd.env("CHECKPOINT_ALLOW_CRASH_POINTS", "1")
             .env("CHECKPOINT_CRASH_AT", seam);
     }
-    cmd.status().expect("spawn load child").code().unwrap_or(-1)
+    let code = cmd.status().expect("spawn load child").code();
+    // `process::abort` is a signal on Unix (no exit code) and the fast-fail
+    // status 0xC0000409 on Windows; both mean "died at the seam".
+    if cfg!(windows) && code == Some(0xC000_0409_u32 as i32) {
+        return -1;
+    }
+    code.unwrap_or(-1)
 }
 
 fn load_crash_probe(store_root: &Path, project: &Path) -> i32 {

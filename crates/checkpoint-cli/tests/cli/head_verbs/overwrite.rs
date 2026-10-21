@@ -228,7 +228,9 @@ fn head_verbs_load_the_shared_key_before_any_mutation() {
         assert!(
             outcome.stderr.contains("ENOENT")
                 || outcome.stderr.contains("not found")
-                || outcome.stderr.contains("No such file"),
+                || outcome.stderr.contains("No such file")
+                // Windows' wording for ERROR_PATH_NOT_FOUND.
+                || outcome.stderr.contains("cannot find the path"),
             "{}",
             outcome.stderr
         );

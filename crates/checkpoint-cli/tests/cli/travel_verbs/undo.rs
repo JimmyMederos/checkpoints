@@ -299,7 +299,14 @@ fn undo_loads_key_before_travel_and_invalid_key_leaves_everything_untouched() {
         "/definitely/missing/checkpoint-wave2-key",
     ]);
     assert_eq!(refused.code, 1);
-    assert!(refused.stderr.contains("No such file") || refused.stderr.contains("os error"));
+    assert!(
+        refused.stderr.contains("No such file")
+            || refused.stderr.contains("os error")
+            // Windows' wording for ERROR_PATH_NOT_FOUND.
+            || refused.stderr.contains("cannot find the path"),
+        "{}",
+        refused.stderr
+    );
     assert_eq!(world.mutable_bytes(), before);
 }
 

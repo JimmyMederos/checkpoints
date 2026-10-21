@@ -47,6 +47,7 @@ mod heads_view;
 pub mod help;
 mod log_view;
 pub mod mutations;
+mod platform_scope;
 pub mod refusal;
 pub mod render;
 mod report_verbs;
@@ -160,6 +161,11 @@ fn dispatch(argv: &[String], stdout: &mut impl Write) -> Result<i32, CliError> {
     }
     args::reject_unknown_flags(&parsed)?;
     help::reject_flags_the_command_does_not_take(&parsed)?;
+
+    // Verbs this platform does not run yet (workspace verbs on Windows)
+    // refuse here, from the command line alone: before store discovery, a
+    // lock, or any look at a tree.
+    platform_scope::refuse_unsupported_verbs(&parsed)?;
 
     // Every verb that takes the store lock waits for it, this long. The
     // policy is the calling thread's, for the length of the command.

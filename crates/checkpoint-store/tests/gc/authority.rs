@@ -69,7 +69,9 @@ fn persistent_root_replacement_refuses_at_every_gc_authority_boundary() {
                 // first boundary the swap itself is impossible. Then there is
                 // nothing to refuse: GC must finish on the original, and the
                 // would-be replacement must be untouched.
-                assert!(cfg!(windows), "{seam}: {refused}");
+                if !cfg!(windows) {
+                    panic!("{seam}: {refused}");
+                }
                 assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
                 std::fs::write(&release, b"release\n").unwrap();
                 child
@@ -134,7 +136,9 @@ fn swap_back_cannot_mix_an_attacker_mark_with_the_original_sweep() {
             // Windows only (see the first test): the store holds open
             // handles, so the swap cannot be staged. The sweep runs on the
             // original and the attacker tree is left alone.
-            assert!(cfg!(windows), "{refused}");
+            if !cfg!(windows) {
+                panic!("{refused}");
+            }
             assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
             std::fs::write(&release, b"release\n").unwrap();
             child.join().unwrap().unwrap();

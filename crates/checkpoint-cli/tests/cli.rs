@@ -34,10 +34,14 @@ mod ws_policy;
 #[cfg(target_os = "linux")]
 #[path = "cli/ws_reclaim.rs"]
 mod ws_reclaim;
+// The ws_* modules drive `ckpt ws ...`, which refuses on Windows (see
+// tests/windows_scope.rs for that refusal).
+#[cfg(not(windows))]
 #[path = "cli/ws_registry.rs"]
 mod ws_registry;
 #[cfg(target_os = "linux")]
 #[path = "cli/ws_sandbox.rs"]
 mod ws_sandbox;
+#[cfg(not(windows))]
 #[path = "cli/ws_status.rs"]
 mod ws_status;
