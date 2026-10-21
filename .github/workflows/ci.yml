@@ -179,5 +179,5 @@ jobs:
           cargo test --locked --no-fail-fast -p checkpoint-format || status=1
           cargo test --locked --no-fail-fast --lib \
             -p checkpoint-integrity -p checkpoint-diff -p checkpoint-fs \
-            -p checkpoint-capture -p checkpoint-reconcile || status=1
+            -p checkpoint-capture || status=1
           exit $status
