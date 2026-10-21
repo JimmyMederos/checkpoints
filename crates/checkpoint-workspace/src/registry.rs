@@ -6,7 +6,7 @@
 //! "what working trees does this store know about"; the marker answers "is
 //! the tree standing at this path the one the registry means". A later
 //! reclaim deletes only when the record, the marker and the live directory
-//! agree (WORKSPACES-V1 section 6), so every operation here is built to make
+//! agree (docs/STORE-FORMAT.md §12), so every operation here is built to make
 //! disagreement visible rather than to hide it.
 //!
 //! # Guarantees

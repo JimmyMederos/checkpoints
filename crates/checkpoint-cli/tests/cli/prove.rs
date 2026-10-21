@@ -82,7 +82,7 @@ fn prove_json_answers_match_the_corpus() {
                 );
             } else {
                 // Raw V8 surface (SyntaxError/TypeError — no slash): the raw
-                // error NAME is a non-contractual detail (VALID-V1-STORE
+                // error NAME is a non-contractual detail (STORE-FORMAT
                 // §7.2 D5, §9 the same classification the
                 // conformance comparator applies). The contract here is that
                 // the CLI refuses, exit 1, with a typed code — which one is

@@ -1,5 +1,5 @@
-//! cap-std evaluation evidence (threat-model Q1, dependency policy:
-//! "spike crate only; hostile torture suite decides").
+//! cap-std comparison evidence: what the cap-std backend guarantees next to the
+//! production backend (docs/DEPENDENCY_POLICY.md; the hostile torture suite decides).
 //!
 //! This file pins down, with runnable assertions, what cap-std 3.4.6
 //! guarantees on THIS platform (Linux 7.0, openat2 present) and where its
@@ -85,7 +85,7 @@ fn cap_backend_terminal_no_follow_via_custom_flags_matches_std() {
 
 /// Cost comparison: absolute-path open (what a plain open does),
 /// does), std-backend component walk, cap-std (openat2 on this kernel).
-/// Informational — printed for the spike report, no assertions on numbers.
+/// Informational — printed, no assertions on numbers.
 #[test]
 fn backend_cost_comparison() {
     const ITERS: u32 = 2000;

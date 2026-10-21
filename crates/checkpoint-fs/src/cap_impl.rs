@@ -1,4 +1,4 @@
-//! cap-std containment backend (UNDER EVALUATION — see SPIKE-REPORT.md).
+//! cap-std containment backend (a comparison backend, not used in production; see docs/DEPENDENCY_POLICY.md).
 //!
 //! What cap-std 3.4.6 actually guarantees on THIS platform (Linux 7.0,
 //! openat2 present), from the vendored source:

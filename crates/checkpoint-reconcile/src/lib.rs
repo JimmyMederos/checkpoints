@@ -14,7 +14,7 @@
 //!   share. The planner is PURE — the tree walk and hashing move to the
 //!   caller, which hands the
 //!   observations in as data ([`manifest::TreeObservation`]). The rules are
-//!   in `PLAN-NOTES.md`.
+//!   in `DESIGN-NOTES.md`.
 //! - [`materialize::scratch_materialize`] is the scratch-only half of the
 //!   shared materializer. It executes through `checkpoint-fs` `RootedDir`
 //!   durable writes only, re-hashes every blob against the plan's

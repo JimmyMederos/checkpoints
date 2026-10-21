@@ -93,13 +93,13 @@ pub(super) fn compare_records(expected: &JsonValue, actual: &JsonValue) -> Verdi
 /// classified exception. A torn record's finding `detail` carries raw V8
 /// parser text on the original side (`Unterminated string in JSON at position …`)
 /// and the typed `json/malformed` wording on the Rust side — non-contractual
-/// per VALID-V1-STORE §7.2 D5 / §9 (verdicts, codes and counts are
+/// per STORE-FORMAT §7.2 D5 / §9 (verdicts, codes and counts are
 /// identical; message text is not). The acceptance is deliberately narrow:
 /// the expected text must carry the V8 `" in JSON at position "` signature
 /// AND the Rust text must carry the typed `json/` code, and both are
 /// recorded in the evidence, so the exception cannot silently widen.
 ///
-/// reality (VALID-V1-STORE §7.1/§9): the committed `verify_without_key`
+/// reality (STORE-FORMAT §7.1/§9): the committed `verify_without_key`
 /// expected doc ALREADY answers `cannot-tell` for the keyless sealed store
 /// (the no-key-supplied branch), and this port answers the same, so the row
 /// compares exactly. The classified correction concerns the WRONG-key case —

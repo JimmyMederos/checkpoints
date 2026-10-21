@@ -1,12 +1,12 @@
 //! The containment backend seam.
 //!
-//! The spike implements the containment core twice behind [`DirHandle`] —
+//! The crate implements the containment core twice behind [`DirHandle`] —
 //! once on plain `std::fs` via `/proc/self/fd` handle-relative paths
 //! ([`std_impl`]), once on `cap-std` ([`cap_impl`]) — so the torture suite
-//! can run every hostile case against both and the spike report can compare
-//! guarantees with evidence. This module is `pub` only so integration tests
-//! can parameterize over backends; it is not the proposed public API (see
-//! `SPIKE-REPORT.md`).
+//! can run every hostile case against both and the backends can be compared
+//! on evidence. This module is `pub` only so integration tests
+//! can parameterize over backends; it is not the public API (see
+//! `docs/FS-THREAT-MODEL.md` §5 P1).
 //!
 //! Contract every backend must honor (FS-THREAT-MODEL §2–§3):
 //!
@@ -381,7 +381,7 @@ impl std::error::Error for PlatformGap {}
 pub mod std_impl;
 
 /// The cap-std backend (under evaluation — `docs/DEPENDENCY_POLICY.md`).
-/// Linux-only: it exists as the spike's comparison backend against the std
+/// Linux-only: it exists as the comparison backend against the std
 /// `/proc/self/fd` implementation, and its raw-flag escapes below assume the
 /// Linux ABI. The Windows containment backend is `windows_impl`.
 #[cfg(target_os = "linux")]

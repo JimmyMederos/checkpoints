@@ -1,7 +1,7 @@
 //! `ckpt upgrade`: bring an older store to the schema this engine writes.
 //!
 //! A 1.x store holds loose objects only; 2.x may also hold packs
-//! (internal/packs/PACKS-V1.md). There is no automatic path from one to the
+//! (docs/STORE-FORMAT.md §11). There is no automatic path from one to the
 //! other, because a 2.x store is refused, loudly (`store/unknown-schema-major`),
 //! by every older binary: moving a store forward is a decision, so it is a
 //! command.

@@ -1,7 +1,7 @@
 //! Pack scanning for salvage. Independent of checkpoint-cas by design (this
 //! crate re-derives everything from checkpoint-format primitives over bytes
 //! read under containment), so the pack format is parsed here again from
-//! `internal/packs/PACKS-V1.md`:
+//! `docs/STORE-FORMAT.md §11`:
 //!
 //! ```text
 //! header 16   "CKPTPACK" | version u32 = 1 | reserved u32

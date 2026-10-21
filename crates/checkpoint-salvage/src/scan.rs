@@ -79,7 +79,7 @@ pub struct HeadScan {
     pub state: State,
     pub head: Option<Head>,
     /// Embedded name disagrees with the filename — accepted per
-    /// `VALID-V1-STORE.md` §5 V10, reported, never refused.
+    /// `STORE-FORMAT.md` §5 V10, reported, never refused.
     pub name_mismatch: bool,
     pub bytes: u64,
 }

@@ -101,7 +101,7 @@ impl ObservedEntry {
 /// What a non-file, non-directory, non-link walk entry was
 /// Special files are never
 /// claimed by a capture and never deleted by a restore; the planner NAMES
-/// them (see `PLAN-NOTES.md`).
+/// them (see `DESIGN-NOTES.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SpecialKind {
     Fifo,

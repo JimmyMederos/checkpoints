@@ -1,7 +1,7 @@
 //! Hostile torture suite for the root-handle abstraction.
 //!
 //! Every case runs against BOTH containment backends (std `/proc/self/fd`
-//! and cap-std) and asserts the three spike laws: no root escape, no panic,
+//! and cap-std) and asserts the three containment laws: no root escape, no panic,
 //! typed error with the right classification. All fixtures are tempdirs
 //! created by the test; nothing touches a real store.
 //!
@@ -50,7 +50,7 @@ macro_rules! for_both_backends {
     }};
 }
 
-/// Classify one hostile-read outcome under the spike laws: absent, the
+/// Classify one hostile-read outcome under the containment laws: absent, the
 /// inside bytes, or a typed refusal are legal; sentinel bytes are an escape
 /// and anything else is a misclassification.
 fn assert_legal_read(
@@ -547,7 +547,7 @@ fn case_and_unicode_colliding_names_are_exactly_addressed() {
     for_both_backends!(tmp, |rooted, base| {
         let root_path = base.join("root");
         // Linux ext4/tmpfs: all four coexist. Windows/macOS folding behavior
-        // is flagged in SPIKE-REPORT.md as an open unknown (A6).
+        // is an open unknown (docs/FS-THREAT-MODEL.md A6, K1).
         let pairs: [(&str, &[u8]); 4] = [
             ("README", b"upper"),
             ("readme", b"lower"),

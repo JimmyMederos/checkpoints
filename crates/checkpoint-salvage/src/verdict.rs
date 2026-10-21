@@ -35,7 +35,7 @@ pub enum State {
     Authentic,
     /// Parsed and well-formed; the member carries no hash to verify.
     Intact,
-    /// Not on disk. An answer, never an error (`VALID-V1-STORE.md` §7.1:
+    /// Not on disk. An answer, never an error (`STORE-FORMAT.md` §7.1:
     /// ENOENT is ABSENT).
     Absent,
     /// A statement about the bytes: parse failure, hash mismatch, torn

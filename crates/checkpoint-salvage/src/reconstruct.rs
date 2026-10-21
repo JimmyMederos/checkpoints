@@ -155,7 +155,7 @@ pub fn plan_reconstruction_with(scan: &StoreScan, policy: &BudgetPolicy) -> Reco
     }
 
     // Heads: verbatim when intact. A dangling head (checkpoint_id absent
-    // from the records) is a REAL state (`VALID-V1-STORE.md`: a missing
+    // from the records) is a REAL state (`STORE-FORMAT.md`: a missing
     // head is a real state) and is carried faithfully.
     for head in &scan.heads {
         if head.state == State::Intact {

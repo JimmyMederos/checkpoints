@@ -24,7 +24,7 @@ fn raw(hex: &str) -> Vec<u8> {
         .collect()
 }
 
-/// Build a pack file by the PACKS-V1 layout. Returns (file bytes, name).
+/// Build a pack file by the docs/STORE-FORMAT.md §11 layout. Returns (file bytes, name).
 fn build_pack(objects: &[Vec<u8>]) -> (Vec<u8>, String) {
     let mut out = Vec::new();
     out.extend_from_slice(b"CKPTPACK");

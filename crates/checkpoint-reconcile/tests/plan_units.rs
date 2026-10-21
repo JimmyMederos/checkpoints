@@ -273,7 +273,7 @@ fn a_link_on_disk_is_rewritten_even_when_the_target_matches() {
 #[test]
 fn a_retargeted_link_is_visible_in_the_plan() {
     // A retargeted link has no row of its own to notice; the plan carries
-    // the prior target — see PLAN-NOTES.md.
+    // the prior target — see DESIGN-NOTES.md.
     let source = manifest(vec![mlink("ln", "victim.txt")]);
     let dest = observation(vec![olink("ln", "attacker-controlled")]);
     let plan = plan(&source, &dest);

@@ -188,7 +188,7 @@ impl BlobReader {
     }
 
     // ------------------------------------------------------------------
-    // Packs (see `pack` and internal/packs/PACKS-V1.md)
+    // Packs (see `pack` and docs/STORE-FORMAT.md §11)
     // ------------------------------------------------------------------
 
     /// The store's pack set, loaded once (lazily) and shared by clones of

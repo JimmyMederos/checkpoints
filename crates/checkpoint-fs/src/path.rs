@@ -14,7 +14,7 @@ use std::path::{Component, Path, PathBuf};
 use crate::error::path_invalid;
 
 /// Maximum number of path components in one operation (the per-operation
-/// traversal ceiling of FS-THREAT-MODEL §8, "total traversal budget");
+/// traversal ceiling of FS-THREAT-MODEL §8 B6);
 /// 512 components is deeper than any layout this engine mints (CAS shards are
 /// 2 levels) while keeping hostile recursion bounded.
 pub const MAX_PATH_COMPONENTS: usize = 512;

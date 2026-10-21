@@ -14,8 +14,8 @@ sha2.workspace = true
 # docs/DEPENDENCY_POLICY.md.
 getrandom = { workspace = true }
 # Comparison backend (docs/DEPENDENCY_POLICY.md): the production backend is
-# direct rustix; cap-std is kept as an independent implementation the
-# containment tests compare against. See SPIKE-REPORT.md.
+# std plus rustix; cap-std is kept as an independent implementation the
+# containment tests compare against (docs/DEPENDENCY_POLICY.md, cap-std).
 # Linux-only comparison backend; the module is cfg(target_os = "linux").
 cap-std = "3"
 

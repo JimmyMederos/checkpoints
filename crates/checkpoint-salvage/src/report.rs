@@ -125,7 +125,7 @@ pub fn assess_with<D: DirHandle>(
         verdict.fold(&blob.state);
     }
     for reason in &reachability.reasons {
-        // A referenced object that is GONE is damage (`VALID-V1-STORE.md`
+        // A referenced object that is GONE is damage (`STORE-FORMAT.md`
         // §7.2 D1: "a missing object whose loss no receipt explains is
         // DAMAGED"). Recovery does not read GC receipts, so it never claims
         // `retired` — it says damaged and names the quarantine evidence, if

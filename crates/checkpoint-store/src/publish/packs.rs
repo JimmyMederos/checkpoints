@@ -1,5 +1,5 @@
 //! Packs on the write side: streaming a pack under `tmp/`, making it durable
-//! and visible, and consolidating small packs (internal/packs/PACKS-V1.md).
+//! and visible, and consolidating small packs (docs/STORE-FORMAT.md §11).
 //!
 //! # Writing
 //!

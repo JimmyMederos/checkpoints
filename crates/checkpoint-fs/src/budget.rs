@@ -1,5 +1,5 @@
 //! Role-specific byte budgets (FS-THREAT-MODEL §8) — CALIBRATED, with an
-//! explicit operator override path (threat-model Q2).
+//! explicit operator override path.
 //!
 //! The law: the FILES 256 MiB per-file capture ceiling is NOT imposed on
 //! every object; reads stream under a caller-selected role budget and a
@@ -231,15 +231,15 @@ impl ByteBudget {
         bytes: 32 * MIB,
     };
 
-    /// An explicit custom-lane/provider budget (§8: "budget declared at lane
-    /// registration"; the registration API shape is threat-model Q2).
+    /// An explicit custom-lane or provider budget (declared at lane registration;
+    /// that registration API shape is not fixed yet).
     pub const fn custom(role: &'static str, bytes: u64) -> ByteBudget {
         ByteBudget { role, bytes }
     }
 
     /// Every role [`BudgetPolicy::parse`] accepts. Custom lane-registered
     /// budgets are not reachable through the operator override surface yet
-    /// (threat-model Q2); `cas-object` is the salvage blob-read role
+    /// (FS-THREAT-MODEL §8); `cas-object` is the salvage blob-read role
     /// (mirrors the engine's CAS read ceiling); `dir-entries` bounds
     /// directory enumeration cardinality (its `bytes` is an entry count);
     /// the `walk-*` roles bound ONE operation-wide traversal (counts for

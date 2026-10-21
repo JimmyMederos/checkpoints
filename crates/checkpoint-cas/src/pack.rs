@@ -1,4 +1,4 @@
-//! Pack file format v1 (see `internal/packs/PACKS-V1.md`): the on-disk
+//! Pack file format v1 (see `docs/STORE-FORMAT.md §11`): the on-disk
 //! layout, the encoders the writer uses, the strict index loader, and the
 //! in-memory [`PackSet`] the readers and the batch writer share.
 //!

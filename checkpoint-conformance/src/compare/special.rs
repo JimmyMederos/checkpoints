@@ -238,7 +238,7 @@ pub(super) fn compare_thrown(
         Verdict::Green(format!("refusal {expected_code} + detail byte-exact"))
     } else {
         // Raw V8 surface (SyntaxError/TypeError): the parser text and the raw
-        // error name are non-contractual (VALID-V1-STORE §7.2 D5, §9).
+        // error name are non-contractual (STORE-FORMAT §7.2 D5, §9).
         Verdict::Green(format!(
             "refusal accepted: original={expected_code} ours={actual_code} (raw V8 parser surface is non-contractual, STORE-FORMAT §7.2; message text not compared)"
         ))

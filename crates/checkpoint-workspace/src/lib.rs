@@ -1,6 +1,6 @@
 //! checkpoint-workspace: the policy and read-only status behind Workspaces.
 //!
-//! Workspaces v1 (internal/workspaces/WORKSPACES-V1.md) makes one promise
+//! Workspaces v1 makes one promise
 //! before any workspace is created or reclaimed: the tool can say, for any
 //! working tree, what is valuable and what is rebuildable, and it says
 //! "cannot tell" rather than guess. This crate is that promise, and the

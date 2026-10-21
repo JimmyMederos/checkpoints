@@ -31,7 +31,7 @@
 //!   on-disk link. The plan names the rewrite
 //!   (`Effect::RewriteLink`) and carries `prior_target`, closing the data gap
 //!   where a retargeted link is invisible to the tree-form diff — see
-//!   PLAN-NOTES.md.
+//!   DESIGN-NOTES.md.
 //!
 //! Per on-disk destination entry:
 //!
@@ -47,7 +47,7 @@
 //!   manifest*, never the machine's current ignore configuration
 //! - **otherwise** → `delete`.
 //!
-//! # Deliberate rules (all recorded in PLAN-NOTES.md)
+//! # Deliberate rules (all recorded in DESIGN-NOTES.md)
 //!
 //! - Manifest paths are C5-validated when the manifest is constructed, so a
 //!   manifest that could not have been written by a valid v1 store is refused
@@ -588,7 +588,7 @@ pub fn plan_reconcile(
             continue;
         }
         // Never plan a delete for a path we could not safely address
-        // (PLAN-NOTES.md divergence register).
+        // (DESIGN-NOTES.md divergence register).
         if checkpoint_fs::validate_rel_path(rel).is_err() {
             conflicts.push(Conflict::Unaddressable {
                 path: rel.to_string(),

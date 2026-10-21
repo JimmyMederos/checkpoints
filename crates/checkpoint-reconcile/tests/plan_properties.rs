@@ -1,5 +1,5 @@
 //! Property tests for the pure planner, with a hand-rolled xorshift64
-//! generator (proptest is not an approved dependency — PLAN-NOTES.md).
+//! generator (proptest is not an approved dependency — DESIGN-NOTES.md).
 
 use checkpoint_format::ContentHash;
 use checkpoint_reconcile::{

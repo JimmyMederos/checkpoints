@@ -10,7 +10,8 @@
 //! crate-level `forbid` cannot be scoped — on Linux (where the module is
 //! cfg'd out) the effective rule is still "no unsafe anywhere".
 //!
-//! What this spike proves (see `SPIKE-REPORT.md` for the evidence):
+//! What this crate guarantees (the tests under `tests/` are the evidence;
+//! see `docs/FS-THREAT-MODEL.md`):
 //!
 //! - [`RootedDir`]: one opened directory is the authority; all operations
 //!   are component-by-component relative to opened handles (C2/R1), with
@@ -24,7 +25,7 @@
 //!   refuse oversized input from the handle's measured size before reading.
 //! - The containment core exists behind [`backend::DirHandle`] per platform:
 //!   std-only via `/proc/self/fd` (Linux, zero unsafe), cap-std as the
-//!   spike's evaluated comparison backend (Linux-only), and `windows-sys`
+//!   evaluated comparison backend (Linux-only), and `windows-sys`
 //!   handle-relative `NtCreateFile` opens (Windows; the U2 unsafe module).
 #![deny(unsafe_code)]
 
@@ -51,7 +52,7 @@ pub use rooted::{
 #[cfg(target_os = "linux")]
 pub type StdRootedDir = RootedDir<backend::std_impl::StdDir>;
 
-/// The cap-std backend (under evaluation — Linux-only comparison backend).
+/// The cap-std backend (a Linux-only comparison backend, not used in production).
 #[cfg(target_os = "linux")]
 pub type CapRootedDir = RootedDir<backend::cap_impl::CapDir>;
 

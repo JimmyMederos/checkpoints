@@ -1,5 +1,5 @@
 //! Packed-object reads for recover. An INDEPENDENT implementation of the
-//! pack format (PACKS-V1.md): this crate deliberately shares no pack code
+//! pack format (docs/STORE-FORMAT.md §11): this crate deliberately shares no pack code
 //! with checkpoint-cas or checkpoint-store, so a bug there cannot hide
 //! behind a recover that trusts the same parser.
 //!

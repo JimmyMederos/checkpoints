@@ -37,7 +37,7 @@
 //!   `recover/dest-not-empty` otherwise) through checkpoint-fs durable
 //!   writes. The source is never written.
 //!
-//! Three-state honesty (`VALID-V1-STORE.md` §7): present / absent /
+//! Three-state honesty (`STORE-FORMAT.md` §7): present / absent /
 //! unreadable are distinct facts; a torn journal final line is tolerated and
 //! reported while a torn interior is damage (`journal/torn-interior`);
 //! unknown schema majors refuse. Exit codes: 0 intact (reconstruction
