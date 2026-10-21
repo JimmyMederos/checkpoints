@@ -47,17 +47,16 @@
 //! ## What this backend deliberately does NOT do
 //!
 //! - `sync_dir` returns `Ok(false)`: fsync on a directory handle has no
-//!   win32 equivalent through the APIs Node used, and the JS engine's
-//!   `DIRECTORY_SYNC_SUPPORTED = false` no-op is format-locked behavior
-//!   (R5, durable.mjs:17,24-39).
+//!   win32 equivalent, so this is a documented no-op
+//!   (R5).
 //! - `chmod` maps to the only mode surface win32 has: the read-only
 //!   attribute, toggled by the owner-write bit through a no-follow opened
-//!   handle (fchmod discipline). JS observes NO modes on win32
-//!   (`MODE_OBSERVABLE = false`, files-lane.mjs:366), so this primitive
+//!   handle (fchmod discipline). No modes are observed on win32, so this
+//!   primitive
 //!   exists for effect rehearsal and read-only toggling, not POSIX parity.
 //! - `create_symlink` requires privilege or developer mode on stock
 //!   Windows (`ERROR_PRIVILEGE_NOT_HELD` surfaces as a typed io error);
-//!   the JS engine documents the same limit (files-restore.mjs:1106-1107).
+//!   This is a documented platform limit.
 //!   Junctions and other reparse points classify as [`EntryKind::Symlink`]
 //!   — the engine treats every reparse point as link-like and never
 //!   follows it (A5).
@@ -385,7 +384,7 @@ fn nt_open_reparse(
             &mut iosb,
             ptr::null(), // no allocation size
             FILE_ATTRIBUTE_NORMAL,
-            SHARE_ALL, // Node/libuv opens with full sharing; parity
+            SHARE_ALL, // open with full sharing, like other tools do
             disposition,
             match reparse {
                 Reparse::NoFollow => options,
@@ -487,8 +486,8 @@ fn kind_of_attributes(attributes: u32) -> EntryKind {
 impl DirHandle for WinDir {
     fn open_root(path: &Path) -> io::Result<Self> {
         // Authority acquisition: the one ambient-path resolution in the
-        // crate. Follows a symlinked root path exactly as the JS
-        // `path.resolve` + open would (no OPEN_REPARSE_POINT here);
+        // crate. Follows a symlinked root path like an ordinary path
+        // resolution + open would (no OPEN_REPARSE_POINT here);
         // FILE_FLAG_BACKUP_SEMANTICS is what permits opening a directory.
         let wide = wide(path.as_os_str());
         // Safety: `wide` is a live NUL-terminated buffer for the call.
@@ -606,8 +605,8 @@ impl DirHandle for WinDir {
         Ok(EntryMeta {
             kind: kind_of_attributes(info.dwFileAttributes),
             len: ((info.nFileSizeHigh as u64) << 32) | info.nFileSizeLow as u64,
-            // win32 cannot observe POSIX modes (the JS capture omits the
-            // field there, files-lane.mjs:359-371), and the reparse
+            // win32 cannot observe POSIX modes (the capture omits the
+            // field there), and the reparse
             // special-kind vocabulary is POSIX-only: both stay `None`.
             mode: None,
             special: None,
@@ -619,8 +618,8 @@ impl DirHandle for WinDir {
         self.find_entries(None)
     }
 
-    /// The genuinely incremental enumeration (sixth-audit BLOCKER 2, seventh
-    /// audit seam 3): `FindFirstFileW`/`FindNextFileW` yield one entry per
+    /// The genuinely incremental enumeration:
+    /// `FindFirstFileW`/`FindNextFileW` yield one entry per
     /// call, so the moment a `(limit + 1)`-th entry arrives the walk STOPS
     /// (FindClose, QuotaExceeded) — at most `limit` entries are ever
     /// materialized and the listing beyond the limit is never consumed, the
@@ -669,7 +668,7 @@ impl DirHandle for WinDir {
         // same as entries/create_symlink) — still destination-local in
         // practice, with the residual rename-and-replant window recorded in
         // the module docs. ReplaceIfExists matches POSIX rename-over and
-        // durable.mjs's rename.
+        // the usual atomic replace.
         let file = nt_open(
             self.raw(),
             from,
@@ -780,7 +779,7 @@ impl DirHandle for WinDir {
         // exactly the backend's EEXIST contract. ALLOW_UNPRIVILEGED_CREATE
         // asks for developer-mode links; without privilege or dev mode the
         // call fails ERROR_PRIVILEGE_NOT_HELD, the documented win32 limit
-        // the JS engine shares (files-restore.mjs:1106-1107).
+        // (a platform limit).
         //
         // FILE vs DIRECTORY link: win32 bakes the kind into the reparse
         // point at creation, and a file-kind link whose target is a
@@ -808,8 +807,8 @@ impl DirHandle for WinDir {
         // set attributes ON THE HANDLE — a symlink swapped in before the
         // open fails no-follow-shaped instead of chmodding its target. The
         // only mode surface win32 has is the read-only attribute; map the
-        // owner-write bit to it (documented in the module docs; JS observes
-        // no modes on win32 at all).
+        // owner-write bit to it (documented in the module docs; no other
+        // modes are observed on win32).
         let file = nt_open(
             self.raw(),
             name,
@@ -852,7 +851,7 @@ impl DirHandle for WinDir {
     }
 
     fn sync_dir(&self) -> io::Result<bool> {
-        // The documented win32 answer (R5 parity with durable.mjs:17):
+        // The documented win32 answer (R5):
         // no directory fsync exists; the file-level fsync + atomic rename
         // still hold and PublishOutcome.dir_synced reports false honestly.
         Ok(false)

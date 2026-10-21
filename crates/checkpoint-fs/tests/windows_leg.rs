@@ -1,6 +1,6 @@
 //! Windows execution leg for the `windows-sys` containment backend
-//! (audit correction 5: the Windows backend is EXECUTED, not just compiled,
-//! before any Windows write work).
+//! (the Windows backend is meant to be EXECUTED, not just compiled; the CI
+//! `test-windows` job runs it).
 //!
 //! The same laws as the Linux torture/link-mode suites, adapted to the
 //! win32 surface (FS-THREAT-MODEL §5 P2, A3/A5/A7; C2/C3/C5/C8; R2/R5):
@@ -16,7 +16,7 @@
 //!   syscall (C5).
 //!
 //! Symlink creation on stock Windows requires privilege or developer mode
-//! (the JS engine documents the same limit, files-restore.mjs:1106-1107).
+//! (a platform limit).
 //! Where a planted link cannot be created this suite prints a LOUD skip
 //! line and still runs the whole non-link subset — the transcript records
 //! exactly which legs executed. A skip is never silent and never a pass.

@@ -1,4 +1,4 @@
-//! Executable snapshot for the Wave 3 public surface and refusal vocabulary.
+//! Executable snapshot for the public surface and refusal vocabulary.
 
 use std::collections::BTreeSet;
 use std::fs;

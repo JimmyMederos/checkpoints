@@ -132,8 +132,8 @@ const STREAM_CHUNK: usize = 64 * 1024;
 #[cfg(target_os = "linux")]
 const ELOOP: i32 = 40;
 
-/// The mode mask applied to every chmod through this crate — the JS
-/// `MODE_MASK = 0o7777` (`src/files-lane.mjs:357`). Masking happens HERE,
+/// The mode mask applied to every chmod through this crate: `0o7777`.
+/// Masking happens HERE,
 /// inside the fs layer, so no caller can set bits outside the checkpoint
 /// mode vocabulary through [`RootedDir::chmod`] or
 /// [`RootedDir::durable_write_with_mode`].
@@ -141,7 +141,7 @@ pub const MODE_MASK: u32 = 0o7777;
 
 /// The result of a [`RootedDir::create_symlink`]: whether the link was
 /// freshly created or replaced an existing entry (the unlink-for-replace
-/// discipline — R-3, mirroring files-restore.mjs:1103-1104).
+/// discipline).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SymlinkOutcome {
     /// No entry existed at the path; the link was created.
@@ -167,8 +167,7 @@ pub struct PublishOutcome {
     pub dir_synced: bool,
 }
 
-/// A caller-supplied content expectation for a publication (Gate 2
-/// writer-hardening BLOCKER 1): when carried on [`PublishOptions`], the
+/// A caller-supplied content expectation for a publication: when carried on [`PublishOptions`], the
 /// post-promote verification streams the published bytes THROUGH THE
 /// NO-FOLLOW OPENED DESTINATION HANDLE under `budget` and refuses the
 /// receipt (`fs/promote-unverified`, reason `"content"`) unless the
@@ -183,12 +182,12 @@ pub struct ContentExpectation<'r> {
     pub budget: ByteBudget,
 }
 
-/// Mirrors `durable.mjs`'s `fsync` option: `true` = atomicity + durability
+/// The `fsync` option: `true` = atomicity + durability
 /// (the store default), `false` = atomicity only (restore content writes,
 /// `CONTENT_WRITE_FSYNC = false`).
 ///
-/// The struct carries an OPTIONAL boundary observer (`on_boundary`,
-/// GATE2-INTERFACES.md §Kill/pause seams): when set, it is invoked
+/// The struct carries an OPTIONAL boundary observer (`on_boundary`):
+/// when set, it is invoked
 /// synchronously with a boundary name at each authority-carrying step of
 /// [`RootedDir::stage_publication`](RootedDir::stage_publication) /
 /// [`StagedPublication::promote`] — exactly the five declared seam names:
@@ -202,8 +201,8 @@ pub struct ContentExpectation<'r> {
 /// continues to compile unchanged.
 ///
 /// A second OPTIONAL field, `on_pre_promote`, is the TEST-ONLY fault/race
-/// injection point for the post-promote verification guard (Gate 2
-/// writer-hardening lane): it fires synchronously AFTER the destination
+/// injection point for the post-promote verification guard: it
+/// fires synchronously AFTER the destination
 /// parent has been acquired and identity-witnessed (`save:parent-created`)
 /// and BEFORE the promotion rename — exactly the window the verification
 /// exists to defend, and a window no boundary observer covers. Production
@@ -213,7 +212,7 @@ pub struct ContentExpectation<'r> {
 /// environment or interprets what the hook did.
 ///
 /// A third OPTIONAL field, `expected_content`, carries the
-/// [`ContentExpectation`] for the post-promote CONTENT leg (BLOCKER 1):
+/// [`ContentExpectation`] for the post-promote CONTENT leg:
 /// `Some` makes [`StagedPublication::promote`] prove the published bytes
 /// hash to the expected digest under the caller's role budget before any
 /// receipt is issued. Production passes `None` where no expectation exists
@@ -270,7 +269,7 @@ impl PublishOptions<'_> {
 /// symlink-swapping `<root>/tmp` after staging cannot redirect or strand
 /// the staged bytes.
 ///
-/// Sweep-on-failure is structural (C7 / `cas.mjs:101-107`): if the holder
+/// Sweep-on-failure is structural (C7): if the holder
 /// is dropped without a successful [`promote`](Self::promote) — an error
 /// return, a panic, an early `?` anywhere upstream — [`Drop`] unlinks the
 /// staging name THROUGH the pinned tmp handle. A successful promote marks
@@ -300,8 +299,8 @@ pub struct StagedPublication<'r, D: DirHandle> {
 pub struct RootedDir<D: DirHandle> {
     root: D,
     identity: HandleIdentity,
-    /// Identities this authority must NEVER act through (Gate 1 sixth-audit
-    /// BLOCKER 1): every directory handle opened by a component walk is
+    /// Identities this authority must NEVER act through:
+    /// every directory handle opened by a component walk is
     /// re-witnessed and compared against this set BEFORE the operation's
     /// effect, so a renamed/swapped member is refused by INODE wherever its
     /// name now sits — no cached path prefix can go stale. Tiny by
@@ -326,7 +325,7 @@ fn is_absent(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::NotFound
 }
 
-/// The JS `toPosix` (`src/files-lane.mjs:141-143`): separators to `/`.
+/// Separators to `/`.
 /// On Unix nothing changes; win32's `\` becomes `/`.
 fn posix_slashed(p: &Path) -> String {
     let s = p.to_string_lossy();

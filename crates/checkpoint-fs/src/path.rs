@@ -14,14 +14,13 @@ use std::path::{Component, Path, PathBuf};
 use crate::error::path_invalid;
 
 /// Maximum number of path components in one operation (the per-operation
-/// traversal ceiling of FS-THREAT-MODEL §8, "total traversal budget",
-/// PROPOSED). JS bounds that exist are far larger (fork walk 50 000 entries);
+/// traversal ceiling of FS-THREAT-MODEL §8, "total traversal budget");
 /// 512 components is deeper than any layout this engine mints (CAS shards are
 /// 2 levels) while keeping hostile recursion bounded.
 pub const MAX_PATH_COMPONENTS: usize = 512;
 
 /// Lexically absolutize and collapse `.`/`..` without touching the
-/// filesystem, matching JavaScript `path.resolve` boundary math.
+/// filesystem (`path.resolve`-style boundary math).
 pub fn lexical_resolve(path: &Path) -> PathBuf {
     let absolute = if path.is_absolute() {
         path.to_path_buf()

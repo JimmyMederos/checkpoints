@@ -357,9 +357,9 @@ impl<D: DirHandle> RootedDir<D> {
     }
 
     /// Create the directory chain for `rel` (every component a real
-    /// directory, type-checked on open). Mirrors `ensureDir` in durable.mjs.
+    /// directory, type-checked on open).
     /// Each opened or freshly created component is forbidden-identity
-    /// checked before the walk descends through it (BLOCKER 1).
+    /// checked before the walk descends through it.
     pub fn ensure_dir_all(&self, rel: &str) -> Result<(), CheckpointError> {
         let components = validate_rel_path(rel)?;
         // FAST START: find the DEEPEST EXISTING prefix with one no-follow
@@ -446,11 +446,10 @@ impl<D: DirHandle> RootedDir<D> {
         }
     }
 
-    /// Create the symlink `rel` → `target` (R-3), under the materializer's
+    /// Create the symlink `rel` → `target`, under the materializer's
     /// effect discipline: this is the link effect of a reconciliation plan
     /// (`Effect::CreateLink`/`Effect::RewriteLink` in checkpoint-reconcile),
-    /// mirroring the JS restore's `rm(force) + symlink(target, resolved)`
-    /// (files-restore.mjs:1103-1104) without ever following anything.
+    /// without ever following anything.
     ///
     /// - The parent chain is walked component-by-component through opened
     ///   no-follow handles (C2/C3); a symlink in ANY parent component is a
@@ -458,11 +457,10 @@ impl<D: DirHandle> RootedDir<D> {
     ///   symlinked parent.
     /// - `target` is stored VERBATIM and never resolved: links may point
     ///   anywhere, inside or outside the root (A5: only traversal is
-    ///   contained; the link target is data, exactly like JS
-    ///   `symlink(entry.target, resolved)`).
+    ///   contained; the link target is data).
     /// - Unlink-for-replace: an existing file/symlink/special at `rel` is
     ///   removed AS THE THING IT IS — `unlink` takes the name, never the
-    ///   target (files-restore.mjs:1041-1043) — then the link is created. A
+    ///   target — then the link is created. A
     ///   DIRECTORY at `rel` is a typed refusal, never a recursive removal.
     /// - Races (A3): the lstat→unlink window is safe because unlink never
     ///   follows; the unlink→create window fails EEXIST-shaped if an
@@ -513,8 +511,7 @@ impl<D: DirHandle> RootedDir<D> {
     }
 
     /// Set the permission bits of the regular file at `rel`, masked with
-    /// [`MODE_MASK`] (R-3; the materializer's `Effect::Chmod`, mirroring
-    /// files-restore.mjs:1130,1146 `chmod(resolved, entry.mode & MODE_MASK)`).
+    /// [`MODE_MASK`] (the materializer's `Effect::Chmod`).
     ///
     /// No-follow end to end: the parent walk refuses symlinked components,
     /// the terminal lstat refuses a symlink typed, and the backend applies
@@ -584,8 +581,8 @@ impl<D: DirHandle> RootedDir<D> {
 
     /// Walk all `components` to a directory handle. `Ok(None)` = an
     /// intermediate is absent. Every opened component is checked against the
-    /// forbidden-identity set BEFORE the walk descends through it (BLOCKER 1
-    /// — enforcement lives here, in the traversal every effect funnels
+    /// forbidden-identity set BEFORE the walk descends through it
+    /// (enforcement lives here, in the traversal every effect funnels
     /// through; no separate preflight walk exists anywhere).
     pub(super) fn walk(
         &self,
@@ -618,8 +615,7 @@ impl<D: DirHandle> RootedDir<D> {
         Ok(Some(dir))
     }
 
-    /// THE UNLINK EFFECT (the materializer's `Effect::Unlink`, mirroring
-    /// files-restore.mjs:1041-1043): remove the entry at `rel` AS THE THING
+    /// THE UNLINK EFFECT (the materializer's `Effect::Unlink`): remove the entry at `rel` AS THE THING
     /// IT IS. A link is unlinked as a link — the name goes, the target
     /// stays; a special is removed as a special. A DIRECTORY is a typed
     /// refusal: this executor never removes trees recursively. The parent
@@ -689,7 +685,7 @@ impl<D: DirHandle> RootedDir<D> {
             .map_err(|e| io_err(e, "rmdir", rel))
     }
 
-    /// THE RMDIR EFFECT (files-restore.mjs husk pass): remove an EMPTY
+    /// THE RMDIR EFFECT (the husk pass): remove an EMPTY
     /// directory at `rel`. `remove_dir` cannot remove a non-empty tree —
     /// that kernel refusal IS the guard, so any unexpected survivor leaves
     /// the directory standing and surfaces here as its typed error.

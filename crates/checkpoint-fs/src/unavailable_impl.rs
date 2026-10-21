@@ -1,10 +1,9 @@
-//! The platform-availability fallback backend (Gate 2 exit, cross-platform
-//! compile subgate): a DirHandle that COMPILES everywhere but REFUSES every
+//! The platform-availability fallback backend: a DirHandle that COMPILES everywhere but REFUSES every
 //! operation at runtime.
 //!
 //! Why this exists: the shipped containment backends are `std_impl`
 //! (Linux /proc/self/fd openat) and `windows_impl` (Win32 handles). There is
-//! no certified macOS backend yet — Gate 6 requires macOS EVIDENCE before
+//! no certified macOS backend yet — it needs macOS EVIDENCE before
 //! cutover, and a silently-weakened backend would be worse than none. This
 //! module gives macOS (and any future platform without a certified backend)
 //! a compile-complete type so the whole workspace builds for the platform

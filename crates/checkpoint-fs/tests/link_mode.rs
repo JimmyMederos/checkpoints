@@ -1,16 +1,14 @@
-//! Hostile suite for the R-3 effect primitives: no-follow `create_symlink`
+//! Hostile suite for the effect primitives: no-follow `create_symlink`
 //! (with unlink-for-replace) and `chmod`.
 //!
 //! These are the effects the scratch materializer (checkpoint-reconcile)
-//! applies under a plan. The laws under test (FS-THREAT-MODEL; R-3 in
-//! rust-campaign/RULINGS.md):
+//! applies under a plan. The laws under test (FS-THREAT-MODEL):
 //!
 //! - a link is created/unlinked AS A LINK, never followed
-//!   (files-restore.mjs:1041-1043,1103-1104);
 //! - no effect ever acts THROUGH a symlinked parent or terminal (C3);
 //! - a link TARGET may point anywhere — only traversal is contained (A5);
 //! - chmod applies through a no-follow handle and is masked to 0o7777
-//!   (files-lane.mjs:357 MODE_MASK);
+//!   (MODE_MASK);
 //! - races (A3) end in a legal outcome: success, absent, or a typed
 //!   refusal — never a follow, never a panic, never a touched target
 //!   outside the root.
@@ -276,8 +274,8 @@ fn chmod_applies_masked_mode() {
         rooted.chmod("script", 0o120644).unwrap().unwrap();
         assert_eq!(mode_of(&file), 0o644);
 
-        // The mask keeps setuid/setgid/sticky — JS applies the same mask
-        // (files-lane.mjs:357); mirroring it exactly is the contract.
+        // The mask keeps setuid/setgid/sticky: the same mask is applied
+        // on capture, and mirroring it exactly is the contract.
         rooted.chmod("script", 0o4750).unwrap().unwrap();
         assert_eq!(mode_of(&file), 0o4750);
 
@@ -318,7 +316,7 @@ fn chmod_refuses_terminal_symlink_and_never_chmods_through() {
         assert_eq!(mode_of(&outside_dir.join("inner")), 0o600);
 
         // Directories are not chmod targets here (the materializer chmods
-        // regular files only, like the JS restore).
+        // regular files only).
         std::fs::create_dir(root.join("dir")).unwrap();
         let err = rooted.chmod("dir", 0o755).expect_err("dir refuses");
         assert_eq!(err.code, "fs/type-mismatch");
@@ -394,9 +392,9 @@ fn chmod_swap_race_never_chmods_the_outside_target() {
 
 #[test]
 fn journal_line_role_is_registered_at_16_mib() {
-    // Threat-model §8 journal row, added for the F-4 lane gap: the role
-    // exists with the calibrated 16 MiB number (F-6 lane; rows embed full
-    // before/after head-state snapshots, store.mjs:843-849) and the same
+    // Threat-model §8 journal row, added for the lane gap: the role
+    // exists with the calibrated 16 MiB number (lane; rows embed full
+    // before/after head-state snapshots) and the same
     // role name checkpoint-history's local constant used, so the move was
     // a pure constant swap.
     assert_eq!(checkpoint_fs::ByteBudget::JOURNAL_LINE.role, "journal-line");

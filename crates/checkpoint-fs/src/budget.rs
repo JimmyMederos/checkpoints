@@ -1,41 +1,38 @@
 //! Role-specific byte budgets (FS-THREAT-MODEL §8) — CALIBRATED, with an
-//! explicit operator override path (F-6, threat-model Q2).
+//! explicit operator override path (threat-model Q2).
 //!
 //! The law: the FILES 256 MiB per-file capture ceiling is NOT imposed on
 //! every object; reads stream under a caller-selected role budget and a
 //! breach is a typed refusal naming path/role/limit (B1), never silent
 //! truncation. Budgets are a threat-model bound on HOSTILE stores, not a
-//! format limit: the frozen JS engine slurps every one of these members
-//! whole (`JSON.parse(await readFile(...))` — `src/store.mjs:1339`,
-//! `src/records.mjs:200`, `src/heads.mjs:100,124,183`,
-//! `src/journal.mjs:63-70`, `src/store.mjs:436`), so a store JS reads fine
-//! must never become unrecoverable for exceeding a Rust default. That is the
-//! F-6 resolution (GATE1.md correction 3): each role is calibrated from the
-//! conformance corpus maximum with a stated headroom factor, and an operator
+//! format limit: an earlier implementation of the engine read every one of
+//! these members whole, with no limit short of memory, so a store it wrote
+//! must never become unrecoverable for exceeding a default here. Each role
+//! is calibrated from the conformance corpus maximum with a stated headroom
+//! factor, and an operator
 //! can raise one NAMED role through [`BudgetPolicy`] — never disable the
 //! budget system wholesale. Streaming is deliberately NOT the answer for
-//! these roles: records and store.json are parsed whole by JS itself, so a
-//! streaming Rust reader would buy nothing over a calibrated bounded slurp.
+//! these roles: records and store.json are parsed whole, so a
+//! streaming reader would buy nothing over a calibrated bounded slurp.
 //!
 //! Calibration evidence (2026-08-21, this branch):
 //!
 //! - Corpus maxima across `checkpoint-conformance/fixtures/*` (14 stores):
 //!   store.json 806 B, record 737 B, head 406 B, current-head 55 B, journal
 //!   line 925 B, restore-intent absent from the corpus.
-//! - Journal aggregate maxima across the same corpus (seventh-audit seam 2):
+//! - Journal aggregate maxima across the same corpus:
 //!   journal file 10171 B / 12 rows (`history-window`); the retained parsed
 //!   rows and the reconstruction republish payload are both bounded by the
 //!   file's intact-line bytes, so all three aggregate roles calibrate off
 //!   the same maximum.
 //! - Operation-wide traversal maxima across the same corpus (the recover
-//!   record walk, sixth-audit BLOCKER 2): 13 directories visited, 24
+//!   record walk): 13 directories visited, 24
 //!   entries examined, 12 records accepted, 5610 B cumulative record bytes
 //!   (all `history-window`).
-//! - JS oracle probe (frozen `packages/checkpoint-engine`, tree 9005218a):
+//! - Probe against the earlier implementation:
 //!   records of 2/16/64/256 MiB, a 32 MiB store.json and 32 MiB journal
-//!   lines, all with recomputed integrity, verify `intact` under the
-//!   engine's own `verifyStore` — there is no implicit JS limit short of
-//!   memory (V8's string ceiling).
+//!   lines, all with recomputed integrity, verified `intact` under that
+//!   engine's own verify — it had no implicit limit short of memory.
 //!
 //! Derivation rule: `corpus_max × 4096`, rounded up to the next power of
 //! two, unless the member's own content model argues a different bound
@@ -63,7 +60,7 @@ pub const BUDGET_OVERRIDES_ENV: &str = "CHECKPOINT_RS_BUDGET_OVERRIDES";
 
 /// The sentence every budget refusal should end with, so an operator staring
 /// at a valid-but-oversized historical store learns the exact way through
-/// (F-6: the refusal must name the override path). Salvage and recover also
+/// (the refusal must name the override path). Salvage and recover also
 /// accept `--budget <role>=<bytes>`; all surfaces parse the same spec.
 pub fn override_hint(role: &str) -> String {
     format!(
@@ -78,7 +75,7 @@ impl ByteBudget {
     /// `store.json` — 4 MiB CALIBRATED (corpus max 806 B × 4096 ≈ 3.15 MiB,
     /// next power of two). The config carries the lane registry, settings
     /// (env-key KDF block) and ids — no bulk user data — so 4 MiB is ~5000×
-    /// any observed store. JS reads it whole (`src/store.mjs:1339`); the
+    /// any observed store. The earlier implementation read it whole; its
     /// probe verified a 32 MiB config intact, and anything past 4 MiB is
     /// admitted by explicit operator override, never by default.
     pub const STORE_CONFIG: ByteBudget = ByteBudget {
@@ -103,7 +100,7 @@ impl ByteBudget {
     /// manifest_hash}` references only — bulk content lives in CAS blobs
     /// under the streaming `files-content`/`cas-object` reads — so a record
     /// scales with lane count, not with project content; 4 MiB is ~25000
-    /// lane entries. The JS probe verified 2/16/64/256 MiB records intact;
+    /// lane entries. The probe verified 2/16/64/256 MiB records intact;
     /// past 4 MiB is operator-override territory.
     pub const RECORD: ByteBudget = ByteBudget {
         role: "record",
@@ -111,7 +108,7 @@ impl ByteBudget {
     };
     /// `restore/restore-intent.json` — 64 MiB CALIBRATED. The intent embeds
     /// the FULL path lists of the restore plan (`planned_deletes`,
-    /// `planned_writes`, `src/files-restore.mjs:966-982`), so it scales with
+    /// `planned_writes`), so it scales with
     /// the project tree, not with a fixed schema: 64 MiB ≈ 10⁶ paths at
     /// ~60 B each. Absent from the corpus (no fixture carries one).
     pub const RESTORE_INTENT: ByteBudget = ByteBudget {
@@ -120,17 +117,17 @@ impl ByteBudget {
     };
     /// One journal line — 16 MiB CALIBRATED, journal streamed per line
     /// (rows embed full before/after head-state snapshots, so a line scales
-    /// with head count, `src/store.mjs:843-849`; corpus max line 925 B).
-    /// JS reads the whole FILE and splits it (`src/journal.mjs:63-70`) — the
-    /// per-line bound is Rust-side hardening JS does not have; the probe
+    /// with head count; corpus max line 925 B).
+    /// The earlier implementation read the whole FILE and split it — the
+    /// per-line bound is hardening it did not have; the probe
     /// verified 32 MiB lines intact, so an oversized line is admitted by
     /// operator override.
     pub const JOURNAL_LINE: ByteBudget = ByteBudget {
         role: "journal-line",
         bytes: 16 * MIB,
     };
-    /// The whole journal stream — 64 MiB CALIBRATED (seventh-audit seam 2;
-    /// corpus max 10171 B × 4096 ≈ 39.7 MiB, next power of two). A per-line
+    /// The whole journal stream — 64 MiB CALIBRATED (corpus max 10171 B ×
+    /// 4096 ≈ 39.7 MiB, next power of two). A per-line
     /// bound alone is defeated by millions of small valid rows; this is the
     /// total-bytes cap the stream stops at.
     pub const JOURNAL_BYTES: ByteBudget = ByteBudget {
@@ -176,8 +173,7 @@ impl ByteBudget {
         bytes: 256 * MIB,
     };
     /// FILES content entry — 256 MiB, measured from the open handle.
-    /// SHIPPED LAW, format-locked (`MAX_CAPTURE_FILE_BYTES`,
-    /// `src/files-lane.mjs:60,427-434`).
+    /// Format-locked (`MAX_CAPTURE_FILE_BYTES`).
     pub const FILES_CONTENT: ByteBudget = ByteBudget {
         role: "files-content",
         bytes: 256 * MIB,
@@ -190,7 +186,7 @@ impl ByteBudget {
     /// = 49152, next power of two = 65536. Sharded layouts spread members
     /// across 256 shard dirs, so 64 Ki entries in ONE directory is
     /// ~5400× any observed store and covers a 16M-record store at uniform
-    /// distribution. JS `readdir` slurps the whole listing; a directory
+    /// distribution. A directory
     /// past the bound is admitted by explicit operator override, never by
     /// default.
     pub const DIR_ENTRIES: ByteBudget = ByteBudget {
@@ -199,7 +195,7 @@ impl ByteBudget {
     };
     /// Directories visited by ONE operation-wide traversal (the recover
     /// record walk) — 64 Ki DIRECTORIES CALIBRATED (the `bytes` field
-    /// carries a COUNT for the walk roles). Sixth-audit BLOCKER 2: the
+    /// carries a COUNT for the walk roles). The
     /// bound is on the WHOLE operation, not per directory — a hostile store
     /// cannot defeat a per-directory bound by sharding. Corpus maximum
     /// across `checkpoint-conformance/fixtures/*` (14 stores, 2026-08-21):
@@ -274,7 +270,7 @@ impl ByteBudget {
     ];
 }
 
-/// Per-role operator budget overrides (F-6). A policy RAISES named role
+/// Per-role operator budget overrides. A policy RAISES named role
 /// budgets above their calibrated defaults; it can never lower one and
 /// never disables the budget system — every read still streams under a
 /// finite typed bound.

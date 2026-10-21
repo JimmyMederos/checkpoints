@@ -179,7 +179,7 @@ fn hostile_path_shapes_are_refused_before_any_syscall() {
 /// values against the kernel UAPI header textually as a second layer.
 #[test]
 fn open_flag_constants_match_kernel_uapi() {
-    // FAIL HARD when the precondition is absent (F-10): the header ships with
+    // FAIL HARD when the precondition is absent: the header ships with
     // the Linux toolchain this gate runs on, and a vacuous pass is false
     // evidence — without this pin the constants are covered only
     // behaviorally by the escape tests.
@@ -635,7 +635,7 @@ fn over_long_relative_paths_work_component_by_component() {
 
 #[test]
 fn chmod_000_directory_is_a_typed_refusal() {
-    // FAIL HARD as root (F-10): chmod-000 is readable by root, so a root run
+    // FAIL HARD as root: chmod-000 is readable by root, so a root run
     // cannot produce this evidence — say so red, never green.
     assert_ne!(
         support::euid(),
@@ -722,7 +722,7 @@ fn durable_write_mirrors_durable_mjs_semantics() {
             .unwrap()
             .expect("published");
         assert_eq!(got, INSIDE);
-        // No staging orphans remain after success (durable.mjs:3-4).
+        // No staging orphans remain after success.
         let names: Vec<String> = rooted
             .read_dir("a/b")
             .unwrap()

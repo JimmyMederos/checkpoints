@@ -110,7 +110,7 @@ impl DirHandle for CapDir {
 
     fn symlink_metadata(&self, name: &OsStr) -> io::Result<EntryMeta> {
         let md = self.dir.symlink_metadata(Path::new(name))?;
-        // The comparison backend leaves the Gate 2 additions (`mode`,
+        // The comparison backend leaves the capture additions (`mode`,
         // `special`) at their unobservable `None` — cap-std's metadata
         // surface does not expose the POSIX vocabulary without backend
         // work; the capture lane runs on the std backend.

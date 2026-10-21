@@ -1,6 +1,6 @@
 //! Staging exclusivity / no-follow at the exact staging name.
 //!
-//! Gate 2 wave-1 writer-hardening killing tests for the `M3` mutation
+//! Killing tests for the `M3` mutation
 //! ("plain create flags"): [`DirHandle::create_staging`] must create the
 //! staging file O_CREAT|O_EXCL|O_NOFOLLOW relative to the pinned tmp
 //! handle, so a pre-existing entry AT THE EXACT STAGING NAME can never be

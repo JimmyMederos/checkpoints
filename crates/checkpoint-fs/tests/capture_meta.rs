@@ -1,4 +1,4 @@
-//! Hostile tests for the Gate 2 CAPTURE-lane additions to checkpoint-fs
+//! Hostile tests for the capture additions to checkpoint-fs
 //! (`SpecialKind`, `EntryMeta::{mode, special}`, `RootedDir::symlink_target`,
 //! `RootedDir::open_regular_file`, backend `read_link`).
 //!

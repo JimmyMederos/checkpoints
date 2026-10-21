@@ -1,6 +1,6 @@
 //! Destination-directory fsync failure propagation.
 //!
-//! Gate 2 wave-1 writer-hardening killing test for the `M5` mutation
+//! Killing test for the `M5` mutation
 //! ("swallow sync_dir error").
 //!
 //! [`StagedPublication::promote`] fsyncs the destination directory it

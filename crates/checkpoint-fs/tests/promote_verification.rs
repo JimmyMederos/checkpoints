@@ -1,6 +1,6 @@
 //! Post-promote verification: the rename is not a receipt.
 //!
-//! Gate 2 wave-1 writer-hardening killing test for the `M2` mutation
+//! Killing test for the `M2` mutation
 //! ("skip post-promote verification").
 //!
 //! [`StagedPublication::promote`] acquires and identity-witnesses the

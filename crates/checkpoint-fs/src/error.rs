@@ -1,12 +1,12 @@
 //! Typed error constructors for the `fs/` refusal vocabulary.
 //!
-//! Codes in the `fs/` area are Rust-only additions (the JS engine either
-//! propagated raw OS errors or used lane-level codes like
+//! Codes in the `fs/` area are typed refusals (raw OS errors propagate
+//! otherwise, next to lane-level codes like
 //! `files/scope-escapes-root`). They follow the B1 law of
 //! `docs/FS-THREAT-MODEL.md` §8: budget and containment refusals are
 //! typed, name path/role/limit, and never silently truncate. Raw OS errors
 //! that are not classifiable here propagate through
-//! [`CheckpointError::io`], which preserves the Node errno spelling per C8.
+//! [`CheckpointError::io`], which preserves the errno spelling per C8.
 
 use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
@@ -39,7 +39,7 @@ pub fn type_mismatch(path: &str, expected: &'static str, actual: &'static str) -
 }
 
 /// `fs/budget-exceeded` — modeled on `files/file-too-large`
-/// (`src/files-lane.mjs:430-433`): a refusal naming path, role, size, limit.
+/// a refusal naming path, role, size, limit.
 pub fn budget_exceeded(path: &str, role: &str, size: u64, limit: u64) -> CheckpointError {
     refusal(
         "fs/budget-exceeded",
@@ -60,11 +60,11 @@ pub fn budget_exceeded(path: &str, role: &str, size: u64, limit: u64) -> Checkpo
 }
 
 /// Wrap a raw OS error with operation context. ENOENT is handled by callers
-/// as *absent* before reaching this; anything here propagates with its Node
+/// as *absent* before reaching this; anything here propagates with its
 /// errno spelling intact (C8).
 pub fn io(err: std::io::Error, op: &'static str, path: &str) -> CheckpointError {
     // ONLY the fallback backend's distinguished marker maps to the typed
-    // platform gap (Gate 2 exit revision): generic Unsupported errors keep
+    // platform gap: generic Unsupported errors keep
     // their own spelling so an unrelated "unsupported operation" is never
     // misdiagnosed as a whole-platform gap.
     let is_gap = err
@@ -109,7 +109,7 @@ pub fn mount_guard_unavailable(path: &str) -> CheckpointError {
 
 /// `fs/platform-unavailable` — the selected fallback backend refused an
 /// operation because the platform has no certified containment backend
-/// (Gate 2 exit compile subgate). Fail-closed by construction.
+/// Fail-closed by construction.
 pub fn platform_unavailable(operation: &'static str) -> CheckpointError {
     refusal(
         "fs/platform-unavailable",

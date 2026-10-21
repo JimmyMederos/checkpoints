@@ -1,6 +1,6 @@
 //! checkpoint-fs — rooted filesystem authority.
 //!
-//! Built against `docs/FS-THREAT-MODEL.md` (Gate 0d). Ordinary code
+//! Built against `docs/FS-THREAT-MODEL.md`. Ordinary code
 //! in this workspace is unsafe-free (§6 U1); where direct OS integration
 //! genuinely requires unsafe (U2/U3 — the Windows backend is the expected
 //! case), it is isolated in ONE platform module. The enforceable shape of
@@ -17,10 +17,9 @@
 //!   no-follow on every component (C3), type checks on the handle (C4),
 //!   path validation before any syscall (C5), absent-as-an-answer error
 //!   normalization (C8), and atomic destination-local publication with
-//!   file-fsync + rename + dir-fsync (C7/R5, mirroring
-//!   `packages/checkpoint-engine/src/durable.mjs`). Link and mode effects
+//!   file-fsync + rename + dir-fsync (C7/R5). Link and mode effects
 //!   ([`RootedDir::create_symlink`], [`RootedDir::chmod`]) follow the same
-//!   no-follow discipline end to end (R-3).
+//!   no-follow discipline end to end.
 //! - [`ByteBudget`]: role-specific streaming budgets (§8); reads stream and
 //!   refuse oversized input from the handle's measured size before reading.
 //! - The containment core exists behind [`backend::DirHandle`] per platform:
@@ -65,8 +64,7 @@ pub use backend::windows_impl::{process_probe as windows_process_probe, ProcessP
 #[cfg(windows)]
 pub type WinRootedDir = RootedDir<backend::windows_impl::WinDir>;
 
-/// THE SELECTED PRODUCTION ROOT for this platform (Gate 2 exit compile
-/// subgate): every downstream crate holds THIS alias, so the workspace
+/// THE SELECTED PRODUCTION ROOT for this platform: every downstream crate holds THIS alias, so the workspace
 /// compiles on all three OS targets while runtime authority stays platform-
 /// honest.
 ///
@@ -74,7 +72,7 @@ pub type WinRootedDir = RootedDir<backend::windows_impl::WinDir>;
 /// - windows: the Win32 no-reparse handle backend (`WinRootedDir`)
 /// - other unix (macOS): the fail-closed fallback — compiles everywhere,
 ///   refuses every operation at runtime with `fs/platform-unavailable`
-///   until a certified backend lands (Gate 6 evidence, never an assumption).
+///   until a certified backend lands (which needs evidence, never an assumption).
 #[cfg(target_os = "linux")]
 pub type PlatformRootedDir = StdRootedDir;
 #[cfg(windows)]

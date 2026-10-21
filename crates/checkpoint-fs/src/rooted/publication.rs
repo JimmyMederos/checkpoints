@@ -21,7 +21,7 @@ impl<D: DirHandle> Drop for StagedPublication<'_, D> {
             // PINNED tmp handle. unlink takes the name, never a target
             // (C3), and cannot reach outside the witnessed tmp inode even
             // if `<root>/tmp` itself was renamed or re-linked mid-flight.
-            // Best-effort exactly like `cas.mjs:91-107`: a sweep error must
+            // Best-effort: a sweep error must
             // not mask the operation's own outcome.
             let _ = self.tmp_dir.remove_file(OsStr::new(&self.staging));
         }
@@ -30,7 +30,7 @@ impl<D: DirHandle> Drop for StagedPublication<'_, D> {
 
 impl<D: DirHandle> StagedPublication<'_, D> {
     /// The staging file's name inside the authority's tmp/ tree
-    /// (`<label>-<pid hex>-<16 hex>.tmp`, `durable.mjs:42-44`).
+    /// (`<label>-<pid hex>-<16 hex>.tmp`).
     pub fn staging_name(&self) -> &str {
         &self.staging
     }
@@ -75,7 +75,7 @@ impl<D: DirHandle> StagedPublication<'_, D> {
     ///   The moved staging name is gone from tmp/ either way, so the Drop
     ///   sweep is a harmless ENOENT; the orphaned copy sits in a detached
     ///   inode the next GC pass reclaims.
-    /// - **receipt guard (BLOCKER 2)**: after the destination-directory
+    /// - **receipt guard**: after the destination-directory
     ///   fsync and the `save:dest-synced` boundary,
     ///   [`RootedDir::revalidate_binding`] runs ONE more time immediately
     ///   before [`PublishOutcome`] is returned; its refusal propagates
@@ -88,7 +88,7 @@ impl<D: DirHandle> StagedPublication<'_, D> {
     ///   backend's documented no-op) — no cfg here, the backend owns it.
     ///
     /// On ANY error the staged file is swept through authority (Drop) and
-    /// the refusal propagates (`cas.mjs:101-107`).
+    /// the refusal propagates.
     pub fn promote(
         mut self,
         dest_parent_rel: &str,
@@ -304,8 +304,7 @@ impl<D: DirHandle> StagedPublication<'_, D> {
         } else {
             false
         };
-        // Receipt guard, the LAST witness before Ok (Gate 2 writer-hardening
-        // BLOCKER 2): revalidate the root's NAME binding once more,
+        // Receipt guard, the LAST witness before Ok: revalidate the root's NAME binding once more,
         // immediately before issuing the receipt.
         //
         // Durability-vs-receipt asymmetry (documented): at this point the
@@ -353,8 +352,7 @@ impl<D: DirHandle> StagedPublication<'_, D> {
 }
 
 impl<D: DirHandle> RootedDir<D> {
-    /// Atomic destination-local staging + publication, mirroring
-    /// `durableWrite` (`src/durable.mjs:68-91`): stage beside the
+    /// Atomic destination-local staging + publication: stage beside the
     /// destination with O_EXCL, write, fsync the file (unless
     /// `fsync: false`), rename over the destination, fsync the parent dir.
     /// Staging is in the destination's own directory, so cross-filesystem
@@ -373,10 +371,10 @@ impl<D: DirHandle> RootedDir<D> {
     /// the STAGING file's own fd — fchmod discipline — BEFORE the publish
     /// rename, so the rename publishes an already-moded inode. There is no
     /// post-rename chmod window for a hardlink swap onto the published name
-    /// to swing onto some OTHER inode (Gate 1 sixth-audit follow-up A-F1:
-    /// the write→chmod window could be raced onto a store blob's inode;
+    /// to swing onto some OTHER inode (the write-then-chmod window could be
+    /// raced onto a store blob's inode);
     /// applying the mode pre-publish removes the window, and the published
-    /// bytes+mode are unchanged, so JS parity is preserved).
+    /// bytes+mode are unchanged.
     pub fn durable_write_with_mode(
         &self,
         rel: &str,
@@ -434,13 +432,12 @@ impl<D: DirHandle> RootedDir<D> {
             rel,
         );
         if result.is_err() {
-            let _ = dir.remove_file(OsStr::new(&staging)); // sweep staging (cas.mjs:91-107)
+            let _ = dir.remove_file(OsStr::new(&staging)); // sweep staging
         }
         result
     }
 
     /// Promote an already-staged, already-fsynced file into place
-    /// (`durablePromote`, `src/durable.mjs:86-91`).
     pub fn durable_promote(
         &self,
         parent_rel: &str,
@@ -502,7 +499,7 @@ impl<D: DirHandle> RootedDir<D> {
     /// Stage bytes for a LATER cross-directory promotion, holding authority
     /// continuously until [`StagedPublication::promote`] or
     /// [`StagedPublication::discard`] — the tmp/-based lifecycle
-    /// `BlobStore.putBytes` runs (`src/cas.mjs:86-109`), which
+    /// `BlobStore.putBytes` runs, which
     /// [`Self::durable_write`]'s destination-local staging cannot spell:
     /// its rename is within ONE directory, while the CAS protocol stages in
     /// `<root>/tmp/` and promotes into `objects/<hh>/`.
@@ -522,7 +519,7 @@ impl<D: DirHandle> RootedDir<D> {
     ///   link planted at the staging name fails rather than being written
     ///   through.
     /// - **b) staged-file fsync**: on the staging fd itself, while the
-    ///   bytes are still private to tmp/ (`durable.mjs:79-81`; skipped
+    ///   bytes are still private to tmp/ (skipped
     ///   under `PublishOptions::ATOMIC_ONLY`, R5).
     /// - **f) failure sweep**: any post-create failure unlinks the staging
     ///   name THROUGH THE PINNED TMP HANDLE before returning; the returned
@@ -578,7 +575,7 @@ impl<D: DirHandle> RootedDir<D> {
             .map_err(|e| io_err(e, "stage", tmp_rel))?;
         options.announce("save:staging-created");
         // b) write + fsync on the staging fd, then witness the staging
-        // INODE's identity through that same fd (BLOCKER 1: this is the
+        // INODE's identity through that same fd (this is the
         // identity the post-promote verification compares against). Any
         // post-create failure is swept THROUGH AUTHORITY (f) before the
         // error propagates.
@@ -616,11 +613,11 @@ impl<D: DirHandle> RootedDir<D> {
     }
 }
 
-/// Write-fsync-rename-dirsync a staged file into place (durable.mjs:68-91).
+/// Write-fsync-rename-dirsync a staged file into place.
 /// A carried `mode` is fchmod'd onto the staging INODE through its own fd
 /// after the bytes land (a write strips setuid/setgid bits) and BEFORE the
 /// publish rename, so the mode travels with the inode and no post-rename
-/// chmod window exists (A-F1).
+/// chmod window exists.
 #[allow(clippy::too_many_arguments)]
 fn finish_write<D: DirHandle>(
     dir: &D,
@@ -654,7 +651,7 @@ fn finish_write<D: DirHandle>(
     Ok(PublishOutcome { dir_synced })
 }
 
-/// fchmod an open staging file (A-F1): the mode lands on the staging INODE
+/// fchmod an open staging file: the mode lands on the staging INODE
 /// through its own fd while the file is still the O_EXCL staging name, so
 /// the publish rename ships an already-moded file and no post-rename chmod
 /// window exists. Modes are unobservable on Windows (recover's mode arm is
@@ -678,7 +675,7 @@ fn chmod_staged_file(
 }
 
 /// A collision-free staging name, mirroring `stagingPath`
-/// (`src/durable.mjs:42-44`): `{label}-{pid:x}-{8 random bytes hex}.tmp`.
+/// `{label}-{pid:x}-{8 random bytes hex}.tmp`.
 ///
 /// Wave-1 hardening: the suffix is OS randomness via getrandom, failing
 /// closed with a typed error — no /dev/urandom device dependency and no

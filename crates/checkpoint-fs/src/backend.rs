@@ -65,8 +65,7 @@ impl From<std::fs::FileType> for EntryKind {
 }
 
 /// The POSIX special-file vocabulary the FILES capture names in its
-/// `skipped` rows (`specialKind`, `src/files-lane.mjs:248-254`: "WHAT it was,
-/// not merely that it was skipped"). ADDITIVE (Gate 2 CAPTURE lane): the
+/// `skipped` rows ("WHAT it was, not merely that it was skipped"): the
 /// coarse [`EntryKind::Other`] could not say WHICH kind of special file a
 /// tree held, and "3 entries skipped" is not something an operator can act
 /// on. [`EntryKind`] itself is left untouched so existing exhaustive
@@ -80,7 +79,7 @@ pub enum SpecialKind {
 }
 
 impl SpecialKind {
-    /// The exact JS spelling carried in `skipped[].kind`.
+    /// The exact spelling carried in `skipped[].kind`.
     pub fn describe(self) -> &'static str {
         match self {
             SpecialKind::Fifo => "fifo",
@@ -92,10 +91,10 @@ impl SpecialKind {
 }
 
 /// lstat-style metadata: type and length, taken without following a terminal
-/// symlink (C3). `mode`/`special` are Gate 2 additions (CAPTURE lane):
+/// symlink (C3). `mode`/`special` carry capture facts:
 /// `mode` carries the permission bits masked with
 /// [`crate::rooted::MODE_MASK`] where the platform can observe them
-/// (`None` on win32 — JS omits the field there, `files-lane.mjs:359-371`);
+/// (`None` on win32, where the field is omitted);
 /// `special` refines [`EntryKind::Other`] into the named vocabulary above.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EntryMeta {
@@ -136,7 +135,7 @@ pub struct DirEntryInfo {
 }
 
 /// Witnessed identity of an opened handle (R2): device + inode on Unix.
-/// Windows retains the frozen `Ok(None)` compatibility behavior.
+/// Windows returns `Ok(None)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HandleIdentity {
     pub device: u64,
@@ -178,7 +177,7 @@ pub(crate) fn publication_identity(file: &File) -> io::Result<PublicationIdentit
 /// renamed file IS the staged inode and not a swapped-in impostor.
 ///
 /// Unix witnesses device plus inode. Windows deliberately returns `Ok(None)`
-/// to preserve the frozen public behavior; publication authorization uses the
+/// (a stable public behavior); publication authorization uses the
 /// separate private full 128-bit `FILE_ID_INFO` witness there.
 #[cfg(unix)]
 pub fn file_identity(file: &File) -> io::Result<Option<HandleIdentity>> {
@@ -200,7 +199,7 @@ pub fn file_identity(_file: &File) -> io::Result<Option<HandleIdentity>> {
 pub trait DirHandle: Sized {
     /// Open the root by ambient path. This is the ONLY operation in the
     /// crate that resolves an absolute path string; it is the authority
-    /// acquisition step (§4), equivalent to the JS `path.resolve(root)`.
+    /// acquisition step (§4).
     fn open_root(path: &Path) -> io::Result<Self>;
 
     /// Open a direct child directory, no-follow on the named component.
@@ -264,8 +263,7 @@ pub trait DirHandle: Sized {
     /// lstat a direct child (terminal symlink not followed).
     fn symlink_metadata(&self, name: &OsStr) -> io::Result<EntryMeta>;
 
-    /// Read the target of a direct child symlink, VERBATIM (the JS
-    /// `readlink`, `src/files-lane.mjs:220` — a link's target is data,
+    /// Read the target of a direct child symlink, VERBATIM (a link's target is data,
     /// never a path the engine resolves). The default is an honest
     /// `Unsupported` for backends that cannot read reparse targets yet;
     /// the capture lane surfaces that as a typed error rather than
@@ -286,7 +284,7 @@ pub trait DirHandle: Sized {
     /// shows up, returning the distinct over-limit error
     /// ([`io::ErrorKind::QuotaExceeded`]) WITHOUT materializing the rest of
     /// the listing — the memory bound is real, not a check on an already
-    /// fully-slurped vector (Gate 1 sixth-audit BLOCKER 2). Backends with an
+    /// fully-slurped vector. Backends with an
     /// incremental readdir override this; the default slurps and checks,
     /// preserving the refusal contract for backends that cannot stop early.
     fn entries_limited(&self, limit: u64) -> io::Result<Vec<DirEntryInfo>> {
@@ -322,7 +320,7 @@ pub trait DirHandle: Sized {
     /// Best-effort removal of a direct child file (staging cleanup, and the
     /// unlink-for-replace half of [`RootedDir::create_symlink`](crate::RootedDir::create_symlink)).
     /// Removes the NAME, never a target: a symlink is unlinked as a link
-    /// (files-restore.mjs:1041-1043). A directory at `name` is an error
+    /// A directory at `name` is an error
     /// (EISDIR-shaped), never a recursive removal.
     fn remove_file(&self, name: &OsStr) -> io::Result<()>;
 
@@ -337,7 +335,7 @@ pub trait DirHandle: Sized {
     /// or outside the root (A5: links may point anywhere; only traversal is
     /// contained). Must NOT follow or overwrite an existing entry at `name`
     /// (EEXIST-shaped failure; replacement is `RootedDir`'s
-    /// unlink-then-create discipline, mirroring files-restore.mjs:1103-1104).
+    /// unlink-then-create discipline).
     fn create_symlink(&self, target: &OsStr, name: &OsStr) -> io::Result<()>;
 
     /// Set the permission bits of direct child `name` WITHOUT following a
@@ -349,8 +347,8 @@ pub trait DirHandle: Sized {
     fn chmod(&self, name: &OsStr, mode: u32) -> io::Result<()>;
 
     /// fsync this directory handle (R5). Returns `Ok(false)` where the
-    /// platform cannot sync a directory — the JS `syncDir` no-op on win32,
-    /// preserved exactly; on Linux this is `Ok(true)` after a real fsync.
+    /// platform cannot sync a directory (a no-op on win32);
+    /// on Linux this is `Ok(true)` after a real fsync.
     fn sync_dir(&self) -> io::Result<bool>;
 
     /// Witness the identity of this handle (R2).
@@ -403,9 +401,9 @@ pub mod cap_impl;
 #[path = "windows_impl.rs"]
 pub mod windows_impl;
 
-/// The platform-availability fallback (Gate 2 exit compile subgate):
+/// The platform-availability fallback:
 /// compiles everywhere else (macOS today) and refuses every operation at
-/// runtime — a certified backend is Gate-6 evidence, never an assumption.
+/// runtime — a certified backend needs evidence, never an assumption.
 #[cfg(not(any(target_os = "linux", windows)))]
 #[path = "unavailable_impl.rs"]
 pub mod unavailable_impl;

@@ -83,7 +83,7 @@ fn cap_backend_terminal_no_follow_via_custom_flags_matches_std() {
     }
 }
 
-/// Cost comparison: absolute-path open (what the JS engine effectively
+/// Cost comparison: absolute-path open (what a plain open does),
 /// does), std-backend component walk, cap-std (openat2 on this kernel).
 /// Informational — printed for the spike report, no assertions on numbers.
 #[test]

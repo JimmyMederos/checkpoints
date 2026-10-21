@@ -75,7 +75,7 @@ impl<D: DirHandle> RootedDir<D> {
         Ok(())
     }
 
-    /// Register a forbidden identity (sixth-audit BLOCKER 1): from now on,
+    /// Register a forbidden identity: from now on,
     /// every component walk this authority performs (`durable_write`,
     /// `ensure_dir_all`, `create_symlink`, `chmod`, `metadata`, reads)
     /// re-witnesses each opened directory handle's identity and refuses

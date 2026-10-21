@@ -1,6 +1,6 @@
-//! Promote hardening, second adversarial round (Gate 2 wave-1):
+//! Promote hardening:
 //!
-//! BLOCKER 1 — the post-promote verification must prove the file at the
+//! 1. The post-promote verification must prove the file at the
 //! promoted name IS the staged inode (identity leg) and, when the caller
 //! supplies a `ContentExpectation`, holds the staged BYTES (content leg,
 //! stream-hashed through the no-follow opened handle under the caller's
@@ -8,7 +8,7 @@
 //! a typed refusal (`fs/promote-unverified` with machine-readable
 //! `reason`), never a success receipt.
 //!
-//! BLOCKER 2 — the root NAME binding is revalidated once more after dest
+//! 2. The root NAME binding is revalidated once more after dest
 //! sync and immediately before the receipt: bytes may be published AND
 //! durable, yet a root swapped mid-flight refuses the RECEIPT
 //! (`fs/root-identity-changed`) because the truth is unreachable through

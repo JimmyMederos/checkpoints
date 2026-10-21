@@ -1,6 +1,6 @@
 #![cfg(all(test, target_os = "linux"))]
 
-//! Sixth-audit BLOCKER tests at the shared-abstraction level:
+//! Tests at the shared-abstraction level:
 //! forbidden-identity enforcement in the effect own walk, and
 //! genuinely incremental bounded enumeration.
 
@@ -157,7 +157,7 @@ fn write_with_mode_publishes_the_masked_mode_on_the_fresh_inode() {
         std::fs::metadata(&published).unwrap().permissions().mode() & 0o7777,
         0o4755
     );
-    // No mode: the file keeps the umask's mode (JS: mode arm skipped).
+    // No mode: the file keeps the umask's mode.
     root.durable_write("plain.txt", b"p", PublishOptions::ATOMIC_ONLY)
         .unwrap();
     let plain = std::fs::metadata(base.path().join("plain.txt"))

@@ -41,11 +41,10 @@ impl<D: DirHandle> RootedDir<D> {
     }
 
     /// Read the target of the symlink at `rel`, VERBATIM and never resolved
-    /// (the JS `readlink` arm, `src/files-lane.mjs:219-221`: links are
+    /// (links are
     /// recorded AS LINKS; a target escaping the root is data, not a path
-    /// this authority follows — A5). Non-UTF-8 targets are decoded lossily
-    /// (the JS string model has no lossy case to mirror). `Ok(None)` =
-    /// absent. ADDITIVE for the Gate 2 CAPTURE lane.
+    /// this authority follows — A5). Non-UTF-8 targets are decoded lossily.
+    /// `Ok(None)` = absent.
     pub fn symlink_target(&self, rel: &str) -> Result<Option<String>, CheckpointError> {
         let components = validate_rel_path(rel)?;
         let (dir, last) = match self.walk_parent(&components, rel)? {
@@ -61,15 +60,12 @@ impl<D: DirHandle> RootedDir<D> {
 
     /// Open the regular file at `rel` through the rooted authority and
     /// hand back the std handle itself. This is the acquisition primitive
-    /// for the Gate 2 stable-capture protocol (GATE2-INTERFACES §FILES
-    /// capture pins): capture must inspect the handle's identity/type/size,
+    /// for the stable-capture protocol: capture must inspect the handle's identity/type/size,
     /// stream-hash, RE-inspect THE SAME HANDLE, and retry on divergence —
     /// which requires the handle, not a one-shot read. The type check
     /// happens twice (lstat before open, fstat on the returned handle,
     /// closing the check-to-use window, C4/A3); every component is opened
     /// no-follow (C3). `Ok(None)` = absent.
-    ///
-    /// ADDITIVE for the Gate 2 CAPTURE lane.
     pub fn open_regular_file(&self, rel: &str) -> Result<Option<std::fs::File>, CheckpointError> {
         let components = validate_rel_path(rel)?;
         let (dir, last) = match self.walk_parent(&components, rel)? {
@@ -103,7 +99,7 @@ impl<D: DirHandle> RootedDir<D> {
 
     /// [`Self::read_dir`] under a cardinality budget (§8, the `dir-entries`
     /// role: the budget's `bytes` is an entry COUNT here). The enumeration
-    /// itself is INCREMENTAL (sixth-audit BLOCKER 2): the backend stops
+    /// itself is INCREMENTAL: the backend stops
     /// reading the moment a `(limit + 1)`-th entry shows up, so a hostile
     /// directory can never make the caller materialize a listing beyond the
     /// limit — the memory bound is real, not a check on an already-slurped
@@ -249,7 +245,7 @@ impl<D: DirHandle> RootedDir<D> {
     /// Stream the regular file at `rel` into `sink` under `budget`.
     ///
     /// The type check and the size check happen on the opened handle
-    /// (C4; `files-lane.mjs:427-434` measures the size from the handle).
+    /// (C4; the size is measured from the handle).
     /// A file over budget refuses BEFORE a single byte is read — a sparse
     /// oversized file never allocates or reads its nominal size. A file
     /// that grows past the budget mid-stream refuses at the breach.

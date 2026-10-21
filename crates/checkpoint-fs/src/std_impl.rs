@@ -63,8 +63,7 @@ fn ns(sec: i64, nsec: u32) -> i128 {
     i128::from(sec) * 1_000_000_000 + i128::from(nsec)
 }
 
-// Mode bits are masked with MODE_MASK here in the fs layer (the JS capture
-// records `stats.mode & 0o7777`, files-lane.mjs:357,369-371); a write strips
+// Mode bits are masked with MODE_MASK here in the fs layer (`mode & 0o7777`); a write strips
 // setuid/setgid but lstat of an untouched tree can still observe them, so
 // the mask is applied at observation.
 fn meta_of_statx(stx: &rustix::fs::Statx) -> EntryMeta {
@@ -204,8 +203,8 @@ impl StdDir {
 impl DirHandle for StdDir {
     fn open_root(path: &Path) -> io::Result<Self> {
         // Authority acquisition: the one absolute-path resolution in the
-        // crate. Follows a symlinked root path exactly as the JS
-        // `path.resolve` + open would; everything after this is
+        // crate. Follows a symlinked root path like an ordinary path
+        // resolution + open would; everything after this is
         // handle-relative.
         let fd = rustix::fs::open(
             path,
@@ -370,7 +369,7 @@ impl DirHandle for StdDir {
         Ok(out)
     }
 
-    /// The genuinely incremental enumeration (sixth-audit BLOCKER 2):
+    /// The genuinely incremental enumeration:
     /// `getdents` is read a buffer at a time, so the moment a
     /// `(limit + 1)`-th entry arrives the walk STOPS — at most `limit`
     /// entries are ever materialized, and the listing beyond the limit is

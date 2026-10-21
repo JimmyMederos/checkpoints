@@ -90,7 +90,7 @@ fn calibrated_roles_cover_the_corpus_with_the_stated_headroom() {
         ("head", 406, ByteBudget::HEAD),
         ("record", 737, ByteBudget::RECORD),
         ("journal-line", 925, ByteBudget::JOURNAL_LINE),
-        // Journal aggregate roles (seventh-audit seam 2): file bytes /
+        // Journal aggregate roles: file bytes /
         // rows / retained parsed bytes / republish payload, all off the
         // history-window maxima (10171 B file, 12 rows).
         ("journal-bytes", 10171, ByteBudget::JOURNAL_BYTES),
@@ -101,7 +101,7 @@ fn calibrated_roles_cover_the_corpus_with_the_stated_headroom() {
             10171,
             ByteBudget::JOURNAL_WITNESS_BYTES,
         ),
-        // Operation-wide traversal roles (sixth-audit BLOCKER 2).
+        // Operation-wide traversal roles.
         ("walk-dirs", 13, ByteBudget::WALK_DIRS),
         ("walk-entries", 24, ByteBudget::WALK_ENTRIES),
         ("walk-records", 12, ByteBudget::WALK_RECORDS),
