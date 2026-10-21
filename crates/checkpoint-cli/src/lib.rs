@@ -537,7 +537,7 @@ pub fn run_with(argv: &[String], stdout: &mut impl Write, stderr: &mut impl Writ
     if !refusal::json_requested(argv) {
         return match dispatch(argv, stdout) {
             Ok(code) => code,
-            Err(err) => refusal::report_text(&err, stderr),
+            Err(err) => refusal::report_text(&err, stdout, stderr),
         };
     }
     let mut held: Vec<u8> = Vec::new();

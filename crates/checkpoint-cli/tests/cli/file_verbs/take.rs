@@ -222,6 +222,12 @@ fn take_dry_run_and_unconfirmed_ceremony_change_no_bytes() {
             "take", "main", "--root", "./work", "--json", "--", "one.txt",
         ],
     );
+    // A person sees the consequence without --json.
+    assert!(
+        refused.stdout.contains("taking 1 path"),
+        "{}",
+        refused.stdout
+    );
     assert_eq!(refused_json.code, 1);
     assert!(
         refused_json.stdout.contains("\"taking\": 1"),
@@ -249,6 +255,12 @@ fn take_selector_refusals_are_exact_and_zero_write() {
             "take", "main", "--root", "./work", "--yes", "--json", "--", "ONE.txt",
         ],
     );
+    assert!(
+        missing.stdout.contains("selector=ONE.txt"),
+        "{}",
+        missing.stdout
+    );
+    assert!(missing.stdout.contains("near=["), "{}", missing.stdout);
     assert_eq!(missing_json.code, 1);
     assert!(missing_json.stdout.contains("\"selector\": \"ONE.txt\""));
     assert!(missing_json.stdout.contains("\"near\": ["));
@@ -280,6 +292,7 @@ fn take_selector_refusals_are_exact_and_zero_write() {
             absolute.to_str().unwrap(),
         ],
     );
+    assert!(outside.stdout.contains("resolved:"), "{}", outside.stdout);
     assert_eq!(outside_json.code, 1);
     assert!(outside_json.stdout.contains("\"resolved\""));
     let boundary = run(
@@ -309,6 +322,7 @@ fn take_selector_refusals_are_exact_and_zero_write() {
             ".git/config",
         ],
     );
+    assert!(boundary.stdout.contains("resolved:"), "{}", boundary.stdout);
     assert_eq!(boundary_json.code, 1);
     assert!(boundary_json.stdout.contains("\"resolved\""));
     assert_eq!(tree_bytes(&temp.0.join(".checkpoints")), before);
@@ -529,6 +543,11 @@ fn take_open_argv_and_separator_order_are_exact() {
     let empty_paths_json = run(
         &empty.0,
         &["take", "main", "--yes", "--json", "--", " ", "\\"],
+    );
+    assert!(
+        empty_paths.stdout.contains("given:"),
+        "{}",
+        empty_paths.stdout
     );
     assert_eq!(empty_paths_json.code, 1);
     assert!(empty_paths_json.stdout.contains("\"given\": ["));

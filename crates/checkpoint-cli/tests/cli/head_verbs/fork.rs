@@ -149,6 +149,13 @@ fn fork_implicit_current_default_name_and_checkpoint_target_are_exact() {
 #[test]
 fn fork_refusal_details_and_current_read_order_are_frozen() {
     let world = World::new("fork-order-cli");
+    // Without --json a person still reads the consequence and how to confirm.
+    let human = run(&world.cwd, &["fork", "main", "side"]);
+    assert_eq!(human.code, 1);
+    assert!(human.stderr.contains("Forking main"), "{}", human.stderr);
+    assert!(human.stderr.contains("--yes"), "{}", human.stderr);
+    assert!(human.stdout.contains("destructive: no"), "{}", human.stdout);
+    assert!(!human.stderr.contains("!!"), "no loud notices expected");
     let refusal = run(&world.cwd, &["fork", "main", "side", "--json"]);
     assert_eq!(refusal.code, 1);
     // The measured detail rides in the envelope (stdout), not as a stderr blob.

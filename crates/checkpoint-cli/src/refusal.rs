@@ -143,11 +143,151 @@ fn hint(report: &Report) -> Option<String> {
         });
     }
     own.or_else(|| {
+        if report.detail.get("confirm_with").is_some() {
+            return Some("re-run with --yes to confirm".to_string());
+        }
         (!report.detail.is_empty()).then(|| "re-run with --json for the details".to_string())
     })
 }
 
-fn write_text(report: &Report, stderr: &mut impl Write) {
+/// At most this many rows of any one list are printed; `--json` has all.
+const SHOWN_ROWS: usize = 8;
+
+/// A scalar as plain text, or `None` for a nested object.
+fn scalar(value: &JsonValue) -> Option<String> {
+    match value {
+        JsonValue::Str(s) => Some(s.clone()),
+        JsonValue::Int(n) => Some(n.to_string()),
+        JsonValue::Bool(b) => Some(b.to_string()),
+        JsonValue::Null => Some("null".to_string()),
+        JsonValue::Array(rows) => {
+            let items: Vec<String> = rows.iter().filter_map(scalar).collect();
+            Some(format!("[{}]", items.join(", ")))
+        }
+        _ => None,
+    }
+}
+
+/// One row of a list as `key=value key=value`, or the scalar itself.
+fn row_text(row: &JsonValue) -> String {
+    match row.as_object() {
+        Some(object) => object
+            .iter()
+            .filter_map(|(k, v)| scalar(v).map(|v| format!("{k}={v}")))
+            .collect::<Vec<_>>()
+            .join(" "),
+        None => scalar(row).unwrap_or_default(),
+    }
+}
+
+fn list_lines(label: &str, rows: &[JsonValue], out: &mut Vec<String>) {
+    for row in rows.iter().take(SHOWN_ROWS) {
+        out.push(format!("  {label}: {}", row_text(row)));
+    }
+    if rows.len() > SHOWN_ROWS {
+        out.push(format!(
+            "  ... and {} more (use --json for all {})",
+            rows.len() - SHOWN_ROWS,
+            rows.len()
+        ));
+    }
+}
+
+/// The facts a person needs in front of them when a verb refuses to go on
+/// without `--yes` (or without a choice): what would be deleted, overwritten
+/// or created, what looks unusual, the history to choose from, the paths a
+/// take could not find. They are lines for stdout, the way a dry run prints
+/// them; the refusal itself stays one line on stderr. Only these refusals
+/// have any: an ordinary refusal is its message and a hint.
+fn human_detail(code: &str, detail: &JsonObject) -> Vec<String> {
+    let mut out = Vec::new();
+    // restore-files prints its own, fuller rendering before it refuses.
+    if code == "cli/no-confirmation" {
+        return out;
+    }
+    if let Some(consequence) = detail.get("consequence").and_then(JsonValue::as_object) {
+        if let Some(destructive) = consequence.get("destructive") {
+            out.push(format!(
+                "  destructive: {}",
+                if destructive == &JsonValue::Bool(true) {
+                    "yes"
+                } else {
+                    "no"
+                }
+            ));
+        }
+        if let Some(n) = consequence.get("taking").and_then(JsonValue::as_int) {
+            out.push(format!("  taking {n} path(s)"));
+        }
+        if let Some(announcement) = consequence
+            .get("announcement")
+            .and_then(JsonValue::as_object)
+        {
+            for (key, label) in [
+                ("targets", "delete"),
+                ("overwrite", "overwrite"),
+                ("create", "create"),
+            ] {
+                if let Some(rows) = announcement.get(key).and_then(JsonValue::as_array) {
+                    let named: Vec<JsonValue> = rows
+                        .iter()
+                        .map(|row| {
+                            let object = row.as_object();
+                            let path = object.and_then(|o| o.get("path"));
+                            match (
+                                path.and_then(JsonValue::as_str),
+                                object.and_then(|o| o.get("size")),
+                            ) {
+                                (Some(path), Some(JsonValue::Int(size))) => {
+                                    JsonValue::from(format!("{path} ({size} bytes)"))
+                                }
+                                (Some(path), _) => JsonValue::from(path),
+                                _ => row.clone(),
+                            }
+                        })
+                        .collect();
+                    list_lines(label, &named, &mut out);
+                }
+            }
+        }
+        if let Some(assessment) = consequence.get("assessment").and_then(JsonValue::as_object) {
+            let reasons = assessment.get("reasons").and_then(JsonValue::as_array);
+            for reason in reasons.unwrap_or(&[]) {
+                if let Some(reason) = reason.as_object() {
+                    let field = |k| reason.get(k).and_then(JsonValue::as_str).unwrap_or("");
+                    out.push(format!("!! UNUSUAL {}: {}", field("code"), field("detail")));
+                }
+            }
+        }
+        return out;
+    }
+    if ["undo/", "redo/", "take/"]
+        .iter()
+        .any(|p| code.starts_with(p))
+    {
+        for (key, value) in detail.iter() {
+            if key == "hint" || key == "recover" {
+                continue;
+            }
+            match value {
+                JsonValue::Array(rows) => list_lines(key, rows, &mut out),
+                other => {
+                    if let Some(text) = scalar(other) {
+                        out.push(format!("  {key}: {text}"));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn write_text(report: &Report, stdout: Option<&mut dyn Write>, stderr: &mut impl Write) {
+    if let Some(stdout) = stdout {
+        for line in human_detail(&report.code, &report.detail) {
+            let _ = writeln!(stdout, "{line}");
+        }
+    }
     let _ = writeln!(stderr, "REFUSED [{}] {}", report.code, report.message);
     for notice in &report.loud_notices {
         let _ = writeln!(stderr, "{notice}");
@@ -176,10 +316,11 @@ fn envelope(report: &Report, document: Option<JsonValue>) -> JsonValue {
     ]))
 }
 
-/// Report a refusal in plain-text mode: stderr only.
-pub fn report_text(err: &CliError, stderr: &mut impl Write) -> i32 {
+/// Report a refusal in plain-text mode: the refusal on stderr, and, for a
+/// refusal that awaits a confirmation or a choice, its consequence on stdout.
+pub fn report_text(err: &CliError, stdout: &mut impl Write, stderr: &mut impl Write) -> i32 {
     let report = describe(err);
-    write_text(&report, stderr);
+    write_text(&report, Some(stdout), stderr);
     report.exit
 }
 
@@ -193,7 +334,7 @@ pub fn report_json(
     stderr: &mut impl Write,
 ) -> i32 {
     let report = describe(err);
-    write_text(&report, stderr);
+    write_text(&report, None, stderr);
     let document = std::str::from_utf8(printed)
         .ok()
         .and_then(|text| parse_json(text).ok());

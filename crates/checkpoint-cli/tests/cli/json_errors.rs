@@ -520,3 +520,28 @@ fn a_refusal_that_had_already_printed_a_plan_is_still_one_document() {
     assert!(get(plan, "verdict").is_some(), "{plan:?}");
     assert!(tree.join("a.txt").exists(), "nothing may be deleted");
 }
+
+#[test]
+fn a_load_awaiting_yes_names_what_it_would_delete_without_json() {
+    let fixture = Fixture::new("load-human");
+    std::fs::write(
+        fixture.project().join("extra.txt"),
+        "extra
+",
+    )
+    .unwrap();
+    let out = fixture.run(&["load", "main"]);
+    assert_eq!(out.code, 1, "{}", out.stderr);
+    assert!(out
+        .stderr
+        .starts_with("REFUSED [ceremony/confirmation-required]"));
+    assert!(out.stderr.contains("--dry-run"), "{}", out.stderr);
+    assert!(
+        out.stdout.contains("delete: extra.txt (6 bytes)"),
+        "{}",
+        out.stdout
+    );
+    assert!(out.stdout.contains("never-captured"), "{}", out.stdout);
+    assert!(!out.stderr.contains('{'));
+    assert!(fixture.project().join("extra.txt").exists());
+}

@@ -27,6 +27,17 @@ fn undo_and_escalation_apply_exactly_one_command() {
     assert!(refused.stdout.contains(
         "\"why\": \"undo is a safety net, not a history-navigation mechanism; the heavy surface (load / fork / overwrite) is the real one\""
     ));
+    // And in plain text: the history the operator must choose from.
+    let human = world.run(&["undo"]);
+    assert_eq!(human.code, 1);
+    assert!(human.stdout.contains("command=fork"), "{}", human.stdout);
+    assert!(
+        human
+            .stdout
+            .contains("undo is a safety net, not a history-navigation mechanism"),
+        "{}",
+        human.stdout
+    );
     assert!(
         world.head("one").is_some(),
         "refusal mutated the older head"

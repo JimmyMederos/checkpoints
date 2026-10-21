@@ -193,6 +193,23 @@ fn redo_stale_after_intervening_command_is_exact_and_zero_write() {
         .stdout
         .contains("\"would_discard\": \"fork of main into \\\"new\\\"\""));
     assert!(refused.stdout.contains("\"intervening\": ["));
+    let human = world.run(&["redo"]);
+    assert_eq!(human.code, 1);
+    assert!(
+        human
+            .stdout
+            .contains("would_reapply: fork of main into \"old\""),
+        "{}",
+        human.stdout
+    );
+    assert!(
+        human
+            .stdout
+            .contains("would_discard: fork of main into \"new\""),
+        "{}",
+        human.stdout
+    );
+    assert!(human.stdout.contains("intervening:"), "{}", human.stdout);
     assert_eq!(world.mutable_bytes(), before);
 }
 
