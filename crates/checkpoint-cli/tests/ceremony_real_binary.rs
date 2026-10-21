@@ -219,7 +219,7 @@ fn dry_run_touched_nothing() {
 
 #[test]
 fn help_documents_always_first() {
-    let help = run_cli_in(&TempDir::new("rung-help").0, &["help"]);
+    let help = run_cli_in(&TempDir::new("rung-help").0, &["help", "restore-files"]);
     assert_eq!(help.code, 0);
     assert!(
         matches_always_first(&help.stdout),

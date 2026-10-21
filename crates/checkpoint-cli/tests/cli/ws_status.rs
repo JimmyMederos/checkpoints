@@ -164,10 +164,19 @@ fn ws_needs_a_known_subcommand() {
 #[test]
 fn the_usage_text_lists_the_ws_namespace() {
     let project = Project::new("help");
-    let out = project.ckpt(&["--help"]);
+    let overview = project.ckpt(&["--help"]);
+    assert_eq!(overview.code, 0);
+    assert!(
+        overview.stdout.contains("ckpt help ws"),
+        "{}",
+        overview.stdout
+    );
+    let out = project.ckpt(&["help", "ws"]);
     assert_eq!(out.code, 0);
     assert!(out.stdout.contains("ckpt ws status"), "{}", out.stdout);
-    assert!(out.stdout.contains("[--root <dir>] --project <id>"));
+    let init = project.ckpt(&["help", "init"]);
+    assert!(init.stdout.contains("[--root <dir>]"), "{}", init.stdout);
+    assert!(init.stdout.contains("--project <id>"), "{}", init.stdout);
 }
 
 #[test]

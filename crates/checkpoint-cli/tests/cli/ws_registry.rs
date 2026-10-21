@@ -329,7 +329,13 @@ fn list_status_adds_the_status_document_and_ignores_the_marker() {
 #[test]
 fn the_usage_text_lists_adopt_and_list() {
     let sb = Sandbox::new("help");
-    let out = sb.ckpt(&["--help"]);
+    let overview = sb.ckpt(&["--help"]);
+    assert!(
+        overview.stdout.contains("ckpt help ws"),
+        "{}",
+        overview.stdout
+    );
+    let out = sb.ckpt(&["help", "ws"]);
     assert!(out.stdout.contains("ckpt ws adopt"), "{}", out.stdout);
     assert!(out.stdout.contains("ckpt ws list"), "{}", out.stdout);
 }

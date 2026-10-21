@@ -145,10 +145,9 @@ fn radix_number(digits: &str, base: u32) -> f64 {
 
 /// The value-pinned allow-list (`takesValue`). A flag missing from it becomes
 /// the boolean `true` and its "value" falls through to the positionals.
-pub(crate) const TAKES_VALUE: [&str; 18] = [
+pub(crate) const TAKES_VALUE: [&str; 16] = [
     "store",
     "project",
-    "head",
     "against",
     "limit",
     "scopes",
@@ -156,7 +155,6 @@ pub(crate) const TAKES_VALUE: [&str; 18] = [
     "lanes",
     "root",
     "at",
-    "state",
     "detail",
     "budget",
     "context",
@@ -463,6 +461,18 @@ mod tests {
     }
 
     #[test]
+    fn flags_no_verb_reads_are_refused_not_silently_taken() {
+        // `--head` and `--state` were accepted and then ignored by every
+        // verb, so `ckpt load --head main` quietly did something else.
+        for flag in ["head", "state"] {
+            let parsed = args(&["load", "main", &format!("--{flag}"), "x", "--yes"]).unwrap();
+            let err = reject_unknown_flags(&parsed).unwrap_err();
+            assert_eq!(err.code, "cli/unknown-flag");
+            assert_eq!(err.message, format!("unknown flag: --{flag}"));
+        }
+    }
+
+    #[test]
     fn every_flag_the_help_text_names_is_known() {
         let parsed = args(&[
             "diff",
@@ -473,14 +483,12 @@ mod tests {
             "--root=.",
             "--store=s",
             "--project=p",
-            "--head=h",
             "--against=a",
             "--limit=1",
             "--scopes=a",
             "--lanes=b",
             "--key-file=k",
             "--at=1",
-            "--state=s",
             "--into=i",
             "--name=n",
             "--message=m",

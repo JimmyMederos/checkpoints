@@ -46,6 +46,7 @@ mod file_verbs;
 mod gc_verb;
 mod head_verbs;
 mod heads_view;
+pub mod help;
 mod log_view;
 pub mod mutations;
 pub mod refusal;
@@ -74,153 +75,6 @@ use checkpoint_integrity::KeyProvider;
 use crate::args::{parse_args, ParsedArgs};
 use crate::emit::{emit, pretty};
 use crate::store::{load_key_provider, now_ms, resolve_store, CliError};
-
-/// The verbs this binary carries — read-only views over the nucleus PLUS
-/// the mutation verbs the restore-ceremony gesture needs (see the MUTATION
-/// VERBS section). Everything else the JS CLI prints lands here as
-/// `unknown command` (exit 2), exactly as an unrecognized verb does in JS.
-const USAGE: &str = "ckpt — views over a checkpoint store (immutable records, movable heads)
-
-  ckpt heads     [--against <name>]
-  ckpt log       [<ref>] [--limit <n>] [--all]
-  ckpt journal   [--limit <n>] [--all]
-  ckpt show      [<ref>]
-  ckpt graph     [--detail lines|full] [--budget <bytes>]
-  ckpt verify    [--quick] [--key-file <path>]
-  ckpt prove     [<ref>] [--into <dir>] [--keep] [--no-tree] [--root <dir>]
-
-  Rust-added diagnostics (no JS CLI counterpart; wire shapes are the lane C
-  `records` / `reachability` answer shapes):
-  ckpt ids           every record, read — a torn record's refusal IS its row
-  ckpt reachability  the collector's roots + reachability walk
-
-  MUTATION VERBS — exactly the ones the restore-ceremony gesture needs. Save
-  takes --root explicitly; restore-files and load default to the working
-  directory and remain guarded by captured root identity:
-  ckpt init          [--store <dir>] [--root <dir>] --project <id>
-  ckpt save          [--store <dir>] --files --root <dir> [--allow-unchanged]
-  ckpt fork          [<checkpoint-or-head>] [<new-head>] [--load] --yes
-  ckpt delete        <head> [--force]
-  ckpt overwrite     <head> <checkpoint-or-head> --yes
-  ckpt undo          [--escalate]
-  ckpt redo
-  ckpt load          <head> [--at <serial>] [--root <dir>] [--dry-run] --yes
-  ckpt take          <ref> [--root <dir>] [--dry-run|--yes] -- <paths>...
-  ckpt size-report   [--root <dir>] [--store <dir>] [--limit <number>]
-  ckpt diff          [<from>] [<to>] [--since-fork] [--detail files|hunks]
-                              [--budget <bytes>] [--context <lines>] [--root <dir>]
-                              [--] <paths>...
-  ckpt restore       [<ref>] [--scopes <csv>] [--lanes <csv>] [--dry-run]
-  ckpt gc            [--dry-run] [--yes]
-  ckpt upgrade       [--store <dir>] [--repack] [--dry-run]
-                     bring a schema 1.x store (loose objects only) to schema
-                     2.0, which may hold packs. Rewrites store.json under the
-                     store lock, durably; --repack also moves the loose objects
-                     smaller than 1 MiB into packs, deleting each loose file
-                     only after the pack is durable and the object has been
-                     read back from it and re-hashed. Safe to interrupt and
-                     run again. Older ckpt binaries REFUSE a 2.0 store, so
-                     upgrade every machine that opens it first. --dry-run
-                     reports what would change and writes nothing.
-  ckpt restore-files [<ref>] [--root <dir>] --dry-run   # ALWAYS FIRST
-  then, once you have READ the plan:  ... --yes [--confirm-unusual]
-
-  init also writes a starter .ckptignore at the project root (--root, default
-  the working directory) when it has none and recognises a toolchain there
-  (Cargo.toml: target/, package.json: node_modules/, ...). It never overwrites
-  one. Everything not listed in .ckptignore is saved.
-
-  WORKSPACES:
-  ckpt ws status     [<path>] [--store <dir>] [--json]
-                     what is valuable in a working tree: project data,
-                     git-tracked, ignored (.ckptignore) and cannot-tell, the
-                     git facts, and whether the store's head already holds it.
-                     <path> defaults to the working directory and the store
-                     to <path>/.checkpoints. Exit 0, or 3 when a path could
-                     not be read. Writes nothing to the tree.
-  ckpt ws adopt      [<path>] [--name <name>] [--store <dir>] [--json]
-                     register an existing working tree (a git worktree, a
-                     clone an agent made) in the store's workspace registry.
-                     Nothing is moved or changed except one marker file,
-                     .checkpoint-workspace, written in the tree. Idempotent;
-                     a tree that moved is followed, a copied one gets its
-                     own identity. <path> defaults to the working directory,
-                     the store to ./.checkpoints.
-  ckpt ws list       [--status] [--store <dir>] [--json]
-                     every registered workspace with a cheap health check
-                     (path present, marker agrees). A vanished tree stays
-                     listed as MISSING. --status adds the full `ws status`
-                     of each present tree (a tree walk per workspace).
-                     Exit 0, or 3 when a registry file was unreadable or a
-                     status could not be completed.
-
-  ckpt ws save       <name|id|path> [--store <dir>] [--json]
-                     checkpoint the workspace's project data (everything its
-                     .ckptignore does not name: the tree's own, else the
-                     project's) onto the workspace's head
-                     in the store, with the machinery `ckpt save` uses. An
-                     unchanged tree writes nothing. Needs the store to have a
-                     current head already (save the project first).
-  ckpt ws reclaim    <name|id|path> [--dry-run] [--yes] [--keep-branch]
-                     [--store <dir>] [--json]
-                     delete a workspace's whole tree, safely: its project data
-                     is saved to the workspace's head and verified (every
-                     object read back and hashed, the tree re-compared) BEFORE
-                     anything is deleted; what .ckptignore names (build output)
-                     is freed without rescue and its bytes are printed first.
-                     --dry-run prints that plan and writes nothing; without
-                     --yes it prints it and refuses. Refuses when a path
-                     cannot be read (exit 3), when git commits would be lost
-                     (unpushed commits: push, or --keep-branch for a linked
-                     worktree, whose commits stay in the shared repository; a
-                     standalone clone cannot keep anything: push first),
-                     stashes or a merge/rebase in a clone, or nested
-                     repositories. The tree is renamed into a same-volume
-                     trash area (<parent>/.ckpt-trash/), deleted through an open
-                     handle, and the record in the registry goes ready ->
-                     reclaiming -> reclaimed. A reclaim that stopped is
-                     finished by running the same command again. Restore a
-                     reclaimed workspace from its rescue head with
-                     `ckpt restore-files <head> --root <empty dir> --yes`.
-
-  DESTRUCTIVE PATHS SAY SO FIRST. restore-files deletes every file not in
-  the checkpoint (the files lane is manifest-authoritative). --dry-run
-  prints the measured delete set and touches nothing; without --yes the run
-  refuses with the same measured consequence in hand; even with --yes a
-  delete of work no checkpoint ever captured demands --confirm-unusual on
-  top. The pre-restore tree is rescued onto its own head BEFORE anything
-  is deleted, and restoring never moves your current line.
-
-  IS MY STORE INTACT — verify reads every record, every head, and every
-  object referenced by either, RE-HASHES the bytes, and reports what it
-  found. THREE ANSWERS, NEVER TWO, and the exit code carries them:
-  0 INTACT, 1 DAMAGED, 3 CANNOT TELL. --quick CANNOT PRINT THE WORD INTACT:
-  presence only, and an object it did not read is reported cannot-tell.
-
-  DOES IT COME BACK — prove rehearses the real restore into a scratch
-  directory (never your tree), reads every file back off the disk, and
-  RE-HASHES it against the manifest. Exit 0 PROVED, 1 NOT PROVED,
-  3 CANNOT TELL. --into must be empty or absent; omit it and a temporary
-  directory is used and removed (unless --keep). The working tree is only
-  ever READ, for the closing comparison; --no-tree skips even that.
-
-  --json          machine-readable output (JSON.stringify(value, null, 2))
-  --store <dir>   store root (default .checkpoints)
-  --lock-timeout <secs>
-                  how long a verb that writes waits for another writer to
-                  finish before giving up (default 30; 0 = do not wait;
-                  also CKPT_LOCK_TIMEOUT, the flag wins). Writers take the
-                  store lock one at a time for the moment it takes to publish
-                  a record, so parallel saves simply queue.
-
-  EXIT CODES   0 ok  ·  1 refused (nothing was changed)  ·  2 unknown command
-               3 CANNOT TELL (verify, prove, ws status: something could not
-               be read)  ·  4 STORE BUSY: another writer held the lock for the
-               whole --lock-timeout; nothing was changed, run it again
-  --all           history views only: include entries older than the 30-day window
-  --key-file <p>  key for opening sealed ENV values during verify (or
-                  CHECKPOINT_ENV_KEY); 32 raw bytes is used as-is, anything
-                  else is stretched with scrypt against the store's own salt";
 
 /// How long this command waits for a busy store lock: `--lock-timeout`, else
 /// `CKPT_LOCK_TIMEOUT`, else [`checkpoint_store::DEFAULT_LOCK_WAIT`]. Whole
@@ -290,11 +144,20 @@ fn dispatch(argv: &[String], stdout: &mut impl Write) -> Result<i32, CliError> {
     let parsed = parse_args(argv)?;
 
     if parsed.command == "help" || parsed.flag_bool("help") {
+        // `ckpt help <command>`, or `ckpt <command> --help`.
+        let topic: Vec<String> = if parsed.command == "help" {
+            parsed.positional.clone()
+        } else {
+            std::iter::once(parsed.command.clone())
+                .chain(parsed.positional.iter().cloned())
+                .collect()
+        };
+        let text = help::help_text(&topic)?;
         if parsed.flag_bool("json") {
-            let document = JsonValue::Object(JsonObject::from([("usage", JsonValue::from(USAGE))]));
+            let document = JsonValue::Object(JsonObject::from([("usage", JsonValue::from(text))]));
             writeln!(stdout, "{}", pretty(&document)?).map_err(into_io)?;
         } else {
-            writeln!(stdout, "{USAGE}").map_err(into_io)?;
+            writeln!(stdout, "{text}").map_err(into_io)?;
         }
         return Ok(0);
     }

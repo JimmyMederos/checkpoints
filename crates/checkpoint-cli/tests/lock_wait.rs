@@ -298,11 +298,11 @@ fn other_refusals_keep_exit_1_and_the_timeout_is_documented() {
     let sb = Sandbox::bare("lock-wait-exit");
     let out = sb.ckpt(&["load", "nope", "--yes"]);
     assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
-    let help = sb.ckpt(&["help"]);
+    let help = sb.ckpt(&["help", "options"]);
     let text = format!("{}{}", help.stdout, help.stderr);
     assert!(text.contains("--lock-timeout"), "{text}");
     assert!(text.contains("CKPT_LOCK_TIMEOUT"), "{text}");
-    assert!(text.contains("4 STORE BUSY"), "{text}");
+    assert!(text.contains("4 store busy"), "{text}");
 }
 
 fn _unused(_: &Path) {}
