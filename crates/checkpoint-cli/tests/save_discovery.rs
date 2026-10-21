@@ -2,7 +2,7 @@
 //! the project is found the way git finds `.git`, and a wrong answer must be
 //! impossible to act on.
 //!
-//! These are the proofs for docs/HAZARDS.md H43-H49. Each runs the real
+//! These are the proofs for docs/HAZARDS.md H60-H66. Each runs the real
 //! binary in a scratch "home": `HOME` is set to a directory inside the
 //! scratch area, so the walk's stop above `$HOME` is exercised and nothing on
 //! the host can be found by accident.
@@ -154,10 +154,10 @@ fn with_no_store_anywhere_save_refuses_in_plain_words_and_creates_nothing() {
     assert!(!w.proj().join("src/.checkpoints").exists());
 }
 
-// -------------------------------------------------- H43: cwd in a subdirectory
+// -------------------------------------------------- H60: cwd in a subdirectory
 
 #[test]
-fn h43_saving_from_a_subdirectory_saves_the_project_root_not_the_subdirectory() {
+fn h60_saving_from_a_subdirectory_saves_the_project_root_not_the_subdirectory() {
     let w = World::initialised_and_saved("subdir");
     let deep = w.proj().join("src/deep");
     // Nothing changed, so a save from the subdirectory must say so about the
@@ -175,10 +175,10 @@ fn h43_saving_from_a_subdirectory_saves_the_project_root_not_the_subdirectory() 
     assert!(out.stdout.contains(&root_line(&w.proj())), "{}", out.stdout);
 }
 
-// ------------------------------------------------------ H44: nested projects
+// ------------------------------------------------------ H61: nested projects
 
 #[test]
-fn h44_a_nested_project_saves_into_its_own_store_never_the_outer_one() {
+fn h61_a_nested_project_saves_into_its_own_store_never_the_outer_one() {
     let w = World::initialised_and_saved("nested");
     let inner = w.proj().join("inner");
     fs::create_dir_all(inner.join("sub")).unwrap();
@@ -197,10 +197,10 @@ fn h44_a_nested_project_saves_into_its_own_store_never_the_outer_one() {
     assert!(w.heads(&inner.join("sub")).contains("\"main\""));
 }
 
-// ------------------------------------------------------ H45: symlinked cwd
+// ------------------------------------------------------ H62: symlinked cwd
 
 #[test]
-fn h45_a_symlinked_working_directory_saves_the_directory_it_really_is() {
+fn h62_a_symlinked_working_directory_saves_the_directory_it_really_is() {
     let w = World::initialised_and_saved("symlink");
     let link = w.base.join("link");
     std::os::unix::fs::symlink(w.proj().join("src"), &link).unwrap();
@@ -211,10 +211,10 @@ fn h45_a_symlinked_working_directory_saves_the_directory_it_really_is() {
     assert!(first.contains(&root_line(&w.proj())), "{first}");
 }
 
-// ----------------------------------------- H46: where the walk is not allowed
+// ----------------------------------------- H63: where the walk is not allowed
 
 #[test]
-fn h46_the_walk_stops_above_home_and_does_not_look_in_its_parent() {
+fn h63_the_walk_stops_above_home_and_does_not_look_in_its_parent() {
     let w = World::new("home");
     // A store beside $HOME, not inside it.
     assert_eq!(w.run(&w.base, &["init", "--project", "outside"]).code, 0);
@@ -226,15 +226,15 @@ fn h46_the_walk_stops_above_home_and_does_not_look_in_its_parent() {
         out.stderr
     );
     assert!(out.stderr.contains("home directory"), "{}", out.stderr);
-    // A store in $HOME itself is found.
+    // A store in $HOME itself is found only from $HOME (see H68).
     assert_eq!(w.run(&w.home(), &["init", "--project", "athome"]).code, 0);
-    let out = w.run(&w.proj().join("src"), &["save"]);
+    let out = w.run(&w.home(), &["save"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     assert!(out.stdout.contains(&root_line(&w.home())), "{}", out.stdout);
 }
 
 #[test]
-fn h46_a_nearest_dot_checkpoints_that_is_not_a_store_is_refused_not_skipped() {
+fn h63_a_nearest_dot_checkpoints_that_is_not_a_store_is_refused_not_skipped() {
     let w = World::initialised_and_saved("stray");
     fs::create_dir_all(w.proj().join("src/.checkpoints")).unwrap();
     let before = w.heads(&w.proj());
@@ -313,8 +313,8 @@ fn ckpt_as_user(w: &World, cwd: &Path, args: &[&str]) -> String {
 }
 
 #[test]
-fn h46_the_walk_never_climbs_out_of_a_mounted_filesystem() {
-    if !mounts_available("h46_the_walk_never_climbs_out_of_a_mounted_filesystem") {
+fn h63_the_walk_never_climbs_out_of_a_mounted_filesystem() {
+    if !mounts_available("h63_the_walk_never_climbs_out_of_a_mounted_filesystem") {
         return;
     }
     let w = World::initialised_and_saved("mount");
@@ -363,10 +363,10 @@ fn h46_the_walk_never_climbs_out_of_a_mounted_filesystem() {
     );
 }
 
-// ----------------------------------------- H47: a workspace tree is not the project
+// ----------------------------------------- H64: a workspace tree is not the project
 
 #[test]
-fn h47_a_workspace_tree_is_never_saved_onto_the_projects_head() {
+fn h64_a_workspace_tree_is_never_saved_onto_the_projects_head() {
     let w = World::initialised_and_saved("workspace");
     let tree = w.proj().join("trees/ws1");
     fs::create_dir_all(tree.join("src")).unwrap();
@@ -414,7 +414,7 @@ fn h47_a_workspace_tree_is_never_saved_onto_the_projects_head() {
 }
 
 #[test]
-fn h47_the_project_directory_itself_may_be_adopted_as_a_workspace_and_still_saves() {
+fn h64_the_project_directory_itself_may_be_adopted_as_a_workspace_and_still_saves() {
     // Saving the project directory onto the project's head is the project
     // save, whatever else is registered about that directory.
     let w = World::initialised_and_saved("workspace-root");
@@ -432,10 +432,10 @@ fn h47_the_project_directory_itself_may_be_adopted_as_a_workspace_and_still_save
     assert!(out.stdout.starts_with("saved "), "{}", out.stdout);
 }
 
-// ------------------------------- H48: the directory must be the one that was saved
+// ------------------------------- H65: the directory must be the one that was saved
 
 #[test]
-fn h48_a_copied_project_does_not_save_into_the_original_store_unless_told_to() {
+fn h65_a_copied_project_does_not_save_into_the_original_store_unless_told_to() {
     let w = World::initialised_and_saved("copied");
     let copy = w.home().join("proj-copy");
     let status = Command::new("cp")
@@ -496,7 +496,7 @@ fn h48_a_copied_project_does_not_save_into_the_original_store_unless_told_to() {
 }
 
 #[test]
-fn h48_a_store_named_by_flag_alone_still_has_its_directory_confirmed() {
+fn h65_a_store_named_by_flag_alone_still_has_its_directory_confirmed() {
     let w = World::initialised_and_saved("storeflag");
     let elsewhere = w.home().join("elsewhere");
     fs::create_dir_all(&elsewhere).unwrap();
@@ -526,10 +526,10 @@ fn h48_a_store_named_by_flag_alone_still_has_its_directory_confirmed() {
     );
 }
 
-// ------------------------------- H49: restore verbs keep their explicit root
+// ------------------------------- H66: restore verbs keep their explicit root
 
 #[test]
-fn h49_restore_verbs_found_from_a_subdirectory_never_act_on_the_wrong_directory() {
+fn h66_restore_verbs_found_from_a_subdirectory_never_act_on_the_wrong_directory() {
     let w = World::initialised_and_saved("restore");
     fs::write(w.proj().join("README.md"), "changed after the save\n").unwrap();
     fs::write(w.proj().join("src/deep/new.txt"), "not in the checkpoint\n").unwrap();
@@ -618,10 +618,10 @@ fn diff_and_prove_from_a_subdirectory_compare_the_project_not_the_fragment() {
     assert!(diff.stdout.contains("DIFFERENT ROOT"), "{}", diff.stdout);
 }
 
-// ------------- H48: a first save has no head to compare with, and is still checked
+// ------------- H65: a first save has no head to compare with, and is still checked
 
 #[test]
-fn h48_a_first_save_of_another_directory_is_unconfirmed_and_stamps_nothing() {
+fn h65_a_first_save_of_another_directory_is_unconfirmed_and_stamps_nothing() {
     let w = World::new("first");
     assert_eq!(w.run(&w.proj(), &["init", "--project", "demo"]).code, 0);
     let other = w.home().join("other");
@@ -671,4 +671,110 @@ fn h48_a_first_save_of_another_directory_is_unconfirmed_and_stamps_nothing() {
         ],
     );
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+}
+
+// ------------------- H68: a store in $HOME is not the store of a directory under it
+
+/// A store in `$HOME`, saved from there, and an un-inited `~/code/newproj`.
+fn home_store(tag: &str) -> (World, PathBuf) {
+    let w = World::new(tag);
+    assert_eq!(w.run(&w.home(), &["init", "--project", "home"]).code, 0);
+    let out = w.run(&w.home(), &["save"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let newproj = w.home().join("code/newproj");
+    fs::create_dir_all(&newproj).unwrap();
+    fs::write(
+        newproj.join("n.txt"),
+        "new
+",
+    )
+    .unwrap();
+    (w, newproj)
+}
+
+#[test]
+fn h68_no_verb_adopts_the_home_directorys_store_for_a_directory_under_it() {
+    let (w, newproj) = home_store("home-store");
+    let store = w.home().join(".checkpoints");
+    let before = w.heads(&w.home());
+    let cases: Vec<Vec<&str>> = vec![
+        vec!["save"],
+        vec!["undo"],
+        vec!["delete", "main", "--force"],
+        vec!["gc", "--yes"],
+        vec!["overwrite", "main", "main", "--yes"],
+        vec!["fork", "main", "x", "--yes"],
+        vec!["load", "main", "--yes"],
+        vec!["heads"],
+        vec!["log"],
+        vec!["ws", "adopt", "."],
+    ];
+    for args in cases {
+        let out = w.run(&newproj, &args);
+        assert_eq!(out.code, 1, "{args:?}: {}{}", out.stdout, out.stderr);
+        assert!(
+            out.stderr.starts_with("REFUSED [cli/discovered-home]"),
+            "{args:?}: {}",
+            out.stderr
+        );
+        assert!(out.stderr.contains("--store"), "{args:?}: {}", out.stderr);
+    }
+    assert_eq!(
+        w.heads(&w.home()),
+        before,
+        "something acted on the home store"
+    );
+    assert!(!newproj.join(".checkpoint-workspace").exists());
+    // Stating the store is the person's own decision.
+    let stated = w.run(&newproj, &["heads", "--store", store.to_str().unwrap()]);
+    assert_eq!(stated.code, 0, "{}{}", stated.stdout, stated.stderr);
+    // And from the home directory itself it is simply its store.
+    assert_eq!(w.run(&w.home(), &["heads"]).code, 0);
+    // A project under home with its own store is untouched by the rule.
+    assert_eq!(w.run(&newproj, &["init", "--project", "newproj"]).code, 0);
+    assert_eq!(w.run(&newproj, &["save"]).code, 0);
+}
+
+// ------------------- H68: a discovered store is named by the verbs that change it
+
+#[test]
+fn h68_a_verb_that_changes_a_store_found_above_you_names_it() {
+    let w = World::initialised_and_saved("names-store");
+    let store = w.store();
+    let deep = w.proj().join("src/deep");
+    let text = w.run(&deep, &["fork", "main", "side", "--yes"]);
+    assert_eq!(text.code, 0, "{}{}", text.stdout, text.stderr);
+    assert!(
+        text.stdout
+            .lines()
+            .any(|l| l == format!("store: {}", store.display())),
+        "{}",
+        text.stdout
+    );
+    let json = w.run(&deep, &["delete", "side", "--json"]);
+    assert_eq!(json.code, 0, "{}{}", json.stdout, json.stderr);
+    let doc = checkpoint_format::parse_json(&json.stdout).unwrap();
+    assert_eq!(
+        doc.as_object()
+            .and_then(|d| d.get("store"))
+            .and_then(|s| s.as_str()),
+        Some(store.to_str().unwrap())
+    );
+    // Stated, or right here, there is nothing to announce.
+    let here = w.run(&w.proj(), &["fork", "main", "again", "--yes"]);
+    assert!(!here.stdout.contains("store:"), "{}", here.stdout);
+    let stated = w.run(
+        &deep,
+        &[
+            "fork",
+            "main",
+            "third",
+            "--yes",
+            "--store",
+            store.to_str().unwrap(),
+        ],
+    );
+    assert!(!stated.stdout.contains("store:"), "{}", stated.stdout);
+    // Read-only verbs do not add lines.
+    assert!(!w.run(&deep, &["heads"]).stdout.contains("store:"));
 }

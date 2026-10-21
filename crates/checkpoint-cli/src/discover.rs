@@ -3,7 +3,7 @@
 //! that holds a `.checkpoints`.
 //!
 //! A wrong answer here means saving or restoring the wrong directory, so the
-//! walk is deliberately timid (docs/HAZARDS.md H43-H47):
+//! walk is deliberately timid (docs/HAZARDS.md H60-H64):
 //!
 //! * the nearest store wins, so a project nested inside another saves into its
 //!   own store and never into the outer one;
@@ -167,6 +167,45 @@ pub(crate) fn search(start: &Path, home: Option<&Path>) -> Result<Search, CliErr
     }
 }
 
+/// A store in `$HOME` (or at the root of a filesystem) is a home-directory
+/// store, not the store of every directory below it: a new project that has
+/// not been `init`ed would otherwise save, undo, delete and collect in it
+/// without a word. It is used from the directory it is in, or when stated.
+pub(crate) fn home_store_refusal(
+    found: &Found,
+    cwd: &Path,
+    home: Option<&Path>,
+) -> Option<CliError> {
+    let is_home = home == Some(found.holder.as_path());
+    let is_root = found.holder.parent().is_none();
+    if (!is_home && !is_root) || found.holder == cwd {
+        return None;
+    }
+    Some(
+        refusal(
+            "cli/discovered-home",
+            format!(
+                "the only store above {} is {}, in {} — not a store for this directory. \
+                 Nothing was done. cd to {} to use it, run `ckpt init` here to make a store \
+                 for this directory, or pass --store <dir> (and --root <dir> for save).",
+                cwd.display(),
+                found.store.display(),
+                if is_home {
+                    "your home directory"
+                } else {
+                    "the root of the filesystem"
+                },
+                found.holder.display()
+            ),
+            JsonObject::from([
+                ("cwd", JsonValue::from(cwd.display().to_string())),
+                ("store", JsonValue::from(found.store.display().to_string())),
+            ]),
+        )
+        .into(),
+    )
+}
+
 /// Where a command's store came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Origin {
@@ -291,6 +330,27 @@ mod tests {
         let hit = found(search(&t.0.join("trees/ws1/src"), None).unwrap());
         assert_eq!(hit.holder, t.0);
         assert_eq!(hit.workspace_tree, Some(t.0.join("trees/ws1")));
+    }
+
+    #[test]
+    fn a_store_in_home_or_at_a_filesystem_root_is_not_adopted_from_below() {
+        let found = |holder: &str| Found {
+            holder: PathBuf::from(holder),
+            store: PathBuf::from(holder).join(".checkpoints"),
+            workspace_tree: None,
+        };
+        let home = PathBuf::from("/home/u");
+        let refused = |holder: &str, cwd: &str| {
+            home_store_refusal(&found(holder), Path::new(cwd), Some(&home)).is_some()
+        };
+        assert!(refused("/home/u", "/home/u/code/new"));
+        assert!(refused("/", "/srv/app"));
+        // From the directory itself, or a project's own store, nothing is said.
+        assert!(!refused("/home/u", "/home/u"));
+        assert!(!refused("/", "/"));
+        assert!(!refused("/home/u/app", "/home/u/app/src"));
+        // Without a known home only the filesystem root is special.
+        assert!(home_store_refusal(&found("/home/u"), Path::new("/home/u/x"), None).is_none());
     }
 
     #[test]

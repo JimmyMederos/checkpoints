@@ -124,12 +124,26 @@ pub fn emit(
     lines: &[String],
     stdout: &mut impl Write,
 ) -> Result<(), CheckpointError> {
+    // A verb that changes a store the person did not name says which one.
+    let store = crate::store::announced_store(flags);
+    let named_payload = match (&store, payload) {
+        (Some(store), JsonValue::Object(object)) => {
+            let mut object = object.clone();
+            object.set("store", JsonValue::from(store.display().to_string()));
+            Some(JsonValue::Object(object))
+        }
+        _ => None,
+    };
+    let payload = named_payload.as_ref().unwrap_or(payload);
     if flags.flag_bool("json") {
         writeln!(stdout, "{}", pretty(payload)?).map_err(io_error)?;
         return Ok(());
     }
     for line in lines {
         writeln!(stdout, "{line}").map_err(io_error)?;
+    }
+    if let Some(store) = &store {
+        writeln!(stdout, "store: {}", store.display()).map_err(io_error)?;
     }
     let notices = payload
         .as_object()

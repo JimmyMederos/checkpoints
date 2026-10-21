@@ -91,7 +91,7 @@ fn s(path: &Path) -> &str {
 const NOTHING: &str = "the directory was empty, so there was nothing to rescue";
 
 #[test]
-fn h50_restore_files_into_an_empty_directory_makes_no_rescue_head() {
+fn h67_restore_files_into_an_empty_directory_makes_no_rescue_head() {
     let w = World::new("restore");
     let target = w.empty_dir("fresh");
     let before = w.heads_all();
@@ -142,7 +142,7 @@ fn h50_restore_files_into_an_empty_directory_makes_no_rescue_head() {
 }
 
 #[test]
-fn h50_a_directory_with_anything_the_restore_replaces_still_gets_its_rescue() {
+fn h67_a_directory_with_anything_the_restore_replaces_still_gets_its_rescue() {
     let w = World::new("occupied");
     // An existing file that the restore overwrites.
     let target = w.empty_dir("occupied");
@@ -197,7 +197,7 @@ fn h50_a_directory_with_anything_the_restore_replaces_still_gets_its_rescue() {
 }
 
 #[test]
-fn h50_a_file_the_rescue_cannot_read_is_never_taken_for_an_empty_directory() {
+fn h67_a_file_the_rescue_cannot_read_is_never_taken_for_an_empty_directory() {
     let w = World::new("unreadable");
     let target = w.empty_dir("locked");
     let locked = target.join("README.md");
@@ -231,7 +231,7 @@ fn h50_a_file_the_rescue_cannot_read_is_never_taken_for_an_empty_directory() {
 }
 
 #[test]
-fn h50_load_and_take_into_an_empty_directory_make_no_rescue_head_either() {
+fn h67_load_and_take_into_an_empty_directory_make_no_rescue_head_either() {
     let w = World::new("load-take");
     let before = w.heads_all();
     let target = w.empty_dir("load-here");

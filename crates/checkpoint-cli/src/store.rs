@@ -79,11 +79,18 @@ pub(crate) fn locate_store(flags: &ParsedArgs) -> Result<StoreLocation, CliError
     }
     let cwd = std::env::current_dir()?;
     match discover::search(&cwd, discover::home_dir().as_deref())? {
-        Search::Found(found) => Ok(StoreLocation {
-            path: found.store.clone(),
-            origin: Origin::Found(found),
-            not_found: None,
-        }),
+        Search::Found(found) => {
+            if let Some(refusal) =
+                discover::home_store_refusal(&found, &cwd, discover::home_dir().as_deref())
+            {
+                return Err(refusal);
+            }
+            Ok(StoreLocation {
+                path: found.store.clone(),
+                origin: Origin::Found(found),
+                not_found: None,
+            })
+        }
         Search::NotFound { start, stopped } => Ok(StoreLocation {
             path: explicit_store_root(flags)?,
             origin: Origin::Default,
@@ -96,6 +103,29 @@ pub(crate) fn locate_store(flags: &ParsedArgs) -> Result<StoreLocation, CliError
 /// a missing store; opening it does.
 pub fn resolve_store_root(flags: &ParsedArgs) -> Result<PathBuf, CliError> {
     Ok(locate_store(flags)?.path)
+}
+
+/// The store a mutating verb acted on, when it was found by walking up from
+/// somewhere other than where it sits, and so is not what the person typed or
+/// is standing in. Those verbs name it in their receipt.
+pub(crate) fn announced_store(flags: &ParsedArgs) -> Option<PathBuf> {
+    let mutating = match flags.command.as_str() {
+        "save" | "fork" | "delete" | "overwrite" | "undo" | "redo" | "load" | "take"
+        | "restore-files" | "gc" | "upgrade" => true,
+        "ws" => matches!(
+            flags.positional.first().map(String::as_str),
+            Some("adopt" | "save" | "reclaim")
+        ),
+        _ => false,
+    };
+    if !mutating {
+        return None;
+    }
+    let cwd = std::env::current_dir().ok()?;
+    match locate_store(flags).ok()?.origin {
+        Origin::Found(found) if found.holder != cwd => Some(found.store),
+        _ => None,
+    }
 }
 
 /// The working tree a read-only comparison (`diff`, `prove`) defaults to when
