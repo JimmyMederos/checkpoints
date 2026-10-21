@@ -98,6 +98,20 @@ pub fn resolve_store_root(flags: &ParsedArgs) -> Result<PathBuf, CliError> {
     Ok(locate_store(flags)?.path)
 }
 
+/// The working tree a read-only comparison (`diff`, `prove`) defaults to when
+/// `--root` is not given: the project directory when the store was found by
+/// walking up, so that `ckpt diff` in `src/` compares the project and not
+/// the fragment; otherwise the working directory. Inside a workspace tree it
+/// is the working directory, which is the tree the person is in.
+pub(crate) fn default_tree_root(flags: &ParsedArgs) -> Result<PathBuf, CliError> {
+    if let Origin::Found(found) = locate_store(flags)?.origin {
+        if found.workspace_tree.is_none() {
+            return Ok(found.holder);
+        }
+    }
+    Ok(std::env::current_dir()?)
+}
+
 /// The injected clock: the test hook when set, else the wall clock.
 pub fn now_ms() -> f64 {
     if let Ok(raw) = std::env::var(NOW_VAR) {

@@ -19,7 +19,7 @@ pub(crate) fn cmd_diff(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i
     let budget = number_flag(parsed, "budget", 256.0 * 1024.0, false)?;
     let context = number_flag(parsed, "context", 3.0, true)?;
     // `path.resolve(flags.root ?? cwd)` is evaluated for every form.
-    let root = resolve_root(parsed.flag("root"))?;
+    let root = resolve_root(parsed)?;
     let detail = Detail::parse(parsed.flag("detail").unwrap_or("hunks"))?;
     let to = parsed.positional.get(1).cloned();
     let form = if parsed.flag_bool("since-fork") {
@@ -70,12 +70,12 @@ fn number_flag(
     Ok(number)
 }
 
-fn resolve_root(raw: Option<&str>) -> std::io::Result<PathBuf> {
+fn resolve_root(parsed: &ParsedArgs) -> Result<PathBuf, CliError> {
     let cwd = std::env::current_dir()?;
-    let joined = match raw {
+    let joined = match parsed.flag("root") {
         Some(path) if PathBuf::from(path).is_absolute() => PathBuf::from(path),
         Some(path) => cwd.join(path),
-        None => cwd,
+        None => crate::store::default_tree_root(parsed)?,
     };
     Ok(lexical_resolve(&joined))
 }

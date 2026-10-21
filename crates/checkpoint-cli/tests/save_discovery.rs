@@ -580,3 +580,40 @@ fn h49_restore_verbs_found_from_a_subdirectory_never_act_on_the_wrong_directory(
         "the project\n"
     );
 }
+
+// -------------------- read-only comparisons default to the project, too
+
+#[test]
+fn diff_and_prove_from_a_subdirectory_compare_the_project_not_the_fragment() {
+    let w = World::initialised_and_saved("compare");
+    let deep = w.proj().join("src/deep");
+    let diff = w.run(&deep, &["diff"]);
+    assert_eq!(diff.code, 0, "{}{}", diff.stdout, diff.stderr);
+    assert!(
+        diff.stdout.contains(&format!(
+            "your working tree at {}
+",
+            w.proj().display()
+        )),
+        "{}",
+        diff.stdout
+    );
+    assert!(
+        diff.stdout.contains("nothing differs between these two."),
+        "{}",
+        diff.stdout
+    );
+    assert!(!diff.stdout.contains("DIFFERENT ROOT"), "{}", diff.stdout);
+    let prove = w.run(&deep, &["prove"]);
+    assert_eq!(prove.code, 0, "{}{}", prove.stdout, prove.stderr);
+    assert!(
+        prove
+            .stdout
+            .contains("3 file(s) already identical, 0 different, 0 not there"),
+        "{}",
+        prove.stdout
+    );
+    // Stating a root still means that root.
+    let diff = w.run(&deep, &["diff", "--root", "."]);
+    assert!(diff.stdout.contains("DIFFERENT ROOT"), "{}", diff.stdout);
+}

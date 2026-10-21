@@ -434,7 +434,7 @@ fn dispatch(argv: &[String], stdout: &mut impl Write) -> Result<i32, CliError> {
             } else {
                 match parsed.flag("root") {
                     Some(raw) => Some(std::path::PathBuf::from(raw)),
-                    None => Some(std::env::current_dir().map_err(into_io)?),
+                    None => Some(store::default_tree_root(&parsed)?),
                 }
             };
             let result = prove_checkpoint(

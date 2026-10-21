@@ -85,7 +85,10 @@ from, or nothing is saved. Stating both `--root` and `--store` is the person
 taking responsibility for the pairing, as `save --files --root <dir>` always
 was. The restore verbs (`load`, `take`, `restore-files`) find the store the
 same way but still act on `--root` or the working directory, never on a
-discovered root, and keep their `--dry-run` / `--yes` consent.
+discovered root, and keep their `--dry-run` / `--yes` consent. The read-only
+comparisons (`diff`, `prove`) compare the project directory when the store was
+found by walking up, so that run in `src/` they do not report the rest of the
+project as missing; `--root` still means exactly that directory.
 
 | ID | Sev | Hazard | Mitigation | Test | Status |
 |---|---|---|---|---|---|
