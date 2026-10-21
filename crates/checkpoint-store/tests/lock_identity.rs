@@ -146,3 +146,63 @@ fn the_stamp_records_the_start_time_and_the_namespace() {
         "the guard file is long-lived and never removed"
     );
 }
+
+fn boot_id() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .unwrap()
+        .trim()
+        .to_string()
+}
+
+#[test]
+fn a_stamp_from_another_boot_is_a_dead_holder() {
+    let root = temp_root("other-boot");
+    // A live pid with its right start time, but written in a previous boot:
+    // every process of that boot is gone, so this pid is somebody else.
+    plant(
+        &root,
+        std::process::id(),
+        &format!(
+            ",\"pid_start\":\"{}\",\"pid_ns\":\"{}\",\"boot_id\":\"00000000-dead-beef-0000-000000000000\"",
+            start_time(std::process::id()),
+            pid_ns()
+        ),
+    );
+    let mut lock = StoreLock::new(&root).unwrap();
+    lock.acquire("me").expect("another boot proves death");
+    assert!(lock
+        .notices()
+        .iter()
+        .any(|n| n.kind == "stale-lock-reclaimed"));
+    lock.release().unwrap();
+}
+
+#[test]
+fn the_same_boot_with_a_live_pid_and_start_time_is_the_holder() {
+    let root = temp_root("same-boot");
+    plant(
+        &root,
+        std::process::id(),
+        &format!(
+            ",\"pid_start\":\"{}\",\"pid_ns\":\"{}\",\"boot_id\":\"{}\"",
+            start_time(std::process::id()),
+            pid_ns(),
+            boot_id()
+        ),
+    );
+    let mut lock = StoreLock::new(&root).unwrap();
+    assert_eq!(lock.acquire("me").unwrap_err().code, "lock/held");
+}
+
+#[test]
+fn the_stamp_records_the_boot() {
+    let root = temp_root("records-boot");
+    let mut lock = StoreLock::new(&root).unwrap();
+    lock.acquire("me").unwrap();
+    let text = std::fs::read_to_string(root.join("lock.json")).unwrap();
+    assert!(
+        text.contains(&format!("\"boot_id\":\"{}\"", boot_id())),
+        "{text}"
+    );
+    lock.release().unwrap();
+}
