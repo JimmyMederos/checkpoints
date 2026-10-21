@@ -407,3 +407,25 @@ fn a_btrfs_subvolume_is_refused_as_a_subvolume_not_called_a_mount() {
     );
     assert!(all.contains("vol"), "{all}");
 }
+
+#[test]
+fn ws_status_neither_counts_nor_crawls_a_mount_inside_an_ignored_directory() {
+    if !mounts_available("ws_status_neither_counts_nor_crawls_a_mount_inside_an_ignored_directory")
+    {
+        return;
+    }
+    // `target/` is ignored, and its size is measured. A mount there is
+    // somebody else's data (here, a few files; on a real box it may be a
+    // network volume): it is listed, not counted, not read.
+    let w = world("m-status-ignored");
+    let script = format!(
+        "{}\n{}",
+        w.bind("target/mnt"),
+        w.sb.ckpt_as_user_sh(&[], &["ws", "status", w.tree.to_str().unwrap(), "--json"]),
+    );
+    let (_, all) = script_result(&in_private_mounts(&script));
+    assert!(all.contains("\"target/mnt\""), "{all}");
+    // target/ holds big.bin (200000), y.o (50000) and nothing from the mount.
+    assert!(all.contains("\"bytes\": 250000"), "{all}");
+    assert!(!all.contains("precious"), "{all}");
+}

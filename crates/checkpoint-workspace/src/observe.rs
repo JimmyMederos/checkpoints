@@ -23,6 +23,7 @@
 //! anything that does; the same reasoning keeps the stat cache's probe
 //! path-based.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -112,10 +113,15 @@ fn observe_inner(
             extra_protected_names: &EXTRA_PROTECTED_NAMES,
         },
     )?;
-    let (ignored_roots, mut cannot_tell, protected_in_ignored) = match measure_under {
+    let Measured {
+        roots: ignored_roots,
+        mut cannot_tell,
+        metadata: protected_in_ignored,
+        mounts: mounts_in_ignored,
+    } = match measure_under {
         Some(root) => measure_ignored(root, &observed.ignored),
-        None => (
-            observed
+        None => Measured {
+            roots: observed
                 .ignored
                 .iter()
                 .map(|row| IgnoredRoot {
@@ -124,10 +130,13 @@ fn observe_inner(
                     bytes: 0,
                 })
                 .collect(),
-            Vec::new(),
-            Vec::new(),
-        ),
+            ..Measured::default()
+        },
     };
+    let mut mounts = observed.walk.mounts;
+    mounts.extend(mounts_in_ignored);
+    mounts.sort_by(|a, b| checkpoint_capture::utf16_code_unit_cmp(a, b));
+    mounts.dedup();
     cannot_tell.extend(observed.unreadable.into_iter().map(|row| CannotTell {
         path: row.path,
         code: row.code,
@@ -143,9 +152,22 @@ fn observe_inner(
         ignored_roots,
         protected: observed.protected,
         cannot_tell,
-        mounts: observed.walk.mounts,
+        mounts,
         protected_in_ignored,
     })
+}
+
+/// What measuring the ignored paths found.
+#[derive(Default)]
+struct Measured {
+    roots: Vec<IgnoredRoot>,
+    cannot_tell: Vec<CannotTell>,
+    /// Protected metadata beneath an ignored root.
+    metadata: Vec<String>,
+    /// Mount points beneath an ignored root: another filesystem's data, so
+    /// neither counted as this tree's bytes nor read (a network mount here
+    /// would turn a status into an hours-long crawl).
+    mounts: Vec<String>,
 }
 
 /// One directory still to be counted.
@@ -164,6 +186,11 @@ struct Shared {
     errors: Mutex<Vec<CannotTell>>,
     /// Protected metadata met beneath an ignored root.
     metadata: Mutex<Vec<String>>,
+    /// The mount points beneath the tree, from the kernel's table: never
+    /// entered or counted.
+    mount_points: HashSet<String>,
+    /// The ones met (a subset of `mount_points`).
+    mounts_met: Mutex<Vec<String>>,
 }
 
 /// Names that are version-control or workspace metadata wherever they sit.
@@ -217,10 +244,14 @@ fn join_rel(root: &Path, rel: &str) -> PathBuf {
 
 /// Count files and bytes beneath each pruned path, and note any protected
 /// metadata beneath them.
-fn measure_ignored(
-    root: &Path,
-    pruned: &[PrunedRow],
-) -> (Vec<IgnoredRoot>, Vec<CannotTell>, Vec<String>) {
+fn measure_ignored(root: &Path, pruned: &[PrunedRow]) -> Measured {
+    // A table that cannot be read leaves nothing to skip; the walk has
+    // already reported the unreadable table, so this stays a plain count.
+    let mount_points: HashSet<String> = checkpoint_fs::mounts::nested_mounts(root)
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let mut mounts_met: Vec<String> = Vec::new();
     let mut roots: Vec<IgnoredRoot> = pruned
         .iter()
         .map(|row| IgnoredRoot {
@@ -232,6 +263,10 @@ fn measure_ignored(
     let mut cannot_tell = Vec::new();
     let mut dirs = Vec::new();
     for (index, row) in pruned.iter().enumerate() {
+        if mount_points.contains(&row.path) {
+            mounts_met.push(row.path.clone());
+            continue;
+        }
         let abs = join_rel(root, &row.path);
         // The walk saw a directory (or could not say): lstat decides, and an
         // ignored symlink is counted as the link, never followed.
@@ -260,7 +295,12 @@ fn measure_ignored(
         }
     }
     if dirs.is_empty() {
-        return (roots, cannot_tell, Vec::new());
+        return Measured {
+            roots,
+            cannot_tell,
+            metadata: Vec::new(),
+            mounts: mounts_met,
+        };
     }
 
     let shared = Shared {
@@ -270,6 +310,8 @@ fn measure_ignored(
         bytes: roots.iter().map(|_| AtomicU64::new(0)).collect(),
         errors: Mutex::new(Vec::new()),
         metadata: Mutex::new(Vec::new()),
+        mount_points,
+        mounts_met: Mutex::new(mounts_met),
     };
     for job in dirs {
         shared.push(job);
@@ -298,7 +340,16 @@ fn measure_ignored(
         .into_inner()
         .unwrap_or_else(|p| p.into_inner());
     metadata.sort_by(|a, b| checkpoint_capture::utf16_code_unit_cmp(a, b));
-    (roots, cannot_tell, metadata)
+    let mounts = shared
+        .mounts_met
+        .into_inner()
+        .unwrap_or_else(|p| p.into_inner());
+    Measured {
+        roots,
+        cannot_tell,
+        metadata,
+        mounts,
+    }
 }
 
 fn worker(shared: &Shared) {
@@ -334,6 +385,15 @@ fn scan_dir(shared: &Shared, job: &Job) {
         };
         let name = entry.file_name().to_string_lossy().into_owned();
         let rel = format!("{}/{name}", job.rel);
+        // Another filesystem's data: named, never entered, never counted.
+        if !shared.mount_points.is_empty() && shared.mount_points.contains(&rel) {
+            shared
+                .mounts_met
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(rel);
+            continue;
+        }
         let kind = match entry.file_type() {
             Ok(kind) => kind,
             Err(err) => {
