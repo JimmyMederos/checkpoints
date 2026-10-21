@@ -238,20 +238,27 @@ pub fn garbage_collect(request: GcRequest) -> Result<GcOutcome, CheckpointError>
         lines.extend(rescue::lines(&rescue_plan, None));
         lines.extend(stale_tmp.lines());
         lines.extend(status);
-        lines.push(if plan.collectable.is_empty() && rescue_plan.close.is_empty() {
-            "Nothing is collectable, so --yes would free nothing.".to_string()
-        } else if plan.collectable.is_empty() {
-            format!(
-                "--yes would close {} rescue head(s) but free no bytes yet.   (this run deleted nothing)",
-                rescue_plan.close.len()
-            )
-        } else {
-            format!(
-                "To FREE those {} object(s), {} bytes, re-run: ckpt gc --yes   (this run deleted nothing)",
-                plan.collectable.len(),
-                checkpoint_format::parse::js_number_to_string(plan.collectable_bytes)
-            )
-        });
+        lines.push(
+            if plan.collectable.is_empty() && rescue_plan.close.is_empty() {
+                "Nothing is collectable, so `ckpt gc --yes` would free nothing.".to_string()
+            } else if plan.collectable.is_empty() {
+                format!(
+                    "`ckpt gc --yes` would close {} rescue head(s) but free no bytes yet.",
+                    rescue_plan.close.len()
+                )
+            } else {
+                format!(
+                    "Run `ckpt gc --yes` to free those {} object(s), {} bytes.",
+                    plan.collectable.len(),
+                    checkpoint_format::parse::js_number_to_string(plan.collectable_bytes)
+                )
+            },
+        );
+        // First, so it is the first thing read: this was not a collection.
+        lines.insert(
+            0,
+            "PREVIEW: nothing was deleted. This shows what `ckpt gc --yes` would do.".to_string(),
+        );
         return Ok(GcOutcome { payload, lines });
     }
 

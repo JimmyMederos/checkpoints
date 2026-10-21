@@ -96,3 +96,15 @@ discovered root, and keep their `--dry-run` / `--yes` consent.
 | H47 | S2 | A workspace tree (a `.checkpoint-workspace` marker) is saved onto the project's head, recording the wrong directory there and bypassing the workspace's own head | `save` refuses with `save/workspace-tree` naming `ckpt ws save <name>`, whether the tree is the working directory's ancestor, `--root`, or `--root` with `--store`; the project directory itself may carry the marker and still saves | `h47_a_workspace_tree_is_never_saved_onto_the_projects_head`, `h47_the_project_directory_itself_may_be_adopted_as_a_workspace_and_still_saves` | closed |
 | H48 | S2 | A moved or copied project (its `.checkpoints` copied with it) saves into a store whose head was captured from another directory, so one store holds two projects' lines and a `load` restores the wrong one | a pairing the person did not state must match the head's root identity (`save/root-mismatch`; a legacy identity cannot confirm and refuses `save/root-unconfirmed`); a store named by `--store` alone derives its root from the store's parent and is checked too | `h48_a_copied_project_does_not_save_into_the_original_store_unless_told_to`, `h48_a_store_named_by_flag_alone_still_has_its_directory_confirmed` | closed |
 | H49 | S2 | A restore verb run from a subdirectory with a store found above acts on the subdirectory as if it were the project | `load`, `take` and `restore-files` still act on `--root` or the working directory; the root-identity guard refuses (`files/root-mismatch`) before anything is deleted | `h49_restore_verbs_found_from_a_subdirectory_never_act_on_the_wrong_directory` | closed |
+
+## The rescue before a restore
+
+`load`, `take` and `restore-files` save the directory as it is onto a safety
+head before they delete or overwrite anything. Into a directory that holds
+nothing, that head would hold nothing, so it is not made (the output says "the
+directory was empty, so there was nothing to rescue", and `--json` has
+`rescue_ref: null`). Skipping a safety net is a safety change.
+
+| ID | Sev | Hazard | Mitigation | Test | Status |
+|---|---|---|---|---|---|
+| H50 | S2 | The rescue is skipped for a directory that is not empty (a file the capture cannot read, a mount point, a special file), so a restore replaces or deletes it with nothing saved | the rescue captures the directory first, with the scope the restore works in, and is skipped only when that capture holds no entry AND skipped nothing; anything it could not claim keeps the rescue (and an unreadable file refuses the restore) | `h50_a_file_the_rescue_cannot_read_is_never_taken_for_an_empty_directory`, `h50_a_directory_with_anything_the_restore_replaces_still_gets_its_rescue`, `h50_restore_files_into_an_empty_directory_makes_no_rescue_head`, `h50_load_and_take_into_an_empty_directory_make_no_rescue_head_either`, `checkpoint_reconcile::tests::only_a_capture_with_no_entry_and_nothing_skipped_holds_nothing` | closed |

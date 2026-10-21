@@ -76,6 +76,18 @@ impl checkpoint_reconcile::RescueSink for StoreRescue {
             )
         })?;
 
+        // The rescue is a copy of what the restore may delete or overwrite,
+        // taken with the same scope the restore works in. A capture that holds
+        // no entry AND skipped nothing (no unreadable file, no mount point, no
+        // special file) proves there is none, and no head is made to hold
+        // nothing. Anything the capture could not see keeps the rescue.
+        if checkpoint_reconcile::capture_holds_nothing(&outcome) {
+            return Ok(RescueRef {
+                ref_: checkpoint_reconcile::NOTHING_TO_RESCUE.to_string(),
+                head: None,
+            });
+        }
+
         let now_ms = || {
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

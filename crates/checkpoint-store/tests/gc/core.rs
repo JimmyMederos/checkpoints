@@ -68,8 +68,9 @@ fn report_is_read_only_and_carries_the_complete_plan_shape() {
     assert_eq!(std::fs::read(blob).unwrap(), before_blob);
     assert!(!root.join("gc").exists());
     assert_eq!(
-        &outcome.lines[..2],
+        &outcome.lines[..3],
         &[
+            "PREVIEW: nothing was deleted. This shows what `ckpt gc --yes` would do.",
             "This collection would FREE 2 object(s), 26 bytes.",
             "Keeping 9 object(s), 3902 bytes, reachable from 4 root(s) across 2 checkpoint(s).",
         ]
@@ -77,8 +78,8 @@ fn report_is_read_only_and_carries_the_complete_plan_shape() {
     assert_eq!(
         outcome.lines[outcome.lines.len() - 2..],
         [
-            "NOTHING WAS COLLECTED by this plan — planning decides and never deletes.",
-            "To FREE those 2 object(s), 26 bytes, re-run: ckpt gc --yes   (this run deleted nothing)",
+            "Nothing was deleted: this was only a preview.",
+            "Run `ckpt gc --yes` to free those 2 object(s), 26 bytes.",
         ]
     );
     std::fs::remove_dir_all(root).unwrap();

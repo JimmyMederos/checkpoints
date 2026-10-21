@@ -327,11 +327,13 @@ pub fn take_files(
         Some(&captured),
         thresholds,
     )?;
+    let rescue_ref = checkpoint_reconcile::rescue_ref_or_none(taken.rescue_ref.clone());
 
     let mut lines = vec![
-        format!(
-            "rescued the pre-take tree as checkpoint {} BEFORE writing anything",
-            taken.rescue_ref.clone().unwrap_or_default()
+        checkpoint_reconcile::rescue_sentence(
+            "pre-take",
+            rescue_ref.as_deref(),
+            "BEFORE writing anything",
         ),
         format!(
             "took {} file(s) from {} ({} of them OVERWRITING {} bytes of changed content), {} already matched",
@@ -411,7 +413,7 @@ pub fn take_files(
         lines,
         announcement: Some(announcement),
         assessment: Some(assessment),
-        rescue_ref: taken.rescue_ref,
+        rescue_ref,
         rescue_head: taken.rescue_head,
         written: taken.written.len(),
         verified: taken.verified.len(),

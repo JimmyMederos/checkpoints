@@ -49,7 +49,7 @@ pub(crate) fn collection(plan: &CollectionPlan) -> Vec<String> {
     lines.push(if plan.swept {
         "The sweep RAN.".to_string()
     } else {
-        "NOTHING WAS COLLECTED by this plan — planning decides and never deletes.".to_string()
+        "Nothing was deleted: this was only a preview.".to_string()
     });
     lines
 }

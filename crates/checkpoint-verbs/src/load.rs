@@ -495,6 +495,7 @@ where
         Some(captured),
         thresholds,
     )?;
+    let rescue_ref = checkpoint_reconcile::rescue_ref_or_none(executed.rescue_ref.clone());
 
     // THE ORDER-LAW WINDOW (declared Rust advantage): files are at the
     // save point and `current` is unmoved. A kill here recovers by simply
@@ -559,13 +560,14 @@ where
         current: Some(moved.current),
         notices: moved.notices.into_iter().map(notice_from_row).collect(),
         sentence: Some(sentence),
-        lines: vec![format!(
-            "rescued the pre-load tree as checkpoint {} BEFORE writing anything",
-            executed.rescue_ref.clone().unwrap_or_default()
+        lines: vec![checkpoint_reconcile::rescue_sentence(
+            "pre-load",
+            rescue_ref.as_deref(),
+            "BEFORE writing anything",
         )],
         announcement: Some(announcement),
         assessment: Some(assessment),
-        rescue_ref: executed.rescue_ref,
+        rescue_ref,
         rescue_head: executed.rescue_head,
         summary: Some(summary),
         deleted: executed.deleted,

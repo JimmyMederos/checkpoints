@@ -113,8 +113,48 @@ pub struct RescueRef {
 }
 
 /// THE RESCUE RULE, as a type: there is deliberately no flag to skip it.
+///
+/// A sink may answer [`NOTHING_TO_RESCUE`] and only that way skip: when the
+/// capture it just took holds nothing and skipped nothing, there is nothing
+/// in the directory for the restore to lose, and a head holding nothing
+/// protects nobody.
 pub trait RescueSink {
     fn capture(&self, root: &Path) -> Result<RescueRef, CheckpointError>;
+}
+
+/// The reference a [`RescueSink`] returns when the directory held nothing.
+/// It is not a checkpoint; [`rescue_ref_or_none`] turns it into `None`.
+pub const NOTHING_TO_RESCUE: &str = "nothing-to-rescue";
+
+/// Does this capture prove the directory holds nothing a restore could lose?
+/// It must have no entry AND no skipped one: an unreadable file, a mount
+/// point or a special file is something the walk could not claim, and a
+/// directory with one of those is not known to be empty. A payload of an
+/// unexpected shape proves nothing.
+pub fn capture_holds_nothing(outcome: &checkpoint_capture::CaptureOutcome) -> bool {
+    outcome.notices.is_empty()
+        && outcome
+            .payload
+            .as_object()
+            .and_then(|payload| payload.get("entries"))
+            .and_then(checkpoint_format::JsonValue::as_array)
+            .is_some_and(|entries| entries.is_empty())
+}
+
+/// `Some(ref)` for a rescue that exists, `None` for none or the
+/// [`NOTHING_TO_RESCUE`] answer.
+pub fn rescue_ref_or_none(rescue_ref: Option<String>) -> Option<String> {
+    rescue_ref.filter(|r| r != NOTHING_TO_RESCUE)
+}
+
+/// The sentence a restore-like verb prints about its rescue: where the old
+/// tree went (`what` is `pre-load`, `pre-take` or `pre-restore`; `tail` says
+/// before what), or that the directory was empty and there was none.
+pub fn rescue_sentence(what: &str, rescue_ref: Option<&str>, tail: &str) -> String {
+    match rescue_ref {
+        Some(rescue_ref) => format!("rescued the {what} tree as checkpoint {rescue_ref} {tail}"),
+        None => "the directory was empty, so there was nothing to rescue".to_string(),
+    }
 }
 
 /// The write-authority token for live-tree mutation (GATE4-INTERFACES.md
@@ -322,5 +362,74 @@ mod authority_tests {
         let rooted2 = checkpoint_fs::PlatformRootedDir::open(&real).unwrap();
         assert!(LiveTreeAuthority::from_rooted(rooted2, &other).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use checkpoint_capture::payload::{Notice, NoticeRow};
+    use checkpoint_capture::CaptureOutcome;
+    use checkpoint_format::{JsonObject, JsonValue};
+
+    fn outcome(entries: Vec<JsonValue>, notices: Vec<Notice>) -> CaptureOutcome {
+        CaptureOutcome {
+            payload: JsonValue::Object(JsonObject::from([("entries", JsonValue::Array(entries))])),
+            notices,
+        }
+    }
+
+    #[test]
+    fn only_a_capture_with_no_entry_and_nothing_skipped_holds_nothing() {
+        assert!(capture_holds_nothing(&outcome(vec![], vec![])));
+        // One entry: something to lose.
+        assert!(!capture_holds_nothing(&outcome(
+            vec![JsonValue::Object(JsonObject::new())],
+            vec![]
+        )));
+        // Nothing recorded but something the walk could not claim (an
+        // unreadable file, a mount point): the directory is not known empty.
+        let skipped = Notice {
+            code: "files/mount-point-skipped",
+            level: "notice",
+            total_skipped: 1,
+            rows: vec![NoticeRow {
+                path: "mnt".to_string(),
+                kind: "mount".to_string(),
+            }],
+        };
+        assert!(!capture_holds_nothing(&outcome(vec![], vec![skipped])));
+        // A payload that is not the expected shape proves nothing.
+        let odd = CaptureOutcome {
+            payload: JsonValue::Null,
+            notices: vec![],
+        };
+        assert!(!capture_holds_nothing(&odd));
+        let odd = CaptureOutcome {
+            payload: JsonValue::Object(JsonObject::new()),
+            notices: vec![],
+        };
+        assert!(!capture_holds_nothing(&odd));
+    }
+
+    #[test]
+    fn the_sentinel_is_never_shown_as_a_rescue() {
+        assert_eq!(rescue_ref_or_none(None), None);
+        assert_eq!(
+            rescue_ref_or_none(Some(NOTHING_TO_RESCUE.to_string())),
+            None
+        );
+        assert_eq!(
+            rescue_ref_or_none(Some("pre-restore-1021@1a2b3c4d".to_string())),
+            Some("pre-restore-1021@1a2b3c4d".to_string())
+        );
+        assert_eq!(
+            rescue_sentence("pre-load", Some("pre-load-1021@1a2b3c4d"), "BEFORE deleting anything"),
+            "rescued the pre-load tree as checkpoint pre-load-1021@1a2b3c4d BEFORE deleting anything"
+        );
+        assert_eq!(
+            rescue_sentence("pre-load", None, "BEFORE deleting anything"),
+            "the directory was empty, so there was nothing to rescue"
+        );
     }
 }

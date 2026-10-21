@@ -866,9 +866,11 @@ pub fn cmd_restore_files(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
         executed.verified.len(),
         post.count(),
     );
-    let rescue_line = format!(
-        "rescued the pre-restore tree as checkpoint {} BEFORE deleting anything",
-        executed.rescue_ref.clone().unwrap_or_default()
+    let rescue_ref = checkpoint_reconcile::rescue_ref_or_none(executed.rescue_ref.clone());
+    let rescue_line = checkpoint_reconcile::rescue_sentence(
+        "pre-restore",
+        rescue_ref.as_deref(),
+        "BEFORE deleting anything",
     );
     // THE CONSENT ECHO (review Finding 4): the frozen JS renders the
     // announcement for a dry run only, but a cross-root restore has accepted
@@ -946,8 +948,8 @@ fn consequence_payload(
         );
         o.set(
             "rescue_ref",
-            match &executed.rescue_ref {
-                Some(r) => JsonValue::from(r.as_str()),
+            match checkpoint_reconcile::rescue_ref_or_none(executed.rescue_ref.clone()) {
+                Some(r) => JsonValue::from(r),
                 None => JsonValue::Null,
             },
         );

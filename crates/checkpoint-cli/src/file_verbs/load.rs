@@ -27,6 +27,10 @@ fn files_json(outcome: &LoadOutcome) -> Result<JsonValue, checkpoint_format::Che
     if let Some(rescue_ref) = outcome.rescue_ref.as_deref() {
         files.set("rescue_ref", JsonValue::from(rescue_ref));
         files.set("rescue_head", nullable(outcome.rescue_head.as_deref()));
+    } else if outcome.files_state == "restored" {
+        // The directory was empty: there was nothing to rescue.
+        files.set("rescue_ref", JsonValue::Null);
+        files.set("rescue_head", JsonValue::Null);
     }
     if let Some(summary) = outcome.summary.as_ref() {
         files.set("summary", JsonValue::Object(summary.clone()));
@@ -130,9 +134,10 @@ pub(crate) fn cmd_load(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i
         if outcome.files_state == "restored" {
             let summary = outcome.summary.as_ref().expect("restored load summary");
             let count = |key| summary.get(key).and_then(JsonValue::as_int).unwrap_or(0);
-            lines.push(format!(
-                "rescued the pre-load tree as checkpoint {} BEFORE deleting anything",
-                outcome.rescue_ref.as_deref().unwrap_or_default()
+            lines.push(checkpoint_reconcile::rescue_sentence(
+                "pre-load",
+                outcome.rescue_ref.as_deref(),
+                "BEFORE deleting anything",
             ));
             lines.push(format!(
                 "deleted {} file(s), wrote {} ({} of them OVERWRITING {} bytes of changed content), verified {} already correct",

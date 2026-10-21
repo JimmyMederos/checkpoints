@@ -45,10 +45,12 @@ fn public_surface_and_ordinary_accounting_are_exact() {
     let temp = TempDir::new("ordinary");
     fs::create_dir(temp.path().join("large")).unwrap();
     fs::create_dir(temp.path().join("small")).unwrap();
+    fs::create_dir(temp.path().join("target")).unwrap();
     fs::write(temp.path().join("root.txt"), b"123").unwrap();
     fs::write(temp.path().join("large/a"), vec![0_u8; 10]).unwrap();
     fs::write(temp.path().join("large/b"), vec![0_u8; 5]).unwrap();
     fs::write(temp.path().join("small/c"), b"1").unwrap();
+    fs::write(temp.path().join("target/o"), vec![0_u8; 7]).unwrap();
     let root = PlatformRootedDir::open(temp.path()).unwrap();
 
     let request = SizeReportRequest {
@@ -59,23 +61,30 @@ fn public_surface_and_ordinary_accounting_are_exact() {
         budgets: WalkBudgets::default(),
     };
     let report = size_report(temp.path(), &root, request).unwrap();
-    assert_eq!(report.total_bytes.get(), 19.0);
-    assert_eq!(report.total_files.get(), 4.0);
+    assert_eq!(report.total_bytes.get(), 26.0);
+    assert_eq!(report.total_files.get(), 5.0);
     assert_eq!(
         report
             .directories
             .iter()
             .map(|row| (row.path.as_str(), row.bytes.get(), row.files.get()))
             .collect::<Vec<_>>(),
-        vec![("large", 15.0, 2.0), (".", 3.0, 1.0), ("small", 1.0, 1.0)]
+        vec![
+            ("large", 15.0, 2.0),
+            ("target", 7.0, 1.0),
+            (".", 3.0, 1.0),
+            ("small", 1.0, 1.0)
+        ]
     );
-    assert_eq!(report.suggestions.len(), 2);
-    assert_eq!(report.suggestions[0].pattern, "large/");
-    assert_eq!(report.suggestions[0].bytes.get(), 15.0);
-    assert_eq!(report.suggestions[0].files.get(), 2.0);
+    // Size alone suggests nothing: only the build-output directory is a
+    // candidate, with the reason it is one.
+    assert_eq!(report.suggestions.len(), 1);
+    assert_eq!(report.suggestions[0].pattern, "target/");
+    assert_eq!(report.suggestions[0].bytes.get(), 7.0);
+    assert_eq!(report.suggestions[0].files.get(), 1.0);
     assert_eq!(
         report.suggestions[0].reason,
-        "largest directories in this root — exclude only if you do not want them checkpointed"
+        "Cargo build output, rebuilt by `cargo build`"
     );
     assert_eq!(report.root_id.len(), 3 + 32);
     assert!(report.root_id.starts_with("r2-"));

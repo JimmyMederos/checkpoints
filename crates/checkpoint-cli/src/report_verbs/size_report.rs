@@ -101,14 +101,22 @@ fn report_lines(report: &SizeReport, root: &std::path::Path) -> Vec<String> {
             "Candidates for {} — NOT applied, nothing was written:",
             report.ignore_file
         ));
-        lines.extend(
-            report
-                .suggestions
-                .iter()
-                .map(|row| format!("  {}", row.pattern)),
-        );
+        lines.extend(report.suggestions.iter().map(|row| {
+            format!(
+                "  {:<20}{:>10}  {}",
+                row.pattern,
+                bytes(row.bytes.get()),
+                row.reason
+            )
+        }));
         lines.push(format!(
             "Add the ones you do not want checkpointed to {} yourself.",
+            report.ignore_file
+        ));
+    } else if report.total_files.get() > 0.0 {
+        lines.push(String::new());
+        lines.push(format!(
+            "Nothing here looks like build output, so no lines are suggested for {}.",
             report.ignore_file
         ));
     }
