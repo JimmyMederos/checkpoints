@@ -1,5 +1,4 @@
-//! `load_save_file` — `load` PUTS THE FILES BACK (port of frozen
-//! `load-verb.mjs`; oracle pins in GATE4-WAVE3-PLAN.md).
+//! `load_save_file` — `load` PUTS THE FILES BACK.
 //!
 //! THE ORDER IS FILES-THEN-POINTER, chosen by which failure is
 //! survivable: a failed pointer move leaves the TREE at the save point
@@ -37,7 +36,7 @@ use crate::plan::{
 /// The rescue head's basis, so a pre-load rescue is named for what displaced it.
 const RESCUE_BASIS: &str = "load";
 
-/// A loud-or-quiet note riding back beside the outcome (JS notice shape).
+/// A loud-or-quiet note riding back beside the outcome.
 #[derive(Debug, Clone)]
 pub struct Notice {
     pub level: &'static str,
@@ -103,7 +102,7 @@ pub struct LoadOutcome {
     /// The tip pinned BEFORE anything was planned.
     pub pinned_tip: String,
     pub files_state: &'static str,
-    /// Frozen `prepareFiles` context, derived during the engine's single plan.
+    /// The files-preparation context, derived during the engine's single plan.
     pub files: JsonObject,
     /// Set when this run moved the pointer onto `name`.
     pub current: Option<String>,
@@ -226,7 +225,7 @@ fn records_reader(publisher: &Publisher) -> RecordStoreReader {
 }
 
 fn current_name(current: &CurrentHead) -> Option<String> {
-    // The reader hands back the `name` VALUE itself (heads.mjs parity).
+    // The reader hands back the `name` VALUE itself.
     match current {
         CurrentHead::Name(value) => value.as_str().map(str::to_string),
         _ => None,
@@ -287,7 +286,7 @@ where
         )?;
     }
 
-    // ACQUIRE FIRST (Wave-3 review P1): planning observes through THIS
+    // ACQUIRE FIRST: planning observes through THIS
     // handle, so the plan belongs to the directory execution will own.
     let target_root_for_open = root.map(checkpoint_capture::walk::lexical_resolve);
     let authority = match &target_root_for_open {
@@ -707,9 +706,9 @@ fn publisher_registry() -> checkpoint_history::lanes::LaneRegistryReader {
     checkpoint_history::lanes::LaneRegistryReader::engine_lanes()
 }
 
-/// One sentence carrying BOTH halves of what `load` does (byte-exact port
-/// of load-verb.mjs:277-289). A ceremony that states the cheap half of a
-/// destructive act and omits the expensive one is every ceremony defect
+/// One sentence carrying BOTH halves of what `load` does (byte-exact; the
+/// wording is part of the contract). A ceremony that states the cheap half
+/// of a destructive act and omits the expensive one is every ceremony defect
 /// this engine's hazard register has taken.
 pub fn load_sentence(
     name: &str,
@@ -746,7 +745,7 @@ fn leaving_clause(previous: Option<&str>, name: &str) -> String {
     }
 }
 
-/// The FULL machine contract (load-verb.mjs:168-183): the refusal detail
+/// The FULL machine contract: the refusal detail
 /// carries the sentence, both identity fields, and the complete measured
 /// announcement + assessment — never a reduced summary of itself.
 #[allow(clippy::too_many_arguments)]

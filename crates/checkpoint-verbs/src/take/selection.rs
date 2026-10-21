@@ -39,7 +39,7 @@ pub(super) fn normalize_selectors(
         if text.is_empty() {
             continue;
         }
-        // JS path.resolve(targetRoot, text): an ABSOLUTE input REPLACES
+        // path.resolve(targetRoot, text): an ABSOLUTE input REPLACES
         // the base, so it lands wherever it points — outside this take.
         let resolved: PathBuf = if Path::new(text).is_absolute() {
             checkpoint_capture::walk::lexical_resolve(Path::new(text))
@@ -118,7 +118,7 @@ fn lexical_boundary(
             return Some("state-lane-floor".to_string());
         }
     }
-    // Scan RELATIVE segments only (JS scans path.relative(root, resolved)):
+    // Scan RELATIVE segments only (path.relative(root, resolved)):
     // an ancestor directory literally named .git above the project must
     // never make every selector refuse.
     if let Ok(rel) = resolved.strip_prefix(root) {
@@ -242,7 +242,7 @@ pub(super) fn select_entries(
     })
 }
 
-/// JS store.resolve parity: a HEAD NAME first, then a record id / hex
+/// Reference resolution: a HEAD NAME first, then a record id / hex
 /// serial prefix.
 pub(super) fn resolve_reference(
     publisher: &Publisher,
@@ -275,7 +275,7 @@ pub(super) fn resolve_reference(
 }
 
 /// `<head>@<record-id>` when a head currently names the resolved record;
-/// `None` for raw serial/id takes (JS take pins no tip).
+/// `None` for raw serial/id takes (they pin no tip).
 pub(super) fn head_witness(
     publisher: &Publisher,
     reference: &str,

@@ -1,4 +1,4 @@
-//! Wave-3 ruling: malformed persisted head targets converge on the canonical
+//! Malformed persisted head targets converge on the canonical
 //! `record/bad-id` owner before either file engine can write anything.
 
 use std::path::{Path, PathBuf};

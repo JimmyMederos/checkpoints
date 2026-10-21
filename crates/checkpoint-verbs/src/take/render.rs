@@ -7,8 +7,8 @@ pub(super) fn short_id(id: &str) -> String {
     id.chars().take(8).collect()
 }
 
-/// ONE SENTENCE CARRYING THE WHOLE CONSEQUENCE (byte-exact port of
-/// take-verb.mjs:367-387). The no-delete promise is IN the sentence,
+/// ONE SENTENCE CARRYING THE WHOLE CONSEQUENCE (byte-exact; the wording is
+/// part of the contract). The no-delete promise is IN the sentence,
 /// because the reader deciding whether to type yes is reading this line.
 pub(super) fn take_sentence(
     reference: &str,
@@ -19,8 +19,8 @@ pub(super) fn take_sentence(
     let overwrites = announcement.overwrite_count();
     let overwrite_bytes = announcement.overwrite_bytes();
     let writes = (announcement.creates.len() + announcement.relinks.len()) as u64;
-    // BYTE-EXACT against take-verb.mjs:382-386 — one clause for both
-    // create and relink counts, exactly as the oracle prints them.
+    // BYTE-EXACT — one clause for both
+    // create and relink counts.
     format!(
         "Taking {taking} file(s) out of \"{reference}\" into {}. \
          {writes} will be written where nothing is now and {overwrites} will OVERWRITE \
@@ -31,7 +31,7 @@ pub(super) fn take_sentence(
 }
 
 /// The plan as lines — take's own voice over the SAME announcement object
-/// `restore-files` renders (port of take-verb.mjs:398-465). Not
+/// `restore-files` renders. Not
 /// `render_announcement`: that opens with the delete count, and for a
 /// take the true value is always 0.
 #[allow(clippy::too_many_arguments)]
@@ -169,7 +169,7 @@ pub(super) fn render_take(
     lines
 }
 
-/// The FULL machine contract (take-verb.mjs:151-168): sentence, from,
+/// The FULL machine contract: sentence, from,
 /// root, destructive INSIDE the consequence, the taking list, and the
 /// complete measured announcement + assessment.
 #[allow(clippy::too_many_arguments)]

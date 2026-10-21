@@ -9,12 +9,12 @@ use super::common::{
 use super::support::{args, authority, files_payload, FakeRescue, THRESHOLDS};
 
 // ---------------------------------------------------------------------------
-// restore-ignore-set-drift.mjs — §2a law 1, split into its honest halves.
+// IGNORE-SET DRIFT — restore torture law 1, split into its honest halves.
 //
 // (a) EXECUTOR HALF: the executor is MANIFEST-authoritative. A
 // `.ckptignore` appearing in the TARGET tree after capture grants
 // NOTHING; a manifest-deleted file is deleted. The machine's current ignore
-// set is never consulted (files-lane.mjs:887 "ignore-set-from-machine").
+// set is never consulted ("ignore-set-from-machine").
 #[test]
 fn ignore_drift_executor_half_manifest_is_authoritative() {
     let t = TempDir::new("ignoredrift");
@@ -103,7 +103,7 @@ fn manifest_paths(payload: &JsonValue) -> Vec<String> {
         .collect()
 }
 
-/// (c) CAPTURE-TIME IGNORE SUITE (restore-ignore-set-drift.mjs, the half
+/// (c) CAPTURE-TIME IGNORE SUITE (the half
 /// that watches the CAPTURE side of the drift): the ignore set is read
 /// LIVE at each capture — changing `.ckptignore` between captures
 /// changes what the manifest holds — while RESTORE stays bound to the
@@ -113,14 +113,14 @@ fn manifest_paths(payload: &JsonValue) -> Vec<String> {
 ///   1. capture with `.ckptignore` naming secret.txt -> manifest LACKS it;
 ///   2. rewrite the ignore file EMPTY, capture again -> manifest now HAS it
 ///      (a live ignore change is honored at capture time, never frozen);
-///   3. THE DRIFT LAW (the TS probe's claim verbatim): restoring the FIRST
+///   3. THE DRIFT LAW: restoring the FIRST
 ///      checkpoint over the tree that now contains secret.txt must NEVER
 ///      delete it — absence-because-ignored and absence-because-deleted
 ///      are different facts, and the ignore set captured WITH the manifest
 ///      is part of the checkpoint. The planner lists no delete row for it,
 ///      and the executor (through the public load verb) leaves it standing
 ///      byte-exact. (A looser live ignore set cannot turn "never had an
-///      opinion" into "delete it" — test/probes/restore-ignore-set-drift.mjs.)
+///      opinion" into "delete it".)
 #[test]
 fn capture_ignores_across_live_changes() {
     let base = TempDir::new("ignoredrift-capture");
@@ -214,7 +214,7 @@ fn capture_ignores_across_live_changes() {
     assert!(!rescue_heads(&store, "load").is_empty());
 }
 
-/// (d) MISSING IGNORE METADATA REFUSES (restore-ignore-set-drift.mjs): a
+/// (d) MISSING IGNORE METADATA REFUSES: a
 /// files-lane payload WITHOUT the ignore key is a manifest whose authority
 /// nobody can state — the lane codec refuses it with the EXACT typed code
 /// rather than silently widening to "no opinion".

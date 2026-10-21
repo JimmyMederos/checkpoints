@@ -4,15 +4,15 @@ use super::common::{
 use super::support::THRESHOLDS;
 
 // ---------------------------------------------------------------------------
-// ENGINE BOUNDARY: THE ROOT IS NEVER INVENTED (Wave-4 correction). Neither
+// ENGINE BOUNDARY: THE ROOT IS NEVER INVENTED. Neither
 // composition verb falls back to the process cwd when a root is omitted —
 // both refuse with their own typed code. A silent cwd fallback would make
 // "where am I?" decide which tree gets destroyed.
 //
-// FUTURE CLI WIRING (documented, not yet executable): when the Gate-5 CLI
-// binary exists, its arg-wiring test belongs HERE too — `checkpoint load
-// <name>` with no --root must surface THIS refusal to the user rather than
-// defaulting to cwd. The library law below pins everything the CLI can
+// CLI WIRING: the CLI's arg-wiring test lives with the CLI —
+// `checkpoint load <name>` with no --root must surface THIS refusal to the
+// user rather than defaulting to cwd. The library law below pins everything
+// the CLI can
 // inherit; only the argv->Option<&Path> plumbing remains.
 #[test]
 fn engine_boundary_omitted_root_refuses() {

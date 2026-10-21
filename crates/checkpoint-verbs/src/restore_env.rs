@@ -13,7 +13,7 @@ fn flatten(error: checkpoint_history::error::Error) -> CheckpointError {
 
 /// One live ENV provider available to restore.
 pub trait EnvRestoreProvider {
-    /// Frozen provider name, such as `process`.
+    /// Provider name, such as `process`.
     fn name(&self) -> &str;
     /// The one authority scope this adapter accepts.
     fn scope(&self) -> &str;
@@ -60,7 +60,7 @@ pub struct EnvRestoreOutcome {
     pub capture: JsonValue,
     /// Full lane plan, including excluded lanes and notices.
     pub plan: PlanRestore,
-    /// Full frozen plan notice rows, including capture provenance notices.
+    /// Full plan notice rows, including capture provenance notices.
     pub notices: Vec<JsonValue>,
     /// ENV rows this command would apply.
     pub would_apply: Vec<PlanApply>,

@@ -10,12 +10,12 @@ use super::common::{
 use super::support::THRESHOLDS;
 
 // ---------------------------------------------------------------------------
-// restore-ceremony.mjs — THE REAL-BINARY RUNGS. The TS probe's evidence is
+// THE RESTORE CEREMONY — THE REAL-PROCESS RUNGS. The evidence is
 // USER-VISIBLE behavior in a process the harness does not share memory
 // with: the measured consequence printed by a dry run, the refusal
 // sentence when no yes was given, and the rescue line plus pointer move
-// after a consented run. There is no CLI binary yet, so this lane maps
-// those rungs onto OUT-OF-PROCESS invocations of the same public verb the
+// after a consented run. These rungs are OUT-OF-PROCESS invocations of the
+// same public verb the
 // CLI will call (`checkpoint load <name> --root <dir> [--yes]` <=>
 // `load_save_file(publisher, now, name, Some(root), ..., yes)`): the test
 // spawns the runner compilation of ITSELF (`--ceremony-probe <store_root>

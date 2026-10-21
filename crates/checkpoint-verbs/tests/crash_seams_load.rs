@@ -1,4 +1,4 @@
-//! Kill-seam proof for the LOAD ORDER LAW (GATE4-WAVE3-PLAN.md): a kill
+//! Kill-seam proof for the LOAD ORDER LAW: a kill
 //! in the window where the FILES ARE AT THE SAVE POINT but `current` HAS
 //! NOT MOVED must be recoverable by simply re-running load — the files
 //! half verifies everything and writes nothing on the second run.

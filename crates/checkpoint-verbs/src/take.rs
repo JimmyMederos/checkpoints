@@ -1,5 +1,4 @@
-//! `take_files` — `take` PULLS A FEW FILES FROM ANOTHER LINE (port of
-//! frozen `take-verb.mjs`; oracle pins in GATE4-WAVE3-PLAN.md).
+//! `take_files` — `take` PULLS A FEW FILES FROM ANOTHER LINE.
 //!
 //! ===== THE ONE RULE: A TAKE NEVER DELETES. =====
 //!
@@ -59,7 +58,7 @@ pub struct TakeOutcome {
     /// STATED AS A NUMBER on every result: "a take never deletes" is the
     /// sentence; this is the measurement (planner's own delete list).
     pub deletes: usize,
-    /// THE EXECUTOR'S OWN COUNT (Wave-3 review P1): what the write pass
+    /// THE EXECUTOR'S OWN COUNT: what the write pass
     /// ACTUALLY deleted. Zero on dry runs. A non-zero here means the
     /// never-deletes law broke upstream — printed, not hidden.
     pub executed_deleted: usize,
@@ -121,8 +120,8 @@ pub fn take_files(
     };
     let store_root = publisher.paths().root.clone();
 
-    // RESOLVED ONCE, through the HEAD DOOR FIRST (JS store.resolve
-    // resolves head names, then serials/ids). A ref resolved twice can
+    // RESOLVED ONCE, through the HEAD DOOR FIRST (head names are
+    // resolved before serials/ids). A ref resolved twice can
     // name two different records if a head moves under the verb; the
     // bytes we announce must be the bytes we write.
     let resolved = resolve_reference(publisher, reference)?;
@@ -173,7 +172,7 @@ pub fn take_files(
     // THE SCOPED PAYLOAD IS THE ONE THE PLANNER SEES — an entry that is
     // not selected is not written by any code path, and the scope also
     // disarms the delete branch by construction.
-    // ACQUIRE FIRST (Wave-3 review P1): the plan is derived from the SAME
+    // ACQUIRE FIRST: the plan is derived from the SAME
     // witnessed directory execution will own.
     let authority = open_authority(&target_root)?;
     let mut planned = build_restore_plan(
@@ -188,7 +187,7 @@ pub fn take_files(
     )?;
 
     // Tip witness when a head currently names the taken-from record; raw
-    // serial/id takes pin nothing (JS pins no tip either — the plan
+    // serial/id takes pin nothing (the plan
     // digest is the binding).
     planned.plan.source_tip = head_witness(publisher, reference, from_id.as_str())?;
 

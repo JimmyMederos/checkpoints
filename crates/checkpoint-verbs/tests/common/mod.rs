@@ -1,6 +1,6 @@
 //! Shared disposable fixtures for the composition-verb suites: a real
 //! store (disposable temp dir) plus real project roots captured through
-//! the Gate-3 publication path. Mirrors the fixtures the other lanes'
+//! the publication path. Mirrors the fixtures the other crates'
 //! suites build (checkpoint-store verbs_ops, checkpoint-diff tree_form).
 
 #![allow(dead_code)]
@@ -65,7 +65,7 @@ pub fn open_store(base: &Path) -> StoreFixture {
 }
 
 /// Capture `root_path` as a files lane into a record; returns the record id.
-/// Moves NO head (Gate-3 scope law).
+/// Moves NO head.
 pub fn capture_files(fixture: &StoreFixture, root_path: &Path) -> String {
     let mut journey = SaveJourney {
         publisher: &fixture.publisher,
@@ -108,7 +108,7 @@ pub fn capture_without_files(fixture: &StoreFixture) -> String {
     receipt.save.record.id().as_str().to_string()
 }
 
-/// Name a head at `record_id` (the JS `createHead` door the verbs use).
+/// Name a head at `record_id` (the `createHead` door the verbs use).
 pub fn name_head(fixture: &StoreFixture, name: &str, record_id: &str) {
     use checkpoint_store::heads::{CreateOptions, HeadStore};
     let heads = HeadStore::new(&fixture.publisher).with_now_epoch_ms(epoch_ms);
@@ -225,7 +225,7 @@ pub fn seed_tree(root: &Path, rows: &[FileRow]) {
     }
 }
 
-/// The JS fixture shape: BOTH lines are captured from the SAME working
+/// The fixture shape: BOTH lines are captured from the SAME working
 /// directory (same root identity), because two lines of one project share
 /// one root. Line "side" is what the directory looked like when a.mjs had
 /// its other content, c.mjs existed, and b.mjs did not.

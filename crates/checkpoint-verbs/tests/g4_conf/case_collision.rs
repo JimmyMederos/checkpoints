@@ -6,7 +6,7 @@ use super::common::TempDir;
 use super::support::{args, authority, put_blob, FakeRescue, THRESHOLDS};
 
 // ---------------------------------------------------------------------------
-// restore-case-collision.mjs — §2a law 5. PLANNER RUNGS called DIRECTLY
+// CASE COLLISIONS (restore torture law 5). PLANNER RUNGS called DIRECTLY
 // (`checkpoint_reconcile::plan_reconcile`; this crate's dependency edge
 // allows it), then the case-sensitive executor half.
 // ---------------------------------------------------------------------------

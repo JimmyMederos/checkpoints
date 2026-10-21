@@ -1,6 +1,6 @@
 [package]
 name = "checkpoint-verbs"
-description = "Gate 4 wave-3 composition verbs: planning above the store (shared reconciliation planner bridge)"
+description = "Composition verbs: planning above the store (shared reconciliation planner bridge)"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
@@ -24,7 +24,7 @@ name = "crash_seams_load"
 harness = false
 
 # g4_conf compiles TWICE from one source (same pattern as crash_seams_restore):
-#  - "g4_conf": the standard libtest lane (every #[test] rung, board-derived);
+#  - "g4_conf": the standard libtest lane (every #[test] rung);
 #  - "g4_conf_runner" (harness = false): the SAME file as a mini-runner whose
 #    `main` self-spawns the out-of-process ceremony probe (`--ceremony-probe`)
 #    and otherwise drives ceremony_real_binary_rungs end-to-end. Both lanes

@@ -1,5 +1,4 @@
-//! `load` PUTS THE FILES BACK — composition proofs (GATE4-WAVE3-PLAN.md).
-//! Mirrors the frozen JS suite pins (test/checkpoint-load-verb.test.mjs):
+//! `load` PUTS THE FILES BACK — composition proofs. Pins:
 //! three-direction restore, rescue independently loadable back, dry-run
 //! honesty, one ceremony on either path, pointer-only says so,
 //! pruned-tip cannot-tell AND the pointer still moves, stale tip refuses
@@ -174,7 +173,7 @@ fn without_yes_load_refuses_with_the_full_sentence_and_touches_nothing() {
     );
     assert!(w.project.join("extra.txt").exists());
     assert!(rescue_heads(&w.store, "load").is_empty());
-    // The consequence is the FULL machine contract (load-verb.mjs:168-183).
+    // The consequence is the FULL machine contract.
     let consequence = match err.detail.get("consequence") {
         Some(checkpoint_format::JsonValue::Object(c)) => c.clone(),
         other => panic!("no consequence object: {other:?}"),
@@ -200,7 +199,7 @@ fn without_yes_load_refuses_with_the_full_sentence_and_touches_nothing() {
         Some(checkpoint_format::JsonValue::Object(a)) => a.clone(),
         other => panic!("no announcement object: {other:?}"),
     };
-    // FROZEN MACHINE KEYS (files-restore.mjs:427-446/:531-542).
+    // MACHINE KEYS (pinned announcement fields).
     for key in [
         "count",
         "total_bytes",
@@ -215,7 +214,7 @@ fn without_yes_load_refuses_with_the_full_sentence_and_touches_nothing() {
     ] {
         assert!(
             announcement.get(key).is_some(),
-            "announcement missing frozen key {key}"
+            "announcement missing pinned key {key}"
         );
     }
     let targets = match announcement.get("targets") {
@@ -305,7 +304,7 @@ fn an_unfinished_restore_blocks_a_load_before_any_rescue() {
 
 #[test]
 fn a_swapped_root_after_acquisition_refuses_before_any_effect() {
-    // THE DETERMINISTIC SWAP PIN (Wave-3 re-review): exact refusal, no
+    // THE DETERMINISTIC SWAP PIN: exact refusal, no
     // rescue minted, no intent written, BOTH trees byte-unchanged.
     use checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS;
     use checkpoint_restore::execute::{confirm_plan, execute_restore, ExecuteArgs};

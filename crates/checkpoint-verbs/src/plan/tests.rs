@@ -94,7 +94,7 @@ mod cases {
             parent: None,
         };
         let receipt = save_journey(&mut journey).unwrap();
-        // save_journey moves no head (Gate-3 scope); the record id IS the ref.
+        // save_journey moves no head; the record id IS the ref.
         let record_id = receipt.save.record.id().as_str().to_string();
         Fixture {
             project,
@@ -285,7 +285,7 @@ mod cases {
 
         // Strays inside the selection would be deleted by a whole-root
         // plan but are merely KEPT and NAMED here; strays OUTSIDE the
-        // selection are not named at all (files-lane.mjs:862-870).
+        // selection are not named at all.
         std::fs::write(fx.project.path.join("sub/stray.txt"), b"stray\n").unwrap();
         std::fs::write(fx.project.path.join("unselected.txt"), b"x\n").unwrap();
 
@@ -310,7 +310,7 @@ mod cases {
         assert_eq!(planned.left_alone, vec!["sub/stray.txt".to_string()]);
     }
 
-    /// STORE ALIAS (audit): the project and the store inside it are named
+    /// STORE ALIAS: the project and the store inside it are named
     /// through a symlinked ANCESTOR. Execution joins onto the authority's
     /// canonical root, so a lexical store boundary would never match and a
     /// restore could unlink inside the store. The plan must carry the

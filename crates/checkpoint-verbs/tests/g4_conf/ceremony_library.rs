@@ -5,16 +5,16 @@ use super::common::TempDir;
 use super::support::{args, authority, FakeRescue, THRESHOLDS};
 
 // ---------------------------------------------------------------------------
-// restore-ceremony.mjs — consent-bound plans (GATE4-INTERFACES.md pin 6):
+// THE RESTORE CEREMONY — consent-bound plans:
 // typed confirmation is REQUIRED, goes STALE when the measured consequence
 // moves, and an unusual delete set demands the explicit second
 // confirmation.
 //
-// SCOPE HONESTY (renamed from ceremony_requires_typed_consent): these are
+// SCOPE HONESTY: these are
 // LIBRARY-level rungs only. The real-binary ceremony rung — a human-facing
-// process actually prompted for consent — awaits Gate-5 CLI wiring and does
-// NOT exist yet; the board carries restore-ceremony.mjs as rust-partial
-// for exactly this reason.
+// process actually prompted for consent — is covered by
+// `ceremony_process.rs` (out-of-process runs of the same public verb) and by
+// the CLI's own real-binary tests.
 #[test]
 fn ceremony_library_rungs_and_missing_cli() {
     // (a) confirmation=None refuses and touches nothing.

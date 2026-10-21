@@ -9,7 +9,7 @@ use super::common::{
 use super::support::{args, authority, files_payload, sha, FakeRescue, THRESHOLDS};
 
 // ---------------------------------------------------------------------------
-// restore-rescue-rule.mjs — THE RESCUE RULE (§2a law 1).
+// THE RESCUE RULE (restore torture law 1).
 //
 // Rung (a): no sink, no deletion — refusal BEFORE any effect.
 #[test]
@@ -44,7 +44,7 @@ fn rescue_rule_no_sink_no_deletion() {
     assert!(t.0.join("doomed.txt").exists(), "refusal touched nothing");
 }
 
-/// Rung (b) — REAL BYTES (adversarial-review correction): the rescue is a
+/// Rung (b) — REAL BYTES: the rescue is a
 /// REAL store-backed capture. After the destructive run, the pre-conf
 /// rescue HEAD exists, ITS record's files manifest carries doomed.txt, and
 /// the CAS blob behind it holds the EXACT pre-delete bytes. Then the probe

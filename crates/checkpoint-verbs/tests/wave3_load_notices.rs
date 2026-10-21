@@ -1,5 +1,5 @@
 //! Pointer-only load notice composition: provenance precedes the files-state
-//! explanation exactly as frozen `load-verb.mjs` spreads the two sources.
+//! explanation.
 
 use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS;

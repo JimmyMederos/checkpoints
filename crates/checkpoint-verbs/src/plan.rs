@@ -1,5 +1,4 @@
-//! The bridge between the store's lane payloads and the restore planner
-//! (GATE4-WAVE3-PLAN.md §Shared reconciliation planner).
+//! The bridge between the store's lane payloads and the restore planner.
 //!
 //! Planning goes THROUGH `checkpoint_reconcile::plan_reconcile`:
 //! `TreeManifest::from_payload(files_lane)` + a `TreeObservation` built by
@@ -45,9 +44,9 @@ use checkpoint_store::Publisher;
 // ---------------------------------------------------------------------------
 
 /// Floors declared inside the restore root, resolved absolute
-/// (`floorsInsideRoot`, `src/files-lane.mjs:661-667`): rows with a non-empty
+/// rows with a non-empty
 /// string `path`, lexically resolved against `root`, kept only when strictly
-/// INSIDE (a floor that IS the root is dropped — the JS comparison demands
+/// INSIDE (a floor that IS the root is dropped — the ECMAScript comparison demands
 /// `resolve(floor.path) !== resolve(root)`).
 pub fn floors_inside_root(root: &Path, floors: &[JsonValue]) -> Vec<PathBuf> {
     let resolved_root = lexical_resolve(root);
@@ -104,7 +103,7 @@ pub use checkpoint_capture::in_selection;
 /// sorted.
 pub fn near_misses(entries_paths: &[String], selector: &str) -> Vec<String> {
     // CASE-FOLD BOTH ARMS and keep MANIFEST order, first 5
-    // (take-verb.mjs:328-337): the Windows answer compares lowercased
+    // the Windows answer compares lowercased
     // entry paths against the lowercased selector for equality AND the
     // dir-prefix arm alike.
     let folded = selector.to_lowercase();
@@ -121,7 +120,7 @@ pub fn near_misses(entries_paths: &[String], selector: &str) -> Vec<String> {
 }
 
 /// Every path any checkpoint ever held in the named lane
-/// (`capturedPaths`, `src/store.mjs:1262-1284`). A record without the lane
+/// A record without the lane
 /// simply held nothing and is skipped; ANY other error means the answer is
 /// incomplete, and an incomplete answer to this question is not an answer —
 /// [`CapturedPaths::CannotTell`], never a confident empty set.
@@ -197,7 +196,7 @@ pub fn captured_paths(publisher: &Publisher) -> Result<CapturedPaths, Checkpoint
     })
 }
 
-/// `${error?.code ?? "error"}: ${error?.message ?? String(error)}` — the JS
+/// `${error?.code ?? "error"}: ${error?.message ?? String(error)}` — the
 /// cannot-tell reason spelling, over the read-side error type.
 fn history_reason(err: &HistoryError) -> String {
     match err {
@@ -222,7 +221,7 @@ pub struct PlannedRestore {
     pub target_root: PathBuf,
     /// The files payload's own captured root id, echoed when present.
     pub files_root_id: Option<String>,
-    /// Frozen JavaScript plan projection from the same reconciliation pass.
+    /// The plan's wire projection from the same reconciliation pass.
     pub(crate) wire: JsonObject,
 }
 
@@ -264,7 +263,7 @@ pub fn build_restore_plan(
     scope: Option<Vec<String>>,
     accept_different_root: bool,
 ) -> Result<PlannedRestore, CheckpointError> {
-    // AUTHORITY-BOUND PLANNING (Wave-3 review P1): the caller acquires its
+    // AUTHORITY-BOUND PLANNING: the caller acquires its
     // LiveTreeAuthority FIRST and hands the owned handle here — the plan
     // is derived from the SAME witnessed directory execution will own.
     // The publisher pins WHICH store the payload came from.
@@ -277,7 +276,7 @@ pub fn build_restore_plan(
     // THE MANIFEST), streaming hashes under the capture ceiling.
     let target_path = lexical_resolve(target_root);
 
-    // BOUNDARY NAMESPACE (store-alias audit): execution builds every path
+    // BOUNDARY NAMESPACE (store alias): execution builds every path
     // from the authority's CANONICAL root (`resolve_for_unlink` joins onto
     // `root_real`) and compares boundaries with a plain `starts_with`. A
     // store or floor named through a symlinked ancestor would compare
@@ -300,7 +299,7 @@ pub fn build_restore_plan(
     )?;
 
     // Absolute boundary inputs become ROOT-RELATIVE prefixes; the plan
-    // itself never names an absolute path (Gate-1 pin).
+    // itself never names an absolute path.
     let policy = ReconcilePolicy {
         scope,
         accept_different_root,
@@ -312,7 +311,7 @@ pub fn build_restore_plan(
     };
     let rp = plan_reconcile(&manifest, &observation, &policy)?;
 
-    // EFFECTIVE SELECTION (files-lane.mjs:707): caller scope first, then the
+    // EFFECTIVE SELECTION: caller scope first, then the
     // scope captured with the manifest — recomputed the same way
     // plan_reconcile does.
     let effective_scope: Option<Vec<String>> = policy

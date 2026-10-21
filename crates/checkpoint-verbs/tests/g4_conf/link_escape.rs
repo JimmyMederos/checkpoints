@@ -6,7 +6,7 @@ use super::common::{write_file, TempDir};
 use super::support::{args, authority, FakeRescue, THRESHOLDS};
 
 // ---------------------------------------------------------------------------
-// restore-link-escape.mjs — §2a law 3 (TOCTOU). Two sides.
+// LINK ESCAPE — restore torture law 3 (TOCTOU). Two sides.
 //
 // WRITE SIDE: the tree moved between planning and effect. The plan was
 // built while P/sub was a REAL directory; before execution it is swapped
@@ -77,7 +77,7 @@ fn link_escape_refuses_at_effect_time() {
     assert_eq!(names, vec!["sentinel.txt".to_string()]);
 }
 
-/// DELETE SIDE (adversarial-review correction): the same swap aimed at the
+/// DELETE SIDE: the same swap aimed at the
 /// unlink pass. The plan deletes "sub/doomed.txt" — a REAL file under a
 /// REAL directory at plan time; before execution P/sub becomes a symlink
 /// to a directory OUTSIDE the root. The resolver refuses to follow the
@@ -155,7 +155,7 @@ fn link_escape_delete_side_refuses_at_effect_time() {
     assert_eq!(names, vec!["sentinel.txt".to_string()]);
 }
 
-/// DELETE SIDE, THE ORDINARY LINK ROW (restore-link-escape.mjs remaining
+/// DELETE SIDE, THE ORDINARY LINK ROW (the remaining
 /// rung): a symlink whose TARGET lives OUTSIDE the root is deleted AS A
 /// LINK — the name goes, the outside target keeps its bytes byte-exact.
 /// This is the non-adversarial twin of the swap probes above: links are
@@ -326,7 +326,7 @@ fn containment_battery_dotdot_absent_prefix() {
 }
 
 // ---------------------------------------------------------------------------
-// restore-crash-resumable.mjs — documentation-by-reference. Crash
+// CRASH RESUMABILITY — documentation-by-reference. Crash
 // resumability of the materializer is proven by KILLING real processes at
 // every declared phase seam: crates/checkpoint-restore/tests/
 // crash_seams_restore.rs (seven seams, RUNTIME-REGISTERED coverage law).

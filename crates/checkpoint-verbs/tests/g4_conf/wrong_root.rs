@@ -6,7 +6,7 @@ use super::common::{capture_files, open_store, seed_tree, FileRow, TempDir};
 use super::support::{args, authority, files_payload, sha, FakeRescue, THRESHOLDS};
 
 // ---------------------------------------------------------------------------
-// restore-wrong-root.mjs — §2a law 2. THREE planner rungs through the REAL
+// WRONG ROOT — restore torture law 2. THREE planner rungs through the REAL
 // bridge (`checkpoint_verbs::plan::build_restore_plan`, which plans THROUGH
 // `checkpoint_reconcile::plan_reconcile`), then the executor half.
 // ---------------------------------------------------------------------------

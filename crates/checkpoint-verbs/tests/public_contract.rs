@@ -1,4 +1,4 @@
-//! Executable Wave 6 take public API and private ownership snapshot.
+//! Executable take public API and private ownership snapshot.
 
 use std::fs;
 use std::path::{Path, PathBuf};

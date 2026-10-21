@@ -1,4 +1,4 @@
-//! The §2a RESCUE (`files-restore.mjs:1252-1330`): an automatic checkpoint
+//! The §2a RESCUE: an automatic checkpoint
 //! ON A RESCUE HEAD, minted the same way `overwrite` mints
 //! `pre-<incoming>-<MMDD>`.
 //!
@@ -39,7 +39,7 @@ impl CaptureSink for FilesPublishingSink<'_, '_> {
     }
 }
 
-/// THE STORE RESCUE (`storeRescue`, files-restore.mjs:1290): capture the
+/// THE STORE RESCUE: capture the
 /// live tree through the SAME capture lane checkpoints use, fork a rescue
 /// head off the CURRENT tip (main never moves), land the capture there.
 pub struct StoreRescue {
@@ -119,7 +119,7 @@ impl checkpoint_reconcile::RescueSink for StoreRescue {
             }
         };
         let at_record = match &current_name {
-            // Fork targets are AT-RECORD ids only (Gate-3 divergence): take
+            // Fork targets are AT-RECORD ids only: take
             // the current tip's checkpoint_id straight out of its HEAD FILE.
             Some(name) => {
                 let head_value = heads_reader.read(name).map_err(|e| {
@@ -163,7 +163,7 @@ impl checkpoint_reconcile::RescueSink for StoreRescue {
                 rescue: true,
             },
         )?;
-        // OWNERSHIP LAW (re-review Wave-2 P1): project_id/root_id are the
+        // OWNERSHIP LAW: project_id/root_id are the
         // store's CONFIGURED identity, not descriptive labels — the rescue
         // record must carry the same ownership as every other checkpoint.
         let config_text =
@@ -204,7 +204,7 @@ impl checkpoint_reconcile::RescueSink for StoreRescue {
     }
 }
 
-/// THE SOURCE WITNESS (re-review Wave-2 #2): the checkpoint tip restored
+/// THE SOURCE WITNESS: the checkpoint tip restored
 /// FROM, read from the store's own head files — never caller-supplied
 /// data. Composition resolves the mutable head name to its immutable
 /// record id through this reader when building a plan; execution re-reads

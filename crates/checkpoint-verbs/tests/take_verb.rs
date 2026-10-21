@@ -1,6 +1,5 @@
-//! `take` PULLS A FEW FILES FROM ANOTHER LINE — composition proofs
-//! (GATE4-WAVE3-PLAN.md). Mirrors the frozen JS suite pins
-//! (test/checkpoint-take-verb.test.mjs): pulls named paths and leaves
+//! `take` PULLS A FEW FILES FROM ANOTHER LINE — composition proofs.
+//! Pins: pulls named paths and leaves
 //! everything else, the never-deletes law MEASURED (executor's own
 //! deleted count), left-alone named, one ceremony whose sentence carries
 //! the no-delete promise, dry/real agreement, the selector refusal
@@ -237,7 +236,7 @@ fn selector_outside_the_root_refuses() {
 
 #[test]
 fn an_absolute_selector_is_outside_the_root_not_rerooted() {
-    // JS path.resolve(targetRoot, text): an absolute input REPLACES the
+    // path.resolve(targetRoot, text): an absolute input REPLACES the
     // base. It must refuse as outside-the-root — never silently re-root
     // into the tree and fall through to a misleading not-in-checkpoint.
     let w = two_line_world();
@@ -393,7 +392,7 @@ fn the_ceremony_consequence_carries_the_full_measured_contract() {
         Some(checkpoint_format::JsonValue::Object(a)) => a.clone(),
         other => panic!("no announcement object: {other:?}"),
     };
-    // Frozen write-half keys: counts + path list + field-complete top rows.
+    // Write-half keys: counts + path list + field-complete top rows.
     assert_eq!(
         announcement.get("overwrite_count"),
         Some(&checkpoint_format::JsonValue::Int(1))

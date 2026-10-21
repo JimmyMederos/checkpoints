@@ -19,7 +19,7 @@ impl IgnoreContext {
 }
 
 /// Decode the capture-owned `{source, patterns}` shape while retaining each
-/// verb's frozen refusal namespace.
+/// verb's own refusal namespace.
 pub(crate) fn ignore_set(
     payload: &JsonValue,
     context: IgnoreContext,
