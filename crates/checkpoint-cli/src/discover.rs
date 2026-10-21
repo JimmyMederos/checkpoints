@@ -246,12 +246,11 @@ pub(crate) fn home_store_refusal(found: &Found, cwd: &Path, homes: &[PathBuf]) -
     // Home is compared by identity, not path: a bind mount of the home
     // directory somewhere else is the same store for the same catch-all.
     let is_home = homes.iter().any(|home| same_directory(home, &found.holder));
-    // The root of a filesystem, or of any mounted one: discovery never climbs
-    // out of a mount, so its root catches everything below it the same way.
-    // (A mount table that cannot be read stops discovery above the cwd, so it
-    // cannot get here.)
-    let is_root = found.holder.parent().is_none()
-        || checkpoint_fs::mounts::is_mount_point(&found.holder).unwrap_or(false);
+    // The root of the filesystem catches everything below it. The root of
+    // some other mounted volume does not: a project on its own volume, or a
+    // Docker bind of the working directory, holds an ordinary store, used
+    // from below as git uses a .git (the receipt still names it).
+    let is_root = found.holder.parent().is_none();
     // With no home known at all, nothing says this store is not home's.
     let unknown = homes.is_empty();
     if !is_home && !is_root && !unknown {
@@ -260,7 +259,7 @@ pub(crate) fn home_store_refusal(found: &Found, cwd: &Path, homes: &[PathBuf]) -
     let what = if is_home {
         "in your home directory".to_string()
     } else if is_root {
-        "at the root of a mounted filesystem".to_string()
+        "at the root of the filesystem".to_string()
     } else {
         "above you, and ckpt cannot tell where your home directory is (HOME is unset, \
          empty or not a directory, and the account database does not name one), so it cannot \

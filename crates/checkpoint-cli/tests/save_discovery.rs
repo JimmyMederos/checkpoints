@@ -965,8 +965,8 @@ fn h68_with_no_home_known_at_all_a_store_found_above_is_refused() {
 }
 
 #[test]
-fn h68_a_bind_mount_of_home_and_a_mounted_filesystems_root_are_not_adopted_from_below() {
-    if !mounts_available("h68_a_bind_mount_of_home_and_a_mounted_filesystems_root") {
+fn h68_a_bind_mount_of_home_is_home_but_a_volumes_own_store_is_used_from_below() {
+    if !mounts_available("h68_a_bind_mount_of_home_is_home_but_a_volumes_own_store") {
         return;
     }
     let (w, newproj) = home_store("home-bind");
@@ -991,6 +991,8 @@ fn h68_a_bind_mount_of_home_and_a_mounted_filesystems_root_are_not_adopted_from_
          {bind_gc}\n\
          echo == volume-below\n\
          {vol_below}\n\
+         echo == volume-heads-below\n\
+         {vol_heads}\n\
          echo == volume-itself\n\
          {vol_here}\n",
         home = sh_quote(w.home().to_str().unwrap()),
@@ -1001,6 +1003,7 @@ fn h68_a_bind_mount_of_home_and_a_mounted_filesystems_root_are_not_adopted_from_
         bind_gc = ckpt_as_user(&w, &bind.join("code/newproj"), &["gc", "--yes"]),
         vol_below = ckpt_as_user(&w, &vol.join("deep/er"), &["save"]),
         vol_here = ckpt_as_user(&w, &vol, &["heads"]),
+        vol_heads = ckpt_as_user(&w, &vol.join("deep/er"), &["heads"]),
     );
     let (_, all) = in_private_mounts(&script);
     let section = |name: &str| -> String {
@@ -1020,10 +1023,27 @@ fn h68_a_bind_mount_of_home_and_a_mounted_filesystems_root_are_not_adopted_from_
         );
         assert!(text.contains("your home directory"), "{name}: {all}");
     }
-    // The root of a mounted filesystem is the same catch-everything store.
+    // A store at the root of a volume that is not home (a project on its own
+    // volume, a Docker bind of the working directory) is an ordinary store:
+    // used from below, as git uses a .git, and named in the receipt.
     let below = section("volume-below");
-    assert!(below.contains("REFUSED [cli/discovered-home]"), "{all}");
-    assert!(below.contains("root of a mounted filesystem"), "{all}");
+    assert!(
+        below.contains("RC=0") && !below.contains("REFUSED"),
+        "{all}"
+    );
+    assert!(
+        below.contains(&format!("(root {})", vol.display())),
+        "{all}"
+    );
+    assert!(
+        below.contains(&format!("store: {}/.checkpoints", vol.display())),
+        "{all}"
+    );
+    let heads_below = section("volume-heads-below");
+    assert!(
+        heads_below.contains("RC=0") && !heads_below.contains("REFUSED"),
+        "{all}"
+    );
     // From the volume's own root it is simply its store.
     assert!(section("volume-itself").contains("RC=0"), "{all}");
     assert_eq!(
