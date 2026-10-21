@@ -576,7 +576,7 @@ fn locked_file_replacement_semantics() {
             // against a handle opened WITHOUT FILE_SHARE_DELETE surfaces
             // only two raw Win32 codes, each mapped deterministically:
             // The committed os_code table is a LINUX ERRNO NUMBER table
-            // applied to `raw_os_error()` (adversarial-review F1), so on
+            // applied to `raw_os_error()`, so on
             // Windows it normalizes:
             //   32 (ERROR_SHARING_VIOLATION)  -> "EACCES"
             //    5 (ERROR_ACCESS_DENIED)      -> "EIO"

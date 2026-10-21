@@ -133,7 +133,7 @@ fn scenario(tag: &str) -> (TempRoot, PathBuf) {
     (t, control)
 }
 
-/// The HUSK-PASS fixture (adversarial-review correction): two GENUINE
+/// The HUSK-PASS fixture: two GENUINE
 /// directories that the delete pass truly empties, so the announcement's
 /// emptied_dirs derivation names both and the husk pass has TWO real
 /// rmdirs to be killed between. The manifest link survives (it lives at
@@ -557,7 +557,7 @@ fn recovered_final_tree(root: &Path, control: &Path, kind: PlanKind) -> Result<(
     Ok(())
 }
 
-/// The RUNTIME-REGISTERED proven set (adversarial-review correction): a
+/// The RUNTIME-REGISTERED proven set: a
 /// scenario's seam counts as covered ONLY when the scenario actually ran
 /// its kill AND recovery assertions to completion — registration happens
 /// at the end of each scenario function, never up front.

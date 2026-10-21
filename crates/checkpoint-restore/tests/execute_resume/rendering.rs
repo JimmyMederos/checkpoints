@@ -627,7 +627,7 @@ impl checkpoint_restore::rescue::RescueSink for RescueProbe {
 
 #[test]
 fn describe_delete_set_measures_the_real_resolved_landing_place() {
-    // END-TO-END ORACLE VALUE (Wave-3 re-review round 4): the resolved
+    // END-TO-END VALUE: the resolved
     // path in targets[] must be the ABSOLUTE handle-observed landing
     // place of a real file, not a hand-built literal.
     use checkpoint_restore::describe::describe_delete_set;

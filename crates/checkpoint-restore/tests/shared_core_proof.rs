@@ -13,7 +13,7 @@
 //!   typed `cas/corrupt-object` failure from both.
 #![forbid(unsafe_code)]
 //!
-//! DETERMINISM NOTE (adversarial-review F2): every test shares the ONE
+//! DETERMINISM NOTE: every test shares the ONE
 //! process-global engine counter, so the whole suite runs under a single
 //! static mutex — a slow sibling can never advance the counter inside a
 //! sibling's read window and turn the negative control into a flake.
