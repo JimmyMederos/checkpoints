@@ -253,6 +253,15 @@ pub fn probe(root: &Path) -> VcsReclaim {
             };
         }
     }
+    // History this tool cannot read at all is history it cannot account for.
+    if let Some(entry) = crate::git::vcs_entry_at(root, &crate::git::OTHER_VCS_ROOT_NAMES) {
+        return VcsReclaim::Unknown {
+            reason: format!(
+                "`{entry}` is present at the tree's root, and this tool cannot read that kind \
+                 of repository"
+            ),
+        };
+    }
     let top = match run(
         root,
         &[
@@ -264,7 +273,17 @@ pub fn probe(root: &Path) -> VcsReclaim {
     ) {
         Ok(out) => text(out),
         Err(GitError::Failed { stderr }) if stderr.contains("not a git repository") => {
-            return VcsReclaim::None
+            // See git::probe: a `.git` that git cannot describe is "cannot
+            // tell", never "no repository here".
+            return match crate::git::vcs_entry_at(root, &[".git"]) {
+                None => VcsReclaim::None,
+                Some(entry) => VcsReclaim::Unknown {
+                    reason: format!(
+                        "`{entry}` is present at the tree's root but git cannot read it ({})",
+                        stderr.lines().next().unwrap_or("").trim()
+                    ),
+                },
+            };
         }
         Err(err) => {
             return VcsReclaim::Unknown {

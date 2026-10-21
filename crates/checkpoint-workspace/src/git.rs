@@ -107,6 +107,32 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
     }
 }
 
+/// Version-control entries other than git that a tree can hold at its root.
+/// This tool cannot read any of them, so one that is present is history it
+/// cannot account for.
+pub const OTHER_VCS_ROOT_NAMES: [&str; 8] = [
+    ".hg",
+    ".svn",
+    ".bzr",
+    "_darcs",
+    "CVS",
+    ".fslckout",
+    "_FOSSIL_",
+    ".pijul",
+];
+
+/// The name of an entry at `root` that is (or, by case, looks like) a
+/// repository's own directory or file (`.git`, or one of
+/// [`OTHER_VCS_ROOT_NAMES`]), if there is one. Names are compared without
+/// ASCII case, as a case-insensitive volume would.
+pub fn vcs_entry_at(root: &Path, names: &[&str]) -> Option<String> {
+    std::fs::read_dir(root)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .find(|name| names.iter().any(|n| n.eq_ignore_ascii_case(name)))
+}
+
 /// Ask git about the working tree at `root`. `is_protected` says whether a
 /// root-relative path is protected metadata (so it is not counted as an
 /// untracked file of the project).
@@ -122,7 +148,18 @@ pub fn probe(root: &Path, is_protected: &(dyn Fn(&str) -> bool + Sync)) -> Vcs {
     ) {
         Ok(out) => out,
         Err(GitError::Failed { stderr }) if stderr.contains("not a git repository") => {
-            return Vcs::None
+            // "Not a repository" is only an answer where there is no `.git`.
+            // A `.git` that git cannot make sense of (a damaged HEAD, say) is
+            // a repository we cannot read, which must never read as "none".
+            return match vcs_entry_at(root, &[".git"]) {
+                None => Vcs::None,
+                Some(entry) => Vcs::Unknown {
+                    reason: format!(
+                        "`{entry}` is present at the tree's root but git cannot read it ({})",
+                        stderr.lines().next().unwrap_or("").trim()
+                    ),
+                },
+            };
         }
         Err(err) => {
             return Vcs::Unknown {

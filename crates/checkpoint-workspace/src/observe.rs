@@ -196,7 +196,7 @@ struct Shared {
 /// Version-control directories other than the three the capture boundary
 /// protects: finding one under an ignored path means history that exists
 /// nowhere else, just as a `.git` does.
-const OTHER_VCS_NAMES: [&str; 3] = [".hg", ".svn", ".bzr"];
+const OTHER_VCS_NAMES: [&str; 8] = crate::git::OTHER_VCS_ROOT_NAMES;
 
 /// Names that are version-control or workspace metadata wherever they sit.
 /// Compared without regard to ASCII case: on a case-insensitive volume

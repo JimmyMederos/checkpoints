@@ -1023,3 +1023,65 @@ fn the_new_refusals_are_envelopes_and_cannot_tell_ones_exit_3() {
         "the map agrees"
     );
 }
+
+// ---------------------------------------------------------------------
+// Second review: a damaged repository is not "no repository"
+// ---------------------------------------------------------------------
+
+#[test]
+fn a_git_entry_that_git_cannot_describe_is_cannot_tell_never_no_repository() {
+    if !git_available() {
+        return;
+    }
+    let (sb, dir, id) = tracked_vendor("git-damaged");
+    // An unpushed commit, then the repository is damaged: git answers
+    // "not a git repository" for it.
+    write(&dir, "src/main.rs", "fn main() { /* local only */ }\n");
+    git(&dir, &["commit", "-q", "-am", "local only"]);
+    fs::rename(dir.join(".git/HEAD"), dir.join(".git/HEAD.bak")).unwrap();
+
+    let dry = sb.ckpt(&["ws", "reclaim", "main", "--dry-run", "--json"]);
+    assert_eq!(dry.code, 3, "{}{}", dry.stdout, dry.stderr);
+    assert_eq!(
+        text(&json(&dry), &["verdict"]),
+        "cannot_tell",
+        "{}",
+        dry.stdout
+    );
+    let human = sb.ckpt(&["ws", "reclaim", "main", "--dry-run"]);
+    assert!(
+        !human.stdout.contains("no git repository here"),
+        "{}",
+        human.stdout
+    );
+    let out = sb.ckpt(&["ws", "reclaim", "main", "--yes", "--json"]);
+    assert_eq!(out.code, 3, "{}{}", out.stdout, out.stderr);
+    assert!(
+        dir.join(".git").exists(),
+        "the damaged repository was deleted"
+    );
+    assert_eq!(text(&sb.record(&id), &["state"]), "ready");
+}
+
+#[test]
+fn another_vcs_directory_at_the_root_is_cannot_tell_not_ignored() {
+    for name in [
+        ".hg",
+        ".svn",
+        ".bzr",
+        "_darcs",
+        "CVS",
+        ".fslckout",
+        "_FOSSIL_",
+        ".pijul",
+    ] {
+        let sb = Sandbox::new("other-vcs");
+        let tree = sb.tree("alpha");
+        fs::create_dir_all(tree.join(name)).unwrap();
+        write(&tree, &format!("{name}/data"), "history\n");
+        sb.adopt(&tree);
+        let out = sb.ckpt(&["ws", "reclaim", "alpha", "--yes", "--json"]);
+        assert_eq!(out.code, 3, "{name}: {}{}", out.stdout, out.stderr);
+        assert!(tree.join(name).exists(), "{name} was deleted");
+    }
+}
