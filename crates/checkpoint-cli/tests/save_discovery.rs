@@ -446,6 +446,48 @@ fn h69_ws_adopt_needs_a_path_and_never_adopts_the_project_itself() {
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
 }
 
+#[test]
+fn h64_a_registered_workspace_whose_marker_was_deleted_is_still_a_workspace() {
+    let w = World::initialised_and_saved("no-marker");
+    let tree = w.proj().join("trees/ws2");
+    fs::create_dir_all(tree.join("src")).unwrap();
+    fs::write(
+        tree.join("src/lib.rs"),
+        "pub fn ws() {}
+",
+    )
+    .unwrap();
+    let adopt = w.run(
+        &w.proj(),
+        &["ws", "adopt", tree.to_str().unwrap(), "--name", "ws2"],
+    );
+    assert_eq!(adopt.code, 0, "{}{}", adopt.stdout, adopt.stderr);
+    fs::remove_file(tree.join(".checkpoint-workspace")).unwrap();
+    let before = w.heads(&w.proj());
+    for (cwd, args) in [
+        (tree.join("src"), vec!["save"]),
+        (w.proj(), vec!["save", "--root", tree.to_str().unwrap()]),
+    ] {
+        let out = w.run(&cwd, &args);
+        assert_eq!(out.code, 1, "{args:?}: {}{}", out.stdout, out.stderr);
+        assert!(
+            out.stderr.starts_with("REFUSED [save/workspace-tree]"),
+            "{}",
+            out.stderr
+        );
+    }
+    assert_eq!(w.heads(&w.proj()), before);
+    // The project itself, and unregistered subdirectories, still save.
+    fs::write(
+        w.proj().join("README.md"),
+        "changed
+",
+    )
+    .unwrap();
+    let out = w.run(&w.proj().join("src"), &["save"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+}
+
 // ------------------------------- H65: the directory must be the one that was saved
 
 #[test]

@@ -456,12 +456,13 @@ fn save_root(
                 .ok()
                 .map(|_| root.clone())
         })
+        .or_else(|| registered_workspace(opened, &root, found, project_dir.as_deref()))
         .filter(|tree| !same_dir(tree));
     if let Some(tree) = marked {
         return Err(refusal(
             "save/workspace-tree",
             format!(
-                "{} is a workspace tree (it has a {WORKSPACE_MARKER} marker). Saving it onto the \
+                "{} is a workspace tree (registered, or marked with {WORKSPACE_MARKER}). Saving it onto the \
                  project's head would record the wrong directory there. Use `ckpt ws save <name>` \
                  (`ckpt ws list` shows the names): it saves the tree onto the workspace's own head.",
                 tree.display()
@@ -529,6 +530,34 @@ fn save_root(
         }
     }
     Ok(root)
+}
+
+/// A workspace the registry knows by path, whether or not its marker file is
+/// still there (a deleted marker does not make a tree stop being a workspace):
+/// the tree being saved, or, when the root was worked out from the working
+/// directory, the tree the working directory is inside.
+fn registered_workspace(
+    opened: &OpenedStore,
+    root: &Path,
+    found: Option<&crate::discover::Found>,
+    project_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let listing = checkpoint_workspace::registry::Registry::open(&opened.root)
+        .list()
+        .ok()?;
+    let root = std::fs::canonicalize(root).ok();
+    let cwd = found
+        .and(std::env::current_dir().ok())
+        .and_then(|cwd| std::fs::canonicalize(cwd).ok());
+    listing.records.iter().find_map(|record| {
+        let tree = std::fs::canonicalize(&record.path).ok()?;
+        if Some(tree.as_path()) == project_dir {
+            return None;
+        }
+        let is_root = root.as_deref() == Some(tree.as_path());
+        let inside = cwd.as_deref().is_some_and(|cwd| cwd.starts_with(&tree));
+        (is_root || inside).then_some(tree)
+    })
 }
 
 /// The root identity the current head's latest checkpoint was captured
