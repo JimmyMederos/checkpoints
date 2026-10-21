@@ -399,7 +399,9 @@ pub fn plan_reconcile(
             .iter()
             .map(|e| (e.path().to_lowercase(), e.path()))
             .collect();
-        folded.sort_by(|a, b| a.0.cmp(&b.0));
+        // Ties on the folded name break on the original spelling, so the
+        // refusal names the same pairs whatever order the manifest listed them.
+        folded.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
         let mut collisions: Vec<JsonValue> = Vec::new();
         for pair in folded.windows(2) {
             if pair[0].0 == pair[1].0 {

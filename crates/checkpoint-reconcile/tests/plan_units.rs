@@ -538,6 +538,33 @@ fn case_insensitive_destinations_refuse_folded_collisions() {
 }
 
 #[test]
+fn the_case_collision_refusal_names_the_same_pairs_in_any_manifest_order() {
+    let policy = ReconcilePolicy {
+        case_insensitive: true,
+        ..posix_policy()
+    };
+    let spellings = ["README.md", "readme.md", "ReadMe.md"];
+    let mut seen = Vec::new();
+    for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0]] {
+        let source = manifest(
+            order
+                .iter()
+                .map(|&i| mfile(spellings[i], 'a', 3, None))
+                .collect(),
+        );
+        let err = plan_reconcile(&source, &observation(vec![]), &policy).unwrap_err();
+        assert_eq!(err.code, "files/case-collision");
+        seen.push(
+            err.detail
+                .get("collisions")
+                .map(|c| checkpoint_format::canonicalize(c).unwrap())
+                .unwrap(),
+        );
+    }
+    assert!(seen.windows(2).all(|w| w[0] == w[1]), "{seen:?}");
+}
+
+#[test]
 fn unaddressable_dest_paths_are_named_and_never_deleted() {
     // A colon-named Linux file fails C5; a delete row would fail at execute
     // time. The plan refuses to plan it.
