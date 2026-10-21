@@ -1,9 +1,37 @@
 pub(super) fn normalize_store_paths(value: &JsonValue, store_root: &Path) -> JsonValue {
-    let Ok(text) = checkpoint_format::stringify_json(value) else {
-        return value.clone();
-    };
-    let replaced = text.replace(store_root.to_string_lossy().as_ref(), "$STORE");
-    checkpoint_format::parse_json(&replaced).unwrap_or(value.clone())
+    replace_root_token(value, store_root, "$STORE")
+}
+
+/// Replace `root` with `token` in every string of `value`, and spell what
+/// follows the token with `/` (the generator wrote its paths with `/`; the
+/// platform separator is `\` on Windows). Done on the values, not on their
+/// JSON text: there a Windows path's backslashes are already escaped, so the
+/// root would never be found.
+pub(crate) fn replace_root_token(value: &JsonValue, root: &Path, token: &str) -> JsonValue {
+    fn walk(value: &JsonValue, root: &str, token: &str) -> JsonValue {
+        match value {
+            JsonValue::Str(text) => {
+                let replaced = text.replace(root, token);
+                if cfg!(windows) && replaced != *text {
+                    JsonValue::Str(replaced.replace('\\', "/"))
+                } else {
+                    JsonValue::Str(replaced)
+                }
+            }
+            JsonValue::Array(items) => {
+                JsonValue::Array(items.iter().map(|item| walk(item, root, token)).collect())
+            }
+            JsonValue::Object(object) => {
+                let mut out = checkpoint_format::value::JsonObject::new();
+                for (key, item) in object.iter() {
+                    out.set(key, walk(item, root, token));
+                }
+                JsonValue::Object(out)
+            }
+            other => other.clone(),
+        }
+    }
+    walk(value, root.to_string_lossy().as_ref(), token)
 }
 
 /// The commands a message may point the reader at.

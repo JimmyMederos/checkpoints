@@ -143,13 +143,12 @@ fn unreadable_records_dir_is_a_named_error_never_an_empty_store() {
         Ok(_) => panic!("a store that does not exist opened"),
         Err(err) => err,
     };
+    // The tool speaks Node's messages, which spell the paths it joins with `/`
+    // (the store root itself is as the caller wrote it).
+    let records = format!("{}/records", store.display());
     assert_eq!(
         err.message,
-        format!(
-            "cannot read {}: ENOENT: no such file or directory, scandir '{}'",
-            store.join("records").display(),
-            store.join("records").display()
-        )
+        format!("cannot read {records}: ENOENT: no such file or directory, scandir '{records}'")
     );
     // Through the binary: exit 1 via the thrown path (also under --list).
     let (code, _, stderr) = run_bin(
@@ -195,13 +194,11 @@ fn a_missing_blob_speaks_node_enoent() {
         .unwrap()
         .read_blob(&default_policy(), &hash)
         .unwrap_err();
-    let expected_path = store.join("objects").join("ab").join(&hash);
+    // Joined with `/`, as the tool's Node-style messages spell it.
+    let expected_path = format!("{}/objects/ab/{hash}", store.display());
     assert_eq!(
         err.message,
-        format!(
-            "ENOENT: no such file or directory, open '{}'",
-            expected_path.display()
-        )
+        format!("ENOENT: no such file or directory, open '{expected_path}'")
     );
 }
 

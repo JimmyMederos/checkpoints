@@ -98,10 +98,11 @@ pub fn tree_hashes(dir: &Path) -> Vec<(String, String)> {
             } else {
                 let bytes = std::fs::read(&path).unwrap();
                 out.push((
+                    // The hash manifest spells paths with `/`.
                     path.strip_prefix(dir)
                         .unwrap()
                         .to_string_lossy()
-                        .into_owned(),
+                        .replace('\\', "/"),
                     sha256_hex(&bytes),
                 ));
             }

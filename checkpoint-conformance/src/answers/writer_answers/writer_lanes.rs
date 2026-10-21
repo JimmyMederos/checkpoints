@@ -332,12 +332,20 @@ pub(super) fn run_writer_lanes_reconstruction(
     let files_entries = field(&files_payload, "entries")
         .and_then(JsonValue::as_array)
         .expect("files payload entries");
-    let mode_fact = files_entries
+    let mode_row = files_entries
         .iter()
         .find(|row| field(row, "path").and_then(JsonValue::as_str) == Some("etc/app.conf"))
         .and_then(|row| field(row, "mode"))
-        .and_then(JsonValue::as_int)
-        .expect("mode fact row");
+        .and_then(JsonValue::as_int);
+    // Windows observes no POSIX modes, so capture omits the field there and
+    // the fact does not exist (the row that carries it is reported not-run on
+    // Windows by the gate; it is never answered with an invented mode).
+    let mode_fact = if cfg!(windows) {
+        assert!(mode_row.is_none(), "Windows capture recorded a mode");
+        JsonValue::Null
+    } else {
+        JsonValue::Int(mode_row.expect("mode fact row"))
+    };
     let files_entry = JsonValue::Object(JsonObject::from([
         (
             "manifest_hash",
@@ -351,7 +359,7 @@ pub(super) fn run_writer_lanes_reconstruction(
                 .cloned()
                 .expect("codec_version"),
         ),
-        ("mode_fact", JsonValue::Int(mode_fact)),
+        ("mode_fact", mode_fact),
         (
             "paths",
             JsonValue::Array(

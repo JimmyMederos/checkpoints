@@ -43,6 +43,19 @@ fn conformance_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
 }
 
+/// Rows whose expected bytes cannot exist on this platform, reported as
+/// not-run with the reason (never answered with an invented value, never
+/// silently dropped). Windows observes no POSIX file modes, and the writer
+/// journey's files manifest hash covers the mode of every entry.
+fn not_comparable_on_this_platform(fixture: &str, key: &str) -> Option<&'static str> {
+    if cfg!(windows) && fixture == "writer-lanes" && key == "writer_lanes_files_entry" {
+        return Some(
+            "Windows observes no POSIX file modes, so the files manifest (which hashes them)              cannot equal the corpus's",
+        );
+    }
+    None
+}
+
 fn hash_gate(root: &Path, when: &str) {
     let manifest = hashgate::load(&root.join("fixture-hashes.txt"))
         .unwrap_or_else(|err| panic!("fixture hash gate ({when}): {err}"));
@@ -229,6 +242,10 @@ fn conformance_gate() {
         let work = TempDir::new(&format!("ckpt-conformance-{}", fixture.name))
             .unwrap_or_else(|err| panic!("cannot create scratch dir for {}: {err}", fixture.name));
         for (key, expected_answer) in answers.iter() {
+            if let Some(reason) = not_comparable_on_this_platform(&fixture.name, key) {
+                matrix.push(&fixture.name, key, Verdict::NotRun(reason.to_string()));
+                continue;
+            }
             let verdict = match produce(fixture, key, &expected, work.path()) {
                 Produced::Answer(produced) => {
                     compare_answer(key, expected_answer, &produced, &fixture.store_dir)

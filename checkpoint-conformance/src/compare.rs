@@ -74,5 +74,7 @@ mod records;
 mod special;
 mod structural;
 
+pub(crate) use structural::replace_root_token;
+
 pub use dispatch::compare_answer;
 pub use structural::first_mismatch;

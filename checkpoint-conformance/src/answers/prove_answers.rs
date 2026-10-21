@@ -52,11 +52,7 @@ const PROVE_DAMAGED_COPY_NOTE: &str = "one content blob overwritten in a throwaw
 /// quarantine paths) — the same normalization the generator's
 /// `makeNormalizer` applied on the generator side.
 pub(super) fn normalize_work(value: &JsonValue, work: &Path) -> JsonValue {
-    let Ok(text) = checkpoint_format::stringify_json(value) else {
-        return value.clone();
-    };
-    let replaced = text.replace(work.to_string_lossy().as_ref(), "$WORK");
-    checkpoint_format::parse_json(&replaced).unwrap_or(value.clone())
+    crate::compare::replace_root_token(value, work, "$WORK")
 }
 
 /// A verb result — success or refusal — with `$WORK` normalization applied
