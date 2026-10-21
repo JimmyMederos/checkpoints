@@ -1,505 +1,624 @@
-# FS-THREAT-MODEL — filesystem threat model and authority acquisition
+# FS-THREAT-MODEL — filesystem threat model and authority
 
-Gate 0 exit artifact (Gate 0d). `checkpoint-fs` is built against this
-document (`GOVERNING-DIRECTION.md` §"Filesystem architecture": "`checkpoint-fs`
-is the first load-bearing Rust advantage"). Evidence base: frozen JavaScript at
-`packages/checkpoint-engine` (tree `9005218a7c0f6a4964bfa07389c97477eaab1f42`).
-Citations `src/<file>.mjs:<line>`; tests `test/<file>.mjs :: "<name>"`;
-`[unpinned]` = no test measures it.
+This document says what Checkpoints defends against at the filesystem
+boundary, and how. The boundary is the store tree and the live project tree.
+It is the design behind the `checkpoint-fs` crate and the reason every effect
+in the workspace goes through it.
 
-Governing rule: **archaeology is evidence, not automatic product law**
-(`GOVERNING-DIRECTION.md` §"Non-contractual JavaScript quirks"). Every
-behavioral claim carries a classification — **format-locked**,
-**contract-compatible correction** (compat note recorded), or
-**non-contractual detail**. A disagreement with the frozen JS that has NO
-classification recorded here is a defect in THIS document — report it; a
-classified correction stands against the JS text. Ungroundable items are
-parked in §9 Open questions, not asserted.
+How to read it:
 
-Scope: the filesystem boundary of the engine — the store tree and the live
-project tree. Crypto envelope threats, parser threats, and CLI grammar are
-covered elsewhere (`VALID-V1-STORE.md`, parser comparison); they are named
-here only where they intersect the filesystem.
+- Item numbers (`A3`, `C5`, `R2`, `B1`, `§4.2`) are stable; code comments and
+  error messages refer to them.
+- Tests are cited as `<crate>/<file> :: <test>`, with paths relative to
+  `crates/`. A guarantee marked **[no test]** has no test that pins it
+  directly. It is true by construction or review, and is listed here so a
+  future change does not silently lose it.
+- Each guarantee is classified **format-locked** (persisted bytes or an
+  accepted/refused code that stores in the wild depend on), **correction**
+  (deliberately stricter than the original JavaScript implementation, with the
+  consequence stated), or **implementation detail**.
+- The register of known ways a command could lose data is
+  [`HAZARDS.md`](HAZARDS.md). What a valid store is lives in
+  [`STORE-FORMAT.md`](STORE-FORMAT.md). Crypto envelopes and the CLI grammar are
+  covered there and in [`CLI.md`](CLI.md); they appear here only where they
+  touch the filesystem.
 
 ## 1. Attacker and accident model
 
-The engine must fail safely against all of the following. "Hostile" covers
-both a malicious writer and an ordinary accident; the engine cannot tell them
+Checkpoints must fail safely against all of the following. "Hostile" covers a
+malicious writer and an ordinary accident alike; the engine cannot tell them
 apart and does not need to.
 
-- A1. **Hostile store contents.** Tampered/corrupt blobs, records, configs,
-  journals, locks. Detection is hash-based (VALID-V1-STORE §4); the honest
-  limit is that the config hash is unkeyed — a store writer can recompute it
-  (`src/store.mjs:50-61`). Containment goal: hostile bytes never cause
-  escapes, unbounded resource use, raw stacks, or silent service of corrupt
-  data (`src/cas.mjs:134-142`).
+- A1. **Hostile store contents.** Tampered or corrupt objects, records, configs,
+  journals, locks. Detection is hash-based (STORE-FORMAT §4). The honest limit
+  is that the config hash is unkeyed, so a store writer can recompute it.
+  Containment goal: hostile bytes never cause escapes, unbounded resource use,
+  raw stacks, or silent service of corrupt data. Tests:
+  `cas/tests/blob_reader.rs :: corrupt_object_is_reported_and_left_in_place`,
+  `salvage/tests/hostile.rs` (the whole file), `recover/tests/hostile/` (all).
 - A2. **Hostile project trees.** Symlinks pointing out of the root, FIFOs,
-  sockets, devices, unreadable files/dirs, names with `\` on POSIX, reserved
-  Windows names, case/Unicode-colliding names. Capture must see the whole
-  tree or refuse — a partial capture is a manifest claiming authority over a
-  tree it never saw, and a later restore deletes against it
-  (`src/files-lane.mjs:190-208`; special files are named in `skipped`, never
-  silently dropped, `src/files-lane.mjs:227-253`).
+  sockets, devices, unreadable files and directories, names containing `\` on
+  POSIX, reserved Windows names, case- and Unicode-colliding names. Capture
+  must see the whole tree or refuse: a partial capture is a manifest claiming
+  authority over a tree it never saw, and a later restore deletes against it.
+  Special files are named in `skipped`, never silently dropped. Tests:
+  `capture/tests/capture_lane.rs :: special_files_are_named_in_skipped_and_notices`,
+  `escaping_symlink_is_recorded_not_followed`, `unreadable_directory_refuses_the_capture`,
+  `unreadable_file_refuses_typed`; `capture/tests/observe_walk.rs ::
+  links_are_recorded_as_links_and_never_followed`;
+  `fs/tests/capture_meta.rs :: fifo_is_named_and_classified_special`,
+  `socket_is_named_and_classified_special`; `fs/src/path.rs ::
+  refuses_windows_reserved_and_aliasing_shapes`; `reconcile/tests/plan_units.rs ::
+  special_files_are_named_never_planned`.
 - A3. **Races between inspection and use (TOCTOU).** A path swapped between
-  check and open; a file growing between the walk's `lstat` and the read
-  (JS records the stale walk size beside later-read bytes —
-  `src/files-lane.mjs:233,480-486`; the governing doc forbids minting this,
-  §"Stable capture" — **contract-compatible correction**, already ruled); a
-  lock owner dying mid-protocol; a head moving between a dry run and the act
-  (`head/tip-moved`, `src/heads.mjs:47-54`). The answer is handle-relative
-  operations and same-handle revalidation (§3, §5), never re-resolution of a
-  path string.
-- A4. **Crashes at persistence boundaries.** Kill at any point of
-  stage→fsync→rename→fsync-dir (`src/durable.mjs:68-91`): a crash leaves an
-  orphan in `tmp/`, never a half record (`src/durable.mjs:3-4`;
-  `src/cas.mjs:28-29`). Journal append can tear only the LAST line
-  (`src/journal.mjs:56-58,150-154`). Restore intent phases rewrite
-  `restore-intent.json` (`src/files-restore.mjs:825-826,1195`). Lock acquire
-  is atomic-create via staging + `link()` EEXIST, so `lock.json` is never
-  observably empty (`src/lock.mjs:99-120`).
-- A5. **Symlink/junction/reparse-point escapes.** Capture records links AS
-  links and never traverses (`src/files-lane.mjs:146-150,219-221`). Restore
-  refuses link/boundary escapes (`restore/link-escape`,
-  `restore/write-link-escape`, `restore/boundary-escape`,
-  `src/files-restore.mjs:324,859,1010-1109`; law 48 in
-  `archaeology/laws.md`). Windows reparse points and junctions are in scope
-  explicitly (`GOVERNING-DIRECTION.md` §"Filesystem architecture").
-- A6. **Case and Unicode collisions.** Containment and collision checks fold
-  case with JS-Unicode folding on win32 (`src/files-restore.mjs:65-69,706`).
-  Prove's target check omits the fold (`src/prove-verb.mjs:211`;
-  ambiguities.md #40): **contract-compatible correction** — Rust applies the
-  same win32 case-insensitive comparison in prove as in restore. Basis:
-  `GOVERNING-DIRECTION.md` §"Safety hardening" permits normalized
-  cross-platform OS behavior, and §"Non-contractual JavaScript quirks"
-  refuses to enshrine raw-platform accidents; an inconsistent containment
-  check is a hole, not a contract. Direction of change: the fold recognizes
-  case-variant spellings of the SAME on-disk file (Windows name resolution
-  is case-insensitive), so the correction can only judge identity more
-  accurately — it never grants authority over a different file and never
-  widens an escape. Compat note: on win32, prove may answer about
-  case-variant paths the JS prove mishandled. Reopening evidence: a pinned
-  JS test or shipped-workflow evidence relying on prove's case-sensitive
-  answer. Root identity = sha256 over the lowercased resolved path string
-  (`src/files-lane.mjs:586`; ambiguities.md #41) — **format-locked**
-  (persisted into `root_id` and cross-root refusals).
-- A7. **Reserved device names and path-length limits.** Windows CON/PRN/AUX/
-  NUL/COM1–9/LPT1–9, trailing-dot/space stripping, MAX_PATH (260) vs
-  long-path syntax, UNC and drive-relative paths; POSIX PATH_MAX. Inclusion
-  here is mandated by `GOVERNING-DIRECTION.md` §"Mandatory adversarial
-  themes" ("path traversal, absolute, drive-relative, UNC, reserved Windows
-  names") — these are threat-model requirements, not JS-pinned behaviors.
-  `[unpinned]` in the JS estate.
-- A8. **Concurrent writers and stale locks.** Single-writer lock
-  (`src/lock.mjs`); foreign-host locks never auto-reclaimed
-  (`src/lock.mjs:162-170`); unreadable-fresh locks refuse, unreadable-aged
-  reclaim with notice (`src/lock.mjs:25,147-159`); EPERM probing a pid means
-  ALIVE (`src/lock.mjs:27-37`). Behavior **format-locked**; pin:
-  `test/checkpoint-engine.test.mjs :: "the lock refuses a live or foreign
-  owner and reclaims a dead one"`.
+  check and open; a file growing between the walk and the read; a lock owner
+  dying mid-protocol; a head moving between a dry run and the act
+  (`head/tip-moved`). The answer is handle-relative operations and same-handle
+  revalidation (§3, §4), never re-resolution of a path string. A file that
+  changes while it is being captured is re-read a bounded number of times and
+  then refused (`files/changed-during-capture`); the recorded size is always
+  the length actually hashed (**correction**, STORE-FORMAT §5 V4). Tests:
+  `fs/tests/torture.rs :: toctou_intermediate_swap_never_escapes`,
+  `toctou_final_component_swap_never_escapes`, `publication_race_never_writes_through_link_or_tears`;
+  `fs/tests/fast_walk.rs :: ancestor_swapped_for_symlink_mid_walk_never_escapes`;
+  `capture/tests/capture_lane.rs :: stability_protocol_refuses_after_bounded_retries`;
+  `store/src/verbs/load/tests.rs :: stale_expect_tip_refuses_tip_moved_without_touching_anything`.
+- A4. **Crashes at persistence boundaries.** A kill at any point of
+  stage, fsync, rename, fsync-directory leaves an orphan in `tmp/`, never a half
+  record. A journal append can tear only the last line. Restore intent phases
+  rewrite `restore-intent.json` durably. Lock acquire is an atomic create, so
+  `lock.json` is never observably empty. Tests: the crash-seam suites kill a real
+  process at every named seam and then check the store: `store/tests/crash_seams.rs`,
+  `crash_seams_batch.rs`, `crash_seams_packs.rs`, `crash_seams_verbs.rs`,
+  `crash_seams_gc.rs`; `verbs/tests/crash_seams_load.rs`;
+  `restore/tests/crash_seams_restore.rs`; `cli/tests/upgrade_crash.rs`;
+  `cli/tests/ws_reclaim_crash.rs`; `store/tests/journal_write.rs ::
+  torn_last_line_tolerated_and_reported_as_data`.
+- A5. **Symlink, junction and reparse-point escapes.** Capture records links as
+  links and never traverses them. Restore refuses link and boundary escapes
+  (`restore/link-escape`, `restore/write-link-escape`, `restore/boundary-escape`).
+  Windows reparse points and junctions are in scope. Tests:
+  `capture/tests/capture_lane.rs :: escaping_symlink_is_recorded_not_followed`;
+  `reconcile/tests/materialize_hostile.rs :: link_through_a_symlinked_parent_is_contained_and_typed`;
+  `reconcile/src/moved_restore_tests/resolve.rs :: parent_link_swap_escapes_and_refuses`;
+  `reconcile/src/moved_restore_tests/write.rs :: create_through_link_to_absent_target_escapes_at_ancestor`;
+  `restore/tests/g4_conf_windows.rs :: junction_parent_swap_refuses` (Windows);
+  `fs/tests/windows_leg.rs :: the_no_cross_mount_open_refuses_a_junction_and_enters_a_real_directory` (Windows).
+- A6. **Case and Unicode collisions.** On case-insensitive destinations the
+  planner folds case, refuses folded collisions and names every member of the
+  group. `prove` applies the same comparison as restore (a **correction**: the
+  original implementation's `prove` skipped the fold, which was an
+  inconsistent containment check). The fold can only judge identity more
+  accurately: it never grants authority over a different file. **Root identity**
+  is `r2-` plus 32 hex of a SHA-256 over the **case-preserved** resolved path
+  (**format-locked** as persisted into `root_id`; H30). Identities minted by
+  earlier versions (32 bare hex, case-folded) are recognised as legacy and
+  treated as unconfirmed, so a case-variant sibling directory can neither lend
+  its `.ckptignore` nor pass the restore root guard. Tests:
+  `reconcile/tests/plan_units.rs :: case_insensitive_destinations_refuse_folded_collisions`;
+  `reconcile/src/execute/write_pass.rs :: case_variants_count_as_one_name`;
+  `verbs/tests/g4_conf/case_collision.rs :: case_collision_planner_refuses_and_names_the_folded_group`;
+  `restore/tests/g4_conf_windows.rs :: case_insensitive_collision_on_real_fs` (Windows);
+  `capture/tests/capture_lane.rs :: root_identity_is_prefixed_canonical_and_never_equal_to_a_legacy_one`,
+  `case_variant_sibling_directories_have_different_root_identities`;
+  `fs/tests/torture.rs :: case_and_unicode_colliding_names_are_exactly_addressed`.
+  The `prove` fold is **[no test]** that distinguishes it from restore's.
+- A7. **Reserved device names and path-length limits.** Windows `CON`, `PRN`,
+  `AUX`, `NUL`, `COM1-9`, `LPT1-9`, trailing-dot and trailing-space stripping,
+  MAX_PATH versus long-path syntax, UNC and drive-relative paths; POSIX
+  `PATH_MAX`. Paths that name these shapes are refused before any syscall.
+  Tests: `fs/src/path.rs :: refuses_traversal_and_absolute_shapes`,
+  `refuses_windows_reserved_and_aliasing_shapes`, `refuses_excessive_depth`;
+  `fs/tests/torture.rs :: hostile_path_shapes_are_refused_before_any_syscall`,
+  `filename_length_boundaries_are_typed_not_panics`,
+  `over_long_relative_paths_work_component_by_component`;
+  `store/src/init/tests.rs :: windows_drive_relative_inputs_stay_drive_relative`.
+  Long-path policy on Windows beyond component-by-component handling is **[no
+  test]** (§9 K2).
+- A8. **Concurrent writers and stale locks.** Single-writer lock; a lock held by
+  another host is never auto-reclaimed; an unreadable fresh lock refuses, an
+  unreadable aged one is reclaimed with a notice; a probe failure means "alive".
+  **Format-locked** outcomes. Tests: `store/tests/lock.rs ::
+  two_processes_race_exactly_one_wins`, `live_holder_is_never_reclaimed`,
+  `killed_holder_is_reclaimed_loudly`, `foreign_host_is_refused_live_or_dead`,
+  `unreadable_lock_fresh_refused_then_reclaimed_after_grace`; and §4.2 below.
 - A9. **Resource exhaustion.** Huge claimed sizes, oversized inputs, deep or
-  cyclic structures, unbounded traversal/allocation
-  (`GOVERNING-DIRECTION.md` §"Mandatory adversarial themes"). Closed by §8
-  role budgets, streaming reads, and the parser's depth bound (§8 B4).
-- A10. **Replacement between inspection and use on the STORE tree itself.**
-  `putBytes` dedup trusts the name: an existing corrupt object at the right
-  address reports `deduped: true` without re-hashing (`src/cas.mjs:89`;
-  ambiguities register). `[unpinned]`. Classification: **non-contractual
-  detail, with an optional correction** — no valid-store behavior depends on
-  skipping the re-hash; Rust MAY re-hash on a dedup hit (permitted hardening,
-  `GOVERNING-DIRECTION.md` §"Safety hardening": "elimination of raw stacks,
-  races, and partial publication"), in which case a corrupt existing object
-  surfaces `cas/corrupt-object` at write time instead of at the next read.
-  Either choice serves corrupt bytes never.
+  cyclic structures, unbounded traversal or allocation. Closed by the role
+  budgets (§8), streaming reads, the parser's depth bound, and cycle detection
+  in history walks. Tests: `history/tests/hostile.rs ::
+  oversized_record_read_refuses_budget_exceeded`, `oversized_head_read_refuses_budget_exceeded`,
+  `oversized_journal_line_refuses_budget_exceeded`;
+  `fs/tests/torture.rs :: sparse_oversized_file_refuses_without_reading`;
+  `format/src/parse/tests.rs :: depth_bound_refuses_instead_of_overflowing`;
+  `history/src/records.rs :: a_repeated_node_on_one_path_is_a_cycle`;
+  `salvage/tests/hostile.rs :: deep_chains_diamonds_and_dangling_parents_terminate`;
+  `capture/tests/capture_lane.rs :: walk_budgets_refuse_depth_and_entries`;
+  `capture/tests/ignore_alloc.rs`, `capture/src/ignore.rs ::
+  hostile_star_pattern_cannot_hang_the_matcher`.
+- A10. **Replacement between inspection and use inside the store.** A dedup hit
+  must not trust the name: an existing corrupt object at the right address is
+  verified before it is reported as held, and repaired (quarantined and
+  republished) rather than served. Either way, corrupt bytes are never served.
+  Tests: `store/tests/cas_repair.rs :: corrupt_object_is_quarantined_and_republished`,
+  `kill_between_quarantine_and_republish_is_recoverable`;
+  `store/src/publish/tests.rs :: dedup_onto_a_corrupt_object_is_repaired_into_quarantine`;
+  `store/tests/dedup_receipt_guards.rs` (final name swapped for a symlink or
+  regular file, root swapped after content verified).
 
 Non-goals: an attacker who can write the store can deny service and can
-re-stamp the config hash (A1); the engine promises tamper-EVIDENCE and safe
+re-stamp the config hash (A1). The engine promises tamper-**evidence** and safe
 refusal, not tamper-proofing against store writers. Sealed ENV values are
-protected by the key, which never lives in the store
-(`src/store.mjs:56-59`).
+protected by a key that never lives in the store.
 
-**Mount topology is out of scope (recorded 2026-08-21, Gate 1 sixth-audit
-directive 6).** Identity comparisons are dev+inode: they detect a bind
-ALIAS of a compared directory itself (a bind mount shares dev+inode), but
-canonicalization resolves symlink aliases only, and no layer claims to
-detect a bind alias of an individual DESCENDANT or to survive concurrent
-mount/umount of the trees under authority. Concurrent mount-topology
-changes are therefore EXCLUDED from the attacker model — minting a mount
-requires privilege the rest of this model does not grant the attacker
-(A1–A10 are all unprivileged filesystem shapes), and no containment claim
-in any campaign document is to be read as covering it. Reopening evidence:
-an owner ruling adopting mount-aware containment (per-platform:
-`/proc/self/mountinfo` ancestry on Linux, equivalent volume discovery on
-Windows) as in-scope.
+**Mount topology.** Identity comparisons are device plus inode. They detect a
+bind alias of a compared directory itself, and on Linux the destructive paths
+add kernel-level protection: capture does not descend into a mount point and
+reports each one skipped (H23); `ws reclaim` and `restore-files` delete and
+replace through handles opened with `openat2(RESOLVE_NO_XDEV)`, so a mount that
+appears after planning is never entered (H1, H28); a mount table that cannot be
+read is reported and the kernel check still applies. Tests: `cli/tests/ws_reclaim_mounts.rs`
+(real mounts in a private namespace: `a_same_device_bind_mount_in_the_tree_is_refused_and_nothing_outside_is_touched`,
+`a_mount_that_appears_after_the_plan_is_never_entered_by_the_delete`,
+`a_mount_that_appears_before_restore_unlinks_is_never_followed`,
+`a_mount_that_appears_before_restore_replaces_a_file_is_never_followed`,
+`save_does_not_descend_into_a_mount_and_says_so`); `fs/src/rooted/tests.rs ::
+inner_bind_mount_is_refused_by_the_kernel`. Not claimed: detecting a bind alias
+of an individual descendant by identity alone, or any mount defence on Windows
+or macOS. Minting a mount needs privilege that A1-A10 do not grant the attacker.
 
 ## 2. The containment law
 
-`checkpoint-fs` owns one root-handle abstraction (`GOVERNING-DIRECTION.md`
-§"Filesystem architecture"). The law, as checkable rules:
+`checkpoint-fs` owns one root-handle abstraction. The law, as checkable rules:
 
-- C1. **Never search upward.** The store root is resolved from cwd or
-  `--store` only (`bin/checkpoint.mjs:57,192-193`; `recover.mjs:60`).
-  There is no parent-directory discovery anywhere. **Format-locked.**
+- C1. **Never search upward.** The store root comes from the working directory
+  or `--store`, nothing else. There is no parent-directory discovery anywhere.
+  **Format-locked.** Tests: `cli/tests/cli/general.rs` (no-project cases);
+  `store/tests/read_back.rs :: nested_missing_parents_still_bootstrap_the_store`.
 - C2. **Component-by-component resolution** from an opened root handle. Every
-  lookup opens the next component relative to the parent's handle — no
-  absolute-path re-resolution after the root is opened.
+  lookup opens the next component relative to the parent's handle; there is no
+  absolute-path re-resolution after the root is opened. Tests:
+  `fs/tests/fast_walk.rs :: renamed_or_replaced_ancestor_is_seen_by_the_next_operation`,
+  `fs/tests/torture.rs :: renamed_root_does_not_redirect_the_handle`,
+  `symlink_intermediate_component_never_escapes`.
 - C3. **No-follow where required.** Terminal components are opened without
-  following symlinks wherever the JS semantics require it (capture reads the
-  link, never the target — `src/files-lane.mjs:219-221`; capture size/type
-  from `lstat`, `src/files-lane.mjs:232`).
-- C4. **Type checks from the handle**, not from a prior walk: regular-file
-  and directory assertions happen on the opened handle
-  (`GOVERNING-DIRECTION.md` §"Filesystem architecture").
-- C5. **No `..` ever reaches the filesystem.** Head names refuse `..`, `//`,
-  trailing `/` (`src/heads.mjs:22-32`); CAS/record ids are hex-only
-  (`src/cas.mjs:52-54`; `src/records.mjs:126`); capture scopes refuse
-  absolute paths and `..` segments (`files/scope-escapes-root`,
-  `src/files-lane.mjs:992-994`) — validated on encode AND decode so an
-  unreadable scope can never widen to full-tree delete authority
-  (`src/files-lane.mjs:1026,1038`).
-- C6. **Protected boundary checked before the ignore set** on capture:
-  `.git`, the store root, and STATE floor paths are never descended
-  (`PROTECTED_DIR_NAMES = [".git"]`, `src/files-lane.mjs:605,213-218`;
-  `state/floor-inside-store`, `src/state-lane.mjs:166-172`). An ignore-file
-  negation cannot pull a protected path back in
-  (`src/files-lane.mjs:213-216`).
+  following symlinks wherever the semantics require it: capture reads the link,
+  never the target, and takes size and type from `lstat`. Tests:
+  `fs/tests/torture.rs :: symlink_final_component_is_inspected_not_followed`;
+  `fs/tests/fast_walk.rs :: open_path_refuses_symlinks_in_any_component`;
+  `fs/tests/capture_meta.rs :: symlink_target_is_verbatim_even_when_it_escapes_the_root`.
+- C4. **Type checks from the handle**, not from a prior walk. Regular-file and
+  directory assertions happen on the opened handle. Tests:
+  `fs/tests/capture_meta.rs :: open_regular_file_opens_reads_and_refuses_other_kinds_typed`,
+  `fs/tests/torture.rs :: special_files_presented_as_regular_are_typed_refusals`.
+- C5. **No `..` ever reaches the filesystem.** Head names refuse `..`, `//` and
+  a trailing `/`; object and record ids are hex-only; capture scopes refuse
+  absolute paths and `..` segments (`files/scope-escapes-root`), validated on
+  encode **and** decode so an unreadable scope can never widen into full-tree
+  delete authority. Tests: `fs/src/path.rs :: refuses_traversal_and_absolute_shapes`;
+  `fs/tests/torture.rs :: hostile_path_shapes_are_refused_before_any_syscall`;
+  `format/src/heads.rs :: name_rule_refuses_with_exact_code_and_detail`;
+  `capture/tests/capture_lane.rs :: scope_normalization_refusals_match_js`;
+  `reconcile/tests/plan_units.rs :: a_scope_disarms_deletes_and_names_only_in_selection_strays`;
+  `verbs/tests/take_verb.rs :: selector_outside_the_root_refuses`,
+  `an_absolute_selector_is_outside_the_root_not_rerooted`.
+- C6. **Protected boundary checked before the ignore set** on capture: any
+  path segment named `.git`, `.jj` or `.sl`, the store root, STATE floor paths,
+  and the workspace marker at the root are never descended and never deleted by
+  a restore. (Other version-control directories at a tree's root, such as `.hg`
+  or `.svn`, are captured like any directory, but `ws reclaim` treats their
+  presence as history it cannot account for and refuses; see `cli/tests/ws_reclaim_safety.rs ::
+  another_vcs_directory_at_the_root_is_cannot_tell_not_ignored`.) An ignore-file
+  negation cannot pull a protected path back in. Tests: `capture/tests/capture_lane.rs ::
+  boundary_precedes_ignore`; `capture/tests/observe_walk.rs ::
+  other_vcs_metadata_is_protected_at_any_depth_like_git`,
+  `the_workspace_marker_is_protected_at_the_root_only`;
+  `capture/tests/state_lane.rs :: floor_inside_store_refuses`;
+  `reconcile/tests/plan_units.rs :: protected_names_are_inert_in_the_manifest_and_protected_on_disk`,
+  `other_vcs_metadata_and_the_root_workspace_marker_are_protected_too`;
+  `verbs/tests/take_verb.rs :: other_vcs_metadata_and_the_root_marker_are_boundaries_too`.
 - C7. **Atomic destination-local staging and publication**: stage in the
-  destination's own `tmp/`, fsync, rename, fsync parent dir
-  (`src/durable.mjs:68-91`). Cross-filesystem rename is impossible by
-  construction — staging is always destination-local.
-- C8. **Platform error normalization**: ENOENT = absent (an answer), the
-  cannot-tell OS-code set is closed (`src/verify-verb.mjs:125`), everything
-  else propagates. Never collapse absent into unreadable
-  (`src/cas.mjs:63-82`).
+  destination's own `tmp/`, fsync, rename, fsync the parent directory.
+  Cross-filesystem rename is impossible by construction, since staging is always
+  destination-local. Publication that must not replace uses a no-replace rename.
+  Tests: `fs/tests/removal_witness.rs :: no_replace_publication_never_clobbers_an_existing_canonical_name`,
+  `atomic_stage_and_restore_never_replace_a_racing_destination`;
+  `fs/tests/staging_exclusivity.rs` (both tests);
+  `fs/tests/promote_hardening.rs :: final_name_replaced_by_a_symlink_refuses_and_never_follows_it`.
+- C8. **Platform error normalisation.** ENOENT means absent, which is an answer.
+  The cannot-tell OS-code set is closed (STORE-FORMAT §7.1). Everything else
+  propagates typed. Absent is never collapsed into unreadable. Tests:
+  `fs/tests/torture.rs :: absent_is_an_answer_everywhere`;
+  `format/src/os_code.rs :: cannot_tell_vocabulary_is_covered`,
+  `win32_raw_codes_resolve_through_the_dosmaperr_doctrine`.
 
 ## 3. Root-handle semantics (the `checkpoint-fs` contract)
 
-- R1. One open per component, relative to the parent directory handle
-  (Unix: `openat`-family; Windows: handle-relative opens). A renamed or
-  swapped ancestor after root-open cannot redirect the walk outside the root.
-- R2. The root handle is opened once, its identity witnessed (device+inode /
-  volume+file-index), and revalidated before effects where the authority
-  demands it (§4).
+- R1. One open per component, relative to the parent directory handle (Unix:
+  `openat`-family; Windows: handle-relative opens). A renamed or swapped
+  ancestor after the root is opened cannot redirect the walk outside the root.
+  Tests: `fs/tests/fast_walk.rs :: both_walks_classify_hostile_shapes_identically`;
+  `fs/tests/torture.rs :: renamed_root_does_not_redirect_the_handle`.
+- R2. The root handle is opened once, its identity witnessed (device and inode
+  on Unix, volume and file index on Windows), and revalidated before effects
+  where the authority demands it (§4). Tests: `fs/tests/promote_hardening.rs ::
+  root_swapped_at_every_announced_boundary_never_earns_a_receipt`,
+  `root_swapped_twice_after_dest_sync_still_refuses_the_receipt`;
+  `fs/src/rooted/tests.rs :: forbidden_identity_refuses_every_effect_by_inode_after_a_rename`;
+  `verbs/tests/load_verb.rs :: a_swapped_root_after_acquisition_refuses_before_any_effect`.
 - R3. Directory enumeration is streaming and safe under concurrent mutation:
-  entries may appear/disappear; an entry that vanished between listing and
-  open is ENOENT (absent), not damage.
-- R4. Reads stream under the §8 role budget for the call's purpose; hashing,
-  verification, capture, proof, and restoration never materialize whole
-  objects as `Vec<u8>` by default (`GOVERNING-DIRECTION.md` §"Streaming and
-  role-specific budgets"). JS precedent: verify streams blobs
-  (`src/verify-verb.mjs:160-173`).
-- R5. fsync semantics preserved exactly: file fsync + rename + parent-dir
-  fsync on POSIX; parent-dir fsync is a documented NO-OP on win32
-  (`DIRECTORY_SYNC_SUPPORTED`, `src/durable.mjs:17,24-39`). Classification:
-  **format-locked behavior** — keeping the win32 no-op preserves the shipped
-  durability claims exactly; doing MORE on win32 (e.g. `FlushFileBuffers` on
-  a directory) is permitted hardening only if it cannot change observable
-  refusal/error surfaces (ambiguities.md #42 notes the behavior-match
-  requirement). Restore content writes are rename-only
-  (`CONTENT_WRITE_FSYNC = false`, `src/files-restore.mjs:305`).
+  entries may appear or disappear, and an entry that vanished between listing
+  and open is ENOENT (absent), not damage. Tests: `fs/tests/torture.rs ::
+  enumeration_under_concurrent_mutation_is_safe`; `fs/tests/listing_twice.rs`;
+  `fs/src/rooted/tests.rs :: bounded_enumeration_stops_reading_at_the_limit`.
+- R4. Reads stream under the §8 role budget for the call's purpose. Hashing,
+  verification, capture, proof and restoration do not materialise whole objects
+  as a `Vec<u8>` by default. Tests: `fs/tests/torture.rs ::
+  sparse_oversized_file_refuses_without_reading`; `capture/src/pipeline.rs ::
+  bytes_in_flight_stay_bounded`; `cas/tests/blob_reader.rs ::
+  oversized_object_is_refused_not_read`.
+- R5. fsync semantics: file fsync, rename, then parent-directory fsync on POSIX;
+  the parent-directory fsync is a documented **no-op on Windows**.
+  **Format-locked** durability claim. Doing more on Windows is permitted only if
+  it cannot change observable refusal or error surfaces. Restore content writes
+  are rename-only (atomic, not individually fsynced). Tests:
+  `fs/tests/torture.rs :: durable_promote_renames_staged_file_and_syncs`;
+  `fs/tests/promote_sync_failure.rs`; `store/tests/dedup_receipt_guards.rs`; and
+  for the dedup path `store` tests named `dedup_only_save_syncs_the_directories_it_relies_on`,
+  `dedup_publish_crosses_the_directory_barrier` (H21). The Windows no-op itself
+  is **[no test]**.
 
-## 4. Authority types — acquisition, witnesses, revalidation, holders
+## 4. Authority types: acquisition, witnesses, revalidation, holders
 
-From `GOVERNING-DIRECTION.md` §"Authority model". Marker types alone do not
-prevent misuse; constructors are private and acquisition paths narrow, so
-ordinary graph/diff/read-only code cannot manufacture live-tree or sweep
-authority.
+Marker types alone do not prevent misuse, so constructors are private and
+acquisition paths are narrow: ordinary graph, diff and read-only code cannot
+manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.rs
+:: no_public_function_reaches_a_mutation_primitive_unsanctioned` and
+`reconcile/tests/seal_boundary_compile_fail.rs` check the shape of that wall.
 
 ### 4.1 StoreReadAuthority
 
-- ACQUIRED by: opening the store root handle (§3 R1–R2), reading `store.json`
-  and passing the config checks: integrity (when a string,
-  `src/store.mjs:1357-1362`), schema major (`src/store.mjs:1383-1389`),
-  project/root identity (`src/store.mjs:1390-1396`). Absent config ⇒ unborn
-  store, read authority over an empty store.
-- WITNESSES bound: store root identity, config content (project_id, root_id,
-  schema major), the closed cannot-tell OS-code set for error classification.
-- REVALIDATION before effects: none — it authorizes no effects. Reads
-  re-hash what they serve (`src/cas.mjs:134`; `src/records.mjs:211`).
-- MAY BE HELD BY: verify, prove (read half), diff, log/history, graph,
-  reachability walks. The read-only verify nucleus writes NOTHING — not even
-  a quarantine (`src/verify-verb.mjs:160`;
-  `test/checkpoint-verify-verb.test.mjs:203`).
+- ACQUIRED by opening the store root handle (R1-R2), reading `store.json` and
+  passing the config checks: integrity (when a string), schema major, and
+  project/root identity. An absent config means an unborn store: read authority
+  over an empty store.
+- WITNESSES bound: store root identity, config content, the closed cannot-tell
+  OS-code set.
+- REVALIDATION before effects: none; it authorises no effects. Reads re-hash
+  what they serve.
+- MAY BE HELD BY: verify, prove (read half), diff, log, graph, reachability.
+  The read-only verify path writes **nothing**, not even a quarantine.
+  Tests: `integrity/tests/verify.rs :: quarantined_bytes_are_named_not_a_mystery`;
+  `store/tests/read_back.rs :: symlinked_store_root_refuses_and_touches_nothing`.
 
 ### 4.2 LockedStoreWriteAuthority
 
-- ACQUIRED by: StoreReadAuthority + the store lock (`src/lock.mjs:88-180`):
-  staged stamp `{pid, host, command, started_at}`, atomic create via `link()`
-  EEXIST; contention → owner probe (foreign host or live pid ⇒ `lock/held`;
-  dead same-host pid ⇒ reclaim with notice `stale-lock-reclaimed`;
-  unreadable-fresh ⇒ `lock/held` with `retry_after_ms`; unreadable-aged past
-  10 s grace ⇒ reclaim with notice; two attempts then `lock/contended`).
-  Bootstrap additionally re-reads the config UNDER the lock
-  (`src/store.mjs:1434-1440`).
-- WAITING (Rust addition): a verb that finds the lock held retries `lock/held`
-  and `lock/contended` with exponential backoff (10 ms doubling to a 500 ms
-  cap, jittered) until `--lock-timeout <secs>` / `CKPT_LOCK_TIMEOUT` (default
-  30 s; 0 = do not wait) has passed, then refuses `lock/timeout` and the
-  process exits 4 ("store busy, run it again"; 1 is refused, 3 cannot tell).
-  A dead same-host owner is reclaimed by the first attempt, no waiting. A
-  foreign-host owner is never judged stale, so it is waited out like a live
-  one: a lock stranded by a crashed machine costs one full timeout, then names
-  the host, and is removed by hand. The policy is per thread (the thread that
-  runs the verb takes the lock); the library default is no waiting.
-- CHANGES TO `lock.json` ARE MUTUALLY EXCLUDED (Rust addition). The claim
-  (`link`), the stale reclaim and the release each happen while holding an OS
-  advisory lock on `lock.guard`, a file that is never renamed or removed. The
-  stale reclaim and the release check by inode that the name still denotes
-  the file they mean to remove and then rename it; without the guard those
-  are two steps, and a waiter descheduled between them could rename away a
-  fresh lock another waiter had just installed (two holders). Under the guard
-  nothing else can change the name between the check and the rename, so the
-  loser of a takeover finds a different inode and retries. The kernel drops
-  the guard if its holder dies, and it is held only across one check-and-act.
-  Writers from before the guard do not take it: a fleet mixing them keeps
-  the old window until all are upgraded.
+- ACQUIRED by StoreReadAuthority plus the store lock: a staged stamp `{pid,
+  host, command, started_at}` created atomically with `link()` (EEXIST on
+  contention). On contention the owner is probed: a foreign host or a live pid
+  gives `lock/held`; a dead same-host pid is reclaimed with notice
+  `stale-lock-reclaimed`; an unreadable fresh lock gives `lock/held` with
+  `retry_after_ms`; an unreadable lock older than the 10 s grace is reclaimed
+  with a notice; two attempts then `lock/contended`. Bootstrap re-reads the
+  config under the lock. Tests: `store/tests/lock.rs :: two_processes_race_exactly_one_wins`,
+  `killed_holder_is_reclaimed_loudly`, `live_holder_is_never_reclaimed`,
+  `foreign_host_is_refused_live_or_dead`, `unreadable_lock_fresh_refused_then_reclaimed_after_grace`,
+  `bootstrap_waits_out_a_holder_within_the_deadline`,
+  `bootstrap_surfaces_the_lock_error_past_the_deadline`.
+- WAITING. A verb that finds the lock held retries `lock/held` and
+  `lock/contended` with exponential backoff (10 ms doubling to a 500 ms cap,
+  jittered) until `--lock-timeout <secs>` / `CKPT_LOCK_TIMEOUT` (default 30 s; 0
+  means do not wait) has passed, then refuses `lock/timeout` and the process
+  exits 4 ("store busy, run it again"; 1 is refused, 3 is cannot tell). A dead
+  same-host owner is reclaimed by the first attempt, with no waiting. A
+  foreign-host owner is never judged stale, so it is waited out like a live one:
+  a lock stranded by a crashed machine costs one full timeout, then names the
+  host, and is removed by hand. The policy is per thread; the library default is
+  no waiting. Tests: `cli/tests/lock_wait.rs` (all, including
+  `sixteen_parallel_saves_on_one_store_all_succeed`, `a_holder_that_outlasts_the_timeout_gives_exit_4`,
+  `a_dead_local_holder_is_reclaimed_without_waiting`,
+  `a_holder_on_another_host_is_never_judged_stale`) (H24, H27).
+- CHANGES TO `lock.json` ARE MUTUALLY EXCLUDED. The claim, the stale reclaim and
+  the release each happen while holding an OS advisory lock on `lock.guard`, a
+  file that is never renamed or removed. The stale reclaim and the release check
+  by inode that the name still denotes the file they mean to remove and then
+  rename it; without the guard those are two steps, and a waiter descheduled
+  between them could rename away a fresh lock another waiter had just installed
+  (two holders; H35). Under the guard nothing else can change the name between
+  the check and the rename, so the loser of a takeover finds a different inode
+  and retries. The kernel drops the guard if its holder dies, and it is held
+  only across one check-and-act. Writers from before the guard do not take it:
+  a fleet mixing them keeps the old window until all are upgraded. Tests:
+  `store/tests/lock_takeover.rs`, `store/tests/lock.rs ::
+  slow_stale_reclaimer_never_deletes_the_fast_ones_fresh_lock`,
+  `release_leaves_a_lock_swapped_in_after_the_ownership_check`,
+  `release_never_deletes_another_owners_stamp`.
 - A HOLDER IS A PID PLUS ITS START TIME, PID NAMESPACE AND BOOT (Linux). A
-  same-host owner is taken to be dead only on positive proof, and every doubt
-  is "alive":
-  * a different boot id on the same host: every process of that boot is gone
-    (the one case where "different" proves death);
-  * a missing `/proc/<pid>`, but only where that means something: our own
+  same-host owner is taken to be dead only on positive proof, and every doubt is
+  "alive":
+  - a different boot id on the same host (every process of that boot is gone);
+  - a missing `/proc/<pid>`, but only where that means something: our own
     `/proc/self/stat` is readable (a chroot or sandbox without `/proc` makes
-    every pid look absent), `/proc` is not mounted with `hidepid` (which
-    hides other users' live processes), our PID namespace is known, and the
-    stamp's namespace is the same; a stamp from before namespaces were
-    recorded counts only when we are in the host's initial namespace
-    (`NSpid` has one entry);
-  * a live pid whose start time differs from the recorded one (a reused pid).
-  A pid from another namespace (containers sharing a store over a bind mount),
-  a hidden or missing `/proc`, and a probe that failed are never stale. The
-  macOS start time is `ps -o lstart=` (C locale, one-second resolution, any
-  other shape is "unknown"); the Windows one is `GetProcessTimes`.
-- THE STORE MUST BE ON A LOCAL FILESYSTEM. The guard is `flock` /
-  `LockFileEx`, and their behaviour on network filesystems (NFS, SMB, some
-  FUSE mounts) is unreliable: locks may silently not exclude. Do not share a
-  store across machines through one, and do not put a store on one to share
-  it between agents; give each machine its own store.
+    every pid look absent), `/proc` is not mounted with `hidepid` (which hides
+    other users' live processes), our PID namespace is known, and the stamp's
+    namespace is the same; a stamp from before namespaces were recorded counts
+    only when we are in the host's initial namespace;
+  - a live pid whose start time differs from the recorded one (a reused pid).
+  A pid from another namespace (containers sharing a store over a bind mount), a
+  hidden or missing `/proc`, and a probe that failed are never stale. The macOS
+  start time is `ps -o lstart=` (C locale, one-second resolution, any other
+  shape is "unknown"); the Windows one is `GetProcessTimes`. The liveness
+  OUTCOMES are format-locked; the probe mechanics per platform are an
+  implementation detail. Tests: `store/tests/lock_identity.rs` (all nine,
+  including `a_pid_from_another_pid_namespace_is_never_judged_dead`,
+  `a_stamp_from_another_boot_is_a_dead_holder`, `an_older_stamp_without_identity_keeps_the_old_rule`)
+  (H40). The macOS and Windows probes are **[no test]** here beyond compilation.
+- THE STORE MUST BE ON A LOCAL FILESYSTEM. The guard is `flock` / `LockFileEx`,
+  and their behaviour on network filesystems (NFS, SMB, some FUSE mounts) is
+  unreliable: locks may silently not exclude. Do not share a store across
+  machines through one; give each machine its own store. **[no test]** (no
+  test can reproduce a particular network filesystem).
 - A RELEASE THAT CANNOT TAKE THE GUARD (a holder stuck for more than 2 s) does
   not fail the verb whose work already succeeded: it leaves `lock.json` as it
   is, records a `lock-release-deferred` notice and a late warning that `ckpt`
   prints on stderr, and the lock is reclaimed as stale once the process has
   exited. A `lock.guard` that is a symlink or directory refuses
-  `lock/guard-unusable` with the way out (remove it if no ckpt is running).
-- PACK MERGING UNDER THE LOCK IS BOUNDED: at most 64 MiB of pack input per
-  save (up to a pack's 256 MiB only once the store holds more than 64
-  packs), so a backlog is worked off over later saves and a merge cannot hold
-  the lock past the writers' wait.
-- THE LOCK COVERS WHAT IS PUBLISHED, NOT WHAT IS CAPTURED. Capture and its
-  dedup decisions run before the lock (holding it across a capture would
-  serialise every agent's cold save), so a save re-checks UNDER the lock that
-  every blob its record will name is still in the store, and republishes from
-  the captured tree any that a collection swept in between, or refuses
+  `lock/guard-unusable` with the way out. Tests: `store/tests/lock_guard.rs`
+  (all four).
+- PACK MERGING UNDER THE LOCK IS BOUNDED: at most 64 MiB of pack input per save
+  (up to a pack's 256 MiB only once the store holds more than 64 packs), so a
+  backlog is worked off over later saves and a merge cannot hold the lock past
+  the writers' wait. Test: `store/tests/pack_merge_locked.rs ::
+  one_save_merges_a_bounded_amount_and_later_saves_finish_the_job`.
+- THE LOCK COVERS WHAT IS PUBLISHED, NOT WHAT IS CAPTURED. Capture and its dedup
+  decisions run before the lock (holding it across a capture would serialise
+  every agent's cold save), so a save re-checks **under** the lock that every
+  object its record will name is still in the store, and republishes from the
+  captured tree any that a collection swept in between, or refuses
   `save/tree-changed` when the file no longer holds the captured bytes
   (`Publisher::ensure_referenced_objects`). Pack merging runs under the same
-  lock, after the record is published.
-- WITNESSES bound: the stamp written, config re-read under lock, head tips
-  read under lock for tip-sensitive operations (`assertTipUnmoved`,
-  `src/heads.mjs:47-54`).
-- REVALIDATION before effects: release deletes the lock ONLY if the file
-  still carries our stamp; otherwise notice `lock-not-ours-at-release` and
-  no delete (`src/lock.mjs:192-203`). Decide-check-write order: intended
-  writes reduced and checked (`#assertTargetsSurvive`) before any write — a
-  refusal changes nothing (`src/store.mjs:864-881,950-975`; pin
-  `test/checkpoint-retired-bytes-refusal.test.mjs :: "the refusal changes
-  NOTHING"`).
-- MAY BE HELD BY: bootstrap, checkpoint/save, fork, delete-name, promote,
-  undo/redo, journal append, quarantine-on-read (the mutating read path),
-  GC planning.
+  lock, after the record is published. Tests: `cli/tests/store_races.rs ::
+  save_republishes_an_object_collected_after_it_was_deduped`,
+  `save_refuses_when_the_tree_no_longer_holds_what_was_collected`,
+  `ws_save_republishes_an_object_collected_after_it_was_deduped`,
+  `restore_rescue_republishes_an_object_collected_after_it_was_deduped`,
+  `ws_reclaim_rescue_republishes_an_object_collected_after_it_was_deduped` (H20).
+- WITNESSES bound: the stamp written, the config re-read under lock, and head
+  tips read under lock for tip-sensitive operations.
+- REVALIDATION before effects: release deletes the lock **only** if the file
+  still carries our stamp, otherwise notice `lock-not-ours-at-release` and no
+  delete. Decide-check-write: intended writes are reduced and checked before any
+  write, so a refusal changes nothing. Tests: `store/tests/lock.rs ::
+  release_never_deletes_another_owners_stamp`;
+  `store/tests/travel/target_validation.rs ::
+  retired_checkpoint_refusal_says_nothing_was_changed_and_writes_zero`.
+- MAY BE HELD BY: init, save, fork, delete, promote, undo and redo, journal
+  append, quarantine-on-read, GC planning, `upgrade`, workspace registry
+  mutations. Test: `store/tests/journal_write.rs ::
+  append_runs_under_the_real_store_lock_like_every_mutating_entry`.
 
 ### 4.3 ScratchMaterializeAuthority
 
-- ACQUIRED by: creating a NEW directory exclusively, or proving an existing
+- ACQUIRED by creating a new directory exclusively, or proving an existing
   directory empty, under a caller-supplied scratch root handle. This is the
-  ONLY authority the materializer initially accepts
-  (`GOVERNING-DIRECTION.md` §"Shared reconciliation and materialization").
-- WITNESSES bound: scratch dir identity (creation exclusivity or emptiness
-  proof), the plan (manifest + record id).
-- REVALIDATION before effects: the dir is still empty/ours at first write.
-- MAY BE HELD BY: `prove` — which must exercise the REAL materializer, so
-  proof rehearses real recovery (`GOVERNING-DIRECTION.md` §"Shared
-  reconciliation"; `test/checkpoint-prove-verb.test.mjs` family).
+  only authority the materialiser initially accepts.
+- WITNESSES bound: scratch directory identity (creation exclusivity or
+  emptiness proof), the plan (manifest plus record id).
+- REVALIDATION before effects: the directory is still empty and ours at the
+  first write.
+- MAY BE HELD BY: `prove`, which exercises the **real** materialiser, so proof
+  rehearses real recovery. Tests: `integrity/tests/prove/link_mode.rs ::
+  prove_creates_links_and_applies_modes_for_real`; `integrity/tests/prove/destination.rs ::
+  prove_refuses_a_symlinked_alias_of_the_store`; `salvage/tests/race.rs ::
+  symlink_swap_race_never_escapes_the_acquired_destination`.
 
 ### 4.4 LiveProjectAuthority
 
-- ACQUIRED by: a consented plan token bound to (governing doc §"Authority
-  model"): exact store identity; exact target-root identity
-  (`root_identity`, `src/files-lane.mjs:586`); exact planned effects; current
-  head and relevant record witnesses; a current filesystem witness; a rescue
-  checkpoint and proof of reachability; explicit consent; operation ID and
-  expiry/staleness rules.
-- WITNESSES bound: head tip id (`head/tip-moved`, `src/heads.mjs:47-54`);
-  durable restore intent at `restore/restore-intent.json`
-  (`src/files-restore.mjs:48,786,825-826`); rescue head id
-  (`restore/no-rescue`, `restore/rescue-failed`,
-  `src/files-restore.mjs:887,963`).
-- REVALIDATION before effects: witnesses re-checked immediately before the
-  first effect; a stale preview or dry run REFUSES rather than executing
-  against a changed tree (governing doc §"Authority model"; law 65
-  decide-check-write, `src/store.mjs:864-881`).
-- MAY BE HELD BY: restore/load/overwrite/take — and nothing else. Rescue is
-  minted by the library BEFORE any unlink, has no opt-out flag (law 51,
-  `archaeology/laws.md`; `src/files-restore.mjs:887-963`).
+- ACQUIRED by a consented plan token bound to: the exact store identity; the
+  exact target-root identity; the exact planned effects; the current head and
+  relevant record witnesses; a current filesystem witness; a rescue checkpoint
+  and proof it is reachable; explicit consent; and staleness rules.
+- WITNESSES bound: head tip id (`head/tip-moved`); the durable restore intent at
+  `restore/restore-intent.json`; the rescue head id (`restore/no-rescue`,
+  `restore/rescue-failed`).
+- REVALIDATION before effects: witnesses are re-checked immediately before the
+  first effect; a stale preview or dry run **refuses** rather than executing
+  against a changed tree. Tests: `restore/tests/execute_resume/staleness.rs`
+  (all, including `destination_change_after_confirmation_stales_the_token`,
+  `source_tip_movement_stales_the_token`, `new_uncaptured_file_in_plan_scope_stales_the_token`,
+  `equal_total_delete_substitution_stales_the_token`);
+  `restore/tests/execute_resume/consent_matrix.rs :: consent_matrix_every_binding_field_stales_independently`.
+- MAY BE HELD BY: restore, load, overwrite and take, and nothing else. The
+  rescue is minted by the library **before** any unlink and has no opt-out
+  flag. Tests: `verbs/tests/load_verb.rs :: the_rescue_is_a_head_you_can_load_back`,
+  `without_yes_load_refuses_with_the_full_sentence_and_touches_nothing`,
+  `an_unfinished_restore_blocks_a_load_before_any_rescue`;
+  `verbs/tests/take_verb.rs :: the_returned_rescue_head_names_the_actual_pre_take_rescue`;
+  `restore/tests/execute_resume/execution.rs :: store_rescue_mints_a_discoverable_head_and_main_never_moves`;
+  `cli/tests/ceremony_real_binary.rs :: fully_confirmed_run_deletes_exactly_the_announced_set`,
+  `rescued_bytes_are_independently_recoverable`.
 
 ### 4.5 GcSweepAuthority
 
-- ACQUIRED by: LockedStoreWriteAuthority + a COMPLETE reachability walk +
-  independent verify agreement where required + consent (`--yes`;
-  `GC_SWEEP_ARMED = true` is the sole arming authority, `src/sweep.mjs:65`).
-- WITNESSES bound: the complete root set (head, current-head, promoted-pin,
-  journal — BOTH snapshot keys, restore-intent; `src/reachability.mjs:66,396,
-  422-434`), the journal horizon clock (`gc/no-horizon-clock`,
-  `src/journal-horizon.mjs:97`), the consented decision set.
-- REVALIDATION before effects: an INCOMPLETE or cannot-tell mark CANNOT
-  construct sweep authority — `gc/incomplete-mark`
-  (`src/reachability.mjs:443`), `gc/cannot-assess` (`src/collect.mjs:87`).
-  Grace window: objects younger than 1 h never collectable
-  (`DEFAULT_GRACE_MS`, `src/collect.mjs:36,110`).
-- MAY BE HELD BY: the sweep only. Receipts complete BEFORE the first unlink
-  (`decisions.jsonl`, `src/sweep.mjs:142-143`); each unlink is receipted
-  after the fact (`swept.jsonl`, `src/sweep.mjs:175-179`); resume re-marks,
-  never replays unlinks (`src/sweep.mjs:388-398`).
+- ACQUIRED by LockedStoreWriteAuthority plus a **complete** reachability walk
+  plus consent (`--yes`).
+- WITNESSES bound: the complete root set (every head, the current head,
+  promoted pins, the journal's snapshot keys, the restore intent), the journal
+  horizon clock, and the consented decision set.
+- REVALIDATION before effects: an incomplete or cannot-tell mark **cannot**
+  construct sweep authority (`gc/incomplete-mark`, `gc/cannot-assess`). Grace
+  window: objects younger than one hour are never collectable (strict cutoff).
+- MAY BE HELD BY: the sweep only. Receipts are complete **before** the first
+  unlink (`decisions.jsonl`); each unlink is receipted after the fact
+  (`swept.jsonl`); resume re-marks and never replays unlinks. Tests:
+  `store/tests/gc/core.rs :: consent_writes_decisions_before_deleting_records_then_blobs`,
+  `grace_cutoff_is_strict_and_withheld_receipt_bytes_are_exact`,
+  `composed_roots_preserve_every_reachable_record_and_object_byte`,
+  `missing_reachable_refuses_before_receipts_or_orphan_deletion`;
+  `store/tests/gc/safety.rs :: malformed_late_root_projects_gc_cannot_assess_before_receipts_or_deletion`,
+  `symlink_candidate_refuses_instead_of_becoming_garbage`;
+  `store/tests/gc/receipts.rs :: pending_decision_is_re_marked_and_reachable_content_is_announced_not_replayed`,
+  `crash_stranded_live_record_is_restored_before_the_fresh_mark`,
+  `post_validation_transition_swap_never_installs_attacker_bytes`;
+  `history/tests/reachability_malformed.rs :: public_empty_root_cannot_bypass_conservative_marking`,
+  `history/src/reachability.rs :: total_bytes_refuses_an_incomplete_mark`;
+  `store/tests/gc/authority.rs :: persistent_root_replacement_refuses_at_every_gc_authority_boundary`;
+  `store/tests/crash_seams_gc.rs`.
 
 ## 5. Platform split
 
-Decision owner: the filesystem spike proves what each candidate guarantees
-BEFORE adoption (`GOVERNING-DIRECTION.md`: "`cap-std` is a candidate, not a
-presumed solution").
-
-- P1. **Unix/macOS**: `rustix` — `openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS)`
-  where available, else component-wise `openat` + `O_NOFOLLOW` loops; fsync /
-  `fsync` on directory handles; `statx`/`fstat` identity from the handle.
-- P2. **Windows**: `windows-sys` — handle-relative opens
-  (`NtCreateFile`/object attributes or `CreateFile2` with
-  `FILE_FLAG_OPEN_REPARSE_POINT` where no-follow is required), reparse-point
-  and junction inspection via `FSCTL_GET_REPARSE_POINT`, no directory fsync
-  (parity with `DIRECTORY_SYNC_SUPPORTED = false`, `src/durable.mjs:17`),
-  reserved-name and trailing-dot/space normalization awareness, long-path
-  (`\\?\`) policy decided and recorded.
-- P3. **cap-std**: candidate covering both; the spike must demonstrate
-  containment, no-follow, and reparse semantics per platform before it is
-  used for anything load-bearing.
-- P4. Platform error normalization (§2 C8) lives in `checkpoint-fs`; callers
-  see the engine's typed conditions, never raw `errno`/NTSTATUS.
-- P5. Lock liveness probes are per-platform: POSIX signal-0 semantics (ESRCH
-  dead, EPERM alive) vs Node's win32 mapping (`src/lock.mjs:27-37`;
-  ambiguities.md #43). Classification: the liveness OUTCOMES (live/foreign
-  refused, dead same-host reclaimed, EPERM = alive) are **format-locked**;
-  the probe MECHANICS per platform are a **non-contractual implementation
-  detail**, with Node's documented signal-0 contract as the spec to match on
-  win32 (from Node docs, not experimentation). The PID-reuse window accepted
-  by JS is accepted identically. `[unpinned]` on win32.
+- P1. **Linux** (supported): the std-only backend. Every component is opened
+  with `openat`-equivalents through `/proc/self/fd/<fd>/<component>`, one
+  component per syscall, `O_NOFOLLOW | O_DIRECTORY` on subdirectories and
+  `O_NOFOLLOW | O_NONBLOCK` on file reads (so a FIFO cannot hang the open), with
+  type and size checked by `fstat` on the returned handle. `rustix` supplies
+  `renameat2(RENAME_NOREPLACE)` and `openat2(RESOLVE_NO_XDEV)`. A second backend
+  built on `cap-std` is kept as an independent implementation that the
+  containment tests compare against; it is not used in production (it adds four
+  transitive crates and makes terminal no-follow and directory fsync impossible
+  without working around its API). Tests: `fs/tests/cap_eval.rs` (all six),
+  `fs/tests/torture.rs`, `fs/tests/fast_walk.rs`.
+- P2. **Windows** (partially supported): `windows-sys` handle-relative opens
+  (`NtCreateFile` with object attributes, no-reparse), reparse-point and
+  junction inspection, no directory fsync (R5), reserved-name and
+  trailing-dot/space refusals, and a `GetProcessTimes`-based liveness probe. The
+  backend is the crate's only unsafe module (§6). Tests: `fs/tests/windows_leg.rs`
+  (Windows-only), `restore/tests/g4_conf_windows.rs`; the
+  expected-failing set on a given Windows image is recorded in the CI results
+  rather than here.
+- P3. **macOS** (not supported): the workspace compiles, but the filesystem
+  backend is a fail-closed stub that refuses every operation at runtime with
+  `fs/platform-unavailable`. A silently weakened backend would be worse than
+  none; a macOS backend needs macOS evidence first. Test: **[no test]** that
+  runs on macOS; the cross-target `cargo clippy --target aarch64-apple-darwin`
+  and the CI macOS job check that it compiles and that platform-independent
+  tests pass.
+- P4. Platform error normalisation (C8) lives in `checkpoint-fs`: callers see
+  the engine's typed conditions, never raw `errno` or NTSTATUS. Test:
+  `format/src/os_code.rs` (all).
+- P5. Lock liveness probes are per-platform (§4.2). Liveness outcomes are
+  format-locked; mechanics are an implementation detail.
 
 ## 6. Unsafe-code honesty rule
 
-- U1. Ordinary crates: `#![forbid(unsafe_code)]`
-  (`GOVERNING-DIRECTION.md` §"Filesystem architecture").
-- U2. Where direct OS integration genuinely requires unsafe (P2 is the
-  expected case), isolate it in ONE tiny platform module/crate with: explicit
-  stated invariants, dedicated review, and adversarial tests.
-- U3. A blanket promise that simultaneously requires `windows-sys` and
-  forbids all unsafe code is not honest (governing doc, verbatim intent).
-  The dependency policy records unsafe usage per crate
-  (`docs/DEPENDENCY_POLICY.md`; `GOVERNING-DIRECTION.md`
-  §"Dependency policy").
+- U1. Ordinary crates are `#![forbid(unsafe_code)]`: `checkpoint-format`,
+  `-cas`, `-history`, `-capture`, `-reconcile`, `-integrity`, `-store`, `-diff`,
+  `-verbs`, `-restore`, `-workspace`, `-salvage`, `-recover`, `-cli` and
+  `checkpoint-conformance`. A change that needs unsafe in one of them does not
+  compile.
+- U2. `checkpoint-fs` is `#![deny(unsafe_code)]`, with a single scoped
+  `#[allow(unsafe_code)]` on the Windows backend module (`windows_impl`), where
+  direct Win32 integration genuinely requires it. On Linux that module is not
+  compiled, so the effective rule there is "no unsafe anywhere in this
+  workspace's own code".
+- U3. A blanket promise that simultaneously requires `windows-sys` and forbids
+  all unsafe code would not be honest, so the exception is named, isolated and
+  exercised by the hostile suite. Unsafe in third-party dependencies is recorded
+  per dependency in [`DEPENDENCY_POLICY.md`](DEPENDENCY_POLICY.md).
 
-## 7. Crash / persistence boundary inventory (what the FS layer must survive)
+U1 and U2 are enforced by the compiler; there is **[no test]** beyond that.
+
+## 7. Crash and persistence boundary inventory
 
 | boundary | protocol | evidence |
 |---|---|---|
-| record/head/config/manifest write | stage `tmp/` → write → fsync → rename → fsync dir | `src/durable.mjs:68-91`; `src/records.mjs:298`; `src/heads.mjs:143,157,164` |
-| blob publish | stage `wx` → fsync → `durablePromote` (rename + dir fsync); failure sweeps staging | `src/cas.mjs:91-107` |
-| journal append | bare append; worst case torn LAST line; heal on next append | `src/journal.mjs:118-120,150-154` |
-| lock acquire/release | staging + `link()` EEXIST; release only if stamp matches | `src/lock.mjs:99-127,192-203` |
-| quarantine | best-effort rename; failure still throws, never serves | `src/cas.mjs:146-159` |
-| restore content writes | rename-only atomicity, no fsync | `src/files-restore.mjs:305` |
-| restore intent | durable rewrite per phase | `src/files-restore.mjs:825-826,1195` |
-| GC sweep | receipts before first unlink; per-unlink receipt after | `src/sweep.mjs:142-143,175-179` |
+| record, head, config, manifest write | stage in `tmp/`, write, fsync, rename, fsync directory | `store/tests/crash_seams.rs`, `fs/tests/torture.rs :: durable_write_mirrors_durable_mjs_semantics` |
+| loose object publish | stage exclusively, fsync, promote (rename + directory fsync); failure sweeps staging | `store/tests/batched_publish.rs :: failure_before_handoff_sweeps_every_staged_file`, `failure_after_a_chunk_landed_leaves_only_whole_objects_and_no_tmp` |
+| pack publish | stage in `tmp/`, fsync, no-replace rename, fsync `objects/pack/` and `objects/` | `store/tests/crash_seams_packs.rs` |
+| journal append | bare append; worst case a torn **last** line, healed on the next append | `store/tests/journal_write.rs :: heal_before_append_converts_torn_tail_to_clean_parseable_journal` |
+| lock acquire and release | staging plus `link()` EEXIST under the guard; release only if the stamp matches | `store/tests/lock.rs`, `store/tests/lock_guard.rs` |
+| quarantine | best-effort rename; a failure still refuses and never serves | `store/tests/cas_repair.rs :: unfileable_quarantine_refuses_and_leaves_the_damaged_bytes` |
+| restore content writes | rename-only atomicity, no fsync | `restore/tests/crash_seams_restore.rs` |
+| restore intent | durable rewrite per phase | `restore/tests/execute_resume/execution.rs :: incomplete_intent_refuses_fresh_and_resume_carries_the_rescue` |
+| GC sweep | receipts before the first unlink; per-unlink receipt after; pack replacement durable before the old pack moves | `store/tests/crash_seams_gc.rs`, `store/tests/gc/receipts.rs` |
+| upgrade | schema rewrite first, loose files removed only after the pack is durable and read back | `cli/tests/upgrade_crash.rs` |
+| workspace reclaim | resumable state machine: rescue, verify, trash, delete, record | `cli/tests/ws_reclaim_crash.rs` |
 
-Kill at any row leaves complete objects or operation-owned staging
-(`GOVERNING-DIRECTION.md` Gate 2 exit evidence).
+A kill at any row leaves complete objects or operation-owned staging.
 
 ## 8. Role-specific byte budgets
 
-Law (`GOVERNING-DIRECTION.md` §"Streaming and role-specific budgets"): the
-FILES 256 MiB per-file capture ceiling is NOT imposed on every CAS object;
-reads are streaming with caller-selected role budgets. The JS fixes exactly
-ONE byte ceiling (`MAX_CAPTURE_FILE_BYTES`, `src/files-lane.mjs:60`,
-handle-measured, refusal `files/file-too-large`, `src/files-lane.mjs:427-434`;
-pin `test/checkpoint-engine.test.mjs:884`) and reads everything else whole.
-Numbers marked PROPOSED are engineering proposals (Gate 1 calibrates them
-against the corpus; §9 Q2 tracks ratification).
+The FILES per-file capture ceiling (256 MiB) is **not** imposed on every
+object. Reads are bounded by a per-role budget chosen by the caller. The source
+of the numbers is `checkpoint-fs/src/budget.rs`, where each is derived from the
+largest value in the fourteen golden stores times 4096, rounded up to a power of
+two, unless the member's content model argues otherwise. They bound **hostile**
+stores. They are not format limits: a store the original implementation wrote
+(which read everything whole) must never become unopenable by exceeding one.
+Any named role can be raised with `CHECKPOINT_RS_BUDGET_OVERRIDES="record=16MiB"`
+(or `--budget` on `ckpt-recover`); a role is never lowered or disabled wholesale.
 
-| role | budget | status / grounding |
-|---|---|---|
-| FILES content entry | 256 MiB hard ceiling, measured from the open handle | SHIPPED LAW, format-locked (`src/files-lane.mjs:60,427-434`) |
-| `store.json` | 1 MiB | PROPOSED (typical < 4 KiB; no JS cap) |
-| `current-head.json` | 16 KiB | PROPOSED (`{name, updated_at}`, `src/heads.mjs:192-196`) |
-| head file | 64 KiB | PROPOSED (7–9 small fields, `src/heads.mjs:135-142,150-156`) |
-| record file | 1 MiB | PROPOSED (lanes map is `{codec_version, manifest_hash}` entries only, `src/lanes.mjs:107`) |
-| journal | stream per line; 16 MiB per line | PROPOSED (rows embed full head-state snapshots — scales with head count, `src/store.mjs:843-849`) |
-| restore-intent | 4 MiB | PROPOSED |
-| GC receipts (`decisions.jsonl`, `swept.jsonl`) | stream per line; 1 MiB per line | PROPOSED (`src/sweep.mjs:143,179`) |
-| ENV/STATE manifest blob | 16 MiB | PROPOSED (sealed entries are small; no content objects, `src/env-lane.mjs:189-191`, `src/state-lane.mjs:297-299`) |
-| FILES manifest blob | 256 MiB default, lane-governed | PROPOSED — "separately governed manifest budgets" (governing doc); must be corpus-calibrated: entry count is unbounded in JS |
-| custom lane / provider manifests | budget declared at lane registration | PROPOSED — "explicit custom-lane/provider budgets" (governing doc) |
-| total traversal budget | per-operation component/step ceiling | PROPOSED — "total traversal and allocation budgets" (governing doc); JS bounds that exist: fork walk 50 000 (`src/graph.mjs:452`), graph fan-out 32 (`src/graph.mjs:103`), rewind guard 1000 (`src/store.mjs:44`) |
-| total allocation budget | per-operation byte ceiling across all roles | PROPOSED (governing doc); verify already streams blobs (`src/verify-verb.mjs:160-173`) |
+| role | budget |
+|---|---|
+| FILES content entry (hard ceiling, measured from the open handle) | 256 MiB (**format-locked**) |
+| FILES manifest | 256 MiB |
+| ENV / STATE manifest | 16 MiB |
+| `store.json` (`store-config`) | 4 MiB |
+| `current-head.json` | 256 KiB |
+| head file | 2 MiB |
+| record file | 4 MiB |
+| restore intent | 64 MiB |
+| journal: per line / whole file / retained rows / retained row bytes / witness bytes | 16 MiB / 64 MiB / 64 Ki rows / 64 MiB / 64 MiB |
+| directory enumeration (`dir-entries`) | 64 Ki entries |
+| recover walk: directories / entries / records / record bytes | 64 Ki / 128 Ki / 64 Ki / 32 MiB (operation-wide, not per shard) |
+| parser nesting | 1024 levels (`MAX_DEPTH`) |
 
 Rules:
 
-- B1. Budgets are REFUSALS with typed codes naming path/role/limit, never
-  silent truncation — model: `files/file-too-large` carries
-  `{path, size, limit, remedy}` (`src/files-lane.mjs:430-433`).
-- B2. A budget breach during READ of a historical store is cannot-tell-class
-  honesty: the store is not DAMAGED for exceeding a budget the writer never
-  had; the operation refuses and says why. (Consequence of VALID-V1-STORE §7:
-  damage is a statement about bytes; a budget is a statement about us.)
-- B3. A store exceeding a mis-calibrated PROPOSED budget must not become
-  unopenable — calibration evidence is a Gate 1 exit item, and ratified
-  numbers replace the PROPOSED column.
-- B4. Parser depth: the existing Rust parser bounds nesting at
-  `MAX_DEPTH = 512` (`crates/checkpoint-format/src/parse.rs:43`); custom lane
-  payloads may LEGALLY exceed built-in shapes
-  (`GOVERNING-DIRECTION.md` §"Parser comparison") — depth policy per role is
-  part of budget ratification, not assumed.
-- B5. Hashing, verification, capture, proof, and restoration stream under
-  their role ceiling; no default `Vec<u8>` whole-object returns (governing
-  doc, §"Streaming and role-specific budgets").
+- B1. Budgets are **refusals** with typed codes naming path, role and limit,
+  never silent truncation (`fs/budget-exceeded` carries `{path, role, size,
+  limit}` and names the override). Tests: `fs/src/budget/tests.rs :: override_hint_names_the_env_var_and_role`;
+  `recover/tests/hostile/budgets.rs :: record_budget_below_and_at_pass_above_refuses_naming_the_override`;
+  `capture/tests/capture_lane.rs :: injected_cap_refuses_by_name_and_admits_boundary_size`.
+- B2. A budget breach during a **read** of a historical store is cannot-tell
+  class: the store is not damaged for exceeding a budget the writer never had;
+  the operation refuses and says why. Damage is a statement about bytes; a
+  budget is a statement about us. Tests: `integrity/tests/verify.rs ::
+  an_oversized_head_is_cannot_tell_never_damaged`; `salvage/tests/budgets.rs`
+  (`budget_exhaustion_is_cannot_tell_and_reads_nothing_past_the_budget` in
+  `hostile.rs`).
+- B3. A store above a default budget must not become unopenable: every role has
+  the operator override, and calibration is tested. Tests: `fs/src/budget/tests.rs ::
+  calibrated_roles_cover_the_corpus_with_the_stated_headroom`,
+  `apply_raises_named_roles_only_and_never_lowers`;
+  `history/tests/hostile.rs :: record_above_old_default_within_calibrated_bound_reads`;
+  `salvage/tests/budgets.rs :: operator_budget_flag_recovers_the_oversized_journal_line`;
+  `cli/src/store.rs :: config_over_calibrated_bound_opens_under_operator_raised_budget`.
+- B4. Parser depth: the parser bounds nesting at `MAX_DEPTH = 1024`
+  (`format/src/parse.rs`); the parser and the canonicaliser are iterative, so
+  depth is a counter and not stack. A breach on read is cannot-tell class.
+  Custom lane payloads may legally exceed built-in shapes, so acceptance is
+  proven, not assumed. Tests: `format/src/parse/tests.rs ::
+  depth_bound_refuses_instead_of_overflowing`, `f5_depth_600_manifest_round_trips`;
+  `format/src/canonical.rs :: depth_bound_applies_to_hand_built_values`.
+- B5. Hashing, verification, capture, proof and restoration stream under their
+  role ceiling; no default whole-object `Vec<u8>` returns. Tests as R4.
+- B6. Traversal is budgeted too: capture refuses a tree beyond its depth and
+  entry budgets; history walks and graph reads have their own bounds. Tests:
+  `capture/tests/capture_lane.rs :: walk_budgets_refuse_depth_and_entries`,
+  `capture/tests/observe_walk.rs :: a_budget_breach_still_refuses_because_totals_would_be_short`,
+  `the_default_walk_budget_admits_monorepo_sized_trees`;
+  `recover/tests/hostile/operation_budgets.rs` (all four);
+  `history/tests/store_behavior.rs :: read_graph_smoke_and_budget`.
 
-## 9. Open questions (parked, NOT asserted)
+## 9. Known limits
 
-- Q1. **cap-std vs rustix+windows-sys**: unresolved until the filesystem
-  spike reports guarantees per platform (governing doc leaves it open).
-  Deciding evidence: the spike's containment/no-follow/reparse matrix on all
-  three OSes.
-- Q2. **Ratification of the PROPOSED budget numbers** (§8) and the depth
-  policy per role (§8 B4): conductor decision with corpus evidence; needs
-  lane-registration API shape for custom-lane budgets.
-- Q3. **Lock liveness on win32 — remaining unknown** (ambiguities.md #43):
-  whether Node's documented signal-0 mapping can be matched exactly with
-  `windows-sys` probes (§5 P5 classifies outcomes as locked and mechanics as
-  detail). `[unpinned]`. Deciding evidence: Node docs + a win32 two-process
-  contention leg (Gate 3 exit evidence).
-- Q4. **LiveProjectAuthority expiry/staleness parameters** (operation ID
-  lifetime, witness freshness window): the governing doc names them; no JS
-  numbers exist beyond `head/tip-moved` and the lock's 10 s unreadable grace
-  / 5000 ms bootstrap wait (`src/lock.mjs:25`; `src/store.mjs:1418`).
-  Concrete values are a Gate 4 design input. Deciding evidence: Gate 4
-  adversarial review of stale-plan scenarios.
-- Q5. **Scratch emptiness proof under race** (§4.3): "proven-empty" needs a
-  defined re-check protocol against a concurrently-populated scratch dir;
-  `tempfile` is the candidate dependency for proof scratch dirs (governing
-  doc §"Dependency policy") but the revalidation protocol itself is
-  undesigned. Deciding evidence: the checkpoint-fs spike + Gate 1
-  adversarial review.
-- Q6. **Windows long-path policy** (`\\?\` prefixing, manifest-declared
-  longPathAware): JS inherits Node's behavior; no pin found. `[unpinned]`.
-  Deciding evidence: spike measurements against the pinned Node version's
-  documented behavior on the target Windows images.
-- Q7. **Root identity portability** (`sha256(lowercase(path.resolve(root)))`,
-  `src/files-lane.mjs:586`): handle-witness-based identity (§3 R2) is
-  STRONGER than the JS string hash; whether the Rust internal witness may
-  diverge from the persisted `root_id` string semantics is unaddressed —
-  persisted `root_id` bytes are format-locked, internal witnesses are not.
-  Record the boundary in the spike report. Deciding evidence: spike report +
-  conductor ruling on the internal/persisted identity split.
+These are not asserted as guarantees.
+
+- K1. **Concurrent mount changes off Linux.** The mount defences in §1 are
+  Linux-only. Windows and macOS have no equivalent.
+- K2. **Windows long-path policy.** Paths are handled component by component
+  relative to a handle; no `\\?\` prefixing policy or `longPathAware` manifest
+  is asserted, and no test pins it.
+- K3. **Windows lock liveness.** The `GetProcessTimes` probe compiles
+  and its tests have run on one Windows image; whether every case matches POSIX
+  signal-0 semantics is unproven. A false "alive" only costs a wait; a false "dead" cannot be
+  excluded on Windows.
+- K4. **Scratch emptiness proof under a race.** `ScratchMaterializeAuthority`
+  proves a directory empty at one instant; a process that populates it between
+  the proof and the first write is caught by the first-write revalidation, not
+  prevented.
+- K5. **Windows pack removal.** A pack held open by another process cannot be
+  unlinked (STORE-FORMAT §11.6).
+- K6. **Network filesystems.** See §4.2; the lock does not exclude reliably there.
+- K7. **Pre-guard writers.** A writer from before `lock.guard` existed does not
+  take it (§4.2) and keeps the old two-step window.

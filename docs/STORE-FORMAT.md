@@ -1,0 +1,769 @@
+# STORE-FORMAT — what a valid store is
+
+This document defines, checkably, what a Checkpoints store looks like on disk
+and which states are valid, refused, damaged or "cannot tell". It covers
+store schema 1.x (loose objects only) and schema 2.0 (loose objects plus pack
+files). It is written for anyone who needs to read, repair or independently
+reimplement a store reader, and for people who want to know what `ckpt verify`
+means by its three answers.
+
+How to read it:
+
+- Section and item numbers (`§7.2 D5`, `V9`, `CL-3`, `R4`) are stable. Code
+  comments and error messages refer to them.
+- Tests are cited as `<crate>/<file> :: <test>`, with paths relative to
+  `crates/` (a file under `src/` is a unit test in that module; `tests/` is an
+  integration test). A claim marked **[no test]** has no test that pins it
+  directly; it is true by construction or by review, and is listed so that a
+  future change does not silently drop it.
+- Every behavioural claim is classified:
+  - **format-locked**: the exact bytes, acceptance or refusal code are part of
+    the on-disk contract. Stores written by earlier versions, and by the
+    original JavaScript implementation this engine replaced, must keep
+    opening. Changing one is a format break.
+  - **correction**: deliberately stricter or safer than the original
+    implementation, with the compatibility consequence stated.
+  - **implementation detail**: no compatibility obligation.
+- Known ways a command could lose data are in [`HAZARDS.md`](HAZARDS.md). The
+  filesystem-side guarantees (containment, races, locks, budgets) are in
+  [`FS-THREAT-MODEL.md`](FS-THREAT-MODEL.md).
+
+Conformance: `checkpoint-conformance/` holds fourteen golden stores, minted by
+the original JavaScript engine, and tests that every reader here answers on
+them exactly as recorded. Those fixtures are the executable form of §2-§7.
+
+## 1. Definition
+
+A directory tree is a **valid store** when all of the following hold:
+
+1. Every member in §2 that is present is well-formed per §3-§5.
+2. Every hash invariant in §4 that is checkable from present bytes holds.
+3. No member is in a state §7 classifies as DAMAGED.
+
+Validity is defined over **present bytes only**. Members the engine creates
+lazily (§2) are not required to exist; their absence is a valid state, never
+damage.
+
+A valid store may be **empty** (no records, no heads, no journal). An absent
+`store.json` means "not created yet": `ckpt init` creates it, and every other
+verb refuses with `cli/no-project`.
+
+Tests: `store/src/init/tests.rs :: init_creates_four_dirs_and_not_quarantine`,
+`history/tests/hostile.rs :: absent_store_root_reads_as_absent_everywhere`,
+`cli/tests/cli/init.rs` (the `init` family).
+
+## 2. On-disk layout
+
+Everything lives under one store root (`.checkpoints/` beside the project, or
+wherever `--store` points).
+
+| member | existence rule |
+|---|---|
+| `store.json` | LAZY. Absent = unborn store. Present: must parse and pass §3.2 / §4.2. |
+| `current-head.json` | LAZY. Absent means no current head. Present: canonical `{name, updated_at}`; extra fields are ignored on read. |
+| `heads/` | Created by writers. Readers MUST treat an absent directory as an empty list. |
+| `records/` | Created by writers. Readers MUST treat an absent directory or shard as empty. |
+| `objects/` | Created by writers. `objects/<hh>/<64-hex>` are loose objects; `objects/pack/<64-hex>.pack` are pack files (schema 2.x, §11). An absent object is `cas/missing-object` at read time, a verdict about that object and not a layout violation. |
+| `tmp/` | Created by writers. Orphan staging files are legal and swept by GC; never damage. |
+| `journal.jsonl` | LAZY. Absent = empty journal. An unreadable journal propagates; it never reads as empty. |
+| `quarantine/` | LAZY. Created only after an actual quarantine. A reader MUST NOT require it. |
+| `lock.guard` | Long-lived, empty. Never renamed or removed. Its OS advisory lock (`flock` / `LockFileEx`) serialises changes to `lock.json`. Presence is never damage; absence is recreated on first use. |
+| `lock.json` | TRANSIENT. Absent or present (possibly stale or unreadable); presence is never damage. Reclaim rules are in [`FS-THREAT-MODEL.md`](FS-THREAT-MODEL.md) §4.2. |
+| `restore/restore-intent.json` | OPTIONAL. Present only across an interrupted restore. Pretty-printed JSON with a trailing newline, not canonical. |
+| `gc/<run>/` | OPTIONAL. Present only after GC runs: `decisions.jsonl`, `swept.jsonl`, `done.json`, and (schema 2.x) `packs.jsonl` and `removals/`. Plain JSON rows, not canonical. |
+| `cache/` | Derived and non-authoritative: the stat cache (`cache/stat-<root identity>.bin`). Never evidence about the store; a missing, truncated or foreign cache loads empty. |
+| `workspaces/` | The registry of adopted working trees (§12). |
+
+Rules:
+
+- L1. A conformance runner MUST NOT fail a store for missing lazy members.
+- L2. Path joins stay root-contained: no symlink following, no `..`, and no
+  upward search for a store. The store is `<cwd>/.checkpoints` or `--store`,
+  nothing else. Head names refuse `..`; object and record ids are hex-only so
+  `..` cannot be constructed.
+- L3. Object path `objects/<hh>/<64-hex>`, record path
+  `records/<hh>/<64-hex>.json` (`<hh>` is the first two hex characters), head
+  path `heads/<encodeURIComponent(name)>.json`.
+- L4. Staging names in `tmp/`: `<label>-<pid hex>-<8 random bytes hex>.tmp`.
+- L5. A name at the store root that is not in the list above is an **unknown
+  member**: reported by salvage as evidence, never damage and never an error.
+  Tests: `salvage/tests/unknown_members.rs :: strays_in_the_store_root_are_reported_and_are_not_damage`,
+  `every_member_the_engine_writes_at_the_root_is_known`;
+  `cli/tests/store_root_members.rs :: a_store_the_engine_has_used_has_no_unknown_members_and_a_stray_is_reported`
+  (closes H41).
+
+Tests for L2-L4: `format/src/heads.rs :: name_rule_refuses_with_exact_code_and_detail`,
+`head_filename_maps_slash_and_json_suffix`, `ids.rs :: refuses_everything_else_with_exact_codes`,
+`history/tests/hostile.rs :: symlinked_records_directory_is_refused_not_read`,
+`symlinked_record_file_is_refused_not_followed`, `symlinked_current_head_is_refused`;
+`store/tests/read_back.rs :: symlinked_store_root_refuses_and_touches_nothing`.
+The `tmp/` name shape (L4) is **[no test]**.
+
+## 3. Schema-version rules
+
+Version gate: the **major** of a `schema_version` string is the integer before
+the first dot; a non-integer is an unknown major. Only the major is checked, so
+any `1.x` or `2.x` minor is accepted. **Format-locked.** Tests:
+`format/src/records.rs :: schema_major_matches_js_parse_int`,
+`unknown_schema_major_refuses_with_detail`;
+`format/src/config.rs :: unknown_schema_major_refuses`,
+`both_supported_majors_load_and_only_two_allows_packs`. Minor tolerance itself
+has no dedicated test **[no test]** beyond the two-majors test above.
+
+### 3.1 Records
+
+- `schema_version` is written as `"1.0"`; the supported major is 1.
+- An unknown major on read is refused `record/unknown-schema-major`. A record
+  with a missing or unparseable `schema_version` refuses the same way, not as a
+  structural error. Tests: `format/src/records.rs :: decode_refuses_malformed_and_unknown_schema`;
+  `salvage/tests/hostile.rs :: unknown_schema_major_is_refused_even_with_valid_hashes`.
+- `timeline_id` is reserved and must equal `"default"` at mint; a record has at
+  most one parent. Tests: `store/src/record/tests.rs :: refusals_carry_the_exact_js_codes`,
+  `store/tests/save_journey.rs :: unknown_explicit_parent_refuses_before_anything_publishes`.
+
+### 3.2 Store config (`store.json`)
+
+- `schema_version` is `"2.0"` for new stores; `"1.x"` and `"2.x"` both open.
+  `record_schema_version` stays `"1.0"`. A store may hold packs if and only if
+  its major is at least 2 (`StoreConfig::allows_packs`).
+- A major outside {1, 2} is refused `store/unknown-schema-major`, which is also
+  what an older binary says when it meets a 2.x store. Test:
+  `format/src/config.rs :: unknown_schema_major_refuses`.
+- A parseable but non-object `store.json` (array or scalar) degrades to
+  `store/unknown-schema-major`. **[no test]**
+- An unparseable `store.json` is `store/config-unreadable`. Test:
+  `format/src/config.rs :: unreadable_config_refuses_with_cause`.
+- A config naming a different project or root than the one asked for refuses
+  `store/foreign-store`. Test: `format/src/config.rs :: foreign_store_refuses_with_found_and_wanted`.
+- Optional, validated settings: `retention` and the workspace-rescue age
+  (default 30 days). Tests: `format/src/config.rs :: retention_is_optional_defaulted_and_validated`,
+  `workspace_rescue_days_default_to_thirty_and_are_validated`.
+
+### 3.3 Lane manifests
+
+- Record-facing lane entry: exactly `{codec_version: int, manifest_hash: 64-hex}`.
+- Manifest object: canonical bytes of `{lane, codec_version, payload}`.
+- Registered codec versions in v1: FILES = 1, ENV = 1, STATE = 1. A codec
+  version must be an integer of at least 1. Decoding uses the codec version in
+  the manifest, which must equal the record entry's.
+- A lane whose entry codec version exceeds the engine's is `lane/codec-too-new`
+  on demand, but the lane is **preserved**, not parsed (§5 V3).
+- Heads, journal rows, `lock.json`, GC receipts and restore intent carry no
+  `schema_version`. Journal rows are not validated on read (§5 V9).
+
+Tests: `history/tests/lane_honesty.rs :: record_entry_codec_version_must_be_an_integer_at_least_one`,
+`manifest_codec_version_must_be_an_integer_at_least_one`,
+`manifest_codec_must_equal_the_record_entrys`, `manifest_must_be_an_object`,
+`manifest_lane_must_match_the_lane_asked_for`, `too_new_record_codec_is_still_too_new`,
+`only_an_absent_lane_is_none`;
+`store/src/manifest/tests.rs :: registration_refusals_carry_exact_codes_and_details`.
+
+## 4. Hash invariants
+
+Substrate: canonical JSON. UTF-8, no insignificant whitespace, object keys
+sorted by UTF-16 code unit, integers only and within the safe range
+(absolute value at most 2^53 - 1), strings escaped exactly as `JSON.stringify`
+does. All hashes are lowercase-hex SHA-256 over canonical UTF-8 bytes. This
+substrate is **format-locked** in full. Tests: `format/src/canonical.rs ::
+scalars_render`, `containers_render_compactly`, `keys_sort_by_utf16_not_bytes`,
+`string_escaping_is_json_stringify_exact`, `unsafe_integers_refuse_at_canonicalize`,
+`sha256_hex_matches_known_vector`; `format/tests/oracle.rs ::
+byte_exact_against_frozen_js_engine` (ignored unless the JS oracle is
+available; see the README's History section).
+
+### 4.1 Records
+
+- R1. `id = sha256(canonical(record - {id, short_serial, integrity}))`.
+- R2. `integrity = sha256(canonical(record - {integrity}))`, which includes `id`
+  and `short_serial`.
+- R3. Both are verified on **every read**: `record/id-mismatch`,
+  `record/integrity-mismatch`. Tests: `format/src/records.rs ::
+  minted_record_verifies_and_decodes`, `content_tamper_fails_id_check`,
+  `derived_key_tamper_fails_integrity_check`, `derived_keys_exclusion_is_exact`;
+  `salvage/tests/hostile.rs :: tampered_record_fails_id_and_serial_tamper_fails_integrity`.
+- R4. Hashes verify over the **parsed** object, not the file bytes: a record
+  file with non-canonical whitespace or key order still verifies if its content
+  hashes match. Byte-canonicality is a write-side property. **Format-locked
+  acceptance**: a reader that refused semantically intact non-canonical bytes
+  would reject stores the original engine verifies clean. **[no test]**
+- R5. `short_serial` is at least 8 lowercase hex characters, a prefix of `id`,
+  extended until unique within its two-hex shard. Tests: `store/src/record/tests.rs ::
+  lone_record_gets_an_eight_char_serial`, `serial_extends_on_a_shard_prefix_collision`;
+  `history/tests/store_behavior.rs :: serial_ambiguity_refuses_with_all_candidates`.
+
+### 4.2 Store config
+
+- C1. `integrity = sha256(canonical(config - {integrity}))`.
+- C2. Verified only when `config.integrity` is a string; a mismatch is
+  `store/config-tampered`. Tests: `format/src/config.rs :: tampered_config_refuses`,
+  `absent_integrity_is_not_checked`; `salvage/tests/hostile.rs ::
+  tampered_config_is_damaged_and_never_restamped`.
+- C3. The hash is **unkeyed**: tamper-evident against accident, not resistant
+  to a writer who recomputes it. That is an honest limit, not a bug.
+- C4. An absent or non-string `integrity` on a store **with** records is
+  `store/config-unstamped`; on an empty store the config is stamped. Test:
+  `store/src/init/tests.rs :: unstamped_config_refuses_only_with_records`.
+- C5. A missing `settings.env_key_kdf` on a store with records is
+  `store/kdf-salt-missing`. **[no test]** (the salt draw itself is covered by
+  `store/tests/entropy_seam.rs :: failing_entropy_refuses_the_kdf_salt_draw_typed`
+  and `store/tests/read_back.rs :: kdf_salt_differs_across_inits`).
+
+### 4.3 Objects
+
+- B1. Address = SHA-256 of the stored bytes; loose path
+  `objects/<address[0..2]>/<address>`.
+- B2. Every read re-hashes and compares. A mismatch is quarantined (best-effort
+  rename to `quarantine/<hash>.<actual[0..8]>.bin`) and reported
+  `cas/corrupt-object`; corrupt bytes are **never served**. Tests:
+  `cas/tests/blob_reader.rs :: corrupt_object_is_reported_and_left_in_place`,
+  `missing_object_is_a_separate_fact`;
+  `store/tests/cas_repair.rs :: corrupt_object_is_quarantined_and_republished`,
+  `unfileable_quarantine_refuses_and_leaves_the_damaged_bytes`.
+- B3. The read-only verify path hashes **without** quarantining; verify writes
+  nothing at all. Tests: `integrity/tests/verify.rs ::
+  quarantined_bytes_are_named_not_a_mystery`; `cas/tests/blob_reader.rs ::
+  corrupt_object_is_reported_and_left_in_place`.
+- B4. Descriptors: only `{kind: "whole", hash}` is legal; anything else is
+  `cas/bad-descriptor`. Test: `cas/tests/blob_reader.rs ::
+  descriptors_of_any_other_shape_are_refused_by_name`.
+- B5. A manifest object's address is its record entry's `manifest_hash`; the
+  re-hash on read covers the binding.
+- B6. A symlink at an object address is unreadable, never read through. Test:
+  `cas/tests/blob_reader.rs :: symlinked_object_file_is_unreadable_never_read_through`.
+
+### 4.4 ENV envelopes (inside ENV manifests)
+
+Fixed sizes: key 32 bytes, salt 16, nonce 12, tag 16, all base64. Cipher
+AES-256-GCM; key derivation HKDF-SHA256 with info
+`"checkpoint-engine/env/v1|<captureId>|<scope>|<name>"`; additional data is the
+canonical bytes of `{key_id, key_version, label, salt}`. A truncated tag is
+`env/envelope-malformed`, never a reduced-strength accept. **Format-locked.**
+Tests: `integrity/src/envelope/tests.rs :: sealed_envelope_structure_matches_the_wire_spec`,
+`seal_then_open_roundtrips`, `every_seal_gets_a_fresh_salt_and_nonce`,
+`malformed_field_sizes_are_key_errors`;
+`integrity/tests/crypto_seal.rs :: js_corpus_envelopes_open_in_rust`,
+`js_engine_opens_a_rust_sealed_envelope` (needs the JS oracle),
+`truncated_tag_is_malformed_never_reduced_strength_accept`,
+`short_kdf_salt_and_wrong_length_keys_refuse_exactly`.
+
+## 5. Legacy and retired states a valid store MAY carry
+
+A conforming reader MUST accept all of these. A writer MUST NOT mint the
+retired ones.
+
+- V1. **Retired `settings.chunking` block in `store.json`.** Parses, is ignored,
+  is never refused, stays on disk under the integrity hash, and opening does
+  not rewrite the file. **Format-locked.** Test: `format/src/config.rs ::
+  retired_chunking_block_is_tolerated_not_consulted`.
+- V2. **Unknown lanes** are carried verbatim into child records and excluded
+  from restore loudly. **Format-locked.** Tests: `store/tests/save_journey.rs ::
+  unknown_parent_lane_is_carried_forward_verbatim`;
+  `history/src/lanes.rs :: plan_restore_preserves_unknown_and_too_new_lanes_loudly`.
+- V3. **Codec-too-new lanes** are preserved, not parsed (`lane/codec-too-new`).
+  **Format-locked.** Test: `history/tests/lane_honesty.rs :: too_new_record_codec_is_still_too_new`.
+- V4. **Historical inconsistent FILES size metadata.** The original engine
+  recorded `size` from the directory walk beside a hash over bytes read later,
+  so a file that changed in between left `size` different from the object's
+  length, with authentic content. This engine reads and restores such entries
+  (**format-locked**) and never mints them: it records the length it actually
+  hashed (**correction**). Tests for the mint side:
+  `capture/tests/capture_lane.rs :: stability_protocol_retries_a_single_race_then_succeeds`,
+  `stability_protocol_refuses_after_bounded_retries`,
+  `shrink_mid_hash_is_detected_and_retried`,
+  `inode_swap_mid_hash_publishes_one_complete_inode_image`,
+  `post_publish_disk_modification_leaves_the_published_pair_verifiable`;
+  for the read side, `recover/tests/behavior.rs :: size_mismatch_is_recorded_but_the_file_still_comes_back`.
+- V5. **Non-canonical record bytes on disk** (R4). Read-tolerant.
+- V6. **Quarantine files**, including a same-name collision. Accepting their
+  presence is format-locked. The collision behaviour is an implementation
+  detail: quarantine is best-effort evidence-keeping, and the one law is that a
+  failed or colliding quarantine never suppresses the integrity error. Test:
+  `store/tests/cas_repair.rs :: unfileable_quarantine_refuses_and_leaves_the_damaged_bytes`.
+  The collision case itself is **[no test]**.
+- V7. **Orphan staging files in `tmp/`**: swept by GC, never damage. Test:
+  `store/tests/gc_tmp.rs :: a_staging_named_symlink_is_left_alone_and_its_target_survives`
+  and the rest of that file.
+- V8. **GC run directories and receipts.** A torn **interior** receipt line makes
+  the receipts unreadable (cannot-tell, `receipts-unreadable`) and is never
+  silently skipped; the original engine dropped such lines, which could turn
+  cannot-tell into a confident "unexplained". That is a **correction**: on a
+  store with a torn interior receipt line this engine answers cannot-tell where
+  the original might have answered "retired" or "unexplained". A torn **last**
+  receipt line is tolerated as a crash artifact. Tests: `integrity/tests/verify.rs ::
+  a_torn_interior_receipt_line_means_the_receipts_cannot_be_read`,
+  `a_torn_final_receipt_line_is_a_crash_artifact_and_tolerated`,
+  `unreadable_receipts_are_cannot_tell_not_damage`.
+- V9. **Journal rows with unknown kinds or fields**, blank lines anywhere
+  (dropped), and a torn **last** line (tolerated, reported as `torn`, healed on
+  the next append). A torn **interior** line is DAMAGED, `journal/torn-interior`.
+  Undo and redo consult only `kind` and `target_seq`, so unknown kinds pass
+  through. **Format-locked acceptance.** Tests: `store/tests/journal_write.rs ::
+  torn_last_line_tolerated_and_reported_as_data`, `torn_interior_refuses_journal_torn_interior`,
+  `heal_before_append_converts_torn_tail_to_clean_parseable_journal`,
+  `heal_of_all_torn_journal_writes_empty_file_then_seeds_seq_one`;
+  `integrity/tests/verify.rs :: a_torn_last_journal_line_is_tolerated_an_interior_tear_is_not`;
+  `salvage/src/journal.rs :: blank_lines_drop_anywhere`, `torn_interior_line_is_damage`;
+  `history/tests/hostile.rs :: symlinked_journal_is_refused_not_swallowed_as_torn_tail`.
+  Unknown-kind pass-through is **[no test]**.
+- V10. **Head files whose embedded `name` disagrees with the filename.** Heads
+  are not self-validating on read; a reader MUST NOT add a name-versus-filename
+  cross-check that refuses a store the original engine opens. The mismatch is
+  reported by salvage and never refused. The recovery-relevant field is
+  `checkpoint_id`. **[no test]** for the mismatch case.
+- V11. **Pruned (retired) ancestors**: reading one yields state `pruned`, and
+  walks report `complete: false`. **Format-locked.** Tests:
+  `store/src/verbs/load/tests.rs :: pruned_tip_says_so_in_the_ceremony_sentence`,
+  `verbs/tests/load_verb.rs :: a_pruned_tip_is_cannot_tell_and_the_pointer_still_moves`,
+  `history/tests/lane_honesty.rs :: evidence_is_complete_for_a_readable_manifest_with_nothing_pruned`.
+- V12. **A stale `lock.json`** is reclaimed per the lock law, never damage.
+  Tests: see [`FS-THREAT-MODEL.md`](FS-THREAT-MODEL.md) §4.2.
+- V13. **A present `restore/restore-intent.json`** is interrupted-restore state;
+  reachability roots on it and GC never closes a head it names. Tests:
+  `restore/tests/execute_resume/execution.rs :: incomplete_intent_refuses_fresh_and_resume_carries_the_rescue`,
+  `store/tests/gc/rescue.rs :: a_head_named_by_an_in_flight_restore_intent_is_never_closed`.
+- V14. **A 1.x store.** A schema 1.x store has loose objects only. This engine
+  opens it and keeps writing loose objects to it (never a pack, so an older
+  binary never meets one) until `ckpt upgrade` moves it (§11.6).
+  Tests: `cli/tests/upgrade.rs :: the_fixture_really_is_a_loose_only_1x_store`.
+
+## 6. Writer-side invariants (what this engine never mints)
+
+- W1. No multiple parents, no unknown parents, no timeline other than `default`.
+- W2. No `settings.chunking` in new configs.
+- W3. No knowingly stale FILES size metadata (V4).
+- W4. Every persisted write stages in `tmp/`, writes, fsyncs, renames, then
+  fsyncs the parent directory (POSIX; the directory fsync is a documented no-op
+  on Windows). Restore content writes are rename-only by design. Tests:
+  `fs/tests/torture.rs :: durable_write_mirrors_durable_mjs_semantics`,
+  `durable_promote_renames_staged_file_and_syncs`;
+  `fs/tests/promote_sync_failure.rs :: destination_sync_failure_propagates_typed_after_the_rename_completed`;
+  `store/tests/crash_seams.rs` (kills at every seam).
+- W5. Journal rows are canonical, one per line, `seq = max(existing) + 1`
+  seeded at 1. Tests: `store/tests/journal_write.rs ::
+  appended_rows_are_canonical_fixed_point_with_pinned_fields`,
+  `seq_is_max_plus_one_surviving_row_deletion_not_a_count`.
+- W6. A 1.x store never receives a pack. Test: `store/tests/packed_publish.rs`
+  (the 1.x leg of that file).
+
+## 7. Boundary: DAMAGED, NOT-A-STORE and CANNOT-TELL
+
+Three-state honesty is law: uncertainty never collapses into "damaged" or
+"intact".
+
+### 7.1 CANNOT-TELL (an I/O condition, not a corruption verdict)
+
+- The closed OS-code list: `EPERM, EACCES, EBUSY, EMFILE, ENFILE, EAGAIN, EIO,
+  ETIMEDOUT, EISDIR, UNKNOWN`. **Format-locked.** Tests:
+  `format/src/os_code.rs :: cannot_tell_vocabulary_is_covered`;
+  `integrity/tests/verify.rs :: unreadable_object_is_cannot_tell_never_damage`,
+  `a_directory_at_an_object_address_is_cannot_tell_eisdir`.
+- ENOENT is **absent**: an answer, never cannot-tell. Absent is not unreadable
+  and not empty, anywhere. Tests: `cas/tests/blob_reader.rs ::
+  unreadable_object_is_cannot_tell_never_absent`, `missing_object_is_a_separate_fact`;
+  `store/tests/heads_write.rs :: current_absent_is_none_but_unreadable_propagates`;
+  `store/tests/journal_write.rs :: unreadable_journal_propagates_never_reads_as_empty`;
+  `recover/tests/behavior.rs :: unreadable_records_dir_is_a_named_error_never_an_empty_store`.
+- Sealed ENV without the key is CANNOT-TELL (exit 3), not damage. This is a
+  **correction**: the original engine reported DAMAGED (exit 1) because it
+  checked error codes the envelope never throws. A wrong key, by contrast, is
+  damage. Tests: `integrity/tests/verify.rs :: keyless_sealed_values_are_cannot_tell_not_damaged`,
+  `wrong_key_is_damage_not_cannot_tell`.
+- Any unreadable input flips a reachability or verify walk to `complete: false`
+  / cannot-tell with reasons, never to a confident answer. Tests:
+  `history/tests/reachability_malformed.rs :: every_silently_shortened_head_target_class_is_cannot_tell`,
+  `every_silently_shortened_parent_class_blocks_a_compound_walk`;
+  `integrity/tests/verify.rs :: an_unreadable_lane_manifest_is_cannot_tell_on_both_legs`.
+- A budget breach on read is cannot-tell-class: a statement about our limit, not
+  about the bytes. Tests: `integrity/tests/verify.rs :: an_oversized_head_is_cannot_tell_never_damaged`;
+  `salvage/tests/budgets.rs :: record_over_calibrated_default_is_cannot_tell_naming_the_override`.
+- A pack that is present but cannot be loaded makes "not found" cannot-tell,
+  never absent. Tests: `cas/tests/packs.rs :: torn_pack_is_cannot_tell_never_absent`;
+  `store/tests/verify_packs.rs :: a_torn_pack_is_reported_unreadable_and_its_objects_are_not_called_gone`.
+
+### 7.2 DAMAGED (a statement about the bytes)
+
+Any PRESENT member that fails a checkable invariant:
+
+- D1. Object content-hash mismatch (`cas/corrupt-object`, B2). A missing object
+  that no receipt explains is DAMAGED; one that a GC receipt explains is
+  `retired`, a separate verdict excluded from the worst-of rollup. A live record
+  that reaches an object is damaged whatever the receipts say. Tests:
+  `integrity/tests/verify.rs :: sweep_receipts_make_a_missing_object_retired_not_damage`,
+  `a_plan_without_a_swept_row_is_not_retirement`, `a_live_record_outranks_the_receipts`,
+  `a_missing_record_a_live_head_reaches_is_damaged_naming_its_referrer`,
+  `a_missing_lane_manifest_a_live_head_reaches_is_damaged_naming_its_referrer`,
+  `a_missing_record_nothing_live_reaches_is_still_retired`;
+  `cli/tests/store_races.rs :: verify_is_damaged_when_a_live_record_reaches_an_object_the_receipts_say_was_swept`.
+- D2. Record id or integrity mismatch (R3).
+- D3. Config integrity mismatch (`store/config-tampered`, C2).
+- D4. Torn interior journal line (`journal/torn-interior`, V9).
+- D5. Unparseable JSON in any present member. The config gives the typed refusal
+  `store/config-unreadable`; the CONTROL FLOW at each site (typed refusal,
+  degrade, or error) is contract-locked, and the wording of a parser message is
+  an implementation detail. Tests: `format/src/config.rs ::
+  unreadable_config_refuses_with_cause`; `salvage/tests/hostile.rs ::
+  truncated_record_is_damaged_not_served`, `corrupt_and_truncated_blobs_are_damaged_with_the_actual_hash_named`.
+
+### 7.3 NOT-A-STORE
+
+- N1. At engine level there is no "not a store" refusal: an absent `store.json`
+  is an unborn store, and only `init` creates one. There is no upward search.
+- N2. At CLI level, every verb other than `init` refuses `cli/no-project` where
+  no store exists, and creates nothing. Test: `cli/tests/cli/general.rs` (the
+  no-project cases) and `cli/tests/cli/init.rs`.
+- N3. Access refusals are a distinct surface from damage. A parseable but wrong
+  store refuses `store/unknown-schema-major` or `store/foreign-store`; the
+  conformance runner asserts the refusal CODE, not a damage verdict. Test:
+  `format/src/config.rs :: foreign_store_refuses_with_found_and_wanted`.
+- N4. A parseable non-object `store.json` degrades to
+  `store/unknown-schema-major` (see §3.2). **[no test]**
+
+## 8. Conformance checklist
+
+Per golden store, the runner (`checkpoint-conformance/tests/conformance.rs`):
+
+1. Verifies the fixture tree hashes before **and after** (no fixture is edited
+   to make the code pass).
+2. Classifies every present or absent member per §2 and does not fail lazy
+   members (L1).
+3. Recomputes §4 invariants from parsed content (tolerant read, R4) and checks
+   byte-canonicality separately as a write-side property.
+4. Asserts refusal codes exactly (§7 N3, D2-D5): codes are the contract.
+5. Exercises every §5 legacy state at least once.
+6. Asserts the §9 classifications where observable (exit codes, verdicts,
+   acceptance).
+7. Pins the parser edge cases (`format/tests/parser_comparison/`):
+   - f64 number semantics through the parser (`9007199254740993`, `1e21`, `-0`,
+     `5e-324`; CL-3);
+   - duplicate keys: last wins, including `__proto__` (CL-4);
+   - lone-surrogate escapes refuse at canonical and decode boundaries; the
+     envelope's lossy path is the classified exception (CL-6);
+   - nesting depth: the parser accepts up to `MAX_DEPTH = 1024`
+     (`format/src/parse.rs`) and refuses deeper input typed, without
+     overflowing the stack; a valid 600-deep manifest payload round-trips;
+     custom lane payloads may legally exceed built-in shapes, so acceptance is
+     proven, not assumed; a breach on read is cannot-tell-class, never damage;
+   - invalid UTF-8 is refused;
+   - a byte-order mark is stripped only from the `--state` floors file;
+     everywhere else a BOM'd file fails to parse.
+   Tests: `format/src/parse/tests.rs :: lone_surrogates_refuse`,
+   `duplicate_keys_last_wins`, `depth_bound_refuses_instead_of_overflowing`,
+   `f5_depth_600_manifest_round_trips`, `invalid_utf8_bytes_refuse`,
+   `malformed_numbers_refuse`; `format/tests/parser_comparison/main.rs ::
+   blocker_lone_surrogates_refuse_identically`, `blocker_depth_bound_is_shared`,
+   `blocker_invalid_utf8_refuses_identically`, `agree_on_node_oracle_battery`.
+   The BOM rule is **[no test]**.
+
+## 9. Compatibility classifications
+
+One entry per behaviour that was unpinned or differs from the original
+implementation: classification, basis, compatibility note, and what evidence
+would reopen it.
+
+- CL-1. **Keyless sealed verify is CANNOT-TELL** (correction). See §7.1.
+- CL-2. **Torn interior GC receipt lines make receipts unreadable** (correction).
+  See §5 V8.
+- CL-3. **Stored numbers parse with ECMAScript f64 semantics before the
+  safe-integer gate** (format-locked refusal surface). JSON parsing rounds every
+  number to f64, then canonicalisation refuses unsafe integers
+  (`canonical/unsafe-integer`). A reader that let a 64-bit integer reach
+  canonicalisation would hash different bytes and report `record/id-mismatch`
+  where the original reports `canonical/unsafe-integer`. Tests:
+  `format/src/canonical.rs :: unsafe_integers_refuse_at_canonicalize`,
+  `format/src/parse/tests.rs :: malformed_numbers_refuse`, `js_number_rendering_matches_js`.
+  A through-the-parser test of the four edge numbers is **[no test]** in the
+  unit suite; `agree_on_node_oracle_battery` covers it when the oracle is present.
+- CL-4. **Duplicate JSON keys: last wins** (format-locked acceptance). The last
+  value participates in identity; a parser refusing duplicates would reject
+  stores the original accepts. `__proto__` is an ordinary key here (an
+  implementation detail: no shipped writer mints one). Test:
+  `format/src/parse/tests.rs :: duplicate_keys_last_wins`.
+- CL-5. **Schema-minor tolerance** (format-locked acceptance). See §3.
+- CL-6. **Envelope plaintext UTF-8 is lossy; canonical and JSON boundaries
+  refuse lone surrogates** (split). The surrogate refusal at canonical and
+  decode boundaries is format-locked. The envelope plaintext path decodes with
+  U+FFFD replacement in both directions, exactly as the original did: refusing
+  authentic-but-invalid sealed plaintext would weaken the recovery promise. The
+  lossy decode never reaches canonical JSON. Test: `format/tests/oracle.rs ::
+  lone_surrogate_divergence_is_pinned`.
+- CL-7. **Head name versus filename mismatch** (format-locked acceptance). See V10.
+- CL-8. **Quarantine name collision** (implementation detail). See V6.
+- CL-9. **Head listing order** is view-only, never persisted, and not asserted
+  by the runner (implementation detail). **[no test]**
+- CL-10. **Absent member directories on a store with a `store.json` read as
+  empty** (format-locked acceptance); any engine open recreates them. A fixture
+  in that state is VALID (degenerate), not DAMAGED. Test:
+  `history/tests/hostile.rs :: absent_store_root_reads_as_absent_everywhere`.
+- CL-11. **STATE cursor `kind` is open text** (format-locked acceptance of the
+  `{kind, value}` shape). Only `byte-offset` is minted; the lane is report-only,
+  so unknown kinds carry no restore behaviour. Test:
+  `capture/tests/state_lane.rs :: byte_offset_cursor_equals_the_real_file_size`.
+  Unknown kinds are **[no test]**.
+- CL-12. **recover: manifest entry paths are contained under `--out`**
+  (correction). The original recovery script joined `out` and the entry path
+  directly, so a `..` entry wrote outside `--out`. `checkpoint-recover`
+  refuses an escaping path typed (`fs/path-invalid`), counts it in `bad`, exits
+  1, and recovers the rest. Tests: `recover/tests/behavior.rs ::
+  escaping_entry_paths_are_refused_typed_and_counted`;
+  `recover/tests/parity.rs :: divergence_escaping_entry_path_js_escapes_rust_refuses`.
+- CL-13. **recover: record and manifest JSON is parsed by the restricted value
+  model** (correction). Floats, lone surrogates, invalid UTF-8 and excessive
+  depth refuse typed (exit 1, no receipt) where the original's permissive parser
+  would accept them. Test: the `recover/tests/hostile/malformed.rs` suite and
+  `malformed_entry_hash_is_counted_typed`.
+- CL-14. **recover: non-format surfaces are approximated** (implementation
+  detail): ordering of timestamps is by code unit (identical for the
+  fixed-width ISO-8601 timestamps the engine writes), OS error bodies are
+  tabled for the common Linux errnos, and an uncaught error prints its message
+  without a stack trace. Test: `recover/tests/behavior.rs :: a_missing_blob_speaks_node_enoent`;
+  `recover/src/store.rs :: list_rows_sort_by_string_ts_and_render_placeholders`.
+- CL-15. **recover: malformed entry field types refuse typed** (format-locked
+  refusal surface). A non-string `path`, `hash` or `manifest_hash`, or a
+  non-integer `mode`, refuses typed where the original threw a raw error; both
+  exit 1 with no receipt. Tests: `recover/tests/hostile/malformed.rs ::
+  malformed_manifest_hash_is_refused_before_path_construction`,
+  `malformed_entry_hash_is_counted_typed`.
+- CL-16. **recover: store-side reads are contained, address-validated and
+  bounded** (correction). Choosing a store does not make its contents
+  trustworthy, and a recovery tool is exactly where distrust matters. The store
+  is opened once through the rooted authority and that handle is carried
+  through record discovery, record reads, manifest reads and object reads;
+  every component is no-follow and type-checked. Record ids and object hashes
+  are validated as 64 lowercase hex before any path is built
+  (`recover/bad-content-address`). Reads run under the `record`,
+  `files-manifest` and `files-content` role budgets, raisable per role with
+  `CHECKPOINT_RS_BUDGET_OVERRIDES` or `--budget`, never lowered. Directory
+  enumeration is bounded too (the `dir-entries` role, 65 536 entries). Tests:
+  `recover/tests/hostile/symlinks.rs` (all seven), `hostile/races.rs`,
+  `hostile/budgets.rs`, `hostile/operation_budgets.rs`,
+  `hostile/malformed.rs :: malformed_record_ids_are_refused_before_path_construction`,
+  `hostile/output_authority.rs :: record_enumeration_above_the_dir_entries_budget_refuses_naming_the_override`.
+- CL-17. **recover: setuid and setgid bits are stripped from manifest modes by
+  default** (correction). A recovered tree must not hand the operator privileged
+  executables minted by a store they did not write. The sticky bit survives.
+  The receipt counts `privileged_modes_stripped`; the separately armed
+  `--allow-privileged-modes` restores them verbatim and says so in the receipt.
+  Tests: `recover/tests/hostile/output_authority.rs ::
+  setuid_mode_is_stripped_by_default_and_restored_when_armed`;
+  `recover/src/receipt.rs :: privileged_mode_members_render_only_when_they_have_something_to_say`.
+- CL-18. **recover: the `--out` authority is acquired once, by handle and not
+  by name** (correction). The final component of `out` is bound by a no-follow,
+  identity-witnessed open; missing intermediates are created handle-relative; a
+  symlink at any component is refused. After acquisition the name can be
+  swapped without redirecting a write. Tests: `recover/tests/hostile/output_authority.rs ::
+  out_final_component_symlink_is_refused_typed_and_never_followed`,
+  `out_name_swap_race_never_redirects_writes`.
+- CL-19. **recover: the source and output relationship is checked by handle
+  identity (dev and inode), not path strings** (correction). `out` equal to the
+  store, or beneath it, is refused before anything is created
+  (`recover/out-is-store`, `recover/out-inside-store`); the CLI adds a
+  string-level usage refusal at exit 2. The store **beneath** `out`, which is
+  recovering into the project root above `.checkpoints`, is allowed, and any
+  manifest entry whose walk would enter the store's inode is refused
+  (`fs/forbidden-identity`), counted per entry, and never written. Tests:
+  `recover/tests/hostile/output_authority.rs :: out_is_store_or_beneath_it_is_a_usage_refusal`,
+  `out_is_store_is_also_refused_by_handle_identity`,
+  `store_beneath_out_is_allowed_but_its_subtree_is_protected`,
+  `store_rename_swap_beneath_out_never_writes_into_the_store`, and the three
+  `*_spelling_*` alias tests in the same file.
+- CL-20. **recover without `--out` is a dry run** and says so on stderr: `dry
+  run: nothing written, pass --out <dir> to recover the files into it`. Test:
+  `recover/tests/behavior.rs :: without_out_the_run_says_it_wrote_nothing`.
+
+## 10. Role budgets
+
+The per-role read budgets (`checkpoint-fs/src/budget.rs`) are bounds on
+**hostile** stores, not format limits. Each is the largest value seen across
+the fourteen golden stores times 4096, rounded up to a power of two, unless the
+member's content model argues otherwise. Any named role can be raised with
+`CHECKPOINT_RS_BUDGET_OVERRIDES="record=16MiB,store-config=8MiB"`; a role can
+never be lowered or disabled wholesale. A store that exceeds a budget is not
+damaged: the operation refuses naming the role, the limit and the override.
+The table is in [`FS-THREAT-MODEL.md`](FS-THREAT-MODEL.md) §8.
+
+## 11. Pack files (schema 2.x)
+
+Small objects are stored in pack files so that a save writes one file and one
+fsync instead of one of each per object. Loose objects remain valid in every
+store forever; readers look in packs and loose.
+
+### 11.1 Layout and constants
+
+```
+objects/<hh>/<hash>            loose object
+objects/pack/<name>.pack       pack file; <name> = lowercase hex SHA-256 of the
+                               pack's index section
+```
+
+`objects/pack` is created on demand and holds only finished packs; in-progress
+writes stage under `tmp/`. Unknown files in `objects/pack/` are ignored by
+readers and reported by verify. Constants (`checkpoint-cas::pack`):
+`PACK_OBJECT_LIMIT` = 1 MiB (objects strictly smaller go to packs; larger ones
+stay loose), `PACK_TARGET_BYTES` = 256 MiB (a writer rolls to a new pack at
+this size), `PACK_MERGE_TRIGGER` = 16 packs, writer buffer 256 KiB. There is no
+compression (codec byte 0 only; other values make an entry unreadable). Packs
+are read with positional reads, never memory-mapped.
+
+### 11.2 Pack file format v1 (all integers little-endian)
+
+```
+header   (16 bytes)
+  magic        8   b"CKPTPACK"
+  version      u32 = 1
+  reserved     u32 = 0
+entries  (repeated, in write order)
+  codec        u8  = 0
+  hash         32  raw SHA-256 of the object bytes
+  len          u64 stored length (== object length for codec 0)
+  bytes        len
+index    (starts at index_offset)
+  count        u64
+  count x { hash 32 | entry_offset u64 | len u64 | written_at_ms u64 }
+               sorted ascending by hash, no duplicate hashes
+footer   (fixed 56 bytes, at EOF)
+  index_offset u64
+  count        u64
+  index_sha256 32  SHA-256 of the index section bytes [index_offset, footer)
+  magic        8   b"CKPTPEND"
+```
+
+- `entry_offset` points at the entry's codec byte. The entry header repeats the
+  hash and length so salvage can walk a pack whose index is damaged.
+- `written_at_ms` is when the object first entered the store. GC's grace window
+  uses it instead of file mtime. Merging keeps the **oldest** `written_at_ms`
+  among duplicates; it never resets.
+- The pack name is the hex of `index_sha256`; two packs with the same name have
+  identical indexes and therefore identical content sets. A pack whose file name
+  differs from the SHA-256 of its index is unreadable (the name is part of the
+  proof).
+- Loading a pack = read the footer, read the index, check `index_sha256`, check
+  sorted and unique, check every entry range lies within `[16, index_offset)`.
+  Any failure makes the pack **unreadable (cannot-tell)**; its objects are not
+  treated as absent. The whole-pack checksum is not verified on load; each
+  object read re-hashes.
+
+Tests: `cas/tests/packs.rs :: round_trip_reads_has_size_without_loose`,
+`index_corruption_is_detected_by_checksum`, `torn_pack_is_cannot_tell_never_absent`,
+`unknown_files_are_ignored_and_listed`, `pack_set_picks_up_packs_that_appear_after_load`.
+
+### 11.3 Reading
+
+- Lookup order is packs (an in-memory index, no syscall), then loose. A located
+  copy that fails its re-hash falls through to the next copy; only when none
+  verifies is `cas/corrupt-object` answered. Tests: `cas/tests/packs.rs ::
+  corrupt_packed_entry_falls_back_to_loose_then_to_corrupt`,
+  `duplicate_across_packs_serves_the_good_copy`.
+- After a miss everywhere, the pack directory is re-listed once; if it changed
+  (another process merged packs) the lookup is retried. Test:
+  `cas/tests/packs.rs :: pack_set_picks_up_packs_that_appear_after_load`.
+- A pack that is present but unloadable makes "not found" `cas/object-unreadable`
+  (cannot-tell); a directory that cannot be listed is `cas/pack-dir-unreadable`.
+  Test: `cas/tests/packs.rs :: torn_pack_is_cannot_tell_never_absent`.
+- Authority-bound readers open packs through the rooted handle, with the same
+  containment as loose reads. Test: `cas/tests/packs.rs :: rooted_reader_reads_packs_too`.
+
+### 11.4 Writing and merging
+
+- A pack is written under `tmp/`, then: index and footer, fsync the file,
+  rename into `objects/pack/<name>.pack` **no-replace** (an existing pack with
+  that name has the same content set, so ours is discarded), fsync
+  `objects/pack/`, and `objects/`. Only then may the save return. Records and
+  manifests that reference packed objects are published afterwards. The batch
+  law: a save returns success only when every object it published is durable
+  where readers will look. Tests: `store/tests/crash_seams_packs.rs` (kills at
+  `save:pack-written-unsynced`, `save:pack-synced-unrenamed`,
+  `save:pack-renamed-dir-unsynced`, `pack:merged-inputs-present`,
+  `pack:merged-inputs-removed-dir-unsynced`);
+  `store/tests/packed_publish.rs`, `store/tests/batched_publish.rs`.
+- No pack is ever modified in place.
+- For a small object in a pack-capable store the loose address is **not**
+  consulted for dedup (a pure index lookup). A loose small occupant therefore
+  costs a duplicate in a pack, never correctness. A packed occupant is verified
+  by reading it back and comparing bytes; a damaged one fails the comparison
+  and a fresh copy goes into the batch's pack. Tests:
+  `store/tests/dedup_receipt_guards.rs`, `store/tests/batched_publish.rs ::
+  corrupt_occupant_is_quarantined_and_republished_through_a_batch`.
+- Merging runs at the end of a save that wrote something, **under the store
+  lock**, only when the store holds more than 16 packs. It merges the smallest
+  packs geometrically, at most 64 MiB of input per save (a backlog is worked off
+  over later saves; only when the store holds more than 64 packs may one save
+  spend up to a pack's 256 MiB target). Every entry is re-hashed; the merged pack is durable before any
+  input is unlinked; an input that cannot be unlinked is a harmless duplicate
+  for the next merge. A corrupt entry **abandons** the merge (nothing removed,
+  pack reported, left untouched), so a corrupt pack never grows duplicates on
+  every later merge. Merging never drops an object, reachable or not; only GC
+  drops objects. Tests: `store/tests/pack_merge_locked.rs :: a_batch_never_merges_and_the_save_that_follows_does`,
+  `one_save_merges_a_bounded_amount_and_later_saves_finish_the_job`,
+  `parallel_saves_and_collections_lose_nothing_and_keep_the_pack_set_small`
+  (H22); `store/src/publish/packs.rs :: plan_skips_peers_that_are_too_large_to_be_geometric`.
+
+### 11.5 GC, verify, salvage, recover on packs
+
+- GC inventory requires every file in `objects/pack/` to be `<64 hex>.pack`, a
+  regular file whose index loads from the witnessed inode; anything else makes
+  the assessment refuse `gc/cannot-assess`. Age of a packed copy is
+  `written_at_ms`; an object's age is its **youngest** copy. To collect from a
+  pack, GC writes a durable replacement pack of the survivors (re-hashed,
+  timestamps carried), then moves the old pack to `gc/<run>/removals/pack-<name>`
+  with a witnessed no-replace rename. Receipts stay per object. A survivor that
+  fails its re-hash refuses the sweep with nothing removed. Recovery puts a
+  stranded old pack back after validating that its name equals its index hash.
+  Tests: `store/tests/gc_packs.rs`, `store/tests/crash_seams_gc.rs` (the
+  `gc:pack-*` seams).
+- Verify: a full verify re-hashes the first verifying copy; `--quick` answers
+  packed presence from the index. The report carries a `packs` key only for a
+  store with packs: `{count, objects, unreadable[], unknown[]}`. Tests:
+  `store/tests/verify_packs.rs`.
+- Salvage (`checkpoint-salvage::pack`, independent of `checkpoint-cas`): uses
+  the index when it loads, otherwise walks entries from the header and keeps
+  every entry whose bytes re-hash to the header hash, reporting the pack as
+  damaged (`cas/pack-index-damaged`). Test: `salvage/tests/packs.rs ::
+  a_torn_index_is_damage_but_the_entries_are_walked_and_kept`.
+- Recover (`checkpoint-recover::pack`, independent of both): consulted only on a
+  loose miss or loose re-hash failure; strict index only; a corrupt packed copy
+  is `BLOB CORRUPT`, never served. Tests: `recover/tests/packs.rs`.
+
+### 11.6 `ckpt upgrade`
+
+A 2.x store is refused by every older binary, so moving forward is a decision,
+and a command. Under the store lock, `ckpt upgrade` first rewrites `store.json`
+to schema 2.0 (durably; a crash leaves the old file or the new one, never a
+torn one), and with `--repack` then moves small loose objects into packs: packs
+durable, every object read back from its pack and re-hashed, and only then the
+loose files removed. Every step is idempotent; run it again after a crash.
+`--dry-run` takes no lock and writes nothing. Tests: `cli/tests/upgrade.rs`
+(all), `cli/tests/upgrade_crash.rs :: every_upgrade_seam_leaves_a_valid_store_that_the_rerun_finishes`.
+
+Known gaps: no compression, and on Windows a pack another process holds open
+cannot be unlinked by a merge (ignored, harmless duplicate) or by GC's staged
+removal (surfaced). The Windows pack paths are compiled and linted but not run.
+
+## 12. Workspace registry
+
+`workspaces/<workspace_id>.json` holds one record per adopted working tree, and
+each registered tree carries a marker file at its root. The record answers
+"which working trees does this store know about"; the marker answers "is the
+tree at this path the one the record means". `ws reclaim` deletes only when the
+record, the marker and the live directory all agree.
+
+Record (schema 1): `{schema: 1, workspace_id: "ws-<16 hex>", name, path
+(canonical, symlinks resolved), project_id | null, base: {checkpoint | null,
+vcs_rev | null}, policy_hash | null, backend: "adopted", state, created_at,
+last_seen_at, rescue_head?, marker_nonce, reclaim?}`.
+
+Guarantees: registering never moves or deletes anything and writes exactly one
+file into the tree (the marker) plus, for a git tree, one line in the
+repository's local `info/exclude`; every write is atomic and durable and runs
+under the store lock; reads take no lock and never write; a record that cannot
+be read is reported as damaged, never dropped; the same tree reached through
+different links is one workspace. Tests: `workspace/src/registry/tests.rs ::
+symlinked_paths_resolve_to_one_workspace`, `a_symlinked_marker_is_refused_not_followed`;
+`cli/tests/ws_reclaim_safety.rs :: a_marker_that_cannot_be_read_is_cannot_tell_exit_3`.
+The remaining guarantees of the registry (single-file write footprint, damaged
+records reported) are covered by the other tests in `workspace/src/registry/tests.rs`
+and the `ws` journeys in `cli/tests/`; no single test asserts "exactly one file"
+**[no test]**.
+
+Workspace rescue heads are collected by age (30 days from reclaim by default,
+configurable in `store.json`); a live workspace's head is never closed. Tests:
+`store/tests/gc/workspace_rescue.rs` (all).

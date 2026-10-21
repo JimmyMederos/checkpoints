@@ -1,69 +1,144 @@
 # Checkpoints
 
-Content-addressed save points for a whole project directory: **immutable
-records, movable heads, typed lanes.**
+Content-addressed save points for a whole project directory. Immutable records,
+movable heads, and a safety case for every command that deletes anything.
 
-Checkpoints is not a git replacement and not a git companion. Git is for the
-code you publish. Checkpoints is for the *project*: the code, plus the internal
-docs, reports, plans and notes that belong to the work but should never land in
-a public repository. Take a save point of the whole tree, travel back to any
-one, fork a line, or pull a few files out of another line — and every
-destructive step states its consequence and rescues your current tree first.
+Git is for the code you publish. Checkpoints is for the *project*: the code,
+plus the internal docs, reports, plans, notes and scratch work that belong to
+the effort but never go in a public repository, and the many working trees that
+people and AI agents spin up around it. Save the whole tree, travel back to any
+save point, fork a line of work, pull a few files out of another line, or hand a
+tree you no longer need back to the disk. Every destructive step states its
+consequence first and rescues your current tree before it touches a file.
 
-## Status
+It is not a git replacement and it is not a git companion. It does not read your
+history, and it does not need your repository to be clean.
 
-Pre-release. The engine, CLI and recovery tools are implemented and tested on
-Linux; Windows has a rooted-filesystem backend with partial execution evidence;
-macOS is not yet supported (it refuses with a typed error). The on-disk format
-is `v1` and may evolve before a first release.
+## Why
 
-## Build
+- **Agents and worktrees multiply faster than disks.** `ckpt ws` knows which
+  files in a working tree are valuable and which are rebuildable, saves the
+  valuable part, proves the save is readable, and only then frees the tree.
+- **Saves are cheap to repeat.** Objects are addressed by SHA-256 and small ones
+  are packed, so saving a tree that has not changed writes nothing and saving a
+  tree that changed a little writes a little (fewer files and fewer fsyncs per
+  save, which is also fewer SSD writes).
+- **The answer to "is it intact?" has three values.** `verify` and `prove` say
+  intact, damaged, or *cannot tell*. A file that could not be read is never
+  reported as fine.
+
+## Install
+
+You need a stable Rust toolchain (edition 2021). From a checkout:
 
 ```sh
-cargo build --release -p checkpoint-cli      # binary: target/release/ckpt
-cargo test --workspace
+cargo build --release -p checkpoint-cli -p checkpoint-recover
+# target/release/ckpt                  the command line
+# target/release/checkpoint-recover    engine-independent file recovery
 ```
 
-## Where to keep a store
-
-A store must be on a local filesystem: its lock is an OS file lock
-(`flock` / `LockFileEx`), which network filesystems do not honour reliably.
-See `docs/CLI.md`.
-
-## Quick tour
+Both binaries are built by that one command; `checkpoint-recover` is the tool
+you want on a rescue USB stick, so it is built by default and not by accident.
+For binaries to ship, `cargo build --profile dist -p checkpoint-cli -p
+checkpoint-recover` adds thin LTO and strips debug info (a 7 MB `ckpt` against
+34 MB for release, which keeps file and line numbers in backtraces).
 
 ```sh
-ckpt init --project my-app
-ckpt save --files --root .         # writes nothing if the tree matches the head
-ckpt heads
-ckpt diff --detail hunks           # what changed since the save
-ckpt ws status                     # what is valuable here, and is it saved
-ckpt ws adopt ../agent-tree        # register a worktree or clone (writes only a marker)
-ckpt ws list                       # every registered workspace; vanished ones show MISSING
-ckpt restore-files --dry-run       # ALWAYS FIRST: the measured delete set
-ckpt restore-files --yes           # rescues the current tree, then restores
-ckpt verify                        # INTACT / DAMAGED / CANNOT TELL
-ckpt prove                         # rehearses a real restore into scratch
+cargo test --workspace      # the whole suite
 ```
 
-Run `ckpt --help` for every verb. Exit codes, `--json` output and the
-refusal envelope are specified in [`docs/CLI.md`](docs/CLI.md).
+Linux is the supported platform; see Status below.
+
+## Quick start
+
+Sixty seconds in a scratch directory:
+
+```sh
+mkdir demo && cd demo && echo hello > a.txt
+ckpt init --project demo          # makes ./.checkpoints (plus a starter .ckptignore for known toolchains)
+ckpt save --files --root .        # a save point; unchanged trees write nothing
+ckpt heads                        # the lines of work in this store
+
+echo changed >> a.txt             # work, then look at what differs from the save point
+ckpt diff                         # what differs, with the lines; `--detail files` for names only
+
+ckpt restore-files --dry-run      # ALWAYS FIRST: the measured set it would delete or overwrite
+ckpt restore-files --yes          # rescues the current tree as a head, then restores
+
+ckpt verify                       # INTACT / DAMAGED / CANNOT TELL
+ckpt prove                        # rehearses a real restore into scratch
+```
+
+Working trees (a git worktree, a clone an agent made):
+
+```sh
+ckpt ws status                    # what here is valuable, and is it saved
+ckpt ws adopt ../agent-tree --name agent   # register it (writes one marker file)
+ckpt ws list                      # every registered tree; vanished ones show MISSING
+ckpt ws save agent                # save its project data onto its own head
+ckpt ws reclaim agent --dry-run   # the plan: what is saved, what is freed unsaved
+ckpt ws reclaim agent --yes       # save, verify, trash, delete, record
+```
+
+If the store is damaged or the `ckpt` binary cannot open it, recover the files
+without the engine:
+
+```sh
+checkpoint-recover --list                          # records in ./.checkpoints
+checkpoint-recover --ref <serial> --out ../rescued # writes the files, with a receipt
+checkpoint-recover --ref <serial>                  # no --out: a dry run, and it says so
+```
+
+`ckpt --help` lists every verb. Exit codes, the `--json` output and the refusal
+envelope are specified in [`docs/CLI.md`](docs/CLI.md). Keep a store on a local
+filesystem: its lock is an OS file lock that network filesystems do not honour.
 
 ## Principles
 
-- **Rescue before destroy.** `load`, `overwrite`, `take` and `restore-files`
-  capture the current tree onto its own head before the first write or unlink.
+- **Rescue before destroy.** `load`, `overwrite`, `take`, `restore-files` and
+  `ws reclaim` capture the current tree onto its own head before the first
+  write or unlink. There is no flag to skip it.
 - **Consequence first.** Destructive verbs print what they will delete or
-  overwrite, in bytes and paths, and refuse without `--yes`. `--dry-run` touches
-  nothing.
-- **Three answers, never two.** `verify` and `prove` report intact, damaged, or
-  cannot-tell; an unread object is never reported as fine.
-- **Manifest authority stops at what you typed.** A whole-tree restore makes
-  the tree match the checkpoint; `take` only ever writes the paths you named.
-- **Rooted filesystem authority.** All effects are handle-relative and never
-  follow links out of the project root.
-- **Independent recovery.** `checkpoint-recover` rebuilds files from a store
-  without the engine.
+  overwrite, in paths and bytes, and refuse without `--yes`. `--dry-run`
+  touches nothing.
+- **Three answers, never two.** Intact, damaged, or cannot tell. Uncertainty is
+  never promoted to either of the others.
+- **Authority stops at what you typed.** A whole-tree restore makes the tree
+  match the save point; `take` writes only the paths you named.
+- **Rooted filesystem authority.** Every effect is relative to an opened
+  directory handle and never follows a link out of the project root. See
+  [`docs/FS-THREAT-MODEL.md`](docs/FS-THREAT-MODEL.md).
+- **Crash safe.** A kill at any point leaves whole objects or operation-owned
+  staging, never a half-written record. The test suite kills real processes at
+  every named seam.
+- **Independent recovery.** `checkpoint-recover` shares no store code with the
+  engine and reads a store the engine can no longer open.
+
+## Safety case
+
+[`docs/HAZARDS.md`](docs/HAZARDS.md) lists every known way a command could lose
+data, what prevents it, and the test that reproduces the failure on the real
+code path. Design references:
+
+- [`docs/FS-THREAT-MODEL.md`](docs/FS-THREAT-MODEL.md): the attacker and accident
+  model, containment law, locks, and byte budgets, with the test behind each
+  guarantee.
+- [`docs/STORE-FORMAT.md`](docs/STORE-FORMAT.md): what a valid store is (schema
+  1.x and 2.0 with packs), and what damaged, refused and cannot-tell mean.
+- [`docs/CLI.md`](docs/CLI.md): exit codes, `--json`, and refusals.
+- [`docs/DEPENDENCY_POLICY.md`](docs/DEPENDENCY_POLICY.md): why each
+  third-party crate is here.
+
+## Status
+
+Pre-release. The on-disk format is schema `2.0` (and `1.x` stores open and can
+be moved forward with `ckpt upgrade`).
+
+| Platform | State |
+|---|---|
+| Linux | Supported. The full suite runs, including privileged tests that make real mounts. |
+| Windows | Partial. A handle-relative filesystem backend exists and its tests run, but some behaviour (directory fsync, long paths, lock liveness) is unproven. Treat as experimental. |
+| macOS | Builds, but not supported: the filesystem backend is fail-closed and refuses every operation at runtime with `fs/platform-unavailable` until a certified one lands. |
 
 ## Layout
 
@@ -71,35 +146,32 @@ refusal envelope are specified in [`docs/CLI.md`](docs/CLI.md).
 |---|---|
 | `checkpoint-format` | canonical bytes, ids, schemas, refusal taxonomy |
 | `checkpoint-fs` | rooted, no-follow, bounded filesystem authority |
-| `checkpoint-cas` | verified content-addressed reads |
+| `checkpoint-cas` | verified content-addressed reads, pack files |
 | `checkpoint-history` | records, heads, journal, graph, reachability, lanes |
-| `checkpoint-capture` | FILES / STATE capture, ignore rules |
+| `checkpoint-capture` | FILES / STATE capture, ignore rules, stat cache |
 | `checkpoint-reconcile` | the shared tree planner and restore executor |
 | `checkpoint-integrity` | verify, prove, sealed ENV envelopes |
-| `checkpoint-store` | the single write authority: save, heads, journal, lock, GC |
+| `checkpoint-store` | the single write authority: save, heads, journal, lock, GC, upgrade |
 | `checkpoint-diff` | checkpoint and tree diffs |
-| `checkpoint-workspace` | content classes, git facts, `ws status`, the workspace registry (`ws adopt`, `ws list`), the starter `.ckptignore` |
+| `checkpoint-workspace` | content classes, git facts, `ws status`, the registry, `ws save`, `ws reclaim` |
 | `checkpoint-verbs` | load, take, rescue composition |
 | `checkpoint-restore` | restore facade |
 | `checkpoint-cli` | the `ckpt` binary |
 | `checkpoint-salvage` | independent store scan and reconstruction |
-| `checkpoint-recover` | engine-independent file recovery |
-| `checkpoint-conformance` | golden fixture stores and conformance tests |
-
-Safety case: [`docs/HAZARDS.md`](docs/HAZARDS.md) lists every known way a command
-could lose data, what prevents it, and the test that proves it.
-
-Design references: [`docs/FS-THREAT-MODEL.md`](docs/FS-THREAT-MODEL.md),
-[`docs/VALID-V1-STORE.md`](docs/VALID-V1-STORE.md),
-[`docs/DEPENDENCY_POLICY.md`](docs/DEPENDENCY_POLICY.md).
+| `checkpoint-recover` | the `checkpoint-recover` binary: engine-independent file recovery |
+| `checkpoint-conformance` | golden stores and the conformance tests |
 
 ## History
 
-This engine began as a Rust rebuild of an earlier JavaScript implementation and
-was certified against it as a byte-compatible oracle. That implementation is
-retired; this repository is now the product. Tests that ran differentially
-against the old engine are marked `#[ignore]` and only run when
-`CHECKPOINT_JS_ORACLE` points at a copy of it.
+This engine began as a Rust rebuild of an earlier JavaScript implementation, and
+was certified against it as a byte-compatible oracle: the golden stores in
+`checkpoint-conformance/` were minted by that implementation. It is retired, and
+this repository is the product. Tests that ran differentially against the old
+engine remain in the tree and are marked `#[ignore]`; they run only when
+`CHECKPOINT_JS_ORACLE` points at a copy of it (and Node is installed), with
+`cargo test -- --ignored`. A normal `cargo test --workspace` does not need
+either. A few identifiers in those tests and in the public API still say "js"
+or "frozen"; they name that history and are not a runtime dependency.
 
 ## License
 

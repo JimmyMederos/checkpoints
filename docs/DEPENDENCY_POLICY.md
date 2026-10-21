@@ -1,186 +1,160 @@
-# Dependency policy — Checkpoints Rust parity rebuild
+# Dependency policy
 
-Aligned with `rust-campaign/GOVERNING-DIRECTION.md` §"Dependency policy"
-(approved 2026-08-20). Where an older campaign document says "zero
-dependencies", it is stale — this file is current.
+Checkpoints keeps its dependency list short on purpose. The tool's job is to
+hold the only copy of someone's work and to delete files on request, so every
+line of third-party code is code that can lose data or leak a key. The original
+JavaScript implementation was zero-dependency; this workspace keeps that
+discipline wherever it can, and records a reason wherever it cannot.
 
-**Law:**
+**The rule:**
 
-> Dependencies must reduce risk or substantial complexity, be narrowly
-> scoped, permissively licensed, pinned through the committed lockfile and
-> audited ranges, and governed by compatibility tests.
+> A dependency must reduce risk or substantial complexity, be narrowly scoped,
+> be permissively licensed, be pinned by the committed lockfile, and be governed
+> by a compatibility test.
 
-**No dependency is approved merely because it appears below.** Before any
-addition, record in this file (per dep):
+Being listed below does not pre-approve anything. Before adding a dependency,
+add a record here containing:
 
-- why it reduces risk;
-- direct and transitive packages;
-- licenses;
-- unsafe usage;
-- maintenance/security history;
-- enabled features;
-- the governing compatibility test;
-- the removal/replacement boundary.
+- why it reduces risk (what we would otherwise write by hand, and why that is
+  worse);
+- direct and transitive packages, and their licences;
+- unsafe usage, in the crate and in its dependencies;
+- maintenance and security history;
+- the enabled features (always `default-features = false` unless a default is
+  needed);
+- the governing test: the test that fails if the crate misbehaves;
+- the removal boundary: the one module or seam whose deletion removes the
+  dependency.
 
-## Currently in use
+Also: workspace-level versions live in the root `Cargo.toml`
+`[workspace.dependencies]`; `Cargo.lock` is committed; internal crates depend on
+each other by path only. Licence and advisory scanning (`cargo deny`,
+`cargo audit`) is not yet part of CI; adding it is welcome and does not need a
+record here.
 
-| Crate | Why it reduces risk | Compatibility test |
+## In production
+
+| Crate | Why it reduces risk | Governing test |
 |---|---|---|
-| sha2 (default-features=false) | Hand-rolled SHA-256 is a bigger risk than one audited crate | byte-exact node oracle in checkpoint-format |
-| windows-sys 0.59 (Windows-only) | Hand-rolled Windows FFI declarations are a bigger risk than Microsoft's maintained bindings | `crates/checkpoint-fs/tests/windows_leg.rs` — executed green on Windows NT 10.0.26200.0, rustc 1.97.1, 2026-08-20 |
-| aes-gcm 0.10 (default-features=false, features `aes`,`alloc`) | Hand-rolled AES/GCM is a bigger risk than the RustCrypto AEAD; Gate-1 hand-rolled GCM retired to test-only cross-check (R-4) | `crates/checkpoint-integrity/src/crypto.rs` NIST-vector + randomized legacy-agreement tests; `crates/checkpoint-integrity/tests/crypto_seal.rs` JS-corpus opens, node-opens-Rust-envelope leg, tamper suite |
-| hkdf 0.12 (default-features=false) | Same reasoning for HKDF-SHA256 (RFC 5869) | `crypto.rs::hkdf_rfc5869_case1_both_implementations`, `hkdf_matches_legacy_on_random_material`; end-to-end via `tests/crypto_seal.rs::js_corpus_envelopes_open_in_rust` |
-| scrypt 0.11 (default-features=false) | Same reasoning for scrypt (RFC 7914); memory bound documented below | `crypto.rs::scrypt_rfc7914_empty/password_both_implementations`, `scrypt_store_defaults_match_between_implementations` |
-| base64 0.22 (default-features=false, feature `std`) | Hand-rolled codec retired to Node-semantics seam over the crate engine | `checkpoint-integrity/src/b64.rs` unit vectors; end-to-end via both `tests/crypto_seal.rs` cross-language legs |
-| getrandom 0.2 (default-features=false, feature `std`) | OS-backed randomness is not self-implementable without FFI | `envelope.rs::every_seal_gets_a_fresh_salt_and_nonce`; exercised by every seal/open in `tests/crypto_seal.rs` |
-| zeroize 1.8 (resolved 1.9) | Key material scrubbed after use; not achievable in safe std reliably | compile-time usage on all master/per-entry key paths (`envelope.rs`); no direct runtime observation is possible — honesty note below |
-| subtle 2.6 (default-features=false) | Reviewed constant-time comparison for the exported secret-compare seam | `crypto.rs::same_secret_constant_time_semantics`, `envelope.rs::same_secret_compares_in_constant_time_semantics` |
+| `sha2` 0.10 (no default features) | Hand-rolled SHA-256 is a bigger risk than one audited crate. Used by every content address. | `checkpoint-format/src/canonical.rs :: sha256_hex_matches_known_vector`; `checkpoint-format/tests/oracle.rs` (byte-exact against the original engine, when available) |
+| `windows-sys` 0.59 (Windows only) | Hand-rolled Win32 declarations are a bigger risk than Microsoft's maintained bindings. | `checkpoint-fs/tests/windows_leg.rs` (run on Windows only) |
+| `rustix` 1.1 (Unix only, feature `fs`) | `renameat2(RENAME_NOREPLACE)` and `openat2(RESOLVE_NO_XDEV)` are the kernel primitives that close the check-then-rename overwrite race and the mount-crossing race; path-based emulation is not safe. | `checkpoint-fs/tests/removal_witness.rs`, `checkpoint-fs/src/rooted/tests.rs :: inner_bind_mount_is_refused_by_the_kernel`, `checkpoint-cli/tests/ws_reclaim_mounts.rs` |
+| `aes-gcm` 0.10 (features `aes`, `alloc`) | Hand-rolled AES-GCM is a bigger risk than the RustCrypto AEAD. | `checkpoint-integrity/src/crypto/tests.rs :: gcm_nist_zero_vector_seal_and_both_opens`, `seal_and_legacy_open_agree_on_randomized_material`; `checkpoint-integrity/tests/crypto_seal.rs` |
+| `hkdf` 0.12 | Same reasoning for HKDF-SHA256 (RFC 5869). | `crypto/tests.rs :: hkdf_rfc5869_case1_both_implementations`, `hkdf_matches_legacy_on_random_material` |
+| `scrypt` 0.11 | Same reasoning for scrypt (RFC 7914). | `crypto/tests.rs :: scrypt_rfc7914_empty_both_implementations`, `scrypt_rfc7914_password_both_implementations`, `scrypt_store_defaults_match_between_implementations` |
+| `base64` 0.22 (feature `std`) | The envelope wire encoding; a thin compatibility shim sits over the crate's engine. | `checkpoint-integrity/src/b64.rs` unit tests; both directions of `crypto_seal.rs` |
+| `getrandom` 0.2 (feature `std`) | OS randomness cannot honestly be self-implemented without FFI. Used for envelope salts and nonces, staging-name suffixes and the KDF salt. Failure is typed and fails closed: there is no deterministic fallback. | `checkpoint-integrity/src/envelope/tests.rs :: every_seal_gets_a_fresh_salt_and_nonce`; `checkpoint-store/tests/entropy_seam.rs :: failing_entropy_refuses_the_kdf_salt_draw_typed` |
+| `zeroize` 1.x (feature `alloc`) | Key material is scrubbed on drop; not reliably achievable in safe std. | Indirect only: see the note below. |
+| `subtle` 2.6 | Reviewed constant-time comparison for the one exported secret-compare seam. | `crypto/tests.rs :: same_secret_constant_time_semantics`; `envelope/tests.rs :: same_secret_compares_in_constant_time_semantics` |
+| `cap-std` 3 (Linux) | **Not used by any production path.** A second, independent containment backend that the containment tests compare the production backend against. It is compiled on Linux because the comparison module lives in `checkpoint-fs`; moving it behind a dev-only feature is a welcome cleanup. | `checkpoint-fs/tests/cap_eval.rs` |
 
-windows-sys per-dep record: direct edge `windows-sys 0.59.0` (already the
-lockfile's version for the spike's transitive edges — no new version
-introduced); transitives `windows-targets` + per-arch target crates only;
-license MIT OR Apache-2.0 (verified from the vendored manifests); unsafe —
-the crate IS the FFI surface, consumed only inside
-`crates/checkpoint-fs/src/windows_impl.rs`, the crate's single U2 unsafe
-site (`#![deny(unsafe_code)]` crate-wide, one scoped allow); features
-exactly `Win32_Foundation`, `Win32_Storage_FileSystem`, `Win32_System_IO`,
+Locked versions at the time of writing: sha2 0.10.9, aes-gcm 0.10.3, hkdf
+0.12.4, scrypt 0.11.0, base64 0.22.1, getrandom 0.2.17, zeroize 1.9.0, subtle
+2.6.1, rustix 1.1.4, windows-sys 0.59.0, cap-std 3.4.6. All are MIT or Apache-2.0
+(subtle: BSD-3-Clause).
+
+### Per-dependency notes
+
+**The ENV crypto set** (`aes-gcm`, `hkdf`, `scrypt`, `base64`, `getrandom`,
+`zeroize`, `subtle`) is admitted together because the pieces carry one wire
+protocol: the sealed-value envelope that protects ENV capture. The removal
+seam for all of them is the `checkpoint-integrity::crypto` module (plus `b64`
+for base64); deleting that module deletes every one of these edges. A hand-rolled
+implementation of each primitive is kept **in tests only**, as an independent
+cross-check against the crate (the "legacy" implementations in the test names).
+
+- `aes-gcm`: carries seal and open with a pinned tag length. Transitives: `aead`,
+  `aes`, `cipher`, `ctr`, `ghash` (and `polyval`), `subtle`. The crate itself
+  forbids unsafe; the SIMD backends of `aes` and `polyval` contain reviewed
+  intrinsics-only unsafe, unreachable on targets without those accelerations.
+  RustCrypto-owned.
+- `hkdf`: the per-entry key derivation. Transitives: `hmac` and the shared
+  `digest`. Forbids unsafe.
+- `scrypt`: passphrase stretching for human-supplied key material. Transitives:
+  `pbkdf2`, `salsa20`, and the shared `sha2`. No unsafe in its own sources. It
+  allocates about 128 * r * N * p bytes, which is 32 MiB at the store defaults
+  (N = 32768, r = 8, p = 1).
+- `base64`: no dependencies; forbids unsafe.
+- `getrandom`: the unsafe is the syscall boundary itself (`getrandom(2)`), small
+  and widely reviewed. Transitives: `cfg-if`, `libc` (Unix).
+- `zeroize`: small scoped unsafe (volatile writes and fences) to defeat
+  dead-store elimination. **Honesty note:** zeroization cannot be observed from
+  safe tests, so this dependency is governed indirectly, by the full seal and
+  open tests (a broken wrapper would fail them) and by review, not by a runtime
+  assertion.
+- `subtle`: confined to one seam; the GCM tag check itself needs no manual
+  comparison because `aes-gcm` does it internally. Two small unsafe blocks inside
+  the constant-time primitives.
+
+**`windows-sys`** is the FFI surface itself. It is consumed only inside
+`checkpoint-fs/src/windows_impl.rs`, which is the crate's single scoped-unsafe
+module ([`FS-THREAT-MODEL.md`](FS-THREAT-MODEL.md) §6). Features: exactly
+`Win32_Foundation`, `Win32_Storage_FileSystem`, `Win32_System_IO`,
 `Win32_System_Kernel`, `Win32_System_Threading`, `Wdk_Foundation`,
-`Wdk_Storage_FileSystem`; maintenance — Microsoft-owned, continuously
-published; removal boundary — delete `windows_impl.rs` and the
-`cfg(windows)` dependency block, the `DirHandle` trait is the seam.
+`Wdk_Storage_FileSystem`. Transitives: `windows-targets` and the per-architecture
+target crates. Microsoft-owned and continuously published. Removal boundary:
+delete `windows_impl.rs` and the `cfg(windows)` dependency block; the
+`DirHandle` trait is the seam.
 
-Gate-2 ENV crypto per-dep records (R-4, 2026-08-22). All seven are
-RustCrypto-family or first-tier crates, admitted together because they
-carry one wire protocol; the removal seam for ALL of them is the
-`checkpoint-integrity::crypto` module boundary (+ `b64` for base64):
-deleting the module deletes every edge. Versions as resolved in the
-committed lockfile at admission:
+**`rustix`** is direct only in `checkpoint-fs` (it was already in the lockfile
+transitively). Feature `fs` only. `checkpoint-fs` stays unsafe-free on Unix.
 
-- **aes-gcm 0.10.3** — why: carries AES-256-GCM seal AND open with a
-  pinned tag length; the audited replacement for the retired hand-rolled
-  Gate-1 decrypt path. Direct edge only from checkpoint-integrity.
-  Transitives: `aead 0.5.2`, `aes 0.8.4`, `cipher 0.4.4`, `ctr 0.9.2`,
-  `ghash 0.5.1` (+ its `polyval`), `subtle`. License Apache-2.0 OR MIT
-  (verified from the vendored manifest). Unsafe: crate itself is
-  `#![deny(unsafe_code)]` with zero unsafe sites; transitive SIMD backends
-  (`aes`, `polyval` clmul/pmull) contain reviewed intrinsics-only unsafe,
-  unreachable on targets without those accelerations. Features exactly
-  `aes` (software backend) + `alloc`. Maintenance: RustCrypto-owned,
-  high-assurance project, continuous release history.
-  Governing tests: `crypto.rs::gcm_nist_zero_vector_seal_and_both_opens`
-  (published NIST vector pins the SEAL path byte-exactly),
-  `seal_and_legacy_open_agree_on_randomized_material` (24 rounds of
-  deterministic material against the retired implementation), and the
-  whole hostile/cross-language suite in `tests/crypto_seal.rs`.
-- **hkdf 0.12.4** — why: RFC 5869 extract-and-expand for the per-entry key
-  (the wire's second binding layer). Transitive: `hmac 0.12.1` (+ shared
-  `digest`). License MIT OR Apache-2.0 (vendored manifest).
-  `#![forbid(unsafe_code)]`. Features: none beyond default-features=false.
-  RustCrypto-owned. Governing tests: `hkdf_rfc5869_case1_both_implementations`
-  (RFC vector against BOTH the crate and the retired implementation),
-  end-to-end through every corpus envelope open.
-- **scrypt 0.11.0** — why: passphrase stretching for human-supplied key
-  material (`keyFromPassphrase` parity). Transitives: `pbkdf2 0.12.2`,
-  `salsa20 0.10.2`, plus shared `sha2`. License MIT OR Apache-2.0
-  (vendored manifest). Unsafe: none found in the crate's own sources
-  (`#![no_std]`, pure safe code). Features: none beyond
-  default-features=false. Memory law: allocates ~128·r·N·p bytes — 32 MiB
-  at the store defaults {N:32768, r:8, p:1}, far under Node's 512 MiB
-  maxmem ceiling (envelope.mjs:187). RustCrypto-owned. Governing tests:
-  `scrypt_rfc7914_empty/password_both_implementations` (RFC 7914 vectors,
-  both implementations), `scrypt_store_defaults_match_between_implementations`.
-- **base64 0.22.1** — why: the envelope wire encoding; replaces the
-  hand-rolled codec, which survives only as the Node-lenient semantics
-  shim around the crate engine. Zero dependencies. License MIT OR
-  Apache-2.0 (vendored manifest). `#![forbid(unsafe_code)]`. Feature
-  exactly `std`. Actively maintained (the base64-rs project; de-facto
-  standard crate with a long release history). Governing
-  tests: `b64.rs::standard_vectors`, `lenient_roundtrip_and_garbage`
-  (Node-semantics pins incl. lone-sextet and junk-skipping behavior);
-  end-to-end through both cross-language legs of `tests/crypto_seal.rs`
-  (a byte-exact divergence would fail to open JS-sealed envelopes).
-- **getrandom 0.2.17** — why: OS-backed randomness for the fresh
-  salt/nonce per seal; the ONE capability that cannot be honestly
-  hand-implemented. Transitives: `cfg-if`, `libc` (unix), `wasi`
-  (wasm32). License MIT OR Apache-2.0 (vendored manifest). Unsafe: yes —
-  it IS the syscall/getrandom(2) boundary, small, reviewed, and the
-  accepted cost of OS entropy. Features exactly `std`. Widely maintained
-  (the RustRandom working group; used across the ecosystem). Governing tests:
-  `envelope.rs::every_seal_gets_a_fresh_salt_and_nonce` plus every seal in
-  `tests/crypto_seal.rs` (a broken RNG breaks the oracle legs loudly).
-- **zeroize 1.8 → resolved 1.9.0** — why: master and per-entry key
-  material is scrubbed on drop (`Zeroizing` wraps every master/derived
-  buffer on the seal/open paths). Zero dependencies. License Apache-2.0
-  OR MIT (vendored manifest). Unsafe: small scoped sites only
-  (volatile-write barriers, x86/aarch64 fences) — the minimum needed to
-  defeat LLVM's dead-store elimination. Features exactly `alloc`.
-  RustCrypto-owned, widely deployed. Honesty note: zeroization cannot be
-  observed from safe tests; this record is governed INDIRECTLY by the
-  full open/seal conformance legs (a broken wrapper fails them) and by
-  review, not by a dedicated runtime assertion.
-- **subtle 2.6.1** — why: reviewed constant-time comparison behind the
-  exported `sameSecret` parity seam (`same_secret`). The GCM tag check
-  itself needs NO manual comparison (aes-gcm does it internally) — subtle
-  is deliberately confined to that one seam. Zero dependencies. License
-  BSD-3-Clause (vendored manifest). Unsafe: two small blocks inside the
-  constant-time primitives themselves. default-features=false. Owned by
-  the RustCrypto org. Governing tests:
-  `crypto.rs::same_secret_constant_time_semantics`,
-  `envelope.rs::same_secret_compares_in_constant_time_semantics`.
-- **rustix 1.1.4 (direct checkpoint-fs edge; already resolved transitively)**
-  — why: GC removal recovery requires a handle-relative atomic
-  rename-without-replacement. `renameat_with(..., RENAME_NOREPLACE)` is the
-  kernel primitive that closes the check-then-rename overwrite race on Unix;
-  path-based emulation is not safe. Features exactly `fs`; no new resolved
-  package/version and no serializer/runtime policy. License Apache-2.0 OR
-  MIT. Unsafe remains inside the reviewed platform crate; checkpoint-fs stays
-  unsafe-free on Unix. Governed by `removal_witness` destination-conflict,
-  retained-transition, Linux tests and Windows/macOS cross-target builds.
+**`cap-std`** was evaluated as the Linux containment backend and rejected for
+production. It is a sound containment engine, but it adds four transitive crates
+and tens of thousands of lines of sandbox emulation to reach guarantees that
+about 150 lines of dependency-free std code reproduce, and its public API makes
+two requirements impossible without working around it: terminal no-follow and
+directory fsync. Measurements and the comparison tests are in
+`checkpoint-fs/tests/cap_eval.rs`.
 
-## Under evaluation (Gate 1, evidence pending)
+### Test-only dependencies
 
-| Crate | Evaluation | Bounds |
+| Crate | Where | Why |
 |---|---|---|
-| serde_json | Parser comparison lane: serde_json-parse → restricted value model vs the hand-rolled parser, judged on exact persisted compatibility, bounded resource use, diagnosable typed failures, fuzzability, maintainability (governing doc §"Parser comparison") | evaluation code in lane-owned test/bench harness only; lands in production only if the evidence says so, with the full per-dep record |
-| cap-std | checkpoint-fs spike: what does its directory-handle model actually guarantee on Linux/Windows vs rustix/windows-sys (FS-THREAT-MODEL §5) | spike crate only; hostile torture suite decides |
+| `serde_json` 1 (features `std`, `unbounded_depth`) and `serde` 1 | `checkpoint-format` dev-dependencies, `tests/parser_comparison/` | A second JSON parser for the parser comparison harness (below). `serde` appears only to name the `Deserialize` trait. Nothing in `src/` uses either. |
 
-## Candidates (NOT pre-approved; evaluated at addition)
+**Parser decision.** The production parser is hand-written (`checkpoint-format/src/parse.rs`)
+and `serde_json` was evaluated as a replacement. Both were run over the same
+corpora (45 oracle cases, 118 golden-store files, 141 generated hostile inputs)
+and accepted and refused identically, with the same typed codes. The hand-written
+parser stays because it needs no dependency, owns the depth law (an explicit heap
+stack, so deep input refuses instead of overflowing; `serde_json`'s recursion
+limit is fixed at compile time and can only be disabled), produces diagnosable
+typed failures with path details, and uses less peak memory on the shapes that
+matter (large objects and arrays). The comparison stays reproducible as tests:
+`checkpoint-format/tests/parser_comparison/main.rs` (`agree_on_node_oracle_battery`,
+`agree_on_lane_c_fixtures`, `agree_on_hostile_corpus`,
+`fixture_records_verify_identically_under_both`, and the `blocker_*` tests for
+lone surrogates, depth and invalid UTF-8).
 
-Core: `serde` (typed non-authoritative/API structures), `serde_json` (API
-JSON; possibly legacy parsing after the parser comparison),
-`thiserror`.
+## Candidates (not approved; evaluated at addition)
 
-ENV compatibility: `aes-gcm`, `hkdf`, `scrypt`, `base64`,
-`getrandom` (or another OS-backed RNG), `zeroize`, `secrecy`,
-`subtle` (or another reviewed constant-time comparison).
+- Typed API structures: `serde`, `serde_json`, `thiserror`.
+- A narrowly configured time implementation for exact UTC millisecond timestamps.
+- `tempfile` as a runtime dependency for proof scratch directories.
+- `clap` or a smaller typed CLI parser, judged against the existing grammar
+  (the current parser is hand-written and tested to the byte).
+- Testing and supply chain: `proptest`, `cargo-fuzz`, `assert_cmd`, `loom`
+  (in-memory concurrency only, never filesystem crash proof), `cargo-mutants`,
+  `cargo-deny`, `cargo-audit`, `cargo-vet`.
 
-Infrastructure: a narrowly configured time implementation for exact UTC
-millisecond timestamps; UUID support or a small reviewed v4 formatter over
-OS randomness; `tempfile` as a RUNTIME dependency for proof scratch
-directories; `clap` or a smaller typed CLI parser evaluated against the
-frozen grammar; `cap-std`, `rustix`, `windows-sys` only after the
-filesystem spike proves what each guarantees.
+## Not without measurement or a clear need
 
-Testing/supply-chain: `proptest`, `cargo-fuzz`, `assert_cmd`,
-`predicates`, `loom` (in-memory concurrency only, never filesystem crash
-proof), `cargo-mutants`, `cargo-deny`, `cargo-audit`, preferably
-`cargo-vet`.
-
-## Do not add yet (without measurement or later scope)
-
-Tokio or any async runtime; database; compression; networking; GUI
-framework; broad plugin framework; logging/telemetry stack; ubiquitous
-Rayon parallelism; **any serializer allowed to choose hash-authoritative
-bytes implicitly**.
+An async runtime, a database, networking, a GUI framework, a plugin framework, a
+logging or telemetry stack, ubiquitous data-parallel libraries, compression
+(a codec byte is reserved in the pack format), and **any serializer that is
+allowed to choose hash-authoritative bytes implicitly**.
 
 ## Standing rules
 
-- **Canonical serialization is never delegated.** The canonical writer in
-  checkpoint-format is the only producer of identity-participating bytes,
-  whatever parser feeds it.
-- Parser comparison lane (per governing doc): current restricted parser vs
-  serde_json-into-restricted-model, judged on the full node oracle + golden
-  + hostile corpus, complexity, panic surface, memory, valid-store
-  acceptance, maintenance. Must accept every valid v1 store — the
-  lone-surrogate, depth-512, and invalid-UTF-8 questions are blockers with
-  required fixtures, not assumptions.
+- **Canonical serialisation is never delegated.** The canonical writer in
+  `checkpoint-format` is the only producer of identity-participating bytes,
+  whatever parser feeds it. A change here is a format change
+  ([`STORE-FORMAT.md`](STORE-FORMAT.md) §4).
+- **Unsafe is accounted for.** Workspace crates are `#![forbid(unsafe_code)]`
+  except `checkpoint-fs`, which is `deny` with one scoped exception
+  ([`FS-THREAT-MODEL.md`](FS-THREAT-MODEL.md) §6). Unsafe in a third-party
+  dependency is recorded in that dependency's note above.
+- **A new parser must accept every valid store.** The lone-surrogate, depth and
+  invalid-UTF-8 behaviours are blockers with required fixtures, not assumptions
+  (`STORE-FORMAT.md` §8).
