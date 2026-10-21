@@ -194,7 +194,7 @@ pub fn render_receipt(receipt: &Receipt) -> String {
             receipt
                 .out
                 .as_deref()
-                .map(&quoted)
+                .map(quoted)
                 .unwrap_or_else(|| "null".to_string()),
             &mut out,
             &mut first,
