@@ -86,7 +86,22 @@ fn compare_entry(entry: &corpus::CorpusEntry) -> Agreement {
     agreement
 }
 
+/// Run the comparison on a thread with a stack sized for the comparison
+/// itself. Candidate B is a serde_json oracle whose recursive descent over a
+/// depth-1024 document needs more than the 2 MiB default test-thread stack in
+/// a Windows debug build (the production parser is separately proved to fit
+/// in 1 MiB: `parse::tests::refusal_before_overflow_on_a_1_mib_stack`).
 fn compare_corpus(name: &str, entries: Vec<corpus::CorpusEntry>) {
+    let name = name.to_string();
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(move || compare_corpus_inner(&name, entries))
+        .expect("spawn the comparison thread")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+fn compare_corpus_inner(name: &str, entries: Vec<corpus::CorpusEntry>) {
     let mut total = Agreement {
         total: 0,
         both_accept: 0,

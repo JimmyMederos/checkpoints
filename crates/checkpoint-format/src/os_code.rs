@@ -184,14 +184,18 @@ fn unix_spelling(errno: i32) -> &'static str {
 #[cfg(windows)]
 fn win32_spelling(code: i32) -> &'static str {
     match code {
-        2 | 3 => "ENOENT",     // ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND
-        5 => "EACCES",         // ERROR_ACCESS_DENIED (dosmaperr)
-        32 => "EACCES",        // ERROR_SHARING_VIOLATION (dosmaperr)
-        33 => "EACCES",        // ERROR_LOCK_VIOLATION (dosmaperr)
-        80 => "EEXIST",        // ERROR_FILE_EXISTS (dosmaperr)
-        87 => "EINVAL",        // ERROR_INVALID_PARAMETER
-        145 => "ENOTEMPTY",    // ERROR_DIR_NOT_EMPTY (dosmaperr)
-        183 => "EEXIST",       // ERROR_ALREADY_EXISTS (dosmaperr)
+        2 | 3 => "ENOENT",    // ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND
+        5 => "EACCES",        // ERROR_ACCESS_DENIED (dosmaperr)
+        32 => "EACCES",       // ERROR_SHARING_VIOLATION (dosmaperr)
+        33 => "EACCES",       // ERROR_LOCK_VIOLATION (dosmaperr)
+        80 => "EEXIST",       // ERROR_FILE_EXISTS (dosmaperr)
+        87 => "EINVAL",       // ERROR_INVALID_PARAMETER
+        39 | 112 => "ENOSPC", // ERROR_HANDLE_DISK_FULL / ERROR_DISK_FULL (dosmaperr)
+        267 => "ENOTDIR",     // ERROR_DIRECTORY: a file used as a directory, which is also
+        // what the filesystem backend reports for a wrong type
+        1314 => "EPERM", // ERROR_PRIVILEGE_NOT_HELD (symbolic links without the privilege)
+        145 => "ENOTEMPTY", // ERROR_DIR_NOT_EMPTY (dosmaperr)
+        183 => "EEXIST", // ERROR_ALREADY_EXISTS (dosmaperr)
         206 => "ENAMETOOLONG", // ERROR_FILENAME_EXCED_RANGE
         _ => "UNKNOWN",
     }
@@ -220,6 +224,9 @@ mod tests {
         assert_eq!(os_code(&err), "ENOENT");
     }
 
+    // Windows refuses a write over a directory with ERROR_ACCESS_DENIED, which
+    // is EACCES there (see the win32 table); EISDIR is the POSIX spelling.
+    #[cfg(unix)]
     #[test]
     fn eisdir_from_writing_over_a_directory() {
         let dir = tempdir("eisdir");
@@ -227,6 +234,10 @@ mod tests {
         assert_eq!(os_code(&err), "EISDIR");
     }
 
+    // `file/child`: POSIX says ENOTDIR; Windows says ERROR_PATH_NOT_FOUND
+    // (ENOENT). The Windows twin below uses the form Windows does call a
+    // not-a-directory error: a trailing separator on a file.
+    #[cfg(unix)]
     #[test]
     fn enotdir_from_a_file_used_as_a_directory() {
         let dir = tempdir("enotdir");
@@ -234,6 +245,28 @@ mod tests {
         fs::write(&file, b"x").unwrap();
         let err = fs::read(file.join("child")).unwrap_err();
         assert_eq!(os_code(&err), "ENOTDIR");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_spells_a_trailing_separator_on_a_file_as_enotdir() {
+        let dir = tempdir("enotdir-win");
+        let file = dir.join("afile");
+        fs::write(&file, b"x").unwrap();
+        let with_separator = format!("{}\\", file.display());
+        let err = fs::read(with_separator).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(267));
+        assert_eq!(os_code(&err), "ENOTDIR");
+        // And a write over a directory is the access family, not EISDIR.
+        let err = fs::write(&dir, b"x").unwrap_err();
+        assert_eq!(os_code(&err), "EACCES");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_privilege_and_disk_full_codes_have_spellings() {
+        assert_eq!(os_code(&std::io::Error::from_raw_os_error(1314)), "EPERM");
+        assert_eq!(os_code(&std::io::Error::from_raw_os_error(112)), "ENOSPC");
     }
 
     #[cfg(unix)]

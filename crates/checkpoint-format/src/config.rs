@@ -510,7 +510,9 @@ mod tests {
     fn unreadable_config_refuses_with_cause() {
         let err = decode_config("{ torn", "/store").unwrap_err();
         assert_eq!(err.code, "store/config-unreadable");
-        assert!(err.message.contains("/store/store.json"));
+        // The path is spelled by the platform's own separator.
+        let expected = Path::new("/store").join("store.json");
+        assert!(err.message.contains(&*expected.to_string_lossy()));
         assert!(err.detail.contains_key("cause"));
     }
 

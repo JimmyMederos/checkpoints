@@ -173,7 +173,11 @@ fn plain_json_call_sites_are_firewalled_to_format_gc_receipts_and_api_contexts()
     ];
     let mut receipt_parser_present = false;
     for path in files {
-        let rel = path.strip_prefix(workspace).unwrap().to_string_lossy();
+        let rel = path
+            .strip_prefix(workspace)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
         let text = std::fs::read_to_string(&path).unwrap();
         if text.contains("parse_plain_json") {
             receipt_parser_present |= rel == "crates/checkpoint-integrity/src/receipts.rs";

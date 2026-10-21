@@ -174,14 +174,21 @@ mod tests {
         assert_eq!(err.code, "ENOENT");
         assert_eq!(err.detail.get("code"), Some(&JsonValue::from("ENOENT")));
 
-        let raw = std::io::Error::from_raw_os_error(5);
+        // 5 is EIO on POSIX and ERROR_ACCESS_DENIED (EACCES) on Windows; the
+        // test is about the code being kept, so use the platform's own number.
+        let (raw_code, spelled) = if cfg!(windows) {
+            (5, "EACCES")
+        } else {
+            (5, "EIO")
+        };
+        let raw = std::io::Error::from_raw_os_error(raw_code);
         let err = CheckpointError::io(
             raw,
             "could not write the thing",
             JsonObject::from([("code", JsonValue::from("CUSTOM"))]),
         );
         // An explicit detail.code wins; the field code still carries the errno.
-        assert_eq!(err.code, "EIO");
+        assert_eq!(err.code, spelled);
         assert_eq!(err.detail.get("code"), Some(&JsonValue::from("CUSTOM")));
     }
 }
