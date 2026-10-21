@@ -20,7 +20,7 @@
 
 use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
-use checkpoint_fs::{EntryKind, PlatformRootedDir};
+use checkpoint_fs::{EntryKind, HandleIdentity, PlatformRootedDir};
 
 /// What a deletion removed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -42,12 +42,32 @@ fn failure(why: String, path: &str) -> CheckpointError {
 /// Remove everything beneath `dir` (not `dir` itself). `after_each` is
 /// called with the running count of removed entries after every removal; it
 /// is where the crash seam sits.
+///
+/// A subdirectory on a different device than its parent is a mount point
+/// (a bind mount, tmpfs, container volume): it is never entered. The delete
+/// fails with `ws/delete-failed` instead, leaving everything not yet removed
+/// where it is (`rm --one-file-system` refuses to cross; this refuses to
+/// continue, because silently skipping would leave a half-deleted tree that
+/// reports success).
 pub fn remove_contents(
     dir: &PlatformRootedDir,
     after_each: &mut dyn FnMut(u64),
 ) -> Result<Removed, CheckpointError> {
+    remove_contents_with(dir, after_each, &|parent, child| {
+        parent.device == child.device
+    })
+}
+
+/// [`remove_contents`] with the volume comparison supplied: `same_volume`
+/// gets the parent's and the child's directory identities. Production uses
+/// device equality; a test that cannot mount anything injects a verdict.
+pub fn remove_contents_with(
+    dir: &PlatformRootedDir,
+    after_each: &mut dyn FnMut(u64),
+    same_volume: &dyn Fn(HandleIdentity, HandleIdentity) -> bool,
+) -> Result<Removed, CheckpointError> {
     let mut removed = Removed::default();
-    remove_into(dir, "", &mut removed, after_each)?;
+    remove_into(dir, "", &mut removed, after_each, same_volume)?;
     Ok(removed)
 }
 
@@ -56,6 +76,7 @@ fn remove_into(
     shown: &str,
     removed: &mut Removed,
     after_each: &mut dyn FnMut(u64),
+    same_volume: &dyn Fn(HandleIdentity, HandleIdentity) -> bool,
 ) -> Result<(), CheckpointError> {
     for entry in dir.root_entries()? {
         let Some(name) = entry.name.to_str() else {
@@ -84,8 +105,12 @@ fn remove_into(
                     // A directory without owner rwx cannot be opened or
                     // emptied: restore the owner bits through the parent's
                     // no-follow chmod, then try once more.
-                    let mode = dir.metadata(name)?.and_then(|meta| meta.mode);
-                    match mode {
+                    let Some(meta) = dir.metadata(name)? else {
+                        // Removed by another run finishing the same
+                        // reclaim: that is the goal.
+                        continue;
+                    };
+                    match meta.mode {
                         Some(mode) => {
                             dir.chmod_dir(name, mode | 0o700)?;
                             dir.open_child_root(name).map_err(|_| first)?
@@ -94,16 +119,30 @@ fn remove_into(
                     }
                 }
             };
+            if !same_volume(dir.identity(), child.identity()) {
+                return Err(failure(
+                    format!(
+                        "{here} is on a different volume than the tree (a mount point); it was \
+                         not entered and nothing in it was touched"
+                    ),
+                    &here,
+                ));
+            }
             if let Some(mode) = dir.metadata(name)?.and_then(|meta| meta.mode) {
                 if mode & 0o700 != 0o700 {
                     dir.chmod_dir(name, mode | 0o700)?;
                 }
             }
-            remove_into(&child, &here, removed, after_each)?;
+            remove_into(&child, &here, removed, after_each, same_volume)?;
             drop(child);
-            dir.remove_empty_dir(name)
-                .map_err(|err| failure(format!("{here}: {}", err.message), &here))?;
-            removed.dirs += 1;
+            match dir.remove_empty_dir(name) {
+                Ok(()) => removed.dirs += 1,
+                // Gone already (another run finishing the same reclaim).
+                Err(_) if dir.metadata(name)?.is_none() => {}
+                Err(err) => {
+                    return Err(failure(format!("{here}: {}", err.message), &here));
+                }
+            }
         } else {
             let len = match dir.metadata(name)? {
                 Some(meta) if meta.kind == EntryKind::File => meta.len,
@@ -168,6 +207,37 @@ mod tests {
         assert_eq!(seen.first(), Some(&1));
         assert_eq!(seen.last(), Some(&7));
         assert!(root.is_dir());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_directory_on_another_volume_is_never_entered_and_fails_the_delete() {
+        // A real mount needs root, so the comparison is injected at the
+        // authority level: the directory named `mnt` is reported as a
+        // different volume. The descent, the refusal and the guarantee that
+        // nothing inside is touched are the real code.
+        use std::os::unix::fs::MetadataExt;
+        let temp = Temp::new("mount");
+        let root = temp.path().join("tree");
+        std::fs::create_dir_all(root.join("a/mnt/deeper")).unwrap();
+        std::fs::write(root.join("a/mnt/keep.txt"), b"not ours").unwrap();
+        std::fs::write(root.join("a/mnt/deeper/keep2.txt"), b"not ours either").unwrap();
+        std::fs::write(root.join("a/ours.txt"), b"ours").unwrap();
+        let foreign = std::fs::metadata(root.join("a/mnt")).unwrap().ino();
+        let dir = PlatformRootedDir::open(&root).unwrap();
+        let err = remove_contents_with(&dir, &mut |_| {}, &|_, child| child.inode != foreign)
+            .unwrap_err();
+        assert_eq!(err.code, "ws/delete-failed");
+        assert!(err.message.contains("a/mnt"), "{}", err.message);
+        assert!(err.message.contains("mount point"), "{}", err.message);
+        assert_eq!(
+            std::fs::read(root.join("a/mnt/keep.txt")).unwrap(),
+            b"not ours"
+        );
+        assert!(root.join("a/mnt/deeper/keep2.txt").exists());
+        // The production comparison (device equality) finds nothing odd
+        // here and deletes everything.
+        remove_contents(&dir, &mut |_| {}).unwrap();
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
     }
 

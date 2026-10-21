@@ -691,13 +691,17 @@ impl<'a> Run<'a> {
         })?;
         crash_point("ws-reclaim:contents-deleted-root-standing");
         drop(tree);
-        trash.root.remove_empty_dir(&trash.op).map_err(|err| {
-            stopped(
-                &self.record,
-                format!("removing the emptied tree failed: {}", err.message),
-                "ws/delete-failed",
-            )
-        })?;
+        // Another run finishing the same reclaim may have removed the
+        // root first: absence is the goal either way.
+        if let Err(err) = trash.root.remove_empty_dir(&trash.op) {
+            if trash.root.metadata(&trash.op)?.is_some() {
+                return Err(stopped(
+                    &self.record,
+                    format!("removing the emptied tree failed: {}", err.message),
+                    "ws/delete-failed",
+                ));
+            }
+        }
         if trash.root.metadata(&trash.op)?.is_some() {
             return Err(stopped(
                 &self.record,
@@ -775,6 +779,14 @@ impl<'a> Run<'a> {
         self.op = info.op.clone();
         let mut report = if plan.location == super::Location::InTrash {
             let trash = self.reopen_trash(&record, &info)?;
+            if trash.root.metadata(&trash.op)?.is_none() {
+                // Another run finished the deletion between the plan and
+                // now: only the record is left.
+                let measured = info.saved_bytes.saturating_add(info.ignored_bytes);
+                let mut report = self.finish(measured)?;
+                report.resumed = true;
+                return Ok(report);
+            }
             let in_trash = trash.root.open_child_root(&trash.op)?;
             if let Some(want) = &info.dir_identity {
                 if &identity_text(in_trash.identity()) != want {

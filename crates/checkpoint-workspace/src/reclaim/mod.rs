@@ -32,6 +32,7 @@
 pub mod cleanup;
 pub mod delete;
 mod engine;
+pub mod mounts;
 mod rescue;
 pub mod vcs;
 
@@ -304,6 +305,29 @@ pub fn plan(
                 inner.join(", ")
             ),
         ));
+    }
+    // A mount point anywhere in the tree (ignored directories included:
+    // they are deleted too) is somebody else's data. Nothing is written
+    // before this is known.
+    match mounts::find_nested_mount(&tree, &mounts::device_of) {
+        Ok(None) => {}
+        Ok(Some(path)) => blockers.push(Blocker::verdict(
+            "ws/nested-mount",
+            format!(
+                "{path} is a mount point (a different volume than the tree: a bind mount, \
+                 tmpfs or container volume). Reclaim never descends into one; unmount it first"
+            ),
+        )),
+        // The status already said the tree cannot be read; one such
+        // blocker is enough.
+        Err(_) if blockers.iter().any(|b| b.cannot_tell) => {}
+        Err((path, err)) => blockers.push(Blocker::cannot_tell(
+            "ws/cannot-tell",
+            format!(
+                "{} could not be scanned for mount points: {err}",
+                if path.is_empty() { "the tree" } else { &path }
+            ),
+        )),
     }
     // Version control.
     plan.vcs = vcs::probe(&tree);
