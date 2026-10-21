@@ -1032,7 +1032,8 @@ fn lock_timeout(busy: &CheckpointError, waited: Duration, limit: Duration) -> Ch
     } else if limit < Duration::from_secs(1) {
         format!(" after {} ms", limit.as_millis())
     } else {
-        format!(" after {} s", limit.as_secs_f64().round() as u64)
+        // The value as given: `--lock-timeout 1.5` says 1.5, not 2.
+        format!(" after {} s", limit.as_secs_f64())
     };
     refusal(
         "lock/timeout",

@@ -306,3 +306,11 @@ fn other_refusals_keep_exit_1_and_the_timeout_is_documented() {
 }
 
 fn _unused(_: &Path) {}
+
+#[test]
+fn the_timeout_message_prints_the_value_it_was_given() {
+    let (sb, _lock) = busy_sandbox("lock-wait-fraction");
+    let out = run(&sb, &save_args(".", &["--lock-timeout", "1.5"]), &[]);
+    assert_eq!(out.code, 4, "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("after 1.5 s"), "{}", out.stderr);
+}
