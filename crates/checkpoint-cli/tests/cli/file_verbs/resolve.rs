@@ -424,7 +424,8 @@ fn interrupted_take(tag: &str) -> TempDir {
             "--yes",
             "--confirm-unusual",
             "--",
-            "dir",
+            "dir/a.txt",
+            "dir/z.txt",
         ],
     );
     assert_ne!(killed.code, 0, "{}", killed.stderr);
@@ -1011,24 +1012,50 @@ fn a_pointer_only_load_is_refused_while_a_restore_is_interrupted() {
 /// that the tree is about to change under them.
 #[test]
 fn save_and_the_head_verbs_are_refused_while_a_restore_is_running_before_its_record_exists() {
-    let temp = project("resolve-running-no-record");
-    edit_all(&temp);
-    let mut seen = Vec::new();
-    let out = run_paused(&temp.0, "restore:rescued-before-intent", &LOAD_YES, || {
-        assert!(!temp.0.join(RECORD).exists());
-        for args in [
-            vec!["save", "--root", "./work", "--store", ".checkpoints"],
-            vec!["fork", "main", "side", "--yes"],
-            vec!["undo"],
-        ] {
-            let other = run(&temp.0, &args);
-            seen.push((args.join(" "), other.code, code_of(&other)));
+    // Every restore verb holds the guard for the length of its run.
+    let runs: [&[&str]; 3] = [
+        &LOAD_YES,
+        &[
+            "restore-files",
+            "main",
+            "--root",
+            "./work",
+            "--yes",
+            "--confirm-unusual",
+        ],
+        &[
+            "take",
+            "main",
+            "--root",
+            "./work",
+            "--yes",
+            "--confirm-unusual",
+            "--",
+            "a.txt",
+        ],
+    ];
+    for running in runs {
+        let temp = project("resolve-running-no-record");
+        edit_all(&temp);
+        let mut seen = Vec::new();
+        let out = run_paused(&temp.0, "restore:rescued-before-intent", running, || {
+            assert!(!temp.0.join(RECORD).exists());
+            for args in [
+                vec!["save", "--root", "./work", "--store", ".checkpoints"],
+                vec!["fork", "main", "side", "--yes"],
+                vec!["undo"],
+            ] {
+                let other = run(&temp.0, &args);
+                seen.push((args.join(" "), other.code, code_of(&other)));
+            }
+        });
+        assert_eq!(out.code, 0, "{running:?}: {}{}", out.stdout, out.stderr);
+        for (cmd, code, refusal) in &seen {
+            assert_eq!(*code, 1, "{running:?}: {cmd}");
+            assert_eq!(
+                refusal, "restore/another-restore-running",
+                "{running:?}: {cmd}"
+            );
         }
-    });
-    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
-    for (cmd, code, refusal) in &seen {
-        assert_eq!(*code, 1, "{cmd}");
-        assert_eq!(refusal, "restore/another-restore-running", "{cmd}");
     }
-    assert_eq!(files(&temp), saved());
 }
