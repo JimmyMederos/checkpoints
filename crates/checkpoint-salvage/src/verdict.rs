@@ -202,6 +202,12 @@ mod tests {
         // The fs layer wraps raw OS errors via CheckpointError::io, which
         // stamps the errno spelling as the code (Linux errnos).
         for errno in [1, 13, 16, 24, 23, 11, 5, 110, 21] {
+            // 24 is EMFILE on Linux; on Windows it is ERROR_BAD_LENGTH, which
+            // `os_code` spells EINVAL (PR #3 review 2, item 1): not a table
+            // of Linux errnos.
+            if cfg!(windows) && errno == 24 {
+                continue;
+            }
             let raw = std::io::Error::from_raw_os_error(errno);
             let err = CheckpointError::io(raw, "m", JsonObject::new());
             assert!(
