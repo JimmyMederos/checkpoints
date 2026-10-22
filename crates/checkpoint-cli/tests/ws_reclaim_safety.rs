@@ -1966,31 +1966,43 @@ fn a_record_without_a_policy_digest_is_cannot_tell_on_resume() {
 
 const PAUSE_BEFORE_RENAME: &str = "ws-reclaim:intent-recorded-before-rename";
 
-/// The rescue can take long, so the plan's look at the restore record can be
-/// stale by the time the tree would be renamed away. A restore into the
-/// workspace that is interrupted in that window stops the reclaim, with the
-/// tree where it was and the registry record put back to ready.
+/// The reclaim looks at the restore record a second time, right before it
+/// renames the tree into the trash. Since PR #4 review 2 the reclaim holds the
+/// restore guard for its whole run, so a real restore cannot begin in that
+/// window (`ws_reclaim_is_refused_while_a_restore_is_running_and_excludes_one_while_it_works`
+/// proves it is refused); the second look is for a record that appears anyway:
+/// one written by a binary that does not know the guard (HAZARDS R9), which is
+/// simulated here by a record that was made earlier and put in place at the
+/// seam. The reclaim must stop, with the tree where it was and the registry
+/// record put back to ready.
 #[test]
 fn a_restore_interrupted_in_the_workspace_after_the_plan_stops_the_reclaim_before_the_rename() {
     let sb = Sandbox::new("restore-after-plan");
     let tree = sb.tree("alpha");
     sb.adopt(&tree);
     write(&tree, "precious.txt", "written before\n");
-    let before = ws_sandbox::files_under(&tree);
+    // Leave a genuine interrupted-restore record, then put it away so that the
+    // plan does not see it.
+    let crashed = sb.ckpt_crash(
+        "restore:mid-write",
+        &[
+            "restore-files",
+            "main",
+            "--root",
+            tree.to_str().unwrap(),
+            "--accept-different-root",
+            "--yes",
+            "--confirm-unusual",
+        ],
+    );
+    assert_ne!(crashed.code, 0, "{}{}", crashed.stdout, crashed.stderr);
+    let record = sb.store().join("restore/restore-intent.json");
+    let put_away = sb.0.join("record-put-away.json");
+    fs::rename(&record, &put_away).unwrap();
+
     let out = reclaim_paused_at(&sb, "alpha", PAUSE_BEFORE_RENAME, || {
-        let crashed = sb.ckpt_crash(
-            "restore:mid-write",
-            &[
-                "restore-files",
-                "main",
-                "--root",
-                tree.to_str().unwrap(),
-                "--accept-different-root",
-                "--yes",
-                "--confirm-unusual",
-            ],
-        );
-        assert_ne!(crashed.code, 0, "{}{}", crashed.stdout, crashed.stderr);
+        // The record appears after the plan was made.
+        fs::rename(&put_away, &record).unwrap();
     });
     assert_ne!(out.code, 0, "{}{}", out.stdout, out.stderr);
     assert!(
@@ -2000,15 +2012,11 @@ fn a_restore_interrupted_in_the_workspace_after_the_plan_stops_the_reclaim_befor
         out.stdout,
         out.stderr
     );
-    // The tree was not moved into the trash, and what the restore left in it
-    // is still there next to the file written before.
+    // The tree was not moved into the trash area.
     let trash = sb.ws_dir().join(".ckpt-trash");
     let moved = fs::read_dir(&trash).map_or(0, |entries| entries.count());
     assert_eq!(moved, 0, "nothing was moved into the trash area");
-    // (The interrupted restore had already deleted the workspace's own files,
-    // after rescuing them; what stands there is what it had written.)
     assert!(tree.join("README.md").exists(), "the restore's first write");
-    let _ = before;
     // The workspace is ready again (not "reclaiming"): the plan can be made.
     let doc = json(&sb.ckpt(&["ws", "reclaim", "alpha", "--dry-run", "--json"]));
     assert!(
