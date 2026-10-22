@@ -20,11 +20,12 @@ use super::support::{authority, TempRoot};
 
 struct Sink;
 impl RescueSink for Sink {
-    fn capture(&self, _root: &Path) -> Result<RescueRef, CheckpointError> {
+    fn capture(&self, root: &Path) -> Result<RescueRef, CheckpointError> {
         Ok(RescueRef {
             ref_: "pass-two@beef".into(),
             head: Some("pass-two".into()),
             id: Some("2".repeat(64)),
+            digests: Some(checkpoint_restore::rescue::RescueDigests::scan(root)?),
         })
     }
 }

@@ -441,10 +441,24 @@ fn nt_open_reparse(
     options: u32,
     reparse: Reparse,
 ) -> io::Result<File> {
+    nt_open_shared(root, name, access, disposition, options, reparse, SHARE_ALL)
+}
+
+/// [`nt_open_reparse`] with a chosen share mode: what OTHER handles may do to
+/// the file while this one is open.
+fn nt_open_shared(
+    root: HANDLE,
+    name: &OsStr,
+    access: FILE_ACCESS_RIGHTS,
+    disposition: u32,
+    options: u32,
+    reparse: Reparse,
+    share: FILE_SHARE_MODE,
+) -> io::Result<File> {
     // `RootedDir` validated the name before it reached here (I4); this is the
     // second check, because the cost of a wrong name here is another file.
     check_component(name)?;
-    nt_open_unchecked(root, name, access, disposition, options, reparse)
+    nt_open_unchecked(root, name, access, disposition, options, reparse, share)
 }
 
 /// Open the directory `root` ITSELF, as a fresh handle with its own cursor
@@ -459,6 +473,7 @@ fn nt_open_self(root: HANDLE, access: FILE_ACCESS_RIGHTS, options: u32) -> io::R
         FILE_OPEN,
         options,
         Reparse::NoFollow,
+        SHARE_ALL,
     )
 }
 
@@ -470,6 +485,7 @@ fn nt_open_unchecked(
     disposition: u32,
     options: u32,
     reparse: Reparse,
+    share: FILE_SHARE_MODE,
 ) -> io::Result<File> {
     // Counted UTF-16 WITHOUT trailing NUL: UNICODE_STRING is length-bound.
     let name_wide: Vec<u16> = name.encode_wide().collect();
@@ -506,7 +522,7 @@ fn nt_open_unchecked(
             &mut iosb,
             ptr::null(), // no allocation size
             FILE_ATTRIBUTE_NORMAL,
-            SHARE_ALL, // open with full sharing, like other tools do
+            share, // full sharing, like other tools do, unless the caller needs writers kept out
             disposition,
             match reparse {
                 Reparse::NoFollow => options,
@@ -784,7 +800,29 @@ impl DirHandle for WinDir {
         // "held", where POSIX would have replaced the file under it. A deny-write
         // ACE on the file answers "denied" for the same reason, although the
         // replace itself needs only DELETE access.
-        let verdict = open(DELETE).and_then(|_| open(FILE_WRITE_DATA));
+        // The third open is the one the restore itself will make to look at
+        // the file before it removes or replaces it (`open_file_for_removal`):
+        // it denies writers for as long as it is held, so a program that has
+        // the file open for writing (and shares everything else) fails it,
+        // and the restore is refused HERE, before anything is changed, rather
+        // than part way (HAZARDS W16, S2-2).
+        let exclusive = || {
+            nt_open_shared(
+                self.raw(),
+                name,
+                GENERIC_READ | DELETE | SYNCHRONIZE,
+                FILE_OPEN,
+                FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+                Reparse::OpenTheLink,
+                FILE_SHARE_READ | FILE_SHARE_DELETE,
+            )
+        };
+        // One open at a time: a probe handle still open would itself be the
+        // writer the last open refuses.
+        let verdict = open(DELETE)
+            .map(drop)
+            .and_then(|()| open(FILE_WRITE_DATA).map(drop))
+            .and_then(|()| exclusive().map(drop));
         match verdict {
             Ok(_) => Ok(Some(ReplaceProbe::Free)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -887,13 +925,21 @@ impl DirHandle for WinDir {
         // Read access (the caller compares content through this very handle)
         // plus DELETE, so that `remove_opened_file` can mark THIS file
         // deleted. No-follow like `remove_file`: a link is the link.
-        nt_open_reparse(
+        //
+        // WRITERS ARE KEPT OUT for as long as the handle is held: it shares
+        // read and delete but not write, so no program can open the file for
+        // writing between the caller's content check and the removal, and a
+        // program that already has it open for writing (or mapped for
+        // writing) makes THIS open fail with a sharing violation, which the
+        // caller reports as a file in use rather than deleting its work.
+        nt_open_shared(
             self.raw(),
             name,
             GENERIC_READ | DELETE | SYNCHRONIZE,
             FILE_OPEN,
             FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
             Reparse::NoFollow,
+            FILE_SHARE_READ | FILE_SHARE_DELETE,
         )
     }
 

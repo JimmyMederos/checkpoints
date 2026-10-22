@@ -36,7 +36,7 @@ struct FakeRescue {
     nothing_to_rescue: bool,
 }
 impl RescueSink for FakeRescue {
-    fn capture(&self, _root: &Path) -> Result<RescueRef, checkpoint_format::CheckpointError> {
+    fn capture(&self, root: &Path) -> Result<RescueRef, checkpoint_format::CheckpointError> {
         if self.panic_if_called {
             panic!("resume/recovery must NOT re-capture the rescue");
         }
@@ -45,12 +45,14 @@ impl RescueSink for FakeRescue {
                 ref_: checkpoint_reconcile::NOTHING_TO_RESCUE.to_string(),
                 head: None,
                 id: None,
+                digests: None,
             });
         }
         Ok(RescueRef {
             ref_: RESCUE_REF.to_string(),
             head: Some("restore-rescue".to_string()),
             id: None,
+            digests: Some(checkpoint_restore::rescue::RescueDigests::scan(root)?),
         })
     }
 }

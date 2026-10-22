@@ -256,15 +256,15 @@ fn guard_write(site: &Site<'_>, rel: &str) -> Result<(), CheckpointError> {
 }
 
 /// The last look at what a write replaces: the file or link at `rel` must be
-/// what the rescue holds (`witness.rs`). `None` on a resumed run, which has no
-/// witnesses.
+/// what the rescue holds (`rescue_check.rs`). `None` on a resumed run, which
+/// has no rescue table.
 fn replace_guard<'s>(
     site: &'s Site<'_>,
     rel: &'s str,
 ) -> Option<impl Fn(Existing<'_>) -> Result<(), CheckpointError> + 's> {
-    let witnesses = site.witnesses?;
+    let rescued = site.rescued?;
     Some(move |existing: Existing<'_>| {
-        witnesses.check(site.rooted, rel, existing, "replace", &site.resolve_with)
+        super::rescue_check::check(rescued, rel, existing, "replace", &site.resolve_with)
     })
 }
 
@@ -380,7 +380,7 @@ fn write_one_file(
             return Err(match failure.origin {
                 // Blob-read refusals propagate verbatim (cas/* codes).
                 crate::engine::Origin::BlobRead => failure.error,
-                // The witness check stopped the replace before it touched the
+                // The rescue check stopped the replace before it touched the
                 // file: its own refusal, not a write failure.
                 _ if failure.error.code == "restore/changed-after-rescue" => failure.error,
                 _ => refusal(

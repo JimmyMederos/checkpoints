@@ -52,6 +52,7 @@ pub mod materialize;
 mod moved_restore_tests;
 pub mod plan;
 pub mod policy;
+pub mod rescued;
 pub mod resolve;
 mod text;
 pub mod write;
@@ -94,6 +95,7 @@ pub use plan::{
     ReconcilePlan, RootOverride,
 };
 pub use policy::ReconcilePolicy;
+pub use rescued::{RescueDigests, RescuedEntry};
 
 // THE RESCUE SINK CONTRACT (no store dependency): destructive execution is
 // generic over WHO captures the pre-restore tree. The store-backed impl
@@ -108,6 +110,12 @@ pub struct RescueRef {
     /// goes back to exactly this record, never to whatever a name resolves to
     /// later; `None` only for a sink that cannot say (and for nothing-to-rescue).
     pub id: Option<String>,
+    /// What the rescue holds, path by path, with the digests it read. The
+    /// executor refuses to delete or replace a file whose bytes are not the
+    /// ones recorded here (docs/HAZARDS.md S2-1), so a sink that cannot say
+    /// (`None`) cannot stand behind a restore that changes anything: the run
+    /// stops, before it records an intent, with `restore/rescue-unverifiable`.
+    pub digests: Option<RescueDigests>,
 }
 
 /// THE RESCUE RULE, as a type: there is deliberately no flag to skip it.

@@ -13,8 +13,13 @@ use super::support::{args, authority, files_payload, FakeRescue, THRESHOLDS};
 //
 // (a) EXECUTOR HALF: the executor is MANIFEST-authoritative. A
 // `.ckptignore` appearing in the TARGET tree after capture grants
-// NOTHING; a manifest-deleted file is deleted. The machine's current ignore
-// set is never consulted ("ignore-set-from-machine").
+// NOTHING: the machine's current ignore set is never consulted to spare a
+// file ("ignore-set-from-machine").
+//
+// AND (PR #4 review 2, S2-1): a restore deletes only what its rescue holds.
+// The rescue is taken with the ignore set the machine has NOW, so a file that
+// the drifted set ignores is not in the rescue, and the restore stops at it
+// untouched instead of deleting bytes that exist nowhere else.
 #[test]
 fn ignore_drift_executor_half_manifest_is_authoritative() {
     let t = TempDir::new("ignoredrift");
@@ -40,10 +45,17 @@ fn ignore_drift_executor_half_manifest_is_authoritative() {
     let token = confirm_plan(&auth, &plan, Some(&enumerated), THRESHOLDS, true).unwrap();
 
     // THE DRIFT: an ignore file appears in the target AFTER the plan was
-    // built. It must not spare the doomed file.
-    std::fs::write(t.0.join(".ckptignore"), b"extra.txt\n").unwrap();
+    // built. It must not spare the doomed file by being consulted by the
+    // executor; it does keep the file OUT OF THE RESCUE, and a file the
+    // rescue does not hold is not deleted.
+    std::fs::write(
+        t.0.join(".ckptignore"),
+        b"extra.txt
+",
+    )
+    .unwrap();
 
-    let outcome = execute_restore::<FakeRescue>(
+    let refused = execute_restore::<FakeRescue>(
         &auth,
         &plan,
         &args(&control),
@@ -53,11 +65,17 @@ fn ignore_drift_executor_half_manifest_is_authoritative() {
         Some(&enumerated),
         THRESHOLDS,
     )
-    .unwrap();
-    assert_eq!(outcome.deleted, vec!["extra.txt".to_string()]);
+    .unwrap_err();
+    assert_eq!(refused.code, "restore/changed-after-rescue");
     assert!(
-        !t.0.join("extra.txt").exists(),
-        "drift did not grant authority"
+        refused.message.contains("extra.txt") && refused.message.contains(".ckptignore"),
+        "{}",
+        refused.message
+    );
+    assert_eq!(
+        std::fs::read(t.0.join("extra.txt")).unwrap(),
+        b"doomed-by-the-manifest",
+        "a file the rescue does not hold is left alone"
     );
     assert_eq!(std::fs::read(t.0.join("a.txt")).unwrap(), b"kept");
 }

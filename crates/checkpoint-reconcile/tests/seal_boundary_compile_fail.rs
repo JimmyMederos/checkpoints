@@ -279,13 +279,14 @@ fn only_live_door_requires_typed_evidence(
     // ConsentToken; use the composition verbs' StoreRescue-shaped witness:
     struct Witness;
     impl checkpoint_restore::rescue::RescueSink for Witness {
-        fn capture(&self, _root: &std::path::Path)
+        fn capture(&self, root: &std::path::Path)
             -> Result<checkpoint_restore::rescue::RescueRef, checkpoint_format::CheckpointError>
         {
             Ok(checkpoint_restore::rescue::RescueRef {
                 ref_: "witness@deadbeef".into(),
                 head: None,
                 id: None,
+                digests: Some(checkpoint_restore::rescue::RescueDigests::scan(root)?),
             })
         }
     }

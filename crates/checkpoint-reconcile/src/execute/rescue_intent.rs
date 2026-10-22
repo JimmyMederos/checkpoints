@@ -36,6 +36,7 @@ pub(crate) fn phase_rescue<S: RescueSink>(
         Admission::Fresh(_) => (String::new(), None),
     };
     let mut rescue_id: Option<String> = None;
+    let mut digests: Option<crate::RescueDigests> = None;
     let (rescue_ref, rescue_head) = if !carried.0.is_empty() {
         carried
     } else {
@@ -50,6 +51,26 @@ pub(crate) fn phase_rescue<S: RescueSink>(
         })?;
         let r = rescue.capture(&site.root_real)?;
         rescue_id = r.id;
+        // A directory that held nothing has nothing a restore could lose,
+        // and every path in it is "created after the rescue".
+        digests = match r.digests {
+            Some(digests) => Some(digests),
+            None if r.ref_ == crate::NOTHING_TO_RESCUE => Some(crate::RescueDigests::empty()),
+            // The sink took a copy but cannot say what is in it. The restore
+            // would have to delete and replace on trust: it does not start.
+            None if !r.ref_.is_empty() => {
+                return Err(refuse(
+                    "restore/rescue-unverifiable",
+                    format!(
+                        "the rescue ({}) cannot say what it holds, so the restore cannot check that \
+                         a file is in it before deleting or replacing the file. Nothing was changed",
+                        r.ref_
+                    ),
+                    JsonObject::new(),
+                ));
+            }
+            None => None,
+        };
         (r.ref_, r.head)
     };
     if rescue_ref.is_empty() {
@@ -63,6 +84,7 @@ pub(crate) fn phase_rescue<S: RescueSink>(
         ref_: rescue_ref,
         head: rescue_head,
         id: rescue_id,
+        digests,
     })
 }
 

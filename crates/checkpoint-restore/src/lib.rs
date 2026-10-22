@@ -19,7 +19,7 @@ pub use checkpoint_reconcile::execute;
 // The RescueSink CONTRACT stays in reconcile; the store-backed impl
 // (StoreRescue/witness_source) lives in checkpoint-verbs (round-8).
 pub mod rescue {
-    pub use checkpoint_reconcile::{RescueRef, RescueSink};
+    pub use checkpoint_reconcile::{RescueDigests, RescueRef, RescueSink};
 }
 pub use checkpoint_reconcile::resolve;
 pub use checkpoint_reconcile::write;

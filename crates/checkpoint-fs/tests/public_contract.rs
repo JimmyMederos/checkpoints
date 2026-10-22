@@ -191,10 +191,12 @@ fn fs_owned_refusal_snapshot_is_exact() {
     }
 
     let expected = BTreeSet::from([
+        "fs/aside-lost",
         "fs/budget-exceeded",
         "fs/budget-override-invalid",
         "fs/file-identity-changed",
         "fs/forbidden-identity",
+        "fs/held-open",
         "fs/link-unsupported",
         "fs/mount-boundary",
         "fs/mount-guard-unavailable",

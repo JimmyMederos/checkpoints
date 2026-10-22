@@ -18,9 +18,9 @@ mod admission;
 mod delete_pass;
 mod husk_finalize;
 mod preflight;
+mod rescue_check;
 mod rescue_intent;
 mod verify;
-mod witness;
 mod write_pass;
 
 use std::path::PathBuf;
@@ -326,10 +326,11 @@ pub(crate) struct Site<'a> {
     pub(crate) plan: &'a RestorePlan,
     pub(crate) control_dir: &'a std::path::Path,
     pub(crate) root_real: std::path::PathBuf,
-    /// What every path the plan deletes or replaces was before the rescue
-    /// (`None` on a resumed run, whose rescue was taken by an earlier process:
-    /// see `witness.rs`).
-    pub(crate) witnesses: Option<&'a witness::Witnesses>,
+    /// What the rescue holds, path by path: a file is deleted or replaced only
+    /// if its bytes are the ones recorded here (`rescue_check.rs`). `None`
+    /// until the rescue is taken, and on a resumed run, whose rescue was taken
+    /// by an earlier process.
+    pub(crate) rescued: Option<&'a crate::RescueDigests>,
     /// How the person finishes or undoes this restore, for the refusal that
     /// stops it at a file that changed after the rescue.
     pub(crate) resolve_with: String,
@@ -479,14 +480,6 @@ pub fn execute_restore_with<S: RescueSink>(
         admission::PendingAdmission::Resumed { prior } => admission::Admission::Resumed { prior },
     };
 
-    // ---- 1e. WITNESSES: every path this run will delete or replace, looked at
-    // BEFORE the rescue is taken. Whatever is not what this look saw when the
-    // unlink or the replacing rename comes is not touched (see `witness.rs`).
-    let witnesses = if fresh {
-        Some(witness::collect(authority.rooted(), plan)?)
-    } else {
-        None
-    };
     let verb = ctx
         .supersede
         .as_ref()
@@ -498,7 +491,7 @@ pub fn execute_restore_with<S: RescueSink>(
         plan,
         control_dir: &args.control_dir,
         root_real: authority.root_real().to_path_buf(),
-        witnesses: witnesses.as_ref(),
+        rescued: None,
         resolve_with: match verb {
             Some(verb) => format!("`ckpt {verb} --continue` (or `--abort`)"),
             None => "`--continue` (or `--abort`) of the same command".to_string(),
@@ -507,6 +500,12 @@ pub fn execute_restore_with<S: RescueSink>(
 
     // ---- 2. RESCUE FIRST. Nothing below this line may run before it.
     let witnessed = rescue_intent::phase_rescue(&site, rescue, &admission)?;
+    // From here on a file is deleted or replaced only if it is what that
+    // rescue holds.
+    let site = Site {
+        rescued: witnessed.digests.as_ref(),
+        ..site
+    };
 
     // EVERYTHING FROM HERE ON HAS A RESCUE BEHIND IT: a failure says so, naming
     // the head, so the person is never left to find the safety net by hand.
@@ -621,9 +620,15 @@ fn name_the_rescue(
     } else {
         ""
     };
+    // The error's own sentence may or may not end with a full stop.
+    let said = error.message.trim_end();
+    let stop = if said.ends_with(['.', '!', '?']) {
+        ""
+    } else {
+        "."
+    };
     error.message = format!(
-        "{} This attempt had already saved the tree as it was just before it began on {saved}.{kept}",
-        error.message
+        "{said}{stop} This attempt had already saved the tree as it was just before it began on {saved}.{kept}"
     );
     error
         .detail
@@ -747,4 +752,53 @@ fn build_announcement(
                 actual_root_id: ro.actual_root_id.clone(),
             });
     Ok(announcement)
+}
+
+#[cfg(test)]
+mod name_the_rescue_tests {
+    use super::*;
+
+    fn rescued() -> admission::WitnessedRescue {
+        admission::WitnessedRescue {
+            ref_: "pre-load-1022@abcd1234".to_string(),
+            head: Some("pre-load-1022".to_string()),
+            id: None,
+            digests: None,
+        }
+    }
+
+    fn error(message: &str) -> CheckpointError {
+        refusal("restore/test", message, JsonObject::new())
+    }
+
+    /// PR #4 review 2, item 4: a sentence that does not end in a full stop got
+    /// "...carries on This attempt..." glued on.
+    #[test]
+    fn the_added_sentence_starts_a_new_sentence() {
+        for message in ["it stops here", "it stops here.", "it stops here. "] {
+            let said = name_the_rescue(error(message), &rescued(), false).message;
+            assert!(
+                said.starts_with("it stops here. This attempt had already saved the tree"),
+                "{message:?} -> {said:?}"
+            );
+            assert!(!said.contains(".."), "{said:?}");
+            assert!(
+                said.contains("head \"pre-load-1022\" (checkpoint pre-load-1022@abcd1234)"),
+                "{said:?}"
+            );
+        }
+        let said = name_the_rescue(error("why?"), &rescued(), true).message;
+        assert!(said.starts_with("why? This attempt"), "{said:?}");
+        assert!(said.contains("`--abort` still goes back"), "{said:?}");
+    }
+
+    #[test]
+    fn nothing_to_rescue_says_nothing() {
+        let mut none = rescued();
+        none.ref_ = crate::NOTHING_TO_RESCUE.to_string();
+        assert_eq!(
+            name_the_rescue(error("it stops here"), &none, false).message,
+            "it stops here"
+        );
+    }
 }

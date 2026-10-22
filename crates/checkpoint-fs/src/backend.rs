@@ -188,6 +188,12 @@ pub(crate) fn publication_identity(file: &File) -> io::Result<PublicationIdentit
     windows_impl::publication_identity(file)
 }
 
+/// Do two open handles denote one file? Strong identity on both platforms
+/// (device and inode on Unix, the 128-bit file id on Windows).
+pub fn same_file(a: &File, b: &File) -> io::Result<bool> {
+    Ok(publication_identity(a)? == publication_identity(b)?)
+}
+
 /// Witness the identity of an OPEN FILE handle by fstat (R2/C4): device +
 /// inode on Unix. This is how a staged file's inode is pinned across its
 /// promotion rename — the post-promote verification compares the fstat

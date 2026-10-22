@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 // THE RESCUE CONTRACT (trait + reference) lives in checkpoint-reconcile —
 // the crate that executes against it — and is re-exported here beside the
 // store-backed implementation.
-pub use checkpoint_reconcile::{RescueRef, RescueSink};
+pub use checkpoint_reconcile::{RescueDigests, RescueRef, RescueSink};
 
 struct FilesPublishingSink<'a, 'b> {
     batch: &'a mut checkpoint_store::publish::PublishBatch<'b>,
@@ -83,6 +83,10 @@ impl checkpoint_reconcile::RescueSink for StoreRescue {
             )
         })?;
 
+        // What the capture read, per path: the restore compares each file it
+        // deletes or replaces with this (docs/HAZARDS.md S2-1).
+        let digests = Some(RescueDigests::from_payload(&outcome.payload));
+
         // The rescue is a copy of what the restore may delete or overwrite,
         // taken with the same scope the restore works in. A capture that holds
         // no entry AND skipped nothing (no unreadable file, no mount point, no
@@ -93,6 +97,7 @@ impl checkpoint_reconcile::RescueSink for StoreRescue {
                 ref_: checkpoint_reconcile::NOTHING_TO_RESCUE.to_string(),
                 head: None,
                 id: None,
+                digests: Some(RescueDigests::empty()),
             });
         }
 
@@ -209,6 +214,7 @@ impl checkpoint_reconcile::RescueSink for StoreRescue {
             ref_: format!("{name}@{serial}"),
             head: Some(name),
             id: Some(rescued.record.id().as_str().to_string()),
+            digests,
         })
     }
 }

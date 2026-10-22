@@ -70,42 +70,172 @@ fn the_guard_sees_absent_and_a_directory_is_refused_without_asking_it_to_remove(
     assert!(dir.path().join("d").is_dir());
 }
 
-/// The name is swapped for a DIFFERENT file after the guard has accepted the
-/// original. On Windows the removal is of the handle the guard looked at, so
-/// the impostor is untouched. Elsewhere the unlink is by name and the name is
-/// re-checked: the swap is refused (`fs/file-identity-changed`) and nothing is
-/// removed.
+fn names(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// THE WINDOW (docs/HAZARDS.md S2-2), Linux. The entry is moved aside before
+/// the guard looks at it, so the name is VACANT while the guard runs and after
+/// it has accepted. A program that writes the name in that time creates a new
+/// file, and the removal takes the entry that was looked at, never the new one.
+#[cfg(unix)]
 #[test]
-fn a_file_swapped_in_after_the_guard_accepted_is_never_the_one_removed() {
+fn a_file_written_at_the_name_after_the_look_is_never_the_one_removed() {
     let dir = TempDir::new("guard-swap");
     std::fs::write(dir.path().join("f.txt"), b"original").unwrap();
     let root = PlatformRootedDir::open(dir.path()).unwrap();
     let path = dir.path().to_path_buf();
-    let result = root.remove_entry_no_xdev_guarded("f.txt", &|_| {
-        // Another program moves the original away and puts a new file at the
-        // name between the look and the removal.
-        std::fs::rename(path.join("f.txt"), path.join("moved.txt")).unwrap();
-        std::fs::write(path.join("f.txt"), b"impostor").unwrap();
+    root.remove_entry_no_xdev_guarded("f.txt", &|existing| {
+        assert!(matches!(existing, Existing::File(_)));
+        assert!(
+            !path.join("f.txt").exists(),
+            "the name is vacant while the entry is looked at"
+        );
+        std::fs::write(path.join("f.txt"), b"written during the look").unwrap();
         Ok(())
-    });
+    })
+    .unwrap();
     assert_eq!(
         std::fs::read(dir.path().join("f.txt")).unwrap(),
-        b"impostor",
+        b"written during the look",
         "the file that took the name must survive"
     );
-    if cfg!(windows) {
-        result.unwrap();
-        assert!(
-            !dir.path().join("moved.txt").exists(),
-            "the checked file went"
-        );
-    } else {
-        assert_eq!(result.unwrap_err().code, "fs/file-identity-changed");
-        assert_eq!(
-            std::fs::read(dir.path().join("moved.txt")).unwrap(),
-            b"original"
-        );
-    }
+    assert_eq!(names(dir.path()), ["f.txt"], "the original is gone, whole");
+}
+
+/// Windows: the look is made through a handle that denies writers, so a write
+/// attempted while the guard runs is refused by the system and the file that
+/// is removed is exactly the one that was compared.
+#[cfg(windows)]
+#[test]
+fn a_write_attempted_during_the_look_is_refused_and_the_compared_file_is_removed() {
+    let dir = TempDir::new("guard-swap");
+    std::fs::write(dir.path().join("f.txt"), b"original").unwrap();
+    let root = PlatformRootedDir::open(dir.path()).unwrap();
+    let path = dir.path().to_path_buf();
+    let refused = Cell::new(false);
+    root.remove_entry_no_xdev_guarded("f.txt", &|_| {
+        refused.set(std::fs::write(path.join("f.txt"), b"written during the look").is_err());
+        Ok(())
+    })
+    .unwrap();
+    assert!(refused.get(), "a writer got in while the file was held");
+    assert!(names(dir.path()).is_empty());
+}
+
+/// A refusal puts the entry back under its own name, and leaves nothing else.
+#[test]
+fn a_refusal_puts_the_entry_back_and_leaves_nothing_behind() {
+    let dir = TempDir::new("guard-putback");
+    std::fs::write(dir.path().join("f.txt"), b"keep me").unwrap();
+    let root = PlatformRootedDir::open(dir.path()).unwrap();
+    let error = root
+        .remove_entry_no_xdev_guarded("f.txt", &refuse_all)
+        .unwrap_err();
+    assert_eq!(error.code, "test/refused");
+    assert!(error.detail.get("kept_as").is_none());
+    assert_eq!(names(dir.path()), ["f.txt"]);
+    assert_eq!(std::fs::read(dir.path().join("f.txt")).unwrap(), b"keep me");
+}
+
+/// A refusal when the name has been taken since: the entry that was looked at
+/// is not put over the new file and not lost; it is kept whole under a
+/// `ckpt-recovered-` name, and the error says exactly where.
+#[cfg(unix)]
+#[test]
+fn a_refusal_when_the_name_was_taken_keeps_the_entry_and_names_it() {
+    let dir = TempDir::new("guard-taken");
+    std::fs::write(dir.path().join("f.txt"), b"the original").unwrap();
+    let root = PlatformRootedDir::open(dir.path()).unwrap();
+    let path = dir.path().to_path_buf();
+    let error = root
+        .remove_entry_no_xdev_guarded("f.txt", &|_| {
+            std::fs::write(path.join("f.txt"), b"a new file").unwrap();
+            refuse_all(Existing::Absent)
+        })
+        .unwrap_err();
+    assert_eq!(error.code, "test/refused");
+    assert_eq!(
+        std::fs::read(dir.path().join("f.txt")).unwrap(),
+        b"a new file"
+    );
+    let kept = error
+        .detail
+        .get("kept_as")
+        .and_then(|v| v.as_str())
+        .expect("the error names where the entry is")
+        .to_string();
+    assert!(kept.starts_with("ckpt-recovered-"), "{kept}");
+    assert!(kept.ends_with("f.txt"), "{kept}");
+    assert!(error.message.contains(&kept), "{}", error.message);
+    assert_eq!(
+        std::fs::read(dir.path().join(&kept)).unwrap(),
+        b"the original"
+    );
+    assert_eq!(names(dir.path()).len(), 2);
+}
+
+/// A program that has the file open for writing makes the look fail on
+/// Windows (the handle denies writers), so the file is left in place rather
+/// than deleted under its writer. (Linux has no such lock: HAZARDS S2-1.)
+#[cfg(windows)]
+#[test]
+fn a_program_with_the_file_open_for_writing_stops_the_removal() {
+    use std::io::Write;
+    let dir = TempDir::new("guard-writer");
+    std::fs::write(
+        dir.path().join("f.txt"),
+        b"log line 1
+",
+    )
+    .unwrap();
+    let root = PlatformRootedDir::open(dir.path()).unwrap();
+    let mut writer = std::fs::OpenOptions::new()
+        .append(true)
+        .open(dir.path().join("f.txt"))
+        .unwrap();
+    let result = root.remove_entry_no_xdev_guarded("f.txt", &|_| Ok(()));
+    assert!(result.is_err(), "removed a file with a writer open");
+    writer
+        .write_all(
+            b"log line 2
+",
+        )
+        .unwrap();
+    drop(writer);
+    assert_eq!(
+        std::fs::read(dir.path().join("f.txt")).unwrap(),
+        b"log line 1
+log line 2
+"
+    );
+    assert_eq!(names(dir.path()), ["f.txt"]);
+}
+
+/// While the guard looks, a writer cannot get in on Windows; on Linux the
+/// name is vacant. Either way a write attempted from inside the guard cannot
+/// change the bytes that are removed after being compared.
+#[test]
+fn the_bytes_the_guard_compared_are_the_bytes_removed() {
+    let dir = TempDir::new("guard-bytes");
+    std::fs::write(dir.path().join("f.txt"), b"compared").unwrap();
+    let root = PlatformRootedDir::open(dir.path()).unwrap();
+    root.remove_entry_no_xdev_guarded("f.txt", &|existing| {
+        let Existing::File(file) = existing else {
+            panic!("not a file");
+        };
+        let mut text = String::new();
+        file.try_clone().unwrap().read_to_string(&mut text).unwrap();
+        assert_eq!(text, "compared");
+        Ok(())
+    })
+    .unwrap();
+    assert!(names(dir.path()).is_empty());
 }
 
 #[test]
@@ -195,7 +325,7 @@ fn a_link_is_shown_as_a_link_and_replacing_it_asks_the_guard_first() {
     let kind = Cell::new("");
     root.create_symlink_replacing("ln", "other", &|existing| {
         kind.set(match existing {
-            Existing::Link => "link",
+            Existing::Link(Some("somewhere")) => "link",
             _ => "other",
         });
         Ok(())

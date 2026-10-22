@@ -165,8 +165,9 @@ pub enum Existing<'a> {
     /// step that follows, so the step and the look are of the same file where
     /// the platform can do that (Windows: the removal is of this handle).
     File(&'a std::fs::File),
-    /// A symbolic link (never opened, never followed).
-    Link,
+    /// A symbolic link (never opened, never followed), with its target as
+    /// read at that name (`None` if the platform cannot read it).
+    Link(Option<&'a str>),
     /// A directory.
     Directory,
     /// A special file.
@@ -181,7 +182,7 @@ pub type ExistingGuard<'g> = &'g dyn Fn(Existing<'_>) -> Result<(), CheckpointEr
 pub(crate) enum Held {
     Absent,
     File(std::fs::File),
-    Link,
+    Link(Option<String>),
     Directory,
     Other,
 }
@@ -191,7 +192,7 @@ impl Held {
         match self {
             Held::Absent => Existing::Absent,
             Held::File(file) => Existing::File(file),
-            Held::Link => Existing::Link,
+            Held::Link(target) => Existing::Link(target.as_deref()),
             Held::Directory => Existing::Directory,
             Held::Other => Existing::Other,
         }
@@ -227,14 +228,41 @@ pub(crate) fn hold_existing<D: DirHandle>(
                 },
                 // Gone, or swapped for a link, between the look and the open.
                 Err(e) if is_absent(&e) => Held::Absent,
-                Err(e) if nofollow_refused(&e) => Held::Link,
+                Err(e) if nofollow_refused(&e) => Held::Link(link_target(dir, name)),
+                Err(e) if held_by_a_writer(&e) => return Err(held_open(rel)),
                 Err(e) => return Err(io_err(e, "open for the check", rel)),
             }
         }
         EntryKind::Dir => Held::Directory,
-        EntryKind::Symlink => Held::Link,
+        EntryKind::Symlink => Held::Link(link_target(dir, name)),
         EntryKind::Other | EntryKind::Unknown => Held::Other,
     })
+}
+
+/// Windows: the open was refused because another handle is open on the file
+/// in a way the open does not allow (`ERROR_SHARING_VIOLATION`).
+fn held_by_a_writer(e: &io::Error) -> bool {
+    cfg!(windows) && e.raw_os_error() == Some(32)
+}
+
+/// `fs/held-open`: a program has the file open for writing, so it was not
+/// looked at, removed or replaced.
+fn held_open(rel: &str) -> CheckpointError {
+    checkpoint_format::error::refusal(
+        "fs/held-open",
+        format!(
+            "{rel:?} is open in a running program that can write to it, so it was NOT touched              (removing or replacing it would lose what that program writes next). Close the              program that has it open and run the command again"
+        ),
+        checkpoint_format::JsonObject::from([("path", checkpoint_format::JsonValue::from(rel))]),
+    )
+}
+
+/// The target of the link at `name`, verbatim and slash-normalised, if it can
+/// be read.
+fn link_target<D: DirHandle>(dir: &D, name: &std::ffi::OsStr) -> Option<String> {
+    dir.read_link(name)
+        .ok()
+        .map(|target| posix_slashed(&target))
 }
 
 /// The result of a streaming read: how many bytes were actually streamed
@@ -497,6 +525,7 @@ fn open_subdir_err(e: io::Error, rel: &str) -> CheckpointError {
     }
 }
 
+mod displace;
 mod identity;
 mod publication;
 mod read;

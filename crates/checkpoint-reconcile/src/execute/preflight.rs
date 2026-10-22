@@ -275,7 +275,7 @@ fn why_text(why: ReplaceProbe) -> &'static str {
     match why {
         ReplaceProbe::ReadOnly => "read-only: clear the attribute with `attrib -R` on it",
         ReplaceProbe::HeldOpen => {
-            "held open by another program that does not allow it to be replaced: close that program"
+            "held open by another program (one that is writing to it, or that does not allow it to be replaced): close that program"
         }
         ReplaceProbe::Denied => {
             "this account is denied delete or write access to it (check its permissions); ckpt asks for both before it replaces a file"

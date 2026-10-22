@@ -8,6 +8,7 @@ use crate::backend::DirHandle;
 use crate::error::io as io_err;
 use crate::path::validate_rel_path;
 
+use super::displace::{displace, name_taken, Displaced};
 use super::{
     hold_existing, is_absent, nofollow_refused, ExistingGuard, PublishOptions, PublishOutcome,
     RootedDir, StagedPublication, MODE_MASK,
@@ -666,24 +667,80 @@ fn finish_write<D: DirHandle>(
         chmod_staged_file(&staged, mode, rel)?;
     }
     drop(staged);
-    // THE LAST LOOK at what the rename is about to replace, through an open
-    // handle that stays open across the rename.
-    let _held = match guard {
-        Some(guard) => {
-            let held = hold_existing(dir, OsStr::new(final_name), false, rel)?;
-            guard(held.as_existing())?;
-            Some(held)
-        }
-        None => None,
-    };
-    dir.rename(OsStr::new(staging), dir, OsStr::new(final_name))
-        .map_err(|e| io_err(e, "rename", rel))?;
+    match guard {
+        None => dir
+            .rename(OsStr::new(staging), dir, OsStr::new(final_name))
+            .map_err(|e| io_err(e, "rename", rel))?,
+        Some(guard) => replace_checked(dir, staging, final_name, rel, guard)?,
+    }
     let dir_synced = if options.fsync {
         dir.sync_dir().map_err(|e| io_err(e, "sync dir", rel))?
     } else {
         false
     };
     Ok(PublishOutcome { dir_synced })
+}
+
+/// Put the staged file at `final_name`, replacing what is there only if
+/// `guard` accepts it.
+///
+/// THE OLD ENTRY IS MOVED ASIDE FIRST (`displace.rs`) and looked at there; the
+/// staged file is then renamed into the vacant name WITHOUT replacing, and only
+/// after that is the old entry removed. A name that was taken again in the gap
+/// is never overwritten: it is looked at (the guard says whether it is what
+/// was rescued) and the replacement stops. Any failure after the entry was
+/// moved renames it back.
+///
+/// A filesystem that cannot rename without replacing keeps the older protocol:
+/// look through an open handle, then the replacing rename.
+fn replace_checked<D: DirHandle>(
+    dir: &D,
+    staging: &str,
+    final_name: &str,
+    rel: &str,
+    guard: ExistingGuard<'_>,
+) -> Result<(), CheckpointError> {
+    let name = OsStr::new(final_name);
+    let staging_name = OsStr::new(staging);
+    let aside = match displace(dir, name, rel, guard)? {
+        Displaced::Unsupported => {
+            let _held = {
+                let held = hold_existing(dir, name, false, rel)?;
+                guard(held.as_existing())?;
+                held
+            };
+            return dir
+                .rename(staging_name, dir, name)
+                .map_err(|e| io_err(e, "rename", rel));
+        }
+        Displaced::Nothing | Displaced::Removed => None,
+        Displaced::Aside(aside) => Some(aside),
+    };
+    match dir.rename_noreplace(staging_name, dir, name) {
+        Ok(()) => match aside {
+            Some(aside) => aside.discard(),
+            None => Ok(()),
+        },
+        Err(e) if name_taken(&e) => {
+            // Somebody put a file at the vacant name between the look and the
+            // rename. It is theirs and nothing rescued it: leave it, and let
+            // the guard say what it is. The old entry was looked at and is in
+            // the rescue, so it goes.
+            let held = hold_existing(dir, name, false, rel)?;
+            if let Some(aside) = aside {
+                let _ = aside.discard();
+            }
+            guard(held.as_existing())?;
+            Err(io_err(e, "rename", rel))
+        }
+        Err(e) => {
+            let error = io_err(e, "rename", rel);
+            Err(match aside {
+                Some(aside) => aside.give_back(error),
+                None => error,
+            })
+        }
+    }
 }
 
 /// fchmod an open staging file: the mode lands on the staging INODE
@@ -717,7 +774,7 @@ fn chmod_staged_file(
 /// deterministic fallback anywhere in the write path (the old time-xor-
 /// counter fallback was removed). Exclusivity itself still
 /// rests on O_EXCL at create; randomness only keeps collisions rare.
-fn staging_name(label: &str) -> Result<String, CheckpointError> {
+pub(super) fn staging_name(label: &str) -> Result<String, CheckpointError> {
     let mut bytes = [0u8; 8];
     getrandom::getrandom(&mut bytes).map_err(|e| {
         checkpoint_format::error::refusal(

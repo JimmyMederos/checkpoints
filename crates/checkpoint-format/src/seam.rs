@@ -290,6 +290,18 @@ pub const PAUSE_POINTS: &[&str] = &[
     // has not happened. A harness that makes a mount appear here proves the
     // unlink does not follow the path into it (see RESTORE_PAUSE_POINTS).
     "restore:resolved-before-unlink",
+    // restore: a file the restore is about to delete or replace has been moved
+    // aside, read, and found to be exactly what the rescue holds; nothing
+    // has been removed. The name is vacant. A harness that writes the name
+    // here proves a program arriving after the last look loses nothing:
+    // what it creates is left alone (docs/HAZARDS.md S2-2).
+    "restore:verified-before-removal",
+    // A command that saves a tree or moves a head holds the restore guard
+    // SHARED and has not yet read the restore record. A harness that starts a
+    // restore here proves the restore is refused (the guard is held), so the
+    // record read next cannot be one that appears between the two steps
+    // (docs/HAZARDS.md R8).
+    "restore:guard-held-before-record-read",
     // restore: the rescue is made and the intent is not yet recorded. A
     // harness that opens a file here proves the second preflight refuses
     // with nothing changed and no interrupted restore on record.
@@ -312,6 +324,8 @@ pub const PAUSE_POINTS: &[&str] = &[
 /// the compiled CLI in `crates/checkpoint-cli/tests/ws_reclaim_mounts.rs`.
 pub const RESTORE_PAUSE_POINTS: &[&str] = &[
     "restore:resolved-before-unlink",
+    "restore:verified-before-removal",
+    "restore:guard-held-before-record-read",
     "restore:rescued-before-intent",
     "restore:written-before-verify",
 ];

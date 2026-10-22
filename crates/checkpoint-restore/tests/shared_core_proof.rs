@@ -184,12 +184,13 @@ struct NamedRescue;
 impl RescueSink for NamedRescue {
     fn capture(
         &self,
-        _root: &Path,
+        root: &Path,
     ) -> Result<checkpoint_restore::rescue::RescueRef, CheckpointError> {
         Ok(checkpoint_restore::rescue::RescueRef {
             ref_: "shared-core-rescue@deadbeef".to_string(),
             head: Some("shared-core-rescue".to_string()),
             id: None,
+            digests: Some(checkpoint_restore::rescue::RescueDigests::scan(root)?),
         })
     }
 }

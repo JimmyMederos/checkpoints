@@ -51,6 +51,9 @@ pub(crate) struct WitnessedRescue {
     pub(crate) ref_: String,
     pub(crate) head: Option<String>,
     pub(crate) id: Option<String>,
+    /// What the rescue holds (`None` for a carried resume, whose rescue an
+    /// earlier process took).
+    pub(crate) digests: Option<crate::RescueDigests>,
 }
 
 /// The receipt refusal, shared by the two typed doors that can observe a

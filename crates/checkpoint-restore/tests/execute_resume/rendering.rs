@@ -617,12 +617,13 @@ struct RescueProbe {
 impl checkpoint_restore::rescue::RescueSink for RescueProbe {
     fn capture(
         &self,
-        _root: &Path,
+        root: &Path,
     ) -> Result<checkpoint_restore::rescue::RescueRef, CheckpointError> {
         Ok(checkpoint_restore::rescue::RescueRef {
             ref_: "outcome-head-rescue".to_string(),
             head: self.head.clone(),
             id: None,
+            digests: Some(checkpoint_restore::rescue::RescueDigests::scan(root)?),
         })
     }
 }

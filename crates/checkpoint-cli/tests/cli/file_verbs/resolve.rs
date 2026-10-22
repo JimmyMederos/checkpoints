@@ -11,7 +11,7 @@ use checkpoint_format::JsonValue;
 
 use super::support::{json, run, run_bounded, run_crash, run_paused, tree_bytes, Outcome, TempDir};
 
-const LOAD_YES: [&str; 6] = [
+pub(super) const LOAD_YES: [&str; 6] = [
     "load",
     "main",
     "--root",
@@ -21,14 +21,14 @@ const LOAD_YES: [&str; 6] = [
 ];
 const RECORD: &str = ".checkpoints/restore/restore-intent.json";
 
-fn write(temp: &TempDir, rel: &str, text: &str) {
+pub(super) fn write(temp: &TempDir, rel: &str, text: &str) {
     let path = temp.0.join("work").join(rel);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, text).unwrap();
 }
 
 /// A saved project: `a.txt`, `b.txt`, `c.txt` and `dir/d.txt`, each "saved <name>".
-fn project(tag: &str) -> TempDir {
+pub(super) fn project(tag: &str) -> TempDir {
     let temp = TempDir::new(tag);
     for name in ["a.txt", "b.txt", "c.txt", "dir/d.txt"] {
         write(&temp, name, &format!("saved {name}\n"));
@@ -50,14 +50,14 @@ fn project(tag: &str) -> TempDir {
     temp
 }
 
-fn edit_all(temp: &TempDir) {
+pub(super) fn edit_all(temp: &TempDir) {
     for name in ["a.txt", "b.txt", "c.txt", "dir/d.txt"] {
         write(temp, name, &format!("edited {name}\n"));
     }
 }
 
 /// The working tree as `path -> text`.
-fn files(temp: &TempDir) -> BTreeMap<String, String> {
+pub(super) fn files(temp: &TempDir) -> BTreeMap<String, String> {
     tree_bytes(&temp.0.join("work"))
         .into_iter()
         .map(|(path, bytes)| {
@@ -69,14 +69,14 @@ fn files(temp: &TempDir) -> BTreeMap<String, String> {
         .collect()
 }
 
-fn saved() -> BTreeMap<String, String> {
+pub(super) fn saved() -> BTreeMap<String, String> {
     ["a.txt", "b.txt", "c.txt", "dir/d.txt"]
         .iter()
         .map(|n| (n.to_string(), format!("saved {n}\n")))
         .collect()
 }
 
-fn edited() -> BTreeMap<String, String> {
+pub(super) fn edited() -> BTreeMap<String, String> {
     ["a.txt", "b.txt", "c.txt", "dir/d.txt"]
         .iter()
         .map(|n| (n.to_string(), format!("edited {n}\n")))
@@ -111,7 +111,7 @@ fn field<'a>(value: &'a JsonValue, path: &[&str]) -> &'a JsonValue {
     at
 }
 
-fn phase(temp: &TempDir) -> String {
+pub(super) fn phase(temp: &TempDir) -> String {
     field(&record(temp), &["phase"])
         .as_str()
         .unwrap()
@@ -125,7 +125,7 @@ fn lineage_str(temp: &TempDir, key: &str) -> String {
         .to_string()
 }
 
-fn rescue_heads(temp: &TempDir) -> Vec<String> {
+pub(super) fn rescue_heads(temp: &TempDir) -> Vec<String> {
     let out = run(&temp.0, &["heads", "--all"]);
     assert_eq!(out.code, 0, "{}", out.stderr);
     out.stdout
@@ -141,7 +141,7 @@ fn rescue_heads(temp: &TempDir) -> Vec<String> {
 }
 
 /// What a rescue head holds, read back by restoring it into a fresh directory.
-fn rescue_contents(temp: &TempDir, head: &str) -> BTreeMap<String, String> {
+pub(super) fn rescue_contents(temp: &TempDir, head: &str) -> BTreeMap<String, String> {
     let into = temp.0.join(format!("rescue-of-{head}"));
     std::fs::create_dir_all(&into).unwrap();
     let out = run(
@@ -167,7 +167,7 @@ fn rescue_contents(temp: &TempDir, head: &str) -> BTreeMap<String, String> {
         .collect()
 }
 
-fn code_of(out: &Outcome) -> String {
+pub(super) fn code_of(out: &Outcome) -> String {
     let start = out.stderr.find('[').map(|i| i + 1).unwrap_or(0);
     let end = out.stderr[start..]
         .find(']')
@@ -815,6 +815,47 @@ fn verbs_that_save_a_tree_or_move_a_head_refuse_while_a_restore_is_interrupted()
     }
 }
 
+/// R8, mutation N24 of PR #4 review 2. The record is read AFTER the shared
+/// guard is taken, never before: a restore that began and was interrupted
+/// between a read and a later guard would be missed, and the save would
+/// record the half-restored tree. Paused with the guard held and the record
+/// not yet read, a restore started now must be refused as running (a read made
+/// before the guard would leave the guard free and the restore would run).
+#[test]
+fn a_restore_cannot_begin_between_the_guard_and_the_record_read_of_a_save() {
+    let temp = project("r8-order");
+    edit_all(&temp);
+    let before = files(&temp);
+    let mut restore = None;
+    let out = run_paused(
+        &temp.0,
+        "restore:guard-held-before-record-read",
+        &["save", "--root", "./work", "--store", ".checkpoints"],
+        || {
+            restore = Some(run(
+                &temp.0,
+                &[
+                    "restore-files",
+                    "main",
+                    "--root",
+                    "./work",
+                    "--yes",
+                    "--confirm-unusual",
+                ],
+            ));
+        },
+    );
+    let restore = restore.expect("the seam engaged");
+    assert_eq!(restore.code, 1, "{}{}", restore.stdout, restore.stderr);
+    assert_eq!(code_of(&restore), "restore/another-restore-running");
+    assert_eq!(
+        files(&temp),
+        before,
+        "the restore must not have touched the tree"
+    );
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+}
+
 // ---------------------------------------------------------------------------
 // R8: concurrency
 // ---------------------------------------------------------------------------
@@ -1073,7 +1114,10 @@ fn save_and_the_head_verbs_are_refused_while_a_restore_is_running_before_its_rec
 /// The rescue heads made since `before`, read back (listing heads is refused
 /// while a restore is interrupted, so this is called once the record is
 /// released).
-fn rescues_made_since(temp: &TempDir, before: &[String]) -> Vec<BTreeMap<String, String>> {
+pub(super) fn rescues_made_since(
+    temp: &TempDir,
+    before: &[String],
+) -> Vec<BTreeMap<String, String>> {
     rescue_heads(temp)
         .iter()
         .filter(|h| !before.contains(h))
@@ -1081,7 +1125,7 @@ fn rescues_made_since(temp: &TempDir, before: &[String]) -> Vec<BTreeMap<String,
         .collect()
 }
 
-fn assert_stopped_untouched(out: &Outcome, file: &str) {
+pub(super) fn assert_stopped_untouched(out: &Outcome, file: &str) {
     assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
     assert_eq!(
         code_of(out),
@@ -1092,10 +1136,21 @@ fn assert_stopped_untouched(out: &Outcome, file: &str) {
     assert!(out.stderr.contains(file), "{}", out.stderr);
     assert!(out.stderr.contains("NOT touched"), "{}", out.stderr);
     assert!(out.stderr.contains("--continue"), "{}", out.stderr);
+    // The sentence that names the rescue starts a new sentence.
+    assert!(
+        out.stderr
+            .contains("carries on. This attempt had already saved the tree"),
+        "{}",
+        out.stderr
+    );
 }
 
 /// Some rescue holds `file` as `text`.
-fn some_rescue_holds(rescues: &[BTreeMap<String, String>], file: &str, text: &str) -> bool {
+pub(super) fn some_rescue_holds(
+    rescues: &[BTreeMap<String, String>],
+    file: &str,
+    text: &str,
+) -> bool {
     rescues
         .iter()
         .any(|r| r.get(file).map(String::as_str) == Some(text))
@@ -1398,6 +1453,13 @@ fn assert_names_the_way_out(temp: &TempDir, text: &str) {
     assert!(text.contains("rename"), "{text}");
     assert!(text.contains("keep"), "{text}");
     assert!(text.contains("restore-intent.json.kept"), "{text}");
+    // PR #4 review 2, item 4: the by-hand restore needs the flag for a moved
+    // directory, and a record moved aside leaves a tree that may be half
+    // restored, which `ckpt save` would record.
+    assert!(text.contains("--accept-different-root"), "{text}");
+    assert!(text.contains("HALF RESTORED"), "{text}");
+    assert!(text.contains("`ckpt save`"), "{text}");
+    assert!(text.contains("ckpt restore-files"), "{text}");
     let head = field(&self::record(temp), &["rescue_head"])
         .as_str()
         .unwrap()
@@ -1736,15 +1798,28 @@ fn abort_lists_every_rescue_the_record_keeps() {
             "{}",
             out.stdout
         );
+        // The checkpoint is the id after the `@` of the recorded reference,
+        // whole; it used to print the first eight letters of the head's NAME.
+        let serial = |reference: &JsonValue| {
+            reference
+                .as_str()
+                .unwrap()
+                .rsplit_once('@')
+                .map(|(_, serial)| serial.to_string())
+                .expect("a recorded rescue is <head>@<serial>")
+        };
+        let first_id = serial(field(&rec, &["rescue_ref"]));
+        let second_id = serial(field(&notes[0], &["rescue_ref"]));
         assert!(
-            out.stdout
-                .contains(&format!("before the restore began: head \"{first}\"")),
+            out.stdout.contains(&format!(
+                "before the restore began: head \"{first}\" (checkpoint {first_id})"
+            )),
             "{}",
             out.stdout
         );
         assert!(
             out.stdout.contains(&format!(
-                "before pass 2 of --continue/--abort began: head \"{second}\""
+                "before pass 2 of --continue/--abort began: head \"{second}\" (checkpoint {second_id})"
             )),
             "{}",
             out.stdout

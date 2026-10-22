@@ -41,7 +41,7 @@ pub(super) struct FakeRescue {
     pub(super) panic_if_called: bool,
 }
 impl RescueSink for FakeRescue {
-    fn capture(&self, _root: &Path) -> Result<RescueRef, CheckpointError> {
+    fn capture(&self, root: &Path) -> Result<RescueRef, CheckpointError> {
         if self.panic_if_called {
             panic!("resume must NOT re-capture the rescue");
         }
@@ -49,6 +49,7 @@ impl RescueSink for FakeRescue {
             ref_: "restore-rescue@cafe".to_string(),
             head: Some("restore-rescue".to_string()),
             id: None,
+            digests: Some(checkpoint_restore::rescue::RescueDigests::scan(root)?),
         })
     }
 }

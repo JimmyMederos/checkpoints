@@ -26,11 +26,12 @@ pub(super) fn sha(bytes: &[u8]) -> String {
 
 pub(super) struct FakeRescue;
 impl RescueSink for FakeRescue {
-    fn capture(&self, _root: &Path) -> Result<RescueRef, checkpoint_format::CheckpointError> {
+    fn capture(&self, root: &Path) -> Result<RescueRef, checkpoint_format::CheckpointError> {
         Ok(RescueRef {
             ref_: "g4-conf-rescue@cafe".to_string(),
             head: Some("g4-conf-rescue".to_string()),
             id: None,
+            digests: Some(checkpoint_reconcile::RescueDigests::scan(root)?),
         })
     }
 }

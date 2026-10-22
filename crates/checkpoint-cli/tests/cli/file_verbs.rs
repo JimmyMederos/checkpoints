@@ -2,6 +2,8 @@
 
 #[path = "file_verbs/interrupted.rs"]
 mod interrupted;
+#[path = "file_verbs/last_look.rs"]
+mod last_look;
 #[path = "file_verbs/load.rs"]
 mod load;
 #[path = "file_verbs/load_edges.rs"]

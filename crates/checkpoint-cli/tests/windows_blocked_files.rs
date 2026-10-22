@@ -337,24 +337,36 @@ fn a_running_executable_is_refused_up_front_and_nothing_is_changed() {
     );
 }
 
-/// W16, PR #3 review 2 item 4: PINNED, ACCEPTED BEHAVIOUR (it matches POSIX
-/// semantics on Linux). A program that holds a file open for writing and
-/// shares delete does not block a restore: the file is replaced under it, the
-/// name now holds the restored bytes, and everything the program writes
-/// through its handle afterwards goes to the unlinked old file and is lost
-/// without a word. Not detected on purpose; the rescue head holds the file as
-/// it was BEFORE the restore, but not what the holder wrote after it.
+/// W16 (closed by PR #4 review 2, S2-2). A program that holds a file open for
+/// writing and shares everything used to NOT block a restore: the file was
+/// replaced under it and whatever the program wrote through its handle
+/// afterwards went to the unlinked old file and was lost without a word. The
+/// restore now looks at every file it deletes or replaces through a handle
+/// that denies writers, so such a program is found: the restore is refused
+/// BEFORE anything changes (`restore/files-blocked`), the file keeps its
+/// bytes and the program keeps writing into the file the name denotes.
 #[test]
-fn a_holder_that_shares_delete_loses_its_later_writes_silently_as_on_linux() {
+fn a_holder_that_has_the_file_open_for_writing_stops_the_restore_up_front() {
     use std::io::{Read, Seek, SeekFrom, Write};
     let scratch = Scratch::new("holder-loses-writes");
     let project = project_with(
         &scratch,
         "proj",
-        &[("doc.txt", "one\n"), ("other.txt", "x")],
+        &[
+            (
+                "doc.txt", "one
+",
+            ),
+            ("other.txt", "x"),
+        ],
     );
     must_succeed(ckpt(&project, &["fork", "main", "one", "--yes"]));
-    std::fs::write(project.join("doc.txt"), "two\n").unwrap();
+    std::fs::write(
+        project.join("doc.txt"),
+        "two
+",
+    )
+    .unwrap();
     must_succeed(ckpt(&project, &["save", "-m", "two"]));
 
     // Read, write and delete all shared: an editor, a scanner, a log writer.
@@ -365,29 +377,69 @@ fn a_holder_that_shares_delete_loses_its_later_writes_silently_as_on_linux() {
         .open(project.join("doc.txt"))
         .unwrap();
 
-    // Neither the dry run nor the restore is blocked or warned.
-    let dry = must_succeed(ckpt(&project, &["restore-files", "one", "--dry-run"]));
-    assert!(!dry.text().contains("files-blocked"), "{}", dry.text());
-    let done = must_succeed(ckpt(&project, &["restore-files", "one", "--yes"]));
-    assert!(!done.text().contains("blocked"), "{}", done.text());
-    assert_eq!(read(project.join("doc.txt")), "one\n");
+    for args in [
+        vec!["restore-files", "one", "--dry-run"],
+        vec!["restore-files", "one", "--yes"],
+    ] {
+        let out = ckpt(&project, &args);
+        assert_eq!(
+            out.code,
+            1,
+            "{args:?}
+{}",
+            out.text()
+        );
+        assert!(
+            out.stderr.contains("restore/files-blocked") && out.stderr.contains("doc.txt"),
+            "{}",
+            out.text()
+        );
+        assert!(
+            out.stderr.contains("writing to it"),
+            "the reason is the writer: {}",
+            out.stderr
+        );
+    }
 
-    // The holder writes after the restore, and reads it back through its own
-    // handle: it sees its write, in the OLD file.
+    // Nothing changed, and the holder's writes land in the file the name
+    // denotes.
+    assert_eq!(
+        read(project.join("doc.txt")),
+        "two
+"
+    );
     holder.seek(SeekFrom::End(0)).unwrap();
-    holder.write_all(b"HELD-WRITE\n").unwrap();
+    holder
+        .write_all(
+            b"HELD-WRITE
+",
+        )
+        .unwrap();
     holder.flush().unwrap();
     holder.seek(SeekFrom::Start(0)).unwrap();
     let mut seen = String::new();
     holder.read_to_string(&mut seen).unwrap();
-    assert_eq!(seen, "two\nHELD-WRITE\n", "the holder keeps the old file");
+    assert_eq!(
+        seen,
+        "two
+HELD-WRITE
+"
+    );
+    assert_eq!(
+        read(project.join("doc.txt")),
+        "two
+HELD-WRITE
+"
+    );
 
-    // The name on disk does not have it: the write is gone from the tree.
-    assert_eq!(read(project.join("doc.txt")), "one\n");
-    let diff = ckpt(&project, &["diff", "one"]);
-    assert_eq!(diff.code, 0, "{}", diff.text());
+    // The program lets go; the same restore completes.
     drop(holder);
-    assert_eq!(read(project.join("doc.txt")), "one\n");
+    must_succeed(ckpt(&project, &["restore-files", "one", "--yes"]));
+    assert_eq!(
+        read(project.join("doc.txt")),
+        "one
+"
+    );
 }
 
 /// PR #3 review 3, item 5 (docs/CLI.md, HAZARDS W2). The up-front check asks for

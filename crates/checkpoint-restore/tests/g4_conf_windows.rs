@@ -57,11 +57,12 @@ fn authority(root: &Path) -> checkpoint_restore::LiveTreeAuthority {
 
 struct FakeRescue;
 impl RescueSink for FakeRescue {
-    fn capture(&self, _root: &Path) -> Result<RescueRef, checkpoint_format::CheckpointError> {
+    fn capture(&self, root: &Path) -> Result<RescueRef, checkpoint_format::CheckpointError> {
         Ok(RescueRef {
             ref_: "g4-win-rescue@cafe".to_string(),
             head: Some("g4-win-rescue".to_string()),
             id: None,
+            digests: Some(checkpoint_restore::rescue::RescueDigests::scan(root)?),
         })
     }
 }
@@ -567,40 +568,22 @@ fn locked_file_replacement_semantics() {
             assert_eq!(outcome.written, vec!["target.txt".to_string()]);
         }
         Err(e) => {
-            // BLOCKED PATH, TYPED ALL THE WAY DOWN: publish failures leave
-            // the write pass under `restore/write-failed`
-            // (execute/write_pass.rs converts every non-blob-read engine
-            // failure to that family; the blob legs propagate cas/*). The
-            // SPECIFIC spelling inside is not arbitrary: it is the raw OS
-            // code of the sharing-conflict rename run through
-            // checkpoint-format's os_code table (the ONE normalization).
-            // The NT-level conflict behind FileRenameInfo/ReplaceIfExists
-            // against a handle opened WITHOUT FILE_SHARE_DELETE surfaces
-            // only two raw Win32 codes, each mapped deterministically:
-            // The committed os_code table is a LINUX ERRNO NUMBER table
-            // applied to `raw_os_error()`, so on
-            // Windows it normalizes:
-            //   32 (ERROR_SHARING_VIOLATION)  -> "EACCES"
-            //    5 (ERROR_ACCESS_DENIED)      -> "EIO"
-            // EACCES (13) is UNREACHABLE from an OS-sourced rename error;
-            // asserting it would mask a surprise spelling when the Windows
-            // receipt is actually sought.
-            // so exactly those two spellings are accepted, nothing else.
+            // BLOCKED PATH. The handle above has the file open for WRITING, and
+            // the restore looks at every file it replaces through a handle that
+            // denies writers (HAZARDS S2-2, W16), so the up-front probe finds
+            // the holder and refuses before the rescue or any change:
+            // `restore/files-blocked`, naming the file. (The same refusal
+            // arriving part way, from a holder that opens the file AFTER the
+            // probe, is pinned through the real binary by
+            // `windows_blocked_files::a_restore_stopped_part_way_by_a_late_holder_is_explained_and_its_steps_work`.)
             assert_eq!(
-                e.code, "restore/write-failed",
-                "blocked replacement must fail through the typed write-pass family, got {:?} ({:?})",
+                e.code, "restore/files-blocked",
+                "a replacement blocked by a writer must be refused up front, got {:?} ({:?})",
                 e.code, e.message
             );
             assert!(
-                e.message.starts_with("EACCES"),
-                "sharing violation must normalize to the committed PLATFORM-AWARE \
-                 os_code spelling (Win32 sharing-violation family -> EACCES via \
-                 documented CRT equivalence), got {:?}",
-                e.message
-            );
-            assert!(
-                e.message.contains("rename failed"),
-                "the refusal must name the staging-rename leg, got {:?}",
+                e.message.contains("target.txt"),
+                "the refusal must name the file, got {:?}",
                 e.message
             );
             assert_eq!(
@@ -635,12 +618,13 @@ fn a_read_only_file_stops_a_direct_execute_before_the_rescue_and_any_change() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     struct CountingRescue(AtomicUsize);
     impl RescueSink for CountingRescue {
-        fn capture(&self, _root: &Path) -> Result<RescueRef, checkpoint_format::CheckpointError> {
+        fn capture(&self, root: &Path) -> Result<RescueRef, checkpoint_format::CheckpointError> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(RescueRef {
                 ref_: "count@cafe".to_string(),
                 head: Some("count".to_string()),
                 id: None,
+                digests: Some(checkpoint_restore::rescue::RescueDigests::scan(root)?),
             })
         }
     }

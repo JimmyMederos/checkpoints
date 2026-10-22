@@ -2,7 +2,7 @@
 
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 
-use super::{crash_point, refuse, Site};
+use super::{crash_point, refuse, rescue_check, Site};
 use crate::describe::{RestoreIntent, RestorePhase};
 
 /// The delete pass's outcome buckets.
@@ -79,9 +79,9 @@ pub(crate) fn phase_delete_pass(
                 // THE LAST LOOK, on the open file the unlink acts on: a path
                 // that is not what was rescued (edited, replaced, or created
                 // after the rescue) is left exactly as it is.
-                let removed = match site.witnesses {
-                    Some(witnesses) => site.rooted.remove_entry_no_xdev_guarded(path, &|existing| {
-                        witnesses.check(site.rooted, path, existing, "delete", &site.resolve_with)
+                let removed = match site.rescued {
+                    Some(rescued) => site.rooted.remove_entry_no_xdev_guarded(path, &|existing| {
+                        rescue_check::check(rescued, path, existing, "delete", &site.resolve_with)
                     }),
                     None => site.rooted.remove_entry_no_xdev(path),
                 };
