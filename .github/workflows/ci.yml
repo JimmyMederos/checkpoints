@@ -21,6 +21,16 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_NET_RETRY: "10"
 
+# Runners: while the repository is private, Linux and Windows jobs run on the
+# maintainer's own machines (self-hosted runners labelled `ckpt-linux` and
+# `ckpt-windows`), which cost no Actions minutes and keep a warm `target/`.
+# macOS has no self-hosted runner, so its jobs run on GitHub's macOS runners,
+# and only where a result matters: pushes to main, manual runs, and pull
+# requests that are ready for review (not drafts).
+# BEFORE THIS REPOSITORY IS MADE PUBLIC: move every job back to GitHub-hosted
+# runners (free for public repositories) and remove the self-hosted ones, or
+# anyone opening a pull request could run code on those machines.
+
 # The toolchain is pinned by rust-toolchain.toml (with clippy and rustfmt), so
 # CI and a developer machine run the same compiler and the same lints. Every
 # cargo call below uses --locked: Cargo.lock is committed and CI must not
@@ -29,7 +39,7 @@ env:
 jobs:
   fmt:
     name: fmt
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, ckpt-linux]
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -40,12 +50,28 @@ jobs:
 
   clippy:
     name: clippy (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        include:
+          - os: ubuntu-latest
+            runner: [self-hosted, ckpt-linux]
+          - os: windows-latest
+            runner: [self-hosted, ckpt-windows]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+  clippy-macos:
+    name: clippy (macos-latest)
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: macos-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -60,7 +86,7 @@ jobs:
   # by the compiler; this check keeps the document and the attributes in step.
   unsafe-policy:
     name: unsafe-code policy
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, ckpt-linux]
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -74,20 +100,20 @@ jobs:
   # so the last step fails the job if any test skipped.
   test-linux:
     name: test (ubuntu, real mounts)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, ckpt-linux]
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          key: test
       - name: Tools the privileged tests use (btrfs subvolume test)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends btrfs-progs
+          # A self-hosted machine already has them; never install packages there.
+          command -v mkfs.btrfs >/dev/null || {
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends btrfs-progs
+          }
           sudo -n true
       - name: cargo test --workspace
         shell: bash
@@ -121,22 +147,24 @@ jobs:
   # restore-files, gc, verify and prove, and this job is required: every test
   # in the workspace must pass. The workspace verbs are not supported there;
   # `ckpt ws ...` refuses (cli/unsupported-on-windows) and the tests that drive
-  # those verbs are not built on Windows. The runner's account can create
-  # symbolic links, so the tests that plant one run here. What is still open on
+  # those verbs are not built on Windows. The runner's account must be able to
+  # create symbolic links (on a self-hosted machine: Developer Mode on), so
+  # the tests that plant one run here. What is still open on
   # Windows is listed in docs/HAZARDS.md ("Windows"); the failing-test summary
   # below stays so a red run names its tests.
   test-windows:
     name: test (windows, store and save)
-    runs-on: windows-latest
+    runs-on: [self-hosted, ckpt-windows]
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Git's bash first on PATH
+        # On a machine with WSL, `bash` on PATH is WSL's launcher, not Git Bash.
+        shell: pwsh
+        run: '"C:\Program Files\Git\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8'
       - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          key: test
       - name: cargo test --workspace
         shell: bash
         run: |
@@ -167,6 +195,7 @@ jobs:
   # add `cfg(target_os)` gates to tests that should one day run there.
   test-macos:
     name: test (macos, build + backend-independent tests)
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: macos-latest
     timeout-minutes: 90
     steps:
