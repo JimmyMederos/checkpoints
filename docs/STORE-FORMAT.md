@@ -70,6 +70,7 @@ wherever `--store` points).
 | `lock.guard` | Long-lived, empty. Never renamed or removed. Its OS advisory lock (`flock` / `LockFileEx`) serialises changes to `lock.json`. Presence is never damage; absence is recreated on first use. |
 | `lock.json` | TRANSIENT. Absent or present (possibly stale or unreadable); presence is never damage. Reclaim rules are in [`FS-THREAT-MODEL.md`](FS-THREAT-MODEL.md) §4.2. |
 | `restore/restore-intent.json` | OPTIONAL. Present only across an interrupted restore. Pretty-printed JSON with a trailing newline, not canonical. |
+| `restore/restore.guard` | Long-lived once a restore has run, empty, never renamed or removed. Its OS advisory lock is held for the length of a restore (V13). Presence is never damage. |
 | `gc/<run>/` | OPTIONAL. Present only after GC runs: `decisions.jsonl`, `swept.jsonl`, `done.json`, and (schema 2.x) `packs.jsonl` and `removals/`. Plain JSON rows, not canonical. |
 | `cache/` | Derived and non-authoritative: the stat cache (`cache/stat-<root identity>.bin`). Never evidence about the store; a missing, truncated or foreign cache loads empty. |
 | `workspaces/` | The registry of adopted working trees (§12). |
@@ -335,7 +336,16 @@ retired ones.
 - V12. **A stale `lock.json`** is reclaimed per the lock law, never damage.
   Tests: see [`FS-THREAT-MODEL.md`](FS-THREAT-MODEL.md) §4.2.
 - V13. **A present `restore/restore-intent.json`** is interrupted-restore state;
-  reachability roots on it and GC never closes a head it names. Tests:
+  reachability roots on it and GC never closes a head it names. While its phase
+  is not `complete`, an optional `lineage` object (written since `--continue` and
+  `--abort`: `verb`, `target_id`, `target_head`, `target_ref`, `scope`, `rescue_id`,
+  `later_rescues[]`, `attempt`) roots the target, the original rescue and every
+  later rescue by id, and `later_rescues[].rescue_head` is never closed. A reader
+  MUST ignore a record's absence of `lineage` (the original engine wrote none; such a
+  record blocks but cannot be resolved by `--continue` or `--abort`) and MUST treat a
+  malformed `lineage` as an unreadable record. `restore/restore.guard` is an empty
+  file used only as an OS advisory lock; it carries no data. Tests: `cli/tests/cli/file_verbs/resolve.rs`,
+  `store/tests/gc/rescue.rs :: the_target_and_every_rescue_of_an_open_restore_survive_collection`,
   `restore/tests/execute_resume/execution.rs :: incomplete_intent_refuses_fresh_and_resume_carries_the_rescue`,
   `store/tests/gc/rescue.rs :: a_head_named_by_an_in_flight_restore_intent_is_never_closed`.
 - V14. **A 1.x store.** A schema 1.x store has loose objects only. This engine

@@ -167,7 +167,7 @@ and `ckpt show`.
   `--limit` shortens the list and says so. `--json` is unchanged apart from a
   `message` key on entries that have one.
 - **`heads`** leaves out safety heads: the ones ckpt makes before it overwrites
-  something (`pre-load-*`, `pre-take-*`, `pre-restore-*`, a reclaimed workspace's
+  something (`pre-load-*`, `pre-take-*`, `pre-restore-*`, `pre-abort-*`, a reclaimed workspace's
   rescue). A head counts as one only by the `rescue` stamp ckpt wrote, never by
   its name, and only while nothing has been saved onto it since; a line says how
   many are hidden and `--all` lists them. The `--json` document and `gc`'s
@@ -183,11 +183,11 @@ and `ckpt show`.
   in `--json`), the phase it stopped at, and the head that holds the tree as it
   was (`details.rescue_head`), and says it blocks every restore from this store,
   into any directory, and `ckpt save` (`save/interrupted-restore-present`, exit
-  1, nothing captured), until resolved. There is no verb yet that resumes or
-  abandons it: the message gives the steps by hand (fix the cause, delete
-  `restore/restore-intent.json` in the store, run the restore again or `ckpt
-  load <rescue head> --yes`). A restore record that cannot be read blocks the
-  same way (`restore/intent-unreadable`) and is never overwritten.
+  1, nothing captured, and `ws save`, `fork`, `overwrite`, `delete`, `undo`, `redo` and a
+  pointer-only `load`: `ws/interrupted-restore-present`,
+  `head/interrupted-restore-present`, `restore/incomplete-restore-present`), until resolved with `--continue` or `--abort`
+  (next section). A restore record that cannot be read blocks the same way
+  (`restore/intent-unreadable`) and is never overwritten.
 - **A restore that would refuse part way refuses first.** On every platform, a
   `load`, `take` or `restore-files` whose plan already holds a refusal changes
   nothing, `--dry-run` included: it deletes no file, writes none and makes no
@@ -235,6 +235,62 @@ and `ckpt show`.
   the program or fix the permissions and run the restore again (HAZARDS.md W2).
 - **`size-report`** suggests `.ckptignore` lines only for directories that look
   like build output (`target/`, `node_modules/`, `dist/`, ...), and says why.
+
+## Resolving an interrupted restore: `--continue` and `--abort`
+
+```
+ckpt load         --continue | --abort [--dry-run | --yes [--confirm-unusual] [--accept-different-root]]
+ckpt take         --continue | --abort [--dry-run | --yes [--confirm-unusual] [--accept-different-root]]
+ckpt restore-files --continue | --abort [--dry-run | --yes [--confirm-unusual] [--accept-different-root]]
+```
+
+When a `load`, `take` or `restore-files` stops part way (a read-only file, a file
+another program holds, a crash, a full disk) it leaves `restore-intent.json` and
+every restore verb and the verbs that save a tree or move a head refuse until the
+person decides. These are the two answers. ckpt never runs either by itself.
+
+- The flags are on the verb that was interrupted, like `git rebase --continue`;
+  the record says which. Another verb's flags are refused
+  `restore/wrong-verb-for-record`, naming the right command. They take no
+  `<ref>`, paths, `--root` or `--at` (`cli/usage`, exit 2): the record says what
+  the restore was moving to and into which directory. Run from anywhere inside
+  the project (or with `--store`).
+- `--continue` finishes the move to the checkpoint the restore was going to
+  (for `load`, also moving the head, which must still name that checkpoint:
+  `restore/target-moved`). `--abort` puts the tree back as it was before the
+  restore began, from the rescue copy taken then (`pre-load-*`, `pre-take-*`,
+  `pre-restore-*`); for a `take`, only the paths it was taking. A restore into a
+  directory that held nothing has no rescue copy: `--abort` removes what the
+  restore wrote. A file a scoped take created is named and left (a take never
+  deletes).
+- Neither replays the old plan. Each plans again from the files as they are now
+  and goes through every check of a new restore: the Windows probes
+  (`restore/files-blocked`, `--dry-run` included), the measured plan,
+  `--yes`, `--confirm-unusual` where it applies, a new rescue head of the tree
+  as it is now (so edits made since the stop are saved, never replaced
+  silently), and a look at the tree afterwards. The record is released
+  (`phase: complete`) only if that look agrees with the plan
+  (`restore/outcome-unverified` otherwise). If a resolution stops too, the same
+  command, or the other one, picks the record up. `--abort` always goes back to
+  the tree before the FIRST restore began.
+- Refused, with the reason, the way out and nothing changed: no interrupted
+  restore (`restore/nothing-to-resolve`); a record written without the facts
+  these need (`restore/record-cannot-be-resolved`, by-hand steps as before); an
+  unreadable record (`restore/intent-unreadable`); the checkpoint to move to
+  missing or unreadable (`restore/target-missing`, `restore/target-damaged`);
+  the rescue copy missing, unreadable or not identified (`restore/rescue-missing`,
+  `restore/rescue-damaged`, `restore/rescue-unidentified`, and
+  `restore/abort-needs-target` when there was nothing to rescue); a directory that
+  is not the one the restore was into (`restore/root-changed`); a source the store
+  has lost (`restore/source-unreadable`); a record that another process changed
+  since it was read (`restore/record-changed`).
+- A restore that is running holds the store's restore guard
+  (`restore/restore.guard`, an OS lock released when the process ends); another
+  restore, a resolution or `save` meanwhile is refused
+  `restore/another-restore-running`, which is not an interrupted restore.
+- `--json` documents carry `resolution` (`continue` or `abort`); otherwise they
+  are the verb's own.
+
 
 ## Help
 
