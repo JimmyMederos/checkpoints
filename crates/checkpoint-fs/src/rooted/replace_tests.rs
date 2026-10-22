@@ -531,3 +531,31 @@ fn a_refused_file_that_could_not_be_moved_back_names_the_private_name() {
     );
     assert_eq!(std::fs::read(dir.path().join(&kept)).unwrap(), b"old");
 }
+
+/// The ordinary case: the new entry is in place and nothing else is left (no
+/// moved-aside copy, no staged file), for a file and for a link.
+#[test]
+fn a_replacement_that_succeeds_leaves_only_the_new_entry() {
+    let dir = TempDir::new("success");
+    std::fs::write(dir.path().join("f.txt"), b"old").unwrap();
+    let root = PlatformRootedDir::open(dir.path()).unwrap();
+    root.durable_write_replacing(
+        "f.txt",
+        b"new",
+        None,
+        PublishOptions::ATOMIC_ONLY,
+        &accepts_only_old,
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(dir.path().join("f.txt")).unwrap(), b"new");
+    assert_eq!(names(dir.path()), ["f.txt"]);
+
+    std::fs::write(dir.path().join("g.txt"), b"old").unwrap();
+    root.create_symlink_replacing("g.txt", "elsewhere", &accepts_only_old)
+        .unwrap();
+    assert_eq!(
+        std::fs::read_link(dir.path().join("g.txt")).unwrap(),
+        Path::new("elsewhere")
+    );
+    assert_eq!(names(dir.path()), ["f.txt", "g.txt"]);
+}
