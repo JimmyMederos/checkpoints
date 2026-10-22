@@ -529,6 +529,7 @@ fn open_subdir_err(e: io::Error, rel: &str) -> CheckpointError {
 
 mod displace;
 mod identity;
+mod legacy_tests;
 mod publication;
 mod read;
 #[cfg(all(test, target_os = "linux"))]

@@ -53,7 +53,7 @@ pub(crate) enum Displaced<'d, D: DirHandle> {
     #[cfg_attr(not(windows), allow(dead_code))]
     Removed,
     /// The filesystem cannot rename without replacing.
-    #[cfg_attr(windows, allow(dead_code))]
+    #[cfg_attr(all(windows, not(test)), allow(dead_code))]
     Unsupported,
     /// The entry is at a private name, and the guard accepted it.
     #[cfg_attr(windows, allow(dead_code))]
@@ -71,6 +71,14 @@ pub(crate) struct Aside<'d, D: DirHandle> {
     /// The private name it has now.
     aside: String,
     held: Held,
+}
+
+// Tests force the answer "this filesystem cannot rename without replacing"
+// (no such filesystem is available to a test) for the calling thread.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FORCE_UNSUPPORTED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 /// The rename failed because the destination exists.
@@ -106,6 +114,10 @@ pub(crate) fn displace<'d, D: DirHandle>(
     rel: &'d str,
     guard: ExistingGuard<'_>,
 ) -> Result<Displaced<'d, D>, CheckpointError> {
+    #[cfg(test)]
+    if FORCE_UNSUPPORTED.with(|f| f.get()) {
+        return Ok(Displaced::Unsupported);
+    }
     let held = hold_existing(dir, name, true, rel)?;
     if matches!(held, Held::Directory) {
         return Err(type_mismatch(rel, "file or symlink to unlink", "directory"));
@@ -140,6 +152,10 @@ pub(crate) fn displace<'d, D: DirHandle>(
     rel: &'d str,
     guard: ExistingGuard<'_>,
 ) -> Result<Displaced<'d, D>, CheckpointError> {
+    #[cfg(test)]
+    if FORCE_UNSUPPORTED.with(|f| f.get()) {
+        return Ok(Displaced::Unsupported);
+    }
     let aside = staging_name("ckpt-aside")?;
     match dir.rename_noreplace(name, dir, OsStr::new(&aside)) {
         Ok(()) => {}
