@@ -60,6 +60,37 @@ pub(super) fn run(cwd: &Path, args: &[&str]) -> Outcome {
     command(Path::new(BIN), cwd, args)
 }
 
+/// [`run`] that gives up after `seconds` (the process is killed and the code
+/// is -9): for a command that, if a guard under test were missing, would wait
+/// forever on a lock held by a process this test has paused.
+pub(super) fn run_bounded(cwd: &Path, args: &[&str], seconds: u64) -> Outcome {
+    let mut child = Command::new(BIN)
+        .args(args)
+        .current_dir(cwd)
+        .env_remove("CHECKPOINT_ENV_KEY")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let output = child.wait_with_output().unwrap();
+    Outcome {
+        code: output.status.code().unwrap_or(-9),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
 pub(super) fn run_crash(cwd: &Path, seam: &str, args: &[&str]) -> Outcome {
     let output = Command::new(BIN)
         .args(args)

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use checkpoint_format::JsonValue;
 
-use super::support::{json, run, run_crash, run_paused, tree_bytes, Outcome, TempDir};
+use super::support::{json, run, run_bounded, run_crash, run_paused, tree_bytes, Outcome, TempDir};
 
 const LOAD_YES: [&str; 6] = [
     "load",
@@ -1625,7 +1625,7 @@ fn a_restore_cannot_begin_while_a_head_is_being_changed() {
         "fork:under-lock-pre-create",
         &["fork", "main", "side", "--yes"],
         || {
-            let other = run(&temp.0, &LOAD_YES);
+            let other = run_bounded(&temp.0, &LOAD_YES, 20);
             refused = Some((other.code, code_of(&other)));
         },
     );
@@ -1776,6 +1776,14 @@ fn take_abort_says_what_it_puts_back_and_what_it_leaves() {
         out.stdout
     );
     assert!(!out.stdout.contains("back to empty"), "{}", out.stdout);
+    let done = run(&temp.0, &["take", "--abort", "--yes", "--confirm-unusual"]);
+    assert_eq!(done.code, 0, "{}{}", done.stdout, done.stderr);
+    assert!(
+        done.stdout
+            .contains("from the rescue copy taken before the interrupted take began ("),
+        "{}",
+        done.stdout
+    );
 
     // A take into a directory that held NOTHING: no rescue copy exists, the
     // take's files stay, and nothing is called a rescue copy that is not.
@@ -1822,6 +1830,15 @@ fn take_abort_says_what_it_puts_back_and_what_it_leaves() {
             "{}",
             out.stdout
         );
+        if !flags.contains(&"--dry-run") {
+            assert!(
+                out.stdout.contains(
+                    "from nothing (the directory held nothing before the take began) (0 of them"
+                ),
+                "{}",
+                out.stdout
+            );
+        }
     }
     // The files the take wrote are still there, as the headline said.
     assert!(temp.0.join("empty/a.txt").exists());
@@ -1856,8 +1873,35 @@ fn a_rescue_id_that_its_head_does_not_lead_to_is_refused() {
     // (a) the id is another real checkpoint (the target), the reference says
     // otherwise; (b) both agree on the wrong checkpoint, so only the head can
     // tell; (c) the head is gone; (d) the record names no head.
-    for case in ["id-only", "id-and-reference", "head-gone", "no-head"] {
-        let temp = interrupted_load(&format!("h4-rescue-id-{case}"));
+    for (case, says) in [
+        ("id-only", "different checkpoint"),
+        ("id-and-reference", "forked from it"),
+        ("ancestor-of-fork", "does not lead to it"),
+        ("head-gone", "no longer exists"),
+        ("no-head", "names no rescue head"),
+    ] {
+        let temp = if case == "ancestor-of-fork" {
+            // Two saved checkpoints, so the one the rescue was forked from has a
+            // parent of its own.
+            let temp = project("h4-rescue-id-ancestor-of-fork");
+            write(
+                &temp,
+                "a.txt",
+                "second a
+",
+            );
+            let save = run(
+                &temp.0,
+                &["save", "--root", "./work", "--store", ".checkpoints"],
+            );
+            assert_eq!(save.code, 0, "{}", save.stderr);
+            edit_all(&temp);
+            let crashed = run_crash(&temp.0, "restore:mid-write", &LOAD_YES);
+            assert_ne!(crashed.code, 0, "{}", crashed.stderr);
+            temp
+        } else {
+            interrupted_load(&format!("h4-rescue-id-{case}"))
+        };
         let rec = record(&temp);
         let id = field(&rec, &["lineage", "rescue_id"])
             .as_str()
@@ -1869,7 +1913,26 @@ fn a_rescue_id_that_its_head_does_not_lead_to_is_refused() {
             .to_string();
         let rescue_ref = field(&rec, &["rescue_ref"]).as_str().unwrap().to_string();
         let head = field(&rec, &["rescue_head"]).as_str().unwrap().to_string();
+        let grandparent = {
+            let text = std::fs::read_to_string(record_file_of(&temp, &target)).unwrap();
+            text.find("\"parents\":[\"").map(|at| {
+                let start = at + "\"parents\":[\"".len();
+                text[start..start + 64].to_string()
+            })
+        };
         let bytes = rewrite_record(&temp, |text| match case {
+            "ancestor-of-fork" => {
+                let first = grandparent.clone().expect("the target has a parent");
+                let (name, _) = rescue_ref.split_once('@').unwrap();
+                text.replace(
+                    &format!("\"rescue_id\": \"{id}\""),
+                    &format!("\"rescue_id\": \"{first}\""),
+                )
+                .replace(
+                    &format!("\"rescue_ref\": \"{rescue_ref}\""),
+                    &format!("\"rescue_ref\": \"{name}@{}\"", &first[..8]),
+                )
+            }
             "id-only" => text.replace(
                 &format!("\"rescue_id\": \"{id}\""),
                 &format!("\"rescue_id\": \"{target}\""),
@@ -1905,6 +1968,7 @@ fn a_rescue_id_that_its_head_does_not_lead_to_is_refused() {
                 out.stderr
             );
             assert!(out.stderr.contains("rename"), "{case}: {}", out.stderr);
+            assert!(out.stderr.contains(says), "{case}: {}", out.stderr);
             assert!(
                 out.stderr.contains("Nothing was changed"),
                 "{case}: {}",
@@ -2341,7 +2405,7 @@ fn a_restore_cannot_begin_under_any_command_that_saves_or_moves_a_head() {
         let tree = files(&temp);
         let mut refused = None;
         let out = run_paused(&temp.0, "store:lock-held-before-work", args, || {
-            let other = run(&temp.0, &LOAD_YES);
+            let other = run_bounded(&temp.0, &LOAD_YES, 20);
             refused = Some((other.code, code_of(&other)));
         });
         assert_eq!(out.code, 0, "{name}: {}{}", out.stdout, out.stderr);
@@ -2376,7 +2440,7 @@ fn a_restore_cannot_begin_while_a_pointer_only_load_moves_the_head() {
         "store:lock-held-before-work",
         &["load", "side", "--yes"],
         || {
-            let other = run(&temp.0, &LOAD_YES);
+            let other = run_bounded(&temp.0, &LOAD_YES, 20);
             refused = Some((other.code, code_of(&other)));
         },
     );
