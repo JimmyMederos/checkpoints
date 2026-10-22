@@ -61,6 +61,7 @@ impl RescueSink for FakeRescue {
         Ok(RescueRef {
             ref_: "g4-win-rescue@cafe".to_string(),
             head: Some("g4-win-rescue".to_string()),
+            id: None,
         })
     }
 }
@@ -639,6 +640,7 @@ fn a_read_only_file_stops_a_direct_execute_before_the_rescue_and_any_change() {
             Ok(RescueRef {
                 ref_: "count@cafe".to_string(),
                 head: Some("count".to_string()),
+                id: None,
             })
         }
     }

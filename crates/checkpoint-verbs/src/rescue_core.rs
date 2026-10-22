@@ -59,7 +59,14 @@ impl checkpoint_reconcile::RescueSink for StoreRescue {
         // The rescue captures the CURRENT tree with its own rooted handle.
         let rooted = PlatformRootedDir::open(root)?;
         let request = CaptureRequest {
-            store_root: Some(self.store_root.clone()),
+            // The walk compares paths by prefix, and `root` arrives canonical
+            // (on Windows with a `\?` prefix): the store boundary must be spelled
+            // the same way or a store inside the root is not recognised and the
+            // rescue captures the store itself (and every file in it, locked or
+            // not).
+            store_root: Some(
+                std::fs::canonicalize(&self.store_root).unwrap_or_else(|_| self.store_root.clone()),
+            ),
             floor_paths: self.floor_paths.clone(),
             ignore: self.ignore.clone(),
             ..CaptureRequest::default()
@@ -85,6 +92,7 @@ impl checkpoint_reconcile::RescueSink for StoreRescue {
             return Ok(RescueRef {
                 ref_: checkpoint_reconcile::NOTHING_TO_RESCUE.to_string(),
                 head: None,
+                id: None,
             });
         }
 
@@ -200,6 +208,7 @@ impl checkpoint_reconcile::RescueSink for StoreRescue {
         Ok(RescueRef {
             ref_: format!("{name}@{serial}"),
             head: Some(name),
+            id: Some(rescued.record.id().as_str().to_string()),
         })
     }
 }

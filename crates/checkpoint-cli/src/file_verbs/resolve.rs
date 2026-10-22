@@ -1,0 +1,239 @@
+//! `ckpt load|take|restore-files --continue` and `--abort`: the two ways out of
+//! an interrupted restore, run by the person, never by ckpt on its own.
+//!
+//! They hang on the verb that was interrupted, the way `git rebase --continue`
+//! hangs on `rebase`, and for the same reason: the flags mean "carry on with the
+//! operation of this name that I started", and a `take` and a `load` leave
+//! different things half done. Each verb accepts the two flags and refuses a
+//! record that another verb left (`restore/wrong-verb-for-record`), naming the
+//! command that does resolve it.
+//!
+//! Neither flag replays anything. Each reads the record for two facts only
+//! (where the restore was going, and the rescue copy taken before it began),
+//! then does what a new `load`, `take` or `restore-files` into that directory
+//! would do: it looks at the tree as it is now, probes the files, shows the
+//! measured plan, asks for `--yes`, saves what it would replace on a new rescue
+//! head and only then changes anything. See `docs/HAZARDS.md` R1 to R12.
+
+use std::io::Write;
+
+use checkpoint_format::error::refusal;
+use checkpoint_format::{JsonObject, JsonValue};
+use checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS;
+use checkpoint_store::Publisher;
+use checkpoint_verbs::interrupted::{
+    abort_run, continue_run, open_restore, OpenRestore, Resolution, RestoreRun,
+};
+use checkpoint_verbs::load::load_save_file_with;
+use checkpoint_verbs::restore_files::{restore_files, RestoreFilesRequest};
+use checkpoint_verbs::take::take_files_with;
+
+use crate::args::ParsedArgs;
+use crate::mutations::now_epoch_ms;
+use crate::restore_files_verb::{present, Resolving, RESTORE_THRESHOLDS};
+use crate::store::CliError;
+
+use super::load::render_load;
+use super::take::render_take;
+
+fn usage(message: String) -> CliError {
+    refusal("cli/usage", message, JsonObject::new()).into()
+}
+
+/// Which resolution, if any, the command line asks for. `--continue` and
+/// `--abort` carry no operands: the record says what the restore was moving to
+/// and where, and a `<ref>` or `--root` typed beside them could only disagree.
+pub(crate) fn resolution_flag(
+    parsed: &ParsedArgs,
+    verb: &str,
+) -> Result<Option<Resolution>, CliError> {
+    let resolution = match (parsed.flag_bool("continue"), parsed.flag_bool("abort")) {
+        (false, false) => return Ok(None),
+        (true, true) => {
+            return Err(usage(
+                "--continue and --abort are two different answers about the same interrupted \
+                 restore; give one"
+                    .to_string(),
+            ))
+        }
+        (true, false) => Resolution::Continue,
+        (false, true) => Resolution::Abort,
+    };
+    let flag = resolution.flag();
+    if !parsed.positional.is_empty()
+        || !parsed.rest.is_empty()
+        || parsed.flag("root").is_some()
+        || parsed.flag("at").is_some()
+    {
+        return Err(usage(format!(
+            "`ckpt {verb} {flag}` takes no <ref>, paths, --root or --at: the record of the \
+             interrupted restore says what it was moving to and into which directory. \
+             `ckpt {verb} {flag} --dry-run` shows what it would do"
+        )));
+    }
+    Ok(Some(resolution))
+}
+
+/// A refusal to confirm names the command that was run, not the plain verb.
+fn recover_with(error: CliError, command: &str) -> CliError {
+    match error {
+        CliError::Checkpoint(mut error) if error.code == "ceremony/confirmation-required" => {
+            error.detail.set(
+                "recover",
+                JsonValue::from(format!(
+                    "run `{command} --dry-run` first — it prints the whole plan and touches \
+                     nothing"
+                )),
+            );
+            CliError::Checkpoint(error)
+        }
+        other => other,
+    }
+}
+
+fn short(id: &str) -> String {
+    id.chars().take(8).collect()
+}
+
+fn headline(open: &OpenRestore, resolution: Resolution, command: &str) -> String {
+    let root = open.root();
+    let lineage = &open.lineage;
+    match resolution {
+        Resolution::Continue => format!(
+            "{command}: finishing the interrupted {} into {}, moving it to \"{}\" (checkpoint \
+             {})",
+            lineage.target.verb,
+            root.display(),
+            lineage.target.target_ref,
+            short(&lineage.target.target_id)
+        ),
+        Resolution::Abort => {
+            let what = match &lineage.target.scope {
+                Some(paths) => format!("the {} path(s) it was taking", paths.len()),
+                None => "the tree".to_string(),
+            };
+            let back = match &lineage.rescue_id {
+                Some(id) => format!("as it was before it began (checkpoint {})", short(id)),
+                None => "to empty (the directory held nothing before it began)".to_string(),
+            };
+            format!(
+                "{command}: aborting the interrupted {} into {}, putting {what} back {back}",
+                lineage.target.verb,
+                root.display(),
+            )
+        }
+    }
+}
+
+/// Run `--continue` or `--abort` for `verb`.
+pub(crate) fn cmd_resolve(
+    parsed: &ParsedArgs,
+    verb: &str,
+    resolution: Resolution,
+    stdout: &mut impl Write,
+) -> Result<i32, CliError> {
+    let (opened, _) = crate::open(parsed)?;
+    let publisher = Publisher::open(&opened.root)?;
+    // Everything below is a look until the restore itself starts: the record,
+    // then the sources it names, are read and checked first.
+    let open = open_restore(&opened.root, verb, resolution)?;
+    let run: RestoreRun = match resolution {
+        Resolution::Continue => continue_run(&publisher, &open)?,
+        Resolution::Abort => abort_run(&publisher, &open)?,
+    };
+    let root = open.root();
+    let flag = resolution.flag();
+    let command = format!("ckpt {verb} {flag}");
+    let name = match resolution {
+        Resolution::Continue => "continue",
+        Resolution::Abort => "abort",
+    };
+    let headline = headline(&open, resolution, &command);
+    let target = &open.lineage.target;
+    let yes = parsed.flag_bool("yes");
+    let confirm_unusual = parsed.flag_bool("confirm-unusual");
+    let accept_different_root = parsed.flag_bool("accept-different-root");
+    let dry_run = parsed.flag_bool("dry-run");
+
+    match (verb, resolution) {
+        ("load", Resolution::Continue) => {
+            let outcome = load_save_file_with(
+                &publisher,
+                now_epoch_ms,
+                target.target_head.as_deref().unwrap_or_default(),
+                Some(&root),
+                None,
+                yes,
+                confirm_unusual,
+                accept_different_root,
+                dry_run,
+                DEFAULT_DELETE_THRESHOLDS,
+                &run,
+            )
+            .map_err(|e| recover_with(e.into(), &command))?;
+            render_load(parsed, &outcome, Some((name, &headline)), stdout)
+        }
+        ("take", _) => {
+            // Continue takes from the target; abort takes the same paths back
+            // from the rescue copy (the run names which, by exact id).
+            let reference = match resolution {
+                Resolution::Continue => target.target_ref.clone(),
+                Resolution::Abort => format!(
+                    "the rescue copy of the interrupted take (checkpoint {})",
+                    short(run.source_id.as_deref().unwrap_or_default())
+                ),
+            };
+            let outcome = take_files_with(
+                &publisher,
+                &reference,
+                Some(&root),
+                &[],
+                yes,
+                confirm_unusual,
+                accept_different_root,
+                dry_run,
+                DEFAULT_DELETE_THRESHOLDS,
+                &run,
+            )
+            .map_err(|e| recover_with(e.into(), &command))?;
+            render_take(parsed, &outcome, Some(name), Some(&headline), stdout)
+        }
+        // `restore-files` of either kind, and an abort of a `load` (a load
+        // moves the pointer only after the files, so an interrupted one has
+        // nothing to undo there: the files go back, nothing else).
+        _ => {
+            let source_id = run.source_id.clone().unwrap_or_default();
+            let reference = match resolution {
+                Resolution::Continue => target.target_ref.clone(),
+                Resolution::Abort => format!("rescue copy {}", short(&source_id)),
+            };
+            let outcome = restore_files(&RestoreFilesRequest {
+                publisher: &publisher,
+                source_id: &source_id,
+                source_head: None,
+                reference: &reference,
+                root: &root,
+                accept_different_root,
+                dry_run,
+                yes,
+                confirm_unusual,
+                thresholds: RESTORE_THRESHOLDS,
+                run: &run,
+            })?;
+            present(
+                parsed,
+                &outcome,
+                &format!(
+                    "run `{command} --dry-run` first — it prints the whole plan and touches \
+                     nothing"
+                ),
+                Some(&Resolving {
+                    command: &command,
+                    resolution: name,
+                    headline: &headline,
+                }),
+                stdout,
+            )
+        }
+    }
+}

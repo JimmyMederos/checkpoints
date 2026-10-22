@@ -10,6 +10,10 @@ use crate::store::CliError;
 
 pub(crate) fn cmd_fork(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
     let (opened, _) = crate::open(parsed)?;
+    checkpoint_verbs::interrupted::refuse_while_restore_open(
+        &opened.root,
+        "head/interrupted-restore-present",
+    )?;
     let publisher = Publisher::open(&opened.root)?;
     let target = parsed.positional.first().map(String::as_str);
     let new_name = parsed.positional.get(1).map(String::as_str);

@@ -68,6 +68,192 @@ pub struct RestoreIntent {
     pub plan_digest: Option<String>,
     pub started_at: String,
     pub finished_at: Option<String>,
+    /// What the restore was FOR and every rescue copy taken on its behalf:
+    /// the facts `--continue` and `--abort` act on. `None` on a record written
+    /// by an engine that did not keep them (the original JavaScript engine,
+    /// or a caller that did not say), which `--continue`/`--abort` refuse
+    /// rather than guess at.
+    pub lineage: Option<Lineage>,
+}
+
+/// The verbs whose interruption `--continue` and `--abort` can resolve.
+pub const VERB_LOAD: &str = "load";
+pub const VERB_TAKE: &str = "take";
+pub const VERB_RESTORE_FILES: &str = "restore-files";
+
+/// What the restore was FOR: the checkpoint it was moving the tree to. Written
+/// by the verb, before anything is planned, from the same resolution the plan
+/// used; read back by `--continue` (move to this) and `--abort` (the scope).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreTarget {
+    /// `load`, `take` or `restore-files`: the verb whose flags resolve this.
+    pub verb: String,
+    /// The full id of the checkpoint record being restored from. Immutable:
+    /// a head that has since moved does not change what this names.
+    pub target_id: String,
+    /// The head the person named (or the default head resolved to), if any.
+    /// `load` needs it to move the pointer once the files are in place.
+    pub target_head: Option<String>,
+    /// What the person typed, for messages only; never resolved again.
+    pub target_ref: String,
+    /// `take` only: the normalized, root-relative selectors the take was
+    /// scoped to. `None` for a whole-tree restore. `--abort` of a scoped
+    /// restore touches only these paths.
+    pub scope: Option<Vec<String>>,
+}
+
+/// A rescue copy taken by a `--continue` or `--abort` pass (the tree as it
+/// was just before that pass changed it, edits made while the restore was
+/// wedged included).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RescueNote {
+    pub rescue_ref: String,
+    pub rescue_head: Option<String>,
+    pub rescue_id: Option<String>,
+}
+
+/// See [`RestoreIntent::lineage`].
+///
+/// The intent's own `rescue_ref` / `rescue_head` stay the ORIGINAL rescue (the
+/// tree before the first restore began), however many passes follow, so
+/// `--abort` always goes back to the same place. Every later rescue is listed
+/// here so none is lost to garbage collection while the restore is open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lineage {
+    pub target: RestoreTarget,
+    /// Full record id of the original rescue checkpoint; `None` when the
+    /// directory held nothing to rescue.
+    pub rescue_id: Option<String>,
+    pub later_rescues: Vec<RescueNote>,
+    /// 1 for the restore as first run; each `--continue`/`--abort` pass that
+    /// reaches its own record adds one.
+    pub attempt: u64,
+}
+
+impl Lineage {
+    fn to_json(&self) -> Result<JsonValue, checkpoint_format::CheckpointError> {
+        use checkpoint_format::{error::refusal as fmt_refusal, JsonObject};
+        let jstr = |s: &str| JsonValue::from(s.to_string());
+        let opt = |v: &Option<String>| v.as_deref().map(jstr).unwrap_or(JsonValue::Null);
+        let attempt = i64::try_from(self.attempt).map_err(|_| {
+            fmt_refusal(
+                "restore/consequence-out-of-range",
+                "attempt count exceeds the safe integer range",
+                JsonObject::new(),
+            )
+        })?;
+        let mut o = JsonObject::new();
+        o.set("verb", jstr(&self.target.verb));
+        o.set("target_id", jstr(&self.target.target_id));
+        o.set("target_head", opt(&self.target.target_head));
+        o.set("target_ref", jstr(&self.target.target_ref));
+        o.set(
+            "scope",
+            match &self.target.scope {
+                None => JsonValue::Null,
+                Some(paths) => JsonValue::Array(paths.iter().map(|p| jstr(p)).collect()),
+            },
+        );
+        o.set("rescue_id", opt(&self.rescue_id));
+        o.set(
+            "later_rescues",
+            JsonValue::Array(
+                self.later_rescues
+                    .iter()
+                    .map(|n| {
+                        let mut r = JsonObject::new();
+                        r.set("rescue_ref", jstr(&n.rescue_ref));
+                        r.set("rescue_head", opt(&n.rescue_head));
+                        r.set("rescue_id", opt(&n.rescue_id));
+                        JsonValue::Object(r)
+                    })
+                    .collect(),
+            ),
+        );
+        o.set("attempt", JsonValue::Int(attempt));
+        Ok(JsonValue::Object(o))
+    }
+
+    fn try_from(value: &JsonValue) -> Result<Self, String> {
+        let obj = value
+            .as_object()
+            .ok_or_else(|| "intent.lineage is not an object".to_string())?;
+        let req = |name: &str| -> Result<String, String> {
+            obj.get(name)
+                .and_then(JsonValue::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| format!("intent.lineage.{name} missing"))
+        };
+        let opt =
+            |o: &checkpoint_format::JsonObject, name: &str| -> Result<Option<String>, String> {
+                match o.get(name) {
+                    Some(JsonValue::Null) => Ok(None),
+                    Some(v) => v
+                        .as_str()
+                        .map(|s| Some(s.to_string()))
+                        .ok_or_else(|| format!("intent.lineage.{name} is neither string nor null")),
+                    None => Err(format!("intent.lineage.{name} absent")),
+                }
+            };
+        let verb = req("verb")?;
+        if ![VERB_LOAD, VERB_TAKE, VERB_RESTORE_FILES].contains(&verb.as_str()) {
+            return Err(format!(
+                "intent.lineage.verb {verb:?} is not a restore verb"
+            ));
+        }
+        let scope = match obj.get("scope") {
+            Some(JsonValue::Null) => None,
+            Some(JsonValue::Array(rows)) => Some(
+                rows.iter()
+                    .map(|v| {
+                        v.as_str()
+                            .map(str::to_string)
+                            .ok_or_else(|| "intent.lineage.scope holds a non-string".to_string())
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            _ => return Err("intent.lineage.scope missing or not an array".to_string()),
+        };
+        if (verb == VERB_TAKE) != scope.is_some() {
+            return Err("intent.lineage.scope disagrees with the verb".to_string());
+        }
+        let later = obj
+            .get("later_rescues")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| "intent.lineage.later_rescues missing or not an array".to_string())?
+            .iter()
+            .map(|row| {
+                let r = row
+                    .as_object()
+                    .ok_or_else(|| "intent.lineage.later_rescues holds a non-object".to_string())?;
+                Ok(RescueNote {
+                    rescue_ref: r
+                        .get("rescue_ref")
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_string)
+                        .ok_or_else(|| "later rescue has no rescue_ref".to_string())?,
+                    rescue_head: opt(r, "rescue_head")?,
+                    rescue_id: opt(r, "rescue_id")?,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let attempt = match obj.get("attempt").and_then(JsonValue::as_int) {
+            Some(n) if n >= 1 => n as u64,
+            _ => return Err("intent.lineage.attempt is not a positive integer".to_string()),
+        };
+        Ok(Lineage {
+            target: RestoreTarget {
+                verb,
+                target_id: req("target_id")?,
+                target_head: opt(obj, "target_head")?,
+                target_ref: req("target_ref")?,
+                scope,
+            },
+            rescue_id: opt(obj, "rescue_id")?,
+            later_rescues: later,
+            attempt,
+        })
+    }
 }
 
 impl RestoreIntent {
@@ -115,6 +301,9 @@ impl RestoreIntent {
                     .map(jstr)
                     .unwrap_or(JsonValue::Null),
             );
+        }
+        if let Some(lineage) = &self.lineage {
+            o.set("lineage", lineage.to_json()?);
         }
         Ok(JsonValue::Object(o))
     }
@@ -227,6 +416,10 @@ impl RestoreIntent {
                 }
             },
             finished_at,
+            lineage: match obj.get("lineage") {
+                None => None,
+                Some(v) => Some(Lineage::try_from(v)?),
+            },
         })
     }
 }
@@ -421,20 +614,19 @@ fn render_two_space(value: &JsonValue, indent: usize) -> String {
 
 /// The text a refusal carries when a restore intent is on disk that was never
 /// completed (or cannot be read): what is half done, where the tree as it was
-/// is saved, and the manual steps that work TODAY. One place, so the restore
-/// verbs and `ckpt save` say the same true thing.
+/// is saved, and how to resolve it. One place, so the restore verbs, `ckpt
+/// save` and the other guarded verbs say the same true thing.
 ///
-/// SEAM(resume-design): `ckpt` has no resume or abandon verb yet (the
-/// executor can resume a recorded restore, but no CLI path passes it the plan;
-/// `ExecuteArgs { resume: false }` is hardcoded in `checkpoint-cli` and
-/// `checkpoint-verbs`). Until that design is decided this text names the
-/// manual steps and says plainly that no verb does it. When a verb exists,
-/// this is the one function to change, and `docs/HAZARDS.md` W4 to close.
+/// A record that carries its [`Lineage`] is resolved by the verb that wrote it:
+/// `ckpt <verb> --continue` or `ckpt <verb> --abort`. A record without one
+/// (written by the original JavaScript engine, or a caller that did not say
+/// what the restore was for) cannot be continued or aborted, because nothing
+/// would say where to; those get the steps by hand.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockedAdvice {
     /// What happened and what is blocked, in full sentences.
     pub what: String,
-    /// The manual steps, numbered, that work today.
+    /// The steps to take, numbered.
     pub recover: String,
 }
 
@@ -480,9 +672,10 @@ pub fn interrupted_restore_advice(
         "an earlier restore into {root} stopped at phase \"{}\" and was never completed (started \
          {}; it meant to write {} file(s) and delete {}). {progress}. {rescue_sentence}. Until \
          this is resolved it blocks every restore from this store (load, take, restore-files), \
-         into any directory, and `ckpt save`, which would record a half-switched tree on your \
-         current head. If no other ckpt restore is running, it was interrupted; a restore that \
-         is running now cannot be told apart from one that stopped",
+         into any directory, and the commands that would save the half-switched tree or move \
+         a head under it (save, ws save, fork, overwrite, undo, redo, delete). A restore \
+         that is still running holds the store's restore guard and is refused as running, not \
+         as interrupted; this one is not running",
         prior.phase.as_str(),
         prior.started_at,
         prior.planned_writes.len(),
@@ -502,17 +695,53 @@ pub fn interrupted_restore_advice(
                 .to_string(),
         }
     };
-    let recover = format!(
-        "ckpt has no verb that resumes or abandons an interrupted restore yet, so by hand: \
-         (1) find out why it stopped (that run's refusal named the file; on Windows a read-only \
-         attribute is cleared with `attrib -R <file>`, and a file another program holds open \
-         needs that program closed; on Linux a file or directory this user cannot write) and \
-         fix it; \
-         (2) look at the tree; \
-         (3) delete {} (it only records the interruption; saved heads are not touched); \
-         (4) {go_on}. Do not run `ckpt save` before step 3",
-        intent_file.display()
-    );
+    const CAUSES: &str = "(that run's refusal named the file; on Windows a read-only attribute is \
+                          cleared with `attrib -R <file>`, and a file another program holds open \
+                          needs that program closed; on Linux a file or directory this user \
+                          cannot write)";
+    let recover = match &prior.lineage {
+        Some(lineage) => {
+            let verb = &lineage.target.verb;
+            let scope_words = match &lineage.target.scope {
+                Some(paths) => format!("the {} path(s) it was taking", paths.len()),
+                None => "the tree".to_string(),
+            };
+            let back = if nothing_saved {
+                format!(
+                    "`ckpt {verb} --abort` takes {scope_words} back to empty: the directory \
+                     held nothing to rescue when the restore began, so what the restore wrote is \
+                     removed (after being saved on a new rescue head)"
+                )
+            } else {
+                format!(
+                    "`ckpt {verb} --abort` puts {scope_words} back as it was before the restore \
+                     began (checkpoint {})",
+                    prior.rescue_ref
+                )
+            };
+            format!(
+                "(1) find out why it stopped {CAUSES} and fix it; \
+                 (2) `ckpt {verb} --continue --dry-run` shows what finishing the move to \"{}\" \
+                 would do now, and `ckpt {verb} --continue --yes` does it; {back}, with \
+                 `--dry-run` to look first and `--yes` to do it. Either one plans again from the \
+                 files as they are right now, saves whatever it would replace or delete on a \
+                 new rescue head first, and asks the same questions a new {verb} would (add \
+                 --confirm-unusual if it asks), so edits you made since the stop are saved, \
+                 never silently replaced; if it stops again, the same command (or the other \
+                 one) picks the record up. Do not run `ckpt save` until one has finished",
+                lineage.target.target_ref,
+            )
+        }
+        None => format!(
+            "this record was written without the facts `--continue` and `--abort` need (which \
+             checkpoint it was moving to), so they cannot act on it; by hand: \
+             (1) find out why it stopped {CAUSES} and fix it; \
+             (2) look at the tree; \
+             (3) delete {} (it only records the interruption; saved heads are not touched); \
+             (4) {go_on}. Do not run `ckpt save` before step 3",
+            intent_file.display()
+        ),
+    };
     BlockedAdvice { what, recover }
 }
 

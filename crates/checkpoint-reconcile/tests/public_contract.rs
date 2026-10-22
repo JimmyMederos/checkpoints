@@ -78,6 +78,7 @@ fn frozen_describe_data_shapes_compile() {
         plan_digest: None,
         started_at: String::new(),
         finished_at: None,
+        lineage: None,
     };
     let _ = RestorePhase::Deleting;
     let _ = RestorePhase::Writing;

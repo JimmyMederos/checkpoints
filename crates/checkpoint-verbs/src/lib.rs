@@ -12,11 +12,15 @@
 
 pub mod consequence_wrap;
 mod history_error;
+pub mod interrupted;
 pub mod load;
 mod payload;
 pub mod plan;
 pub mod rescue_core;
 mod restore_env;
+pub mod restore_files;
+pub mod restore_guard;
+mod source_check;
 
 /// StoreRescue + witness_source live HERE (they need checkpoint-store, which
 /// the sealed reconcile crate must sit below).

@@ -51,6 +51,7 @@ mod platform_scope;
 pub mod refusal;
 pub mod render;
 mod report_verbs;
+mod restore_files_verb;
 mod restore_verb;
 pub mod store;
 mod travel_verbs;
@@ -187,7 +188,7 @@ fn dispatch(argv: &[String], stdout: &mut impl Write) -> Result<i32, CliError> {
         "gc" => gc_verb::cmd_gc(&parsed, stdout),
         "upgrade" => upgrade_verb::cmd_upgrade(&parsed, stdout),
         "ws" => ws_verbs::cmd_ws(&parsed, stdout),
-        "restore-files" => mutations::cmd_restore_files(&parsed, stdout),
+        "restore-files" => restore_files_verb::cmd_restore_files(&parsed, stdout),
         "heads" => {
             let (opened, _) = open(&parsed)?;
             let against = parsed.flag("against").unwrap_or("main");

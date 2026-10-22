@@ -285,6 +285,7 @@ fn only_live_door_requires_typed_evidence(
             Ok(checkpoint_restore::rescue::RescueRef {
                 ref_: "witness@deadbeef".into(),
                 head: None,
+                id: None,
             })
         }
     }

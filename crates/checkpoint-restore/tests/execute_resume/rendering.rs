@@ -153,6 +153,7 @@ fn out_of_range_announced_total_refuses_with_typed_code() {
         plan_digest: None,
         started_at: "t".into(),
         finished_at: None,
+        lineage: None,
     };
     let err = record_intent(&dir, &intent).unwrap_err();
     assert_eq!(err.code, "restore/consequence-out-of-range");
@@ -621,6 +622,7 @@ impl checkpoint_restore::rescue::RescueSink for RescueProbe {
         Ok(checkpoint_restore::rescue::RescueRef {
             ref_: "outcome-head-rescue".to_string(),
             head: self.head.clone(),
+            id: None,
         })
     }
 }

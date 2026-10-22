@@ -545,6 +545,7 @@ fn legacy_js_intent_is_inspectable_but_not_rust_resumable() {
         plan_digest: None, // <- older engines never wrote one
         started_at: "t0".into(),
         finished_at: None,
+        lineage: None,
     };
     record_intent(&control, &prior).unwrap();
     // It INSPECTS cleanly...

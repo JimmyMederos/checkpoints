@@ -70,15 +70,16 @@ pub use checkpoint_fs::SymlinkOutcome;
 pub use consequence_json::{announcement_json, assessment_json, frozen_announcement_json};
 pub use describe::{
     describe_delete_set, describe_write_set, inspect_intent, interrupted_restore_advice,
-    record_intent, unreadable_intent_advice, AnnouncedTotals, BlockedAdvice, RestoreInspection,
-    RestoreIntent, RestorePhase,
+    record_intent, unreadable_intent_advice, AnnouncedTotals, BlockedAdvice, Lineage, RescueNote,
+    RestoreInspection, RestoreIntent, RestorePhase, RestoreTarget, VERB_LOAD, VERB_RESTORE_FILES,
+    VERB_TAKE,
 };
 #[doc(hidden)]
 /// Mechanical same-symbol evidence for the shared-core proofs.
 pub use engine::{default_write_threads, engine_effect_applications, parallel_map};
 pub use execute::{
-    confirm_plan, execute_restore, ConsentToken, ExecuteArgs, ExecuteOutcome, RestorePlan,
-    RootOverrideEvidence,
+    confirm_plan, execute_restore, execute_restore_with, ConsentToken, ExecuteArgs, ExecuteOutcome,
+    RestoreContext, RestorePlan, RootOverrideEvidence,
 };
 pub use manifest::{
     ManifestEntry, ObservedEntry, SpecialEntry, SpecialKind, TreeManifest, TreeObservation,
@@ -103,6 +104,10 @@ pub use policy::ReconcilePolicy;
 pub struct RescueRef {
     pub ref_: String,
     pub head: Option<String>,
+    /// The full id of the rescue checkpoint, when the sink knows it. `--abort`
+    /// goes back to exactly this record, never to whatever a name resolves to
+    /// later; `None` only for a sink that cannot say (and for nothing-to-rescue).
+    pub id: Option<String>,
 }
 
 /// THE RESCUE RULE, as a type: there is deliberately no flag to skip it.

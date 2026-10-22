@@ -1,0 +1,80 @@
+//! Phase 6b — VERIFY BEFORE FINALIZING (runs for a restore that supersedes an
+//! interrupted one, `--continue` and `--abort`).
+//!
+//! The record of an interrupted restore is what keeps `save` and every other
+//! restore from running over a half-switched tree. It must not be released on
+//! the strength of "no step returned an error": it is released when the tree
+//! is looked at again, through the same handle, and found to be what the plan
+//! said it would be. A file that is not (a program re-wrote it, a write the
+//! volume reported and did not keep) leaves the record in place, at the phase
+//! it reached, and `--continue`/`--abort` can be run again.
+
+use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
+
+use super::{refuse, Site};
+use crate::announce::ManifestEntry;
+use crate::describe::{measure_content, MeasurementFailure};
+
+fn unverified(path: &str, what: &str) -> CheckpointError {
+    refuse(
+        "restore/outcome-unverified",
+        format!(
+            "the restore wrote everything it meant to, but looking at {path} afterwards it {what}; \
+             the interrupted-restore record is kept so that `--continue` or `--abort` can be run \
+             again"
+        ),
+        JsonObject::from([("path", JsonValue::from(path))]),
+    )
+}
+
+/// Look at every path the plan says it deleted or wrote and confirm the tree
+/// now agrees. Paths a boundary kept out of the plan's reach are skipped, as
+/// the write pass skips them.
+pub(crate) fn verify_outcome(site: &Site<'_>) -> Result<(), CheckpointError> {
+    site.authority.revalidate_binding().map_err(|e| {
+        refuse(
+            "restore/root-identity-changed",
+            e.to_string(),
+            JsonObject::new(),
+        )
+    })?;
+    for path in &site.plan.delete_paths {
+        match site.rooted.metadata(path) {
+            Ok(None) => {}
+            Ok(Some(_)) => return Err(unverified(path, "is still there")),
+            Err(e) => {
+                return Err(unverified(
+                    path,
+                    &format!("could not be looked at ({})", e.code),
+                ))
+            }
+        }
+    }
+    let boundary_skipped = |rel: &str| {
+        site.plan.inert_by_boundary.iter().any(|(p, _)| p == rel)
+            || site
+                .plan
+                .protected_by_boundary
+                .iter()
+                .any(|(p, _)| p == rel)
+    };
+    for entry in &site.plan.entries {
+        let rel = entry.path();
+        if boundary_skipped(rel) {
+            continue;
+        }
+        match entry {
+            ManifestEntry::File { digest, .. } => match measure_content(site.rooted, rel, digest) {
+                Ok(true) => {}
+                Ok(false) => return Err(unverified(rel, "does not hold the bytes it should")),
+                Err(MeasurementFailure::Vanished) => return Err(unverified(rel, "is missing")),
+                Err(_) => return Err(unverified(rel, "could not be read back")),
+            },
+            ManifestEntry::Link { target, .. } => match site.rooted.symlink_target(rel) {
+                Ok(Some(now)) if now == *target => {}
+                _ => return Err(unverified(rel, "is not the link it should be")),
+            },
+        }
+    }
+    Ok(())
+}

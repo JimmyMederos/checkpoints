@@ -160,6 +160,7 @@ fn payload_entry_paths(payload: &JsonValue) -> Vec<String> {
 pub(super) fn select_entries(
     payload: &JsonValue,
     selectors: &[String],
+    lenient: bool,
 ) -> Result<Selection, checkpoint_format::CheckpointError> {
     let all_paths = payload_entry_paths(payload);
     let mut per_selector: Vec<(String, usize)> = Vec::new();
@@ -181,7 +182,9 @@ pub(super) fn select_entries(
             }
         }
     }
-    if !empty.is_empty() {
+    // `lenient` is the `--abort` of a take: a path the take created is not in
+    // the rescue copy, which is a fact to report (it is left alone), not a typo.
+    if !empty.is_empty() && !lenient {
         let names: Vec<String> = empty
             .iter()
             .map(|(s, _)| {

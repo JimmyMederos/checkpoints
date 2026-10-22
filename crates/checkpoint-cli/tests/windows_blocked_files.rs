@@ -227,7 +227,7 @@ fn a_restore_stopped_part_way_by_a_late_holder_is_explained_and_its_steps_work()
     );
     assert!(save.stderr.contains("pre-restore-"), "{}", save.text());
     assert!(
-        save.stderr.contains("restore-intent.json"),
+        save.stderr.contains("ckpt restore-files --continue"),
         "{}",
         save.text()
     );

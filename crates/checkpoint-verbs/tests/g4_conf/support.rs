@@ -30,6 +30,7 @@ impl RescueSink for FakeRescue {
         Ok(RescueRef {
             ref_: "g4-conf-rescue@cafe".to_string(),
             head: Some("g4-conf-rescue".to_string()),
+            id: None,
         })
     }
 }

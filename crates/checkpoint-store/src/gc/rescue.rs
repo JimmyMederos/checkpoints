@@ -135,9 +135,9 @@ fn utf16_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 /// The head an in-flight restore names as its rescue, if any. An intent
 /// that exists and cannot be read propagates: `roots` would refuse the same
 /// store, and a plan made blind to it could close the restore's way back.
-fn intent_rescue_head(authority: &PlatformRootedDir) -> Result<Option<String>, CheckpointError> {
+fn intent_rescue_heads(authority: &PlatformRootedDir) -> Result<Vec<String>, CheckpointError> {
     let Some(bytes) = authority.read_file_bounded(INTENT_FILE, ByteBudget::RESTORE_INTENT)? else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     let text = std::str::from_utf8(&bytes).map_err(|_| {
         refusal(
@@ -147,12 +147,43 @@ fn intent_rescue_head(authority: &PlatformRootedDir) -> Result<Option<String>, C
         )
     })?;
     let intent = parse_json(text)?;
-    Ok(intent
+    let mut heads: Vec<String> = intent
         .as_object()
         .and_then(|object| object.get("rescue_head"))
         .filter(|value| js_truthy(value))
         .and_then(JsonValue::as_str)
-        .map(str::to_string))
+        .map(str::to_string)
+        .into_iter()
+        .collect();
+    // AN OPEN RESTORE ALSO NAMES THE RESCUE HEADS OF EVERY `--continue` /
+    // `--abort` PASS THAT FOLLOWED: the tree as it was just before each, with
+    // whatever the person changed while the restore was wedged. Closing one
+    // would take away the only copy of those changes.
+    let open = intent
+        .as_object()
+        .and_then(|object| object.get("phase"))
+        .and_then(JsonValue::as_str)
+        .is_none_or(|phase| phase != "complete");
+    if open {
+        // MUTANT:gc-drop-later-rescue-heads
+        if let Some(JsonValue::Array(later)) = intent
+            .as_object()
+            .and_then(|object| object.get("lineage"))
+            .and_then(JsonValue::as_object)
+            .and_then(|lineage| lineage.get("later_rescues"))
+        {
+            for note in later {
+                if let Some(head) = note
+                    .as_object()
+                    .and_then(|note| note.get("rescue_head"))
+                    .and_then(JsonValue::as_str)
+                {
+                    heads.push(head.to_string());
+                }
+            }
+        }
+    }
+    Ok(heads)
 }
 
 fn current_name(store: &StoreReader) -> Result<Option<String>, CheckpointError> {
@@ -196,7 +227,7 @@ pub(crate) fn plan(
         .list()
         .map_err(|error| error.into_checkpoint("list heads for rescue retention"))?;
     let current = current_name(store)?;
-    let in_flight = intent_rescue_head(authority)?;
+    let in_flight = intent_rescue_heads(authority)?;
     let mut stamped = 0_usize;
     let mut workspace_stamped = 0_usize;
     let mut workspace_retained = 0_usize;
@@ -223,7 +254,7 @@ pub(crate) fn plan(
         stamped += 1;
         if object.get("promoted").is_some_and(js_truthy)
             || current.as_deref() == Some(name)
-            || in_flight.as_deref() == Some(name)
+            || in_flight.iter().any(|head| head == name)
         {
             continue;
         }
@@ -454,7 +485,10 @@ fn close_one(
     if current_name(store)?.as_deref() == Some(row.name.as_str()) {
         return Ok(Err("current"));
     }
-    if intent_rescue_head(authority)?.as_deref() == Some(row.name.as_str()) {
+    if intent_rescue_heads(authority)?
+        .iter()
+        .any(|head| head == &row.name)
+    {
         return Ok(Err("in-flight-restore"));
     }
     let staged_rel = format!("gc/{run}/{HEAD_REMOVALS_DIR}/{}", head_filename(&row.name)?);

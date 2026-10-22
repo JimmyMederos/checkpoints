@@ -8,5 +8,7 @@ mod execution;
 mod rendering;
 #[path = "execute_resume/staleness.rs"]
 mod staleness;
+#[path = "execute_resume/supersede.rs"]
+mod supersede;
 #[path = "execute_resume/support.rs"]
 mod support;

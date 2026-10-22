@@ -74,6 +74,9 @@ fn payload(outcome: &TakeOutcome) -> Result<JsonValue, checkpoint_format::Checkp
 }
 
 pub(crate) fn cmd_take(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
+    if let Some(resolution) = super::resolution_flag(parsed, "take")? {
+        return super::cmd_resolve(parsed, "take", resolution, stdout);
+    }
     let (opened, _) = crate::open(parsed)?;
     let publisher = Publisher::open(&opened.root)?;
     let root = parsed
@@ -92,7 +95,26 @@ pub(crate) fn cmd_take(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i
         parsed.flag_bool("dry-run"),
         DEFAULT_DELETE_THRESHOLDS,
     )?;
-    let value = payload(&outcome)?;
-    emit(parsed, &value, &outcome.lines, stdout)?;
+    render_take(parsed, &outcome, None, None, stdout)
+}
+
+/// Print a take's result. `resolution` is `continue` or `abort` when this was
+/// `ckpt take --continue` / `--abort`; `headline` opens the text.
+pub(super) fn render_take(
+    parsed: &ParsedArgs,
+    outcome: &TakeOutcome,
+    resolution: Option<&str>,
+    headline: Option<&str>,
+    stdout: &mut impl Write,
+) -> Result<i32, CliError> {
+    let mut value = payload(outcome)?;
+    if let (Some(resolution), JsonValue::Object(object)) = (resolution, &mut value) {
+        object.set("resolution", JsonValue::from(resolution));
+    }
+    let mut lines = outcome.lines.clone();
+    if let Some(headline) = headline {
+        lines.insert(0, headline.to_string());
+    }
+    emit(parsed, &value, &lines, stdout)?;
     Ok(0)
 }

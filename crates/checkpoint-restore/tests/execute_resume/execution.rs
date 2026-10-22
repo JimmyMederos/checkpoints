@@ -177,6 +177,7 @@ fn incomplete_intent_refuses_fresh_and_resume_carries_the_rescue() {
         plan_digest: Some(plan.digest(&auth.identity_summary()).unwrap()),
         started_at: "t0".into(),
         finished_at: None,
+        lineage: None,
     };
     record_intent(&control, &prior).unwrap();
 

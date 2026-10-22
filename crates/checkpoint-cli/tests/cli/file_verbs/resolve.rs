@@ -1,0 +1,978 @@
+//! `ckpt load|take|restore-files --continue` and `--abort` (docs/HAZARDS.md
+//! R1 to R12). Real binary, both OSes. Every interruption is made the way a
+//! real one happens: the process is killed at a seam inside the write pass
+//! (`restore:mid-write`), so the record on disk is the one a crash leaves.
+//! File names are two or more characters on purpose.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use checkpoint_format::JsonValue;
+
+use super::support::{json, run, run_crash, run_paused, tree_bytes, Outcome, TempDir};
+
+const LOAD_YES: [&str; 6] = [
+    "load",
+    "main",
+    "--root",
+    "./work",
+    "--yes",
+    "--confirm-unusual",
+];
+const RECORD: &str = ".checkpoints/restore/restore-intent.json";
+
+fn write(temp: &TempDir, rel: &str, text: &str) {
+    let path = temp.0.join("work").join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+/// A saved project: `a.txt`, `b.txt`, `c.txt` and `dir/d.txt`, each "saved <name>".
+fn project(tag: &str) -> TempDir {
+    let temp = TempDir::new(tag);
+    for name in ["a.txt", "b.txt", "c.txt", "dir/d.txt"] {
+        write(&temp, name, &format!("saved {name}\n"));
+    }
+    assert_eq!(run(&temp.0, &["init", "--project", "resolve"]).code, 0);
+    let save = run(
+        &temp.0,
+        &[
+            "save",
+            "--root",
+            "./work",
+            "--store",
+            ".checkpoints",
+            "-m",
+            "first",
+        ],
+    );
+    assert_eq!(save.code, 0, "{}", save.stderr);
+    temp
+}
+
+fn edit_all(temp: &TempDir) {
+    for name in ["a.txt", "b.txt", "c.txt", "dir/d.txt"] {
+        write(temp, name, &format!("edited {name}\n"));
+    }
+}
+
+/// The working tree as `path -> text`.
+fn files(temp: &TempDir) -> BTreeMap<String, String> {
+    tree_bytes(&temp.0.join("work"))
+        .into_iter()
+        .map(|(path, bytes)| {
+            (
+                path.to_string_lossy().replace('\\', "/"),
+                String::from_utf8(bytes).unwrap(),
+            )
+        })
+        .collect()
+}
+
+fn saved() -> BTreeMap<String, String> {
+    ["a.txt", "b.txt", "c.txt", "dir/d.txt"]
+        .iter()
+        .map(|n| (n.to_string(), format!("saved {n}\n")))
+        .collect()
+}
+
+fn edited() -> BTreeMap<String, String> {
+    ["a.txt", "b.txt", "c.txt", "dir/d.txt"]
+        .iter()
+        .map(|n| (n.to_string(), format!("edited {n}\n")))
+        .collect()
+}
+
+/// A project whose `load` was killed after it wrote its first file: `a.txt` is
+/// the checkpoint's, the rest are still the edited ones, and the record says
+/// "writing". The tree before the load was [`edited`].
+fn interrupted_load(tag: &str) -> TempDir {
+    let temp = project(tag);
+    edit_all(&temp);
+    let crashed = run_crash(&temp.0, "restore:mid-write", &LOAD_YES);
+    assert_ne!(crashed.code, 0, "{}", crashed.stderr);
+    assert!(temp.0.join(RECORD).exists());
+    let now = files(&temp);
+    assert_eq!(now["a.txt"], "saved a.txt\n", "{now:?}");
+    assert_eq!(now["b.txt"], "edited b.txt\n", "{now:?}");
+    temp
+}
+
+fn record(temp: &TempDir) -> JsonValue {
+    let text = std::fs::read_to_string(temp.0.join(RECORD)).unwrap();
+    checkpoint_format::parse_json(&text).unwrap()
+}
+
+fn field<'a>(value: &'a JsonValue, path: &[&str]) -> &'a JsonValue {
+    let mut at = value;
+    for key in path {
+        at = at.as_object().unwrap().get(key).unwrap();
+    }
+    at
+}
+
+fn phase(temp: &TempDir) -> String {
+    field(&record(temp), &["phase"])
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn lineage_str(temp: &TempDir, key: &str) -> String {
+    field(&record(temp), &["lineage", key])
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn rescue_heads(temp: &TempDir) -> Vec<String> {
+    let out = run(&temp.0, &["heads", "--all"]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    out.stdout
+        .lines()
+        .filter_map(|line| {
+            line.trim_start_matches(['*', ' '])
+                .split_whitespace()
+                .next()
+        })
+        .filter(|name| name.starts_with("pre-"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// What a rescue head holds, read back by restoring it into a fresh directory.
+fn rescue_contents(temp: &TempDir, head: &str) -> BTreeMap<String, String> {
+    let into = temp.0.join(format!("rescue-of-{head}"));
+    std::fs::create_dir_all(&into).unwrap();
+    let out = run(
+        &temp.0,
+        &[
+            "restore-files",
+            head,
+            "--root",
+            &format!("./rescue-of-{head}"),
+            "--accept-different-root",
+            "--yes",
+        ],
+    );
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    tree_bytes(&into)
+        .into_iter()
+        .map(|(path, bytes)| {
+            (
+                path.to_string_lossy().replace('\\', "/"),
+                String::from_utf8(bytes).unwrap(),
+            )
+        })
+        .collect()
+}
+
+fn code_of(out: &Outcome) -> String {
+    let start = out.stderr.find('[').map(|i| i + 1).unwrap_or(0);
+    let end = out.stderr[start..]
+        .find(']')
+        .map(|i| i + start)
+        .unwrap_or(start);
+    out.stderr[start..end].to_string()
+}
+
+fn record_file_of(temp: &TempDir, id: &str) -> PathBuf {
+    let dir = temp.0.join(".checkpoints/records").join(&id[..2]);
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.file_name().unwrap().to_string_lossy().starts_with(id) {
+            return path;
+        }
+    }
+    panic!("no record file for {id}");
+}
+
+fn store_bytes(temp: &TempDir) -> Vec<(PathBuf, Vec<u8>)> {
+    tree_bytes(&temp.0.join(".checkpoints"))
+}
+
+// ---------------------------------------------------------------------------
+// R1, R2, R3: continue plans afresh, keeps what the person changed since
+// ---------------------------------------------------------------------------
+
+/// The core claim. After the stop the person edits a file the restore already
+/// wrote, deletes one it had not reached, edits another and adds a new file.
+/// `--continue` must not treat any of that as its own: the dry run lists it,
+/// the run without `--yes` refuses, the delete of a file no checkpoint ever
+/// held needs `--confirm-unusual`, and when it runs the new rescue head holds
+/// every one of those changes. Only then does the tree match the checkpoint.
+#[test]
+fn continue_finishes_the_move_and_rescues_what_was_changed_since_the_stop() {
+    let temp = interrupted_load("resolve-continue");
+    write(&temp, "a.txt", "mine a\n");
+    std::fs::remove_file(temp.0.join("work/b.txt")).unwrap();
+    write(&temp, "c.txt", "mine c\n");
+    write(&temp, "n.txt", "brand new\n");
+    let before_tree = files(&temp);
+    let before_store = store_bytes(&temp);
+    let before_record = std::fs::read(temp.0.join(RECORD)).unwrap();
+
+    // Looking changes nothing, and shows the person's changes as what they are.
+    let dry = run(&temp.0, &["load", "--continue", "--dry-run"]);
+    assert_eq!(dry.code, 0, "{}{}", dry.stdout, dry.stderr);
+    assert!(dry.stdout.contains("n.txt"), "{}", dry.stdout);
+    assert!(dry.stdout.contains("a.txt"), "{}", dry.stdout);
+    assert!(dry.stdout.contains("this was a dry run"), "{}", dry.stdout);
+    assert_eq!(files(&temp), before_tree);
+    assert_eq!(store_bytes(&temp), before_store);
+
+    // No consent, no change; and consent is the same ceremony as a new load.
+    let bare = run(&temp.0, &["load", "--continue"]);
+    assert_eq!(bare.code, 1, "{}", bare.stderr);
+    assert_eq!(code_of(&bare), "ceremony/confirmation-required");
+    let no_unusual = run(&temp.0, &["load", "--continue", "--yes"]);
+    assert_eq!(no_unusual.code, 1, "{}", no_unusual.stderr);
+    assert_eq!(code_of(&no_unusual), "restore/unusual-delete-set");
+    assert_eq!(files(&temp), before_tree);
+    assert_eq!(store_bytes(&temp), before_store);
+    assert_eq!(std::fs::read(temp.0.join(RECORD)).unwrap(), before_record);
+
+    let heads_before = rescue_heads(&temp);
+    let done = run(
+        &temp.0,
+        &["load", "--continue", "--yes", "--confirm-unusual"],
+    );
+    assert_eq!(done.code, 0, "{}{}", done.stdout, done.stderr);
+    assert_eq!(files(&temp), saved());
+
+    // The record is released only now, and remembers both rescues.
+    assert_eq!(phase(&temp), "complete");
+    assert_eq!(
+        field(&record(&temp), &["lineage", "attempt"]).as_int(),
+        Some(2)
+    );
+    assert_eq!(
+        field(&record(&temp), &["lineage", "later_rescues"])
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // The new rescue head holds the tree exactly as it was when --continue
+    // began, the person's changes included.
+    let heads_after = rescue_heads(&temp);
+    let new: Vec<_> = heads_after
+        .iter()
+        .filter(|h| !heads_before.contains(h))
+        .collect();
+    assert_eq!(new.len(), 1, "{heads_after:?}");
+    let held = rescue_contents(&temp, new[0]);
+    assert_eq!(held["a.txt"], "mine a\n");
+    assert_eq!(held["c.txt"], "mine c\n");
+    assert_eq!(held["n.txt"], "brand new\n");
+    assert!(!held.contains_key("b.txt"), "{held:?}");
+
+    assert_eq!(run(&temp.0, &["load", "--continue", "--dry-run"]).code, 1);
+    let after = run(
+        &temp.0,
+        &["save", "--root", "./work", "--store", ".checkpoints"],
+    );
+    assert_eq!(after.code, 0, "{}{}", after.stdout, after.stderr);
+}
+
+/// `--abort` goes back to the tree as it was BEFORE the restore began (not to
+/// the checkpoint, not to the half-way state), after saving everything that
+/// is there now.
+#[test]
+fn abort_puts_the_tree_back_as_it_was_before_the_restore_and_rescues_later_edits() {
+    let temp = interrupted_load("resolve-abort");
+    write(&temp, "a.txt", "mine a\n");
+    write(&temp, "n.txt", "brand new\n");
+    std::fs::remove_file(temp.0.join("work/dir/d.txt")).unwrap();
+    let before_tree = files(&temp);
+    let before_store = store_bytes(&temp);
+
+    let dry = run(&temp.0, &["load", "--abort", "--dry-run"]);
+    assert_eq!(dry.code, 0, "{}{}", dry.stdout, dry.stderr);
+    assert_eq!(files(&temp), before_tree);
+    assert_eq!(store_bytes(&temp), before_store);
+    let bare = run(&temp.0, &["load", "--abort"]);
+    assert_eq!(bare.code, 1, "{}", bare.stderr);
+    assert_eq!(files(&temp), before_tree);
+
+    let heads_before = rescue_heads(&temp);
+    let done = run(&temp.0, &["load", "--abort", "--yes", "--confirm-unusual"]);
+    assert_eq!(done.code, 0, "{}{}", done.stdout, done.stderr);
+    // Exactly the tree before the load began: all four edited files, no n.txt.
+    assert_eq!(files(&temp), edited());
+
+    let new: Vec<_> = rescue_heads(&temp)
+        .into_iter()
+        .filter(|h| !heads_before.contains(h))
+        .collect();
+    assert_eq!(new.len(), 1);
+    let held = rescue_contents(&temp, &new[0]);
+    assert_eq!(held["a.txt"], "mine a\n");
+    assert_eq!(held["n.txt"], "brand new\n");
+    assert!(!held.contains_key("dir/d.txt"));
+
+    // The pointer never moved (a load moves it after the files), the record is
+    // released, save is allowed again.
+    assert_eq!(phase(&temp), "complete");
+    let heads = run(&temp.0, &["heads"]);
+    assert!(heads.stdout.contains("* main"), "{}", heads.stdout);
+    let save = run(
+        &temp.0,
+        &["save", "--root", "./work", "--store", ".checkpoints"],
+    );
+    assert_eq!(save.code, 0, "{}{}", save.stdout, save.stderr);
+}
+
+// ---------------------------------------------------------------------------
+// R4: idempotent, convergent
+// ---------------------------------------------------------------------------
+
+/// A `--continue` that is itself killed leaves a record a second `--continue`
+/// finishes; and `--abort` after that failed `--continue` still goes back to
+/// the tree before the ORIGINAL restore, not to the state the failed attempt
+/// left.
+#[test]
+fn a_resolution_that_fails_leaves_a_record_the_next_one_picks_up() {
+    let temp = interrupted_load("resolve-converge");
+    let args = ["load", "--continue", "--yes", "--confirm-unusual"];
+    let killed = run_crash(&temp.0, "restore:mid-write", &args);
+    assert_ne!(killed.code, 0, "{}", killed.stderr);
+    assert_ne!(phase(&temp), "complete");
+    assert_eq!(
+        field(&record(&temp), &["lineage", "attempt"]).as_int(),
+        Some(2)
+    );
+    let refused = run(
+        &temp.0,
+        &["save", "--root", "./work", "--store", ".checkpoints"],
+    );
+    assert_eq!(code_of(&refused), "save/interrupted-restore-present");
+
+    // Abort now: the original pre-restore tree, though the killed continue had
+    // already switched more files.
+    let aborted = run(&temp.0, &["load", "--abort", "--yes", "--confirm-unusual"]);
+    assert_eq!(aborted.code, 0, "{}{}", aborted.stdout, aborted.stderr);
+    assert_eq!(files(&temp), edited());
+    assert_eq!(phase(&temp), "complete");
+    assert_eq!(
+        field(&record(&temp), &["lineage", "attempt"]).as_int(),
+        Some(3)
+    );
+    assert_eq!(
+        field(&record(&temp), &["lineage", "later_rescues"])
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn a_killed_abort_is_finished_by_continue_or_by_abort_again() {
+    for finish in ["--continue", "--abort"] {
+        let temp = interrupted_load("resolve-abort-killed");
+        let killed = run_crash(
+            &temp.0,
+            "restore:mid-write",
+            &["load", "--abort", "--yes", "--confirm-unusual"],
+        );
+        assert_ne!(killed.code, 0, "{}", killed.stderr);
+        assert_ne!(phase(&temp), "complete");
+        let done = run(&temp.0, &["load", finish, "--yes", "--confirm-unusual"]);
+        assert_eq!(done.code, 0, "{finish}: {}{}", done.stdout, done.stderr);
+        let expect = if finish == "--continue" {
+            saved()
+        } else {
+            edited()
+        };
+        assert_eq!(files(&temp), expect, "{finish}");
+        assert_eq!(phase(&temp), "complete");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// R5: scoped records
+// ---------------------------------------------------------------------------
+
+/// Saved: `dir/a.txt`, `dir/z.txt`, `b.txt`. Before the take the person
+/// deleted `dir/a.txt` (so the take CREATES it) and edited the other two. The
+/// take is killed after writing `dir/a.txt`. After the stop the person edits
+/// `b.txt` (outside the scope) and `dir/z.txt` (inside it).
+fn interrupted_take(tag: &str) -> TempDir {
+    let temp = TempDir::new(tag);
+    for name in ["dir/a.txt", "dir/z.txt", "b.txt"] {
+        write(&temp, name, &format!("saved {name}\n"));
+    }
+    assert_eq!(run(&temp.0, &["init", "--project", "resolve"]).code, 0);
+    let save = run(
+        &temp.0,
+        &["save", "--root", "./work", "--store", ".checkpoints"],
+    );
+    assert_eq!(save.code, 0, "{}", save.stderr);
+    std::fs::remove_file(temp.0.join("work/dir/a.txt")).unwrap();
+    write(&temp, "dir/z.txt", "edited dir/z.txt\n");
+    write(&temp, "b.txt", "edited b.txt\n");
+    let killed = run_crash(
+        &temp.0,
+        "restore:mid-write",
+        &[
+            "take",
+            "main",
+            "--root",
+            "./work",
+            "--yes",
+            "--confirm-unusual",
+            "--",
+            "dir",
+        ],
+    );
+    assert_ne!(killed.code, 0, "{}", killed.stderr);
+    assert_eq!(files(&temp)["dir/a.txt"], "saved dir/a.txt\n");
+    assert_eq!(files(&temp)["dir/z.txt"], "edited dir/z.txt\n");
+    temp
+}
+
+/// `--abort` of a scoped take touches only the scope: `b.txt`, which the
+/// person edited and is outside it, is left alone (a whole-tree abort would
+/// have replaced it). Inside the scope the overwritten file goes back; the file
+/// the take created is not deleted (a take never deletes) and is named.
+#[test]
+fn abort_of_a_take_restores_only_that_scope_and_names_what_it_leaves() {
+    let temp = interrupted_take("resolve-take-abort");
+    write(&temp, "b.txt", "mine b\n");
+    write(&temp, "dir/z.txt", "mine z\n");
+
+    let done = run(&temp.0, &["take", "--abort", "--yes", "--confirm-unusual"]);
+    assert_eq!(done.code, 0, "{}{}", done.stdout, done.stderr);
+    let now = files(&temp);
+    assert_eq!(now["b.txt"], "mine b\n", "outside the scope: {now:?}");
+    assert_eq!(now["dir/z.txt"], "edited dir/z.txt\n", "{now:?}");
+    assert_eq!(now["dir/a.txt"], "saved dir/a.txt\n", "{now:?}");
+    assert!(
+        done.stdout.contains("dir/a.txt") && done.stdout.contains("left alone"),
+        "{}",
+        done.stdout
+    );
+    assert_eq!(phase(&temp), "complete");
+    // What was overwritten is in the new rescue head.
+    let heads = rescue_heads(&temp);
+    let newest = heads
+        .iter()
+        .find(|h| h.ends_with("-2") || h.contains("abort"));
+    let newest = newest.unwrap_or_else(|| panic!("{heads:?}"));
+    assert_eq!(rescue_contents(&temp, newest)["dir/z.txt"], "mine z\n");
+}
+
+#[test]
+fn continue_of_a_take_finishes_the_same_paths_and_nothing_else() {
+    let temp = interrupted_take("resolve-take-continue");
+    write(&temp, "b.txt", "mine b\n");
+    let done = run(
+        &temp.0,
+        &["take", "--continue", "--yes", "--confirm-unusual"],
+    );
+    assert_eq!(done.code, 0, "{}{}", done.stdout, done.stderr);
+    let now = files(&temp);
+    assert_eq!(now["dir/z.txt"], "saved dir/z.txt\n");
+    assert_eq!(now["b.txt"], "mine b\n");
+    assert_eq!(phase(&temp), "complete");
+}
+
+// ---------------------------------------------------------------------------
+// restore-files, and the directory that held nothing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn restore_files_continue_and_abort() {
+    for resolution in ["--continue", "--abort"] {
+        let temp = project("resolve-restore-files");
+        edit_all(&temp);
+        let killed = run_crash(
+            &temp.0,
+            "restore:mid-write",
+            &[
+                "restore-files",
+                "main",
+                "--root",
+                "./work",
+                "--yes",
+                "--confirm-unusual",
+            ],
+        );
+        assert_ne!(killed.code, 0);
+        let out = run(
+            &temp.0,
+            &["restore-files", resolution, "--yes", "--confirm-unusual"],
+        );
+        assert_eq!(out.code, 0, "{resolution}: {}{}", out.stdout, out.stderr);
+        let expect = if resolution == "--continue" {
+            saved()
+        } else {
+            edited()
+        };
+        assert_eq!(files(&temp), expect, "{resolution}");
+    }
+}
+
+/// A restore into a directory that held nothing has no rescue copy. Going back
+/// removes what the restore wrote (and, like any delete of a file no
+/// checkpoint holds, rescues and asks about anything the person added since).
+#[test]
+fn abort_into_a_directory_that_held_nothing_removes_what_was_written() {
+    let temp = project("resolve-empty");
+    std::fs::create_dir_all(temp.0.join("empty")).unwrap();
+    let killed = run_crash(
+        &temp.0,
+        "restore:mid-write",
+        &[
+            "restore-files",
+            "main",
+            "--root",
+            "./empty",
+            "--accept-different-root",
+            "--yes",
+        ],
+    );
+    assert_ne!(killed.code, 0, "{}", killed.stderr);
+    assert_eq!(
+        field(&record(&temp), &["rescue_ref"]).as_str(),
+        Some("nothing-to-rescue")
+    );
+    assert!(temp.0.join("empty/a.txt").exists());
+    std::fs::write(temp.0.join("empty/mine.txt"), b"added later\n").unwrap();
+
+    let done = run(
+        &temp.0,
+        &[
+            "restore-files",
+            "--abort",
+            "--accept-different-root",
+            "--yes",
+            "--confirm-unusual",
+        ],
+    );
+    assert_eq!(done.code, 0, "{}{}", done.stdout, done.stderr);
+    assert!(tree_bytes(&temp.0.join("empty")).is_empty());
+    assert_eq!(phase(&temp), "complete");
+    // What was deleted is kept.
+    let heads = rescue_heads(&temp);
+    assert!(!heads.is_empty(), "{heads:?}");
+    let held = rescue_contents(&temp, heads.last().unwrap());
+    assert_eq!(held["mine.txt"], "added later\n");
+}
+
+// ---------------------------------------------------------------------------
+// R6: refuse with exact instructions, never guess
+// ---------------------------------------------------------------------------
+
+fn assert_nothing_changed(temp: &TempDir, tree: &BTreeMap<String, String>, record_bytes: &[u8]) {
+    assert_eq!(&files(temp), tree);
+    assert_eq!(std::fs::read(temp.0.join(RECORD)).unwrap(), record_bytes);
+}
+
+#[test]
+fn a_missing_or_damaged_rescue_refuses_abort_and_changes_nothing() {
+    let temp = interrupted_load("resolve-rescue-missing");
+    let tree = files(&temp);
+    let bytes = std::fs::read(temp.0.join(RECORD)).unwrap();
+    let id = lineage_str(&temp, "rescue_id");
+    let rescue_file = record_file_of(&temp, &id);
+    let original = std::fs::read(&rescue_file).unwrap();
+
+    // damaged
+    std::fs::write(&rescue_file, b"not a record").unwrap();
+    for args in [
+        vec!["load", "--abort", "--dry-run"],
+        vec!["load", "--abort", "--yes", "--confirm-unusual"],
+    ] {
+        let out = run(&temp.0, &args);
+        assert_eq!(out.code, 1, "{args:?}: {}{}", out.stdout, out.stderr);
+        assert_eq!(code_of(&out), "restore/rescue-damaged", "{}", out.stderr);
+        assert!(out.stderr.contains("--continue"), "{}", out.stderr);
+        assert_nothing_changed(&temp, &tree, &bytes);
+    }
+    // missing
+    std::fs::remove_file(&rescue_file).unwrap();
+    let out = run(&temp.0, &["load", "--abort", "--yes", "--confirm-unusual"]);
+    assert_eq!(code_of(&out), "restore/rescue-missing", "{}", out.stderr);
+    assert!(
+        out.stderr.contains("restore-intent.json"),
+        "names the file to move aside: {}",
+        out.stderr
+    );
+    assert_nothing_changed(&temp, &tree, &bytes);
+    // Nothing else was substituted: restore it and abort works.
+    std::fs::write(&rescue_file, original).unwrap();
+    let ok = run(&temp.0, &["load", "--abort", "--yes", "--confirm-unusual"]);
+    assert_eq!(ok.code, 0, "{}{}", ok.stdout, ok.stderr);
+    assert_eq!(files(&temp), edited());
+}
+
+#[test]
+fn a_missing_target_refuses_continue_and_points_at_abort() {
+    let temp = interrupted_load("resolve-target-missing");
+    let tree = files(&temp);
+    let bytes = std::fs::read(temp.0.join(RECORD)).unwrap();
+    let id = lineage_str(&temp, "target_id");
+    let file = record_file_of(&temp, &id);
+    let original = std::fs::read(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    let out = run(
+        &temp.0,
+        &["load", "--continue", "--yes", "--confirm-unusual"],
+    );
+    assert_eq!(code_of(&out), "restore/target-missing", "{}", out.stderr);
+    assert!(out.stderr.contains("ckpt load --abort"), "{}", out.stderr);
+    assert_nothing_changed(&temp, &tree, &bytes);
+    std::fs::write(&file, original).unwrap();
+}
+
+/// `load` ends by moving the head's pointer. If the head names another
+/// checkpoint now, `--continue` will not put one checkpoint's files under
+/// another's pointer.
+#[test]
+fn continue_of_a_load_refuses_when_the_head_has_moved() {
+    let temp = interrupted_load("resolve-target-moved");
+    let tree = files(&temp);
+    let bytes = std::fs::read(temp.0.join(RECORD)).unwrap();
+    let head = temp.0.join(".checkpoints/heads/main.json");
+    let text = std::fs::read_to_string(&head).unwrap();
+    let id = lineage_str(&temp, "target_id");
+    // Point `main` at the rescue checkpoint instead.
+    let rescue = lineage_str(&temp, "rescue_id");
+    std::fs::write(&head, text.replace(&id, &rescue)).unwrap();
+    let out = run(
+        &temp.0,
+        &["load", "--continue", "--yes", "--confirm-unusual"],
+    );
+    assert_eq!(code_of(&out), "restore/target-moved", "{}", out.stderr);
+    assert!(out.stderr.contains("ckpt load --abort"), "{}", out.stderr);
+    assert_nothing_changed(&temp, &tree, &bytes);
+}
+
+#[test]
+fn a_record_without_a_lineage_is_refused_with_the_steps_by_hand() {
+    let temp = interrupted_load("resolve-legacy");
+    let text = std::fs::read_to_string(temp.0.join(RECORD)).unwrap();
+    let cut = text.find(",\n  \"lineage\"").unwrap();
+    std::fs::write(temp.0.join(RECORD), format!("{}\n}}\n", &text[..cut])).unwrap();
+    let tree = files(&temp);
+    let bytes = std::fs::read(temp.0.join(RECORD)).unwrap();
+    for flag in ["--continue", "--abort"] {
+        let out = run(&temp.0, &["load", flag, "--yes"]);
+        assert_eq!(
+            code_of(&out),
+            "restore/record-cannot-be-resolved",
+            "{}",
+            out.stderr
+        );
+        assert!(out.stderr.contains("by hand"), "{}", out.stderr);
+        assert!(out.stderr.contains("restore-intent.json"), "{}", out.stderr);
+        assert_nothing_changed(&temp, &tree, &bytes);
+    }
+    // And the hand steps still work.
+    std::fs::remove_file(temp.0.join(RECORD)).unwrap();
+    assert_eq!(run(&temp.0, &LOAD_YES).code, 0);
+}
+
+#[test]
+fn the_wrong_verb_none_to_resolve_and_bad_arguments_are_refused() {
+    let temp = interrupted_load("resolve-refusals");
+    let tree = files(&temp);
+    let bytes = std::fs::read(temp.0.join(RECORD)).unwrap();
+    for (args, code, exit) in [
+        (
+            vec!["take", "--continue"],
+            "restore/wrong-verb-for-record",
+            1,
+        ),
+        (
+            vec!["restore-files", "--abort"],
+            "restore/wrong-verb-for-record",
+            1,
+        ),
+        (vec!["load", "--continue", "--abort"], "cli/usage", 2),
+        (vec!["load", "main", "--continue"], "cli/usage", 2),
+        (vec!["load", "--abort", "--root", "./work"], "cli/usage", 2),
+        (vec!["take", "--continue", "--", "a.txt"], "cli/usage", 2),
+    ] {
+        let out = run(&temp.0, &args);
+        assert_eq!(out.code, exit, "{args:?}: {}{}", out.stdout, out.stderr);
+        assert_eq!(code_of(&out), code, "{args:?}: {}", out.stderr);
+        assert_nothing_changed(&temp, &tree, &bytes);
+    }
+    assert!(run(&temp.0, &["take", "--continue"])
+        .stderr
+        .contains("ckpt load --continue"));
+
+    // Nothing interrupted, and a finished restore, are both "nothing to resolve".
+    let done = run(&temp.0, &["load", "--abort", "--yes", "--confirm-unusual"]);
+    assert_eq!(done.code, 0, "{}{}", done.stdout, done.stderr);
+    for flag in ["--continue", "--abort"] {
+        let out = run(&temp.0, &["load", flag, "--yes"]);
+        assert_eq!(
+            code_of(&out),
+            "restore/nothing-to-resolve",
+            "{}",
+            out.stderr
+        );
+    }
+    let fresh = project("resolve-none");
+    let out = run(&fresh.0, &["load", "--continue", "--dry-run"]);
+    assert_eq!(
+        code_of(&out),
+        "restore/nothing-to-resolve",
+        "{}",
+        out.stderr
+    );
+}
+
+#[test]
+fn an_unreadable_record_is_not_resolved_and_not_touched() {
+    let temp = interrupted_load("resolve-unreadable");
+    std::fs::write(temp.0.join(RECORD), b"{\"phase\":").unwrap();
+    for flag in ["--continue", "--abort"] {
+        let out = run(&temp.0, &["load", flag, "--yes", "--confirm-unusual"]);
+        assert_eq!(code_of(&out), "restore/intent-unreadable", "{}", out.stderr);
+    }
+    assert_eq!(std::fs::read(temp.0.join(RECORD)).unwrap(), b"{\"phase\":");
+}
+
+/// The record names the directory by its identity. A directory of the same
+/// name created since (the old one moved away) is not that directory.
+#[test]
+fn a_replaced_root_is_refused() {
+    let temp = interrupted_load("resolve-root-changed");
+    let bytes = std::fs::read(temp.0.join(RECORD)).unwrap();
+    std::fs::rename(temp.0.join("work"), temp.0.join("work-old")).unwrap();
+    std::fs::create_dir_all(temp.0.join("work")).unwrap();
+    for flag in ["--continue", "--abort"] {
+        let out = run(&temp.0, &["load", flag, "--yes", "--confirm-unusual"]);
+        assert_eq!(
+            code_of(&out),
+            "restore/root-changed",
+            "{flag}: {}",
+            out.stderr
+        );
+    }
+    assert_eq!(std::fs::read(temp.0.join(RECORD)).unwrap(), bytes);
+    assert!(tree_bytes(&temp.0.join("work")).is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// R7: the other verbs
+// ---------------------------------------------------------------------------
+
+/// While the record is on disk, every verb that saves a tree or moves a head
+/// refuses and changes nothing.
+#[test]
+fn verbs_that_save_a_tree_or_move_a_head_refuse_while_a_restore_is_interrupted() {
+    let temp = interrupted_load("resolve-guarded");
+    let before = store_bytes(&temp);
+    let tree = files(&temp);
+    for (args, code) in [
+        (
+            vec!["save", "--root", "./work", "--store", ".checkpoints"],
+            "save/interrupted-restore-present",
+        ),
+        (
+            vec!["fork", "main", "side", "--yes"],
+            "head/interrupted-restore-present",
+        ),
+        (
+            vec!["fork", "main", "--load", "--yes"],
+            "head/interrupted-restore-present",
+        ),
+        (
+            vec!["overwrite", "main", "pre-load-0000", "--yes"],
+            "head/interrupted-restore-present",
+        ),
+        (
+            vec!["delete", "main", "--force"],
+            "head/interrupted-restore-present",
+        ),
+        (vec!["undo"], "head/interrupted-restore-present"),
+        (vec!["redo"], "head/interrupted-restore-present"),
+    ] {
+        let out = run(&temp.0, &args);
+        assert_eq!(out.code, 1, "{args:?}: {}{}", out.stdout, out.stderr);
+        assert_eq!(code_of(&out), code, "{args:?}: {}", out.stderr);
+        assert!(
+            out.stderr.contains("--continue"),
+            "{args:?}: {}",
+            out.stderr
+        );
+        assert_eq!(store_bytes(&temp), before, "{args:?}");
+        assert_eq!(files(&temp), tree, "{args:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// R8: concurrency
+// ---------------------------------------------------------------------------
+
+/// A restore that is running holds the guard. Another restore, a `--continue`
+/// and `save` are refused as "running", not mistaken for an interrupted one,
+/// and nothing they would have done is done.
+#[test]
+fn a_restore_that_is_running_is_not_an_interrupted_one() {
+    let temp = interrupted_load("resolve-running");
+    let args = ["load", "--continue", "--yes", "--confirm-unusual"];
+    let tree = files(&temp);
+    let mut seen = Vec::new();
+    let out = run_paused(&temp.0, "restore:rescued-before-intent", &args, || {
+        for second in [
+            vec!["load", "--continue", "--yes", "--confirm-unusual"],
+            vec!["load", "--abort", "--yes", "--confirm-unusual"],
+            vec!["load", "--abort", "--dry-run"],
+            vec!["restore-files", "main", "--yes", "--confirm-unusual"],
+            vec!["save", "--root", "./work", "--store", ".checkpoints"],
+        ] {
+            let other = run(&temp.0, &second);
+            seen.push((second.join(" "), other.code, code_of(&other)));
+        }
+        assert_eq!(files(&temp), tree);
+    });
+    // Only the paused run holds the guard before it takes the lock in the
+    // executor; the second callers saw it held (or, for the unlocked first
+    // look, refused because the record blocks): none of them did anything.
+    for (cmd, code, refusal) in &seen {
+        assert_eq!(*code, 1, "{cmd}: {refusal}");
+    }
+    assert!(
+        seen.iter()
+            .filter(|(_, _, c)| c == "restore/another-restore-running")
+            .count()
+            >= 3,
+        "{seen:?}"
+    );
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(files(&temp), saved());
+}
+
+/// `--continue` read the record, showed it, and the record changed before the
+/// run began (another ckpt process finished or replaced it): refuse.
+#[test]
+fn a_record_that_changed_after_it_was_read_is_refused() {
+    let temp = interrupted_load("resolve-record-changed");
+    let args = ["load", "--continue", "--yes", "--confirm-unusual"];
+    let tree = files(&temp);
+    let out = run_paused(&temp.0, "load:planned-before-confirm", &args, || {
+        let text = std::fs::read_to_string(temp.0.join(RECORD)).unwrap();
+        std::fs::write(
+            temp.0.join(RECORD),
+            text.replace("\"attempt\": 1", "\"attempt\": 7"),
+        )
+        .unwrap();
+    });
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(code_of(&out), "restore/record-changed", "{}", out.stderr);
+    assert_eq!(files(&temp), tree);
+    assert_ne!(phase(&temp), "complete");
+}
+
+// ---------------------------------------------------------------------------
+// R9: released only when the tree has been looked at again
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_record_is_kept_when_the_tree_no_longer_matches_after_the_writes() {
+    let temp = interrupted_load("resolve-unverified");
+    let args = ["load", "--continue", "--yes", "--confirm-unusual"];
+    let out = run_paused(&temp.0, "restore:written-before-verify", &args, || {
+        // A program re-writes a file the restore had written.
+        write(&temp, "c.txt", "someone else wrote this\n");
+    });
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(
+        code_of(&out),
+        "restore/outcome-unverified",
+        "{}",
+        out.stderr
+    );
+    assert!(out.stderr.contains("c.txt"), "{}", out.stderr);
+    assert_ne!(phase(&temp), "complete");
+    let save = run(
+        &temp.0,
+        &["save", "--root", "./work", "--store", ".checkpoints"],
+    );
+    assert_eq!(code_of(&save), "save/interrupted-restore-present");
+    // The same command, run again, converges.
+    let again = run(&temp.0, &args);
+    assert_eq!(again.code, 0, "{}{}", again.stdout, again.stderr);
+    assert_eq!(files(&temp), saved());
+    assert_eq!(phase(&temp), "complete");
+}
+
+// ---------------------------------------------------------------------------
+// output
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_machine_output_says_which_resolution_ran() {
+    let temp = interrupted_load("resolve-json");
+    let dry = run(&temp.0, &["load", "--continue", "--dry-run", "--json"]);
+    assert_eq!(dry.code, 0, "{}{}", dry.stdout, dry.stderr);
+    assert_eq!(
+        field(&json(&dry), &["resolution"]).as_str(),
+        Some("continue")
+    );
+    let done = run(
+        &temp.0,
+        &[
+            "restore-files",
+            "--abort",
+            "--yes",
+            "--confirm-unusual",
+            "--json",
+        ],
+    );
+    // A load record resolved by restore-files is refused (wrong verb).
+    assert_eq!(done.code, 1);
+    let ok = run(
+        &temp.0,
+        &["load", "--abort", "--yes", "--confirm-unusual", "--json"],
+    );
+    assert_eq!(ok.code, 0, "{}{}", ok.stdout, ok.stderr);
+    assert_eq!(field(&json(&ok), &["resolution"]).as_str(), Some("abort"));
+}
+
+#[allow(dead_code)]
+fn unused(_: &Path) {}
+
+// ---------------------------------------------------------------------------
+// R12: a source that cannot be read in full is found before anything changes
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_blob_the_store_has_lost_is_found_before_consent_rescue_or_any_change() {
+    let temp = interrupted_load("resolve-lost-blob");
+    let tree = files(&temp);
+    let bytes = std::fs::read(temp.0.join(RECORD)).unwrap();
+    // The checkpoint's file bytes live in the first pack (written by the first
+    // save); the rescue copy's are in a later one. Lose the first.
+    let mut packs: Vec<_> = std::fs::read_dir(temp.0.join(".checkpoints/objects/pack"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "pack"))
+        .collect();
+    packs.sort_by_key(|p| std::fs::metadata(p).unwrap().modified().unwrap());
+    assert!(packs.len() >= 2, "{packs:?}");
+    std::fs::remove_file(&packs[0]).unwrap();
+    let before = store_bytes(&temp);
+    for args in [
+        vec!["load", "--continue", "--dry-run"],
+        vec!["load", "--continue", "--yes", "--confirm-unusual"],
+    ] {
+        let out = run(&temp.0, &args);
+        assert_eq!(out.code, 1, "{args:?}: {}{}", out.stdout, out.stderr);
+        assert_eq!(code_of(&out), "restore/source-unreadable", "{}", out.stderr);
+        assert_nothing_changed(&temp, &tree, &bytes);
+        assert_eq!(store_bytes(&temp), before, "no rescue head was made");
+    }
+    // The way back does not need that blob.
+    let abort = run(&temp.0, &["load", "--abort", "--yes", "--confirm-unusual"]);
+    assert_eq!(abort.code, 0, "{}{}", abort.stdout, abort.stderr);
+    assert_eq!(files(&temp), edited());
+}

@@ -282,6 +282,10 @@ pub const PAUSE_POINTS: &[&str] = &[
     // harness that opens a file here proves the second preflight refuses
     // with nothing changed and no interrupted restore on record.
     "restore:rescued-before-intent",
+    // restore: a `--continue` or `--abort` has written everything and has not
+    // yet looked at the tree again. A harness that changes a file here proves
+    // the record is kept (not released) when the tree no longer agrees.
+    "restore:written-before-verify",
     // The Windows backend's two handle-relative operations that used to derive
     // a path from a handle (PR #3 review, F4): a rename has built its request
     // and not issued it; a directory listing has opened its cursor and not
@@ -297,6 +301,7 @@ pub const PAUSE_POINTS: &[&str] = &[
 pub const RESTORE_PAUSE_POINTS: &[&str] = &[
     "restore:resolved-before-unlink",
     "restore:rescued-before-intent",
+    "restore:written-before-verify",
 ];
 
 /// The Windows filesystem backend's slice of [`PAUSE_POINTS`], proven by two

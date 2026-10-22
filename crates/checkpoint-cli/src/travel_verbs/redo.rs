@@ -13,6 +13,10 @@ use super::{notices_json, receipt_json};
 
 pub(crate) fn cmd_redo(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
     let (opened, _) = crate::open(parsed)?;
+    checkpoint_verbs::interrupted::refuse_while_restore_open(
+        &opened.root,
+        "head/interrupted-restore-present",
+    )?;
     let publisher = Publisher::open(&opened.root)?;
     let outcome = redo(&publisher, now_epoch_ms)?;
     let receipt = receipt_json(&outcome.receipt);

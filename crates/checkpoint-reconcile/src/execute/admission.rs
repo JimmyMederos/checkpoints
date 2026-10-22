@@ -50,6 +50,7 @@ pub(crate) enum PendingAdmission {
 pub(crate) struct WitnessedRescue {
     pub(crate) ref_: String,
     pub(crate) head: Option<String>,
+    pub(crate) id: Option<String>,
 }
 
 /// The receipt refusal, shared by the two typed doors that can observe a
@@ -103,6 +104,25 @@ pub(crate) fn blocked_by_record(
     }
 }
 
+/// The record on disk must be, byte for byte in meaning, the one the caller
+/// read and showed the person. Compared whole (`RestoreIntent: PartialEq`), so
+/// a record another process rewrote in between is not "the same restore".
+pub(crate) fn check_supersede(
+    existing: &RestoreInspection,
+    expected: &RestoreIntent,
+) -> Result<(), CheckpointError> {
+    match existing {
+        RestoreInspection::Incomplete(now) if **now == *expected => Ok(()),
+        _ => Err(refuse(
+            "restore/record-changed",
+            "the interrupted-restore record is no longer the one this command read (another \
+             ckpt process finished, replaced or removed it); nothing was changed. Run the \
+             command again to read the record as it is now",
+            JsonObject::new(),
+        )),
+    }
+}
+
 /// Phase 1 + 1b — classification AND binding, the ONLY constructor of
 /// [`PendingAdmission::Resumed`]. RESUME IS NOT A CONSENT BYPASS: only a
 /// RESUMABLE (incomplete) intent admits resume, and only after the
@@ -113,9 +133,27 @@ pub(crate) fn admit(
     authority: &LiveTreeAuthority,
     existing: &RestoreInspection,
     resume: bool,
+    supersede: Option<&RestoreIntent>,
     plan: &RestorePlan,
     control_dir: &Path,
 ) -> Result<PendingAdmission, CheckpointError> {
+    // SUPERSEDING AN INTERRUPTED RESTORE (`--continue` / `--abort`) is a FRESH
+    // run: it measures, asks for consent, probes the files and takes its own
+    // rescue like any other. The only thing it is given is permission to
+    // stand where the record is, and only for the exact record the caller
+    // read: anything else (a different record, none, a finished one, an
+    // unreadable one) means the world moved since, and nothing runs.
+    if let Some(expected) = supersede {
+        if resume {
+            return Err(refuse(
+                "restore/supersede-with-resume",
+                "a run cannot both resume a recorded plan and supersede the record with a fresh one",
+                JsonObject::new(),
+            ));
+        }
+        check_supersede(existing, expected)?;
+        return Ok(PendingAdmission::Fresh);
+    }
     // RESUME IS NOT A CONSENT BYPASS: only a
     // RESUMABLE (incomplete) intent admits resume. None / Complete /
     // Unreadable get typed refusals — resume over corrupt evidence would

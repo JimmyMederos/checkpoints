@@ -290,6 +290,7 @@ fn an_unfinished_restore_blocks_a_load_before_any_rescue() {
         plan_digest: None,
         started_at: "t".into(),
         finished_at: None,
+        lineage: None,
     };
     checkpoint_restore::describe::record_intent(&control, &intent).unwrap();
     let before = rescue_heads(&w.store, "load");

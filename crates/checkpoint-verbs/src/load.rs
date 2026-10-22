@@ -23,15 +23,20 @@ use checkpoint_restore::announce::{
     assess_delete_set, render_announcement, Announcement, Assessment, CapturedPaths,
     DeleteThresholds,
 };
-use checkpoint_restore::execute::{confirm_plan, execute_restore, ExecuteArgs};
+use checkpoint_restore::execute::{
+    confirm_plan, execute_restore_with, ExecuteArgs, RestoreContext,
+};
 use checkpoint_restore::LiveTreeAuthority;
 use checkpoint_store::verbs::{load_head, LoadArgs};
 use checkpoint_store::Publisher;
 
+use crate::interrupted::{bind_root, refuse_if_restore_record_open, RestoreRun};
 use crate::plan::{
     build_restore_plan, captured_paths, floors_inside_root, open_authority, state_floor_rows,
     PlannedRestore,
 };
+use crate::restore_guard::RestoreGuard;
+use crate::source_check::preflight_blobs;
 
 /// The rescue head's basis, so a pre-load rescue is named for what displaced it.
 const RESCUE_BASIS: &str = "load";
@@ -255,6 +260,41 @@ pub fn load_save_file<F>(
 where
     F: Fn() -> u64 + Send + Sync + Clone + 'static,
 {
+    load_save_file_with(
+        publisher,
+        now,
+        name,
+        root,
+        expect_tip,
+        yes,
+        confirm_unusual,
+        accept_different_root,
+        dry_run,
+        thresholds,
+        &RestoreRun::default(),
+    )
+}
+
+/// [`load_save_file`] for a run that may be `ckpt load --continue` (see
+/// [`RestoreRun`]): the same plan, probes, consent, rescue and pointer move,
+/// standing behind the interrupted record it replaces.
+#[allow(clippy::too_many_arguments)]
+pub fn load_save_file_with<F>(
+    publisher: &Publisher,
+    now: F,
+    name: &str,
+    root: Option<&Path>,
+    expect_tip: Option<&str>,
+    yes: bool,
+    confirm_unusual: bool,
+    accept_different_root: bool,
+    dry_run: bool,
+    thresholds: DeleteThresholds,
+    run: &RestoreRun,
+) -> Result<LoadOutcome, checkpoint_format::CheckpointError>
+where
+    F: Fn() -> u64 + Send + Sync + Clone + 'static,
+{
     if name.is_empty() {
         return Err(refuse(
             "load/no-head",
@@ -264,6 +304,9 @@ where
     }
 
     let store_root = publisher.paths().root.clone();
+    // ONE RESTORE AT A TIME (a dry run only asks). Held until this function
+    // returns, pointer move included.
+    RestoreGuard::probe(&store_root)?;
     let reader = heads_reader(publisher);
     let head = reader.read(name).map_err(flatten)?;
     let head_object = head.as_object().cloned().unwrap_or_default();
@@ -275,6 +318,22 @@ where
     let record_id =
         RecordId::from_json_field(head.as_object().and_then(|head| head.get("checkpoint_id")))?;
     let pinned_tip = record_id.as_str().to_string();
+    // `--continue` finishes the move to the checkpoint the interrupted load
+    // recorded; a head that names another one now is refused, never followed.
+    if let Some(source) = &run.source_id {
+        if *source != pinned_tip {
+            return Err(refuse(
+                "restore/target-moved",
+                format!(
+                    "head \"{name}\" now names {}, not {} which the interrupted load was moving \
+                     to; nothing was changed. `ckpt load --abort` puts the tree back",
+                    pinned_tip.chars().take(8).collect::<String>(),
+                    source.chars().take(8).collect::<String>()
+                ),
+                JsonObject::new(),
+            ));
+        }
+    }
     if let Some(expected) = expect_tip.filter(|e| !e.is_empty()) {
         let expected_id = records_reader(publisher)
             .resolve(expected)
@@ -293,6 +352,9 @@ where
         Some(r) => Some(open_authority(r)?),
         None => None,
     };
+    if let Some(authority) = &authority {
+        bind_root(run, authority)?;
+    }
     let files = prepare_files(
         publisher,
         name,
@@ -309,6 +371,20 @@ where
         // THE PIN IS NOT CARRIED ONTO THIS PATH: nothing was written here,
         // and an automatic pin turned a load onto a pruned tip into a
         // refusal when records.resolve refuses collected ids.
+        //
+        // A pointer-only load moves `current`, which is what `save` and the
+        // next rescue are made against: not while a restore is half done.
+        // And a `--continue` has files to put back or it has nothing to do.
+        refuse_if_restore_record_open(&store_root, "restore/incomplete-restore-present")?;
+        if run.is_resolution() {
+            return Err(refuse(
+                "restore/target-damaged",
+                "the checkpoint the interrupted load was moving to no longer carries files that \
+                 can be put back, so there is nothing to continue; `ckpt load --abort` puts the \
+                 tree back from the rescue copy. Nothing was changed",
+                JsonObject::new(),
+            ));
+        }
         let notice = files.notice().cloned();
         let files_state = files.state();
         let pointer_context =
@@ -390,14 +466,30 @@ where
     } = &restored_files.planned;
 
     let authority = open_authority(target_root)?;
+    bind_root(run, &authority)?;
     let blobs = checkpoint_cas::BlobReader::new(publisher.paths());
+    if run.is_resolution() {
+        // A source that cannot be read in full is found now, before consent,
+        // rescue or any change, not in the middle of the write pass.
+        preflight_blobs(&blobs, &restored_files.planned)?;
+    }
     let captured = &restored_files.captured;
+    let ctx = RestoreContext {
+        target: Some(checkpoint_reconcile::RestoreTarget {
+            verb: checkpoint_reconcile::VERB_LOAD.to_string(),
+            target_id: pinned_tip.clone(),
+            target_head: Some(name.to_string()),
+            target_ref: name.to_string(),
+            scope: None,
+        }),
+        supersede: run.supersede.clone(),
+    };
     let args = ExecuteArgs {
         control_dir: store_root.join("restore"),
         resume: false,
         dry_run: true,
     };
-    let preview = execute_restore(
+    let preview = execute_restore_with(
         &authority,
         plan,
         &args,
@@ -406,6 +498,7 @@ where
         Some(&blobs),
         Some(captured),
         thresholds,
+        &ctx,
     )?;
     let announcement = preview.announcement;
     let assessment = assess_delete_set(&announcement, Some(captured), thresholds);
@@ -466,6 +559,11 @@ where
     // ---- RESCUE FIRST, THEN THE TREE, THEN THE POINTER. The rescue is
     // minted off the head the user is standing on RIGHT NOW, which is why
     // it happens before the pointer moves rather than after.
+    // ONE RESTORE AT A TIME: the guard is taken here, once the person has said
+    // yes and just before anything is rescued or changed (a run that only
+    // looks or refuses writes nothing to the store). The executor reads the
+    // restore record again under it.
+    let _guard = RestoreGuard::acquire(&store_root)?;
     let token = confirm_plan(
         &authority,
         plan,
@@ -475,7 +573,7 @@ where
     )?;
     let rescue = StoreRescue {
         store_root: store_root.clone(),
-        basis: RESCUE_BASIS.to_string(),
+        basis: run.basis.unwrap_or(RESCUE_BASIS).to_string(),
         floor_paths: plan.floor_paths.clone(),
         ignore: Some(restored_files.ignore.clone()),
     };
@@ -484,7 +582,7 @@ where
         resume: false,
         dry_run: false,
     };
-    let executed = execute_restore(
+    let executed = execute_restore_with(
         &authority,
         plan,
         &real_args,
@@ -493,6 +591,7 @@ where
         Some(&blobs),
         Some(captured),
         thresholds,
+        &ctx,
     )?;
     let rescue_ref = checkpoint_reconcile::rescue_ref_or_none(executed.rescue_ref.clone());
 

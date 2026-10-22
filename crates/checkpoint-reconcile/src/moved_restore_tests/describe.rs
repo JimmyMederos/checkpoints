@@ -260,6 +260,7 @@ mod describe_tests {
             plan_digest: Some("0".repeat(64)),
             started_at: "2026-08-24T00:00:00Z".into(),
             finished_at: None,
+            lineage: None,
         };
         record_intent(&dir, &intent).unwrap();
 
@@ -674,6 +675,7 @@ mod describe_tests {
             plan_digest: None,
             started_at: "t".into(),
             finished_at: None,
+            lineage: None,
         };
         let mut complete_none = base.clone();
         complete_none.phase = RestorePhase::Complete;

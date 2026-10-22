@@ -142,6 +142,11 @@ pub(super) fn tree_bytes(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
             .collect();
         entries.sort();
         for path in entries {
+            // The restore guard is a lock, not state: it is empty and exists
+            // once any restore has reached the point of taking it.
+            if path.file_name().is_some_and(|name| name == "restore.guard") {
+                continue;
+            }
             if path.is_dir() {
                 visit(base, &path, rows);
             } else {

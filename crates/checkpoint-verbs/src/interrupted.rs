@@ -1,0 +1,516 @@
+//! Resolving an interrupted restore: what `--continue` and `--abort` read from
+//! the record, and every check they make before they plan anything.
+//!
+//! Nothing here changes the tree or the record. The two resolutions are
+//! ordinary restores (`load`, `take`, `restore-files`) given three things by
+//! this module: WHERE to go (the target recorded when the restore began, or
+//! the rescue copy taken before it began), the exact record they stand behind
+//! (so the executor releases that record and no other), and the promise that
+//! the sources they name still exist and read. They plan again from the tree
+//! as it is now, probe it, ask for consent and rescue what they would replace,
+//! exactly like the run they replace; they never replay it. See HAZARDS R1-R12.
+
+use std::path::{Path, PathBuf};
+
+use checkpoint_cas::BlobReader;
+use checkpoint_format::error::refusal;
+use checkpoint_format::{CheckpointError, JsonObject, JsonValue, RecordId};
+use checkpoint_history::heads::HeadStoreReader;
+use checkpoint_history::lanes::{read_manifest, LaneRegistryReader, FILES_LANE};
+use checkpoint_history::records::{EntryState, RecordStoreReader};
+use checkpoint_reconcile::{
+    inspect_intent, interrupted_restore_advice, unreadable_intent_advice, Lineage,
+    RestoreInspection, RestoreIntent, NOTHING_TO_RESCUE,
+};
+use checkpoint_store::Publisher;
+
+use crate::history_error::flatten;
+use crate::restore_guard::RestoreGuard;
+
+/// How one restore run relates to an interrupted restore. The default is an
+/// ordinary run.
+#[derive(Debug, Clone, Default)]
+pub struct RestoreRun {
+    /// The exact record this run replaces (`--continue` / `--abort`).
+    pub supersede: Option<RestoreIntent>,
+    /// The rescue head's basis (`pre-<basis>-MMDD`); the verb's own when `None`.
+    pub basis: Option<&'static str>,
+    /// Resolve the source checkpoint by this exact record id, never by a name
+    /// that could have moved (or by a head that happens to be named like an id).
+    pub source_id: Option<String>,
+    /// `take` only: the selectors recorded with the restore, already
+    /// normalized, used as they are.
+    pub selectors: Option<Vec<String>>,
+    /// `--abort` of a `take`: a selector that names nothing in the rescue copy
+    /// (a file the take created) is reported, not refused.
+    pub lenient_scope: bool,
+    /// `--abort` of a restore into a directory that held nothing: the source's
+    /// entries are treated as none, so that what the restore wrote is removed.
+    pub empty_source: bool,
+}
+
+impl RestoreRun {
+    /// Is this a `--continue` / `--abort` run?
+    pub fn is_resolution(&self) -> bool {
+        self.supersede.is_some()
+    }
+}
+
+/// Which resolution the person asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resolution {
+    Continue,
+    Abort,
+}
+
+impl Resolution {
+    pub fn flag(self) -> &'static str {
+        match self {
+            Resolution::Continue => "--continue",
+            Resolution::Abort => "--abort",
+        }
+    }
+}
+
+/// An interrupted restore whose record can be acted on.
+#[derive(Debug, Clone)]
+pub struct OpenRestore {
+    pub intent: RestoreIntent,
+    pub lineage: Lineage,
+}
+
+impl OpenRestore {
+    /// The directory the restore was into, as the person would type it.
+    pub fn root(&self) -> PathBuf {
+        PathBuf::from(display_root(&self.intent.root))
+    }
+}
+
+fn display_root(root: &str) -> &str {
+    root.strip_prefix(r"\\?\").unwrap_or(root)
+}
+
+fn control_dir(store_root: &Path) -> PathBuf {
+    store_root.join("restore")
+}
+
+fn short(id: &str) -> String {
+    id.chars().take(8).collect()
+}
+
+fn inspect(store_root: &Path) -> Result<RestoreInspection, CheckpointError> {
+    inspect_intent(&control_dir(store_root)).map_err(|e| {
+        refusal(
+            "restore/intent-inspect-failed",
+            e.to_string(),
+            JsonObject::new(),
+        )
+    })
+}
+
+/// The refusal for a record that blocks, with what is half done and how to
+/// resolve it. `code` is the refusing verb's own code; the details are the same
+/// for all of them.
+fn blocked(
+    code: &'static str,
+    prefix: &str,
+    prior: &RestoreIntent,
+    store_root: &Path,
+) -> CheckpointError {
+    let advice = interrupted_restore_advice(prior, &control_dir(store_root));
+    let mut detail = JsonObject::from([
+        ("recover", JsonValue::from(advice.recover.as_str())),
+        ("root", JsonValue::from(prior.root.as_str())),
+        ("phase", JsonValue::from(prior.phase.as_str())),
+        ("rescue_ref", JsonValue::from(prior.rescue_ref.as_str())),
+        (
+            "rescue_head",
+            prior
+                .rescue_head
+                .as_deref()
+                .map_or(JsonValue::Null, JsonValue::from),
+        ),
+    ]);
+    if let Some(lineage) = &prior.lineage {
+        detail.set("verb", JsonValue::from(lineage.target.verb.as_str()));
+    }
+    refusal(code, format!("{prefix}{}", advice.what), detail)
+}
+
+/// THE GUARD EVERY COMMAND THAT SAVES A TREE OR MOVES A HEAD RUNS FIRST. While
+/// a restore is running, or its record is on disk (incomplete, or unreadable
+/// and so possibly incomplete), the tree is half of one checkpoint and half of
+/// another and the heads are what the record's rescue and target are found by:
+/// saving the tree would record the mixture on a line, and moving a head would
+/// change what the person is asked to resolve. `code` is the refusing
+/// command's own refusal code. Reads the record and takes no lock.
+pub fn refuse_while_restore_open(
+    store_root: &Path,
+    code: &'static str,
+) -> Result<(), CheckpointError> {
+    // MUTANT:guard-ignores-a-running-restore
+    RestoreGuard::probe(store_root)?;
+    refuse_if_restore_record_open(store_root, code)
+}
+
+/// The record half of [`refuse_while_restore_open`], for a caller that holds or
+/// has just probed the restore guard itself.
+pub fn refuse_if_restore_record_open(
+    store_root: &Path,
+    code: &'static str,
+) -> Result<(), CheckpointError> {
+    match inspect(store_root)? {
+        RestoreInspection::Incomplete(prior) => Err(blocked(code, "", &prior, store_root)),
+        RestoreInspection::Unreadable { reason } => {
+            let advice = unreadable_intent_advice(&reason, &control_dir(store_root));
+            Err(refusal(
+                code,
+                advice.what,
+                JsonObject::from([("recover", JsonValue::from(advice.recover))]),
+            ))
+        }
+        RestoreInspection::None | RestoreInspection::Complete(_) => Ok(()),
+    }
+}
+
+/// Read the record `--continue` / `--abort` will act on, or say exactly why
+/// there is nothing it can act on. The caller holds no guard yet; this only
+/// reads.
+pub fn open_restore(
+    store_root: &Path,
+    verb: &str,
+    resolution: Resolution,
+) -> Result<OpenRestore, CheckpointError> {
+    let flag = resolution.flag();
+    match inspect(store_root)? {
+        RestoreInspection::None => Err(refusal(
+            "restore/nothing-to-resolve",
+            format!(
+                "`ckpt {verb} {flag}` finishes or undoes a restore that was interrupted, and \
+                 there is no interrupted restore in this store. Nothing was changed"
+            ),
+            JsonObject::new(),
+        )),
+        RestoreInspection::Complete(done) => Err(refusal(
+            "restore/nothing-to-resolve",
+            format!(
+                "`ckpt {verb} {flag}` finishes or undoes a restore that was interrupted, and the \
+                 last restore into {} finished at {}. Nothing was changed",
+                display_root(&done.root),
+                done.finished_at.as_deref().unwrap_or("an unrecorded time"),
+            ),
+            JsonObject::new(),
+        )),
+        RestoreInspection::Unreadable { reason } => {
+            let advice = unreadable_intent_advice(&reason, &control_dir(store_root));
+            Err(refusal(
+                "restore/intent-unreadable",
+                advice.what,
+                JsonObject::from([("recover", JsonValue::from(advice.recover))]),
+            ))
+        }
+        RestoreInspection::Incomplete(prior) => {
+            let Some(lineage) = prior.lineage.clone() else {
+                return Err(blocked(
+                    "restore/record-cannot-be-resolved",
+                    &format!("`ckpt {verb} {flag}` cannot act on this record: "),
+                    &prior,
+                    store_root,
+                ));
+            };
+            if lineage.target.verb != verb {
+                let other = &lineage.target.verb;
+                return Err(refusal(
+                    "restore/wrong-verb-for-record",
+                    format!(
+                        "the interrupted restore in this store was a `{other}` (into {}, moving \
+                         to \"{}\"); resolve it with `ckpt {other} {flag}`, not `ckpt {verb} \
+                         {flag}`. Nothing was changed",
+                        display_root(&prior.root),
+                        lineage.target.target_ref,
+                    ),
+                    JsonObject::from([
+                        ("verb", JsonValue::from(other.as_str())),
+                        ("recover", JsonValue::from(format!("ckpt {other} {flag}"))),
+                    ]),
+                ));
+            }
+            Ok(OpenRestore {
+                intent: *prior,
+                lineage,
+            })
+        }
+    }
+}
+
+fn record_present(
+    publisher: &Publisher,
+    id: &str,
+) -> Result<Option<checkpoint_format::records::CheckpointRecord>, CheckpointError> {
+    let record_id = RecordId::new(id)?;
+    let read = RecordStoreReader::new(&publisher.paths().records_dir)
+        .read_if_present(&record_id)
+        .map_err(flatten)?;
+    if read.state != EntryState::Present {
+        return Ok(None);
+    }
+    Ok(read.record)
+}
+
+/// What `--continue` moves to. The checkpoint recorded when the restore began
+/// must still exist and read; for `load`, the head it was loading must still
+/// name it (loading moves the head's pointer, and a head that has moved since
+/// would end with the files of one checkpoint under the pointer of another).
+/// Never substitutes anything: a target that is gone or changed is refused with
+/// the way out.
+pub fn continue_run(
+    publisher: &Publisher,
+    open: &OpenRestore,
+) -> Result<RestoreRun, CheckpointError> {
+    let target = &open.lineage.target;
+    let verb = &target.verb;
+    let id = &target.target_id;
+    let flag = Resolution::Continue.flag();
+    let abort_hint = format!(
+        "`ckpt {verb} --abort` puts the tree back from the rescue copy without needing the \
+         target"
+    );
+    let damaged = |error: &CheckpointError| {
+        refusal(
+            "restore/target-damaged",
+            format!(
+                "`ckpt {verb} {flag}` finishes the move to checkpoint {}, whose files cannot be \
+                 read ({}: {}). {abort_hint}. Nothing was changed",
+                short(id),
+                error.code,
+                error.message
+            ),
+            JsonObject::from([
+                ("target", JsonValue::from(id.as_str())),
+                ("recover", JsonValue::from(format!("ckpt {verb} --abort"))),
+            ]),
+        )
+    };
+    let record = match record_present(publisher, id) {
+        Ok(Some(record)) => record,
+        Ok(None) => {
+            return Err(refusal(
+                "restore/target-missing",
+                format!(
+                    "`ckpt {verb} {flag}` finishes the move to checkpoint {}, and that \
+                     checkpoint is no longer in the store. {abort_hint}. Nothing was changed",
+                    short(id)
+                ),
+                JsonObject::from([
+                    ("target", JsonValue::from(id.as_str())),
+                    ("recover", JsonValue::from(format!("ckpt {verb} --abort"))),
+                ]),
+            ))
+        }
+        Err(error) => return Err(damaged(&error)),
+    };
+    // The target must READ: a lane that is damaged would fail in the middle of
+    // the write pass, after the delete pass.
+    let blobs = BlobReader::new(publisher.paths());
+    if let Err(error) = read_manifest(
+        &blobs,
+        &LaneRegistryReader::engine_lanes(),
+        &record,
+        FILES_LANE,
+    ) {
+        return Err(damaged(&flatten(error)));
+    }
+    if verb == checkpoint_reconcile::VERB_LOAD {
+        let head = target.target_head.as_deref().unwrap_or_default();
+        let reader = HeadStoreReader::new(
+            &publisher.paths().heads_dir,
+            &publisher.paths().current_file,
+        );
+        let now = match reader.exists(head).map_err(flatten)? {
+            false => None,
+            true => reader
+                .read(head)
+                .map_err(flatten)?
+                .as_object()
+                .and_then(|o| o.get("checkpoint_id"))
+                .and_then(JsonValue::as_str)
+                .map(str::to_string),
+        };
+        if now.as_deref() != Some(id.as_str()) {
+            let said = match &now {
+                Some(now) => format!("now names {}", short(now)),
+                None => "no longer exists".to_string(),
+            };
+            return Err(refusal(
+                "restore/target-moved",
+                format!(
+                    "`ckpt load {flag}` finishes loading head \"{head}\" at {}, and \"{head}\" \
+                     {said}. It will not load a different checkpoint than the one the \
+                     interrupted load was moving to. {abort_hint}. Nothing was changed",
+                    short(id)
+                ),
+                JsonObject::from([
+                    ("head", JsonValue::from(head)),
+                    ("recorded", JsonValue::from(id.as_str())),
+                    (
+                        "now",
+                        now.as_deref().map_or(JsonValue::Null, JsonValue::from),
+                    ),
+                    ("recover", JsonValue::from("ckpt load --abort")),
+                ]),
+            ));
+        }
+    }
+    Ok(RestoreRun {
+        supersede: Some(open.intent.clone()),
+        source_id: Some(id.clone()),
+        selectors: target.scope.clone(),
+        ..RestoreRun::default()
+    })
+}
+
+/// What `--abort` goes back to: the rescue copy taken before the restore
+/// began, found by its recorded id. A rescue that is missing or damaged is
+/// never replaced by a guess (the head's present tip, a newer rescue, the
+/// target): the person is told what is wrong and what is left to do.
+///
+/// A directory that held nothing when the restore began has no rescue copy;
+/// going back then means removing what the restore wrote, under the ignore
+/// patterns the restore used, which are the target's. That needs the target.
+pub fn abort_run(publisher: &Publisher, open: &OpenRestore) -> Result<RestoreRun, CheckpointError> {
+    let target = &open.lineage.target;
+    let verb = &target.verb;
+    let blobs = BlobReader::new(publisher.paths());
+    let intent_file = control_dir(&publisher.paths().root)
+        .join(checkpoint_reconcile::describe::RESTORE_INTENT_FILE);
+    let by_hand = format!(
+        "By hand: look at the tree, then `ckpt {verb} --continue` finishes the move instead, or \
+         move {} aside (rename it, keep it) to clear the record",
+        intent_file.display()
+    );
+    let (source_id, empty_source) = if open.intent.rescue_ref == NOTHING_TO_RESCUE {
+        let id = target.target_id.clone();
+        let readable = record_present(publisher, &id)
+            .ok()
+            .flatten()
+            .is_some_and(|record| {
+                read_manifest(
+                    &blobs,
+                    &LaneRegistryReader::engine_lanes(),
+                    &record,
+                    FILES_LANE,
+                )
+                .is_ok()
+            });
+        if !readable {
+            return Err(refusal(
+                "restore/abort-needs-target",
+                format!(
+                    "the directory held nothing to rescue when this restore began, so going back \
+                     means removing what the restore wrote, under the ignore patterns of \
+                     checkpoint {}, and that checkpoint is missing or unreadable. {by_hand}. \
+                     Nothing was changed",
+                    short(&id)
+                ),
+                JsonObject::from([("target", JsonValue::from(id.as_str()))]),
+            ));
+        }
+        (id, true)
+    } else {
+        let Some(id) = open.lineage.rescue_id.clone() else {
+            return Err(refusal(
+                "restore/rescue-unidentified",
+                format!(
+                    "this record names its rescue copy as \"{}\" but not by the id `--abort` \
+                     needs, so ckpt will not guess which checkpoint that is. {by_hand}. Nothing \
+                     was changed",
+                    open.intent.rescue_ref
+                ),
+                JsonObject::from([(
+                    "rescue_ref",
+                    JsonValue::from(open.intent.rescue_ref.as_str()),
+                )]),
+            ));
+        };
+        let damaged = |error: &CheckpointError| {
+            refusal(
+                "restore/rescue-damaged",
+                format!(
+                    "the rescue copy taken before this restore began (checkpoint {}) cannot be \
+                     read ({}: {}), so it cannot be put back. {by_hand}. Nothing was changed",
+                    short(&id),
+                    error.code,
+                    error.message
+                ),
+                JsonObject::from([("rescue_id", JsonValue::from(id.as_str()))]),
+            )
+        };
+        let record = match record_present(publisher, &id) {
+            Ok(Some(record)) => record,
+            Ok(None) => {
+                return Err(refusal(
+                    "restore/rescue-missing",
+                    format!(
+                        "the rescue copy taken before this restore began (checkpoint {}{}) is no \
+                     longer in the store, so there is nothing to put the tree back to. {by_hand}. \
+                     Nothing was changed",
+                        short(&id),
+                        open.intent
+                            .rescue_head
+                            .as_deref()
+                            .map(|h| format!(", head \"{h}\""))
+                            .unwrap_or_default(),
+                    ),
+                    JsonObject::from([("rescue_id", JsonValue::from(id.as_str()))]),
+                ))
+            }
+            Err(error) => return Err(damaged(&error)),
+        };
+        if let Err(error) = read_manifest(
+            &blobs,
+            &LaneRegistryReader::engine_lanes(),
+            &record,
+            FILES_LANE,
+        ) {
+            return Err(damaged(&flatten(error)));
+        }
+        (id, false)
+    };
+    Ok(RestoreRun {
+        supersede: Some(open.intent.clone()),
+        basis: Some("abort"),
+        source_id: Some(source_id),
+        selectors: target.scope.clone(),
+        lenient_scope: target.scope.is_some(),
+        empty_source,
+    })
+}
+
+/// The directory the run must stand in is the one the restore was into, and
+/// the very same directory (not one of the same name created since).
+pub fn bind_root(
+    run: &RestoreRun,
+    authority: &checkpoint_restore::LiveTreeAuthority,
+) -> Result<(), CheckpointError> {
+    let Some(prior) = &run.supersede else {
+        return Ok(());
+    };
+    let now = authority.identity_summary();
+    if now != prior.root_id {
+        return Err(refusal(
+            "restore/root-changed",
+            format!(
+                "{} is not the directory the interrupted restore was into (it has been deleted \
+                 and created again, or replaced); `--continue` and `--abort` act on that \
+                 directory and no other. Nothing was changed",
+                display_root(&prior.root)
+            ),
+            JsonObject::from([
+                ("root", JsonValue::from(prior.root.as_str())),
+                ("recorded_identity", JsonValue::from(prior.root_id.as_str())),
+                ("identity", JsonValue::from(now)),
+            ]),
+        ));
+    }
+    Ok(())
+}

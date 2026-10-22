@@ -13,6 +13,10 @@ use super::{notices_json, receipt_json};
 
 pub(crate) fn cmd_undo(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
     let (opened, _) = crate::open(parsed)?;
+    checkpoint_verbs::interrupted::refuse_while_restore_open(
+        &opened.root,
+        "head/interrupted-restore-present",
+    )?;
     let publisher = Publisher::open(&opened.root)?;
     let outcome = undo(&publisher, now_epoch_ms, parsed.flag_bool("escalate"))?;
     let receipt = receipt_json(&outcome.receipt);

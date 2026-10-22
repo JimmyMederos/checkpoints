@@ -251,7 +251,8 @@ fn verb_pause_surfaces_are_exact() {
         checkpoint_format::seam::RESTORE_PAUSE_POINTS,
         &[
             "restore:resolved-before-unlink",
-            "restore:rescued-before-intent"
+            "restore:rescued-before-intent",
+            "restore:written-before-verify"
         ]
     );
     assert!(checkpoint_format::seam::PAUSE_POINTS.contains(&"restore:rescued-before-intent"));

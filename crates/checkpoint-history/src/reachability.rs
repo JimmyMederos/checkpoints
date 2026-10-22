@@ -486,6 +486,38 @@ pub fn collect_roots(
                         }
                     }
                 }
+                // AN OPEN RESTORE CAN BE FINISHED (`--continue`) OR UNDONE
+                // (`--abort`) ONLY WHILE BOTH ENDS EXIST: the checkpoint it was
+                // moving to, the rescue copy taken before it began, and every
+                // rescue copy a later pass took. A head that moved or was
+                // deleted since must not let any of them be collected.
+                let open = js_field(&intent, "phase")
+                    .map(js_string)
+                    .is_none_or(|phase| phase != "complete");
+                if let (true, Some(lineage)) = (open, js_field(&intent, "lineage")) {
+                    // MUTANT:roots-drop-the-restore-lineage
+                    let mut pinned: Vec<(String, &JsonValue)> = Vec::new();
+                    if let Some(id) = js_field(lineage, "target_id") {
+                        pinned.push(("target".to_string(), id));
+                    }
+                    if let Some(id) = js_field(lineage, "rescue_id").filter(|v| js_truthy(v)) {
+                        pinned.push(("rescue".to_string(), id));
+                    }
+                    if let Some(JsonValue::Array(later)) = js_field(lineage, "later_rescues") {
+                        for (n, note) in later.iter().enumerate() {
+                            if let Some(id) = js_field(note, "rescue_id").filter(|v| js_truthy(v)) {
+                                pinned.push((format!("rescue-{}", n + 2), id));
+                            }
+                        }
+                    }
+                    for (label, id) in pinned {
+                        if let Some(outcome) =
+                            add_root(&mut roots, &mut seen, RootKind::RestoreIntent, &label, id)
+                        {
+                            return Ok(outcome);
+                        }
+                    }
+                }
             }
             Ok(None) => {}
             Err(err) => {

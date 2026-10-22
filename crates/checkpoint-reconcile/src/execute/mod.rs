@@ -19,6 +19,7 @@ mod delete_pass;
 mod husk_finalize;
 mod preflight;
 mod rescue_intent;
+mod verify;
 mod write_pass;
 
 use std::path::PathBuf;
@@ -33,7 +34,7 @@ use crate::announce::{
 };
 use crate::describe::{
     apply_emptied_report, derive_emptied_directories, describe_delete_set, describe_write_set,
-    inspect_intent, record_intent,
+    inspect_intent, record_intent, RestoreIntent, RestoreTarget,
 };
 use crate::RescueSink;
 
@@ -326,7 +327,25 @@ pub(crate) struct Site<'a> {
     pub(crate) root_real: std::path::PathBuf,
 }
 
-/// Perform the destructive restore.
+/// What a run knows beyond its plan: what it is FOR, and which interrupted
+/// restore (if any) it replaces. The default is an ordinary run that records
+/// no target and stands behind no interrupted record.
+#[derive(Debug, Clone, Default)]
+pub struct RestoreContext {
+    /// Recorded in the durable intent of a first run, so that `--continue` and
+    /// `--abort` can later say where to. Ignored when `supersede` is set (the
+    /// superseded record's own target carries on).
+    pub target: Option<RestoreTarget>,
+    /// THE EXACT RECORD this run replaces (`--continue` / `--abort`): the one
+    /// the caller read, showed the person and checked. The run is otherwise
+    /// FRESH: it re-measures the tree as it is now, probes the files, asks for
+    /// consent against what it measured and takes its own rescue before
+    /// anything changes. It does not replay the old plan, and the old record is
+    /// replaced only once the new rescue exists. See `docs/HAZARDS.md` R1.
+    pub supersede: Option<RestoreIntent>,
+}
+
+/// Perform the destructive restore (an ordinary run: see [`RestoreContext`]).
 ///
 /// The eight-parameter signature is the PUBLIC API (pinned by every
 /// caller); the allow applies to this
@@ -342,6 +361,32 @@ pub fn execute_restore<S: RescueSink>(
     blobs: Option<&BlobReader>,
     captured_paths: Option<&CapturedPaths>,
     thresholds: DeleteThresholds,
+) -> Result<ExecuteOutcome, CheckpointError> {
+    execute_restore_with(
+        authority,
+        plan,
+        args,
+        confirmation,
+        rescue,
+        blobs,
+        captured_paths,
+        thresholds,
+        &RestoreContext::default(),
+    )
+}
+
+/// [`execute_restore`] with a [`RestoreContext`].
+#[allow(clippy::too_many_arguments)]
+pub fn execute_restore_with<S: RescueSink>(
+    authority: &crate::LiveTreeAuthority,
+    plan: &RestorePlan,
+    args: &ExecuteArgs,
+    confirmation: Option<&ConsentToken>,
+    rescue: Option<&S>,
+    blobs: Option<&BlobReader>,
+    captured_paths: Option<&CapturedPaths>,
+    thresholds: DeleteThresholds,
+    ctx: &RestoreContext,
 ) -> Result<ExecuteOutcome, CheckpointError> {
     // THE ORCHESTRATOR IS A SEQUENCER: every phase body
     // lives in a typed `phase_*` function in a sibling module, moved
@@ -361,8 +406,17 @@ pub fn execute_restore<S: RescueSink>(
                     JsonObject::new(),
                 )
             })?;
-            if let Some(blocked) = admission::blocked_by_record(&existing, &args.control_dir) {
-                return Err(blocked);
+            match &ctx.supersede {
+                // The rehearsal of `--continue`/`--abort` stands where the
+                // real run would: behind the exact record it would replace.
+                Some(expected) => admission::check_supersede(&existing, expected)?,
+                None => {
+                    if let Some(blocked) =
+                        admission::blocked_by_record(&existing, &args.control_dir)
+                    {
+                        return Err(blocked);
+                    }
+                }
             }
         }
         return phase_dry_run(authority, plan, captured_paths, thresholds);
@@ -382,7 +436,14 @@ pub fn execute_restore<S: RescueSink>(
     // exists ONLY if the recorded root witness and plan digest validated
     // against this run. A fresh run stays pending: its consent is judged
     // after measurement, exactly where the ceremony always fired.
-    let pending = admission::admit(authority, &existing, args.resume, plan, &args.control_dir)?;
+    let pending = admission::admit(
+        authority,
+        &existing,
+        args.resume,
+        ctx.supersede.as_ref(),
+        plan,
+        &args.control_dir,
+    )?;
 
     // ---- 0b. ANNOUNCEMENT + ASSESSMENT, from the SAME derivation the
     // dry-run uses — computed BEFORE any consent comparison, so the token
@@ -437,6 +498,7 @@ pub fn execute_restore<S: RescueSink>(
         &witnessed,
         &announcement,
         &assessment,
+        ctx,
     )?;
 
     // THE INTENT EXISTS AND NAMES THE RESCUE, AND STILL NOTHING IS UNLINKED.
@@ -471,6 +533,13 @@ pub fn execute_restore<S: RescueSink>(
         })?;
     let husks = husk_finalize::phase_husk_pass(&site, &emptied_for_husks)?;
     crash_point("restore:husks-done-complete-pending");
+
+    // ---- 6b. A RESTORE THAT REPLACES AN INTERRUPTED ONE RELEASES THE RECORD
+    // ONLY AFTER THE TREE HAS BEEN LOOKED AT AGAIN AND AGREES WITH THE PLAN.
+    if ctx.supersede.is_some() {
+        checkpoint_format::seam::pause_point("restore:written-before-verify");
+        verify::verify_outcome(&site)?;
+    }
 
     // ---- 7. DONE
     husk_finalize::finalize_intent(site.control_dir, &mut intent)?;

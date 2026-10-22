@@ -48,6 +48,7 @@ impl RescueSink for FakeRescue {
         Ok(RescueRef {
             ref_: "restore-rescue@cafe".to_string(),
             head: Some("restore-rescue".to_string()),
+            id: None,
         })
     }
 }

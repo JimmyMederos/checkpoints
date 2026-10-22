@@ -5,9 +5,9 @@
 use checkpoint_format::{CheckpointError, JsonObject};
 
 use super::admission::{Admission, WitnessedRescue};
-use super::{now_iso, refuse, Site};
+use super::{now_iso, refuse, RestoreContext, Site};
 use crate::announce::Announcement;
-use crate::describe::{RestoreIntent, RestorePhase};
+use crate::describe::{Lineage, RescueNote, RestoreIntent, RestorePhase};
 use crate::RescueSink;
 
 /// Phase 2 — RESCUE FIRST. Nothing below this line may run before it. On
@@ -35,6 +35,7 @@ pub(crate) fn phase_rescue<S: RescueSink>(
         Admission::Resumed { prior } => (prior.rescue_ref.clone(), prior.rescue_head.clone()),
         Admission::Fresh(_) => (String::new(), None),
     };
+    let mut rescue_id: Option<String> = None;
     let (rescue_ref, rescue_head) = if !carried.0.is_empty() {
         carried
     } else {
@@ -48,6 +49,7 @@ pub(crate) fn phase_rescue<S: RescueSink>(
             )
         })?;
         let r = rescue.capture(&site.root_real)?;
+        rescue_id = r.id;
         (r.ref_, r.head)
     };
     if rescue_ref.is_empty() {
@@ -60,6 +62,7 @@ pub(crate) fn phase_rescue<S: RescueSink>(
     Ok(WitnessedRescue {
         ref_: rescue_ref,
         head: rescue_head,
+        id: rescue_id,
     })
 }
 
@@ -73,6 +76,7 @@ pub(crate) fn mint_or_carry_intent(
     witnessed: &WitnessedRescue,
     announcement: &Announcement,
     assessment: &crate::announce::Assessment,
+    ctx: &RestoreContext,
 ) -> Result<RestoreIntent, CheckpointError> {
     // On a resume the ORIGINAL durable evidence is PRESERVED verbatim —
     // consent decision, announced totals, unusual reasons, start time,
@@ -84,12 +88,52 @@ pub(crate) fn mint_or_carry_intent(
         Admission::Resumed { prior } => (**prior).clone(),
         Admission::Fresh(vf) => {
             let token = vf.token;
+            // WHERE THIS RESTORE CAME FROM. A first run records what it is for
+            // and the rescue it just took. A run that SUPERSEDES an interrupted
+            // record keeps that record's origin: its target, its ORIGINAL
+            // rescue (the one `--abort` goes back to, however many passes
+            // follow) and every rescue taken since, and adds the rescue this
+            // pass just took.
+            let (rescue_ref, rescue_head, lineage) = match &ctx.supersede {
+                Some(prior) => {
+                    let Some(mut lineage) = prior.lineage.clone() else {
+                        return Err(refuse(
+                            "restore/no-lineage",
+                            "the interrupted record does not say what the restore was for, so it cannot be superseded",
+                            JsonObject::new(),
+                        ));
+                    };
+                    lineage.attempt += 1;
+                    if witnessed.ref_ != crate::NOTHING_TO_RESCUE {
+                        lineage.later_rescues.push(RescueNote {
+                            rescue_ref: witnessed.ref_.clone(),
+                            rescue_head: witnessed.head.clone(),
+                            rescue_id: witnessed.id.clone(),
+                        });
+                    }
+                    (
+                        prior.rescue_ref.clone(),
+                        prior.rescue_head.clone(),
+                        Some(lineage),
+                    )
+                }
+                None => (
+                    witnessed.ref_.to_string(),
+                    witnessed.head.clone(),
+                    ctx.target.clone().map(|target| Lineage {
+                        target,
+                        rescue_id: witnessed.id.clone(),
+                        later_rescues: Vec::new(),
+                        attempt: 1,
+                    }),
+                ),
+            };
             RestoreIntent {
                 phase: RestorePhase::Rescued,
                 root: site.root_real.to_string_lossy().to_string(),
                 root_id: root_id.clone(),
-                rescue_ref: witnessed.ref_.to_string(),
-                rescue_head: witnessed.head.clone(),
+                rescue_ref,
+                rescue_head,
                 announced: crate::describe::AnnouncedTotals {
                     count: announcement.count(),
                     total_bytes: announcement.total_bytes(),
@@ -108,6 +152,7 @@ pub(crate) fn mint_or_carry_intent(
                 plan_digest: Some(token.plan_digest.clone()),
                 started_at: now_iso(),
                 finished_at: None,
+                lineage,
             }
         }
     };

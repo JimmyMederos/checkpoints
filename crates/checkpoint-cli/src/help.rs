@@ -314,6 +314,7 @@ why for each. It writes nothing; add the lines yourself if you agree.",
             "ckpt load <head> [--at <serial>] [--root <dir>] --dry-run   # ALWAYS FIRST",
             "ckpt load <head> [--at <serial>] [--root <dir>] --yes [--confirm-unusual]",
             "    [--accept-different-root]",
+            "ckpt load --continue | --abort [--dry-run | --yes [--confirm-unusual]]",
         ],
         about: "\
 Makes <head> current and makes the working tree match it. THIS DELETES FILES
@@ -325,9 +326,27 @@ Always look first: --dry-run prints exactly what would be deleted and
 overwritten and changes nothing. Without --yes the command prints the same
 plan and refuses. A delete of work no checkpoint ever captured needs
 --confirm-unusual as well. A directory other than the one the checkpoint
-was saved from needs --accept-different-root.",
+was saved from needs --accept-different-root.
+
+If a load stops part way (a file was read-only or held open, the machine
+died), the tree is half one checkpoint and half the other and ckpt refuses
+`save` and every restore until you decide. `ckpt load --continue` finishes
+the move to the checkpoint that load was going to; `ckpt load --abort` puts
+the files back as they were before it began. Neither replays the old plan: each
+looks at the files as they are now, shows what it would do (--dry-run), asks
+for --yes, and saves what it would replace on a new rescue head first, so
+changes you made since the stop are kept. They take no <head> and no --root:
+the record says which.",
         flags: &[
             ("--at <serial>", "load an earlier checkpoint on that head"),
+            (
+                "--continue",
+                "finish an interrupted load (no <head>, no --root)",
+            ),
+            (
+                "--abort",
+                "put the files back as they were before the interrupted load",
+            ),
             ("--root <dir>", "the directory to change (default: here)"),
             ("--dry-run", "print the plan and change nothing"),
             ("--yes", "go ahead (after reading the plan)"),
@@ -341,7 +360,12 @@ was saved from needs --accept-different-root.",
             ),
         ],
         exit: "",
-        examples: &["ckpt load main --dry-run", "ckpt load main --yes"],
+        examples: &[
+            "ckpt load main --dry-run",
+            "ckpt load main --yes",
+            "ckpt load --continue --dry-run",
+            "ckpt load --abort --yes",
+        ],
     },
     Verb {
         name: "take",
@@ -351,6 +375,7 @@ was saved from needs --accept-different-root.",
             "ckpt take <ref> [--root <dir>] --dry-run -- <paths>...   # ALWAYS FIRST",
             "ckpt take <ref> [--root <dir>] --yes [--confirm-unusual]",
             "    [--accept-different-root] -- <paths>...",
+            "ckpt take --continue | --abort [--dry-run | --yes [--confirm-unusual]]",
         ],
         about: "\
 Copies the named files or directories from a checkpoint into the working
@@ -359,9 +384,26 @@ current versions are saved first on a pre-take-* head. The -- before the
 paths is required: it is what makes a path a path and never a flag.
 
 --dry-run prints the whole plan and changes nothing; without --yes the
-command prints the plan and refuses.",
+command prints the plan and refuses.
+
+If a take stops part way, ckpt refuses `save` and every restore until you
+decide. `ckpt take --continue` finishes taking the same paths from the same
+checkpoint; `ckpt take --abort` takes the same paths back from the rescue copy
+made before the take began (a file the take created, which the rescue copy
+does not hold, is left where it is and named: a take never deletes). Neither
+replays the old plan: each looks at the files as they are now, shows what it
+would do (--dry-run), asks for --yes and saves what it would overwrite on a new
+rescue head first. They take no <ref>, no paths and no --root.",
         flags: &[
             ("--root <dir>", "the directory to change (default: here)"),
+            (
+                "--continue",
+                "finish an interrupted take (no <ref>, no paths, no --root)",
+            ),
+            (
+                "--abort",
+                "take the same paths back from the rescue copy made before the take",
+            ),
             ("--dry-run", "print the plan and change nothing"),
             ("--yes", "go ahead (after reading the plan)"),
             (
@@ -377,6 +419,8 @@ command prints the plan and refuses.",
         examples: &[
             "ckpt take main --dry-run -- src/lib.rs",
             "ckpt take 3fa9c1d2 --yes -- docs/",
+            "ckpt take --continue --dry-run",
+            "ckpt take --abort --yes",
         ],
     },
     Verb {
@@ -387,6 +431,7 @@ command prints the plan and refuses.",
             "ckpt restore-files [<ref>] [--root <dir>] --dry-run   # ALWAYS FIRST",
             "ckpt restore-files [<ref>] [--root <dir>] --yes [--confirm-unusual]",
             "    [--accept-different-root]",
+            "ckpt restore-files --continue | --abort [--dry-run | --yes [--confirm-unusual]]",
         ],
         about: "\
 Makes the directory match the checkpoint exactly: files not in the
@@ -398,9 +443,24 @@ move. A directory that was empty has nothing to save, and no head is made.
 Without --yes the command prints the same plan and refuses. A delete of
 work no checkpoint ever captured needs --confirm-unusual as well. This is
 also how a deleted workspace is brought back from its rescue head:
-`ckpt restore-files <rescue head> --root <empty dir> --yes`.",
+`ckpt restore-files <rescue head> --root <empty dir> --yes`.
+
+If a restore-files stops part way, ckpt refuses `save` and every restore until
+you decide. `ckpt restore-files --continue` finishes the move to the checkpoint
+it was going to; `ckpt restore-files --abort` puts the files back as they were
+before it began. Neither replays the old plan: each looks at the files as they
+are now, shows what it would do (--dry-run), asks for --yes and saves what it
+would replace on a new rescue head first. They take no <ref> and no --root.",
         flags: &[
             ("--root <dir>", "the directory to change (default: here)"),
+            (
+                "--continue",
+                "finish an interrupted restore (no <ref>, no --root)",
+            ),
+            (
+                "--abort",
+                "put the files back as they were before the interrupted restore",
+            ),
             ("--dry-run", "print the plan and change nothing"),
             ("--yes", "go ahead (after reading the plan)"),
             (
@@ -416,6 +476,8 @@ also how a deleted workspace is brought back from its rescue head:
         examples: &[
             "ckpt restore-files main --dry-run",
             "ckpt restore-files 3fa9c1d2 --yes",
+            "ckpt restore-files --continue --dry-run",
+            "ckpt restore-files --abort --yes",
         ],
     },
     Verb {
@@ -1087,9 +1149,11 @@ mod tests {
     fn every_flag_a_commands_source_reads_is_on_that_commands_page() {
         // (source text, the commands that live in it)
         let sources: Vec<(&str, &[&str])> = vec![
+            (include_str!("mutations.rs"), &["init", "save"]),
+            (include_str!("restore_files_verb.rs"), &["restore-files"]),
             (
-                include_str!("mutations.rs"),
-                &["init", "save", "restore-files"],
+                include_str!("file_verbs/resolve.rs"),
+                &["load", "take", "restore-files"],
             ),
             (include_str!("head_verbs/fork.rs"), &["fork"]),
             (include_str!("head_verbs/delete.rs"), &["delete"]),

@@ -446,3 +446,84 @@ fn unknown_head_keys_ride_through_readers_and_the_stamp_survives_a_real_checkpoi
         .any(|root| format!("{root:?}").contains("pre-main-x")));
     std::fs::remove_dir_all(root).unwrap();
 }
+
+fn open_restore_intent(root: &std::path::Path, phase: &str, ids: [&str; 3], later_head: &str) {
+    let finished = if phase == "complete" {
+        r#","finished_at":"2026-01-01T00:00:00.000Z""#
+    } else {
+        ""
+    };
+    std::fs::create_dir_all(root.join("restore")).unwrap();
+    std::fs::write(
+        root.join("restore/restore-intent.json"),
+        format!(
+            r#"{{"phase":"{phase}","rescue_head":"gone-head","rescue_ref":"gone-head@x"{finished},
+"lineage":{{"verb":"load","target_id":"{}","target_head":"main","target_ref":"main","scope":null,
+"rescue_id":"{}","later_rescues":[{{"rescue_ref":"{later_head}@y","rescue_head":"{later_head}","rescue_id":"{}"}}],"attempt":2}}}}"#,
+            ids[0], ids[1], ids[2]
+        ),
+    )
+    .unwrap();
+}
+
+/// R10. While a restore is open, the checkpoint it is moving to, the rescue copy
+/// taken before it began and every later rescue copy are kept even when no
+/// head names them (the head moved, was deleted, or was closed). Once the
+/// restore is complete they are ordinary garbage again.
+#[test]
+fn the_target_and_every_rescue_of_an_open_restore_survive_collection() {
+    let root = fixture();
+    let ids = [
+        checkpoint_store_test_record(&root, 101),
+        checkpoint_store_test_record(&root, 102),
+        checkpoint_store_test_record(&root, 103),
+    ];
+    let file = |id: &str| {
+        root.join("records")
+            .join(&id[..2])
+            .join(format!("{id}.json"))
+    };
+    open_restore_intent(&root, "writing", [&ids[0], &ids[1], &ids[2]], "gone-too");
+    let outcome = gc(&root, true, CLOCK);
+    for id in &ids {
+        assert!(
+            file(id).exists(),
+            "{id} was collected while the restore is open"
+        );
+    }
+    drop(outcome);
+
+    open_restore_intent(&root, "complete", [&ids[0], &ids[1], &ids[2]], "gone-too");
+    gc(&root, true, CLOCK);
+    for id in &ids {
+        assert!(
+            !file(id).exists(),
+            "{id} should be garbage once the restore is complete"
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn checkpoint_store_test_record(root: &std::path::Path, nonce: i64) -> String {
+    super::support::add_record(root, nonce)
+}
+
+/// R10, heads. A later pass's rescue head is never closed by the retention
+/// bound while the restore is open.
+#[test]
+fn the_rescue_heads_of_later_passes_are_never_closed_while_the_restore_is_open() {
+    let root = fixture();
+    add_rescue_heads(&root, 10);
+    let ids = [
+        checkpoint_store_test_record(&root, 201),
+        checkpoint_store_test_record(&root, 202),
+        checkpoint_store_test_record(&root, 203),
+    ];
+    // `pre-main-00` is the oldest, the first the bound would close.
+    open_restore_intent(&root, "writing", [&ids[0], &ids[1], &ids[2]], "pre-main-00");
+    let outcome = gc(&root, true, CLOCK);
+    let closed = names(&rescue_report(&outcome), "closed");
+    assert!(!closed.contains(&"pre-main-00".to_string()), "{closed:?}");
+    assert!(root.join("heads/pre-main-00.json").exists());
+    std::fs::remove_dir_all(root).unwrap();
+}

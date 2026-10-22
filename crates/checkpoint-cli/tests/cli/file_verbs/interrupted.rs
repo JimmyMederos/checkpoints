@@ -65,8 +65,8 @@ fn save_refuses_while_a_restore_is_interrupted_and_writes_nothing() {
         out.stderr
     );
     assert!(
-        out.stderr.contains("restore-intent.json"),
-        "names the file to delete: {}",
+        out.stderr.contains("ckpt load --continue") && out.stderr.contains("ckpt load --abort"),
+        "names the commands that resolve it: {}",
         out.stderr
     );
     assert!(!out.stderr.contains("re-run with resume"), "{}", out.stderr);
@@ -126,7 +126,7 @@ fn the_restore_refusal_tells_the_truth_and_its_steps_work() {
             out.stderr
         );
         assert!(
-            out.stderr.contains("no verb that resumes or abandons"),
+            out.stderr.contains("ckpt load --continue") && out.stderr.contains("ckpt load --abort"),
             "{args:?}: {}",
             out.stderr
         );

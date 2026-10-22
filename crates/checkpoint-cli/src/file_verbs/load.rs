@@ -102,6 +102,9 @@ fn payload(outcome: &LoadOutcome) -> Result<JsonValue, checkpoint_format::Checkp
 }
 
 pub(crate) fn cmd_load(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
+    if let Some(resolution) = super::resolution_flag(parsed, "load")? {
+        return super::cmd_resolve(parsed, "load", resolution, stdout);
+    }
     let (opened, _) = crate::open(parsed)?;
     let publisher = Publisher::open(&opened.root)?;
     let root = parsed
@@ -120,9 +123,27 @@ pub(crate) fn cmd_load(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i
         parsed.flag_bool("dry-run"),
         DEFAULT_DELETE_THRESHOLDS,
     )?;
-    let value = payload(&outcome)?;
+    render_load(parsed, &outcome, None, stdout)
+}
+
+/// Print a load's result. `resolving` is `(continue, headline)` when this was
+/// `ckpt load --continue`; it adds a key to the document and the headline to
+/// the text.
+pub(super) fn render_load(
+    parsed: &ParsedArgs,
+    outcome: &LoadOutcome,
+    resolving: Option<(&str, &str)>,
+    stdout: &mut impl Write,
+) -> Result<i32, CliError> {
+    let mut value = payload(outcome)?;
+    if let (Some((resolution, _)), JsonValue::Object(object)) = (resolving, &mut value) {
+        object.set("resolution", JsonValue::from(resolution));
+    }
     let lines = if outcome.dry_run {
         let mut lines = outcome.lines.clone();
+        if let Some((_, headline)) = resolving {
+            lines.insert(0, headline.to_string());
+        }
         lines.push(String::new());
         lines.push("nothing was changed — this was a dry run".to_string());
         lines
@@ -131,6 +152,9 @@ pub(crate) fn cmd_load(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i
             "now playing {}",
             outcome.current.as_deref().unwrap_or_default()
         )];
+        if let Some((_, headline)) = resolving {
+            lines.insert(0, format!("done: {headline}"));
+        }
         if outcome.files_state == "restored" {
             let summary = outcome.summary.as_ref().expect("restored load summary");
             let count = |key| summary.get(key).and_then(JsonValue::as_int).unwrap_or(0);

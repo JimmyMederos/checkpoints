@@ -189,6 +189,7 @@ impl RescueSink for NamedRescue {
         Ok(checkpoint_restore::rescue::RescueRef {
             ref_: "shared-core-rescue@deadbeef".to_string(),
             head: Some("shared-core-rescue".to_string()),
+            id: None,
         })
     }
 }

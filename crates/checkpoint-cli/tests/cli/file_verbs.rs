@@ -6,6 +6,8 @@ mod interrupted;
 mod load;
 #[path = "file_verbs/load_edges.rs"]
 mod load_edges;
+#[path = "file_verbs/resolve.rs"]
+mod resolve;
 #[path = "file_verbs/support.rs"]
 mod support;
 #[path = "file_verbs/take.rs"]

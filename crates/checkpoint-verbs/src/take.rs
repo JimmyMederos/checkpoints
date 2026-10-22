@@ -21,10 +21,15 @@ use checkpoint_format::{error, JsonObject, JsonValue};
 use checkpoint_history::lanes::{read_manifest, FILES_LANE};
 use checkpoint_history::records::RecordStoreReader;
 use checkpoint_restore::announce::{assess_delete_set, Announcement, Assessment, DeleteThresholds};
-use checkpoint_restore::execute::{confirm_plan, execute_restore, ExecuteArgs, RestorePlan};
+use checkpoint_restore::execute::{
+    confirm_plan, execute_restore_with, ExecuteArgs, RestoreContext, RestorePlan,
+};
 use checkpoint_store::Publisher;
 
+use crate::interrupted::{bind_root, RestoreRun};
 use crate::plan::{build_restore_plan, captured_paths, open_authority};
+use crate::restore_guard::RestoreGuard;
+use crate::source_check::preflight_blobs;
 
 /// The rescue head's basis, so a pre-take rescue is named for what displaced it.
 const RESCUE_BASIS: &str = "take";
@@ -87,6 +92,36 @@ pub fn take_files(
     dry_run: bool,
     thresholds: DeleteThresholds,
 ) -> Result<TakeOutcome, checkpoint_format::CheckpointError> {
+    take_files_with(
+        publisher,
+        reference,
+        root,
+        paths,
+        yes,
+        confirm_unusual,
+        accept_different_root,
+        dry_run,
+        thresholds,
+        &RestoreRun::default(),
+    )
+}
+
+/// [`take_files`] for a run that may be `ckpt take --continue` or the
+/// `--abort` of a take (see [`RestoreRun`]): the same plan, probes, consent and
+/// rescue, standing behind the interrupted record it replaces.
+#[allow(clippy::too_many_arguments)]
+pub fn take_files_with(
+    publisher: &Publisher,
+    reference: &str,
+    root: Option<&Path>,
+    paths: &[&str],
+    yes: bool,
+    confirm_unusual: bool,
+    accept_different_root: bool,
+    dry_run: bool,
+    thresholds: DeleteThresholds,
+    run: &RestoreRun,
+) -> Result<TakeOutcome, checkpoint_format::CheckpointError> {
     if reference.is_empty() {
         return Err(refuse(
             "take/no-ref",
@@ -96,7 +131,7 @@ pub fn take_files(
     }
     // NO PATHS IS NOT "ALL PATHS". An empty selection could only mean the
     // whole tree, which is a different verb with a different contract.
-    if paths.is_empty() {
+    if paths.is_empty() && run.selectors.is_none() {
         return Err(refuse(
             "take/no-paths",
             "take needs at least one path to take, after a `--` separator",
@@ -119,12 +154,23 @@ pub fn take_files(
         }
     };
     let store_root = publisher.paths().root.clone();
+    // ONE RESTORE AT A TIME (a dry run only asks).
+    RestoreGuard::probe(&store_root)?;
 
     // RESOLVED ONCE, through the HEAD DOOR FIRST (head names are
     // resolved before serials/ids). A ref resolved twice can
     // name two different records if a head moves under the verb; the
     // bytes we announce must be the bytes we write.
-    let resolved = resolve_reference(publisher, reference)?;
+    // `--continue` and `--abort` name their source by the exact record id they
+    // recorded; no head or name is consulted, so nothing can redirect them.
+    let resolved = match &run.source_id {
+        Some(id) => ResolvedReference {
+            id: checkpoint_format::RecordId::new(id.as_str())?,
+            kind: "checkpoint",
+            head: None,
+        },
+        None => resolve_reference(publisher, reference)?,
+    };
     let from_id = resolved.id;
     let from = JsonObject::from([
         ("kind", JsonValue::from(resolved.kind)),
@@ -165,9 +211,16 @@ pub fn take_files(
         }
     };
 
+    // For `--abort` of a restore into an empty directory the source is the
+    // target with no entries (see `RestoreRun::empty_source`).
+    let payload = crate::restore_files::run_payload(run, payload);
     let floor_paths = state_floors(&blobs, &registry, &record, &target_root)?;
-    let selectors = normalize_selectors(paths, &target_root, &store_root, &floor_paths)?;
-    let selection = select_entries(&payload, &selectors)?;
+    let selectors = match &run.selectors {
+        // Recorded when the take began, already normalized and checked.
+        Some(recorded) => recorded.clone(),
+        None => normalize_selectors(paths, &target_root, &store_root, &floor_paths)?,
+    };
+    let selection = select_entries(&payload, &selectors, run.lenient_scope)?;
 
     // THE SCOPED PAYLOAD IS THE ONE THE PLANNER SEES — an entry that is
     // not selected is not written by any code path, and the scope also
@@ -175,6 +228,7 @@ pub fn take_files(
     // ACQUIRE FIRST: the plan is derived from the SAME
     // witnessed directory execution will own.
     let authority = open_authority(&target_root)?;
+    bind_root(run, &authority)?;
     let mut planned = build_restore_plan(
         publisher,
         &payload,
@@ -189,7 +243,26 @@ pub fn take_files(
     // Tip witness when a head currently names the taken-from record; raw
     // serial/id takes pin nothing (the plan
     // digest is the binding).
-    planned.plan.source_tip = head_witness(publisher, reference, from_id.as_str())?;
+    planned.plan.source_tip = if run.source_id.is_some() {
+        None
+    } else {
+        head_witness(publisher, reference, from_id.as_str())?
+    };
+    if run.is_resolution() {
+        // A source that cannot be read in full is found now, before consent,
+        // rescue or any change, not in the middle of the write pass.
+        preflight_blobs(&blobs, &planned)?;
+    }
+    let ctx = RestoreContext {
+        target: Some(checkpoint_reconcile::RestoreTarget {
+            verb: checkpoint_reconcile::VERB_TAKE.to_string(),
+            target_id: from_id.as_str().to_string(),
+            target_head: resolved.head.clone(),
+            target_ref: reference.to_string(),
+            scope: Some(selectors.clone()),
+        }),
+        supersede: run.supersede.clone(),
+    };
 
     let plan: &RestorePlan = &planned.plan;
     let root_override = planned
@@ -205,7 +278,7 @@ pub fn take_files(
         resume: false,
         dry_run: true,
     };
-    let preview = execute_restore(
+    let preview = execute_restore_with(
         &authority,
         plan,
         &args,
@@ -214,6 +287,7 @@ pub fn take_files(
         Some(&blobs),
         Some(&captured),
         thresholds,
+        &ctx,
     )?;
     let announcement = preview.announcement;
     let assessment = assess_delete_set(&announcement, Some(&captured), thresholds);
@@ -295,6 +369,11 @@ pub fn take_files(
     // SOURCE checkpoint's rather than this tree's: the only paths a take
     // can destroy are paths in the source manifest, and a path in that
     // manifest was by construction not ignored when it was captured.
+    // ONE RESTORE AT A TIME: the guard is taken here, once the person has said
+    // yes and just before anything is rescued or changed (a run that only
+    // looks or refuses writes nothing to the store). The executor reads the
+    // restore record again under it.
+    let _guard = RestoreGuard::acquire(&store_root)?;
     let token = confirm_plan(
         &authority,
         plan,
@@ -304,7 +383,7 @@ pub fn take_files(
     )?;
     let rescue = StoreRescue {
         store_root: store_root.clone(),
-        basis: RESCUE_BASIS.to_string(),
+        basis: run.basis.unwrap_or(RESCUE_BASIS).to_string(),
         floor_paths: plan.floor_paths.clone(),
         ignore: Some(crate::payload::ignore_set(
             &payload,
@@ -316,7 +395,7 @@ pub fn take_files(
         resume: false,
         dry_run: false,
     };
-    let taken = execute_restore(
+    let taken = execute_restore_with(
         &authority,
         plan,
         &real_args,
@@ -325,6 +404,7 @@ pub fn take_files(
         Some(&blobs),
         Some(&captured),
         thresholds,
+        &ctx,
     )?;
     let rescue_ref = checkpoint_reconcile::rescue_ref_or_none(taken.rescue_ref.clone());
 
@@ -427,6 +507,7 @@ mod selection;
 use render::{ceremony_detail, short_id};
 use selection::{
     head_witness, normalize_selectors, resolve_reference, select_entries, state_floors,
+    ResolvedReference,
 };
 
 /// One sentence carrying the full measured take consequence.

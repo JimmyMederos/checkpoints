@@ -44,11 +44,13 @@ impl RescueSink for FakeRescue {
             return Ok(RescueRef {
                 ref_: checkpoint_reconcile::NOTHING_TO_RESCUE.to_string(),
                 head: None,
+                id: None,
             });
         }
         Ok(RescueRef {
             ref_: RESCUE_REF.to_string(),
             head: Some("restore-rescue".to_string()),
+            id: None,
         })
     }
 }

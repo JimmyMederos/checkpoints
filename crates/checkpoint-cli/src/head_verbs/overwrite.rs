@@ -11,6 +11,10 @@ use crate::store::CliError;
 
 pub(crate) fn cmd_overwrite(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
     let (opened, _) = crate::open(parsed)?;
+    checkpoint_verbs::interrupted::refuse_while_restore_open(
+        &opened.root,
+        "head/interrupted-restore-present",
+    )?;
     let target = parsed
         .positional
         .get(1)
