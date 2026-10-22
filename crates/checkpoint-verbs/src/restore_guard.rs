@@ -294,7 +294,13 @@ mod tests {
     /// locks again, on the file that is at the path now.
     #[test]
     fn a_guard_deleted_while_it_was_being_locked_is_locked_again() {
-        for hold in [Hold::Exclusive, Hold::Shared] {
+        // The file is deleted, or deleted and a new one put in its place.
+        for (hold, recreate) in [
+            (Hold::Exclusive, false),
+            (Hold::Shared, false),
+            (Hold::Exclusive, true),
+            (Hold::Shared, true),
+        ] {
             let root = store("replaced");
             drop(RestoreGuard::acquire_shared(&root).unwrap());
             let path = guard_path(&root);
@@ -303,6 +309,9 @@ mod tests {
                 times += 1;
                 if times == 1 {
                     std::fs::remove_file(&path).unwrap();
+                    if recreate {
+                        std::fs::write(&path, b"").unwrap();
+                    }
                 }
             })
             .unwrap();
