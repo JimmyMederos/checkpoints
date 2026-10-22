@@ -120,6 +120,11 @@ pub(crate) fn diff_tree_with_budget(
         accept_different_root: true,
         store_prefix: relative_prefix(&root_path, &store.paths.root),
         floor_prefixes: relative_prefixes(&root_path, &view.floor_paths.clone()),
+        // Nor is a name that collides with another by case a reason to refuse:
+        // a Linux-made checkpoint with `Dir/x` and `dir/y` can still be
+        // compared (the writing verbs refuse it, `prove` too; docs/HAZARDS.md
+        // W8, PR #3 review 3, item 3).
+        case_insensitive: false,
         // Nothing is created here, so a name Windows cannot create is only a
         // name to report, never a reason not to compare.
         ntfs_names: false,

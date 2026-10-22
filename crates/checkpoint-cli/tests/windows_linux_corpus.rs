@@ -369,3 +369,49 @@ fn a_linux_checkpoint_with_empty_directories_differing_by_case_restores() {
     ));
     assert!(!read(dest.join("keep.txt")).is_empty());
 }
+
+const SCOPE3: &[u8] = include_bytes!("fixtures/linux-corpus/corpus3-scope.tar");
+
+/// W8, PR #3 review 3, item 3 (a regression of review 2). `diff` writes
+/// nothing, so a name collision on a case-insensitive filesystem is no reason
+/// for it to refuse: it compares, by the names as the checkpoint spells them.
+/// Review 2 made the planner refuse such a checkpoint on Windows and `diff`
+/// inherited the refusal. The writing verbs and `prove` keep refusing it.
+#[test]
+fn diff_compares_a_linux_checkpoint_with_colliding_names_and_prove_still_refuses_it() {
+    for (tag, tar, names_in_diff) in [
+        ("scope3", SCOPE3, ["Foo/x", "foo/y"]),
+        ("dirdir", DIRDIR, ["Dir/x", "dir/y"]),
+    ] {
+        let scratch = Scratch::new(&format!("corpus3-diff-{tag}"));
+        let proj = scratch.path("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        untar_filtered(tar, &proj, 1, true);
+
+        for args in [vec!["diff", "main"], vec!["diff", "main", "--json"]] {
+            let out = ckpt(&proj, &args);
+            assert!(
+                !out.stderr.contains("files/case-collision"),
+                "{tag} {args:?}: diff must not refuse for a name\n{}",
+                out.text()
+            );
+            assert!(out.code == 0 || out.code == 1, "{tag}\n{}", out.text());
+            for path in names_in_diff {
+                assert!(
+                    out.stdout.contains(path),
+                    "{tag} {args:?}: {path} must be compared\n{}",
+                    out.text()
+                );
+            }
+        }
+
+        let prove = ckpt(&proj, &["prove", "main", "--no-tree"]);
+        assert!(
+            prove.stderr.contains("files/case-collision")
+                || prove.stdout.contains("case-collision"),
+            "{tag}: prove keeps refusing\n{}",
+            prove.text()
+        );
+        assert_ne!(prove.code, 0, "{tag}\n{}", prove.text());
+    }
+}
