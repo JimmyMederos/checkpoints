@@ -135,8 +135,8 @@ fn the_restore_refusal_tells_the_truth_and_its_steps_work() {
         // the record is deleted would record a half-switched tree (PR #3
         // review 2, item 6: this sentence could be dropped unnoticed).
         assert!(
-            out.stderr.contains("(3) delete")
-                && out.stderr.contains("Do not run `ckpt save` before step 3"),
+            out.stderr
+                .contains("Do not run `ckpt save` until one has finished"),
             "{args:?}: {}",
             out.stderr
         );

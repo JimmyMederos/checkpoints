@@ -669,6 +669,12 @@ fn a_record_without_a_lineage_is_refused_with_the_steps_by_hand() {
             out.stderr
         );
         assert!(out.stderr.contains("by hand"), "{}", out.stderr);
+        assert!(
+            out.stderr.contains("(3) delete")
+                && out.stderr.contains("Do not run `ckpt save` before step 3"),
+            "{}",
+            out.stderr
+        );
         assert!(out.stderr.contains("restore-intent.json"), "{}", out.stderr);
         assert_nothing_changed(&temp, &tree, &bytes);
     }

@@ -193,7 +193,22 @@ fn a_running_program_that_wedges_a_restore_is_resolved_once_it_has_exited() {
         let _ = child.wait();
         return;
     }
-    assert!(project.join(RECORD).exists(), "{}", first.text());
+    if !project.join(RECORD).exists() {
+        // The preflight sees a running program (PR #3 review 2): the restore
+        // is refused before anything changes, so there is nothing to resolve,
+        // and it goes through once the program has exited.
+        assert!(
+            first.stderr.contains("restore/files-blocked") && first.stderr.contains("tool.exe"),
+            "{}",
+            first.text()
+        );
+        assert_eq!(read(project.join("a.txt")), "edited a");
+        let _ = child.kill();
+        let _ = child.wait();
+        must_succeed(ckpt(&project, &RESTORE));
+        assert_eq!(read(project.join("a.txt")), "saved a");
+        return;
+    }
 
     // Still running: the resolution is stopped by the same program, the record
     // stays, and save still refuses.
