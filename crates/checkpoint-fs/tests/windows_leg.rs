@@ -1048,3 +1048,58 @@ fn a_holder_that_shares_delete_but_not_write_is_reported_held_by_design() {
         "bytes"
     );
 }
+
+/// PR #3 review 3, item 5. The probe asks for WRITE access as well as DELETE
+/// (that is how it finds a mapped image), so a permission that denies this
+/// account write access to the file (`icacls /deny user:(WD,AD)`) is reported
+/// `Denied`, although a replace needs only DELETE access and the old probe,
+/// which asked for DELETE alone, called such a file free. Refusing up front is
+/// the safe side and is documented as such (docs/CLI.md; HAZARDS W2). The
+/// replace itself is shown to work under the same ACL, so the test states
+/// exactly how much stricter the probe is than the OS.
+#[test]
+fn a_deny_write_acl_is_reported_denied_though_a_replace_would_succeed() {
+    use checkpoint_fs::ReplaceProbe;
+    let tmp = TempDir::new("win-probe-deny-write");
+    let root_path = tmp.path().join("root");
+    std::fs::create_dir_all(&root_path).unwrap();
+    std::fs::write(root_path.join("doc.txt"), "old").unwrap();
+    std::fs::write(root_path.join("other.txt"), "other").unwrap();
+    let rooted = WinRootedDir::open(&root_path).unwrap();
+    assert_eq!(
+        rooted.probe_replace("doc.txt").unwrap(),
+        Some(ReplaceProbe::Free)
+    );
+
+    let user = std::env::var("USERNAME").expect("USERNAME");
+    let deny = |file: &str, grant: &str| {
+        let out = std::process::Command::new("icacls")
+            .arg(root_path.join(file))
+            .args([grant, &format!("{user}:(WD,AD)")])
+            .output()
+            .expect("run icacls");
+        assert!(
+            out.status.success(),
+            "icacls: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    deny("doc.txt", "/deny");
+    deny("other.txt", "/deny");
+
+    let probe = rooted.probe_replace("doc.txt");
+    // The deny ACE is on the file: reading it is still allowed, and a replace
+    // (a rename over it, which needs DELETE access) works.
+    assert_eq!(
+        std::fs::read_to_string(root_path.join("doc.txt")).unwrap(),
+        "old"
+    );
+    let replaced = std::fs::rename(root_path.join("other.txt"), root_path.join("doc.txt"));
+    assert_eq!(probe.unwrap(), Some(ReplaceProbe::Denied));
+    replaced.expect("the OS replaces a file whose ACL denies write");
+    assert_eq!(
+        std::fs::read_to_string(root_path.join("doc.txt")).unwrap(),
+        "other"
+    );
+}

@@ -781,7 +781,9 @@ impl DirHandle for WinDir {
         // use full sharing, so neither disturbs another process, and neither
         // writes a byte (HAZARDS W2). The write probe is deliberately
         // conservative: a holder that did not share write also answers
-        // "held", where POSIX would have replaced the file under it.
+        // "held", where POSIX would have replaced the file under it. A deny-write
+        // ACE on the file answers "denied" for the same reason, although the
+        // replace itself needs only DELETE access.
         let verdict = open(DELETE).and_then(|_| open(FILE_WRITE_DATA));
         match verdict {
             Ok(_) => Ok(Some(ReplaceProbe::Free)),

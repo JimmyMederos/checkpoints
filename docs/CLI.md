@@ -211,13 +211,23 @@ and `ckpt show`.
   character, a reserved device name, a trailing dot or space, `:`) is refused
   whole, `files/names-unwritable-on-windows`, naming every path; `take -- <paths
   that avoid them>` restores the rest.
-  A program that has a file open and allows it to be deleted (an editor, a log
-  writer; most do) does not block a restore, exactly as on Linux: the file is
-  replaced under it, the name holds the restored bytes, and anything the program
-  writes through its open handle afterwards goes to the old, unlinked file and is
-  lost without a message. ckpt does not detect this (HAZARDS.md W16). Close
-  programs that are writing into the tree before a restore. A program running
-  from the tree, or one that does not allow delete, is refused as above.
+  A program that has a file open and lets others both write to it and delete it
+  (the share mode includes write and delete: an editor, a log writer; most do)
+  does not block a restore, exactly as on Linux: the file is replaced under it,
+  the name holds the restored bytes, and anything the program writes through its
+  open handle afterwards goes to the old, unlinked file and is lost without a
+  message. ckpt does not detect this (HAZARDS.md W16). Close programs that are
+  writing into the tree before a restore. Refused as above, before anything
+  changes: a program running from the tree (or a DLL it has loaded), and a
+  program that does not allow delete. Two cases are refused that Linux, or
+  Windows itself, would let through, on purpose, because the check asks for
+  write access as well as delete (that is how a running program's image is
+  found) and refusing up front is the safe side: a program that allows delete
+  but not write is reported held, and a file whose permissions deny this account
+  write access (an access-control entry denying write) is reported denied,
+  although a replace needs only delete access. Both are `restore/files-blocked`
+  (`held open`; `denied delete or write access ... check its permissions`); close
+  the program or fix the permissions and run the restore again (HAZARDS.md W2).
 - **`size-report`** suggests `.ckptignore` lines only for directories that look
   like build output (`target/`, `node_modules/`, `dist/`, ...), and says why.
 

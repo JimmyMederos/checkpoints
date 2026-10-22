@@ -136,7 +136,7 @@ fn a_file_held_open_without_sharing_is_refused_up_front_and_nothing_is_changed()
         assert_untouched(&project);
         no_rescue_head(&project);
     }
-    // A program that shares delete does not block the restore.
+    // A program that shares write and delete does not block the restore.
     drop(holder);
     let friendly = std::fs::OpenOptions::new()
         .read(true)
@@ -388,4 +388,82 @@ fn a_holder_that_shares_delete_loses_its_later_writes_silently_as_on_linux() {
     assert_eq!(diff.code, 0, "{}", diff.text());
     drop(holder);
     assert_eq!(read(project.join("doc.txt")), "one\n");
+}
+
+/// PR #3 review 3, item 5 (docs/CLI.md, HAZARDS W2). The up-front check asks for
+/// write access as well as delete, so it is stricter than the OS in two ways,
+/// both on purpose and both refused BEFORE anything changes:
+///  - a program that holds the file open and shares delete but NOT write is
+///    reported held, where a replace would have gone through under it;
+///  - a permission that denies this account write access to the file (an ACE
+///    `icacls /deny user:(WD,AD)`) is reported denied, where a replace, which
+///    needs only DELETE access, would have worked.
+/// Each is cleared by closing the program or removing the ACE, and the same
+/// command then completes.
+#[test]
+fn a_holder_that_shares_delete_but_not_write_and_a_deny_write_acl_are_refused_up_front() {
+    let scratch = Scratch::new("blocked-conservative");
+    let project = edited_project(&scratch);
+
+    // ---- a holder that shares read and delete, not write
+    let holder = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1 | 4)
+        .open(project.join("b.txt"))
+        .unwrap();
+    for args in [vec!["restore-files", "--dry-run"], RESTORE.to_vec()] {
+        let out = ckpt(&project, &args);
+        assert_eq!(out.code, 1, "{args:?}\n{}", out.text());
+        assert!(
+            out.stderr.contains("restore/files-blocked") && out.stderr.contains("b.txt"),
+            "{}",
+            out.text()
+        );
+        assert!(out.stderr.contains("held open"), "{}", out.text());
+        assert_untouched(&project);
+        no_rescue_head(&project);
+    }
+    drop(holder);
+
+    // ---- a deny-write ACE on a file
+    let user = std::env::var("USERNAME").expect("USERNAME");
+    let icacls = |args: &[&str]| {
+        let out = std::process::Command::new("icacls")
+            .arg(project.join("c.txt"))
+            .args(args)
+            .output()
+            .expect("run icacls");
+        assert!(
+            out.status.success(),
+            "icacls {args:?}: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    icacls(&["/deny", &format!("{user}:(WD,AD)")]);
+    for args in [vec!["restore-files", "--dry-run"], RESTORE.to_vec()] {
+        let out = ckpt(&project, &args);
+        assert_eq!(out.code, 1, "{args:?}\n{}", out.text());
+        assert!(
+            out.stderr.contains("restore/files-blocked") && out.stderr.contains("c.txt"),
+            "{}",
+            out.text()
+        );
+        assert!(out.stderr.contains("permissions"), "{}", out.text());
+        assert!(
+            out.stderr.contains("delete or write access") && out.stderr.contains("asks for both"),
+            "the text says what is asked for: {}",
+            out.text()
+        );
+        assert!(
+            !out.stderr.contains("a.txt") && !out.stderr.contains("b.txt"),
+            "only the blocked file is named: {}",
+            out.text()
+        );
+        assert_untouched(&project);
+        no_rescue_head(&project);
+    }
+    icacls(&["/remove:d", &user]);
+    must_succeed(ckpt(&project, &RESTORE));
+    assert_eq!(read(project.join("c.txt")), "saved c");
 }

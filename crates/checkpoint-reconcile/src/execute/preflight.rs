@@ -263,7 +263,9 @@ fn why_text(why: ReplaceProbe) -> &'static str {
         ReplaceProbe::HeldOpen => {
             "held open by another program that does not allow it to be replaced: close that program"
         }
-        ReplaceProbe::Denied => "Windows denies replacing or deleting it (check its permissions)",
+        ReplaceProbe::Denied => {
+            "this account is denied delete or write access to it (check its permissions); ckpt asks for both before it replaces a file"
+        }
         ReplaceProbe::Free => "free",
     }
 }
