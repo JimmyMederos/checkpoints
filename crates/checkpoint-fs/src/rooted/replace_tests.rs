@@ -152,7 +152,9 @@ fn a_staged_file_that_cannot_be_renamed_in_after_the_delete_is_named_and_kept() 
         error.message
     );
     assert!(
-        error.message.contains(&format!("waiting, complete, as {staged}")),
+        error
+            .message
+            .contains(&format!("waiting, complete, as {staged}")),
         "{}",
         error.message
     );
@@ -229,7 +231,11 @@ fn the_guard_is_asked_what_took_the_name_and_its_answer_is_reported() {
     });
     assert_eq!(error.code, REPLACED_HALF_DONE, "{}", error.message);
     assert_eq!(detail(&error, "newcomer"), "same-as-checked");
-    assert_eq!(asked.get(), 2, "once for the old file, once for the newcomer");
+    assert_eq!(
+        asked.get(),
+        2,
+        "once for the old file, once for the newcomer"
+    );
 }
 
 /// The newcomer cannot be looked at (Linux: no read permission; Windows: held
@@ -264,11 +270,8 @@ fn a_newcomer_that_cannot_be_looked_at_leaves_no_aside_and_is_reported() {
     let _gap = Gap::play(move || {
         use std::os::unix::fs::PermissionsExt;
         std::fs::write(path.join("f.txt"), b"newcomer").unwrap();
-        std::fs::set_permissions(
-            path.join("f.txt"),
-            std::fs::Permissions::from_mode(0o000),
-        )
-        .unwrap();
+        std::fs::set_permissions(path.join("f.txt"), std::fs::Permissions::from_mode(0o000))
+            .unwrap();
     });
     let error = replace(&root, &accepts_only_old);
     #[cfg(unix)]
@@ -317,7 +320,10 @@ fn a_file_created_in_the_gap_of_a_link_replacement_is_left_alone() {
     assert_eq!(detail(&error, "newcomer"), "not-the-checked-content");
     assert_eq!(detail(&error, "link_target"), "elsewhere");
     assert_eq!(asked.get(), 2);
-    assert_eq!(std::fs::read(dir.path().join("f.txt")).unwrap(), b"newcomer");
+    assert_eq!(
+        std::fs::read(dir.path().join("f.txt")).unwrap(),
+        b"newcomer"
+    );
     assert_eq!(names(dir.path()), ["f.txt"], "no ckpt-aside-*");
 }
 
@@ -412,7 +418,11 @@ fn a_directory_at_the_name_is_refused_and_left_exactly_as_it_is() {
         std::fs::read(dir.path().join("f.txt").join("inner")).unwrap(),
         b"unsaved work"
     );
-    assert_eq!(names(dir.path()), ["f.txt"], "no ckpt-aside-*, no staged file");
+    assert_eq!(
+        names(dir.path()),
+        ["f.txt"],
+        "no ckpt-aside-*, no staged file"
+    );
 }
 
 // ---- S4-4: one consistent statement of what became of a refused file (Linux) ----

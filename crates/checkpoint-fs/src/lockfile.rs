@@ -83,9 +83,8 @@ pub fn open_lock_file(path: &Path, how: LockFileOpen) -> io::Result<File> {
 fn no_follow(options: &mut OpenOptions) {
     use std::os::unix::fs::OpenOptionsExt;
     // NONBLOCK: opening a FIFO must not wait for a writer.
-    options.custom_flags(
-        (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
-    );
+    options
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32);
 }
 
 #[cfg(windows)]
@@ -143,7 +142,9 @@ mod tests {
         let dir = scratch("plain");
         let path = dir.join("g");
         assert_eq!(
-            open_lock_file(&path, LockFileOpen::Read).unwrap_err().kind(),
+            open_lock_file(&path, LockFileOpen::Read)
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::NotFound
         );
         open_lock_file(&path, LockFileOpen::Create).unwrap();

@@ -236,9 +236,7 @@ pub(crate) fn hold_existing<D: DirHandle>(
                 Err(e) if nofollow_refused(&e) => {
                     hold_entry_itself(dir, name, for_removal, rel, true)?
                 }
-                Err(e) if held_by_a_sharing_violation(&e) => {
-                    return Err(held_open(dir, name, rel))
-                }
+                Err(e) if held_by_a_sharing_violation(&e) => return Err(held_open(dir, name, rel)),
                 Err(e) => return Err(io_err(e, "open for the check", rel)),
             }
         }
@@ -665,8 +663,8 @@ mod displace;
 mod identity;
 mod legacy_tests;
 mod publication;
-mod replace_tests;
 mod read;
+mod replace_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
 mod tree;

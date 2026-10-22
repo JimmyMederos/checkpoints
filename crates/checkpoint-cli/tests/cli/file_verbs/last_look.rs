@@ -15,8 +15,8 @@
 //! writes the name creates a new file, which nothing touches.
 
 use super::resolve::{
-    assert_stopped_untouched, edit_all, files, project, rescues_made_since, saved,
-    some_rescue_holds, write, LOAD_YES,
+    code_of, edit_all, files, project, rescues_made_since, saved, some_rescue_holds, write,
+    LOAD_YES,
 };
 use super::support::{run, run_paused};
 
@@ -100,7 +100,6 @@ mod mapped {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_write_through_a_memory_mapping_after_the_rescue_is_not_overwritten() {
-    use super::resolve::code_of;
     let temp = project("l-mmap");
     edit_all(&temp);
     let victim = temp.0.join("work/b.txt");
@@ -125,7 +124,11 @@ fn a_write_through_a_memory_mapping_after_the_rescue_is_not_overwritten() {
         out.stderr
     );
     assert!(out.stderr.contains("b.txt"), "{}", out.stderr);
-    assert!(out.stderr.contains("Nothing was deleted or overwritten"), "{}", out.stderr);
+    assert!(
+        out.stderr.contains("Nothing was deleted or overwritten"),
+        "{}",
+        out.stderr
+    );
     let now = std::fs::read_to_string(&victim).unwrap();
     assert!(
         now.contains("SECOND"),
@@ -243,7 +246,34 @@ fn a_file_written_at_a_name_after_the_last_look_is_not_replaced() {
         assert_eq!(files(&temp), saved());
         return;
     }
-    assert_stopped_untouched(&out, "a.txt");
+    // The old file was removed after it matched the rescue, so the refusal says
+    // that (it used to say "nothing was deleted"): the other program's file is
+    // left alone, the new content waits in the staged file, and --continue
+    // finishes.
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(
+        code_of(&out),
+        "restore/replaced-half-done",
+        "{}",
+        out.stderr
+    );
+    assert!(out.stderr.contains("removed from disk"), "{}", out.stderr);
+    assert!(
+        out.stderr.contains("That other file was left alone"),
+        "{}",
+        out.stderr
+    );
+    assert!(!out.stderr.contains("NOT touched"), "{}", out.stderr);
+    assert!(
+        out.stderr.contains("waiting, complete, as write-"),
+        "{}",
+        out.stderr
+    );
+    assert!(
+        out.stderr.contains("`ckpt load --continue`"),
+        "{}",
+        out.stderr
+    );
     assert_eq!(
         files(&temp)["a.txt"],
         "WRITTEN IN THE GAP

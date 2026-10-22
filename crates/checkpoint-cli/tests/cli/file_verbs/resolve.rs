@@ -1134,12 +1134,16 @@ pub(super) fn assert_stopped_untouched(out: &Outcome, file: &str) {
         out.stderr
     );
     assert!(out.stderr.contains(file), "{}", out.stderr);
-    assert!(out.stderr.contains("Nothing was deleted or overwritten"), "{}", out.stderr);
+    assert!(
+        out.stderr.contains("Nothing was deleted or overwritten"),
+        "{}",
+        out.stderr
+    );
     assert!(out.stderr.contains("--continue"), "{}", out.stderr);
     // The sentence that names the rescue starts a new sentence.
     assert!(
         out.stderr
-            .contains("carries on. This attempt had already saved the tree"),
+            .contains(". This attempt had already saved the tree"),
         "{}",
         out.stderr
     );
@@ -1207,7 +1211,11 @@ fn a_file_edited_after_the_rescue_is_not_overwritten_by_continue() {
         "{}",
         out.stderr
     );
-    assert!(out.stderr.contains("Nothing was deleted or overwritten"), "{}", out.stderr);
+    assert!(
+        out.stderr.contains("Nothing was deleted or overwritten"),
+        "{}",
+        out.stderr
+    );
     // Nothing the person wrote was replaced.
     let now = files(&temp);
     for name in ["b.txt", "c.txt", "dir/d.txt"] {
@@ -2559,7 +2567,11 @@ fn a_link_is_not_written_over_an_entry_that_changed_after_the_rescue() {
             "{late}: {}",
             out.stderr
         );
-        assert!(out.stderr.contains("Nothing was deleted or overwritten"), "{late}: {}", out.stderr);
+        assert!(
+            out.stderr.contains("Nothing was deleted or overwritten"),
+            "{late}: {}",
+            out.stderr
+        );
         if late == "file" {
             assert_eq!(
                 std::fs::read_to_string(work.join("ln")).unwrap(),

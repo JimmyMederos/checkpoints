@@ -30,8 +30,8 @@ use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 
 use checkpoint_format::error::refusal;
-use checkpoint_fs::lockfile::{open_lock_file, LockFileOpen};
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
+use checkpoint_fs::lockfile::{open_lock_file, LockFileOpen};
 
 const GUARD_FILE: &str = "restore.guard";
 
@@ -111,6 +111,16 @@ fn open_existing(path: &Path, hold: Hold) -> std::io::Result<File> {
 }
 
 fn open(store_root: &Path, hold: Hold) -> Result<(File, PathBuf), CheckpointError> {
+    open_with(store_root, hold, &mut || {})
+}
+
+/// [`open`], calling `before_create` between finding no guard and creating
+/// one (a test plants a link there: the window another command could use).
+fn open_with(
+    store_root: &Path,
+    hold: Hold,
+    before_create: &mut dyn FnMut(),
+) -> Result<(File, PathBuf), CheckpointError> {
     let path = guard_path(store_root);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| unusable(&path, &e))?;
@@ -118,6 +128,7 @@ fn open(store_root: &Path, hold: Hold) -> Result<(File, PathBuf), CheckpointErro
     let file = match open_existing(&path, hold) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            before_create();
             match open_lock_file(&path, LockFileOpen::Create) {
                 Ok(file) => file,
                 // Created by another command between the two opens.
@@ -540,5 +551,45 @@ mod tests {
         assert!(status.success(), "mklink /J failed");
         assert_refused_as_a_guard(&root);
         assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+    }
+
+    /// A link put at the guard between the lock and the identity check is not the
+    /// file that was locked, even when it points at it: it is not followed.
+    #[test]
+    fn a_link_to_the_locked_file_put_at_the_path_is_not_the_guard() {
+        let root = store("guard-link-after-lock");
+        drop(RestoreGuard::acquire_shared(&root).unwrap());
+        let path = guard_path(&root);
+        let moved = root.join("moved.guard");
+        let error = take_with(&root, Hold::Shared, &mut || {
+            if !moved.exists() {
+                std::fs::rename(&path, &moved).unwrap();
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&moved, &path).unwrap();
+                #[cfg(windows)]
+                std::os::windows::fs::symlink_file(&moved, &path).unwrap();
+            }
+        })
+        .unwrap_err();
+        assert_eq!(error.code, "restore/guard-unusable", "{}", error.message);
+    }
+
+    /// Another command plants a dangling link between "no guard" and "create it":
+    /// the create does not follow it, so its target is never created.
+    #[test]
+    fn a_link_planted_just_before_the_guard_is_created_is_not_followed() {
+        let root = store("guard-link-before-create");
+        std::fs::create_dir_all(root.join("restore")).unwrap();
+        let path = guard_path(&root);
+        let target = root.join("created-by-the-guard");
+        let error = open_with(&root, Hold::Shared, &mut || {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&target, &path).unwrap();
+            #[cfg(windows)]
+            std::os::windows::fs::symlink_file(&target, &path).unwrap();
+        })
+        .unwrap_err();
+        assert_eq!(error.code, "restore/guard-unusable", "{}", error.message);
+        assert!(!target.exists(), "the link target must not be created");
     }
 }

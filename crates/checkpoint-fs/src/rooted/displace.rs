@@ -459,18 +459,15 @@ impl<D: DirHandle> Aside<'_, D> {
         } = self;
         drop(held);
         let aside_name = OsStr::new(&aside);
-        match dir.rename_noreplace(aside_name, dir, name) {
-            Ok(()) => {
-                append_sentence(
-                    &mut error,
-                    &format!(
-                        "While it was checked, {rel} was moved aside under a private name; it \
-                         has been put back under its own name, whole and unchanged."
-                    ),
-                );
-                return error;
-            }
-            Err(_) => {}
+        if let Ok(()) = dir.rename_noreplace(aside_name, dir, name) {
+            append_sentence(
+                &mut error,
+                &format!(
+                    "While it was checked, {rel} was moved aside under a private name; it \
+                     has been put back under its own name, whole and unchanged."
+                ),
+            );
+            return error;
         }
         // The name was taken (or cannot be written to). Keep the entry under a
         // name that says what it is.
@@ -484,32 +481,32 @@ impl<D: DirHandle> Aside<'_, D> {
         let recovered = staging_name("ckpt-recovered")
             .map(|n| format!("{}-{original}", n.trim_end_matches(".tmp")))
             .unwrap_or_else(|_| format!("ckpt-recovered-{original}"));
-        let (kept_as, sentence) = match dir.rename_noreplace(aside_name, dir, OsStr::new(&recovered))
-        {
-            Ok(()) => {
-                let kept_rel = sibling_rel(rel, &recovered);
-                (
-                    recovered,
-                    format!(
+        let (kept_as, sentence) =
+            match dir.rename_noreplace(aside_name, dir, OsStr::new(&recovered)) {
+                Ok(()) => {
+                    let kept_rel = sibling_rel(rel, &recovered);
+                    (
+                        recovered,
+                        format!(
                         "While it was checked, {rel} was moved aside under a private name, and \
                          the name has been taken by another file since, so it could not be put \
                          back there: it is kept, whole and unchanged, as {kept_rel}. The other \
                          file was not touched."
                     ),
-                )
-            }
-            Err(_) => {
-                let kept_rel = sibling_rel(rel, &aside);
-                (
-                    aside.clone(),
-                    format!(
+                    )
+                }
+                Err(_) => {
+                    let kept_rel = sibling_rel(rel, &aside);
+                    (
+                        aside.clone(),
+                        format!(
                         "While it was checked, {rel} was moved aside under a private name, and \
                          it could not be put back under its own name or given a recovery name: \
                          it is still there, whole and unchanged, as {kept_rel}."
                     ),
-                )
-            }
-        };
+                    )
+                }
+            };
         let kept_rel = sibling_rel(rel, &kept_as);
         append_sentence(&mut error, &sentence);
         error

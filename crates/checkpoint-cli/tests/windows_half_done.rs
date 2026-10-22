@@ -135,7 +135,8 @@ fn a_write_that_fails_after_the_delete_says_what_was_removed_what_waits_and_how_
         out.text()
     );
     assert!(
-        out.stderr.contains("`ckpt restore-files --continue`"),
+        out.stderr.contains("`ckpt restore-files --continue`")
+            && out.stderr.contains("finishes the job"),
         "the way to finish is named: {}",
         out.text()
     );
@@ -145,7 +146,10 @@ fn a_write_that_fails_after_the_delete_says_what_was_removed_what_waits_and_how_
     assert_eq!(read(project.join(&staged[0])), "saved a");
 
     // The way it names works: --continue finishes the job.
-    let done = must_succeed(ckpt(&project, &["restore-files", "--continue", "--yes", "--confirm-unusual"]));
+    let done = must_succeed(ckpt(
+        &project,
+        &["restore-files", "--continue", "--yes", "--confirm-unusual"],
+    ));
     assert_eq!(read(project.join("a.txt")), "saved a", "{}", done.text());
     assert_eq!(read(project.join("b.txt")), "saved b", "{}", done.text());
 
@@ -183,5 +187,8 @@ fn a_write_that_fails_after_the_delete_says_what_was_removed_what_waits_and_how_
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .filter(|n| n.ends_with(".tmp"))
         .collect();
-    assert!(left.is_empty(), "--continue removes the staged file: {left:?}");
+    assert!(
+        left.is_empty(),
+        "--continue removes the staged file: {left:?}"
+    );
 }

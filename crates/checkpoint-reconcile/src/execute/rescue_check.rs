@@ -196,7 +196,10 @@ mod tests {
         let file = std::fs::File::open(&path).unwrap();
         let said = verdict(&rescued, "f.txt", Existing::File(&file)).expect("refused");
         assert!(said.contains("was changed after the rescue"), "{said}");
-        assert!(said.contains("Nothing was deleted or overwritten"), "{said}");
+        assert!(
+            said.contains("Nothing was deleted or overwritten"),
+            "{said}"
+        );
         assert!(said.contains("`ckpt load --continue`"), "{said}");
 
         // Different length: refused without needing the bytes.

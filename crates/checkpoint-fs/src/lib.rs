@@ -40,8 +40,8 @@ pub mod path;
 pub mod rooted;
 
 pub use backend::{
-    DirEntryInfo, EntryKind, EntryMeta, HandleIdentity, ReplaceProbe, SharingConflict,
-    SpecialKind, StatFacts,
+    DirEntryInfo, EntryKind, EntryMeta, HandleIdentity, ReplaceProbe, SharingConflict, SpecialKind,
+    StatFacts,
 };
 pub use budget::ByteBudget;
 pub use path::{

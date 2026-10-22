@@ -139,7 +139,7 @@ pub(crate) fn phase_write_pass(
                             JsonObject::new(),
                         ),
                         _ => failure.error,
-                    })
+                    });
                 }
             }
             written.push(rel.to_string());
@@ -296,11 +296,7 @@ fn half_done_refusal(site: &Site<'_>, error: &CheckpointError) -> Option<Checkpo
         error.message.trim_end(),
         site.resolve_with,
     );
-    let mut refused = refusal(
-        "restore/replaced-half-done",
-        message,
-        error.detail.clone(),
-    );
+    let mut refused = refusal("restore/replaced-half-done", message, error.detail.clone());
     refused
         .detail
         .set("resolve_with", JsonValue::from(site.resolve_with.as_str()));
