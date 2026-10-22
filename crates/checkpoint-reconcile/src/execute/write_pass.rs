@@ -449,4 +449,20 @@ mod tests {
         assert!(!disjoint(&["README", "readme"]));
         assert!(!disjoint(&["Dir", "dir/file"]));
     }
+
+    /// PR #3 review 2, item 6. The executor decides on its own whether a run
+    /// may use several threads, below the planner that already refuses such a
+    /// manifest on NTFS (W8): the check must use NTFS's fold, not
+    /// `str::to_lowercase`, which turns a word-final capital sigma into
+    /// the final small one and so keeps `ΑΣ` and `ασ` apart. Two threads
+    /// writing what NTFS treats as one file is the race this guards.
+    #[test]
+    fn the_run_check_uses_the_ntfs_fold_not_to_lowercase() {
+        assert!(!disjoint(&["\u{391}\u{3a3}", "\u{3b1}\u{3c3}"]));
+        assert!(!disjoint(&["\u{391}\u{3a3}", "\u{3b1}\u{3c3}/x"]));
+        assert!(!disjoint(&["\u{3b1}\u{3c3}", "\u{391}\u{3a3}/x"]));
+        assert!(!disjoint(&["d/\u{391}\u{3a3}", "d/\u{3b1}\u{3c3}"]));
+        // Different names are still disjoint.
+        assert!(disjoint(&["\u{391}\u{3a3}", "\u{391}\u{3a4}"]));
+    }
 }
