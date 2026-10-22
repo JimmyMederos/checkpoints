@@ -298,6 +298,11 @@ person decides. These are the two answers. ckpt never runs either by itself.
   `restore/root-missing` when it was moved or deleted); a source the store has
   lost (`restore/source-unreadable`); a record that another process changed since
   it was read (`restore/record-changed`).
+- The record is not believed on its word. `--abort` puts back the rescue copy only
+  if the record's rescue head still exists and leads to it (`restore/rescue-unverified`
+  otherwise), and a take's recorded paths are validated like paths typed on the
+  command line (`restore/record-scope-invalid`); both refuse before anything changes
+  and give the by-hand step below.
 - **When the directory is gone, the way out is by hand.** If the directory the
   restore was into was moved, renamed, deleted, or deleted and created again,
   neither flag can act (they act on that directory and no other) and the record

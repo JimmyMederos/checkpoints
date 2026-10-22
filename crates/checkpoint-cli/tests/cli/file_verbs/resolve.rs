@@ -1832,3 +1832,155 @@ fn take_abort_says_what_it_puts_back_and_what_it_leaves() {
     // (the record is complete now: nothing left to resolve)
     assert_eq!(code_of(&done), "restore/nothing-to-resolve");
 }
+
+// ---------------------------------------------------------------------------
+// Hardening (PR #4 review 1, item 4): the record is not believed on its word
+// ---------------------------------------------------------------------------
+
+fn rewrite_record(temp: &TempDir, change: impl FnOnce(String) -> String) -> Vec<u8> {
+    let text = std::fs::read_to_string(temp.0.join(RECORD)).unwrap();
+    let changed = change(text.clone());
+    assert_ne!(changed, text, "the edit changed nothing");
+    std::fs::write(temp.0.join(RECORD), &changed).unwrap();
+    changed.into_bytes()
+}
+
+/// `--abort` puts back the checkpoint `lineage.rescue_id` names. That id must be
+/// the tip of the rescue head the record names, or an ancestor of that tip.
+#[test]
+fn a_rescue_id_that_its_head_does_not_lead_to_is_refused() {
+    let args_list: [&[&str]; 2] = [
+        &["load", "--abort", "--dry-run"],
+        &["load", "--abort", "--yes", "--confirm-unusual"],
+    ];
+    // (a) the id is another real checkpoint (the target), the reference says
+    // otherwise; (b) both agree on the wrong checkpoint, so only the head can
+    // tell; (c) the head is gone; (d) the record names no head.
+    for case in ["id-only", "id-and-reference", "head-gone", "no-head"] {
+        let temp = interrupted_load(&format!("h4-rescue-id-{case}"));
+        let rec = record(&temp);
+        let id = field(&rec, &["lineage", "rescue_id"])
+            .as_str()
+            .unwrap()
+            .to_string();
+        let target = field(&rec, &["lineage", "target_id"])
+            .as_str()
+            .unwrap()
+            .to_string();
+        let rescue_ref = field(&rec, &["rescue_ref"]).as_str().unwrap().to_string();
+        let head = field(&rec, &["rescue_head"]).as_str().unwrap().to_string();
+        let bytes = rewrite_record(&temp, |text| match case {
+            "id-only" => text.replace(
+                &format!("\"rescue_id\": \"{id}\""),
+                &format!("\"rescue_id\": \"{target}\""),
+            ),
+            "id-and-reference" => {
+                let (name, _) = rescue_ref.split_once('@').unwrap();
+                text.replace(
+                    &format!("\"rescue_id\": \"{id}\""),
+                    &format!("\"rescue_id\": \"{target}\""),
+                )
+                .replace(
+                    &format!("\"rescue_ref\": \"{rescue_ref}\""),
+                    &format!("\"rescue_ref\": \"{name}@{}\"", &target[..8]),
+                )
+            }
+            "head-gone" => text.replace(
+                &format!("\"rescue_head\": \"{head}\""),
+                "\"rescue_head\": \"no-such-head\"",
+            ),
+            _ => text.replace(
+                &format!("\"rescue_head\": \"{head}\""),
+                "\"rescue_head\": null",
+            ),
+        });
+        let tree = files(&temp);
+        for args in args_list {
+            let out = run(&temp.0, args);
+            assert_eq!(out.code, 1, "{case} {args:?}: {}{}", out.stdout, out.stderr);
+            assert_eq!(
+                code_of(&out),
+                "restore/rescue-unverified",
+                "{case}: {}",
+                out.stderr
+            );
+            assert!(out.stderr.contains("rename"), "{case}: {}", out.stderr);
+            assert!(
+                out.stderr.contains("Nothing was changed"),
+                "{case}: {}",
+                out.stderr
+            );
+            assert_nothing_changed(&temp, &tree, &bytes);
+        }
+    }
+}
+
+/// The head may have moved on past the rescue (a child checkpoint on it): the
+/// rescue is then an ancestor of the tip, and is trusted.
+#[test]
+fn a_rescue_that_is_an_ancestor_of_its_heads_tip_is_trusted() {
+    let temp = interrupted_load("h4-ancestor");
+    let head = field(&record(&temp), &["rescue_head"])
+        .as_str()
+        .unwrap()
+        .to_string();
+    let publisher = checkpoint_store::Publisher::open(&temp.0.join(".checkpoints")).unwrap();
+    checkpoint_store::checkpoint(
+        &publisher,
+        "resolve",
+        "root",
+        || 1_767_225_600_000,
+        &checkpoint_store::CheckpointArgs {
+            head: Some(head.as_str()),
+            ..checkpoint_store::CheckpointArgs::new(vec![], "2026-08-25T12:00:00.000Z")
+        },
+    )
+    .unwrap();
+    let out = run(&temp.0, &["load", "--abort", "--yes", "--confirm-unusual"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(files(&temp), edited());
+}
+
+/// A scope in the record is put through the validation a typed path gets.
+#[test]
+fn a_scope_in_the_record_is_validated_like_a_path_typed_on_the_command_line() {
+    let cases = [
+        ("a path outside the root", "\"../outside.txt\""),
+        (
+            "an absolute path elsewhere",
+            "\"/etc/passwd\", \"C:/Windows/x.txt\"",
+        ),
+        ("protected metadata", "\".git/config\""),
+        ("an empty scope", ""),
+        ("not normalized", "\"dir//z.txt\", \"./dir/a.txt\""),
+    ];
+    for (label, scope) in cases {
+        let temp = interrupted_take(&format!("h4-scope-{}", label.replace(' ', "-")));
+        let bytes = rewrite_record(&temp, |text| {
+            let start = text.find("\"scope\": [").unwrap() + "\"scope\": [".len();
+            let end = start + text[start..].find(']').unwrap();
+            format!("{}{}{}", &text[..start], scope, &text[end..])
+        });
+        let tree = files(&temp);
+        for args in [
+            vec!["take", "--abort", "--dry-run"],
+            vec!["take", "--continue", "--dry-run"],
+            vec!["take", "--abort", "--yes", "--confirm-unusual"],
+        ] {
+            let out = run(&temp.0, &args);
+            assert_eq!(
+                out.code, 1,
+                "{label} {args:?}: {}{}",
+                out.stdout, out.stderr
+            );
+            assert_eq!(
+                code_of(&out),
+                "restore/record-scope-invalid",
+                "{label} {args:?}: {}",
+                out.stderr
+            );
+            assert!(out.stderr.contains("rename"), "{label}: {}", out.stderr);
+            assert_nothing_changed(&temp, &tree, &bytes);
+        }
+    }
+}

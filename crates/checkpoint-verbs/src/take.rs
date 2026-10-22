@@ -216,8 +216,43 @@ pub fn take_files_with(
     let payload = crate::restore_files::run_payload(run, payload);
     let floor_paths = state_floors(&blobs, &registry, &record, &target_root)?;
     let selectors = match &run.selectors {
-        // Recorded when the take began, already normalized and checked.
-        Some(recorded) => recorded.clone(),
+        // Recorded when the take began. NOT trusted as recorded: it is put
+        // through the same validation a path typed on the command line gets
+        // (inside the root, outside every protected boundary, not empty), and
+        // must come out exactly as it went in, so a record edited or damaged
+        // since cannot widen what an abort or a continue writes.
+        Some(recorded) => {
+            let refs: Vec<&str> = recorded.iter().map(String::as_str).collect();
+            let invalid = |why: String| {
+                refuse(
+                    "restore/record-scope-invalid",
+                    format!(
+                        "the interrupted take's record names the paths {recorded:?}, and they are \
+                         not valid now ({why}), so ckpt will not write them. {}. Nothing was \
+                         changed",
+                        run.by_hand.as_deref().unwrap_or(
+                            "By hand: move restore/restore-intent.json in the store aside \
+                             (rename it, keep it)"
+                        )
+                    ),
+                    JsonObject::from([(
+                        "scope",
+                        JsonValue::Array(
+                            recorded
+                                .iter()
+                                .map(|p| JsonValue::from(p.as_str()))
+                                .collect(),
+                        ),
+                    )]),
+                )
+            };
+            let again = normalize_selectors(&refs, &target_root, &store_root, &floor_paths)
+                .map_err(|e| invalid(format!("{}: {}", e.code, e.message)))?;
+            if again != *recorded {
+                return Err(invalid(format!("they normalize to {again:?}")));
+            }
+            again
+        }
         None => normalize_selectors(paths, &target_root, &store_root, &floor_paths)?,
     };
     let selection = select_entries(&payload, &selectors, run.lenient_scope)?;

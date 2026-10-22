@@ -296,6 +296,113 @@ pub fn check_root_exists(
     ))
 }
 
+/// `lineage.rescue_id` is what `--abort` puts the tree back to. The record
+/// also names the rescue HEAD (`rescue_head`), which is where the rescue was
+/// made; the id is trusted only if that head leads to it: it is the head's tip
+/// or one of the tip's ancestors. A record whose id is some other checkpoint
+/// (damaged, edited, or from another store) would put the wrong tree back over
+/// the person's files, so it is refused with the way out by hand rather than
+/// believed.
+fn confirm_rescue_is_on_its_head(
+    publisher: &Publisher,
+    open: &OpenRestore,
+    id: &str,
+) -> Result<(), CheckpointError> {
+    const MAX_STEPS: usize = 1_000_000;
+    let unverified = |why: String| {
+        refusal(
+            "restore/rescue-unverified",
+            format!(
+                "this record says the tree to go back to is checkpoint {}, but {why}, so ckpt \
+                 will not put that checkpoint over your files on the record's word alone. {}. \
+                 Nothing was changed",
+                short(id),
+                open.by_hand,
+            ),
+            JsonObject::from([
+                ("rescue_id", JsonValue::from(id)),
+                (
+                    "rescue_head",
+                    open.intent
+                        .rescue_head
+                        .as_deref()
+                        .map_or(JsonValue::Null, JsonValue::from),
+                ),
+                ("recover", JsonValue::from(open.by_hand.as_str())),
+            ]),
+        )
+    };
+    // The short id the rescue reference carries (`pre-load-1022@1a2b3c4d`) is
+    // a second witness of which checkpoint it is.
+    if let Some((_, short_id)) = open.intent.rescue_ref.rsplit_once('@') {
+        if !short_id.is_empty() && !id.starts_with(short_id) {
+            return Err(unverified(format!(
+                "the rescue reference in the same record is {}, which is a different checkpoint",
+                open.intent.rescue_ref
+            )));
+        }
+    }
+    let Some(head) = open.intent.rescue_head.as_deref().filter(|h| !h.is_empty()) else {
+        return Err(unverified(
+            "the record names no rescue head to check it against".to_string(),
+        ));
+    };
+    let reader = HeadStoreReader::new(
+        &publisher.paths().heads_dir,
+        &publisher.paths().current_file,
+    );
+    if !reader.exists(head).map_err(flatten)? {
+        return Err(unverified(format!("head \"{head}\" no longer exists")));
+    }
+    let head_json = reader.read(head).map_err(flatten)?;
+    let tip = head_json
+        .as_object()
+        .and_then(|o| o.get("checkpoint_id"))
+        .and_then(JsonValue::as_str)
+        .map(str::to_string)
+        .unwrap_or_default();
+    // The head's own history starts where it was forked: the checkpoint it was
+    // forked FROM is the tree the restore was moving away from and the first
+    // thing a rescue is a child of, not a rescue. The walk does not cross it.
+    let forked_from = head_json
+        .as_object()
+        .and_then(|o| o.get("forked_from"))
+        .and_then(JsonValue::as_str)
+        .map(str::to_string);
+    if forked_from.as_deref() == Some(id) {
+        return Err(unverified(format!(
+            "head \"{head}\" was forked from it, which makes it the checkpoint the rescue was              taken OF and not the rescue"
+        )));
+    }
+    // Walk back from the tip through the parents until the id is found.
+    let mut seen: std::collections::HashSet<String> = forked_from.into_iter().collect();
+    let mut queue = std::collections::VecDeque::from([tip.clone()]);
+    while let Some(next) = queue.pop_front() {
+        if next == id {
+            return Ok(());
+        }
+        if next.is_empty() || !seen.insert(next.clone()) || seen.len() > MAX_STEPS {
+            continue;
+        }
+        let Ok(Some(record)) = record_present(publisher, &next) else {
+            continue;
+        };
+        for parent in record.parents().unwrap_or_default() {
+            if let Some(parent) = parent.as_str() {
+                queue.push_back(parent.to_string());
+            }
+        }
+    }
+    Err(unverified(format!(
+        "head \"{head}\" (now at {}) does not lead to it",
+        if tip.is_empty() {
+            "nothing".to_string()
+        } else {
+            short(&tip)
+        }
+    )))
+}
+
 fn record_present(
     publisher: &Publisher,
     id: &str,
@@ -525,6 +632,7 @@ pub fn abort_run(publisher: &Publisher, open: &OpenRestore) -> Result<RestoreRun
         ) {
             return Err(damaged(&flatten(error)));
         }
+        confirm_rescue_is_on_its_head(publisher, open, &id)?;
         (id, false)
     };
     Ok(RestoreRun {
