@@ -91,7 +91,10 @@ pub(crate) struct KnownRefusal {
 /// Not a refusal: a path that could not be measured but will be written
 /// (`ContentUnmeasurableButWritable`), and a write whose parent is a file that
 /// this same restore deletes (the parent is gone by the time the write runs).
-pub(crate) fn known_refusals(announcement: &Announcement) -> Vec<KnownRefusal> {
+pub(crate) fn known_refusals(
+    announcement: &Announcement,
+    case_insensitive: bool,
+) -> Vec<KnownRefusal> {
     let mut out = Vec::new();
     let mut push = |path: &str, kind: ErrorKind, code: &'static str, why: String| {
         out.push(KnownRefusal {
@@ -150,10 +153,19 @@ pub(crate) fn known_refusals(announcement: &Announcement) -> Vec<KnownRefusal> {
                 .to_string(),
         );
     }
-    let deleted: std::collections::HashSet<&str> = announcement
+    // On a case-insensitive destination `README` on the delete list clears the
+    // blocker of `readme/x`: the names are compared under NTFS's fold.
+    let key = |path: &str| -> String {
+        if case_insensitive {
+            checkpoint_fs::ntfs::fold_for_ntfs(path)
+        } else {
+            path.to_string()
+        }
+    };
+    let deleted: std::collections::HashSet<String> = announcement
         .deletes
         .iter()
-        .map(|row| row.path.as_str())
+        .map(|row| key(&row.path))
         .collect();
     for row in &announcement.write_refused {
         match &row.kind {
@@ -184,7 +196,7 @@ pub(crate) fn known_refusals(announcement: &Announcement) -> Vec<KnownRefusal> {
                 let cleared = row
                     .path
                     .match_indices('/')
-                    .any(|(at, _)| deleted.contains(&row.path[..at]));
+                    .any(|(at, _)| deleted.contains(&key(&row.path[..at])));
                 if !cleared {
                     push(
                         &row.path,
@@ -245,7 +257,9 @@ pub(crate) fn refuse_if_blocked(
     authority: &LiveTreeAuthority,
     announcement: &Announcement,
 ) -> Result<(), CheckpointError> {
-    let known = known_refusals(announcement);
+    // The destination is NTFS (case-insensitive) on Windows and nothing else is
+    // assumed elsewhere; the planner's `fold_destination_dirs` default is the same.
+    let known = known_refusals(announcement, cfg!(windows));
     if !known.is_empty() {
         return Err(known_refusal_error(&known));
     }
@@ -402,14 +416,14 @@ mod tests {
     }
 
     fn only(announcement: &Announcement) -> KnownRefusal {
-        let mut rows = known_refusals(announcement);
+        let mut rows = known_refusals(announcement, false);
         assert_eq!(rows.len(), 1, "{rows:?}");
         rows.remove(0)
     }
 
     #[test]
     fn a_clean_announcement_holds_no_refusal() {
-        assert!(known_refusals(&Announcement::default()).is_empty());
+        assert!(known_refusals(&Announcement::default(), false).is_empty());
     }
 
     #[test]
@@ -480,7 +494,7 @@ mod tests {
                 JsonObject::new(),
             )),
         });
-        assert!(known_refusals(&a).is_empty());
+        assert!(known_refusals(&a, false).is_empty());
     }
 
     /// A file where a parent directory belongs is removed by this very restore
@@ -492,31 +506,51 @@ mod tests {
         let mut a = Announcement::default();
         a.write_refused.push(structural("a/b"));
         a.deletes.push(delete_row("a"));
-        assert!(known_refusals(&a).is_empty());
+        assert!(known_refusals(&a, false).is_empty());
 
         // deeper path, the file two levels up
         let mut a = Announcement::default();
         a.write_refused.push(structural("a/b/c"));
         a.deletes.push(delete_row("a"));
-        assert!(known_refusals(&a).is_empty());
+        assert!(known_refusals(&a, false).is_empty());
 
         // an unrelated delete clears nothing
         let mut a = Announcement::default();
         a.write_refused.push(structural("a/b"));
         a.deletes.push(delete_row("x"));
-        assert_eq!(known_refusals(&a).len(), 1);
+        assert_eq!(known_refusals(&a, false).len(), 1);
 
         // the path itself on the delete list is no parent
         let mut a = Announcement::default();
         a.write_refused.push(structural("a/b"));
         a.deletes.push(delete_row("a/b"));
-        assert_eq!(known_refusals(&a).len(), 1);
+        assert_eq!(known_refusals(&a, false).len(), 1);
 
         // a different directory that merely starts with the same letters
         let mut a = Announcement::default();
         a.write_refused.push(structural("ab/c"));
         a.deletes.push(delete_row("a"));
-        assert_eq!(known_refusals(&a).len(), 1);
+        assert_eq!(known_refusals(&a, false).len(), 1);
+    }
+
+    /// On a case-insensitive destination (Windows) `README` on the delete list
+    /// clears the blocker of `readme/x`: it is the same name. Measured end to
+    /// end by `windows_destructive` and `restore_type_conflict` (the restore
+    /// deletes `README`, then writes `readme/x`). Where names are case
+    /// sensitive the two are different entries and nothing is cleared.
+    #[test]
+    fn the_parent_exception_folds_case_only_on_a_case_insensitive_destination() {
+        let mut a = Announcement::default();
+        a.write_refused.push(structural("readme/x"));
+        a.deletes.push(delete_row("README"));
+        assert!(known_refusals(&a, true).is_empty());
+        assert_eq!(known_refusals(&a, false).len(), 1);
+        // the fold is the one the planner uses: a final sigma pairs with sigma
+        let mut a = Announcement::default();
+        a.write_refused.push(structural("\u{3b1}\u{3c3}/x"));
+        a.deletes.push(delete_row("\u{391}\u{3a3}"));
+        assert!(known_refusals(&a, true).is_empty());
+        assert_eq!(known_refusals(&a, false).len(), 1);
     }
 
     #[test]
@@ -530,7 +564,7 @@ mod tests {
             path: "README".into(),
             resolved: PathBuf::from("/r/README"),
         });
-        let rows = known_refusals(&a);
+        let rows = known_refusals(&a, false);
         assert_eq!(rows.len(), 2);
         let error = known_refusal_error(&rows);
         assert_eq!(error.code, "EACCES", "the first row decides the code");

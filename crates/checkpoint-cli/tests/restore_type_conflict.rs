@@ -257,3 +257,32 @@ fn a_symlinked_parent_is_refused_before_the_other_files_are_written() {
             .exists());
     }
 }
+
+/// On Windows the file `README` is the same name as the directory `readme/`
+/// the checkpoint needs, and the restore deletes it (it is not in the
+/// checkpoint) before writing under it, so the up-front check must read the
+/// delete as clearing the way, exactly as it does for `a` and `a/b`. Found by
+/// the reviewer's `casetype.sh` after the first version of H73 refused it.
+#[cfg(windows)]
+#[test]
+fn a_file_that_differs_by_case_from_a_needed_directory_is_replaced_by_the_restore() {
+    let world = World::new("parentfile-case");
+    let proj = world.proj();
+    std::fs::create_dir_all(proj.join("readme")).unwrap();
+    std::fs::write(proj.join("readme").join("x"), "saved x").unwrap();
+    std::fs::write(proj.join("readme").join("y"), "saved y").unwrap();
+    world.ok(&["init"]);
+    let saved = world.ok(&["save", "-m", "one"]);
+    let one = saved.stdout.split_whitespace().nth(1).unwrap().to_string();
+    std::fs::remove_file(proj.join("readme").join("x")).unwrap();
+    std::fs::remove_file(proj.join("readme").join("y")).unwrap();
+    std::fs::remove_dir(proj.join("readme")).unwrap();
+    std::fs::write(proj.join("README"), "a file now").unwrap();
+    world.ok(&["save", "-m", "two"]);
+
+    for flag in ["--dry-run", "--yes"] {
+        world.ok(&["restore-files", &one, flag, "--confirm-unusual"]);
+    }
+    assert_eq!(read(proj.join("readme").join("x")), "saved x");
+    assert_eq!(read(proj.join("readme").join("y")), "saved y");
+}
