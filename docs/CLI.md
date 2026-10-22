@@ -188,6 +188,21 @@ and `ckpt show`.
   `restore/restore-intent.json` in the store, run the restore again or `ckpt
   load <rescue head> --yes`). A restore record that cannot be read blocks the
   same way (`restore/intent-unreadable`) and is never overwritten.
+- **A restore that would refuse part way refuses first.** On every platform, a
+  `load`, `take` or `restore-files` whose plan already holds a refusal changes
+  nothing, `--dry-run` included: it deletes no file, writes none and makes no
+  rescue head, and leaves no interrupted restore on record. The case that used
+  to delete first is a directory where the checkpoint records a file (`README/`
+  holding unsaved files, or `readme/` on Windows):
+  `restore/directory-in-the-way`, naming the directory, with exit 1; move or
+  remove the directory yourself, then run the restore again. The same goes for
+  a delete or a write that now resolves outside the root or inside a protected
+  boundary (`restore/link-escape`, `restore/boundary-escape`,
+  `restore/write-link-escape`, `restore/write-boundary-escape`), a delete path
+  that is now a directory (`restore/unexpected-directory`), a path that cannot
+  be measured, and a write under something that is not a directory and that this
+  restore does not delete (`fs/type-mismatch`). Every path is named, 20 at most
+  in the text and all of them in `--json` (HAZARDS.md H73).
 - **Windows.** A restore, `load` or `take` that would delete or overwrite a file
   Windows will not let it (the read-only attribute, or a program holding it open
   without allowing delete) is refused before anything changes, `--dry-run`
