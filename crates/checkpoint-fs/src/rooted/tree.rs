@@ -793,7 +793,7 @@ impl<D: DirHandle> RootedDir<D> {
 
     pub(super) fn root_handle_clone(&self) -> Result<D, CheckpointError> {
         self.root
-            .open_subdir(OsStr::new("."))
+            .try_clone()
             .map_err(|e| io_err(e, "clone root handle", "<root>"))
     }
 }

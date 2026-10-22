@@ -223,6 +223,15 @@ pub trait DirHandle: Sized {
     /// Open a direct child directory, no-follow on the named component.
     fn open_subdir(&self, name: &OsStr) -> io::Result<Self>;
 
+    /// A fresh handle to THIS directory (the same object, no path resolved).
+    /// The default asks the backend's own `open_subdir(".")`; a backend that
+    /// refuses `.` as a name (the Windows one) overrides it with a duplicated
+    /// handle, so no entry point that takes a name has to accept one that
+    /// means "myself".
+    fn try_clone(&self) -> io::Result<Self> {
+        self.open_subdir(OsStr::new("."))
+    }
+
     /// Open the directory `components` (single path components, already
     /// validated by the caller) beneath THIS handle, no-follow on EVERY
     /// component, as one backend call. Semantically identical to cloning
@@ -234,7 +243,7 @@ pub trait DirHandle: Sized {
     /// is the same as `open_subdir`'s (ENOENT absent, ELOOP/ENOTDIR typed).
     /// Empty `components` yields a fresh handle to this same directory.
     fn open_path(&self, components: &[&str]) -> io::Result<Self> {
-        let mut dir = self.open_subdir(OsStr::new("."))?;
+        let mut dir = self.try_clone()?;
         for component in components {
             dir = dir.open_subdir(OsStr::new(component))?;
         }

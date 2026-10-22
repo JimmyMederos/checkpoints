@@ -231,11 +231,9 @@ impl WinDir {
     /// With `Some(limit)`, the walk stops the moment a `(limit + 1)`-th entry
     /// shows up: incremental, never a slurp.
     fn find_entries(&self, limit: Option<u64>) -> io::Result<Vec<DirEntryInfo>> {
-        let cursor = nt_open(
+        let cursor = nt_open_self(
             self.raw(),
-            OsStr::new(""),
             FILE_LIST_DIRECTORY | SYNCHRONIZE,
-            FILE_OPEN,
             FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
         )?;
         checkpoint_format::seam::pause_point("fs:enumerate-opened-before-read");
@@ -382,11 +380,21 @@ fn nt_err(status: NTSTATUS) -> io::Error {
 /// climb, and NUL
 /// ends a name early on some paths. [`RootedDir`] already refuses all of
 /// these; a backend that trusted that would be one refactor from a traversal.
-/// The empty name is allowed (it opens the directory itself).
+/// An empty name or `.` is refused too: relative to a held handle the kernel
+/// reads an empty `ObjectName` as the directory ITSELF, so `remove_dir("")`
+/// would delete the held root and `rename("", ..)` would move it. The one
+/// operation that needs the directory itself has its own entry point
+/// ([`nt_open_self`]) and takes no name.
+/// A colon is refused because NTFS reads `name:stream` as an alternate data
+/// stream of `name`: `remove_file("foo::$DATA")` would delete `foo`, and
+/// `create_staging("foo:new")` would make a stream on it. No name this tool
+/// creates or opens holds one (a Windows file name cannot contain `:`).
 fn check_component(name: &OsStr) -> io::Result<()> {
-    let bad = name
-        .encode_wide()
-        .any(|unit| matches!(unit, 0 | 0x2f | 0x5c))
+    let bad = name.is_empty()
+        || name
+            .encode_wide()
+            .any(|unit| matches!(unit, 0 | 0x2f | 0x3a | 0x5c))
+        || name == OsStr::new(".")
         || name == OsStr::new("..");
     if bad {
         // ERROR_INVALID_NAME, spelled EINVAL by `os_code`.
@@ -433,10 +441,37 @@ fn nt_open_reparse(
     options: u32,
     reparse: Reparse,
 ) -> io::Result<File> {
-    // Counted UTF-16 WITHOUT trailing NUL: UNICODE_STRING is length-bound.
     // `RootedDir` validated the name before it reached here (I4); this is the
     // second check, because the cost of a wrong name here is another file.
     check_component(name)?;
+    nt_open_unchecked(root, name, access, disposition, options, reparse)
+}
+
+/// Open the directory `root` ITSELF, as a fresh handle with its own cursor
+/// (an empty `ObjectName` relative to a handle names that handle's object).
+/// The only caller is the listing; no entry point that takes a name from a
+/// caller can reach this (see [`check_component`]).
+fn nt_open_self(root: HANDLE, access: FILE_ACCESS_RIGHTS, options: u32) -> io::Result<File> {
+    nt_open_unchecked(
+        root,
+        OsStr::new(""),
+        access,
+        FILE_OPEN,
+        options,
+        Reparse::NoFollow,
+    )
+}
+
+/// The open itself. Private: every caller has already vetted `name`.
+fn nt_open_unchecked(
+    root: HANDLE,
+    name: &OsStr,
+    access: FILE_ACCESS_RIGHTS,
+    disposition: u32,
+    options: u32,
+    reparse: Reparse,
+) -> io::Result<File> {
+    // Counted UTF-16 WITHOUT trailing NUL: UNICODE_STRING is length-bound.
     let name_wide: Vec<u16> = name.encode_wide().collect();
     // `Length` is a u16 count of BYTES: a longer name would wrap, and the
     // kernel would be asked for a prefix of it (a different file).
@@ -518,6 +553,7 @@ fn handle_path(file: &File) -> io::Result<PathBuf> {
 
 /// One validated component appended to the handle-derived parent path (I1).
 fn child_path(dir: &WinDir, name: &OsStr) -> io::Result<OsString> {
+    check_component(name)?;
     let mut p = handle_path(&dir.file)?.into_os_string();
     p.push("\\");
     p.push(name);
@@ -603,31 +639,6 @@ impl DirHandle for WinDir {
     }
 
     fn open_subdir(&self, name: &OsStr) -> io::Result<Self> {
-        if name == "." {
-            // RootedDir's handle-clone idiom. Duplicate the SAME handle:
-            // no path resolution of any kind.
-            let mut dup: HANDLE = ptr::null_mut();
-            // Safety: source handle is live and valid; `dup` is an
-            // out-param; SAME_ACCESS keeps the directory access mask.
-            let ok = unsafe {
-                DuplicateHandle(
-                    GetCurrentProcess(),
-                    self.raw(),
-                    GetCurrentProcess(),
-                    &mut dup,
-                    0,
-                    0,
-                    DUPLICATE_SAME_ACCESS,
-                )
-            };
-            if ok == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // Safety: `dup` is a fresh valid handle; ownership transfers.
-            return Ok(WinDir {
-                file: unsafe { File::from_raw_handle(dup) },
-            });
-        }
         let file = nt_open(
             self.raw(),
             name,
@@ -636,6 +647,32 @@ impl DirHandle for WinDir {
             FILE_DIRECTORY_FILE,
         )?;
         Ok(WinDir { file })
+    }
+
+    fn try_clone(&self) -> io::Result<Self> {
+        // Duplicate the SAME handle: no path resolution of any kind, and no
+        // name for a caller to get wrong (`open_subdir(".")` is refused).
+        let mut dup: HANDLE = ptr::null_mut();
+        // Safety: source handle is live and valid; `dup` is an out-param;
+        // SAME_ACCESS keeps the directory access mask.
+        let ok = unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                self.raw(),
+                GetCurrentProcess(),
+                &mut dup,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Safety: `dup` is a fresh valid handle; ownership transfers.
+        Ok(WinDir {
+            file: unsafe { File::from_raw_handle(dup) },
+        })
     }
 
     fn open_file(&self, name: &OsStr) -> io::Result<File> {
@@ -1069,9 +1106,6 @@ fn rename_impl(
     // The destination is a single plain name; the kernel treats a relative
     // `FileName` with separators as a path below `RootDirectory`.
     check_component(to)?;
-    if to.is_empty() || to == OsStr::new(".") {
-        return Err(io::Error::from_raw_os_error(123));
-    }
     let file = nt_open(
         source.raw(),
         from,
