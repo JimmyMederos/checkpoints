@@ -2,8 +2,11 @@ use checkpoint_restore::announce::{CapturedPaths, ManifestEntry};
 use checkpoint_restore::describe::{
     inspect_intent, record_intent, RestoreInspection, RestoreIntent, RestorePhase,
 };
-use checkpoint_restore::execute::RestorePlan;
-use checkpoint_verbs::RescueSink;
+use std::path::{Path, PathBuf};
+
+use checkpoint_format::CheckpointError;
+use checkpoint_restore::execute::{execute_restore, RestorePlan};
+use checkpoint_verbs::{RescueRef, RescueSink};
 
 use super::support::{args, authority, run, sha, FakeRescue, TempRoot};
 
@@ -413,5 +416,120 @@ fn an_unreadable_intent_refuses_fresh_runs_and_is_left_untouched() {
     assert_eq!(
         err.code, "restore/intent-unreadable",
         "a dry run promises nothing the real run refuses"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// PR #4 review 2: a restore deletes only what its rescue holds
+// ---------------------------------------------------------------------------
+
+/// A sink that took a copy but cannot say what is in it.
+struct CannotSay;
+impl RescueSink for CannotSay {
+    fn capture(&self, _root: &Path) -> Result<RescueRef, CheckpointError> {
+        Ok(RescueRef {
+            ref_: "unsure@cafe".to_string(),
+            head: Some("unsure".to_string()),
+            id: None,
+            digests: None,
+        })
+    }
+}
+
+/// A sink that finds the directory empty, and then a file appears (a program
+/// starting up, a person saving) before the restore gets to its path.
+struct EmptyThenALateFile(PathBuf);
+impl RescueSink for EmptyThenALateFile {
+    fn capture(&self, _root: &Path) -> Result<RescueRef, CheckpointError> {
+        std::fs::write(self.0.join("late.txt"), b"appeared after the rescue").unwrap();
+        Ok(RescueRef {
+            ref_: checkpoint_reconcile::NOTHING_TO_RESCUE.to_string(),
+            head: None,
+            id: None,
+            digests: None,
+        })
+    }
+}
+
+fn delete_plan(path: &str) -> RestorePlan {
+    RestorePlan {
+        source_tip: None,
+        root_override: None,
+        delete_paths: vec![path.into()],
+        entries: vec![],
+        store_root_real: None,
+        floor_paths: vec![],
+        protected_by_boundary: vec![],
+        inert_by_boundary: vec![],
+    }
+}
+
+fn run_with<S: RescueSink>(
+    t: &TempRoot,
+    plan: &RestorePlan,
+    sink: &S,
+    control: &Path,
+) -> Result<checkpoint_restore::execute::ExecuteOutcome, CheckpointError> {
+    let auth = authority(&t.0);
+    let token = checkpoint_restore::execute::confirm_plan(
+        &auth,
+        plan,
+        None,
+        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        true,
+    )
+    .unwrap();
+    execute_restore::<S>(
+        &auth,
+        plan,
+        &args(control, false),
+        Some(&token),
+        Some(sink),
+        None,
+        None,
+        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+    )
+}
+
+/// A rescue that cannot say what it holds cannot stand behind a delete: the
+/// run stops before it records an intent or touches a file.
+#[test]
+fn a_sink_that_cannot_say_what_it_holds_stops_the_restore_before_anything_changes() {
+    let t = TempRoot::new("unverifiable");
+    std::fs::write(t.0.join("doomed.txt"), b"bye").unwrap();
+    let control = t.0.join("control");
+    std::fs::create_dir_all(&control).unwrap();
+    let refused = run_with(&t, &delete_plan("doomed.txt"), &CannotSay, &control).unwrap_err();
+    assert_eq!(refused.code, "restore/rescue-unverifiable");
+    assert!(
+        refused.message.contains("unsure@cafe"),
+        "{}",
+        refused.message
+    );
+    assert_eq!(std::fs::read(t.0.join("doomed.txt")).unwrap(), b"bye");
+    assert!(
+        !control.join("restore-intent.json").exists(),
+        "no intent may be recorded"
+    );
+}
+
+/// The empty-directory rescue ("nothing to rescue") holds NOTHING, so a file
+/// that appears afterwards is "created after the rescue" and is not deleted.
+#[test]
+fn a_file_that_appears_after_an_empty_rescue_is_not_deleted() {
+    let t = TempRoot::new("empty-then-late");
+    let control = t.0.join("control");
+    std::fs::create_dir_all(&control).unwrap();
+    let sink = EmptyThenALateFile(t.0.clone());
+    let refused = run_with(&t, &delete_plan("late.txt"), &sink, &control).unwrap_err();
+    assert_eq!(refused.code, "restore/changed-after-rescue");
+    assert!(
+        refused.message.contains("is not in the rescue"),
+        "{}",
+        refused.message
+    );
+    assert_eq!(
+        std::fs::read(t.0.join("late.txt")).unwrap(),
+        b"appeared after the rescue"
     );
 }

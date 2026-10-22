@@ -200,7 +200,10 @@ fn a_program_with_the_file_open_for_writing_stops_the_removal() {
         .open(dir.path().join("f.txt"))
         .unwrap();
     let result = root.remove_entry_no_xdev_guarded("f.txt", &|_| Ok(()));
-    assert!(result.is_err(), "removed a file with a writer open");
+    assert_eq!(
+        result.expect_err("removed a file with a writer open").code,
+        "fs/held-open"
+    );
     writer
         .write_all(
             b"log line 2

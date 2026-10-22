@@ -251,7 +251,9 @@ fn held_open(rel: &str) -> CheckpointError {
     checkpoint_format::error::refusal(
         "fs/held-open",
         format!(
-            "{rel:?} is open in a running program that can write to it, so it was NOT touched              (removing or replacing it would lose what that program writes next). Close the              program that has it open and run the command again"
+            "{rel:?} is open in a running program that can write to it, so it was NOT touched \
+             (removing or replacing it would lose what that program writes next). Close the \
+             program that has it open and run the command again"
         ),
         checkpoint_format::JsonObject::from([("path", checkpoint_format::JsonValue::from(rel))]),
     )

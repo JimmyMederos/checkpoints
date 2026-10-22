@@ -926,6 +926,35 @@ fn a_workspace_with_an_interrupted_restore_in_it_is_not_reclaimed() {
     }
 }
 
+/// PR #4 review 2, mutation L6. The blocker compares the directory the record
+/// names (spelled as the restore found it: symlinks resolved) with the
+/// workspace's registered path. The registry stores that path resolved too, but
+/// a directory above the workspace can become a link LATER: the registered path
+/// then reaches the same directory by a different spelling. Without resolving
+/// it again, the record is not seen to be inside the workspace and the reclaim
+/// deletes the directory the restore needs.
+#[test]
+fn an_interrupted_restore_is_found_when_the_workspace_is_now_reached_through_a_link() {
+    let sb = Sandbox::new("restore-via-link");
+    let tree = sb.tree("alpha");
+    sb.adopt(&tree);
+    // The directory holding the workspaces moves and a link takes its place.
+    let moved = sb.0.join("ws-moved");
+    fs::rename(sb.ws_dir(), &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, sb.ws_dir()).unwrap();
+    let real_root = moved.join("alpha");
+    interrupt_a_restore_into(&sb, &real_root);
+
+    let doc = json(&sb.ckpt(&["ws", "reclaim", "alpha", "--dry-run", "--json"]));
+    assert!(
+        blocker_codes(&doc).contains(&"ws/restore-interrupted-here".to_string()),
+        "the registered path {} reaches the restored directory {} only through the link: {:?}",
+        tree.display(),
+        real_root.display(),
+        blocker_codes(&doc)
+    );
+}
+
 /// A record for a directory that is NOT in the workspace does not stop its
 /// reclaim, and neither does a finished restore.
 #[test]

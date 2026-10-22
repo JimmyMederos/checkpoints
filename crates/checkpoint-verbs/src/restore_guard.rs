@@ -168,7 +168,10 @@ fn take_with(
 
 fn unusable(path: &Path, error: &std::io::Error) -> CheckpointError {
     let remedy = format!(
-        "make {} readable and writable by this user (Linux: `chmod u+rw`; Windows: `attrib -R`), or,          if no ckpt command is running, move it aside (rename it; it is recreated empty on the          next run). On a network filesystem whose locks are not available, keep the store on a          local disk",
+        "make {} readable and writable by this user (Linux: `chmod u+rw`; Windows: `attrib -R`), or, \
+         if no ckpt command is running, move it aside (rename it; it is recreated empty on the \
+         next run). On a network filesystem whose locks are not available, keep the store on a \
+         local disk",
         path.display()
     );
     refusal(

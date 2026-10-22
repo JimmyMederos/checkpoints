@@ -680,10 +680,14 @@ pub fn release_record_by_hand(prior: &RestoreIntent, control_dir: &std::path::Pa
     let consistent = if prior.rescue_ref == crate::NOTHING_TO_RESCUE {
         match &prior.lineage {
             Some(lineage) => format!(
-                "the directory held nothing before the restore began, so there is no earlier                  tree to go back to; to finish the restore instead: `ckpt restore-files \"{}\"                  --root \"<where the directory is now>\" --yes --confirm-unusual                  --accept-different-root`",
+                "the directory held nothing before the restore began, so there is no earlier \
+                 tree to go back to; to finish the restore instead: `ckpt restore-files \"{}\" \
+                 --root \"<where the directory is now>\" --yes --confirm-unusual \
+                 --accept-different-root`",
                 lineage.target.target_ref
             ),
-            None => "the directory held nothing before the restore began, so there is no earlier                      tree to go back to; empty it, or run the restore again"
+            None => "the directory held nothing before the restore began, so there is no earlier \
+                     tree to go back to; empty it, or run the restore again"
                 .to_string(),
         }
     } else {
@@ -693,11 +697,19 @@ pub fn release_record_by_hand(prior: &RestoreIntent, control_dir: &std::path::Pa
             .filter(|h| !h.is_empty())
             .unwrap_or(&prior.rescue_ref);
         format!(
-            "`ckpt restore-files \"{back}\" --root \"<where the directory is now>\" --yes              --confirm-unusual --accept-different-root` puts the tree back as it was before              the restore began (--accept-different-root because the directory is no longer              where the restore began: {began_in})"
+            "`ckpt restore-files \"{back}\" --root \"<where the directory is now>\" --yes \
+             --confirm-unusual --accept-different-root` puts the tree back as it was before \
+             the restore began (--accept-different-root because the directory is no longer \
+             where the restore began: {began_in})"
         )
     };
     format!(
-        "By hand, nothing is deleted: rename {} to {} (move it aside and keep it). That one          step clears the block, and `ckpt save` and the restore verbs work again. What is saved:          {}. BEWARE: once the record is aside, nothing stops `ckpt save`, and the directory may          be HALF RESTORED (some files the checkpoint's, some still the earlier ones); a save          would record that mixture as a checkpoint. Make the tree consistent FIRST: {consistent}          (it asks for the rest of the ceremony if it needs it)",
+        "By hand, nothing is deleted: rename {} to {} (move it aside and keep it). That one \
+         step clears the block, and `ckpt save` and the restore verbs work again. What is saved: \
+         {}. BEWARE: once the record is aside, nothing stops `ckpt save`, and the directory may \
+         be HALF RESTORED (some files the checkpoint's, some still the earlier ones); a save \
+         would record that mixture as a checkpoint. Make the tree consistent FIRST: {consistent} \
+         (it asks for the rest of the ceremony if it needs it)",
         intent_file.display(),
         kept.display(),
         heads.join("; ")
@@ -844,5 +856,105 @@ pub fn unreadable_intent_advice(reason: &str, control_dir: &std::path::Path) -> 
              put the tree back",
             intent_file.display()
         ),
+    }
+}
+
+#[cfg(test)]
+mod by_hand_advice_tests {
+    use super::*;
+
+    fn intent(rescue_ref: &str, rescue_head: Option<&str>) -> RestoreIntent {
+        RestoreIntent {
+            phase: RestorePhase::Writing,
+            root: r"\\?\/data/work".to_string(),
+            root_id: "root-id".to_string(),
+            rescue_ref: rescue_ref.to_string(),
+            rescue_head: rescue_head.map(str::to_string),
+            announced: AnnouncedTotals {
+                count: 0,
+                total_bytes: 0,
+                overwrite_count: 0,
+                overwrite_bytes: 0,
+            },
+            confirmed_unusual: false,
+            unusual_reasons: Vec::new(),
+            planned_deletes: Vec::new(),
+            planned_writes: Vec::new(),
+            plan_digest: None,
+            started_at: "2026-10-22T00:00:00.000Z".to_string(),
+            finished_at: None,
+            lineage: Some(Lineage {
+                target: RestoreTarget {
+                    verb: VERB_LOAD.to_string(),
+                    target_id: "1".repeat(64),
+                    target_head: Some("main".to_string()),
+                    target_ref: "main".to_string(),
+                    scope: None,
+                },
+                rescue_id: None,
+                later_rescues: Vec::new(),
+                attempt: 1,
+            }),
+        }
+    }
+
+    /// PR #4 review 2, item 4: the by-hand restore of a moved root needs
+    /// `--accept-different-root`, and a tree whose record is moved aside may be
+    /// half restored, which `ckpt save` would record.
+    #[test]
+    fn the_way_out_gives_a_command_that_works_for_a_moved_root_and_warns_of_a_half_tree() {
+        let control = std::path::Path::new("/store/restore");
+        let said = release_record_by_hand(
+            &intent("pre-load-1022@abcd1234", Some("pre-load-1022")),
+            control,
+        );
+        assert!(
+            said.contains(
+                "`ckpt restore-files \"pre-load-1022\" --root \"<where the directory is now>\" \
+                 --yes --confirm-unusual --accept-different-root`"
+            ),
+            "{said}"
+        );
+        assert!(said.contains("HALF RESTORED"), "{said}");
+        assert!(said.contains("`ckpt save`"), "{said}");
+        assert!(said.contains("Make the tree consistent FIRST"), "{said}");
+        // It says where the restore began, without the verbatim-path prefix.
+        assert!(
+            said.contains("where the restore began: /data/work"),
+            "{said}"
+        );
+        assert!(!said.contains(r"\?\"), "{said}");
+
+        // No head names the rescue: the reference itself.
+        let said = release_record_by_hand(&intent("abcd1234", None), control);
+        assert!(said.contains("restore-files \"abcd1234\" --root"), "{said}");
+    }
+
+    /// A directory that held nothing has no earlier tree: the command finishes
+    /// the restore instead, still with the flag for a moved root.
+    #[test]
+    fn the_way_out_of_a_restore_into_an_empty_directory_finishes_it_instead() {
+        let control = std::path::Path::new("/store/restore");
+        let said = release_record_by_hand(&intent(crate::NOTHING_TO_RESCUE, None), control);
+        assert!(
+            said.contains("held nothing before the restore began"),
+            "{said}"
+        );
+        assert!(
+            said.contains(
+                "`ckpt restore-files \"main\" --root \"<where the directory is now>\" --yes \
+                 --confirm-unusual --accept-different-root`"
+            ),
+            "{said}"
+        );
+        assert!(said.contains("HALF RESTORED"), "{said}");
+
+        let mut bare = intent(crate::NOTHING_TO_RESCUE, None);
+        bare.lineage = None;
+        let said = release_record_by_hand(&bare, control);
+        assert!(
+            said.contains("empty it, or run the restore again"),
+            "{said}"
+        );
     }
 }
