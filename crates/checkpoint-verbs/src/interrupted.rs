@@ -163,6 +163,8 @@ pub fn refuse_while_restore_open(
 ) -> Result<SharedRestoreGuard, CheckpointError> {
     // MUTANT:guard-ignores-a-running-restore
     let hold = RestoreGuard::acquire_shared(store_root)?;
+    // A harness starts a restore here: it must be refused, the guard being held.
+    checkpoint_format::seam::pause_point("restore:guard-held-before-record-read");
     refuse_if_restore_record_open(store_root, code)?;
     Ok(hold)
 }

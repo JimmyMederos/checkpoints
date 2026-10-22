@@ -232,6 +232,18 @@ pub(crate) fn cmd_ws_reclaim(
         ));
     }
     let opened = resolve_store(parsed)?;
+    // THE RESTORE GUARD, SHARED, FOR THE WHOLE RUN (HAZARDS R13 residual): a
+    // restore that begins in this workspace after the reclaim's last look at
+    // the restore record cannot start while the reclaim holds it, so the tree
+    // is not moved out from under a restore that is writing into it. A look
+    // (`--dry-run`, or a run that will not delete) only asks whether a
+    // restore is running and leaves nothing behind.
+    let _restore_hold = if yes && !dry_run {
+        Some(checkpoint_verbs::restore_guard::RestoreGuard::acquire_shared(&opened.root)?)
+    } else {
+        checkpoint_verbs::restore_guard::RestoreGuard::probe(&opened.root)?;
+        None
+    };
     let registry = Registry::open(&opened.root);
     let record = registry.resolve(selector)?;
     let ident = reclaim::identity_from(opened.config.project_id(), opened.config.root_id());

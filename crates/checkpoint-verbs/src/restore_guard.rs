@@ -69,41 +69,127 @@ fn running(path: &Path) -> CheckpointError {
     )
 }
 
-fn open(store_root: &Path) -> Result<(File, PathBuf), CheckpointError> {
+/// What a holder needs the file for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hold {
+    Exclusive,
+    Shared,
+}
+
+/// Open the guard file for `hold`, creating it if it was never created.
+///
+/// The open mode is the weakest one that works, so that a guard file the user
+/// cannot write does not wedge every command:
+/// - a SHARED hold and a look only read (`flock`/`LockFileEx` take a shared
+///   lock on a read-only handle);
+/// - an EXCLUSIVE hold asks for read and write (an exclusive lock on NFS is
+///   a byte-range write lock, which the kernel only grants on a handle open
+///   for writing) and falls back to read-only when the file is not writable,
+///   which is enough everywhere `flock` is the lock (local Unix filesystems,
+///   Windows).
+///
+/// Only creation needs write access to the directory.
+fn open_existing(path: &Path, hold: Hold) -> std::io::Result<File> {
+    match hold {
+        Hold::Shared => File::open(path),
+        Hold::Exclusive => match OpenOptions::new().read(true).write(true).open(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => File::open(path),
+            other => other,
+        },
+    }
+}
+
+fn open(store_root: &Path, hold: Hold) -> Result<(File, PathBuf), CheckpointError> {
     let path = guard_path(store_root);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| unusable(&path, &e))?;
     }
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .map_err(|e| unusable(&path, &e))?;
+    let file = match open_existing(&path, hold) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|e| unusable(&path, &e))?,
+        Err(e) => return Err(unusable(&path, &e)),
+    };
     Ok((file, path))
 }
 
+/// Is `file`, which is locked, still the file at `path`? A guard that was
+/// deleted or replaced while it was being locked excludes nobody: the next
+/// holder opens the new file and locks that.
+fn still_the_file_at(file: &File, path: &Path) -> bool {
+    match File::open(path) {
+        Ok(at_path) => checkpoint_fs::backend::same_file(file, &at_path).unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
+/// Open the guard and take `hold` of it without waiting, reopening and
+/// locking again if the file at the path changed while it was locked.
+fn take(store_root: &Path, hold: Hold) -> Result<(File, PathBuf), CheckpointError> {
+    take_with(store_root, hold, &mut || {})
+}
+
+/// [`take`], calling `after_lock` between the lock and the check that the
+/// locked file is still the file at the path (a test deletes the guard there).
+fn take_with(
+    store_root: &Path,
+    hold: Hold,
+    after_lock: &mut dyn FnMut(),
+) -> Result<(File, PathBuf), CheckpointError> {
+    // A guard deleted and recreated over and over while this runs is somebody
+    // working against us; say so rather than loop.
+    for _ in 0..8 {
+        let (file, path) = open(store_root, hold)?;
+        let locked = match hold {
+            Hold::Exclusive => file.try_lock(),
+            Hold::Shared => file.try_lock_shared(),
+        };
+        match locked {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err(running(&path)),
+            Err(TryLockError::Error(error)) => return Err(unusable(&path, &error)),
+        }
+        after_lock();
+        if still_the_file_at(&file, &path) {
+            return Ok((file, path));
+        }
+    }
+    let path = guard_path(store_root);
+    Err(unusable(
+        &path,
+        &std::io::Error::other("the file kept being replaced while it was locked"),
+    ))
+}
+
 fn unusable(path: &Path, error: &std::io::Error) -> CheckpointError {
+    let remedy = format!(
+        "make {} readable and writable by this user (Linux: `chmod u+rw`; Windows: `attrib -R`), or,          if no ckpt command is running, move it aside (rename it; it is recreated empty on the          next run). On a network filesystem whose locks are not available, keep the store on a          local disk",
+        path.display()
+    );
     refusal(
         "restore/guard-unusable",
         format!(
             "the restore guard {} cannot be opened or locked ({error}), so ckpt cannot tell \
-             whether a restore is running; nothing was changed",
+             whether a restore is running; nothing was changed. To fix it: {remedy}",
             path.display()
         ),
-        JsonObject::from([("guard", JsonValue::from(path.display().to_string()))]),
+        JsonObject::from([
+            ("guard", JsonValue::from(path.display().to_string())),
+            ("recover", JsonValue::from(remedy)),
+        ]),
     )
 }
 
 impl RestoreGuard {
     /// Take the guard, or refuse `restore/another-restore-running`.
     pub fn acquire(store_root: &Path) -> Result<Self, CheckpointError> {
-        let (file, path) = open(store_root)?;
-        match file.try_lock() {
-            Ok(()) => Ok(Self { _file: file }),
-            Err(TryLockError::WouldBlock) => Err(running(&path)),
-            Err(TryLockError::Error(error)) => Err(unusable(&path, &error)),
-        }
+        let (file, _) = take(store_root, Hold::Exclusive)?;
+        Ok(Self { _file: file })
     }
 
     /// Take the guard SHARED for the whole of a save or head operation, or
@@ -111,12 +197,8 @@ impl RestoreGuard {
     /// the guard file: without it a restore that begins afterwards would have
     /// nothing to exclude this operation with.
     pub fn acquire_shared(store_root: &Path) -> Result<SharedRestoreGuard, CheckpointError> {
-        let (file, path) = open(store_root)?;
-        match file.try_lock_shared() {
-            Ok(()) => Ok(SharedRestoreGuard { _file: file }),
-            Err(TryLockError::WouldBlock) => Err(running(&path)),
-            Err(TryLockError::Error(error)) => Err(unusable(&path, &error)),
-        }
+        let (file, _) = take(store_root, Hold::Shared)?;
+        Ok(SharedRestoreGuard { _file: file })
     }
 
     /// Ask whether a restore is running, without holding anything afterwards:
@@ -125,17 +207,13 @@ impl RestoreGuard {
     pub fn probe(store_root: &Path) -> Result<(), CheckpointError> {
         let path = guard_path(store_root);
         // A guard file that was never created was never taken: nothing is
-        // running, and a look must not leave a file behind.
-        let file = match OpenOptions::new().write(true).open(&path) {
-            Ok(file) => file,
+        // running, and a look must not leave a file behind. It only reads.
+        match File::open(&path) {
+            Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(unusable(&path, &e)),
-        };
-        match file.try_lock_shared() {
-            Ok(()) => Ok(()),
-            Err(TryLockError::WouldBlock) => Err(running(&path)),
-            Err(TryLockError::Error(error)) => Err(unusable(&path, &error)),
         }
+        take(store_root, Hold::Shared).map(drop)
     }
 }
 
@@ -206,5 +284,106 @@ mod tests {
         );
         drop(restore);
         drop(RestoreGuard::acquire_shared(&root).unwrap());
+    }
+
+    /// A guard file deleted (or replaced) while it was being locked excludes
+    /// nobody: the next holder would lock a new file. The holder notices and
+    /// locks again, on the file that is at the path now.
+    #[test]
+    fn a_guard_deleted_while_it_was_being_locked_is_locked_again() {
+        for hold in [Hold::Exclusive, Hold::Shared] {
+            let root = store("replaced");
+            drop(RestoreGuard::acquire_shared(&root).unwrap());
+            let path = guard_path(&root);
+            let mut times = 0;
+            let (file, _) = take_with(&root, hold, &mut || {
+                times += 1;
+                if times == 1 {
+                    std::fs::remove_file(&path).unwrap();
+                }
+            })
+            .unwrap();
+            assert_eq!(times, 2, "locked again after the first file was removed");
+            assert!(
+                checkpoint_fs::backend::same_file(&file, &File::open(&path).unwrap()).unwrap(),
+                "the lock is on the file that is at the path now"
+            );
+            // And it excludes: a restore cannot take it while it is held.
+            if hold == Hold::Exclusive {
+                assert_eq!(
+                    RestoreGuard::acquire(&root).unwrap_err().code,
+                    "restore/another-restore-running"
+                );
+            }
+        }
+    }
+
+    /// A guard file that is replaced every time it is locked is refused, not
+    /// looped on.
+    #[test]
+    fn a_guard_that_keeps_being_replaced_is_refused() {
+        let root = store("churn");
+        let path = guard_path(&root);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let error = take_with(&root, Hold::Shared, &mut || {
+            let _ = std::fs::remove_file(&path);
+        })
+        .unwrap_err();
+        assert_eq!(error.code, "restore/guard-unusable");
+    }
+
+    /// A read-only guard file must not wedge every command: looks and shared
+    /// holds only read it, and an exclusive hold falls back to a read handle
+    /// (the lock does not need write access where it is `flock` or
+    /// `LockFileEx`).
+    #[test]
+    fn a_read_only_guard_file_still_guards() {
+        let root = store("readonly");
+        drop(RestoreGuard::acquire(&root).unwrap());
+        let path = guard_path(&root);
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        // (Running as a user who can write it anyway proves less, never wrong.)
+        RestoreGuard::probe(&root).unwrap();
+        let shared = RestoreGuard::acquire_shared(&root).unwrap();
+        let other = RestoreGuard::acquire_shared(&root).unwrap();
+        assert_eq!(
+            RestoreGuard::acquire(&root).unwrap_err().code,
+            "restore/another-restore-running"
+        );
+        drop((shared, other));
+        let exclusive = RestoreGuard::acquire(&root).unwrap();
+        assert_eq!(
+            RestoreGuard::acquire_shared(&root).unwrap_err().code,
+            "restore/another-restore-running"
+        );
+        assert_eq!(
+            RestoreGuard::probe(&root).unwrap_err().code,
+            "restore/another-restore-running"
+        );
+        drop(exclusive);
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&path, permissions).unwrap();
+    }
+
+    /// `restore/guard-unusable` says how to fix it.
+    #[test]
+    fn an_unusable_guard_says_what_to_do() {
+        let root = store("unusable");
+        // `restore` is a file where the directory belongs.
+        std::fs::write(root.join("restore"), b"in the way").unwrap();
+        for error in [
+            RestoreGuard::acquire(&root).map(drop).unwrap_err(),
+            RestoreGuard::acquire_shared(&root).map(drop).unwrap_err(),
+        ] {
+            assert_eq!(error.code, "restore/guard-unusable");
+            assert!(error.message.contains("To fix it"), "{}", error.message);
+            assert!(error.message.contains("move it aside"), "{}", error.message);
+            assert!(error.message.contains("chmod u+rw"), "{}", error.message);
+            assert!(error.detail.get("recover").is_some());
+        }
     }
 }

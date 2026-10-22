@@ -115,11 +115,18 @@ fn headline(open: &OpenRestore, resolution: Resolution, command: &str) -> String
 /// before the restore began and before each later pass.
 fn rescues_kept(open: &OpenRestore) -> Vec<String> {
     let mut lines = Vec::new();
-    let named = |head: Option<&str>, checkpoint: &str| match head {
+    // A rescue is recorded as `<head>@<serial>`; the checkpoint is the serial
+    // (whole, never cut: `short` would print the first eight letters of the
+    // head's NAME), or the whole reference when it has no `@`.
+    let checkpoint_of = |rescue_ref: &str| match rescue_ref.rsplit_once('@') {
+        Some((_, serial)) => serial.to_string(),
+        None => rescue_ref.to_string(),
+    };
+    let named = |head: Option<&str>, rescue_ref: &str| match head {
         Some(head) if !head.is_empty() => {
-            format!("head \"{head}\" (checkpoint {})", short(checkpoint))
+            format!("head \"{head}\" (checkpoint {})", checkpoint_of(rescue_ref))
         }
-        _ => format!("checkpoint {}", short(checkpoint)),
+        _ => format!("checkpoint {}", checkpoint_of(rescue_ref)),
     };
     if open.intent.rescue_ref != checkpoint_reconcile::NOTHING_TO_RESCUE {
         lines.push(format!(

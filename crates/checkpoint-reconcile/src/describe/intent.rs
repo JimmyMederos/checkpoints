@@ -672,12 +672,32 @@ pub fn release_record_by_hand(prior: &RestoreIntent, control_dir: &std::path::Pa
             lineage.target.target_id, lineage.target.target_ref
         ));
     }
+    // The command that makes the tree consistent again, spelled out. The
+    // directory is, by the time anyone reads this, not where the restore began
+    // (that is why the way out is by hand), so the by-hand restore needs
+    // `--accept-different-root` as well as `--confirm-unusual`.
+    let began_in = display_root(&prior.root);
+    let consistent = if prior.rescue_ref == crate::NOTHING_TO_RESCUE {
+        match &prior.lineage {
+            Some(lineage) => format!(
+                "the directory held nothing before the restore began, so there is no earlier                  tree to go back to; to finish the restore instead: `ckpt restore-files \"{}\"                  --root \"<where the directory is now>\" --yes --confirm-unusual                  --accept-different-root`",
+                lineage.target.target_ref
+            ),
+            None => "the directory held nothing before the restore began, so there is no earlier                      tree to go back to; empty it, or run the restore again"
+                .to_string(),
+        }
+    } else {
+        let back = prior
+            .rescue_head
+            .as_deref()
+            .filter(|h| !h.is_empty())
+            .unwrap_or(&prior.rescue_ref);
+        format!(
+            "`ckpt restore-files \"{back}\" --root \"<where the directory is now>\" --yes              --confirm-unusual --accept-different-root` puts the tree back as it was before              the restore began (--accept-different-root because the directory is no longer              where the restore began: {began_in})"
+        )
+    };
     format!(
-        "By hand, nothing is deleted: rename {} to {} (move it aside and keep it). That one \
-         step clears the block, and `ckpt save` and the restore verbs work again. What is saved: \
-         {}. To put the tree back as it was before the restore, once the record is aside: \
-         `ckpt restore-files <that head> --root <the directory> --yes` (add --confirm-unusual \
-         if it asks)",
+        "By hand, nothing is deleted: rename {} to {} (move it aside and keep it). That one          step clears the block, and `ckpt save` and the restore verbs work again. What is saved:          {}. BEWARE: once the record is aside, nothing stops `ckpt save`, and the directory may          be HALF RESTORED (some files the checkpoint's, some still the earlier ones); a save          would record that mixture as a checkpoint. Make the tree consistent FIRST: {consistent}          (it asks for the rest of the ceremony if it needs it)",
         intent_file.display(),
         kept.display(),
         heads.join("; ")
