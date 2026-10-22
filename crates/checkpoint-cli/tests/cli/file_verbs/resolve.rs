@@ -1005,3 +1005,30 @@ fn a_pointer_only_load_is_refused_while_a_restore_is_interrupted() {
         assert_eq!(store_bytes(&temp), before, "{args:?}");
     }
 }
+
+/// A restore that has rescued and not yet recorded anything leaves no record
+/// for `save` to find; the guard is what tells `save` (and the head verbs)
+/// that the tree is about to change under them.
+#[test]
+fn save_and_the_head_verbs_are_refused_while_a_restore_is_running_before_its_record_exists() {
+    let temp = project("resolve-running-no-record");
+    edit_all(&temp);
+    let mut seen = Vec::new();
+    let out = run_paused(&temp.0, "restore:rescued-before-intent", &LOAD_YES, || {
+        assert!(!temp.0.join(RECORD).exists());
+        for args in [
+            vec!["save", "--root", "./work", "--store", ".checkpoints"],
+            vec!["fork", "main", "side", "--yes"],
+            vec!["undo"],
+        ] {
+            let other = run(&temp.0, &args);
+            seen.push((args.join(" "), other.code, code_of(&other)));
+        }
+    });
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    for (cmd, code, refusal) in &seen {
+        assert_eq!(*code, 1, "{cmd}");
+        assert_eq!(refusal, "restore/another-restore-running", "{cmd}");
+    }
+    assert_eq!(files(&temp), saved());
+}
