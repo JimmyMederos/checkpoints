@@ -33,13 +33,15 @@ pub mod account;
 pub mod backend;
 pub mod budget;
 pub mod error;
+pub mod lockfile;
 pub mod mounts;
 pub mod ntfs;
 pub mod path;
 pub mod rooted;
 
 pub use backend::{
-    DirEntryInfo, EntryKind, EntryMeta, HandleIdentity, ReplaceProbe, SpecialKind, StatFacts,
+    DirEntryInfo, EntryKind, EntryMeta, HandleIdentity, ReplaceProbe, SharingConflict,
+    SpecialKind, StatFacts,
 };
 pub use budget::ByteBudget;
 pub use path::{

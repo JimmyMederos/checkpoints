@@ -182,9 +182,14 @@ pub type ExistingGuard<'g> = &'g dyn Fn(Existing<'_>) -> Result<(), CheckpointEr
 pub(crate) enum Held {
     Absent,
     File(std::fs::File),
-    Link(Option<String>),
+    /// A link, with its target if it could be read and, where the platform
+    /// can open the link ITSELF (Windows), the handle it was judged by: the
+    /// removal then acts on that handle and not on whatever the name denotes
+    /// by then.
+    Link(Option<String>, Option<std::fs::File>),
     Directory,
-    Other,
+    /// A special file, with the same handle where there is one.
+    Other(Option<std::fs::File>),
 }
 
 impl Held {
@@ -192,9 +197,9 @@ impl Held {
         match self {
             Held::Absent => Existing::Absent,
             Held::File(file) => Existing::File(file),
-            Held::Link(target) => Existing::Link(target.as_deref()),
+            Held::Link(target, _) => Existing::Link(target.as_deref()),
             Held::Directory => Existing::Directory,
-            Held::Other => Existing::Other,
+            Held::Other(_) => Existing::Other,
         }
     }
 }
@@ -223,39 +228,168 @@ pub(crate) fn hold_existing<D: DirHandle>(
             match opened {
                 Ok(file) => match file.metadata() {
                     Ok(stat) if stat.is_file() => Held::File(file),
-                    Ok(_) => Held::Other,
+                    Ok(_) => Held::Other(None),
                     Err(e) => return Err(io_err(e, "fstat", rel)),
                 },
                 // Gone, or swapped for a link, between the look and the open.
                 Err(e) if is_absent(&e) => Held::Absent,
-                Err(e) if nofollow_refused(&e) => Held::Link(link_target(dir, name)),
-                Err(e) if held_by_a_writer(&e) => return Err(held_open(rel)),
+                Err(e) if nofollow_refused(&e) => {
+                    hold_entry_itself(dir, name, for_removal, rel, true)?
+                }
+                Err(e) if held_by_a_sharing_violation(&e) => {
+                    return Err(held_open(dir, name, rel))
+                }
                 Err(e) => return Err(io_err(e, "open for the check", rel)),
             }
         }
         EntryKind::Dir => Held::Directory,
-        EntryKind::Symlink => Held::Link(link_target(dir, name)),
-        EntryKind::Other | EntryKind::Unknown => Held::Other,
+        EntryKind::Symlink => hold_entry_itself(dir, name, for_removal, rel, true)?,
+        EntryKind::Other | EntryKind::Unknown => {
+            hold_entry_itself(dir, name, for_removal, rel, false)?
+        }
+    })
+}
+
+/// A link or a special file. Where the platform can open the entry itself
+/// (`for_removal`, Windows), it is opened, judged by what the HANDLE is, and
+/// kept for the removal; a name that was swapped for a regular file since the
+/// first look is refused rather than removed (the removal would act on a file
+/// nobody looked at). Elsewhere (or when only a look is wanted) the entry is
+/// described by name, as before: Linux moves the name aside first.
+fn hold_entry_itself<D: DirHandle>(
+    dir: &D,
+    name: &std::ffi::OsStr,
+    for_removal: bool,
+    rel: &str,
+    as_link: bool,
+) -> Result<Held, CheckpointError> {
+    let by_name = |handle: Option<std::fs::File>| {
+        if as_link {
+            Held::Link(link_target(dir, name), handle)
+        } else {
+            Held::Other(handle)
+        }
+    };
+    if !for_removal {
+        return Ok(by_name(None));
+    }
+    let file = match dir.open_entry_for_removal(name) {
+        Ok(file) => file,
+        Err(e) if is_absent(&e) => return Ok(Held::Absent),
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => return Ok(by_name(None)),
+        Err(e) => return Err(io_err(e, "open the entry itself for the check", rel)),
+    };
+    match handle_kind(&file) {
+        Ok(HandleKind::Reparse) => Ok(Held::Link(link_target(dir, name), Some(file))),
+        Ok(HandleKind::Special) => Ok(Held::Other(Some(file))),
+        Ok(HandleKind::Directory) => Ok(Held::Directory),
+        Ok(HandleKind::Regular) => Err(checkpoint_format::error::refusal(
+            "fs/file-identity-changed",
+            format!(
+                "refusing to remove {rel:?}: it was a link or special file a moment ago and is a \
+                 regular file now, which nobody has looked at. Nothing was removed; run the \
+                 command again"
+            ),
+            checkpoint_format::JsonObject::from([(
+                "path",
+                checkpoint_format::JsonValue::from(rel),
+            )]),
+        )),
+        Err(e) => Err(io_err(e, "fstat", rel)),
+    }
+}
+
+/// What an entry opened by [`DirHandle::open_entry_for_removal`] is.
+enum HandleKind {
+    /// A symbolic link, junction or other reparse point.
+    Reparse,
+    Directory,
+    Regular,
+    Special,
+}
+
+#[cfg(windows)]
+fn handle_kind(file: &std::fs::File) -> io::Result<HandleKind> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let stat = file.metadata()?;
+    Ok(
+        if stat.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            HandleKind::Reparse
+        } else if stat.is_dir() {
+            HandleKind::Directory
+        } else if stat.is_file() {
+            HandleKind::Regular
+        } else {
+            HandleKind::Special
+        },
+    )
+}
+
+#[cfg(not(windows))]
+fn handle_kind(file: &std::fs::File) -> io::Result<HandleKind> {
+    let stat = file.metadata()?;
+    Ok(if stat.file_type().is_symlink() {
+        HandleKind::Reparse
+    } else if stat.is_dir() {
+        HandleKind::Directory
+    } else if stat.is_file() {
+        HandleKind::Regular
+    } else {
+        HandleKind::Special
     })
 }
 
 /// Windows: the open was refused because another handle is open on the file
 /// in a way the open does not allow (`ERROR_SHARING_VIOLATION`).
-fn held_by_a_writer(e: &io::Error) -> bool {
+fn held_by_a_sharing_violation(e: &io::Error) -> bool {
     cfg!(windows) && e.raw_os_error() == Some(32)
 }
 
-/// `fs/held-open`: a program has the file open for writing, so it was not
-/// looked at, removed or replaced.
-fn held_open(rel: &str) -> CheckpointError {
+/// `fs/held-open`: a program has the file open in a way that stops ckpt from
+/// looking at it for removal, so it was not looked at, removed or replaced.
+/// The system is asked afterwards which kind of open it is, so that the
+/// message says whether a program can WRITE to the file (removing it would
+/// lose what that program writes next) or merely does not allow it to be
+/// replaced (nothing would be lost; it cannot be done while that is open).
+fn held_open<D: DirHandle>(dir: &D, name: &std::ffi::OsStr, rel: &str) -> CheckpointError {
+    use crate::backend::SharingConflict;
+    let conflict = dir
+        .sharing_conflict(name)
+        .unwrap_or(SharingConflict::Unknown);
+    let (why, what) = match conflict {
+        SharingConflict::Writer => (
+            "writer",
+            "is open in a running program that can write to it (replacing or removing it \
+             would lose what that program writes next)",
+        ),
+        SharingConflict::NoDelete => (
+            "no-delete",
+            "is open in a running program that does not allow it to be replaced or removed \
+             (that program is not writing to it, but Windows will not let it be replaced \
+             while it is open)",
+        ),
+        SharingConflict::Both => (
+            "writer-and-no-delete",
+            "is open in a running program that can write to it and in one that does not \
+             allow it to be replaced",
+        ),
+        SharingConflict::Unknown => (
+            "unknown",
+            "is open in a running program that can write to it or does not allow it to be \
+             replaced (it could not be found out which)",
+        ),
+    };
     checkpoint_format::error::refusal(
         "fs/held-open",
         format!(
-            "{rel:?} is open in a running program that can write to it, so it was NOT touched \
-             (removing or replacing it would lose what that program writes next). Close the \
+            "{rel:?} {what}, so ckpt could not look at it and left it exactly as it is. Close the \
              program that has it open and run the command again"
         ),
-        checkpoint_format::JsonObject::from([("path", checkpoint_format::JsonValue::from(rel))]),
+        checkpoint_format::JsonObject::from([
+            ("path", checkpoint_format::JsonValue::from(rel)),
+            ("why", checkpoint_format::JsonValue::from(why)),
+        ]),
     )
 }
 
@@ -531,6 +665,7 @@ mod displace;
 mod identity;
 mod legacy_tests;
 mod publication;
+mod replace_tests;
 mod read;
 #[cfg(all(test, target_os = "linux"))]
 mod tests;

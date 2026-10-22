@@ -7,7 +7,7 @@ use crate::backend::{DirHandle, EntryKind};
 use crate::error::{io as io_err, type_mismatch};
 use crate::path::validate_rel_path;
 
-use super::displace::{displace, name_taken, Displaced};
+use super::displace::{displace, settle, Displaced, Placement, Waiting};
 use super::{
     hold_existing, is_absent, no_xdev_err, nofollow_refused, open_subdir_err, ExistingGuard, Held,
     RemovalWitness, RootedDir, StagedRemoval, SymlinkOutcome, MODE_MASK,
@@ -521,27 +521,24 @@ impl<D: DirHandle> RootedDir<D> {
                     // replaced (`displace.rs`): the link is created at a
                     // vacant name, and a name taken meanwhile is never
                     // overwritten.
-                    Some(guard) => match displace(&dir, name, rel, guard)? {
-                        Displaced::Aside(aside) => {
-                            match dir.create_symlink(OsStr::new(target), name) {
-                                Ok(()) => aside.discard()?,
-                                Err(e) if name_taken(&e) => {
-                                    // Taken again in the gap: look at what took it.
-                                    let held = hold_existing(&dir, name, false, rel)?;
-                                    let _ = aside.discard();
-                                    guard(held.as_existing())?;
-                                    return Err(io_err(e, "create symlink", rel));
-                                }
-                                Err(e) => {
-                                    return Err(aside.give_back(io_err(e, "create symlink", rel)))
-                                }
-                            }
+                    Some(guard) => match displace(&dir, name, rel, guard)?.vacated() {
+                        Some(vacated) => {
+                            super::displace::in_the_gap();
+                            let placed = dir.create_symlink(OsStr::new(target), name);
+                            settle(
+                                &dir,
+                                name,
+                                vacated,
+                                placed,
+                                guard,
+                                &Placement {
+                                    rel,
+                                    what: "create symlink",
+                                    waiting: Waiting::Link(target.to_string()),
+                                },
+                            )?;
                         }
-                        Displaced::Nothing | Displaced::Removed => {
-                            dir.create_symlink(OsStr::new(target), name)
-                                .map_err(|e| io_err(e, "create symlink", rel))?;
-                        }
-                        Displaced::Unsupported => {
+                        None => {
                             let held = hold_existing(&dir, name, false, rel)?;
                             guard(held.as_existing())?;
                             dir.remove_file(name)
@@ -924,7 +921,12 @@ fn remove_in_place_checked<D: DirHandle>(
     guard(held.as_existing())?;
     match held {
         Held::Absent | Held::Directory => Ok(()),
-        Held::Link(_) | Held::Other => dir.remove_file(name).map_err(|e| io_err(e, "unlink", rel)),
+        Held::Link(_, Some(handle)) | Held::Other(Some(handle)) => dir
+            .remove_opened_file(name, &handle)
+            .map_err(|e| io_err(e, "unlink", rel)),
+        Held::Link(_, None) | Held::Other(None) => {
+            dir.remove_file(name).map_err(|e| io_err(e, "unlink", rel))
+        }
         Held::File(file) => {
             #[cfg(not(windows))]
             {

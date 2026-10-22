@@ -152,6 +152,24 @@ pub enum ReplaceProbe {
     Denied,
 }
 
+/// Why the open that looks at a file before it is removed (read, with delete
+/// access, refusing writers) was refused by the system for sharing (Windows
+/// only; PR #4 review 3, item 3). Found by asking the system with narrower
+/// opens afterwards, so the refusal can say which it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SharingConflict {
+    /// A program has the file open with write access.
+    Writer,
+    /// A program has it open without allowing it to be deleted or replaced
+    /// (and is not writing to it).
+    NoDelete,
+    /// Both of the above.
+    Both,
+    /// The narrower opens succeeded (the other handle is gone by now), or the
+    /// backend cannot tell.
+    Unknown,
+}
+
 /// Witnessed identity of an opened handle (R2): device + inode on Unix.
 /// Windows returns `Ok(None)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -375,6 +393,29 @@ pub trait DirHandle: Sized {
     /// caller looked at and not on whatever the name denotes by then.
     fn open_file_for_removal(&self, name: &OsStr) -> io::Result<File> {
         self.open_file(name)
+    }
+
+    /// Open the entry `name` ITSELF (a symbolic link, a junction or another
+    /// reparse point is opened, never followed) with the access
+    /// [`Self::remove_opened_file`] needs, so that a link can be removed
+    /// through the handle it was looked at by and not by its name. The handle
+    /// shares everything: it only pins the entry. The default is
+    /// `Unsupported`, and the caller then removes by name. Windows implements
+    /// it; elsewhere the entry is moved aside by name before it is looked at
+    /// (`rooted/displace.rs`), which gives the same guarantee.
+    fn open_entry_for_removal(&self, name: &OsStr) -> io::Result<File> {
+        let _ = name;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this backend cannot open an entry itself for removal",
+        ))
+    }
+
+    /// After [`Self::open_file_for_removal`] was refused for sharing: which
+    /// kind of other handle is the cause. The default cannot tell.
+    fn sharing_conflict(&self, name: &OsStr) -> io::Result<SharingConflict> {
+        let _ = name;
+        Ok(SharingConflict::Unknown)
     }
 
     /// Remove the file `opened` (obtained from [`Self::open_file_for_removal`]

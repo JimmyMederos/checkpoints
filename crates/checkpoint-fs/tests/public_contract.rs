@@ -200,11 +200,13 @@ fn fs_owned_refusal_snapshot_is_exact() {
         "fs/link-unsupported",
         "fs/mount-boundary",
         "fs/mount-guard-unavailable",
+        "fs/name-taken-aside-kept",
         "fs/path-invalid",
         "fs/platform-unavailable",
         "fs/promote-unverified",
         "fs/removal-recovery-conflict",
         "fs/removal-transition-exists",
+        "fs/replaced-half-done",
         "fs/root-identity-changed",
         "fs/type-mismatch",
     ])

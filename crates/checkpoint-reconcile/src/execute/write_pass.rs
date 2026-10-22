@@ -16,7 +16,7 @@
 use crate::engine::{BlobSource as EngineBlobSource, MaterializeEffect};
 use checkpoint_cas::BlobReader;
 use checkpoint_format::error::refusal;
-use checkpoint_format::{CheckpointError, ContentHash, JsonObject};
+use checkpoint_format::{CheckpointError, ContentHash, JsonObject, JsonValue};
 use checkpoint_fs::{Existing, ExistingGuard};
 
 use super::{crash_point, refuse, Site};
@@ -128,6 +128,9 @@ pub(crate) fn phase_write_pass(
             ) {
                 Ok(_) => {}
                 Err(failure) => {
+                    if let Some(half_done) = half_done_refusal(site, &failure.error) {
+                        return Err(half_done);
+                    }
                     return Err(match failure.origin {
                         _ if failure.error.code == "restore/changed-after-rescue" => failure.error,
                         crate::engine::Origin::LinkCreate => refusal(
@@ -255,6 +258,55 @@ fn guard_write(site: &Site<'_>, rel: &str) -> Result<(), CheckpointError> {
     }
 }
 
+/// The filesystem layer stopped a replacement half way: the old file or link
+/// was removed (after the last look had matched it to the rescue) and the new
+/// one is not at its name. Say, in the restore's own words, what is where and
+/// how to finish. `None` for any other error.
+fn half_done_refusal(site: &Site<'_>, error: &CheckpointError) -> Option<CheckpointError> {
+    if error.code != "fs/replaced-half-done" {
+        return None;
+    }
+    let path = error
+        .detail
+        .get("path")
+        .and_then(|v| v.as_str())
+        .unwrap_or("the file");
+    let newcomer = match error.detail.get("newcomer").and_then(|v| v.as_str()) {
+        Some("not-the-checked-content") => {
+            " That other file is not what the rescue holds; the new rescue that the command \
+             below takes first includes it, so nothing in it is lost either."
+        }
+        Some("same-as-checked") => " That other file has the content of the file that was removed.",
+        _ => "",
+    };
+    let waiting_staged = error.detail.get("staged").and_then(|v| v.as_str());
+    let staged_note = match waiting_staged {
+        Some(staged) => format!(
+            " The staged file {staged} is not part of any checkpoint: when you run the command \
+             below it is counted among the files that are not in the checkpoint, and is rescued \
+             before anything is deleted."
+        ),
+        None => String::new(),
+    };
+    let message = format!(
+        "{} The old content was checked against the rescue taken before this restore began and \
+         matched it before it was removed, so its exact bytes are in that rescue (the head named \
+         at the end of this message).{newcomer}{staged_note} {} finishes the job: it takes a \
+         new rescue of the tree as it is now and writes {path} again.",
+        error.message.trim_end(),
+        site.resolve_with,
+    );
+    let mut refused = refusal(
+        "restore/replaced-half-done",
+        message,
+        error.detail.clone(),
+    );
+    refused
+        .detail
+        .set("resolve_with", JsonValue::from(site.resolve_with.as_str()));
+    Some(refused)
+}
+
 /// The last look at what a write replaces: the file or link at `rel` must be
 /// what the rescue holds (`rescue_check.rs`). `None` on a resumed run, which
 /// has no rescue table.
@@ -377,6 +429,9 @@ fn write_one_file(
     ) {
         Ok(_) => {}
         Err(failure) => {
+            if let Some(half_done) = half_done_refusal(site, &failure.error) {
+                return Err(half_done);
+            }
             return Err(match failure.origin {
                 // Blob-read refusals propagate verbatim (cas/* codes).
                 crate::engine::Origin::BlobRead => failure.error,

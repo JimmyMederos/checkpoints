@@ -81,6 +81,26 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
+// Tests play the program that arrives in the gap between the old entry being
+// vacated and the new one being placed (no real program can be made to arrive
+// at that instant): a real operation on the real filesystem, run at that point
+// for the calling thread.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static IN_THE_GAP: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Called after the old entry was vacated and before the new one is placed.
+pub(crate) fn in_the_gap() {
+    #[cfg(test)]
+    IN_THE_GAP.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook();
+        }
+    });
+}
+
 /// The rename failed because the destination exists.
 pub(crate) fn name_taken(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::AlreadyExists
@@ -133,7 +153,17 @@ pub(crate) fn displace<'d, D: DirHandle>(
             drop(file);
             Ok(Displaced::Removed)
         }
-        Held::Link(_) | Held::Other => {
+        // A link (or a special file) is removed through the handle it was
+        // judged by: the entry itself, never its target, and never whatever
+        // the name denotes by now (a name swapped for another file since the
+        // look is not what is deleted).
+        Held::Link(_, Some(handle)) | Held::Other(Some(handle)) => {
+            dir.remove_opened_file(name, &handle)
+                .map_err(|e| io_err(e, "unlink", rel))?;
+            drop(handle);
+            Ok(Displaced::Removed)
+        }
+        Held::Link(_, None) | Held::Other(None) => {
             dir.remove_file(name)
                 .map_err(|e| io_err(e, "unlink", rel))?;
             Ok(Displaced::Removed)
@@ -196,17 +226,229 @@ pub(crate) fn displace<'d, D: DirHandle>(
 }
 
 /// The path of a sibling of `rel`, for messages.
-fn sibling_rel(rel: &str, sibling: &str) -> String {
+pub(crate) fn sibling_rel(rel: &str, sibling: &str) -> String {
     match rel.rfind('/') {
         Some(at) => format!("{}/{sibling}", &rel[..at]),
         None => sibling.to_string(),
     }
 }
 
+/// Add one sentence to an error's message (after a full stop if it has none).
+fn append_sentence(error: &mut CheckpointError, sentence: &str) {
+    let said = error.message.trim_end();
+    let stop = if said.ends_with(['.', '!', '?', ')']) {
+        ""
+    } else {
+        "."
+    };
+    error.message = format!("{said}{stop} {sentence}");
+}
+
+/// The code of the error for a replacement that removed the old entry and then
+/// did not put the new one at its name.
+pub(crate) const REPLACED_HALF_DONE: &str = "fs/replaced-half-done";
+
+/// What the entry that stood at the name has become, for the step that puts
+/// the new entry there.
+pub(crate) enum Vacated<'d, D: DirHandle> {
+    /// Nothing stood there: no old entry was removed.
+    Nothing,
+    /// Windows: the old entry was deleted through its handle already.
+    Removed,
+    /// Linux: the old entry is at a private name, to be removed once the new
+    /// one is in place or given back if it is not.
+    Aside(Aside<'d, D>),
+}
+
+impl<'d, D: DirHandle> Displaced<'d, D> {
+    /// `None` for a filesystem that cannot move a name aside: the caller keeps
+    /// its older protocol.
+    pub(crate) fn vacated(self) -> Option<Vacated<'d, D>> {
+        match self {
+            Displaced::Nothing => Some(Vacated::Nothing),
+            Displaced::Removed => Some(Vacated::Removed),
+            Displaced::Aside(aside) => Some(Vacated::Aside(aside)),
+            Displaced::Unsupported => None,
+        }
+    }
+}
+
+/// What is waiting to be put at the name, for the message of a replacement
+/// that stopped half way.
+pub(crate) enum Waiting {
+    /// New content staged in a file beside the name (its path).
+    Staged(String),
+    /// A link to create, with its target.
+    Link(String),
+}
+
+/// What the step that places the new entry is, for its messages.
+pub(crate) struct Placement<'a> {
+    pub(crate) rel: &'a str,
+    /// The operation, as an error names it ("rename", "create symlink").
+    pub(crate) what: &'static str,
+    pub(crate) waiting: Waiting,
+}
+
+/// The step that puts the new entry at the vacated name has run (`placed`).
+/// Settle the old entry accordingly, and say exactly what is where.
+///
+/// - placed: the old entry (if moved aside) is removed;
+/// - failed for any reason but the name being taken: an entry moved aside is
+///   given back; one already deleted (Windows) cannot be, and the error says
+///   so ([`REPLACED_HALF_DONE`]);
+/// - the name was taken in the gap: the other program file is its own and is
+///   never overwritten. It is looked at and the guard asked what it is; the old
+///   entry was accepted by that same guard before, so it goes (or, if it
+///   cannot be removed, the error names where it is). Whatever the old entry
+///   fate, the error says it.
+pub(crate) fn settle<D: DirHandle>(
+    dir: &D,
+    name: &OsStr,
+    old: Vacated<'_, D>,
+    placed: io::Result<()>,
+    guard: ExistingGuard<'_>,
+    place: &Placement<'_>,
+) -> Result<(), CheckpointError> {
+    let rel = place.rel;
+    let e = match placed {
+        Ok(()) => {
+            return match old {
+                Vacated::Aside(aside) => aside.discard(),
+                Vacated::Nothing | Vacated::Removed => Ok(()),
+            }
+        }
+        Err(e) => e,
+    };
+    if !name_taken(&e) {
+        let os_error = e.to_string();
+        let error = io_err(e, place.what, rel);
+        return Err(match old {
+            Vacated::Aside(aside) => aside.give_back(error),
+            Vacated::Removed => half_done(place, "failed", None, Some(os_error.as_str())),
+            Vacated::Nothing => error,
+        });
+    }
+    // Somebody put an entry at the vacant name between the look and the
+    // placing. It is theirs and nothing rescued it: leave it, and let the guard
+    // say what it is.
+    let removed = match old {
+        Vacated::Nothing => None,
+        Vacated::Removed => Some(Ok(())),
+        Vacated::Aside(aside) => {
+            let at = aside.aside_rel();
+            Some(aside.discard().map_err(|e| (at, e)))
+        }
+    };
+    let looked = hold_existing(dir, name, false, rel);
+    let verdict = match &looked {
+        Ok(held) => Some(guard(held.as_existing())),
+        Err(_) => None,
+    };
+    match removed {
+        // No old entry: the guard verdict on the newcomer is the answer, as it
+        // always was.
+        None => {
+            looked?;
+            match verdict {
+                Some(Err(refused)) => Err(refused),
+                _ => Err(io_err(e, place.what, rel)),
+            }
+        }
+        Some(Ok(())) => {
+            let newcomer = match &verdict {
+                Some(Err(_)) => "not-the-checked-content",
+                Some(Ok(())) => "same-as-checked",
+                None => "not-looked-at",
+            };
+            Err(half_done(place, "name-taken", Some(newcomer), None))
+        }
+        Some(Err((at, discard_error))) => Err(checkpoint_format::error::refusal(
+            "fs/name-taken-aside-kept",
+            format!(
+                "{rel:?} was moved aside to be replaced, and another program created a file \
+                 under the same name before the new one could be put there, so it was not put \
+                 there. That other file was left alone. The moved-aside file could not be \
+                 removed ({}); it is still there, whole, as {at}",
+                discard_error.message
+            ),
+            checkpoint_format::JsonObject::from([
+                ("path", JsonValue::from(rel)),
+                ("kept_as", JsonValue::from(at.as_str())),
+            ]),
+        )),
+    }
+}
+
+/// The error for a replacement whose old entry is gone (deleted, after the
+/// guard accepted it) and whose new entry is not at the name. `reason` is
+/// `failed` (the placing failed with `os_error`) or `name-taken`.
+fn half_done(
+    place: &Placement<'_>,
+    reason: &str,
+    newcomer: Option<&str>,
+    os_error: Option<&str>,
+) -> CheckpointError {
+    let rel = place.rel;
+    let (noun, waiting) = match &place.waiting {
+        Waiting::Staged(path) => (
+            "file",
+            format!("The new content is waiting, complete, as {path}."),
+        ),
+        Waiting::Link(target) => (
+            "entry",
+            format!("The link to create ({rel} -> {target}) was not created."),
+        ),
+    };
+    let why = match reason {
+        "name-taken" => format!(
+            "another program created a file under the same name before the new one could be put \
+             there, so it was not put there. That other file was left alone ({})",
+            match newcomer {
+                Some("not-the-checked-content") =>
+                    "it is not the content that was checked and removed",
+                Some("same-as-checked") => "it has the content that was checked and removed",
+                _ => "it could not be looked at",
+            }
+        ),
+        _ => format!(
+            "the new one could not be put at its name ({} failed: {})",
+            place.what,
+            os_error.unwrap_or("unknown error")
+        ),
+    };
+    let mut detail = checkpoint_format::JsonObject::from([
+        ("path", JsonValue::from(rel)),
+        ("reason", JsonValue::from(reason)),
+    ]);
+    match &place.waiting {
+        Waiting::Staged(path) => detail.set("staged", JsonValue::from(path.as_str())),
+        Waiting::Link(target) => detail.set("link_target", JsonValue::from(target.as_str())),
+    }
+    if let Some(newcomer) = newcomer {
+        detail.set("newcomer", JsonValue::from(newcomer));
+    }
+    checkpoint_format::error::refusal(
+        REPLACED_HALF_DONE,
+        format!("{rel:?}: the old {noun} was removed from disk, and {why}. {waiting}"),
+        detail,
+    )
+}
+
 impl<D: DirHandle> Aside<'_, D> {
+    /// The path the entry can be found at while it is moved aside.
+    pub(crate) fn aside_rel(&self) -> String {
+        sibling_rel(self.rel, &self.aside)
+    }
+
     /// Put the entry back, attach where it is to `error`, and return `error`.
     /// The handle is closed first (a held handle would keep the entry from
     /// being renamed on some platforms).
+    ///
+    /// Whatever happens, the error gains ONE sentence that says exactly what
+    /// became of the entry: put back under its own name; or kept whole under a
+    /// recovery name because its name had been taken; or (neither rename
+    /// worked) still at its private name.
     pub(crate) fn give_back(self, mut error: CheckpointError) -> CheckpointError {
         let Aside {
             dir,
@@ -217,32 +459,59 @@ impl<D: DirHandle> Aside<'_, D> {
         } = self;
         drop(held);
         let aside_name = OsStr::new(&aside);
-        let kept_as = match dir.rename_noreplace(aside_name, dir, name) {
-            Ok(()) => return error,
-            Err(_) => {
-                // The name was taken (or cannot be written to). Keep the
-                // entry under a name that says what it is.
-                let mut original = name.to_string_lossy().into_owned();
-                original.truncate(
-                    original
-                        .char_indices()
-                        .nth(80)
-                        .map_or(original.len(), |(i, _)| i),
+        match dir.rename_noreplace(aside_name, dir, name) {
+            Ok(()) => {
+                append_sentence(
+                    &mut error,
+                    &format!(
+                        "While it was checked, {rel} was moved aside under a private name; it \
+                         has been put back under its own name, whole and unchanged."
+                    ),
                 );
-                let recovered = staging_name("ckpt-recovered")
-                    .map(|n| format!("{}-{original}", n.trim_end_matches(".tmp")))
-                    .unwrap_or_else(|_| format!("ckpt-recovered-{original}"));
-                match dir.rename_noreplace(aside_name, dir, OsStr::new(&recovered)) {
-                    Ok(()) => recovered,
-                    Err(_) => aside.clone(),
-                }
+                return error;
+            }
+            Err(_) => {}
+        }
+        // The name was taken (or cannot be written to). Keep the entry under a
+        // name that says what it is.
+        let mut original = name.to_string_lossy().into_owned();
+        original.truncate(
+            original
+                .char_indices()
+                .nth(80)
+                .map_or(original.len(), |(i, _)| i),
+        );
+        let recovered = staging_name("ckpt-recovered")
+            .map(|n| format!("{}-{original}", n.trim_end_matches(".tmp")))
+            .unwrap_or_else(|_| format!("ckpt-recovered-{original}"));
+        let (kept_as, sentence) = match dir.rename_noreplace(aside_name, dir, OsStr::new(&recovered))
+        {
+            Ok(()) => {
+                let kept_rel = sibling_rel(rel, &recovered);
+                (
+                    recovered,
+                    format!(
+                        "While it was checked, {rel} was moved aside under a private name, and \
+                         the name has been taken by another file since, so it could not be put \
+                         back there: it is kept, whole and unchanged, as {kept_rel}. The other \
+                         file was not touched."
+                    ),
+                )
+            }
+            Err(_) => {
+                let kept_rel = sibling_rel(rel, &aside);
+                (
+                    aside.clone(),
+                    format!(
+                        "While it was checked, {rel} was moved aside under a private name, and \
+                         it could not be put back under its own name or given a recovery name: \
+                         it is still there, whole and unchanged, as {kept_rel}."
+                    ),
+                )
             }
         };
         let kept_rel = sibling_rel(rel, &kept_as);
-        error.message.push_str(&format!(
-            " The file could not be put back under its own name ({rel}), which has been \
-             taken since; it is kept, whole, as {kept_rel}"
-        ));
+        append_sentence(&mut error, &sentence);
         error
             .detail
             .set("kept_as", JsonValue::from(kept_rel.as_str()));

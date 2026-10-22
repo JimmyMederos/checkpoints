@@ -101,7 +101,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ADD_FILE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
     FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
     FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
     FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
     SYMBOLIC_LINK_FLAG_DIRECTORY, SYNCHRONIZE,
@@ -115,7 +115,7 @@ use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 use super::{
     DirEntryInfo, DirHandle, EntryKind, EntryMeta, HandleIdentity, PublicationIdentity,
-    ReplaceProbe,
+    ReplaceProbe, SharingConflict,
 };
 
 /// What the OS says about a process id (the store lock's liveness probe).
@@ -945,6 +945,62 @@ impl DirHandle for WinDir {
 
     fn remove_opened_file(&self, _name: &OsStr, opened: &File) -> io::Result<()> {
         mark_deleted(opened)
+    }
+
+    fn open_entry_for_removal(&self, name: &OsStr) -> io::Result<File> {
+        // The entry itself (a link is opened, not followed), with DELETE so
+        // that `remove_opened_file` marks THIS object deleted. No
+        // FILE_NON_DIRECTORY_FILE: a directory symlink or a junction is a
+        // directory by attribute and is removed as a link all the same; the
+        // caller reads the attributes of the handle and refuses a real
+        // directory. Everything is shared: the handle only pins the entry.
+        nt_open_shared(
+            self.raw(),
+            name,
+            DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_OPEN,
+            FILE_SYNCHRONOUS_IO_NONALERT,
+            Reparse::OpenTheLink,
+            SHARE_ALL,
+        )
+    }
+
+    fn sharing_conflict(&self, name: &OsStr) -> io::Result<SharingConflict> {
+        // Two narrower opens, one at a time (a handle still open would be the
+        // very conflict being looked for). The first asks for read access
+        // while refusing writers, as the look does: it fails if a program has
+        // the file open for writing. The second asks only for DELETE while
+        // allowing everything: it fails if a program has the file open
+        // without allowing deletion or replacement.
+        let sharing_violation = |opened: io::Result<File>| match opened {
+            Ok(_) => Ok(false),
+            Err(e) if e.raw_os_error() == Some(32) => Ok(true),
+            Err(e) => Err(e),
+        };
+        let writer = sharing_violation(nt_open_shared(
+            self.raw(),
+            name,
+            FILE_READ_DATA | SYNCHRONIZE,
+            FILE_OPEN,
+            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+            Reparse::NoFollow,
+            FILE_SHARE_READ | FILE_SHARE_DELETE,
+        ))?;
+        let no_delete = sharing_violation(nt_open_shared(
+            self.raw(),
+            name,
+            DELETE | SYNCHRONIZE,
+            FILE_OPEN,
+            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+            Reparse::NoFollow,
+            SHARE_ALL,
+        ))?;
+        Ok(match (writer, no_delete) {
+            (true, true) => SharingConflict::Both,
+            (true, false) => SharingConflict::Writer,
+            (false, true) => SharingConflict::NoDelete,
+            (false, false) => SharingConflict::Unknown,
+        })
     }
 
     fn create_symlink(&self, target: &OsStr, name: &OsStr) -> io::Result<()> {

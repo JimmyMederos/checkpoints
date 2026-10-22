@@ -125,7 +125,7 @@ fn a_write_through_a_memory_mapping_after_the_rescue_is_not_overwritten() {
         out.stderr
     );
     assert!(out.stderr.contains("b.txt"), "{}", out.stderr);
-    assert!(out.stderr.contains("NOT touched"), "{}", out.stderr);
+    assert!(out.stderr.contains("Nothing was deleted or overwritten"), "{}", out.stderr);
     let now = std::fs::read_to_string(&victim).unwrap();
     assert!(
         now.contains("SECOND"),

@@ -91,7 +91,7 @@ pub(crate) fn check(
         "restore/changed-after-rescue",
         format!(
             "refusing to {what_next} {rel}: it {how}, so what it holds now is in no rescue. \
-             It was NOT touched. The restore stops here and its record stays; {resolve_with} \
+             Nothing was deleted or overwritten. The restore stops here and its record stays; {resolve_with} \
              takes a new rescue that includes it and carries on."
         ),
         JsonObject::from([("path", JsonValue::from(rel))]),
@@ -196,7 +196,7 @@ mod tests {
         let file = std::fs::File::open(&path).unwrap();
         let said = verdict(&rescued, "f.txt", Existing::File(&file)).expect("refused");
         assert!(said.contains("was changed after the rescue"), "{said}");
-        assert!(said.contains("NOT touched"), "{said}");
+        assert!(said.contains("Nothing was deleted or overwritten"), "{said}");
         assert!(said.contains("`ckpt load --continue`"), "{said}");
 
         // Different length: refused without needing the bytes.

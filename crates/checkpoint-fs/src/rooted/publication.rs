@@ -8,7 +8,7 @@ use crate::backend::DirHandle;
 use crate::error::io as io_err;
 use crate::path::validate_rel_path;
 
-use super::displace::{displace, name_taken, Displaced};
+use super::displace::{displace, settle, sibling_rel, Placement, Waiting, REPLACED_HALF_DONE};
 use super::{
     hold_existing, is_absent, nofollow_refused, ExistingGuard, PublishOptions, PublishOutcome,
     RootedDir, StagedPublication, MODE_MASK,
@@ -456,7 +456,11 @@ impl<D: DirHandle> RootedDir<D> {
             rel,
             guard,
         );
-        if result.is_err() {
+        // The staging file is swept on any failure but one: when the old file
+        // is already gone and the new one could not be put at its name, the
+        // staged file IS the new content, and the error says it is waiting
+        // there (`fs/replaced-half-done`). Sweeping it would make that false.
+        if matches!(&result, Err(error) if error.code != REPLACED_HALF_DONE) {
             let _ = dir.remove_file(OsStr::new(&staging)); // sweep staging
         }
         result
@@ -702,8 +706,9 @@ fn replace_checked<D: DirHandle>(
 ) -> Result<(), CheckpointError> {
     let name = OsStr::new(final_name);
     let staging_name = OsStr::new(staging);
-    let aside = match displace(dir, name, rel, guard)? {
-        Displaced::Unsupported => {
+    let vacated = match displace(dir, name, rel, guard)?.vacated() {
+        Some(vacated) => vacated,
+        None => {
             let _held = {
                 let held = hold_existing(dir, name, false, rel)?;
                 guard(held.as_existing())?;
@@ -713,34 +718,21 @@ fn replace_checked<D: DirHandle>(
                 .rename(staging_name, dir, name)
                 .map_err(|e| io_err(e, "rename", rel));
         }
-        Displaced::Nothing | Displaced::Removed => None,
-        Displaced::Aside(aside) => Some(aside),
     };
-    match dir.rename_noreplace(staging_name, dir, name) {
-        Ok(()) => match aside {
-            Some(aside) => aside.discard(),
-            None => Ok(()),
+    super::displace::in_the_gap();
+    let placed = dir.rename_noreplace(staging_name, dir, name);
+    settle(
+        dir,
+        name,
+        vacated,
+        placed,
+        guard,
+        &Placement {
+            rel,
+            what: "rename",
+            waiting: Waiting::Staged(sibling_rel(rel, staging)),
         },
-        Err(e) if name_taken(&e) => {
-            // Somebody put a file at the vacant name between the look and the
-            // rename. It is theirs and nothing rescued it: leave it, and let
-            // the guard say what it is. The old entry was looked at and is in
-            // the rescue, so it goes.
-            let held = hold_existing(dir, name, false, rel)?;
-            if let Some(aside) = aside {
-                let _ = aside.discard();
-            }
-            guard(held.as_existing())?;
-            Err(io_err(e, "rename", rel))
-        }
-        Err(e) => {
-            let error = io_err(e, "rename", rel);
-            Err(match aside {
-                Some(aside) => aside.give_back(error),
-                None => error,
-            })
-        }
-    }
+    )
 }
 
 /// fchmod an open staging file: the mode lands on the staging INODE

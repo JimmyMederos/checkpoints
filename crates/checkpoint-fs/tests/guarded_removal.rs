@@ -370,3 +370,142 @@ fn a_directory_that_cannot_be_written_refuses_the_move_aside_without_asking_the_
     );
     assert_eq!(std::fs::read(dir.path().join("f.txt")).unwrap(), b"keep me");
 }
+
+// ---- PR #4 review 3, item 3: held-open says WHICH kind of open it is ----
+
+/// The look is refused for sharing. The message and `why` say whether a
+/// program can WRITE to the file or merely does not allow it to be replaced:
+/// the two need different words (one would lose data; the other cannot be done
+/// while the program has the file open).
+#[cfg(windows)]
+#[test]
+fn held_open_says_whether_the_program_can_write_or_only_refuses_a_replacement() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let cases: [(&str, bool, u32, &str, &str); 3] = [
+        // (label, write access, share mode, why, a phrase the message must have)
+        ("writer", true, 7, "writer", "can write to it"),
+        (
+            "reader-no-delete",
+            false,
+            3,
+            "no-delete",
+            "does not allow it to be replaced or removed",
+        ),
+        (
+            "writer-no-delete",
+            true,
+            3,
+            "writer-and-no-delete",
+            "can write to it and in one that does not allow it to be replaced",
+        ),
+    ];
+    for (label, write, share, why, phrase) in cases {
+        let dir = TempDir::new(&format!("held-{label}"));
+        std::fs::write(dir.path().join("f.txt"), b"in use").unwrap();
+        let root = PlatformRootedDir::open(dir.path()).unwrap();
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .write(write)
+            .share_mode(share)
+            .open(dir.path().join("f.txt"))
+            .unwrap();
+        let error = root
+            .remove_entry_no_xdev_guarded("f.txt", &|_| Ok(()))
+            .expect_err(label);
+        assert_eq!(error.code, "fs/held-open", "{label}: {}", error.message);
+        assert_eq!(
+            error.detail.get("why").and_then(|v| v.as_str()),
+            Some(why),
+            "{label}: {}",
+            error.message
+        );
+        assert!(error.message.contains(phrase), "{label}: {}", error.message);
+        assert!(
+            error.message.contains("left it exactly as it is"),
+            "{label}: {}",
+            error.message
+        );
+        drop(holder);
+        assert_eq!(std::fs::read(dir.path().join("f.txt")).unwrap(), b"in use");
+    }
+}
+
+// ---- PR #4 review 3, item 5: a link is removed through the handle it was looked at by ----
+
+/// The name is swapped for a regular file (somebody's work) after the guard
+/// looked at the link. Removing by NAME would delete that file. The removal
+/// acts on the link that was looked at, whatever the name denotes by then.
+#[cfg(windows)]
+#[test]
+fn a_file_that_took_a_links_name_after_the_look_is_never_the_one_removed() {
+    let dir = TempDir::new("link-swap");
+    std::os::windows::fs::symlink_file("somewhere", dir.path().join("ln")).unwrap();
+    let root = PlatformRootedDir::open(dir.path()).unwrap();
+    let path = dir.path().to_path_buf();
+    let _ = root.remove_entry_no_xdev_guarded("ln", &|existing| {
+        assert!(matches!(existing, Existing::Link(_)), "{existing:?}");
+        std::fs::remove_file(path.join("ln")).unwrap();
+        std::fs::write(path.join("ln"), b"precious work").unwrap();
+        Ok(())
+    });
+    assert_eq!(
+        std::fs::read(dir.path().join("ln")).unwrap(),
+        b"precious work",
+        "the file that took the name must survive"
+    );
+}
+
+/// Same for a link that is being replaced by a link.
+#[cfg(windows)]
+#[test]
+fn a_file_that_took_a_links_name_is_not_removed_by_a_link_replacement_either() {
+    let dir = TempDir::new("link-swap-replace");
+    std::os::windows::fs::symlink_file("somewhere", dir.path().join("ln")).unwrap();
+    let root = PlatformRootedDir::open(dir.path()).unwrap();
+    let path = dir.path().to_path_buf();
+    let _ = root.create_symlink_replacing("ln", "other", &|_| {
+        std::fs::remove_file(path.join("ln")).unwrap();
+        std::fs::write(path.join("ln"), b"precious work").unwrap();
+        Ok(())
+    });
+    assert_eq!(
+        std::fs::read(dir.path().join("ln")).unwrap(),
+        b"precious work"
+    );
+}
+
+/// A directory symlink is a link: removed as one (the directory it points at
+/// stays), where the by-name removal refused it as "a directory".
+#[cfg(windows)]
+#[test]
+fn a_directory_symlink_is_removed_as_a_link_and_its_target_stays() {
+    let dir = TempDir::new("dir-link");
+    std::fs::create_dir(dir.path().join("real")).unwrap();
+    std::fs::write(dir.path().join("real").join("inner"), b"keep").unwrap();
+    std::os::windows::fs::symlink_dir("real", dir.path().join("ln")).unwrap();
+    let root = PlatformRootedDir::open(dir.path()).unwrap();
+    root.remove_entry_no_xdev_guarded("ln", &|existing| {
+        assert!(matches!(existing, Existing::Link(_)), "{existing:?}");
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(names(dir.path()), ["real"]);
+    assert_eq!(
+        std::fs::read(dir.path().join("real").join("inner")).unwrap(),
+        b"keep"
+    );
+}
+
+/// A real directory is still refused, link handling notwithstanding.
+#[cfg(windows)]
+#[test]
+fn a_real_directory_is_still_refused_by_the_guarded_removal() {
+    let dir = TempDir::new("real-dir");
+    std::fs::create_dir(dir.path().join("d")).unwrap();
+    let root = PlatformRootedDir::open(dir.path()).unwrap();
+    let error = root
+        .remove_entry_no_xdev_guarded("d", &|_| panic!("a directory is never shown to the guard"))
+        .unwrap_err();
+    assert_eq!(error.code, "fs/type-mismatch");
+    assert!(dir.path().join("d").is_dir());
+}
