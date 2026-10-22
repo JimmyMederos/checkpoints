@@ -727,7 +727,7 @@ impl DirHandle for WinDir {
         // Then the access both a delete and a replace need, with the sharing
         // another process's handle allows: opened and closed at once, nothing
         // is marked or renamed.
-        let mut open = |access: FILE_ACCESS_RIGHTS| {
+        let open = |access: FILE_ACCESS_RIGHTS| {
             nt_open_reparse(
                 self.raw(),
                 name,
