@@ -22,7 +22,7 @@ use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS;
 use checkpoint_store::Publisher;
 use checkpoint_verbs::interrupted::{
-    abort_run, continue_run, open_restore, OpenRestore, Resolution, RestoreRun,
+    abort_run, check_root_exists, continue_run, open_restore, OpenRestore, Resolution, RestoreRun,
 };
 use checkpoint_verbs::load::load_save_file_with;
 use checkpoint_verbs::restore_files::{restore_files, RestoreFilesRequest};
@@ -137,6 +137,7 @@ pub(crate) fn cmd_resolve(
     // Everything below is a look until the restore itself starts: the record,
     // then the sources it names, are read and checked first.
     let open = open_restore(&opened.root, verb, resolution)?;
+    check_root_exists(&open, resolution)?;
     let run: RestoreRun = match resolution {
         Resolution::Continue => continue_run(&publisher, &open)?,
         Resolution::Abort => abort_run(&publisher, &open)?,

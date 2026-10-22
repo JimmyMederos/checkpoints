@@ -635,6 +635,62 @@ fn display_root(root: &str) -> &str {
     root.strip_prefix(r"\\?\").unwrap_or(root)
 }
 
+/// THE WAY OUT BY HAND, for a record that `--continue` and `--abort` cannot act
+/// on (the directory it was into was moved, deleted or created again; the
+/// store lost what they need; the record has no lineage). It is a step the
+/// person takes, never one ckpt takes for them: move the record aside, keep
+/// it, with the exact path, and the heads that hold what (so nothing is lost
+/// by doing so). Every refusal that can strand a record says this, in these
+/// words, so there is one procedure to learn and to document.
+pub fn release_record_by_hand(prior: &RestoreIntent, control_dir: &std::path::Path) -> String {
+    let intent_file = control_dir.join(RESTORE_INTENT_FILE);
+    let kept = control_dir.join(format!("{RESTORE_INTENT_FILE}.kept"));
+    let mut heads: Vec<String> = Vec::new();
+    if prior.rescue_ref == crate::NOTHING_TO_RESCUE {
+        heads.push(
+            "the directory held nothing when the restore began, so no head holds its \
+             starting state"
+                .to_string(),
+        );
+    } else {
+        heads.push(format!(
+            "{} holds the tree as it was before the restore began",
+            head_words(prior.rescue_head.as_deref(), &prior.rescue_ref)
+        ));
+    }
+    if let Some(lineage) = &prior.lineage {
+        for (index, note) in lineage.later_rescues.iter().enumerate() {
+            heads.push(format!(
+                "{} holds the tree as it was when pass {} of `--continue`/`--abort` began \
+                 (edits made since the stop included)",
+                head_words(note.rescue_head.as_deref(), &note.rescue_ref),
+                index + 2
+            ));
+        }
+        heads.push(format!(
+            "the restore was moving to checkpoint {} (\"{}\")",
+            lineage.target.target_id, lineage.target.target_ref
+        ));
+    }
+    format!(
+        "By hand, nothing is deleted: rename {} to {} (move it aside and keep it). That one \
+         step clears the block, and `ckpt save` and the restore verbs work again. What is saved: \
+         {}. To put the tree back as it was before the restore, once the record is aside: \
+         `ckpt restore-files <that head> --root <the directory> --yes` (add --confirm-unusual \
+         if it asks)",
+        intent_file.display(),
+        kept.display(),
+        heads.join("; ")
+    )
+}
+
+fn head_words(head: Option<&str>, checkpoint: &str) -> String {
+    match head {
+        Some(head) if !head.is_empty() => format!("head \"{head}\" (checkpoint {checkpoint})"),
+        _ => format!("checkpoint {checkpoint} (no head names it)"),
+    }
+}
+
 /// Advice for a readable intent that never reached `complete`. `control_dir`
 /// is the store's `restore` directory (where `restore-intent.json` lives).
 pub fn interrupted_restore_advice(
@@ -728,8 +784,11 @@ pub fn interrupted_restore_advice(
                  new rescue head first, and asks the same questions a new {verb} would (add \
                  --confirm-unusual if it asks), so edits you made since the stop are saved, \
                  never silently replaced; if it stops again, the same command (or the other \
-                 one) picks the record up. Do not run `ckpt save` until one has finished",
+                 one) picks the record up. Do not run `ckpt save` until one has finished. If \
+                 the directory itself is gone (moved, deleted, or deleted and created again), \
+                 neither command can act, and the way out is by hand: {}",
                 lineage.target.target_ref,
+                release_record_by_hand(prior, control_dir),
             )
         }
         None => format!(
@@ -737,9 +796,11 @@ pub fn interrupted_restore_advice(
              checkpoint it was moving to), so they cannot act on it; by hand: \
              (1) find out why it stopped {CAUSES} and fix it; \
              (2) look at the tree; \
-             (3) delete {} (it only records the interruption; saved heads are not touched); \
+             (3) move {} aside (rename it, keep it: it only records the interruption; saved \
+             heads are not touched). {}; \
              (4) {go_on}. Do not run `ckpt save` before step 3",
-            intent_file.display()
+            intent_file.display(),
+            release_record_by_hand(prior, control_dir),
         ),
     };
     BlockedAdvice { what, recover }

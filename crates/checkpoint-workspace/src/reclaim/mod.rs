@@ -150,6 +150,62 @@ fn paths_overlap_inside(tree: &Path, other: &str) -> bool {
     other != tree && other.starts_with(tree)
 }
 
+/// An interrupted restore (`restore/restore-intent.json` in `store`) whose
+/// directory is this workspace or lies inside it. Reclaiming deletes that
+/// directory, after which `--continue` and `--abort` have nothing to act on and
+/// the record blocks `ckpt save` and every restore for good, so the reclaim
+/// refuses until the restore is finished, undone, or the record is moved aside
+/// by hand. Reads the record; changes nothing.
+pub(crate) fn interrupted_restore_blocker(store: &Path, tree: &Path) -> Option<Blocker> {
+    use checkpoint_reconcile::{
+        inspect_intent, interrupted_restore_advice, release_record_by_hand, RestoreInspection,
+    };
+    let control_dir = store.join("restore");
+    let RestoreInspection::Incomplete(prior) = inspect_intent(&control_dir).ok()? else {
+        return None;
+    };
+    let recorded = prior.root.strip_prefix(r"\\?\").unwrap_or(&prior.root);
+    let root = PathBuf::from(recorded);
+    let real_tree = std::fs::canonicalize(tree).unwrap_or_else(|_| tree.to_path_buf());
+    let real_tree = PathBuf::from(
+        real_tree
+            .to_string_lossy()
+            .strip_prefix(r"\\?\")
+            .map(str::to_string)
+            .unwrap_or_else(|| real_tree.to_string_lossy().into_owned()),
+    );
+    if !(root == real_tree
+        || root.starts_with(&real_tree)
+        || root == tree
+        || root.starts_with(tree))
+    {
+        return None;
+    }
+    let advice = interrupted_restore_advice(&prior, &control_dir);
+    let way = match &prior.lineage {
+        Some(lineage) => format!(
+            "Finish or undo it first: `ckpt {verb} --continue` or `ckpt {verb} --abort` (add \
+             --dry-run to look). If you mean to let go of it instead, {}",
+            release_record_by_hand(&prior, &control_dir),
+            verb = lineage.target.verb
+        ),
+        None => advice.recover.clone(),
+    };
+    Some(Blocker::verdict(
+        "ws/restore-interrupted-here",
+        format!(
+            "a restore into {} (inside this workspace) was interrupted and its record is in the \
+             store at {}. Reclaiming the workspace deletes that directory, after which \
+             `--continue` and `--abort` could not act on it and the record would block `ckpt \
+             save` and every restore from this store. {way}",
+            root.display(),
+            control_dir
+                .join(checkpoint_reconcile::describe::RESTORE_INTENT_FILE)
+                .display(),
+        ),
+    ))
+}
+
 /// Look at `record` and say what reclaiming it would do. Writes nothing.
 pub fn plan(
     registry: &Registry,
@@ -287,6 +343,9 @@ pub fn plan(
                 store_real.display()
             ),
         ));
+    }
+    if let Some(blocker) = interrupted_restore_blocker(store, &tree) {
+        blockers.push(blocker);
     }
     // Other protected metadata would be deleted without rescue.
     let nested: Vec<&str> = status

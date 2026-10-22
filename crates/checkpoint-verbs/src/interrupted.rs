@@ -19,8 +19,8 @@ use checkpoint_history::heads::HeadStoreReader;
 use checkpoint_history::lanes::{read_manifest, LaneRegistryReader, FILES_LANE};
 use checkpoint_history::records::{EntryState, RecordStoreReader};
 use checkpoint_reconcile::{
-    inspect_intent, interrupted_restore_advice, unreadable_intent_advice, Lineage,
-    RestoreInspection, RestoreIntent, NOTHING_TO_RESCUE,
+    inspect_intent, interrupted_restore_advice, release_record_by_hand, unreadable_intent_advice,
+    Lineage, RestoreInspection, RestoreIntent, NOTHING_TO_RESCUE,
 };
 use checkpoint_store::Publisher;
 
@@ -47,6 +47,9 @@ pub struct RestoreRun {
     /// `--abort` of a restore into a directory that held nothing: the source's
     /// entries are treated as none, so that what the restore wrote is removed.
     pub empty_source: bool,
+    /// The by-hand way out of the record ([`release_record_by_hand`]), carried
+    /// to the refusals that can strand it (the directory was replaced).
+    pub by_hand: Option<String>,
 }
 
 impl RestoreRun {
@@ -77,6 +80,9 @@ impl Resolution {
 pub struct OpenRestore {
     pub intent: RestoreIntent,
     pub lineage: Lineage,
+    /// The by-hand way out of this record: move `restore-intent.json` aside,
+    /// keep it, and which heads hold what.
+    pub by_hand: String,
 }
 
 impl OpenRestore {
@@ -235,12 +241,51 @@ pub fn open_restore(
                     ]),
                 ));
             }
+            let by_hand = release_record_by_hand(&prior, &control_dir(store_root));
             Ok(OpenRestore {
                 intent: *prior,
                 lineage,
+                by_hand,
             })
         }
     }
+}
+
+/// The directory the restore was into must still be there to act on. If it
+/// was moved or deleted, `--continue` and `--abort` have nothing to stand in
+/// and say so with the way out by hand (they would otherwise fail opening it
+/// and leave the record blocking `save` and every restore for good).
+pub fn check_root_exists(
+    open: &OpenRestore,
+    resolution: Resolution,
+) -> Result<(), CheckpointError> {
+    let root = open.root();
+    let verb = &open.lineage.target.verb;
+    let flag = resolution.flag();
+    let problem = match std::fs::metadata(&root) {
+        Ok(meta) if meta.is_dir() => return Ok(()),
+        Ok(_) => "is not a directory now",
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => "does not exist now",
+        // Anything else (no permission, a broken mount) is the open's to
+        // report, with its own words.
+        Err(_) => return Ok(()),
+    };
+    Err(refusal(
+        "restore/root-missing",
+        format!(
+            "`ckpt {verb} {flag}` acts on the directory the interrupted restore was into, {}, \
+             and it {problem} (it was moved, renamed or deleted). If it was moved, put it back \
+             at that path and run the command again. If it is gone for good, the record cannot \
+             be resolved and keeps blocking `ckpt save` and every restore until it is moved \
+             aside. {}. Nothing was changed",
+            root.display(),
+            open.by_hand,
+        ),
+        JsonObject::from([
+            ("root", JsonValue::from(open.intent.root.as_str())),
+            ("recover", JsonValue::from(open.by_hand.as_str())),
+        ]),
+    ))
 }
 
 fn record_present(
@@ -365,6 +410,7 @@ pub fn continue_run(
         supersede: Some(open.intent.clone()),
         source_id: Some(id.clone()),
         selectors: target.scope.clone(),
+        by_hand: Some(open.by_hand.clone()),
         ..RestoreRun::default()
     })
 }
@@ -381,12 +427,9 @@ pub fn abort_run(publisher: &Publisher, open: &OpenRestore) -> Result<RestoreRun
     let target = &open.lineage.target;
     let verb = &target.verb;
     let blobs = BlobReader::new(publisher.paths());
-    let intent_file = control_dir(&publisher.paths().root)
-        .join(checkpoint_reconcile::describe::RESTORE_INTENT_FILE);
     let by_hand = format!(
-        "By hand: look at the tree, then `ckpt {verb} --continue` finishes the move instead, or \
-         move {} aside (rename it, keep it) to clear the record",
-        intent_file.display()
+        "Instead, look at the tree and `ckpt {verb} --continue` finishes the move. {}",
+        open.by_hand
     );
     let (source_id, empty_source) = if open.intent.rescue_ref == NOTHING_TO_RESCUE {
         let id = target.target_id.clone();
@@ -483,6 +526,7 @@ pub fn abort_run(publisher: &Publisher, open: &OpenRestore) -> Result<RestoreRun
         selectors: target.scope.clone(),
         lenient_scope: target.scope.is_some(),
         empty_source,
+        by_hand: Some(open.by_hand.clone()),
     })
 }
 
@@ -502,13 +546,23 @@ pub fn bind_root(
             format!(
                 "{} is not the directory the interrupted restore was into (it has been deleted \
                  and created again, or replaced); `--continue` and `--abort` act on that \
-                 directory and no other. Nothing was changed",
-                display_root(&prior.root)
+                 directory and no other. If the old directory was only moved, move it back to \
+                 that path. If it is gone for good, the record keeps blocking `ckpt save` and \
+                 every restore until it is moved aside. {}. Nothing was changed",
+                display_root(&prior.root),
+                run.by_hand.as_deref().unwrap_or(
+                    "By hand: move restore/restore-intent.json in the store aside (rename it, \
+                     keep it)"
+                ),
             ),
             JsonObject::from([
                 ("root", JsonValue::from(prior.root.as_str())),
                 ("recorded_identity", JsonValue::from(prior.root_id.as_str())),
                 ("identity", JsonValue::from(now)),
+                (
+                    "recover",
+                    JsonValue::from(run.by_hand.as_deref().unwrap_or_default()),
+                ),
             ]),
         ));
     }

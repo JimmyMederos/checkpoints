@@ -478,7 +478,14 @@ impl<'a> Run<'a> {
         self.write_intent(info)?;
         crash_point("ws-reclaim:intent-recorded-tree-in-place");
 
-        // 4. rename.
+        // 4. rename. One more look at the restore record first: a restore
+        // into this tree may have been interrupted since the plan was made.
+        if let Some(blocker) =
+            super::interrupted_restore_blocker(&self.store, Path::new(&record.path))
+        {
+            let _ = self.rollback_intent();
+            return Err(refusal(blocker.code, blocker.message, JsonObject::new()));
+        }
         drop(tree);
         if let Err(err) = trash.parent.rename_noreplace(&trash.name, &trash.rel()) {
             let rolled = self.rollback_intent();

@@ -670,7 +670,7 @@ fn a_record_without_a_lineage_is_refused_with_the_steps_by_hand() {
         );
         assert!(out.stderr.contains("by hand"), "{}", out.stderr);
         assert!(
-            out.stderr.contains("(3) delete")
+            out.stderr.contains("(3) move")
                 && out.stderr.contains("Do not run `ckpt save` before step 3"),
             "{}",
             out.stderr
@@ -679,7 +679,7 @@ fn a_record_without_a_lineage_is_refused_with_the_steps_by_hand() {
         assert_nothing_changed(&temp, &tree, &bytes);
     }
     // And the hand steps still work.
-    std::fs::remove_file(temp.0.join(RECORD)).unwrap();
+    std::fs::rename(temp.0.join(RECORD), temp.0.join(format!("{RECORD}.kept"))).unwrap();
     assert_eq!(run(&temp.0, &LOAD_YES).code, 0);
 }
 
@@ -1378,4 +1378,164 @@ fn another_name_of_a_hard_linked_file_going_does_not_stop_the_delete() {
         "{}",
         out.stderr
     );
+}
+
+// ---------------------------------------------------------------------------
+// S3 (PR #4 review 1, item 2): a record whose directory is gone has a way out
+// ---------------------------------------------------------------------------
+
+/// What every refusal that can strand a record must say: the exact record
+/// path, to rename it and keep it, and which rescue head holds what.
+fn assert_names_the_way_out(temp: &TempDir, text: &str) {
+    let record = temp
+        .0
+        .join(".checkpoints")
+        .join("restore")
+        .join("restore-intent.json");
+    let shown = record.display().to_string();
+    let shown = shown.strip_prefix(r"\\?\").unwrap_or(&shown);
+    assert!(text.contains(shown), "no record path {shown}: {text}");
+    assert!(text.contains("rename"), "{text}");
+    assert!(text.contains("keep"), "{text}");
+    assert!(text.contains("restore-intent.json.kept"), "{text}");
+    let head = field(&self::record(temp), &["rescue_head"])
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(text.contains(&head), "no rescue head {head}: {text}");
+    assert!(
+        text.contains("before the restore began"),
+        "does not say what the head holds: {text}"
+    );
+}
+
+/// After the by-hand step (rename the record, keep it) the store works again
+/// and the rescue head still holds the tree as it was.
+fn follow_the_way_out(temp: &TempDir, tree_arg: &str, rescued_a: &str) {
+    let record = temp.0.join(RECORD);
+    let kept = temp.0.join(format!("{RECORD}.kept"));
+    let head = field(&self::record(temp), &["rescue_head"])
+        .as_str()
+        .unwrap()
+        .to_string();
+    std::fs::rename(&record, &kept).unwrap();
+    let save = run(
+        &temp.0,
+        &["save", "--root", tree_arg, "--store", ".checkpoints"],
+    );
+    assert_eq!(save.code, 0, "{}{}", save.stdout, save.stderr);
+    let held = rescue_contents(temp, &head);
+    assert_eq!(held["a.txt"], rescued_a);
+}
+
+#[test]
+fn a_root_that_was_moved_deleted_or_recreated_has_a_named_way_out() {
+    // Moved.
+    let temp = interrupted_load("s3-moved");
+    std::fs::rename(temp.0.join("work"), temp.0.join("work-moved")).unwrap();
+    for args in [
+        vec!["load", "--abort", "--dry-run"],
+        vec!["load", "--continue", "--dry-run"],
+        vec!["load", "--abort", "--yes", "--confirm-unusual"],
+        vec!["load", "--continue", "--yes", "--confirm-unusual"],
+    ] {
+        let out = run(&temp.0, &args);
+        assert_eq!(out.code, 1, "{args:?}: {}{}", out.stdout, out.stderr);
+        assert_eq!(code_of(&out), "restore/root-missing", "{}", out.stderr);
+        assert!(!out.stderr.contains("open root failed"), "{}", out.stderr);
+        assert!(out.stderr.contains("Nothing was changed"), "{}", out.stderr);
+        assert_names_the_way_out(&temp, &out.stderr);
+    }
+    // Everything else stays blocked, with the same words.
+    let blocked = run(
+        &temp.0,
+        &["save", "--root", "./work-moved", "--store", ".checkpoints"],
+    );
+    assert_eq!(code_of(&blocked), "save/interrupted-restore-present");
+    assert_names_the_way_out(&temp, &blocked.stderr);
+    follow_the_way_out(&temp, "./work-moved", "edited a.txt\n");
+
+    // Deleted (the test removes its own scratch tree).
+    let temp = interrupted_load("s3-deleted");
+    std::fs::remove_dir_all(temp.0.join("work")).unwrap();
+    let out = run(&temp.0, &["load", "--abort", "--yes", "--confirm-unusual"]);
+    assert_eq!(code_of(&out), "restore/root-missing", "{}", out.stderr);
+    assert_names_the_way_out(&temp, &out.stderr);
+
+    // Recreated: a different directory under the same name.
+    let temp = interrupted_load("s3-recreated");
+    std::fs::rename(temp.0.join("work"), temp.0.join("work-old")).unwrap();
+    std::fs::create_dir(temp.0.join("work")).unwrap();
+    for args in [
+        vec!["load", "--abort", "--dry-run"],
+        vec!["load", "--continue", "--yes", "--confirm-unusual"],
+    ] {
+        let out = run(&temp.0, &args);
+        assert_eq!(out.code, 1, "{args:?}: {}{}", out.stdout, out.stderr);
+        assert_eq!(code_of(&out), "restore/root-changed", "{}", out.stderr);
+        assert_names_the_way_out(&temp, &out.stderr);
+    }
+    // The new directory was not touched by either.
+    assert!(files(&temp).is_empty());
+    follow_the_way_out(&temp, "./work-old", "edited a.txt\n");
+}
+
+/// The three verbs say the same thing, and `--json` carries it as `recover`.
+#[test]
+fn the_way_out_is_the_same_for_take_and_restore_files_and_in_the_machine_output() {
+    let temp = interrupted_load("s3-json");
+    std::fs::rename(temp.0.join("work"), temp.0.join("work-moved")).unwrap();
+    let out = run(&temp.0, &["load", "--abort", "--dry-run", "--json"]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    let doc = json(&out);
+    assert_eq!(
+        field(&doc, &["code"]).as_str(),
+        Some("restore/root-missing"),
+        "{}",
+        out.stdout
+    );
+    assert_names_the_way_out(
+        &temp,
+        field(&doc, &["details", "recover"]).as_str().unwrap(),
+    );
+
+    let temp = interrupted_take("s3-take");
+    std::fs::rename(temp.0.join("work"), temp.0.join("work-moved")).unwrap();
+    for flag in ["--continue", "--abort"] {
+        let out = run(&temp.0, &["take", flag, "--dry-run"]);
+        assert_eq!(
+            code_of(&out),
+            "restore/root-missing",
+            "{flag}: {}",
+            out.stderr
+        );
+        assert_names_the_way_out(&temp, &out.stderr);
+    }
+
+    let temp = project("s3-restore-files");
+    edit_all(&temp);
+    let killed = run_crash(
+        &temp.0,
+        "restore:mid-write",
+        &[
+            "restore-files",
+            "main",
+            "--root",
+            "./work",
+            "--yes",
+            "--confirm-unusual",
+        ],
+    );
+    assert_ne!(killed.code, 0);
+    std::fs::rename(temp.0.join("work"), temp.0.join("work-moved")).unwrap();
+    for flag in ["--continue", "--abort"] {
+        let out = run(&temp.0, &["restore-files", flag, "--dry-run"]);
+        assert_eq!(
+            code_of(&out),
+            "restore/root-missing",
+            "{flag}: {}",
+            out.stderr
+        );
+        assert_names_the_way_out(&temp, &out.stderr);
+    }
 }

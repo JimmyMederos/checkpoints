@@ -294,9 +294,33 @@ person decides. These are the two answers. ckpt never runs either by itself.
   the rescue copy missing, unreadable or not identified (`restore/rescue-missing`,
   `restore/rescue-damaged`, `restore/rescue-unidentified`, and
   `restore/abort-needs-target` when there was nothing to rescue); a directory that
-  is not the one the restore was into (`restore/root-changed`); a source the store
-  has lost (`restore/source-unreadable`); a record that another process changed
-  since it was read (`restore/record-changed`).
+  is not the one the restore was into (`restore/root-changed`, and
+  `restore/root-missing` when it was moved or deleted); a source the store has
+  lost (`restore/source-unreadable`); a record that another process changed since
+  it was read (`restore/record-changed`).
+- **When the directory is gone, the way out is by hand.** If the directory the
+  restore was into was moved, renamed, deleted, or deleted and created again,
+  neither flag can act (they act on that directory and no other) and the record
+  keeps blocking `ckpt save` and every restore. There is no `--forget` flag: the
+  step is yours. Rename `<store>/restore/restore-intent.json` to
+  `restore-intent.json.kept` (move it aside; keep it, it names the rescue heads)
+  and the store works again. Nothing is deleted by that, and nothing else is
+  needed. If the directory was only moved, move it back and run the flag again
+  instead. Every refusal that can strand a record (`restore/root-missing`,
+  `restore/root-changed`, `restore/rescue-missing`, `restore/rescue-damaged`,
+  `restore/rescue-unidentified`, `restore/abort-needs-target`,
+  `restore/record-cannot-be-resolved`, and the refusal of `save` and the head
+  verbs while the record is open) prints the exact path of the record and says
+  which heads hold what: the head named `pre-load-*`, `pre-take-*` or
+  `pre-restore-*` in the record holds the tree as it was before the restore
+  began; each pass of `--continue` or `--abort` that got as far as its rescue
+  left another head holding the tree as it was when that pass began, edits since
+  the stop included. After the record is aside, `ckpt restore-files <head>
+  --root <dir> --yes` puts any of those back.
+- `ckpt ws reclaim` (Linux) refuses a workspace that an interrupted restore was
+  into, or that contains the directory it was into: `ws/restore-interrupted-here`
+  (the dry run too), naming the record and the commands above. Reclaiming would
+  delete the directory the record points at and strand it.
 - A restore that is running holds the store's restore guard
   (`restore/restore.guard`, an OS lock released when the process ends); another
   restore, a resolution or `save` meanwhile is refused
