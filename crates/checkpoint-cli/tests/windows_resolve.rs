@@ -224,3 +224,43 @@ fn a_running_program_that_wedges_a_restore_is_resolved_once_it_has_exited() {
     );
     must_succeed(ckpt(&project, &["save", "-m", "after"]));
 }
+
+/// The second look. The rescue of a resolution can take long; a program that
+/// opens the file it must replace during it stops the run BEFORE the new record
+/// replaces the old one (which is left exactly as it was).
+#[test]
+fn a_file_opened_during_the_rescue_of_a_resolution_leaves_the_old_record_untouched() {
+    let scratch = Scratch::new("resolve-late-holder");
+    let project = edited_project(&scratch);
+    drop(interrupted_by_a_holder(&project));
+    let record = std::fs::read(project.join(RECORD)).unwrap();
+    let mut holder = None;
+    let out = ckpt_paused(
+        &project,
+        "restore:rescued-before-intent",
+        &["restore-files", "--continue", "--yes", "--confirm-unusual"],
+        || {
+            holder = Some(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(1)
+                    .open(project.join("c.txt"))
+                    .unwrap(),
+            );
+        },
+    );
+    assert_eq!(out.code, 1, "{}", out.text());
+    assert!(
+        out.stderr.contains("restore/files-blocked"),
+        "{}",
+        out.text()
+    );
+    assert_eq!(std::fs::read(project.join(RECORD)).unwrap(), record);
+    assert_eq!(read(project.join("c.txt")), "edited c.txt");
+    drop(holder);
+    must_succeed(ckpt(
+        &project,
+        &["restore-files", "--continue", "--yes", "--confirm-unusual"],
+    ));
+    assert_eq!(read(project.join("c.txt")), "saved c");
+}
