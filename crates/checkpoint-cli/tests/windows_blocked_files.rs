@@ -398,6 +398,7 @@ fn a_holder_that_shares_delete_loses_its_later_writes_silently_as_on_linux() {
 ///  - a permission that denies this account write access to the file (an ACE
 ///    `icacls /deny user:(WD,AD)`) is reported denied, where a replace, which
 ///    needs only DELETE access, would have worked.
+///
 /// Each is cleared by closing the program or removing the ACE, and the same
 /// command then completes.
 #[test]
