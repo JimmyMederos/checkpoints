@@ -519,7 +519,7 @@ fn a_refused_file_that_could_not_be_moved_back_names_the_private_name() {
     }
     let kept = detail(&error, "kept_as").to_string();
     assert!(kept.starts_with("ckpt-aside-"), "{kept}");
-    assert_eq!(names, [kept.clone()]);
+    assert_eq!(names, std::slice::from_ref(&kept));
     assert!(
         error.message.ends_with(&format!(
             "While it was checked, f.txt was moved aside under a private name, and it could \

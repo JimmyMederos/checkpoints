@@ -212,13 +212,16 @@ and `ckpt show`.
   holds nothing at that path (a file that appeared after the rescue, or one the
   rescue skipped because the current `.ckptignore` ignores it), the restore
   stops before touching it: `restore/changed-after-rescue`, exit 1, naming the
-  file and saying it was NOT touched. The interrupted-restore record stays, and
+  file and saying that nothing was deleted or overwritten. The
+  interrupted-restore record stays, and
   `ckpt load|take|restore-files --continue` (or `--abort`) takes a new rescue
   that includes the edit and carries on. On Linux the file is moved to a private
   name (`ckpt-aside-*`) in its own directory before it is read and removed, so a
   program that writes the name in between creates a new file, which is left
-  alone; if a refusal finds the name taken, the file is kept whole as
-  `ckpt-recovered-*` and the message says where. What cannot be closed on
+  alone; a refused file is put back under its own name, and the message says so;
+  if a refusal finds the name taken, the file is kept whole as
+  `ckpt-recovered-*` and the message says that and where (it never claims both
+  that the file was left alone and that it was moved). What cannot be closed on
   Linux: a program that already holds the file open (or mapped) can still write
   through it in the microseconds between the read and the removal (HAZARDS.md
   H74, H76).
@@ -242,10 +245,13 @@ and `ckpt show`.
   ("held open by another program (one that is writing to it, or that does not
   allow it to be replaced): close that program"; HAZARDS.md W16, H76). A program
   that only reads the file is not in the way. A program that opens the file for
-  writing after that check makes the restore stop part way with `fs/held-open`;
-  the record stays, and the same command, or `--continue`, finishes once the
-  program lets go. Close programs that are
-  writing into the tree before a restore. Refused as above, before anything
+  writing after that check makes the restore stop part way with `fs/held-open`,
+  which says which kind of open it is: a program that can WRITE to the file
+  (`why: writer`), one that is not writing but does not allow the file to be
+  replaced or removed (`no-delete`), or both (`writer-and-no-delete`; `unknown`
+  if the other program let go before it could be told). The record stays, and the
+  same command, or `--continue`, finishes once the program lets go. Close
+  programs that are writing into the tree before a restore. Refused as above, before anything
   changes: a program running from the tree (or a DLL it has loaded), and a
   program that does not allow delete. Two cases are refused that Linux, or
   Windows itself, would let through, on purpose, because the check asks for
@@ -256,6 +262,24 @@ and `ckpt show`.
   although a replace needs only delete access. Both are `restore/files-blocked`
   (`held open`; `denied delete or write access ... check its permissions`); close
   the program or fix the permissions and run the restore again (HAZARDS.md W2).
+- **A write that fails after the old file was deleted** (Windows: the file is
+  deleted through the handle it was checked by, and the new one is then renamed
+  into the name; a program that holds the staged `write-*.tmp` without allowing
+  deletion, or one that creates the name in that instant, or a link that cannot
+  be created). The restore stops with `restore/replaced-half-done`, exit 1. It
+  says that the old file was removed from disk, that it matched the rescue before
+  it was removed so its exact bytes are in the rescue head it names, where the
+  new content is waiting (the staged `write-*.tmp`, left in place, complete; for
+  a link, the target it was to have), and that `ckpt <verb> --continue` (or
+  `--abort`) finishes the job: it takes a new rescue of the tree as it is and
+  writes the file again, counting the staged file among the files that are not in
+  the checkpoint. If another program created the name in the gap its file is
+  left alone, and the message says whether it is the content that was removed;
+  `--continue` rescues it before anything replaces it. `detail.reason` is
+  `failed` or `name-taken`; `detail.staged` or `detail.link_target` say what
+  waits (HAZARDS.md H77). Linux never leaves a name empty after a failure: the
+  old file is put back (or kept as `ckpt-recovered-*`), and the message says
+  which.
 - **`size-report`** suggests `.ckptignore` lines only for directories that look
   like build output (`target/`, `node_modules/`, `dist/`, ...), and says why.
 
