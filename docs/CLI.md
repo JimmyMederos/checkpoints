@@ -211,6 +211,11 @@ and `ckpt show`.
   character, a reserved device name, a trailing dot or space, `:`) is refused
   whole, `files/names-unwritable-on-windows`, naming every path; `take -- <paths
   that avoid them>` restores the rest.
+  A directory the checkpoint spells `Sub` that the tree spells `SUB` is the same
+  directory (NTFS folds case): files are matched through it, a restore writes
+  into it as the tree spells it and never renames it, and a second restore, like
+  `diff`, finds nothing to do (the last component of a name is still compared
+  exactly, so `SUB/F.TXT` is replaced by `Sub/f.txt`; HAZARDS.md W17).
   A program that has a file open and lets others both write to it and delete it
   (the share mode includes write and delete: an editor, a log writer; most do)
   does not block a restore, exactly as on Linux: the file is replaced under it,
