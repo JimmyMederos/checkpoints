@@ -976,3 +976,32 @@ fn a_blob_the_store_has_lost_is_found_before_consent_rescue_or_any_change() {
     assert_eq!(abort.code, 0, "{}{}", abort.stdout, abort.stderr);
     assert_eq!(files(&temp), edited());
 }
+
+/// A load of a checkpoint with no files lane only moves the pointer, which is
+/// what `save` and the next rescue are made against: it is refused too.
+#[test]
+fn a_pointer_only_load_is_refused_while_a_restore_is_interrupted() {
+    let temp = interrupted_load("resolve-pointer-only");
+    let publisher = checkpoint_store::Publisher::open(&temp.0.join(".checkpoints")).unwrap();
+    checkpoint_store::checkpoint(
+        &publisher,
+        "resolve",
+        "root",
+        || 1_767_225_600_000,
+        &checkpoint_store::CheckpointArgs {
+            head: Some("side"),
+            ..checkpoint_store::CheckpointArgs::new(vec![], "2026-08-25T12:00:00.000Z")
+        },
+    )
+    .unwrap();
+    let before = store_bytes(&temp);
+    for args in [
+        vec!["load", "side", "--yes"],
+        vec!["load", "side", "--dry-run"],
+    ] {
+        let out = run(&temp.0, &args);
+        assert_eq!(out.code, 1, "{args:?}: {}{}", out.stdout, out.stderr);
+        assert_eq!(code_of(&out), "restore/incomplete-restore-present");
+        assert_eq!(store_bytes(&temp), before, "{args:?}");
+    }
+}
