@@ -467,7 +467,11 @@ fn h67_an_interrupted_restore_into_an_empty_directory_does_not_point_at_a_rescue
             "{}",
             out.stderr
         );
-        assert!(out.stderr.contains("restore-intent.json"), "{}", out.stderr);
+        assert!(
+            out.stderr.contains("takes the tree back to empty"),
+            "{}",
+            out.stderr
+        );
     }
 }
 
@@ -548,7 +552,7 @@ fn an_unfinished_restore_names_its_tree_and_says_it_blocks_every_restore_from_th
         out.stderr
     );
     assert!(
-        out.stderr.contains("no other ckpt restore is running"),
+        out.stderr.contains("this one is not running"),
         "{}",
         out.stderr
     );
