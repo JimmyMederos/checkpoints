@@ -50,6 +50,7 @@ pub(crate) enum Displaced<'d, D: DirHandle> {
     /// Windows: the guard accepted the entry and it has been deleted through
     /// the handle it was looked at by (writers were denied for as long as the
     /// handle was held); the name is vacant.
+    #[cfg_attr(not(windows), allow(dead_code))]
     Removed,
     /// The filesystem cannot rename without replacing.
     #[cfg_attr(windows, allow(dead_code))]

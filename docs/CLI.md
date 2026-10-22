@@ -205,17 +205,23 @@ and `ckpt show`.
   in the text and all of them in `--json` (HAZARDS.md H73).
 - **A file that changes between the rescue and the change is left alone.** Every
   file a `load`, `take` or `restore-files` will delete, overwrite or replace by
-  a link is looked at just before the rescue is taken, and looked at again, on
-  the open file, immediately before the unlink or the replacing rename. If it is
-  no longer what the rescue holds (you saved an edit while the restore ran, or a
-  program wrote to it, or a file appeared where the restore writes), the restore
+  a link is read just before the unlink or the replacing rename, on the open
+  file, and compared with what the rescue holds for that path. If its bytes are
+  not the rescue's (you saved an edit while the restore ran, or a program wrote
+  to it, even through a memory mapping that moves no timestamp), or the rescue
+  holds nothing at that path (a file that appeared after the rescue, or one the
+  rescue skipped because the current `.ckptignore` ignores it), the restore
   stops before touching it: `restore/changed-after-rescue`, exit 1, naming the
   file and saying it was NOT touched. The interrupted-restore record stays, and
   `ckpt load|take|restore-files --continue` (or `--abort`) takes a new rescue
-  that includes the edit and carries on. What cannot be closed: a program that
-  already has the file open can still write to it in the microseconds between
-  the last look and the unlink or rename, and that write goes to the file the
-  restore replaced (HAZARDS.md H74, W16).
+  that includes the edit and carries on. On Linux the file is moved to a private
+  name (`ckpt-aside-*`) in its own directory before it is read and removed, so a
+  program that writes the name in between creates a new file, which is left
+  alone; if a refusal finds the name taken, the file is kept whole as
+  `ckpt-recovered-*` and the message says where. What cannot be closed on
+  Linux: a program that already holds the file open (or mapped) can still write
+  through it in the microseconds between the read and the removal (HAZARDS.md
+  H74, H76).
 - **Windows.** A restore, `load` or `take` that would delete or overwrite a file
   Windows will not let it (the read-only attribute, or a program holding it open
   without allowing delete) is refused before anything changes, `--dry-run`
@@ -229,12 +235,16 @@ and `ckpt show`.
   into it as the tree spells it and never renames it, and a second restore, like
   `diff`, finds nothing to do (the last component of a name is still compared
   exactly, so `SUB/F.TXT` is replaced by `Sub/f.txt`; HAZARDS.md W17).
-  A program that has a file open and lets others both write to it and delete it
-  (the share mode includes write and delete: an editor, a log writer; most do)
-  does not block a restore, exactly as on Linux: the file is replaced under it,
-  the name holds the restored bytes, and anything the program writes through its
-  open handle afterwards goes to the old, unlinked file and is lost without a
-  message. ckpt does not detect this (HAZARDS.md W16). Close programs that are
+  A program that has a file open for WRITING (an editor that is saving, a log
+  writer) blocks a restore of that file: the restore opens every file it deletes
+  or replaces so that nobody can write it while it is held, so the restore is
+  refused before anything changes, `restore/files-blocked`, naming the file
+  ("held open by another program (one that is writing to it, or that does not
+  allow it to be replaced): close that program"; HAZARDS.md W16, H76). A program
+  that only reads the file is not in the way. A program that opens the file for
+  writing after that check makes the restore stop part way with `fs/held-open`;
+  the record stays, and the same command, or `--continue`, finishes once the
+  program lets go. Close programs that are
   writing into the tree before a restore. Refused as above, before anything
   changes: a program running from the tree (or a DLL it has loaded), and a
   program that does not allow delete. Two cases are refused that Linux, or

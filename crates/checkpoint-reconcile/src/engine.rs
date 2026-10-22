@@ -234,7 +234,7 @@ pub(crate) fn apply_effect_internal<D: DirHandle, S: ?Sized + BlobSource>(
 /// replace: a file or link effect shows `guard` the entry at the path, opened
 /// if it is a regular file, immediately before the rename or unlink that
 /// replaces it, and does nothing to it if the guard refuses (the live
-/// restore's witness check, `execute/witness.rs`). The scratch rehearsal
+/// restore's rescue check, `execute/rescue_check.rs`). The scratch rehearsal
 /// passes none: its destination is a fresh directory it made itself.
 pub(crate) fn apply_effect_guarded<D: DirHandle, S: ?Sized + BlobSource>(
     root: &RootedDir<D>,

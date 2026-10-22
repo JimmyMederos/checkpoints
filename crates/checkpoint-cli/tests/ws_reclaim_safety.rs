@@ -551,6 +551,167 @@ fn a_nested_repository_that_appears_late_in_an_ignored_root_stops_the_delete() {
 }
 
 // ---------------------------------------------------------------------
+// H5, the same class as restore S2-1 (PR #4 review 2, item 3): a write that
+// moves no stamp
+// ---------------------------------------------------------------------
+
+/// A shared, writable memory mapping of a file, held by the test process
+/// ("a program that keeps a database open"). A store into a page that is
+/// already dirty makes no system call and moves neither time.
+mod mapped {
+    use std::os::fd::AsRawFd;
+
+    extern "C" {
+        fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
+        fn munmap(addr: *mut u8, len: usize) -> i32;
+    }
+
+    pub struct Mapped {
+        ptr: *mut u8,
+        len: usize,
+        _file: std::fs::File,
+    }
+
+    impl Mapped {
+        pub fn open(path: &std::path::Path) -> Mapped {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .unwrap();
+            let len = file.metadata().unwrap().len() as usize;
+            // Safety: a fresh shared mapping of an open file of `len` bytes;
+            // used only through `write` (bounds-checked), unmapped on drop.
+            let ptr = unsafe { mmap(std::ptr::null_mut(), len, 0x3, 0x1, file.as_raw_fd(), 0) };
+            assert_ne!(ptr as isize, -1, "mmap failed");
+            Mapped {
+                ptr,
+                len,
+                _file: file,
+            }
+        }
+
+        pub fn write(&self, at: usize, bytes: &[u8]) {
+            assert!(at + bytes.len() <= self.len);
+            // Safety: the range is inside the live mapping.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr.add(at), bytes.len()) };
+        }
+    }
+
+    impl Drop for Mapped {
+        fn drop(&mut self) {
+            // Safety: unmapping exactly what `open` mapped.
+            unsafe { munmap(self.ptr, self.len) };
+        }
+    }
+}
+
+/// REPRODUCTION, OPEN (docs/HAZARDS.md H75). `ws reclaim` decides that a
+/// file is unchanged since the rescue by its stat identity (size, times,
+/// inode), with the content hashed only for files modified within the racy
+/// margin or with another name. A program with the file mapped stores into a
+/// page that is already dirty AFTER the last verification: no time moves, the
+/// identity matches, and the reclaim deletes bytes that are in no rescue.
+/// The fix (not in this change: `ws reclaim` is another branch's code) is the
+/// one the restore executor now uses: compare the content of the file, on the
+/// handle, with the digest the saved manifest holds, before the delete. This
+/// test asserts the SAFE behaviour and FAILS on this code, which is why it is
+/// ignored; run it with `--ignored` to see the loss.
+#[test]
+#[ignore = "OPEN H75: fails until ws reclaim compares content with the saved manifest before it deletes"]
+fn a_write_through_a_memory_mapping_after_the_last_verification_stops_the_delete() {
+    let sb = Sandbox::new("late-mmap");
+    let tree = sb.tree("alpha");
+    write(&tree, "db.bin", &"A".repeat(8192));
+    let id = sb.adopt(&tree);
+    let map = mapped::Mapped::open(&tree.join("db.bin"));
+    map.write(0, b"FIRST");
+    // Older than the 2 s racy margin: the file is compared by stamp only.
+    std::thread::sleep(Duration::from_millis(2600));
+
+    let out = reclaim_paused(&sb, || map.write(100, b"SECOND"));
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.contains("ws/changed-after-verify"),
+        "the reclaim deleted a file that changed after it was verified: {}{}",
+        out.stdout,
+        out.stderr
+    );
+    let trash = trash_tree(&sb);
+    let kept = fs::read_to_string(trash.join("db.bin")).unwrap();
+    assert!(kept.contains("SECOND"), "{kept:?}");
+    assert_eq!(text(&sb.record(&id), &["state"]), "reclaiming");
+}
+
+// ---------------------------------------------------------------------
+// R13 residual (PR #4 review 2, item 4): the reclaim holds the restore guard
+// ---------------------------------------------------------------------
+
+/// A restore is running (it holds the restore guard exclusively): a reclaim
+/// is refused as running, a dry run of it too, and both go through once the
+/// restore is done. A reclaim that is working holds the guard shared, so a
+/// restore cannot start under it either.
+#[test]
+fn ws_reclaim_is_refused_while_a_restore_is_running_and_excludes_one_while_it_works() {
+    let sb = Sandbox::new("reclaim-guard");
+    let tree = sb.tree("alpha");
+    sb.adopt(&tree);
+    // The project has a saved README; edit it so a restore has work.
+    fs::write(sb.project().join("README.md"), "edited\n").unwrap();
+
+    let signal = sb.0.join("restore.signal");
+    let release = sb.0.join("restore.release");
+    let child = Command::new(ws_sandbox::BIN)
+        .current_dir(sb.project())
+        .args(["restore-files", "main", "--yes", "--confirm-unusual"])
+        .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
+        .env("CHECKPOINT_PAUSE_AT", "restore:rescued-before-intent")
+        .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
+        .env("CHECKPOINT_PAUSE_RELEASE", &release)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ckpt");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !signal.exists() {
+        assert!(Instant::now() < deadline, "the pause seam never engaged");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for args in [
+        vec!["ws", "reclaim", "alpha", "--yes", "--json"],
+        vec!["ws", "reclaim", "alpha", "--dry-run", "--json"],
+    ] {
+        let out = sb.ckpt(&args);
+        assert_eq!(out.code, 1, "{args:?}: {}{}", out.stdout, out.stderr);
+        assert!(
+            out.stderr.contains("restore/another-restore-running"),
+            "{args:?}: {}{}",
+            out.stdout,
+            out.stderr
+        );
+    }
+    assert!(tree.join("src/lib.rs").exists(), "nothing was reclaimed");
+    fs::write(&release, b"go\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0));
+
+    // And the reclaim, holding the guard, is not overtaken by a restore: the
+    // restore paused-free attempt below runs while a reclaim is paused.
+    let during = || {
+        let out = sb.ckpt(&["restore-files", "main", "--yes", "--confirm-unusual"]);
+        assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+        assert!(
+            out.stderr.contains("restore/another-restore-running"),
+            "{}{}",
+            out.stdout,
+            out.stderr
+        );
+    };
+    let out = reclaim_paused(&sb, during);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+}
+
+// ---------------------------------------------------------------------
 // H7: resume edge cases
 // ---------------------------------------------------------------------
 
