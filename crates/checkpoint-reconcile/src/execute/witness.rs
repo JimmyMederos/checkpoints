@@ -289,6 +289,14 @@ mod tests {
             hash_of(&witness_of(&fresh)).is_some(),
             "a file modified a moment ago is hashed"
         );
+        // A second name of one file, made BEFORE the wait, so that both its
+        // times are older than the margin when it is looked at: removing a
+        // name moves the change time, which proves nothing about content.
+        #[cfg(unix)]
+        {
+            std::fs::write(dir.join("one.txt"), b"content").unwrap();
+            std::fs::hard_link(dir.join("one.txt"), dir.join("two.txt")).unwrap();
+        }
         // Older than the margin on both its change time and its write time.
         std::thread::sleep(std::time::Duration::from_millis(2300));
         let old = std::fs::File::open(&path).unwrap();
@@ -306,11 +314,11 @@ mod tests {
         }
         #[cfg(unix)]
         {
-            // A second name of the file: removing one moves the change time, which
-            // proves nothing about content, so the content is what is compared.
-            std::fs::hard_link(&path, dir.join("g.txt")).unwrap();
-            let linked = std::fs::File::open(&path).unwrap();
-            assert!(hash_of(&witness_of(&linked)).is_some());
+            let linked = std::fs::File::open(dir.join("one.txt")).unwrap();
+            assert!(
+                hash_of(&witness_of(&linked)).is_some(),
+                "a file with another name is hashed even when old"
+            );
         }
         let _ = std::fs::remove_file(&path);
     }
