@@ -246,6 +246,7 @@ fn file_unchanged(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::io::Write;
 
     fn scratch(tag: &str) -> std::path::PathBuf {

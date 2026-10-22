@@ -1667,8 +1667,7 @@ fn a_failed_resolution_names_the_rescue_head_it_already_made() {
     let rec = record(&temp);
     let later = field(&rec, &["lineage", "later_rescues"])
         .as_array()
-        .unwrap()
-        .clone();
+        .unwrap();
     assert_eq!(later.len(), 1);
     assert_eq!(
         field(&later[0], &["rescue_head"]).as_str(),
@@ -1719,8 +1718,7 @@ fn abort_lists_every_rescue_the_record_keeps() {
     let first = field(&rec, &["rescue_head"]).as_str().unwrap().to_string();
     let notes = field(&rec, &["lineage", "later_rescues"])
         .as_array()
-        .unwrap()
-        .clone();
+        .unwrap();
     assert_eq!(notes.len(), 1);
     let second = field(&notes[0], &["rescue_head"])
         .as_str()
@@ -2346,8 +2344,7 @@ fn the_way_out_names_the_heads_of_the_later_passes_too() {
     let first = field(&rec, &["rescue_head"]).as_str().unwrap().to_string();
     let notes = field(&rec, &["lineage", "later_rescues"])
         .as_array()
-        .unwrap()
-        .clone();
+        .unwrap();
     let second = field(&notes[0], &["rescue_head"])
         .as_str()
         .unwrap()
