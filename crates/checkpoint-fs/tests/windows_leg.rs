@@ -767,3 +767,152 @@ fn a_rename_of_a_file_over_a_directory_is_refused_as_access_denied_and_changes_n
     );
     assert!(root_path.join("empty").is_dir());
 }
+
+/// PR #3 review 2, item 1: the rename request is variable-length, and the
+/// kernel refuses one shorter than `size_of::<FILE_RENAME_INFORMATION>()`
+/// (24 bytes) with STATUS_INFO_LENGTH_MISMATCH. A one-character name made a
+/// 22-byte request, so no file called `a`, `x` or `1` could be restored.
+/// Names of 1, 2 and many characters, replacing and not replacing, in the
+/// root and in a subdirectory, through the backend itself.
+#[test]
+fn a_rename_to_a_name_of_one_two_or_many_characters_works_in_the_root_and_a_subdirectory() {
+    use checkpoint_fs::backend::windows_impl::WinDir;
+    use checkpoint_fs::backend::DirHandle;
+    use std::ffi::OsStr;
+    let tmp = TempDir::new("win-rename-short-names");
+    let root_path = tmp.path().join("root");
+    std::fs::create_dir_all(root_path.join("Dir")).unwrap();
+    let long = "n".repeat(200);
+    let names = [
+        "a".to_string(),
+        "x".into(),
+        "1".into(),
+        "\u{e9}".into(),
+        "ab".into(),
+        "abc".into(),
+        long,
+    ];
+    let root = WinDir::open_root(&root_path).unwrap();
+    let sub = root.open_subdir(OsStr::new("Dir")).unwrap();
+    for (dir, base) in [(&root, root_path.clone()), (&sub, root_path.join("Dir"))] {
+        for name in &names {
+            for replace in [false, true] {
+                let from = format!("from-{}", name.chars().count());
+                std::fs::write(base.join(&from), format!("new {name}")).unwrap();
+                if replace {
+                    // The replace case: the name is already taken.
+                    std::fs::write(base.join(name), "old").unwrap();
+                    dir.rename(OsStr::new(&from), dir, OsStr::new(name))
+                        .unwrap_or_else(|e| panic!("replace {name:?}: {e:?}"));
+                } else {
+                    dir.rename_noreplace(OsStr::new(&from), dir, OsStr::new(name))
+                        .unwrap_or_else(|e| panic!("create {name:?}: {e:?}"));
+                }
+                assert_eq!(
+                    std::fs::read_to_string(base.join(name)).unwrap(),
+                    format!("new {name}")
+                );
+                assert!(!base.join(&from).exists(), "{name:?} left its source");
+                std::fs::remove_file(base.join(name)).unwrap();
+            }
+        }
+    }
+    // Moving between two directories, to a one-character name.
+    std::fs::write(root_path.join("mv"), "moved").unwrap();
+    root.rename(OsStr::new("mv"), &sub, OsStr::new("q"))
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root_path.join("Dir").join("q")).unwrap(),
+        "moved"
+    );
+}
+
+/// PR #3 review 2, item 1 (struct-length audit): a `UNICODE_STRING` counts its
+/// bytes in a `u16`. A name of 32769 units is 65538 bytes, which wrapped to 2:
+/// the kernel was asked for the FIRST CHARACTER of it, so an open of an
+/// absurd name opened (and a delete could remove) the file called `a`. The
+/// path validator stops such a name on the way in; the backend must too.
+#[test]
+fn a_name_too_long_for_a_counted_string_is_refused_not_truncated_to_another_file() {
+    use checkpoint_fs::backend::windows_impl::WinDir;
+    use checkpoint_fs::backend::DirHandle;
+    use std::ffi::OsStr;
+    let tmp = TempDir::new("win-name-wraps");
+    let root_path = tmp.path().join("root");
+    std::fs::create_dir_all(&root_path).unwrap();
+    std::fs::write(root_path.join("a"), "USER DATA").unwrap();
+    let dir = WinDir::open_root(&root_path).unwrap();
+    let wrapping = format!("a{}", "b".repeat(32768));
+    assert_eq!(
+        (wrapping.len() * 2) as u16,
+        2,
+        "the fixture must wrap to one unit"
+    );
+    assert!(
+        dir.open_file(OsStr::new(&wrapping)).is_err(),
+        "opened some file"
+    );
+    assert!(
+        dir.remove_file(OsStr::new(&wrapping)).is_err(),
+        "removed some file"
+    );
+    assert!(dir.symlink_metadata(OsStr::new(&wrapping)).is_err());
+    std::fs::write(root_path.join("from"), "F").unwrap();
+    assert!(dir
+        .rename(OsStr::new("from"), &dir, OsStr::new(&wrapping))
+        .is_err());
+    assert_eq!(
+        std::fs::read_to_string(root_path.join("a")).unwrap(),
+        "USER DATA"
+    );
+}
+
+/// PR #3 review 2, item 5: the backend refuses a name that is not one plain
+/// component before the kernel sees it, whatever the layer above did. A
+/// relative `FileName` with a separator is a path below `RootDirectory`; this
+/// would have replaced `sub\inner` (or climbed out with `..`).
+#[test]
+fn the_backend_refuses_a_name_that_is_not_one_component_and_changes_nothing() {
+    use checkpoint_fs::backend::windows_impl::WinDir;
+    use checkpoint_fs::backend::DirHandle;
+    use std::ffi::OsStr;
+    let tmp = TempDir::new("win-name-not-component");
+    let root_path = tmp.path().join("outer").join("root");
+    std::fs::create_dir_all(root_path.join("sub")).unwrap();
+    std::fs::write(root_path.join("sub").join("inner"), "INNER").unwrap();
+    std::fs::write(tmp.path().join("outer").join("esc"), "OUTSIDE").unwrap();
+    std::fs::write(root_path.join("from"), "F").unwrap();
+    let dir = WinDir::open_root(&root_path).unwrap();
+    for bad in [
+        "sub\\inner",
+        "sub/inner",
+        "..\\esc",
+        "../esc",
+        "..",
+        ".",
+        "",
+        "\\\\?\\C:\\x",
+        "\\??\\C:\\x",
+        "a\0b",
+    ] {
+        let err = dir
+            .rename(OsStr::new("from"), &dir, OsStr::new(bad))
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(123), "rename to {bad:?}: {err:?}");
+        assert_eq!(
+            checkpoint_format::os_code::os_code(&err),
+            "EINVAL",
+            "{bad:?}"
+        );
+    }
+    for bad in ["sub\\inner", "sub/inner", "..\\esc", ".."] {
+        assert!(dir.open_file(OsStr::new(bad)).is_err(), "{bad:?}");
+        assert!(dir.remove_file(OsStr::new(bad)).is_err(), "{bad:?}");
+        assert!(dir.symlink_metadata(OsStr::new(bad)).is_err(), "{bad:?}");
+        assert!(dir.open_subdir(OsStr::new(bad)).is_err(), "{bad:?}");
+    }
+    let read = |p: std::path::PathBuf| std::fs::read_to_string(p).unwrap();
+    assert_eq!(read(root_path.join("sub").join("inner")), "INNER");
+    assert_eq!(read(tmp.path().join("outer").join("esc")), "OUTSIDE");
+    assert_eq!(read(root_path.join("from")), "F");
+}

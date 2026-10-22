@@ -90,9 +90,9 @@ use windows_sys::Wdk::Storage::FileSystem::{
 use windows_sys::Win32::Foundation::{
     CloseHandle, DuplicateHandle, GetLastError, RtlNtStatusToDosError, DUPLICATE_SAME_ACCESS,
     ERROR_CANT_RESOLVE_FILENAME as WIN_ERROR_CANT_RESOLVE_FILENAME,
-    ERROR_DIRECTORY as WIN_ERROR_DIRECTORY, ERROR_INVALID_PARAMETER, FILETIME, GENERIC_READ,
-    GENERIC_WRITE, HANDLE, NTSTATUS, STATUS_REPARSE_POINT_ENCOUNTERED, STATUS_STOPPED_ON_SYMLINK,
-    STILL_ACTIVE, UNICODE_STRING,
+    ERROR_DIRECTORY as WIN_ERROR_DIRECTORY, ERROR_FILENAME_EXCED_RANGE, ERROR_INVALID_PARAMETER,
+    FILETIME, GENERIC_READ, GENERIC_WRITE, HANDLE, NTSTATUS, STATUS_REPARSE_POINT_ENCOUNTERED,
+    STATUS_STOPPED_ON_SYMLINK, STILL_ACTIVE, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateSymbolicLinkW, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx, FileIdInfo,
@@ -282,10 +282,17 @@ impl WinDir {
                         "directory listing entry runs past the returned buffer",
                     ));
                 }
-                // Safety: `offset + name_at <= written <= buffer size`, entries
-                // begin on 8-byte boundaries, and the struct is plain data.
-                let entry = unsafe { &*(bytes.add(offset).cast::<FILE_FULL_DIR_INFORMATION>()) };
-                let name_len = entry.FileNameLength as usize;
+                // Safety: `offset + name_at <= written <= buffer size`, so
+                // every field read below lies inside the written bytes. The
+                // kernel aligns entries to 8 bytes, but nothing here depends
+                // on it: each field is read unaligned, by value, and no
+                // reference to the struct is ever formed.
+                let entry = unsafe { bytes.add(offset).cast::<FILE_FULL_DIR_INFORMATION>() };
+                let name_len =
+                    unsafe { ptr::addr_of!((*entry).FileNameLength).read_unaligned() } as usize;
+                let attributes = unsafe { ptr::addr_of!((*entry).FileAttributes).read_unaligned() };
+                let next =
+                    unsafe { ptr::addr_of!((*entry).NextEntryOffset).read_unaligned() } as usize;
                 if offset + name_at + name_len > written || !name_len.is_multiple_of(2) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -321,10 +328,9 @@ impl WinDir {
                     }
                     out.push(DirEntryInfo {
                         name,
-                        kind: kind_of_attributes(entry.FileAttributes),
+                        kind: kind_of_attributes(attributes),
                     });
                 }
-                let next = entry.NextEntryOffset as usize;
                 if next == 0 {
                     break;
                 }
@@ -369,6 +375,26 @@ fn nt_err(status: NTSTATUS) -> io::Error {
     io::Error::from_raw_os_error(code as i32)
 }
 
+/// Defence in depth for I4: a component that reaches the kernel is ONE name.
+/// A separator would make a relative open walk further, a leading
+/// "backslash backslash question backslash" (or "backslash question question
+/// backslash") prefix would be read as an absolute object path, `..` would
+/// climb, and NUL
+/// ends a name early on some paths. [`RootedDir`] already refuses all of
+/// these; a backend that trusted that would be one refactor from a traversal.
+/// The empty name is allowed (it opens the directory itself).
+fn check_component(name: &OsStr) -> io::Result<()> {
+    let bad = name
+        .encode_wide()
+        .any(|unit| matches!(unit, 0 | 0x2f | 0x5c))
+        || name == OsStr::new("..");
+    if bad {
+        // ERROR_INVALID_NAME, spelled EINVAL by `os_code`.
+        return Err(io::Error::from_raw_os_error(123));
+    }
+    Ok(())
+}
+
 /// The heart of the backend (I1–I3): open ONE component `name` relative to
 /// the directory handle `root`, no-follow (`OBJ_DONT_REPARSE` is set on
 /// every call), with the type constraint carried in `options`. Returns the
@@ -408,9 +434,14 @@ fn nt_open_reparse(
     reparse: Reparse,
 ) -> io::Result<File> {
     // Counted UTF-16 WITHOUT trailing NUL: UNICODE_STRING is length-bound.
-    // `RootedDir` validated the name before it reached here (I4).
+    // `RootedDir` validated the name before it reached here (I4); this is the
+    // second check, because the cost of a wrong name here is another file.
+    check_component(name)?;
     let name_wide: Vec<u16> = name.encode_wide().collect();
-    let byte_len = (name_wide.len() * 2) as u16;
+    // `Length` is a u16 count of BYTES: a longer name would wrap, and the
+    // kernel would be asked for a prefix of it (a different file).
+    let byte_len = u16::try_from(name_wide.len() * 2)
+        .map_err(|_| io::Error::from_raw_os_error(ERROR_FILENAME_EXCED_RANGE as i32))?;
     let mut object_name = UNICODE_STRING {
         Length: byte_len,
         MaximumLength: byte_len,
@@ -1022,6 +1053,12 @@ fn rename_impl(
     to: &OsStr,
     replace: bool,
 ) -> io::Result<()> {
+    // The destination is a single plain name; the kernel treats a relative
+    // `FileName` with separators as a path below `RootDirectory`.
+    check_component(to)?;
+    if to.is_empty() || to == OsStr::new(".") {
+        return Err(io::Error::from_raw_os_error(123));
+    }
     let file = nt_open(
         source.raw(),
         from,
@@ -1031,8 +1068,20 @@ fn rename_impl(
     )?;
     let name_wide: Vec<u16> = to.encode_wide().collect();
     let name_bytes = name_wide.len() * 2;
+    // The kernel keeps the name in a counted string whose length is a u16:
+    // a longer one is cut short, and the rename lands on a prefix of it, which
+    // can be an existing file (measured: a 32769-unit name replaced `a`).
+    if u16::try_from(name_bytes).is_err() {
+        return Err(io::Error::from_raw_os_error(
+            ERROR_FILENAME_EXCED_RANGE as i32,
+        ));
+    }
     let name_at = std::mem::offset_of!(FILE_RENAME_INFORMATION, FileName);
-    let size = name_at + name_bytes;
+    // The kernel refuses a request shorter than the whole struct (24 bytes,
+    // trailing padding included) with STATUS_INFO_LENGTH_MISMATCH, and the
+    // struct already holds room for one UTF-16 unit: a one-character name makes
+    // `name_at + name_bytes` only 22. Never ask for less than the struct.
+    let size = (name_at + name_bytes).max(size_of::<FILE_RENAME_INFORMATION>());
     // u64-allocated so the HANDLE member is aligned.
     let mut buf = vec![0u64; size.div_ceil(8)];
     let extended_flags = if replace {

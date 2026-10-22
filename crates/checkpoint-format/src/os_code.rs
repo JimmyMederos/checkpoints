@@ -194,6 +194,10 @@ fn win32_spelling(code: i32) -> &'static str {
         // RtlNtStatusToDosError) and ERROR_BAD_PATHNAME: a name NTFS will not create
         // (`a|b`, `a?`, a control character). Spelled UNKNOWN until PR #3 review F2.
         123 | 161 => "EINVAL",
+        // ERROR_BAD_LENGTH: STATUS_INFO_LENGTH_MISMATCH through RtlNtStatusToDosError, a
+        // request the kernel found too short. Our bug, but still an invalid argument, not
+        // an unknown failure.
+        24 => "EINVAL",
         39 | 112 => "ENOSPC", // ERROR_HANDLE_DISK_FULL / ERROR_DISK_FULL (dosmaperr)
         267 => "ENOTDIR",     // ERROR_DIRECTORY: a file used as a directory, which is also
         // what the filesystem backend reports for a wrong type
@@ -263,6 +267,8 @@ mod tests {
             assert_eq!(os_code(&err), "EINVAL", "{bad}");
         }
         assert_eq!(os_code(&std::io::Error::from_raw_os_error(161)), "EINVAL");
+        // ERROR_BAD_LENGTH (STATUS_INFO_LENGTH_MISMATCH), PR #3 review 2 item 1.
+        assert_eq!(os_code(&std::io::Error::from_raw_os_error(24)), "EINVAL");
     }
 
     #[cfg(windows)]
