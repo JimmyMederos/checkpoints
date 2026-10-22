@@ -89,8 +89,8 @@ pub use materialize::{
     EntryOutcome, MaterializeOptions, MaterializeReport, ScratchMaterializeAuthority,
 };
 pub use plan::{
-    plan_reconcile, Boundary, Conflict, Effect, ObservedKind, PlanSummary, ReconcilePlan,
-    RootOverride,
+    plan_reconcile, Boundary, Conflict, DestinationMatcher, Effect, ObservedKind, PlanSummary,
+    ReconcilePlan, RootOverride,
 };
 pub use policy::ReconcilePolicy;
 

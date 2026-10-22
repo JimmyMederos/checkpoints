@@ -63,6 +63,7 @@ fn observation(entries: Vec<ObservedEntry>) -> TreeObservation {
 fn posix_policy() -> ReconcilePolicy {
     ReconcilePolicy {
         case_insensitive: false,
+        fold_destination_dirs: false,
         ntfs_names: false,
         mode_observable: true,
         ..ReconcilePolicy::default()
@@ -946,4 +947,185 @@ fn a_scoped_restore_is_judged_on_its_selection_for_directory_collisions_too() {
     plan_reconcile(&source, &observation(vec![]), &scoped(&["foo", "Dir"])).unwrap();
     let err = plan_reconcile(&source, &observation(vec![]), &scoped(&["Dir", "dir"])).unwrap_err();
     assert_eq!(err.code, "files/case-collision");
+}
+
+// ---- W17: a destination directory spelled differently by case ----
+
+/// The destination folds directory names by case (NTFS) and the planner is
+/// asked to see through it, as a restore and a `diff` both do on Windows.
+fn folding() -> ReconcilePolicy {
+    ReconcilePolicy {
+        fold_destination_dirs: true,
+        ..posix_policy()
+    }
+}
+
+fn plan_folding(source: &TreeManifest, dest: &TreeObservation) -> ReconcilePlan {
+    plan_reconcile(source, dest, &folding()).unwrap()
+}
+
+/// `Sub/f.txt` saved, `Sub` renamed to `SUB`: the file is the same file. The
+/// plan is empty, so a second restore is a no-op and `diff` shows nothing.
+#[test]
+fn a_directory_renamed_by_case_matches_and_plans_nothing() {
+    let source = manifest(vec![mfile("Sub/f.txt", 'a', 3, None)]);
+    let dest = observation(vec![ofile("SUB/f.txt", 3, Some('a'), None)]);
+    let folded = plan_folding(&source, &dest);
+    assert!(folded.effects.is_empty(), "{:?}", folded.effects);
+    assert!(folded.conflicts.is_empty(), "{:?}", folded.conflicts);
+    // The same pair under the exact policy is a create and a delete.
+    let exact = plan(&source, &dest);
+    assert_eq!(exact.effects.len(), 2, "{:?}", exact.effects);
+}
+
+/// Changed bytes in the renamed directory are an update at the manifest's
+/// spelling (the write opens the existing directory whichever way it is
+/// spelled), and a stray beside it is the only delete.
+#[test]
+fn a_changed_file_and_a_stray_in_a_case_renamed_directory_are_one_update_and_one_delete() {
+    let source = manifest(vec![
+        mfile("Sub/f.txt", 'a', 3, None),
+        mfile("Sub/deep/g.txt", 'b', 3, None),
+    ]);
+    let dest = observation(vec![
+        ofile("SUB/f.txt", 3, Some('d'), None),
+        ofile("sub/DEEP/g.txt", 3, Some('b'), None),
+        ofile("SUB/stray.txt", 1, Some('c'), None),
+    ]);
+    let plan = plan_folding(&source, &dest);
+    assert_eq!(
+        plan.effects,
+        vec![
+            Effect::Delete {
+                path: "SUB/stray.txt".to_string(),
+                kind: ObservedKind::File,
+            },
+            Effect::WriteFile {
+                path: "Sub/f.txt".to_string(),
+                hash: Some(hash('a')),
+                size: Some(3),
+                mode: None,
+                prior: ObservedKind::File,
+            },
+        ]
+    );
+}
+
+/// Only the DIRECTORY part is folded: a file whose own name differs by case is
+/// still replaced by the checkpoint's spelling (delete, then create), as before.
+#[test]
+fn the_last_component_is_still_compared_exactly() {
+    let source = manifest(vec![mfile("Sub/f.txt", 'a', 3, None)]);
+    let dest = observation(vec![ofile("SUB/F.TXT", 3, Some('a'), None)]);
+    let plan = plan_folding(&source, &dest);
+    let kinds: Vec<(&str, &str)> = plan
+        .effects
+        .iter()
+        .map(|e| {
+            (
+                match e {
+                    Effect::CreateFile { .. } => "create",
+                    Effect::Delete { .. } => "delete",
+                    _ => "other",
+                },
+                e.path(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![("delete", "SUB/F.TXT"), ("create", "Sub/f.txt")]
+    );
+}
+
+/// A link is matched the same way and is rewritten, as it is under the exact
+/// spelling.
+#[test]
+fn a_link_in_a_case_renamed_directory_is_rewritten_not_deleted_and_created() {
+    let source = manifest(vec![mlink("Sub/l", "t")]);
+    let dest = observation(vec![olink("SUB/l", "t")]);
+    let plan = plan_folding(&source, &dest);
+    assert_eq!(plan.effects.len(), 1, "{:?}", plan.effects);
+    assert!(matches!(plan.effects[0], Effect::RewriteLink { .. }));
+}
+
+/// A pair is matched only when it is unambiguous on both sides. Two manifest
+/// entries in directories that fold together (a Linux checkpoint; `diff`
+/// compares it) are compared by exact names, and so are two destination
+/// entries (a per-directory case-sensitive NTFS tree).
+#[test]
+fn an_ambiguous_pair_is_compared_by_exact_names() {
+    // Manifest side: `A/x` and `a/x`; the destination holds `A/x`.
+    let source = manifest(vec![mfile("A/x", 'a', 3, None), mfile("a/x", 'b', 3, None)]);
+    let dest = observation(vec![ofile("A/x", 3, Some('a'), None)]);
+    let plan = plan_folding(&source, &dest);
+    assert_eq!(plan.effects.len(), 1, "{:?}", plan.effects);
+    assert_eq!(plan.effects[0].path(), "a/x");
+    assert!(matches!(plan.effects[0], Effect::CreateFile { .. }));
+
+    // Destination side: `A/x` and `a/x` on disk, the manifest names `A/x`.
+    let source = manifest(vec![mfile("A/x", 'a', 3, None)]);
+    let dest = observation(vec![
+        ofile("A/x", 3, Some('a'), None),
+        ofile("a/x", 3, Some('b'), None),
+    ]);
+    let plan = plan_folding(&source, &dest);
+    assert_eq!(
+        plan.effects,
+        vec![Effect::Delete {
+            path: "a/x".to_string(),
+            kind: ObservedKind::File,
+        }]
+    );
+
+    // And a destination pair with no exact match matches neither.
+    let source = manifest(vec![mfile("Sub/x", 'a', 3, None)]);
+    let dest = observation(vec![
+        ofile("SUB/x", 3, Some('a'), None),
+        ofile("sub/x", 3, Some('a'), None),
+    ]);
+    let plan = plan_folding(&source, &dest);
+    assert_eq!(plan.effects.len(), 3, "{:?}", plan.effects);
+}
+
+/// The exact policy (every non-Windows destination) is unchanged.
+#[test]
+fn without_the_fold_a_case_renamed_directory_is_two_names() {
+    let source = manifest(vec![mfile("Sub/f.txt", 'a', 3, None)]);
+    let dest = observation(vec![ofile("SUB/f.txt", 3, Some('a'), None)]);
+    let plan = plan(&source, &dest);
+    assert_eq!(plan.effects.len(), 2, "{:?}", plan.effects);
+}
+
+/// Top-level names have no directory part: `readme.md` and `README.md` stay
+/// two names (the last component is exact).
+#[test]
+fn a_top_level_name_is_always_exact() {
+    let source = manifest(vec![mfile("readme.md", 'a', 3, None)]);
+    let dest = observation(vec![ofile("README.md", 3, Some('a'), None)]);
+    assert_eq!(plan_folding(&source, &dest).effects.len(), 2);
+}
+
+/// A scoped restore (`take`) never deletes, and a matched file in a renamed
+/// directory is neither written nor named as a stray.
+#[test]
+fn a_scoped_restore_matches_through_a_case_renamed_directory() {
+    let source = manifest(vec![mfile("Sub/f.txt", 'a', 3, None)]);
+    let dest = observation(vec![
+        ofile("SUB/f.txt", 3, Some('a'), None),
+        ofile("SUB/other.txt", 1, Some('c'), None),
+    ]);
+    let policy = ReconcilePolicy {
+        scope: Some(vec!["Sub/f.txt".to_string()]),
+        ..folding()
+    };
+    let plan = plan_reconcile(&source, &dest, &policy).unwrap();
+    assert!(plan.effects.is_empty(), "{:?}", plan.effects);
+    assert!(
+        plan.conflicts
+            .iter()
+            .all(|c| !matches!(c, Conflict::LeftAlone { path } if path == "SUB/f.txt")),
+        "{:?}",
+        plan.conflicts
+    );
 }

@@ -470,6 +470,82 @@ fn case_collisions(paths: &[&str]) -> Vec<Collision> {
     out
 }
 
+/// Matching of a destination entry to a manifest entry whose DIRECTORY part is
+/// spelled differently by case only (see
+/// [`ReconcilePolicy::fold_destination_dirs`]). The key is the directory part
+/// under NTFS's fold plus the last component exactly. A key is used only when
+/// exactly one manifest entry and exactly one destination entry carry it.
+pub struct DestinationMatcher<'a> {
+    enabled: bool,
+    manifest_keys: std::collections::HashMap<String, usize>,
+    dest: std::collections::HashMap<String, (usize, &'a ObservedEntry)>,
+}
+
+impl<'a> DestinationMatcher<'a> {
+    /// A matcher for `source` against `dest` under `policy` (only
+    /// [`ReconcilePolicy::fold_destination_dirs`] is read).
+    pub fn new(policy: &ReconcilePolicy, source: &TreeManifest, dest: &'a TreeObservation) -> Self {
+        let enabled = policy.fold_destination_dirs;
+        let mut out = DestinationMatcher {
+            enabled,
+            manifest_keys: std::collections::HashMap::new(),
+            dest: std::collections::HashMap::new(),
+        };
+        if !enabled {
+            return out;
+        }
+        for entry in source.entries() {
+            *out.manifest_keys
+                .entry(Self::key(entry.path()))
+                .or_insert(0) += 1;
+        }
+        for entry in &dest.entries {
+            out.dest
+                .entry(Self::key(entry.path()))
+                .and_modify(|slot| slot.0 += 1)
+                .or_insert((1, entry));
+        }
+        out
+    }
+
+    fn key(path: &str) -> String {
+        match path.rfind('/') {
+            Some(at) => format!(
+                "{}/{}",
+                checkpoint_fs::ntfs::fold_for_ntfs(&path[..at]),
+                &path[at + 1..]
+            ),
+            None => path.to_string(),
+        }
+    }
+
+    /// The destination entry that stands for the manifest path `path` with
+    /// its directories spelled differently, if exactly one does.
+    pub fn counterpart(&self, path: &str) -> Option<&'a ObservedEntry> {
+        if !self.enabled {
+            return None;
+        }
+        let key = Self::key(path);
+        if self.manifest_keys.get(&key) != Some(&1) {
+            return None;
+        }
+        match self.dest.get(&key) {
+            Some((1, entry)) => Some(entry),
+            _ => None,
+        }
+    }
+
+    /// Whether the destination path `rel` is the unambiguous counterpart of
+    /// some manifest entry (so it is neither a stray nor a delete).
+    fn is_counterpart_of_a_manifest_entry(&self, rel: &str) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let key = Self::key(rel);
+        self.manifest_keys.get(&key) == Some(&1) && matches!(self.dest.get(&key), Some((1, _)))
+    }
+}
+
 /// Plan the reconciliation of `source` (a captured tree manifest) onto
 /// `dest` (an observed tree) under `policy`.
 ///
@@ -640,6 +716,7 @@ pub fn plan_reconcile(
     // One path index for both passes: per-entry lookups must not scan the
     // whole observation (quadratic on large trees).
     let observed = dest.index();
+    let folded = DestinationMatcher::new(policy, source, dest);
 
     // --- pass 1: every manifest entry, in manifest order
     for entry in source.entries() {
@@ -651,7 +728,11 @@ pub fn plan_reconcile(
             continue;
         }
 
-        match (entry, observed.get(entry.path()).copied()) {
+        let on_disk = observed
+            .get(entry.path())
+            .copied()
+            .or_else(|| folded.counterpart(entry.path()));
+        match (entry, on_disk) {
             (
                 ManifestEntry::File {
                     hash, size, mode, ..
@@ -765,7 +846,7 @@ pub fn plan_reconcile(
             }
             continue;
         }
-        if source.contains(rel) {
+        if source.contains(rel) || folded.is_counterpart_of_a_manifest_entry(rel) {
             continue;
         }
         if let Some(selectors) = scope {

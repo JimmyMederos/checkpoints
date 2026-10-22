@@ -150,6 +150,7 @@ fn case_collision_control_plans_ok_keeping_both_distinct() {
     let observation = checkpoint_reconcile::manifest::TreeObservation::empty();
     let policy = ReconcilePolicy {
         case_insensitive: false,
+        fold_destination_dirs: false,
         ..ReconcilePolicy::default()
     };
     let rp = plan_reconcile(&manifest, &observation, &policy).unwrap();

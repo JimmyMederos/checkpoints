@@ -51,7 +51,7 @@ use checkpoint_history::store::StoreReader;
 use checkpoint_reconcile::manifest::{
     ObservedEntry, SpecialEntry, SpecialKind, TreeManifest, TreeObservation,
 };
-use checkpoint_reconcile::plan::{plan_reconcile, Conflict, Effect};
+use checkpoint_reconcile::plan::{plan_reconcile, Conflict, DestinationMatcher, Effect};
 use checkpoint_reconcile::policy::ReconcilePolicy;
 
 use crate::budget::ResponseBudget;
@@ -131,6 +131,19 @@ pub(crate) fn diff_tree_with_budget(
         ..Default::default()
     };
     let plan = plan_reconcile(&source_manifest, &view.dest, &policy)?;
+    // The name the tree holds for a manifest path: the path itself, or the
+    // same file under a directory spelled differently by case (W17), which
+    // the plan has matched to it.
+    let matcher = DestinationMatcher::new(&policy, &source_manifest, &view.dest);
+    let observed_name = |path: &str| -> String {
+        if view.dest.get(path).is_some() {
+            return path.to_string();
+        }
+        matcher
+            .counterpart(path)
+            .map(|entry| entry.path().to_string())
+            .unwrap_or_else(|| path.to_string())
+    };
 
     let mut notices: Vec<JsonObject> = Vec::new();
 
@@ -201,13 +214,13 @@ pub(crate) fn diff_tree_with_budget(
                 STATUS_CHANGED,
                 path,
                 manifest_entry(path),
-                tree_side(&view.dest, &view.unreadable, path),
+                tree_side(&view.dest, &view.unreadable, &observed_name(path)),
             )),
             Effect::Chmod { path, .. } => rows.push(two_way_row(
                 STATUS_MODE_ONLY,
                 path,
                 manifest_entry(path),
-                tree_side(&view.dest, &view.unreadable, path),
+                tree_side(&view.dest, &view.unreadable, &observed_name(path)),
             )),
             // Mapping: equal targets emit nothing; unequal ones
             // (including "" — a non-link sitting where the link belongs) are
@@ -222,7 +235,7 @@ pub(crate) fn diff_tree_with_budget(
                         STATUS_CHANGED,
                         path,
                         manifest_entry(path),
-                        tree_side(&view.dest, &view.unreadable, path),
+                        tree_side(&view.dest, &view.unreadable, &observed_name(path)),
                     ));
                 }
             }
@@ -328,7 +341,8 @@ pub(crate) fn diff_tree_with_budget(
     // streaming reads — the SAME pipeline and states as the checkpoint form.
     if options.detail == Detail::Hunks {
         for row in &mut rows {
-            fill_tree_row_hunks(store, &view.rooted, &view, row, options)?;
+            let observed = observed_name(&row.path);
+            fill_tree_row_hunks(store, &view.rooted, &view, row, &observed, options)?;
         }
     } else {
         for row in &mut rows {
@@ -622,6 +636,7 @@ fn fill_tree_row_hunks(
     rooted: &PlatformRootedDir,
     view: &TreeView,
     row: &mut Row,
+    observed: &str,
     options: &DiffOptions,
 ) -> Result<(), Error> {
     let path = row.path.clone();
@@ -667,7 +682,7 @@ fn fill_tree_row_hunks(
     {
         // An unreadable tree fact was recorded at observation time: the read
         // verdict says so WITHOUT attempting a second look
-        if let Some(code) = view.unreadable.get(path.as_str()) {
+        if let Some(code) = view.unreadable.get(observed) {
             holder.assign_envelope(unreadable_envelope(&format!(
                 "{path} could not be read from the tree ({code})"
             )));
@@ -676,7 +691,7 @@ fn fill_tree_row_hunks(
         if kind == "link" {
             to_bytes = Some(format!("{}\n", target.clone().unwrap_or_default()).into_bytes());
         } else {
-            match rooted.read_file_bounded(&path, ByteBudget::FILES_CONTENT) {
+            match rooted.read_file_bounded(observed, ByteBudget::FILES_CONTENT) {
                 Ok(Some(bytes)) => {
                     *hash = Some(checkpoint_format::sha256_hex(&bytes));
                     to_bytes = Some(bytes);

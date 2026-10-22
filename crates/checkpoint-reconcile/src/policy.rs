@@ -37,6 +37,19 @@ pub struct ReconcilePolicy {
     /// Defaults to `cfg!(windows)`; Linux captures may hold such names, so
     /// the check belongs to the destination, never to the capture.
     pub ntfs_names: bool,
+    /// Match a destination entry to a manifest entry when their DIRECTORY
+    /// parts are the same name under NTFS's case fold and the last component
+    /// is spelled exactly alike. On a case-insensitive filesystem a directory
+    /// renamed `Sub` to `SUB` after the save is still the directory the
+    /// checkpoint means: `Sub/f.txt` is written into it, so the plan must see
+    /// `SUB/f.txt` as that file, or the restore deletes and rewrites it on
+    /// every run and `diff` shows changes that a restore cannot remove
+    /// (docs/HAZARDS.md W17). Only unambiguous pairs match: a key that two
+    /// manifest entries or two destination entries share compares exactly.
+    /// Defaults to `cfg!(windows)`. Independent of `case_insensitive`, which
+    /// REFUSES manifests whose names collide: a read-only comparison folds
+    /// without refusing.
+    pub fold_destination_dirs: bool,
     /// Whether the destination platform exposes observable modes
     /// (`MODE_OBSERVABLE = !win32`). When false the mode
     /// verdict is always `unenforceable` and no chmod is ever planned.
@@ -58,6 +71,7 @@ impl Default for ReconcilePolicy {
             root_override_captured_for: None,
             case_insensitive: cfg!(windows),
             ntfs_names: cfg!(windows),
+            fold_destination_dirs: cfg!(windows),
             mode_observable: !cfg!(windows),
             store_prefix: None,
             floor_prefixes: Vec::new(),

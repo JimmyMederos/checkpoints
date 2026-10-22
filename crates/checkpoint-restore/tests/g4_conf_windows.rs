@@ -393,6 +393,7 @@ fn case_collision_control_case_sensitive_policy_plans_clean() {
     let observation = checkpoint_reconcile::manifest::TreeObservation::empty();
     let policy = ReconcilePolicy {
         case_insensitive: false,
+        fold_destination_dirs: false,
         ..ReconcilePolicy::default()
     };
     let rp = plan_reconcile(&manifest, &observation, &policy).unwrap();

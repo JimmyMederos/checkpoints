@@ -124,6 +124,7 @@ fn random_case(seed: u64) -> Case {
             None
         },
         case_insensitive: false,
+        fold_destination_dirs: false,
         ntfs_names: false,
         mode_observable: true,
         ..ReconcilePolicy::default()
