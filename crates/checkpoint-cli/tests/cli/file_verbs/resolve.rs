@@ -1984,3 +1984,257 @@ fn a_scope_in_the_record_is_validated_like_a_path_typed_on_the_command_line() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Mutation survivors of PR #4 (item 5)
+// ---------------------------------------------------------------------------
+
+/// The entry probe of `load`, `take` and `restore-files`: a dry run that starts
+/// while a restore is running says so instead of printing a plan nobody can
+/// run beside it. (Survivors: the probe removed from load, and from take.)
+#[test]
+fn a_dry_run_is_refused_while_a_restore_is_running() {
+    let runs: [&[&str]; 3] = [
+        &LOAD_YES,
+        &[
+            "restore-files",
+            "main",
+            "--root",
+            "./work",
+            "--yes",
+            "--confirm-unusual",
+        ],
+        &[
+            "take",
+            "main",
+            "--root",
+            "./work",
+            "--yes",
+            "--confirm-unusual",
+            "--",
+            "a.txt",
+        ],
+    ];
+    for running in runs {
+        let temp = project("m5-dry-while-running");
+        edit_all(&temp);
+        let mut seen = Vec::new();
+        let out = run_paused(&temp.0, "restore:rescued-before-intent", running, || {
+            for dry in [
+                vec!["load", "main", "--root", "./work", "--dry-run"],
+                vec!["restore-files", "main", "--root", "./work", "--dry-run"],
+                vec![
+                    "take",
+                    "main",
+                    "--root",
+                    "./work",
+                    "--dry-run",
+                    "--",
+                    "a.txt",
+                ],
+            ] {
+                let other = run(&temp.0, &dry);
+                seen.push((dry.join(" "), other.code, code_of(&other)));
+            }
+        });
+        assert_eq!(out.code, 0, "{running:?}: {}{}", out.stdout, out.stderr);
+        for (cmd, code, refusal) in &seen {
+            assert_eq!(*code, 1, "{running:?} / {cmd}");
+            assert_eq!(
+                refusal, "restore/another-restore-running",
+                "{running:?} / {cmd}"
+            );
+        }
+    }
+}
+
+/// R12 beyond `load`: a `take` or `restore-files` resolution whose source blobs
+/// the store has lost is found before consent, rescue or any change. (Survivors:
+/// `preflight_blobs` removed from take, and from restore-files.)
+#[test]
+fn a_take_or_restore_files_resolution_finds_a_lost_blob_before_anything_changes() {
+    let lose_first_pack = |temp: &TempDir| {
+        let mut packs: Vec<_> = std::fs::read_dir(temp.0.join(".checkpoints/objects/pack"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "pack"))
+            .collect();
+        packs.sort_by_key(|p| std::fs::metadata(p).unwrap().modified().unwrap());
+        assert!(packs.len() >= 2, "{packs:?}");
+        std::fs::remove_file(&packs[0]).unwrap();
+    };
+    // take
+    let temp = interrupted_take("m5-take-lost-blob");
+    let tree = files(&temp);
+    let bytes = std::fs::read(temp.0.join(RECORD)).unwrap();
+    lose_first_pack(&temp);
+    let before = store_bytes(&temp);
+    for args in [
+        vec!["take", "--continue", "--dry-run"],
+        vec!["take", "--continue", "--yes", "--confirm-unusual"],
+    ] {
+        let out = run(&temp.0, &args);
+        assert_eq!(out.code, 1, "{args:?}: {}{}", out.stdout, out.stderr);
+        assert_eq!(code_of(&out), "restore/source-unreadable", "{}", out.stderr);
+        assert_nothing_changed(&temp, &tree, &bytes);
+        assert_eq!(store_bytes(&temp), before, "no rescue head was made");
+    }
+    // restore-files
+    let temp = project("m5-rf-lost-blob");
+    edit_all(&temp);
+    let killed = run_crash(
+        &temp.0,
+        "restore:mid-write",
+        &[
+            "restore-files",
+            "main",
+            "--root",
+            "./work",
+            "--yes",
+            "--confirm-unusual",
+        ],
+    );
+    assert_ne!(killed.code, 0);
+    let tree = files(&temp);
+    let bytes = std::fs::read(temp.0.join(RECORD)).unwrap();
+    lose_first_pack(&temp);
+    let before = store_bytes(&temp);
+    for args in [
+        vec!["restore-files", "--continue", "--dry-run"],
+        vec!["restore-files", "--continue", "--yes", "--confirm-unusual"],
+    ] {
+        let out = run(&temp.0, &args);
+        assert_eq!(out.code, 1, "{args:?}: {}{}", out.stdout, out.stderr);
+        assert_eq!(code_of(&out), "restore/source-unreadable", "{}", out.stderr);
+        assert_nothing_changed(&temp, &tree, &bytes);
+        assert_eq!(store_bytes(&temp), before, "no rescue head was made");
+    }
+}
+
+/// R11. After a pass that stopped, the record's own rescue (`rescue_ref`,
+/// `rescue_head`, `lineage.rescue_id`) is still the ORIGINAL one, not the
+/// pass's, and `--abort` goes back to the tree before the first restore, not
+/// to the half-switched tree the failed pass rescued. (Survivor: the intent's
+/// rescue replaced by the new one.)
+#[test]
+fn a_stopped_pass_leaves_the_records_own_rescue_the_original_one() {
+    let temp = interrupted_load("m5-r11");
+    let before = record(&temp);
+    let original = (
+        field(&before, &["rescue_ref"])
+            .as_str()
+            .unwrap()
+            .to_string(),
+        field(&before, &["rescue_head"])
+            .as_str()
+            .unwrap()
+            .to_string(),
+        field(&before, &["lineage", "rescue_id"])
+            .as_str()
+            .unwrap()
+            .to_string(),
+    );
+    let args = ["load", "--continue", "--yes", "--confirm-unusual"];
+    let out = run_paused(&temp.0, "restore:written-before-verify", &args, || {
+        write(&temp, "c.txt", "someone else wrote this\n");
+    });
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    let after = record(&temp);
+    assert_eq!(
+        field(&after, &["rescue_ref"]).as_str(),
+        Some(original.0.as_str())
+    );
+    assert_eq!(
+        field(&after, &["rescue_head"]).as_str(),
+        Some(original.1.as_str())
+    );
+    assert_eq!(
+        field(&after, &["lineage", "rescue_id"]).as_str(),
+        Some(original.2.as_str())
+    );
+    let later = field(&after, &["lineage", "later_rescues"])
+        .as_array()
+        .unwrap();
+    assert_eq!(later.len(), 1);
+    assert_ne!(
+        field(&later[0], &["rescue_head"]).as_str(),
+        Some(original.1.as_str())
+    );
+    assert_ne!(
+        field(&later[0], &["rescue_ref"]).as_str(),
+        Some(original.0.as_str())
+    );
+    // The tree the failed pass left is NOT what abort goes back to.
+    write(&temp, "a.txt", "mine after the stopped pass\n");
+    let abort = run(&temp.0, &["load", "--abort", "--yes", "--confirm-unusual"]);
+    assert_eq!(abort.code, 0, "{}{}", abort.stdout, abort.stderr);
+    assert_eq!(files(&temp), edited());
+}
+
+/// R4 / `verify_outcome`: a path the plan deleted that is there again when the
+/// tree is looked at is not "done": the record is kept. (Survivor: the check
+/// that a deleted path is still gone.)
+#[test]
+fn a_deleted_file_that_reappears_before_the_final_look_keeps_the_record() {
+    let temp = interrupted_load("m5-reappears");
+    write(&temp, "extra.txt", "user extra\n");
+    let args = ["load", "--continue", "--yes", "--confirm-unusual"];
+    let out = run_paused(&temp.0, "restore:written-before-verify", &args, || {
+        // `extra.txt` was deleted by the pass; a program writes it again.
+        assert!(!temp.0.join("work/extra.txt").exists());
+        write(&temp, "extra.txt", "it came back\n");
+    });
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(
+        code_of(&out),
+        "restore/outcome-unverified",
+        "{}",
+        out.stderr
+    );
+    assert!(out.stderr.contains("extra.txt"), "{}", out.stderr);
+    assert_ne!(phase(&temp), "complete");
+    // The next pass rescues it and finishes.
+    let again = run(&temp.0, &args);
+    assert_eq!(again.code, 0, "{}{}", again.stdout, again.stderr);
+    assert_eq!(files(&temp), saved());
+    assert_eq!(phase(&temp), "complete");
+}
+
+/// `continue_run` reads the target's manifest before anything is planned, so a
+/// target whose manifest is gone is `restore/target-damaged` with `--abort` as
+/// the way out (not whatever error planning would trip on later). (Survivor:
+/// the manifest read removed from `continue_run`.)
+#[test]
+fn a_target_whose_manifest_is_gone_is_target_damaged_and_abort_still_works() {
+    let temp = interrupted_load("m5-target-manifest");
+    let rec = record(&temp);
+    let target = field(&rec, &["lineage", "target_id"])
+        .as_str()
+        .unwrap()
+        .to_string();
+    let text = std::fs::read_to_string(record_file_of(&temp, &target)).unwrap();
+    let at = text.find("\"manifest_hash\":\"").unwrap() + "\"manifest_hash\":\"".len();
+    let hash = &text[at..at + 64];
+    let object = temp
+        .0
+        .join(".checkpoints/objects")
+        .join(&hash[..2])
+        .join(hash);
+    assert!(object.exists(), "{object:?}");
+    std::fs::remove_file(&object).unwrap();
+    let tree = files(&temp);
+    let bytes = std::fs::read(temp.0.join(RECORD)).unwrap();
+    for args in [
+        vec!["load", "--continue", "--dry-run"],
+        vec!["load", "--continue", "--yes", "--confirm-unusual"],
+    ] {
+        let out = run(&temp.0, &args);
+        assert_eq!(out.code, 1, "{args:?}: {}{}", out.stdout, out.stderr);
+        assert_eq!(code_of(&out), "restore/target-damaged", "{}", out.stderr);
+        assert!(out.stderr.contains("load --abort"), "{}", out.stderr);
+        assert_nothing_changed(&temp, &tree, &bytes);
+    }
+    let abort = run(&temp.0, &["load", "--abort", "--yes", "--confirm-unusual"]);
+    assert_eq!(abort.code, 0, "{}{}", abort.stdout, abort.stderr);
+    assert_eq!(files(&temp), edited());
+}

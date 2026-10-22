@@ -213,3 +213,11 @@ A rescue of a root that contains its store now recognises the store on Windows
 (the boundary is spelled like the root); before, the rescue captured the store
 itself. Tests that compare store bytes before and after a refusal do not count
 `restore.guard`, which is a lock, not state.
+
+Tests added after the first review's mutation run (each was a mutant that
+survived): `resolve::a_dry_run_is_refused_while_a_restore_is_running` (the entry
+probe of load, take and restore-files), `a_take_or_restore_files_resolution_finds_a_lost_blob_before_anything_changes`
+(R12 beyond load), `a_stopped_pass_leaves_the_records_own_rescue_the_original_one`
+(R11: the intent's rescue stays the original), `a_deleted_file_that_reappears_before_the_final_look_keeps_the_record`
+(R4: a deleted path that is back), `a_target_whose_manifest_is_gone_is_target_damaged_and_abort_still_works`
+(the target-manifest read in `--continue`).
