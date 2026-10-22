@@ -1129,3 +1129,112 @@ fn a_scoped_restore_matches_through_a_case_renamed_directory() {
         plan.conflicts
     );
 }
+
+// ---- the refusal text (PR #3 review 3, item 6: mutation survivors) ----
+
+/// What a person reads for each kind of collision: the message says in words
+/// WHY the two paths are one name, not only that they collide.
+#[test]
+fn the_refusal_text_says_why_for_each_kind_of_collision() {
+    let message = |entries: Vec<ManifestEntry>| {
+        plan_reconcile(&manifest(entries), &observation(vec![]), &insensitive())
+            .unwrap_err()
+            .message
+    };
+    let file_file = message(vec![
+        mfile("README", 'a', 3, None),
+        mfile("readme", 'b', 3, None),
+    ]);
+    assert!(
+        file_file.contains("README  <->  readme  (the same name on this filesystem)"),
+        "{file_file}"
+    );
+    let file_dir = message(vec![
+        mfile("Foo", 'a', 3, None),
+        mfile("foo/bar", 'b', 3, None),
+    ]);
+    assert!(
+        file_dir.contains("Foo  <->  foo/bar  (one name used as both a file and a directory)"),
+        "{file_dir}"
+    );
+    let dir_dir = message(vec![
+        mfile("Dir/x", 'a', 3, None),
+        mfile("dir/y", 'b', 3, None),
+    ]);
+    assert!(
+        dir_dir.contains(
+            "Dir/x  <->  dir/y  (the same directory spelled two ways, which this filesystem merges)"
+        ),
+        "{dir_dir}"
+    );
+    // And each kind says only its own reason.
+    assert!(
+        !file_file.contains("both a file and a directory"),
+        "{file_file}"
+    );
+    assert!(!file_dir.contains("spelled two ways"), "{file_dir}");
+    assert!(
+        !dir_dir.contains("both a file and a directory"),
+        "{dir_dir}"
+    );
+}
+
+/// `n` file/file collisions `f00`/`F00`, `f01`/`F01`, ...
+fn many_collisions(n: usize) -> checkpoint_format::CheckpointError {
+    let mut entries = Vec::new();
+    for i in 0..n {
+        entries.push(mfile(&format!("f{i:02}"), 'a', 3, None));
+        entries.push(mfile(&format!("F{i:02}"), 'b', 3, None));
+    }
+    plan_reconcile(&manifest(entries), &observation(vec![]), &insensitive()).unwrap_err()
+}
+
+/// The text shows twenty collisions and counts the rest; `--json` has them all.
+/// Exactly twenty is not cut and says nothing about "more", twenty-one shows
+/// twenty and says "and 1 more", thirty says "and 10 more".
+#[test]
+fn the_refusal_lists_twenty_collisions_and_counts_the_rest() {
+    let twenty = many_collisions(20);
+    assert!(
+        twenty.message.contains("F19  <->  f19"),
+        "{}",
+        twenty.message
+    );
+    assert!(
+        !twenty.message.contains("more"),
+        "twenty fit, nothing is left over: {}",
+        twenty.message
+    );
+    assert_eq!(collision_kinds(&twenty).len(), 20);
+
+    let twenty_one = many_collisions(21);
+    assert!(
+        twenty_one.message.contains("F19  <->  f19"),
+        "{}",
+        twenty_one.message
+    );
+    assert!(
+        !twenty_one.message.contains("f20"),
+        "the twenty-first is cut from the text: {}",
+        twenty_one.message
+    );
+    assert!(
+        twenty_one
+            .message
+            .contains("...and 1 more (all are in --json)"),
+        "{}",
+        twenty_one.message
+    );
+    assert_eq!(collision_kinds(&twenty_one).len(), 21, "--json has all");
+
+    let thirty = many_collisions(30);
+    assert!(
+        thirty
+            .message
+            .contains("...and 10 more (all are in --json)"),
+        "{}",
+        thirty.message
+    );
+    assert!(!thirty.message.contains("f20"), "{}", thirty.message);
+    assert_eq!(collision_kinds(&thirty).len(), 30);
+}
