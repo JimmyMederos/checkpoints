@@ -411,21 +411,32 @@ fn concurrent_shard_swaps_yield_complete_or_refused_never_partial() {
 
     const THREADS: usize = 4;
     const PUBLISHES_PER_THREAD: usize = 40;
+    // Rounds until the racer has won at least one swap: on Windows a rename
+    // of a directory with open handles beneath it fails, so one round can
+    // pass without a single refusal and the property below goes unchecked.
+    const MAX_ROUNDS: usize = 50;
     type PublishResult = (Vec<u8>, Result<PublishedReceipt, CheckpointError>);
-    let mut handles = Vec::new();
-    for t in 0..THREADS {
-        let publisher = publisher.clone();
-        handles.push(thread::spawn(move || {
-            let mut results: Vec<PublishResult> = Vec::new();
-            for i in 0..PUBLISHES_PER_THREAD {
-                let bytes = format!("race-payload-{t}-{i}-{}", std::process::id()).into_bytes();
-                let receipt = publisher.publish_bytes("blob", &bytes);
-                results.push((bytes, receipt));
-            }
-            results
-        }));
+    let mut all: Vec<Vec<PublishResult>> = Vec::new();
+    for round in 0..MAX_ROUNDS {
+        let mut handles = Vec::new();
+        for t in 0..THREADS {
+            let publisher = publisher.clone();
+            handles.push(thread::spawn(move || {
+                let mut results: Vec<PublishResult> = Vec::new();
+                for i in 0..PUBLISHES_PER_THREAD {
+                    let bytes =
+                        format!("race-payload-{round}-{t}-{i}-{}", std::process::id()).into_bytes();
+                    let receipt = publisher.publish_bytes("blob", &bytes);
+                    results.push((bytes, receipt));
+                }
+                results
+            }));
+        }
+        all.extend(handles.into_iter().map(|h| h.join().unwrap()));
+        if all.iter().flatten().any(|(_, result)| result.is_err()) {
+            break;
+        }
     }
-    let all: Vec<Vec<PublishResult>> = handles.into_iter().map(|h| h.join().unwrap()).collect();
     stop.store(true, Ordering::SeqCst);
     racer.join().unwrap();
 
