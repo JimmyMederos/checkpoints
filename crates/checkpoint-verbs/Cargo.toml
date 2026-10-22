@@ -54,3 +54,8 @@ harness = false
 
 [dev-dependencies]
 sha2.workspace = true
+
+# A test makes a FIFO without spawning `mkfifo`: a forked child holds a copy of
+# every descriptor until it execs, which keeps another test's flock held.
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1", features = ["fs"] }

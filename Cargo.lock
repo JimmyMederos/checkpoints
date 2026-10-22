@@ -286,6 +286,7 @@ dependencies = [
  "checkpoint-reconcile",
  "checkpoint-restore",
  "checkpoint-store",
+ "rustix",
  "sha2",
 ]
 

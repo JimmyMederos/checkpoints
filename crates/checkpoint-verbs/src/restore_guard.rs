@@ -492,11 +492,14 @@ mod tests {
     fn a_fifo_as_the_guard_is_refused_without_waiting() {
         let root = store("guard-fifo");
         std::fs::create_dir_all(root.join("restore")).unwrap();
-        let status = std::process::Command::new("mkfifo")
-            .arg(guard_path(&root))
-            .status()
-            .unwrap();
-        assert!(status.success());
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            guard_path(&root),
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
         assert_refused_as_a_guard(&root);
     }
 
