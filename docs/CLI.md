@@ -203,6 +203,19 @@ and `ckpt show`.
   be measured, and a write under something that is not a directory and that this
   restore does not delete (`fs/type-mismatch`). Every path is named, 20 at most
   in the text and all of them in `--json` (HAZARDS.md H73).
+- **A file that changes between the rescue and the change is left alone.** Every
+  file a `load`, `take` or `restore-files` will delete, overwrite or replace by
+  a link is looked at just before the rescue is taken, and looked at again, on
+  the open file, immediately before the unlink or the replacing rename. If it is
+  no longer what the rescue holds (you saved an edit while the restore ran, or a
+  program wrote to it, or a file appeared where the restore writes), the restore
+  stops before touching it: `restore/changed-after-rescue`, exit 1, naming the
+  file and saying it was NOT touched. The interrupted-restore record stays, and
+  `ckpt load|take|restore-files --continue` (or `--abort`) takes a new rescue
+  that includes the edit and carries on. What cannot be closed: a program that
+  already has the file open can still write to it in the microseconds between
+  the last look and the unlink or rename, and that write goes to the file the
+  restore replaced (HAZARDS.md H74, W16).
 - **Windows.** A restore, `load` or `take` that would delete or overwrite a file
   Windows will not let it (the read-only attribute, or a program holding it open
   without allowing delete) is refused before anything changes, `--dry-run`

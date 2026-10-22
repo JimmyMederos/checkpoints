@@ -255,13 +255,15 @@ impl LiveTreeAuthority {
         &self,
         source: &S,
         effect: &MaterializeEffect,
+        guard: Option<checkpoint_fs::ExistingGuard<'_>>,
     ) -> Result<EngineOutcome, EngineFailure> {
-        crate::engine::apply_effect_internal(
+        crate::engine::apply_effect_guarded(
             &self.rooted,
             "",
             source,
             &CoreOptions::default(),
             effect,
+            guard,
         )
     }
 

@@ -76,8 +76,21 @@ pub(crate) fn phase_delete_pass(
             // this path resolve into somebody else's data.)
             UnlinkResolution::Ok { .. } => {
                 checkpoint_format::seam::pause_point("restore:resolved-before-unlink");
-                site.rooted.remove_entry_no_xdev(path).map_err(|e| {
-                    refuse("restore/unlink-failed", e.to_string(), JsonObject::new())
+                // THE LAST LOOK, on the open file the unlink acts on: a path
+                // that is not what was rescued (edited, replaced, or created
+                // after the rescue) is left exactly as it is.
+                let removed = match site.witnesses {
+                    Some(witnesses) => site.rooted.remove_entry_no_xdev_guarded(path, &|existing| {
+                        witnesses.check(site.rooted, path, existing, "delete", &site.resolve_with)
+                    }),
+                    None => site.rooted.remove_entry_no_xdev(path),
+                };
+                removed.map_err(|e| {
+                    if e.code == "restore/changed-after-rescue" {
+                        e
+                    } else {
+                        refuse("restore/unlink-failed", e.to_string(), JsonObject::new())
+                    }
                 })?
             }
         }

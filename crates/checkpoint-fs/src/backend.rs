@@ -360,6 +360,26 @@ pub trait DirHandle: Sized {
     /// (EISDIR-shaped), never a recursive removal.
     fn remove_file(&self, name: &OsStr) -> io::Result<()>;
 
+    /// Open the regular file `name` so that [`Self::remove_opened_file`] can
+    /// remove THAT FILE through the open handle (no-follow, never a link's
+    /// target). The default is an ordinary read handle: a platform that can
+    /// only unlink by name removes the name after the caller has looked at the
+    /// file, and says so in its own docs. Windows overrides it with a handle
+    /// that carries delete access, so the removal acts on the very file the
+    /// caller looked at and not on whatever the name denotes by then.
+    fn open_file_for_removal(&self, name: &OsStr) -> io::Result<File> {
+        self.open_file(name)
+    }
+
+    /// Remove the file `opened` (obtained from [`Self::open_file_for_removal`]
+    /// for `name`). The default unlinks the NAME; the caller has compared the
+    /// name's identity with the handle's just before. Windows marks the open
+    /// handle itself deleted, so a different file that took the name in
+    /// between is untouched.
+    fn remove_opened_file(&self, name: &OsStr, _opened: &File) -> io::Result<()> {
+        self.remove_file(name)
+    }
+
     /// Remove an EMPTY direct child directory (rmdir semantics). A
     /// non-empty directory is an error (ENOTEMPTY-shaped), never a
     /// recursive removal — the kernel refusal IS the husk-pass guard.

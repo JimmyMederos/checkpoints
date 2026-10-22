@@ -151,6 +151,92 @@ pub enum SymlinkOutcome {
     Replaced { replaced: EntryKind },
 }
 
+/// What stands at a name at the moment a destructive step (an unlink, or the
+/// rename that replaces it) is about to act on it, as seen through ONE open
+/// handle where a handle can exist. The step's caller compares it with what it
+/// witnessed earlier (see [`RootedDir::remove_entry_no_xdev_guarded`] and
+/// [`RootedDir::durable_write_replacing`]) and refuses, with the entry
+/// untouched, when it is not that.
+#[derive(Debug)]
+pub enum Existing<'a> {
+    /// Nothing is there.
+    Absent,
+    /// A regular file, opened no-follow. The handle stays open through the
+    /// step that follows, so the step and the look are of the same file where
+    /// the platform can do that (Windows: the removal is of this handle).
+    File(&'a std::fs::File),
+    /// A symbolic link (never opened, never followed).
+    Link,
+    /// A directory.
+    Directory,
+    /// A special file.
+    Other,
+}
+
+/// The check run on an [`Existing`] immediately before the entry is removed or
+/// replaced. An `Err` stops the step before it touches the entry.
+pub type ExistingGuard<'g> = &'g dyn Fn(Existing<'_>) -> Result<(), CheckpointError>;
+
+/// An entry held open for a [`ExistingGuard`] and the step after it.
+pub(crate) enum Held {
+    Absent,
+    File(std::fs::File),
+    Link,
+    Directory,
+    Other,
+}
+
+impl Held {
+    pub(crate) fn as_existing(&self) -> Existing<'_> {
+        match self {
+            Held::Absent => Existing::Absent,
+            Held::File(file) => Existing::File(file),
+            Held::Link => Existing::Link,
+            Held::Directory => Existing::Directory,
+            Held::Other => Existing::Other,
+        }
+    }
+}
+
+/// Look at the entry `name` of `dir` without following it, holding it open if
+/// it is a regular file (`for_removal`: with the access the backend needs to
+/// remove that very handle).
+pub(crate) fn hold_existing<D: DirHandle>(
+    dir: &D,
+    name: &std::ffi::OsStr,
+    for_removal: bool,
+    rel: &str,
+) -> Result<Held, CheckpointError> {
+    let meta = match dir.symlink_metadata(name) {
+        Ok(meta) => meta,
+        Err(e) if is_absent(&e) => return Ok(Held::Absent),
+        Err(e) => return Err(io_err(e, "inspect", rel)),
+    };
+    Ok(match meta.kind {
+        EntryKind::File => {
+            let opened = if for_removal {
+                dir.open_file_for_removal(name)
+            } else {
+                dir.open_file(name)
+            };
+            match opened {
+                Ok(file) => match file.metadata() {
+                    Ok(stat) if stat.is_file() => Held::File(file),
+                    Ok(_) => Held::Other,
+                    Err(e) => return Err(io_err(e, "fstat", rel)),
+                },
+                // Gone, or swapped for a link, between the look and the open.
+                Err(e) if is_absent(&e) => Held::Absent,
+                Err(e) if nofollow_refused(&e) => Held::Link,
+                Err(e) => return Err(io_err(e, "open for the check", rel)),
+            }
+        }
+        EntryKind::Dir => Held::Directory,
+        EntryKind::Symlink => Held::Link,
+        EntryKind::Other | EntryKind::Unknown => Held::Other,
+    })
+}
+
 /// The result of a streaming read: how many bytes were actually streamed
 /// (the length actually hashed/read is what callers record — the governing
 /// doc's "record the length actually hashed", §"Stable capture").

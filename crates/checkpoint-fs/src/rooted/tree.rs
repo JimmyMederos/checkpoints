@@ -8,8 +8,8 @@ use crate::error::{io as io_err, type_mismatch};
 use crate::path::validate_rel_path;
 
 use super::{
-    is_absent, no_xdev_err, nofollow_refused, open_subdir_err, RemovalWitness, RootedDir,
-    StagedRemoval, SymlinkOutcome, MODE_MASK,
+    hold_existing, is_absent, no_xdev_err, nofollow_refused, open_subdir_err, ExistingGuard, Held,
+    RemovalWitness, RootedDir, StagedRemoval, SymlinkOutcome, MODE_MASK,
 };
 
 impl<D: DirHandle> RootedDir<D> {
@@ -475,6 +475,27 @@ impl<D: DirHandle> RootedDir<D> {
         rel: &str,
         target: &str,
     ) -> Result<SymlinkOutcome, CheckpointError> {
+        self.create_symlink_inner(rel, target, None)
+    }
+
+    /// [`Self::create_symlink`] that shows `guard` the entry about to be
+    /// replaced (opened, if it is a regular file) right before the unlink, and
+    /// replaces it only if the guard accepts.
+    pub fn create_symlink_replacing(
+        &self,
+        rel: &str,
+        target: &str,
+        guard: ExistingGuard<'_>,
+    ) -> Result<SymlinkOutcome, CheckpointError> {
+        self.create_symlink_inner(rel, target, Some(guard))
+    }
+
+    fn create_symlink_inner(
+        &self,
+        rel: &str,
+        target: &str,
+        guard: Option<ExistingGuard<'_>>,
+    ) -> Result<SymlinkOutcome, CheckpointError> {
         let components = validate_rel_path(rel)?;
         let (dir, last) = self.walk_parent(&components, rel)?.ok_or_else(|| {
             io_err(
@@ -493,6 +514,16 @@ impl<D: DirHandle> RootedDir<D> {
                         "directory",
                     ));
                 }
+                // The look at what is about to be unlinked, held open
+                // through the unlink below.
+                let _held = match guard {
+                    Some(guard) => {
+                        let held = hold_existing(&dir, name, false, rel)?;
+                        guard(held.as_existing())?;
+                        Some(held)
+                    }
+                    None => None,
+                };
                 dir.remove_file(name)
                     .map_err(|e| io_err(e, "unlink for replace", rel))?;
                 dir.create_symlink(OsStr::new(target), name)
@@ -688,6 +719,74 @@ impl<D: DirHandle> RootedDir<D> {
             }
             Err(e) if is_absent(&e) => Ok(()),
             Err(e) => Err(io_err(e, "inspect", rel)),
+        }
+    }
+
+    /// [`Self::remove_entry_no_xdev`] that first shows `guard` what is at the
+    /// name, and removes it only if the guard accepts.
+    ///
+    /// A regular file is opened no-follow and the guard is handed that open
+    /// handle, so it can compare identity, size, times and content of the
+    /// very file that is about to go. On Windows the removal is of that
+    /// handle (delete-on-handle): a different file that took the name after
+    /// the look is not touched. Elsewhere there is no unlink by descriptor,
+    /// so the name is checked to still denote the same file immediately
+    /// before the unlink; what is left is the time between that check and
+    /// `unlinkat`, and a write through a descriptor somebody else already
+    /// holds (docs/HAZARDS.md S2 rows). A link, special file or absent name
+    /// is shown to the guard as such. A directory is a typed refusal, as in
+    /// [`Self::remove_entry`].
+    pub fn remove_entry_no_xdev_guarded(
+        &self,
+        rel: &str,
+        guard: ExistingGuard<'_>,
+    ) -> Result<(), CheckpointError> {
+        let components = validate_rel_path(rel)?;
+        let (dir, last) = self.walk_parent_no_xdev(&components, rel)?.ok_or_else(|| {
+            io_err(
+                io::Error::from(io::ErrorKind::NotFound),
+                "unlink parent",
+                rel,
+            )
+        })?;
+        let name = OsStr::new(last);
+        let held = hold_existing(&dir, name, true, rel)?;
+        if matches!(held, Held::Directory) {
+            return Err(type_mismatch(rel, "file or symlink to unlink", "directory"));
+        }
+        guard(held.as_existing())?;
+        match held {
+            Held::Absent | Held::Directory => Ok(()),
+            Held::Link | Held::Other => dir.remove_file(name).map_err(|e| io_err(e, "unlink", rel)),
+            Held::File(file) => {
+                #[cfg(not(windows))]
+                {
+                    // No unlink by descriptor: the last thing before the
+                    // unlink is to see that the name is still this file.
+                    let same = match dir.open_file(name) {
+                        Ok(now) => {
+                            crate::backend::publication_identity(&now).ok()
+                                == crate::backend::publication_identity(&file).ok()
+                        }
+                        Err(e) if is_absent(&e) => return Ok(()),
+                        Err(_) => false,
+                    };
+                    if !same {
+                        return Err(checkpoint_format::error::refusal(
+                            "fs/file-identity-changed",
+                            format!(
+                                "refusing to remove {rel:?}: the name no longer denotes the file that was checked"
+                            ),
+                            checkpoint_format::JsonObject::from([(
+                                "path",
+                                checkpoint_format::JsonValue::from(rel),
+                            )]),
+                        ));
+                    }
+                }
+                dir.remove_opened_file(name, &file)
+                    .map_err(|e| io_err(e, "unlink", rel))
+            }
         }
     }
 

@@ -17,6 +17,7 @@ use crate::engine::{BlobSource as EngineBlobSource, MaterializeEffect};
 use checkpoint_cas::BlobReader;
 use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, ContentHash, JsonObject};
+use checkpoint_fs::{Existing, ExistingGuard};
 
 use super::{crash_point, refuse, Site};
 use crate::announce::ManifestEntry;
@@ -114,6 +115,7 @@ pub(crate) fn phase_write_pass(
             // LINKS ARE BARRIERS: they run alone, in manifest order, between
             // runs of file writes.
             guard_write(site, rel)?;
+            let replace_guard = replace_guard(site, rel);
             // THE ENGINE: create_symlink unlinks-for-replace AS THE THING IT
             // IS; a DIRECTORY in the way is a typed refusal, never a removal.
             match site.authority.publish_effect(
@@ -122,10 +124,12 @@ pub(crate) fn phase_write_pass(
                     path: rel.to_string(),
                     target: target.clone(),
                 },
+                replace_guard.as_ref().map(|g| g as ExistingGuard<'_>),
             ) {
                 Ok(_) => {}
                 Err(failure) => {
                     return Err(match failure.origin {
+                        _ if failure.error.code == "restore/changed-after-rescue" => failure.error,
                         crate::engine::Origin::LinkCreate => refusal(
                             "restore/link-unwritable",
                             failure.error.to_string(),
@@ -251,6 +255,19 @@ fn guard_write(site: &Site<'_>, rel: &str) -> Result<(), CheckpointError> {
     }
 }
 
+/// The last look at what a write replaces: the file or link at `rel` must be
+/// what the rescue holds (`witness.rs`). `None` on a resumed run, which has no
+/// witnesses.
+fn replace_guard<'s>(
+    site: &'s Site<'_>,
+    rel: &'s str,
+) -> Option<impl Fn(Existing<'_>) -> Result<(), CheckpointError> + 's> {
+    let witnesses = site.witnesses?;
+    Some(move |existing: Existing<'_>| {
+        witnesses.check(site.rooted, rel, existing, "replace", &site.resolve_with)
+    })
+}
+
 /// Whether a run of file entries may be written concurrently: no path equals
 /// or sits beneath another's (compared case-folded, so a case-insensitive
 /// filesystem cannot turn two names into one racing file).
@@ -317,6 +334,7 @@ fn write_one_file(
                         path: rel.to_string(),
                         mode: mode.unwrap_or(0o644),
                     },
+                    None,
                 ) {
                     Ok(_) => ModeBucket::Repaired,
                     Err(failure) => {
@@ -351,15 +369,20 @@ fn write_one_file(
         claimed_size: Some(*size),
         claimed_mode: *mode,
     };
-    match site
-        .authority
-        .publish_effect(&&CasBlobs(blob_reader), &effect)
-    {
+    let replace_guard = replace_guard(site, rel);
+    match site.authority.publish_effect(
+        &&CasBlobs(blob_reader),
+        &effect,
+        replace_guard.as_ref().map(|g| g as ExistingGuard<'_>),
+    ) {
         Ok(_) => {}
         Err(failure) => {
             return Err(match failure.origin {
                 // Blob-read refusals propagate verbatim (cas/* codes).
                 crate::engine::Origin::BlobRead => failure.error,
+                // The witness check stopped the replace before it touched the
+                // file: its own refusal, not a write failure.
+                _ if failure.error.code == "restore/changed-after-rescue" => failure.error,
                 _ => refusal(
                     "restore/write-failed",
                     failure.error.to_string(),

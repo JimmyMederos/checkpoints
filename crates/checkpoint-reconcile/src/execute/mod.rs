@@ -20,6 +20,7 @@ mod husk_finalize;
 mod preflight;
 mod rescue_intent;
 mod verify;
+mod witness;
 mod write_pass;
 
 use std::path::PathBuf;
@@ -325,6 +326,13 @@ pub(crate) struct Site<'a> {
     pub(crate) plan: &'a RestorePlan,
     pub(crate) control_dir: &'a std::path::Path,
     pub(crate) root_real: std::path::PathBuf,
+    /// What every path the plan deletes or replaces was before the rescue
+    /// (`None` on a resumed run, whose rescue was taken by an earlier process:
+    /// see `witness.rs`).
+    pub(crate) witnesses: Option<&'a witness::Witnesses>,
+    /// How the person finishes or undoes this restore, for the refusal that
+    /// stops it at a file that changed after the rescue.
+    pub(crate) resolve_with: String,
 }
 
 /// What a run knows beyond its plan: what it is FOR, and which interrupted
@@ -471,12 +479,30 @@ pub fn execute_restore_with<S: RescueSink>(
         admission::PendingAdmission::Resumed { prior } => admission::Admission::Resumed { prior },
     };
 
+    // ---- 1e. WITNESSES: every path this run will delete or replace, looked at
+    // BEFORE the rescue is taken. Whatever is not what this look saw when the
+    // unlink or the replacing rename comes is not touched (see `witness.rs`).
+    let witnesses = if fresh {
+        Some(witness::collect(authority.rooted(), plan)?)
+    } else {
+        None
+    };
+    let verb = ctx
+        .supersede
+        .as_ref()
+        .and_then(|prior| prior.lineage.as_ref().map(|l| l.target.verb.as_str()))
+        .or(ctx.target.as_ref().map(|t| t.verb.as_str()));
     let site = Site {
         authority,
         rooted: authority.rooted(),
         plan,
         control_dir: &args.control_dir,
         root_real: authority.root_real().to_path_buf(),
+        witnesses: witnesses.as_ref(),
+        resolve_with: match verb {
+            Some(verb) => format!("`ckpt {verb} --continue` (or `--abort`)"),
+            None => "`--continue` (or `--abort`) of the same command".to_string(),
+        },
     };
 
     // ---- 2. RESCUE FIRST. Nothing below this line may run before it.

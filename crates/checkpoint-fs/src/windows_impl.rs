@@ -883,6 +883,24 @@ impl DirHandle for WinDir {
         mark_deleted(&file)
     }
 
+    fn open_file_for_removal(&self, name: &OsStr) -> io::Result<File> {
+        // Read access (the caller compares content through this very handle)
+        // plus DELETE, so that `remove_opened_file` can mark THIS file
+        // deleted. No-follow like `remove_file`: a link is the link.
+        nt_open_reparse(
+            self.raw(),
+            name,
+            GENERIC_READ | DELETE | SYNCHRONIZE,
+            FILE_OPEN,
+            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+            Reparse::NoFollow,
+        )
+    }
+
+    fn remove_opened_file(&self, _name: &OsStr, opened: &File) -> io::Result<()> {
+        mark_deleted(opened)
+    }
+
     fn create_symlink(&self, target: &OsStr, name: &OsStr) -> io::Result<()> {
         // No handle-relative symlink creation exists in the public API
         // (I1): the link path is the pinned parent's CURRENT derived path

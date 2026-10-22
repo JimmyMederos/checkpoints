@@ -9,8 +9,8 @@ use crate::error::io as io_err;
 use crate::path::validate_rel_path;
 
 use super::{
-    is_absent, nofollow_refused, PublishOptions, PublishOutcome, RootedDir, StagedPublication,
-    MODE_MASK,
+    hold_existing, is_absent, nofollow_refused, ExistingGuard, PublishOptions, PublishOutcome,
+    RootedDir, StagedPublication, MODE_MASK,
 };
 
 impl<D: DirHandle> Drop for StagedPublication<'_, D> {
@@ -363,7 +363,7 @@ impl<D: DirHandle> RootedDir<D> {
         bytes: &[u8],
         options: PublishOptions,
     ) -> Result<PublishOutcome, CheckpointError> {
-        self.durable_write_inner(rel, bytes, None, options)
+        self.durable_write_inner(rel, bytes, None, options, None)
     }
 
     /// [`durable_write`](Self::durable_write) carrying the published file's
@@ -382,7 +382,29 @@ impl<D: DirHandle> RootedDir<D> {
         mode: u32,
         options: PublishOptions,
     ) -> Result<PublishOutcome, CheckpointError> {
-        self.durable_write_inner(rel, bytes, Some(mode), options)
+        self.durable_write_inner(rel, bytes, Some(mode), options, None)
+    }
+
+    /// [`durable_write`](Self::durable_write) /
+    /// [`durable_write_with_mode`](Self::durable_write_with_mode) that shows
+    /// `guard` what stands at the destination, opened if it is a regular
+    /// file, IMMEDIATELY before the rename that replaces it, and does not
+    /// rename if the guard refuses (the staging file is swept; the
+    /// destination is untouched). The handle stays open through the rename.
+    ///
+    /// The guard is the last look: it runs after the bytes are staged and
+    /// synced, so the time the content took to write is not part of the gap.
+    /// What remains is the rename's own latency, and a write through a
+    /// descriptor somebody else already holds.
+    pub fn durable_write_replacing(
+        &self,
+        rel: &str,
+        bytes: &[u8],
+        mode: Option<u32>,
+        options: PublishOptions,
+        guard: ExistingGuard<'_>,
+    ) -> Result<PublishOutcome, CheckpointError> {
+        self.durable_write_inner(rel, bytes, mode, options, Some(guard))
     }
 
     fn durable_write_inner(
@@ -391,6 +413,7 @@ impl<D: DirHandle> RootedDir<D> {
         bytes: &[u8],
         mode: Option<u32>,
         options: PublishOptions,
+        guard: Option<ExistingGuard<'_>>,
     ) -> Result<PublishOutcome, CheckpointError> {
         let components = validate_rel_path(rel)?;
         let (parent_components, final_name) = components.split_at(components.len() - 1);
@@ -430,6 +453,7 @@ impl<D: DirHandle> RootedDir<D> {
             // before the publish rename.
             mode.map(|mode| mode & MODE_MASK),
             rel,
+            guard,
         );
         if result.is_err() {
             let _ = dir.remove_file(OsStr::new(&staging)); // sweep staging
@@ -628,6 +652,7 @@ fn finish_write<D: DirHandle>(
     options: PublishOptions,
     mode: Option<u32>,
     rel: &str,
+    guard: Option<ExistingGuard<'_>>,
 ) -> Result<PublishOutcome, CheckpointError> {
     staged
         .write_all(bytes)
@@ -641,6 +666,16 @@ fn finish_write<D: DirHandle>(
         chmod_staged_file(&staged, mode, rel)?;
     }
     drop(staged);
+    // THE LAST LOOK at what the rename is about to replace, through an open
+    // handle that stays open across the rename.
+    let _held = match guard {
+        Some(guard) => {
+            let held = hold_existing(dir, OsStr::new(final_name), false, rel)?;
+            guard(held.as_existing())?;
+            Some(held)
+        }
+        None => None,
+    };
     dir.rename(OsStr::new(staging), dir, OsStr::new(final_name))
         .map_err(|e| io_err(e, "rename", rel))?;
     let dir_synced = if options.fsync {

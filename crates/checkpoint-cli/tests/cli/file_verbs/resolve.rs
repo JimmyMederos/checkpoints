@@ -1065,3 +1065,317 @@ fn save_and_the_head_verbs_are_refused_while_a_restore_is_running_before_its_rec
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// S2 (PR #4 review 1, item 1): a late edit between the rescue and the change
+// ---------------------------------------------------------------------------
+
+/// The rescue heads made since `before`, read back (listing heads is refused
+/// while a restore is interrupted, so this is called once the record is
+/// released).
+fn rescues_made_since(temp: &TempDir, before: &[String]) -> Vec<BTreeMap<String, String>> {
+    rescue_heads(temp)
+        .iter()
+        .filter(|h| !before.contains(h))
+        .map(|h| rescue_contents(temp, h))
+        .collect()
+}
+
+fn assert_stopped_untouched(out: &Outcome, file: &str) {
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(
+        code_of(out),
+        "restore/changed-after-rescue",
+        "{}",
+        out.stderr
+    );
+    assert!(out.stderr.contains(file), "{}", out.stderr);
+    assert!(out.stderr.contains("NOT touched"), "{}", out.stderr);
+    assert!(out.stderr.contains("--continue"), "{}", out.stderr);
+}
+
+/// Some rescue holds `file` as `text`.
+fn some_rescue_holds(rescues: &[BTreeMap<String, String>], file: &str, text: &str) -> bool {
+    rescues
+        .iter()
+        .any(|r| r.get(file).map(String::as_str) == Some(text))
+}
+
+/// The reviewer's repro. A `--continue` rescues the tree, then (paused just
+/// before the unlink) the person edits `extra.txt`, a file the restore is about
+/// to delete. The edit is in no rescue, so the file must be left alone, the
+/// refusal must say which file and that it was not touched, and the record
+/// must stay so the next `--continue` rescues the edit and carries on.
+/// (Fails on 73aa206: the edit was deleted and the run reported success.)
+#[test]
+fn a_file_edited_after_the_rescue_is_not_deleted_by_continue() {
+    let temp = interrupted_load("s2-delete-continue");
+    write(&temp, "extra.txt", "user extra\n");
+    let args = ["load", "--continue", "--yes", "--confirm-unusual"];
+    let out = run_paused(&temp.0, "restore:resolved-before-unlink", &args, || {
+        write(&temp, "extra.txt", "LATE EDIT\n");
+    });
+    assert_stopped_untouched(&out, "extra.txt");
+    assert_eq!(files(&temp)["extra.txt"], "LATE EDIT\n");
+    assert_ne!(phase(&temp), "complete");
+
+    let again = run(&temp.0, &args);
+    assert_eq!(again.code, 0, "{}{}", again.stdout, again.stderr);
+    assert_eq!(files(&temp), saved());
+    // The stopped pass's rescue holds what it saw; the next one holds the edit.
+    let rescues = rescues_made_since(&temp, &[]);
+    assert!(
+        some_rescue_holds(&rescues, "extra.txt", "user extra\n"),
+        "{rescues:?}"
+    );
+    assert!(
+        some_rescue_holds(&rescues, "extra.txt", "LATE EDIT\n"),
+        "{rescues:?}"
+    );
+}
+
+/// The overwrite side: the person edits files after the new rescue and before
+/// the replacing rename (paused after the blob is read and checked).
+#[test]
+fn a_file_edited_after_the_rescue_is_not_overwritten_by_continue() {
+    let temp = interrupted_load("s2-overwrite-continue");
+    let args = ["load", "--continue", "--yes", "--confirm-unusual"];
+    let out = run_paused(&temp.0, "materialize:before-file-publish", &args, || {
+        for name in ["b.txt", "c.txt", "dir/d.txt"] {
+            write(&temp, name, &format!("LATE EDIT {name}\n"));
+        }
+    });
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(
+        code_of(&out),
+        "restore/changed-after-rescue",
+        "{}",
+        out.stderr
+    );
+    assert!(out.stderr.contains("NOT touched"), "{}", out.stderr);
+    // Nothing the person wrote was replaced.
+    let now = files(&temp);
+    for name in ["b.txt", "c.txt", "dir/d.txt"] {
+        assert_eq!(now[name], format!("LATE EDIT {name}\n"), "{now:?}");
+    }
+    assert_ne!(phase(&temp), "complete");
+    let again = run(&temp.0, &args);
+    assert_eq!(again.code, 0, "{}{}", again.stdout, again.stderr);
+    assert_eq!(files(&temp), saved());
+    let rescues = rescues_made_since(&temp, &[]);
+    for name in ["b.txt", "c.txt", "dir/d.txt"] {
+        assert!(
+            some_rescue_holds(&rescues, name, &format!("LATE EDIT {name}\n")),
+            "{name}: {rescues:?}"
+        );
+    }
+}
+
+/// The same for `--abort`, which puts the pre-restore tree back over the
+/// files the restore had already switched.
+#[test]
+fn a_file_edited_after_the_rescue_is_not_overwritten_by_abort() {
+    let temp = interrupted_load("s2-overwrite-abort");
+    let args = ["load", "--abort", "--yes", "--confirm-unusual"];
+    let out = run_paused(&temp.0, "materialize:before-file-publish", &args, || {
+        write(&temp, "a.txt", "LATE EDIT a.txt\n");
+    });
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(
+        code_of(&out),
+        "restore/changed-after-rescue",
+        "{}",
+        out.stderr
+    );
+    assert_eq!(files(&temp)["a.txt"], "LATE EDIT a.txt\n");
+    let again = run(&temp.0, &args);
+    assert_eq!(again.code, 0, "{}{}", again.stdout, again.stderr);
+    assert_eq!(files(&temp), edited());
+    let rescues = rescues_made_since(&temp, &[]);
+    assert!(
+        some_rescue_holds(&rescues, "a.txt", "LATE EDIT a.txt\n"),
+        "{rescues:?}"
+    );
+}
+
+/// Not only resolutions: an ordinary `load` loses the same edit the same way.
+#[test]
+fn an_ordinary_load_does_not_delete_or_overwrite_a_file_edited_after_its_rescue() {
+    // Delete.
+    let temp = project("s2-plain-delete");
+    edit_all(&temp);
+    write(&temp, "extra.txt", "user extra\n");
+    let out = run_paused(&temp.0, "restore:resolved-before-unlink", &LOAD_YES, || {
+        write(&temp, "extra.txt", "LATE EDIT\n");
+    });
+    assert_stopped_untouched(&out, "extra.txt");
+    assert_eq!(files(&temp)["extra.txt"], "LATE EDIT\n");
+    assert_ne!(phase(&temp), "complete");
+
+    // Overwrite.
+    let temp = project("s2-plain-overwrite");
+    edit_all(&temp);
+    let out = run_paused(
+        &temp.0,
+        "materialize:before-file-publish",
+        &LOAD_YES,
+        || {
+            for name in ["a.txt", "b.txt", "c.txt", "dir/d.txt"] {
+                write(&temp, name, &format!("LATE EDIT {name}\n"));
+            }
+        },
+    );
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(
+        code_of(&out),
+        "restore/changed-after-rescue",
+        "{}",
+        out.stderr
+    );
+    let now = files(&temp);
+    for name in ["a.txt", "b.txt", "c.txt", "dir/d.txt"] {
+        assert_eq!(now[name], format!("LATE EDIT {name}\n"), "{now:?}");
+    }
+}
+
+/// A file created after the rescue, where the restore would write (nothing was
+/// there when the rescue was taken): also not replaced.
+#[test]
+fn a_file_created_after_the_rescue_where_the_restore_writes_is_not_replaced() {
+    let temp = project("s2-created-late");
+    std::fs::remove_file(temp.0.join("work/c.txt")).unwrap();
+    let out = run_paused(
+        &temp.0,
+        "materialize:before-file-publish",
+        &LOAD_YES,
+        || {
+            write(&temp, "c.txt", "LATE CREATED\n");
+        },
+    );
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(
+        code_of(&out),
+        "restore/changed-after-rescue",
+        "{}",
+        out.stderr
+    );
+    assert_eq!(files(&temp)["c.txt"], "LATE CREATED\n");
+}
+
+/// Give `rel` an old modification time (an hour ago), so the file is not
+/// "recently modified" and the stamp alone has to settle it on Linux.
+fn age(temp: &TempDir, rel: &str) {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(temp.0.join("work").join(rel))
+        .unwrap();
+    file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+        .unwrap();
+}
+
+/// An edit of the SAME SIZE whose modification time is put back to what it was
+/// (what an editor that preserves times, or `touch -r`, leaves): the size and
+/// the times say "unchanged". Linux's change time cannot be put back, and on
+/// Windows the content is compared, so it is caught on both.
+#[test]
+fn a_same_size_edit_with_the_old_modification_time_put_back_is_still_caught() {
+    let temp = interrupted_load("s2-forged-mtime");
+    write(&temp, "extra.txt", "user extra\n");
+    age(&temp, "extra.txt");
+    let args = ["load", "--continue", "--yes", "--confirm-unusual"];
+    let out = run_paused(&temp.0, "restore:resolved-before-unlink", &args, || {
+        write(&temp, "extra.txt", "LATE EDIT!\n");
+        age(&temp, "extra.txt");
+    });
+    assert_stopped_untouched(&out, "extra.txt");
+    assert_eq!(files(&temp)["extra.txt"], "LATE EDIT!\n");
+}
+
+/// The other half of the claim: a file that did NOT change is deleted as
+/// before, old or recent, so the check costs a restore nothing when nobody
+/// touched anything.
+#[test]
+fn an_untouched_file_is_still_deleted_and_overwritten() {
+    for old in [false, true] {
+        let temp = interrupted_load("s2-untouched");
+        write(&temp, "extra.txt", "user extra\n");
+        if old {
+            age(&temp, "extra.txt");
+            age(&temp, "b.txt");
+        }
+        let out = run(
+            &temp.0,
+            &["load", "--continue", "--yes", "--confirm-unusual"],
+        );
+        assert_eq!(out.code, 0, "old={old}: {}{}", out.stdout, out.stderr);
+        assert_eq!(files(&temp), saved());
+    }
+}
+
+/// A name that is a symlink when the rescue is taken and a different symlink
+/// (or a file) when the restore gets to it is not unlinked.
+#[cfg(unix)]
+#[test]
+fn a_link_swapped_after_the_rescue_is_not_deleted() {
+    let temp = interrupted_load("s2-link-swapped");
+    let work = temp.0.join("work");
+    std::os::unix::fs::symlink("elsewhere-1", work.join("ln")).unwrap();
+    let args = ["load", "--continue", "--yes", "--confirm-unusual"];
+    let out = run_paused(&temp.0, "restore:resolved-before-unlink", &args, || {
+        std::fs::remove_file(work.join("ln")).unwrap();
+        std::os::unix::fs::symlink("elsewhere-2", work.join("ln")).unwrap();
+    });
+    assert_stopped_untouched(&out, "ln");
+    assert_eq!(
+        std::fs::read_link(work.join("ln")).unwrap(),
+        PathBuf::from("elsewhere-2")
+    );
+    // And replaced by a regular file with the same name.
+    let temp = interrupted_load("s2-link-to-file");
+    let work = temp.0.join("work");
+    std::os::unix::fs::symlink("elsewhere-1", work.join("ln")).unwrap();
+    let out = run_paused(&temp.0, "restore:resolved-before-unlink", &args, || {
+        std::fs::remove_file(work.join("ln")).unwrap();
+        std::fs::write(work.join("ln"), "now a file\n").unwrap();
+    });
+    assert_stopped_untouched(&out, "ln");
+    assert_eq!(
+        std::fs::read_to_string(work.join("ln")).unwrap(),
+        "now a file\n"
+    );
+}
+
+/// A hard link to the file being deleted went away after the rescue: that
+/// moves the file's change time and says nothing about its content, so it
+/// neither stops the delete nor lets a real edit through.
+#[cfg(unix)]
+#[test]
+fn another_name_of_a_hard_linked_file_going_does_not_stop_the_delete() {
+    let temp = interrupted_load("s2-hardlink");
+    let work = temp.0.join("work");
+    write(&temp, "extra.txt", "user extra\n");
+    age(&temp, "extra.txt");
+    std::fs::hard_link(work.join("extra.txt"), work.join("extra-link.txt")).unwrap();
+    let args = ["load", "--continue", "--yes", "--confirm-unusual"];
+    let out = run_paused(&temp.0, "restore:resolved-before-unlink", &args, || {
+        std::fs::remove_file(work.join("extra-link.txt")).unwrap();
+    });
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(files(&temp), saved());
+
+    let temp = interrupted_load("s2-hardlink-edit");
+    let work = temp.0.join("work");
+    write(&temp, "extra.txt", "user extra\n");
+    age(&temp, "extra.txt");
+    std::fs::hard_link(work.join("extra.txt"), work.join("extra-link.txt")).unwrap();
+    let out = run_paused(&temp.0, "restore:resolved-before-unlink", &args, || {
+        std::fs::write(work.join("extra.txt"), "LATE EDIT!\n").unwrap();
+    });
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(
+        code_of(&out),
+        "restore/changed-after-rescue",
+        "{}",
+        out.stderr
+    );
+}

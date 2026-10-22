@@ -61,7 +61,7 @@
 
 use checkpoint_format::{error, CheckpointError, ContentHash, JsonObject, JsonValue};
 use checkpoint_fs::backend::DirHandle;
-use checkpoint_fs::{PublishOptions, RootedDir, SymlinkOutcome, MODE_MASK};
+use checkpoint_fs::{ExistingGuard, PublishOptions, RootedDir, SymlinkOutcome, MODE_MASK};
 
 /// Whether this platform observes POSIX modes (a
 /// `MODE_OBSERVABLE`). THE single consolidated constant: scratch defaults
@@ -227,6 +227,23 @@ pub(crate) fn apply_effect_internal<D: DirHandle, S: ?Sized + BlobSource>(
     options: &CoreOptions,
     effect: &MaterializeEffect,
 ) -> Result<EngineOutcome, EngineFailure> {
+    apply_effect_guarded(root, prefix, source, options, effect, None)
+}
+
+/// [`apply_effect_internal`] with a GUARD on whatever the effect would
+/// replace: a file or link effect shows `guard` the entry at the path, opened
+/// if it is a regular file, immediately before the rename or unlink that
+/// replaces it, and does nothing to it if the guard refuses (the live
+/// restore's witness check, `execute/witness.rs`). The scratch rehearsal
+/// passes none: its destination is a fresh directory it made itself.
+pub(crate) fn apply_effect_guarded<D: DirHandle, S: ?Sized + BlobSource>(
+    root: &RootedDir<D>,
+    prefix: &str,
+    source: &S,
+    options: &CoreOptions,
+    effect: &MaterializeEffect,
+    guard: Option<ExistingGuard<'_>>,
+) -> Result<EngineOutcome, EngineFailure> {
     let full = |rel: &str| -> String {
         if prefix.is_empty() {
             rel.to_string()
@@ -269,7 +286,11 @@ pub(crate) fn apply_effect_internal<D: DirHandle, S: ?Sized + BlobSource>(
             // creates parents. The driver creates them first: the scratch
             // link pass creates the link's own parent chain, and live
             // restore's post-consent creation already ran.
-            match root.create_symlink(&full(path), link_target) {
+            let linked = match guard {
+                Some(guard) => root.create_symlink_replacing(&full(path), link_target, guard),
+                None => root.create_symlink(&full(path), link_target),
+            };
+            match linked {
                 Ok(outcome) => {
                     ENGINE_APPLICATIONS.fetch_add(1, Ordering::SeqCst);
                     Ok(EngineOutcome::LinkApplied {
@@ -354,23 +375,31 @@ pub(crate) fn apply_effect_internal<D: DirHandle, S: ?Sized + BlobSource>(
             // modes, the mode is fchmod'd onto the STAGING fd BEFORE the
             // publish rename (no post-rename chmod window), skipped entirely
             // where modes are unobservable. Outcomes report what happened.
-            let published = match (claimed_mode, options.mode_observable) {
-                (Some(mode), true) => {
-                    root.durable_write_with_mode(
+            let mode_applied = match (claimed_mode, options.mode_observable) {
+                (Some(mode), true) => Some(*mode),
+                _ => None,
+            };
+            let written = match guard {
+                // The live restore: the last look at what is replaced.
+                Some(guard) => root.durable_write_replacing(
+                    &full(path),
+                    &bytes,
+                    mode_applied,
+                    PublishOptions::ATOMIC_ONLY,
+                    guard,
+                ),
+                None => match mode_applied {
+                    Some(mode) => root.durable_write_with_mode(
                         &full(path),
                         &bytes,
-                        *mode,
+                        mode,
                         PublishOptions::ATOMIC_ONLY,
-                    )
-                    .map_err(|e| fail(path, Origin::ContentWrite, e))?;
-                    Some(mode & MODE_MASK)
-                }
-                _ => {
-                    root.durable_write(&full(path), &bytes, PublishOptions::ATOMIC_ONLY)
-                        .map_err(|e| fail(path, Origin::ContentWrite, e))?;
-                    None
-                }
+                    ),
+                    None => root.durable_write(&full(path), &bytes, PublishOptions::ATOMIC_ONLY),
+                },
             };
+            written.map_err(|e| fail(path, Origin::ContentWrite, e))?;
+            let published = mode_applied.map(|mode| mode & MODE_MASK);
             ENGINE_APPLICATIONS.fetch_add(1, Ordering::SeqCst);
             Ok(EngineOutcome::PublishedFile {
                 bytes: bytes.len() as u64,
