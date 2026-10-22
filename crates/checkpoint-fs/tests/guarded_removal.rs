@@ -340,3 +340,33 @@ fn a_link_is_shown_as_a_link_and_replacing_it_asks_the_guard_first() {
         Some("other")
     );
 }
+
+/// A directory the user cannot write: the move aside fails, and that is
+/// reported as the move aside failing (not mistaken for a filesystem without
+/// no-replace rename and retried by unlinking). The guard is never asked about
+/// a file that was not moved, and the file is untouched.
+#[cfg(unix)]
+#[test]
+fn a_directory_that_cannot_be_written_refuses_the_move_aside_without_asking_the_guard() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new("guard-readonly-dir");
+    std::fs::write(dir.path().join("f.txt"), b"keep me").unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+    let writable_anyway = std::fs::write(dir.path().join("probe"), b"x").is_ok();
+    let root = PlatformRootedDir::open(dir.path()).unwrap();
+    let result = root.remove_entry_no_xdev_guarded("f.txt", &|_| {
+        panic!("the guard must not be asked about a file that was not moved")
+    });
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    if writable_anyway {
+        // Running as a user the mode does not bind (root): nothing to prove.
+        return;
+    }
+    let error = result.unwrap_err();
+    assert!(
+        error.message.contains("move aside before replacing failed"),
+        "{}",
+        error.message
+    );
+    assert_eq!(std::fs::read(dir.path().join("f.txt")).unwrap(), b"keep me");
+}

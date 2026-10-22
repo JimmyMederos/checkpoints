@@ -273,3 +273,25 @@ impl<D: DirHandle> Aside<'_, D> {
         })
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// Only the errors a filesystem answers when it does not know the flag mean
+    /// "use the older protocol"; a permission or a missing name must not.
+    #[test]
+    fn only_an_unknown_flag_means_the_filesystem_cannot_rename_without_replacing() {
+        for unsupported in [22, 38, 95] {
+            assert!(noreplace_unsupported(&io::Error::from_raw_os_error(
+                unsupported
+            )));
+        }
+        for other in [1, 2, 13, 17, 18, 20, 21, 30] {
+            assert!(
+                !noreplace_unsupported(&io::Error::from_raw_os_error(other)),
+                "errno {other}"
+            );
+        }
+    }
+}
