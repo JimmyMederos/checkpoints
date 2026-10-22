@@ -242,3 +242,123 @@ fn file_unchanged(
         },
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ckpt-witness-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn witness_of(file: &std::fs::File) -> PathWitness {
+        let now = checkpoint_capture::stat_cache::now_ns();
+        let margin = checkpoint_capture::DEFAULT_RACY_MARGIN.as_nanos() as i128;
+        file_witness(file, now, margin).unwrap()
+    }
+
+    fn hash_of(witness: &PathWitness) -> Option<&str> {
+        match witness {
+            PathWitness::File { hash, .. } => hash.as_deref(),
+            _ => panic!("not a file witness"),
+        }
+    }
+
+    /// A file modified within the racy margin is witnessed by its content (a
+    /// write in the same timestamp tick would leave the stamp as it is); one
+    /// that is older than the margin is witnessed by its stamp where the
+    /// platform has a change time, and by content where it has none.
+    #[test]
+    fn the_witness_hashes_what_the_stamp_cannot_settle() {
+        let dir = scratch("policy");
+        let path = dir.join("f.txt");
+        std::fs::write(&path, b"content").unwrap();
+        let fresh = std::fs::File::open(&path).unwrap();
+        assert!(
+            hash_of(&witness_of(&fresh)).is_some(),
+            "a file modified a moment ago is hashed"
+        );
+        // Older than the margin on both its change time and its write time.
+        std::thread::sleep(std::time::Duration::from_millis(2300));
+        let old = std::fs::File::open(&path).unwrap();
+        let witness = witness_of(&old);
+        if cfg!(unix) {
+            assert!(
+                hash_of(&witness).is_none(),
+                "an old file is stamped, not hashed"
+            );
+        } else {
+            assert!(
+                hash_of(&witness).is_some(),
+                "Windows has no change time: always hashed"
+            );
+        }
+        #[cfg(unix)]
+        {
+            // A second name of the file: removing one moves the change time, which
+            // proves nothing about content, so the content is what is compared.
+            std::fs::hard_link(&path, dir.join("g.txt")).unwrap();
+            let linked = std::fs::File::open(&path).unwrap();
+            assert!(hash_of(&witness_of(&linked)).is_some());
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The stamp decides when there is no hash: untouched passes, any change of
+    /// size, content or change time does not.
+    #[cfg(unix)]
+    #[test]
+    fn a_stamp_witness_passes_an_untouched_file_and_stops_any_change() {
+        let dir = scratch("stamp");
+        let path = dir.join("f.txt");
+        std::fs::write(&path, b"content").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2300));
+        let witnessed = std::fs::File::open(&path).unwrap();
+        let PathWitness::File { stamp, hash } = witness_of(&witnessed) else {
+            panic!("file");
+        };
+        assert!(hash.is_none());
+        let again = std::fs::File::open(&path).unwrap();
+        assert!(file_unchanged(&again, stamp.as_ref(), None).is_ok());
+        // Same size, different bytes: the change time moved.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"CONTENT")
+            .unwrap();
+        let after = std::fs::File::open(&path).unwrap();
+        assert!(file_unchanged(&after, stamp.as_ref(), None).is_err());
+        // No stamp and no hash is no proof.
+        assert!(file_unchanged(&after, None, None).is_err());
+    }
+
+    /// With a hash the content decides: the same bytes pass whatever the times
+    /// say, different bytes stop whatever the times say.
+    #[test]
+    fn a_hash_witness_decides_by_content_alone() {
+        let dir = scratch("hash");
+        let path = dir.join("f.txt");
+        std::fs::write(&path, b"content").unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let hash = hash_open_file(&file).unwrap();
+        assert!(file_unchanged(&file, None, Some(&hash)).is_ok());
+        std::fs::write(&path, b"CONTENT").unwrap();
+        let after = std::fs::File::open(&path).unwrap();
+        assert!(file_unchanged(&after, None, Some(&hash)).is_err());
+        std::fs::write(&path, b"content").unwrap();
+        let back = std::fs::File::open(&path).unwrap();
+        assert!(file_unchanged(&back, None, Some(&hash)).is_ok());
+    }
+}

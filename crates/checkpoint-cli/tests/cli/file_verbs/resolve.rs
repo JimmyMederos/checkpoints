@@ -2386,3 +2386,160 @@ fn a_restore_cannot_begin_while_a_pointer_only_load_moves_the_head() {
         Some((1, "restore/another-restore-running".to_string()))
     );
 }
+
+/// The link side of the write pass: a symlink the checkpoint holds replaces
+/// whatever is at its name, and the replaced entry must be what the rescue
+/// held (a link with that target). A name that became a regular file, or a
+/// link with another target, after the rescue is not replaced.
+#[cfg(unix)]
+#[test]
+fn a_link_is_not_written_over_an_entry_that_changed_after_the_rescue() {
+    // Saved: `ln` -> `a.txt`. On disk when the restore starts: `ln` -> `old`.
+    for late in ["file", "other-link"] {
+        let temp = TempDir::new(&format!("s2-link-write-{late}"));
+        write(&temp, "a.txt", "saved a\n");
+        let work = temp.0.join("work");
+        std::os::unix::fs::symlink("a.txt", work.join("ln")).unwrap();
+        assert_eq!(run(&temp.0, &["init", "--project", "resolve"]).code, 0);
+        let save = run(
+            &temp.0,
+            &["save", "--root", "./work", "--store", ".checkpoints"],
+        );
+        assert_eq!(save.code, 0, "{}", save.stderr);
+        std::fs::remove_file(work.join("ln")).unwrap();
+        std::os::unix::fs::symlink("old", work.join("ln")).unwrap();
+        let out = run_paused(&temp.0, "materialize:pre-link-publish", &LOAD_YES, || {
+            std::fs::remove_file(work.join("ln")).unwrap();
+            if late == "file" {
+                std::fs::write(work.join("ln"), "LATE FILE\n").unwrap();
+            } else {
+                std::os::unix::fs::symlink("newer", work.join("ln")).unwrap();
+            }
+        });
+        assert_eq!(out.code, 1, "{late}: {}{}", out.stdout, out.stderr);
+        assert_eq!(
+            code_of(&out),
+            "restore/changed-after-rescue",
+            "{late}: {}",
+            out.stderr
+        );
+        assert!(out.stderr.contains("NOT touched"), "{late}: {}", out.stderr);
+        if late == "file" {
+            assert_eq!(
+                std::fs::read_to_string(work.join("ln")).unwrap(),
+                "LATE FILE\n"
+            );
+        } else {
+            assert_eq!(
+                std::fs::read_link(work.join("ln")).unwrap(),
+                PathBuf::from("newer")
+            );
+        }
+    }
+}
+
+/// And untouched, the link is replaced as before.
+#[cfg(unix)]
+#[test]
+fn an_untouched_link_is_still_rewritten() {
+    let temp = TempDir::new("s2-link-untouched");
+    write(&temp, "a.txt", "saved a\n");
+    let work = temp.0.join("work");
+    std::os::unix::fs::symlink("a.txt", work.join("ln")).unwrap();
+    assert_eq!(run(&temp.0, &["init", "--project", "resolve"]).code, 0);
+    assert_eq!(
+        run(
+            &temp.0,
+            &["save", "--root", "./work", "--store", ".checkpoints"]
+        )
+        .code,
+        0
+    );
+    std::fs::remove_file(work.join("ln")).unwrap();
+    std::os::unix::fs::symlink("old", work.join("ln")).unwrap();
+    let out = run(&temp.0, &LOAD_YES);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(
+        std::fs::read_link(work.join("ln")).unwrap(),
+        PathBuf::from("a.txt")
+    );
+}
+
+/// A link created after the rescue where the restore writes one is not
+/// replaced either (nothing was there when the rescue was taken).
+#[cfg(unix)]
+#[test]
+fn a_link_created_after_the_rescue_where_the_restore_writes_a_link_is_not_replaced() {
+    let temp = TempDir::new("s2-link-created-late");
+    write(&temp, "a.txt", "saved a\n");
+    let work = temp.0.join("work");
+    std::os::unix::fs::symlink("a.txt", work.join("ln")).unwrap();
+    assert_eq!(run(&temp.0, &["init", "--project", "resolve"]).code, 0);
+    assert_eq!(
+        run(
+            &temp.0,
+            &["save", "--root", "./work", "--store", ".checkpoints"]
+        )
+        .code,
+        0
+    );
+    std::fs::remove_file(work.join("ln")).unwrap();
+    let out = run_paused(&temp.0, "materialize:pre-link-publish", &LOAD_YES, || {
+        std::os::unix::fs::symlink("LATE", work.join("ln")).unwrap();
+    });
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(
+        code_of(&out),
+        "restore/changed-after-rescue",
+        "{}",
+        out.stderr
+    );
+    assert_eq!(
+        std::fs::read_link(work.join("ln")).unwrap(),
+        PathBuf::from("LATE")
+    );
+}
+
+/// The final look at the tree checks links too: a link the pass wrote that
+/// points somewhere else by then keeps the record. (Needs symlinks, so it runs
+/// where they are allowed.)
+#[cfg(unix)]
+#[test]
+fn a_link_retargeted_before_the_final_look_keeps_the_record() {
+    let temp = project("s2-link-verify");
+    let work = temp.0.join("work");
+    std::os::unix::fs::symlink("a.txt", work.join("ln")).unwrap();
+    assert_eq!(
+        run(
+            &temp.0,
+            &["save", "--root", "./work", "--store", ".checkpoints"]
+        )
+        .code,
+        0
+    );
+    edit_all(&temp);
+    std::fs::remove_file(work.join("ln")).unwrap();
+    std::os::unix::fs::symlink("old", work.join("ln")).unwrap();
+    let killed = run_crash(&temp.0, "restore:deletes-done-writes-pending", &LOAD_YES);
+    assert_ne!(killed.code, 0, "{}", killed.stderr);
+    let args = ["load", "--continue", "--yes", "--confirm-unusual"];
+    let out = run_paused(&temp.0, "restore:written-before-verify", &args, || {
+        std::fs::remove_file(work.join("ln")).unwrap();
+        std::os::unix::fs::symlink("somewhere-else", work.join("ln")).unwrap();
+    });
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(
+        code_of(&out),
+        "restore/outcome-unverified",
+        "{}",
+        out.stderr
+    );
+    assert!(out.stderr.contains("ln"), "{}", out.stderr);
+    assert_ne!(phase(&temp), "complete");
+    let again = run(&temp.0, &args);
+    assert_eq!(again.code, 0, "{}{}", again.stdout, again.stderr);
+    assert_eq!(
+        std::fs::read_link(work.join("ln")).unwrap(),
+        PathBuf::from("a.txt")
+    );
+}
