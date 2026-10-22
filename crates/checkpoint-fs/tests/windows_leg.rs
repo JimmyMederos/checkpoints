@@ -916,3 +916,135 @@ fn the_backend_refuses_a_name_that_is_not_one_component_and_changes_nothing() {
     assert_eq!(read(tmp.path().join("outer").join("esc")), "OUTSIDE");
     assert_eq!(read(root_path.join("from")), "F");
 }
+
+/// Kills (and reaps) a child process when dropped, so a failing assertion
+/// cannot leave a program running out of a scratch directory.
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// PR #3 review 2, item 2. A running program's image cannot be deleted or
+/// replaced, but the DELETE-access open the probe used to make SUCCEEDS on it
+/// (the refusal comes only at the rename), so the dry run and the consent
+/// preflight called a running `.exe` free and the restore stopped part way
+/// (W2, W4). The probe also asks for write access, which a mapped image
+/// refuses, with full sharing so the probe itself disturbs nothing.
+#[test]
+fn the_replace_probe_reports_a_running_executable_and_a_loaded_dll_as_held() {
+    use checkpoint_fs::ReplaceProbe;
+    let tmp = TempDir::new("win-probe-image");
+    let root_path = tmp.path().join("root");
+    std::fs::create_dir_all(&root_path).unwrap();
+    let system = std::path::Path::new(r"C:\Windows\System32");
+    std::fs::copy(system.join("ping.exe"), root_path.join("p.exe")).unwrap();
+    std::fs::copy(system.join("ping.exe"), root_path.join("idle.exe")).unwrap();
+    std::fs::copy(system.join("version.dll"), root_path.join("v.dll")).unwrap();
+    std::fs::write(root_path.join("plain.txt"), "bytes").unwrap();
+    let rooted = WinRootedDir::open(&root_path).unwrap();
+
+    // Before anything runs, every one of them is free.
+    for name in ["p.exe", "idle.exe", "v.dll", "plain.txt"] {
+        assert_eq!(
+            rooted.probe_replace(name).unwrap(),
+            Some(checkpoint_fs::ReplaceProbe::Free),
+            "{name} before running"
+        );
+    }
+
+    let _child = KillOnDrop(
+        std::process::Command::new(root_path.join("p.exe"))
+            .args(["-n", "300", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let wide: Vec<u16> = {
+        use std::os::windows::ffi::OsStrExt;
+        root_path
+            .join("v.dll")
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect()
+    };
+    // Safety: a test-only load of a copied system DLL with no initialiser
+    // that matters; freed below on every path that reaches it.
+    let module = unsafe { windows_sys::Win32::System::LibraryLoader::LoadLibraryW(wide.as_ptr()) };
+    assert!(!module.is_null(), "LoadLibraryW failed");
+
+    let exe = rooted.probe_replace("p.exe").unwrap();
+    let dll = rooted.probe_replace("v.dll").unwrap();
+    let idle = rooted.probe_replace("idle.exe").unwrap();
+    let plain = rooted.probe_replace("plain.txt").unwrap();
+    // Probing again changes nothing and gives the same answer.
+    let exe_again = rooted.probe_replace("p.exe").unwrap();
+    // The refusal is real: this is what the restore would hit.
+    let delete_exe = rooted.remove_entry("p.exe");
+    // Safety: `module` came from the successful LoadLibraryW above.
+    unsafe { windows_sys::Win32::Foundation::FreeLibrary(module) };
+
+    assert_eq!(exe, Some(ReplaceProbe::HeldOpen), "running exe");
+    assert_eq!(exe_again, exe);
+    assert_eq!(dll, Some(ReplaceProbe::HeldOpen), "loaded dll");
+    assert_eq!(idle, Some(ReplaceProbe::Free), "a copy that is not running");
+    assert_eq!(plain, Some(ReplaceProbe::Free));
+    assert!(delete_exe.is_err(), "the running image was deleted");
+    assert!(root_path.join("p.exe").exists());
+    // Once the DLL is unloaded the probe says so.
+    assert_eq!(
+        rooted.probe_replace("v.dll").unwrap(),
+        Some(ReplaceProbe::Free),
+        "unloaded dll"
+    );
+}
+
+/// The write probe is conservative, and this pins how: a holder that shares
+/// read and delete but NOT write could be replaced under on POSIX, but is
+/// reported held, because a mapped image answers the same way and the two
+/// cannot be told apart from outside. A refusal costs "close that program";
+/// a miss costs a restore stopped part way (HAZARDS W2).
+#[test]
+fn a_holder_that_shares_delete_but_not_write_is_reported_held_by_design() {
+    use checkpoint_fs::ReplaceProbe;
+    use std::os::windows::fs::OpenOptionsExt;
+    let tmp = TempDir::new("win-probe-share-no-write");
+    let root_path = tmp.path().join("root");
+    std::fs::create_dir_all(&root_path).unwrap();
+    std::fs::write(root_path.join("f.txt"), "bytes").unwrap();
+    let rooted = WinRootedDir::open(&root_path).unwrap();
+    let holder = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1 | 4) // read and delete, not write
+        .open(root_path.join("f.txt"))
+        .unwrap();
+    assert_eq!(
+        rooted.probe_replace("f.txt").unwrap(),
+        Some(ReplaceProbe::HeldOpen)
+    );
+    drop(holder);
+    // The other way round (read and write shared, delete not) is held too:
+    // the DELETE open is what says so, and the write probe must not hide it.
+    let other = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1 | 2)
+        .open(root_path.join("f.txt"))
+        .unwrap();
+    assert_eq!(
+        rooted.probe_replace("f.txt").unwrap(),
+        Some(ReplaceProbe::HeldOpen)
+    );
+    drop(other);
+    assert_eq!(
+        rooted.probe_replace("f.txt").unwrap(),
+        Some(ReplaceProbe::Free)
+    );
+    assert_eq!(
+        std::fs::read_to_string(root_path.join("f.txt")).unwrap(),
+        "bytes"
+    );
+}

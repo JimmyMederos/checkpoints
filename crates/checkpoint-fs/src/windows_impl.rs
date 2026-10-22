@@ -103,7 +103,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
     FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
-    FILE_WRITE_ATTRIBUTES, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
+    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
     SYMBOLIC_LINK_FLAG_DIRECTORY, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::Kernel::{OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE};
@@ -727,17 +727,30 @@ impl DirHandle for WinDir {
         // Then the access both a delete and a replace need, with the sharing
         // another process's handle allows: opened and closed at once, nothing
         // is marked or renamed.
-        match nt_open_reparse(
-            self.raw(),
-            name,
-            DELETE | SYNCHRONIZE,
-            FILE_OPEN,
-            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
-            Reparse::OpenTheLink,
-        ) {
+        let mut open = |access: FILE_ACCESS_RIGHTS| {
+            nt_open_reparse(
+                self.raw(),
+                name,
+                access | SYNCHRONIZE,
+                FILE_OPEN,
+                FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+                Reparse::OpenTheLink,
+            )
+        };
+        // A DELETE open SUCCEEDS on a running program's image (and on a loaded
+        // DLL): the refusal only comes when the name is marked or renamed, in
+        // the middle of a restore. Write access is what a mapped image refuses
+        // at the open (a sharing violation), so ask for that too. Both opens
+        // use full sharing, so neither disturbs another process, and neither
+        // writes a byte (HAZARDS W2). The write probe is deliberately
+        // conservative: a holder that did not share write also answers
+        // "held", where POSIX would have replaced the file under it.
+        let verdict = open(DELETE).and_then(|_| open(FILE_WRITE_DATA));
+        match verdict {
             Ok(_) => Ok(Some(ReplaceProbe::Free)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            // ERROR_SHARING_VIOLATION: another handle without FILE_SHARE_DELETE.
+            // ERROR_SHARING_VIOLATION: another handle without FILE_SHARE_DELETE
+            // or FILE_SHARE_WRITE, or a mapped image.
             Err(e) if e.raw_os_error() == Some(32) => Ok(Some(ReplaceProbe::HeldOpen)),
             // ERROR_ACCESS_DENIED.
             Err(e) if e.raw_os_error() == Some(5) => Ok(Some(ReplaceProbe::Denied)),

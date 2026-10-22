@@ -258,3 +258,81 @@ fn a_restore_stopped_part_way_by_a_late_holder_is_explained_and_its_steps_work()
     }
     must_succeed(ckpt(&project, &["save", "-m", "after"]));
 }
+
+/// Kills and reaps a child when dropped, so a failing assertion cannot leave a
+/// program running out of a scratch directory.
+struct KillOnDrop(std::process::Child);
+
+impl KillOnDrop {
+    fn stop(mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// W2, PR #3 review 2 item 2. A program that is RUNNING out of the tree: a
+/// DELETE open of its image succeeds, so the old preflight called it free and
+/// the restore stopped at the rename, after other files were already
+/// switched. Now the dry run and the real run refuse up front, naming it,
+/// nothing is changed and no interrupted restore is on record; once the
+/// program exits the same restore completes.
+#[test]
+fn a_running_executable_is_refused_up_front_and_nothing_is_changed() {
+    let scratch = Scratch::new("blocked-running-exe");
+    let project = scratch.path("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let system = Path::new(r"C:\Windows\System32");
+    std::fs::copy(system.join("hostname.exe"), project.join("tool.exe")).unwrap();
+    for name in ["a.txt", "z.txt"] {
+        std::fs::write(project.join(name), "saved").unwrap();
+    }
+    must_succeed(ckpt(&project, &["init"]));
+    must_succeed(ckpt(&project, &["save", "-m", "first"]));
+    // Edit everything, the executable included (a different program).
+    std::fs::copy(system.join("ping.exe"), project.join("tool.exe")).unwrap();
+    for name in ["a.txt", "z.txt"] {
+        std::fs::write(project.join(name), "edited").unwrap();
+    }
+    let ping_bytes = std::fs::read(project.join("tool.exe")).unwrap();
+    let child = KillOnDrop(
+        std::process::Command::new(project.join("tool.exe"))
+            .args(["-n", "300", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+
+    for args in [vec!["restore-files", "--dry-run"], RESTORE.to_vec()] {
+        let out = ckpt(&project, &args);
+        assert_eq!(out.code, 1, "{args:?}\n{}", out.text());
+        assert!(
+            out.stderr.contains("restore/files-blocked"),
+            "{}",
+            out.text()
+        );
+        assert!(out.stderr.contains("tool.exe"), "{}", out.text());
+        for name in ["a.txt", "z.txt"] {
+            assert_eq!(read(project.join(name)), "edited", "{name}");
+        }
+        assert_eq!(std::fs::read(project.join("tool.exe")).unwrap(), ping_bytes);
+        assert!(!project
+            .join(".checkpoints/restore/restore-intent.json")
+            .exists());
+        no_rescue_head(&project);
+    }
+    // The program exits; the same restore completes.
+    child.stop();
+    must_succeed(ckpt(&project, &RESTORE));
+    assert_eq!(read(project.join("a.txt")), "saved");
+    assert_eq!(
+        std::fs::read(project.join("tool.exe")).unwrap(),
+        std::fs::read(system.join("hostname.exe")).unwrap()
+    );
+}

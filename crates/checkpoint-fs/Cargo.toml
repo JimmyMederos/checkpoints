@@ -38,3 +38,9 @@ windows-sys = { version = "0.59", features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
 ] }
+
+[target.'cfg(windows)'.dev-dependencies]
+# One test loads a DLL into the test process to prove the replace probe sees a
+# loaded image (docs/HAZARDS.md W2). Test-only; the crate's own code keeps its
+# single unsafe site.
+windows-sys = { version = "0.59", features = ["Win32_System_LibraryLoader"] }
