@@ -425,10 +425,11 @@ fn reclaim_paused(sb: &Sandbox, during: impl FnOnce()) -> ws_sandbox::Out {
 fn the_declared_ws_pause_points_are_exactly_the_one_these_suites_arm() {
     assert_eq!(
         checkpoint_format::seam::WS_PAUSE_POINTS,
-        &[PAUSE, PAUSE_GIT_STANDING]
+        &[PAUSE, PAUSE_GIT_STANDING, PAUSE_BEFORE_RENAME]
     );
     assert!(checkpoint_format::seam::PAUSE_POINTS.contains(&PAUSE));
     assert!(checkpoint_format::seam::PAUSE_POINTS.contains(&PAUSE_GIT_STANDING));
+    assert!(checkpoint_format::seam::PAUSE_POINTS.contains(&PAUSE_BEFORE_RENAME));
 }
 
 fn trash_tree(sb: &Sandbox) -> PathBuf {
@@ -1325,13 +1326,28 @@ fn reclaim_paused_at(
     pause: &str,
     during: impl FnOnce(),
 ) -> ws_sandbox::Out {
+    ckpt_paused_at(
+        sb,
+        &["ws", "reclaim", workspace, "--yes", "--json"],
+        pause,
+        during,
+    )
+}
+
+/// Any `ckpt` command paused at `pause`; `during` runs while it waits there.
+fn ckpt_paused_at(
+    sb: &Sandbox,
+    args: &[&str],
+    pause: &str,
+    during: impl FnOnce(),
+) -> ws_sandbox::Out {
     let signal =
         sb.0.join(format!("pause-{}.signal", pause.replace([':', '/'], "_")));
     let release =
         sb.0.join(format!("pause-{}.release", pause.replace([':', '/'], "_")));
     let child = Command::new(ws_sandbox::BIN)
         .current_dir(sb.project())
-        .args(["ws", "reclaim", workspace, "--yes", "--json"])
+        .args(args)
         .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
         .env("CHECKPOINT_PAUSE_AT", pause)
         .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
@@ -1780,4 +1796,95 @@ fn a_record_without_a_policy_digest_is_cannot_tell_on_resume() {
         out.stdout
     );
     assert!(trash.join("src/lib.rs").exists(), "nothing was deleted");
+}
+
+// ---------------------------------------------------------------------
+// PR #4 review 1, item 2 (HAZARDS R13): a restore interrupted in the
+// workspace AFTER the plan and before the rename
+// ---------------------------------------------------------------------
+
+const PAUSE_BEFORE_RENAME: &str = "ws-reclaim:intent-recorded-before-rename";
+
+/// The rescue can take long, so the plan's look at the restore record can be
+/// stale by the time the tree would be renamed away. A restore into the
+/// workspace that is interrupted in that window stops the reclaim, with the
+/// tree where it was and the registry record put back to ready.
+#[test]
+fn a_restore_interrupted_in_the_workspace_after_the_plan_stops_the_reclaim_before_the_rename() {
+    let sb = Sandbox::new("restore-after-plan");
+    let tree = sb.tree("alpha");
+    sb.adopt(&tree);
+    write(&tree, "precious.txt", "written before\n");
+    let before = ws_sandbox::files_under(&tree);
+    let out = reclaim_paused_at(&sb, "alpha", PAUSE_BEFORE_RENAME, || {
+        let crashed = sb.ckpt_crash(
+            "restore:mid-write",
+            &[
+                "restore-files",
+                "main",
+                "--root",
+                tree.to_str().unwrap(),
+                "--accept-different-root",
+                "--yes",
+                "--confirm-unusual",
+            ],
+        );
+        assert_ne!(crashed.code, 0, "{}{}", crashed.stdout, crashed.stderr);
+    });
+    assert_ne!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stdout.contains("ws/restore-interrupted-here")
+            || out.stderr.contains("ws/restore-interrupted-here"),
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    // The tree was not moved into the trash, and what the restore left in it
+    // is still there next to the file written before.
+    let trash = sb.ws_dir().join(".ckpt-trash");
+    let moved = fs::read_dir(&trash).map_or(0, |entries| entries.count());
+    assert_eq!(moved, 0, "nothing was moved into the trash area");
+    // (The interrupted restore had already deleted the workspace's own files,
+    // after rescuing them; what stands there is what it had written.)
+    assert!(tree.join("README.md").exists(), "the restore's first write");
+    let _ = before;
+    // The workspace is ready again (not "reclaiming"): the plan can be made.
+    let doc = json(&sb.ckpt(&["ws", "reclaim", "alpha", "--dry-run", "--json"]));
+    assert!(
+        blocker_codes(&doc).contains(&"ws/restore-interrupted-here".to_string()),
+        "{:?}",
+        blocker_codes(&doc)
+    );
+}
+
+/// R8 for `ws save`: a restore that starts while a workspace is being saved is
+/// refused (the save holds the restore guard for its whole run).
+#[test]
+fn a_restore_cannot_begin_while_a_workspace_is_being_saved() {
+    let sb = Sandbox::new("ws-save-guard");
+    let tree = sb.tree("alpha");
+    sb.adopt(&tree);
+    let mut refused = None;
+    let out = ckpt_paused_at(
+        &sb,
+        &["ws", "save", "alpha", "--json"],
+        "store:lock-held-before-work",
+        || {
+            let attempt = sb.ckpt(&[
+                "restore-files",
+                "main",
+                "--root",
+                tree.to_str().unwrap(),
+                "--accept-different-root",
+                "--yes",
+                "--confirm-unusual",
+            ]);
+            refused = Some((
+                attempt.code,
+                attempt.stderr.contains("restore/another-restore-running"),
+            ));
+        },
+    );
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(refused, Some((1, true)));
 }

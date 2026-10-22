@@ -2238,3 +2238,151 @@ fn a_target_whose_manifest_is_gone_is_target_damaged_and_abort_still_works() {
     assert_eq!(abort.code, 0, "{}{}", abort.stdout, abort.stderr);
     assert_eq!(files(&temp), edited());
 }
+
+// ---------------------------------------------------------------------------
+// Review 1: more proofs for the fixes themselves
+// ---------------------------------------------------------------------------
+
+/// The look at each path is taken BEFORE the rescue: an edit made after the
+/// rescue was taken and before the intent was recorded is still caught at the
+/// unlink. (A look taken after the rescue would not see the edit as a change.)
+#[test]
+fn an_edit_between_the_rescue_and_the_intent_is_caught_at_the_unlink() {
+    let temp = project("s2-order");
+    edit_all(&temp);
+    write(&temp, "extra.txt", "user extra\n");
+    let out = run_paused(&temp.0, "restore:rescued-before-intent", &LOAD_YES, || {
+        write(&temp, "extra.txt", "EDITED AFTER THE RESCUE\n");
+        write(&temp, "b.txt", "EDITED AFTER THE RESCUE\n");
+    });
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(
+        code_of(&out),
+        "restore/changed-after-rescue",
+        "{}",
+        out.stderr
+    );
+    let now = files(&temp);
+    assert_eq!(now["b.txt"], "EDITED AFTER THE RESCUE\n");
+    if now.contains_key("extra.txt") {
+        assert_eq!(now["extra.txt"], "EDITED AFTER THE RESCUE\n");
+    }
+}
+
+/// The way out names every rescue head, the later passes' included.
+#[test]
+fn the_way_out_names_the_heads_of_the_later_passes_too() {
+    let temp = interrupted_load("s3-all-heads");
+    let args = ["load", "--continue", "--yes", "--confirm-unusual"];
+    let out = run_paused(&temp.0, "restore:written-before-verify", &args, || {
+        write(&temp, "c.txt", "someone else wrote this\n");
+    });
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    let rec = record(&temp);
+    let first = field(&rec, &["rescue_head"]).as_str().unwrap().to_string();
+    let notes = field(&rec, &["lineage", "later_rescues"])
+        .as_array()
+        .unwrap()
+        .clone();
+    let second = field(&notes[0], &["rescue_head"])
+        .as_str()
+        .unwrap()
+        .to_string();
+    std::fs::rename(temp.0.join("work"), temp.0.join("work-moved")).unwrap();
+    let out = run(&temp.0, &["load", "--abort", "--dry-run"]);
+    assert_eq!(code_of(&out), "restore/root-missing", "{}", out.stderr);
+    assert!(
+        out.stderr.contains(&format!("head \"{first}\"")),
+        "{}",
+        out.stderr
+    );
+    assert!(
+        out.stderr.contains(&format!("head \"{second}\"")),
+        "{}",
+        out.stderr
+    );
+    assert!(out.stderr.contains("pass 2"), "{}", out.stderr);
+}
+
+/// R8 for every command that holds the store lock: a restore started while one
+/// is working is refused, whichever command it is. (Survivors would be a verb
+/// that checks the guard at entry and then lets it go.)
+#[test]
+fn a_restore_cannot_begin_under_any_command_that_saves_or_moves_a_head() {
+    // `save` is covered by its own test; these are the head verbs.
+    let commands: [(&str, &[&str]); 5] = [
+        ("fork", &["fork", "main", "other", "--yes"]),
+        ("delete", &["delete", "side"]),
+        ("overwrite", &["overwrite", "side", "main", "--yes"]),
+        ("undo", &["undo"]),
+        ("redo", &["redo"]),
+    ];
+    for (name, args) in commands {
+        let temp = project(&format!("r8-verb-{name}"));
+        // A second head to act on, and a second checkpoint so undo has a past.
+        assert_eq!(run(&temp.0, &["fork", "main", "side", "--yes"]).code, 0);
+        write(&temp, "a.txt", "second\n");
+        let save = run(
+            &temp.0,
+            &[
+                "save",
+                "--root",
+                "./work",
+                "--store",
+                ".checkpoints",
+                "-m",
+                "two",
+            ],
+        );
+        assert_eq!(save.code, 0, "{}{}", save.stdout, save.stderr);
+        if name == "redo" {
+            assert_eq!(run(&temp.0, &["undo"]).code, 0);
+        }
+        let tree = files(&temp);
+        let mut refused = None;
+        let out = run_paused(&temp.0, "store:lock-held-before-work", args, || {
+            let other = run(&temp.0, &LOAD_YES);
+            refused = Some((other.code, code_of(&other)));
+        });
+        assert_eq!(out.code, 0, "{name}: {}{}", out.stdout, out.stderr);
+        assert_eq!(
+            refused,
+            Some((1, "restore/another-restore-running".to_string())),
+            "{name}"
+        );
+        let _ = tree;
+    }
+}
+
+/// A `load` that only moves the pointer holds the guard across the head move.
+#[test]
+fn a_restore_cannot_begin_while_a_pointer_only_load_moves_the_head() {
+    let temp = project("r8-pointer-only");
+    let publisher = checkpoint_store::Publisher::open(&temp.0.join(".checkpoints")).unwrap();
+    checkpoint_store::checkpoint(
+        &publisher,
+        "resolve",
+        "root",
+        || 1_767_225_600_000,
+        &checkpoint_store::CheckpointArgs {
+            head: Some("side"),
+            ..checkpoint_store::CheckpointArgs::new(vec![], "2026-08-25T12:00:00.000Z")
+        },
+    )
+    .unwrap();
+    let mut refused = None;
+    let out = run_paused(
+        &temp.0,
+        "store:lock-held-before-work",
+        &["load", "side", "--yes"],
+        || {
+            let other = run(&temp.0, &LOAD_YES);
+            refused = Some((other.code, code_of(&other)));
+        },
+    );
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(
+        refused,
+        Some((1, "restore/another-restore-running".to_string()))
+    );
+}

@@ -479,7 +479,9 @@ impl<'a> Run<'a> {
         crash_point("ws-reclaim:intent-recorded-tree-in-place");
 
         // 4. rename. One more look at the restore record first: a restore
-        // into this tree may have been interrupted since the plan was made.
+        // into this tree may have been interrupted since the plan was made
+        // (the rescue above can take long).
+        pause_point("ws-reclaim:intent-recorded-before-rename");
         if let Some(blocker) =
             super::interrupted_restore_blocker(&self.store, Path::new(&record.path))
         {

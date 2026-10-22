@@ -244,8 +244,13 @@ fn verb_pause_surfaces_are_exact() {
     assert!(checkpoint_format::seam::PAUSE_POINTS.contains(&"diff:tree-observed-before-compare"));
     assert_eq!(
         checkpoint_format::seam::SAVE_PAUSE_POINTS,
-        &["save:captured-before-lock", "save:walked-before-read"]
+        &[
+            "save:captured-before-lock",
+            "save:walked-before-read",
+            "store:lock-held-before-work"
+        ]
     );
+    assert!(checkpoint_format::seam::PAUSE_POINTS.contains(&"store:lock-held-before-work"));
     assert!(checkpoint_format::seam::PAUSE_POINTS.contains(&"save:walked-before-read"));
     assert!(checkpoint_format::seam::PAUSE_POINTS.contains(&"save:captured-before-lock"));
     assert_eq!(
@@ -272,7 +277,8 @@ fn verb_pause_surfaces_are_exact() {
         checkpoint_format::seam::WS_PAUSE_POINTS,
         &[
             "ws-reclaim:deleting-recorded-before-delete",
-            "ws-reclaim:contents-deleted-git-standing"
+            "ws-reclaim:contents-deleted-git-standing",
+            "ws-reclaim:intent-recorded-before-rename"
         ]
     );
     assert!(checkpoint_format::seam::PAUSE_POINTS

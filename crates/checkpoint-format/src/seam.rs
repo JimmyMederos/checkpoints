@@ -262,6 +262,11 @@ pub const PAUSE_POINTS: &[&str] = &[
     // proven through the compiled CLI (checkpoint-cli/tests/cli/file_verbs/
     // resolve.rs).
     "save:walked-before-read",
+    // The store lock is held and the command has not begun its work. Every
+    // save and head change passes here; a harness that starts a restore at
+    // this point proves the command keeps the restore guard for its whole run
+    // (docs/HAZARDS.md R8).
+    "store:lock-held-before-work",
     // The store lock's takeover window, inside the witnessed removal that a
     // stale reclaim and a release both use: the name was just verified to
     // denote the witnessed inode / the entry was just renamed away and not
@@ -280,6 +285,7 @@ pub const PAUSE_POINTS: &[&str] = &[
     // Everything but the root `.git` has been deleted; the history is about
     // to be looked at one last time and `.git` has not been touched.
     "ws-reclaim:contents-deleted-git-standing",
+    "ws-reclaim:intent-recorded-before-rename",
     // restore-files: a path has been resolved for unlinking and the unlink
     // has not happened. A harness that makes a mount appear here proves the
     // unlink does not follow the path into it (see RESTORE_PAUSE_POINTS).
@@ -323,6 +329,11 @@ pub const FS_BACKEND_PAUSE_POINTS: &[&str] = &[
 pub const WS_PAUSE_POINTS: &[&str] = &[
     "ws-reclaim:deleting-recorded-before-delete",
     "ws-reclaim:contents-deleted-git-standing",
+    // The rescue is verified and the intent recorded; the tree has not been
+    // moved. A harness that interrupts a restore into the workspace here
+    // proves the reclaim looks at the restore record again before it
+    // renames the tree (docs/HAZARDS.md R13).
+    "ws-reclaim:intent-recorded-before-rename",
 ];
 
 /// The CAS repair's pause-seam slice of [`PAUSE_POINTS`], proven through the
@@ -338,7 +349,11 @@ pub const LOCK_TAKEOVER_PAUSE_POINTS: &[&str] = &[
 
 /// The save path's pause-seam slice of [`PAUSE_POINTS`]: the unlocked window
 /// between capture and the store lock, proven through the compiled CLI.
-pub const SAVE_PAUSE_POINTS: &[&str] = &["save:captured-before-lock", "save:walked-before-read"];
+pub const SAVE_PAUSE_POINTS: &[&str] = &[
+    "save:captured-before-lock",
+    "save:walked-before-read",
+    "store:lock-held-before-work",
+];
 
 /// The materializer's pause-seam slice of [`PAUSE_POINTS`]: deterministic
 /// parent/child proofs run against the scratch consumer in exactly one

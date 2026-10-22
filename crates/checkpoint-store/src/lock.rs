@@ -1041,6 +1041,10 @@ pub fn with_lock_waiting<T>(
 ) -> Result<T, CheckpointError> {
     let mut lock = StoreLock::new(root)?;
     lock.acquire_waiting(command, wait)?;
+    // Every save and head change holds the store lock while it works: the
+    // window in which a restore that starts now must be kept out by the
+    // restore guard that command holds (HAZARDS R8).
+    crate::seam::pause_point("store:lock-held-before-work");
     let outcome = f(&lock);
     let release = lock.release();
     // A release failure must not mask the work's own outcome, but must not
