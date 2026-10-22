@@ -772,3 +772,178 @@ fn the_windows_default_policy_folds_case_and_ignores_modes() {
     let plan = plan_reconcile(&source, &dest, &policy).unwrap();
     assert!(plan.effects.is_empty(), "no chmod without observable modes");
 }
+
+fn insensitive() -> ReconcilePolicy {
+    ReconcilePolicy {
+        case_insensitive: true,
+        ..posix_policy()
+    }
+}
+
+/// The detail rows of a `files/case-collision` refusal, as `(kind, paths)`.
+fn collision_kinds(err: &checkpoint_format::CheckpointError) -> Vec<(String, Vec<String>)> {
+    err.detail
+        .get("collisions")
+        .and_then(|c| c.as_array())
+        .expect("a collisions array")
+        .iter()
+        .map(|row| {
+            let o = row.as_object().expect("a row is an object");
+            (
+                o.get("kind")
+                    .and_then(|k| k.as_str())
+                    .expect("every row says what kind of collision it is")
+                    .to_string(),
+                o.get("paths")
+                    .and_then(|p| p.as_array())
+                    .expect("paths")
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+/// PR #3 review 2, item 3. On NTFS `Foo` (a file) and `foo/bar` (a directory
+/// `foo`) are one name used as both: the whole-path comparison never saw it,
+/// the plan was `ok`, and the restore failed part way. A file whose folded
+/// path is a folded ANCESTOR directory of another entry is refused, a link
+/// like a file, and the same spelling too (a malformed manifest).
+#[test]
+fn a_file_and_a_directory_that_differ_only_by_case_are_refused_before_anything_changes() {
+    for (file, below) in [
+        ("Foo", "foo/bar"),
+        ("aa", "Aa/x"),
+        ("foo", "foo/bar"),
+        ("top/Name", "top/name/deeper/file"),
+        ("\u{391}\u{3a3}", "\u{3b1}\u{3c3}/x"),
+        // The directory is the capital: a lowercase fold turns its final
+        // sigma into the other one.
+        ("\u{3b1}\u{3c3}", "\u{391}\u{3a3}/x"),
+    ] {
+        for order in [0, 1] {
+            let mut entries = vec![mfile(file, 'a', 3, None), mfile(below, 'b', 3, None)];
+            if order == 1 {
+                entries.reverse();
+            }
+            let err = plan_reconcile(&manifest(entries), &observation(vec![]), &insensitive())
+                .expect_err(&format!("{file} / {below} is one name on NTFS"));
+            assert_eq!(err.code, "files/case-collision", "{file} / {below}");
+            assert_eq!(
+                collision_kinds(&err),
+                vec![(
+                    "file-directory".to_string(),
+                    vec![file.to_string(), below.to_string()]
+                )],
+                "{file} / {below}, order {order}"
+            );
+        }
+    }
+    // A link in place of the file.
+    let source = manifest(vec![
+        mlink("Foo", "elsewhere"),
+        mfile("foo/bar", 'b', 3, None),
+    ]);
+    let err = plan_reconcile(&source, &observation(vec![]), &insensitive()).unwrap_err();
+    assert_eq!(err.code, "files/case-collision");
+    // A case-sensitive destination holds both, as Linux did.
+    let source = manifest(vec![
+        mfile("Foo", 'a', 3, None),
+        mfile("foo/bar", 'b', 3, None),
+    ]);
+    assert_eq!(plan(&source, &observation(vec![])).summary.creates, 2);
+}
+
+/// Two directories that differ only by case are ONE directory on NTFS. Each
+/// holds different files (or the pair would already be a file collision), so
+/// the restore would merge them into one tree whose paths no longer match the
+/// checkpoint's (`dir/y` would come back as `Dir/y`): it cannot round-trip,
+/// so it is refused.
+#[test]
+fn two_directories_that_differ_only_by_case_are_refused_as_they_cannot_round_trip() {
+    let source = manifest(vec![
+        mfile("Dir/x", 'a', 3, None),
+        mfile("dir/y", 'b', 3, None),
+        mfile("keep.txt", 'c', 3, None),
+    ]);
+    let err = plan_reconcile(&source, &observation(vec![]), &insensitive()).unwrap_err();
+    assert_eq!(err.code, "files/case-collision");
+    assert_eq!(
+        collision_kinds(&err),
+        vec![(
+            "directory-directory".to_string(),
+            vec!["Dir/x".to_string(), "dir/y".to_string()]
+        )]
+    );
+    // NTFS pairs the two sigmas wherever they sit, a directory name included.
+    let source = manifest(vec![
+        mfile("\u{391}\u{3a3}/x", 'a', 3, None),
+        mfile("\u{3b1}\u{3c3}/y", 'b', 3, None),
+    ]);
+    let err = plan_reconcile(&source, &observation(vec![]), &insensitive()).unwrap_err();
+    assert_eq!(err.code, "files/case-collision");
+    // Deeper, and in any manifest order the same rows come back.
+    // (Several entries sit under one spelling: the row shows the same one,
+    // the least, whatever order the manifest listed them in.)
+    let spellings = ["a/B/c", "A/b/d", "A/B/e", "A/B/a", "a/B/zz"];
+    let mut seen = Vec::new();
+    for order in [[0, 1, 2, 3, 4], [4, 3, 2, 1, 0], [1, 4, 2, 0, 3]] {
+        let source = manifest(
+            order
+                .iter()
+                .map(|&i| mfile(spellings[i], 'a', 3, None))
+                .collect(),
+        );
+        let err = plan_reconcile(&source, &observation(vec![]), &insensitive()).unwrap_err();
+        assert_eq!(err.code, "files/case-collision");
+        seen.push(checkpoint_format::canonicalize(err.detail.get("collisions").unwrap()).unwrap());
+    }
+    assert!(seen.windows(2).all(|w| w[0] == w[1]), "{seen:?}");
+    // Same directory spelled the same is fine, and so are look-alikes.
+    let fine = manifest(vec![
+        mfile("dir/x", 'a', 3, None),
+        mfile("dir/y", 'b', 3, None),
+        mfile("dir/Sub/z", 'c', 3, None),
+        mfile("dir2/x", 'd', 3, None),
+        mfile("foo", 'e', 3, None),
+        mfile("foobar/x", 'f', 3, None),
+        mfile("Foo.txt", 'g', 3, None),
+        mfile("foo.d/bar", 'h', 3, None),
+    ]);
+    assert_eq!(
+        plan_reconcile(&fine, &observation(vec![]), &insensitive())
+            .unwrap()
+            .summary
+            .creates,
+        8
+    );
+    // A case-sensitive destination keeps two directories.
+    let source = manifest(vec![
+        mfile("Dir/x", 'a', 3, None),
+        mfile("dir/y", 'b', 3, None),
+    ]);
+    assert_eq!(plan(&source, &observation(vec![])).summary.creates, 2);
+}
+
+/// Only what a scoped restore (`take`) writes is judged, so naming the files
+/// of ONE of the two spellings is the way out.
+#[test]
+fn a_scoped_restore_is_judged_on_its_selection_for_directory_collisions_too() {
+    let source = manifest(vec![
+        mfile("Foo", 'a', 3, None),
+        mfile("foo/bar", 'b', 3, None),
+        mfile("Dir/x", 'c', 3, None),
+        mfile("dir/y", 'd', 3, None),
+    ]);
+    let scoped = |paths: &[&str]| ReconcilePolicy {
+        scope: Some(paths.iter().map(|p| p.to_string()).collect()),
+        ..insensitive()
+    };
+    let err = plan_reconcile(&source, &observation(vec![]), &scoped(&["Foo", "foo"])).unwrap_err();
+    assert_eq!(err.code, "files/case-collision");
+    // One spelling of each is selected: no collision among what is written.
+    plan_reconcile(&source, &observation(vec![]), &scoped(&["foo", "Dir"])).unwrap();
+    let err = plan_reconcile(&source, &observation(vec![]), &scoped(&["Dir", "dir"])).unwrap_err();
+    assert_eq!(err.code, "files/case-collision");
+}

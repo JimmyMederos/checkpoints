@@ -13,6 +13,12 @@ use windows_common::{ckpt, must_succeed, names, read, Scratch};
 
 const BADNAMES: &[u8] = include_bytes!("fixtures/linux-corpus/badnames.tar");
 const SIGMA2: &[u8] = include_bytes!("fixtures/linux-corpus/sigma2.tar");
+// PR #3 review 2, item 3: real Linux captures (`ckpt save` on ext4) holding
+// names that differ only by case across the file/directory line.
+const FILEDIR: &[u8] = include_bytes!("fixtures/linux-corpus/corpus2-filedir.tar");
+const DIRFILE: &[u8] = include_bytes!("fixtures/linux-corpus/corpus2-dirfile.tar");
+const DIRDIR: &[u8] = include_bytes!("fixtures/linux-corpus/corpus2-dirdir.tar");
+const EMPTYDIRS: &[u8] = include_bytes!("fixtures/linux-corpus/corpus2-emptydirs.tar");
 
 fn body_at(tar: &[u8], header_at: usize, size: usize) -> &[u8] {
     &tar[header_at + 512..header_at + 512 + size]
@@ -21,6 +27,12 @@ fn body_at(tar: &[u8], header_at: usize, size: usize) -> &[u8] {
 /// Unpack a (ustar, short-name) tar into `dest`, dropping `strip` leading
 /// components. Entries that are not plain files or directories are refused.
 fn untar(tar: &[u8], dest: &Path, strip: usize) {
+    untar_filtered(tar, dest, strip, false);
+}
+
+/// The same, keeping only `.checkpoints/` when `store_only`: the working-tree
+/// half of a fixture can hold names NTFS cannot (that is the point of it).
+fn untar_filtered(tar: &[u8], dest: &Path, strip: usize, store_only: bool) {
     let mut at = 0;
     let mut long_name: Option<String> = None;
     while at + 512 <= tar.len() {
@@ -59,7 +71,7 @@ fn untar(tar: &[u8], dest: &Path, strip: usize) {
             .filter(|p| !p.is_empty())
             .skip(strip)
             .collect();
-        if parts.is_empty() {
+        if parts.is_empty() || (store_only && parts[0] != ".checkpoints") {
             continue;
         }
         assert!(
@@ -253,4 +265,107 @@ fn a_linux_checkpoint_holding_alpha_sigma_in_two_cases_is_refused_not_merged() {
         ],
     ));
     assert_eq!(read(dest.join("keep.txt")), "plain");
+}
+
+/// W8, PR #3 review 2 item 3. Each store holds names that are one name on
+/// NTFS but two kinds of thing: a file `Foo` beside a directory `foo/`
+/// (`foo/bar`), a file `aa` beside a directory `Aa/` (`Aa/x`), and two
+/// directories `Dir/` and `dir/` holding different files. The planner used to
+/// compare whole paths only and call all three fine; the restore then failed
+/// part way (or merged the directories). Every restore verb now refuses before
+/// anything changes, naming both paths, and `take` of the rest still works.
+#[test]
+fn a_linux_checkpoint_naming_a_file_and_a_directory_by_case_is_refused_whole() {
+    for (tag, tar, both, rest) in [
+        ("filedir", FILEDIR, ["Foo", "foo/bar"], "keep.txt"),
+        ("dirfile", DIRFILE, ["aa", "Aa/x"], ""),
+        ("dirdir", DIRDIR, ["Dir/x", "dir/y"], "keep.txt"),
+    ] {
+        let scratch = Scratch::new(&format!("corpus2-{tag}"));
+        let proj = scratch.path("proj");
+        let dest = scratch.path("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        untar_filtered(tar, &proj, 1, true);
+        let root = dest.display().to_string();
+        for args in [
+            vec!["restore-files", "main", "--dry-run"],
+            vec!["restore-files", "main", "--yes"],
+            vec!["load", "main", "--yes"],
+        ] {
+            let mut all = args.clone();
+            all.extend(["--root", &root, "--accept-different-root"]);
+            let out = ckpt(&proj, &all);
+            assert_eq!(
+                out.code,
+                1,
+                "{tag} {args:?}
+{}",
+                out.text()
+            );
+            assert!(
+                out.stderr.contains("files/case-collision"),
+                "{tag} {args:?}
+{}",
+                out.text()
+            );
+            for path in both {
+                assert!(
+                    out.stderr.contains(path),
+                    "{tag}: {path}
+{}",
+                    out.text()
+                );
+            }
+            assert!(
+                names(&dest).is_empty(),
+                "{tag} {args:?}: nothing may be written, found {:?}",
+                names(&dest)
+            );
+            assert!(
+                !dest.join(".checkpoints").exists(),
+                "{tag}: no rescue, no restore record"
+            );
+        }
+        if !rest.is_empty() {
+            must_succeed(ckpt(
+                &proj,
+                &[
+                    "take",
+                    "main",
+                    "--root",
+                    &root,
+                    "--accept-different-root",
+                    "--yes",
+                    "--",
+                    rest,
+                ],
+            ));
+            assert!(dest.join(rest).exists(), "{tag}");
+        }
+    }
+}
+
+/// The empty directories `e/` and `E/` are not in the checkpoint (a manifest
+/// holds files), so nothing collides and the restore works: the refusal above
+/// does not reach into what is not there.
+#[test]
+fn a_linux_checkpoint_with_empty_directories_differing_by_case_restores() {
+    let scratch = Scratch::new("corpus2-emptydirs");
+    let proj = scratch.path("proj");
+    let dest = scratch.path("dest");
+    std::fs::create_dir_all(&dest).unwrap();
+    untar_filtered(EMPTYDIRS, &proj, 1, true);
+    let root = dest.display().to_string();
+    must_succeed(ckpt(
+        &proj,
+        &[
+            "restore-files",
+            "main",
+            "--root",
+            &root,
+            "--accept-different-root",
+            "--yes",
+        ],
+    ));
+    assert!(!read(dest.join("keep.txt")).is_empty());
 }

@@ -52,7 +52,13 @@ unreachable from a store the engine itself wrote).
    `an_uncomputed_dest_identity_counts_as_a_mismatch`.
 9. **Case-collision refusal.** On a case-insensitive destination, manifest paths
    that collide after folding refuse `files/case-collision` before any
-   per-entry planning. Test: `case_insensitive_destinations_refuse_folded_collisions`.
+   per-entry planning. The comparison covers the implied directories too: a file
+   whose folded path is a folded ancestor of another entry (`Foo`, `foo/bar`) and
+   one directory spelled two ways (`Dir/x`, `dir/y`, which NTFS merges and which
+   would not round-trip) refuse as well. Tests:
+   `case_insensitive_destinations_refuse_folded_collisions`,
+   `a_file_and_a_directory_that_differ_only_by_case_are_refused_before_anything_changes`,
+   `two_directories_that_differ_only_by_case_are_refused_as_they_cannot_round_trip`.
 10. **Summary fields.** `{creates, updates, chmods, deletes, left_alone,
     protected}`; `protected` counts only `protected_by_ignore` rows.
 11. **Ignore matcher.** A leading `/` anchors; one trailing `/` is stripped; an
