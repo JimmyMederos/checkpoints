@@ -196,6 +196,13 @@ and `ckpt show`.
   character, a reserved device name, a trailing dot or space, `:`) is refused
   whole, `files/names-unwritable-on-windows`, naming every path; `take -- <paths
   that avoid them>` restores the rest.
+  A program that has a file open and allows it to be deleted (an editor, a log
+  writer; most do) does not block a restore, exactly as on Linux: the file is
+  replaced under it, the name holds the restored bytes, and anything the program
+  writes through its open handle afterwards goes to the old, unlinked file and is
+  lost without a message. ckpt does not detect this (HAZARDS.md W16). Close
+  programs that are writing into the tree before a restore. A program running
+  from the tree, or one that does not allow delete, is refused as above.
 - **`size-report`** suggests `.ckptignore` lines only for directories that look
   like build output (`target/`, `node_modules/`, `dist/`, ...), and says why.
 

@@ -336,3 +336,56 @@ fn a_running_executable_is_refused_up_front_and_nothing_is_changed() {
         std::fs::read(system.join("hostname.exe")).unwrap()
     );
 }
+
+/// W16, PR #3 review 2 item 4: PINNED, ACCEPTED BEHAVIOUR (it matches POSIX
+/// semantics on Linux). A program that holds a file open for writing and
+/// shares delete does not block a restore: the file is replaced under it, the
+/// name now holds the restored bytes, and everything the program writes
+/// through its handle afterwards goes to the unlinked old file and is lost
+/// without a word. Not detected on purpose; the rescue head holds the file as
+/// it was BEFORE the restore, but not what the holder wrote after it.
+#[test]
+fn a_holder_that_shares_delete_loses_its_later_writes_silently_as_on_linux() {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let scratch = Scratch::new("holder-loses-writes");
+    let project = project_with(
+        &scratch,
+        "proj",
+        &[("doc.txt", "one\n"), ("other.txt", "x")],
+    );
+    must_succeed(ckpt(&project, &["fork", "main", "one", "--yes"]));
+    std::fs::write(project.join("doc.txt"), "two\n").unwrap();
+    must_succeed(ckpt(&project, &["save", "-m", "two"]));
+
+    // Read, write and delete all shared: an editor, a scanner, a log writer.
+    let mut holder = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(7)
+        .open(project.join("doc.txt"))
+        .unwrap();
+
+    // Neither the dry run nor the restore is blocked or warned.
+    let dry = must_succeed(ckpt(&project, &["restore-files", "one", "--dry-run"]));
+    assert!(!dry.text().contains("files-blocked"), "{}", dry.text());
+    let done = must_succeed(ckpt(&project, &["restore-files", "one", "--yes"]));
+    assert!(!done.text().contains("blocked"), "{}", done.text());
+    assert_eq!(read(project.join("doc.txt")), "one\n");
+
+    // The holder writes after the restore, and reads it back through its own
+    // handle: it sees its write, in the OLD file.
+    holder.seek(SeekFrom::End(0)).unwrap();
+    holder.write_all(b"HELD-WRITE\n").unwrap();
+    holder.flush().unwrap();
+    holder.seek(SeekFrom::Start(0)).unwrap();
+    let mut seen = String::new();
+    holder.read_to_string(&mut seen).unwrap();
+    assert_eq!(seen, "two\nHELD-WRITE\n", "the holder keeps the old file");
+
+    // The name on disk does not have it: the write is gone from the tree.
+    assert_eq!(read(project.join("doc.txt")), "one\n");
+    let diff = ckpt(&project, &["diff", "one"]);
+    assert_eq!(diff.code, 0, "{}", diff.text());
+    drop(holder);
+    assert_eq!(read(project.join("doc.txt")), "one\n");
+}
