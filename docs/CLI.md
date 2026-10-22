@@ -322,9 +322,20 @@ person decides. These are the two answers. ckpt never runs either by itself.
   (the dry run too), naming the record and the commands above. Reclaiming would
   delete the directory the record points at and strand it.
 - A restore that is running holds the store's restore guard
-  (`restore/restore.guard`, an OS lock released when the process ends); another
-  restore, a resolution or `save` meanwhile is refused
-  `restore/another-restore-running`, which is not an interrupted restore.
+  (`restore/restore.guard`, an OS lock released when the process ends);
+  another restore, a resolution or `save` meanwhile is refused
+  `restore/another-restore-running`, which is not an interrupted restore. `save`
+  and the head verbs (`fork`, `overwrite`, `delete`, `undo`, `redo`, `ws save`,
+  a `load` that only moves the pointer) hold the same guard, shared, for the
+  whole of their run, so a restore cannot begin in the middle of a save and a
+  save cannot begin in the middle of a restore. Dry runs only look: any number of
+  them can run beside each other and beside a save.
+- A resolution that stops after its rescue names that rescue (head and
+  checkpoint, and `rescue_head` / `rescue_ref` in `--json` `details`), and
+  `--abort` lists every rescue the record keeps. `take --abort` says what it
+  puts back and what it leaves: a take never deletes, so the files an aborted
+  take created are left and named; into a directory that held nothing there is
+  nothing to put back from, and it says so.
 - `--json` documents carry `resolution` (`continue` or `abort`); otherwise they
   are the verb's own.
 

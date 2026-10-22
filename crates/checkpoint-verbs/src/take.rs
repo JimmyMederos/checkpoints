@@ -417,7 +417,14 @@ pub fn take_files_with(
         format!(
             "took {} file(s) from {} ({} of them OVERWRITING {} bytes of changed content), {} already matched",
             taken.written.len(),
-            format_args!("{reference} ({})", short_id(from_id.as_str())),
+            // A take being aborted into a directory that held nothing has no
+            // source at all; the target's id beside "nothing" would read as
+            // if it were the source.
+            if run.empty_source {
+                reference.to_string()
+            } else {
+                format!("{reference} ({})", short_id(from_id.as_str()))
+            },
             announcement.overwrite_count(),
             announcement.overwrite_bytes(),
             taken.verified.len()

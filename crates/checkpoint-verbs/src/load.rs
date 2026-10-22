@@ -418,6 +418,11 @@ where
                 verified: vec![],
             });
         }
+        // The head move is held against a restore that would start under it
+        // (shared guard, to the end of this block: HAZARDS R8). A dry run took
+        // no hold and left no guard file; the record is read again under it.
+        let _pointer_hold = RestoreGuard::acquire_shared(&store_root)?;
+        refuse_if_restore_record_open(&store_root, "restore/incomplete-restore-present")?;
         let moved = load_head(
             publisher,
             now,

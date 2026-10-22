@@ -198,7 +198,13 @@ fn offer_starter_ignore(
 /// record that cannot be read, makes `save` refuse with what is half done and
 /// the steps to take by hand. Read before anything is captured. (`save`
 /// never writes the record or clears it: resolving it is the person's.)
-fn refuse_over_interrupted_restore(store_root: &Path) -> Result<(), CliError> {
+///
+/// The guard is returned and HELD by the caller for the whole save: a restore
+/// that began after the check would otherwise rewrite the tree under the
+/// capture (HAZARDS R8).
+fn refuse_over_interrupted_restore(
+    store_root: &Path,
+) -> Result<checkpoint_verbs::restore_guard::SharedRestoreGuard, CliError> {
     Ok(checkpoint_verbs::interrupted::refuse_while_restore_open(
         store_root,
         "save/interrupted-restore-present",
@@ -219,7 +225,7 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
     let message = save_message(parsed)?;
     let location = locate_store(parsed)?;
     let opened = resolve_store(parsed)?;
-    refuse_over_interrupted_restore(&opened.root)?;
+    let _restore_hold = refuse_over_interrupted_restore(&opened.root)?;
     let tree = save_root(parsed, &location, &opened)?;
     let publisher = Publisher::open(&opened.root)?;
     let project_id = opened.config.project_id().unwrap_or("").to_string();

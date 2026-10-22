@@ -508,85 +508,130 @@ pub fn execute_restore_with<S: RescueSink>(
     // ---- 2. RESCUE FIRST. Nothing below this line may run before it.
     let witnessed = rescue_intent::phase_rescue(&site, rescue, &admission)?;
 
-    // The rescue can take long enough for a program to open a file. Ask again
-    // BEFORE the intent is recorded: a refusal here leaves a spare rescue head
-    // and no interrupted restore (nothing was changed, and nothing blocks).
-    checkpoint_format::seam::pause_point("restore:rescued-before-intent");
-    if fresh {
-        preflight::refuse_if_blocked(authority, &announcement)?;
-    }
+    // EVERYTHING FROM HERE ON HAS A RESCUE BEHIND IT: a failure says so, naming
+    // the head, so the person is never left to find the safety net by hand.
+    let superseding = ctx.supersede.is_some();
+    let after_rescue = || -> Result<ExecuteOutcome, CheckpointError> {
+        // The rescue can take long enough for a program to open a file. Ask again
+        // BEFORE the intent is recorded: a refusal here leaves a spare rescue head
+        // and no interrupted restore (nothing was changed, and nothing blocks).
+        checkpoint_format::seam::pause_point("restore:rescued-before-intent");
+        if fresh {
+            preflight::refuse_if_blocked(authority, &announcement)?;
+        }
 
-    // ---- 3. DURABLE INTENT: minted fresh (bound to this receipt) or
-    // carried verbatim from the interrupted run.
-    let mut intent = rescue_intent::mint_or_carry_intent(
-        &admission,
-        &site,
-        &witnessed,
-        &announcement,
-        &assessment,
-        ctx,
-    )?;
+        // ---- 3. DURABLE INTENT: minted fresh (bound to this receipt) or
+        // carried verbatim from the interrupted run.
+        let mut intent = rescue_intent::mint_or_carry_intent(
+            &admission,
+            &site,
+            &witnessed,
+            &announcement,
+            &assessment,
+            ctx,
+        )?;
 
-    // THE INTENT EXISTS AND NAMES THE RESCUE, AND STILL NOTHING IS UNLINKED.
-    record_intent(site.control_dir, &intent)?;
-    crash_point("restore:rescued-nothing-deleted");
+        // THE INTENT EXISTS AND NAMES THE RESCUE, AND STILL NOTHING IS UNLINKED.
+        record_intent(site.control_dir, &intent)?;
+        crash_point("restore:rescued-nothing-deleted");
 
-    // ---- 4. DELETE PASS
-    let deletes = delete_pass::phase_delete_pass(&site, &mut intent, &witnessed.ref_)?;
+        // ---- 4. DELETE PASS
+        let deletes = delete_pass::phase_delete_pass(&site, &mut intent, &witnessed.ref_)?;
 
-    // ---- 5. WRITE PASS (every effect through site.authority.publish_effect
-    // — the crate-private door; round-8 co-location makes that unforgeable)
-    let writes = write_pass::phase_write_pass(&site, &mut intent, blobs)?;
+        // ---- 5. WRITE PASS (every effect through site.authority.publish_effect
+        // — the crate-private door; round-8 co-location makes that unforgeable)
+        let writes = write_pass::phase_write_pass(&site, &mut intent, blobs)?;
 
-    // ---- 6. THE HUSKS: after writes, never before.
-    crash_point("restore:writes-done-husks-pending");
-    // THE HUSK LIST IS ASKED OF THE PLAN, NOT THE MEASUREMENT: a resumed
-    // run's delete targets are ALREADY GONE,
-    // so the measured announcement names no delete rows and could never
-    // re-derive the remaining husks — an interrupted husk pass would leak
-    // empty directories forever. The binding law guarantees the supplied
-    // plan IS the recorded one, so the planned deletes are exactly what the
-    // interrupted run measured; the derivation's own guards (surviving
-    // manifest entries, unreadable directories, boundaries) are unchanged.
-    let (emptied_for_husks, _kept_derive) =
-        crate::describe::derive_emptied_directories(authority, &plan.delete_paths, &plan.entries)
-            .map_err(|e| {
+        // ---- 6. THE HUSKS: after writes, never before.
+        crash_point("restore:writes-done-husks-pending");
+        // THE HUSK LIST IS ASKED OF THE PLAN, NOT THE MEASUREMENT: a resumed
+        // run's delete targets are ALREADY GONE,
+        // so the measured announcement names no delete rows and could never
+        // re-derive the remaining husks — an interrupted husk pass would leak
+        // empty directories forever. The binding law guarantees the supplied
+        // plan IS the recorded one, so the planned deletes are exactly what the
+        // interrupted run measured; the derivation's own guards (surviving
+        // manifest entries, unreadable directories, boundaries) are unchanged.
+        let (emptied_for_husks, _kept_derive) = crate::describe::derive_emptied_directories(
+            authority,
+            &plan.delete_paths,
+            &plan.entries,
+        )
+        .map_err(|e| {
             refusal(
                 "restore/emptied-derive-failed",
                 e.to_string(),
                 JsonObject::new(),
             )
         })?;
-    let husks = husk_finalize::phase_husk_pass(&site, &emptied_for_husks)?;
-    crash_point("restore:husks-done-complete-pending");
+        let husks = husk_finalize::phase_husk_pass(&site, &emptied_for_husks)?;
+        crash_point("restore:husks-done-complete-pending");
 
-    // ---- 6b. A RESTORE THAT REPLACES AN INTERRUPTED ONE RELEASES THE RECORD
-    // ONLY AFTER THE TREE HAS BEEN LOOKED AT AGAIN AND AGREES WITH THE PLAN.
-    if ctx.supersede.is_some() {
-        checkpoint_format::seam::pause_point("restore:written-before-verify");
-        verify::verify_outcome(&site)?;
+        // ---- 6b. A RESTORE THAT REPLACES AN INTERRUPTED ONE RELEASES THE RECORD
+        // ONLY AFTER THE TREE HAS BEEN LOOKED AT AGAIN AND AGREES WITH THE PLAN.
+        if ctx.supersede.is_some() {
+            checkpoint_format::seam::pause_point("restore:written-before-verify");
+            verify::verify_outcome(&site)?;
+        }
+
+        // ---- 7. DONE
+        husk_finalize::finalize_intent(site.control_dir, &mut intent)?;
+
+        let lines = render_announcement(&announcement, &assessment);
+        Ok(ExecuteOutcome {
+            announcement,
+            lines,
+            deleted: deletes.deleted,
+            skipped: deletes.skipped,
+            written: writes.written,
+            verified: writes.verified,
+            mode_repaired: writes.mode_repaired,
+            mode_unclaimed: writes.mode_unclaimed,
+            mode_unenforceable: writes.mode_unenforceable,
+            removed_dirs: husks.removed_dirs,
+            kept_dirs: husks.kept_dirs,
+            rescue_ref: Some(witnessed.ref_.clone()),
+            rescue_head: witnessed.head.clone().filter(|h| !h.is_empty()),
+            resumed: matches!(admission, admission::Admission::Resumed { .. }),
+        })
+    };
+    after_rescue().map_err(|error| name_the_rescue(error, &witnessed, superseding))
+}
+
+/// Say, on a failure that came after the rescue was taken, where the rescue is.
+/// The message gains one sentence and the detail gains `rescue_ref` and
+/// `rescue_head`; nothing else about the error changes. A directory that held
+/// nothing has no rescue, and says nothing.
+fn name_the_rescue(
+    mut error: CheckpointError,
+    witnessed: &admission::WitnessedRescue,
+    superseding: bool,
+) -> CheckpointError {
+    if witnessed.ref_ == crate::NOTHING_TO_RESCUE || witnessed.ref_.is_empty() {
+        return error;
     }
-
-    // ---- 7. DONE
-    husk_finalize::finalize_intent(site.control_dir, &mut intent)?;
-
-    let lines = render_announcement(&announcement, &assessment);
-    Ok(ExecuteOutcome {
-        announcement,
-        lines,
-        deleted: deletes.deleted,
-        skipped: deletes.skipped,
-        written: writes.written,
-        verified: writes.verified,
-        mode_repaired: writes.mode_repaired,
-        mode_unclaimed: writes.mode_unclaimed,
-        mode_unenforceable: writes.mode_unenforceable,
-        removed_dirs: husks.removed_dirs,
-        kept_dirs: husks.kept_dirs,
-        rescue_ref: Some(witnessed.ref_),
-        rescue_head: witnessed.head.filter(|h| !h.is_empty()),
-        resumed: matches!(admission, admission::Admission::Resumed { .. }),
-    })
+    let head = witnessed.head.as_deref().filter(|h| !h.is_empty());
+    let saved = match head {
+        Some(head) => format!("head \"{head}\" (checkpoint {})", witnessed.ref_),
+        None => format!("checkpoint {}", witnessed.ref_),
+    };
+    let kept = if superseding {
+        " It is kept, and listed in the interrupted-restore record, so `--abort` still goes back \
+         to the tree before the first restore."
+    } else {
+        ""
+    };
+    error.message = format!(
+        "{} This attempt had already saved the tree as it was just before it began on {saved}.{kept}",
+        error.message
+    );
+    error
+        .detail
+        .set("rescue_ref", JsonValue::from(witnessed.ref_.as_str()));
+    if let Some(head) = head {
+        error.detail.set("rescue_head", JsonValue::from(head));
+    }
+    error
 }
 
 /// Phase 0 — the rehearsal. Touches nothing; returns before any

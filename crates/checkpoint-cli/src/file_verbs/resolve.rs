@@ -107,22 +107,85 @@ fn headline(open: &OpenRestore, resolution: Resolution, command: &str) -> String
             lineage.target.target_ref,
             short(&lineage.target.target_id)
         ),
-        Resolution::Abort => {
-            let what = match &lineage.target.scope {
-                Some(paths) => format!("the {} path(s) it was taking", paths.len()),
-                None => "the tree".to_string(),
-            };
-            let back = match &lineage.rescue_id {
-                Some(id) => format!("as it was before it began (checkpoint {})", short(id)),
-                None => "to empty (the directory held nothing before it began)".to_string(),
-            };
-            format!(
-                "{command}: aborting the interrupted {} into {}, putting {what} back {back}",
-                lineage.target.verb,
-                root.display(),
-            )
-        }
+        Resolution::Abort => abort_headline(open, command),
     }
+}
+
+/// The heads this record keeps, oldest first, one per line: what was saved
+/// before the restore began and before each later pass.
+fn rescues_kept(open: &OpenRestore) -> Vec<String> {
+    let mut lines = Vec::new();
+    let named = |head: Option<&str>, checkpoint: &str| match head {
+        Some(head) if !head.is_empty() => {
+            format!("head \"{head}\" (checkpoint {})", short(checkpoint))
+        }
+        _ => format!("checkpoint {}", short(checkpoint)),
+    };
+    if open.intent.rescue_ref != checkpoint_reconcile::NOTHING_TO_RESCUE {
+        lines.push(format!(
+            "  before the restore began: {}",
+            named(open.intent.rescue_head.as_deref(), &open.intent.rescue_ref)
+        ));
+    }
+    for (index, note) in open.lineage.later_rescues.iter().enumerate() {
+        lines.push(format!(
+            "  before pass {} of --continue/--abort began: {}",
+            index + 2,
+            named(note.rescue_head.as_deref(), &note.rescue_ref)
+        ));
+    }
+    lines
+}
+
+/// What `--abort` says it is about to do, exactly: what it puts back, what it
+/// leaves, and the rescues that exist. A take never deletes, so aborting one
+/// leaves what it created; a directory that held nothing has no copy to put
+/// back from. The target checkpoint is never called "the rescue copy".
+fn abort_headline(open: &OpenRestore, command: &str) -> String {
+    let lineage = &open.lineage;
+    let root = open.root();
+    let verb = &lineage.target.verb;
+    let mut lines = Vec::new();
+    match (&lineage.rescue_id, &lineage.target.scope) {
+        // A take into a directory that held nothing: nothing to put back from.
+        (None, Some(paths)) => lines.push(format!(
+            "{command}: aborting the interrupted take into {}. The directory held nothing before \
+             the take began, so there is no rescue copy to put anything back from, and a take \
+             never deletes: the file(s) it already wrote ({} path(s) were being taken) are LEFT \
+             where they are and named below. This only ends the interrupted take, so that save \
+             and the restore verbs work again; remove those files yourself if you want the \
+             directory empty",
+            root.display(),
+            paths.len(),
+        )),
+        (Some(id), Some(paths)) => lines.push(format!(
+            "{command}: aborting the interrupted take into {}. It puts the {} path(s) the take \
+             was taking back as they were before it began, from the rescue copy (checkpoint {}); \
+             a file the take created that the rescue copy does not hold is LEFT where it is and \
+             named below (a take never deletes); every other file in the directory is not touched",
+            root.display(),
+            paths.len(),
+            short(id),
+        )),
+        (None, None) => lines.push(format!(
+            "{command}: aborting the interrupted {verb} into {}. The directory held nothing \
+             before it began, so there is no rescue copy: it removes what the restore wrote \
+             (after saving whatever is there now on a new rescue head)",
+            root.display(),
+        )),
+        (Some(id), None) => lines.push(format!(
+            "{command}: aborting the interrupted {verb} into {}, putting the tree back as it was \
+             before it began (rescue copy: checkpoint {})",
+            root.display(),
+            short(id),
+        )),
+    }
+    let kept = rescues_kept(open);
+    if !kept.is_empty() {
+        lines.push("rescues already kept for this restore:".to_string());
+        lines.extend(kept);
+    }
+    lines.join("\n")
 }
 
 /// Run `--continue` or `--abort` for `verb`.
@@ -179,10 +242,13 @@ pub(crate) fn cmd_resolve(
             // from the rescue copy (the run names which, by exact id).
             let reference = match resolution {
                 Resolution::Continue => target.target_ref.clone(),
-                Resolution::Abort => format!(
-                    "the rescue copy of the interrupted take (checkpoint {})",
-                    short(run.source_id.as_deref().unwrap_or_default())
-                ),
+                Resolution::Abort if run.empty_source => {
+                    "nothing (the directory held nothing before the take began)".to_string()
+                }
+                // The verb adds the rescue checkpoint's short id after this.
+                Resolution::Abort => {
+                    "the rescue copy taken before the interrupted take began".to_string()
+                }
             };
             let outcome = take_files_with(
                 &publisher,

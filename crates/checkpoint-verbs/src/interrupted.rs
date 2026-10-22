@@ -25,7 +25,7 @@ use checkpoint_reconcile::{
 use checkpoint_store::Publisher;
 
 use crate::history_error::flatten;
-use crate::restore_guard::RestoreGuard;
+use crate::restore_guard::{RestoreGuard, SharedRestoreGuard};
 
 /// How one restore run relates to an interrupted restore. The default is an
 /// ordinary run.
@@ -149,14 +149,22 @@ fn blocked(
 /// another and the heads are what the record's rescue and target are found by:
 /// saving the tree would record the mixture on a line, and moving a head would
 /// change what the person is asked to resolve. `code` is the refusing
-/// command's own refusal code. Reads the record and takes no lock.
+/// command's own refusal code.
+///
+/// RETURNS THE HOLD: the restore guard, taken shared, which the caller keeps
+/// for the whole of its operation. A restore cannot start while it is held, so
+/// a capture cannot be overtaken by one that rewrites the tree half way
+/// through it (HAZARDS R8). The record is read AFTER the guard is taken, so a
+/// restore that finishes recording between the two cannot be missed.
+#[must_use = "the guard must be held for the whole operation, not just checked"]
 pub fn refuse_while_restore_open(
     store_root: &Path,
     code: &'static str,
-) -> Result<(), CheckpointError> {
+) -> Result<SharedRestoreGuard, CheckpointError> {
     // MUTANT:guard-ignores-a-running-restore
-    RestoreGuard::probe(store_root)?;
-    refuse_if_restore_record_open(store_root, code)
+    let hold = RestoreGuard::acquire_shared(store_root)?;
+    refuse_if_restore_record_open(store_root, code)?;
+    Ok(hold)
 }
 
 /// The record half of [`refuse_while_restore_open`], for a caller that holds or

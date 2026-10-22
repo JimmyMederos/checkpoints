@@ -399,6 +399,10 @@ where
     };
 
     let walked_all = walk_tree(root, &boundary, &ignore, request.budgets)?;
+    // The tree has been listed and no file has been read: the window in which
+    // a restore that began now would rewrite files under the capture (the
+    // restore guard is what keeps it out; see docs/HAZARDS.md R8).
+    checkpoint_format::seam::pause_point("save:walked-before-read");
     let selectors = normalize_scope_selectors(request.scope_selectors)?;
     // Out-of-scope paths are filtered BEFORE reading;
     // the scope itself is the record and goes into the manifest below.

@@ -79,7 +79,7 @@ fn one_selector<'a>(parsed: &'a ParsedArgs, verb: &str) -> Result<&'a str, CliEr
 pub(crate) fn cmd_ws_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
     let selector = one_selector(parsed, "save")?;
     let opened = resolve_store(parsed)?;
-    checkpoint_verbs::interrupted::refuse_while_restore_open(
+    let _restore_hold = checkpoint_verbs::interrupted::refuse_while_restore_open(
         &opened.root,
         "ws/interrupted-restore-present",
     )?;

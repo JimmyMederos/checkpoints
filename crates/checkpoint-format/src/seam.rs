@@ -256,6 +256,12 @@ pub const PAUSE_POINTS: &[&str] = &[
     // sweep an object the capture decided it already held; proven through
     // the compiled CLI (checkpoint-cli/tests/store_races.rs).
     "save:captured-before-lock",
+    // Save: the tree has been listed and no file has been read. A restore
+    // that starts here must be refused by the restore guard the save holds
+    // (shared) for its whole run, or the capture would record a mixture;
+    // proven through the compiled CLI (checkpoint-cli/tests/cli/file_verbs/
+    // resolve.rs).
+    "save:walked-before-read",
     // The store lock's takeover window, inside the witnessed removal that a
     // stale reclaim and a release both use: the name was just verified to
     // denote the witnessed inode / the entry was just renamed away and not
@@ -332,7 +338,7 @@ pub const LOCK_TAKEOVER_PAUSE_POINTS: &[&str] = &[
 
 /// The save path's pause-seam slice of [`PAUSE_POINTS`]: the unlocked window
 /// between capture and the store lock, proven through the compiled CLI.
-pub const SAVE_PAUSE_POINTS: &[&str] = &["save:captured-before-lock"];
+pub const SAVE_PAUSE_POINTS: &[&str] = &["save:captured-before-lock", "save:walked-before-read"];
 
 /// The materializer's pause-seam slice of [`PAUSE_POINTS`]: deterministic
 /// parent/child proofs run against the scratch consumer in exactly one
