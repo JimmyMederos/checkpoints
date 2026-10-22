@@ -236,4 +236,4 @@ Equivalent when applied ALONE, killed together: the two head-moved checks of
 `--continue` of a load (`continue_run` and `load_save_file_with` test the same
 condition at two depths on purpose). The `restore/link-unwritable` and link
 verification paths need symlinks, which an unprivileged Windows account cannot
-make: they are proven on Linux (and on the Windows CI runner, which can).
+make: the new link tests are Unix-only and are proven on Linux.
