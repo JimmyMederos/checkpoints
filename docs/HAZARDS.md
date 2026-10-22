@@ -221,3 +221,19 @@ probe of load, take and restore-files), `a_take_or_restore_files_resolution_find
 (R11: the intent's rescue stays the original), `a_deleted_file_that_reappears_before_the_final_look_keeps_the_record`
 (R4: a deleted path that is back), `a_target_whose_manifest_is_gone_is_target_damaged_and_abort_still_works`
 (the target-manifest read in `--continue`).
+
+Mutation results for the review-1 fixes (each mutant applied alone to the code,
+the Windows or Linux suite run, the mutant removed): every mutant of the
+witness (delete unguarded, link and file replace unguarded, missing witness
+allowed, hash and stamp comparisons ignored, racy/linked/Windows hash rules
+removed, the identity re-check before `unlinkat`, the delete-on-handle, the
+guard calls in `remove_entry_no_xdev_guarded`, `durable_write_replacing` and
+`create_symlink_replacing`), of the way out (root check, `bind_root`, later
+rescues, the advice text), of the guard (every verb's hold dropped, probe or
+shared lock made exclusive, pointer-only load), of the reports, of the
+rescue-id and scope checks, and of the five review-0 survivors is killed.
+Equivalent when applied ALONE, killed together: the two head-moved checks of
+`--continue` of a load (`continue_run` and `load_save_file_with` test the same
+condition at two depths on purpose). The `restore/link-unwritable` and link
+verification paths need symlinks, which an unprivileged Windows account cannot
+make: they are proven on Linux (and on the Windows CI runner, which can).
