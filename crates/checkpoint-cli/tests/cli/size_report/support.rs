@@ -8,8 +8,14 @@ pub(super) struct TempDir(pub(super) PathBuf);
 impl TempDir {
     pub(super) fn new(tag: &str) -> Self {
         let path = std::env::temp_dir().join(format!(
-            "ckpt-cli-size-{tag}-{}-{}",
+            "ckpt-cli-size-{tag}-{}-{}-{}",
             std::process::id(),
+            {
+                // The clock alone is not unique (a coarse Windows timer gives two
+                // parallel tests the same reading); this counter is.
+                static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            },
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()

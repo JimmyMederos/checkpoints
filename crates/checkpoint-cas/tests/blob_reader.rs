@@ -37,6 +37,7 @@ impl TempStore {
         );
         let root = std::env::temp_dir().join(unique);
         let paths = layout(&root);
+        fs::create_dir(&root).unwrap();
         fs::create_dir_all(&paths.objects_dir).unwrap();
         TempStore { root, paths }
     }

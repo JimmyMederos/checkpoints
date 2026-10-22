@@ -899,13 +899,20 @@ mod tests {
     #[test]
     fn a_run_id_is_never_reused() {
         let root = std::env::temp_dir().join(format!(
-            "gc-run-reuse-{}-{}",
+            "gc-run-reuse-{}-{}-{}",
             std::process::id(),
+            {
+                // The clock alone is not unique (a coarse Windows timer gives two
+                // parallel tests the same reading); this counter is.
+                static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            },
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
+        std::fs::create_dir(&root).unwrap();
         std::fs::create_dir_all(root.join("gc/gc_taken")).unwrap();
         let authority = checkpoint_fs::PlatformRootedDir::open(&root).unwrap();
         super::assert_run_free(&authority, "gc_fresh").unwrap();

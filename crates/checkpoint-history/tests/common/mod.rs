@@ -52,15 +52,22 @@ impl Get for JsonObject {
 /// A unique temporary store root, created with the layout directories.
 pub fn temp_store(tag: &str) -> PathBuf {
     let root = std::env::temp_dir().join(format!(
-        "ckpt-history-test-{}-{}-{}",
+        "ckpt-history-test-{}-{}-{}-{}",
         tag,
         std::process::id(),
+        {
+            // The clock alone is not unique (a coarse Windows timer gives two
+            // parallel tests the same reading); this counter is.
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        },
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos()
     ));
     let paths = layout(&root);
+    std::fs::create_dir(&root).unwrap();
     for dir in [
         &paths.objects_dir,
         &paths.records_dir,

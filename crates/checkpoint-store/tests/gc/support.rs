@@ -29,6 +29,7 @@ pub fn fixture() -> PathBuf {
             .unwrap()
             .as_nanos()
     ));
+    std::fs::create_dir(&root).unwrap();
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../checkpoint-conformance/fixtures/full-lanes");
     copy_tree(&source, &root);

@@ -5,14 +5,20 @@ use checkpoint_fs::PublishOptions;
 
 fn root() -> PathBuf {
     let path = std::env::temp_dir().join(format!(
-        "checkpoint-removal-witness-{}-{}",
+        "checkpoint-removal-witness-{}-{}-{}",
         std::process::id(),
+        {
+            // The clock alone is not unique (a coarse Windows timer gives two
+            // parallel tests the same reading); this counter is.
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        },
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos()
     ));
-    std::fs::create_dir_all(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
     path
 }
 

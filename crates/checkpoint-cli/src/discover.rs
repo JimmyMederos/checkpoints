@@ -346,14 +346,21 @@ mod tests {
     impl Temp {
         fn new(tag: &str) -> Temp {
             let path = std::env::temp_dir().join(format!(
-                "ckpt-discover-{tag}-{}-{}",
+                "ckpt-discover-{tag}-{}-{}-{}",
                 std::process::id(),
+                {
+                    // The clock alone is not unique (a coarse Windows timer gives two
+                    // parallel tests the same reading); this counter is.
+                    static COUNTER: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                },
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_nanos())
                     .unwrap_or(0)
             ));
-            std::fs::create_dir_all(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
             Temp(std::fs::canonicalize(path).unwrap())
         }
     }

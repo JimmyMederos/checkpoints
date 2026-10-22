@@ -760,13 +760,20 @@ mod tests {
     /// A scratch copy of the full-lanes fixture with 10 stamped rescue heads.
     fn store(label: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!(
-            "gc-rescue-unit-{label}-{}-{}",
+            "gc-rescue-unit-{label}-{}-{}-{}",
             std::process::id(),
+            {
+                // The clock alone is not unique (a coarse Windows timer gives two
+                // parallel tests the same reading); this counter is.
+                static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            },
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
+        std::fs::create_dir(&root).unwrap();
         copy_tree(
             &Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../checkpoint-conformance/fixtures/full-lanes"),

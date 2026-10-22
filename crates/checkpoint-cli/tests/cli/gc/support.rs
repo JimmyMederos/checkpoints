@@ -11,15 +11,21 @@ pub(super) struct World {
 impl World {
     pub(super) fn new(tag: &str) -> Self {
         let root = std::env::temp_dir().join(format!(
-            "ckpt-cli-gc-{tag}-{}-{}",
+            "ckpt-cli-gc-{tag}-{}-{}-{}",
             std::process::id(),
+            {
+                // The clock alone is not unique (a coarse Windows timer gives two
+                // parallel tests the same reading); this counter is.
+                static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            },
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
         let store = root.join("store");
-        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir(&root).unwrap();
         let script = js_oracle("bin/checkpoint.mjs");
         let initialized = Command::new("node")
             .args([

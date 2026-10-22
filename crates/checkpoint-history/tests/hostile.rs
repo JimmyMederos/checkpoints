@@ -23,14 +23,20 @@ use common::{mint_record, paths_of, temp_store, write_head};
 #[cfg_attr(windows, allow(dead_code))]
 fn outside_dir(root: &Path, tag: &str) -> PathBuf {
     let dir = root.parent().unwrap().join(format!(
-        "ckpt-history-hostile-{tag}-{}-{}",
+        "ckpt-history-hostile-{tag}-{}-{}-{}",
         std::process::id(),
+        {
+            // The clock alone is not unique (a coarse Windows timer gives two
+            // parallel tests the same reading); this counter is.
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        },
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos()
     ));
-    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir(&dir).unwrap();
     dir
 }
 
@@ -292,8 +298,14 @@ fn oversized_journal_line_refuses_budget_exceeded() {
 #[test]
 fn absent_store_root_reads_as_absent_everywhere() {
     let root = std::env::temp_dir().join(format!(
-        "ckpt-history-hostile-absent-{}-{}",
+        "ckpt-history-hostile-absent-{}-{}-{}",
         std::process::id(),
+        {
+            // The clock alone is not unique (a coarse Windows timer gives two
+            // parallel tests the same reading); this counter is.
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        },
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()

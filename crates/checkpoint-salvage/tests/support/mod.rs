@@ -59,7 +59,7 @@ impl TempDir {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         ));
-        std::fs::create_dir_all(&path).expect("create temp dir");
+        std::fs::create_dir(&path).expect("create temp dir");
         TempDir { path }
     }
 

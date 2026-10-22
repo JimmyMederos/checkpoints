@@ -164,14 +164,20 @@ fn publishing_above_the_old_global_cap_is_idempotent() {
     const TARGET: usize = 264 * MIB;
 
     let root = std::env::temp_dir().join(format!(
-        "ckpt-store-idempotency-{}-{}",
+        "ckpt-store-idempotency-{}-{}-{}",
         std::process::id(),
+        {
+            // The clock alone is not unique (a coarse Windows timer gives two
+            // parallel tests the same reading); this counter is.
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        },
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos()
     ));
-    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir(&root).unwrap();
     let _guard = RemoveTree(root.clone());
 
     let pubr = Publisher::open(&root).unwrap();
