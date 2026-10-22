@@ -26,10 +26,11 @@
 //! Lock order: the guard is taken first and the store lock (`with_lock`, inside
 //! the rescue and the pointer move) after it, never the other way round.
 
-use std::fs::{File, OpenOptions, TryLockError};
+use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 
 use checkpoint_format::error::refusal;
+use checkpoint_fs::lockfile::{open_lock_file, LockFileOpen};
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 
 const GUARD_FILE: &str = "restore.guard";
@@ -89,11 +90,21 @@ enum Hold {
 ///   Windows).
 ///
 /// Only creation needs write access to the directory.
+/// The guard file is opened by `checkpoint_fs::lockfile::open_lock_file`: the
+/// final name is NEVER FOLLOWED and creation is exclusive (PR #4 review 3,
+/// item 6). A `restore.guard` that is a symbolic link would otherwise be
+/// opened through (a link to a file the user owns would be locked and, for a
+/// write open, written to) and a dangling link would have its target CREATED
+/// by the open that creates the guard. A link, a device (`/dev/null`), a FIFO
+/// or a directory at that name is refused (`restore/guard-unusable`) and
+/// nothing behind it is touched.
 fn open_existing(path: &Path, hold: Hold) -> std::io::Result<File> {
     match hold {
-        Hold::Shared => File::open(path),
-        Hold::Exclusive => match OpenOptions::new().read(true).write(true).open(path) {
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => File::open(path),
+        Hold::Shared => open_lock_file(path, LockFileOpen::Read),
+        Hold::Exclusive => match open_lock_file(path, LockFileOpen::ReadWrite) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                open_lock_file(path, LockFileOpen::Read)
+            }
             other => other,
         },
     }
@@ -106,13 +117,16 @@ fn open(store_root: &Path, hold: Hold) -> Result<(File, PathBuf), CheckpointErro
     }
     let file = match open_existing(&path, hold) {
         Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&path)
-            .map_err(|e| unusable(&path, &e))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match open_lock_file(&path, LockFileOpen::Create) {
+                Ok(file) => file,
+                // Created by another command between the two opens.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    open_existing(&path, hold).map_err(|e| unusable(&path, &e))?
+                }
+                Err(e) => return Err(unusable(&path, &e)),
+            }
+        }
         Err(e) => return Err(unusable(&path, &e)),
     };
     Ok((file, path))
@@ -120,9 +134,10 @@ fn open(store_root: &Path, hold: Hold) -> Result<(File, PathBuf), CheckpointErro
 
 /// Is `file`, which is locked, still the file at `path`? A guard that was
 /// deleted or replaced while it was being locked excludes nobody: the next
-/// holder opens the new file and locks that.
+/// holder opens the new file and locks that. A link now at the path is not
+/// the file (it is not followed to find out).
 fn still_the_file_at(file: &File, path: &Path) -> bool {
-    match File::open(path) {
+    match open_lock_file(path, LockFileOpen::Read) {
         Ok(at_path) => checkpoint_fs::backend::same_file(file, &at_path).unwrap_or(false),
         Err(_) => false,
     }
@@ -211,8 +226,16 @@ impl RestoreGuard {
         let path = guard_path(store_root);
         // A guard file that was never created was never taken: nothing is
         // running, and a look must not leave a file behind. It only reads.
-        match File::open(&path) {
-            Ok(_) => {}
+        // Looked at WITHOUT following: a link (even a dangling one) or anything
+        // but a regular file at that name is refused, as `take` would.
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => {
+                return Err(unusable(
+                    &path,
+                    &std::io::Error::other("it is a link or not a regular file"),
+                ))
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(unusable(&path, &e)),
         }
@@ -397,5 +420,125 @@ mod tests {
             assert!(error.message.contains("chmod u+rw"), "{}", error.message);
             assert!(error.detail.get("recover").is_some());
         }
+    }
+
+    /// What every way of taking or looking at the guard answers when `restore.guard`
+    /// is something that must not be opened as a lock file: refused as unusable,
+    /// whatever the hold.
+    fn assert_refused_as_a_guard(root: &Path) {
+        for error in [
+            RestoreGuard::acquire(root).map(drop).unwrap_err(),
+            RestoreGuard::acquire_shared(root).map(drop).unwrap_err(),
+            RestoreGuard::probe(root).unwrap_err(),
+        ] {
+            assert_eq!(error.code, "restore/guard-unusable", "{}", error.message);
+        }
+    }
+
+    /// PR #4 review 3, item 6. A dangling link at `restore.guard` used to be
+    /// followed by the open that creates the guard, which CREATED ITS TARGET.
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_link_as_the_guard_is_refused_and_its_target_is_never_created() {
+        let root = store("guard-dangling");
+        std::fs::create_dir_all(root.join("restore")).unwrap();
+        let target = root.join("created-by-the-guard");
+        std::os::unix::fs::symlink(&target, guard_path(&root)).unwrap();
+        assert_refused_as_a_guard(&root);
+        assert!(!target.exists(), "the link's target must not be created");
+        assert!(std::fs::symlink_metadata(guard_path(&root))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    /// A link to a file the user owns: not opened, not locked, not written to.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_file_as_the_guard_is_refused_and_the_file_is_untouched() {
+        let root = store("guard-link-file");
+        std::fs::create_dir_all(root.join("restore")).unwrap();
+        let target = root.join("precious.txt");
+        std::fs::write(&target, b"precious").unwrap();
+        std::os::unix::fs::symlink(&target, guard_path(&root)).unwrap();
+        assert_refused_as_a_guard(&root);
+        assert_eq!(std::fs::read(&target).unwrap(), b"precious");
+    }
+
+    /// A link to `/dev/null` (a device: opens fine, locks fine, excludes nobody).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_link_to_a_device_as_the_guard_is_refused() {
+        let root = store("guard-link-null");
+        std::fs::create_dir_all(root.join("restore")).unwrap();
+        std::os::unix::fs::symlink("/dev/null", guard_path(&root)).unwrap();
+        assert_refused_as_a_guard(&root);
+    }
+
+    /// A FIFO is not a lock file, and opening it must not hang.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_fifo_as_the_guard_is_refused_without_waiting() {
+        let root = store("guard-fifo");
+        std::fs::create_dir_all(root.join("restore")).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(guard_path(&root))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_refused_as_a_guard(&root);
+    }
+
+    /// A directory at the guard's name.
+    #[test]
+    fn a_directory_as_the_guard_is_refused() {
+        let root = store("guard-dir");
+        std::fs::create_dir_all(guard_path(&root)).unwrap();
+        assert_refused_as_a_guard(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_dangling_symlink_as_the_guard_is_refused_and_its_target_is_never_created() {
+        let root = store("guard-dangling");
+        std::fs::create_dir_all(root.join("restore")).unwrap();
+        let target = root.join("created-by-the-guard");
+        std::os::windows::fs::symlink_file(&target, guard_path(&root)).unwrap();
+        assert_refused_as_a_guard(&root);
+        assert!(!target.exists(), "the link's target must not be created");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_symlink_to_a_file_as_the_guard_is_refused_and_the_file_is_untouched() {
+        let root = store("guard-link-file");
+        std::fs::create_dir_all(root.join("restore")).unwrap();
+        let target = root.join("precious.txt");
+        std::fs::write(&target, b"precious").unwrap();
+        std::os::windows::fs::symlink_file(&target, guard_path(&root)).unwrap();
+        assert_refused_as_a_guard(&root);
+        assert_eq!(std::fs::read(&target).unwrap(), b"precious");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_directory_symlink_or_junction_as_the_guard_is_refused() {
+        let root = store("guard-link-dir");
+        std::fs::create_dir_all(root.join("restore")).unwrap();
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::os::windows::fs::symlink_dir(&elsewhere, guard_path(&root)).unwrap();
+        assert_refused_as_a_guard(&root);
+        std::fs::remove_dir(guard_path(&root)).unwrap();
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(guard_path(&root))
+            .arg(&elsewhere)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed");
+        assert_refused_as_a_guard(&root);
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
     }
 }
