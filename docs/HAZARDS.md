@@ -274,3 +274,43 @@ first run survived until a test was strengthened: the guard's identity compariso
 choice of protocol on Linux (L7: nothing exercised a move aside that fails for a
 reason other than a missing flag, such as a directory the user cannot write; the
 fallback path itself is covered by forcing the answer).
+
+Mutation results for the review-3 fixes (each mutant applied alone, the tests of
+the files it touches run on Windows and on Linux, the mutant removed; runners
+`mut.sh`, `lmut.sh` of the review-3 fix scratch). Every mutant is killed except
+those listed. The two survivors of review 3 are killed by tests added here:
+Q16 and Q21 (the guard not consulted about what took the name, in the file
+rename and in the link creation) are one mutant now that both go through
+`settle`, and are killed on both OSes by
+`the_guard_is_asked_what_took_the_name_and_its_answer_is_reported` and
+`a_file_created_in_the_gap_of_a_link_replacement_is_left_alone` (the arrival in
+the gap is played by a test hook, so the Windows build exercises the code the
+Linux build runs); L11 (an error other than "name taken" after the aside, no
+give-back) by `another_failure_after_the_move_aside_puts_the_old_file_back` and
+`a_link_that_cannot_be_created_puts_the_old_file_back` (which is also L12, the
+link-creation failure dropping its give-back: one function serves both now);
+L13 (a directory moved aside and not refused) by
+`a_directory_at_the_name_is_refused_and_left_exactly_as_it_is`. Killed, new:
+the delete of a link by name (3 tests), the link handle not kept, a failure after
+the delete reported bare, the name-taken answer a constant (both ways), a
+newcomer that cannot be looked at, the staged file swept after a half-done
+replacement, the discard of the moved-aside file skipped (killed by
+`a_replacement_that_succeeds_leaves_only_the_new_entry`; it survived until that
+test was written), the order of the discard and the look (the stray
+`ckpt-aside-*`), the put-back sentence, the recovery-name sentence and detail,
+`fs/held-open` always "unknown" or `no-delete` reported as `writer`, `--continue`
+not named, the mapping to `restore/replaced-half-done` removed; the guard file
+followed (open, probe, identity re-check after the lock, create: the last two
+survived until `a_link_to_the_locked_file_put_at_the_path_is_not_the_guard` and
+`a_link_planted_just_before_the_guard_is_created_is_not_followed` were written),
+`O_NONBLOCK` dropped (the FIFO test then hangs: detected by the timeout, not by
+an assertion). Equivalent alone: in `open_lock_file` the "is a link" attribute
+check and the "is a regular file" check on Windows (either one refuses a link
+that the no-follow open returned; both removed together is killed by five
+tests). Not tested: a name swapped for a regular file between the first look at a
+link and the open of the link itself (`fs/file-identity-changed` in
+`hold_entry_itself`): there is no point between the two calls at which a test
+can act. Before the fixes (`ac0bbe8` sources, new tests): on Windows
+`guarded_removal` fails 4 of 12 (the three link tests and held-open), the
+half-done scenario fails with `restore/write-failed ... EACCES: rename failed
+for "a.txt"`, and the guard tests fail for a dangling link and a link to a file.
