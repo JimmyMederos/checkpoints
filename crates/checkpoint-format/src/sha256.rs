@@ -27,11 +27,16 @@ mod backend {
     }
 }
 
-#[cfg(not(all(
-    any(target_os = "linux", target_os = "windows", target_os = "macos"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
-)))]
-mod backend {
+// Compile the portable implementation in host tests as well, so the fallback
+// gets exercised without global build flags or an unrelated cross toolchain.
+#[cfg(any(
+    test,
+    not(all(
+        any(target_os = "linux", target_os = "windows", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))
+))]
+mod portable {
     use sha2::Digest;
 
     #[derive(Clone)]
@@ -51,6 +56,12 @@ mod backend {
         }
     }
 }
+
+#[cfg(not(all(
+    any(target_os = "linux", target_os = "windows", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+use portable as backend;
 
 /// The store's SHA-256 content digest, accepting only the bytes supplied by its
 /// caller. Acceleration is selected at runtime; other platforms use RustCrypto.
@@ -89,7 +100,7 @@ impl Sha256 {
 
 #[cfg(test)]
 mod tests {
-    use super::Sha256;
+    use super::{portable, Sha256};
     use sha2::Digest;
 
     #[test]
@@ -110,6 +121,62 @@ mod tests {
                 }
                 assert_eq!(state.finalize(), expected, "length {length}, chunk {chunk}");
             }
+        }
+    }
+
+    #[test]
+    fn portable_backend_matches_known_vectors_and_streams() {
+        let vectors: &[(&[u8], &str)] = &[
+            (
+                b"",
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+            (
+                b"abc",
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+            (
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+                "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+            ),
+        ];
+        for (bytes, expected) in vectors {
+            let mut state = portable::State::new();
+            state.update(&[]);
+            for chunk in bytes.chunks(7) {
+                state.update(chunk);
+            }
+            let actual: String = state
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            assert_eq!(&actual, expected);
+        }
+    }
+
+    #[test]
+    fn cloning_preserves_the_prefix_and_allows_independent_suffixes() {
+        let prefix = vec![0xa5; 65537];
+        let mut selected = Sha256::new();
+        let mut portable = portable::State::new();
+        selected.update(&prefix);
+        portable.update(&prefix);
+        for suffix in [
+            b"suffix A".as_slice(),
+            b"suffix B".as_slice(),
+            b"".as_slice(),
+        ] {
+            let mut selected_branch = selected.clone();
+            let mut portable_branch = portable.clone();
+            selected_branch.update(suffix);
+            portable_branch.update(suffix);
+            let mut reference = sha2::Sha256::new();
+            reference.update(&prefix);
+            reference.update(suffix);
+            let expected: [u8; 32] = reference.finalize().into();
+            assert_eq!(selected_branch.finalize(), expected);
+            assert_eq!(portable_branch.finalize(), expected);
         }
     }
 }

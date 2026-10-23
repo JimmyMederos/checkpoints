@@ -66,7 +66,10 @@ metadata cache authority, tree hash, or canonical serialization change.
 - Enabled only in `checkpoint-format` on Linux, Windows and macOS, for x86-64
   and AArch64. `default-features = false`, with no optional features. Other
   targets retain the existing `sha2` implementation. No global target flags,
-  OpenSSL installation, or external dynamic crypto library is required.
+  OpenSSL installation, or external dynamic crypto library is required. Native
+  builds require a C compiler and assembler/linker (GCC/Clang plus binutils,
+  Visual Studio C++ tools for MSVC, or Xcode tools). A native build failure
+  fails the build; portable fallback is selected by target, not by a failed build.
 - Direct package `ring` 0.17.14: Apache-2.0 AND ISC (plus MIT/Apache-2.0
   once_cell-derived code notices). Native C/assembly comes largely from
   BoringSSL. Its Rust/native FFI, CPU detection, pointer operations, native
@@ -75,7 +78,10 @@ metadata cache authority, tree hash, or canonical serialization change.
   dependency's source/build surface and must not be described as audited away.
 - Transitives: `untrusted` (ISC), build-only `cc`, `find-msvc-tools`, `shlex`
   (each MIT OR Apache-2.0), and already-admitted `cfg-if`, `getrandom`, `libc`.
-  AArch64 Windows also resolves `windows-sys` 0.52 (MIT OR Apache-2.0) and the
+  Locked additions: `ring` 0.17.14, `untrusted` 0.9.0, `cc` 1.9.0,
+  `find-msvc-tools` 0.1.15, `shlex` 2.0.1, `windows-sys` 0.52.0. Existing
+  locked package versions are unchanged. AArch64 Windows resolves the new
+  `windows-sys` 0.52 (MIT OR Apache-2.0) and the
   existing `windows-targets` architecture packages. `untrusted` forbids unsafe;
   `cc` uses scoped unsafe for its internal once-cell; `find-msvc-tools` uses
   Windows FFI/COM/registry unsafe on Windows build hosts; `shlex` uses unchecked
@@ -89,13 +95,21 @@ metadata cache authority, tree hash, or canonical serialization change.
   RUSTSEC-2025-0010 applies only before 0.17; AES panic advisory
   RUSTSEC-2025-0009 is patched at 0.17.12. The whole resolved graph must also
   pass a fresh advisory/license scan before this candidate can be admitted.
+  On 2026-10-23 UTC, `cargo deny --locked check advisories` reported no errors
+  or warnings against RustSec database revision
+  `640bf5a9f06e66d8721e8772766531fe77c8630d`. A separate external-package
+  license scan accepted all licenses with no errors/warnings (unpublished
+  workspace crates excluded; MIT, Apache-2.0, ISC, BSD-3-Clause and
+  Apache-2.0 WITH LLVM-exception permitted).
   Upstream: <https://github.com/briansmith/ring>, source/tag and security
   notices: <https://docs.rs/crate/ring/0.17.14/source/> and
   <https://rustsec.org/advisories/RUSTSEC-2025-0009.html>.
 - Governing tests: `checkpoint-format::sha256::tests::
   content_sha256_matches_rustcrypto_at_block_and_read_boundaries` cross-checks
   one-shot and streaming digests against the existing independent backend on
-  unaligned inputs and SHA/read/padding boundaries. Existing known-vector,
+  unaligned inputs and SHA/read/padding boundaries. The same host suite also
+  compiles and directly exercises the portable fallback against known vectors,
+  and checks cloned prefix streams with independent suffixes. Existing known-vector,
   store read-back and `idempotency_above_cap` tests continue to govern persisted
   content addresses. CLI `mapped_capture` and `capture_dedup` retain the fresh
   content and corrupt-store behavior on the real save/diff path.
