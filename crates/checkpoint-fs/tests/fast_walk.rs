@@ -122,6 +122,7 @@ struct SwapFixture {
     a: PathBuf,
     parked: PathBuf,
     linked: bool,
+    completed_cycles: usize,
 }
 
 impl SwapFixture {
@@ -135,6 +136,9 @@ impl SwapFixture {
         )
         .map_err(|e| io::Error::other(format!("ancestor EXCHANGE failed: {e}")))?;
         self.linked = !self.linked;
+        if !self.linked {
+            self.completed_cycles += 1;
+        }
         Ok(())
     }
 
@@ -155,18 +159,17 @@ impl SwapFixture {
             }
         }
         while receive_command(commands, Command::Race)? {
+            let before = self.completed_cycles;
             // Acknowledge actual launch progress, then keep swapping.
             self.exchange()?;
             self.exchange()?;
             if events.send(Phase::Racing).is_err() {
                 return Ok(());
             }
-            let mut cycles = 1;
             loop {
                 self.exchange()?;
                 std::thread::yield_now();
                 self.exchange()?;
-                cycles += 1;
                 match commands.try_recv() {
                     Ok(Command::Progress) => {
                         // The cycle above may predate the reader's request.
@@ -174,8 +177,10 @@ impl SwapFixture {
                         // acknowledgement really lies between half-batches.
                         self.exchange()?;
                         self.exchange()?;
-                        cycles += 1;
-                        if events.send(Phase::Progressed(cycles)).is_err() {
+                        if events
+                            .send(Phase::Progressed(self.completed_cycles - before))
+                            .is_err()
+                        {
                             return Ok(());
                         }
                     }
@@ -185,7 +190,10 @@ impl SwapFixture {
                     Ok(other) => return Err(io::Error::other(format!("unexpected {other:?}"))),
                 }
             }
-            if events.send(Phase::Completed(cycles)).is_err() {
+            if events
+                .send(Phase::Completed(self.completed_cycles - before))
+                .is_err()
+            {
                 return Ok(());
             }
         }
@@ -212,6 +220,7 @@ fn with_swap_worker(
         a: root.join("a"),
         parked: root.join("a.parked"),
         linked: false,
+        completed_cycles: 0,
     };
     std::os::unix::fs::symlink(outside, &fixture.parked).unwrap();
     std::thread::scope(|scope| {
@@ -405,11 +414,7 @@ fn run_campaign(
 fn prepare_swap(root: &Path) -> (u64, u64) {
     std::fs::create_dir_all(root.join("a/b")).unwrap();
     std::fs::write(root.join("a/b/f"), INSIDE).unwrap();
-    std::fs::set_permissions(
-        root.join("a/b/f"),
-        std::fs::Permissions::from_mode(INSIDE_MODE),
-    )
-    .unwrap();
+    std::fs::set_permissions(root.join("a/b/f"), std::fs::Permissions::from_mode(0o600)).unwrap();
     let meta = std::fs::symlink_metadata(root.join("a")).unwrap();
     (meta.dev(), meta.ino())
 }
