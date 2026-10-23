@@ -54,7 +54,7 @@ impl Options {
         if !(5..=6).contains(&args.len()) {
             return Err(USAGE.into());
         }
-        let rounds = if args.len() == 6 {
+        let rounds: usize = if args.len() == 6 {
             args[5].to_str().ok_or("rounds must be UTF-8")?.parse()?
         } else {
             8
