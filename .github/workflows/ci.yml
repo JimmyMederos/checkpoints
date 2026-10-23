@@ -5,6 +5,12 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      run_macos:
+        description: 'Run paid hosted macOS checks (explicit opt-in)'
+        type: boolean
+        required: false
+        default: false
 
 # Least privilege: no job writes to the repository or to anything else.
 permissions:
@@ -24,9 +30,10 @@ env:
 # Runners: while the repository is private, Linux and Windows jobs run on the
 # maintainer's own machines (self-hosted runners labelled `ckpt-linux` and
 # `ckpt-windows`), which cost no Actions minutes and keep a warm `target/`.
-# macOS has no self-hosted runner, so its jobs run on GitHub's macOS runners,
-# and only where a result matters: pushes to main, manual runs, and pull
-# requests that are ready for review (not drafts).
+# macOS has no self-hosted runner. Its paid hosted jobs are deferred and run
+# only on a manual dispatch with run_macos explicitly selected. Pushes and
+# pull requests (including ready-for-review PRs) never request those runners.
+# Linux and Windows checks remain mandatory on every normal run.
 # BEFORE THIS REPOSITORY IS MADE PUBLIC: move every job back to GitHub-hosted
 # runners (free for public repositories) and remove the self-hosted ones, or
 # anyone opening a pull request could run code on those machines.
@@ -69,7 +76,7 @@ jobs:
 
   clippy-macos:
     name: clippy (macos-latest)
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    if: github.event_name == 'workflow_dispatch' && inputs.run_macos == true
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
@@ -195,7 +202,7 @@ jobs:
   # add `cfg(target_os)` gates to tests that should one day run there.
   test-macos:
     name: test (macos, build + backend-independent tests)
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    if: github.event_name == 'workflow_dispatch' && inputs.run_macos == true
     runs-on: macos-latest
     timeout-minutes: 90
     steps:
