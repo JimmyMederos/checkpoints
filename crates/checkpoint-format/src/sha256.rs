@@ -2,8 +2,8 @@
 //! metadata, or change the digest used by stores. ENV crypto retains RustCrypto.
 
 #[cfg(all(
-    any(target_os = "linux", target_os = "windows", target_os = "macos"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
+    any(target_os = "linux", target_os = "windows"),
+    target_arch = "x86_64"
 ))]
 mod backend {
     #[derive(Clone)]
@@ -32,8 +32,8 @@ mod backend {
 #[cfg(any(
     test,
     not(all(
-        any(target_os = "linux", target_os = "windows", target_os = "macos"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
+        any(target_os = "linux", target_os = "windows"),
+        target_arch = "x86_64"
     ))
 ))]
 mod portable {
@@ -58,8 +58,8 @@ mod portable {
 }
 
 #[cfg(not(all(
-    any(target_os = "linux", target_os = "windows", target_os = "macos"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
+    any(target_os = "linux", target_os = "windows"),
+    target_arch = "x86_64"
 )))]
 use portable as backend;
 

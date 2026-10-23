@@ -55,21 +55,21 @@ Locked versions at the time of writing: sha2 0.10.9, aes-gcm 0.10.3, hkdf
 
 ### Per-dependency notes
 
-**Content SHA-256 backend candidate (`ring` 0.17.14).** This is an isolated,
-measured candidate, not permission to migrate ENV cryptography. `ring` supplies
+**Content SHA-256 backend (`ring` 0.17.14).** This record covers content hashing
+only, not permission to migrate ENV cryptography. `ring` supplies
 the maintained native SHA-256 implementation and runtime CPU dispatch that we
 would otherwise have to write and maintain ourselves. Its larger native crypto
 surface is a deliberate dependency cost, even though only `digest::SHA256` is
 called. The format remains SHA-256 over exactly the caller's bytes. There is no
 metadata cache authority, tree hash, or canonical serialization change.
 
-- Enabled only in `checkpoint-format` on Linux, Windows and macOS, for x86-64
-  and AArch64. `default-features = false`, with no optional features. Other
-  targets retain the existing `sha2` implementation. No global target flags,
+- Enabled only in `checkpoint-format` on x86-64 Linux and Windows, the targets
+  qualified on real hosts. `default-features = false`, with no optional features.
+  Other targets, including macOS and AArch64, retain the existing `sha2`
+  implementation pending their own native-backend qualification. No global target flags,
   OpenSSL installation, or external dynamic crypto library is required. Native
   builds require a C compiler and assembler/linker (GCC/Clang plus binutils,
-  Visual Studio C++ tools for MSVC plus Clang for Windows AArch64, or Xcode
-  tools). A native build failure
+  or Visual Studio C++ tools for MSVC). A native build failure
   fails the build; portable fallback is selected by target, not by a failed build.
 - Direct package `ring` 0.17.14: Apache-2.0 AND ISC (plus MIT/Apache-2.0
   once_cell-derived code notices). Native C/assembly comes largely from
@@ -81,9 +81,11 @@ metadata cache authority, tree hash, or canonical serialization change.
   (each MIT OR Apache-2.0), and already-admitted `cfg-if`, `getrandom`, `libc`.
   Locked additions: `ring` 0.17.14, `untrusted` 0.9.0, `cc` 1.9.0,
   `find-msvc-tools` 0.1.15, `shlex` 2.0.1, `windows-sys` 0.52.0. Existing
-  locked package versions are unchanged. AArch64 Windows resolves the new
-  `windows-sys` 0.52 (MIT OR Apache-2.0) and the
-  existing `windows-targets` architecture packages. `untrusted` contains no unsafe;
+  locked package versions are unchanged. The lock includes ring's conditional
+  AArch64 Windows edge to `windows-sys` 0.52 (MIT OR Apache-2.0) and the existing
+  `windows-targets` packages; this workspace does not enable ring on AArch64.
+  Expanding to Windows AArch64 would also require Clang and separate evidence.
+  `untrusted` contains no unsafe;
   `cc` uses scoped unsafe for its internal once-cell; `find-msvc-tools` uses
   Windows FFI/COM/registry unsafe on Windows build hosts; `shlex` uses unchecked
   UTF-8 conversion preserving its string-tokenizer invariant. Existing

@@ -9,7 +9,7 @@ publish.workspace = true
 sha2.workspace = true
 
 # Keep RustCrypto as the portable fallback outside these supported platforms.
-[target.'cfg(all(any(target_os = "linux", target_os = "windows", target_os = "macos"), any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+[target.'cfg(all(any(target_os = "linux", target_os = "windows"), target_arch = "x86_64"))'.dependencies]
 ring.workspace = true
 
 # Parser-comparison harness (docs/DEPENDENCY_POLICY.md):
