@@ -1,8 +1,8 @@
 //! Adversarial tests for the stat cache and the parallel capture path.
 //!
-//! The law under test: the cache can only ever cause MORE hashing, never a
-//! wrong hash. Every scenario compares a cache-enabled capture with a
-//! cache-less capture of the same tree and demands identical manifests.
+//! The law under test: every selected file is read and hashed; historical
+//! metadata never supplies a current digest. Cache-enabled and cache-less
+//! captures of the same tree must produce identical manifests.
 
 #![cfg(target_os = "linux")]
 
@@ -14,8 +14,8 @@ use std::time::{Duration, SystemTime};
 
 use checkpoint_capture::stat_cache::MAX_CACHE_BYTES;
 use checkpoint_capture::{
-    capture_files, capture_files_cached, hash_files_cached, CaptureRequest, CaptureSink,
-    MemorySink, RaceProbe, StatCache, StatCacheOptions,
+    capture_files, capture_files_cached, hash_files_cached, hash_files_cached_stamped,
+    CaptureRequest, CaptureSink, MemorySink, RaceProbe, StatCache, StatCacheOptions, StatStamp,
 };
 use checkpoint_format::{CheckpointError, JsonValue};
 use checkpoint_fs::{ByteBudget, StdRootedDir};
@@ -47,20 +47,30 @@ impl Drop for TempDir {
     }
 }
 
-/// A sink that counts how many files were actually READ (blob calls).
+/// A sink that counts submitted blobs, not physical store writes. Reads
+/// are counted independently by RaceProbe.
 #[derive(Default)]
 struct CountingSink {
     inner: MemorySink,
-    reads: usize,
+    submissions: usize,
 }
 
 impl CaptureSink for CountingSink {
     fn blob(&mut self, bytes: &[u8]) -> Result<String, CheckpointError> {
-        self.reads += 1;
+        self.submissions += 1;
         self.inner.blob(bytes)
     }
     fn has_blob(&mut self, hash: &str, size: u64) -> bool {
         self.inner.has_blob(hash, size)
+    }
+}
+
+#[derive(Default)]
+struct CountReads(AtomicUsize);
+
+impl RaceProbe for CountReads {
+    fn on_hashed(&self, _rel: &str) {
+        self.0.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -149,7 +159,7 @@ fn old() -> SystemTime {
 // -------------------------------------------------------------------- hits
 
 #[test]
-fn unchanged_tree_is_not_reread_and_manifest_is_identical() {
+fn unchanged_tree_is_reread_and_submitted_without_rewriting_the_cache() {
     let base = TempDir::new("hit");
     let root = base.path().join("root");
     std::fs::create_dir(&root).unwrap();
@@ -159,11 +169,30 @@ fn unchanged_tree_is_not_reread_and_manifest_is_identical() {
 
     let mut sink = CountingSink::default();
     let first = capture(&root, &mut sink, Some(&opts));
-    assert_eq!(sink.reads, 24);
+    assert_eq!(sink.submissions, 24);
     assert!(opts.path.exists(), "the cache is written after a capture");
+    let written = std::fs::metadata(&opts.path).unwrap().modified().unwrap();
+    std::thread::sleep(Duration::from_millis(20));
 
-    let second = capture(&root, &mut sink, Some(&opts));
-    assert_eq!(sink.reads, 24, "an unchanged tree reads nothing");
+    let rooted = StdRootedDir::open(&root).unwrap();
+    let reads = CountReads::default();
+    let second = capture_files_cached(&root, &rooted, request(), &mut sink, &reads, Some(&opts))
+        .unwrap()
+        .payload;
+    assert_eq!(
+        reads.0.load(Ordering::SeqCst),
+        24,
+        "every file was hashed again"
+    );
+    assert_eq!(
+        sink.submissions, 48,
+        "every fresh file goes through the sink"
+    );
+    assert_eq!(
+        std::fs::metadata(&opts.path).unwrap().modified().unwrap(),
+        written,
+        "identical verified rows do not rewrite the cache"
+    );
     assert_eq!(first, second);
     assert_eq!(second, reference(&root));
 }
@@ -182,7 +211,7 @@ fn a_cached_hash_is_useless_without_its_blob() {
     // cannot see there.
     let mut fresh = CountingSink::default();
     let payload = capture(&root, &mut fresh, Some(&opts));
-    assert_eq!(fresh.reads, 6);
+    assert_eq!(fresh.submissions, 6);
     assert_eq!(fresh.inner.blobs.len(), 6);
     assert_eq!(payload, reference(&root));
 }
@@ -199,10 +228,10 @@ fn fresh_files_inside_the_racy_window_are_always_rehashed() {
     let opts = StatCacheOptions::new(base.path().join("cache").join("racy.bin"));
     let mut sink = CountingSink::default();
     capture(&root, &mut sink, Some(&opts));
-    assert_eq!(sink.reads, 5);
+    assert_eq!(sink.submissions, 5);
 
     // Same-size edit inside the window, mtime forged back to the exact old
-    // value: only the racy rule (and ctime) can save us.
+    // value: current content must decide the digest.
     let victim = root.join("d0").join("f0.txt");
     let before = mtime(&victim);
     std::fs::write(&victim, "CONTENT of file 0\n").unwrap();
@@ -213,12 +242,15 @@ fn fresh_files_inside_the_racy_window_are_always_rehashed() {
         hash_of(&payload, "d0/f0.txt"),
         sha256_hex(b"CONTENT of file 0\n")
     );
-    assert_eq!(sink.reads, 10, "racy entries were never trusted");
+    assert_eq!(
+        sink.submissions, 10,
+        "every file was submitted to the sink again"
+    );
     assert_eq!(payload, reference(&root));
 }
 
 #[test]
-fn same_size_edit_with_mtime_forced_back_is_caught_by_ctime() {
+fn same_size_edit_with_mtime_forced_back_is_caught_by_content() {
     let base = TempDir::new("ctime");
     let root = base.path().join("root");
     std::fs::create_dir(&root).unwrap();
@@ -230,7 +262,10 @@ fn same_size_edit_with_mtime_forced_back_is_caught_by_ctime() {
     let mut sink = CountingSink::default();
     capture(&root, &mut sink, Some(&opts));
     capture(&root, &mut sink, Some(&opts));
-    assert_eq!(sink.reads, 4, "second capture is all hits (non-racy)");
+    assert_eq!(
+        sink.submissions, 8,
+        "every file was submitted to the sink again"
+    );
 
     let forged = mtime(&victim);
     std::fs::write(&victim, "CONTENT of file 0\n").unwrap();
@@ -238,7 +273,10 @@ fn same_size_edit_with_mtime_forced_back_is_caught_by_ctime() {
     assert_eq!(mtime(&victim), forged);
 
     let payload = capture(&root, &mut sink, Some(&opts));
-    assert_eq!(sink.reads, 5, "only the forged file is re-read");
+    assert_eq!(
+        sink.submissions, 12,
+        "every file was submitted to the sink again"
+    );
     assert_eq!(
         hash_of(&payload, "d0/f0.txt"),
         sha256_hex(b"CONTENT of file 0\n")
@@ -417,7 +455,7 @@ fn capture_with_a_poisoned_cache_still_matches_the_reference() {
         let mut sink = CountingSink::default();
         let payload = capture(&root, &mut sink, Some(&opts));
         assert_eq!(payload, want, "variant {variant}");
-        assert_eq!(sink.reads, 8, "a bad cache means everything is read");
+        assert_eq!(sink.submissions, 8, "the fresh sink needs every blob");
         // ...and the capture healed it.
         assert!(!StatCache::load(&opts, &identity(&root)).is_empty());
     }
@@ -626,7 +664,7 @@ fn the_stable_capture_law_still_refuses_with_the_cache_enabled() {
     tree(&root, 4);
     let opts = options(base.path());
     settle();
-    // Warm the cache, then make the victim a cache MISS by editing it.
+    // Warm the cache, then edit the victim. Every source is still read.
     let mut sink = CountingSink::default();
     capture(&root, &mut sink, Some(&opts));
     std::fs::write(root.join("d0/f0.txt"), "different\n").unwrap();
@@ -645,7 +683,7 @@ fn the_stable_capture_law_still_refuses_with_the_cache_enabled() {
 // ------------------------------------------------------------- diff path
 
 #[test]
-fn hash_files_cached_reuses_and_detects() {
+fn hash_files_cached_preserves_identical_rows_and_detects_edits() {
     let base = TempDir::new("hashfiles");
     let root = base.path().join("root");
     std::fs::create_dir(&root).unwrap();
@@ -686,11 +724,67 @@ fn hash_files_cached_reuses_and_detects() {
     assert_eq!(
         std::fs::metadata(&opts.path).unwrap().modified().unwrap(),
         written,
-        "an all-hit pass does not rewrite the cache"
+        "a fresh hash pass with identical rows does not rewrite the cache"
     );
 
     let forged = mtime(&victim);
     std::fs::write(&victim, "CONTENT of file 0\n").unwrap();
     set_mtime(&victim, forged);
     assert_eq!(run(), truth(&paths), "forged same-size edit is caught");
+}
+
+#[test]
+fn a_warm_cache_never_bypasses_the_current_hash_budget() {
+    let base = TempDir::new("hashbudget");
+    let root = base.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let victim = root.join("file.txt");
+    std::fs::write(&victim, b"current file content").unwrap();
+    let opts = options(base.path());
+    let id = identity(&root);
+    let rooted = StdRootedDir::open(&root).unwrap();
+    let paths = vec!["file.txt".to_string()];
+    settle();
+    let warm = hash_files_cached(
+        &root,
+        &rooted,
+        &paths,
+        ByteBudget::FILES_CONTENT,
+        &id,
+        Some(&opts),
+    );
+    assert_eq!(
+        warm[0].as_ref().unwrap().as_deref(),
+        Some(sha256_hex(b"current file content").as_str())
+    );
+    let stamp = StatStamp::of(&std::fs::metadata(&victim).unwrap()).unwrap();
+    assert!(
+        StatCache::load(&opts, &id)
+            .lookup("file.txt", &stamp)
+            .is_some(),
+        "the historical candidate must exist, so this exercises the old skip-read branch"
+    );
+
+    for supplied_stamps in [false, true] {
+        // Restore the warmed rows: a refused read may prune its cache row.
+        let _ = hash_files_cached(
+            &root,
+            &rooted,
+            &paths,
+            ByteBudget::FILES_CONTENT,
+            &id,
+            Some(&opts),
+        );
+        let stamps = [Some(stamp)];
+        let outcomes = hash_files_cached_stamped(
+            &root,
+            &rooted,
+            &paths,
+            supplied_stamps.then_some(stamps.as_slice()),
+            ByteBudget::custom("files-content", 1),
+            &id,
+            Some(&opts),
+        );
+        assert_eq!(outcomes[0].as_ref().unwrap_err().code, "fs/budget-exceeded");
+    }
 }

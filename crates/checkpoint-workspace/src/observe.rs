@@ -20,8 +20,8 @@
 //! what it cannot see. They are returned in [`Walked::protected_in_ignored`].
 //! It uses ordinary path-based calls rather than the
 //! rooted authority because it takes no action and shares no result with
-//! anything that does; the same reasoning keeps the stat cache's probe
-//! path-based.
+//! anything that does. Capture's content decisions use rooted reads; cache
+//! metadata is only a hint.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -59,10 +59,8 @@ pub struct Walked {
     /// exists nowhere else unless the owner says so.
     pub protected_in_ignored: Vec<String>,
     /// The wall clock (ns since the epoch) taken BEFORE the walk made its
-    /// first stat: no stamp in `entries` is older than this. A delete that
-    /// asks "was this file modified within the racy margin of the walk" must
-    /// ask against this, not against a clock read after the store was
-    /// consulted, which can be seconds later.
+    /// first stat. This records when the observations began; it never makes
+    /// a stat tuple sufficient proof of a file's content.
     pub started_at_ns: i128,
 }
 

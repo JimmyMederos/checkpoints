@@ -459,9 +459,9 @@ fn observe_tree(store: &StoreReader, record_id: &str, root_path: &Path) -> Resul
         specials: Vec::with_capacity(walked.skipped.len()),
     };
     let mut unreadable: HashMap<String, String> = HashMap::new();
-    // Hash every file in one pass: a bounded pool of threads, probing the
-    // store's stat cache first (derived, non-authoritative state: a tuple
-    // match skips the read, anything else is streamed exactly as before).
+    // Hash every file in one pass on a bounded pool of threads. The store's
+    // historical stat table never skips content reads: matching metadata
+    // cannot establish that current bytes still match a saved digest.
     let root_id = root_identity(root_path);
     let cache = checkpoint_capture::StatCacheOptions::new(checkpoint_capture::cache_file_for(
         &store.paths.root,

@@ -17,7 +17,7 @@ checkpoint-integrity = { path = "../checkpoint-integrity" }
 # closed — no deterministic fallback.
 getrandom = { workspace = true }
 zeroize = { workspace = true }
-# Streaming sha256 for the dedup content leg: the existing object's bytes
+# Streaming sha256 for corruption details and repair: mismatching bytes
 # are hashed THROUGH THE HELD HANDLE (continuous witness), which the fs
 # crate's path-based hash_file_streaming cannot express. Same workspace
 # version checkpoint-fs uses; no new lockfile packages.

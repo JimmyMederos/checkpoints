@@ -1,44 +1,27 @@
-//! The stat cache: a NON-AUTHORITATIVE memo of "this path, with exactly this
-//! stat tuple, hashed to H", in the spirit of git's index and jj's tree
-//! state. It exists to avoid re-reading and re-hashing files that have not
-//! changed; it can never be a source of truth.
+//! A historical memo of "this path, with this stat tuple, hashed to H".
+//! Metadata is NOT evidence that current content still hashes to H. Dirty
+//! shared mmap pages can change without another timestamp update; timestamp
+//! restoration and platform-specific metadata limits provide other examples.
 //!
 //! # The law
 //!
-//! The cache can only ever cause MORE hashing, never a wrong hash:
+//! Capture and observation ALWAYS read and hash current source bytes. A
+//! cached digest never supplies a manifest entry or a comparison result.
+//! The table is retained for API/format compatibility; identical rows are
+//! carried forward only AFTER a fresh read verifies their digest and stamp.
 //!
 //! - any parse error, checksum failure, version mismatch, foreign root,
 //!   oversize file or unreadable file loads as an EMPTY cache (never a
 //!   refusal, never partial trust);
-//! - an entry is consulted only for a path whose fresh stat tuple is
-//!   field-for-field equal to the stored one (size, mtime, ctime where the
-//!   platform has it, birth time where the fs has it, inode and device where
-//!   the platform has them, st_mode);
-//! - RACY protection (git's racy-index rule, made per entry): an entry is
-//!   trusted only if its mtime AND ctime are strictly older than the moment
-//!   the file's bytes began to be read, minus a safety margin
-//!   ([`DEFAULT_RACY_MARGIN`], 2 s: the coarsest timestamp granularity in
-//!   common use is FAT's 2 s). A write landing after that moment gets a
-//!   timestamp no older than `read_at - granularity`, so it either changes
-//!   the tuple or the entry was never trusted in the first place;
-//! - an entry is only ever RECORDED from a read whose before/after handle
-//!   stats are identical, so a file that changed while being read is never
-//!   cached;
-//! - missing fields mean less caching, never different answers: a platform
-//!   that cannot observe mtime caches nothing; one without ctime/inode
-//!   (Windows through std) trusts a smaller tuple (see the platform limits).
-//!
-//! # Platform limits, stated honestly
-//!
-//! On Unix a same-size in-place edit that restores the old mtime (utimes) is
-//! still caught because ctime moves and cannot be set from userspace. On
-//! Windows, std exposes size, last-write time, creation time and attributes
-//! but NOT the change time or the file id (both are nightly-only), so an
-//! in-place same-size edit whose last-write time is forged back to its old
-//! value is NOT detected there; an ordinary edit (new last-write time) or a
-//! replaced file (new creation time) is. Filesystems whose clocks disagree
-//! with this machine's by more than the margin (network mounts) while having
-//! coarse timestamps weaken the racy rule the same way they weaken git's.
+//! - [`StatCache::lookup`] returns a historical candidate only when the
+//!   stat tuple matches and its timestamps precede the original read by
+//!   the configured margin. This heuristic NEVER proves current content;
+//! - an entry is only RECORDED when before/after stat observations agree
+//!   and the hashed byte count matches. Equality does not establish that
+//!   bytes stayed unchanged during the read or afterward;
+//! - missing fields affect only the recorded observations, never the
+//!   returned content digest. No platform depends on timestamps for content
+//!   correctness.
 //!
 //! Store location, format and bounds: one file per capture root under the
 //! store's `cache/` directory, written atomically (temp + rename, no fsync:
@@ -52,8 +35,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::Digest;
 
-/// The default racy margin: strictly more than the coarsest timestamp
-/// granularity in common use (FAT, 2 s).
+/// The historical candidate filter's default timestamp margin (FAT: 2 s).
+/// A margin cannot make a metadata match prove content equality.
 pub const DEFAULT_RACY_MARGIN: Duration = Duration::from_secs(2);
 
 /// Hard bound on the cache file read back (a bigger file is ignored).
@@ -96,7 +79,7 @@ fn system_time_ns(t: SystemTime) -> i128 {
 }
 
 /// Everything a stat observation says about one regular file. Equality of
-/// the whole tuple is the cache's validity test.
+/// the whole tuple does not prove content equality.
 ///
 /// The walk keeps one of these per file of the tree, so it is stored
 /// compactly (56 bytes, not 128): timestamps as `i64` nanoseconds since the
@@ -222,8 +205,8 @@ impl StatStamp {
 
     /// Is `other` this same observation apart from the change time? A change
     /// time moves for reasons that leave the content alone (another name of a
-    /// hard link unlinked, a chmod, a chown); everything else here (size,
-    /// modification time, inode, birth time, device, mode) moves when the
+    /// hard link unlinked, a chmod, a chown); the other fields (size,
+    /// modification time, inode, birth time, device, mode) may move when the
     /// file is written or replaced. Equality of the rest is NOT proof the
     /// content is the same (a write inside one timestamp tick keeps them), so
     /// a caller that acts on it re-reads the content.
@@ -278,7 +261,7 @@ impl Learned {
     }
 }
 
-/// Where the cache lives and how paranoid it is.
+/// Where the historical table lives and its candidate timestamp filter.
 #[derive(Debug, Clone)]
 pub struct StatCacheOptions {
     /// The cache file.
@@ -348,22 +331,26 @@ impl StatCache {
         cache
     }
 
-    /// The cached hash (hex) for `rel` iff the stored tuple equals `stamp`
-    /// and the entry is not racy.
+    /// A HISTORICAL candidate hash (hex) for `rel` iff the stored tuple
+    /// equals `stamp` and the entry passes the timestamp-margin heuristic.
+    /// Even a matching, old tuple can name different current bytes: callers
+    /// must read and hash the content before accepting a digest. Capture
+    /// and observation never use this method to skip reads.
     pub fn lookup(&self, rel: &str, stamp: &StatStamp) -> Option<String> {
         let entry = self.entries.get(rel)?;
         if entry.stamp != *stamp {
             return None;
         }
         // Racy: the newest timestamp is not strictly older than the read
-        // start minus the margin. Such an entry is never trusted.
+        // start minus the margin. Do not offer such an entry as a candidate.
         if entry.stamp.newest_ns() >= entry.read_at_ns.saturating_sub(self.racy_margin_ns) {
             return None;
         }
         Some(bytes_to_hex(&entry.hash))
     }
 
-    /// Carry a still-valid entry forward unchanged into a new generation.
+    /// Carry a historical entry forward unchanged into a new generation.
+    /// This does not establish its agreement with current source bytes.
     pub fn carry(&self, rel: &str, into: &mut StatCache) {
         if let Some(entry) = self.entries.get(rel) {
             into.entries.insert(rel.to_string(), entry.clone());
@@ -379,6 +366,29 @@ impl StatCache {
                 hash: learned.hash,
             },
         );
+    }
+
+    /// Record a row verified by a fresh content read. Preserve an identical
+    /// historical row (including its read time) to avoid cache-file writes.
+    /// Returns whether the recorded row differs from the previous table.
+    pub(crate) fn remember_verified(
+        &mut self,
+        rel: &str,
+        learned: Learned,
+        previous: Option<&StatCache>,
+    ) -> bool {
+        if let Some(previous) = previous {
+            if previous
+                .entries
+                .get(rel)
+                .is_some_and(|entry| entry.stamp == learned.stamp && entry.hash == learned.hash)
+            {
+                previous.carry(rel, self);
+                return false;
+            }
+        }
+        self.learn(rel, learned);
+        true
     }
 
     /// Persist atomically (temp file + rename). Best effort by contract:
@@ -631,14 +641,9 @@ where
 }
 
 /// The stat tuple of the regular file at `root_path`/`rel`, by ONE
-/// path-based lstat (no handle, no per-component opens: the rooted
-/// authority's walk costs a dozen syscalls per file, which would eat the
-/// whole point of the cache). This is a PROBE: its answer is only ever
-/// compared for equality against a stored tuple that includes device and
-/// inode, so a path trick (swapped directory, symlinked component) can at
-/// worst point it at a different inode, which then fails the comparison, or
-/// at the very same inode, whose content is by definition the cached one.
-/// Every byte actually READ still goes through the rooted authority.
+/// path-based lstat (no handle, no per-component opens). This is a metadata
+/// observation for recording historical rows, never proof of content or
+/// path authority. Every byte read goes through the rooted authority.
 pub fn probe_stamp(root_path: &Path, rel: &str) -> Option<StatStamp> {
     let mut path = root_path.to_path_buf();
     path.extend(rel.split('/'));
@@ -650,14 +655,13 @@ pub fn probe_stamp(root_path: &Path, rel: &str) -> Option<StatStamp> {
 pub type HashOutcome = Result<Option<String>, checkpoint_format::CheckpointError>;
 
 /// Hash many files for OBSERVATION (diff): stream under `budget`, nothing
-/// retained. Each file is first probed against the cache (open + fstat, a
-/// tuple match skips the read); misses stream through the rooted authority's
-/// own `hash_file_streaming` (so errors and budgets are unchanged) on a
-/// bounded pool of threads. Results come back in `paths` order. A new cache
-/// generation is persisted best-effort.
+/// retained. EVERY file streams through the rooted authority's own
+/// `hash_file_streaming` under the current budget on a bounded pool of
+/// threads. Metadata-only digest acceptance is never allowed. Results come
+/// back in `paths` order. Changed historical rows are persisted best-effort.
 ///
-/// A row is recorded only when the stat tuple observed on a handle opened
-/// BEFORE the read equals the tuple on a handle opened AFTER it, and the
+/// A row is recorded only when the stat tuple observed by lstat BEFORE
+/// the read equals the tuple observed by lstat AFTER it, and the
 /// number of bytes hashed equals the size in that tuple.
 pub fn hash_files_cached<D>(
     root_path: &Path,
@@ -675,10 +679,9 @@ where
 
 /// [`hash_files_cached`] for a caller that already holds each file's stat
 /// from a rooted walk (`stamps[i]` belongs to `paths[i]`): a `Some` stamp is
-/// used as the probe instead of stat-ing the path again, and a `None` (or
-/// absent `stamps`) probes by path as before. The stamp only ever selects a
-/// cache entry or not; a hit still requires every field to equal the stored
-/// tuple, and a row is only learned when a stat AFTER the read equals it.
+/// used as the pre-read metadata observation, and a `None` (or absent
+/// `stamps`) observes by path. Stamps NEVER skip content reads. A historical
+/// row is only learned when a stat AFTER the read equals this observation.
 pub fn hash_files_cached_stamped<D>(
     root_path: &Path,
     root: &checkpoint_fs::RootedDir<D>,
@@ -692,88 +695,38 @@ where
     D: checkpoint_fs::backend::DirHandle + Sync,
 {
     debug_assert!(stamps.is_none_or(|s| s.len() == paths.len()));
-    let old = match options {
-        Some(options) => StatCache::load(options, root_identity),
-        None => StatCache::empty(DEFAULT_RACY_MARGIN),
-    };
+    let old = options.map(|options| StatCache::load(options, root_identity));
     let caching = options.is_some();
     let stamp_of = |rel: &str| probe_stamp(root_path, rel);
-    enum Learn {
-        Carried,
-        New(Learned),
-        Nothing,
-    }
-    let rows: Vec<(HashOutcome, Learn)> = if !caching {
-        run_ordered(paths, default_threads(), |_, rel: &String| {
-            (
-                root.hash_file_streaming(rel, budget)
-                    .map(|found| found.map(|(_, hex)| hex)),
-                Learn::Nothing,
-            )
-        })
-    } else {
-        // Phase 1: the cache probe. With the walk's own stats in hand it is
-        // a hash lookup per file, cheaper than handing the files to threads;
-        // otherwise each path is stat-ed, in parallel.
-        let probe = |index: usize, rel: &String| -> (Option<StatStamp>, Option<String>) {
-            let before = match stamps.and_then(|s| s[index]) {
-                Some(walked) => Some(walked),
-                None => stamp_of(rel),
+    let rows: Vec<(HashOutcome, Option<Learned>)> =
+        run_ordered(paths, default_threads(), |index, rel: &String| {
+            let before = if caching {
+                match stamps.and_then(|s| s[index]) {
+                    Some(walked) => Some(walked),
+                    None => stamp_of(rel),
+                }
+            } else {
+                None
             };
-            let hit = before.as_ref().and_then(|stamp| old.lookup(rel, stamp));
-            (before, hit)
-        };
-        let all_walked = stamps.is_some_and(|s| s.iter().all(Option::is_some));
-        let probes: Vec<(Option<StatStamp>, Option<String>)> = if all_walked {
-            paths
-                .iter()
-                .enumerate()
-                .map(|(i, rel)| probe(i, rel))
-                .collect()
-        } else {
-            run_ordered(paths, default_threads(), probe)
-        };
-        // Phase 2: read what the cache could not vouch for, in parallel.
-        let misses: Vec<usize> = (0..paths.len())
-            .filter(|&index| probes[index].1.is_none())
-            .collect();
-        let mut read = run_ordered(&misses, default_threads(), |_, &index| {
-            let rel = &paths[index];
-            let before = probes[index].0;
             let read_at = now_ns();
             match root.hash_file_streaming(rel, budget) {
                 Ok(Some((outcome, hex))) => {
                     let learned = before
                         .filter(|b| b.size == outcome.bytes && stamp_of(rel).as_ref() == Some(b))
-                        .and_then(|b| Learned::new(b, read_at, &hex))
-                        .map_or(Learn::Nothing, Learn::New);
+                        .and_then(|b| Learned::new(b, read_at, &hex));
                     (Ok(Some(hex)), learned)
                 }
-                Ok(None) => (Ok(None), Learn::Nothing),
-                Err(error) => (Err(error), Learn::Nothing),
+                Ok(None) => (Ok(None), None),
+                Err(error) => (Err(error), None),
             }
-        })
-        .into_iter();
-        probes
-            .into_iter()
-            .map(|(_, hit)| match hit {
-                Some(hex) => (Ok(Some(hex)), Learn::Carried),
-                None => read.next().expect("one read result per miss"),
-            })
-            .collect()
-    };
+        });
     let mut out = Vec::with_capacity(rows.len());
-    if caching {
+    if let Some(old) = &old {
         let mut next = StatCache::empty(old.racy_margin());
         let mut dirty = false;
         for (rel, (outcome, learn)) in paths.iter().zip(rows) {
-            match learn {
-                Learn::Carried => old.carry(rel, &mut next),
-                Learn::New(learned) => {
-                    next.learn(rel, learned);
-                    dirty = true;
-                }
-                Learn::Nothing => {}
+            if let Some(learned) = learn {
+                dirty |= next.remember_verified(rel, learned, Some(old));
             }
             out.push(outcome);
         }

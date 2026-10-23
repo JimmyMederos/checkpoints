@@ -156,6 +156,8 @@ fn store_owned_refusal_snapshot_is_exact() {
         "cli/no-env-key",
         "env/bad-payload",
         "env/entry-not-unicode",
+        // Also asserted by the streaming content-comparison unit tests.
+        "fs/budget-exceeded",
         // matched (not raised) by lock reclaim/release and CAS repair when a
         // witnessed rename finds a different inode at the name
         "fs/file-identity-changed",

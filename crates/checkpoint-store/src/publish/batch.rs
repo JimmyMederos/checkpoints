@@ -546,7 +546,7 @@ impl<'p> PublishBatch<'p> {
         if self.packs.is_some() && size < PACK_OBJECT_LIMIT {
             return self.publish_packed(hash, raw, bytes);
         }
-        match self.publisher.verified_object_at_address(&hash, size)? {
+        match self.publisher.verified_object_at_address(&hash, bytes)? {
             AddressVerdict::Verified => {
                 self.dedup_shards.insert(hash.shard().to_string());
                 return Ok(PublishedReceipt {

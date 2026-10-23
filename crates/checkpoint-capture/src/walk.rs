@@ -38,8 +38,8 @@
 //! kernel about each entry RELATIVE TO THAT HANDLE (`statx(dirfd, name,
 //! AT_SYMLINK_NOFOLLOW)` on Linux): one syscall per file, no per-file path
 //! resolution, no file opened. The stat it makes is kept
-//! ([`WalkedEntry::stamp`]) so the stat cache can be consulted without a
-//! second one, and a file is opened only when its content must be read.
+//! ([`WalkedEntry::stamp`]) for metadata observations and historical cache
+//! recording. Capture and content comparison still read every selected file.
 //! Statting on a thread pool was measured and does not pay on a warm tree
 //! (same CPU, same wall), so files are statted inline, in discovery order.
 
@@ -102,8 +102,9 @@ pub struct WalkedEntry {
     pub kind: WalkEntryKind,
     /// The stat tuple of the walk's own lstat of this file, when the
     /// platform's rooted backend reports one in that same call (Linux). It
-    /// is what the stat cache is probed with; `None` means the prober must
-    /// stat the path itself. Always `None` for links.
+    /// can be used as the pre-read metadata observation when recording a
+    /// historical cache row. It never proves unchanged content. Always
+    /// `None` for links.
     pub stamp: Option<StatStamp>,
 }
 
@@ -794,8 +795,8 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
     }
 
     fn push_file(&mut self, rel: String, meta: checkpoint_fs::EntryMeta) {
-        // The stat tuple the cache compares comes from THIS lstat, so a
-        // no-change run asks the kernel about each file exactly once.
+        // Reuse THIS lstat as a metadata observation; content readers still
+        // inspect and hash files through the rooted authority.
         let stamp = meta
             .facts
             .and_then(|facts| StatStamp::from_facts(meta.len, &facts));

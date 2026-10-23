@@ -37,11 +37,9 @@ impl checkpoint_capture::payload::CaptureSink for PublishingSink<'_, '_> {
             .into_string())
     }
 
-    /// Stat-cache support: the batch already staged this object, or an
-    /// object of exactly `size` bytes already sits at the address. A plain
-    /// lstat, never a read: the stat cache is non-authoritative, and the
-    /// object's bytes are still verified by `verify`/`fsck` and by every real
-    /// publish of the same content.
+    /// Historical presence hint, retained for the CaptureSink API. Capture
+    /// always calls blob_prehashed instead, so dedup verifies existing
+    /// content and can repair corruption rather than accepting a size match.
     fn has_blob(&mut self, hash: &str, size: u64) -> bool {
         self.batch.holds(hash, size)
     }

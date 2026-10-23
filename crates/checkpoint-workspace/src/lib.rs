@@ -15,7 +15,7 @@
 //! - [`registry`]: the registry of adopted working trees and their in-tree marker.
 //! - [`git`]: version-control facts from the `git` executable, or "unknown".
 //! - [`saved`]: whether the store's current head already holds the project
-//!   data, via the stat cache.
+//!   data, by reading and comparing its content.
 //! - [`status`]: the three together, and the stable `--json` document.
 //! - [`starter`]: the `.ckptignore` that `ckpt init` offers a new project.
 //! - [`reclaim`]: the one part that acts. `ws save` onto the workspace's own

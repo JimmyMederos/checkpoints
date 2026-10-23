@@ -3,8 +3,9 @@
 //! [`workspace_status`] walks the tree once under the project's
 //! `.ckptignore`, asks git (side by side with the walk) what it tracks,
 //! compares the project data with the store's current head, and returns the
-//! facts. It never writes to the tree; the only file it can touch is the
-//! store's own stat cache, exactly as `diff` does.
+//! facts. File comparisons read current bytes even when stat metadata matches.
+//! It never writes to the tree; its only write is the store's derived stat
+//! cache, exactly as `diff` does.
 //!
 //! # `--json` document (schema 1, stable)
 //!

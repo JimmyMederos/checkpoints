@@ -204,7 +204,7 @@ fn batched_stats_see_every_file_exactly_once_in_order() {
 }
 
 /// On Linux the walk's own stat IS the stat-cache stamp: the tuple a path
-/// probe reads, field for field, so the cache can be consulted without a
+/// probe reads, field for field, so a historical row can be recorded without a
 /// second stat. Links carry none.
 #[cfg(target_os = "linux")]
 #[test]

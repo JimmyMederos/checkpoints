@@ -28,6 +28,8 @@
 //!   `files/changed-during-capture`. The recorded size is the length
 //!   actually hashed, never the walk-time size. Unreachable on quiescent
 //!   inputs.
+//! - **fresh content**: capture and hash APIs read every selected file.
+//!   Matching metadata never supplies a digest; blob reuse follows hashing.
 //! - **bounded walk** ([`walk`]): explicit depth/count budgets whose breach
 //!   refuses `files/walk-budget-exceeded`.
 //! - **UTF-16 sort order**, independent of any locale: both

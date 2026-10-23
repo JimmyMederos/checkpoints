@@ -46,9 +46,10 @@
 //!    this call itself knows because it holds the payload — refuses typed
 //!    `cas/corrupt-object` with detail `{hash, actual: "size-mismatch",
 //!    quarantined: null}` (the reader's verdict shape);
-//! 3. **bounded rehash**: equal size stream-hashes EXACTLY `bytes.len()`
-//!    bytes (the budget IS the expected size — bounded by construction,
-//!    zero unbounded memory) and compares against the address; a mismatch
+//! 3. **bounded content comparison**: equal size compares EXACTLY `bytes.len()`
+//!    bytes with the immutable input whose address was just computed (the
+//!    budget IS the expected size — bounded by construction, constant scratch
+//!    memory). Equality requires EOF too; a mismatch
 //!    refuses typed `cas/corrupt-object` as today.
 //!
 //! A match returns `deduped = true`; the success surfaces (`deduped` receipt
@@ -115,13 +116,14 @@
 //! 3. **fstat** via [`checkpoint_fs::backend::file_identity`]: a non-file
 //!    or wrong-size occupant refuses `cas/corrupt-object` with
 //!    `{actual: "size-mismatch"}` exactly as before, zero content read;
-//! 4. **stream-hash THROUGH THE HELD HANDLE** under
+//! 4. **compare THROUGH THE HELD HANDLE** with the just-hashed input, under
 //!    `ByteBudget { role: "cas-object", bytes: expected_len }`; mismatch →
-//!    `cas/corrupt-object` as before;
+//!    corruption handling as before. Matching bytes are not hashed again;
 //! 5. **FINAL ADDRESS WITNESS**: the name is re-derived through a FRESH
 //!    authority walk (promote's directory-leg discipline) and must STILL
-//!    resolve — no-follow reopen — to THE SAME inode that was just hashed;
-//!    any swap/replacement refuses typed `cas/address-unverified`;
+//!    resolve — no-follow reopen — to THE SAME inode that was just compared;
+//!    any swap/replacement refuses typed `cas/address-unverified`. Its full
+//!    content is compared AGAIN, including on platforms without file identity;
 //! 6. **POST**: [`RootedDir::revalidate_binding`] once more immediately
 //!    BEFORE `deduped: true` is returned.
 //!
@@ -201,7 +203,7 @@ fn seam_on_boundary(boundary: &str) {
 pub trait DedupProbe: Send + Sync {
     /// Called after the existing object has been OPENED through the root
     /// authority, fstat-witnessed and its identity recorded, BEFORE the
-    /// content leg hashes the held handle. Fires with the hex address.
+    /// content leg compares the held handle. Fires with the hex address.
     fn on_object_opened(&self, _hash: &str) {}
     /// Called after the content leg verified the held handle's bytes
     /// against their address, BEFORE the final-address witness re-derives
@@ -429,7 +431,7 @@ impl Publisher {
     /// see the module doc's guard chain): PRE root-binding revalidation;
     /// no-follow open THROUGH the root authority with the handle HELD as the
     /// continuous witness; fstat type/size gate (zero content read on
-    /// mismatch); stream-hash THROUGH THE HELD HANDLE under the role-derived
+    /// mismatch); compare THROUGH THE HELD HANDLE under the role-derived
     /// budget; the [`DedupProbe`] seam; FINAL ADDRESS WITNESS (fresh
     /// authority walk + no-follow reopen + inode identity compare); POST
     /// root-binding revalidation immediately before `deduped: true`.
@@ -442,15 +444,16 @@ impl Publisher {
     /// nothing certified. `Err(fs/root-identity-changed)` = the store path
     /// stopped naming the witnessed inode before/after verification.
     ///
-    /// ROLE-DERIVED PROTOCOL (streaming, role-specific budgets):
-    /// `expected_len` is `bytes.len()` — the size
-    /// this very call holds — never a global constant, so idempotency holds
-    /// at every payload size.
+    /// ROLE-DERIVED PROTOCOL (streaming, role-specific budgets): `hash` must
+    /// have just been computed from `expected` (the prehashed batch entry point
+    /// has that same existing contract). Compare those immutable bytes, not a
+    /// cache. Their length is the budget, so idempotency holds at every size.
     fn verified_object_at_address(
         &self,
         hash: &ContentHash,
-        expected_len: u64,
+        expected: &[u8],
     ) -> Result<AddressVerdict, CheckpointError> {
+        let expected_len = expected.len() as u64;
         // 1. PRE: the store path must still name the witnessed inode before
         // anything is read — a swapped root refuses typed here instead of
         // verifying a DETACHED tree.
@@ -479,7 +482,7 @@ impl Publisher {
         };
         // fstat ON THE HELD HANDLE via file_identity: closes the
         // lstat→open window and records THE INODE whose bytes are about to
-        // be hashed — the identity the final-address witness compares
+        // be compared — the identity the final-address witness compares
         // against.
         let stat = held
             .metadata()
@@ -490,24 +493,20 @@ impl Publisher {
         if stat.len() != expected_len {
             return Ok(AddressVerdict::Corrupt);
         }
-        let hashed_identity = self
+        let verified_identity = self
             .identity
             .witness(&held)
             .map_err(|e| checkpoint_fs::error::io(e, "witness dedup identity", &rel))?;
 
         // Injection seam #1: the occupant is opened, witnessed, sized — an
-        // attacker may act before its bytes are hashed.
+        // writer may act before its bytes are compared.
         self.dedup_probe.on_object_opened(hash.as_str());
 
-        // 4. stream-hash THROUGH THE HELD HANDLE under the role budget (the
-        // budget IS the expected size — bounded by construction, zero
-        // unbounded memory at every payload size).
-        let budget = ByteBudget {
-            role: "cas-object",
-            bytes: expected_len,
-        };
-        let actual = Self::stream_hash_held(&mut held, budget, &rel)?;
-        if actual != hash.as_str() {
+        // 4. Compare every byte THROUGH THE HELD HANDLE against the immutable
+        // input whose digest the caller just computed. Exact equality proves
+        // the same content without redundantly hashing matching bytes. The
+        // budget remains exactly expected.len(), not a cached size or digest.
+        if content::compare_held(&mut held, expected, &rel)?.is_some() {
             return Ok(AddressVerdict::Corrupt);
         }
 
@@ -517,7 +516,7 @@ impl Publisher {
 
         // 5. FINAL ADDRESS WITNESS: re-derive the name through a FRESH
         // authority walk (promote's directory-leg discipline) and confirm it
-        // STILL resolves — no-follow reopen — to THE SAME inode just hashed.
+        // STILL resolves — no-follow reopen — to THE SAME inode just compared.
         let fresh = match self.root.open_regular_file(&rel) {
             Ok(Some(file)) => file,
             Ok(None) => return Err(self.address_unverified_error(hash, "absent")),
@@ -535,7 +534,7 @@ impl Publisher {
             }
         };
         if let (Some(witnessed), Some(now)) = (
-            hashed_identity,
+            verified_identity,
             self.identity
                 .witness(&fresh)
                 .map_err(|e| checkpoint_fs::error::io(e, "witness dedup address", &rel))?,
@@ -550,13 +549,12 @@ impl Publisher {
         // rewrite after step 4 changes content WITHOUT changing identity,
         // and on platforms where `file_identity` answers None even a
         // wholesale final-name replacement passes the identity leg. So the
-        // freshly reopened handle is hashed AGAIN under the same exact-length
-        // role budget and must equal the expected content address — on EVERY
+        // freshly reopened handle is compared AGAIN under the same exact-length
+        // role budget and must equal the expected content bytes — on EVERY
         // platform, unconditionally. The identity comparison above remains
         // as an additional guard where available.
         let mut fresh = fresh;
-        let witness_digest = Self::stream_hash_held(&mut fresh, budget, &rel)?;
-        if witness_digest != hash.as_str() {
+        if let Some(witness_digest) = content::compare_held(&mut fresh, expected, &rel)? {
             // The occupant at the address does not hash to its address:
             // the reader's own verdict shape, not a promote-shaped refusal.
             return Err(self.corrupt_object_error(hash, &witness_digest));
@@ -718,7 +716,7 @@ impl Publisher {
         // this call's payload length (see `verified_object_at_address`).
         let mut repaired = None;
         let mut undo: Option<(String, StagedRemoval)> = None;
-        match self.verified_object_at_address(&hash, size)? {
+        match self.verified_object_at_address(&hash, bytes)? {
             AddressVerdict::Verified => {
                 // The occupant is not ours: whoever wrote it may have died
                 // between its rename and the shard directory fsync, and the
@@ -785,6 +783,7 @@ impl Publisher {
 }
 
 mod batch;
+mod content;
 mod packs;
 mod repack;
 mod revalidate;

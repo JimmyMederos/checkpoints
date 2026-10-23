@@ -16,11 +16,10 @@
 //!
 //! Cost: the walk already holds each file's size. A file whose size or mode
 //! differs from the manifest is changed without reading it. Only same-size
-//! files are hashed, through the store's stat cache
-//! ([`checkpoint_capture::hash_files_cached`]), so a tree that has not
-//! changed since the last save or status re-reads nothing. The cache file is
-//! the one write this module can cause, it is the store's own derived,
-//! non-authoritative state, and `diff` writes the same file the same way.
+//! files are read and hashed on every comparison
+//! ([`checkpoint_capture::hash_files_cached`]); matching stat metadata cannot
+//! prove unchanged bytes. The derived cache file is the one write this module
+//! can cause, and `diff` writes the same non-authoritative hints.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -316,8 +315,8 @@ pub fn check(
     let root_id = root_identity(root);
     let cache = StatCacheOptions::new(cache_file_for(store_root, &root_id));
     let mut hasher = |paths: &[String]| -> Vec<HashOutcome> {
-        // The walk already statted every file: hand those stats to the
-        // cache probe instead of stat-ing each path again.
+        // The walk's stats are cache metadata hints only; the comparison
+        // still reads and hashes each file's current content.
         let stamps = stamps_for(entries, paths);
         hash_files_cached_stamped(
             root,

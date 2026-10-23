@@ -26,13 +26,14 @@ use sha2::Digest;
 pub use crate::ignore::in_selection;
 use crate::ignore::{read_ignore, IgnoreSet};
 use crate::stable_read::{read_buffered, RaceProbe, MAX_CAPTURE_FILE_BYTES};
-use crate::stat_cache::{default_threads, probe_stamp, run_ordered, StatCache, StatCacheOptions};
+use crate::stat_cache::{StatCache, StatCacheOptions};
 use crate::utf16_code_unit_cmp;
 use crate::walk::{walk_tree, Boundary, WalkBudgets, WalkEntryKind};
 
 /// The publisher seam: content reaches the caller's store in ONE pass.
 /// Called exactly once per captured file with that file's COMPLETE bytes,
-/// returning the content address (sha256 hex) it published.
+/// returning the content address (sha256 hex) it published. The sink owns
+/// verified deduplication and repair of corrupt content at that address.
 pub trait CaptureSink {
     fn blob(&mut self, bytes: &[u8]) -> Result<String, CheckpointError>;
 
@@ -50,10 +51,10 @@ pub trait CaptureSink {
     }
 
     /// Cheap, non-authoritative question: does the sink already hold a blob
-    /// at `hash` of exactly `size` bytes? Only a `true` answer lets the
-    /// stat cache skip reading an unchanged file (a cached hash is useless
-    /// if the content it names is not in the store). The default `false`
-    /// is always safe: the file is simply read.
+    /// at `hash` of exactly `size` bytes? Retained for API compatibility.
+    /// Capture does not use this hint: it neither proves current source
+    /// content nor verifies the stored blob. Every file goes through
+    /// `blob_prehashed` so the sink can verify deduplication and repair.
     fn has_blob(&mut self, _hash: &str, _size: u64) -> bool {
         false
     }
@@ -324,9 +325,8 @@ pub struct CaptureOutcome {
 }
 
 /// Capture a tree into a FILES payload. Every recorded file passed the
-/// stability protocol ([`read_for_capture`]); every blob went to `sink`
-/// exactly once; the envelope is assembled as data for the STORE lane to
-/// publish.
+/// stability protocol ([`read_buffered`]); every blob went to `sink`
+/// exactly once; the envelope is assembled as data for the STORE lane to publish.
 ///
 /// Out-of-scope is NOT `skipped`: the walk runs
 /// whole (so boundaries stay enforced and budgets bounded), then selection
@@ -360,19 +360,11 @@ fn pipeline_threads() -> usize {
         .clamp(1, 16)
 }
 
-/// What the cheap probe learned about one file before any read.
-enum Probe {
-    /// The stat tuple matched a non-racy cache entry: (hash, size).
-    Hit(String, u64),
-    Miss,
-}
-
-/// [`capture_files`] with the stat cache (`cache = Some`): files whose stat
-/// tuple matches a non-racy cache entry AND whose blob the sink already
-/// holds are not read; every other file goes through the stable-read
-/// protocol on a bounded pool of OS threads. The manifest is byte-identical
-/// to a cache-less capture in every case: the cache can only add reads.
-/// The cache is rewritten (best effort) after a successful capture.
+/// [`capture_files`] with optional stat-cache recording. Every selected file
+/// goes through the stable-read protocol on a bounded pool of OS threads:
+/// unchanged metadata cannot prove unchanged bytes (including dirty mmap
+/// pages). The sink receives the current bytes and digest for verified dedup.
+/// The cache is rewritten best-effort when its recorded rows change.
 pub fn capture_files_cached<D, S, P>(
     root_path: &Path,
     root: &RootedDir<D>,
@@ -415,10 +407,8 @@ where
             .collect(),
     };
 
-    // Phase A: cheap probe of every selected file against the stat cache
-    // (open + fstat, parallel). Phase B reads what the probe could not
-    // vouch for, in bounded parallel batches, and feeds the sink in walk
-    // order. The final UTF-16 sort happens after reading.
+    // Cached metadata is historical evidence only. Every selected file is
+    // read; the old table only avoids rewriting identical cache rows.
     let cache_identity = root_identity(root_path);
     let old_cache = cache.map(|options| StatCache::load(options, &cache_identity));
     let file_entries: Vec<&str> = selected
@@ -426,103 +416,48 @@ where
         .filter(|entry| matches!(entry.kind, WalkEntryKind::File { .. }))
         .map(|entry| entry.path.as_str())
         .collect();
-    // The walk's own lstat of each file, parallel to `file_entries`: the
-    // probe uses it instead of stat-ing the path a second time.
-    let file_stamps: Vec<Option<crate::stat_cache::StatStamp>> = selected
-        .iter()
-        .filter(|entry| matches!(entry.kind, WalkEntryKind::File { .. }))
-        .map(|entry| entry.stamp)
-        .collect();
     let max_bytes = request.max_file_bytes;
-    let probes: Vec<Probe> = match &old_cache {
-        Some(old) if !old.is_empty() => {
-            // A hash lookup per file: cheap enough that threads only help
-            // when the stamp has to be fetched from the kernel.
-            let threads = if file_stamps.iter().all(Option::is_some) {
-                1
-            } else {
-                default_threads()
-            };
-            run_ordered(&file_entries, threads, |index, rel| {
-                let stamp = match file_stamps[index] {
-                    Some(walked) => walked,
-                    None => match probe_stamp(root_path, rel) {
-                        Some(probed) => probed,
-                        None => return Probe::Miss,
-                    },
-                };
-                // A lowered ceiling must still refuse: the read path owns
-                // that.
-                if stamp.size() > max_bytes {
-                    return Probe::Miss;
-                }
-                match old.lookup(rel, &stamp) {
-                    Some(hash) => Probe::Hit(hash, stamp.size()),
-                    None => Probe::Miss,
-                }
-            })
-        }
-
-        _ => file_entries.iter().map(|_| Probe::Miss).collect(),
-    };
-
     let mut next_cache = cache.map(|options| StatCache::empty(options.racy_margin));
     let mut cache_dirty = false;
     // One slot per selected file, in file_entries order: (hash, size).
     let mut resolved: Vec<Option<(String, u64)>> = vec![None; file_entries.len()];
-    let mut to_read: Vec<usize> = Vec::new();
-    for (index, probe_result) in probes.into_iter().enumerate() {
-        match probe_result {
-            Probe::Hit(hash, size) if sink.has_blob(&hash, size) => {
-                if let (Some(old), Some(next)) = (&old_cache, next_cache.as_mut()) {
-                    old.carry(file_entries[index], next);
-                }
-                resolved[index] = Some((hash, size));
-            }
-            _ => to_read.push(index),
-        }
-    }
-    // Walk-time sizes only steer the read-ahead memory bound, so they are
-    // only gathered for the files that will actually be read.
-    let walk_sizes: Vec<u64> = if to_read.is_empty() {
-        Vec::new()
-    } else {
-        selected
-            .iter()
-            .filter_map(|entry| match &entry.kind {
-                WalkEntryKind::File { size, .. } => Some((*size).min(max_bytes)),
-                WalkEntryKind::Link { .. } => None,
-            })
-            .collect()
-    };
+    // Walk-time sizes only steer the read-ahead memory bound.
+    let walk_sizes: Vec<u64> = selected
+        .iter()
+        .filter_map(|entry| match &entry.kind {
+            WalkEntryKind::File { size, .. } => Some((*size).min(max_bytes)),
+            WalkEntryKind::Link { .. } => None,
+        })
+        .collect();
+    let file_indices: Vec<usize> = (0..file_entries.len()).collect();
     // Workers read + hash ahead of this thread, which feeds the sink in
     // walk order; bytes read ahead are bounded (see `pipeline`).
-    let threads = if to_read.len() < 2 {
+    let threads = if file_entries.len() < 2 {
         1
     } else {
         pipeline_threads()
     };
     crate::pipeline::run_pipelined(
-        &to_read,
+        &file_indices,
         threads,
         READ_AHEAD_BYTES,
         |&index| walk_sizes[index],
         |&index| read_buffered(root, file_entries[index], max_bytes, probe),
-        |position, result| -> Result<(), CheckpointError> {
-            let index = to_read[position];
+        |index, result| -> Result<(), CheckpointError> {
             // The first failure in walk order wins, deterministically.
             let buffered = result?;
             // THE SIZE RECORDED IS THE LENGTH ACTUALLY HASHED, not the walk-time belief.
             let size = buffered.bytes.len() as u64;
-            // Capture hashed exactly these bytes while it read them; the
-            // sink must not hash them a second time.
+            // The sink owns verified deduplication and corrupt-object repair.
+            // A presence/size hint cannot replace this call. Capture already
+            // hashed these exact bytes, so pass that digest to the sink.
             let hash = sink.blob_prehashed(&buffered.bytes, &buffered.hash)?;
             if let (Some(next), Some(learned)) = (next_cache.as_mut(), buffered.learned) {
                 // The cache value is our own streamed digest; it is only
                 // recorded when the sink's address agrees with it.
                 if hash == buffered.hash {
-                    next.learn(file_entries[index], learned);
-                    cache_dirty = true;
+                    cache_dirty |=
+                        next.remember_verified(file_entries[index], learned, old_cache.as_ref());
                 }
             }
             resolved[index] = Some((hash, size));
