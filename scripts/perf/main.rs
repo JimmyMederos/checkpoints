@@ -59,7 +59,7 @@ impl Options {
         } else {
             8
         };
-        if !(2..=1000).contains(&rounds) || rounds % 2 != 0 {
+        if !(2..=1000).contains(&rounds) || !rounds.is_multiple_of(2) {
             return Err("rounds must be even and between 2 and 1000".into());
         }
         let parent = fs::canonicalize(&args[0])?;
@@ -355,7 +355,7 @@ struct Sample {
 fn stats(mut values: Vec<f64>) -> (f64, f64, f64) {
     values.sort_by(f64::total_cmp);
     let n = values.len();
-    let median = if n % 2 == 0 {
+    let median = if n.is_multiple_of(2) {
         (values[n / 2 - 1] + values[n / 2]) / 2.0
     } else {
         values[n / 2]
@@ -632,10 +632,10 @@ fn benchmark(options: &Options, run: &Path) -> Result<()> {
         }
         check_fixture(&root, case, true)?;
     }
-    for index in 0..2 {
+    for (index, expected_hash) in before.iter().enumerate() {
         let after = sha256(&mut runner, &options.binaries[index])?;
         writeln!(metadata, "binary_{index}_sha256_after={after}")?;
-        if before[index] != after {
+        if *expected_hash != after {
             return Err(format!("binary {index} changed during benchmark").into());
         }
     }

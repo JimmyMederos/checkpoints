@@ -125,6 +125,45 @@ fn failed_run_retains_failure_receipt_and_exact_owned_path() {
     assert!(!run.join("SUCCESS").exists());
 }
 
+#[test]
+fn false_successful_cli_keeps_diagnostics_and_never_marks_success() {
+    let parent = scratch();
+    let source = parent.join("fake.rs");
+    write_new(
+        &source,
+        br#"fn main() { println!("{{\n  \"unchanged\": false\n}}"); }"#,
+    )
+    .unwrap();
+    let binary = parent.join(if cfg!(windows) { "fake.exe" } else { "fake" });
+    let output = Command::new("rustc")
+        .arg("--edition=2021")
+        .arg(&source)
+        .arg("-o")
+        .arg(&binary)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    let error = smoke(&binary, &parent).unwrap_err().to_string();
+    assert!(error.contains("expected unique unchanged=true"), "{error}");
+    let runs: Vec<_> = fs::read_dir(&parent)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("ckpt-perf-")
+        })
+        .collect();
+    assert_eq!(runs.len(), 1);
+    assert!(runs[0].join("FAILED.txt").is_file());
+    assert!(!runs[0].join("SUCCESS").exists());
+    assert!(error.contains("diagnostic logs"));
+    assert!(runs[0]
+        .join("1000smallfiles/source/file-0000.bin")
+        .is_file());
+}
+
 #[cfg(windows)]
 #[test]
 fn directory_checks_refuse_a_real_windows_junction_without_touching_target() {
@@ -134,9 +173,8 @@ fn directory_checks_refuse_a_real_windows_junction_without_touching_target() {
     write_new(&target.join("sentinel"), b"keep me").unwrap();
     let link = root.join("junction");
     let output = Command::new("cmd.exe")
-        .args(["/d", "/c", "mklink", "/J"])
-        .arg(&link)
-        .arg(&target)
+        .current_dir(&root)
+        .args(["/d", "/c", "mklink", "/J", "junction", "target-directory"])
         .output()
         .unwrap();
     assert!(output.status.success(), "{:?}", output);

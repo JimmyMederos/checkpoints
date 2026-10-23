@@ -25,7 +25,7 @@ fn real_cli_smoke_comparison_checks_samples_content_and_receipts() {
         .skip(1)
         .map(|line| line.split('\t').collect())
         .collect();
-    for group in rows.chunks_exact(8) {
+    for group in rows.as_chunks::<8>().0 {
         let observed: Vec<_> = group
             .iter()
             .map(|row| (row[1], row[2], row[3], row[4]))
