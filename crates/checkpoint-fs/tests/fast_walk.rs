@@ -163,6 +163,12 @@ impl SwapFixture {
                 cycles += 1;
                 match commands.try_recv() {
                     Ok(Command::Progress) => {
+                        // The cycle above may predate the reader's request.
+                        // Complete a NEW cycle after receiving it, so this
+                        // acknowledgement really lies between half-batches.
+                        self.exchange()?;
+                        self.exchange()?;
+                        cycles += 1;
                         if events.send(Phase::Progressed(cycles)).is_err() {
                             return Ok(());
                         }
