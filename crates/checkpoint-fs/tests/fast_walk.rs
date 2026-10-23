@@ -108,6 +108,12 @@ enum Command {
     Finish,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum IntendedUnwind {
+    Swap(Phase),
+    Absent(bool),
+}
+
 // Atomic exchange leaves no vacant `a`: durable_write is allowed to recreate
 // missing parents, so an unchecked rename/unlink/restore loop can strand its
 // original directory. The separate absent-parent schedule below retains that
@@ -461,14 +467,16 @@ fn ancestor_swap_restores_on_reader_unwind_at_each_phase() {
                 run_campaign(&root, &outside, mode, 1, |phase| {
                     if std::mem::discriminant(&phase) == std::mem::discriminant(&target) {
                         reached = true;
-                        panic!("intentional unwind at {phase:?}");
+                        std::panic::panic_any(IntendedUnwind::Swap(target));
                     }
                 });
             }));
             assert!(reached, "{mode}: did not reach intended {target:?}");
-            assert!(
-                result.is_err(),
-                "{mode}: expected intentional {target:?} panic"
+            let panic = result.expect_err("expected intentional swap panic");
+            assert_eq!(
+                panic.downcast_ref::<IntendedUnwind>(),
+                Some(&IntendedUnwind::Swap(target)),
+                "{mode}: cleanup replaced the intended reader panic"
             );
             assert_restored(&root, identity, &outside, mode);
         }
@@ -517,7 +525,7 @@ fn absent_parent_creation_preserves_and_restores_the_original() {
                     assert!(rooted.metadata("a/b/f").unwrap().is_none());
                     if target == Some(false) {
                         reached = true;
-                        panic!("intentional absent-parent unwind");
+                        std::panic::panic_any(IntendedUnwind::Absent(false));
                     }
                     rooted
                         .durable_write("a/b/new", INSIDE, PublishOptions::ATOMIC_ONLY)
@@ -533,7 +541,7 @@ fn absent_parent_creation_preserves_and_restores_the_original() {
                     assert!(!root.join("a.absent/b/new").try_exists().unwrap());
                     if target == Some(true) {
                         reached = true;
-                        panic!("intentional recreated-parent unwind");
+                        std::panic::panic_any(IntendedUnwind::Absent(true));
                     }
                 });
             }));
@@ -542,7 +550,12 @@ fn absent_parent_creation_preserves_and_restores_the_original() {
                     reached,
                     "{mode}: did not reach intended absence/recreation phase"
                 );
-                assert!(result.is_err());
+                let panic = result.expect_err("expected intentional absent-parent panic");
+                assert_eq!(
+                    panic.downcast_ref::<IntendedUnwind>(),
+                    Some(&IntendedUnwind::Absent(target.unwrap())),
+                    "{mode}: cleanup replaced the intended absent-parent panic"
+                );
             } else {
                 assert!(result.is_ok());
             }
