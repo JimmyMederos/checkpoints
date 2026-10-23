@@ -6,7 +6,11 @@ use std::thread::JoinHandle;
 
 use checkpoint_fs::budget::BudgetPolicy;
 use checkpoint_recover::recover::recover;
-use checkpoint_recover::store::StoreRoot;
+use checkpoint_recover::store::{RecordRow, StoreRoot};
+
+#[path = "record_swap.rs"]
+mod record_swap;
+use record_swap::{Phase, RecordSwap};
 
 use super::common::{self, put_manifest, put_record, record_json, TempDir};
 use super::support::{build_store, sentinel_record_json, ID, SENTINEL};
@@ -84,36 +88,114 @@ fn record_file_symlink_swap_race_never_serves_the_sentinel() {
     let dir = TempDir::new("race-record");
     let store = dir.path().join(".checkpoints");
     let manifest = put_manifest(&store, "[]");
-    put_record(&store, ID, &record_json(&manifest));
+    let honest = record_json(&manifest);
+    put_record(&store, ID, &honest);
     let record_path = store.join("records").join("aa").join(format!("{ID}.json"));
-    let parked = store.join("records").join("aa").join("parked.json");
     // The swapped-in record's bytes live ONLY outside the store.
     let outside = TempDir::new("race-record-sentinel");
     let sentinel = outside.path().join("record.json");
     std::fs::write(&sentinel, sentinel_record_json()).unwrap();
+    let sentinel_tree = common::tree_snapshot(outside.path());
 
     let root = StoreRoot::open(&store).expect("open store");
     let policy = BudgetPolicy::new();
-    let attacker = spawn_swap_attacker(record_path.clone(), parked, sentinel);
-    let mut ok_runs = 0;
+    assert_honest_record(
+        &root.list_records(&policy).expect("honest preflight"),
+        &honest,
+    );
+    let attacker = RecordSwap::spawn(record_path.clone(), sentinel.clone());
+    attacker.wait(Phase::Parked);
+    assert!(root
+        .list_records(&policy)
+        .expect("parked listing")
+        .is_empty());
+    attacker.advance();
+    attacker.wait(Phase::Symlink);
+    assert_eq!(std::fs::read_link(&record_path).unwrap(), sentinel);
+    let planted = root.list_records(&policy);
+    if let Ok(rows) = &planted {
+        assert_no_sentinel(rows);
+    }
+    assert!(
+        planted.is_err(),
+        "a held outside-record symlink must be refused"
+    );
+    attacker.advance();
+    attacker.wait(Phase::Honest);
+    assert_honest_record(
+        &root.list_records(&policy).expect("held honest read"),
+        &honest,
+    );
+    attacker.advance();
+    attacker.wait(Phase::Racing);
     for _ in 0..200 {
-        // Typed refusals and vanished-member ENOENTs are both honest
-        // answers to a mid-swap tree.
+        // Active mutation promises no successful read. Empty listings and
+        // typed refusals are legitimate; any record returned must be ours.
         if let Ok(rows) = root.list_records(&policy) {
-            ok_runs += 1;
-            for row in &rows {
-                let ts = checkpoint_recover::store::js_display(row.ts.as_ref());
-                assert_ne!(ts, SENTINEL, "the race served the sentinel record");
+            assert_no_sentinel(&rows);
+            if !rows.is_empty() {
+                assert_honest_record(&rows, &honest);
             }
         }
     }
-    drop(attacker);
-    assert!(ok_runs > 0, "the race never let an honest read through");
-    // The attacker is joined: the tree is quiescent for this check.
+    assert!(attacker.finish() > 0, "no free-running swap completed");
+    assert_honest_record(
+        &root.list_records(&policy).expect("honest final read"),
+        &honest,
+    );
     assert!(
-        !is_symlink(&record_path),
+        std::fs::symlink_metadata(&record_path).unwrap().is_file(),
         "the real record must be back in place"
     );
+    assert_eq!(std::fs::read(&record_path).unwrap(), honest.as_bytes());
+    assert!(!record_path.with_file_name("parked-record").exists());
+    assert_eq!(common::tree_snapshot(outside.path()), sentinel_tree);
+}
+
+fn assert_no_sentinel(rows: &[RecordRow]) {
+    for row in rows {
+        let ts = checkpoint_recover::store::js_display(row.ts.as_ref());
+        assert_ne!(ts, SENTINEL, "the race served the sentinel record");
+    }
+}
+
+fn assert_honest_record(rows: &[RecordRow], honest: &str) {
+    assert_no_sentinel(rows);
+    assert_eq!(rows.len(), 1, "the honest record must actually be listed");
+    assert_eq!(rows[0].id, ID);
+    let expected = checkpoint_format::parse::parse_json_bytes(honest.as_bytes()).unwrap();
+    assert_eq!(
+        checkpoint_format::JsonValue::Object(rows[0].record.clone()),
+        expected
+    );
+    assert_eq!(rows[0].ts.as_ref(), expected.as_object().unwrap().get("ts"));
+    assert_eq!(rows[0].lanes, ["files"]);
+}
+
+#[test]
+fn record_swap_restores_and_joins_when_the_reader_panics_in_any_phase() {
+    for phase in [Phase::Parked, Phase::Symlink, Phase::Honest, Phase::Racing] {
+        let dir = TempDir::new("record-swap-unwind");
+        let real = dir.path().join("record.json");
+        let sentinel = dir.path().join("outside.json");
+        std::fs::write(&real, b"honest").unwrap();
+        std::fs::write(&sentinel, SENTINEL).unwrap();
+        let result = std::panic::catch_unwind(|| {
+            let attacker = RecordSwap::spawn(real.clone(), sentinel.clone());
+            for current in [Phase::Parked, Phase::Symlink, Phase::Honest, Phase::Racing] {
+                attacker.wait(current);
+                if current == phase {
+                    panic!("reader panic at {phase:?}");
+                }
+                attacker.advance();
+            }
+        });
+        assert!(result.is_err());
+        assert!(std::fs::symlink_metadata(&real).unwrap().is_file());
+        assert_eq!(std::fs::read(&real).unwrap(), b"honest");
+        assert_eq!(std::fs::read(&sentinel).unwrap(), SENTINEL.as_bytes());
+        assert!(!real.with_file_name("parked-record").exists());
+    }
 }
 
 #[test]
