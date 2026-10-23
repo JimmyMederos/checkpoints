@@ -18,7 +18,7 @@
 //! - `canonical/api-number` — Rust-only boundary refusal for the finite
 //!   machine-output number that is deliberately non-persistable.
 
-use sha2::{Digest, Sha256};
+use crate::Sha256;
 
 use crate::error::{refusal, CheckpointError};
 use crate::parse::MAX_DEPTH;

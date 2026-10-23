@@ -4,7 +4,7 @@
 //! (number parsing and printing, string escaping, UTF-16 key order), and this
 //! crate reproduces them byte for byte. Dependencies per
 //! the policy (`docs/DEPENDENCY_POLICY.md`): currently
-//! only `sha2`; canonical serialization is never delegated.
+//! `sha2` and the content-hashing backend; canonical serialization is never delegated.
 //!
 //! # Decisions this crate pins down
 //!
@@ -96,6 +96,7 @@ pub mod os_code;
 pub mod parse;
 pub mod records;
 pub mod seam;
+mod sha256;
 mod time;
 pub mod value;
 
@@ -122,5 +123,6 @@ pub use records::{
     assert_supported_schema, compute_id, compute_integrity, decode_record, schema_major,
     verify_record, CheckpointRecord,
 };
+pub use sha256::Sha256;
 pub use time::{iso_ms_utc, iso_utc_parts, parse_iso_ms_utc};
 pub use value::{ApiNumber, JsonObject, JsonValue};

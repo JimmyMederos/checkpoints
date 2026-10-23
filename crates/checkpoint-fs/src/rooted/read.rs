@@ -266,8 +266,8 @@ impl<D: DirHandle> RootedDir<D> {
         rel: &str,
         budget: ByteBudget,
     ) -> Result<Option<(StreamOutcome, String)>, CheckpointError> {
-        use sha2::Digest;
-        let mut hasher = sha2::Sha256::new();
+        use checkpoint_format::Sha256;
+        let mut hasher = Sha256::new();
         let outcome = match self.stream(rel, budget, &mut HashSink(&mut hasher))? {
             Some(outcome) => outcome,
             None => return Ok(None),
@@ -369,12 +369,12 @@ pub(super) fn stream_hash_under_budget(
     budget: ByteBudget,
     rel: &str,
 ) -> Result<String, CheckpointError> {
-    use sha2::Digest;
+    use checkpoint_format::Sha256;
     let stat = file.metadata().map_err(|e| io_err(e, "fstat", rel))?;
     if stat.len() > budget.bytes {
         return Err(budget_exceeded(rel, budget.role, stat.len(), budget.bytes));
     }
-    let mut hasher = sha2::Sha256::new();
+    let mut hasher = Sha256::new();
     let mut buf = [0u8; STREAM_CHUNK];
     let mut total: u64 = 0;
     loop {
@@ -395,11 +395,10 @@ pub(super) fn stream_hash_under_budget(
         .collect::<String>())
 }
 
-/// A sink that feeds streamed bytes into a sha2 hasher.
-struct HashSink<'a>(&'a mut sha2::Sha256);
+/// A sink that feeds streamed bytes into the shared content hasher.
+struct HashSink<'a>(&'a mut checkpoint_format::Sha256);
 impl Write for HashSink<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        use sha2::Digest;
         self.0.update(buf);
         Ok(buf.len())
     }

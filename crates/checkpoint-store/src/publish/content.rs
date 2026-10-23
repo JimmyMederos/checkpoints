@@ -4,9 +4,8 @@
 
 use std::io::Read;
 
-use checkpoint_format::CheckpointError;
+use checkpoint_format::{CheckpointError, Sha256};
 use checkpoint_fs::ByteBudget;
-use sha2::{Digest, Sha256};
 
 /// `None` means exact equality, including EOF. A mismatch returns the digest
 /// of the bytes actually read, preserving the existing corruption detail.

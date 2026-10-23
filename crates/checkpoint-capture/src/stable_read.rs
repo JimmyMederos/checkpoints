@@ -235,7 +235,7 @@ where
     D: DirHandle,
     P: RaceProbe,
 {
-    use sha2::Digest;
+    use checkpoint_format::Sha256;
     for _attempt in 1..=MAX_STABILITY_ATTEMPTS {
         // Open through rooted authority; every raw open failure becomes the
         // typed unreadable-file refusal naming path + errno + remedy
@@ -284,7 +284,7 @@ where
         let mut buffer: Vec<u8> = Vec::with_capacity(stamp.len.min(CHUNK as u64) as usize);
         let mut chunk = [0u8; CHUNK];
         let mut total: u64 = 0;
-        let mut hasher = want_hash.then(sha2::Sha256::new);
+        let mut hasher = want_hash.then(Sha256::new);
         loop {
             use std::io::Read;
             let n = file.read(&mut chunk).map_err(|e| {

@@ -35,6 +35,9 @@ publish = false
 # dependency has a recorded reason.
 [workspace.dependencies]
 sha2 = { version = "0.10", default-features = false }
+# Content SHA-256 backend; see the narrowly scoped platform dependency and
+# removal seam in checkpoint-format and docs/DEPENDENCY_POLICY.md.
+ring = { version = "0.17.14", default-features = false }
 # ENV crypto (per-dep records in
 # docs/DEPENDENCY_POLICY.md). Canonical identity bytes remain
 # hand-controlled by checkpoint-format.

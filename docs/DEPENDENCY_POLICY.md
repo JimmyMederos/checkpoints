@@ -55,6 +55,55 @@ Locked versions at the time of writing: sha2 0.10.9, aes-gcm 0.10.3, hkdf
 
 ### Per-dependency notes
 
+**Content SHA-256 backend candidate (`ring` 0.17.14).** This is an isolated,
+measured candidate, not permission to migrate ENV cryptography. `ring` supplies
+the maintained native SHA-256 implementation and runtime CPU dispatch that we
+would otherwise have to write and maintain ourselves. Its larger native crypto
+surface is a deliberate dependency cost, even though only `digest::SHA256` is
+called. The format remains SHA-256 over exactly the caller's bytes. There is no
+metadata cache authority, tree hash, or canonical serialization change.
+
+- Enabled only in `checkpoint-format` on Linux, Windows and macOS, for x86-64
+  and AArch64. `default-features = false`, with no optional features. Other
+  targets retain the existing `sha2` implementation. No global target flags,
+  OpenSSL installation, or external dynamic crypto library is required.
+- Direct package `ring` 0.17.14: Apache-2.0 AND ISC (plus MIT/Apache-2.0
+  once_cell-derived code notices). Native C/assembly comes largely from
+  BoringSSL. Its Rust/native FFI, CPU detection, pointer operations, native
+  compression and internal synchronization contain unsafe code; the workspace
+  wrapper remains `forbid(unsafe_code)`. Unused algorithms remain in the
+  dependency's source/build surface and must not be described as audited away.
+- Transitives: `untrusted` (ISC), build-only `cc`, `find-msvc-tools`, `shlex`
+  (each MIT OR Apache-2.0), and already-admitted `cfg-if`, `getrandom`, `libc`.
+  AArch64 Windows also resolves `windows-sys` 0.52 (MIT OR Apache-2.0) and the
+  existing `windows-targets` architecture packages. `untrusted` forbids unsafe;
+  `cc` uses scoped unsafe for its internal once-cell; `find-msvc-tools` uses
+  Windows FFI/COM/registry unsafe on Windows build hosts; `shlex` uses unchecked
+  UTF-8 conversion preserving its string-tokenizer invariant. Existing
+  `getrandom`, `libc` and Windows binding unsafe stays as documented above.
+  Neither `cc`'s optional parallel/jobserver features nor ring's default
+  allocation and `/dev/urandom` fallback features are requested.
+- Maintenance/security: RustCrypto's alternative `sha2-asm` repository is
+  archived and its locked source rejects all Windows targets, so it is not
+  admitted. `ring`'s maintenance-hiatus advisory RUSTSEC-2025-0007 was withdrawn;
+  RUSTSEC-2025-0010 applies only before 0.17; AES panic advisory
+  RUSTSEC-2025-0009 is patched at 0.17.12. The whole resolved graph must also
+  pass a fresh advisory/license scan before this candidate can be admitted.
+  Upstream: <https://github.com/briansmith/ring>, source/tag and security
+  notices: <https://docs.rs/crate/ring/0.17.14/source/> and
+  <https://rustsec.org/advisories/RUSTSEC-2025-0009.html>.
+- Governing tests: `checkpoint-format::sha256::tests::
+  content_sha256_matches_rustcrypto_at_block_and_read_boundaries` cross-checks
+  one-shot and streaming digests against the existing independent backend on
+  unaligned inputs and SHA/read/padding boundaries. Existing known-vector,
+  store read-back and `idempotency_above_cap` tests continue to govern persisted
+  content addresses. CLI `mapped_capture` and `capture_dedup` retain the fresh
+  content and corrupt-store behavior on the real save/diff path.
+- Removal boundary: `checkpoint-format/src/sha256.rs` and the one target
+  dependency block. Replacing that seam's implementation with `sha2` removes
+  ring without changing callers, canonical bytes, or store digests. `sha2`
+  remains required for ENV HKDF/scrypt, portability, and test cross-checks.
+
 **The ENV crypto set** (`aes-gcm`, `hkdf`, `scrypt`, `base64`, `getrandom`,
 `zeroize`, `subtle`) is admitted together because the pieces carry one wire
 protocol: the sealed-value envelope that protects ENV capture. The removal

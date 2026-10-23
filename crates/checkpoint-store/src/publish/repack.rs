@@ -30,8 +30,8 @@ use std::collections::{BTreeSet, HashSet};
 
 use checkpoint_cas::pack::{raw_from_hex, RawHash, PACK_OBJECT_LIMIT, PACK_TARGET_BYTES};
 use checkpoint_format::error::refusal;
+use checkpoint_format::Sha256;
 use checkpoint_fs::{ByteBudget, EntryKind};
-use sha2::Digest;
 
 use super::packs::{now_ms, PackDirState, PackWriter};
 use super::*;
@@ -181,7 +181,7 @@ impl Publisher {
                     .flatten();
                 let raw: RawHash = raw_from_hex(name).expect("a validated object name");
                 match bytes {
-                    Some(bytes) if sha2::Sha256::digest(&bytes).as_slice() == raw.as_slice() => {
+                    Some(bytes) if Sha256::digest(&bytes).as_slice() == raw.as_slice() => {
                         if let Some(full) = writer.append(&raw, &bytes, mtime_ms)? {
                             pack_names.insert(publisher.finalize_pack(full, &mut state, true)?);
                         }
@@ -230,7 +230,7 @@ impl Publisher {
                 let bytes = pack.read_entry(entry).map_err(|e| {
                     self.upgrade_refusal(&format!("pack entry unreadable: {e}"), name)
                 })?;
-                let digest: RawHash = sha2::Sha256::digest(&bytes).into();
+                let digest: RawHash = Sha256::digest(&bytes);
                 if digest != entry.hash {
                     return Err(
                         self.upgrade_refusal("a packed object does not hash to its address", name)

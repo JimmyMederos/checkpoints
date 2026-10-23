@@ -44,8 +44,8 @@ use checkpoint_cas::pack::{
     RawHash, ENTRY_HEADER_LEN, HEADER_LEN, PACK_DIR, PACK_MERGE_TRIGGER, PACK_TARGET_BYTES,
 };
 use checkpoint_cas::BlobReader;
+use checkpoint_format::Sha256;
 use checkpoint_fs::{PlatformDir, StagedPublication};
-use sha2::Digest;
 
 use super::*;
 
@@ -406,7 +406,7 @@ impl Publisher {
             let bytes = pack
                 .read_entry(&entry)
                 .map_err(|e| checkpoint_fs::error::io(e, "read pack entry", &pack.name))?;
-            let digest: RawHash = sha2::Sha256::digest(&bytes).into();
+            let digest: RawHash = Sha256::digest(&bytes);
             if digest != entry.hash {
                 // Never propagate a corrupt entry. The writer's staged file
                 // is swept by its Drop; every input stays untouched.
@@ -482,7 +482,7 @@ impl Publisher {
             let bytes = pack
                 .read_entry(entry)
                 .map_err(|e| checkpoint_fs::error::io(e, "read pack entry", &pack.name))?;
-            let digest: RawHash = sha2::Sha256::digest(&bytes).into();
+            let digest: RawHash = Sha256::digest(&bytes);
             if digest != entry.hash {
                 return Ok(Rewrite::Corrupt(hex_from_raw(&entry.hash)));
             }

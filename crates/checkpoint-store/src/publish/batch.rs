@@ -71,8 +71,8 @@ use super::*;
 use checkpoint_cas::pack::{
     hex_from_raw, raw_from_hex, PackSet, RawHash, PACK_DIR, PACK_OBJECT_LIMIT, PACK_TARGET_BYTES,
 };
+use checkpoint_format::Sha256;
 use checkpoint_fs::{PlatformDir, StagedPublication};
-use sha2::Digest;
 
 /// Staged files per chunk (one fd each while held). Up to three chunks can
 /// be open at once (filling, queued, being flushed): 3 * 128 stays well
@@ -493,7 +493,7 @@ impl<'p> PublishBatch<'p> {
         label: &str,
         bytes: &[u8],
     ) -> Result<PublishedReceipt, CheckpointError> {
-        let raw: RawHash = sha2::Sha256::digest(bytes).into();
+        let raw: RawHash = Sha256::digest(bytes);
         self.publish_hashed(label, bytes, raw)
     }
 
@@ -517,7 +517,7 @@ impl<'p> PublishBatch<'p> {
         };
         debug_assert_eq!(
             raw,
-            <RawHash>::from(sha2::Sha256::digest(bytes)),
+            Sha256::digest(bytes),
             "prehash does not match the bytes"
         );
         self.publish_hashed(label, bytes, raw)

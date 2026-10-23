@@ -660,7 +660,7 @@ impl Publisher {
         budget: ByteBudget,
         rel: &str,
     ) -> Result<String, CheckpointError> {
-        use sha2::Digest;
+        use checkpoint_format::Sha256;
         use std::io::Read;
         let stat = file
             .metadata()
@@ -673,7 +673,7 @@ impl Publisher {
                 budget.bytes,
             ));
         }
-        let mut hasher = sha2::Sha256::new();
+        let mut hasher = Sha256::new();
         let mut buf = [0u8; 64 * 1024];
         let mut total: u64 = 0;
         loop {

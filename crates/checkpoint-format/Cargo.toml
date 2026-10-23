@@ -8,6 +8,10 @@ publish.workspace = true
 [dependencies]
 sha2.workspace = true
 
+# Keep RustCrypto as the portable fallback outside these supported platforms.
+[target.'cfg(all(any(target_os = "linux", target_os = "windows", target_os = "macos"), any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+ring.workspace = true
+
 # Parser-comparison harness (docs/DEPENDENCY_POLICY.md):
 # serde_json is evaluation-only —
 # it backs candidate B in tests/parser_comparison/ and is NOT used by any
