@@ -554,7 +554,7 @@ fn absent_parent_creation_preserves_and_restores_the_original() {
                     }
                 });
             }));
-            if target.is_some() {
+            if let Some(expected_target) = target {
                 assert!(
                     reached,
                     "{mode}: did not reach intended absence/recreation phase"
@@ -562,7 +562,7 @@ fn absent_parent_creation_preserves_and_restores_the_original() {
                 let panic = result.expect_err("expected intentional absent-parent panic");
                 assert_eq!(
                     panic.downcast_ref::<IntendedUnwind>(),
-                    Some(&IntendedUnwind::Absent(target.unwrap())),
+                    Some(&IntendedUnwind::Absent(expected_target)),
                     "{mode}: cleanup replaced the intended absent-parent panic"
                 );
             } else {
