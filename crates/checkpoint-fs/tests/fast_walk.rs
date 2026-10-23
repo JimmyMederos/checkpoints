@@ -175,8 +175,12 @@ impl SwapFixture {
                         // The cycle above may predate the reader's request.
                         // Complete a NEW cycle after receiving it, so this
                         // acknowledgement really lies between half-batches.
+                        let requested_at = self.completed_cycles;
                         self.exchange()?;
                         self.exchange()?;
+                        if self.completed_cycles == requested_at {
+                            return Err(io::Error::other("no fresh exchange cycle after Progress"));
+                        }
                         if events
                             .send(Phase::Progressed(self.completed_cycles - before))
                             .is_err()
