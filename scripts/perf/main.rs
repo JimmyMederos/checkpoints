@@ -1,6 +1,7 @@
 //! Dependency-free warm CLI comparison. See docs/PERFORMANCE.md.
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
@@ -321,16 +322,25 @@ fn sha256(runner: &mut Runner, path: &Path) -> Result<String> {
         c.arg("--").arg(path);
         c
     };
-    let (stdout, _, prefix) = runner.successful(&mut command)?;
-    let hashes: Vec<_> = stdout
-        .lines()
-        .filter_map(|line| line.split_whitespace().next())
-        .filter(|word| word.len() == 64 && word.bytes().all(|b| b.is_ascii_hexdigit()))
+    let (output, _, prefix) = runner.run(&mut command)?;
+    if !output.status.success() {
+        return Err(format!("{}; diagnostic logs {}.*", output.status, prefix.display()).into());
+    }
+    // Only the digest is ASCII. certutil's surrounding localized output and
+    // binary path need not be UTF-8 on Windows.
+    let hashes: Vec<_> = output
+        .stdout
+        .split(|b| *b == b'\n')
+        .filter_map(|line| {
+            line.split(|b| b.is_ascii_whitespace())
+                .find(|word| !word.is_empty())
+        })
+        .filter(|word| word.len() == 64 && word.iter().all(u8::is_ascii_hexdigit))
         .collect();
     if hashes.len() != 1 {
         return Err(format!("expected one SHA-256 in logs {}.*", prefix.display()).into());
     }
-    Ok(hashes[0].to_ascii_lowercase())
+    Ok(std::str::from_utf8(hashes[0])?.to_ascii_lowercase())
 }
 
 #[derive(Clone)]
@@ -354,6 +364,22 @@ fn stats(mut values: Vec<f64>) -> (f64, f64, f64) {
 }
 
 fn summaries(run: &Path, samples: &[Sample], rounds: usize) -> Result<()> {
+    let mut keys = BTreeSet::new();
+    for sample in samples {
+        if !CASES.iter().any(|case| case.name == sample.case)
+            || !["save", "diff"].contains(&sample.verb)
+            || sample.binary >= 2
+            || sample.round >= rounds
+            || !sample.seconds.is_finite()
+            || sample.seconds <= 0.0
+            || !keys.insert((sample.case, sample.verb, sample.binary, sample.round))
+        {
+            return Err("invalid, duplicate or out-of-range sample key/duration".into());
+        }
+    }
+    if samples.len() != CASES.len() * 2 * 2 * rounds {
+        return Err("incomplete samples: refusing a complete summary".into());
+    }
     let mut summary = new_file(&run.join("summary.tsv"))?;
     let mut pairs = new_file(&run.join("pairs.tsv"))?;
     writeln!(summary, "case\tverb\tbinary\tn\tmin_ms\tmedian_ms\tmax_ms")?;
@@ -472,7 +498,7 @@ fn benchmark(options: &Options, run: &Path) -> Result<()> {
     #[cfg(windows)]
     {
         let mut host = Command::new("powershell.exe");
-        host.args(["-NoProfile", "-NonInteractive", "-Command", "Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,BuildNumber; Get-CimInstance Win32_Processor | Select-Object Name,NumberOfCores,NumberOfLogicalProcessors; Get-Volume | Select-Object DriveLetter,FileSystem,Size,SizeRemaining"]);
+        host.args(["-NoProfile", "-NonInteractive", "-Command", "Get-CimInstance Win32_OperatingSystem | Select-Object CSName,Caption,Version,BuildNumber | Format-List; Get-CimInstance Win32_Processor | Select-Object Name,NumberOfCores,NumberOfLogicalProcessors | Format-List; Get-Volume | Select-Object DriveLetter,FileSystem,Size,SizeRemaining | Format-Table -AutoSize"]);
         probes.push(("host", host));
     }
     for (label, mut command) in probes {
@@ -487,6 +513,8 @@ fn benchmark(options: &Options, run: &Path) -> Result<()> {
             Err(error) => writeln!(metadata, "probe_{label}=unavailable: {error}")?,
         }
     }
+    #[cfg(target_os = "linux")]
+    write_new(&run.join("loadavg-before.txt"), &fs::read("/proc/loadavg")?)?;
     let mut raw = new_file(&run.join("samples.tsv"))?;
     writeln!(
         raw,
@@ -611,6 +639,8 @@ fn benchmark(options: &Options, run: &Path) -> Result<()> {
             return Err(format!("binary {index} changed during benchmark").into());
         }
     }
+    #[cfg(target_os = "linux")]
+    write_new(&run.join("loadavg-after.txt"), &fs::read("/proc/loadavg")?)?;
     summaries(run, &samples, options.rounds)?;
     Ok(())
 }

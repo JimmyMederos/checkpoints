@@ -70,6 +70,81 @@ fn incomplete_samples_cannot_produce_successful_summary() {
 }
 
 #[test]
+fn duplicate_missing_out_of_range_and_invalid_duration_samples_refuse() {
+    let samples: Vec<_> = CASES
+        .iter()
+        .flat_map(|case| {
+            ["save", "diff"].into_iter().flat_map(move |verb| {
+                (0..2).flat_map(move |binary| {
+                    (0..2).map(move |round| Sample {
+                        case: case.name,
+                        verb,
+                        binary,
+                        round,
+                        seconds: 1.0,
+                    })
+                })
+            })
+        })
+        .collect();
+    for replacement in [
+        samples[1].clone(),
+        Sample {
+            round: 2,
+            ..samples[0].clone()
+        },
+        Sample {
+            seconds: f64::NAN,
+            ..samples[0].clone()
+        },
+    ] {
+        let mut invalid = samples.clone();
+        invalid[0] = replacement;
+        assert!(summaries(&scratch(), &invalid, 2).is_err());
+    }
+    let mut missing = samples.clone();
+    missing.pop();
+    assert!(summaries(&scratch(), &missing, 2).is_err());
+    summaries(&scratch(), &samples, 2).unwrap();
+}
+
+#[test]
+fn failed_run_retains_failure_receipt_and_exact_owned_path() {
+    let parent = scratch();
+    let error = smoke(&parent.join("missing-binary"), &parent)
+        .unwrap_err()
+        .to_string();
+    let children: Vec<_> = fs::read_dir(&parent)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(children.len(), 1);
+    let run = &children[0];
+    assert!(error.contains(&run.display().to_string()), "{error}");
+    assert!(run.join("FAILED.txt").is_file());
+    assert!(!run.join("SUCCESS").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn directory_checks_refuse_a_real_windows_junction_without_touching_target() {
+    let root = scratch();
+    let target = root.join("target-directory");
+    fs::create_dir(&target).unwrap();
+    write_new(&target.join("sentinel"), b"keep me").unwrap();
+    let link = root.join("junction");
+    let output = Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(&link)
+        .arg(&target)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    assert!(plain_directory(&link).is_err());
+    assert_eq!(fs::read(target.join("sentinel")).unwrap(), b"keep me");
+}
+
+#[test]
 fn failed_children_preserve_command_output_and_status() {
     let root = scratch();
     let mut runner = Runner {

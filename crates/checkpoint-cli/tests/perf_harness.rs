@@ -19,6 +19,34 @@ fn real_cli_smoke_comparison_checks_samples_content_and_receipts() {
             .count(),
         25
     );
+    let raw = std::fs::read_to_string(run.join("samples.tsv")).unwrap();
+    let rows: Vec<Vec<_>> = raw
+        .lines()
+        .skip(1)
+        .map(|line| line.split('\t').collect())
+        .collect();
+    for group in rows.chunks_exact(8) {
+        let observed: Vec<_> = group
+            .iter()
+            .map(|row| (row[1], row[2], row[3], row[4]))
+            .collect();
+        assert_eq!(
+            observed,
+            [
+                ("save", "0", "0", "0"),
+                ("diff", "0", "0", "0"),
+                ("save", "1", "0", "1"),
+                ("diff", "1", "0", "1"),
+                ("save", "1", "1", "0"),
+                ("diff", "1", "1", "0"),
+                ("save", "0", "1", "1"),
+                ("diff", "0", "1", "1"),
+            ]
+        );
+        assert!(group
+            .iter()
+            .all(|row| row[0] == group[0][0] && row[5].parse::<u128>().unwrap() > 0));
+    }
     assert_eq!(
         std::fs::read_to_string(run.join("summary.tsv"))
             .unwrap()

@@ -65,6 +65,8 @@ itself. Host compiler, CPU, OS, filesystem and capacity probes retain their raw
 command output and status. A failed optional host probe is recorded as such;
 it does not become an invented hardware value. Host `rustc -Vv` does not prove
 which compiler built either supplied binary.
+Linux also records raw `/proc/loadavg` before and after the workload; those
+snapshots describe shared-host contention, not an isolated performance model.
 
 ## Workloads and protocol
 
