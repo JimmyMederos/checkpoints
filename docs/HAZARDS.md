@@ -27,6 +27,12 @@ Severity: **S1** data outside the project is destroyed; **S2** project data is
 destroyed with no rescue; **S3** a rescue or record exists but is incomplete or
 unreadable; **S4** wrong report, no loss.
 
+## Verification reliability
+
+| ID | Sev | Hazard | Mitigation | Test | Status |
+|---|---|---|---|---|---|
+| H102 | S4 | The recovery record-swap test assumes one successful read within 200 uncoordinated attempts. A correctly refused intermediate `parked.json` state can exhaust those attempts; conversely, an empty successful listing counts as an honest read and no writer-progress handshake proves a swap occurred. | No harness repair yet. Preserve the failed receipt and do not equate a passing retry with a fixed race or complete concurrency proof. A future repair must coordinate real swap progress and assert the actual honest record before/after, retaining sentinel checks. | `checkpoint-recover/tests/hostile/races.rs::record_file_symlink_swap_race_never_serves_the_sentinel`: full umask-022 run at `d3abe3e` failed only the zero-success assertion. Unmodified isolated repeats and a full baseline hostile run at `1fbaa66` passed; this failure has NOT been reproduced at baseline. Relevant recovery/fs/format/lockfile code is unchanged in the capture split. | OPEN: intermittent harness-liveness failure and source-reviewed proof gaps. No production containment failure demonstrated; original failed run remains failed. |
+
 ## Workspace reclaim
 
 | ID | Sev | Hazard | Mitigation | Test | Status |
