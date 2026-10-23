@@ -180,16 +180,22 @@ fn record_swap_restores_and_joins_when_the_reader_panics_in_any_phase() {
         let sentinel = dir.path().join("outside.json");
         std::fs::write(&real, b"honest").unwrap();
         std::fs::write(&sentinel, SENTINEL).unwrap();
+        let reached_target = AtomicBool::new(false);
         let result = std::panic::catch_unwind(|| {
             let attacker = RecordSwap::spawn(real.clone(), sentinel.clone());
             for current in [Phase::Parked, Phase::Symlink, Phase::Honest, Phase::Racing] {
                 attacker.wait(current);
                 if current == phase {
+                    reached_target.store(true, Ordering::Relaxed);
                     panic!("reader panic at {phase:?}");
                 }
                 attacker.advance();
             }
         });
+        assert!(
+            reached_target.load(Ordering::Relaxed),
+            "reader never reached the intended panic phase {phase:?}"
+        );
         assert!(result.is_err());
         assert!(std::fs::symlink_metadata(&real).unwrap().is_file());
         assert_eq!(std::fs::read(&real).unwrap(), b"honest");
