@@ -1,0 +1,181 @@
+# Repeatable CLI performance comparisons
+
+`scripts/perf/main.rs` is a portable, dependency-free Rust driver for comparing
+two already-built `ckpt` binaries on Linux and Windows. It adapts the paired
+application driver used to qualify the content SHA-256 backend. It measures
+warm, unchanged `save --json` and clean `diff --json` wall-clock latency. It is
+separate from `scripts/bench.sh`, which copies a supplied tree and measures
+additional operations using Bash.
+
+There are no timing thresholds or performance pass/fail gates. Shared runners
+are suitable for correctness smoke tests, but their timing noise must be
+reported when interpreting results.
+
+## Build and run
+
+Run from a checkout with the repository's pinned Rust toolchain. Build each CLI
+in its own target directory and retain its build log, exact source revision,
+compiler (`rustc -Vv`), profile, flags and whether the source was dirty. Never
+overwrite a binary during a comparison. `release` and `dist` are different
+profiles: compare like with like unless that is the question being measured.
+
+Linux, with two existing binaries (the parent directory must already exist):
+
+```sh
+mkdir -p /path/on/a/local/disk /path/on/a/local/disk
+rustc --edition=2021 -O -D warnings scripts/perf/main.rs -o /path/on/a/local/disk
+/path/on/a/local/disk /path/on/a/local/disk /absolute/baseline/ckpt /absolute/candidate/ckpt 'BASE_SHA release rustc-1.98.1 clean' 'CANDIDATE_SHA release rustc-1.98.1 clean' 8
+```
+
+The labels are free-form **operator-supplied provenance**, not verified claims.
+Replace the example binary paths and SHA labels with the builds being tested.
+To build a CLI, for example:
+
+```sh
+CARGO_TARGET_DIR=/path/on/a/local/disk cargo build --locked --release -p checkpoint-cli -j2
+```
+
+For a runnable same-binary correctness check with tiny fixtures:
+
+```sh
+/path/on/a/local/disk /path/on/a/local/disk /path/on/a/local/disk /path/on/a/local/disk 'same binary control' 'same binary control' 2 --smoke
+```
+
+Windows PowerShell, keeping build and fixture output on E: (create only these
+dedicated output directories if absent):
+
+```powershell
+New-Item -ItemType Directory -Force E:\ckpt-perf-target, E:\ckpt-perf-results
+$env:CARGO_TARGET_DIR = 'E:\ckpt-perf-target'
+cargo build --locked --release -p checkpoint-cli -j2
+rustc --edition=2021 -O -D warnings scripts/perf/main.rs -o E:\ckpt-perf-target\perf-harness.exe
+E:\ckpt-perf-target\perf-harness.exe E:\ckpt-perf-results E:\ckpt-perf-target\release\ckpt.exe E:\ckpt-perf-target\release\ckpt.exe 'same binary control' 'same binary control' 2 --smoke
+```
+
+For a Windows comparison, substitute two separately built binary paths, their
+build labels, and `8` rounds; omit `--smoke`. If running through Bash on Windows,
+use `C:\Program Files\Git\bin\bash.exe`, not the WSL launcher.
+
+The driver requires `sha256sum` on Linux or the built-in `certutil.exe` on
+Windows. It hashes both binaries before and after the comparison, records
+their paths and sizes, and fails if either fingerprint changes. These checks
+identify the observed files; they cannot detect a transient replacement that
+was changed back. Use stable, trusted binary paths. It also hashes the driver
+itself. Host compiler, CPU, OS, filesystem and capacity probes retain their raw
+command output and status. A failed optional host probe is recorded as such;
+it does not become an invented hardware value. Host `rustc -Vv` does not prove
+which compiler built either supplied binary.
+
+## Workloads and protocol
+
+| Case | Files | Bytes per file | Total source bytes |
+| --- | ---: | ---: | ---: |
+| `1000smallfiles` | 1,000 | 4,096 | 4,096,000 |
+| `64mediumfiles` | 64 | 2,097,152 | 134,217,728 |
+| `1largefile` | 1 | 134,217,728 | 134,217,728 |
+
+Fixture algorithm version 1 has no random seed: each file is filled with ASCII
+`A`, then its first eight bytes become its zero-based index as a little-endian
+`u64`. Names are `file-0000.bin`, etc. Files have distinct contents. These are
+flat synthetic binary files, not a representative repository, compression
+corpus, directory-depth workload or ignore-pattern benchmark. `--smoke` keeps
+the three case names but reduces each to at most four files of 64 bytes;
+metadata explicitly identifies that mode and the actual sizes.
+
+For each case, the driver creates one source root and two separate stores.
+Each binary initializes and first saves its own store, then warms `save` and
+`diff` once without recording those times. Both binaries read the same source
+files and filesystem; they do not share writable stores. Each measured round
+runs baseline save/diff then candidate save/diff, alternating the first binary
+on the next round. An even number of rounds (2–1,000; default 8) balances first
+position. Cases always run in the table's order. A save always precedes its
+binary's diff, so the latter may benefit from those reads. No cache eviction
+is attempted; “warm” describes this protocol, not a measured cache-residency
+guarantee. Setup, generation and correctness checks also warm caches.
+
+Every command must exit successfully. Every measured save must report
+`unchanged: true`, and every measured diff must report zero differing files.
+These are narrow, indentation-sensitive checks against `ckpt`'s pretty JSON
+contract, not a general JSON parser. Missing, duplicate, wrong or reformatted
+scalar fields fail the run and name the raw log. After measurements, an
+untimed check changes the last byte of `file-0000.bin` from `A` to `B`, preserving
+file length and restoring its exact original modification timestamp. Both
+binaries must then report one differing file, capture the edit, and report a
+clean diff. Each runs `prove --no-tree --keep --into` into a freshly created
+empty output. The driver independently checks every materialized file against
+the generator, checks entry counts and rejects links/reparse points. It also
+checks source bytes before/after timing. This detects completed edits and
+incorrect byte capture on these fixtures; it is not a concurrency or hostile
+filesystem proof.
+
+Child `CHECKPOINT_*` and `CKPT_*` variables are removed so crash/pause hooks,
+test budgets, ENV keys and lock overrides cannot silently change the workload.
+Other environment variables are inherited. Do not run with special filesystem
+interposition or unrelated instrumentation unless explicitly recording it.
+
+## Results, retention and limits
+
+The driver prints the exact unique `ckpt-perf-...` child created under the
+existing parent, then retains everything on success or failure. It exclusively
+creates the child and its files, never adopts or clears an existing run, never
+reads a user-supplied source tree, and contains no recursive cleanup operation.
+Use a trusted parent on the filesystem being studied; keep other processes
+from changing run files. Linux run directories are created with mode 0700.
+This benchmark is not a security boundary against a hostile same-user process.
+
+Expect roughly 1.6 GiB of retained data per full run (source, both stores,
+changed-file objects and both readbacks), plus logs and filesystem overhead.
+Allow additional room for CLI build outputs. Fixture verification can hold
+about 256 MiB of file/expected bytes in the driver, in addition to the CLI's
+memory. Smoke runs retain small fixtures but still keep command logs.
+
+The owned paths are precisely the printed run directory and its children:
+`metadata.txt`, `samples.tsv`, `pairs.tsv`, `summary.tsv`, `logs/`, and each
+case's `source/`, `baseline-store/`, `candidate-store/`, `readback-0/` and
+`readback-1/`. `SUCCESS` is written only after all checks. A failed run has
+`FAILED.txt` when writable and must never be pooled as a completed comparison;
+partial samples and exact per-command diagnostics remain available. Each log
+prefix has command, stdout, stderr and status files (spawn failures have the
+command and failure status). No fixture cleanup occurs even on failure.
+
+Retention is deliberate: there is no generic cleanup command. Before manually
+removing an exact owned run, inspect it for unexpected links, Windows junctions
+and other reparse points, and mounted directories; ownership of the original
+run is not proof that its current descendants are safe to traverse. Preserve
+logs and failure fixtures needed for diagnosis. Do not recursively delete the
+results parent or an arbitrary input path.
+
+`samples.tsv` records nanoseconds, case, verb, binary index (0 baseline,
+1 candidate), round, position and the command-log prefix. `summary.tsv` gives
+all-sample minimum, median and maximum in milliseconds; for even sample counts,
+the median averages the two central values. `pairs.tsv` retains per-round
+candidate/baseline ratios as well as both durations. Ratios below 1 mean lower
+candidate latency for that pair; ranges or ratios alone are not significance
+tests. Retain separate repeated runs and disclose CPU, filesystem, host load,
+compiler/profile, case sizes, cache protocol and sample counts with any claim.
+Do not pool different modes, build profiles or fixture configurations.
+
+Timing includes child process startup and output collection, excluding log I/O
+and the driver's validation. These are end-to-end measurements. Neither
+`save - diff` nor a ratio isolates hashing, reads, CAS verification or
+publication. Cold saves and publication cost are not separately measured.
+Separating those costs requires a profiler or a separately reviewed minimal
+instrumentation design around genuinely isolated stages; this harness changes
+no production code. No universal speedup or cold-cache claim follows from it.
+
+## Correctness checks
+
+The CLI integration test imports the same driver and compares the real binary
+to itself on smoke fixtures. Unit tests cover deterministic contents,
+same-length/timestamp-preserving edits, exclusive creation, scalar failures,
+median calculation, incomplete samples, refused links, failed child status and
+preserved diagnostic paths. Tests impose no timing threshold.
+
+```sh
+CARGO_TARGET_DIR=/path/on/a/local/disk cargo test --locked -p checkpoint-cli --test perf_harness -j2 -- --nocapture
+rustc --edition=2021 --test -D warnings scripts/perf/main.rs -o /path/on/a/local/disk
+/path/on/a/local/disk
+```
+
+Use equivalent E: output paths on Windows. Its symlink unit test requires
+Developer Mode or symlink privilege, matching the repository test requirement.
