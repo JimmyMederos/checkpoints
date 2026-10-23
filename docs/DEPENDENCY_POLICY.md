@@ -83,7 +83,7 @@ metadata cache authority, tree hash, or canonical serialization change.
   `find-msvc-tools` 0.1.15, `shlex` 2.0.1, `windows-sys` 0.52.0. Existing
   locked package versions are unchanged. AArch64 Windows resolves the new
   `windows-sys` 0.52 (MIT OR Apache-2.0) and the
-  existing `windows-targets` architecture packages. `untrusted` forbids unsafe;
+  existing `windows-targets` architecture packages. `untrusted` contains no unsafe;
   `cc` uses scoped unsafe for its internal once-cell; `find-msvc-tools` uses
   Windows FFI/COM/registry unsafe on Windows build hosts; `shlex` uses unchecked
   UTF-8 conversion preserving its string-tokenizer invariant. Existing
