@@ -68,7 +68,8 @@ metadata cache authority, tree hash, or canonical serialization change.
   targets retain the existing `sha2` implementation. No global target flags,
   OpenSSL installation, or external dynamic crypto library is required. Native
   builds require a C compiler and assembler/linker (GCC/Clang plus binutils,
-  Visual Studio C++ tools for MSVC, or Xcode tools). A native build failure
+  Visual Studio C++ tools for MSVC plus Clang for Windows AArch64, or Xcode
+  tools). A native build failure
   fails the build; portable fallback is selected by target, not by a failed build.
 - Direct package `ring` 0.17.14: Apache-2.0 AND ISC (plus MIT/Apache-2.0
   once_cell-derived code notices). Native C/assembly comes largely from

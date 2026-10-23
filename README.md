@@ -32,7 +32,8 @@ history, and it does not need your repository to be clean.
 You need a stable Rust toolchain (edition 2021). On x86-64 and AArch64 Linux,
 Windows and macOS, the content SHA-256 backend also needs a C compiler and its
 assembler/linker: GCC or Clang with binutils on Linux, the Visual Studio C++
-build tools for MSVC Windows, or Xcode command line tools on macOS. A native
+build tools for MSVC Windows (plus Clang for Windows AArch64), or Xcode command
+line tools on macOS. A native
 backend build failure is a build error; it does not silently choose another
 implementation. Other platforms retain the existing RustCrypto backend.
 From a checkout:
