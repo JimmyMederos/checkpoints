@@ -12,8 +12,9 @@
 //! The item the consumer waits for is always already claimed (claims are
 //! in order and the consumer takes them in order), and a worker blocks only
 //! on the consumer making progress, so the pipeline cannot deadlock.
-//! The first error in item order wins, exactly as in a serial loop; after
-//! it no further item is started and the scope joins every worker.
+//! The first error in item order wins, exactly as in a serial loop. Retiring
+//! a failed item cancels further claims; already-claimed work may finish,
+//! and the scope joins every worker.
 
 use std::sync::{Condvar, Mutex};
 
@@ -157,6 +158,11 @@ where
             // another oversized item while this result is still live.
             let step = consume(i, result);
             let mut st = lock();
+            // Publish failure before releasing this item's reservation, so a
+            // waiting worker cannot claim newly available capacity first.
+            if step.is_err() {
+                st.stop = true;
+            }
             st.consumed = i + 1;
             st.inflight = st.inflight.saturating_sub(estimate(item));
             let wake = st.parked > 0;
@@ -251,6 +257,76 @@ mod tests {
         runner.join().unwrap();
         assert_eq!(result, Err(3));
         assert_eq!(consumed, [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn callback_error_cancels_before_releasing_capacity() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (send, receive) = std::sync::mpsc::channel();
+        let runner = std::thread::spawn(move || {
+            let mut observations = Vec::new();
+            for _ in 0..128 {
+                let started = AtomicUsize::new(0);
+                let blocked = Mutex::new(false);
+                let changed = Condvar::new();
+                let mut before = 0;
+                let mut observed_blocked = false;
+                let mut consumed = Vec::new();
+                let result = run_pipelined(
+                    &[0, 1, 2, 3],
+                    4,
+                    1,
+                    |&item| {
+                        if item == 1 {
+                            // estimate runs under the admission lock. While
+                            // callback 0 holds budget 1, this cannot be a claim.
+                            *blocked.lock().unwrap_or_else(|p| p.into_inner()) = true;
+                            changed.notify_one();
+                        }
+                        1
+                    },
+                    |&item| {
+                        started.fetch_add(1, Ordering::SeqCst);
+                        item
+                    },
+                    |_, item| {
+                        consumed.push(item);
+                        let seen = blocked.lock().unwrap_or_else(|p| p.into_inner());
+                        let (seen, _) = changed
+                            .wait_timeout_while(seen, std::time::Duration::from_secs(1), |seen| {
+                                !*seen
+                            })
+                            .unwrap_or_else(|p| p.into_inner());
+                        observed_blocked = *seen;
+                        before = started.load(Ordering::SeqCst);
+                        Err(item)
+                    },
+                );
+                observations.push((
+                    observed_blocked,
+                    before,
+                    started.load(Ordering::SeqCst),
+                    consumed,
+                    result,
+                ));
+            }
+            send.send(observations).unwrap();
+        });
+        let observations = receive
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("consumer failure must cancel and join parked workers");
+        runner.join().unwrap();
+        for (blocked, before, started, consumed, result) in observations {
+            assert!(blocked, "the test must reach blocked admission");
+            assert_eq!(before, 1, "the reservation must prevent preclaims");
+            assert_eq!(result, Err(0));
+            assert_eq!(consumed, [0]);
+            assert_eq!(
+                started, 1,
+                "failure must not expose capacity for a new claim"
+            );
+        }
     }
 
     #[test]
