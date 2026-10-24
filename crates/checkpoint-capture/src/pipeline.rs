@@ -23,7 +23,7 @@ pub const MAX_AHEAD_ITEMS: usize = 1024;
 struct State<R> {
     /// Next item to claim.
     next: usize,
-    /// Next item the consumer will take.
+    /// Next item whose consumer callback has not finished.
     consumed: usize,
     /// Estimated bytes of items claimed and not yet consumed.
     inflight: u64,
@@ -137,7 +137,6 @@ where
                 let mut st = lock();
                 loop {
                     if let Some(result) = st.results[i].take() {
-                        st.consumed = i + 1;
                         break result;
                     }
                     if st.stop {
@@ -147,9 +146,12 @@ where
                     st = ready.wait(st).unwrap_or_else(|p| p.into_inner());
                 }
             };
-            // The bytes stay counted until the consumer is done with them.
+            // Both the item and its bytes stay counted until the consumer is
+            // done. Advancing consumed earlier would let window == 0 admit
+            // another oversized item while this result is still live.
             let step = consume(i, result);
             let mut st = lock();
+            st.consumed = i + 1;
             st.inflight = st.inflight.saturating_sub(estimate(item));
             let wake = st.parked > 0;
             drop(st);
