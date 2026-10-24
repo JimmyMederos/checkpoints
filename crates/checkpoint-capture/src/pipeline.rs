@@ -185,6 +185,186 @@ where
 mod tests {
     use super::*;
 
+    struct ParkWitness {
+        seen: Mutex<std::collections::HashSet<std::thread::ThreadId>>,
+        changed: Condvar,
+    }
+
+    impl ParkWitness {
+        fn new() -> Self {
+            Self {
+                seen: Mutex::new(std::collections::HashSet::new()),
+                changed: Condvar::new(),
+            }
+        }
+
+        fn observe(&self) {
+            self.seen
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(std::thread::current().id());
+            self.changed.notify_one();
+        }
+
+        fn wait_for(&self, count: usize) -> bool {
+            let seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
+            let (seen, _) = self
+                .changed
+                .wait_timeout_while(seen, std::time::Duration::from_secs(2), |seen| {
+                    seen.len() < count
+                })
+                .unwrap_or_else(|p| p.into_inner());
+            seen.len() == count
+        }
+    }
+
+    #[test]
+    fn freed_capacity_reaches_other_workers_before_slow_work_returns() {
+        let (send, receive) = std::sync::mpsc::channel();
+        let runner = std::thread::spawn(move || {
+            let parked = ParkWitness::new();
+            let small = Mutex::new(0);
+            let changed = Condvar::new();
+            let mut observed_parked = false;
+            let mut before = 0;
+            let mut seen = Vec::new();
+            let mut overlap = Vec::new();
+            let result = run_pipelined(
+                &[0, 1, 2, 3],
+                4,
+                3,
+                |&item| {
+                    if item == 1 {
+                        // Under the admission mutex, item 0 still holds the
+                        // whole budget. Each distinct observer must park.
+                        parked.observe();
+                    }
+                    if item == 0 {
+                        3
+                    } else {
+                        1
+                    }
+                },
+                |&item| {
+                    if item == 0 {
+                        return (item, true);
+                    }
+                    let mut started = small.lock().unwrap_or_else(|p| p.into_inner());
+                    *started += 1;
+                    changed.notify_all();
+                    let (started, _) = changed
+                        .wait_timeout_while(started, std::time::Duration::from_secs(2), |n| *n < 3)
+                        .unwrap_or_else(|p| p.into_inner());
+                    (item, *started == 3)
+                },
+                |_, (item, together)| {
+                    seen.push(item);
+                    overlap.push(together);
+                    if item == 0 {
+                        observed_parked = parked.wait_for(4);
+                        before = *small.lock().unwrap_or_else(|p| p.into_inner());
+                        if !observed_parked || before != 0 {
+                            return Err(());
+                        }
+                    }
+                    Ok(())
+                },
+            );
+            send.send((observed_parked, before, seen, overlap, result))
+                .unwrap();
+        });
+        let (parked, before, seen, overlap, result) = receive
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the capacity-handoff witness must finish and join");
+        runner.join().unwrap();
+        assert!(
+            parked,
+            "all four distinct workers must reach blocked admission"
+        );
+        assert_eq!(before, 0, "the initial reservation must prevent preclaims");
+        assert_eq!(result, Ok(()));
+        assert_eq!(seen, [0, 1, 2, 3]);
+        assert!(
+            overlap.into_iter().all(|together| together),
+            "all three small jobs must enter before any returns"
+        );
+    }
+
+    #[test]
+    fn zero_weight_results_keep_the_item_window_through_consumption() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (send, receive) = std::sync::mpsc::channel();
+        let runner = std::thread::spawn(move || {
+            struct Resident<'a> {
+                item: usize,
+                live: &'a AtomicUsize,
+            }
+            impl Drop for Resident<'_> {
+                fn drop(&mut self) {
+                    self.live.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            let parked = ParkWitness::new();
+            let live = AtomicUsize::new(0);
+            let peak = AtomicUsize::new(0);
+            let mut observed_parked = false;
+            let mut held = 0;
+            let mut seen = Vec::new();
+            let items: Vec<_> = (0..MAX_AHEAD_ITEMS + 32).collect();
+            let result = run_pipelined(
+                &items,
+                4,
+                0,
+                |&item| {
+                    if item == MAX_AHEAD_ITEMS {
+                        parked.observe();
+                    }
+                    0
+                },
+                |&item| {
+                    let count = live.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(count, Ordering::SeqCst);
+                    Resident { item, live: &live }
+                },
+                |_, resident| {
+                    seen.push(resident.item);
+                    if resident.item == 0 {
+                        observed_parked = parked.wait_for(4);
+                        held = live.load(Ordering::SeqCst);
+                        if !observed_parked {
+                            return Err(());
+                        }
+                    }
+                    drop(resident);
+                    Ok(())
+                },
+            );
+            send.send((
+                observed_parked,
+                held,
+                peak.load(Ordering::SeqCst),
+                live.load(Ordering::SeqCst),
+                seen,
+                result,
+            ))
+            .unwrap();
+        });
+        let (parked, held, peak, live, seen, result) = receive
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the zero-weight item-window witness must finish and join");
+        runner.join().unwrap();
+        assert!(
+            parked,
+            "all four distinct workers must reach the full item window"
+        );
+        assert_eq!(held, MAX_AHEAD_ITEMS);
+        assert_eq!(peak, MAX_AHEAD_ITEMS);
+        assert_eq!(live, 0);
+        assert_eq!(result, Ok(()));
+        assert_eq!(seen, (0..MAX_AHEAD_ITEMS + 32).collect::<Vec<_>>());
+    }
+
     #[test]
     fn results_arrive_in_item_order() {
         let items: Vec<u64> = (0..500).collect();
