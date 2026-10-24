@@ -490,6 +490,16 @@ case $rc in
 esac
 ```
 
+## Workspace status and historical stat hints
+
+`ws status` and `ws list --status` compare current file bytes without loading,
+creating, repairing or refreshing the store's historical stat cache. Named-head
+and policy-specific library status calls, including reclaim's checks, retain
+their existing cache bookkeeping. Save and diff keep their existing behavior.
+Because status no longer warms those hints, a later capture may need to write a
+derived cache that it previously found ready; capture still reads current bytes
+and verifies content before deduplication.
+
 ## Which `.ckptignore` a workspace uses
 
 `ws status`, `ws save`, `ws reclaim` and `ws list --status` all resolve the

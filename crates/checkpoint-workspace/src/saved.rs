@@ -18,8 +18,10 @@
 //! differs from the manifest is changed without reading it. Only same-size
 //! files are read and hashed on every comparison
 //! ([`checkpoint_capture::hash_files_cached`]); matching stat metadata cannot
-//! prove unchanged bytes. The derived cache file is the one write this module
-//! can cause, and `diff` writes the same non-authoritative hints.
+//! prove unchanged bytes. When requested, the derived cache file is the one
+//! write this module can cause, and diff writes the same non-authoritative
+//! hints. Ordinary workspace status omits that bookkeeping; the public comparison
+//! API and named-head/fixed-policy status calls retain it.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -288,9 +290,30 @@ pub fn load_head_named(store_root: &Path, name: Option<&str>) -> Loaded {
 ///
 /// The second value lists files whose content could not be read; the caller
 /// moves them to the cannot-tell class.
+/// Retains historical stat-cache bookkeeping for existing comparison callers.
 pub fn check(
     loaded: Loaded,
     store_root: &Path,
+    root: &Path,
+    rooted: &PlatformRootedDir,
+    entries: &[WalkedEntry],
+    policy: &Policy,
+    unreadable_paths: usize,
+) -> (Saved, Vec<CannotTell>) {
+    check_with_stat_cache(
+        loaded,
+        Some(store_root),
+        root,
+        rooted,
+        entries,
+        policy,
+        unreadable_paths,
+    )
+}
+
+pub(crate) fn check_with_stat_cache(
+    loaded: Loaded,
+    store_root: Option<&Path>,
     root: &Path,
     rooted: &PlatformRootedDir,
     entries: &[WalkedEntry],
@@ -313,7 +336,8 @@ pub fn check(
     }
 
     let root_id = root_identity(root);
-    let cache = StatCacheOptions::new(cache_file_for(store_root, &root_id));
+    let cache =
+        store_root.map(|store_root| StatCacheOptions::new(cache_file_for(store_root, &root_id)));
     let mut hasher = |paths: &[String]| -> Vec<HashOutcome> {
         // The walk's stats are cache metadata hints only; the comparison
         // still reads and hashes each file's current content.
@@ -325,7 +349,7 @@ pub fn check(
             Some(&stamps),
             ByteBudget::FILES_CONTENT,
             &root_id,
-            Some(&cache),
+            cache.as_ref(),
         )
         .into_iter()
         .map(|outcome| outcome.map_err(|err| err.code.to_string()))
