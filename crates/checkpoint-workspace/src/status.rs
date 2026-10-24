@@ -4,8 +4,9 @@
 //! `.ckptignore`, asks git (side by side with the walk) what it tracks,
 //! compares the project data with the store's current head, and returns the
 //! facts. File comparisons read current bytes even when stat metadata matches.
-//! It never writes to the tree; its only write is the store's derived stat
-//! cache, exactly as `diff` does.
+//! It never writes to the tree. Ordinary status leaves the store's historical
+//! stat cache alone; named-head and fixed-policy entry points retain the shared
+//! comparison API's cache bookkeeping.
 //!
 //! # `--json` document (schema 1, stable)
 //!
@@ -304,15 +305,17 @@ fn saved_json(saved: &Saved) -> JsonValue {
 /// Typed refusals: the root cannot be opened as a directory, or the walk
 /// exceeded its budget (`files/walk-budget-exceeded`). An unreadable path or
 /// ignore file is not a refusal; it is the `cannot_tell` verdict, named.
+/// Historical stat hints are neither loaded nor maintained by this entry point.
 pub fn workspace_status(
     root: &Path,
     store_root: &Path,
 ) -> Result<WorkspaceStatus, CheckpointError> {
-    workspace_status_against(root, store_root, None)
+    workspace_status_impl(root, store_root, None, None, false)
 }
 
 /// [`workspace_status`] comparing with the store's head named `head` (a
 /// workspace's own save line) instead of the current one.
+/// Retains historical stat-cache bookkeeping, even for the current unnamed head.
 pub fn workspace_status_against(
     root: &Path,
     store_root: &Path,
@@ -330,6 +333,16 @@ pub fn workspace_status_under(
     store_root: &Path,
     head: Option<&str>,
     fixed: Option<&ResolvedPolicy>,
+) -> Result<WorkspaceStatus, CheckpointError> {
+    workspace_status_impl(root, store_root, head, fixed, true)
+}
+
+fn workspace_status_impl(
+    root: &Path,
+    store_root: &Path,
+    head: Option<&str>,
+    fixed: Option<&ResolvedPolicy>,
+    use_stat_cache: bool,
 ) -> Result<WorkspaceStatus, CheckpointError> {
     let root = lexical_resolve(root);
     let store_root = lexical_resolve(store_root);
@@ -407,9 +420,9 @@ pub fn workspace_status_under(
         });
     }
 
-    let (saved, unreadable_files) = saved::check(
+    let (saved, unreadable_files) = saved::check_with_stat_cache(
         loaded,
-        &store_root,
+        use_stat_cache.then_some(store_root.as_path()),
         &root,
         &rooted,
         &walked.entries,
