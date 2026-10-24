@@ -217,6 +217,37 @@ mod tests {
     }
 
     #[test]
+    fn callback_error_finishes_with_a_one_item_budget() {
+        let (send, receive) = std::sync::mpsc::channel();
+        let runner = std::thread::spawn(move || {
+            let items: Vec<usize> = (0..32).collect();
+            let mut consumed = Vec::new();
+            let result = run_pipelined(
+                &items,
+                4,
+                1,
+                |_| 1,
+                |&item| item,
+                |index, item| {
+                    consumed.push(item);
+                    if index == 3 {
+                        Err(index)
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            send.send((result, consumed)).unwrap();
+        });
+        let (result, consumed) = receive
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("callback failure must stop and join the bounded pipeline");
+        runner.join().unwrap();
+        assert_eq!(result, Err(3));
+        assert_eq!(consumed, [0, 1, 2, 3]);
+    }
+
+    #[test]
     fn oversize_items_run_alone_without_deadlock() {
         let items = vec![10u64; 40];
         let mut count = 0;
