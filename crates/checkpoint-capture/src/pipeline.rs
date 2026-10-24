@@ -294,7 +294,9 @@ mod tests {
                         consumed.push(item);
                         let seen = blocked.lock().unwrap_or_else(|p| p.into_inner());
                         let (seen, _) = changed
-                            .wait_timeout_while(seen, std::time::Duration::from_secs(1), |seen| !*seen)
+                            .wait_timeout_while(seen, std::time::Duration::from_secs(1), |seen| {
+                                !*seen
+                            })
                             .unwrap_or_else(|p| p.into_inner());
                         observed_blocked = *seen;
                         before = started.load(Ordering::SeqCst);
@@ -320,7 +322,10 @@ mod tests {
             assert_eq!(before, 1, "the reservation must prevent preclaims");
             assert_eq!(result, Err(0));
             assert_eq!(consumed, [0]);
-            assert_eq!(started, 1, "failure must not expose capacity for a new claim");
+            assert_eq!(
+                started, 1,
+                "failure must not expose capacity for a new claim"
+            );
         }
     }
 
