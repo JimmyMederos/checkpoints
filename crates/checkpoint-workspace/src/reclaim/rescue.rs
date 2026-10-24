@@ -36,8 +36,8 @@ use checkpoint_history::heads::CurrentHead;
 use checkpoint_history::StoreReader;
 use checkpoint_reconcile::manifest::ManifestEntry;
 use checkpoint_store::save::{
-    captured_files_lane_with_notices, checkpoint_if_changed, checkpoint_if_changed_and_tag_workspace,
-    CheckpointArgs,
+    captured_files_lane_with_notices, checkpoint_if_changed,
+    checkpoint_if_changed_and_tag_workspace, CheckpointArgs,
 };
 use checkpoint_store::seam::crash_point;
 use checkpoint_store::{HeadStore, Publisher};
@@ -713,9 +713,10 @@ mod tests {
         );
         assert!(first.record.policy_hash.is_some());
 
-        let head_path = world.store().join("heads").join(
-            checkpoint_format::heads::head_filename(&first.receipt.head).unwrap(),
-        );
+        let head_path = world
+            .store()
+            .join("heads")
+            .join(checkpoint_format::heads::head_filename(&first.receipt.head).unwrap());
         let tagged_bytes = std::fs::read(&head_path).unwrap();
         let tagged_modified = std::fs::metadata(&head_path).unwrap().modified().unwrap();
 
@@ -736,7 +737,8 @@ mod tests {
             "base is where the line began"
         );
         let policy = policy::resolve(&tree, &world.store()).unwrap();
-        let checked = check_tree(&world.store(), &tree, &third.receipt.head, None, &policy).unwrap();
+        let checked =
+            check_tree(&world.store(), &tree, &third.receipt.head, None, &policy).unwrap();
         assert!(matches!(checked.saved, Saved::Saved { .. }));
         let mut proven = HashSet::new();
         assert_eq!(

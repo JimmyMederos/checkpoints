@@ -49,8 +49,7 @@ impl Store {
 
     fn assert_next_claimant(&self) {
         let mut next = StoreLock::new(&self.root).unwrap();
-        next.acquire_waiting("next-workspace-writer", None)
-            .unwrap();
+        next.acquire_waiting("next-workspace-writer", None).unwrap();
         assert!(next.release().unwrap());
     }
 }
@@ -118,8 +117,7 @@ fn workspace_composition_tags_written_and_unchanged_receipts_without_rewriting_a
 fn default_checkpoint_keeps_its_untagged_behavior_and_composition_tags_an_unchanged_head() {
     let store = Store::new("default");
     let publisher = store.publisher();
-    let plain = checkpoint_if_changed(&publisher, "project", "root", || FIXED_MS, &args())
-        .unwrap();
+    let plain = checkpoint_if_changed(&publisher, "project", "root", || FIXED_MS, &args()).unwrap();
     assert!(store.head().get("workspace").is_none());
     let combined = save_tagged(&store, &publisher);
     assert!(combined.unchanged);
@@ -192,28 +190,35 @@ fn workspace_tag_reads_missing_malformed_and_conflicting_heads_after_publication
 fn a_contender_is_excluded_at_the_composed_boundary_and_can_enter_after_release() {
     let store = Store::new("contender");
     let publisher = store.publisher();
-    checkpoint_if_changed_then(&publisher, "project", "root", || FIXED_MS, &args(), || {
-        let root = store.root.clone();
-        let denied = std::thread::spawn(move || {
-            let mut contender = StoreLock::new(&root).unwrap();
-            match contender.acquire_waiting("workspace-contender", None) {
-                Ok(()) => {
-                    contender.release().unwrap();
-                    None
+    checkpoint_if_changed_then(
+        &publisher,
+        "project",
+        "root",
+        || FIXED_MS,
+        &args(),
+        || {
+            let root = store.root.clone();
+            let denied = std::thread::spawn(move || {
+                let mut contender = StoreLock::new(&root).unwrap();
+                match contender.acquire_waiting("workspace-contender", None) {
+                    Ok(()) => {
+                        contender.release().unwrap();
+                        None
+                    }
+                    Err(error) => Some(error),
                 }
-                Err(error) => Some(error),
-            }
-        })
-        .join()
-        .unwrap()
-        .expect("publication and tag must share ownership");
-        assert_eq!(denied.code, "lock/held");
-        assert_eq!(
-            denied.detail.get("reason").and_then(JsonValue::as_str),
-            Some("process-alive")
-        );
-        tag_workspace_after_checkpoint(&publisher, HEAD, WORKSPACE)
-    })
+            })
+            .join()
+            .unwrap()
+            .expect("publication and tag must share ownership");
+            assert_eq!(denied.code, "lock/held");
+            assert_eq!(
+                denied.detail.get("reason").and_then(JsonValue::as_str),
+                Some("process-alive")
+            );
+            tag_workspace_after_checkpoint(&publisher, HEAD, WORKSPACE)
+        },
+    )
     .unwrap();
     store.assert_next_claimant();
 }
@@ -224,13 +229,16 @@ fn a_contender_is_excluded_at_the_composed_boundary_and_can_enter_after_release(
 #[test]
 fn a_replaced_root_is_refused_before_fresh_or_idempotent_tagging_without_replacement_effects() {
     for matching_tag in [false, true] {
-        let store = Store::new(if matching_tag { "root-match" } else { "root-new" });
+        let store = Store::new(if matching_tag {
+            "root-match"
+        } else {
+            "root-new"
+        });
         let publisher = store.publisher();
         if matching_tag {
             save_tagged(&store, &publisher);
         } else {
-            checkpoint_if_changed(&publisher, "project", "root", || FIXED_MS, &args())
-                .unwrap();
+            checkpoint_if_changed(&publisher, "project", "root", || FIXED_MS, &args()).unwrap();
         }
         let original_head = std::fs::read(store.head_path()).unwrap();
         let detached = store.base.join("detached");
@@ -288,7 +296,10 @@ fn a_successful_tag_remains_visible_when_real_checked_release_preparation_fails(
     )
     .unwrap_err();
     assert_eq!(error.code, "fs/type-mismatch", "{error}");
-    assert_eq!(error.detail.get("path").and_then(JsonValue::as_str), Some("tmp"));
+    assert_eq!(
+        error.detail.get("path").and_then(JsonValue::as_str),
+        Some("tmp")
+    );
     assert!(store.root.join("lock.json").is_file());
     assert_eq!(
         store.head().get("workspace").and_then(JsonValue::as_str),
@@ -312,8 +323,8 @@ fn a_real_tag_error_wins_over_the_same_checked_release_preparation_failure() {
             HeadStore::new(&publisher)
                 .set_workspace(HEAD, "different-workspace")
                 .unwrap();
-            let tag_error = tag_workspace_after_checkpoint(&publisher, HEAD, WORKSPACE)
-                .unwrap_err();
+            let tag_error =
+                tag_workspace_after_checkpoint(&publisher, HEAD, WORKSPACE).unwrap_err();
             assert_eq!(tag_error.code, "head/workspace-mismatch");
             obstruct_release_preparation(&store.root);
             // Observe the exact real release prerequisite independently of
@@ -322,7 +333,10 @@ fn a_real_tag_error_wins_over_the_same_checked_release_preparation_failure() {
             let release_prerequisite = publisher.rooted().ensure_dir_all("tmp").unwrap_err();
             assert_eq!(release_prerequisite.code, "fs/type-mismatch");
             assert_eq!(
-                release_prerequisite.detail.get("path").and_then(JsonValue::as_str),
+                release_prerequisite
+                    .detail
+                    .get("path")
+                    .and_then(JsonValue::as_str),
                 Some("tmp")
             );
             Err(tag_error)
