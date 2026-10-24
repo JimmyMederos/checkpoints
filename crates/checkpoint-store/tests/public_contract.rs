@@ -207,6 +207,7 @@ fn store_owned_refusal_snapshot_is_exact() {
         "undo/escalate-to-journal",
         "undo/nothing-to-undo",
         "upgrade/readback-failed",
+        "ws/head-required",
     ])
     .into_iter()
     .map(str::to_string)
