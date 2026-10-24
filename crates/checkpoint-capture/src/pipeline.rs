@@ -23,7 +23,7 @@ pub const MAX_AHEAD_ITEMS: usize = 1024;
 struct State<R> {
     /// Next item to claim.
     next: usize,
-    /// Next item the consumer will take.
+    /// Next item whose consumer callback has not finished.
     consumed: usize,
     /// Estimated bytes of items claimed and not yet consumed.
     inflight: u64,
@@ -137,7 +137,6 @@ where
                 let mut st = lock();
                 loop {
                     if let Some(result) = st.results[i].take() {
-                        st.consumed = i + 1;
                         break result;
                     }
                     if st.stop {
@@ -147,9 +146,12 @@ where
                     st = ready.wait(st).unwrap_or_else(|p| p.into_inner());
                 }
             };
-            // The bytes stay counted until the consumer is done with them.
+            // Both the item and its bytes stay counted until the consumer is
+            // done. Advancing consumed earlier would let window == 0 admit
+            // another oversized item while this result is still live.
             let step = consume(i, result);
             let mut st = lock();
+            st.consumed = i + 1;
             st.inflight = st.inflight.saturating_sub(estimate(item));
             let wake = st.parked > 0;
             drop(st);
@@ -215,6 +217,37 @@ mod tests {
     }
 
     #[test]
+    fn callback_error_finishes_with_a_one_item_budget() {
+        let (send, receive) = std::sync::mpsc::channel();
+        let runner = std::thread::spawn(move || {
+            let items: Vec<usize> = (0..32).collect();
+            let mut consumed = Vec::new();
+            let result = run_pipelined(
+                &items,
+                4,
+                1,
+                |_| 1,
+                |&item| item,
+                |index, item| {
+                    consumed.push(item);
+                    if index == 3 {
+                        Err(index)
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            send.send((result, consumed)).unwrap();
+        });
+        let (result, consumed) = receive
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("callback failure must stop and join the bounded pipeline");
+        runner.join().unwrap();
+        assert_eq!(result, Err(3));
+        assert_eq!(consumed, [0, 1, 2, 3]);
+    }
+
+    #[test]
     fn oversize_items_run_alone_without_deadlock() {
         let items = vec![10u64; 40];
         let mut count = 0;
@@ -256,6 +289,53 @@ mod tests {
         )
         .unwrap();
         assert!(peak.load(Ordering::SeqCst) <= 50);
+    }
+
+    fn peak_live_results_with_slow_consumer(weight: u64) -> usize {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Resident<'a>(&'a AtomicUsize);
+        impl Drop for Resident<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        let live = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let items = vec![weight; 2048];
+        run_pipelined(
+            &items,
+            2,
+            1,
+            |&weight| weight,
+            |_| {
+                let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                Resident(&live)
+            },
+            |_, resident| -> Result<(), ()> {
+                // Publishing may take time while it still owns the result.
+                // Do not assert inside this callback: finish and join the
+                // real pipeline before evaluating the observed peak.
+                std::thread::sleep(std::time::Duration::from_micros(25));
+                drop(resident);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(live.load(Ordering::SeqCst), 0);
+        peak.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn a_consumer_keeps_its_byte_reservation_until_it_returns() {
+        assert_eq!(peak_live_results_with_slow_consumer(1), 1);
+    }
+
+    #[test]
+    fn an_oversize_result_stays_alone_through_consumption() {
+        assert_eq!(peak_live_results_with_slow_consumer(2), 1);
     }
 
     #[test]
