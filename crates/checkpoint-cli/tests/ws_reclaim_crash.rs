@@ -447,6 +447,9 @@ fn save_saved_head_untagged() {
         admin: None,
     };
     crash(&w, "ws-save:saved-head-untagged", &["ws", "save", "alpha"]);
+    let claim_path = w.sb.store().join("lock.json");
+    let claim = checkpoint_format::parse_json_bytes(&fs::read(&claim_path).unwrap()).unwrap();
+    assert_eq!(text(&claim, &["command"]), "checkpoint");
     let f = facts(&w);
     assert!(f.head_exists, "the checkpoint was saved onto the head");
     assert!(
@@ -470,6 +473,7 @@ fn save_saved_head_untagged() {
     let f = facts(&w);
     assert!(f.head_tagged && !f.stamped);
     assert_eq!(text(&w.sb.record(&w.id), &["rescue_head"]), w.id);
+    assert!(!claim_path.exists(), "resumed save released its claim");
 }
 
 fn save_tagged_record_unwritten() {
@@ -489,6 +493,10 @@ fn save_tagged_record_unwritten() {
         "ws-save:tagged-record-unwritten",
         &["ws", "save", "alpha"],
     );
+    assert!(
+        !w.sb.store().join("lock.json").exists(),
+        "tagged-record seam follows checked transaction release"
+    );
     let f = facts(&w);
     assert!(f.head_exists && f.head_tagged);
     let record = w.sb.record(&w.id);
@@ -503,6 +511,13 @@ fn save_tagged_record_unwritten() {
     let record = w.sb.record(&w.id);
     assert_eq!(text(&record, &["rescue_head"]), w.id);
     assert!(get(&record, &["base", "checkpoint"]).as_str().is_some());
+}
+
+/// Focused save qualification without executing the aggregate reclaim cases.
+#[test]
+fn workspace_save_transaction_crash_seams_resume() {
+    save_saved_head_untagged();
+    save_tagged_record_unwritten();
 }
 
 const CASES: &[(&str, fn())] = &[

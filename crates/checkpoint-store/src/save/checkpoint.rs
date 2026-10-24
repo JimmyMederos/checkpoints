@@ -124,6 +124,62 @@ pub fn checkpoint_if_changed<F: VerbClock>(
     now: F,
     args: &CheckpointArgs<'_>,
 ) -> Result<CheckpointReceipt, CheckpointError> {
+    checkpoint_if_changed_then(publisher, project_id, root_id, now, args, || Ok(()))
+}
+
+/// Save and freshly tag an explicit workspace head under one store lock.
+///
+/// This composition retains the ordinary checkpoint acquisition policy and
+/// all remaining claim/release barriers. The untagged crash seam runs while
+/// the lock is still held; tagging may persist before a final release error.
+/// A tag error takes precedence over a release error. Other writers cannot
+/// enter between checkpoint publication and the fresh tag read.
+///
+/// `args.head` must be explicit. The returned receipt, including its `head`,
+/// remains the checkpoint's pre-tag snapshot. Registry updates stay outside
+/// this operation.
+#[doc(hidden)]
+pub fn checkpoint_if_changed_and_tag_workspace<F: VerbClock>(
+    publisher: &Publisher,
+    project_id: &str,
+    root_id: &str,
+    now: F,
+    args: &CheckpointArgs<'_>,
+    workspace_id: &str,
+) -> Result<CheckpointReceipt, CheckpointError> {
+    let head = args.head.ok_or_else(|| {
+        refusal(
+            "ws/head-required",
+            "a workspace save requires an explicit head",
+            JsonObject::new(),
+        )
+    })?;
+    checkpoint_if_changed_then(publisher, project_id, root_id, now, args, || {
+        tag_workspace_after_checkpoint(publisher, head, workspace_id)
+    })
+}
+
+fn tag_workspace_after_checkpoint(
+    publisher: &Publisher,
+    head: &str,
+    workspace_id: &str,
+) -> Result<(), CheckpointError> {
+    crash_point("ws-save:saved-head-untagged");
+    // Reads use the held authority, but an already-matching tag does not
+    // enter publication's binding check. Validate even that no-write case.
+    publisher.rooted().revalidate_binding()?;
+    HeadStore::new(publisher).set_workspace(head, workspace_id)?;
+    Ok(())
+}
+
+fn checkpoint_if_changed_then<F: VerbClock>(
+    publisher: &Publisher,
+    project_id: &str,
+    root_id: &str,
+    now: F,
+    args: &CheckpointArgs<'_>,
+    after_publication: impl FnOnce() -> Result<(), CheckpointError>,
+) -> Result<CheckpointReceipt, CheckpointError> {
     let root = publisher.paths().root.clone();
     crate::seam::pause_point("save:captured-before-lock");
     crate::lock::with_lock(&root, "checkpoint", |lock| {
@@ -133,9 +189,14 @@ pub fn checkpoint_if_changed<F: VerbClock>(
         let mut notices = lock_notice_rows(lock);
         notices.append(&mut receipt.notices);
         receipt.notices = notices;
+        after_publication()?;
         Ok(receipt)
     })
 }
+
+#[cfg(test)]
+#[path = "checkpoint/tests.rs"]
+mod tests;
 
 /// The tip's record when saving `lanes` onto it would record nothing new:
 /// every given lane is already on the tip under the codec this engine writes,
