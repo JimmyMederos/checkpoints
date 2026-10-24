@@ -70,26 +70,32 @@ where
     let room = Condvar::new();
     let ready = Condvar::new();
     let lock = || state.lock().unwrap_or_else(|p| p.into_inner());
+    // Either participant can unwind while peers wait on a condition variable.
+    // Stop and wake them before the scope joins; leave the panic to propagate.
+    struct Bail<'a, R> {
+        state: &'a Mutex<State<R>>,
+        room: &'a Condvar,
+        ready: &'a Condvar,
+    }
+    impl<R> Drop for Bail<'_, R> {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                self.state.lock().unwrap_or_else(|p| p.into_inner()).stop = true;
+                self.room.notify_all();
+                self.ready.notify_all();
+            }
+        }
+    }
     std::thread::scope(|scope| {
+        // This guard must unwind before implicit scoped joins, including if
+        // spawning a later worker panics after earlier workers have started.
+        let _bail = Bail {
+            state: &state,
+            room: &room,
+            ready: &ready,
+        };
         for _ in 0..threads {
             scope.spawn(|| {
-                // A panicking worker must not leave the consumer waiting
-                // for a result that will never come: stop everything and
-                // let the scope re-raise the panic at join.
-                struct Bail<'a, R> {
-                    state: &'a Mutex<State<R>>,
-                    room: &'a Condvar,
-                    ready: &'a Condvar,
-                }
-                impl<R> Drop for Bail<'_, R> {
-                    fn drop(&mut self) {
-                        if std::thread::panicking() {
-                            self.state.lock().unwrap_or_else(|p| p.into_inner()).stop = true;
-                            self.room.notify_all();
-                            self.ready.notify_all();
-                        }
-                    }
-                }
                 let _bail = Bail {
                     state: &state,
                     room: &room,
@@ -355,5 +361,34 @@ mod tests {
             );
         });
         assert!(outcome.is_err());
+    }
+    #[test]
+    fn a_panicking_consumer_propagates_instead_of_hanging() {
+        let (send, receive) = std::sync::mpsc::channel();
+        let runner = std::thread::spawn(move || {
+            let items: Vec<usize> = (0..64).collect();
+            let outcome = std::panic::catch_unwind(|| {
+                let _ = run_pipelined(
+                    &items,
+                    4,
+                    1,
+                    |_| 1,
+                    |&item| item,
+                    |_, _| -> Result<(), ()> {
+                        std::panic::panic_any("original consumer panic");
+                    },
+                );
+            });
+            let payload = outcome
+                .expect_err("the consumer must panic")
+                .downcast::<&'static str>()
+                .expect("the original consumer panic payload must propagate");
+            send.send(*payload).unwrap();
+        });
+        let payload = receive
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("consumer unwind must stop and join the bounded pipeline");
+        runner.join().unwrap();
+        assert_eq!(payload, "original consumer panic");
     }
 }
