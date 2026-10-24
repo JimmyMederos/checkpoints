@@ -36,7 +36,8 @@ use checkpoint_history::heads::CurrentHead;
 use checkpoint_history::StoreReader;
 use checkpoint_reconcile::manifest::ManifestEntry;
 use checkpoint_store::save::{
-    captured_files_lane_with_notices, checkpoint_if_changed, CheckpointArgs,
+    captured_files_lane_with_notices, checkpoint_if_changed, checkpoint_if_changed_and_tag_workspace,
+    CheckpointArgs,
 };
 use checkpoint_store::seam::crash_point;
 use checkpoint_store::{HeadStore, Publisher};
@@ -121,6 +122,29 @@ pub(crate) fn save_and_tag(
     tree: &Path,
     policy: &ResolvedPolicy,
 ) -> Result<SaveReceipt, CheckpointError> {
+    save_and_tag_with_transaction(
+        registry,
+        ident,
+        workspace_id,
+        tree,
+        policy,
+        TagTransaction::Separate,
+    )
+}
+
+enum TagTransaction {
+    Separate,
+    Combined,
+}
+
+fn save_and_tag_with_transaction(
+    registry: &Registry,
+    ident: &StoreIdentity,
+    workspace_id: &str,
+    tree: &Path,
+    policy: &ResolvedPolicy,
+    transaction: TagTransaction,
+) -> Result<SaveReceipt, CheckpointError> {
     let store = registry.store();
     let head = head_name(workspace_id);
     require_project_head(store)?;
@@ -135,29 +159,43 @@ pub(crate) fn save_and_tag(
     let captured = lexical_resolve(tree);
     let (payload, notices) = captured_files_lane_with_notices(&publisher, &captured, &request)?;
     let ts = now_iso();
-    let receipt = checkpoint_if_changed(
-        &publisher,
-        &ident.project_id,
-        &ident.root_id,
-        now_epoch_ms,
-        &CheckpointArgs {
-            lanes: vec![("files".to_string(), payload)],
-            producer_app: "ckpt",
-            producer_version: env!("CARGO_PKG_VERSION"),
-            ts: &ts,
-            parent: None,
-            head: Some(head),
-            promote: false,
-            source_tree: Some(&captured),
-            message: None,
-        },
-    )?;
-    crash_point("ws-save:saved-head-untagged");
-    registry.locked("ws-save", || {
-        let publisher = Publisher::open(store)?;
-        HeadStore::new(&publisher).set_workspace(head, workspace_id)?;
-        Ok(())
-    })?;
+    let args = CheckpointArgs {
+        lanes: vec![("files".to_string(), payload)],
+        producer_app: "ckpt",
+        producer_version: env!("CARGO_PKG_VERSION"),
+        ts: &ts,
+        parent: None,
+        head: Some(head),
+        promote: false,
+        source_tree: Some(&captured),
+        message: None,
+    };
+    let receipt = match transaction {
+        TagTransaction::Combined => checkpoint_if_changed_and_tag_workspace(
+            &publisher,
+            &ident.project_id,
+            &ident.root_id,
+            now_epoch_ms,
+            &args,
+            workspace_id,
+        )?,
+        TagTransaction::Separate => {
+            let receipt = checkpoint_if_changed(
+                &publisher,
+                &ident.project_id,
+                &ident.root_id,
+                now_epoch_ms,
+                &args,
+            )?;
+            crash_point("ws-save:saved-head-untagged");
+            registry.locked("ws-save", || {
+                let publisher = Publisher::open(store)?;
+                HeadStore::new(&publisher).set_workspace(head, workspace_id)?;
+                Ok(())
+            })?;
+            receipt
+        }
+    };
     Ok(SaveReceipt {
         head: head.to_string(),
         checkpoint_id: receipt.record.id().as_str().to_string(),
@@ -286,7 +324,14 @@ pub fn save_workspace(
     require_live(record)?;
     let tree = Path::new(&record.path);
     let policy = policy::resolve(tree, registry.store())?;
-    let receipt = save_and_tag(registry, ident, &record.workspace_id, tree, &policy)?;
+    let receipt = save_and_tag_with_transaction(
+        registry,
+        ident,
+        &record.workspace_id,
+        tree,
+        &policy,
+        TagTransaction::Combined,
+    )?;
     crash_point("ws-save:tagged-record-unwritten");
     let policy_hash = policy.hash.clone();
     let vcs_rev = git_head(tree);
@@ -668,9 +713,20 @@ mod tests {
         );
         assert!(first.record.policy_hash.is_some());
 
+        let head_path = world.store().join("heads").join(
+            checkpoint_format::heads::head_filename(&first.receipt.head).unwrap(),
+        );
+        let tagged_bytes = std::fs::read(&head_path).unwrap();
+        let tagged_modified = std::fs::metadata(&head_path).unwrap().modified().unwrap();
+
         let again = save_workspace(&world.registry, &world.ident, &first.record).unwrap();
         assert!(again.receipt.unchanged);
         assert_eq!(again.receipt.checkpoint_id, first.receipt.checkpoint_id);
+        assert_eq!(std::fs::read(&head_path).unwrap(), tagged_bytes);
+        assert_eq!(
+            std::fs::metadata(&head_path).unwrap().modified().unwrap(),
+            tagged_modified
+        );
 
         std::fs::write(tree.join("b.txt"), "changed\n").unwrap();
         let third = save_workspace(&world.registry, &world.ident, &again.record).unwrap();
@@ -678,6 +734,16 @@ mod tests {
         assert_eq!(
             third.record.base_checkpoint, first.record.base_checkpoint,
             "base is where the line began"
+        );
+        let policy = policy::resolve(&tree, &world.store()).unwrap();
+        let checked = check_tree(&world.store(), &tree, &third.receipt.head, None, &policy).unwrap();
+        assert!(matches!(checked.saved, Saved::Saved { .. }));
+        let mut proven = HashSet::new();
+        assert_eq!(
+            verify_objects(&world.store(), &third.receipt.checkpoint_id, &mut proven)
+                .unwrap()
+                .objects,
+            3
         );
     }
 

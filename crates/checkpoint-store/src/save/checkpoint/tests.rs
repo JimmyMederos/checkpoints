@@ -1,0 +1,339 @@
+use super::*;
+
+#[cfg(target_os = "linux")]
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::lock::StoreLock;
+
+const FIXED_MS: u64 = 1_787_000_000_000;
+const HEAD: &str = "workspace-test";
+const WORKSPACE: &str = "workspace-test";
+
+struct Store {
+    base: PathBuf,
+    root: PathBuf,
+}
+
+impl Store {
+    fn new(label: &str) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let base = std::env::temp_dir().join(format!(
+            "ckpt-workspace-transaction-{label}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        let root = base.join("store");
+        crate::init_store(&root, "project", "root", || FIXED_MS).unwrap();
+        Self { base, root }
+    }
+
+    fn head_path(&self) -> PathBuf {
+        self.root
+            .join("heads")
+            .join(checkpoint_format::heads::head_filename(HEAD).unwrap())
+    }
+
+    fn head(&self) -> JsonObject {
+        checkpoint_format::parse_json_bytes(&std::fs::read(self.head_path()).unwrap())
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone()
+    }
+
+    fn publisher(&self) -> Publisher {
+        Publisher::open(&self.root).unwrap()
+    }
+
+    fn assert_next_claimant(&self) {
+        let mut next = StoreLock::new(&self.root).unwrap();
+        next.acquire_waiting("next-workspace-writer", None)
+            .unwrap();
+        assert!(next.release().unwrap());
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.base);
+    }
+}
+
+fn args() -> CheckpointArgs<'static> {
+    let payload = JsonValue::Object(JsonObject::from([(
+        "entries",
+        JsonValue::Array(Vec::new()),
+    )]));
+    let mut args = CheckpointArgs::new(vec![("files".to_string(), payload)], "fixed");
+    args.head = Some(HEAD);
+    args
+}
+
+fn save_tagged(store: &Store, publisher: &Publisher) -> CheckpointReceipt {
+    let receipt = checkpoint_if_changed_and_tag_workspace(
+        publisher,
+        "project",
+        "root",
+        || FIXED_MS,
+        &args(),
+        WORKSPACE,
+    )
+    .unwrap();
+    assert_eq!(
+        store.head().get("workspace").and_then(JsonValue::as_str),
+        Some(WORKSPACE)
+    );
+    receipt
+}
+
+#[test]
+fn workspace_composition_tags_written_and_unchanged_receipts_without_rewriting_a_matching_tag() {
+    let store = Store::new("idempotent");
+    let publisher = store.publisher();
+    let first = save_tagged(&store, &publisher);
+    assert!(!first.unchanged);
+    assert!(first.head.get("workspace").is_none(), "pre-tag receipt");
+    let bytes = std::fs::read(store.head_path()).unwrap();
+    let modified = std::fs::metadata(store.head_path())
+        .unwrap()
+        .modified()
+        .unwrap();
+    let again = save_tagged(&store, &publisher);
+    assert!(again.unchanged);
+    assert_eq!(again.record.id(), first.record.id());
+    assert_eq!(std::fs::read(store.head_path()).unwrap(), bytes);
+    assert_eq!(
+        std::fs::metadata(store.head_path())
+            .unwrap()
+            .modified()
+            .unwrap(),
+        modified
+    );
+    store.assert_next_claimant();
+}
+
+#[test]
+fn default_checkpoint_keeps_its_untagged_behavior_and_composition_tags_an_unchanged_head() {
+    let store = Store::new("default");
+    let publisher = store.publisher();
+    let plain = checkpoint_if_changed(&publisher, "project", "root", || FIXED_MS, &args())
+        .unwrap();
+    assert!(store.head().get("workspace").is_none());
+    let combined = save_tagged(&store, &publisher);
+    assert!(combined.unchanged);
+    assert_eq!(combined.record.id(), plain.record.id());
+    assert!(combined.head.get("workspace").is_none(), "pre-tag receipt");
+    store.assert_next_claimant();
+}
+
+#[test]
+fn workspace_composition_requires_an_explicit_head_before_acquiring() {
+    let store = Store::new("explicit-head");
+    let publisher = store.publisher();
+    let mut args = args();
+    args.head = None;
+    let error = checkpoint_if_changed_and_tag_workspace(
+        &publisher,
+        "project",
+        "root",
+        || FIXED_MS,
+        &args,
+        WORKSPACE,
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "ws/head-required");
+    assert!(!store.root.join("lock.json").exists());
+    assert!(!store.head_path().exists());
+}
+
+#[test]
+fn workspace_tag_reads_missing_malformed_and_conflicting_heads_after_publication() {
+    for (case, expected) in [
+        ("missing", "head/missing"),
+        ("malformed", "head/bad-shape"),
+        ("conflicting", "head/workspace-mismatch"),
+    ] {
+        let store = Store::new(case);
+        let publisher = store.publisher();
+        let mut reached = false;
+        let error = checkpoint_if_changed_then(
+            &publisher,
+            "project",
+            "root",
+            || FIXED_MS,
+            &args(),
+            || {
+                reached = true;
+                assert!(store.head_path().is_file(), "checkpoint already published");
+                match case {
+                    "missing" => std::fs::remove_file(store.head_path()).unwrap(),
+                    "malformed" => std::fs::write(store.head_path(), b"[]").unwrap(),
+                    "conflicting" => {
+                        HeadStore::new(&publisher)
+                            .set_workspace(HEAD, "different-workspace")
+                            .unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+                tag_workspace_after_checkpoint(&publisher, HEAD, WORKSPACE)
+            },
+        )
+        .unwrap_err();
+        assert!(reached);
+        assert_eq!(error.code, expected, "{case}: {error}");
+        assert!(!store.root.join("lock.json").exists());
+        store.assert_next_claimant();
+    }
+}
+
+#[test]
+fn a_contender_is_excluded_at_the_composed_boundary_and_can_enter_after_release() {
+    let store = Store::new("contender");
+    let publisher = store.publisher();
+    checkpoint_if_changed_then(&publisher, "project", "root", || FIXED_MS, &args(), || {
+        let root = store.root.clone();
+        let denied = std::thread::spawn(move || {
+            let mut contender = StoreLock::new(&root).unwrap();
+            match contender.acquire_waiting("workspace-contender", None) {
+                Ok(()) => {
+                    contender.release().unwrap();
+                    None
+                }
+                Err(error) => Some(error),
+            }
+        })
+        .join()
+        .unwrap()
+        .expect("publication and tag must share ownership");
+        assert_eq!(denied.code, "lock/held");
+        assert_eq!(
+            denied.detail.get("reason").and_then(JsonValue::as_str),
+            Some("process-alive")
+        );
+        tag_workspace_after_checkpoint(&publisher, HEAD, WORKSPACE)
+    })
+    .unwrap();
+    store.assert_next_claimant();
+}
+
+// Linux can rename roots held by the publisher. Windows does not support
+// this fixture operation; portable composition behavior is tested above.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_replaced_root_is_refused_before_fresh_or_idempotent_tagging_without_replacement_effects() {
+    for matching_tag in [false, true] {
+        let store = Store::new(if matching_tag { "root-match" } else { "root-new" });
+        let publisher = store.publisher();
+        if matching_tag {
+            save_tagged(&store, &publisher);
+        } else {
+            checkpoint_if_changed(&publisher, "project", "root", || FIXED_MS, &args())
+                .unwrap();
+        }
+        let original_head = std::fs::read(store.head_path()).unwrap();
+        let detached = store.base.join("detached");
+        let error = checkpoint_if_changed_then(
+            &publisher,
+            "project",
+            "root",
+            || FIXED_MS,
+            &args(),
+            || {
+                std::fs::rename(&store.root, &detached).unwrap();
+                std::fs::create_dir(&store.root).unwrap();
+                tag_workspace_after_checkpoint(&publisher, HEAD, WORKSPACE)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "fs/root-identity-changed");
+        assert_eq!(std::fs::read_dir(&store.root).unwrap().count(), 0);
+        let detached_head = detached
+            .join("heads")
+            .join(checkpoint_format::heads::head_filename(HEAD).unwrap());
+        assert_eq!(std::fs::read(detached_head).unwrap(), original_head);
+        assert!(detached.join("lock.json").exists());
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn obstruct_release_preparation(root: &Path) {
+    std::fs::rename(root.join("tmp"), root.join("tmp-held")).unwrap();
+    std::fs::write(root.join("tmp"), b"owned release obstruction").unwrap();
+}
+
+#[cfg(target_os = "linux")]
+fn restore_release_preparation(root: &Path) {
+    std::fs::remove_file(root.join("tmp")).unwrap();
+    std::fs::rename(root.join("tmp-held"), root.join("tmp")).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_successful_tag_remains_visible_when_real_checked_release_preparation_fails() {
+    let store = Store::new("release-error");
+    let publisher = store.publisher();
+    let error = checkpoint_if_changed_then(
+        &publisher,
+        "project",
+        "root",
+        || FIXED_MS,
+        &args(),
+        || {
+            tag_workspace_after_checkpoint(&publisher, HEAD, WORKSPACE)?;
+            obstruct_release_preparation(&store.root);
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "fs/type-mismatch", "{error}");
+    assert_eq!(error.detail.get("path").and_then(JsonValue::as_str), Some("tmp"));
+    assert!(store.root.join("lock.json").is_file());
+    assert_eq!(
+        store.head().get("workspace").and_then(JsonValue::as_str),
+        Some(WORKSPACE)
+    );
+    restore_release_preparation(&store.root);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_real_tag_error_wins_over_the_same_checked_release_preparation_failure() {
+    let store = Store::new("double-error");
+    let publisher = store.publisher();
+    let error = checkpoint_if_changed_then(
+        &publisher,
+        "project",
+        "root",
+        || FIXED_MS,
+        &args(),
+        || {
+            HeadStore::new(&publisher)
+                .set_workspace(HEAD, "different-workspace")
+                .unwrap();
+            let tag_error = tag_workspace_after_checkpoint(&publisher, HEAD, WORKSPACE)
+                .unwrap_err();
+            assert_eq!(tag_error.code, "head/workspace-mismatch");
+            obstruct_release_preparation(&store.root);
+            // Observe the exact real release prerequisite independently of
+            // the final work error. The successful-tag case above also
+            // witnesses the real checked release returning this refusal.
+            let release_prerequisite = publisher.rooted().ensure_dir_all("tmp").unwrap_err();
+            assert_eq!(release_prerequisite.code, "fs/type-mismatch");
+            assert_eq!(
+                release_prerequisite.detail.get("path").and_then(JsonValue::as_str),
+                Some("tmp")
+            );
+            Err(tag_error)
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "head/workspace-mismatch");
+    assert!(store.root.join("lock.json").is_file());
+    assert_eq!(
+        store.head().get("workspace").and_then(JsonValue::as_str),
+        Some("different-workspace")
+    );
+    restore_release_preparation(&store.root);
+}
