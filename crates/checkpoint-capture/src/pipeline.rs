@@ -258,6 +258,53 @@ mod tests {
         assert!(peak.load(Ordering::SeqCst) <= 50);
     }
 
+    fn peak_live_results_with_slow_consumer(weight: u64) -> usize {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Resident<'a>(&'a AtomicUsize);
+        impl Drop for Resident<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        let live = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let items = vec![weight; 2048];
+        run_pipelined(
+            &items,
+            2,
+            1,
+            |&weight| weight,
+            |_| {
+                let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                Resident(&live)
+            },
+            |_, resident| -> Result<(), ()> {
+                // Publishing may take time while it still owns the result.
+                // Do not assert inside this callback: finish and join the
+                // real pipeline before evaluating the observed peak.
+                std::thread::sleep(std::time::Duration::from_micros(25));
+                drop(resident);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(live.load(Ordering::SeqCst), 0);
+        peak.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn a_consumer_keeps_its_byte_reservation_until_it_returns() {
+        assert_eq!(peak_live_results_with_slow_consumer(1), 1);
+    }
+
+    #[test]
+    fn an_oversize_result_stays_alone_through_consumption() {
+        assert_eq!(peak_live_results_with_slow_consumer(2), 1);
+    }
+
     #[test]
     fn a_panicking_worker_propagates_instead_of_hanging() {
         let items: Vec<u64> = (0..64).collect();
