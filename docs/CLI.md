@@ -212,7 +212,8 @@ and `ckpt show`.
   holds nothing at that path (a file that appeared after the rescue, or one the
   rescue skipped because the current `.ckptignore` ignores it), the restore
   stops before touching it: `restore/changed-after-rescue`, exit 1, naming the
-  file and saying that nothing was deleted or overwritten. The
+  file and saying that this path was not deleted or overwritten; earlier paths
+  may already have been deleted or overwritten. The
   interrupted-restore record stays, and
   `ckpt load|take|restore-files --continue` (or `--abort`) takes a new rescue
   that includes the edit and carries on. On Linux the file is moved to a private
