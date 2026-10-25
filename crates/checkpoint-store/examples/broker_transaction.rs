@@ -1,0 +1,245 @@
+//! Manual owned-fixture driver for the opt-in transaction implementation.
+//! It never changes identity/permissions or provisions a running service.
+
+#[cfg(target_os = "linux")]
+mod app {
+    use std::io::Write;
+    use std::path::PathBuf;
+
+    use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
+    use checkpoint_fs::broker::{ProtectedRoot, Registration};
+    use checkpoint_fs::HandleIdentity;
+    use checkpoint_store::broker::{BrokerConfig, BrokerSession};
+    use checkpoint_store::broker_pins::BrokerPins;
+
+    fn fail(message: &str) -> CheckpointError {
+        checkpoint_format::error::refusal("broker/driver-usage", message, JsonObject::new())
+    }
+
+    fn text<'a>(o: &'a JsonObject, key: &str) -> Result<&'a str, CheckpointError> {
+        o.get(key)
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| fail("missing string in frozen request"))
+    }
+
+    fn number(o: &JsonObject, key: &str) -> Result<u64, CheckpointError> {
+        o.get(key)
+            .and_then(JsonValue::as_int)
+            .and_then(|n| u64::try_from(n).ok())
+            .ok_or_else(|| fail("invalid number in frozen request"))
+    }
+
+    fn identity(o: &JsonObject, key: &str) -> Result<HandleIdentity, CheckpointError> {
+        let o = o
+            .get(key)
+            .and_then(JsonValue::as_object)
+            .ok_or_else(|| fail("missing identity"))?;
+        Ok(HandleIdentity {
+            device: text(o, "device")?
+                .parse()
+                .map_err(|_| fail("invalid device"))?,
+            inode: text(o, "inode")?
+                .parse()
+                .map_err(|_| fail("invalid inode"))?,
+        })
+    }
+
+    fn config(path: &str) -> Result<(BrokerConfig, u64), CheckpointError> {
+        let metadata =
+            std::fs::symlink_metadata(path).map_err(|_| fail("request cannot be inspected"))?;
+        if !metadata.is_file() || metadata.len() > 64 * 1024 {
+            return Err(fail("request must be a bounded regular file"));
+        }
+        let bytes = std::fs::read(path).map_err(|_| fail("request cannot be read"))?;
+        let value = checkpoint_format::parse_json_bytes(&bytes)?;
+        let o = value
+            .as_object()
+            .ok_or_else(|| fail("request must be an object"))?;
+        Ok((
+            BrokerConfig {
+                store: PathBuf::from(text(o, "store")?),
+                source: PathBuf::from(text(o, "source")?),
+                protected: PathBuf::from(text(o, "protected")?),
+                store_identity: identity(o, "store_identity")?,
+                source_identity: identity(o, "source_identity")?,
+                protected_identity: identity(o, "protected_identity")?,
+                instance_id: text(o, "instance_id")?.into(),
+                operation_id: text(o, "operation_id")?.into(),
+                project_id: text(o, "project_id")?.into(),
+                project_uid: number(o, "project_uid")?
+                    .try_into()
+                    .map_err(|_| fail("UID out of range"))?,
+                trusted_admin_uid: number(o, "trusted_admin_uid")?
+                    .try_into()
+                    .map_err(|_| fail("UID out of range"))?,
+                mount_id: text(o, "mount_id")?
+                    .parse()
+                    .map_err(|_| fail("invalid mount ID"))?,
+            },
+            number(o, "now_ms")?,
+        ))
+    }
+
+    fn emit(value: JsonObject) {
+        let encoded = checkpoint_format::canonicalize(&JsonValue::Object(value))
+            .expect("bounded driver JSON");
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "{encoded}").expect("driver stdout");
+        out.flush().expect("driver flush");
+    }
+
+    fn boundary(name: &str) {
+        emit(JsonObject::from([
+            ("kind", JsonValue::from("boundary")),
+            ("name", JsonValue::from(name)),
+        ]));
+        if std::env::var("CHECKPOINT_BROKER_PAUSE_AT").as_deref() == Ok(name) {
+            // A parent-owned fixture controller releases this one boundary by
+            // writing one line or kills its exact child. EOF is a refusal to
+            // proceed, not permission to continue a destructive operation.
+            let mut line = String::new();
+            if std::io::stdin().read_line(&mut line).unwrap_or(0) == 0 || line.trim() != "continue"
+            {
+                std::process::exit(87);
+            }
+        }
+    }
+
+    fn run(args: &[String]) -> Result<JsonObject, CheckpointError> {
+        if args.len() < 2 {
+            return Err(fail("expected command and frozen request path"));
+        }
+        let command = args[0].as_str();
+        let (config, now) = config(&args[1])?;
+        if command != "return" && args.len() != 2 {
+            return Err(fail("unexpected arguments"));
+        }
+        if command == "enroll" {
+            let _boundary = ProtectedRoot::open(
+                &config.store,
+                Registration {
+                    project_uid: config.project_uid,
+                    trusted_admin_uid: config.trusted_admin_uid,
+                    mount_id: config.mount_id,
+                    protected_identity: config.store_identity,
+                    source_identity: config.source_identity,
+                },
+            )?;
+            let initialized = checkpoint_store::init_store_legacy_loose(
+                &config.store,
+                &config.project_id,
+                "broker-fixture/root",
+                || now,
+            )?;
+            if !initialized.created {
+                return Err(fail(
+                    "enrollment requires a newly initialized empty fixture",
+                ));
+            }
+            BrokerPins::enable_fresh(initialized.store.publisher(), &config.instance_id)?;
+            return Ok(JsonObject::from([("enrolled", JsonValue::Bool(true))]));
+        }
+        // Validate enrollment through the same session even for the diagnostic
+        // collector/head operations; dropping it before GC permits real
+        // collection independently of the broker executor guard.
+        if command == "gc" {
+            // GC may run while another transaction executor holds its guard.
+            // Only the separately registered B-private store boundary is needed.
+            let _boundary = ProtectedRoot::open(
+                &config.store,
+                Registration {
+                    project_uid: config.project_uid,
+                    trusted_admin_uid: config.trusted_admin_uid,
+                    mount_id: config.mount_id,
+                    protected_identity: config.store_identity,
+                    source_identity: config.source_identity,
+                },
+            )?;
+            let publisher = checkpoint_store::Publisher::open(&config.store)?;
+            BrokerPins::open(&publisher, &config.instance_id)?;
+            return Ok(
+                checkpoint_store::garbage_collect(checkpoint_store::GcRequest {
+                    root: config.store,
+                    consented: true,
+                    project_id: Some(config.project_id),
+                })?
+                .payload,
+            );
+        }
+        let session = BrokerSession::open(config.clone())?;
+        match command {
+            "begin" => session.begin(now, &boundary),
+            "apply" => session.apply(&boundary),
+            "resume" => session.resume(&boundary),
+            "rescue-later" => session.rescue_later(now, &boundary),
+            "finish" => session.finish(&boundary),
+            "status" => session.status(),
+            "return" if args.len() == 4 => session.return_leaf(
+                args[2].parse().map_err(|_| fail("invalid leaf index"))?,
+                &args[3],
+                &boundary,
+            ),
+            "remove-heads" => {
+                let publisher = checkpoint_store::Publisher::open(&config.store)?;
+                checkpoint_store::with_lock(&config.store, "broker-fixture-remove-heads", |_| {
+                    let reader = checkpoint_history::StoreReader::new(&config.store);
+                    let mut removed = Vec::new();
+                    for head in reader
+                        .heads
+                        .list()
+                        .map_err(|e| e.into_checkpoint("list fixture heads"))?
+                    {
+                        let name = head
+                            .as_object()
+                            .and_then(|h| h.get("name"))
+                            .and_then(JsonValue::as_str)
+                            .ok_or_else(|| fail("invalid fixture head"))?;
+                        if !name.starts_with(&format!("broker-{}-", config.operation_id)) {
+                            return Err(fail("fixture has an unrelated head"));
+                        }
+                        checkpoint_store::HeadStore::new(&publisher).delete(name)?;
+                        removed.push(JsonValue::from(name));
+                    }
+                    checkpoint_fs::PlatformRootedDir::open(&config.store)?
+                        .sync_directory("heads")?;
+                    Ok(JsonObject::from([(
+                        "removed_heads",
+                        JsonValue::Array(removed),
+                    )]))
+                })
+            }
+            _ => Err(fail("unknown command")),
+        }
+    }
+
+    pub fn main() {
+        match run(&std::env::args().skip(1).collect::<Vec<_>>()) {
+            Ok(value) => emit(JsonObject::from([
+                ("kind", JsonValue::from("result")),
+                ("ok", JsonValue::Bool(true)),
+                ("value", JsonValue::Object(value)),
+            ])),
+            Err(error) => {
+                emit(JsonObject::from([
+                    ("kind", JsonValue::from("result")),
+                    ("ok", JsonValue::Bool(false)),
+                    ("code", JsonValue::from(error.code)),
+                    ("message", JsonValue::from(error.message)),
+                    ("detail", JsonValue::Object(error.detail)),
+                ]));
+                std::process::exit(1);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn main() {
+    app::main();
+}
+
+#[cfg(not(target_os = "linux"))]
+fn main() {
+    eprintln!("broker transaction prototype is Linux-only");
+    std::process::exit(2);
+}
