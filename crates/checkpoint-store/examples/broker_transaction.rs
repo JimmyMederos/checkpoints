@@ -264,8 +264,7 @@ mod app {
                                 .and_then(|object| object.get("command"))
                                 .and_then(JsonValue::as_str)
                                 == Some("checkpoint")
-                            {
-                                if checkpoint_history::horizon::classify_journal_entry(
+                                && checkpoint_history::horizon::classify_journal_entry(
                                     Some(row),
                                     future as f64,
                                     None,
@@ -273,11 +272,10 @@ mod app {
                                 )
                                 .map_err(|e| e.into_checkpoint("fixture horizon"))?
                                     != checkpoint_history::horizon::KeptClass::BeyondHorizon
-                                {
-                                    return Err(fail(
-                                        "rescue history is still inside the offered or age floor",
-                                    ));
-                                }
+                            {
+                                return Err(fail(
+                                    "rescue history is still inside the offered or age floor",
+                                ));
                             }
                         }
                         Ok(JsonObject::from([
