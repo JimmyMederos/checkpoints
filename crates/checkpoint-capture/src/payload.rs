@@ -25,9 +25,7 @@ use sha2::Digest;
 
 pub use crate::ignore::in_selection;
 use crate::ignore::{read_ignore, IgnoreSet};
-use crate::stable_read::{
-    read_buffered, read_buffered_reserved, RaceProbe, MAX_CAPTURE_FILE_BYTES,
-};
+use crate::stable_read::{read_buffered_reserved, RaceProbe, MAX_CAPTURE_FILE_BYTES};
 use crate::stat_cache::{StatCache, StatCacheOptions};
 use crate::utf16_code_unit_cmp;
 use crate::walk::{walk_tree, Boundary, WalkBudgets, WalkEntryKind};
@@ -327,7 +325,7 @@ pub struct CaptureOutcome {
 }
 
 /// Capture a tree into a FILES payload. Every recorded file passed the
-/// stability protocol ([`read_buffered`]); every blob went to `sink`
+/// stability protocol ([`crate::stable_read::read_buffered`]); every blob went to `sink`
 /// exactly once; the envelope is assembled as data for the STORE lane to publish.
 ///
 /// Out-of-scope is NOT `skipped`: the walk runs

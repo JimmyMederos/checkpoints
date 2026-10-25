@@ -495,7 +495,7 @@ mod tests {
                         if !blocked {
                             return Err(());
                         }
-                        assert_eq!(live.load(Ordering::SeqCst), BUDGET);
+                        assert!((BUDGET..=BUDGET + BYTES).contains(&live.load(Ordering::SeqCst)));
                     }
                     assert_eq!(resident.bytes.len(), BYTES as usize);
                     assert!(resident.bytes.iter().all(|&byte| byte == 0));
@@ -506,7 +506,9 @@ mod tests {
             )
             .unwrap();
             assert!(blocked, "actual-capacity admission must block all workers");
-            assert_eq!(peak.load(Ordering::SeqCst), BUDGET);
+            // A younger reader can reserve first, before item 0 reaches
+            // allocation; item 0 may then use its one-file allowance.
+            assert!(peak.load(Ordering::SeqCst) <= BUDGET + BYTES);
             assert_eq!(live.load(Ordering::SeqCst), 0);
             assert_eq!(seen, (0..items.len()).collect::<Vec<_>>());
         });
