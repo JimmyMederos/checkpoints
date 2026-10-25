@@ -50,6 +50,7 @@ enum Fault {
     None,
     UnprotectedSlot,
     CachedComparisonAfterRestart,
+    ReplayPreparedMove,
     UnlinkSourceName,
     OverwriteOnReturn,
     JournalBeforeMoveBarriers,
@@ -68,6 +69,9 @@ struct State {
     slot: Option<Object>,
     held: Option<Object>,
     epoch: u8,
+    // Ghost history for the oracle, not a broker capability or enabling guard.
+    // No fresh reconciliation of this ambiguous move exists in this model.
+    lost_move_binding: bool,
     source_synced: bool,
     slot_synced: bool,
     unlink_synced: bool,
@@ -100,6 +104,7 @@ impl State {
             slot: None,
             held: Some(Object::Old),
             epoch: 0,
+            lost_move_binding: false,
             source_synced: false,
             slot_synced: false,
             unlink_synced: false,
@@ -139,6 +144,8 @@ impl State {
         }
         s.pending = None;
         s.epoch = 1;
+        s.lost_move_binding =
+            matches!(s.journal, Journal::Begin | Journal::Prepared) && s.slot.is_some();
         s.held = None;
         s.return_authority = false;
         s.prefix = None;
@@ -160,6 +167,10 @@ impl State {
             s.read_object = self.read_object;
             s.read_epoch = self.read_epoch;
             s.phase = Phase::Compared;
+        }
+        if fault == Fault::ReplayPreparedMove && s.journal == Journal::Prepared && s.slot.is_some()
+        {
+            s.phase = Phase::Moved;
         }
         s
     }
@@ -398,6 +409,9 @@ fn oracle(before: &State, edge: &Step<State>) -> Option<&'static str> {
         return Some("source newcomer was consumed");
     }
     if edge.action == "unlink" {
+        if before.lost_move_binding {
+            return Some("prepared move lost live binding across restart");
+        }
         let actual_target = if before.slot != after.slot {
             before.slot
         } else {
@@ -523,6 +537,10 @@ fn leaf_controls_produce_concrete_counterexamples() {
         (
             Fault::CachedComparisonAfterRestart,
             "comparison authority survived restart",
+        ),
+        (
+            Fault::ReplayPreparedMove,
+            "prepared move lost live binding across restart",
         ),
         (Fault::UnlinkSourceName, "source newcomer was consumed"),
         (Fault::OverwriteOnReturn, "source newcomer was consumed"),
