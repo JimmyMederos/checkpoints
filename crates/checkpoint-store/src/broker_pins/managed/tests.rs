@@ -46,16 +46,30 @@ impl Drop for Fixture {
 
 fn record(publisher: &Publisher, content: &[u8]) -> (String, PathBuf) {
     let blob = publisher.publish_bytes("blob", content).unwrap();
-    let payload = JsonValue::Object(JsonObject::from([(
-        "entries",
-        JsonValue::Array(vec![JsonValue::Object(JsonObject::from([
-            ("path", JsonValue::from("saved.txt")),
-            ("kind", JsonValue::from("file")),
-            ("hash", JsonValue::from(blob.hash.as_str())),
-            ("size", JsonValue::Int(content.len() as i64)),
-            ("mode", JsonValue::Int(0o640)),
-        ]))]),
-    )]));
+    // A complete FILES payload, including its capture-time authority. A
+    // missing ignore set is intentionally refused by the real lane decoder.
+    let payload = JsonValue::Object(JsonObject::from([
+        ("root_id", JsonValue::from("root")),
+        ("captured_at", JsonValue::from("2026-01-01T00:00:00.000Z")),
+        (
+            "ignore",
+            JsonValue::Object(JsonObject::from([
+                ("source", JsonValue::Null),
+                ("patterns", JsonValue::Array(Vec::new())),
+            ])),
+        ),
+        (
+            "entries",
+            JsonValue::Array(vec![JsonValue::Object(JsonObject::from([
+                ("path", JsonValue::from("saved.txt")),
+                ("kind", JsonValue::from("file")),
+                ("hash", JsonValue::from(blob.hash.as_str())),
+                ("size", JsonValue::Int(content.len() as i64)),
+                ("mode", JsonValue::Int(0o640)),
+            ]))]),
+        ),
+        ("skipped", JsonValue::Array(Vec::new())),
+    ]));
     let manifest = crate::write_manifest(publisher, &LaneSpec::new("files", 1), &payload).unwrap();
     let mut args = MintArgs::new("project", "root", "2026-01-01T00:00:00.000Z");
     args.lanes.set("files", JsonValue::Object(manifest.entry));
