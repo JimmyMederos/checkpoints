@@ -161,6 +161,10 @@ mod app {
                     &config.store,
                     "broker-fixture-history",
                     |_| {
+                        let authority = checkpoint_fs::PlatformRootedDir::open(&config.store)?;
+                        if authority.identity() != config.store_identity {
+                            return Err(fail("fixture store identity changed"));
+                        }
                         if config.project_id != "conformance/project" {
                             return Err(fail(
                                 "journal aging is restricted to the manual fixture project",
@@ -177,8 +181,7 @@ mod app {
                                 "remove fixture heads before advancing offered history",
                             ));
                         }
-                        let before = publisher
-                            .rooted()
+                        let before = authority
                             .read_file_bounded(
                                 "journal.jsonl",
                                 checkpoint_fs::ByteBudget::JOURNAL_BYTES,
@@ -239,8 +242,7 @@ mod app {
                                 ));
                             }
                         }
-                        let after = publisher
-                            .rooted()
+                        let after = authority
                             .read_file_bounded(
                                 "journal.jsonl",
                                 checkpoint_fs::ByteBudget::JOURNAL_BYTES,
