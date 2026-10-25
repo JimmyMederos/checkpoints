@@ -95,6 +95,15 @@ pub struct LinkedSession {
     _executor: File,
     admission: RefCell<Option<Admission>>,
     applied: Cell<bool>,
+    executing: Cell<bool>,
+}
+
+struct ExecutionHold<'a>(&'a Cell<bool>);
+
+impl Drop for ExecutionHold<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
 }
 
 pub(super) fn failure(message: &str) -> CheckpointError {
@@ -136,6 +145,20 @@ fn parent(path: &Path) -> Result<(&Path, &str), CheckpointError> {
 }
 
 impl LinkedSession {
+    /// Fresh managed admission after the trusted supervisor has closed its
+    /// writer domain and transferred a one-use, enrollment-bound handover.
+    /// Capture begins only after consuming that authority. Ordinary `begin`
+    /// remains the separately labelled adversarial protocol experiment.
+    pub fn begin_managed(
+        &self,
+        handover: crate::managed_writer::WriterHandover,
+        now_ms: u64,
+        boundary: &dyn Fn(&str),
+    ) -> Result<JsonObject, CheckpointError> {
+        handover.authorize(&self.config)?;
+        self.begin(now_ms, boundary)
+    }
+
     pub fn open(config: LinkedConfig) -> Result<Self, CheckpointError> {
         state::validate_config(&config)?;
         let registration = |protected_identity, source_identity| Registration {
@@ -193,11 +216,19 @@ impl LinkedSession {
             _executor: executor,
             admission: RefCell::new(None),
             applied: Cell::new(false),
+            executing: Cell::new(false),
         })
     }
 
     fn pins(&self) -> Result<BrokerPins<'_>, CheckpointError> {
         BrokerPins::open(&self.publisher, &self.config.instance_id)
+    }
+
+    fn enter_execution(&self) -> Result<ExecutionHold<'_>, CheckpointError> {
+        if self.executing.replace(true) {
+            return Err(failure("linked effects are already executing"));
+        }
+        Ok(ExecutionHold(&self.executing))
     }
 
     fn managed(
@@ -437,9 +468,10 @@ impl LinkedSession {
             .pins()?
             .begin_linked(&self.config.operation_id, &journal.checkpoint_ids)?;
         journal.generation = pin.generation;
+        boundary("linked-pin-durable-before-journal");
         journal.write(&self.authority, &self.config)?;
         boundary("linked-pin-admitted");
-        self.write_registry(&journal, now_ms, false)?;
+        self.write_registry(&journal, now_ms, "reclaiming")?;
         self.admission.replace(Some(Admission {
             source,
             git,
@@ -487,7 +519,15 @@ impl LinkedSession {
     }
 
     fn validate_pin(&self, journal: &Journal) -> Result<PinGeneration, CheckpointError> {
-        let pin = self.pins()?.snapshot(&self.config.operation_id)?;
+        self.validate_pin_with(journal, &self.pins()?)
+    }
+
+    fn validate_pin_with(
+        &self,
+        journal: &Journal,
+        pins: &BrokerPins<'_>,
+    ) -> Result<PinGeneration, CheckpointError> {
+        let pin = pins.snapshot(&self.config.operation_id)?;
         if pin.generation != journal.generation || pin.checkpoint_ids != journal.checkpoint_ids {
             return Err(failure(
                 "linked parent pin generation or immutable union differs",
@@ -501,41 +541,107 @@ impl LinkedSession {
         Ok(pin)
     }
 
-    fn check_rescue(&self, journal: &Journal, entry: &Entry) -> Result<(), CheckpointError> {
+    fn verified_rescues(
+        &self,
+        journal: &Journal,
+        pins: &BrokerPins<'_>,
+    ) -> Result<VerifiedRescues, CheckpointError> {
+        let generation = self.validate_pin_with(journal, pins)?;
         let reader = StoreReader::from_authority(&self.config.store, &self.authority)?;
+        let mut archives = BTreeMap::new();
+        for id in [&journal.worktree_checkpoint, &journal.common_checkpoint] {
+            let payload = rescue_payload(&reader, id)?;
+            let extension = archive_extension(&payload)?;
+            let root_mode = state::number(extension, "root_mode")?;
+            if root_mode > u64::from(checkpoint_fs::MODE_MASK) {
+                return Err(failure("invalid archived root mode"));
+            }
+            let values = extension
+                .get("directories")
+                .and_then(JsonValue::as_array)
+                .ok_or_else(|| failure("missing archived directory inventory"))?;
+            if values.len() > MAX_ARCHIVE_ENTRIES {
+                return Err(failure("archived directory inventory exceeds bound"));
+            }
+            let mut directories = BTreeMap::new();
+            for value in values {
+                let row = value
+                    .as_object()
+                    .ok_or_else(|| failure("invalid archived directory"))?;
+                let path = state::text(row, "path")?;
+                checkpoint_fs::validate_rel_path(path)?;
+                let mode = state::number(row, "mode")?;
+                if mode > u64::from(checkpoint_fs::MODE_MASK)
+                    || directories.insert(path.to_string(), mode as u32).is_some()
+                {
+                    return Err(failure("duplicate or invalid archived directory mode"));
+                }
+            }
+            archives.insert(
+                id.clone(),
+                VerifiedArchive {
+                    files: rescue_rows(&reader, id)?,
+                    directories,
+                    root_mode: root_mode as u32,
+                },
+            );
+        }
+        Ok(VerifiedRescues {
+            generation,
+            archives,
+        })
+    }
+
+    fn check_rescue(
+        &self,
+        journal: &Journal,
+        entry: &Entry,
+        verified: &VerifiedRescues,
+        pins: &BrokerPins<'_>,
+    ) -> Result<(), CheckpointError> {
+        // Fresh registry authority is checked for every effect, even though the
+        // immutable manifest was decoded once for this execution. Never carry
+        // this proof into a restarted executor or across a generation change.
+        pins.retained_membership(&verified.generation)?;
+        let (id, path) = match entry.source_role.as_str() {
+            "worktree" => (&journal.worktree_checkpoint, entry.path.clone()),
+            "admin" => (
+                &journal.common_checkpoint,
+                format!("worktrees/{}/{}", self.config.worktree_id, entry.path),
+            ),
+            "worktree-parent" => (&journal.worktree_checkpoint, String::new()),
+            "admin-parent" => (
+                &journal.common_checkpoint,
+                format!("worktrees/{}", self.config.worktree_id),
+            ),
+            _ => return Err(failure("unsupported rescue role")),
+        };
+        let archive = verified
+            .archives
+            .get(id)
+            .ok_or_else(|| failure("missing verified archive"))?;
         if entry.kind != "file" {
-            let archived_mode = match (entry.kind.as_str(), entry.source_role.as_str()) {
-                ("directory", "worktree") => {
-                    admin_inventory_root_mode(&reader, &journal.worktree_checkpoint, &entry.path)?
-                }
-                ("directory", "admin") => admin_inventory_root_mode(
-                    &reader,
-                    &journal.common_checkpoint,
-                    &format!("worktrees/{}/{}", self.config.worktree_id, entry.path),
-                )?,
-                ("managed-root", "worktree-parent") => {
-                    rescue_root_mode(&reader, &journal.worktree_checkpoint)?
-                }
-                ("managed-root", "admin-parent") => admin_inventory_root_mode(
-                    &reader,
-                    &journal.common_checkpoint,
-                    &format!("worktrees/{}", self.config.worktree_id),
-                )?,
-                _ => return Err(failure("unsupported directory rescue role")),
+            let mode = if path.is_empty() {
+                Some(archive.root_mode)
+            } else {
+                archive.directories.get(&path).copied()
             };
-            if archived_mode != entry.mode {
+            if mode != Some(entry.mode) {
                 return Err(failure(
                     "directory mode differs from immutable complete rescue",
                 ));
             }
             return Ok(());
         }
-        let rows = rescue_rows(&reader, &entry.checkpoint_id)?;
-        if rows.get(&entry.record_path) != Some(&(entry.hash.clone(), entry.size, entry.mode)) {
+        if entry.checkpoint_id != *id
+            || entry.record_path != path
+            || archive.files.get(&path) != Some(&(entry.hash.clone(), entry.size, entry.mode))
+        {
             return Err(failure(
                 "linked immutable file rescue differs from removal expectation",
             ));
         }
+        let reader = StoreReader::from_authority(&self.config.store, &self.authority)?;
         let bytes = reader
             .blobs
             .read_bytes(&ContentHash::new(entry.hash.clone())?)?;
@@ -548,6 +654,13 @@ impl LinkedSession {
     /// Sole fresh execution, requiring all original live handles. No pin
     /// release occurs here: callers can verify recovery/GC before `finish`.
     pub fn apply(&self, boundary: &dyn Fn(&str)) -> Result<JsonObject, CheckpointError> {
+        let mut journal = Journal::read(&self.authority, &self.config)?;
+        if journal.state != "active" {
+            return Err(failure(
+                "terminal linked operation cannot apply source effects",
+            ));
+        }
+        let _execution = self.enter_execution()?;
         if self.applied.replace(true) {
             return Err(failure(
                 "linked source moves require one fresh in-process admission",
@@ -557,8 +670,10 @@ impl LinkedSession {
         let admission = admission_ref
             .as_mut()
             .ok_or_else(|| failure("restart cannot replay linked source paths"))?;
-        let mut journal = Journal::read(&self.authority, &self.config)?;
-        self.validate_pin(&journal)?;
+        // Opening pin authority verifies closure too: hold this handle for
+        // the execution rather than reopening it before every leaf.
+        let pins = self.pins()?;
+        let verified = self.verified_rescues(&journal, &pins)?;
         let enrollment = LinkedEnrollment {
             work_tree_path: self.config.workspace.clone(),
             work_tree: self.config.source_identity,
@@ -601,8 +716,7 @@ impl LinkedSession {
         let _held = (&admission.files, &admission.directories);
         boundary("linked-before-first-effect");
         for index in 0..journal.entries.len() {
-            self.validate_pin(&journal)?;
-            self.check_rescue(&journal, &journal.entries[index])?;
+            self.check_rescue(&journal, &journal.entries[index], &verified, &pins)?;
             if journal.entries[index].disposition != "pending" {
                 return Err(failure("fresh linked apply encountered nonpending entry"));
             }
@@ -637,8 +751,7 @@ impl LinkedSession {
                         boundary,
                         "linked-moved-durable",
                     )?;
-                    self.validate_pin(&journal)?;
-                    self.check_rescue(&journal, &entry)?;
+                    self.check_rescue(&journal, &entry, &verified, &pins)?;
                     self.set(
                         &mut journal,
                         index,
@@ -692,7 +805,7 @@ impl LinkedSession {
                         boundary,
                         "linked-directory-moved-durable",
                     )?;
-                    self.validate_pin(&journal)?;
+                    self.check_rescue(&journal, &entry, &verified, &pins)?;
                     self.set(
                         &mut journal,
                         index,
@@ -759,10 +872,19 @@ impl LinkedSession {
     /// remains incomplete and pinned, even when it physically succeeded.
     pub fn resume(&self, boundary: &dyn Fn(&str)) -> Result<JsonObject, CheckpointError> {
         let mut journal = Journal::read(&self.authority, &self.config)?;
+        if journal.state == "preserved" {
+            return Err(failure(
+                "preserved linked operation cannot resume deletion; recover its archives",
+            ));
+        }
         if journal.state == "complete" {
             return journal.value(&self.config);
         }
-        self.validate_pin(&journal)?;
+        let _execution = self.enter_execution()?;
+        // Opening pin authority verifies closure too: hold this handle for
+        // the execution rather than reopening it before every leaf.
+        let pins = self.pins()?;
+        let verified = self.verified_rescues(&journal, &pins)?;
         for index in 0..journal.entries.len() {
             let entry = journal.entries[index].clone();
             if entry.disposition == "removed" {
@@ -775,8 +897,7 @@ impl LinkedSession {
                     "linked entry is ambiguous or not moved; retain all data and parent pin",
                 ));
             }
-            self.validate_pin(&journal)?;
-            self.check_rescue(&journal, &entry)?;
+            self.check_rescue(&journal, &entry, &verified, &pins)?;
             let protected = if entry.source_role == "worktree" {
                 &self.protected
             } else {
@@ -839,7 +960,160 @@ impl LinkedSession {
     }
 
     pub fn inspect(&self) -> Result<JsonObject, CheckpointError> {
-        Journal::read(&self.authority, &self.config)?.value(&self.config)
+        if self
+            .authority
+            .metadata(&state::journal_path(&self.config))?
+            .is_none()
+        {
+            let journal = Journal::read_initial_plan(&self.authority, &self.config)?;
+            let mut value = journal.value(&self.config)?;
+            value.set("state", JsonValue::from("before-effects"));
+            value.set("next_action", JsonValue::from("abandon-before-effects"));
+            return Ok(value);
+        }
+        let journal = Journal::read(&self.authority, &self.config)?;
+        if journal.state == "preserved" {
+            self.preserved_value(&journal)
+        } else {
+            journal.value(&self.config)
+        }
+    }
+
+    /// Stop this operation permanently without guessing physical outcomes.
+    /// The original immutable union remains pinned as a retained archive.
+    /// Source names and protected slots are never changed or returned. This
+    /// does not certify that retained writers stopped or capture later edits.
+    pub fn preserve(
+        &self,
+        now_ms: u64,
+        boundary: &dyn Fn(&str),
+    ) -> Result<JsonObject, CheckpointError> {
+        let journal = Journal::read(&self.authority, &self.config)?;
+        self.preserve_journal(journal, now_ms, boundary)
+    }
+
+    /// Resolve an interruption between immutable plan creation and first
+    /// outcome-journal publication. Only the trusted, process-kill protocol
+    /// qualifies: no external journal removal or store repair is supported.
+    /// Register/verify retention before publishing the preserved outcome;
+    /// source execution is never admitted by this method.
+    pub fn abandon_before_effects(
+        &self,
+        now_ms: u64,
+        boundary: &dyn Fn(&str),
+    ) -> Result<JsonObject, CheckpointError> {
+        if self
+            .authority
+            .metadata(&state::journal_path(&self.config))?
+            .is_some()
+        {
+            let journal = Journal::read(&self.authority, &self.config)?;
+            if journal.state == "preserved" {
+                return self.preserve_journal(journal, now_ms, boundary);
+            }
+            return Err(failure("outcome journal exists; use preserve instead"));
+        }
+        let mut journal = Journal::read_initial_plan(&self.authority, &self.config)?;
+        let pin = self
+            .pins()?
+            .begin_linked(&self.config.operation_id, &journal.checkpoint_ids)?;
+        journal.generation = pin.generation;
+        boundary("linked-abandon-pin-retained");
+        self.preserve_journal(journal, now_ms, boundary)
+    }
+
+    fn preserve_journal(
+        &self,
+        mut journal: Journal,
+        now_ms: u64,
+        boundary: &dyn Fn(&str),
+    ) -> Result<JsonObject, CheckpointError> {
+        if self.executing.get() {
+            return Err(failure(
+                "cannot preserve while linked effects are executing",
+            ));
+        }
+        if journal.state == "complete" {
+            return Err(failure("complete linked operation cannot become preserved"));
+        }
+        self.validate_pin(&journal)?;
+        if journal.state != "preserved" {
+            journal.state = "preserved".to_string();
+            // This terminal fence precedes the registry update. A crash here
+            // forbids further effects; preserve retries finish the registry.
+            journal.write(&self.authority, &self.config)?;
+            self.admission.borrow_mut().take();
+            boundary("linked-preserved-journal-durable");
+        }
+        self.write_registry(&journal, now_ms, "preserved")?;
+        boundary("linked-preserved-registry-durable");
+        self.preserved_value(&journal)
+    }
+
+    fn preserved_value(&self, journal: &Journal) -> Result<JsonObject, CheckpointError> {
+        let mut value = journal.value(&self.config)?;
+        value.set("terminal", JsonValue::Bool(true));
+        value.set("reclaimed", JsonValue::Bool(false));
+        value.set("bytes_freed", JsonValue::Null);
+        value.set(
+            "archive_retention",
+            JsonValue::from("parent-pin-retained-no-expiry"),
+        );
+        value.set("physical_cleanup", JsonValue::from("disabled"));
+        value.set("preservation_scope", JsonValue::from(
+            "original archives and remaining physical artifacts; later writes are not certified captured",
+        ));
+        value.set(
+            "uncertain_entry_keys",
+            JsonValue::Array(
+                journal
+                    .entries
+                    .iter()
+                    .filter(|entry| {
+                        matches!(
+                            entry.disposition.as_str(),
+                            "prepared" | "delete-intent" | "root-intent"
+                        )
+                    })
+                    .map(|entry| JsonValue::from(entry.key.clone()))
+                    .collect(),
+            ),
+        );
+        let mut locations = Vec::new();
+        for entry in &journal.entries {
+            let source = match entry.source_role.as_str() {
+                "worktree" => self.config.workspace.join(&entry.path),
+                "admin" => self.config.git.join(&entry.path),
+                "worktree-parent" => self.config.workspace.clone(),
+                "admin-parent" => self.config.git.clone(),
+                _ => return Err(failure("unknown retained linked source role")),
+            };
+            locations.push(JsonValue::Object(JsonObject::from([
+                ("key", JsonValue::from(entry.key.clone())),
+                ("source_path", JsonValue::from(path_text(&source)?)),
+                (
+                    "protected_slot",
+                    match &entry.slot_id {
+                        Some(slot) => JsonValue::from(path_text(
+                            &self.config.protected.join(slot).join("old"),
+                        )?),
+                        None => JsonValue::Null,
+                    },
+                ),
+                ("disposition", JsonValue::from(entry.disposition.clone())),
+            ])));
+        }
+        value.set("enrolled_locations", JsonValue::Array(locations));
+        value.set(
+            "location_note",
+            JsonValue::from("locations may be absent or changed; absence is not removal proof"),
+        );
+        value.set("next_steps", JsonValue::Array([
+            "Recover worktree_checkpoint and common_checkpoint with the independent linked archive reader into separate fresh private outputs.",
+            "Keep original paths and protected slots: they may hold edits newer than those archives. No artifact export or cleanup has occurred.",
+            "Archived Git pointers retain their original bytes; relocation is a separate operation on recovered copies.",
+        ].into_iter().map(JsonValue::from).collect()));
+        Ok(value)
     }
 
     /// Commit actual workspace state before the parent's terminal receipt and
@@ -851,6 +1125,11 @@ impl LinkedSession {
         boundary: &dyn Fn(&str),
     ) -> Result<JsonObject, CheckpointError> {
         let mut journal = Journal::read(&self.authority, &self.config)?;
+        if journal.state == "preserved" {
+            return Err(failure(
+                "preserved linked operation cannot finish deletion; archives remain retained",
+            ));
+        }
         if journal
             .entries
             .iter()
@@ -860,7 +1139,7 @@ impl LinkedSession {
         }
         if journal.state != "complete" {
             self.validate_pin(&journal)?;
-            self.write_registry(&journal, now_ms, true)?;
+            self.write_registry(&journal, now_ms, "reclaimed")?;
             boundary("linked-registry-reclaimed-durable");
             journal.state = "complete".to_string();
             journal.write(&self.authority, &self.config)?;
@@ -875,8 +1154,10 @@ impl LinkedSession {
         &self,
         journal: &Journal,
         now_ms: u64,
-        done: bool,
+        lifecycle: &str,
     ) -> Result<(), CheckpointError> {
+        let done = lifecycle == "reclaimed";
+        let preserved = lifecycle == "preserved";
         let ts = checkpoint_store::iso_ms_utc(
             i64::try_from(now_ms).map_err(|_| failure("invalid linked clock"))?,
         );
@@ -911,6 +1192,15 @@ impl LinkedSession {
                         "existing workspace record is not this linked operation",
                     ));
                 }
+                if preserved && record.state == "preserved" {
+                    return Ok(());
+                }
+                if preserved && record.state != "reclaiming"
+                    && !(record.state == "reclaimed"
+                        && journal.entries.iter().all(|entry| entry.disposition == "removed"))
+                {
+                    return Err(failure("only an active linked registry record can be preserved"));
+                }
             } else if done {
                 return Err(failure(
                     "missing active workspace record cannot become reclaimed",
@@ -925,7 +1215,7 @@ impl LinkedSession {
                 base_vcs_rev: None,
                 policy_hash: None,
                 backend: "broker-linked-prototype".to_string(),
-                state: if done { "reclaimed" } else { "reclaiming" }.to_string(),
+                state: lifecycle.to_string(),
                 created_at: previous
                     .as_ref()
                     .map(|record| record.created_at.clone())
@@ -935,7 +1225,7 @@ impl LinkedSession {
                 marker_nonce: self.config.marker_nonce.clone(),
                 reclaim: Some(ReclaimInfo {
                     op: self.config.operation_id.clone(),
-                    phase: if done { "done" } else { "intent" }.to_string(),
+                    phase: if done { "done" } else if preserved { "preserved" } else { "intent" }.to_string(),
                     trash_path: path_text(&self.config.protected)?.to_string(),
                     dir_identity: Some(format!(
                         "{}:{}",
@@ -972,16 +1262,17 @@ impl LinkedSession {
                         admin_dir: path_text(&self.config.git)?.to_string(),
                         common_dir: path_text(&self.config.common)?.to_string(),
                         gitdir_expect: path_text(&self.config.workspace.join(".git"))?.to_string(),
-                        state: if done { "done" } else { "pending" }.to_string(),
+                        state: if done { "done" } else if preserved { "preserved" } else { "pending" }.to_string(),
                         detail: Some(
                             "fresh B-controlled linked prototype; complete opaque common rescue"
                                 .to_string(),
                         ),
                     }),
-                    note: Some(
+                    note: Some(if preserved {
+                        "terminal preservation; original archive pins retained indefinitely; physical artifacts unchanged; no removal or freed-space claim"
+                    } else {
                         "unshipped broker-linked-prototype; no physical freed-space claim"
-                            .to_string(),
-                    ),
+                    }.to_string()),
                 }),
             };
             registry.write_record(&self.authority, &record)
@@ -1139,6 +1430,16 @@ fn directory_scope(role: &str, path: &str) -> Result<EmptyDirectoryScope, Checkp
 
 type RescueRows = BTreeMap<String, (String, u64, u32)>;
 
+struct VerifiedArchive {
+    files: RescueRows,
+    directories: BTreeMap<String, u32>,
+    root_mode: u32,
+}
+struct VerifiedRescues {
+    generation: PinGeneration,
+    archives: BTreeMap<String, VerifiedArchive>,
+}
+
 fn rescue_payload(reader: &StoreReader, id: &str) -> Result<JsonValue, CheckpointError> {
     let record = reader
         .records
@@ -1211,6 +1512,9 @@ fn rescue_rows(reader: &StoreReader, id: &str) -> Result<RescueRows, CheckpointE
         .get("entries")
         .and_then(JsonValue::as_array)
         .ok_or_else(|| failure("missing linked rescue entries"))?;
+    if entries.len() > MAX_ARCHIVE_ENTRIES {
+        return Err(failure("linked rescue entries exceed bound"));
+    }
     let mut rows = BTreeMap::new();
     for value in entries {
         let row = value

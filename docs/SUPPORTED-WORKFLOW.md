@@ -25,17 +25,33 @@ paths. A tree's `.ckptignore` takes precedence over the project's; an empty one
 selects all otherwise eligible files. Git's `.gitignore` is a separate policy
 and does not exclude a file from Checkpoints.
 
-Use a fresh recovery output outside the source store. Check its receipt and
-compare the recovered files before relying on it. Keep the original tree and
+Use a recovery output path that does not yet exist, outside the source store.
+`checkpoint-recover --out` claims a fresh directory exclusively, including for
+an empty checkpoint. Existing paths (even empty directories or symlinks) refuse
+with `recover/out-exists`, exit 1, and no receipt. Parent components are walked
+without following symlinks; use a direct path whose parents are real directories.
+Non-UTF-8 output components, including those inherited from the current directory,
+refuse with `recover/out-invalid` before any output directories are created.
+File publication never replaces
+an occupied name; collisions are reported per-entry with exit 1. A failed run
+can leave a partial output, which is retained for inspection. Choose a new path
+for a retry. `--verify-only` creates no output and can inspect a checkpoint even
+when the supplied output path exists. Check the receipt and compare the recovered
+files before relying on them. Keep the original tree and
 Git repository: recovery reconstructs checkpoint files, not a Git repository.
 `ws adopt` writes the workspace marker and, for Git trees, attempts to append
 its name to the repository's local `info/exclude`. The recipe checks that exact
 bookkeeping change and requires Git files to remain unchanged afterwards.
 
-With an explicit project store, `ws status` compares the tree with the store's
-current project head. It can still report `NO` after `ws save` saved the
-workspace onto its separate head. Use the checkpoint IDs in the workspace save
-receipts for recovery.
+For a registered tree, `ws status` compares its own workspace save head, so a
+completed `ws save` reports `yes` until selected files change. Before its first
+save it reports no saved head for this tree, even when the project's head
+contains identical files. Pass `--store` explicitly or let status discover it from the valid
+marker at the named tree root. Marker, store and registry identity must agree;
+damaged or copied markers require registration repair rather than falling back
+to the project head. An unmanaged project still compares the current project
+head. `ws list --status` uses the same comparison. Keep the checkpoint IDs in
+workspace save receipts for recovery.
 
 File content and ordinary file modes are in scope here; empty directories,
 directory modes, ACLs and extended attributes are not promised.

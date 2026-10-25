@@ -61,8 +61,8 @@ Locked versions at the time of writing: sha2 0.10.9, aes-gcm 0.10.3, hkdf
 baseline. The isolated prototype now uses the source-reviewed `sha1dc` 0.1.5
 production edge recorded below, with `sha1-checked` retained as a dev-only oracle;
 `miniz_oxide` and `adler2` are unchanged. These remain candidate reader
-dependencies, and `checkpoint-gitread` has
-no workspace-operation callers yet. This record documents the resolved code;
+dependencies, and `checkpoint-gitread` now supplies optional informational HEAD metadata to
+workspace saves, plus the opt-in linked eligibility prototype. This record documents the resolved code;
 it does not approve the reader for deletion decisions. Resource accounting,
 performance, platform qualification and collision-refusal qualification remain admission
 work (H104/H105). No dependency version or feature is changed by this record.

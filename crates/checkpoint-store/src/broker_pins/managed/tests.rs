@@ -464,3 +464,30 @@ fn pinned_rescue_heads_are_exempt_from_the_actual_retention_limit() {
     assert!(!heads.exists("old").unwrap());
     assert!(heads.exists("new").unwrap());
 }
+
+#[test]
+fn retained_membership_checks_generation_and_release_without_claiming_blob_integrity() {
+    let fixture = Fixture::new();
+    let publisher = fixture.publisher();
+    let pins = BrokerPins::enable_fresh(&publisher, "instance").unwrap();
+    let (a, blob) = record(&publisher, b"rescue");
+    let first = pins.begin("operation", std::slice::from_ref(&a)).unwrap();
+    let verified = pins.snapshot("operation").unwrap();
+    pins.retained_membership(&verified).unwrap();
+    // Membership is deliberately NOT a substitute for initial closure or
+    // affected-leaf verification: corruption must still fail those reads.
+    std::fs::write(&blob, b"corrupt").unwrap();
+    pins.retained_membership(&verified).unwrap();
+    assert!(pins.snapshot("operation").is_err());
+    std::fs::write(&blob, b"rescue").unwrap();
+    let (b, _) = record(&publisher, b"more rescue");
+    let second = pins.extend("operation", 1, &[b]).unwrap();
+    assert!(pins.retained_membership(&first).is_err());
+    pins.retained_membership(&second).unwrap();
+    terminal(&publisher, &second, "removed");
+    pins.finish("operation").unwrap();
+    assert!(pins.retained_membership(&second).is_err());
+    let mut forged = second;
+    forged.operation_id = "absent".into();
+    assert!(pins.retained_membership(&forged).is_err());
+}

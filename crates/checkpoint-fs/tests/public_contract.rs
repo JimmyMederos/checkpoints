@@ -199,6 +199,7 @@ fn fs_owned_refusal_snapshot_is_exact() {
         "fs/broker-directory-scope",
         "fs/broker-directory-terminal",
         "fs/broker-filesystem-unsupported",
+        "fs/broker-handover-unavailable",
         "fs/broker-identity-unavailable",
         "fs/broker-leaf-identity-changed",
         "fs/broker-leaf-terminal",

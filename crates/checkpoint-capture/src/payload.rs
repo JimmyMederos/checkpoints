@@ -25,7 +25,7 @@ use sha2::Digest;
 
 pub use crate::ignore::in_selection;
 use crate::ignore::{read_ignore, IgnoreSet};
-use crate::stable_read::{read_buffered, RaceProbe, MAX_CAPTURE_FILE_BYTES};
+use crate::stable_read::{read_buffered_reserved, RaceProbe, MAX_CAPTURE_FILE_BYTES};
 use crate::stat_cache::{StatCache, StatCacheOptions};
 use crate::utf16_code_unit_cmp;
 use crate::walk::{walk_tree, Boundary, WalkBudgets, WalkEntryKind};
@@ -325,7 +325,7 @@ pub struct CaptureOutcome {
 }
 
 /// Capture a tree into a FILES payload. Every recorded file passed the
-/// stability protocol ([`read_buffered`]); every blob went to `sink`
+/// stability protocol ([`crate::stable_read::read_buffered`]); every blob went to `sink`
 /// exactly once; the envelope is assembled as data for the STORE lane to publish.
 ///
 /// Out-of-scope is NOT `skipped`: the walk runs
@@ -346,8 +346,9 @@ where
     capture_files_cached(root_path, root, request, sink, probe, None)
 }
 
-/// Bytes workers may hold read-but-not-yet-published (estimated from the
-/// walk's sizes; one file larger than this still runs, alone).
+/// Actual read-ahead buffer capacity, including completed results and the
+/// consumer's file until publication finishes. The oldest file alone may
+/// add up to the configured per-file limit to guarantee progress on growth.
 const READ_AHEAD_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Worker threads for the read-and-hash pipeline: the machine's
@@ -421,7 +422,9 @@ where
     let mut cache_dirty = false;
     // One slot per selected file, in file_entries order: (hash, size).
     let mut resolved: Vec<Option<(String, u64)>> = vec![None; file_entries.len()];
-    // Walk-time sizes only steer the read-ahead memory bound.
+    // Walk-time sizes only steer admission. Actual allocation is separately
+    // reserved from the fresh handle observation; stale estimates cannot
+    // authorize any extra buffer capacity.
     let walk_sizes: Vec<u64> = selected
         .iter()
         .filter_map(|entry| match &entry.kind {
@@ -437,12 +440,23 @@ where
     } else {
         pipeline_threads()
     };
-    crate::pipeline::run_pipelined(
+    crate::pipeline::run_buffered(
         &file_indices,
         threads,
         READ_AHEAD_BYTES,
+        max_bytes,
         |&index| walk_sizes[index],
-        |&index| read_buffered(root, file_entries[index], max_bytes, probe),
+        |&index, reservation| match read_buffered_reserved(
+            root,
+            file_entries[index],
+            max_bytes,
+            probe,
+            reservation,
+        ) {
+            Ok(Some(buffered)) => Some(Ok(buffered)),
+            Ok(None) => None,
+            Err(error) => Some(Err(error)),
+        },
         |index, result| -> Result<(), CheckpointError> {
             // The first failure in walk order wins, deterministically.
             let buffered = result?;

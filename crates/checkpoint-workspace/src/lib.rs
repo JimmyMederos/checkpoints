@@ -31,10 +31,13 @@
 
 pub mod classify;
 pub mod git;
+mod git_metadata;
 #[cfg(feature = "native-linked-eligibility")]
 pub mod linked_eligibility;
 #[cfg(all(feature = "broker-linked-prototype", target_os = "linux"))]
 pub mod linked_transaction;
+#[cfg(all(feature = "broker-linked-prototype", target_os = "linux"))]
+pub mod managed_writer;
 pub mod observe;
 pub mod policy;
 pub mod reclaim;
@@ -42,6 +45,7 @@ pub mod registry;
 pub mod saved;
 pub mod starter;
 pub mod status;
+mod status_identity;
 
 pub use classify::{
     classify, CannotTell, Class, Classification, IgnoredRoot, PathVerdict, Policy, Totals,
@@ -52,3 +56,4 @@ pub use policy::{PolicySource, ResolvedPolicy};
 pub use saved::{Saved, Unsaved};
 pub use starter::{write_starter, Starter};
 pub use status::{workspace_status, workspace_status_against, WorkspaceStatus, STATUS_SCHEMA};
+pub use status_identity::workspace_store;

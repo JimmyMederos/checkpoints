@@ -391,9 +391,7 @@ fn covered(store: &Path, _tree: &Path, head: &str) -> Result<(u64, u64), Checkpo
 
 /// The tree's git HEAD, best effort (a tree without git has none).
 fn git_head(tree: &Path) -> Option<String> {
-    let out = crate::git::run(tree, &["rev-parse", "-q", "--verify", "HEAD"]).ok()?;
-    let text = String::from_utf8_lossy(&out).trim().to_string();
-    (!text.is_empty()).then_some(text)
+    crate::git_metadata::head(tree)
 }
 
 /// The result of looking at a tree against a workspace head.

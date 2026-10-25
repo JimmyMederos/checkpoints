@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Checkpoints · Local workbench</title><link rel="stylesheet" href="style.css"><script src="app.js" defer></script></head>
+<body>
+<header class="top"><a class="brand" href="./"><span class="mark" aria-hidden="true">▣</span> Checkpoints</a><span class="local">Local workbench <span class="connection" id="connection">Connecting</span></span><button id="activity-toggle" class="quiet">Activity <span id="activity-count">0</span></button></header>
+<main class="workbench">
+<aside class="sidebar">
+  <h1>Your working trees</h1><p class="subtle">Save the work you have. Recover a copy when you need it.</p>
+  <form id="connect-form" class="settings">
+    <label>Project directory<input id="project" required placeholder="/absolute/path/to/project" autocomplete="off"></label>
+    <label>Checkpoint store<input id="store" required placeholder="/absolute/path/to/.checkpoints" autocomplete="off"></label>
+    <button type="submit" class="secondary">Open project</button>
+  </form>
+  <div class="rail-heading"><h2>Working trees</h2><button id="refresh" class="icon-button" title="Refresh working trees" aria-label="Refresh working trees">↻</button></div>
+  <nav id="trees" aria-label="Working trees"><p class="empty small">Open a project to see its trees.</p></nav>
+  <button id="adopt-open" class="rail-action">+ Add a working tree</button>
+  <details class="tools"><summary>Trusted executables</summary><div id="binaries"></div><p>Selected at server launch. SHA-256 identifies the exact build; the commands have no version flag.</p></details>
+</aside>
+<section class="workspace" aria-labelledby="tree-title">
+  <div class="workspace-top"><div><p class="context" id="tree-kind">Project directory</p><h2 id="tree-title">Open a project</h2><p class="path" id="tree-path">Choose the directory and store in the left panel.</p></div><button id="save-open" class="primary" disabled>Save checkpoint</button></div>
+  <div id="notice" class="notice" role="status" aria-live="polite">Connect to the local session to begin.</div>
+  <div class="section-heading"><h3 id="status-title">Current files</h3><button id="status-refresh" class="quiet" disabled>Check again</button></div>
+  <div id="status" class="status-view"><div class="empty"><span class="empty-glyph" aria-hidden="true">▤</span><h3>A clear view of your files</h3><p>Open an existing project, or initialize a checkpoint store for it.</p><button id="init" class="secondary" disabled>Initialize checkpoint store</button></div></div>
+  <div class="policy-note" id="policy"></div>
+  <section class="scope-note"><h3>A copy you can check</h3><p>Save records the selected files. Recovery writes into a new directory so you can compare the copy with your work. Keep your original files and Git repository.</p></section>
+</section>
+<aside class="history-pane" aria-labelledby="history-title"><div class="section-heading"><h2 id="history-title">Checkpoint history</h2><button id="history-refresh" class="icon-button" aria-label="Refresh checkpoint history" title="Refresh checkpoint history" disabled>↻</button></div><p class="subtle" id="history-context">Select a working tree to see its saved checkpoints.</p><div id="history"><p class="empty small">History has not been read yet.</p></div><section id="recover-panel" class="recover-panel" hidden><h3>Recover this checkpoint</h3><p class="path" id="recover-id"></p><form id="recover-form"><label>New output directory<input id="out" required placeholder="/absolute/path/to/new-copy" autocomplete="off"></label><p id="recovery-scope" class="subtle">Ordinary file recovery does not reconstruct a usable Git repository.</p><p class="subtle">The path must not exist. A failed run may leave a partial copy; use a new path to retry.</p><button class="primary" type="submit">Recover files</button></form><div id="recovery-result" aria-live="polite"></div></section></aside>
+</main>
+<section id="activity" class="activity" hidden aria-label="Command activity"><div class="section-heading"><div><h2>Command activity</h2><p class="subtle">Actual commands and results from this session. No background saves.</p></div><button id="activity-close" class="quiet">Close</button></div><div id="jobs"><p class="empty small">No commands have run.</p></div></section>
+<dialog id="adopt-dialog"><form id="adopt-form"><h2>Add a working tree</h2><p>Register another directory with this project's store. This writes its workspace marker and may update Git's local exclude file.</p><label>Tree directory<input id="adopt-path" required placeholder="/absolute/path/to/agent-tree"></label><label>Name<input id="adopt-name" required maxlength="128" placeholder="agent-work" pattern="[A-Za-z0-9][A-Za-z0-9_.-]*"></label><div class="dialog-actions"><button type="button" data-close="adopt-dialog" class="quiet">Cancel</button><button type="submit" class="primary">Add working tree</button></div></form></dialog>
+<dialog id="save-dialog"><form id="save-form"><h2>Save checkpoint</h2><p id="save-context"></p><label id="message-label">Note <span class="subtle">(optional, project saves)</span><textarea id="message" maxlength="2048" rows="3" placeholder="What should you remember about this save?"></textarea></label><div class="dialog-actions"><button type="button" data-close="save-dialog" class="quiet">Cancel</button><button type="submit" class="primary">Save checkpoint</button></div></form></dialog>
+</body></html>

@@ -21,6 +21,20 @@ use crate::receipt::{render_receipt, BadEntry, Receipt};
 use crate::store::{find_record, js_display, StoreRoot};
 use crate::{slice12, RecoverError};
 
+#[cfg(all(feature = "linked-archive-prototype", target_os = "linux"))]
+mod linked_bundle;
+#[cfg(all(feature = "linked-archive-prototype", target_os = "linux"))]
+pub use linked_bundle::recover_linked_bundle;
+
+// Unit tests can force a namespace swap after acquiring the output handle,
+// before the first entry effect. The callback is thread-local and one-shot;
+// production builds expose no hook or additional execution path.
+#[cfg(test)]
+thread_local! {
+    static AFTER_OUT_ACQUIRED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// What a recovery run produced: the receipt, its exact stdout rendering,
 /// and the process exit code (`bad` non-empty → 1).
 #[derive(Debug, Clone)]
@@ -63,8 +77,10 @@ fn code_or_message(err: &checkpoint_format::CheckpointError) -> String {
 /// by handle identity, and — when the store sits beneath `out` — registers
 /// the store's identity as FORBIDDEN on the output handle, so every
 /// effect's own walk refuses the store's inode under ANY name, mid-run
-/// renames included. Manifest modes are
-/// stripped of setuid/setgid unless the operator armed
+/// renames included. The output directory is
+/// created exclusively: an existing output path is refused, and every
+/// file publication uses atomic no-replace semantics. Modes are stripped
+/// of setuid/setgid unless the operator armed
 /// `--allow-privileged-modes`.
 #[allow(clippy::too_many_arguments)]
 pub fn recover(
@@ -200,11 +216,19 @@ fn recover_inner(
     #[cfg(windows)]
     let privileged_modes_stripped: u64 = 0;
 
-    // The output authority is acquired LAZILY on the first write attempt:
-    // the script only ever creates `--out` through a per-entry `mkdir -p`,
-    // so an empty manifest (or verify-only) must leave the path absent.
-    let mut out_authority: Option<Rc<OutAuthority>> = None;
+    // Ordinary recovery reserves a fresh output before any entry effect,
+    // including an empty manifest. Verification never acquires an output.
+    // Failed runs retain their partial output for inspection; retry with a
+    // new destination rather than deleting or replacing existing data.
     let writing = out.is_some() && !verify_only;
+    let mut out_authority: Option<Rc<OutAuthority>> = if writing && !linked_archive {
+        Some(Rc::new(acquire_out_authority(
+            out.expect("writing implies out"),
+            store_root.handle(),
+        )?))
+    } else {
+        None
+    };
     let mut deferred_links: Vec<(&str, Vec<String>, &checkpoint_format::JsonObject)> = Vec::new();
 
     #[cfg(all(feature = "linked-archive-prototype", target_os = "linux"))]
@@ -217,6 +241,15 @@ fn recover_inner(
         out_authority = Some(Rc::new(OutAuthority { root }));
     }
     let mut linked_actual_bytes = 0u64;
+
+    #[cfg(test)]
+    if out_authority.is_some() {
+        AFTER_OUT_ACQUIRED.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
+    }
 
     for entry in entries {
         let Some(entry) = entry.as_object() else {
@@ -377,41 +410,25 @@ fn recover_inner(
             };
             #[cfg(windows)]
             let applied_mode: Option<u32> = None;
-            // `durable_write` is the engine's own restore content write
-            // (atomic staging, `CONTENT_WRITE_FSYNC = false`) and creates the
-            // parent chain like `mkdir -p`. A mode-carrying
-            // entry goes through `durable_write_with_mode`: the mode is
-            // fchmod'd onto the STAGING inode
-            // BEFORE the publish rename, so the write→chmod window a naive
-            // writer has — in which a hardlink swap onto the published name
-            // could land the chmod on a store blob's inode — does not exist
-            // here; the published bytes+mode are identical.
-            // A write failure propagates uncaught in the original; same here
-            // (exit 1, no receipt) — EXCEPT `fs/forbidden-identity`
-            // an entry whose walk entered the
-            // source store's INODE is a COUNTED per-entry failure (the
-            // recovery law: one hostile entry must not cost the rest) — the
-            // same counting discipline `recover/out-intersects-store` had,
-            // with enforcement now in the effect's own traversal, immune to
-            // mid-run renames.
-            let published = match applied_mode {
-                Some(mode) => authority.root.durable_write_with_mode(
-                    entry_path,
-                    &content,
-                    mode,
-                    PublishOptions::ATOMIC_ONLY,
-                ),
-                None => {
-                    authority
-                        .root
-                        .durable_write(entry_path, &content, PublishOptions::ATOMIC_ONLY)
-                }
-            };
+            // Publish the already-moded staging inode with an atomic
+            // no-replace rename. Reserving a fresh output is not enough:
+            // a concurrent writer (or a duplicate manifest path) can claim
+            // a leaf after acquisition. No existing name may be replaced.
+            let published = authority.root.durable_write_noreplace(
+                entry_path,
+                &content,
+                applied_mode,
+                PublishOptions::ATOMIC_ONLY,
+            );
             if let Err(err) = published {
                 // `fs/type-mismatch` is a manifest whose own paths collide
                 // (a file where another entry needs a directory): the one
                 // hostile entry is counted, the rest still comes back.
-                if err.code == "fs/forbidden-identity" || err.code == "fs/type-mismatch" {
+                if err.code == "fs/forbidden-identity"
+                    || err.code == "fs/type-mismatch"
+                    || err.code == "EEXIST"
+                    || err.code == "ENOTEMPTY"
+                {
                     bad.push(BadEntry {
                         path: entry_path.to_string(),
                         error: err.to_string(),
@@ -541,9 +558,7 @@ struct OutAuthority {
     root: PlatformRootedDir,
 }
 
-/// Lazily acquire the `--out` authority (see the lazy-acquire note at the
-/// loop). This is the ONE acquisition helper — both the file arm and the
-/// link arm go through it.
+/// Reuse the one output authority for every file and link effect.
 fn ensure_out_authority<'a>(
     out: &Path,
     store_root: &PlatformRootedDir,
@@ -555,71 +570,66 @@ fn ensure_out_authority<'a>(
     Ok(slot.as_ref().expect("just acquired").as_ref())
 }
 
-/// Acquire the output authority (the salvage `ReconstructAuthority::acquire`
-/// pattern, minus the emptiness witness — recovery writes into existing
-/// directories):
-///
-/// 1. Walk UP from `out`'s parent chain to the deepest existing ancestor;
-///    that open is the one ambient acquisition (FS-THREAT-MODEL §4). The
-///    probes on the way up are observations only.
-/// 2. Descend component-by-component: each EXISTING component is bound by
-///    `open_child_root` (no-follow, identity-witnessed); each MISSING one is
-///    created handle-relative (`ensure_dir_all` — the script's `mkdir -p`
-///    parity, intermediates included) and then bound. A symlink at ANY
-///    component on the way down — the final one included — fails typed.
-/// 3. The relationship to the source store is revalidated by HANDLE
-///    IDENTITY (dev+inode), not path strings: binding the store's own inode
-///    means `out` IS the store (final component) or is BENEATH it (more
-///    components to go) — both are typed refusals raised BEFORE anything is
-///    created or written (recover/out-is-store, recover/out-inside-store).
-/// 4. The normal case — the store BENEATH `out` (recovering into the
-///    project root above `.checkpoints`) — is NOT refused; instead the
-///    store's identity is registered FORBIDDEN on the bound handle
-///    (`RootedDir::forbid_identity`), so every later effect refuses the
-///    moment its own walk enters the store's inode, under ANY name
-///    (no cached prefix to go stale).
+/// Walk from the filesystem root, binding every parent component no-follow
+/// (symlinked parent spellings refuse), creating missing parents
+/// through held handles. Refuse descent into the source store by identity.
+/// Claim the final output name with exclusive directory creation: any
+/// existing final name refuses, including an empty directory. The claim is
+/// atomic with respect to other creators; no exists-check authorizes it.
+/// The source-store identity remains forbidden during every later effect
+/// to catch store renames beneath the output root.
 fn acquire_out_authority(
     out: &Path,
     store_root: &PlatformRootedDir,
 ) -> Result<OutAuthority, RecoverError> {
-    let display = out.display().to_string();
-    let name = out
-        .file_name()
-        .ok_or_else(|| {
-            RecoverError::new(format!(
-                "recover/out-unnamed: output directory {display} has no final component"
-            ))
-        })?
-        .to_string_lossy()
-        .into_owned();
-    let parent = out
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    // The parent's missing tail: walk up until a directory exists.
-    let mut missing: Vec<String> = Vec::new();
-    let mut anchor = parent.to_path_buf();
-    while !anchor.is_dir() {
-        let comp = anchor.file_name().and_then(|c| {
-            anchor
-                .parent()
-                .map(|p| (c.to_string_lossy().into_owned(), p))
-        });
-        let Some((comp, next)) = comp else {
-            return Err(RecoverError::new(format!(
-                "recover/out-unreachable: no existing ancestor for output directory {display}"
-            )));
-        };
-        missing.push(comp);
-        anchor = next.to_path_buf();
-    }
-    missing.reverse();
+    use std::path::Component;
 
+    let display = out.display().to_string();
+    let absolute = if out.is_absolute() {
+        out.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|err| RecoverError::new(err.to_string()))?
+            .join(out)
+    };
+    // Normalize the API's relative paths just as the CLI does. Walk from the
+    // filesystem root rather than opening the deepest existing parent:
+    // otherwise an existing parent BELOW the source store could skip the
+    // ancestry identity check. Every normal component is bound no-follow.
+    let mut normalized = std::path::PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            _ => normalized.push(component.as_os_str()),
+        }
+    }
+    let mut anchor = std::path::PathBuf::new();
+    let mut components = Vec::new();
+    for component in normalized.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => anchor.push(component.as_os_str()),
+            Component::Normal(name) => {
+                let name = name.to_str().ok_or_else(|| {
+                    RecoverError::new(
+                        "recover/out-invalid: output path components must be valid UTF-8",
+                    )
+                })?;
+                components.push(name.to_owned());
+            }
+            _ => unreachable!("normalized absolute output"),
+        }
+    }
+    if components.is_empty() {
+        return Err(RecoverError::new(format!(
+            "recover/out-unnamed: output directory {display} has no final component"
+        )));
+    }
     let store_id = store_root.identity();
     let mut cur =
         PlatformRootedDir::open(&anchor).map_err(|err| RecoverError::new(err.to_string()))?;
-    let mut components = missing;
-    components.push(name);
     let last_index = components.len() - 1;
     for (index, comp) in components.iter().enumerate() {
         if cur.identity() == store_id {
@@ -627,20 +637,39 @@ fn acquire_out_authority(
             // or create — refuse before touching anything beneath it.
             return Err(out_inside_store(&display));
         }
+        if index == last_index {
+            // This read only preserves the specific store-identity diagnostic;
+            // exclusive creation below, never this observation, decides whether
+            // we own a fresh output name.
+            if let Ok(child) = cur.open_child_root(comp) {
+                if child.identity() == store_id {
+                    return Err(out_is_store(&display));
+                }
+            }
+            cur = cur.create_child_root_exclusive(comp).map_err(|err| {
+                if err.code == "EEXIST" || err.code == "ENOTEMPTY" {
+                    RecoverError::new(format!(
+                        "recover/out-exists: output directory {display} already exists; choose a fresh output path"
+                    ))
+                } else {
+                    RecoverError::new(err.to_string())
+                }
+            })?;
+            if cur.identity() == store_id {
+                return Err(out_is_store(&display));
+            }
+            break;
+        }
         match cur.open_child_root(comp) {
             Ok(child) => {
                 if child.identity() == store_id {
-                    return Err(if index == last_index {
-                        out_is_store(&display)
-                    } else {
-                        out_inside_store(&display)
-                    });
+                    return Err(out_inside_store(&display));
                 }
                 cur = child;
             }
             Err(err) if err.kind == ErrorKind::Io && err.code == "ENOENT" => {
-                // Missing intermediate or final: create handle-relative
-                // (mkdir -p parity), then bind by handle — a symlink
+                // Missing intermediate: create handle-relative, then bind
+                // by handle — a symlink
                 // swapped in between fails no-follow, typed.
                 cur.ensure_dir_all(comp)
                     .map_err(|err| RecoverError::new(err.to_string()))?;
@@ -710,12 +739,8 @@ pub(crate) fn canonical_spelling(path: &Path) -> std::path::PathBuf {
 /// in the counted try). All failures become the Windows-hint message with
 /// `error.code ?? error.message`.
 ///
-/// Parity note: the script's `symlink(2)` refuses with EEXIST when ANYTHING
-/// already occupies the target path, while `RootedDir::create_symlink` has
-/// the reconciler's unlink-for-replace discipline. Recovery is not
-/// reconciliation — the script never replaces — so an existing entry is
-/// detected by lstat first and reported as the EEXIST the script would
-/// produce (this is the harness's obstruction scenario).
+/// The final creation syscall refuses any occupied name atomically; a
+/// separate lstat check cannot authorize an unlink-for-replace operation.
 fn place_link(
     out: &Path,
     store_root: &PlatformRootedDir,
@@ -749,16 +774,7 @@ fn place_link(
             root.ensure_dir_all(&components[..components.len() - 1].join("/"))
                 .map_err(|err| code_or_message(&err))?;
         }
-        if root
-            .metadata(&rel)
-            .map_err(|err| code_or_message(&err))?
-            .is_some()
-        {
-            // Anything occupying the path: symlink() fails
-            // EEXIST. Synthesized with the errno spelling, like Node.
-            return Err("EEXIST".to_string());
-        }
-        root.create_symlink(&rel, target)
+        root.create_symlink_noreplace(&rel, target)
             .map_err(|err| code_or_message(&err))?;
         Ok(())
     })();
@@ -768,6 +784,94 @@ fn place_link(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_swap_after_output_acquisition_keeps_full_recovery_on_the_acquired_root() {
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::Arc;
+
+        struct Fixture(std::path::PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let fixture = Fixture(std::env::temp_dir().join(format!(
+            "ckpt-recover-acquired-root-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )));
+        std::fs::create_dir(&fixture.0).unwrap();
+        let store = fixture.0.join("store");
+        let put_blob = |bytes: &[u8]| {
+            let hash = checkpoint_format::sha256_hex(bytes);
+            let path = store.join("objects").join(&hash[..2]).join(&hash);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+            hash
+        };
+        let content = put_blob(b"recovered content");
+        let manifest = put_blob(format!(
+            r#"{{"payload":{{"entries":[{{"path":"saved","kind":"file","size":17,"hash":"{content}"}},{{"path":"latest","kind":"link","target":"saved"}}]}}}}"#
+        ).as_bytes());
+        let id = "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff6666aaaa1111bbbb2222";
+        let record = store.join("records/aa").join(format!("{id}.json"));
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::write(
+            record,
+            format!(
+                r#"{{"schema_version":1,"lanes":{{"files":{{"manifest_hash":"{manifest}"}}}}}}"#
+            ),
+        )
+        .unwrap();
+        let out = fixture.0.join("output");
+        let parked = fixture.0.join("acquired-output");
+        let outside = fixture.0.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("saved"), b"outside sentinel").unwrap();
+        let swapped = Arc::new(AtomicBool::new(false));
+        let reached = Arc::clone(&swapped);
+        let (out_c, parked_c, outside_c) = (out.clone(), parked.clone(), outside.clone());
+        AFTER_OUT_ACQUIRED.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                assert!(out_c.is_dir(), "recovery must have acquired the fresh root");
+                assert!(std::fs::read_dir(&out_c).unwrap().next().is_none());
+                std::fs::rename(&out_c, &parked_c).unwrap();
+                symlink(&outside_c, &out_c).unwrap();
+                reached.store(true, Ordering::Relaxed);
+            }));
+        });
+        let result = recover(&store, id, Some(&out), false, &BudgetPolicy::new(), false);
+        assert!(
+            swapped.load(Ordering::Relaxed),
+            "the post-acquisition swap must fire"
+        );
+        let result = result.expect("recovery must finish through its held output handle");
+        assert_eq!(result.exit_code, 0, "{:?}", result.receipt);
+        assert!(result.receipt.bad.is_empty());
+        assert_eq!(result.receipt.files, 1);
+        assert_eq!(result.receipt.links, 1);
+        assert_eq!(
+            std::fs::read(parked.join("saved")).unwrap(),
+            b"recovered content"
+        );
+        assert_eq!(
+            std::fs::read_link(parked.join("latest")).unwrap(),
+            Path::new("saved")
+        );
+        assert_eq!(
+            std::fs::read(outside.join("saved")).unwrap(),
+            b"outside sentinel"
+        );
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
+        assert!(std::fs::symlink_metadata(&out)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
 
     #[test]
     fn link_failure_message_is_byte_exact() {

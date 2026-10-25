@@ -143,6 +143,56 @@ fn resolve_finds_a_workspace_by_id_name_or_path_and_prefers_the_live_one() {
 }
 
 #[test]
+fn preserved_identity_and_path_cannot_be_reactivated_by_adoption() {
+    let sandbox = Sandbox::new("adopt-preserved");
+    let registry = sandbox.registry();
+    let tree = sandbox.tree("retained");
+    let record = adopt(&registry, &tree).record;
+    registry
+        .update("test", &record.workspace_id, |record| {
+            record.state = STATE_PRESERVED.into();
+            Ok(())
+        })
+        .unwrap();
+    let marker_before = fs::read(tree.join(MARKER_FILE)).unwrap();
+    let copy = sandbox.tree("copy");
+    for candidate in [&tree, &copy] {
+        fs::write(candidate.join(MARKER_FILE), &marker_before).unwrap();
+        let error = registry
+            .adopt(AdoptRequest {
+                tree: candidate,
+                name: None,
+                project_id: Some("demo"),
+            })
+            .unwrap_err();
+        assert_eq!(error.code, "ws/preserved");
+        assert_eq!(
+            fs::read(candidate.join(MARKER_FILE)).unwrap(),
+            marker_before
+        );
+    }
+    // Even loss of the marker does not free the retained source pathname.
+    fs::remove_file(tree.join(MARKER_FILE)).unwrap();
+    assert_eq!(
+        registry
+            .adopt(AdoptRequest {
+                tree: &tree,
+                name: None,
+                project_id: Some("demo"),
+            })
+            .unwrap_err()
+            .code,
+        "ws/preserved"
+    );
+    assert!(!tree.join(MARKER_FILE).exists());
+    assert_eq!(registry.list().unwrap().records.len(), 1);
+    assert_eq!(
+        registry.resolve(&record.workspace_id).unwrap().state,
+        STATE_PRESERVED
+    );
+}
+
+#[test]
 fn update_applies_to_the_record_as_it_is_now_and_a_refusal_writes_nothing() {
     let sandbox = Sandbox::new("update");
     let registry = sandbox.registry();

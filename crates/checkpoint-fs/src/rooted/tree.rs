@@ -357,6 +357,39 @@ impl<D: DirHandle> RootedDir<D> {
         Ok(true)
     }
 
+    /// Exclusively create a direct child directory and bind it no-follow.
+    /// Any existing name, including an empty directory or symlink, refuses
+    /// at the creation syscall. A failure never removes the child: it may
+    /// have been populated or replaced by another process. The returned
+    /// authority inherits the parent's traversal restrictions.
+    ///
+    /// Creation and opening are separate syscalls. This does not isolate the
+    /// child from an actor allowed to rename entries in its parent; callers
+    /// requiring non-clobbering writes must also publish leaves no-replace.
+    pub fn create_child_root_exclusive(&self, name: &str) -> Result<RootedDir<D>, CheckpointError> {
+        let components = validate_rel_path(name)?;
+        if components.len() != 1 {
+            return Err(checkpoint_format::error::refusal(
+                "fs/path-invalid",
+                "exclusive child root name must be a single component",
+                checkpoint_format::JsonObject::new(),
+            ));
+        }
+        self.check_not_forbidden(&self.root, name)?;
+        self.root
+            .create_dir(OsStr::new(&components[0]))
+            .map_err(|error| io_err(error, "create exclusive child directory", name))?;
+        let mut child = if self.no_cross_mounts {
+            self.open_child_root_no_xdev(name)?
+        } else {
+            self.open_child_root(name)?
+        };
+        self.check_not_forbidden(&child.root, name)?;
+        child.forbidden = self.forbidden.clone();
+        child.no_cross_mounts = self.no_cross_mounts;
+        Ok(child)
+    }
+
     /// Create the directory chain for `rel` (every component a real
     /// directory, type-checked on open).
     /// Each opened or freshly created component is forbidden-identity
@@ -477,6 +510,23 @@ impl<D: DirHandle> RootedDir<D> {
         target: &str,
     ) -> Result<SymlinkOutcome, CheckpointError> {
         self.create_symlink_inner(rel, target, None)
+    }
+
+    /// Create a symlink only at an absent name, with no unlink or replace
+    /// step. The parent is walked no-follow; an occupied destination,
+    /// including one planted concurrently, refuses at the creation syscall.
+    /// Parent directories are not auto-created.
+    pub fn create_symlink_noreplace(&self, rel: &str, target: &str) -> Result<(), CheckpointError> {
+        let components = validate_rel_path(rel)?;
+        let (dir, last) = self.walk_parent(&components, rel)?.ok_or_else(|| {
+            io_err(
+                io::Error::from(io::ErrorKind::NotFound),
+                "open link parent",
+                rel,
+            )
+        })?;
+        dir.create_symlink(OsStr::new(target), OsStr::new(last))
+            .map_err(|error| io_err(error, "create symlink without replacing", rel))
     }
 
     /// [`Self::create_symlink`] that shows `guard` the entry about to be

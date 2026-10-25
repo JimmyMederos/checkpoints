@@ -88,6 +88,28 @@ fn save_tagged(store: &Store, publisher: &Publisher) -> CheckpointReceipt {
 }
 
 #[test]
+fn unchanged_files_still_drop_an_omitted_known_lane() {
+    let store = Store::new("omitted-lane");
+    let publisher = store.publisher();
+    let mut both = args();
+    both.lanes.push(("state".into(), JsonValue::Int(7)));
+    let first = checkpoint(&publisher, "project", "root", || FIXED_MS, &both).unwrap();
+    assert!(first.record.lanes().unwrap().contains_key("state"));
+
+    // Omitting a known lane changes the prospective record even though the
+    // supplied file payload is unchanged. The optimized save must have the
+    // same lane membership as an ordinary checkpoint.
+    let files = args();
+    let second = checkpoint_if_changed(&publisher, "project", "root", || FIXED_MS, &files).unwrap();
+    assert!(!second.unchanged, "dropping a known lane is a real change");
+    assert!(!second.record.lanes().unwrap().contains_key("state"));
+    assert_ne!(second.record.id(), first.record.id());
+    let third = checkpoint_if_changed(&publisher, "project", "root", || FIXED_MS, &files).unwrap();
+    assert!(third.unchanged);
+    assert_eq!(third.record.id(), second.record.id());
+}
+
+#[test]
 fn workspace_composition_tags_written_and_unchanged_receipts_without_rewriting_a_matching_tag() {
     let store = Store::new("idempotent");
     let publisher = store.publisher();

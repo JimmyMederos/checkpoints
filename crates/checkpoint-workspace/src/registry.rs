@@ -74,6 +74,9 @@ pub const BACKEND_ADOPTED: &str = "adopted";
 pub const STATE_READY: &str = "ready";
 pub const STATE_RECLAIMING: &str = "reclaiming";
 pub const STATE_RECLAIMED: &str = "reclaimed";
+/// Terminal linked preservation: archives remain pinned, physical remnants
+/// are retained, and this identity cannot be reactivated by ordinary adoption.
+pub const STATE_PRESERVED: &str = "preserved";
 /// A reclaim whose tree is gone and whose rescue could not be verified: the
 /// record says so instead of `reclaimed`, and `ws reclaim` will not retry it.
 pub const STATE_DAMAGED: &str = "damaged";
@@ -850,6 +853,20 @@ impl Registry {
             kind,
             git_excluded: None,
         };
+
+        if let Some(retained) = listing.records.iter().find(|record| {
+            record.state == STATE_PRESERVED
+                && (record.path == tree_text
+                    || matches!(&marker, MarkerRead::Valid(m)
+                        if m.workspace_id == record.workspace_id
+                            && m.marker_nonce == record.marker_nonce))
+        }) {
+            return Err(refusal(
+                "ws/preserved",
+                "this workspace is preserved with retained artifacts; recover into a fresh workspace instead of re-adopting its identity",
+                detail([("workspace_id", JsonValue::from(retained.workspace_id.as_str()))]),
+            ));
+        }
 
         // A path whose workspace is being reclaimed is not ours to adopt:
         // its tree is (or is about to be) in the trash area.

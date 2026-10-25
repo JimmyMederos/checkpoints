@@ -493,3 +493,369 @@ fn a_missing_root_is_refused() {
     assert_eq!(out.code, 1, "{}", out.stdout);
     assert!(!out.stderr.is_empty(), "a refusal says why");
 }
+
+/// The project and workspace initially have identical selected files. This
+/// makes falling back to the project's head a false-positive saved answer.
+struct Registered {
+    project: Project,
+    tree: Project,
+    store: PathBuf,
+    id: String,
+}
+
+impl Registered {
+    fn new(tag: &str) -> Self {
+        let project = Project::new(&format!("{tag}-project"));
+        let tree = Project::new(&format!("{tag}-tree"));
+        for root in [&project, &tree] {
+            root.write("a.txt", "original bytes\n");
+            root.write(".ckptignore", "target/\n");
+        }
+        project.init_and_save();
+        let store = project.path().join(".checkpoints");
+        let adopted = project.ckpt(&[
+            "ws",
+            "adopt",
+            tree.path().to_str().unwrap(),
+            "--name",
+            "agent",
+            "--store",
+            store.to_str().unwrap(),
+            "--json",
+        ]);
+        assert_eq!(adopted.code, 0, "{}", adopted.stderr);
+        let id = text(&json(&adopted), &["workspace", "workspace_id"]).to_owned();
+        Self {
+            project,
+            tree,
+            store,
+            id,
+        }
+    }
+
+    fn status(&self) -> Out {
+        self.project.ckpt(&[
+            "ws",
+            "status",
+            self.tree.path().to_str().unwrap(),
+            "--store",
+            self.store.to_str().unwrap(),
+            "--json",
+        ])
+    }
+
+    fn list(&self) -> Out {
+        self.project.ckpt(&["ws", "list", "--status", "--json"])
+    }
+
+    fn save(&self) -> JsonValue {
+        let out = self.project.ckpt(&["ws", "save", "agent", "--json"]);
+        assert_eq!(out.code, 0, "{}", out.stderr);
+        json(&out)
+    }
+
+    fn record(&self) -> PathBuf {
+        self.store
+            .join("workspaces")
+            .join(format!("{}.json", self.id))
+    }
+}
+
+fn listed_status(out: &Out) -> JsonValue {
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    get(&json(out), &["workspaces"]).as_array().unwrap()[0]
+        .as_object()
+        .unwrap()
+        .get("status")
+        .unwrap()
+        .clone()
+}
+
+#[test]
+fn registered_status_has_no_head_before_its_own_save_even_with_identical_project_data() {
+    let fixture = Registered::new("registered-no-head");
+    let project = fixture.project.ckpt(&["ws", "status", "--json"]);
+    assert_eq!(text(&json(&project), &["saved", "state"]), "saved");
+    let out = fixture.status();
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_eq!(text(&json(&out), &["saved", "state"]), "no_head");
+    let discovered = fixture.tree.ckpt(&["ws", "status", "--json"]);
+    assert_eq!(discovered.code, 0, "{}", discovered.stderr);
+    assert_eq!(json(&discovered), json(&out));
+    assert_eq!(
+        text(&listed_status(&fixture.list()), &["saved", "state"]),
+        "no_head"
+    );
+    let library =
+        checkpoint_workspace::workspace_status(fixture.tree.path(), &fixture.store).unwrap();
+    assert_eq!(library.saved, checkpoint_workspace::Saved::NoHead);
+}
+
+#[test]
+fn workspace_save_status_and_list_follow_its_own_head_through_edits_and_project_saves() {
+    let fixture = Registered::new("registered-saved");
+    fixture.tree.write("a.txt", "workspace edit\n");
+    let saved = fixture.save();
+    assert_eq!(text(&saved, &["head"]), fixture.id);
+    let assert_saved = || {
+        let out = fixture.status();
+        assert_eq!(out.code, 0, "{}", out.stderr);
+        let doc = json(&out);
+        assert_eq!(text(&doc, &["saved", "state"]), "saved");
+        assert_eq!(text(&doc, &["saved", "head"]), fixture.id);
+        assert_eq!(
+            text(&doc, &["saved", "checkpoint"]),
+            text(&saved, &["checkpoint_id"])
+        );
+        let discovered = fixture.project.ckpt(&[
+            "ws",
+            "status",
+            fixture.tree.path().to_str().unwrap(),
+            "--json",
+        ]);
+        assert_eq!(discovered.code, 0, "{}", discovered.stderr);
+        assert_eq!(json(&discovered), doc);
+        assert_eq!(listed_status(&fixture.list()), doc);
+        assert_eq!(
+            checkpoint_workspace::workspace_status(fixture.tree.path(), &fixture.store)
+                .unwrap()
+                .to_json(),
+            doc
+        );
+        let human = fixture.tree.ckpt(&["ws", "status"]);
+        assert_eq!(human.code, 0, "{}", human.stderr);
+        assert!(
+            human.stdout.contains("yes: matches head"),
+            "{}",
+            human.stdout
+        );
+    };
+    assert_saved();
+    fixture.project.write("a.txt", "new project data\n");
+    let project_save = fixture.project.ckpt(&["save", "--files", "--root", "."]);
+    assert_eq!(project_save.code, 0, "{}", project_save.stderr);
+    assert_saved();
+
+    // Equal length and mtime must still hash the current bytes.
+    let path = fixture.tree.path().join("a.txt");
+    let stamp = fs::metadata(&path).unwrap().modified().unwrap();
+    fixture.tree.write("a.txt", "workspace EDIT\n");
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(stamp)
+        .unwrap();
+    let out = fixture.status();
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_eq!(text(&json(&out), &["saved", "state"]), "unsaved");
+    assert_eq!(int(&json(&out), &["saved", "modified"]), 1);
+    assert_eq!(
+        text(&listed_status(&fixture.list()), &["saved", "state"]),
+        "unsaved"
+    );
+    let human = fixture.tree.ckpt(&["ws", "status"]);
+    assert!(human.stdout.contains("NO:"), "{}", human.stdout);
+    let second = fixture.save();
+    assert_ne!(
+        text(&second, &["checkpoint_id"]),
+        text(&saved, &["checkpoint_id"])
+    );
+    assert_eq!(text(&json(&fixture.status()), &["saved", "state"]), "saved");
+}
+
+#[test]
+fn registered_status_refuses_wrong_store_copied_marker_and_missing_marker() {
+    let fixture = Registered::new("registered-wrong-store");
+    fixture.save();
+    let other = Project::new("registered-other-store");
+    other.write("a.txt", "original bytes\n");
+    other.write(".ckptignore", "target/\n");
+    other.init_and_save();
+    let wrong = fixture.tree.ckpt(&[
+        "ws",
+        "status",
+        "--store",
+        other.path().join(".checkpoints").to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(wrong.code, 1, "{}", wrong.stdout);
+    assert!(
+        wrong.stderr.contains("ws/status-identity"),
+        "{}",
+        wrong.stderr
+    );
+
+    let copied = Project::new("registered-copied-marker");
+    copied.write("a.txt", "original bytes\n");
+    copied.write(".ckptignore", "target/\n");
+    fs::copy(
+        fixture.tree.path().join(".checkpoint-workspace"),
+        copied.path().join(".checkpoint-workspace"),
+    )
+    .unwrap();
+    let out = copied.ckpt(&["ws", "status", "--json"]);
+    assert_eq!(out.code, 1, "{}", out.stdout);
+    assert!(out.stderr.contains("ws/status-identity"), "{}", out.stderr);
+
+    fs::remove_file(fixture.tree.path().join(".checkpoint-workspace")).unwrap();
+    let out = fixture.status();
+    assert_eq!(out.code, 1, "{}", out.stdout);
+    assert!(out.stderr.contains("ws/status-identity"), "{}", out.stderr);
+    let listed = fixture.list();
+    assert_eq!(listed.code, 3, "{}", listed.stderr);
+    let doc = json(&listed);
+    let row = &get(&doc, &["workspaces"]).as_array().unwrap()[0];
+    assert_eq!(text(row, &["health"]), "marker_missing");
+    assert_eq!(
+        text(row, &["status", "error", "code"]),
+        "ws/status-identity"
+    );
+}
+
+#[test]
+fn invalid_markers_and_damaged_records_never_fall_back_to_the_project_head() {
+    let fixture = Registered::new("registered-damaged");
+    fixture.save();
+    let marker = fixture.tree.path().join(".checkpoint-workspace");
+    let original = fs::read(&marker).unwrap();
+    for (field, value) in [
+        ("marker_nonce", JsonValue::from("wrong")),
+        ("workspace_id", JsonValue::from("ws-deadbeef")),
+        ("schema", JsonValue::Int(2)),
+        ("store", JsonValue::from("relative-store")),
+        ("store", JsonValue::Null),
+    ] {
+        let mut doc = checkpoint_format::parse_json_bytes(&original)
+            .unwrap()
+            .into_object()
+            .unwrap();
+        doc.set(field, value);
+        fs::write(
+            &marker,
+            checkpoint_format::canonical_bytes(&JsonValue::Object(doc)).unwrap(),
+        )
+        .unwrap();
+        for out in [
+            fixture.status(),
+            fixture.tree.ckpt(&["ws", "status", "--json"]),
+        ] {
+            assert_eq!(out.code, 1, "{field}: {} {}", out.stdout, out.stderr);
+            assert!(
+                out.stderr.contains("ws/status-identity"),
+                "{field}: {}",
+                out.stderr
+            );
+        }
+    }
+    fs::write(&marker, b"malformed marker").unwrap();
+    assert_eq!(fixture.status().code, 1);
+    fs::write(&marker, &original).unwrap();
+    let record = fixture.record();
+    let record_bytes = fs::read(&record).unwrap();
+    fs::write(&record, b"broken registry record").unwrap();
+    assert_eq!(fixture.status().code, 1);
+    fs::remove_file(&marker).unwrap();
+    assert_eq!(fixture.status().code, 1);
+
+    fs::write(&marker, &original).unwrap();
+    let mut doc = checkpoint_format::parse_json_bytes(&record_bytes)
+        .unwrap()
+        .into_object()
+        .unwrap();
+    doc.set("state", JsonValue::from("reclaimed"));
+    fs::write(
+        &record,
+        checkpoint_format::canonical_bytes(&JsonValue::Object(doc)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(fixture.status().code, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn registered_status_accepts_store_aliases_and_refuses_marker_links() {
+    use std::os::unix::fs::symlink;
+    let fixture = Registered::new("registered-alias");
+    fixture.save();
+    let alias = fixture.project.path().join("store-alias");
+    symlink(&fixture.store, &alias).unwrap();
+    let out = fixture
+        .tree
+        .ckpt(&["ws", "status", "--store", alias.to_str().unwrap(), "--json"]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_eq!(text(&json(&out), &["saved", "state"]), "saved");
+    let marker = fixture.tree.path().join(".checkpoint-workspace");
+    let original = fixture.project.path().join("marker-copy");
+    fs::rename(&marker, &original).unwrap();
+    symlink(&original, &marker).unwrap();
+    for out in [
+        fixture.status(),
+        fixture.tree.ckpt(&["ws", "status", "--json"]),
+    ] {
+        assert_ne!(out.code, 0, "{}", out.stdout);
+        assert!(!out.stderr.is_empty());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_new_workspace_at_a_reclaimed_path_gets_its_own_status_and_no_saved_head() {
+    let fixture = Registered::new("registered-reused-path");
+    fixture.save();
+    let marker = fixture.tree.path().join(".checkpoint-workspace");
+    let historical_marker = fs::read(&marker).unwrap();
+    let reclaimed = fixture
+        .project
+        .ckpt(&["ws", "reclaim", "agent", "--yes", "--json"]);
+    assert_eq!(reclaimed.code, 0, "{}", reclaimed.stderr);
+    assert!(!fixture.tree.path().exists());
+    fixture.tree.write("a.txt", "replacement tree\n");
+    fixture.tree.write(".ckptignore", "target/\n");
+    let adopted = fixture.project.ckpt(&[
+        "ws",
+        "adopt",
+        fixture.tree.path().to_str().unwrap(),
+        "--name",
+        "agent",
+        "--json",
+    ]);
+    assert_eq!(adopted.code, 0, "{}", adopted.stderr);
+    let id = text(&json(&adopted), &["workspace", "workspace_id"]).to_owned();
+    assert_ne!(id, fixture.id);
+    let before = fixture.status();
+    assert_eq!(before.code, 0, "{}", before.stderr);
+    assert_eq!(text(&json(&before), &["saved", "state"]), "no_head");
+    let saved = fixture.save();
+    assert_eq!(text(&saved, &["head"]), id);
+    let after = fixture.status();
+    assert_eq!(after.code, 0, "{}", after.stderr);
+    assert_eq!(text(&json(&after), &["saved", "state"]), "saved");
+    assert_eq!(text(&json(&after), &["saved", "head"]), id);
+    let listing = fixture.list();
+    assert_eq!(listing.code, 0, "{}", listing.stderr);
+    let doc = json(&listing);
+    let rows = get(&doc, &["workspaces"]).as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let live = rows
+        .iter()
+        .find(|row| text(row, &["workspace_id"]) == id)
+        .unwrap();
+    assert_eq!(text(live, &["status", "saved", "head"]), id);
+    let historical = rows
+        .iter()
+        .find(|row| text(row, &["workspace_id"]) == fixture.id)
+        .unwrap();
+    assert_eq!(text(historical, &["state"]), "reclaimed");
+    assert!(historical.as_object().unwrap().get("status").is_none());
+
+    // Old identity cannot authorize status for the replacement directory.
+    fs::write(&marker, historical_marker).unwrap();
+    let stale = fixture.status();
+    assert_eq!(stale.code, 1, "{}", stale.stdout);
+    assert!(
+        stale.stderr.contains("ws/status-identity"),
+        "{}",
+        stale.stderr
+    );
+}

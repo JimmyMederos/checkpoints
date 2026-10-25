@@ -1,0 +1,106 @@
+//! Read-only workspace identity binding for ordinary status. A marker is a
+//! locator, not authority: its store, record, nonce and canonical tree path
+//! must agree before a workspace head can be selected.
+
+use std::path::{Path, PathBuf};
+
+use checkpoint_format::error::refusal;
+use checkpoint_format::{parse_json_bytes, CheckpointError, JsonObject};
+use checkpoint_fs::{ByteBudget, PlatformRootedDir};
+
+use crate::registry::{
+    canonical_tree, Registry, MARKER_FILE, REGISTRY_SCHEMA, STATE_READY, STATE_RECLAIMED,
+};
+
+struct StatusMarker {
+    workspace_id: String,
+    nonce: String,
+    store: PathBuf,
+}
+
+fn invalid(message: impl Into<String>) -> CheckpointError {
+    refusal("ws/status-identity", message, JsonObject::new())
+}
+
+fn marker(tree: &PlatformRootedDir) -> Result<Option<StatusMarker>, CheckpointError> {
+    let Some(bytes) = tree.read_file_bounded(
+        MARKER_FILE,
+        ByteBudget {
+            role: "workspace-status-marker",
+            bytes: 16 * 1024,
+        },
+    )?
+    else {
+        return Ok(None);
+    };
+    let parse = || {
+        let value = parse_json_bytes(&bytes).ok()?;
+        let object = value.as_object()?;
+        if object.get("schema")?.as_int()? != REGISTRY_SCHEMA {
+            return None;
+        }
+        let workspace_id = object.get("workspace_id")?.as_str()?.to_owned();
+        let nonce = object.get("marker_nonce")?.as_str()?.to_owned();
+        let store = PathBuf::from(object.get("store")?.as_str()?);
+        if workspace_id.is_empty() || nonce.is_empty() || !store.is_absolute() {
+            return None;
+        }
+        Some(StatusMarker {
+            workspace_id,
+            nonce,
+            store,
+        })
+    };
+    parse().map(Some).ok_or_else(|| {
+        invalid("the workspace marker is invalid; use `ckpt ws adopt <path>` with its project store to repair the registration")
+    })
+}
+
+/// Locate the store named by a valid workspace marker at `root`, if present.
+/// This only discovers a candidate: [`crate::workspace_status`] also checks
+/// its registry before comparing any saved data. Never follows a marker link.
+pub fn workspace_store(root: &Path) -> Result<Option<PathBuf>, CheckpointError> {
+    Ok(marker(&PlatformRootedDir::open(root)?)?.map(|marker| marker.store))
+}
+
+/// `None` means an unmanaged project, whose current project head applies.
+/// Registered workspaces always return their own head name, even when that
+/// head does not yet exist; absence must never fall back to the project head.
+pub(crate) fn head(root: &Path, store: &Path) -> Result<Option<String>, CheckpointError> {
+    let tree = PlatformRootedDir::open(root)?;
+    let marker = marker(&tree)?;
+    let canonical_root = canonical_tree(root)?;
+    if let Some(marker) = &marker {
+        if canonical_tree(&marker.store)? != canonical_tree(store)? {
+            return Err(invalid(
+                "the workspace marker names another store; use its project store for status",
+            ));
+        }
+    }
+    let listing = Registry::open(store).list()?;
+    let at_path: Vec<_> = listing
+        .records
+        .iter()
+        // Reclaimed records are history. A newly adopted tree at the same
+        // path has a fresh identity and must not conflict with that history.
+        .filter(|record| record.state != STATE_RECLAIMED)
+        .filter(|record| {
+            canonical_tree(Path::new(&record.path)).ok().as_ref() == Some(&canonical_root)
+        })
+        .collect();
+    if at_path.len() > 1 {
+        return Err(invalid("multiple workspace registrations name this tree"));
+    }
+    match (marker, at_path.first()) {
+        (Some(marker), Some(record))
+            if marker.workspace_id == record.workspace_id
+                && marker.nonce == record.marker_nonce
+                && record.state == STATE_READY =>
+        {
+            Ok(Some(record.workspace_id.clone()))
+        }
+        (None, None) if listing.damaged.is_empty() => Ok(None),
+        (None, None) => Err(invalid("the workspace registry is damaged, so this tree's saved head cannot be established")),
+        _ => Err(invalid("the workspace marker and ready registry record do not agree on this tree; use `ckpt ws adopt <path>` with its project store to repair the registration")),
+    }
+}

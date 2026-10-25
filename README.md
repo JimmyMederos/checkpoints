@@ -64,6 +64,8 @@ Linux is the supported platform; see Status below.
 
 Start with saving and recovery into a fresh directory. The complete Linux
 agent-tree recipe is in [Supported workflow](docs/SUPPORTED-WORKFLOW.md).
+For a local save/history/recovery interface, see the
+[reference workbench](docs/MANAGED-WORKFLOW.md#local-reference-interface).
 For ordinary project saves, use a scratch directory:
 
 ```sh

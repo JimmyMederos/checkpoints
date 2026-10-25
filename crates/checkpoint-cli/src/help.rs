@@ -576,9 +576,14 @@ A command the journal marks (not reversible) cannot be undone.",
         about: "\
 Classifies a working tree: project data (saved), git-tracked, ignored
 (.ckptignore) and cannot-tell, reports the git facts, and says whether the
-store's head already holds the tree. <path> defaults to here and the store
-to <path>/.checkpoints. Writes nothing to the tree.",
-        flags: &[("--store <dir>", "the store (default: <path>/.checkpoints)")],
+workspace's own save head already holds the tree. An unmanaged tree compares
+the current project head. <path> defaults to here. The store defaults to the
+root's valid workspace marker, then <path>/.checkpoints. Marker and registry
+identity must agree for a registered tree. Writes nothing to the tree.",
+        flags: &[(
+            "--store <dir>",
+            "the store (default: workspace marker or <path>/.checkpoints)",
+        )],
         exit: "3 when a path could not be read.",
         examples: &["ckpt ws status", "ckpt ws status ../app-agent-2"],
     },
@@ -634,7 +639,7 @@ must already hold a saved project (run `ckpt save` first).",
     Verb {
         name: "ws reclaim",
         group: Group::Workspaces,
-        summary: "delete a workspace's whole tree, safely",
+        summary: "delete a workspace's tree (experimental; see known limits)",
         usage: &[
             "ckpt ws reclaim <name|id|path> [--dry-run] [--yes] [--keep-branch]",
             "    [--store <dir>] [--json]",
@@ -955,6 +960,9 @@ fn page(verb: &Verb) -> String {
     out.push('\n');
     out.push_str(verb.about);
     out.push('\n');
+    if matches!(verb.name, "ws reclaim" | "load" | "take" | "restore-files") {
+        out.push_str("\nKnown Linux limits: H75/H76/H101 include concurrent-write and namespace\nmutation hazards (H75 concerns reclaim; H101 also affects restore). These\ncommands are implemented, but rescue and --dry-run do not establish concurrency\nsafety. Stop writers and namespace changes. Prefer save and independent recovery\ninto a fresh directory; see docs/SUPPORTED-WORKFLOW.md. The protected broker\nprototype is separate and is not selected by these commands.\n");
+    }
     if !verb.flags.is_empty() {
         out.push_str("\nOptions:\n");
         let width = verb

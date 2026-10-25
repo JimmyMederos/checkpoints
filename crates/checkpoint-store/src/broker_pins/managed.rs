@@ -766,6 +766,28 @@ impl<'a> BrokerPins<'a> {
         })
     }
 
+    /// Recheck active retention under the mutation lock without rereading the
+    /// archive closure. This is NOT a rescue verification or new admission.
+    /// A coordinator may use it between effects only after `snapshot` has
+    /// verified the exact same generation in this execution, while immutable
+    /// B-private CAS and pin-aware GC remain the only store mutation paths.
+    /// The affected leaf's rescue bytes still need verification before removal.
+    pub fn retained_membership(&self, verified: &PinGeneration) -> Result<(), CheckpointError> {
+        self.locked("broker-pin-retained", |registry, _| {
+            let operation = registry
+                .operations
+                .iter()
+                .find(|operation| operation.id == verified.operation_id)
+                .ok_or_else(|| pin_error("unknown broker operation"))?;
+            if operation.released || operation.receipt() != *verified {
+                return Err(pin_error(
+                    "verified broker retention changed or was released",
+                ));
+            }
+            Ok(())
+        })
+    }
+
     /// Release only after the coordinator's fixed, integrity-stamped terminal
     /// receipt is durable. Retained/unknown/prepared leaves never release a pin.
     /// Tombstones remain permanently within the bounded registry.
