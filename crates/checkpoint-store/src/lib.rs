@@ -22,6 +22,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod broker_pins;
 mod gc;
 pub mod heads;
 pub mod init;

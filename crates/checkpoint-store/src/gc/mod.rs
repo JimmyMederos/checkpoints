@@ -148,6 +148,7 @@ fn mark_and_plan(
     authority: PlatformRootedDir,
     project_id: Option<&str>,
     closing_heads: &[String],
+    pins: &crate::broker_pins::PinSnapshot,
 ) -> Result<MarkPlan, CheckpointError> {
     authority.revalidate_binding()?;
     crate::seam::pause_point("gc:authority-opened-before-mark");
@@ -156,7 +157,7 @@ fn mark_and_plan(
     let found = store
         .roots_closing(now_ms(), closing_heads)
         .map_err(|error| error.into_checkpoint("enumerate collection roots"))?;
-    let collected = match found {
+    let mut collected = match found {
         WalkOutcome::Complete(found) => found,
         WalkOutcome::CannotTell { reason, detail } => {
             return Err(cannot_assess(
@@ -166,6 +167,7 @@ fn mark_and_plan(
             ));
         }
     };
+    collected.roots.extend(pins.roots.iter().cloned());
     authority.revalidate_binding()?;
     let marked = store
         .reachable(&collected.roots)
@@ -198,71 +200,118 @@ fn mark_and_plan(
     })
 }
 
+fn preview(
+    request: &GcRequest,
+    authority: PlatformRootedDir,
+) -> Result<GcOutcome, CheckpointError> {
+    let (rescue_plan, pins) = {
+        let config =
+            validate_store_config(&request.root, &authority, request.project_id.as_deref())?;
+        let pins = crate::broker_pins::gc_snapshot(&request.root, &authority, &config)?;
+        let root_text = request.root.display().to_string();
+        let limit = config.max_rescue_heads(&root_text)?;
+        let days = config.workspace_rescue_days(&root_text)?;
+        let store = StoreReader::from_authority(&request.root, &authority)?;
+        let plan = rescue::plan_with_pins(
+            &authority,
+            &store,
+            limit,
+            days,
+            now_ms(),
+            &pins.checkpoint_ids,
+        )
+        .map_err(rescue_cannot_assess)?;
+        (plan, pins)
+    };
+    // The preview marks AS IF the planned heads were closed, so what it
+    // reports freeable is what `--yes` (which closes first) will find.
+    let closing: Vec<String> = rescue_plan
+        .close
+        .iter()
+        .map(|row| row.name.clone())
+        .collect();
+    let stale_tmp = tmp_sweep::find(&authority, now_ms());
+    let plan = mark_and_plan(
+        &request.root,
+        authority,
+        request.project_id.as_deref(),
+        &closing,
+        &pins,
+    )?
+    .plan;
+    let mut payload = plan.payload();
+    if !stale_tmp.is_empty() {
+        payload.set("tmp_cleanup", stale_tmp.payload());
+    }
+    payload.set("rescue_heads", rescue::payload(&rescue_plan, None));
+    payload.set("sweep", JsonValue::Null);
+    payload.set("consented", JsonValue::Bool(false));
+    let mut lines = render::collection(&plan);
+    let status = lines.pop();
+    lines.extend(rescue::lines(&rescue_plan, None));
+    lines.extend(stale_tmp.lines());
+    lines.extend(status);
+    lines.push(
+        if plan.collectable.is_empty() && rescue_plan.close.is_empty() {
+            "Nothing is collectable, so `ckpt gc --yes` would free nothing.".to_string()
+        } else if plan.collectable.is_empty() {
+            format!(
+                "`ckpt gc --yes` would close {} rescue head(s) but free no bytes yet.",
+                rescue_plan.close.len()
+            )
+        } else {
+            format!(
+                "Run `ckpt gc --yes` to free those {} object(s), {} bytes.",
+                plan.collectable.len(),
+                checkpoint_format::parse::js_number_to_string(plan.collectable_bytes)
+            )
+        },
+    );
+    // First, so it is the first thing read: this was not a collection.
+    lines.insert(
+        0,
+        "PREVIEW: nothing was deleted. This shows what `ckpt gc --yes` would do.".to_string(),
+    );
+    Ok(GcOutcome { payload, lines })
+}
+
 /// Plan or execute one collection through the canonical store owner.
 pub fn garbage_collect(request: GcRequest) -> Result<GcOutcome, CheckpointError> {
     if !request.consented {
         let authority = PlatformRootedDir::open(&request.root)?;
-        let rescue_plan = {
-            let config =
-                validate_store_config(&request.root, &authority, request.project_id.as_deref())?;
-            let root_text = request.root.display().to_string();
-            let limit = config.max_rescue_heads(&root_text)?;
-            let days = config.workspace_rescue_days(&root_text)?;
-            let store = StoreReader::from_authority(&request.root, &authority)?;
-            rescue::plan(&authority, &store, limit, days, now_ms()).map_err(rescue_cannot_assess)?
-        };
-        // The preview marks AS IF the planned heads were closed, so what it
-        // reports freeable is what `--yes` (which closes first) will find.
-        let closing: Vec<String> = rescue_plan
-            .close
-            .iter()
-            .map(|row| row.name.clone())
-            .collect();
-        let stale_tmp = tmp_sweep::find(&authority, now_ms());
-        let plan = mark_and_plan(
-            &request.root,
-            authority,
-            request.project_id.as_deref(),
-            &closing,
-        )?
-        .plan;
-        let mut payload = plan.payload();
-        if !stale_tmp.is_empty() {
-            payload.set("tmp_cleanup", stale_tmp.payload());
+        let config =
+            validate_store_config(&request.root, &authority, request.project_id.as_deref())?;
+        if crate::broker_pins::requires_registry(&authority, &config)? {
+            // Refuse feature-disabled builds before even lock housekeeping.
+            #[cfg(not(feature = "broker-prototype"))]
+            return Err(crate::broker_pins::pin_error(
+                "this build cannot assess required broker pins; refusing collection",
+            ));
+            #[cfg(feature = "broker-prototype")]
+            {
+                let preview_authority = authority.try_clone()?;
+                return with_lock_on_authority(
+                    &request.root,
+                    &authority,
+                    "gc-preview-broker-pins",
+                    |_| preview(&request, preview_authority),
+                );
+            }
         }
-        payload.set("rescue_heads", rescue::payload(&rescue_plan, None));
-        payload.set("sweep", JsonValue::Null);
-        payload.set("consented", JsonValue::Bool(false));
-        let mut lines = render::collection(&plan);
-        let status = lines.pop();
-        lines.extend(rescue::lines(&rescue_plan, None));
-        lines.extend(stale_tmp.lines());
-        lines.extend(status);
-        lines.push(
-            if plan.collectable.is_empty() && rescue_plan.close.is_empty() {
-                "Nothing is collectable, so `ckpt gc --yes` would free nothing.".to_string()
-            } else if plan.collectable.is_empty() {
-                format!(
-                    "`ckpt gc --yes` would close {} rescue head(s) but free no bytes yet.",
-                    rescue_plan.close.len()
-                )
-            } else {
-                format!(
-                    "Run `ckpt gc --yes` to free those {} object(s), {} bytes.",
-                    plan.collectable.len(),
-                    checkpoint_format::parse::js_number_to_string(plan.collectable_bytes)
-                )
-            },
-        );
-        // First, so it is the first thing read: this was not a collection.
-        lines.insert(
-            0,
-            "PREVIEW: nothing was deleted. This shows what `ckpt gc --yes` would do.".to_string(),
-        );
-        return Ok(GcOutcome { payload, lines });
+        return preview(&request, authority);
     }
 
     let authority = PlatformRootedDir::open(&request.root)?;
+    #[cfg(not(feature = "broker-prototype"))]
+    {
+        let config =
+            validate_store_config(&request.root, &authority, request.project_id.as_deref())?;
+        if crate::broker_pins::requires_registry(&authority, &config)? {
+            return Err(crate::broker_pins::pin_error(
+                "this build cannot assess required broker pins; refusing collection",
+            ));
+        }
+    }
     crate::seam::pause_point("gc:authority-opened-before-lock");
     let transaction_authority = authority.try_clone()?;
     with_lock_on_authority(&request.root, &authority, "gc", |_lock| {
@@ -277,6 +326,7 @@ pub fn garbage_collect(request: GcRequest) -> Result<GcOutcome, CheckpointError>
         let root_text = request.root.display().to_string();
         let limit = config.max_rescue_heads(&root_text)?;
         let days = config.workspace_rescue_days(&root_text)?;
+        let pins = crate::broker_pins::gc_snapshot(&request.root, &authority, &config)?;
         let pending = receipts::pending_runs(&authority)?;
         receipts::recover_pending_transitions(&authority, &pending)?;
         let run = receipts::new_run_id(now_ms())?;
@@ -286,8 +336,15 @@ pub fn garbage_collect(request: GcRequest) -> Result<GcOutcome, CheckpointError>
         let (rescue_plan, rescue_outcome) = {
             let store = StoreReader::from_authority(&request.root, &authority)?;
             rescue::reconcile_pending(&authority, &pending, now_ms())?;
-            let rescue_plan = rescue::plan(&authority, &store, limit, days, now_ms())
-                .map_err(rescue_cannot_assess)?;
+            let rescue_plan = rescue::plan_with_pins(
+                &authority,
+                &store,
+                limit,
+                days,
+                now_ms(),
+                &pins.checkpoint_ids,
+            )
+            .map_err(rescue_cannot_assess)?;
             let closed = rescue::close(&authority, &store, &run, &rescue_plan, now_ms)?;
             (rescue_plan, closed)
         };
@@ -300,6 +357,7 @@ pub fn garbage_collect(request: GcRequest) -> Result<GcOutcome, CheckpointError>
             transaction_authority,
             request.project_id.as_deref(),
             &[],
+            &pins,
         )?;
         crate::seam::pause_point("gc:planned-before-receipts");
         let resurrected = receipts::resurrected(&pending, &marked);

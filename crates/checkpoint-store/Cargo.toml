@@ -5,6 +5,11 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+# Unshipped, fresh B-private fixture stores only. Ordinary GC still detects
+# managed markers and refuses when this implementation is not compiled.
+broker-prototype = ["checkpoint-fs/broker-prototype"]
+
 [dependencies]
 checkpoint-format = { path = "../checkpoint-format" }
 checkpoint-fs = { path = "../checkpoint-fs" }

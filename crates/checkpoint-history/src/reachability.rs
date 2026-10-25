@@ -58,6 +58,8 @@ pub enum RootKind {
     Journal,
     /// An in-flight restore's rescue ref.
     RestoreIntent,
+    /// An immutable checkpoint pinned by the opt-in protected-leaf broker.
+    BrokerPin,
 }
 
 impl RootKind {
@@ -70,6 +72,7 @@ impl RootKind {
             RootKind::Promoted => "promoted-pin",
             RootKind::Journal => "journal",
             RootKind::RestoreIntent => "restore-intent",
+            RootKind::BrokerPin => "broker-pin",
         }
     }
 }
