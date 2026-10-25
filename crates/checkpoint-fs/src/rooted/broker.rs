@@ -740,16 +740,24 @@ impl MovedLeaf<'_> {
         Ok(())
     }
 
-    /// Fresh full content comparison followed immediately by the local
-    /// unlink. No observer, journal append, caller callback or IPC occurs
+    /// Require the rescued POSIX mode from held metadata before hashing,
+    /// then compare full content and immediately perform the local unlink.
+    /// No observer, journal append, caller callback or IPC occurs
     /// between the successful comparison and unlink in non-test builds.
     pub fn compare_and_unlink(
         &mut self,
         expected_len: u64,
         expected_sha256: &str,
+        expected_mode: u32,
         max_bytes: u64,
     ) -> Result<(), CheckpointError> {
-        self.compare_and_unlink_observed(expected_len, expected_sha256, max_bytes, &|_| {})
+        self.compare_and_unlink_observed(
+            expected_len,
+            expected_sha256,
+            expected_mode,
+            max_bytes,
+            &|_| {},
+        )
     }
 
     /// The observer runs only AFTER unlink and AFTER its directory sync.
@@ -758,10 +766,17 @@ impl MovedLeaf<'_> {
         &mut self,
         expected_len: u64,
         expected_sha256: &str,
+        expected_mode: u32,
         max_bytes: u64,
         boundary: &dyn Fn(&str),
     ) -> Result<(), CheckpointError> {
         self.revalidate()?;
+        if expected_mode & !crate::MODE_MASK != 0 {
+            return Err(refused(
+                "fs/broker-mode-invalid",
+                "expected POSIX mode exceeds the supported permission-bit mask",
+            ));
+        }
         if expected_sha256.len() != 64
             || !expected_sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
         {
@@ -770,11 +785,17 @@ impl MovedLeaf<'_> {
                 "expected SHA-256 must be exactly 64 hexadecimal digits",
             ));
         }
-        let length = self
+        let metadata = self
             .file
             .metadata()
-            .map_err(|error| io_err(error, "measure moved leaf", &self.slot_id))?
-            .len();
+            .map_err(|error| io_err(error, "measure moved leaf", &self.slot_id))?;
+        if metadata.mode() & crate::MODE_MASK != expected_mode {
+            return Err(refused(
+                "fs/broker-mode-changed",
+                "moved leaf POSIX mode differs from its exact rescue",
+            ));
+        }
+        let length = metadata.len();
         if length > max_bytes || expected_len > max_bytes {
             return Err(crate::error::budget_exceeded(
                 &self.slot_id,

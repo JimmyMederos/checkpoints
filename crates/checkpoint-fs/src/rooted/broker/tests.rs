@@ -69,7 +69,8 @@ impl Fixture {
     fn write(&self, name: &str, bytes: &[u8]) {
         let path = self.source_path.join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, bytes).unwrap();
+        fs::write(&path, bytes).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o640)).unwrap();
     }
 
     fn slot(&self, slot: &str) -> PathBuf {
@@ -127,7 +128,7 @@ fn moves_nested_regular_leaf_and_preserves_source_newcomer() {
     assert!(!fixture.source_path.join("nested/file").exists());
     fixture.write("nested/file", b"newcomer");
     moved
-        .compare_and_unlink(13, &digest(b"rescued bytes"), 1024)
+        .compare_and_unlink(13, &digest(b"rescued bytes"), 0o640, 1024)
         .unwrap();
     assert!(moved.is_removed());
     assert!(!fixture.slot("leaf-1").exists());
@@ -137,7 +138,7 @@ fn moves_nested_regular_leaf_and_preserves_source_newcomer() {
     );
     assert_eq!(
         moved
-            .compare_and_unlink(13, &digest(b"rescued bytes"), 1024)
+            .compare_and_unlink(13, &digest(b"rescued bytes"), 0o640, 1024)
             .unwrap_err()
             .code,
         "fs/broker-leaf-terminal"
@@ -163,7 +164,7 @@ fn changed_content_is_retained_and_reopened_content_is_checked_fresh() {
     writer.write_all(b"after!").unwrap();
     assert_eq!(
         moved
-            .compare_and_unlink(6, &digest(b"before"), 1024)
+            .compare_and_unlink(6, &digest(b"before"), 0o640, 1024)
             .unwrap_err()
             .code,
         "fs/broker-content-changed"
@@ -177,12 +178,59 @@ fn changed_content_is_retained_and_reopened_content_is_checked_fresh() {
         .unwrap();
     assert_eq!(
         reopened
-            .compare_and_unlink(6, &digest(b"before"), 1024)
+            .compare_and_unlink(6, &digest(b"before"), 0o640, 1024)
             .unwrap_err()
             .code,
         "fs/broker-content-changed"
     );
     assert_eq!(fs::read(fixture.slot("leaf-1")).unwrap(), b"after!");
+}
+
+#[test]
+#[ignore = "requires explicit reviewed ext4 parent; set CHECKPOINT_BROKER_TEST_PARENT"]
+fn completed_mode_change_is_retained_until_a_fresh_rescue_mode_matches() {
+    let fixture = Fixture::new();
+    fixture.write("file", b"original");
+    let prepared = fixture
+        .protected
+        .prepare_regular(&fixture.source, "file", "leaf-1")
+        .unwrap();
+    let expected = prepared.identity();
+    let mut moved = prepared.move_into_slot().unwrap();
+    fs::set_permissions(fixture.slot("leaf-1"), fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        moved
+            .compare_and_unlink(8, &digest(b"original"), 0o640, 1024)
+            .unwrap_err()
+            .code,
+        "fs/broker-mode-changed"
+    );
+    assert!(!moved.is_removed());
+    assert_eq!(fs::read(fixture.slot("leaf-1")).unwrap(), b"original");
+    assert_eq!(
+        fs::metadata(fixture.slot("leaf-1")).unwrap().mode() & crate::MODE_MASK,
+        0o600
+    );
+    drop(moved);
+    let mut reopened = fixture
+        .protected
+        .reopen_slot("leaf-1", expected)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        reopened
+            .compare_and_unlink(8, &digest(b"original"), 0o640, 1024)
+            .unwrap_err()
+            .code,
+        "fs/broker-mode-changed"
+    );
+    // The coordinator must obtain this new expected mode from a new durable
+    // rescue; this low-level test supplies that already-authorized value.
+    reopened
+        .compare_and_unlink(8, &digest(b"original"), 0o600, 1024)
+        .unwrap();
+    assert!(reopened.is_removed());
+    assert!(!fixture.slot("leaf-1").exists());
 }
 
 #[test]
@@ -504,14 +552,21 @@ fn replaced_slot_inode_and_invalid_content_authority_never_unlink() {
         .unwrap();
     assert_eq!(
         moved
-            .compare_and_unlink(8, "not-a-hash", 1024)
+            .compare_and_unlink(8, &digest(b"original"), crate::MODE_MASK + 1, 1024)
+            .unwrap_err()
+            .code,
+        "fs/broker-mode-invalid"
+    );
+    assert_eq!(
+        moved
+            .compare_and_unlink(8, "not-a-hash", 0o640, 1024)
             .unwrap_err()
             .code,
         "fs/broker-content-invalid"
     );
     assert_eq!(
         moved
-            .compare_and_unlink(8, &digest(b"original"), 7)
+            .compare_and_unlink(8, &digest(b"original"), 0o640, 7)
             .unwrap_err()
             .code,
         "fs/budget-exceeded"
@@ -524,7 +579,7 @@ fn replaced_slot_inode_and_invalid_content_authority_never_unlink() {
     fs::write(fixture.slot("leaf-1"), b"impostor").unwrap();
     assert_eq!(
         moved
-            .compare_and_unlink(8, &digest(b"original"), 1024)
+            .compare_and_unlink(8, &digest(b"original"), 0o640, 1024)
             .unwrap_err()
             .code,
         "fs/broker-leaf-identity-changed"
@@ -560,7 +615,7 @@ fn retained_writable_fd_still_has_the_explicit_h76_residual() {
         }))
     });
     moved
-        .compare_and_unlink(6, &digest(b"before"), 1024)
+        .compare_and_unlink(6, &digest(b"before"), 0o640, 1024)
         .unwrap();
     assert!(!fixture.slot("leaf-1").exists());
     writer.seek(SeekFrom::Start(0)).unwrap();
@@ -597,7 +652,7 @@ fn observers_follow_real_effects_and_each_successful_directory_barrier() {
     );
     let removed_boundaries = std::cell::RefCell::new(Vec::new());
     moved
-        .compare_and_unlink_observed(8, &digest(b"original"), 1024, &|name| {
+        .compare_and_unlink_observed(8, &digest(b"original"), 0o640, 1024, &|name| {
             // In particular, the first observer is after the actual unlink;
             // there is no externally supplied pre-unlink comparison callback.
             assert!(!fixture.slot("leaf-1").exists());
