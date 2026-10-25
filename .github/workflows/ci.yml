@@ -102,9 +102,11 @@ jobs:
       - run: cargo test --locked -p checkpoint-format --features broker-prototype --test broker_pin_crash_protocol
       - run: cargo clippy --locked -p checkpoint-workspace -p checkpoint-recover --features checkpoint-workspace/broker-linked-prototype,checkpoint-recover/linked-archive-prototype --all-targets -- -D warnings
       - if: matrix.os == 'linux'
-        run: cargo test --locked -p checkpoint-workspace --features broker-linked-prototype --test linked_eligibility
+        run: cargo test --locked -p checkpoint-workspace --features broker-linked-prototype --lib --test linked_eligibility
       - if: matrix.os == 'linux'
-        run: cargo test --locked -p checkpoint-recover --features linked-archive-prototype --test linked_archive
+        run: cargo test --locked -p checkpoint-fs --features broker-prototype --lib custody::tests
+      - if: matrix.os == 'linux'
+        run: cargo test --locked -p checkpoint-recover --features linked-archive-prototype --test linked_archive --test linked_bundle
 
 
   clippy-macos:
