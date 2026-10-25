@@ -141,7 +141,7 @@ mod app {
         }
         // Fixture head removal and real GC share store admission, but do not
         // acquire the transaction executor guard. Both may run while it pauses.
-        if matches!(command, "gc" | "remove-heads") {
+        if matches!(command, "gc" | "remove-heads" | "advance-journal") {
             // GC may run while another transaction executor holds its guard.
             // Only the separately registered B-private store boundary is needed.
             let _boundary = ProtectedRoot::open(
@@ -156,6 +156,122 @@ mod app {
             )?;
             let publisher = checkpoint_store::Publisher::open(&config.store)?;
             BrokerPins::open(&publisher, &config.instance_id)?;
+            if command == "advance-journal" {
+                return checkpoint_store::with_lock(
+                    &config.store,
+                    "broker-fixture-history",
+                    |_| {
+                        if config.project_id != "conformance/project" {
+                            return Err(fail(
+                                "journal aging is restricted to the manual fixture project",
+                            ));
+                        }
+                        let reader = checkpoint_history::StoreReader::new(&config.store);
+                        if !reader
+                            .heads
+                            .list()
+                            .map_err(|e| e.into_checkpoint("fixture heads"))?
+                            .is_empty()
+                        {
+                            return Err(fail(
+                                "remove fixture heads before advancing offered history",
+                            ));
+                        }
+                        let before = publisher
+                            .rooted()
+                            .read_file_bounded(
+                                "journal.jsonl",
+                                checkpoint_fs::ByteBudget::JOURNAL_BYTES,
+                            )?
+                            .unwrap_or_default();
+                        let scan = reader
+                            .journal
+                            .scan()
+                            .map_err(|e| e.into_checkpoint("fixture journal"))?;
+                        if scan.torn.is_some()
+                            || scan.rows.iter().any(|row| {
+                                row.get("kind").and_then(JsonValue::as_str) != Some("command")
+                                    || !matches!(
+                                        row.get("command").and_then(JsonValue::as_str),
+                                        Some("checkpoint" | "broker-fixture-aging")
+                                    )
+                            })
+                        {
+                            return Err(fail(
+                                "journal aging requires intact fixture command history only",
+                            ));
+                        }
+                        let last = scan
+                            .rows
+                            .last()
+                            .and_then(|row| row.get("seq"))
+                            .and_then(JsonValue::as_int)
+                            .unwrap_or(0);
+                        let journal = checkpoint_store::CommandJournal::new(&config.store)
+                            .with_now_epoch_ms(move || now);
+                        let empty = JsonValue::Object(JsonObject::from([
+                            ("heads", JsonValue::Object(JsonObject::new())),
+                            ("current", JsonValue::Null),
+                        ]));
+                        // Explicit fixture input, not a claim of eleven real user
+                        // operations. Keep every original row and use the actual
+                        // writer to move it beyond the default ten-row offer floor.
+                        for offset in 1..=11 {
+                            let row = journal.append(&JsonObject::from([
+                            ("kind", JsonValue::from("command")),
+                            ("command", JsonValue::from("broker-fixture-aging")),
+                            ("summary", JsonValue::from("Manual fixture: advance offered history without content roots")),
+                            ("inverse", empty.clone()), ("forward", empty.clone()),
+                        ]))?;
+                            if row.get("seq").and_then(JsonValue::as_int) != Some(last + offset) {
+                                return Err(fail(
+                                    "fixture journal sequence did not advance monotonically",
+                                ));
+                            }
+                        }
+                        let after = publisher
+                            .rooted()
+                            .read_file_bounded(
+                                "journal.jsonl",
+                                checkpoint_fs::ByteBudget::JOURNAL_BYTES,
+                            )?
+                            .ok_or_else(|| fail("fixture journal vanished"))?;
+                        if !after.starts_with(&before) {
+                            return Err(fail(
+                                "fixture history did not preserve its original bytes",
+                            ));
+                        }
+                        let offered = checkpoint_history::horizon::offered_seqs(&reader.journal)
+                            .map_err(|e| e.into_checkpoint("fixture offered history"))?;
+                        let future = now
+                            .checked_add(180 * 24 * 60 * 60 * 1000)
+                            .ok_or_else(|| fail("fixture clock overflow"))?;
+                        for row in &scan.rows {
+                            if row.get("command").and_then(JsonValue::as_str) == Some("checkpoint")
+                            {
+                                if checkpoint_history::horizon::classify_journal_entry(
+                                    Some(row),
+                                    future as f64,
+                                    None,
+                                    &offered,
+                                )
+                                .map_err(|e| e.into_checkpoint("fixture horizon"))?
+                                    != checkpoint_history::horizon::KeptClass::BeyondHorizon
+                                {
+                                    return Err(fail(
+                                        "rescue history is still inside the offered or age floor",
+                                    ));
+                                }
+                            }
+                        }
+                        Ok(JsonObject::from([
+                            ("appended_rows", JsonValue::Int(11)),
+                            ("preserved_prefix", JsonValue::Bool(true)),
+                            ("rescue_rows_beyond_horizon", JsonValue::Bool(true)),
+                        ]))
+                    },
+                );
+            }
             if command == "remove-heads" {
                 return checkpoint_store::with_lock(
                     &config.store,
