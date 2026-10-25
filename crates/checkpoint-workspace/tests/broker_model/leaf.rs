@@ -56,6 +56,7 @@ enum Fault {
     JournalBeforeMoveBarriers,
     JournalBeforeUnlinkBarrier,
     IgnoreContentMismatch,
+    SkipFinalRange,
     ReceiptWhileRetained,
     SuppressWriter,
 }
@@ -86,6 +87,7 @@ struct State {
     // Old inode has two ranges: (old_changed as u8, 0). Rescue is (0, 0).
     old_changed: bool,
     prefix: Option<bool>,
+    tail: Option<u8>,
     read_object: Option<Object>,
     read_epoch: Option<u8>,
     edit_during_read: bool,
@@ -118,6 +120,7 @@ impl State {
             slot_replaced: false,
             old_changed: false,
             prefix: None,
+            tail: None,
             read_object: None,
             read_epoch: None,
             edit_during_read: false,
@@ -149,6 +152,7 @@ impl State {
         s.held = None;
         s.return_authority = false;
         s.prefix = None;
+        s.tail = None;
         s.read_object = None;
         s.read_epoch = None;
         s.phase = match (s.journal, s.slot.is_some()) {
@@ -164,6 +168,7 @@ impl State {
         };
         if fault == Fault::CachedComparisonAfterRestart && self.phase == Phase::Compared {
             s.prefix = self.prefix;
+            s.tail = self.tail;
             s.read_object = self.read_object;
             s.read_epoch = self.read_epoch;
             s.phase = Phase::Compared;
@@ -311,6 +316,7 @@ impl State {
                         s.held = s.held.or(s.slot);
                         s.read_object = s.held;
                         s.read_epoch = Some(s.epoch);
+                        s.tail = None;
                         s.prefix = Some(if s.held == Some(Object::Old) {
                             s.old_changed
                         } else {
@@ -322,18 +328,26 @@ impl State {
                     out.push(self.step("unreadable moved file retained", |s| s.phase = Retained));
                 }
             }
-            PrefixRead => out.push(self.step(
-                "read final range and compare complete observation",
-                |s| {
-                    // The second range is always 0. The first observation is not
-                    // refreshed: a writer may have changed it in the meantime.
-                    s.phase = if s.prefix == Some(false) || fault == Fault::IgnoreContentMismatch {
-                        Compared
-                    } else {
-                        Retained
-                    };
-                },
-            )),
+            PrefixRead => {
+                if fault == Fault::SkipFinalRange {
+                    out.push(self.step("accept comparison without final range", |s| {
+                        s.phase = Compared
+                    }));
+                }
+                out.push(
+                    self.step("read final range and compare complete observation", |s| {
+                        // The second range is always 0. The first observation is not
+                        // refreshed: a writer may have changed it in the meantime.
+                        s.tail = Some(0);
+                        s.phase =
+                            if s.prefix == Some(false) || fault == Fault::IgnoreContentMismatch {
+                                Compared
+                            } else {
+                                Retained
+                            };
+                    }),
+                );
+            }
             Compared => {
                 if self.slot.is_some() {
                     out.push(self.step("unlink", |s| {
@@ -425,6 +439,9 @@ fn oracle(before: &State, edge: &Step<State>) -> Option<&'static str> {
         }
         if before.prefix != Some(false) {
             return Some("comparison did not observe rescued bytes");
+        }
+        if before.tail != Some(0) {
+            return Some("comparison omitted a range");
         }
         if before.journal != Journal::DeleteIntent {
             return Some("unlink lacked durable intent");
@@ -556,6 +573,7 @@ fn leaf_controls_produce_concrete_counterexamples() {
             Fault::IgnoreContentMismatch,
             "comparison did not observe rescued bytes",
         ),
+        (Fault::SkipFinalRange, "comparison omitted a range"),
         (
             Fault::ReceiptWhileRetained,
             "parent receipt with retained or uncertain leaf",
