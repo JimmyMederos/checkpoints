@@ -112,3 +112,8 @@ A future migration must demonstrate all of the following before use:
 These are still open design and qualification requirements. The
 [broker proposal](LINUX-DELETION-BROKER.md), H75/H101 and reclaim PR #7 remain
 unqualified for product activation by this change.
+
+The [legacy migration witnesses](LEGACY-MIGRATION-WITNESSES.md) separately
+exercise receipt scanning at a named old revision and model the distinction
+between draining old operations and preventing new old-process admission.
+They do not supply a deployed migration barrier.
