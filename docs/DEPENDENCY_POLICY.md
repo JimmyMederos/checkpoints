@@ -56,6 +56,246 @@ Locked versions at the time of writing: sha2 0.10.9, aes-gcm 0.10.3, hkdf
 
 ### Per-dependency notes
 
+**Read-only Git reader baseline (`sha1-checked` 0.10.0, `miniz_oxide` 0.8.9,
+`adler2` 2.0.1).** The following `sha1-checked` record describes the comparison
+baseline. The isolated prototype now uses the source-reviewed `sha1dc` 0.1.5
+production edge recorded below, with `sha1-checked` retained as a dev-only oracle;
+`miniz_oxide` and `adler2` are unchanged. These remain candidate reader
+dependencies, and `checkpoint-gitread` has
+no workspace-operation callers yet. This record documents the resolved code;
+it does not approve the reader for deletion decisions. Resource accounting,
+performance, platform qualification and collision-refusal qualification remain admission
+work (H104/H105). No dependency version or feature is changed by this record.
+
+- `sha1-checked` 0.10.0 supplies Git-compatible SHA-1 with detection of its
+  supported known disturbance-vector attacks. Maintaining that research and
+  implementation ourselves would add substantial cryptographic risk. The exact
+  direct requirement is `=0.10.0`, `default-features = false`: optional `oid`,
+  `std`, and `zeroize` are off. The wrapper explicitly enables detection, disables
+  alternative-digest computation (`safe_hash(false)`), and accepts only
+  `CollisionResult::Ok` after `try_finalize`, including padding. Both `Collision`
+  and `Mitigated` refuse with `gitread/hash-collision`; no ordinary-backend retry.
+  Public `sha1`, `hash_object`, and `ObjectHasher::finish` now return `Result`.
+- New direct package `sha1-checked` 0.10.0 is MIT OR Apache-2.0. Its normal
+  dependencies are `digest` ^0.10.7 (upstream defaults on) and ordinary `sha1`
+  ^0.10.6 (defaults off, `compress` on). Ordinary `sha1` 0.10.7 remains in the
+  closure; replacing the direct edge does not remove it. Existing resolved hash
+  transitives remain `cfg-if` 1.0.4, `cpufeatures` 0.2.17, `digest` 0.10.7,
+  `block-buffer` 0.10.4, `crypto-common` 0.1.7, `generic-array` 0.14.7,
+  `typenum` 1.20.1, and build-only `version_check` 0.9.5; applicable AArch64
+  targets add `libc` 0.2.189. Licences remain MIT OR Apache-2.0 except
+  `generic-array` (MIT); `version_check` spells its dual licence
+  `MIT/Apache-2.0`. Workspace feature unification additionally enables existing
+  `digest/mac` and `digest/subtle` (`subtle` 2.6.1, BSD-3-Clause).
+- The new package has inline state with no heap allocation, C/assembly, native
+  library or build script. It contains one unsafe block-layout cast in
+  `src/lib.rs:187`, from digest GenericArray blocks to `[u8; 64]` blocks on
+  the stated identical-layout invariant. Its compression and bitcondition
+  implementation is safe Rust. Existing transitive unsafe remains: `sha1`
+  block casts and CPU intrinsics, `cpufeatures` detection/OS calls,
+  `block-buffer`/`generic-array` pointer/layout/initialization operations, and
+  applicable `libc` FFI. `digest`, `crypto-common`, and `typenum` forbid unsafe;
+  `cfg-if`/`version_check` have no packaged Rust unsafe. This is a source-surface
+  review, not a complete safety audit. The reader still forbids unsafe.
+- Maintenance/security review on 2026-10-23: the exact published archive
+  SHA-256 `89f599ac0c323ebb1c6082821a54962b839832b03984598375bff3975b804423`
+  matches crates.io; packaged VCS is
+  `e766aecfe34f29a5628fa9047775b2eb8e713aa9`. The stable release dates from
+  2024-03-27, is not yanked, and RustCrypto's repository is active, including
+  sha1-checked path changes in October 2026. A newer prerelease exists; none is
+  substituted here. Activity does not establish backport support or an audit.
+  Fresh RustSec database source snapshot
+  `84d943a6deeb8cc6c6f632531aaf4f1c62275239` has no advisory record for the
+  new package or its listed hash closure except generic-array's
+  RUSTSEC-2020-0146, patched since 0.13.3 (resolved 0.14.7 is unaffected).
+  This dated source lookup is not a whole-workspace resolved advisory scan.
+  [Package/source](https://docs.rs/crate/sha1-checked/0.10.0/source/),
+  [maintainer](https://github.com/RustCrypto/hashes),
+  [RustSec](https://github.com/RustSec/advisory-db).
+- Governing tests in `hash::tests`: independent ordinary known vectors, Git
+  object IDs, streaming and padding/chunk boundaries; published SHA-mbles
+  detector inputs in `tests/data/hash-collision` refuse with the typed reason;
+  both detected result variants refuse before bytes are exposed. These inputs
+  are not colliding Git objects. Existing real-Git differential and corrupt-tree
+  tests remain. Detection does not establish general SHA-1 collision resistance,
+  authenticate content or scrub every object. Metadata existence/stat/empty-blob
+  shortcuts may bypass hashing; packed intermediate objects are not each
+  independently verified. H105 remains OPEN pending qualification and reader
+  admission. No destructive caller is added and H104 is unchanged.
+- Removal seam: `checkpoint-gitread/src/hash.rs` plus the manifest edge removes
+  this direct detector dependency. All production hashing sites propagate
+  typed refusal before digest equality/identity use. Replacing this fallible
+  seam must preserve that refusal contract and ordinary Git output bytes.
+  Staged comparison now merges validated stored tree entries directly with the
+  index; it no longer computes synthetic index-tree IDs. The remaining sites
+  check index and pack-index checksums, returned objects, file bytes and symlinks.
+
+**Isolated reader experiment: `sha1dc` 0.1.5.** This is a source-reviewed
+replacement candidate for the preceding `sha1-checked` backend at reader
+`8b918da98f44be974b31245d0bb445a8a669bf95`. It is authorized only for an
+isolated prototype and comparison. It is not reader admission, H105 closure, or
+qualification of a new detector. This record precedes the experimental manifest
+edge; no build, test, profile, or resolved-graph scan was run for this review.
+
+- Why consider it: it implements the same published disturbance-vector
+  collision-detection approach with generated scalar/SIMD filters and Rust
+  compression backends. Reusing that work avoids writing a second detector or
+  custom intrinsics ourselves. The narrower public API supports the existing
+  fallible `hash.rs` seam without changing callers. Whether this reduces enough
+  measured cost to justify another cryptographic implementation remains an
+  experiment; upstream throughput tables are not Checkpoints results.
+- Exact released source: the latest non-yanked registry version observed on
+  2026-10-23 is **0.1.5**, published 2026-09-28T20:19:45Z. Its archive SHA-256 is
+  `c5b0ebf6537e3e8db8bb7d21ecb6d7399738c953c757945c6b95e46c4e95df7b`,
+  matching crates.io metadata. Packaged VCS and tag `v0.1.5` both identify
+  `426b4afded49bf0a40c787d2ea58108ba6153764`; every packaged `src/` and
+  `tests/` file was byte-compared with that commit without differences. Registry
+  trusted-publishing metadata identifies repository `srijs/sha1dc`, that SHA,
+  and GitHub release run `36477795168`. GitHub reports a verified release
+  commit; this review did not independently verify its signature. The initially
+  suggested 0.1.0 is older and is not substituted for this source.
+  [Registry metadata](https://crates.io/api/v1/crates/sha1dc/0.1.5),
+  [exact source/tag](https://github.com/srijs/sha1dc/tree/v0.1.5),
+  [release run](https://github.com/srijs/sha1dc/actions/runs/36477795168).
+- Proposed production edge: `version = "=0.1.5"`,
+  `default-features = false`, `features = ["std"]`. The explicit `std`
+  feature is needed for runtime CPU detection; disabling defaults alone would
+  lose runtime AVX2/SHA selection unless the compiler globally enabled those
+  features. Do not add global target-feature flags to compensate. There are
+  **no normal or build dependencies** in the released manifest, and
+  `build = false`. License: MIT OR Apache-2.0; packaged MIT notices include
+  Stevens, Shumow, and Reis. Upstream's own tests name dev-only `hex-literal`
+  ^1, `quickcheck` ^1 (defaults off), and `sha1` ^0.11. They are not new
+  production dependencies of this edge. The prototype may retain pinned
+  `sha1-checked` 0.10.0 as a dev-only comparison oracle; its closure and licenses
+  remain as recorded above. Inspect the actual lockfile/feature graph and run
+  the license/advisory checks after the prototype resolves, rather than treating
+  this manifest inspection as a scan of a future graph.
+- Unsafe/build/generated surface: the production crate is Rust, with no C,
+  assembly source, native library, FFI, or consumer build script. It is not
+  unsafe-free. `src/mem.rs` wraps bounded unaligned vector loads/stores;
+  x86/SHA-NI/ARMv8 compression and UBC dispatch contain unsafe calls into
+  feature-specific functions. Eligibility uses compile-time target guarantees
+  or `std::arch` detection. Scalar/SSE2/AVX2/NEON UBC modules are checked-in
+  generated Rust. The separate VCS `codegen` and fuzz packages do have build
+  scripts, C FFI and `cc` dependencies, but are not built by the consumer
+  package. Their C reference is the MIT-licensed
+  `sha1collisiondetection` submodule at
+  `a06f1adbe5522f3c939cd6a3f13d5ec7f4c1a988`; generated test rules retain that
+  provenance. Regeneration/reference validation is a distinct review control,
+  not something silently executed during a library build. This is a source
+  inventory, not a complete unsafe or cryptographic audit.
+- API/refusal contract: public `Hasher::new()` always enables detection;
+  `update(&[u8])` retains a sticky detection flag. `finalize()` compresses final
+  padding block(s) **before** deciding `Result<Digest, Collision>`. Only
+  `Ok(digest).to_bytes()` may produce Git bytes. `Err(Collision)` contains the
+  ordinary colliding digest; neither that `digest()` accessor nor the separate
+  mitigating hasher may supply identity/equality evidence. Map every detection
+  to existing `Reason::HashCollision` with its fixed allocation-free message;
+  do not retry an ordinary backend. Checking `collision_detected()` before
+  finalization is insufficient. Ordinary successful output is standard SHA-1;
+  Git's existing object header and all fallible public wrapper signatures stay
+  unchanged. Production should not depend on the hidden, explicitly non-semver
+  builder controls used to force test paths.
+- Dispatch/platform boundaries: released 0.1.5 contains the SSE2 compression
+  introduced in 0.1.4. On the profiled Xeon 8160 (AVX2, no SHA-NI), source
+  selection is SSE2 compression plus runtime AVX2 UBC filtering with `std`.
+  On an x86-64 host without AVX2 the UBC filter uses SSE2; SHA-capable hosts
+  select SHA-NI (with an additional AVX choice where available). Other targets
+  have a portable scalar path, with ARMv8/NEON where qualified by target/CPU.
+  The hidden test-only `internal_scalar_backend()` forces both compression and
+  filtering scalar. No Windows-specific native library is required: x86-64
+  MSVC/GNU use the same architecture dispatch. Upstream's tagged CI declares
+  native Windows jobs, but x86 Windows jobs do not pin an expected backend;
+  they do not prove this reader's native Windows dispatch or performance.
+  [Dispatch](https://github.com/srijs/sha1dc/blob/v0.1.5/src/block/backend.rs),
+  [tagged CI](https://github.com/srijs/sha1dc/blob/v0.1.5/.github/workflows/ci.yml).
+- Maintenance/security/testing limits: repository creation is 2026-09-14 and
+  first release 2026-09-20; six 0.1.x releases through September 28 include
+  substantial compression, recompression, buffering, and generator changes.
+  Activity continues in October, but this is a young implementation, not a
+  maturity-equivalent replacement for the existing detector. Tagged upstream
+  tests include known vectors, runtime/scalar comparison, generated filters
+  compared with C-derived rules, and differential fuzzing against pinned C.
+  The release CI and subsequent runs at that SHA report success. This review
+  did not rerun them, reproduce code generation, or inspect fuzz artifacts.
+  Published archives omit SHAttered PDFs and corresponding tests may skip;
+  SHA-mbles and the reduced-round fixture are included. Reduced-round detection
+  is off by default and must not be confused with full-SHA-1 qualification.
+  RustSec source tree `84d943a6deeb8cc6c6f632531aaf4f1c62275239` has no
+  `sha1dc` advisory directory; that dated name lookup is not a resolved audit
+  or evidence of an independent cryptographic audit. The exact release's
+  Cascade Lake benchmark uses `sha1-checked` 0.11.0-rc.0, not our pinned 0.10.0;
+  its claimed gain is not a prediction for the Xeon 8160 or this reader.
+- Governing controls required before adoption: retain existing `hash::tests`
+  independent ordinary/Git vectors, padding/chunk/header boundaries and typed
+  SHA-mbles refusal. Add runtime-versus-forced-scalar and pinned 0.10.0 detector
+  differential tests for ordinary inputs, known attacks with identical suffixes,
+  split updates, cloning/reset, and finalization. Independently exercise generated
+  DV masks and both recompression starting points against the pinned C reference;
+  include the omitted SHAttered data with explicit missing-fixture refusal.
+  Prove the selected SSE2/AVX2 path on the actual Linux host and selected paths on
+  native Windows, plus scalar and non-AVX2 controls; a silently skipped backend
+  is not coverage. Refusal-bypass mutations and public hashing-caller controls
+  must fail, including padding-time detection; raw collision files are not
+  colliding Git objects after adding an arbitrary object header. Preserve the
+  allocation-free failure path, verify actual state/stack/heap behavior and
+  changed container admission sizes, then run the same validated real-repository
+  benchmark against exact pinned 0.10.0. Keep correctness and release performance
+  receipts separate; no current result grants these controls.
+- Removal boundary: `checkpoint-gitread/src/hash.rs`, its governing tests and
+  manifest edges. The wrapper must keep ordinary Git digest bytes and the
+  existing typed failure API, so replacing this experiment does not require a
+  production caller migration. No limits, cache policy, shortcuts, workspace
+  operation caller or destructive authority changes as part of this experiment.
+
+- `miniz_oxide` decodes zlib streams in loose objects and pack entries;
+  hand-writing an untrusted-input DEFLATE decoder would create substantially
+  more parser and decompression risk. The declared and resolved feature is
+  exactly `with-alloc`, with defaults disabled. `std`, `simd`, `serde` and
+  `rustc-dep-of-std` are off. The dependency includes a compressor in its source
+  surface; production calls only the bounded inflater, while test fixtures use
+  the compressor. No C library, external decompressor or build script is added.
+- Direct `miniz_oxide` 0.8.9 is MIT OR Zlib OR Apache-2.0. Its only enabled
+  external transitive is `adler2` 2.0.1 (0BSD OR MIT OR Apache-2.0), with defaults
+  disabled and no features or dependencies enabled. Both crates forbid unsafe.
+  The optional unsafe SIMD checksum dependency is not enabled. Both provide an
+  MIT licence option accepted by the external-package licence scan.
+- Maintenance/security: the [miniz_oxide release documentation](https://docs.rs/crate/miniz_oxide/0.8.9)
+  describes a safe-Rust miniz port and the replacement of archived `adler` by
+  [`adler2`](https://docs.rs/crate/adler2/2.0.1). The latter is the maintained
+  fork recommended by [RUSTSEC-2025-0056](https://rustsec.org/advisories/RUSTSEC-2025-0056.html);
+  that advisory names `adler`, not the resolved `adler2`. Newer upstream codec
+  releases exist; this record neither upgrades nor claims 0.8.9 is latest.
+- Governing tests: `odb::tests::inflate_round_trip`,
+  `inflate_rejects_truncation_and_bit_flips` and
+  `inflate_bomb_is_refused_without_materialising` exercise the wrapper.
+  `tests/refusals.rs::{a_delta_chain_within_the_limit_resolves_and_verifies,
+  a_pack_entry_that_expands_past_its_declared_size_is_a_bomb,
+  a_loose_object_that_expands_past_the_cap_is_a_bomb}` govern public object
+  reads. Adler-32 is governed indirectly by the zlib wrapper's checksum and
+  corruption handling, not an independent Checkpoints Adler-32 test. Round trips
+  use the same codec for fixture encoding; Git-generated differential fixtures
+  provide the independent decoder comparison. Removal seam: the reader's
+  packed decoder in `src/odb.rs`, private loose decoder in `src/odb/loose.rs`,
+  and manifest edge remove both `miniz_oxide` and `adler2`. The per-stream output
+  cap does not establish a whole-reader memory bound; see the reader README.
+
+Verification on 2026-10-23 UTC at reader baseline `a651e8d`: `cargo metadata
+--locked --offline` and `cargo tree --locked --offline -p checkpoint-gitread
+--edges normal,build,features` supplied versions/features; packaged sources
+supplied licences and unsafe notes. `cargo deny` 0.20.2 fetched RustSec and
+`cargo deny --locked --offline --config <external-scan-config> check advisories
+licenses` exited 0 with `advisories ok, licenses ok`, with no warnings, against
+database revision `f7b2f6bc663452200bbe639ebb75e0c762b3422b`. The licence config
+excluded private workspace crates and allowed MIT, Apache-2.0, ISC,
+BSD-3-Clause and Apache-2.0 WITH LLVM-exception; there were no advisory ignores.
+There were no advisory records under `sha1`, `miniz_oxide` or `adler2` at that
+revision. This is a dated database check, not proof of no vulnerability.
+`cargo audit` is not installed and was not run. Governing tests listed above
+identify the required compatibility checks; this documentation change does not
+claim a fresh runtime test run.
+
 **Content SHA-256 backend (`ring` 0.17.14).** This record covers content hashing
 only, not permission to migrate ENV cryptography. `ring` supplies
 the maintained native SHA-256 implementation and runtime CPU dispatch that we

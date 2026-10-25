@@ -20,6 +20,7 @@ members = [
     "crates/checkpoint-diff",
     "crates/checkpoint-verbs",
     "crates/checkpoint-workspace",
+    "crates/checkpoint-gitread",
     "checkpoint-conformance",
 ]
 
@@ -48,6 +49,11 @@ base64 = { version = "0.22", default-features = false, features = ["std"] }
 getrandom = { version = "0.2", default-features = false, features = ["std"] }
 zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
 subtle = { version = "2.6", default-features = false }
+# Read-only git reader (docs/DEPENDENCY_POLICY.md records).
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+sha1-checked = { version = "=0.10.0", default-features = false }
+# Reviewed exact collision detector; std enables runtime CPU dispatch.
+sha1dc = { version = "=0.1.5", default-features = false, features = ["std"] }
 
 [profile.release]
 # Line tables keep file:line in the frames of RUST_BACKTRACE output at a
