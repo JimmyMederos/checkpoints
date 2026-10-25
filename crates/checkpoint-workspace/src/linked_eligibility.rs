@@ -60,6 +60,7 @@ pub struct LinkedFacts {
     pub unpushed_all: Retained<Reach>,
     pub unheld_head: Retained<Reach>,
     pub current_head_reflog_only: Retained<Reach>,
+    pub orig_head_only: Option<Retained<Reach>>,
     pub admin: AdminFacts,
 }
 
@@ -69,8 +70,16 @@ pub struct AdminFacts {
     pub gitfile_sha256: String,
     pub backlink_sha256: String,
     pub commondir_sha256: String,
+    pub orig_head: Option<OrigHeadFacts>,
+    pub empty_refs_directory: bool,
     /// Conservative literal marker scan, not a parsed extension inventory.
     pub reuc_marker_present: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrigHeadFacts {
+    pub sha256: String,
+    pub oid: Oid,
 }
 
 /// A named consumer verdict. Fields are read-only through accessors; this
@@ -170,8 +179,8 @@ fn administrative_facts(
             unsupported("non-UTF8 administrative names are outside the linked profile")
         })?;
         let expected = match name {
-            "HEAD" | "index" | "commondir" | "gitdir" => EntryKind::File,
-            "logs" => EntryKind::Dir,
+            "HEAD" | "index" | "commondir" | "gitdir" | "ORIG_HEAD" => EntryKind::File,
+            "logs" | "refs" => EntryKind::Dir,
             _ => return Err(unsupported("per-worktree configuration, refs, locks, operation state or unknown administrative files must be preserved")),
         };
         if entry.kind != expected {
@@ -205,6 +214,40 @@ fn administrative_facts(
             ));
         }
     }
+    let empty_refs_directory = found.contains("refs");
+    if empty_refs_directory {
+        let entries = git
+            .read_dir_bounded(
+                "refs",
+                ByteBudget::custom("linked-git-local-ref-entries", ADMIN_ENTRIES),
+            )
+            .map_err(fs_error)?
+            .ok_or_else(|| unsupported("the per-worktree refs directory vanished"))?;
+        if !entries.is_empty() {
+            return Err(unsupported("nonempty per-worktree refs must be preserved"));
+        }
+    }
+    let orig_head = if found.contains("ORIG_HEAD") {
+        let bytes = git
+            .read_file_bounded("ORIG_HEAD", ByteBudget::custom("linked-orig-head", 4096))
+            .map_err(fs_error)?
+            .ok_or_else(|| unsupported("the observed ORIG_HEAD file vanished"))?;
+        // Only trailing CR/LF bytes are trimmed; embedded lines, spaces and
+        // null OIDs are unsupported, never interpreted as absent history.
+        let end = bytes
+            .iter()
+            .rposition(|byte| !matches!(byte, b'\r' | b'\n'))
+            .map_or(0, |index| index + 1);
+        let oid = Oid::from_hex(&bytes[..end])
+            .filter(|oid| !oid.is_null())
+            .ok_or_else(|| unsupported("ORIG_HEAD must contain one non-null SHA-1 object ID"))?;
+        Some(OrigHeadFacts {
+            sha256: checkpoint_format::sha256_hex(&bytes),
+            oid,
+        })
+    } else {
+        None
+    };
     let bytes = git
         .read_file_bounded(
             "index",
@@ -219,6 +262,8 @@ fn administrative_facts(
         gitfile_sha256: hash_member(tree, ".git", 4096)?,
         backlink_sha256: hash_member(git, "gitdir", 4096)?,
         commondir_sha256: hash_member(git, "commondir", 4096)?,
+        orig_head,
+        empty_refs_directory,
         reuc_marker_present,
     })
 }
@@ -320,6 +365,18 @@ fn observe(
         }
     }
     let all_ref_commits = repo.resolve_set(&RefSet::AllRefs)?;
+    let orig_head_only = if let Some(orig_head) = &admin.orig_head {
+        if !repo.commit_exists(&orig_head.oid)? {
+            return Err(unsupported("ORIG_HEAD does not name a verified commit"));
+        }
+        Some(repo.reach_oids(
+            &[orig_head.oid],
+            &all_ref_commits,
+            ReachOpts { max_ids: 16 },
+        )?)
+    } else {
+        None
+    };
     let current_head_reflog_only = repo.reach_oids(
         &log_oids.into_iter().collect::<Vec<_>>(),
         &all_ref_commits,
@@ -378,6 +435,7 @@ fn observe(
             unpushed_all,
             unheld_head,
             current_head_reflog_only,
+            orig_head_only,
             admin,
         },
         mapped,
@@ -393,6 +451,7 @@ fn linked_blockers(facts: &LinkedFacts) -> Vec<Blocker> {
         (facts.index.has_conflicts() || !facts.staged.1.is_empty(), "ws/linked-index-conflict", "conflicted index state must be preserved"),
         (!facts.staged.0.is_empty(), "ws/linked-index-staged", "all staged differences, including mode-only changes, must be preserved"),
         (facts.current_head_reflog_only.count > 0, "ws/linked-head-reflog", "this worktree HEAD reflog retains commits no shared ref reaches"),
+        (facts.orig_head_only.as_ref().is_some_and(|reach| reach.count > 0), "ws/linked-orig-head", "this worktree ORIG_HEAD retains commits no shared ref reaches"),
         (facts.admin.reuc_marker_present, "ws/linked-index-reuc", "a conservative raw REUC marker match requires preserving resolve-undo index data; this may include false positives"),
         (!facts.refs.dangling_symrefs.is_empty(), "ws/linked-dangling-ref", "dangling symbolic references are outside the linked profile"),
     ] {

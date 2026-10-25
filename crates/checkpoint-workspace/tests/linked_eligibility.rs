@@ -313,3 +313,76 @@ fn policy_fresh_recheck_preserves_changed_shared_ref_facts() {
     assert!(code(&result, "ws/linked-evidence-changed"));
     assert_eq!(fixture.inventory(), before);
 }
+
+#[test]
+fn policy_verified_shared_orig_head_is_eligible_and_raw_bytes_bind_recheck() {
+    let fixture = Fixture::new(false);
+    let oid = String::from_utf8(git(&fixture.main, &["rev-parse", "HEAD"])).unwrap();
+    let path = fixture.git_dir().join("ORIG_HEAD");
+    fs::write(&path, format!("{}\r\n", oid.trim())).unwrap();
+    let before = fixture.inventory();
+    let first = fixture.assess(Limits::default());
+    assert_eq!(first.decision(), LinkedDecision::Eligible, "{first:?}");
+    assert_eq!(
+        first.raw().unwrap().orig_head_only.as_ref().unwrap().count,
+        0
+    );
+    assert_eq!(fixture.inventory(), before);
+    fs::write(path, format!("{}\n", oid.trim())).unwrap();
+    let changed = fixture.inventory();
+    let result = recheck_linked(&first, &fixture.tree, &fixture.enrollment);
+    assert_eq!(result.decision(), LinkedDecision::Preserve);
+    assert!(code(&result, "ws/linked-evidence-changed"));
+    assert_eq!(fixture.inventory(), changed);
+}
+
+#[test]
+fn policy_malformed_orig_head_is_preserved() {
+    let fixture = Fixture::new(false);
+    fs::write(fixture.git_dir().join("ORIG_HEAD"), b"not an object ID\n").unwrap();
+    let before = fixture.inventory();
+    let result = fixture.assess(Limits::default());
+    assert_eq!(result.decision(), LinkedDecision::Preserve);
+    assert!(code(&result, "ws/vcs-unsupported"));
+    assert_eq!(fixture.inventory(), before);
+}
+
+#[test]
+fn policy_unique_orig_head_commit_is_preserved_even_with_keep_branch() {
+    let fixture = Fixture::new(false);
+    let tree = String::from_utf8(git(&fixture.main, &["rev-parse", "HEAD^{tree}"])).unwrap();
+    let oid = git(
+        &fixture.main,
+        &[
+            "commit-tree",
+            tree.trim(),
+            "-m",
+            "unreferenced ORIG_HEAD history",
+        ],
+    );
+    fs::write(fixture.git_dir().join("ORIG_HEAD"), oid).unwrap();
+    let before = fixture.inventory();
+    let result = fixture.assess(Limits::default());
+    assert_eq!(result.decision(), LinkedDecision::Preserve);
+    assert!(code(&result, "ws/linked-orig-head"));
+    assert!(result.raw().unwrap().orig_head_only.as_ref().unwrap().count > 0);
+    assert_eq!(fixture.inventory(), before);
+}
+
+#[test]
+fn policy_empty_local_refs_is_observed_but_nonempty_local_refs_is_preserved() {
+    let fixture = Fixture::new(false);
+    let refs = fixture.git_dir().join("refs");
+    fs::create_dir_all(&refs).unwrap();
+    let before = fixture.inventory();
+    let first = fixture.assess(Limits::default());
+    assert_eq!(first.decision(), LinkedDecision::Eligible, "{first:?}");
+    assert!(first.raw().unwrap().admin.empty_refs_directory);
+    assert_eq!(fixture.inventory(), before);
+    fs::create_dir(refs.join("worktree")).unwrap();
+    let changed = fixture.inventory();
+    let result = fixture.assess(Limits::default());
+    assert_eq!(result.decision(), LinkedDecision::Preserve);
+    assert!(code(&result, "ws/vcs-unsupported"));
+    assert_eq!(fixture.inventory(), changed);
+}
