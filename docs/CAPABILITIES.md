@@ -53,3 +53,20 @@ Those local results do not establish cold-cache, tail, Windows-workspace, or pro
 retirement performance. New optimization work should follow a demonstrated miss in
 the intended workflow, using [the performance protocol](PERFORMANCE.md), rather than
 reopening rejected candidates or comparing against the old metadata-only save shortcut.
+
+### Narrow native Git reader integration
+
+Workspace saves read the optional initial Git HEAD annotation in process, with
+no subprocess fallback. Reader refusal or an unborn HEAD leaves that annotation
+absent. The query uses a 250 ms per-call deadline and an 8 MiB managed-payload
+account (not an RSS limit). It does not establish that Git and working files were
+captured atomically, verify object existence, or authorize deletion. Full ordinary
+VCS assessment still uses its existing implementation; H104/H105 and broad reader
+performance/platform admission remain open.
+
+Linked operation preservation is terminal: `preserve` retains the original
+archive pins and uncertain entry dispositions, and blocks apply/resume/finish.
+`abandon-before-effects` resolves a trusted process interruption before the
+outcome journal was published. It is not repair for an externally deleted journal.
+Preserved artifacts may contain later edits than the original archives; no
+freed-space or complete capture claim follows from preservation.
