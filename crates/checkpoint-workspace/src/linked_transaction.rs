@@ -501,11 +501,35 @@ impl LinkedSession {
         Ok(pin)
     }
 
-    fn check_rescue(&self, entry: &Entry) -> Result<(), CheckpointError> {
+    fn check_rescue(&self, journal: &Journal, entry: &Entry) -> Result<(), CheckpointError> {
+        let reader = StoreReader::from_authority(&self.config.store, &self.authority)?;
         if entry.kind != "file" {
+            let archived_mode = match (entry.kind.as_str(), entry.source_role.as_str()) {
+                ("directory", "worktree") => {
+                    admin_inventory_root_mode(&reader, &journal.worktree_checkpoint, &entry.path)?
+                }
+                ("directory", "admin") => admin_inventory_root_mode(
+                    &reader,
+                    &journal.common_checkpoint,
+                    &format!("worktrees/{}/{}", self.config.worktree_id, entry.path),
+                )?,
+                ("managed-root", "worktree-parent") => {
+                    rescue_root_mode(&reader, &journal.worktree_checkpoint)?
+                }
+                ("managed-root", "admin-parent") => admin_inventory_root_mode(
+                    &reader,
+                    &journal.common_checkpoint,
+                    &format!("worktrees/{}", self.config.worktree_id),
+                )?,
+                _ => return Err(failure("unsupported directory rescue role")),
+            };
+            if archived_mode != entry.mode {
+                return Err(failure(
+                    "directory mode differs from immutable complete rescue",
+                ));
+            }
             return Ok(());
         }
-        let reader = StoreReader::from_authority(&self.config.store, &self.authority)?;
         let rows = rescue_rows(&reader, &entry.checkpoint_id)?;
         if rows.get(&entry.record_path) != Some(&(entry.hash.clone(), entry.size, entry.mode)) {
             return Err(failure(
@@ -578,7 +602,7 @@ impl LinkedSession {
         boundary("linked-before-first-effect");
         for index in 0..journal.entries.len() {
             self.validate_pin(&journal)?;
-            self.check_rescue(&journal.entries[index])?;
+            self.check_rescue(&journal, &journal.entries[index])?;
             if journal.entries[index].disposition != "pending" {
                 return Err(failure("fresh linked apply encountered nonpending entry"));
             }
@@ -614,7 +638,7 @@ impl LinkedSession {
                         "linked-moved-durable",
                     )?;
                     self.validate_pin(&journal)?;
-                    self.check_rescue(&entry)?;
+                    self.check_rescue(&journal, &entry)?;
                     self.set(
                         &mut journal,
                         index,
@@ -752,7 +776,7 @@ impl LinkedSession {
                 ));
             }
             self.validate_pin(&journal)?;
-            self.check_rescue(&entry)?;
+            self.check_rescue(&journal, &entry)?;
             let protected = if entry.source_role == "worktree" {
                 &self.protected
             } else {
