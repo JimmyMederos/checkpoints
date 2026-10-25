@@ -139,3 +139,26 @@ fn destination_sync_failure_propagates_typed_after_the_rename_completed() {
         b"atomic bytes"
     );
 }
+
+#[test]
+fn a_backend_without_atomic_no_replace_refuses_instead_of_falling_back_to_rename() {
+    let dir = TempDir::new("no-replace-unavailable");
+    std::fs::write(dir.path().join("occupied"), b"preserve").unwrap();
+    // This double intentionally has no rename_noreplace implementation;
+    // its ordinary rename would replace the file if used as a fallback.
+    let root = RootedDir::<FailSyncDir>::open(dir.path()).unwrap();
+    let error = root
+        .durable_write_noreplace("occupied", b"clobber", None, PublishOptions::ATOMIC_ONLY)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("atomic no-replace rename is unavailable"),
+        "{error}"
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("occupied")).unwrap(),
+        b"preserve"
+    );
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}

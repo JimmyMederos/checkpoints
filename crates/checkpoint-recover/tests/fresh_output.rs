@@ -204,21 +204,13 @@ fn source_store_existing_descendants_refuse_before_creating_any_output() {
 #[test]
 fn relative_output_path_recovers_into_missing_parents() {
     let dir = fixture(None);
-    let cwd = std::env::current_dir().unwrap();
-    // A relative spelling independent of where temporary fixtures live.
-    let out_absolute = dir.path().join("relative/parents/output");
-    let mut out_relative = std::path::PathBuf::new();
-    for _ in cwd
-        .components()
-        .filter(|part| matches!(part, std::path::Component::Normal(_)))
-    {
-        out_relative.push("..");
-    }
-    for part in out_absolute.components() {
-        if let std::path::Component::Normal(name) = part {
-            out_relative.push(name);
-        }
-    }
+    // Keep the output on the cwd's drive: Windows temp fixtures can live
+    // on a different drive, which cannot be expressed as a relative path.
+    let name = format!(
+        "ckpt-relative-output-{}",
+        dir.path().file_name().unwrap().to_string_lossy()
+    );
+    let out_relative = std::path::Path::new(".").join(&name).join("parents/output");
     let result = recover(
         &dir.path().join("store"),
         ID,
@@ -230,7 +222,8 @@ fn relative_output_path_recovers_into_missing_parents() {
     .unwrap();
     assert_eq!(result.exit_code, 0);
     assert_eq!(
-        std::fs::read(out_absolute.join("saved")).unwrap(),
+        std::fs::read(out_relative.join("saved")).unwrap(),
         b"checkpoint bytes\n"
     );
+    std::fs::remove_dir_all(name).unwrap();
 }
