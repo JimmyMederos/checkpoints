@@ -4,6 +4,48 @@
 //! still introduce entries. The only directory disposal is kernel rmdir.
 
 use super::*;
+use std::os::unix::fs::PermissionsExt;
+
+/// Restore an explicitly archived root mode through its held directory handle.
+/// The consumer must remove privileged bits according to its recovery policy.
+/// No pathname is reopened for the effect; a changed root binding refuses.
+pub fn set_linked_archive_root_mode(root: &StdRootedDir, mode: u32) -> Result<(), CheckpointError> {
+    valid_directory_mode(mode)?;
+    root.revalidate_binding()?;
+    root.root
+        .broker_file()
+        .set_permissions(std::fs::Permissions::from_mode(mode))
+        .map_err(|error| io_err(error, "restore held archive root mode", "<archive-root>"))?;
+    sync_directory(&root.root, "sync restored archive root mode")
+}
+
+fn valid_directory_mode(mode: u32) -> Result<(), CheckpointError> {
+    if mode & !0o7777 != 0 {
+        return Err(refused(
+            "fs/broker-mode-invalid",
+            "directory mode contains unsupported bits",
+        ));
+    }
+    Ok(())
+}
+
+fn directory_mode(dir: &StdDir) -> Result<u32, CheckpointError> {
+    dir.broker_file()
+        .metadata()
+        .map(|metadata| metadata.mode() & 0o7777)
+        .map_err(|error| io_err(error, "witness held directory mode", "<linked-directory>"))
+}
+
+fn require_directory_mode(dir: &StdDir, expected: u32) -> Result<(), CheckpointError> {
+    valid_directory_mode(expected)?;
+    if directory_mode(dir)? != expected {
+        return Err(refused(
+            "fs/broker-mode-changed",
+            "held directory mode differs from its rescue",
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkedMetadataLeaf {
@@ -345,6 +387,10 @@ impl MovedDirectory<'_> {
     pub fn identity(&self) -> HandleIdentity {
         self.identity
     }
+    pub fn mode(&self) -> Result<u32, CheckpointError> {
+        self.revalidate()?;
+        directory_mode(&self.directory)
+    }
     pub fn slot_id(&self) -> &str {
         &self.slot_id
     }
@@ -387,9 +433,34 @@ impl MovedDirectory<'_> {
         &mut self,
         boundary: &dyn Fn(&str),
     ) -> Result<(), CheckpointError> {
+        self.remove_if_empty_inner(None, boundary)
+    }
+    pub fn remove_if_empty_matching_mode(
+        &mut self,
+        expected_mode: u32,
+    ) -> Result<(), CheckpointError> {
+        self.remove_if_empty_matching_mode_observed(expected_mode, &|_| {})
+    }
+    pub fn remove_if_empty_matching_mode_observed(
+        &mut self,
+        expected_mode: u32,
+        boundary: &dyn Fn(&str),
+    ) -> Result<(), CheckpointError> {
+        valid_directory_mode(expected_mode)?;
+        self.remove_if_empty_inner(Some(expected_mode), boundary)
+    }
+    fn remove_if_empty_inner(
+        &mut self,
+        expected_mode: Option<u32>,
+        boundary: &dyn Fn(&str),
+    ) -> Result<(), CheckpointError> {
         self.revalidate()?;
         // No traversal or recursive cleanup. Kernel emptiness is decisive
         // even when an old U dirfd introduces a new entry after our check.
+        if let Some(mode) = expected_mode {
+            require_directory_mode(&self.directory, mode)?;
+        }
+        // No observer or external operation between this observation and rmdir.
         rmdir(&self.slot, OLD)?;
         self.removed = true;
         boundary("fs:directory-removed");
@@ -601,6 +672,10 @@ impl ManagedRootBoundary {
     pub fn identity(&self) -> HandleIdentity {
         self.registration.child_identity
     }
+    pub fn mode(&self) -> Result<u32, CheckpointError> {
+        self.revalidate_child()?;
+        directory_mode(&self.child)
+    }
     pub fn child_name(&self) -> &str {
         &self.registration.child_name
     }
@@ -614,6 +689,23 @@ impl ManagedRootBoundary {
         &mut self,
         boundary: &dyn Fn(&str),
     ) -> Result<(), CheckpointError> {
+        self.remove_if_empty_inner(None, boundary)
+    }
+    pub fn remove_if_empty_matching_mode(
+        &mut self,
+        expected_mode: u32,
+    ) -> Result<(), CheckpointError> {
+        self.remove_if_empty_matching_mode_observed(expected_mode, &|_| {})
+    }
+    pub fn remove_if_empty_matching_mode_observed(
+        &mut self,
+        expected_mode: u32,
+        boundary: &dyn Fn(&str),
+    ) -> Result<(), CheckpointError> {
+        valid_directory_mode(expected_mode)?;
+        self.remove_if_empty_inner(Some(expected_mode), boundary)
+    }
+    fn revalidate_child(&self) -> Result<(), CheckpointError> {
         if self.removed {
             return Err(refused(
                 "fs/broker-directory-terminal",
@@ -640,6 +732,18 @@ impl ManagedRootBoundary {
                 "managed root differs from live held directory",
             ));
         }
+        Ok(())
+    }
+    fn remove_if_empty_inner(
+        &mut self,
+        expected_mode: Option<u32>,
+        boundary: &dyn Fn(&str),
+    ) -> Result<(), CheckpointError> {
+        self.revalidate_child()?;
+        if let Some(mode) = expected_mode {
+            require_directory_mode(&self.child, mode)?;
+        }
+        // No observer or external operation between this observation and rmdir.
         rmdir(&self.parent.root, &self.registration.child_name)?;
         self.removed = true;
         boundary("fs:managed-root-removed");

@@ -388,3 +388,69 @@ fn managed_parent_permissions_and_live_child_binding_refuse_replacements() {
     );
     assert!(f.source_path.is_dir() && f.path.join("original-source").is_dir());
 }
+
+#[test]
+#[ignore = "requires explicit reviewed ext4 parent; set CHECKPOINT_BROKER_TEST_PARENT"]
+fn directory_and_root_completed_mode_changes_refuse_removal() {
+    let f = Fixture::new();
+    f.directory("empty");
+    let mut moved = f
+        .protected
+        .prepare_empty_directory(&f.source, "empty", EmptyDirectoryScope::Project, "mode-dir")
+        .unwrap()
+        .move_into_slot()
+        .unwrap();
+    assert_eq!(moved.mode().unwrap(), 0o700);
+    fs::set_permissions(
+        f.protected_path.join("mode-dir/old"),
+        fs::Permissions::from_mode(0o750),
+    )
+    .unwrap();
+    assert_eq!(
+        moved.remove_if_empty_matching_mode(0o700).unwrap_err().code,
+        "fs/broker-mode-changed"
+    );
+    assert!(!moved.is_removed());
+    assert!(f.protected_path.join("mode-dir/old").is_dir());
+    moved.remove_if_empty_matching_mode(0o750).unwrap();
+    let mut root =
+        ManagedRootBoundary::acquire(&f.path, f.root_registration(), f.protected.broker_uid)
+            .unwrap();
+    assert_eq!(root.mode().unwrap(), 0o700);
+    fs::set_permissions(&f.source_path, fs::Permissions::from_mode(0o750)).unwrap();
+    assert_eq!(
+        root.remove_if_empty_matching_mode(0o700).unwrap_err().code,
+        "fs/broker-mode-changed"
+    );
+    assert!(f.source_path.is_dir());
+    assert!(!root.is_removed());
+    assert_eq!(
+        root.remove_if_empty_matching_mode(0o10000)
+            .unwrap_err()
+            .code,
+        "fs/broker-mode-invalid"
+    );
+    root.remove_if_empty_matching_mode(0o750).unwrap();
+}
+
+#[test]
+#[ignore = "requires explicit reviewed ext4 parent; set CHECKPOINT_BROKER_TEST_PARENT"]
+fn archive_root_mode_uses_held_binding_and_rejects_invalid_bits() {
+    let f = Fixture::new();
+    assert_eq!(
+        set_linked_archive_root_mode(&f.source, 0o10000)
+            .unwrap_err()
+            .code,
+        "fs/broker-mode-invalid"
+    );
+    assert_eq!(fs::metadata(&f.source_path).unwrap().mode() & 0o7777, 0o700);
+    set_linked_archive_root_mode(&f.source, 0o750).unwrap();
+    assert_eq!(fs::metadata(&f.source_path).unwrap().mode() & 0o7777, 0o750);
+    let original = f.path.join("moved-source");
+    fs::rename(&f.source_path, &original).unwrap();
+    fs::create_dir(&f.source_path).unwrap();
+    fs::set_permissions(&f.source_path, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(set_linked_archive_root_mode(&f.source, 0o755).is_err());
+    assert_eq!(fs::metadata(&original).unwrap().mode() & 0o7777, 0o750);
+    assert_eq!(fs::metadata(&f.source_path).unwrap().mode() & 0o7777, 0o700);
+}
