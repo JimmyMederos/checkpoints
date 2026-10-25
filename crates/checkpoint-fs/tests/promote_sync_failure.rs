@@ -150,10 +150,9 @@ fn a_backend_without_atomic_no_replace_refuses_instead_of_falling_back_to_rename
     let error = root
         .durable_write_noreplace("occupied", b"clobber", None, PublishOptions::ATOMIC_ONLY)
         .unwrap_err();
+    assert_eq!(error.kind, checkpoint_format::ErrorKind::Io);
     assert!(
-        error
-            .to_string()
-            .contains("atomic no-replace rename is unavailable"),
+        error.message.contains("rename without replacing"),
         "{error}"
     );
     assert_eq!(
