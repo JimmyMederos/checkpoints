@@ -28,6 +28,15 @@ and does not exclude a file from Checkpoints.
 Use a fresh recovery output outside the source store. Check its receipt and
 compare the recovered files before relying on it. Keep the original tree and
 Git repository: recovery reconstructs checkpoint files, not a Git repository.
+`ws adopt` writes the workspace marker and, for Git trees, attempts to append
+its name to the repository's local `info/exclude`. The recipe checks that exact
+bookkeeping change and requires Git files to remain unchanged afterwards.
+
+With an explicit project store, `ws status` compares the tree with the store's
+current project head. It can still report `NO` after `ws save` saved the
+workspace onto its separate head. Use the checkpoint IDs in the workspace save
+receipts for recovery.
+
 File content and ordinary file modes are in scope here; empty directories,
 directory modes, ACLs and extended attributes are not promised.
 
@@ -72,7 +81,8 @@ git -C "$agent" config user.email 'rehearsal@example.invalid'
 git -C "$agent" config commit.gpgsign false
 git -C "$agent" config core.hooksPath /dev/null
 mkdir "$agent/src" "$agent/tools" "$agent/internal"
-printf '/internal/\n/.checkpoint-workspace\n' > "$agent/.gitignore"
+printf '/internal/\n' > "$agent/.gitignore"
+printf '# Rehearsal local excludes\n' > "$agent/.git/info/exclude"
 : > "$agent/.ckptignore"
 printf 'print("committed baseline")\n' > "$agent/src/app.py"
 printf '#!/bin/sh\nexec python3 src/app.py\n' > "$agent/tools/run.sh"
@@ -86,6 +96,7 @@ printf 'Agent plan: first draft\n' > "$agent/internal/agent notes.md"
 chmod 640 "$agent/internal/agent notes.md"
 python3 -c 'import pathlib,sys; pathlib.Path(sys.argv[1]).write_bytes(bytes(range(256)) * 32)' "$agent/internal/session.bin"
 "$CKPT" ws adopt "$agent" --name agent --store "$store"
+cp -a "$agent/.git" "$lab/git-after-adopt"
 "$CKPT" ws status "$agent" --store "$store"
 "$CKPT" ws save agent --store "$store" --json > "$lab/save-one.json"
 cp -a "$agent" "$lab/expected-one"
@@ -129,9 +140,13 @@ for n in ('one', 'two'):
     assert receipt['files'] == len(expected) and receipt['links'] == 0
     assert 'internal/agent notes.md' in recovered
     assert recovered['tools/run.sh'][0] == 0o755
-assert files(lab / 'git-before') == files(lab / 'agent-tree/.git'), 'Git metadata changed'
+git_before = files(lab / 'git-before')
+exclude_mode, exclude_bytes = git_before['info/exclude']
+git_before['info/exclude'] = (exclude_mode, exclude_bytes + b'.checkpoint-workspace\n')
+assert git_before == files(lab / 'git-after-adopt'), 'Unexpected Git change during adoption'
+assert files(lab / 'git-after-adopt') == files(lab / 'agent-tree/.git'), 'Git changed after adoption'
 assert files(lab / 'expected-two') == files(lab / 'agent-tree'), 'Recovery changed source'
-print('Both checkpoints match expected paths, bytes and file modes; source and Git files preserved.')
+print('Both checkpoints match paths, bytes and file modes; source and Git files preserved after adoption.')
 PY
 printf 'Review the receipts and recovered trees in %s\n' "$lab"
 ```
@@ -139,7 +154,8 @@ printf 'Review the receipts and recovered trees in %s\n' "$lab"
 The two recovery receipts must describe complete recovery without bad entries;
 a nonzero exit stops the recipe. The comparisons check both historical
 versions, the note's mode `0640`, executable mode `0755`, unchanged original
-working files and unchanged `.git` file bytes/modes. They do not claim recovery
+working files, the exact allowed `info/exclude` addition during adoption, and
+unchanged `.git` file bytes/modes afterwards. They do not claim recovery
 of the excluded Git metadata or certify destructive commands. For real work,
 keep checkpoint IDs and rehearse recovery of representative saved files before
 reclaiming any disk space.

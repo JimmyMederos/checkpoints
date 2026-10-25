@@ -84,7 +84,7 @@ Linux working trees (a Git worktree or a clone an agent made). Run these
 from a project with an initialized store and an initial `ckpt save`:
 
 ```sh
-ckpt ws adopt ../agent-tree --name agent   # register it (writes one marker file)
+ckpt ws adopt ../agent-tree --name agent   # marker + local Git info/exclude entry
 ckpt ws status ../agent-tree --store ./.checkpoints # inspect the adopted tree
 ckpt ws list                      # every registered tree; vanished ones show MISSING
 ckpt ws save agent                # save its project data onto its own head
