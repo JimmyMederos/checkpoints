@@ -745,9 +745,12 @@ fn inventory(
                 "source depth exceeds prototype budget",
             ));
         }
-        let entries = root
-            .read_dir(&dir)?
-            .ok_or_else(|| failure("broker/source-changed", "directory vanished"))?;
+        let entries = if dir.is_empty() {
+            root.root_entries()?
+        } else {
+            root.read_dir(&dir)?
+                .ok_or_else(|| failure("broker/source-changed", "directory vanished"))?
+        };
         for entry in entries {
             seen += 1;
             if seen > MAX_ENTRIES {
