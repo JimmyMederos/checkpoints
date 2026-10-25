@@ -74,6 +74,33 @@ jobs:
       - run: rustup toolchain install
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
+  # Opt-in transaction code must compile and keep its pin/GC guarantees on
+  # both required hosts. Separate-principal ext4 lifecycle evidence remains
+  # a reviewed manual fixture, not an implicit privileged CI experiment.
+  broker-prototype:
+    name: broker prototype (${{ matrix.os }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux
+            runner: [self-hosted, ckpt-linux]
+          - os: windows
+            runner: [self-hosted, ckpt-windows]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - run: cargo clippy --locked -p checkpoint-store --features broker-prototype --all-targets -- -D warnings
+      - run: cargo test --locked -p checkpoint-store --features broker-prototype --lib broker_pins::managed::tests
+      - if: matrix.os == 'linux'
+        run: cargo test --locked -p checkpoint-store --features broker-prototype --lib broker::tests
+      - run: cargo test --locked -p checkpoint-store --features broker-prototype --test broker_pin_admission --test gc_compatibility
+      - run: cargo test --locked -p checkpoint-format --features broker-prototype --test broker_pin_crash_protocol
+
   clippy-macos:
     name: clippy (macos-latest)
     if: github.event_name == 'workflow_dispatch' && inputs.run_macos == true

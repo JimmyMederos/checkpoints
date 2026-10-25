@@ -137,6 +137,13 @@ pub struct StdDir {
 }
 
 impl StdDir {
+    /// Crate-private access for the opt-in protected-leaf authority. Never
+    /// export a protected directory descriptor to a broker client.
+    #[cfg(feature = "broker-prototype")]
+    pub(crate) fn broker_file(&self) -> &File {
+        &self.file
+    }
+
     fn new(file: File) -> Self {
         StdDir {
             file,

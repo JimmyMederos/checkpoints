@@ -215,12 +215,31 @@ fn workspace_rescue_since(object: &JsonObject) -> Option<f64> {
 /// ordinary rescues only) and which workspace rescues are older than
 /// `workspace_days` at `now_ms`. Pure observation: used by the read-only dry
 /// run and, inside the held lock, by the real run.
+#[cfg(test)]
 pub(crate) fn plan(
     authority: &PlatformRootedDir,
     store: &StoreReader,
     limit: u64,
     workspace_days: u64,
     now_ms: f64,
+) -> Result<RescuePlan, CheckpointError> {
+    plan_with_pins(
+        authority,
+        store,
+        limit,
+        workspace_days,
+        now_ms,
+        &std::collections::BTreeSet::new(),
+    )
+}
+
+pub(crate) fn plan_with_pins(
+    authority: &PlatformRootedDir,
+    store: &StoreReader,
+    limit: u64,
+    workspace_days: u64,
+    now_ms: f64,
+    pinned_ids: &std::collections::BTreeSet<String>,
 ) -> Result<RescuePlan, CheckpointError> {
     let listed = store
         .heads
@@ -255,6 +274,10 @@ pub(crate) fn plan(
         if object.get("promoted").is_some_and(js_truthy)
             || current.as_deref() == Some(name)
             || in_flight.iter().any(|head| head == name)
+            || object
+                .get("checkpoint_id")
+                .and_then(JsonValue::as_str)
+                .is_some_and(|id| pinned_ids.contains(id))
         {
             continue;
         }
