@@ -231,6 +231,7 @@ fn preview(
         .map(|row| row.name.clone())
         .collect();
     let stale_tmp = tmp_sweep::find(&authority, now_ms());
+    let post_authority = authority.try_clone()?;
     let plan = mark_and_plan(
         &request.root,
         authority,
@@ -239,6 +240,21 @@ fn preview(
         &pins,
     )?
     .plan;
+    // Preview remains read-only, including lock bookkeeping. Refuse rather
+    // than retry if a pin generation, release, enrollment or other registry
+    // byte changed while constructing this projection. Ordinary head preview
+    // semantics remain an unlocked observation, not an atomic transaction.
+    let post_config = validate_store_config(
+        &request.root,
+        &post_authority,
+        request.project_id.as_deref(),
+    )?;
+    let after_pins = crate::broker_pins::gc_snapshot(&request.root, &post_authority, &post_config)?;
+    if pins != after_pins {
+        return Err(crate::broker_pins::pin_error(
+            "broker pins changed during read-only collection preview",
+        ));
+    }
     let mut payload = plan.payload();
     if !stale_tmp.is_empty() {
         payload.set("tmp_cleanup", stale_tmp.payload());
@@ -278,27 +294,7 @@ fn preview(
 /// Plan or execute one collection through the canonical store owner.
 pub fn garbage_collect(request: GcRequest) -> Result<GcOutcome, CheckpointError> {
     if !request.consented {
-        let authority = PlatformRootedDir::open(&request.root)?;
-        let config =
-            validate_store_config(&request.root, &authority, request.project_id.as_deref())?;
-        if crate::broker_pins::requires_registry(&authority, &config)? {
-            // Refuse feature-disabled builds before even lock housekeeping.
-            #[cfg(not(feature = "broker-prototype"))]
-            return Err(crate::broker_pins::pin_error(
-                "this build cannot assess required broker pins; refusing collection",
-            ));
-            #[cfg(feature = "broker-prototype")]
-            {
-                let preview_authority = authority.try_clone()?;
-                return with_lock_on_authority(
-                    &request.root,
-                    &authority,
-                    "gc-preview-broker-pins",
-                    |_| preview(&request, preview_authority),
-                );
-            }
-        }
-        return preview(&request, authority);
+        return preview(&request, PlatformRootedDir::open(&request.root)?);
     }
 
     let authority = PlatformRootedDir::open(&request.root)?;

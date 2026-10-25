@@ -24,10 +24,11 @@ pub(crate) use managed::plan_digest;
 #[cfg(feature = "broker-prototype")]
 pub use managed::{BrokerPins, PinGeneration};
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub(crate) struct PinSnapshot {
     pub roots: Vec<Root>,
     pub checkpoint_ids: BTreeSet<String>,
+    pub registry_integrity: Option<String>,
 }
 
 pub(crate) fn pin_error(message: impl Into<String>) -> CheckpointError {
@@ -50,7 +51,8 @@ pub(crate) fn requires_registry(
 }
 
 /// The caller holds the store mutation lock when it uses these roots for
-/// effects. A managed preview holds that same lock for the complete preview.
+/// effects. A read-only preview compares complete pre/post registry snapshots
+/// and refuses a changed registry; it does not mutate lock bookkeeping.
 pub(crate) fn gc_snapshot(
     root: &std::path::Path,
     authority: &PlatformRootedDir,

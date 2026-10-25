@@ -56,6 +56,7 @@ struct Registry {
     project: String,
     root: String,
     operations: Vec<Operation>,
+    integrity: String,
 }
 
 fn token(value: &str) -> bool {
@@ -312,12 +313,16 @@ fn load(
         project: field(&object, "project_id")?.to_string(),
         root: field(&object, "root_id")?.to_string(),
         operations,
+        integrity: field(&object, "integrity")?.to_string(),
     })
 }
 
 impl Registry {
     fn snapshot(&self) -> PinSnapshot {
-        let mut snapshot = PinSnapshot::default();
+        let mut snapshot = PinSnapshot {
+            registry_integrity: Some(self.integrity.clone()),
+            ..PinSnapshot::default()
+        };
         for operation in &self.operations {
             if operation.released {
                 continue;
@@ -504,6 +509,7 @@ impl<'a> BrokerPins<'a> {
                     .ok_or_else(|| pin_error("store has no root ID"))?
                     .to_string(),
                 operations: Vec::new(),
+                integrity: String::new(),
             };
             registry.write(publisher)?;
             crate::seam::crash_point("broker-pins:registry-before-marker");
