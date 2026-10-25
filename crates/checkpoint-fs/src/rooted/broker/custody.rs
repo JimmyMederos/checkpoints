@@ -37,7 +37,11 @@ pub fn read_supervisor_handover_pipe(fd: u32) -> Result<Vec<u8>, CheckpointError
         .open(&path)
         .map_err(|_| fail())?;
     let metadata = file.metadata().map_err(|_| fail())?;
-    if !metadata.file_type().is_fifo() || metadata.uid() != 0 || metadata.ino() != inode {
+    if !metadata.file_type().is_fifo()
+        || metadata.uid() != 0
+        || metadata.ino() != inode
+        || metadata.mode() & 0o222 != 0
+    {
         return Err(fail());
     }
     // An idle/unclosed channel refuses immediately. No external process can
@@ -75,6 +79,7 @@ mod tests {
             .spawn()
             .unwrap();
         let pipe = child.stdout.take().unwrap();
+        rustix::fs::fchmod(&pipe, rustix::fs::Mode::from_raw_mode(0o444)).unwrap();
         assert!(child.wait().unwrap().success());
         let result = bounded_read(pipe.as_raw_fd() as u32);
         if rustix::process::geteuid().as_raw() == 0 {
@@ -98,6 +103,7 @@ mod tests {
             .spawn()
             .unwrap();
         let pipe = child.stdout.take().unwrap();
+        rustix::fs::fchmod(&pipe, rustix::fs::Mode::from_raw_mode(0o444)).unwrap();
         child
             .stderr
             .take()
@@ -116,6 +122,7 @@ mod tests {
             .spawn()
             .unwrap();
         let pipe = child.stdout.take().unwrap();
+        rustix::fs::fchmod(&pipe, rustix::fs::Mode::from_raw_mode(0o444)).unwrap();
         assert!(child.wait().unwrap().success());
         assert_eq!(
             bounded_read(pipe.as_raw_fd() as u32).unwrap_err().code,
