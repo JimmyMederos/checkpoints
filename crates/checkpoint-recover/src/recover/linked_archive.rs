@@ -179,7 +179,7 @@ pub(super) fn acquire_output(
     if held.identity() == store.identity() {
         return Err(invalid());
     }
-    let mut output = checkpoint_fs::broker::create_linked_archive_output(&held, name)
+    let mut output = checkpoint_fs::broker::create_linked_archive_output(&held, parent, name)
         .map_err(|e| RecoverError::new(e.to_string()))?;
     output.forbid_identity(store.identity());
     Ok(output)

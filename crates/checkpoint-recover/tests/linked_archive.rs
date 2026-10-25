@@ -9,7 +9,7 @@ fn fixture(directories: &str, path: &str) -> TempDir {
     let store = temp.path().join("store");
     let hash = put_blob(&store, b"rescued\n");
     let manifest = format!(
-        r#"{{"payload":{{"entries":[{{"kind":"file","path":"{path}","hash":"{hash}","size":8,"mode":493}}],"skipped":[],"linked_archive":{{"version":1,"root_mode":448,"directories":{directories}}}}}}"#
+        r#"{{"payload":{{"entries":[{{"kind":"file","path":"{path}","hash":"{hash}","size":8,"mode":493}}],"skipped":[],"linked_archive":{{"version":1,"root_mode":448,"directories":{directories}}}}}}}"#
     );
     let manifest_hash = put_blob(&store, manifest.as_bytes());
     put_record(&store, ID, &record_json(&manifest_hash));
