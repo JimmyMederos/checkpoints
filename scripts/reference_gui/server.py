@@ -289,7 +289,7 @@ class Handler(BaseHTTPRequestHandler):
             return None
         if api:
             tokens = self.headers.get_all("X-Session-Token") or []
-            if len(tokens) != 1 or not secrets.compare_digest(tokens[0], app.token):
+            if len(tokens) != 1 or not tokens[0].isascii() or not secrets.compare_digest(tokens[0], app.token):
                 self.respond(403, {"error": "Session authentication required"})
                 return None
         return parsed.path[len(app.prefix):]

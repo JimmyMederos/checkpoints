@@ -73,7 +73,7 @@ class BoundaryTests(Harness, unittest.TestCase):
     def test_host_origin_and_token_are_required_before_commands_run(self):
         request = {"action":"initialize", "project":str(self.root), "store":str(self.root/"store")}
         for headers in [{"Host":"evil.test"}, {"Origin":"http://evil.test"},
-                        {"X-Session-Token":"wrong"}, {"Origin":"null"}]:
+                        {"X-Session-Token":"wrong"}, {"X-Session-Token":"\xff"}, {"Origin":"null"}]:
             status, _ = self.request("POST", "api/jobs", request, headers)
             self.assertEqual(status, 403)
         self.assertEqual(self.app.snapshot(), [])
