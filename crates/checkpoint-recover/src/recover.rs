@@ -21,6 +21,11 @@ use crate::receipt::{render_receipt, BadEntry, Receipt};
 use crate::store::{find_record, js_display, StoreRoot};
 use crate::{slice12, RecoverError};
 
+#[cfg(all(feature = "linked-archive-prototype", target_os = "linux"))]
+mod linked_bundle;
+#[cfg(all(feature = "linked-archive-prototype", target_os = "linux"))]
+pub use linked_bundle::recover_linked_bundle;
+
 // Unit tests can force a namespace swap after acquiring the output handle,
 // before the first entry effect. The callback is thread-local and one-shot;
 // production builds expose no hook or additional execution path.
