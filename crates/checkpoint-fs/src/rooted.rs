@@ -659,6 +659,8 @@ fn open_subdir_err(e: io::Error, rel: &str) -> CheckpointError {
     }
 }
 
+#[cfg(all(feature = "broker-prototype", target_os = "linux"))]
+pub mod broker;
 mod displace;
 mod identity;
 mod legacy_tests;
