@@ -73,10 +73,10 @@ freed-space or complete capture claim follows from preservation.
 
 ### Bounded linked rescue verification
 
-Each apply/resume execution verifies the complete pinned closure before effects,
-then decodes the bounded archive manifests once. Each subsequent effect rechecks
+Each apply/resume execution verifies the complete pinned closure on entry
+(pin-authority open and snapshot), then decodes the bounded archive manifests once. Each subsequent effect rechecks
 exact active pin membership under the store lock and freshly verifies its affected
-file blob. A restart gets a new full verification. This avoids hashing the whole
+file blob. A restart gets fresh full verification. This avoids hashing the whole
 archive for every leaf. It relies on the prototype's B-private immutable CAS and
 pin-aware GC; membership alone is not blob-integrity evidence. Initial admission,
 preservation and finalization still verify complete closure. Existing 256 removal
