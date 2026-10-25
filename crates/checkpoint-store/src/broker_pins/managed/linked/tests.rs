@@ -255,6 +255,9 @@ fn linked_parent_union_survives_real_gc_restart_and_releases_only_complete_works
         registry
     );
     std::fs::write(&blob_b, b"git metadata rescue").unwrap();
+    // Repair refreshed this owned blob's mtime. Put the fixture back beyond
+    // the real collector's grace horizon; do not bypass production grace.
+    age_objects(&fixture.root());
     assert_eq!(pins.finish_linked("linked-op").unwrap(), second);
     assert_eq!(pins.finish_linked("linked-op").unwrap(), second);
     assert!(pins
@@ -267,7 +270,11 @@ fn linked_parent_union_survives_real_gc_restart_and_releases_only_complete_works
         blob_a,
         blob_b,
     ] {
-        assert!(!path.exists());
+        assert!(
+            !path.exists(),
+            "released old object still exists: {}",
+            path.display()
+        );
     }
 }
 
