@@ -1,0 +1,18 @@
+[package]
+name = "checkpoint-gitread"
+description = "In-process, read-only git repository reader: never executes anything, refuses what it does not fully understand"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+checkpoint-fs = { path = "../checkpoint-fs" }
+# Inflate only; per-dependency records in docs/DEPENDENCY_POLICY.md.
+miniz_oxide.workspace = true
+# Object ids and the index trailer; record in docs/DEPENDENCY_POLICY.md.
+sha1dc.workspace = true
+
+[dev-dependencies]
+# Previous checked backend remains an independent compatibility oracle only.
+sha1-checked.workspace = true
