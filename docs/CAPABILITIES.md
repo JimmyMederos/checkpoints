@@ -16,7 +16,7 @@ for individual failure cases.
 | Native Git reader | Experimental consumer qualification; ordinary workspace Git subprocess callers have not all been replaced. |
 | macOS | Runtime filesystem operations refuse; support deferred. |
 
-## Next milestone
+## Managed milestone contract
 
 Create a managed workspace, work in it, save it, retire it, interrupt retirement
 at supported boundaries, recover its working files and Git state, and resolve
@@ -40,6 +40,11 @@ paths, compare recovered bytes and supported metadata, verify usable recovered G
 state, and show that ambiguous effects are not relabeled successful. Process-kill
 tests do not establish power-loss durability. Neither warnings nor process scans
 prove that retained file descriptors, mappings, or hardlinks cannot write.
+
+The sequence is implemented and measured for the restricted Linux managed
+profile. [Qualification results and operational commands](MANAGED-WORKFLOW.md)
+record the source-bound interruption and custody schedules, recovery checks,
+resource measurements and remaining deployment limits.
 
 ## Performance evidence
 
