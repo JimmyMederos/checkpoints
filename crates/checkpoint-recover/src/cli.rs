@@ -197,7 +197,7 @@ pub fn run_from(argv: &[String], cwd: &Path) -> i32 {
     // Source/output relationship, usage class: the cheap
     // string-level refusal, computed over SPELLING-INDEPENDENT paths (F1)
     // so a symlink-aliased `--out` or `--store` cannot slip it. `out` may
-    // not exist yet (lazy acquisition); `canonical_spelling` canonicalizes
+    // not exist yet; `canonical_spelling` canonicalizes
     // the deepest existing ancestor and appends the remainder lexically.
     // `recover` revalidates by ACQUIRED HANDLE IDENTITY before any effect
     // (aliases and swaps the strings cannot see); this layer is the early,

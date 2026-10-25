@@ -524,3 +524,83 @@ fn a_real_same_device_bind_mount_is_found_by_every_layer_but_the_device() {
     );
     assert_eq!(std::fs::read(out.join("precious")).unwrap(), b"not ours");
 }
+
+#[test]
+fn exclusive_child_root_refuses_every_occupied_name() {
+    let dir = TempDir::new("exclusive-child");
+    let root = StdRootedDir::open(dir.path()).unwrap();
+    let child = root.create_child_root_exclusive("new").unwrap();
+    assert_eq!(child.root_entries().unwrap().len(), 0);
+    assert_eq!(
+        root.create_child_root_exclusive("new").unwrap_err().code,
+        "EEXIST"
+    );
+    std::fs::write(dir.path().join("file"), b"sentinel").unwrap();
+    std::os::unix::fs::symlink("new", dir.path().join("link")).unwrap();
+    for name in ["file", "link"] {
+        assert_eq!(
+            root.create_child_root_exclusive(name).unwrap_err().code,
+            "EEXIST"
+        );
+    }
+    assert_eq!(std::fs::read(dir.path().join("file")).unwrap(), b"sentinel");
+    assert!(root.create_child_root_exclusive("a/b").is_err());
+    assert!(!dir.path().join("a").exists());
+}
+
+#[test]
+fn no_replace_publication_preserves_existing_files_links_and_directories() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new("write-no-replace");
+    let root = StdRootedDir::open(dir.path()).unwrap();
+    root.durable_write_noreplace(
+        "nested/new",
+        b"first",
+        Some(0o4755),
+        PublishOptions::ATOMIC_ONLY,
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(dir.path().join("nested/new")).unwrap(),
+        b"first"
+    );
+    assert_eq!(
+        std::fs::metadata(dir.path().join("nested/new"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o4755
+    );
+    std::fs::write(dir.path().join("sentinel"), b"keep").unwrap();
+    std::fs::hard_link(dir.path().join("sentinel"), dir.path().join("hardlink")).unwrap();
+    std::os::unix::fs::symlink("sentinel", dir.path().join("link")).unwrap();
+    std::fs::create_dir(dir.path().join("directory")).unwrap();
+    for name in ["nested/new", "sentinel", "hardlink", "link", "directory"] {
+        let err = root
+            .durable_write_noreplace(name, b"replace", Some(0o600), PublishOptions::ATOMIC_ONLY)
+            .unwrap_err();
+        assert_eq!(err.code, "EEXIST", "{name}: {err}");
+    }
+    assert_eq!(
+        std::fs::read(dir.path().join("nested/new")).unwrap(),
+        b"first"
+    );
+    assert_eq!(std::fs::read(dir.path().join("sentinel")).unwrap(), b"keep");
+    assert_eq!(
+        std::fs::read_link(dir.path().join("link")).unwrap(),
+        Path::new("sentinel")
+    );
+    assert!(dir.path().join("directory").is_dir());
+    assert_eq!(
+        root.root_entries().unwrap().len(),
+        5,
+        "failed staging must be swept"
+    );
+    assert_eq!(
+        std::fs::read_dir(dir.path().join("nested"))
+            .unwrap()
+            .count(),
+        1
+    );
+}

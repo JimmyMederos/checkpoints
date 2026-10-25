@@ -25,8 +25,17 @@ paths. A tree's `.ckptignore` takes precedence over the project's; an empty one
 selects all otherwise eligible files. Git's `.gitignore` is a separate policy
 and does not exclude a file from Checkpoints.
 
-Use a fresh recovery output outside the source store. Check its receipt and
-compare the recovered files before relying on it. Keep the original tree and
+Use a recovery output path that does not yet exist, outside the source store.
+`checkpoint-recover --out` claims a fresh directory exclusively, including for
+an empty checkpoint. Existing paths (even empty directories or symlinks) refuse
+with `recover/out-exists`, exit 1, and no receipt. Parent components are walked
+without following symlinks; use a direct path whose parents are real directories.
+File publication never replaces
+an occupied name; collisions are reported per-entry with exit 1. A failed run
+can leave a partial output, which is retained for inspection. Choose a new path
+for a retry. `--verify-only` creates no output and can inspect a checkpoint even
+when the supplied output path exists. Check the receipt and compare the recovered
+files before relying on them. Keep the original tree and
 Git repository: recovery reconstructs checkpoint files, not a Git repository.
 `ws adopt` writes the workspace marker and, for Git trees, attempts to append
 its name to the repository's local `info/exclude`. The recipe checks that exact

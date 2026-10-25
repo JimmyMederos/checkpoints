@@ -15,8 +15,8 @@
 //! keeps that script's argument and receipt contract ([`cli`], [`receipt`]),
 //! so receipts are byte-identical on honest stores. The `#[ignore]`d tests
 //! in `tests/parity.rs` compare against the retired script. Beyond that
-//! contract it adds the following safety properties; each is
-//! contract-compatible (honest stores read byte-identically).
+//! contract it adds the following safety properties. Fresh-output recovery
+//! retains the receipt shape; existing output paths now refuse explicitly.
 //!
 //! # Safety properties
 //!
@@ -57,39 +57,38 @@
 //!    plain `mkdir -p` + per-entry `path.join` would resolve the output path
 //!    fresh at every syscall, following a symlink AT the final component
 //!    and letting a replaced out NAME redirect every later write. Instead
-//!    the final component of `out` is bound ONCE by no-follow,
-//!    identity-witnessed open (the salvage `ReconstructAuthority::acquire`
-//!    pattern minus the emptiness witness — recovery writes into existing
-//!    directories), creating missing intermediates handle-relative and
-//!    refusing a symlink at ANY component on the way down, the final one
-//!    included, typed. After acquisition the name can be swapped, parked, or
-//!    replaced without redirecting a single write.
+//!    the final component is created exclusively and bound ONCE by a
+//!    no-follow, identity-witnessed open. Existing outputs (including empty
+//!    directories and symlinks) refuse with recover/out-exists, exit 1, and
+//!    no receipt. Every parent is walked no-follow from the filesystem root;
+//!    symlinked parents refuse, and missing parents are created handle-relative.
+//!    Empty
+//!    manifests also reserve a fresh output; verify-only creates nothing.
+//!    Every file uses atomic no-replace publication, preserving occupied
+//!    names even if a concurrent writer or duplicate manifest entry claims
+//!    them after acquisition. Leaf collisions are counted per-entry. Failed
+//!    recovery outputs are retained; the operator chooses a new path to retry.
 //! 5. **The source/output relationship is validated by acquired handle
-//!    identity (dev+inode), not path strings.** An `out` that IS the store
-//!    or sits BENEATH it would let a recovery overwrite the very records and
-//!    blobs it reads; both are typed refusals raised BEFORE anything is
-//!    created (recover/out-is-store, recover/out-inside-store). The CLI adds
-//!    the cheap string-level refusal as usage class (exit 2); the identity
-//!    check inside `recover` (exit 1) is the authoritative layer and sees
-//!    through aliases and mid-run swaps the strings cannot. The normal
-//!    case — the store BENEATH `out`, recovering into the project root above
-//!    `.checkpoints` — is NOT refused: the store's identity is registered
-//!    FORBIDDEN on the output handle (`RootedDir::forbid_identity`), and
+//!    identity (dev+inode), not path strings.** An output that IS the store
+//!    or sits BENEATH it refuses before writes (recover/out-is-store,
+//!    recover/out-inside-store). The CLI adds an early usage refusal, exit 2;
+//!    the acquired identity check in recover is authoritative, exit 1.
+//!    Existing roots above a store refuse under the fresh-output rule.
+//!    The store identity is also registered FORBIDDEN on the output handle:
 //!    every effect's own component walk re-witnesses each opened directory
 //!    and refuses typed (fs/forbidden-identity) the moment it ENTERS the
 //!    store's inode — under ANY name, so renaming the store beneath `out`
 //!    mid-recovery cannot slip the guard. The refusal keeps per-entry
 //!    counted-failure discipline (receipt `bad`, exit 1). Modes ride the
 //!    same discipline: a mode-carrying file entry is written by
-//!    `RootedDir::durable_write_with_mode`, which fchmod's the STAGING inode
+//!    `RootedDir::durable_write_noreplace`, which fchmod's the STAGING inode
 //!    BEFORE the publish rename, so no post-rename chmod window exists for a
 //!    hardlink swap onto the published name to land a chmod on a store
 //!    blob's inode. The CLI's early usage refusal compares canonicalized
 //!    spellings so aliased spellings cannot slip THAT layer either; the
 //!    identity layers remain authoritative. For every spelling of the same
-//!    two directories exactly one outcome holds: out-is-store refused,
-//!    out-inside-store refused, store-beneath-out with the subtree protected
-//!    by inode, or disjoint.
+//!    two directories, the identity layers remain authoritative even if a
+//!    source-store rename places it beneath the new output mid-recovery.
 //!
 //! # Layout
 //!

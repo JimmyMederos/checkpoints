@@ -64,7 +64,7 @@ fn out_final_component_symlink_is_refused_typed_and_never_followed() {
     assert_eq!(code, 1, "stdout: {stdout} stderr: {stderr}");
     assert_eq!(stdout, "", "a followed link would print a receipt");
     assert!(
-        stderr.contains("fs/type-mismatch"),
+        stderr.contains("recover/out-exists"),
         "typed refusal expected: {stderr}"
     );
     assert!(
@@ -108,8 +108,8 @@ fn out_name_swap_race_never_redirects_writes() {
     let outside_tree = common::tree_snapshot(outside.path());
 
     let out = dir.path().join("rebuilt");
-    // The attacker needs a real `out` to park: pre-create it (recovery into
-    // an existing directory is the normal case).
+    // Both an existing directory and a symlink must refuse. The attacker
+    // may briefly leave the name absent, when an exclusive claim can win.
     std::fs::create_dir(&out).unwrap();
     let parked = dir.path().join("parked");
     let attacker = spawn_swap_attacker(out.clone(), parked.clone(), outside.path().to_path_buf());
@@ -134,8 +134,8 @@ fn out_name_swap_race_never_redirects_writes() {
     }
     drop(attacker);
     assert!(
-        codes.contains(&0),
-        "the race never let an honest recovery through: {codes:?}"
+        codes.contains(&1),
+        "the existing output never refused: {codes:?}"
     );
     // Quiescent: wherever the files landed (the bound inode may sit at
     // `parked` after a mid-run rename), they are the real bytes and only
@@ -234,7 +234,7 @@ fn out_is_store_is_also_refused_by_handle_identity() {
 }
 
 #[test]
-fn store_beneath_out_is_allowed_but_its_subtree_is_protected() {
+fn existing_project_root_above_store_is_refused_without_writes() {
     let dir = TempDir::new("store-beneath-out");
     let store = dir.path().join(".checkpoints");
     let good = put_blob(&store, b"good bytes\n");
@@ -248,21 +248,15 @@ fn store_beneath_out_is_allowed_but_its_subtree_is_protected() {
     put_record(&store, ID, &record_json(&manifest));
     let store_tree = common::tree_snapshot(&store);
 
-    // Recover into the PROJECT ROOT above the store — the normal case.
+    // A project root is existing data, never an ordinary recovery target.
     let out = dir.path().to_path_buf();
     let (code, stdout, stderr) = run_recover(&dir, &out, &[]);
     assert_eq!(code, 1, "stdout: {stdout} stderr: {stderr}");
-    // The counted refusal is the forbidden-identity
-    // one — the write's own walk entered the store's INODE.
-    assert!(stdout.contains("fs/forbidden-identity"), "{stdout}");
-    assert!(stdout.contains(".checkpoints/pwned.txt"), "{stdout}");
-    // The store is byte-identical and the healthy entry came back.
+    assert_eq!(stdout, "", "refusal must not issue a success receipt");
+    assert!(stderr.contains("recover/out-exists"), "{stderr}");
     assert_eq!(common::tree_snapshot(&store), store_tree, "store mutated");
     assert!(!store.join("pwned.txt").exists());
-    assert_eq!(
-        std::fs::read(out.join("good.txt")).unwrap(),
-        b"good bytes\n"
-    );
+    assert!(!out.join("good.txt").exists());
 }
 
 // --- Bounded enumeration: the calibrated `dir-entries` role. ---------------
@@ -348,9 +342,8 @@ fn f1_fixture() -> (TempDir, PathBuf, PathBuf, Vec<(String, String)>) {
     (base, project, store, store_tree)
 }
 
-/// The shared F1 assertions: the hostile entry is COUNTED (exit 1), the
-/// store is byte-identical, and the good entry still came back at the REAL
-/// project root, whichever spellings the operator used.
+/// Existing project roots refuse under every spelling; neither the store
+/// nor unrelated project data may be modified.
 fn assert_f1_protected(
     project: &Path,
     store: &Path,
@@ -360,20 +353,14 @@ fn assert_f1_protected(
     stderr: &str,
 ) {
     assert_eq!(code, 1, "stdout: {stdout} stderr: {stderr}");
-    // Forbidden-identity enforcement is spelling-independent by
-    // construction — the aliased spellings never enter the check.
-    assert!(stdout.contains("fs/forbidden-identity"), "{stdout}");
-    assert!(stdout.contains(".checkpoints/pwned.txt"), "{stdout}");
-    assert_eq!(
-        common::tree_snapshot(store),
-        store_tree,
-        "an aliased spelling let recovery write INTO the source store"
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.contains("recover/out-exists") || stderr.contains("fs/type-mismatch"),
+        "{stderr}"
     );
+    assert_eq!(common::tree_snapshot(store), store_tree);
     assert!(!store.join("pwned.txt").exists());
-    assert_eq!(
-        std::fs::read(project.join("good.txt")).unwrap(),
-        b"good bytes\n"
-    );
+    assert!(!project.join("good.txt").exists());
 }
 
 #[test]
@@ -440,19 +427,19 @@ fn both_spellings_aliased_keep_the_store_subtree_protected() {
 fn store_rename_swap_beneath_out_never_writes_into_the_store() {
     let dir = TempDir::new("race-store-beneath-out");
     let store = dir.path().join(".checkpoints");
+    let lead = put_blob(&store, &vec![b'x'; 1024 * 1024]);
     let good = put_blob(&store, b"good bytes\n");
     let evil = put_blob(&store, b"pwned\n");
     let manifest = put_manifest(
         &store,
         &format!(
-            "[{{\"path\":\"victim/pwned.txt\",\"kind\":\"file\",\"size\":6,\"hash\":\"{evil}\"}},{{\"path\":\"good.txt\",\"kind\":\"file\",\"size\":11,\"hash\":\"{good}\"}}]"
+            "[{{\"path\":\"lead\",\"kind\":\"file\",\"size\":1048576,\"hash\":\"{lead}\"}},{{\"path\":\"victim/pwned.txt\",\"kind\":\"file\",\"size\":6,\"hash\":\"{evil}\"}},{{\"path\":\"good.txt\",\"kind\":\"file\",\"size\":11,\"hash\":\"{good}\"}}]"
         ),
     );
     put_record(&store, ID, &record_json(&manifest));
     let store_tree = common::tree_snapshot(&store);
 
     let out = dir.path().join("rebuilt");
-    std::fs::create_dir(&out).unwrap();
     let victim = out.join("victim");
     let policy = BudgetPolicy::new();
 
@@ -576,8 +563,8 @@ fn store_rename_swap_beneath_out_never_writes_into_the_store() {
         while !acked.load(Ordering::SeqCst) {
             std::thread::yield_now();
         }
-        if victim.exists() {
-            std::fs::remove_dir_all(&victim).unwrap();
+        if out.exists() {
+            std::fs::remove_dir_all(&out).unwrap();
         }
         paused.store(false, Ordering::SeqCst);
         // The re-arm phase-locks the attacker's cycle to the recovery

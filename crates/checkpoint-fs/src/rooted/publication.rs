@@ -364,7 +364,7 @@ impl<D: DirHandle> RootedDir<D> {
         bytes: &[u8],
         options: PublishOptions,
     ) -> Result<PublishOutcome, CheckpointError> {
-        self.durable_write_inner(rel, bytes, None, options, None)
+        self.durable_write_inner(rel, bytes, None, options, None, false)
     }
 
     /// [`durable_write`](Self::durable_write) carrying the published file's
@@ -383,7 +383,7 @@ impl<D: DirHandle> RootedDir<D> {
         mode: u32,
         options: PublishOptions,
     ) -> Result<PublishOutcome, CheckpointError> {
-        self.durable_write_inner(rel, bytes, Some(mode), options, None)
+        self.durable_write_inner(rel, bytes, Some(mode), options, None, false)
     }
 
     /// [`durable_write`](Self::durable_write) /
@@ -405,7 +405,22 @@ impl<D: DirHandle> RootedDir<D> {
         options: PublishOptions,
         guard: ExistingGuard<'_>,
     ) -> Result<PublishOutcome, CheckpointError> {
-        self.durable_write_inner(rel, bytes, mode, options, Some(guard))
+        self.durable_write_inner(rel, bytes, mode, options, Some(guard), false)
+    }
+
+    /// Atomically publish bytes only if the destination name is absent.
+    /// The optional mode is applied to the staging inode before publication.
+    /// Existing files, directories, symlinks and names claimed concurrently
+    /// are preserved by the backend's no-replace rename. Unsupported backends
+    /// fail closed; this never falls back to a replacing rename.
+    pub fn durable_write_noreplace(
+        &self,
+        rel: &str,
+        bytes: &[u8],
+        mode: Option<u32>,
+        options: PublishOptions,
+    ) -> Result<PublishOutcome, CheckpointError> {
+        self.durable_write_inner(rel, bytes, mode, options, None, true)
     }
 
     fn durable_write_inner(
@@ -415,6 +430,7 @@ impl<D: DirHandle> RootedDir<D> {
         mode: Option<u32>,
         options: PublishOptions,
         guard: Option<ExistingGuard<'_>>,
+        no_replace: bool,
     ) -> Result<PublishOutcome, CheckpointError> {
         let components = validate_rel_path(rel)?;
         let (parent_components, final_name) = components.split_at(components.len() - 1);
@@ -455,6 +471,7 @@ impl<D: DirHandle> RootedDir<D> {
             mode.map(|mode| mode & MODE_MASK),
             rel,
             guard,
+            no_replace,
         );
         // The staging file is swept on any failure but one: when the old file
         // is already gone and the new one could not be put at its name, the
@@ -658,6 +675,7 @@ fn finish_write<D: DirHandle>(
     mode: Option<u32>,
     rel: &str,
     guard: Option<ExistingGuard<'_>>,
+    no_replace: bool,
 ) -> Result<PublishOutcome, CheckpointError> {
     staged
         .write_all(bytes)
@@ -672,6 +690,9 @@ fn finish_write<D: DirHandle>(
     }
     drop(staged);
     match guard {
+        None if no_replace => dir
+            .rename_noreplace(OsStr::new(staging), dir, OsStr::new(final_name))
+            .map_err(|e| io_err(e, "rename without replacing", rel))?,
         None => dir
             .rename(OsStr::new(staging), dir, OsStr::new(final_name))
             .map_err(|e| io_err(e, "rename", rel))?,

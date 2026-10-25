@@ -46,7 +46,7 @@ fn hardlink_swap_onto_published_names_never_rechmods_a_store_blob() {
 
     let out = dir.path().join("rebuilt");
     let sweep = out.join("sweep");
-    std::fs::create_dir_all(&sweep).unwrap();
+
     let policy = BudgetPolicy::new();
 
     // The attacker: continuously swap each published entry name onto a
@@ -56,6 +56,8 @@ fn hardlink_swap_onto_published_names_never_rechmods_a_store_blob() {
     // because the staging name is random and O_EXCL.
     let stop = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&stop);
+    let swaps = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let swaps_c = Arc::clone(&swaps);
     let blob_c = blob_path.clone();
     let sweep_c = sweep.clone();
     let attacker = std::thread::spawn(move || {
@@ -64,18 +66,21 @@ fn hardlink_swap_onto_published_names_never_rechmods_a_store_blob() {
         while !flag.load(Ordering::Relaxed) {
             std::fs::remove_file(&alias).ok();
             if std::fs::hard_link(&blob_c, &alias).is_ok() {
-                std::fs::rename(
+                if std::fs::rename(
                     &alias,
                     sweep_c.join(format!("f{:02}.txt", index % ENTRY_COUNT)),
                 )
-                .ok();
+                .is_ok()
+                {
+                    swaps_c.fetch_add(1, Ordering::Relaxed);
+                }
             }
             index += 1;
             std::thread::yield_now();
         }
     });
 
-    for _ in 0..RECOVERIES {
+    for iteration in 0..RECOVERIES {
         let outcome =
             recover(&store, ID, Some(&out), false, &policy, false).expect("recovery runs");
         assert!(
@@ -83,9 +88,16 @@ fn hardlink_swap_onto_published_names_never_rechmods_a_store_blob() {
             "exit {}",
             outcome.exit_code
         );
+        // Retain each result, and free only its name for a new exclusive
+        // recovery. The attacker can only target the current output path.
+        std::fs::rename(&out, dir.path().join(format!("parked-{iteration}"))).unwrap();
     }
     stop.store(true, Ordering::Relaxed);
     attacker.join().expect("attacker thread");
+    assert!(
+        swaps.load(Ordering::Relaxed) > 0,
+        "attacker never reached an output entry"
+    );
 
     // Joined: the tree is quiescent for these assertions. The blob's inode
     // kept its 0o444 mode and its bytes across all 50 × 60 swap windows.

@@ -385,19 +385,18 @@ fn symlinks_are_recreated_and_failures_counted_with_the_windows_hint() {
     let manifest = put_manifest(
         &store,
         &format!(
-            "[{{\"path\":\"latest.txt\",\"kind\":\"link\",\"target\":\"readme.md\"}},{{\"path\":\"readme.md\",\"kind\":\"file\",\"size\":10,\"hash\":\"{readme}\"}},{{\"path\":\"src/blocked\",\"kind\":\"link\",\"target\":\"../readme.md\"}}]"
+            "[{{\"path\":\"latest.txt\",\"kind\":\"link\",\"target\":\"readme.md\"}},{{\"path\":\"readme.md\",\"kind\":\"file\",\"size\":10,\"hash\":\"{readme}\"}},{{\"path\":\"src/blocked\",\"kind\":\"link\",\"target\":\"../readme.md\"}},{{\"path\":\"src/blocked/file\",\"kind\":\"file\",\"size\":10,\"hash\":\"{readme}\"}}]"
         ),
     );
     put_record(&store, ID, &record_json(&manifest));
     let out = dir.path().join("rebuilt");
-    // Obstruct one link's path with a DIRECTORY: symlink(2) fails EEXIST and
-    // the script counts it rather than replacing (recovery never replaces).
-    std::fs::create_dir_all(out.join("src/blocked")).unwrap();
+    // The manifest's file beneath src/blocked creates a directory before
+    // deferred links run. The colliding symlink must fail EEXIST.
 
     let outcome = recover(&store, ID, Some(&out), false, &default_policy(), false).unwrap();
     assert_eq!(outcome.exit_code, 1);
     assert_eq!(outcome.receipt.links, 2);
-    assert_eq!(outcome.receipt.files, 1);
+    assert_eq!(outcome.receipt.files, 2);
     assert_eq!(read_link(&out.join("latest.txt")), "readme.md");
     assert!(
         out.join("src/blocked").is_dir(),

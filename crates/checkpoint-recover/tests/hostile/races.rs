@@ -220,11 +220,11 @@ fn content_blob_symlink_swap_race_never_writes_the_sentinel() {
     std::fs::write(&sentinel, SENTINEL).unwrap();
     let sentinel_tree = common::tree_snapshot(outside.path());
 
-    let out = dir.path().join("rebuilt");
     let policy = BudgetPolicy::new();
     let attacker = spawn_swap_attacker(blob.clone(), parked, sentinel);
     let mut ok_runs = 0;
-    for _ in 0..100 {
+    for iteration in 0..100 {
+        let out = dir.path().join(format!("rebuilt-{iteration}"));
         if let Ok(outcome) = recover(&store, ID, Some(&out), false, &policy, false) {
             ok_runs += 1;
             // Exit 0 (real blob read) or 1 (swap contained and counted)
@@ -248,6 +248,9 @@ fn content_blob_symlink_swap_race_never_writes_the_sentinel() {
     drop(attacker);
     assert!(ok_runs > 0, "the race never let an honest read through");
     assert!(!is_symlink(&blob), "the real blob must be back in place");
+    let out = dir.path().join("quiescent");
+    let outcome = recover(&store, ID, Some(&out), false, &policy, false).unwrap();
+    assert_eq!(outcome.exit_code, 0);
     assert_eq!(
         std::fs::read(out.join("readme.md")).unwrap(),
         b"top level\n"
