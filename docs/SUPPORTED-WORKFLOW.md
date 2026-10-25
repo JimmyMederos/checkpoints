@@ -30,6 +30,8 @@ Use a recovery output path that does not yet exist, outside the source store.
 an empty checkpoint. Existing paths (even empty directories or symlinks) refuse
 with `recover/out-exists`, exit 1, and no receipt. Parent components are walked
 without following symlinks; use a direct path whose parents are real directories.
+Non-UTF-8 output components, including those inherited from the current directory,
+refuse with `recover/out-invalid` before any output directories are created.
 File publication never replaces
 an occupied name; collisions are reported per-entry with exit 1. A failed run
 can leave a partial output, which is retained for inspection. Choose a new path

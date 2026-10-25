@@ -227,3 +227,92 @@ fn relative_output_path_recovers_into_missing_parents() {
     );
     std::fs::remove_dir_all(name).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_output_parent_refuses_without_touching_the_replacement_character_sibling() {
+    use std::os::unix::ffi::OsStringExt;
+    let dir = fixture(None);
+    let store = dir.path().join("store");
+    let invalid = dir
+        .path()
+        .join(std::ffi::OsString::from_vec(b"parent-\xff".to_vec()));
+    let replacement = dir.path().join("parent-\u{fffd}");
+    std::fs::create_dir(&invalid).unwrap();
+    std::fs::create_dir(&replacement).unwrap();
+    std::fs::write(replacement.join("sentinel"), b"user sibling data").unwrap();
+    let err = recover(
+        &store,
+        ID,
+        Some(&invalid.join("output")),
+        false,
+        &BudgetPolicy::new(),
+        false,
+    )
+    .unwrap_err();
+    assert!(err.message.contains("recover/out-invalid"), "{err}");
+    assert!(std::fs::read_dir(&invalid).unwrap().next().is_none());
+    assert_eq!(
+        std::fs::read(replacement.join("sentinel")).unwrap(),
+        b"user sibling data"
+    );
+    assert_eq!(std::fs::read_dir(&replacement).unwrap().count(), 1);
+    assert!(!replacement.join("output").exists());
+    let invalid_leaf = dir
+        .path()
+        .join(std::ffi::OsString::from_vec(b"output-\xff".to_vec()));
+    let replacement_leaf = dir.path().join("output-\u{fffd}");
+    let err = recover(
+        &store,
+        ID,
+        Some(&invalid_leaf),
+        false,
+        &BudgetPolicy::new(),
+        false,
+    )
+    .unwrap_err();
+    assert!(err.message.contains("recover/out-invalid"), "{err}");
+    assert!(!invalid_leaf.exists());
+    assert!(
+        !replacement_leaf.exists(),
+        "no lossy output name may be created"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_cwd_refuses_relative_cli_output_without_touching_a_utf8_sibling() {
+    use std::os::unix::ffi::OsStringExt;
+    let dir = fixture(None);
+    let store = dir.path().join("store");
+    let invalid_cwd = dir
+        .path()
+        .join(std::ffi::OsString::from_vec(b"cwd-\xff".to_vec()));
+    let replacement = dir.path().join("cwd-\u{fffd}");
+    std::fs::create_dir(&invalid_cwd).unwrap();
+    std::fs::create_dir(&replacement).unwrap();
+    std::fs::write(replacement.join("sentinel"), b"user cwd sibling data").unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_checkpoint-recover"))
+        .args([
+            "--store",
+            store.to_str().unwrap(),
+            "--ref",
+            ID,
+            "--out",
+            "rescued",
+        ])
+        .current_dir(&invalid_cwd)
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert!(result.stdout.is_empty(), "refusal must not issue a receipt");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("recover/out-invalid"), "{stderr}");
+    assert!(std::fs::read_dir(&invalid_cwd).unwrap().next().is_none());
+    assert_eq!(
+        std::fs::read(replacement.join("sentinel")).unwrap(),
+        b"user cwd sibling data"
+    );
+    assert_eq!(std::fs::read_dir(&replacement).unwrap().count(), 1);
+    assert!(!replacement.join("rescued").exists());
+}

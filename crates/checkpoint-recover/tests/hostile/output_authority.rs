@@ -98,7 +98,7 @@ fn out_final_component_symlink_is_refused_typed_and_never_followed() {
 }
 
 #[test]
-fn out_name_swap_race_never_redirects_writes() {
+fn out_name_swap_before_acquisition_never_redirects_writes() {
     let dir = store_with_readme();
     let store = dir.path().join(".checkpoints");
     let store_tree = common::tree_snapshot(&store);
@@ -108,6 +108,10 @@ fn out_name_swap_race_never_redirects_writes() {
     let outside_tree = common::tree_snapshot(outside.path());
 
     let out = dir.path().join("rebuilt");
+    // This race covers refusal before acquisition. The library unit test
+    // a_swap_after_output_acquisition_keeps_full_recovery_on_the_acquired_root
+    // forces a swap after acquisition and requires successful file/link
+    // readback through the pinned root, without relying on scheduling.
     // Both an existing directory and a symlink must refuse. The attacker
     // may briefly leave the name absent, when an exclusive claim can win.
     std::fs::create_dir(&out).unwrap();

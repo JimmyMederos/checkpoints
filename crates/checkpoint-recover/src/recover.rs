@@ -21,6 +21,15 @@ use crate::receipt::{render_receipt, BadEntry, Receipt};
 use crate::store::{find_record, js_display, StoreRoot};
 use crate::{slice12, RecoverError};
 
+// Unit tests can force a namespace swap after acquiring the output handle,
+// before the first entry effect. The callback is thread-local and one-shot;
+// production builds expose no hook or additional execution path.
+#[cfg(test)]
+thread_local! {
+    static AFTER_OUT_ACQUIRED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// What a recovery run produced: the receipt, its exact stdout rendering,
 /// and the process exit code (`bad` non-empty → 1).
 #[derive(Debug, Clone)]
@@ -227,6 +236,15 @@ fn recover_inner(
         out_authority = Some(Rc::new(OutAuthority { root }));
     }
     let mut linked_actual_bytes = 0u64;
+
+    #[cfg(test)]
+    if out_authority.is_some() {
+        AFTER_OUT_ACQUIRED.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
+    }
 
     for entry in entries {
         let Some(entry) = entry.as_object() else {
@@ -588,7 +606,14 @@ fn acquire_out_authority(
     for component in normalized.components() {
         match component {
             Component::Prefix(_) | Component::RootDir => anchor.push(component.as_os_str()),
-            Component::Normal(name) => components.push(name.to_string_lossy().into_owned()),
+            Component::Normal(name) => {
+                let name = name.to_str().ok_or_else(|| {
+                    RecoverError::new(
+                        "recover/out-invalid: output path components must be valid UTF-8",
+                    )
+                })?;
+                components.push(name.to_owned());
+            }
             _ => unreachable!("normalized absolute output"),
         }
     }
@@ -754,6 +779,94 @@ fn place_link(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_swap_after_output_acquisition_keeps_full_recovery_on_the_acquired_root() {
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::Arc;
+
+        struct Fixture(std::path::PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let fixture = Fixture(std::env::temp_dir().join(format!(
+            "ckpt-recover-acquired-root-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )));
+        std::fs::create_dir(&fixture.0).unwrap();
+        let store = fixture.0.join("store");
+        let put_blob = |bytes: &[u8]| {
+            let hash = checkpoint_format::sha256_hex(bytes);
+            let path = store.join("objects").join(&hash[..2]).join(&hash);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+            hash
+        };
+        let content = put_blob(b"recovered content");
+        let manifest = put_blob(format!(
+            r#"{{"payload":{{"entries":[{{"path":"saved","kind":"file","size":17,"hash":"{content}"}},{{"path":"latest","kind":"link","target":"saved"}}]}}}}"#
+        ).as_bytes());
+        let id = "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff6666aaaa1111bbbb2222";
+        let record = store.join("records/aa").join(format!("{id}.json"));
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::write(
+            record,
+            format!(
+                r#"{{"schema_version":1,"lanes":{{"files":{{"manifest_hash":"{manifest}"}}}}}}"#
+            ),
+        )
+        .unwrap();
+        let out = fixture.0.join("output");
+        let parked = fixture.0.join("acquired-output");
+        let outside = fixture.0.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("saved"), b"outside sentinel").unwrap();
+        let swapped = Arc::new(AtomicBool::new(false));
+        let reached = Arc::clone(&swapped);
+        let (out_c, parked_c, outside_c) = (out.clone(), parked.clone(), outside.clone());
+        AFTER_OUT_ACQUIRED.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                assert!(out_c.is_dir(), "recovery must have acquired the fresh root");
+                assert!(std::fs::read_dir(&out_c).unwrap().next().is_none());
+                std::fs::rename(&out_c, &parked_c).unwrap();
+                symlink(&outside_c, &out_c).unwrap();
+                reached.store(true, Ordering::Relaxed);
+            }));
+        });
+        let result = recover(&store, id, Some(&out), false, &BudgetPolicy::new(), false);
+        assert!(
+            swapped.load(Ordering::Relaxed),
+            "the post-acquisition swap must fire"
+        );
+        let result = result.expect("recovery must finish through its held output handle");
+        assert_eq!(result.exit_code, 0, "{:?}", result.receipt);
+        assert!(result.receipt.bad.is_empty());
+        assert_eq!(result.receipt.files, 1);
+        assert_eq!(result.receipt.links, 1);
+        assert_eq!(
+            std::fs::read(parked.join("saved")).unwrap(),
+            b"recovered content"
+        );
+        assert_eq!(
+            std::fs::read_link(parked.join("latest")).unwrap(),
+            Path::new("saved")
+        );
+        assert_eq!(
+            std::fs::read(outside.join("saved")).unwrap(),
+            b"outside sentinel"
+        );
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
+        assert!(std::fs::symlink_metadata(&out)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
 
     #[test]
     fn link_failure_message_is_byte_exact() {
