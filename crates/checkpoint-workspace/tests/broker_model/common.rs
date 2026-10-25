@@ -8,12 +8,21 @@ pub struct Step<S> {
     pub next: S,
 }
 
-#[derive(Debug)]
 pub struct Report<S> {
     pub states: Vec<S>,
     pub edges: usize,
     pub labels: BTreeMap<&'static str, usize>,
     parents: Vec<Option<(usize, &'static str)>>,
+}
+
+impl<S> Debug for Report<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FixedPoint")
+            .field("states", &self.states.len())
+            .field("edges", &self.edges)
+            .field("labels", &self.labels)
+            .finish()
+    }
 }
 
 impl<S> Report<S> {
