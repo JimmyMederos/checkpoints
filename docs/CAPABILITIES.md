@@ -70,3 +70,16 @@ archive pins and uncertain entry dispositions, and blocks apply/resume/finish.
 outcome journal was published. It is not repair for an externally deleted journal.
 Preserved artifacts may contain later edits than the original archives; no
 freed-space or complete capture claim follows from preservation.
+
+### Bounded linked rescue verification
+
+Each apply/resume execution verifies the complete pinned closure before effects,
+then decodes the bounded archive manifests once. Each subsequent effect rechecks
+exact active pin membership under the store lock and freshly verifies its affected
+file blob. A restart gets a new full verification. This avoids hashing the whole
+archive for every leaf. It relies on the prototype's B-private immutable CAS and
+pin-aware GC; membership alone is not blob-integrity evidence. Initial admission,
+preservation and finalization still verify complete closure. Existing 256 removal
+entry, 2048 archive entry, 16 MiB file and 128 MiB archive bounds remain; this change
+does not qualify large repositories by increasing constants. Journal publication
+still rewrites the bounded operation record per transition.

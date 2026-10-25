@@ -519,41 +519,102 @@ impl LinkedSession {
         Ok(pin)
     }
 
-    fn check_rescue(&self, journal: &Journal, entry: &Entry) -> Result<(), CheckpointError> {
+    fn verified_rescues(&self, journal: &Journal) -> Result<VerifiedRescues, CheckpointError> {
+        let generation = self.validate_pin(journal)?;
         let reader = StoreReader::from_authority(&self.config.store, &self.authority)?;
+        let mut archives = BTreeMap::new();
+        for id in [&journal.worktree_checkpoint, &journal.common_checkpoint] {
+            let payload = rescue_payload(&reader, id)?;
+            let extension = archive_extension(&payload)?;
+            let root_mode = state::number(extension, "root_mode")?;
+            if root_mode > u64::from(checkpoint_fs::MODE_MASK) {
+                return Err(failure("invalid archived root mode"));
+            }
+            let values = extension
+                .get("directories")
+                .and_then(JsonValue::as_array)
+                .ok_or_else(|| failure("missing archived directory inventory"))?;
+            if values.len() > MAX_ARCHIVE_ENTRIES {
+                return Err(failure("archived directory inventory exceeds bound"));
+            }
+            let mut directories = BTreeMap::new();
+            for value in values {
+                let row = value
+                    .as_object()
+                    .ok_or_else(|| failure("invalid archived directory"))?;
+                let path = state::text(row, "path")?;
+                checkpoint_fs::validate_rel_path(path)?;
+                let mode = state::number(row, "mode")?;
+                if mode > u64::from(checkpoint_fs::MODE_MASK)
+                    || directories.insert(path.to_string(), mode as u32).is_some()
+                {
+                    return Err(failure("duplicate or invalid archived directory mode"));
+                }
+            }
+            archives.insert(
+                id.clone(),
+                VerifiedArchive {
+                    files: rescue_rows(&reader, id)?,
+                    directories,
+                    root_mode: root_mode as u32,
+                },
+            );
+        }
+        Ok(VerifiedRescues {
+            generation,
+            archives,
+        })
+    }
+
+    fn check_rescue(
+        &self,
+        journal: &Journal,
+        entry: &Entry,
+        verified: &VerifiedRescues,
+    ) -> Result<(), CheckpointError> {
+        // Fresh registry authority is checked for every effect, even though the
+        // immutable manifest was decoded once for this execution. Never carry
+        // this proof into a restarted executor or across a generation change.
+        self.pins()?.retained_membership(&verified.generation)?;
+        let (id, path) = match entry.source_role.as_str() {
+            "worktree" => (&journal.worktree_checkpoint, entry.path.clone()),
+            "admin" => (
+                &journal.common_checkpoint,
+                format!("worktrees/{}/{}", self.config.worktree_id, entry.path),
+            ),
+            "worktree-parent" => (&journal.worktree_checkpoint, String::new()),
+            "admin-parent" => (
+                &journal.common_checkpoint,
+                format!("worktrees/{}", self.config.worktree_id),
+            ),
+            _ => return Err(failure("unsupported rescue role")),
+        };
+        let archive = verified
+            .archives
+            .get(id)
+            .ok_or_else(|| failure("missing verified archive"))?;
         if entry.kind != "file" {
-            let archived_mode = match (entry.kind.as_str(), entry.source_role.as_str()) {
-                ("directory", "worktree") => {
-                    admin_inventory_root_mode(&reader, &journal.worktree_checkpoint, &entry.path)?
-                }
-                ("directory", "admin") => admin_inventory_root_mode(
-                    &reader,
-                    &journal.common_checkpoint,
-                    &format!("worktrees/{}/{}", self.config.worktree_id, entry.path),
-                )?,
-                ("managed-root", "worktree-parent") => {
-                    rescue_root_mode(&reader, &journal.worktree_checkpoint)?
-                }
-                ("managed-root", "admin-parent") => admin_inventory_root_mode(
-                    &reader,
-                    &journal.common_checkpoint,
-                    &format!("worktrees/{}", self.config.worktree_id),
-                )?,
-                _ => return Err(failure("unsupported directory rescue role")),
+            let mode = if path.is_empty() {
+                Some(archive.root_mode)
+            } else {
+                archive.directories.get(&path).copied()
             };
-            if archived_mode != entry.mode {
+            if mode != Some(entry.mode) {
                 return Err(failure(
                     "directory mode differs from immutable complete rescue",
                 ));
             }
             return Ok(());
         }
-        let rows = rescue_rows(&reader, &entry.checkpoint_id)?;
-        if rows.get(&entry.record_path) != Some(&(entry.hash.clone(), entry.size, entry.mode)) {
+        if entry.checkpoint_id != *id
+            || entry.record_path != path
+            || archive.files.get(&path) != Some(&(entry.hash.clone(), entry.size, entry.mode))
+        {
             return Err(failure(
                 "linked immutable file rescue differs from removal expectation",
             ));
         }
+        let reader = StoreReader::from_authority(&self.config.store, &self.authority)?;
         let bytes = reader
             .blobs
             .read_bytes(&ContentHash::new(entry.hash.clone())?)?;
@@ -582,7 +643,7 @@ impl LinkedSession {
         let admission = admission_ref
             .as_mut()
             .ok_or_else(|| failure("restart cannot replay linked source paths"))?;
-        self.validate_pin(&journal)?;
+        let verified = self.verified_rescues(&journal)?;
         let enrollment = LinkedEnrollment {
             work_tree_path: self.config.workspace.clone(),
             work_tree: self.config.source_identity,
@@ -625,8 +686,7 @@ impl LinkedSession {
         let _held = (&admission.files, &admission.directories);
         boundary("linked-before-first-effect");
         for index in 0..journal.entries.len() {
-            self.validate_pin(&journal)?;
-            self.check_rescue(&journal, &journal.entries[index])?;
+            self.check_rescue(&journal, &journal.entries[index], &verified)?;
             if journal.entries[index].disposition != "pending" {
                 return Err(failure("fresh linked apply encountered nonpending entry"));
             }
@@ -661,8 +721,7 @@ impl LinkedSession {
                         boundary,
                         "linked-moved-durable",
                     )?;
-                    self.validate_pin(&journal)?;
-                    self.check_rescue(&journal, &entry)?;
+                    self.check_rescue(&journal, &entry, &verified)?;
                     self.set(
                         &mut journal,
                         index,
@@ -716,7 +775,7 @@ impl LinkedSession {
                         boundary,
                         "linked-directory-moved-durable",
                     )?;
-                    self.validate_pin(&journal)?;
+                    self.check_rescue(&journal, &entry, &verified)?;
                     self.set(
                         &mut journal,
                         index,
@@ -792,7 +851,7 @@ impl LinkedSession {
             return journal.value(&self.config);
         }
         let _execution = self.enter_execution()?;
-        self.validate_pin(&journal)?;
+        let verified = self.verified_rescues(&journal)?;
         for index in 0..journal.entries.len() {
             let entry = journal.entries[index].clone();
             if entry.disposition == "removed" {
@@ -805,8 +864,7 @@ impl LinkedSession {
                     "linked entry is ambiguous or not moved; retain all data and parent pin",
                 ));
             }
-            self.validate_pin(&journal)?;
-            self.check_rescue(&journal, &entry)?;
+            self.check_rescue(&journal, &entry, &verified)?;
             let protected = if entry.source_role == "worktree" {
                 &self.protected
             } else {
@@ -1339,6 +1397,16 @@ fn directory_scope(role: &str, path: &str) -> Result<EmptyDirectoryScope, Checkp
 
 type RescueRows = BTreeMap<String, (String, u64, u32)>;
 
+struct VerifiedArchive {
+    files: RescueRows,
+    directories: BTreeMap<String, u32>,
+    root_mode: u32,
+}
+struct VerifiedRescues {
+    generation: PinGeneration,
+    archives: BTreeMap<String, VerifiedArchive>,
+}
+
 fn rescue_payload(reader: &StoreReader, id: &str) -> Result<JsonValue, CheckpointError> {
     let record = reader
         .records
@@ -1411,6 +1479,9 @@ fn rescue_rows(reader: &StoreReader, id: &str) -> Result<RescueRows, CheckpointE
         .get("entries")
         .and_then(JsonValue::as_array)
         .ok_or_else(|| failure("missing linked rescue entries"))?;
+    if entries.len() > MAX_ARCHIVE_ENTRIES {
+        return Err(failure("linked rescue entries exceed bound"));
+    }
     let mut rows = BTreeMap::new();
     for value in entries {
         let row = value
