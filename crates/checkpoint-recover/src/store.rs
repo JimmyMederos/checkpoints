@@ -447,15 +447,20 @@ impl StoreRoot {
     /// `hash_file_streaming` performs — while collecting, because recovery
     /// exists to hand the bytes back.
     pub fn read_blob(&self, policy: &BudgetPolicy, hash: &str) -> Result<Vec<u8>, RecoverError> {
+        self.read_blob_budget(hash, policy.apply(ByteBudget::FILES_CONTENT))
+    }
+
+    pub(crate) fn read_blob_budget(
+        &self,
+        hash: &str,
+        budget: ByteBudget,
+    ) -> Result<Vec<u8>, RecoverError> {
         require_address("blob hash", hash)?;
         let rel = blob_rel(hash);
         let display = self.blob_display(hash);
         let mut sink = CollectHashSink::default();
-        let content_cap = policy.apply(ByteBudget::FILES_CONTENT).bytes;
-        match self
-            .root
-            .stream_file(&rel, policy.apply(ByteBudget::FILES_CONTENT), &mut sink)
-        {
+        let content_cap = budget.bytes;
+        match self.root.stream_file(&rel, budget, &mut sink) {
             Ok(Some(_)) => {}
             Ok(None) => {
                 return match self.packed(hash, content_cap)? {

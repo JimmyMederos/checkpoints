@@ -209,13 +209,14 @@ fn recover_inner(
 
     #[cfg(all(feature = "linked-archive-prototype", target_os = "linux"))]
     if let Some(archive) = &archive {
-        let authority = ensure_out_authority(
+        let root = linked_archive::acquire_output(
             out.expect("linked archive requires out"),
             store_root.handle(),
-            &mut out_authority,
         )?;
-        archive.create_directories(&authority.root)?;
+        archive.create_directories(&root)?;
+        out_authority = Some(Rc::new(OutAuthority { root }));
     }
+    let mut linked_actual_bytes = 0u64;
 
     for entry in entries {
         let Some(entry) = entry.as_object() else {
@@ -271,7 +272,18 @@ fn recover_inner(
             })?,
         };
         let path_for_bad = entry_path.unwrap_or("undefined").to_string();
-        let content = match store_root.read_blob(policy, hash) {
+        let read = if linked_archive {
+            store_root.read_blob_budget(
+                hash,
+                ByteBudget::custom(
+                    "linked-archive-content",
+                    (16 * 1024 * 1024).min(128 * 1024 * 1024 - linked_actual_bytes),
+                ),
+            )
+        } else {
+            store_root.read_blob(policy, hash)
+        };
+        let content = match read {
             Ok(content) => content,
             // HANDLER parity: missing or corrupt bytes cost exactly this one
             // entry, named by path; the rest of the checkpoint still comes back.
@@ -283,6 +295,16 @@ fn recover_inner(
                 continue;
             }
         };
+        if linked_archive {
+            linked_actual_bytes += content.len() as u64;
+            if entry.get("size").and_then(JsonValue::as_int) != Some(content.len() as i64) {
+                bad.push(BadEntry {
+                    path: path_for_bad,
+                    error: "recover/linked-archive-invalid: actual content size differs".into(),
+                });
+                continue;
+            }
+        }
         // A size mismatch is RECORDED but the file is still counted and
         // written: the bytes are what the address says
         // they are, and the manifest's claim is what's wrong.

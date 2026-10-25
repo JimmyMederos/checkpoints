@@ -143,3 +143,44 @@ impl Archive {
         Ok(stripped)
     }
 }
+
+/// Existing parents are bound component-by-component, no-follow, and no
+/// component may be the source store. The final output must be new under
+/// a private broker-owned parent; it cannot contain unrelated existing data.
+pub(super) fn acquire_output(
+    out: &std::path::Path,
+    store: &PlatformRootedDir,
+) -> Result<PlatformRootedDir, RecoverError> {
+    use std::path::{Component, Path};
+    if !out.is_absolute() {
+        return Err(invalid());
+    }
+    let name = out
+        .file_name()
+        .and_then(|v| v.to_str())
+        .ok_or_else(invalid)?;
+    let parent = out.parent().ok_or_else(invalid)?;
+    let mut held =
+        PlatformRootedDir::open(Path::new("/")).map_err(|e| RecoverError::new(e.to_string()))?;
+    for component in parent.components() {
+        match component {
+            Component::RootDir => {}
+            Component::Normal(part) => {
+                if held.identity() == store.identity() {
+                    return Err(invalid());
+                }
+                held = held
+                    .open_child_root(part.to_str().ok_or_else(invalid)?)
+                    .map_err(|e| RecoverError::new(e.to_string()))?;
+            }
+            _ => return Err(invalid()),
+        }
+    }
+    if held.identity() == store.identity() {
+        return Err(invalid());
+    }
+    let mut output = checkpoint_fs::broker::create_linked_archive_output(&held, name)
+        .map_err(|e| RecoverError::new(e.to_string()))?;
+    output.forbid_identity(store.identity());
+    Ok(output)
+}

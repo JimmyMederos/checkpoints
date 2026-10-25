@@ -74,3 +74,45 @@ fn ordinary_recovery_keeps_its_existing_file_only_contract() {
     assert!(!out.join("empty").exists());
     assert!(!result.receipt_json.contains("linked_archive"));
 }
+
+#[test]
+fn linked_recovery_refuses_existing_output_and_store_descendants_without_effects() {
+    let temp = fixture(r#"[]"#, "a.txt");
+    let store = temp.path().join("store");
+    let existing = temp.path().join("existing");
+    std::fs::create_dir(&existing).unwrap();
+    std::fs::write(existing.join("sentinel"), b"unchanged").unwrap();
+    let before_mode = mode_of(&existing);
+    for out in [&existing, &store.join("records/new-output")] {
+        assert!(recover_linked_archive(&store, ID, out, &BudgetPolicy::new()).is_err());
+    }
+    assert_eq!(
+        std::fs::read(existing.join("sentinel")).unwrap(),
+        b"unchanged"
+    );
+    assert_eq!(mode_of(&existing), before_mode);
+    assert!(!store.join("records/new-output").exists());
+}
+
+#[test]
+fn actual_blob_bounds_and_size_mismatch_do_not_write_the_file() {
+    for (label, data) in [
+        ("mismatch", vec![1u8; 9]),
+        ("oversized", vec![2u8; 16 * 1024 * 1024 + 1]),
+    ] {
+        let temp = fixture(r#"[]"#, "a.txt");
+        let store = temp.path().join("store");
+        let hash = put_blob(&store, &data);
+        let manifest = format!(
+            r#"{{"payload":{{"entries":[{{"kind":"file","path":"a.txt","hash":"{hash}","size":8,"mode":420}}],"skipped":[],"linked_archive":{{"version":1,"root_mode":448,"directories":[]}}}}}}"#
+        );
+        let manifest = put_blob(&store, manifest.as_bytes());
+        put_record(&store, ID, &record_json(&manifest));
+        let out = temp.path().join(label);
+        let raised = BudgetPolicy::new().with_override("files-content", 1024 * 1024 * 1024);
+        let result = recover_linked_archive(&store, ID, &out, &raised).unwrap();
+        assert_eq!(result.exit_code, 1);
+        assert_eq!(result.receipt.bad.len(), 1);
+        assert!(!out.join("a.txt").exists());
+    }
+}
