@@ -25,6 +25,7 @@ enum Protocol {
     CommitBeforePublicationAck,
     AcceptCancelledPublicationAck,
     OmitTerminalUnlock,
+    LosePublicationAck,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -58,6 +59,7 @@ enum Worker {
     PublicationAck,
     CancellationAck,
     LatePublicationAck,
+    LostPublicationAck,
     Published,
     Cancelled,
     LatePublished,
@@ -163,16 +165,15 @@ fn successors(s: &State) -> Vec<Step<State>> {
             n.environment_ready = true
         });
     }
-    if !s.duplicate_request_seen {
-        push(
-            &mut out,
-            s,
-            "duplicate request returns same operation",
-            |n| {
-                n.duplicate_request_seen = true;
-            },
-        );
-    }
+    // After the first recorded duplicate, unlimited retries are stuttering.
+    push(
+        &mut out,
+        s,
+        "duplicate request returns same operation",
+        |n| {
+            n.duplicate_request_seen = true;
+        },
+    );
     if !s.broker_terminal() && !s.cancellation_requested {
         push(&mut out, s, "request cancellation", |n| {
             n.cancellation_requested = true
@@ -294,7 +295,13 @@ fn successors(s: &State) -> Vec<Step<State>> {
         Worker::Publishing if s.environment_ready => {
             push(&mut out, s, "U publishes and sends acknowledgment", |n| {
                 n.publication_happened = true;
-                n.worker = Worker::PublicationAck;
+                n.worker = if n.protocol == Protocol::LosePublicationAck {
+                    // Fault: the worker has finished publication, but neither
+                    // a publication nor a cancellation receipt can reach B.
+                    Worker::LostPublicationAck
+                } else {
+                    Worker::PublicationAck
+                };
                 if n.store == Owner::Worker {
                     n.store = Owner::Free;
                 }
@@ -656,5 +663,33 @@ fn scheduler_control_omitting_terminal_unlock_is_rejected() {
         Protocol::OmitTerminalUnlock,
         "terminal broker retained its mutation locks",
         "omit-terminal-unlock",
+    );
+}
+
+#[test]
+fn scheduler_control_lost_publication_ack_reports_noncycle_deadlock() {
+    let failure = explore(
+        State::initial(Protocol::LosePublicationAck, true),
+        successors,
+        oracle,
+        LIMIT,
+    )
+    .expect_err("lost publication callback unexpectedly completed");
+    assert_ne!(failure.invariant, "state-space limit exceeded");
+    assert_eq!(failure.invariant, DEADLOCK);
+    assert_eq!(failure.after.worker, Worker::LostPublicationAck);
+    assert_eq!(failure.after.broker, Broker::AwaitCancellation);
+    assert!(failure.after.publication_happened);
+    assert!(!failure.after.valid_ack_received);
+    assert!(!internal_cycle(&failure.after));
+    assert!(failure
+        .trace
+        .contains(&"U publishes and sends acknowledgment"));
+    assert!(successors(&failure.after)
+        .iter()
+        .all(|step| step.next == failure.after));
+    println!(
+        "COUNTEREXAMPLE lost-publication-ack: invariant={} trace={:?} before={:?} after={:?}",
+        failure.invariant, failure.trace, failure.before, failure.after
     );
 }
