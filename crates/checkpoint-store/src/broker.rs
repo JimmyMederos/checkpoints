@@ -745,10 +745,16 @@ fn inventory(
                 "source depth exceeds prototype budget",
             ));
         }
+        // Charge enumeration incrementally, before materializing entries.
+        // A count checked after an unbounded read would not bound admission.
+        let budget = checkpoint_fs::ByteBudget::custom(
+            "broker-inventory-entries",
+            (MAX_ENTRIES - seen) as u64,
+        );
         let entries = if dir.is_empty() {
-            root.root_entries()?
+            root.walk_list(&root.walk_root()?, "<source>", budget)?
         } else {
-            root.read_dir(&dir)?
+            root.read_dir_bounded(&dir, budget)?
                 .ok_or_else(|| failure("broker/source-changed", "directory vanished"))?
         };
         for entry in entries {
@@ -844,5 +850,15 @@ mod tests {
         assert_eq!(inventory(&root).unwrap_err().code, "broker/profile-refused");
         assert_eq!(std::fs::read(path.join("top")).unwrap(), b"one");
         assert_eq!(std::fs::read(path.join("nested/file")).unwrap(), b"two");
+        std::fs::remove_file(path.join(".git")).unwrap();
+        for i in 0..MAX_ENTRIES {
+            std::fs::write(path.join(format!("wide-{i}")), []).unwrap();
+        }
+        let error = inventory(&root).unwrap_err();
+        assert_eq!(error.code, "fs/budget-exceeded");
+        assert_eq!(
+            error.detail.get("role"),
+            Some(&JsonValue::from("broker-inventory-entries"))
+        );
     }
 }
