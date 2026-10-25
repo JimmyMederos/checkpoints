@@ -3,26 +3,30 @@
 Content-addressed save points for a whole project directory. Immutable records,
 movable heads, and a safety case for every command that deletes anything.
 
-Git is for the code you publish. Checkpoints is for the *project*: the code,
+Checkpoints works alongside Git to save the *project*: the code,
 plus the internal docs, reports, plans, notes and scratch work that belong to
 the effort but never go in a public repository, and the many working trees that
-people and AI agents spin up around it. Save the whole tree, travel back to any
+people and AI agents spin up around it. Save working files, travel back to any
 save point, fork a line of work, pull a few files out of another line, or hand a
-tree you no longer need back to the disk. Every destructive step states its
-consequence first and rescues your current tree before it touches a file.
+tree you no longer need back to the disk. Destructive commands plan their
+changes and capture a rescue first, subject to the open limitations in the
+[safety case](docs/HAZARDS.md), including H75 and H101 on Linux.
 
-It is not a git replacement and it is not a git companion. It does not read your
-history, and it does not need your repository to be clean.
+Git keeps your commits, branches and collaboration history. Checkpoints adds
+save points for working files, including internal material outside Git. Workspace
+commands inspect Git state, and the repository does not need to be clean. A
+checkpoint does not back up `.git` or replace a Git backup.
 
 ## Why
 
 - **Agents and worktrees multiply faster than disks.** `ckpt ws` knows which
   files in a working tree are valuable and which are rebuildable, saves the
-  valuable part, proves the save is readable, and only then frees the tree.
+  valuable part, and checks the save before deletion. Linux reclaim still has
+  an open data-loss hazard (H75); see the supported workflow below.
 - **Saves are cheap to repeat.** Objects are addressed by SHA-256 and small ones
-  are packed, so saving a tree that has not changed writes nothing and saving a
-  tree that changed a little writes a little (fewer files and fewer fsyncs per
-  save, which is also fewer SSD writes).
+  are packed. Repeated content adds no duplicate file-content objects; changes
+  add new content. Saves still read selected file bytes and may write records,
+  registry data and other metadata; deduplication is not a latency guarantee.
 - **The answer to "is it intact?" has three values.** `verify` and `prove` say
   intact, damaged, or *cannot tell*. A file that could not be read is never
   reported as fine.
@@ -58,7 +62,9 @@ Linux is the supported platform; see Status below.
 
 ## Quick start
 
-Sixty seconds in a scratch directory:
+Start with saving and recovery into a fresh directory. The complete Linux
+agent-tree recipe is in [Supported workflow](docs/SUPPORTED-WORKFLOW.md).
+For ordinary project saves, use a scratch directory:
 
 ```sh
 mkdir demo && cd demo && echo hello > a.txt
@@ -70,32 +76,35 @@ ckpt heads                        # the lines of work in this store
 echo changed >> a.txt             # work, then look at what differs from the save point
 ckpt diff                         # what differs, with the lines; `--detail files` for names only
 
-ckpt restore-files --dry-run      # ALWAYS FIRST: the measured set it would delete or overwrite
-ckpt restore-files --yes          # rescues the current tree as a head, then restores
-
 ckpt verify                       # INTACT / DAMAGED / CANNOT TELL
 ckpt prove                        # rehearses a real restore into scratch
 ```
 
-Working trees (a git worktree, a clone an agent made):
+Linux working trees (a Git worktree or a clone an agent made). Run these
+from a project with an initialized store and an initial `ckpt save`:
 
 ```sh
-ckpt ws status                    # what here is valuable, and is it saved
 ckpt ws adopt ../agent-tree --name agent   # register it (writes one marker file)
+ckpt ws status ../agent-tree --store ./.checkpoints # inspect the adopted tree
 ckpt ws list                      # every registered tree; vanished ones show MISSING
 ckpt ws save agent                # save its project data onto its own head
-ckpt ws reclaim agent --dry-run   # the plan: what is saved, what is freed unsaved
-ckpt ws reclaim agent --yes       # save, verify, trash, delete, record
 ```
 
-If the store is damaged or the `ckpt` binary cannot open it, recover the files
-without the engine:
+Recover into a fresh output directory without replacing the working tree.
+The independent reader also works when `ckpt` cannot open the store, provided
+the required records and objects remain readable:
 
 ```sh
 checkpoint-recover --list                          # records in ./.checkpoints
 checkpoint-recover --ref <serial> --out ../rescued # writes the files, with a receipt
 checkpoint-recover --ref <serial>                  # no --out: a dry run, and it says so
 ```
+
+`ws reclaim` is implemented, but its presence is not a concurrency safety
+guarantee. H75 remains open in current reclaim; H101 also exposes Linux restore
+deletion/replacement through a shared primitive. Use the fresh-output recovery
+workflow here; consult [its limits](docs/SUPPORTED-WORKFLOW.md#limits) before
+considering destructive commands.
 
 `ckpt --help` lists every verb. Exit codes, the `--json` output and the refusal
 envelope are specified in [`docs/CLI.md`](docs/CLI.md). Keep a store on a local
@@ -105,7 +114,8 @@ filesystem: its lock is an OS file lock that network filesystems do not honour.
 
 - **Rescue before destroy.** `load`, `overwrite`, `take`, `restore-files` and
   `ws reclaim` capture the current tree onto its own head before the first
-  write or unlink. There is no flag to skip it.
+  write or unlink. There is no flag to skip it. This does not make capture an
+  atomic snapshot of concurrent writers or close H75/H101.
 - **Consequence first.** Destructive verbs print what they will delete or
   overwrite, in paths and bytes, and refuse without `--yes`. `--dry-run`
   touches nothing.
@@ -144,7 +154,7 @@ be moved forward with `ckpt upgrade`).
 
 | Platform | State |
 |---|---|
-| Linux | Supported. The full suite runs, including privileged tests that make real mounts. |
+| Linux | Supported for the [save and fresh-output recovery workflow](docs/SUPPORTED-WORKFLOW.md), including `ws adopt`, `ws status`, `ws list` and `ws save`. Destructive commands retain open H75/H101 limitations. The suite includes privileged tests that make real mounts. |
 | Windows | NTFS: `init`, `save`, `log`, `heads`, `diff`, `load`, `take`, `restore-files`, `gc`, `verify` and `prove` are supported and tested in CI. Open items are listed in the "Windows" section of `docs/HAZARDS.md` (no alternate data streams or ACLs, 8.3 short names unproven, no directory fsync). A tree that holds a symbolic link or junction is refused, not saved. `ckpt ws ...` is refused: not supported on Windows yet. |
 | macOS | Builds, but not supported: the filesystem backend is fail-closed and refuses every operation at runtime with `fs/platform-unavailable` until a certified one lands. |
 

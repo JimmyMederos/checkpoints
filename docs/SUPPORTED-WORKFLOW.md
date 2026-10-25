@@ -1,0 +1,145 @@
+# Save an agent tree and recover its files
+
+Checkpoints works alongside Git. Keep using Git for commits, branches, review
+and collaboration; use Checkpoints for save points of working files, including
+internal notes that Git does not track. A workspace save includes selected
+tracked files as well as untracked files. It excludes protected metadata such
+as `.git` and `.checkpoint-workspace`; it is not a backup of Git history,
+index, hooks or local configuration.
+
+The workflow here is Linux `init` / project `save`, then workspace `adopt`,
+`status`, `save`, and independent recovery into fresh directories. Windows NTFS
+supports ordinary project save and restore commands, but every `ckpt ws ...`
+command refuses with `cli/unsupported-on-windows`. Windows also refuses trees
+containing symbolic links or junctions; see its other limits in
+[HAZARDS.md](HAZARDS.md#windows-ntfs-store-save-and-the-restore-verbs). macOS
+runtime support is deferred: the filesystem backend refuses operations with
+`fs/platform-unavailable`.
+
+## Limits
+
+This is a pre-release workflow on a local filesystem. Finish file writes before
+saving; capture reads current selected bytes but is not an atomic snapshot of
+files being edited concurrently. Inspect the reported policy and any skipped
+paths. A tree's `.ckptignore` takes precedence over the project's; an empty one
+selects all otherwise eligible files. Git's `.gitignore` is a separate policy
+and does not exclude a file from Checkpoints.
+
+Use a fresh recovery output outside the source store. Check its receipt and
+compare the recovered files before relying on it. Keep the original tree and
+Git repository: recovery reconstructs checkpoint files, not a Git repository.
+File content and ordinary file modes are in scope here; empty directories,
+directory modes, ACLs and extended attributes are not promised.
+
+Destructive commands are implemented, but this workflow does not use them.
+Linux `ws reclaim` still has OPEN H75: a late write through an already-dirty
+mapping can evade its deletion check and be deleted without a rescue. OPEN
+H101 concerns replacement of the visible `ckpt-aside-*` name before a
+name-based final unlink. Its real CLI reproduction used the separate reclaim
+candidate from PR #7; source review also finds the shared primitive in current
+Linux restore deletion and replacement. It is not a demonstrated current
+restore CLI reproduction. H76 additionally records retained writable
+file-descriptor/mapping residuals. A rescue or a successful dry run does not
+establish safety against concurrent writers or namespace mutation. See
+[the hazard register](HAZARDS.md#the-rescue-before-a-restore) before using
+`ws reclaim`, `load`, `take` or `restore-files`.
+
+## Rehearse with an owned scratch tree
+
+Build `ckpt` and `checkpoint-recover` from the same revision as described in
+[README.md](../README.md#install), and put both on `PATH` (or set `CKPT` and
+`RECOVER` to absolute binary paths). This Bash recipe needs Git and Python 3.
+It creates a private scratch project and an agent tree, with committed code,
+uncommitted code edits, executable tooling and Git-ignored internal notes.
+Nothing is deleted. Keep the printed scratch path until you have reviewed the
+receipts and files.
+
+```bash
+set -euo pipefail
+CKPT=${CKPT:-ckpt}
+RECOVER=${RECOVER:-checkpoint-recover}
+lab=$(mktemp -d "${TMPDIR:-/tmp}/ckpt-workflow.XXXXXXXX")
+project="$lab/project"
+agent="$lab/agent-tree"
+mkdir "$project" "$agent"
+printf 'Rehearsal project\n' > "$project/README.txt"
+(cd "$project" && "$CKPT" init --project rehearsal && "$CKPT" save)
+store="$project/.checkpoints"
+
+git -C "$agent" init -q
+git -C "$agent" config user.name 'Rehearsal'
+git -C "$agent" config user.email 'rehearsal@example.invalid'
+git -C "$agent" config commit.gpgsign false
+git -C "$agent" config core.hooksPath /dev/null
+mkdir "$agent/src" "$agent/tools" "$agent/internal"
+printf '/internal/\n/.checkpoint-workspace\n' > "$agent/.gitignore"
+: > "$agent/.ckptignore"
+printf 'print("committed baseline")\n' > "$agent/src/app.py"
+printf '#!/bin/sh\nexec python3 src/app.py\n' > "$agent/tools/run.sh"
+chmod 755 "$agent/tools/run.sh"
+git -C "$agent" add .gitignore .ckptignore src tools
+git -C "$agent" commit -qm 'Rehearsal baseline'
+cp -a "$agent/.git" "$lab/git-before"
+
+printf 'print("draft one")\n' > "$agent/src/app.py"
+printf 'Agent plan: first draft\n' > "$agent/internal/agent notes.md"
+chmod 640 "$agent/internal/agent notes.md"
+python3 -c 'import pathlib,sys; pathlib.Path(sys.argv[1]).write_bytes(bytes(range(256)) * 32)' "$agent/internal/session.bin"
+"$CKPT" ws adopt "$agent" --name agent --store "$store"
+"$CKPT" ws status "$agent" --store "$store"
+"$CKPT" ws save agent --store "$store" --json > "$lab/save-one.json"
+cp -a "$agent" "$lab/expected-one"
+
+printf 'print("draft two")\n' > "$agent/src/app.py"
+printf 'Agent plan: revised after code review\n' > "$agent/internal/agent notes.md"
+python3 -c 'import pathlib,sys; pathlib.Path(sys.argv[1]).write_bytes(bytes(reversed(range(256))) * 32)' "$agent/internal/session.bin"
+"$CKPT" ws save agent --store "$store" --json > "$lab/save-two.json"
+"$CKPT" ws status "$agent" --store "$store"
+cp -a "$agent" "$lab/expected-two"
+
+ref_one=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["checkpoint_id"])' "$lab/save-one.json")
+ref_two=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["checkpoint_id"])' "$lab/save-two.json")
+"$RECOVER" --store "$store" --list
+"$RECOVER" --store "$store" --ref "$ref_one" --out "$lab/recovered-one" > "$lab/recovery-one.json"
+"$RECOVER" --store "$store" --ref "$ref_two" --out "$lab/recovered-two" > "$lab/recovery-two.json"
+
+python3 - "$lab" <<'PY'
+import json, stat, sys
+from pathlib import Path
+lab = Path(sys.argv[1])
+def files(root, excluded=()):
+    result = {}
+    for path in root.rglob('*'):
+        rel = path.relative_to(root)
+        if rel.parts[0] in excluded:
+            continue
+        assert not path.is_symlink(), path
+        if path.is_file():
+            result[str(rel)] = (stat.S_IMODE(path.stat().st_mode), path.read_bytes())
+    return result
+saves = [json.loads((lab / f'save-{n}.json').read_text()) for n in ('one', 'two')]
+assert saves[0]['checkpoint_id'] != saves[1]['checkpoint_id']
+assert all(not save['unchanged'] for save in saves)
+for n in ('one', 'two'):
+    expected = files(lab / f'expected-{n}', ('.git', '.checkpoint-workspace'))
+    recovered = files(lab / f'recovered-{n}')
+    assert expected == recovered, f'{n}: paths, bytes or file modes differ'
+    receipt = json.loads((lab / f'recovery-{n}.json').read_text())
+    assert receipt['corrupt'] == 0 and receipt['bad'] == []
+    assert receipt['files'] == len(expected) and receipt['links'] == 0
+    assert 'internal/agent notes.md' in recovered
+    assert recovered['tools/run.sh'][0] == 0o755
+assert files(lab / 'git-before') == files(lab / 'agent-tree/.git'), 'Git metadata changed'
+assert files(lab / 'expected-two') == files(lab / 'agent-tree'), 'Recovery changed source'
+print('Both checkpoints match expected paths, bytes and file modes; source and Git files preserved.')
+PY
+printf 'Review the receipts and recovered trees in %s\n' "$lab"
+```
+
+The two recovery receipts must describe complete recovery without bad entries;
+a nonzero exit stops the recipe. The comparisons check both historical
+versions, the note's mode `0640`, executable mode `0755`, unchanged original
+working files and unchanged `.git` file bytes/modes. They do not claim recovery
+of the excluded Git metadata or certify destructive commands. For real work,
+keep checkpoint IDs and rehearse recovery of representative saved files before
+reclaiming any disk space.
