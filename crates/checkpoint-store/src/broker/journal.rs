@@ -23,6 +23,7 @@ pub(super) struct Leaf {
     pub record_path: String,
     pub hash: String,
     pub size: u64,
+    pub mode: u32,
     pub disposition: String,
     pub error: Option<String>,
 }
@@ -67,6 +68,19 @@ pub(super) fn number(o: &JsonObject, key: &str) -> Result<u64, CheckpointError> 
         .and_then(JsonValue::as_int)
         .and_then(|n| u64::try_from(n).ok())
         .ok_or_else(|| failure("broker/journal-invalid", &format!("invalid number {key}")))
+}
+
+/// The prototype promises the Linux FILES mode contract as well as bytes.
+/// Missing or out-of-range authority cannot silently become a default mode.
+pub(super) fn mode(o: &JsonObject) -> Result<u32, CheckpointError> {
+    let value = number(o, "mode")?;
+    if value > u64::from(checkpoint_fs::MODE_MASK) {
+        return Err(failure(
+            "broker/mode-invalid",
+            "mode exceeds the FILES permission mask",
+        ));
+    }
+    Ok(value as u32)
 }
 
 pub(super) fn valid_operation(id: &str) -> Result<(), CheckpointError> {
@@ -123,6 +137,7 @@ impl Journal {
                     ("record_path", JsonValue::from(leaf.record_path.clone())),
                     ("hash", JsonValue::from(leaf.hash.clone())),
                     ("size", JsonValue::Int(leaf.size as i64)),
+                    ("mode", JsonValue::Int(leaf.mode.into())),
                     ("disposition", JsonValue::from(leaf.disposition.clone())),
                     (
                         "error",
@@ -403,6 +418,7 @@ impl Journal {
                 record_path,
                 hash,
                 size,
+                mode: mode(row)?,
                 disposition,
                 error: row
                     .get("error")

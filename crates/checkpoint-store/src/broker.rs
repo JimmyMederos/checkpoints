@@ -276,7 +276,7 @@ impl BrokerSession {
         let leaves = rows
             .into_iter()
             .enumerate()
-            .map(|(i, (path, (hash, size)))| Leaf {
+            .map(|(i, (path, (hash, size, mode)))| Leaf {
                 identity: before[&path],
                 record_path: path.clone(),
                 path,
@@ -284,6 +284,7 @@ impl BrokerSession {
                 checkpoint_id: id.clone(),
                 hash,
                 size,
+                mode,
                 disposition: "pending".into(),
                 error: None,
             })
@@ -363,7 +364,7 @@ impl BrokerSession {
         )
         .map_err(flatten)?;
         let rows = capture_rows(&payload)?;
-        if rows.get(&leaf.record_path) != Some(&(leaf.hash.clone(), leaf.size)) {
+        if rows.get(&leaf.record_path) != Some(&(leaf.hash.clone(), leaf.size, leaf.mode)) {
             return Err(failure(
                 "broker/rescue-mismatch",
                 "leaf expectation differs from its immutable rescue",
@@ -455,6 +456,7 @@ impl BrokerSession {
         match moved.compare_and_unlink_observed(
             leaf.size,
             &leaf.hash,
+            leaf.mode,
             checkpoint_capture::MAX_CAPTURE_FILE_BYTES,
             boundary,
         ) {
@@ -575,11 +577,12 @@ impl BrokerSession {
         if let Some((id, rows)) = retained_record {
             for leaf in &mut journal.leaves {
                 let path = format!("{}/{}", leaf.slot_id, checkpoint_fs::broker::SLOT_FILE_NAME);
-                if let Some((hash, size)) = rows.get(&path) {
+                if let Some((hash, size, mode)) = rows.get(&path) {
                     leaf.checkpoint_id = id.clone();
                     leaf.record_path = path;
                     leaf.hash = hash.clone();
                     leaf.size = *size;
+                    leaf.mode = *mode;
                     // Preserve the distinction: a later rescue cannot repair
                     // the missing live binding of a PREPARED/UNKNOWN move.
                 }
@@ -677,7 +680,9 @@ impl BrokerSession {
     }
 }
 
-fn capture_rows(payload: &JsonValue) -> Result<BTreeMap<String, (String, u64)>, CheckpointError> {
+fn capture_rows(
+    payload: &JsonValue,
+) -> Result<BTreeMap<String, (String, u64, u32)>, CheckpointError> {
     let object = payload
         .as_object()
         .ok_or_else(|| failure("broker/capture-incomplete", "invalid files payload"))?;
@@ -717,7 +722,8 @@ fn capture_rows(payload: &JsonValue) -> Result<BTreeMap<String, (String, u64)>, 
         let hash = journal::text(row, "hash")?.to_string();
         checkpoint_format::ContentHash::new(hash.clone())?;
         let size = journal::number(row, "size")?;
-        if rows.insert(path, (hash, size)).is_some() {
+        let mode = journal::mode(row)?;
+        if rows.insert(path, (hash, size, mode)).is_some() {
             return Err(failure("broker/capture-incomplete", "duplicate file path"));
         }
     }
