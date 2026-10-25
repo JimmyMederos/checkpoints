@@ -268,17 +268,19 @@ pub fn garbage_collect(request: GcRequest) -> Result<GcOutcome, CheckpointError>
     with_lock_on_authority(&request.root, &authority, "gc", |_lock| {
         authority.revalidate_binding()?;
         crate::seam::pause_point("gc:lock-bound-before-mark");
-        let pending = receipts::pending_runs(&authority)?;
-        receipts::recover_pending_transitions(&authority, &pending)?;
-        let run = receipts::new_run_id(now_ms())?;
-        receipts::assert_run_free(&authority, &run)?;
-        // OWNERSHIP FIRST: nothing below may close a head of a store the
-        // caller did not assert (the mark re-validates; this must precede it).
+        // Validate compatibility, ownership and GC policy under the lock,
+        // before even interpreting pending receipts. Recovery can publish
+        // stranded content; an eventual refusal must not come after that.
+        // CLI prevalidation cannot cover direct callers or replace this check.
         let config =
             validate_store_config(&request.root, &authority, request.project_id.as_deref())?;
         let root_text = request.root.display().to_string();
         let limit = config.max_rescue_heads(&root_text)?;
         let days = config.workspace_rescue_days(&root_text)?;
+        let pending = receipts::pending_runs(&authority)?;
+        receipts::recover_pending_transitions(&authority, &pending)?;
+        let run = receipts::new_run_id(now_ms())?;
+        receipts::assert_run_free(&authority, &run)?;
         // RESCUE HEADS ARE CLOSED BEFORE THE MARK so the mark sees the heads
         // that actually exist (see the `rescue` module doc for why).
         let (rescue_plan, rescue_outcome) = {
