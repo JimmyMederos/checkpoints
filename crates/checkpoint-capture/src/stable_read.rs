@@ -200,7 +200,8 @@ where
     S: CaptureSink,
     P: RaceProbe,
 {
-    let stable = read_stable(root, rel, max_bytes, probe, false)?;
+    let stable = read_stable(root, rel, max_bytes, probe, false, &mut |_| true)?
+        .expect("an unbudgeted read cannot be cancelled");
     // Publish exactly once, only after both observations agree:
     // inconsistent size/hash metadata can never leave this module.
     let size = stable.bytes.len() as u64;
@@ -221,7 +222,28 @@ where
     D: DirHandle,
     P: RaceProbe,
 {
-    read_stable(root, rel, max_bytes, probe, true)
+    Ok(
+        read_stable(root, rel, max_bytes, probe, true, &mut |_| true)?
+            .expect("an unbudgeted read cannot be cancelled"),
+    )
+}
+
+/// The same read with a pipeline-owned capacity reservation. `None` means
+/// cancellation while waiting for capacity; it never becomes a file refusal.
+pub(crate) fn read_buffered_reserved<D, P>(
+    root: &RootedDir<D>,
+    rel: &str,
+    max_bytes: u64,
+    probe: &P,
+    reservation: &mut crate::pipeline::BufferReservation<'_>,
+) -> Result<Option<BufferedFile>, CheckpointError>
+where
+    D: DirHandle,
+    P: RaceProbe,
+{
+    read_stable(root, rel, max_bytes, probe, true, &mut |bytes| {
+        reservation.reserve(bytes)
+    })
 }
 
 fn read_stable<D, P>(
@@ -230,7 +252,8 @@ fn read_stable<D, P>(
     max_bytes: u64,
     probe: &P,
     want_hash: bool,
-) -> Result<BufferedFile, CheckpointError>
+    reserve: &mut impl FnMut(u64) -> bool,
+) -> Result<Option<BufferedFile>, CheckpointError>
 where
     D: DirHandle,
     P: RaceProbe,
@@ -278,10 +301,39 @@ where
             return Err(file_too_large(rel, stamp.len, max_bytes));
         }
 
-        // Stream-hash under the ceiling, chunk-wise: growth past the cap
-        // mid-read is instability evidence, never silently accepted bytes.
+        // Reserve the fresh handle's COMPLETE capacity before allocation.
+        // Never grow this Vec: an unstable attempt is dropped before the
+        // next reservation, avoiding unaccounted realloc/copy overlap.
+        if !reserve(stamp.len) {
+            return Ok(None);
+        }
+        let allocation_failure = |cause: String| {
+            refusal(
+                "files/buffer-allocation",
+                format!(
+                    "cannot allocate a {}-byte capture buffer for {rel}: {cause}",
+                    stamp.len
+                ),
+                JsonObject::from([
+                    ("path", JsonValue::from(rel)),
+                    (
+                        "size",
+                        JsonValue::from(i64::try_from(stamp.len).unwrap_or(i64::MAX)),
+                    ),
+                ]),
+            )
+        };
+        let capacity =
+            usize::try_from(stamp.len).map_err(|err| allocation_failure(err.to_string()))?;
+        let mut buffer = Vec::new();
+        buffer
+            .try_reserve_exact(capacity)
+            .map_err(|err| allocation_failure(err.to_string()))?;
+
+        // Stream-hash into that fixed capacity. A chunk past the observed
+        // size proves growth; do not append it, even if below max_bytes.
+        // Retrying from a new handle retains the existing stability policy.
         const CHUNK: usize = 64 * 1024;
-        let mut buffer: Vec<u8> = Vec::with_capacity(stamp.len.min(CHUNK as u64) as usize);
         let mut chunk = [0u8; CHUNK];
         let mut total: u64 = 0;
         let mut hasher = want_hash.then(Sha256::new);
@@ -296,14 +348,14 @@ where
             if n == 0 {
                 break;
             }
-            total += n as u64;
+            total = total.saturating_add(n as u64);
+            if total > stamp.len {
+                break;
+            }
             if let Some(hasher) = hasher.as_mut() {
                 hasher.update(&chunk[..n]);
             }
             buffer.extend_from_slice(&chunk[..n]);
-            if total > max_bytes {
-                break; // grew past the ceiling mid-read → unstable round
-            }
         }
         let stable_round = total <= max_bytes;
 
@@ -348,11 +400,15 @@ where
                 (Some(a), Some(b)) if want_hash && a == b => Learned::new(a, read_at, &hash),
                 _ => None,
             };
-            return Ok(BufferedFile {
+            return Ok(Some(BufferedFile {
                 bytes: buffer,
                 hash,
                 learned,
-            });
+            }));
+        }
+        drop(buffer);
+        if !reserve(0) {
+            return Ok(None);
         }
     }
     Err(refusal(
@@ -408,4 +464,76 @@ fn file_too_large(path: &str, size: u64, limit: u64) -> CheckpointError {
             ("remedy", JsonValue::from(REMEDY)),
         ]),
     )
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod buffer_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn retry_releases_the_old_capacity_before_reserving_the_new_observation() {
+        let path = std::env::temp_dir().join(format!("ckpt-retry-capacity-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        let file = path.join("file");
+        std::fs::write(&file, vec![0; 4096]).unwrap();
+        struct Grow {
+            file: std::path::PathBuf,
+            once: AtomicBool,
+        }
+        impl RaceProbe for Grow {
+            fn on_hashed(&self, _: &str) {
+                if !self.once.swap(true, Ordering::SeqCst) {
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&self.file)
+                        .unwrap()
+                        .set_len(16384)
+                        .unwrap();
+                }
+            }
+        }
+        let probe = Grow {
+            file,
+            once: AtomicBool::new(false),
+        };
+        let root = checkpoint_fs::StdRootedDir::open(&path).unwrap();
+        let mut charges = Vec::new();
+        let buffered = read_stable(&root, "file", 16384, &probe, true, &mut |bytes| {
+            charges.push(bytes);
+            true
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(charges, [4096, 0, 16384]);
+        assert_eq!(buffered.bytes.len(), 16384);
+        assert_eq!(
+            buffered.bytes.capacity(),
+            16384,
+            "no geometric growth or retained retry capacity"
+        );
+        assert_eq!(
+            buffered.hash,
+            checkpoint_format::sha256_hex(&buffered.bytes)
+        );
+
+        let mut allocation_attempted = false;
+        let error = read_stable(&root, "file", 4096, &(), true, &mut |_| {
+            allocation_attempted = true;
+            true
+        })
+        .unwrap_err();
+        assert_eq!(error.code, "files/file-too-large");
+        assert!(
+            !allocation_attempted,
+            "the fresh-handle file cap precedes buffer admission"
+        );
+        let cancelled = read_stable(&root, "file", 16384, &(), true, &mut |_| false).unwrap();
+        assert!(
+            cancelled.is_none(),
+            "cancellation is not a user-facing file failure"
+        );
+        drop(root);
+        std::fs::remove_dir_all(path).unwrap();
+    }
 }

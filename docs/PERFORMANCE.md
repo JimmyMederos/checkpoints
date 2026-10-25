@@ -167,6 +167,28 @@ no production code. No universal speedup or cold-cache claim follows from it.
 
 ## Correctness checks
 
+Capture's read-ahead memory accounting reserves buffer capacity from each
+fresh file-handle observation before allocation. Walk-time sizes only steer
+the item window; they do not authorize memory. Completed results and the file
+being published stay charged until the sink callback returns. A retry drops
+its old buffer before releasing the charge and allocating a new observation;
+buffers do not grow geometrically during a read. Growth beyond an observation
+is detected without appending the extra chunk, then uses the existing bounded
+stability retry policy.
+
+The shared read-ahead budget is 128 MiB. Only the oldest unconsumed file can
+use a progress allowance of up to `CaptureRequest.max_file_bytes` (256 MiB by
+default), so the aggregate capture-buffer capacity is bounded by their sum:
+384 MiB with shipped defaults. This allowance prevents deadlock when a file
+grows while younger results already occupy the shared budget, and permits a
+file larger than 128 MiB without silently admitting other oversized buffers.
+The worker count remains capped at 16, with 64 KiB of read scratch per active
+worker; the 1024-item window remains separate. This is a buffer-capacity bound,
+not a process RSS bound: allocator overhead, stacks, walk/manifest/cache
+metadata, and memory retained or copied by a sink are additional. Zero- and
+one-worker requests use the same accounting. These bounds do not establish an
+atomic snapshot or deletion safety under concurrent mutation.
+
 The CLI integration test imports the same driver and compares the real binary
 to itself on smoke fixtures. Unit tests cover deterministic contents,
 same-length/timestamp-preserving edits, exclusive creation, scalar failures,
