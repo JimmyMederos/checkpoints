@@ -11,6 +11,7 @@ use std::os::unix::fs::PermissionsExt;
 /// Existing names are refused and no failed creation is automatically removed.
 pub fn create_linked_archive_output(
     parent: &StdRootedDir,
+    parent_path: &Path,
     name: &str,
 ) -> Result<StdRootedDir, CheckpointError> {
     let parts = validate_rel_path(name)?;
@@ -20,14 +21,19 @@ pub fn create_linked_archive_output(
             "archive output name must be one normal component",
         ));
     }
+    if !parent_path.is_absolute()
+        || !parent_path
+            .components()
+            .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
+    {
+        return Err(refused(
+            "fs/path-invalid",
+            "archive output parent label must be absolute and normalized",
+        ));
+    }
     parent.revalidate_binding()?;
+    parent.assert_path_binding(parent_path)?;
     parent.check_not_forbidden(&parent.root, "<archive-parent>")?;
-    let binding = parent.acquired_from.as_ref().ok_or_else(|| {
-        refused(
-            "fs/broker-root-unbound",
-            "archive output parent has no independent binding",
-        )
-    })?;
     let metadata = parent
         .root
         .broker_file()
@@ -49,7 +55,7 @@ pub fn create_linked_archive_output(
     )
     .map_err(|error| io_err(error.into(), "create exclusive archive output", name))?;
     let mut child = parent.open_child_root_no_xdev(name)?;
-    child.acquired_from = Some(binding.join(name));
+    child.acquired_from = Some(parent_path.join(name));
     child
         .root
         .broker_file()

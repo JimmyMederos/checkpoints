@@ -460,21 +460,33 @@ fn archive_root_mode_uses_held_binding_and_rejects_invalid_bits() {
 fn archive_output_is_exclusive_private_and_parent_bound() {
     let f = Fixture::new();
     let parent = StdRootedDir::open(&f.path).unwrap();
-    assert!(create_linked_archive_output(&parent, "../escape").is_err());
-    let child = create_linked_archive_output(&parent, "fresh-recovery").unwrap();
+    assert!(create_linked_archive_output(&parent, &f.path, "../escape").is_err());
+    let child = create_linked_archive_output(&parent, &f.path, "fresh-recovery").unwrap();
     assert_eq!(
         fs::metadata(f.path.join("fresh-recovery")).unwrap().mode() & 0o7777,
         0o700
     );
     fs::write(f.path.join("fresh-recovery/keep"), b"must not replace").unwrap();
-    assert!(create_linked_archive_output(&parent, "fresh-recovery").is_err());
+    assert!(create_linked_archive_output(&parent, &f.path, "fresh-recovery").is_err());
     assert_eq!(
         fs::read(f.path.join("fresh-recovery/keep")).unwrap(),
         b"must not replace"
     );
+    assert!(create_linked_archive_output(&parent, &f.source_path, "wrong-binding").is_err());
+    assert!(!f.path.join("wrong-binding").exists());
+    // Component-walk authorities have no acquired path; an exact explicit
+    // parent label still binds the new child without replacing its held FD.
+    let walked = parent.open_child_root("source").unwrap();
+    let nested = create_linked_archive_output(&walked, &f.source_path, "nested-recovery").unwrap();
+    assert_eq!(
+        nested.identity(),
+        StdRootedDir::open(&f.source_path.join("nested-recovery"))
+            .unwrap()
+            .identity()
+    );
     fs::set_permissions(&f.path, fs::Permissions::from_mode(0o770)).unwrap();
     assert_eq!(
-        create_linked_archive_output(&parent, "denied")
+        create_linked_archive_output(&parent, &f.path, "denied")
             .err()
             .unwrap()
             .code,
