@@ -22,6 +22,9 @@ enum Protocol {
     SnapshotBehindMutation,
     WorkerReacquiresStore,
     WorkerReacquiresGuard,
+    CommitBeforePublicationAck,
+    AcceptCancelledPublicationAck,
+    OmitTerminalUnlock,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -204,11 +207,18 @@ fn successors(s: &State) -> Vec<Step<State>> {
             }
             Broker::Prepare => push(&mut out, s, "B issues scoped publication request", |n| {
                 n.worker = Worker::Queued;
-                n.broker = Broker::AwaitPublication;
+                n.broker = if n.protocol == Protocol::CommitBeforePublicationAck {
+                    // Fault: issuing work is mistaken for receiving its ack.
+                    Broker::Commit
+                } else {
+                    Broker::AwaitPublication
+                };
             }),
             Broker::Commit => push(&mut out, s, "B commits acknowledged publication", |n| {
                 n.broker = Broker::Done;
-                n.release_broker_locks();
+                if n.protocol != Protocol::OmitTerminalUnlock {
+                    n.release_broker_locks();
+                }
             }),
             _ => {}
         }
@@ -324,6 +334,11 @@ fn successors(s: &State) -> Vec<Step<State>> {
                 "B ignores late callback and records retained cancellation",
                 |n| {
                     n.late_ack_ignored = true;
+                    if n.protocol == Protocol::AcceptCancelledPublicationAck {
+                        // Fault: a cancelled-token callback is also admitted
+                        // as an authoritative ack, despite its late receipt.
+                        n.valid_ack_received = true;
+                    }
                     n.worker = Worker::LatePublished;
                     n.broker = Broker::Cancelled;
                     n.release_broker_locks();
@@ -602,5 +617,44 @@ fn scheduler_control_publication_reacquires_restore_guard_cycles() {
     reject_control(
         Protocol::WorkerReacquiresGuard,
         "publication-reacquires-guard",
+    );
+}
+
+fn reject_state_control(protocol: Protocol, expected: &'static str, label: &'static str) {
+    let failure = explore(State::initial(protocol, true), successors, oracle, LIMIT)
+        .expect_err("state-transition control unexpectedly passed");
+    assert_ne!(failure.invariant, "state-space limit exceeded");
+    assert_eq!(failure.invariant, expected);
+    assert!(!failure.trace.is_empty());
+    println!(
+        "COUNTEREXAMPLE {label}: invariant={} trace={:?} before={:?} after={:?}",
+        failure.invariant, failure.trace, failure.before, failure.after
+    );
+}
+
+#[test]
+fn scheduler_control_commit_before_publication_ack_is_rejected() {
+    reject_state_control(
+        Protocol::CommitBeforePublicationAck,
+        "commit lacks a valid uncancelled publication acknowledgment",
+        "commit-before-publication-ack",
+    );
+}
+
+#[test]
+fn scheduler_control_accepting_cancelled_late_ack_is_rejected() {
+    reject_state_control(
+        Protocol::AcceptCancelledPublicationAck,
+        "late publication callback became a valid acknowledgment",
+        "accept-cancelled-publication-ack",
+    );
+}
+
+#[test]
+fn scheduler_control_omitting_terminal_unlock_is_rejected() {
+    reject_state_control(
+        Protocol::OmitTerminalUnlock,
+        "terminal broker retained its mutation locks",
+        "omit-terminal-unlock",
     );
 }
