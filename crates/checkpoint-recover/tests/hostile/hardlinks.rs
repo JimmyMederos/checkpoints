@@ -65,15 +65,14 @@ fn hardlink_swap_onto_published_names_never_rechmods_a_store_blob() {
         let mut index = 0u64;
         while !flag.load(Ordering::Relaxed) {
             std::fs::remove_file(&alias).ok();
-            if std::fs::hard_link(&blob_c, &alias).is_ok() {
-                if std::fs::rename(
+            if std::fs::hard_link(&blob_c, &alias).is_ok()
+                && std::fs::rename(
                     &alias,
                     sweep_c.join(format!("f{:02}.txt", index % ENTRY_COUNT)),
                 )
                 .is_ok()
-                {
-                    swaps_c.fetch_add(1, Ordering::Relaxed);
-                }
+            {
+                swaps_c.fetch_add(1, Ordering::Relaxed);
             }
             index += 1;
             std::thread::yield_now();
