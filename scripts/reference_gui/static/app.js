@@ -81,7 +81,7 @@ function renderLifecycle(row, model) {
   history.append(node("p","subtle","Then use the documented independent linked bundle recovery command. Ordinary file recovery does not create a usable linked Git repository. This interface does not run privileged lifecycle or bundle commands."));
   history.append(node("p","subtle","Bundle command template; fill the IDs and worktree name from linked status:"));
   history.append(node("pre","","linked_archive_recover bundle --store STORE --worktree-checkpoint WORKTREE_CHECKPOINT --common-checkpoint COMMON_CHECKPOINT --worktree-id WORKTREE_ID --out NEW_BUNDLE"));
-  history.append(node("code","path","docs/LINKED-WORKTREE-PROTOTYPE.md"));
+  history.append(node("code","path","docs/MANAGED-WORKFLOW.md"));
   return;
  }
  if(model.checkpoint) {

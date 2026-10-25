@@ -99,7 +99,7 @@ test("linked preservation keeps common checkpoint unknown and directs to journal
   assert.match(actual,/linked_transaction status \/absolute\/request.json/);
   assert.match(actual,/independent linked bundle recovery/);
   assert.match(actual,/linked_archive_recover bundle --store STORE/);
-  assert.match(actual,/docs\/LINKED-WORKTREE-PROTOTYPE.md/);
+  assert.match(actual,/docs\/MANAGED-WORKFLOW.md/);
   assert.equal(history.children.some(e=>e.tagName==="button"),false,"ordinary recovery must not masquerade as linked Git recovery");
   assert.equal(ui.elements.get("recover-panel").hidden,true);
   assert.equal(ui.calls.length,1);
