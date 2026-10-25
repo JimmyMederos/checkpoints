@@ -168,6 +168,18 @@ pub fn execute(
     ident: &StoreIdentity,
     plan: Plan,
 ) -> Result<ReclaimReport, CheckpointError> {
+    let record = match &plan {
+        Plan::AlreadyReclaimed(record) => record.as_ref(),
+        Plan::Fresh(plan) => &plan.record,
+        Plan::Resume(plan) => &plan.record,
+    };
+    if record.backend == "broker-linked-prototype" {
+        return Err(refusal(
+            "ws/vcs-unsupported",
+            "this workspace belongs to the explicit linked broker prototype",
+            JsonObject::new(),
+        ));
+    }
     match plan {
         Plan::AlreadyReclaimed(record) => Ok(already(*record)),
         Plan::Fresh(plan) => {

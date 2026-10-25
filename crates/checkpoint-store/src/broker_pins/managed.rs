@@ -17,11 +17,15 @@ use crate::publish::Publisher;
 use crate::record::durable_write_via_tmp_verified;
 
 const VERSION: i64 = 1;
+const LINKED_VERSION: i64 = 2;
 const MAX_OPERATIONS: usize = 256;
 const MAX_GENERATIONS: usize = 256;
 const MAX_IDS: usize = 4096;
 const REGISTRY_BUDGET: ByteBudget = ByteBudget::custom("broker-pin-registry", 1024 * 1024);
 const TERMINAL_BUDGET: ByteBudget = ByteBudget::custom("broker-terminal", 1024 * 1024);
+
+mod linked;
+pub use linked::linked_plan_digest;
 
 /// A committed generation, suitable for binding a coordinator's durable intent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,9 +53,11 @@ struct Operation {
     id: String,
     released: bool,
     generations: Vec<BTreeSet<String>>,
+    linked_plan_digest: Option<String>,
 }
 
 struct Registry {
+    version: i64,
     instance: String,
     project: String,
     root: String,
@@ -172,19 +178,21 @@ fn read_config(
     decode_config(text, &root.display().to_string())
 }
 
-fn marker(config: &StoreConfig) -> Result<&str, CheckpointError> {
+fn marker(config: &StoreConfig) -> Result<(i64, &str), CheckpointError> {
     let object = config
         .value()
         .get(CONFIG_KEY)
         .and_then(JsonValue::as_object)
         .ok_or_else(|| pin_error("required broker marker is absent or malformed"))?;
-    if object.get("version") != Some(&JsonValue::Int(VERSION))
-        || field(object, "registry")? != REGISTRY_FILE
-        || !token(field(object, "instance_id")?)
-    {
+    let version = object
+        .get("version")
+        .and_then(JsonValue::as_int)
+        .filter(|version| matches!(*version, VERSION | LINKED_VERSION))
+        .ok_or_else(|| pin_error("unsupported broker marker version"))?;
+    if field(object, "registry")? != REGISTRY_FILE || !token(field(object, "instance_id")?) {
         return Err(pin_error("unsupported or malformed broker marker"));
     }
-    field(object, "instance_id")
+    Ok((version, field(object, "instance_id")?))
 }
 
 fn read_stamped(
@@ -245,12 +253,12 @@ fn load(
             "the enrolled broker marker and registry are missing",
         ));
     }
-    let instance = marker(config)?;
+    let (version, instance) = marker(config)?;
     if expected_instance.is_some_and(|expected| expected != instance) {
         return Err(pin_error("broker instance differs from enrolled identity"));
     }
     let object = read_stamped(authority, REGISTRY_FILE, REGISTRY_BUDGET)?;
-    if object.get("version") != Some(&JsonValue::Int(VERSION))
+    if object.get("version") != Some(&JsonValue::Int(version))
         || field(&object, "instance_id")? != instance
         || Some(field(&object, "project_id")?) != config.project_id()
         || Some(field(&object, "root_id")?) != config.root_id()
@@ -280,6 +288,18 @@ fn load(
             .get("released")
             .and_then(JsonValue::as_bool)
             .ok_or_else(|| pin_error("broker operation has no release state"))?;
+        let linked_plan_digest = if version == LINKED_VERSION {
+            let digest = field(row, "linked_plan_digest")?;
+            ContentHash::new(digest.to_string())?;
+            Some(digest.to_string())
+        } else {
+            if row.contains_key("linked_plan_digest") {
+                return Err(pin_error(
+                    "regular operation contains linked plan authority",
+                ));
+            }
+            None
+        };
         let rows = row
             .get("generations")
             .and_then(JsonValue::as_array)
@@ -306,9 +326,11 @@ fn load(
             id: id.to_string(),
             released,
             generations,
+            linked_plan_digest,
         });
     }
     Ok(Registry {
+        version,
         instance: instance.to_string(),
         project: field(&object, "project_id")?.to_string(),
         root: field(&object, "root_id")?.to_string(),
@@ -350,7 +372,7 @@ impl Registry {
             .operations
             .iter()
             .map(|operation| {
-                JsonValue::Object(JsonObject::from([
+                let mut row = JsonObject::from([
                     ("operation_id", JsonValue::from(operation.id.as_str())),
                     ("released", JsonValue::Bool(operation.released)),
                     (
@@ -367,11 +389,15 @@ impl Registry {
                                 .collect(),
                         ),
                     ),
-                ]))
+                ]);
+                if let Some(digest) = &operation.linked_plan_digest {
+                    row.set("linked_plan_digest", JsonValue::from(digest.as_str()));
+                }
+                JsonValue::Object(row)
             })
             .collect();
         let object = JsonObject::from([
-            ("version", JsonValue::Int(VERSION)),
+            ("version", JsonValue::Int(self.version)),
             ("instance_id", JsonValue::from(self.instance.as_str())),
             ("project_id", JsonValue::from(self.project.as_str())),
             ("root_id", JsonValue::from(self.root.as_str())),
@@ -456,6 +482,14 @@ impl<'a> BrokerPins<'a> {
         publisher: &'a Publisher,
         instance_id: &str,
     ) -> Result<Self, CheckpointError> {
+        Self::enable_version(publisher, instance_id, VERSION)
+    }
+
+    fn enable_version(
+        publisher: &'a Publisher,
+        instance_id: &str,
+        version: i64,
+    ) -> Result<Self, CheckpointError> {
         if !token(instance_id) {
             return Err(pin_error("invalid broker instance ID"));
         }
@@ -494,11 +528,14 @@ impl<'a> BrokerPins<'a> {
                 || authority.metadata("journal.jsonl")?.is_some()
                 || authority.metadata("current-head.json")?.is_some()
                 || authority.metadata("broker-ops")?.is_some()
+                || authority.metadata("linked-ops")?.is_some()
+                || (version == LINKED_VERSION && authority.metadata("workspaces")?.is_some())
                 || authority.metadata("restore")?.is_some()
             {
                 return Err(pin_error("broker enrollment requires a fresh empty store"));
             }
             let registry = Registry {
+                version,
                 instance: instance_id.to_string(),
                 project: config
                     .project_id()
@@ -517,7 +554,7 @@ impl<'a> BrokerPins<'a> {
             object.set(
                 CONFIG_KEY,
                 JsonValue::Object(JsonObject::from([
-                    ("version", JsonValue::Int(VERSION)),
+                    ("version", JsonValue::Int(version)),
                     ("instance_id", JsonValue::from(instance_id)),
                     ("registry", JsonValue::from(REGISTRY_FILE)),
                 ])),
@@ -566,11 +603,41 @@ impl<'a> BrokerPins<'a> {
         operation_id: &str,
         checkpoint_ids: &[String],
     ) -> Result<PinGeneration, CheckpointError> {
+        self.begin_protocol(operation_id, checkpoint_ids, false)
+    }
+
+    fn begin_protocol(
+        &self,
+        operation_id: &str,
+        checkpoint_ids: &[String],
+        linked: bool,
+    ) -> Result<PinGeneration, CheckpointError> {
         if !token(operation_id) {
             return Err(pin_error("invalid broker operation ID"));
         }
         let set = supplied_ids(checkpoint_ids)?;
         self.locked("broker-pin-begin", |registry, authority| {
+            let expected_version = if linked { LINKED_VERSION } else { VERSION };
+            if registry.version != expected_version {
+                return Err(pin_error(
+                    "pin begin uses the wrong regular/linked protocol",
+                ));
+            }
+            let linked_plan_digest = if linked {
+                let (plan, digest) = linked::load_plan(registry, authority, operation_id)?;
+                let planned_ids = plan
+                    .get("checkpoint_ids")
+                    .and_then(JsonValue::as_array)
+                    .ok_or_else(|| pin_error("linked plan has no initial checkpoint union"))?;
+                if ids(planned_ids)? != set {
+                    return Err(pin_error(
+                        "linked begin differs from the immutable initial checkpoint union",
+                    ));
+                }
+                Some(digest)
+            } else {
+                None
+            };
             if let Some(operation) = registry
                 .operations
                 .iter()
@@ -579,6 +646,7 @@ impl<'a> BrokerPins<'a> {
                 if operation.released
                     || operation.generations.len() != 1
                     || operation.generations[0] != set
+                    || operation.linked_plan_digest != linked_plan_digest
                 {
                     return Err(pin_error("conflicting or released broker operation ID"));
                 }
@@ -596,6 +664,7 @@ impl<'a> BrokerPins<'a> {
                 id: operation_id.to_string(),
                 released: false,
                 generations: vec![set],
+                linked_plan_digest,
             });
             verify_closure(
                 &self.publisher.paths().root,
@@ -705,6 +774,11 @@ impl<'a> BrokerPins<'a> {
             return Err(pin_error("invalid broker operation ID"));
         }
         self.locked("broker-pin-finish", |registry, authority| {
+            if registry.version != VERSION {
+                return Err(pin_error(
+                    "regular finish cannot discharge linked parent pins",
+                ));
+            }
             let index = registry
                 .operations
                 .iter()

@@ -6,9 +6,19 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+# Read-only, unshipped consumer qualification; ordinary callers stay unchanged.
+native-linked-eligibility = ["dep:checkpoint-gitread"]
+# Unshipped Linux linked-worktree transaction; no ordinary caller activation.
+broker-linked-prototype = ["native-linked-eligibility", "checkpoint-store/broker-prototype", "checkpoint-fs/broker-prototype"]
+
+[[example]]
+name = "linked_transaction"
+required-features = ["broker-linked-prototype"]
+
 [dependencies]
-# Dependency policy: internal workspace crates only. VCS facts come from the
-# `git` executable (see `git.rs`), never from a linked library.
+# Ordinary VCS callers retain the existing Git delegation. The optional
+# native reader edge is confined to the experimental preservation consumer.
 checkpoint-format = { path = "../checkpoint-format" }
 checkpoint-fs = { path = "../checkpoint-fs" }
 checkpoint-history = { path = "../checkpoint-history" }
@@ -16,3 +26,4 @@ checkpoint-capture = { path = "../checkpoint-capture" }
 checkpoint-reconcile = { path = "../checkpoint-reconcile" }
 checkpoint-store = { path = "../checkpoint-store" }
 checkpoint-cas = { path = "../checkpoint-cas" }
+checkpoint-gitread = { path = "../checkpoint-gitread", optional = true }

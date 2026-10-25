@@ -100,6 +100,12 @@ jobs:
         run: cargo test --locked -p checkpoint-store --features broker-prototype --lib broker::tests
       - run: cargo test --locked -p checkpoint-store --features broker-prototype --test broker_pin_admission --test gc_compatibility
       - run: cargo test --locked -p checkpoint-format --features broker-prototype --test broker_pin_crash_protocol
+      - run: cargo clippy --locked -p checkpoint-workspace -p checkpoint-recover --features checkpoint-workspace/broker-linked-prototype,checkpoint-recover/linked-archive-prototype --all-targets -- -D warnings
+      - if: matrix.os == 'linux'
+        run: cargo test --locked -p checkpoint-workspace --features broker-linked-prototype --test linked_eligibility
+      - if: matrix.os == 'linux'
+        run: cargo test --locked -p checkpoint-recover --features linked-archive-prototype --test linked_archive
+
 
   clippy-macos:
     name: clippy (macos-latest)
@@ -157,6 +163,12 @@ jobs:
           # not a `-- --nocapture` argument) also reaches the tests that run
           # with `harness = false`, which reject that argument.
           RUST_TEST_NOCAPTURE: "1"
+          # Importing the optional reader must not implicitly benchmark or
+          # clone operator corpora on a shared runner. Its corpus/performance
+          # admission remains a separate recorded gate; absent fixtures report
+          # SKIP-LOUD. Synthetic reader and ordinary project tests still run.
+          CKPT_GITREAD_CORPORA: ${{ runner.temp }}/checkpoint-no-corpora-${{ github.run_id }}
+
         run: |
           set -o pipefail
           cargo test --locked --workspace --no-fail-fast 2>&1 | tee test.log

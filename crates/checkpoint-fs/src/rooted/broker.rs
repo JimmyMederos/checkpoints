@@ -10,7 +10,9 @@
 //! U cannot mutate the protected namespace. B and the registered administrator
 //! are trusted; their code must serialize all operations for each slot. This
 //! protects names, not writes through retained FDs, mappings or hardlinks
-//! (H76). Process restart tests do not establish power-loss durability.
+//! (H76). A U owner can also change a mode after its held-metadata check;
+//! there is no promise of zero late writes or late mode changes. Process
+//! restart tests do not establish power-loss durability.
 
 use std::ffi::OsStr;
 use std::fs::File;
@@ -30,6 +32,19 @@ use crate::{validate_rel_path, StdRootedDir};
 /// The one regular-leaf child of a fresh protected slot.
 pub const SLOT_FILE_NAME: &str = "old";
 const OLD: &str = SLOT_FILE_NAME;
+
+mod linked;
+pub use linked::{
+    create_linked_archive_output, set_linked_archive_root_mode, EmptyDirectoryScope,
+    LinkedMetadataLeaf, ManagedRootBoundary, ManagedRootOwner, ManagedRootRegistration,
+    MovedDirectory, PreparedDirectory,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SourceOwner {
+    Project,
+    Broker,
+}
 
 /// An explicit administrator-provided enrollment. The protected identity is
 /// persisted at enrollment, not rediscovered from the current name at restart.
@@ -61,6 +76,8 @@ pub struct PreparedLeaf<'a> {
     slot: StdDir,
     file: File,
     identity: HandleIdentity,
+    owner: SourceOwner,
+    max_bytes: u64,
 }
 
 /// A regular inode held in one protected slot. No original path is retained.
@@ -73,6 +90,8 @@ pub struct MovedLeaf<'a> {
     file: File,
     identity: HandleIdentity,
     removed: bool,
+    owner: SourceOwner,
+    max_bytes: u64,
 }
 
 fn refused(code: &'static str, reason: &str) -> CheckpointError {
@@ -202,6 +221,15 @@ fn open_protected_chain(
     registration: Registration,
     broker_uid: u32,
 ) -> Result<StdDir, CheckpointError> {
+    open_controlled_chain(path, registration, broker_uid, true)
+}
+
+fn open_controlled_chain(
+    path: &Path,
+    registration: Registration,
+    broker_uid: u32,
+    private: bool,
+) -> Result<StdDir, CheckpointError> {
     if !path.is_absolute() {
         return Err(refused(
             "fs/path-invalid",
@@ -232,7 +260,7 @@ fn open_protected_chain(
             }
         }
     }
-    protected_directory(&dir, registration, broker_uid, true)?;
+    protected_directory(&dir, registration, broker_uid, private)?;
     require_mount(dir.broker_file(), registration.mount_id)?;
     require_ext4_mount(registration.mount_id)?;
     if dir
@@ -259,14 +287,42 @@ fn identity(file: &File) -> Result<HandleIdentity, CheckpointError> {
         })
 }
 
-fn owned_regular(file: &File, registration: Registration) -> Result<(), CheckpointError> {
+fn owned_regular_as(
+    file: &File,
+    registration: Registration,
+    broker_uid: u32,
+    owner: SourceOwner,
+    max_bytes: u64,
+) -> Result<(), CheckpointError> {
     let metadata = file
         .metadata()
         .map_err(|error| io_err(error, "inspect regular leaf", "<broker>"))?;
-    if !metadata.is_file() || metadata.uid() != registration.project_uid {
+    let expected_uid = if owner == SourceOwner::Project {
+        registration.project_uid
+    } else {
+        broker_uid
+    };
+    if !metadata.is_file() || metadata.uid() != expected_uid {
         return Err(refused(
             "fs/broker-source-type-owner",
             "the admitted leaf must be a regular file owned by the registered project UID",
+        ));
+    }
+    if owner == SourceOwner::Broker {
+        if metadata.mode() & 0o022 != 0 {
+            return Err(refused(
+                "fs/broker-source-permissions",
+                "broker metadata cannot grant foreign write access",
+            ));
+        }
+        no_acl(file)?;
+    }
+    if metadata.len() > max_bytes {
+        return Err(crate::error::budget_exceeded(
+            "<linked-metadata>",
+            "linked-metadata",
+            metadata.len(),
+            max_bytes,
         ));
     }
     require_mount(file, registration.mount_id)
@@ -390,10 +446,11 @@ impl ProtectedRoot {
         Ok(())
     }
 
-    fn source_parent(
+    fn source_parent_as(
         &self,
         source: &StdRootedDir,
         rel: &str,
+        owner: SourceOwner,
     ) -> Result<(StdDir, String), CheckpointError> {
         self.revalidate()?;
         source.revalidate_binding()?;
@@ -406,6 +463,11 @@ impl ProtectedRoot {
         let canonical = std::fs::canonicalize(acquired)
             .map_err(|error| io_err(error, "witness source root path", rel))?;
         source.assert_path_binding(&canonical)?;
+        if owner == SourceOwner::Broker {
+            let mut registration = self.registration;
+            registration.protected_identity = source.identity();
+            open_controlled_chain(acquired, registration, self.broker_uid, false)?;
+        }
         let protected_path = self
             .root
             .acquired_from
@@ -420,7 +482,7 @@ impl ProtectedRoot {
         let components = validate_rel_path(rel)?;
         let mut dir = source.root_handle_clone()?;
         source.check_not_forbidden(&dir, rel)?;
-        owned_source_parent(&dir, self.registration)?;
+        self.source_directory(&dir, owner)?;
         for component in &components[..components.len() - 1] {
             dir = dir
                 .open_subdir_no_xdev(OsStr::new(component))
@@ -436,9 +498,29 @@ impl ProtectedRoot {
                     "source traversal entered the protected root",
                 ));
             }
-            owned_source_parent(&dir, self.registration)?;
+            self.source_directory(&dir, owner)?;
         }
         Ok((dir, components.last().expect("validated leaf").clone()))
+    }
+
+    fn source_directory(&self, dir: &StdDir, owner: SourceOwner) -> Result<(), CheckpointError> {
+        if owner == SourceOwner::Project {
+            return owned_source_parent(dir, self.registration);
+        }
+        protected_directory(dir, self.registration, self.broker_uid, false)?;
+        if dir
+            .broker_file()
+            .metadata()
+            .map_err(|e| io_err(e, "inspect broker source", "<linked-metadata>"))?
+            .uid()
+            != self.broker_uid
+        {
+            return Err(refused(
+                "fs/broker-source-owner",
+                "linked administrative roots and parents must be B-owned",
+            ));
+        }
+        require_mount(dir.broker_file(), self.registration.mount_id)
     }
 
     fn slot(&self, slot_id: &str) -> Result<StdDir, CheckpointError> {
@@ -489,12 +571,46 @@ impl ProtectedRoot {
                 "the regular-leaf prototype cannot consume VCS, store or workspace metadata",
             ));
         }
-        let (source_parent, source_name) = self.source_parent(source, rel)?;
+        self.prepare_leaf_as(source, rel, slot_id, SourceOwner::Project, u64::MAX)
+    }
+
+    fn prepare_leaf_as<'a>(
+        &'a self,
+        source: &'a StdRootedDir,
+        rel: &str,
+        slot_id: &str,
+        owner: SourceOwner,
+        max_bytes: u64,
+    ) -> Result<PreparedLeaf<'a>, CheckpointError> {
+        if source.identity() != self.registration.source_identity {
+            return Err(refused(
+                "fs/broker-source-unregistered",
+                "source authority is not the enrolled root",
+            ));
+        }
+        let (source_parent, source_name) = self.source_parent_as(source, rel, owner)?;
         let file = source_parent
             .open_file(OsStr::new(&source_name))
             .map_err(|error| io_err(error, "open source leaf no-follow", rel))?;
-        owned_regular(&file, self.registration)?;
+        owned_regular_as(&file, self.registration, self.broker_uid, owner, max_bytes)?;
         let identity = identity(&file)?;
+        let slot = self.reserve_slot(slot_id)?;
+        Ok(PreparedLeaf {
+            protected: self,
+            source,
+            source_rel: rel.to_string(),
+            source_parent,
+            source_name,
+            slot_id: slot_id.to_string(),
+            slot,
+            file,
+            identity,
+            owner,
+            max_bytes,
+        })
+    }
+
+    fn reserve_slot(&self, slot_id: &str) -> Result<StdDir, CheckpointError> {
         let components = validate_rel_path(slot_id)?;
         if components.len() != 1 {
             return Err(refused("fs/path-invalid", "slot ID must be one component"));
@@ -510,17 +626,7 @@ impl ProtectedRoot {
         let slot = self.slot(slot_id)?;
         sync_directory(&slot, "sync fresh protected slot")?;
         sync_directory(&self.root.root, "sync protected slot reservation")?;
-        Ok(PreparedLeaf {
-            protected: self,
-            source,
-            source_rel: rel.to_string(),
-            source_parent,
-            source_name,
-            slot_id: slot_id.to_string(),
-            slot,
-            file,
-            identity,
-        })
+        Ok(slot)
     }
 
     /// Inspect only the enrolled never-reused protected slot. `None` does
@@ -530,6 +636,16 @@ impl ProtectedRoot {
         &'a self,
         slot_id: &str,
         expected: HandleIdentity,
+    ) -> Result<Option<MovedLeaf<'a>>, CheckpointError> {
+        self.reopen_leaf_as(slot_id, expected, SourceOwner::Project, u64::MAX)
+    }
+
+    fn reopen_leaf_as<'a>(
+        &'a self,
+        slot_id: &str,
+        expected: HandleIdentity,
+        owner: SourceOwner,
+        max_bytes: u64,
     ) -> Result<Option<MovedLeaf<'a>>, CheckpointError> {
         let slot = match self.slot(slot_id) {
             Err(error) if error.code == "ENOENT" => return Ok(None),
@@ -541,7 +657,7 @@ impl ProtectedRoot {
                 result.map_err(|error| io_err(error, "reopen protected leaf no-follow", slot_id))?
             }
         };
-        owned_regular(&file, self.registration)?;
+        owned_regular_as(&file, self.registration, self.broker_uid, owner, max_bytes)?;
         if identity(&file)? != expected {
             return Err(slot_error(
                 refused(
@@ -560,6 +676,8 @@ impl ProtectedRoot {
             file,
             identity: expected,
             removed: false,
+            owner,
+            max_bytes,
         }))
     }
 }
@@ -585,9 +703,9 @@ impl<'a> PreparedLeaf<'a> {
         self,
         boundary: &dyn Fn(&str),
     ) -> Result<MovedLeaf<'a>, CheckpointError> {
-        let (fresh_parent, fresh_name) = self
-            .protected
-            .source_parent(self.source, &self.source_rel)?;
+        let (fresh_parent, fresh_name) =
+            self.protected
+                .source_parent_as(self.source, &self.source_rel, self.owner)?;
         if fresh_parent
             .identity()
             .map_err(|error| io_err(error, "witness fresh source parent", &self.source_rel))?
@@ -609,7 +727,13 @@ impl<'a> PreparedLeaf<'a> {
         let fresh = fresh_parent
             .open_file(OsStr::new(&fresh_name))
             .map_err(|error| io_err(error, "reopen source leaf no-follow", &self.source_rel))?;
-        owned_regular(&fresh, self.protected.registration)?;
+        owned_regular_as(
+            &fresh,
+            self.protected.registration,
+            self.protected.broker_uid,
+            self.owner,
+            self.max_bytes,
+        )?;
         if !same_file(&fresh, &self.file)
             .map_err(|error| io_err(error, "compare live source identity", &self.source_rel))?
         {
@@ -662,7 +786,13 @@ impl<'a> PreparedLeaf<'a> {
                 .slot
                 .open_file(OsStr::new(OLD))
                 .map_err(|error| io_err(error, "open moved leaf no-follow", &self.slot_id))?;
-            owned_regular(&moved, self.protected.registration)?;
+            owned_regular_as(
+                &moved,
+                self.protected.registration,
+                self.protected.broker_uid,
+                self.owner,
+                self.max_bytes,
+            )?;
             if !same_file(&moved, &self.file)
                 .map_err(|error| io_err(error, "bind moved inode", &self.slot_id))?
             {
@@ -689,6 +819,8 @@ impl<'a> PreparedLeaf<'a> {
             file: checked,
             identity: self.identity,
             removed: false,
+            owner: self.owner,
+            max_bytes: self.max_bytes,
         })
     }
 }
@@ -728,7 +860,13 @@ impl MovedLeaf<'_> {
         let fresh = fresh_slot
             .open_file(OsStr::new(OLD))
             .map_err(|error| io_err(error, "revalidate protected leaf no-follow", &self.slot_id))?;
-        owned_regular(&fresh, self.protected.registration)?;
+        owned_regular_as(
+            &fresh,
+            self.protected.registration,
+            self.protected.broker_uid,
+            self.owner,
+            self.max_bytes,
+        )?;
         if !same_file(&fresh, &self.file)
             .map_err(|error| io_err(error, "revalidate protected identity", &self.slot_id))?
         {
@@ -771,6 +909,7 @@ impl MovedLeaf<'_> {
         boundary: &dyn Fn(&str),
     ) -> Result<(), CheckpointError> {
         self.revalidate()?;
+        let max_bytes = max_bytes.min(self.max_bytes);
         if expected_mode & !crate::MODE_MASK != 0 {
             return Err(refused(
                 "fs/broker-mode-invalid",
@@ -885,7 +1024,9 @@ impl MovedLeaf<'_> {
         boundary: &dyn Fn(&str),
     ) -> Result<(), CheckpointError> {
         self.revalidate()?;
-        let (parent, name) = self.protected.source_parent(destination, rel)?;
+        let (parent, name) = self
+            .protected
+            .source_parent_as(destination, rel, self.owner)?;
         self.slot
             .rename_noreplace(OsStr::new(OLD), &parent, OsStr::new(&name))
             .map_err(|error| {
