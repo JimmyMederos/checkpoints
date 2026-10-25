@@ -6,6 +6,8 @@ use common::{mode_of, put_blob, put_record, record_json, TempDir};
 const ID: &str = "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff6666aaaa1111bbbb2222";
 fn fixture(directories: &str, path: &str) -> TempDir {
     let temp = TempDir::new("linked-archive");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let store = temp.path().join("store");
     let hash = put_blob(&store, b"rescued\n");
     let manifest = format!(
