@@ -35,6 +35,8 @@ struct BufferState {
     stop: bool,
     #[cfg(test)]
     waiting: usize,
+    #[cfg(test)]
+    peak: u128,
 }
 
 struct BufferBudget {
@@ -58,6 +60,8 @@ impl BufferBudget {
                 stop: false,
                 #[cfg(test)]
                 waiting: 0,
+                #[cfg(test)]
+                peak: 0,
             }),
             changed: Condvar::new(),
             #[cfg(test)]
@@ -118,6 +122,10 @@ impl BufferReservation<'_> {
             {
                 state.total = prospective;
                 state.charged[self.index] = bytes;
+                #[cfg(test)]
+                {
+                    state.peak = state.peak.max(prospective);
+                }
                 let active = !state.stop;
                 drop(state);
                 self.budget.changed.notify_all();
@@ -649,6 +657,113 @@ mod tests {
                 )
                 .unwrap();
                 assert_eq!(seen, [(0, 0), (1, 1), (2, 2)]);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "owned mixed-file resource workload; run explicitly in release mode with --nocapture"]
+    fn mixed_file_actual_capacity_measurement() {
+        use sha2::{Digest, Sha256};
+        use std::io::Write;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const MIB: u64 = 1024 * 1024;
+        const BUDGET: u64 = 128 * MIB;
+        const CAP: u64 = crate::stable_read::MAX_CAPTURE_FILE_BYTES;
+        let path = std::env::temp_dir().join(format!("ckpt-mixed-buffers-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(path.clone());
+        let sizes: Vec<_> = std::iter::once(160 * MIB)
+            .chain(std::iter::repeat_n(16 * MIB, 4))
+            .chain(std::iter::repeat_n(MIB / 4, 259))
+            .collect();
+        let names: Vec<_> = (0..sizes.len()).map(|i| format!("{i:04}")).collect();
+        let mut expected = Vec::new();
+        // Materialize actual nonzero extents, not sparse nominal sizes.
+        // Fixture writes and independent expected hashes are outside timing.
+        for (index, (&size, name)) in sizes.iter().zip(&names).enumerate() {
+            let chunk = vec![(index % 251 + 1) as u8; 64 * 1024];
+            let mut file = std::fs::File::create(path.join(name)).unwrap();
+            let mut hash = Sha256::new();
+            for _ in 0..size / chunk.len() as u64 {
+                file.write_all(&chunk).unwrap();
+                hash.update(&chunk);
+            }
+            expected.push(format!("{:x}", hash.finalize()));
+        }
+        let root = checkpoint_fs::StdRootedDir::open(&path).unwrap();
+        for hold_oldest in [false, true] {
+            for round in 0..3 {
+                let budget = BufferBudget::new(BUDGET, CAP, names.len());
+                struct Probe<'a> {
+                    budget: &'a BufferBudget,
+                    hold: bool,
+                    witnessed: AtomicBool,
+                }
+                impl crate::stable_read::RaceProbe for Probe<'_> {
+                    fn on_observed(&self, rel: &str) {
+                        if self.hold && rel == "0000" {
+                            self.witnessed
+                                .store(self.budget.wait_for_blocked(3), Ordering::SeqCst);
+                        }
+                    }
+                }
+                let probe = Probe {
+                    budget: &budget,
+                    hold: hold_oldest,
+                    witnessed: AtomicBool::new(false),
+                };
+                let mut files = 0;
+                let mut bytes = 0;
+                let started = std::time::Instant::now();
+                run_buffered_with_budget(
+                    &names,
+                    4,
+                    &budget,
+                    |_| 0,
+                    |name, reservation| match crate::stable_read::read_buffered_reserved(
+                        &root,
+                        name,
+                        CAP,
+                        &probe,
+                        reservation,
+                    ) {
+                        Ok(Some(buffered)) => Some(Ok(buffered)),
+                        Ok(None) => None,
+                        Err(error) => Some(Err(error)),
+                    },
+                    |index, result| -> Result<(), checkpoint_format::CheckpointError> {
+                        let buffered = result?;
+                        assert_eq!(buffered.bytes.len() as u64, sizes[index]);
+                        assert_eq!(buffered.bytes.capacity() as u64, sizes[index]);
+                        assert_eq!(buffered.hash, expected[index]);
+                        files += 1;
+                        bytes += buffered.bytes.len() as u64;
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                let elapsed = started.elapsed();
+                let state = budget.state.lock().unwrap();
+                assert_eq!(state.total, 0);
+                assert!(state.peak <= u128::from(BUDGET) + u128::from(CAP));
+                assert_eq!(files, sizes.len());
+                assert_eq!(bytes, sizes.iter().sum::<u64>());
+                if hold_oldest {
+                    assert!(
+                        probe.witnessed.load(Ordering::SeqCst),
+                        "the younger read-ahead budget must fill before the oldest reserves"
+                    );
+                    assert_eq!(state.peak, u128::from(BUDGET + sizes[0]));
+                }
+                eprintln!("capture-buffer-workload mode={} round={round} files={files} source_bytes={bytes} threads=4 estimate_bytes=0 budget_bytes={BUDGET} file_cap_bytes={CAP} peak_charged_bytes={} elapsed_ms={:.3}", if hold_oldest { "held-oldest" } else { "mixed" }, state.peak, elapsed.as_secs_f64() * 1000.0);
             }
         }
     }

@@ -329,6 +329,16 @@ where
         buffer
             .try_reserve_exact(capacity)
             .map_err(|err| allocation_failure(err.to_string()))?;
+        if buffer.capacity() != capacity {
+            // reserve_exact may report more capacity on another allocator.
+            // Never retain/read an allocation larger than its reservation.
+            let observed = buffer.capacity();
+            drop(buffer);
+            reserve(0);
+            return Err(allocation_failure(format!(
+                "allocator returned {observed} bytes of capacity for {capacity} reserved bytes"
+            )));
+        }
 
         // Stream-hash into that fixed capacity. A chunk past the observed
         // size proves growth; do not append it, even if below max_bytes.
