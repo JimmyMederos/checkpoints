@@ -290,7 +290,7 @@ impl BrokerSession {
             config
                 .root_id()
                 .ok_or_else(|| failure("broker/enrollment", "missing root ID"))?,
-            || now_ms as f64,
+            || now_ms,
             &args,
         )?;
         Ok((receipt.record.id().into_string(), payload))
@@ -318,8 +318,7 @@ impl BrokerSession {
         }
         let bytes = reader
             .blobs
-            .read_bytes(&checkpoint_format::ContentHash::new(leaf.hash.clone())?)
-            .map_err(flatten)?;
+            .read_bytes(&checkpoint_format::ContentHash::new(leaf.hash.clone())?)?;
         if bytes.len() as u64 != leaf.size {
             return Err(failure(
                 "broker/rescue-mismatch",

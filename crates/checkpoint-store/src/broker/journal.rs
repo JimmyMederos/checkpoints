@@ -198,6 +198,7 @@ impl Journal {
         if !publisher
             .rooted()
             .create_file_exclusive_durable(&path, bytes.as_bytes())?
+            .is_some()
         {
             return Err(failure(
                 "broker/operation-exists",
