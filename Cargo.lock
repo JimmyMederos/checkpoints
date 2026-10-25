@@ -325,6 +325,7 @@ dependencies = [
  "checkpoint-cas",
  "checkpoint-format",
  "checkpoint-fs",
+ "checkpoint-gitread",
  "checkpoint-history",
  "checkpoint-reconcile",
  "checkpoint-store",

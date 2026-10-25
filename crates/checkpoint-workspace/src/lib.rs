@@ -31,6 +31,8 @@
 
 pub mod classify;
 pub mod git;
+#[cfg(feature = "native-linked-eligibility")]
+pub mod linked_eligibility;
 pub mod observe;
 pub mod policy;
 pub mod reclaim;
