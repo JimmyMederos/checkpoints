@@ -82,7 +82,21 @@ pub(super) fn valid_operation(id: &str) -> Result<(), CheckpointError> {
 
 pub(super) fn relative(path: &str) -> Result<(), CheckpointError> {
     let parts = validate_rel_path(path)?;
-    if parts.is_empty() || parts.iter().any(|p| p == ".git" || p == ".checkpoints") {
+    if parts.is_empty()
+        || parts.iter().any(|p| {
+            [
+                ".git",
+                ".checkpoints",
+                ".hg",
+                ".svn",
+                ".bzr",
+                ".jj",
+                ".sl",
+                ".checkpoint-workspace",
+            ]
+            .contains(&p.as_str())
+        })
+    {
         return Err(failure(
             "broker/profile-refused",
             "Git/store paths are outside the transaction prototype",

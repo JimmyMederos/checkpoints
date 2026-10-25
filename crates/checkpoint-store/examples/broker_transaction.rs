@@ -169,6 +169,10 @@ mod app {
         let session = BrokerSession::open(config.clone())?;
         match command {
             "begin" => session.begin(now, &boundary),
+            "transact" => {
+                session.begin(now, &boundary)?;
+                session.apply(&boundary)
+            }
             "apply" => session.apply(&boundary),
             "resume" => session.resume(&boundary),
             "rescue-later" => session.rescue_later(now, &boundary),

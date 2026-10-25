@@ -7,8 +7,10 @@
 
 mod journal;
 
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fs::File;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use checkpoint_capture::{CaptureRequest, IgnoreSet};
@@ -51,6 +53,8 @@ pub struct BrokerSession {
     protected: ProtectedRoot,
     _store_boundary: ProtectedRoot,
     _executor: File,
+    admission: RefCell<Option<Vec<File>>>,
+    applied: Cell<bool>,
 }
 
 pub(super) fn failure(code: &'static str, message: &str) -> CheckpointError {
@@ -149,6 +153,8 @@ impl BrokerSession {
             protected,
             _store_boundary: store_boundary,
             _executor: executor,
+            admission: RefCell::new(None),
+            applied: Cell::new(false),
         })
     }
 
@@ -180,6 +186,29 @@ impl BrokerSession {
         Ok(pin)
     }
 
+    // A pin extension commits before the journal can acknowledge it. A fresh
+    // validated superset is safe to adopt; it never changes any leaf's rescue
+    // expectation or promotes uncertain move authority. Rollback/subtraction
+    // still refuses, and released operations cannot be revived.
+    fn reconcile_pin(&self, journal: &mut Journal) -> Result<(), CheckpointError> {
+        if journal.state == "complete" {
+            return Ok(());
+        }
+        let pin = self.pins()?.snapshot(&self.config.operation_id)?;
+        if pin.generation > journal.generation
+            && journal
+                .checkpoint_ids
+                .iter()
+                .all(|id| pin.checkpoint_ids.contains(id))
+        {
+            journal.generation = pin.generation;
+            journal.checkpoint_ids = pin.checkpoint_ids;
+            journal.write(&self.publisher, &self.config)?;
+        }
+        self.validate_pin(journal)?;
+        Ok(())
+    }
+
     /// Capture/publication/pin precede every actionable source move intent.
     /// `boundary` is only called outside final comparison→unlink.
     pub fn begin(
@@ -200,6 +229,29 @@ impl BrokerSession {
                 "broker/profile-refused",
                 "prototype requires 1–256 ordinary regular files",
             ));
+        }
+        // Keep the originally observed source inodes live through this
+        // process's sole apply. Persisted dev/inode pairs alone do not prevent
+        // reuse after process death and cannot authorize a new source move.
+        let mut held = Vec::new();
+        for (path, expected) in &before {
+            let file = self.source.open_regular_file(path)?.ok_or_else(|| {
+                failure("broker/source-changed", "source vanished before admission")
+            })?;
+            let m = file
+                .metadata()
+                .map_err(|_| failure("broker/source-changed", "cannot inspect held source"))?;
+            if (HandleIdentity {
+                device: m.dev(),
+                inode: m.ino(),
+            }) != *expected
+            {
+                return Err(failure(
+                    "broker/source-changed",
+                    "source changed before admission",
+                ));
+            }
+            held.push(file);
         }
         let (id, payload) =
             self.capture_checkpoint(&self.config.source, None, now_ms, "initial")?;
@@ -244,6 +296,7 @@ impl BrokerSession {
         };
         journal.write_plan(&self.publisher, &self.config)?;
         journal.write(&self.publisher, &self.config)?;
+        self.admission.replace(Some(held));
         boundary("operation-admitted");
         Ok(journal.value(&self.config))
     }
@@ -332,7 +385,11 @@ impl BrokerSession {
     /// originally admitted inode. Restart callers use `resume`, never this
     /// method, so a stored pathname alone never triggers a resumed move.
     pub fn apply(&self, boundary: &dyn Fn(&str)) -> Result<JsonObject, CheckpointError> {
+        if self.admission.borrow().is_none() || self.applied.replace(true) {
+            return Err(failure("broker/live-admission-required", "source moves require this process's fresh admission; use resume for recorded slots"));
+        }
         let mut journal = self.journal()?;
+        self.reconcile_pin(&mut journal)?;
         if journal.state != "active" {
             return Err(failure(
                 "broker/operation-terminal",
@@ -358,7 +415,7 @@ impl BrokerSession {
             journal.leaves[i].disposition = "prepared".into();
             journal.write(&self.publisher, &self.config)?;
             boundary("move-intent-durable");
-            match prepared.move_into_slot() {
+            match prepared.move_into_slot_observed(boundary) {
                 Ok(_) => {
                     boundary("moved-before-journal");
                     journal.leaves[i].disposition = "moved".into();
@@ -395,10 +452,11 @@ impl BrokerSession {
         journal.leaves[index].disposition = "deleting".into();
         journal.write(&self.publisher, &self.config)?;
         boundary("before-final-comparison");
-        match moved.compare_and_unlink(
+        match moved.compare_and_unlink_observed(
             leaf.size,
             &leaf.hash,
             checkpoint_capture::MAX_CAPTURE_FILE_BYTES,
+            boundary,
         ) {
             Ok(()) => {
                 boundary("unlinked-before-journal");
@@ -427,6 +485,7 @@ impl BrokerSession {
     /// preserved as unknown, including when a slot happens to be present.
     pub fn resume(&self, boundary: &dyn Fn(&str)) -> Result<JsonObject, CheckpointError> {
         let mut journal = self.journal()?;
+        self.reconcile_pin(&mut journal)?;
         if journal.state == "complete" {
             return Ok(journal.value(&self.config));
         }
@@ -455,6 +514,7 @@ impl BrokerSession {
         boundary: &dyn Fn(&str),
     ) -> Result<JsonObject, CheckpointError> {
         let mut journal = self.journal()?;
+        self.reconcile_pin(&mut journal)?;
         if journal.state != "active" {
             return Err(failure(
                 "broker/operation-terminal",
@@ -540,6 +600,7 @@ impl BrokerSession {
     ) -> Result<JsonObject, CheckpointError> {
         journal::relative(destination)?;
         let mut journal = self.journal()?;
+        self.reconcile_pin(&mut journal)?;
         if journal.state != "active" {
             return Err(failure(
                 "broker/operation-terminal",
@@ -572,7 +633,7 @@ impl BrokerSession {
         journal.leaves[index].disposition = "returning".into();
         journal.write(&self.publisher, &self.config)?;
         boundary("return-intent-durable");
-        if let Err(error) = moved.return_to(&self.source, destination) {
+        if let Err(error) = moved.return_to_observed(&self.source, destination, boundary) {
             journal.leaves[index].disposition = "unknown".into();
             journal.leaves[index].error = Some(error.code.to_string());
             journal.write(&self.publisher, &self.config)?;
@@ -589,6 +650,7 @@ impl BrokerSession {
     /// idempotent; retained/unknown/pending leaves cannot be declared complete.
     pub fn finish(&self, boundary: &dyn Fn(&str)) -> Result<JsonObject, CheckpointError> {
         let mut journal = self.journal()?;
+        self.reconcile_pin(&mut journal)?;
         if !journal
             .leaves
             .iter()
