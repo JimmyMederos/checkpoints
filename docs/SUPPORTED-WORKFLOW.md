@@ -32,10 +32,15 @@ Git repository: recovery reconstructs checkpoint files, not a Git repository.
 its name to the repository's local `info/exclude`. The recipe checks that exact
 bookkeeping change and requires Git files to remain unchanged afterwards.
 
-With an explicit project store, `ws status` compares the tree with the store's
-current project head. It can still report `NO` after `ws save` saved the
-workspace onto its separate head. Use the checkpoint IDs in the workspace save
-receipts for recovery.
+For a registered tree, `ws status` compares its own workspace save head, so a
+completed `ws save` reports `YES` until selected files change. Before its first
+save it reports `no head`, even when the project's head contains identical
+files. Pass `--store` explicitly or let status discover it from the valid
+marker at the named tree root. Marker, store and registry identity must agree;
+damaged or copied markers require registration repair rather than falling back
+to the project head. An unmanaged project still compares the current project
+head. `ws list --status` uses the same comparison. Keep the checkpoint IDs in
+workspace save receipts for recovery.
 
 File content and ordinary file modes are in scope here; empty directories,
 directory modes, ACLs and extended attributes are not promised.

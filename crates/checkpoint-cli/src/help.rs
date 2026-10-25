@@ -576,9 +576,14 @@ A command the journal marks (not reversible) cannot be undone.",
         about: "\
 Classifies a working tree: project data (saved), git-tracked, ignored
 (.ckptignore) and cannot-tell, reports the git facts, and says whether the
-store's head already holds the tree. <path> defaults to here and the store
-to <path>/.checkpoints. Writes nothing to the tree.",
-        flags: &[("--store <dir>", "the store (default: <path>/.checkpoints)")],
+workspace's own save head already holds the tree. An unmanaged tree compares
+the current project head. <path> defaults to here. The store defaults to the
+root's valid workspace marker, then <path>/.checkpoints. Marker and registry
+identity must agree for a registered tree. Writes nothing to the tree.",
+        flags: &[(
+            "--store <dir>",
+            "the store (default: workspace marker or <path>/.checkpoints)",
+        )],
         exit: "3 when a path could not be read.",
         examples: &["ckpt ws status", "ckpt ws status ../app-agent-2"],
     },

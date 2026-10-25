@@ -7,8 +7,9 @@
 //! ```
 //!
 //! `<path>` is the project root (default: the working directory). The store
-//! is `--store` when given, else `<path>/.checkpoints`, the directory `init`
-//! creates there by default. Exit codes follow `verify`: 0 when the tree was
+//! is `--store` when given, else the valid root marker's store, else
+//! `<path>/.checkpoints`. Registered trees compare their own save head.
+//! Exit codes follow `verify`: 0 when the tree was
 //! fully seen, 3 (`cannot tell`) when any path was unreadable or the head
 //! could not be compared, 1 for a refusal. The `--json` document is specified
 //! in `checkpoint_workspace::status`.
@@ -20,7 +21,7 @@ use checkpoint_format::error::refusal;
 use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_fs::lexical_resolve;
 use checkpoint_workspace::saved::Saved;
-use checkpoint_workspace::{workspace_status, Vcs, WorkspaceStatus};
+use checkpoint_workspace::{workspace_status, workspace_store, Vcs, WorkspaceStatus};
 
 use crate::args::ParsedArgs;
 use crate::emit::{bytes, emit};
@@ -62,7 +63,7 @@ fn cmd_ws_status(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cl
     let store: PathBuf = if parsed.flag("store").is_some() {
         resolve_store_root(parsed)?
     } else {
-        root.join(DEFAULT_STORE_DIR)
+        workspace_store(&root)?.unwrap_or_else(|| root.join(DEFAULT_STORE_DIR))
     };
     let status = workspace_status(&root, &store)?;
     emit(parsed, &status.to_json(), &status_lines(&status), stdout)?;

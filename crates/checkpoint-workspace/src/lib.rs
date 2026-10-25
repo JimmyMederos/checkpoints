@@ -42,6 +42,7 @@ pub mod registry;
 pub mod saved;
 pub mod starter;
 pub mod status;
+mod status_identity;
 
 pub use classify::{
     classify, CannotTell, Class, Classification, IgnoredRoot, PathVerdict, Policy, Totals,
@@ -52,3 +53,4 @@ pub use policy::{PolicySource, ResolvedPolicy};
 pub use saved::{Saved, Unsaved};
 pub use starter::{write_starter, Starter};
 pub use status::{workspace_status, workspace_status_against, WorkspaceStatus, STATUS_SCHEMA};
+pub use status_identity::workspace_store;

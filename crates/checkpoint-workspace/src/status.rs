@@ -2,7 +2,8 @@
 //!
 //! [`workspace_status`] walks the tree once under the project's
 //! `.ckptignore`, asks git (side by side with the walk) what it tracks,
-//! compares the project data with the store's current head, and returns the
+//! compares the project data with the registered workspace's own head (or
+//! the store's current project head for an unmanaged tree), and returns the
 //! facts. File comparisons read current bytes even when stat metadata matches.
 //! It never writes to the tree. Ordinary status leaves the store's historical
 //! stat cache alone; named-head and fixed-policy entry points retain the shared
@@ -306,11 +307,15 @@ fn saved_json(saved: &Saved) -> JsonValue {
 /// exceeded its budget (`files/walk-budget-exceeded`). An unreadable path or
 /// ignore file is not a refusal; it is the `cannot_tell` verdict, named.
 /// Historical stat hints are neither loaded nor maintained by this entry point.
+/// Registered trees must have an agreeing marker and ready registry record;
+/// identity disagreement refuses instead of falling back to the project head.
+/// An adopted tree with no workspace save reports `no_head`.
 pub fn workspace_status(
     root: &Path,
     store_root: &Path,
 ) -> Result<WorkspaceStatus, CheckpointError> {
-    workspace_status_impl(root, store_root, None, None, false)
+    let head = crate::status_identity::head(root, store_root)?;
+    workspace_status_impl(root, store_root, head.as_deref(), None, false)
 }
 
 /// [`workspace_status`] comparing with the store's head named `head` (a
