@@ -569,3 +569,70 @@ fn retained_writable_fd_still_has_the_explicit_h76_residual() {
     assert_eq!(bytes, b"after!");
     assert_ne!(digest(&bytes), digest(b"before"));
 }
+
+#[test]
+#[ignore = "requires explicit reviewed ext4 parent; set CHECKPOINT_BROKER_TEST_PARENT"]
+fn observers_follow_real_effects_and_each_successful_directory_barrier() {
+    let fixture = Fixture::new();
+    fixture.write("file", b"original");
+    let moved_boundaries = std::cell::RefCell::new(Vec::new());
+    let mut moved = fixture
+        .protected
+        .prepare_regular(&fixture.source, "file", "leaf-1")
+        .unwrap()
+        .move_into_slot_observed(&|name| {
+            assert!(!fixture.source_path.join("file").exists());
+            assert_eq!(fs::read(fixture.slot("leaf-1")).unwrap(), b"original");
+            moved_boundaries.borrow_mut().push(name.to_string());
+        })
+        .unwrap();
+    assert_eq!(
+        *moved_boundaries.borrow(),
+        [
+            "fs:leaf-renamed",
+            "fs:leaf-bound",
+            "fs:source-synced",
+            "fs:slot-synced"
+        ]
+    );
+    let removed_boundaries = std::cell::RefCell::new(Vec::new());
+    moved
+        .compare_and_unlink_observed(8, &digest(b"original"), 1024, &|name| {
+            // In particular, the first observer is after the actual unlink;
+            // there is no externally supplied pre-unlink comparison callback.
+            assert!(!fixture.slot("leaf-1").exists());
+            removed_boundaries.borrow_mut().push(name.to_string());
+        })
+        .unwrap();
+    assert_eq!(
+        *removed_boundaries.borrow(),
+        ["fs:leaf-unlinked", "fs:unlink-dir-synced"]
+    );
+
+    fixture.write("second", b"return");
+    let mut returning = fixture
+        .protected
+        .prepare_regular(&fixture.source, "second", "leaf-2")
+        .unwrap()
+        .move_into_slot()
+        .unwrap();
+    let returned_boundaries = std::cell::RefCell::new(Vec::new());
+    returning
+        .return_to_observed(&fixture.source, "returned", &|name| {
+            assert!(!fixture.slot("leaf-2").exists());
+            assert_eq!(
+                fs::read(fixture.source_path.join("returned")).unwrap(),
+                b"return"
+            );
+            returned_boundaries.borrow_mut().push(name.to_string());
+        })
+        .unwrap();
+    assert_eq!(
+        *returned_boundaries.borrow(),
+        [
+            "fs:leaf-returned",
+            "fs:return-destination-synced",
+            "fs:return-slot-synced"
+        ]
+    );
+}

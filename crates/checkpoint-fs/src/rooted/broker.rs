@@ -299,11 +299,23 @@ fn sync_directory(dir: &StdDir, operation: &'static str) -> Result<(), Checkpoin
     }
 }
 
-fn sync_both(source: &StdDir, slot: &StdDir) -> Result<(), CheckpointError> {
+fn sync_both(
+    source: &StdDir,
+    slot: &StdDir,
+    boundary: &dyn Fn(&str),
+    source_boundary: &str,
+    slot_boundary: &str,
+) -> Result<(), CheckpointError> {
     // Attempt both barriers even if the first fails. Neither error can turn
     // an already-completed namespace move into a no-effect report.
     let source_result = sync_directory(source, "sync source parent");
+    if source_result.is_ok() {
+        boundary(source_boundary);
+    }
     let slot_result = sync_directory(slot, "sync protected slot");
+    if slot_result.is_ok() {
+        boundary(slot_boundary);
+    }
     match (source_result, slot_result) {
         (Ok(()), Ok(())) => Ok(()),
         (source, slot) => {
@@ -563,6 +575,16 @@ impl<'a> PreparedLeaf<'a> {
     /// Move exactly one leaf with no replacement/fallback. Every error
     /// leaves its possible protected occupant intact. No Drop rolls back.
     pub fn move_into_slot(self) -> Result<MovedLeaf<'a>, CheckpointError> {
+        self.move_into_slot_observed(&|_| {})
+    }
+
+    /// Observe actual namespace and directory-barrier boundaries for a
+    /// separately reviewed fixture controller. The filesystem layer reads
+    /// no environment and gives the callback no extra authority.
+    pub fn move_into_slot_observed(
+        self,
+        boundary: &dyn Fn(&str),
+    ) -> Result<MovedLeaf<'a>, CheckpointError> {
         let (fresh_parent, fresh_name) = self
             .protected
             .source_parent(self.source, &self.source_rel)?;
@@ -632,6 +654,7 @@ impl<'a> PreparedLeaf<'a> {
                     "unconfirmed",
                 )
             })?;
+        boundary("fs:leaf-renamed");
         // Even a type/identity substitution is retained intact. Never
         // descend into a moved directory or remove a mismatched occupant.
         let checked = (|| {
@@ -648,7 +671,14 @@ impl<'a> PreparedLeaf<'a> {
                     "moved entry differs from the held pre-move inode",
                 ));
             }
-            sync_both(&self.source_parent, &self.slot)?;
+            boundary("fs:leaf-bound");
+            sync_both(
+                &self.source_parent,
+                &self.slot,
+                boundary,
+                "fs:source-synced",
+                "fs:slot-synced",
+            )?;
             Ok(moved)
         })()
         .map_err(|error| slot_error(error, &self.slot_id, "after-move", "retained"))?;
@@ -718,6 +748,18 @@ impl MovedLeaf<'_> {
         expected_len: u64,
         expected_sha256: &str,
         max_bytes: u64,
+    ) -> Result<(), CheckpointError> {
+        self.compare_and_unlink_observed(expected_len, expected_sha256, max_bytes, &|_| {})
+    }
+
+    /// The observer runs only AFTER unlink and AFTER its directory sync.
+    /// It can never insert a wait between final comparison and unlink.
+    pub fn compare_and_unlink_observed(
+        &mut self,
+        expected_len: u64,
+        expected_sha256: &str,
+        max_bytes: u64,
+        boundary: &dyn Fn(&str),
     ) -> Result<(), CheckpointError> {
         self.revalidate()?;
         if expected_sha256.len() != 64
@@ -790,6 +832,7 @@ impl MovedLeaf<'_> {
             )
         })?;
         self.removed = true;
+        boundary("fs:leaf-unlinked");
         sync_directory(&self.slot, "sync removed protected leaf").map_err(|error| {
             slot_error(
                 error,
@@ -797,7 +840,9 @@ impl MovedLeaf<'_> {
                 "after-unlink",
                 "removed-durability-unconfirmed",
             )
-        })
+        })?;
+        boundary("fs:unlink-dir-synced");
+        Ok(())
     }
 
     /// Return to a freshly authorized U-owned destination. No old source
@@ -806,6 +851,17 @@ impl MovedLeaf<'_> {
         &mut self,
         destination: &StdRootedDir,
         rel: &str,
+    ) -> Result<(), CheckpointError> {
+        self.return_to_observed(destination, rel, &|_| {})
+    }
+
+    /// Observe return's actual no-replace rename and both successful
+    /// directory barriers. No callback authorizes source-path replay.
+    pub fn return_to_observed(
+        &mut self,
+        destination: &StdRootedDir,
+        rel: &str,
+        boundary: &dyn Fn(&str),
     ) -> Result<(), CheckpointError> {
         self.revalidate()?;
         let (parent, name) = self.protected.source_parent(destination, rel)?;
@@ -820,7 +876,15 @@ impl MovedLeaf<'_> {
                 )
             })?;
         self.removed = true;
-        sync_both(&parent, &self.slot).map_err(|error| {
+        boundary("fs:leaf-returned");
+        sync_both(
+            &parent,
+            &self.slot,
+            boundary,
+            "fs:return-destination-synced",
+            "fs:return-slot-synced",
+        )
+        .map_err(|error| {
             slot_error(
                 error,
                 &self.slot_id,
