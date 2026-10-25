@@ -145,6 +145,20 @@ fn parent(path: &Path) -> Result<(&Path, &str), CheckpointError> {
 }
 
 impl LinkedSession {
+    /// Fresh managed admission after the trusted supervisor has closed its
+    /// writer domain and transferred a one-use, enrollment-bound handover.
+    /// Capture begins only after consuming that authority. Ordinary `begin`
+    /// remains the separately labelled adversarial protocol experiment.
+    pub fn begin_managed(
+        &self,
+        handover: crate::managed_writer::WriterHandover,
+        now_ms: u64,
+        boundary: &dyn Fn(&str),
+    ) -> Result<JsonObject, CheckpointError> {
+        handover.authorize(&self.config)?;
+        self.begin(now_ms, boundary)
+    }
+
     pub fn open(config: LinkedConfig) -> Result<Self, CheckpointError> {
         state::validate_config(&config)?;
         let registration = |protected_identity, source_identity| Registration {

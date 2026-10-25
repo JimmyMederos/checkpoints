@@ -340,8 +340,29 @@ mod app {
                 .payload,
             );
         }
+        let handover = if command == "managed-transact" {
+            let fd = std::env::var("CHECKPOINT_MANAGED_HANDOVER_FD")
+                .ok()
+                .and_then(|value| value.parse::<u32>().ok())
+                .ok_or_else(|| fail("managed-transact requires supervisor handover channel"))?;
+            Some(
+                checkpoint_workspace::managed_writer::WriterHandover::read_from_supervisor_pipe(
+                    fd, &config,
+                )?,
+            )
+        } else {
+            None
+        };
         let session = LinkedSession::open(config.clone())?;
         match command {
+            "managed-transact" => {
+                session.begin_managed(
+                    handover.ok_or_else(|| fail("missing managed handover"))?,
+                    now,
+                    &boundary,
+                )?;
+                session.apply(&boundary)
+            }
             "begin" => session.begin(now, &boundary),
             "transact" => {
                 session.begin(now, &boundary)?;
