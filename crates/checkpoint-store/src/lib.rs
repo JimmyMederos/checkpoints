@@ -22,9 +22,9 @@
 
 #![forbid(unsafe_code)]
 
-pub mod broker_pins;
 #[cfg(all(feature = "broker-prototype", target_os = "linux"))]
 pub mod broker;
+pub mod broker_pins;
 
 mod gc;
 pub mod heads;

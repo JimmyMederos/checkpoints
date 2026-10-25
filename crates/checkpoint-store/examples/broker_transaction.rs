@@ -139,10 +139,9 @@ mod app {
             BrokerPins::enable_fresh(initialized.store.publisher(), &config.instance_id)?;
             return Ok(JsonObject::from([("enrolled", JsonValue::Bool(true))]));
         }
-        // Validate enrollment through the same session even for the diagnostic
-        // collector/head operations; dropping it before GC permits real
-        // collection independently of the broker executor guard.
-        if command == "gc" {
+        // Fixture head removal and real GC share store admission, but do not
+        // acquire the transaction executor guard. Both may run while it pauses.
+        if matches!(command, "gc" | "remove-heads") {
             // GC may run while another transaction executor holds its guard.
             // Only the separately registered B-private store boundary is needed.
             let _boundary = ProtectedRoot::open(
@@ -157,6 +156,38 @@ mod app {
             )?;
             let publisher = checkpoint_store::Publisher::open(&config.store)?;
             BrokerPins::open(&publisher, &config.instance_id)?;
+            if command == "remove-heads" {
+                return checkpoint_store::with_lock(
+                    &config.store,
+                    "broker-fixture-remove-heads",
+                    |_| {
+                        let reader = checkpoint_history::StoreReader::new(&config.store);
+                        let mut removed = Vec::new();
+                        for head in reader
+                            .heads
+                            .list()
+                            .map_err(|e| e.into_checkpoint("list fixture heads"))?
+                        {
+                            let name = head
+                                .as_object()
+                                .and_then(|h| h.get("name"))
+                                .and_then(JsonValue::as_str)
+                                .ok_or_else(|| fail("invalid fixture head"))?;
+                            if !name.starts_with(&format!("broker-{}-", config.operation_id)) {
+                                return Err(fail("fixture has an unrelated head"));
+                            }
+                            checkpoint_store::HeadStore::new(&publisher).delete(name)?;
+                            removed.push(JsonValue::from(name));
+                        }
+                        checkpoint_fs::PlatformRootedDir::open(&config.store)?
+                            .sync_directory("heads")?;
+                        Ok(JsonObject::from([(
+                            "removed_heads",
+                            JsonValue::Array(removed),
+                        )]))
+                    },
+                );
+            }
             return Ok(
                 checkpoint_store::garbage_collect(checkpoint_store::GcRequest {
                     root: config.store,
@@ -183,35 +214,6 @@ mod app {
                 &args[3],
                 &boundary,
             ),
-            "remove-heads" => {
-                let publisher = checkpoint_store::Publisher::open(&config.store)?;
-                checkpoint_store::with_lock(&config.store, "broker-fixture-remove-heads", |_| {
-                    let reader = checkpoint_history::StoreReader::new(&config.store);
-                    let mut removed = Vec::new();
-                    for head in reader
-                        .heads
-                        .list()
-                        .map_err(|e| e.into_checkpoint("list fixture heads"))?
-                    {
-                        let name = head
-                            .as_object()
-                            .and_then(|h| h.get("name"))
-                            .and_then(JsonValue::as_str)
-                            .ok_or_else(|| fail("invalid fixture head"))?;
-                        if !name.starts_with(&format!("broker-{}-", config.operation_id)) {
-                            return Err(fail("fixture has an unrelated head"));
-                        }
-                        checkpoint_store::HeadStore::new(&publisher).delete(name)?;
-                        removed.push(JsonValue::from(name));
-                    }
-                    checkpoint_fs::PlatformRootedDir::open(&config.store)?
-                        .sync_directory("heads")?;
-                    Ok(JsonObject::from([(
-                        "removed_heads",
-                        JsonValue::Array(removed),
-                    )]))
-                })
-            }
             _ => Err(fail("unknown command")),
         }
     }
