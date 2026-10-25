@@ -18,6 +18,12 @@ fn checkpoint_ids(values: &[String]) -> JsonValue {
 
 fn linked_plan(publisher: &Publisher, ids: &[String]) -> JsonObject {
     let store = publisher.rooted().identity();
+    // These are enrollment labels, not source-effect authority. Derive native
+    // absolute labels so the store protocol scenarios also run on Windows.
+    let base = publisher.paths().root.parent().unwrap();
+    let workspace_path = base.join("enrolled").join("lane");
+    let common_path = base.join("git");
+    let git_path = common_path.join("worktrees").join("lane");
     let entry = |key: &str, role: &str, path: &str, kind: &str, slot: Option<&str>, inode| {
         JsonValue::Object(JsonObject::from([
             ("key", JsonValue::from(key)),
@@ -34,11 +40,17 @@ fn linked_plan(publisher: &Publisher, ids: &[String]) -> JsonObject {
         ("operation_id", JsonValue::from("linked-op")),
         ("project_id", JsonValue::from("project")),
         ("workspace_id", JsonValue::from("ws-abcd")),
-        ("workspace_path", JsonValue::from("/enrolled/lane")),
+        (
+            "workspace_path",
+            JsonValue::from(workspace_path.to_str().unwrap()),
+        ),
         ("worktree_id", JsonValue::from("lane")),
         ("marker_nonce", JsonValue::from("nonce")),
-        ("git_path", JsonValue::from("/git/worktrees/lane")),
-        ("common_path", JsonValue::from("/git")),
+        ("git_path", JsonValue::from(git_path.to_str().unwrap())),
+        (
+            "common_path",
+            JsonValue::from(common_path.to_str().unwrap()),
+        ),
         ("project_uid", JsonValue::Int(1000)),
         ("mount_id", JsonValue::from("1")),
         ("source_identity", observed(1, 2)),
@@ -140,11 +152,11 @@ fn completed(plan: &JsonObject, receipt: &PinGeneration) -> JsonObject {
     terminal
 }
 
-fn workspace(receipt: &PinGeneration) -> JsonObject {
+fn workspace(plan: &JsonObject, receipt: &PinGeneration) -> JsonObject {
     JsonObject::from([
         ("schema", JsonValue::Int(1)),
         ("workspace_id", JsonValue::from("ws-abcd")),
-        ("path", JsonValue::from("/enrolled/lane")),
+        ("path", plan.get("workspace_path").unwrap().clone()),
         ("project_id", JsonValue::from("project")),
         ("marker_nonce", JsonValue::from("nonce")),
         ("backend", JsonValue::from("broker-linked-prototype")),
@@ -224,7 +236,7 @@ fn linked_parent_union_survives_real_gc_restart_and_releases_only_complete_works
     write_object(
         &publisher,
         "workspaces/ws-abcd.json",
-        &workspace(&second),
+        &workspace(&plan, &second),
         false,
     );
     for mode in ["old-generation", "missing-union-member"] {
@@ -295,7 +307,7 @@ fn linked_plan_and_terminal_cannot_omit_roots_entries_or_change_initial_union() 
     write_object(
         &publisher,
         "workspaces/ws-abcd.json",
-        &workspace(&receipt),
+        &workspace(&plan, &receipt),
         false,
     );
     let terminal = completed(&plan, &receipt);
@@ -360,7 +372,7 @@ fn linked_workspace_wrong_state_identity_operation_or_backend_cannot_release() {
         &completed(&plan, &receipt),
         true,
     );
-    let valid = workspace(&receipt);
+    let valid = workspace(&plan, &receipt);
     for (key, value) in [
         ("state", "reclaiming"),
         ("workspace_id", "ws-bad"),
