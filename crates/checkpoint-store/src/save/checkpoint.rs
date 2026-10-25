@@ -202,9 +202,9 @@ mod tests;
 /// every given lane is already on the tip under the codec this engine writes,
 /// and its manifest payload is byte-identical to the new one apart from
 /// `captured_at` (the capture time, which differs on every save by
-/// construction). Lanes the save does not give are carried forward from the
-/// tip unchanged anyway. Anything that cannot be read or does not match
-/// answers `None`: the save is then written as usual.
+/// construction). The resulting lane membership must also match: omitted
+/// known lanes are dropped by normal publication, while unknown/newer lanes
+/// carry forward. Anything unreadable or different answers `None`.
 fn identical_tip(
     publisher: &Publisher,
     records: &RecordStoreReader,
@@ -218,6 +218,7 @@ fn identical_tip(
     };
     let registry = checkpoint_history::lanes::LaneRegistryReader::engine_lanes();
     let blobs = publisher.blob_reader()?;
+    let mut captured = JsonObject::new();
     for (name, payload) in lanes {
         let Ok(lane) = registry.get(name) else {
             return Ok(None);
@@ -249,6 +250,15 @@ fn identical_tip(
         if comparable(theirs)? != comparable(payload)? {
             return Ok(None);
         }
+        captured.set(name, JsonValue::Object(entry.clone()));
+    }
+    // Every supplied entry above is exactly one of the stored entries. The
+    // shared publication rule can only drop omitted known lanes; comparing
+    // cardinality therefore checks the full prospective membership without
+    // making a second, divergent copy of the carry-forward predicate.
+    if super::prefix::carry_lanes_forward(Some(stored), &captured, &registry).len() != stored.len()
+    {
+        return Ok(None);
     }
     Ok(Some(record))
 }
