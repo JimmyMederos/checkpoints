@@ -212,6 +212,13 @@ pub fn plan(
     record: Record,
     options: &ReclaimOptions,
 ) -> Result<Plan, CheckpointError> {
+    if record.backend == "broker-linked-prototype" {
+        return Err(refusal(
+            "ws/vcs-unsupported",
+            "this workspace belongs to the explicit linked broker prototype",
+            JsonObject::new(),
+        ));
+    }
     match record.state.as_str() {
         STATE_RECLAIMED => return Ok(Plan::AlreadyReclaimed(Box::new(record))),
         STATE_DAMAGED => {

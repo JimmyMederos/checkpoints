@@ -9,6 +9,12 @@ publish = false
 [features]
 # Read-only, unshipped consumer qualification; ordinary callers stay unchanged.
 native-linked-eligibility = ["dep:checkpoint-gitread"]
+# Unshipped Linux linked-worktree transaction; no ordinary caller activation.
+broker-linked-prototype = ["native-linked-eligibility", "checkpoint-store/broker-prototype", "checkpoint-fs/broker-prototype"]
+
+[[example]]
+name = "linked_transaction"
+required-features = ["broker-linked-prototype"]
 
 [dependencies]
 # Ordinary VCS callers retain the existing Git delegation. The optional
