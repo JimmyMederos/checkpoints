@@ -95,6 +95,15 @@ pub struct LinkedSession {
     _executor: File,
     admission: RefCell<Option<Admission>>,
     applied: Cell<bool>,
+    executing: Cell<bool>,
+}
+
+struct ExecutionHold<'a>(&'a Cell<bool>);
+
+impl Drop for ExecutionHold<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
 }
 
 pub(super) fn failure(message: &str) -> CheckpointError {
@@ -193,11 +202,19 @@ impl LinkedSession {
             _executor: executor,
             admission: RefCell::new(None),
             applied: Cell::new(false),
+            executing: Cell::new(false),
         })
     }
 
     fn pins(&self) -> Result<BrokerPins<'_>, CheckpointError> {
         BrokerPins::open(&self.publisher, &self.config.instance_id)
+    }
+
+    fn enter_execution(&self) -> Result<ExecutionHold<'_>, CheckpointError> {
+        if self.executing.replace(true) {
+            return Err(failure("linked effects are already executing"));
+        }
+        Ok(ExecutionHold(&self.executing))
     }
 
     fn managed(
@@ -437,9 +454,10 @@ impl LinkedSession {
             .pins()?
             .begin_linked(&self.config.operation_id, &journal.checkpoint_ids)?;
         journal.generation = pin.generation;
+        boundary("linked-pin-durable-before-journal");
         journal.write(&self.authority, &self.config)?;
         boundary("linked-pin-admitted");
-        self.write_registry(&journal, now_ms, false)?;
+        self.write_registry(&journal, now_ms, "reclaiming")?;
         self.admission.replace(Some(Admission {
             source,
             git,
@@ -548,6 +566,13 @@ impl LinkedSession {
     /// Sole fresh execution, requiring all original live handles. No pin
     /// release occurs here: callers can verify recovery/GC before `finish`.
     pub fn apply(&self, boundary: &dyn Fn(&str)) -> Result<JsonObject, CheckpointError> {
+        let mut journal = Journal::read(&self.authority, &self.config)?;
+        if journal.state != "active" {
+            return Err(failure(
+                "terminal linked operation cannot apply source effects",
+            ));
+        }
+        let _execution = self.enter_execution()?;
         if self.applied.replace(true) {
             return Err(failure(
                 "linked source moves require one fresh in-process admission",
@@ -557,7 +582,6 @@ impl LinkedSession {
         let admission = admission_ref
             .as_mut()
             .ok_or_else(|| failure("restart cannot replay linked source paths"))?;
-        let mut journal = Journal::read(&self.authority, &self.config)?;
         self.validate_pin(&journal)?;
         let enrollment = LinkedEnrollment {
             work_tree_path: self.config.workspace.clone(),
@@ -759,9 +783,15 @@ impl LinkedSession {
     /// remains incomplete and pinned, even when it physically succeeded.
     pub fn resume(&self, boundary: &dyn Fn(&str)) -> Result<JsonObject, CheckpointError> {
         let mut journal = Journal::read(&self.authority, &self.config)?;
+        if journal.state == "preserved" {
+            return Err(failure(
+                "preserved linked operation cannot resume deletion; recover its archives",
+            ));
+        }
         if journal.state == "complete" {
             return journal.value(&self.config);
         }
+        let _execution = self.enter_execution()?;
         self.validate_pin(&journal)?;
         for index in 0..journal.entries.len() {
             let entry = journal.entries[index].clone();
@@ -839,7 +869,160 @@ impl LinkedSession {
     }
 
     pub fn inspect(&self) -> Result<JsonObject, CheckpointError> {
-        Journal::read(&self.authority, &self.config)?.value(&self.config)
+        if self
+            .authority
+            .metadata(&state::journal_path(&self.config))?
+            .is_none()
+        {
+            let journal = Journal::read_initial_plan(&self.authority, &self.config)?;
+            let mut value = journal.value(&self.config)?;
+            value.set("state", JsonValue::from("before-effects"));
+            value.set("next_action", JsonValue::from("abandon-before-effects"));
+            return Ok(value);
+        }
+        let journal = Journal::read(&self.authority, &self.config)?;
+        if journal.state == "preserved" {
+            self.preserved_value(&journal)
+        } else {
+            journal.value(&self.config)
+        }
+    }
+
+    /// Stop this operation permanently without guessing physical outcomes.
+    /// The original immutable union remains pinned as a retained archive.
+    /// Source names and protected slots are never changed or returned. This
+    /// does not certify that retained writers stopped or capture later edits.
+    pub fn preserve(
+        &self,
+        now_ms: u64,
+        boundary: &dyn Fn(&str),
+    ) -> Result<JsonObject, CheckpointError> {
+        let journal = Journal::read(&self.authority, &self.config)?;
+        self.preserve_journal(journal, now_ms, boundary)
+    }
+
+    /// Resolve an interruption between immutable plan creation and first
+    /// outcome-journal publication. Only the trusted, process-kill protocol
+    /// qualifies: no external journal removal or store repair is supported.
+    /// Register/verify retention before publishing the preserved outcome;
+    /// source execution is never admitted by this method.
+    pub fn abandon_before_effects(
+        &self,
+        now_ms: u64,
+        boundary: &dyn Fn(&str),
+    ) -> Result<JsonObject, CheckpointError> {
+        if self
+            .authority
+            .metadata(&state::journal_path(&self.config))?
+            .is_some()
+        {
+            let journal = Journal::read(&self.authority, &self.config)?;
+            if journal.state == "preserved" {
+                return self.preserve_journal(journal, now_ms, boundary);
+            }
+            return Err(failure("outcome journal exists; use preserve instead"));
+        }
+        let mut journal = Journal::read_initial_plan(&self.authority, &self.config)?;
+        let pin = self
+            .pins()?
+            .begin_linked(&self.config.operation_id, &journal.checkpoint_ids)?;
+        journal.generation = pin.generation;
+        boundary("linked-abandon-pin-retained");
+        self.preserve_journal(journal, now_ms, boundary)
+    }
+
+    fn preserve_journal(
+        &self,
+        mut journal: Journal,
+        now_ms: u64,
+        boundary: &dyn Fn(&str),
+    ) -> Result<JsonObject, CheckpointError> {
+        if self.executing.get() {
+            return Err(failure(
+                "cannot preserve while linked effects are executing",
+            ));
+        }
+        if journal.state == "complete" {
+            return Err(failure("complete linked operation cannot become preserved"));
+        }
+        self.validate_pin(&journal)?;
+        if journal.state != "preserved" {
+            journal.state = "preserved".to_string();
+            // This terminal fence precedes the registry update. A crash here
+            // forbids further effects; preserve retries finish the registry.
+            journal.write(&self.authority, &self.config)?;
+            self.admission.borrow_mut().take();
+            boundary("linked-preserved-journal-durable");
+        }
+        self.write_registry(&journal, now_ms, "preserved")?;
+        boundary("linked-preserved-registry-durable");
+        self.preserved_value(&journal)
+    }
+
+    fn preserved_value(&self, journal: &Journal) -> Result<JsonObject, CheckpointError> {
+        let mut value = journal.value(&self.config)?;
+        value.set("terminal", JsonValue::Bool(true));
+        value.set("reclaimed", JsonValue::Bool(false));
+        value.set("bytes_freed", JsonValue::Null);
+        value.set(
+            "archive_retention",
+            JsonValue::from("parent-pin-retained-no-expiry"),
+        );
+        value.set("physical_cleanup", JsonValue::from("disabled"));
+        value.set("preservation_scope", JsonValue::from(
+            "original archives and remaining physical artifacts; later writes are not certified captured",
+        ));
+        value.set(
+            "uncertain_entry_keys",
+            JsonValue::Array(
+                journal
+                    .entries
+                    .iter()
+                    .filter(|entry| {
+                        matches!(
+                            entry.disposition.as_str(),
+                            "prepared" | "delete-intent" | "root-intent"
+                        )
+                    })
+                    .map(|entry| JsonValue::from(entry.key.clone()))
+                    .collect(),
+            ),
+        );
+        let mut locations = Vec::new();
+        for entry in &journal.entries {
+            let source = match entry.source_role.as_str() {
+                "worktree" => self.config.workspace.join(&entry.path),
+                "admin" => self.config.git.join(&entry.path),
+                "worktree-parent" => self.config.workspace.clone(),
+                "admin-parent" => self.config.git.clone(),
+                _ => return Err(failure("unknown retained linked source role")),
+            };
+            locations.push(JsonValue::Object(JsonObject::from([
+                ("key", JsonValue::from(entry.key.clone())),
+                ("source_path", JsonValue::from(path_text(&source)?)),
+                (
+                    "protected_slot",
+                    match &entry.slot_id {
+                        Some(slot) => JsonValue::from(path_text(
+                            &self.config.protected.join(slot).join("old"),
+                        )?),
+                        None => JsonValue::Null,
+                    },
+                ),
+                ("disposition", JsonValue::from(entry.disposition.clone())),
+            ])));
+        }
+        value.set("enrolled_locations", JsonValue::Array(locations));
+        value.set(
+            "location_note",
+            JsonValue::from("locations may be absent or changed; absence is not removal proof"),
+        );
+        value.set("next_steps", JsonValue::Array([
+            "Recover worktree_checkpoint and common_checkpoint with the independent linked archive reader into separate fresh private outputs.",
+            "Keep original paths and protected slots: they may hold edits newer than those archives. No artifact export or cleanup has occurred.",
+            "Archived Git pointers retain their original bytes; relocation is a separate operation on recovered copies.",
+        ].into_iter().map(JsonValue::from).collect()));
+        Ok(value)
     }
 
     /// Commit actual workspace state before the parent's terminal receipt and
@@ -851,6 +1034,11 @@ impl LinkedSession {
         boundary: &dyn Fn(&str),
     ) -> Result<JsonObject, CheckpointError> {
         let mut journal = Journal::read(&self.authority, &self.config)?;
+        if journal.state == "preserved" {
+            return Err(failure(
+                "preserved linked operation cannot finish deletion; archives remain retained",
+            ));
+        }
         if journal
             .entries
             .iter()
@@ -860,7 +1048,7 @@ impl LinkedSession {
         }
         if journal.state != "complete" {
             self.validate_pin(&journal)?;
-            self.write_registry(&journal, now_ms, true)?;
+            self.write_registry(&journal, now_ms, "reclaimed")?;
             boundary("linked-registry-reclaimed-durable");
             journal.state = "complete".to_string();
             journal.write(&self.authority, &self.config)?;
@@ -875,8 +1063,10 @@ impl LinkedSession {
         &self,
         journal: &Journal,
         now_ms: u64,
-        done: bool,
+        lifecycle: &str,
     ) -> Result<(), CheckpointError> {
+        let done = lifecycle == "reclaimed";
+        let preserved = lifecycle == "preserved";
         let ts = checkpoint_store::iso_ms_utc(
             i64::try_from(now_ms).map_err(|_| failure("invalid linked clock"))?,
         );
@@ -911,6 +1101,15 @@ impl LinkedSession {
                         "existing workspace record is not this linked operation",
                     ));
                 }
+                if preserved && record.state == "preserved" {
+                    return Ok(());
+                }
+                if preserved && record.state != "reclaiming"
+                    && !(record.state == "reclaimed"
+                        && journal.entries.iter().all(|entry| entry.disposition == "removed"))
+                {
+                    return Err(failure("only an active linked registry record can be preserved"));
+                }
             } else if done {
                 return Err(failure(
                     "missing active workspace record cannot become reclaimed",
@@ -925,7 +1124,7 @@ impl LinkedSession {
                 base_vcs_rev: None,
                 policy_hash: None,
                 backend: "broker-linked-prototype".to_string(),
-                state: if done { "reclaimed" } else { "reclaiming" }.to_string(),
+                state: lifecycle.to_string(),
                 created_at: previous
                     .as_ref()
                     .map(|record| record.created_at.clone())
@@ -935,7 +1134,7 @@ impl LinkedSession {
                 marker_nonce: self.config.marker_nonce.clone(),
                 reclaim: Some(ReclaimInfo {
                     op: self.config.operation_id.clone(),
-                    phase: if done { "done" } else { "intent" }.to_string(),
+                    phase: if done { "done" } else if preserved { "preserved" } else { "intent" }.to_string(),
                     trash_path: path_text(&self.config.protected)?.to_string(),
                     dir_identity: Some(format!(
                         "{}:{}",
@@ -972,16 +1171,17 @@ impl LinkedSession {
                         admin_dir: path_text(&self.config.git)?.to_string(),
                         common_dir: path_text(&self.config.common)?.to_string(),
                         gitdir_expect: path_text(&self.config.workspace.join(".git"))?.to_string(),
-                        state: if done { "done" } else { "pending" }.to_string(),
+                        state: if done { "done" } else if preserved { "preserved" } else { "pending" }.to_string(),
                         detail: Some(
                             "fresh B-controlled linked prototype; complete opaque common rescue"
                                 .to_string(),
                         ),
                     }),
-                    note: Some(
+                    note: Some(if preserved {
+                        "terminal preservation; original archive pins retained indefinitely; physical artifacts unchanged; no removal or freed-space claim"
+                    } else {
                         "unshipped broker-linked-prototype; no physical freed-space claim"
-                            .to_string(),
-                    ),
+                    }.to_string()),
                 }),
             };
             registry.write_record(&self.authority, &record)

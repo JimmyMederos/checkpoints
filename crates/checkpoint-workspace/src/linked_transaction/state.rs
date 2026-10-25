@@ -333,15 +333,47 @@ impl Journal {
     ) -> Result<Self, CheckpointError> {
         let current = read_stamped(authority, &journal_path(config))?;
         let plan = read_stamped(authority, &plan_path(config))?;
+        Self::decode(&current, &plan, config)
+    }
+
+    /// The trusted store has an immutable plan but no outcome journal. In
+    /// this process-kill protocol effects require that journal first. Never
+    /// use this path to repair a missing journal after external store damage.
+    pub fn read_initial_plan(
+        authority: &PlatformRootedDir,
+        config: &LinkedConfig,
+    ) -> Result<Self, CheckpointError> {
+        if authority.metadata(&journal_path(config))?.is_some() {
+            return Err(failure("outcome journal exists; use preserve instead"));
+        }
+        let plan = read_stamped(authority, &plan_path(config))?;
+        let journal = Self::decode(&plan, &plan, config)?;
+        if journal.state != "active"
+            || journal.generation != 1
+            || journal
+                .entries
+                .iter()
+                .any(|entry| entry.disposition != "pending")
+        {
+            return Err(failure("immutable initial plan is not before effects"));
+        }
+        Ok(journal)
+    }
+
+    fn decode(
+        current: &JsonObject,
+        plan: &JsonObject,
+        config: &LinkedConfig,
+    ) -> Result<Self, CheckpointError> {
         for (key, value) in projection(config)?.iter() {
             if plan.get(key) != Some(value) || current.get(key) != Some(value) {
                 return Err(failure("linked journal enrollment differs from supervisor"));
             }
         }
-        let digest = linked_plan_digest(&plan)?;
-        if text(&plan, "plan_digest")? != digest
-            || text(&current, "plan_digest")? != digest
-            || linked_plan_digest(&current)? != digest
+        let digest = linked_plan_digest(plan)?;
+        if text(plan, "plan_digest")? != digest
+            || text(current, "plan_digest")? != digest
+            || linked_plan_digest(current)? != digest
         {
             return Err(failure(
                 "linked journal differs from immutable plan membership",
@@ -397,18 +429,18 @@ impl Journal {
                 return Err(failure("duplicate linked checkpoint ID"));
             }
         }
-        let worktree_checkpoint = text(&current, "worktree_checkpoint")?.to_string();
-        let common_checkpoint = text(&current, "common_checkpoint")?.to_string();
+        let worktree_checkpoint = text(current, "worktree_checkpoint")?.to_string();
+        let common_checkpoint = text(current, "common_checkpoint")?.to_string();
         if !ids.contains(&worktree_checkpoint) || !ids.contains(&common_checkpoint) {
             return Err(failure("full linked rescue IDs absent from parent union"));
         }
-        let state = text(&current, "state")?.to_string();
-        if !["active", "complete"].contains(&state.as_str())
+        let state = text(current, "state")?.to_string();
+        if !["active", "complete", "preserved"].contains(&state.as_str())
             || (state == "complete" && entries.iter().any(|entry| entry.disposition != "removed"))
         {
             return Err(failure("invalid linked terminal state"));
         }
-        let generation = number(&current, "pin_generation")?;
+        let generation = number(current, "pin_generation")?;
         if generation == 0 || generation > 256 {
             return Err(failure("invalid linked pin generation"));
         }
@@ -487,4 +519,105 @@ pub(super) fn validate_config(config: &LinkedConfig) -> Result<(), CheckpointErr
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn fixture() -> (LinkedConfig, Journal) {
+        let identity = HandleIdentity {
+            device: 1,
+            inode: 2,
+        };
+        let config = LinkedConfig {
+            store: PathBuf::from("/fixture/store"),
+            workspace: PathBuf::from("/fixture/lane"),
+            git: PathBuf::from("/fixture/common/worktrees/lane"),
+            common: PathBuf::from("/fixture/common"),
+            protected: PathBuf::from("/fixture/protected"),
+            store_identity: identity,
+            source_identity: identity,
+            source_parent_identity: identity,
+            git_identity: identity,
+            git_parent_identity: identity,
+            common_identity: identity,
+            protected_identity: identity,
+            instance_id: "instance".into(),
+            operation_id: "operation".into(),
+            project_id: "project".into(),
+            workspace_id: "ws-0123".into(),
+            worktree_id: "lane".into(),
+            marker_nonce: "nonce".into(),
+            project_uid: 1001,
+            trusted_admin_uid: 1000,
+            mount_id: 1,
+            keep_branch: true,
+        };
+        let mut file = Entry::managed("worktree", "file.txt", identity, 0o640);
+        file.kind = "file".into();
+        file.key = "file".into();
+        file.slot_id = Some("slot".into());
+        file.checkpoint_id = "a".repeat(64);
+        file.record_path = "file.txt".into();
+        file.hash = "c".repeat(64);
+        file.size = 7;
+        let mut source = Entry::managed("worktree-parent", "lane", identity, 0o700);
+        source.key = "source".into();
+        let mut admin = Entry::managed("admin-parent", "lane", identity, 0o700);
+        admin.key = "admin".into();
+        let journal = Journal {
+            entries: vec![file, source, admin],
+            checkpoint_ids: vec!["a".repeat(64), "b".repeat(64)],
+            worktree_checkpoint: "a".repeat(64),
+            common_checkpoint: "b".repeat(64),
+            generation: 1,
+            state: "active".into(),
+        };
+        (config, journal)
+    }
+
+    #[test]
+    fn preserved_terminal_keeps_uncertain_and_acknowledged_outcomes_distinct() {
+        let (config, mut journal) = fixture();
+        let plan = journal.value(&config).unwrap();
+        journal.entries[0].disposition = "prepared".into();
+        journal.entries[1].disposition = "root-intent".into();
+        journal.entries[2].disposition = "removed".into();
+        journal.state = "preserved".into();
+        let decoded = Journal::decode(&journal.value(&config).unwrap(), &plan, &config).unwrap();
+        assert_eq!(decoded.state, "preserved");
+        assert_eq!(decoded.entries, journal.entries);
+        assert_eq!(decoded.checkpoint_ids, journal.checkpoint_ids);
+        journal.state = "complete".into();
+        assert!(Journal::decode(&journal.value(&config).unwrap(), &plan, &config).is_err());
+    }
+
+    #[test]
+    fn before_effects_resolution_requires_absent_journal_and_unchanged_initial_plan() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "linked-plan-{}-{}",
+            std::process::id(),
+            SERIAL.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&path).unwrap();
+        let authority = PlatformRootedDir::open(&path).unwrap();
+        authority.ensure_dir_all("linked-ops").unwrap();
+        let (config, journal) = fixture();
+        write_plan(&authority, &config, &journal).unwrap();
+        let initial = Journal::read_initial_plan(&authority, &config).unwrap();
+        assert_eq!(initial.entries, journal.entries);
+        assert_eq!(initial.state, "active");
+        // Even unreadable/invalid current authority must never be replaced
+        // from a plan merely because it cannot be decoded.
+        authority
+            .create_file_exclusive_durable(&journal_path(&config), b"invalid")
+            .unwrap();
+        assert!(Journal::read_initial_plan(&authority, &config).is_err());
+        assert!(Journal::read(&authority, &config).is_err());
+        std::fs::remove_dir_all(path).unwrap();
+    }
 }

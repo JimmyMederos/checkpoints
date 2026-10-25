@@ -350,6 +350,8 @@ mod app {
             "apply" => session.apply(&boundary),
             "resume" => session.resume(&boundary),
             "finish" => session.finish(now, &boundary),
+            "preserve" => session.preserve(now, &boundary),
+            "abandon-before-effects" => session.abandon_before_effects(now, &boundary),
             "status" => session.inspect(),
             _ => Err(fail("unknown command")),
         }
