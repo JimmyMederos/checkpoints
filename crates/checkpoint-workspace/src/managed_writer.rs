@@ -49,6 +49,11 @@ fn enrollment(config: &LinkedConfig) -> Result<JsonObject, CheckpointError> {
     ]))
 }
 
+fn matches_enrollment(actual: &JsonValue, expected: &JsonObject) -> Result<bool, CheckpointError> {
+    Ok(checkpoint_format::canonical_bytes(actual)?
+        == checkpoint_format::canonical_bytes(&JsonValue::Object(expected.clone()))?)
+}
+
 impl WriterHandover {
     /// Read only an inherited root-owned anonymous pipe. The trusted sender
     /// must have finished writing and closed its write end before this call.
@@ -69,7 +74,7 @@ impl WriterHandover {
             || evidence.get("all_children_reaped") != Some(&JsonValue::Bool(true))
             || evidence.get("kernel_async_io_denied") != Some(&JsonValue::Bool(true))
             || evidence.get("external_fd_transfer_denied") != Some(&JsonValue::Bool(true))
-            || evidence.get("enrollment") != Some(&JsonValue::Object(expected.clone()))
+            || !matches_enrollment(evidence.get("enrollment").ok_or_else(failure)?, &expected)?
         {
             return Err(failure());
         }
@@ -92,5 +97,34 @@ impl WriterHandover {
             return Err(failure());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn independently_encoded_enrollment_accepts_reordered_keys_but_not_changed_bindings() {
+        let expected = JsonObject::from([
+            ("operation_id", JsonValue::from("operation")),
+            (
+                "source_identity",
+                identity(HandleIdentity {
+                    device: 1,
+                    inode: 2,
+                }),
+            ),
+        ]);
+        let reordered = checkpoint_format::parse_json_bytes(
+            br#"{"source_identity":{"inode":"2","device":"1"},"operation_id":"operation"}"#,
+        )
+        .unwrap();
+        assert!(matches_enrollment(&reordered, &expected).unwrap());
+        let wrong = checkpoint_format::parse_json_bytes(
+            br#"{"operation_id":"different","source_identity":{"device":"1","inode":"2"}}"#,
+        )
+        .unwrap();
+        assert!(!matches_enrollment(&wrong, &expected).unwrap());
     }
 }
