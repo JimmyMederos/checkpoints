@@ -204,7 +204,7 @@ pub(crate) fn saved_text(saved: &Saved) -> String {
     };
     match saved {
         Saved::NoStore => "no store here (nothing saves this yet)".to_string(),
-        Saved::NoHead => "the store has no head yet (nothing saved)".to_string(),
+        Saved::NoHead => "no saved head for this tree yet (nothing saved)".to_string(),
         Saved::Saved {
             head: name,
             checkpoint,

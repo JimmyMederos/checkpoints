@@ -33,8 +33,8 @@ its name to the repository's local `info/exclude`. The recipe checks that exact
 bookkeeping change and requires Git files to remain unchanged afterwards.
 
 For a registered tree, `ws status` compares its own workspace save head, so a
-completed `ws save` reports `YES` until selected files change. Before its first
-save it reports `no head`, even when the project's head contains identical
+completed `ws save` reports `yes` until selected files change. Before its first
+save it reports no saved head for this tree, even when the project's head contains identical
 files. Pass `--store` explicitly or let status discover it from the valid
 marker at the named tree root. Marker, store and registry identity must agree;
 damaged or copied markers require registration repair rather than falling back

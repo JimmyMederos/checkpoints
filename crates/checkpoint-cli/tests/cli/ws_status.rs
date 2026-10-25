@@ -624,7 +624,11 @@ fn workspace_save_status_and_list_follow_its_own_head_through_edits_and_project_
         );
         let human = fixture.tree.ckpt(&["ws", "status"]);
         assert_eq!(human.code, 0, "{}", human.stderr);
-        assert!(human.stdout.contains("YES"), "{}", human.stdout);
+        assert!(
+            human.stdout.contains("yes: matches head"),
+            "{}",
+            human.stdout
+        );
     };
     assert_saved();
     fixture.project.write("a.txt", "new project data\n");
