@@ -159,6 +159,15 @@ fn dry_run_json_names_what_is_saved_and_what_is_freed() {
     let doc = json(&out);
     assert_eq!(text(&doc, &["action"]), "reclaim");
     assert_eq!(text(&doc, &["verdict"]), "ok");
+    assert_eq!(text(&doc, &["safety", "availability"]), "experimental");
+    assert_eq!(
+        get(&doc, &["safety", "quiescence_verified"]),
+        &JsonValue::Bool(false)
+    );
+    assert_eq!(
+        get(&doc, &["safety", "protected_broker"]),
+        &JsonValue::Bool(false)
+    );
     assert!(get(&doc, &["dry_run"]) == &JsonValue::Bool(true));
     assert!(get(&doc, &["executed"]) == &JsonValue::Bool(false));
     assert_eq!(text(&doc, &["rescue", "state"]), "first_save");
@@ -192,6 +201,8 @@ fn dry_run_text_leads_with_the_consequence_and_changes_nothing() {
     assert_eq!(out.code, 0, "{}", out.stderr);
     for want in [
         "ws reclaim plan for alpha",
+        "EXPERIMENTAL legacy reclaim",
+        "H75/H76/H101 remain open",
         "the first checkpoint on head",
         "3 files, 43 B saved",
         "2 files, 244.1 KiB NOT saved (.ckptignore)",

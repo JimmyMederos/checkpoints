@@ -424,6 +424,7 @@ fn plan_lines(plan: &ReclaimPlan, dry_run: bool) -> Vec<String> {
         "ws reclaim plan for {} ({})",
         record.name, record.workspace_id
     )];
+    lines.push(reclaim::LEGACY_SAFETY_WARNING.to_string());
     lines.push(row("tree", record.path.clone()));
     if plan.resumed_in_place {
         lines.push(row(
@@ -552,6 +553,7 @@ fn resume_lines(plan: &ResumePlan) -> Vec<String> {
         "ws reclaim of {} ({}) is already under way",
         record.name, record.workspace_id
     )];
+    lines.push(reclaim::LEGACY_SAFETY_WARNING.to_string());
     lines.push(row("state", record.state.clone()));
     lines.push(row(
         "where",
@@ -700,6 +702,7 @@ fn reclaimed_lines(report: &ReclaimReport) -> Vec<String> {
 fn reclaimed_json(report: &ReclaimReport, dry_run: bool) -> JsonValue {
     let mut doc = report.to_json().into_object().unwrap_or_default();
     doc.set("schema", JsonValue::Int(SCHEMA));
+    doc.set("safety", reclaim::legacy_safety());
     doc.set(
         "action",
         JsonValue::from(if report.already_reclaimed {

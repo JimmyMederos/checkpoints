@@ -99,6 +99,7 @@ impl ReclaimReport {
     pub fn to_json(&self) -> JsonValue {
         let info = self.record.reclaim.as_ref();
         let mut o = JsonObject::new();
+        o.set("safety", super::legacy_safety());
         o.set("rescue_head", JsonValue::from(self.rescue_head.as_str()));
         o.set(
             "rescue_checkpoint",

@@ -1,0 +1,55 @@
+# Current capabilities and managed-workspace milestone
+
+The supported ordinary workflow is [save and fresh-output recovery](SUPPORTED-WORKFLOW.md).
+An implemented command, a successful fixture, and a supported deployment are different
+claims. This table describes public behavior; the hazard register remains authoritative
+for individual failure cases.
+
+| Capability | Availability and boundary |
+| --- | --- |
+| Ordinary save and independent recovery | Linux; ordinary NTFS commands on Windows. Selected file bytes, with the documented metadata and size limits. No atomic snapshot of active writers. |
+| Workspace adopt, status, list, save | Linux. Workspace heads are separate from the project head. Windows workspace commands refuse. |
+| Legacy reclaim | Available, experimental. H75/H76/H101 remain open. Plans are advisory, do not verify writer quiescence, and do not select the protected prototype. |
+| In-place load, take, restore-files | Implemented, with the documented Linux H101/H76 limitations and separate Windows limits. Fresh-output recovery is the recommended recovery workflow. |
+| Protected linked-worktree retirement | Opt-in Linux/ext4 examples, fresh separately owned managed environment only. See [prototype contract](LINKED-WORKTREE-PROTOTYPE.md). |
+| Native Git reader | Experimental consumer qualification; ordinary workspace Git subprocess callers have not all been replaced. |
+| macOS | Runtime filesystem operations refuse; support deferred. |
+
+## Next milestone
+
+Create a managed workspace, work in it, save it, retire it, interrupt retirement
+at supported boundaries, recover its working files and Git state, and resolve
+each supported interruption through documented operations. A preserved outcome
+must never be reported as successful deletion or allocated disk space reclaimed.
+
+The implementation sequence is:
+
+1. Enforce recovery destination protection, align workspace saved-status semantics,
+   and expose the exact availability and limitations of destructive commands.
+2. Establish a writer-handover contract and finite, retry-safe resolution of
+   interrupted managed retirement, including intentional retained archives.
+3. Qualify representative managed workspaces with actual resource accounting and
+   bounded rescue-verification cost. Increasing fixture constants is insufficient.
+4. Integrate the native reader in small, independently qualified consumers.
+5. Provide a reference GUI over the established command contract, showing saved
+   versions, exclusions, recovery destinations, and incomplete/preserved operations.
+
+Completion evidence must bind source and artifacts, exercise normal and interrupted
+paths, compare recovered bytes and supported metadata, verify usable recovered Git
+state, and show that ambiguous effects are not relabeled successful. Process-kill
+tests do not establish power-loss durability. Neither warnings nor process scans
+prove that retained file descriptors, mappings, or hardlinks cannot write.
+
+## Performance evidence
+
+The merged checkpoint-plus-workspace-tag composition removes one ownership cycle;
+the registry update remains separate. Retained synthetic ordinary-workspace results
+showed approximately 61–70 ms paired improvement. The subsequent Gitea comparison
+showed approximately 25–27 ms paired improvement but missed its predeclared
+consistency requirement; installation was withheld. A later single-slot worker-wake
+candidate missed its acceptance rule and remains unmerged.
+
+Those local results do not establish cold-cache, tail, Windows-workspace, or protected
+retirement performance. New optimization work should follow a demonstrated miss in
+the intended workflow, using [the performance protocol](PERFORMANCE.md), rather than
+reopening rejected candidates or comparing against the old metadata-only save shortcut.

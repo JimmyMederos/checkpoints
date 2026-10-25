@@ -18,9 +18,9 @@
 //!   tracked files there;
 //! - a mount point anywhere in the tree refuses it ([`mounts`]), and the
 //!   delete never crosses one;
-//! - the delete removes only what the verified rescue accounts for, so a
-//!   write that lands after the last verification stops it instead of being
-//!   lost ([`delete`]).
+//! - deletion checks try to detect changes after rescue, but H75/H76/H101
+//!   remain open. This legacy executor is experimental and cannot guarantee
+//!   preservation against concurrent writers or namespace mutation.
 //!
 //! # The two-part API
 //!
@@ -70,6 +70,30 @@ pub const TRASH_DIR: &str = ".ckpt-trash";
 
 /// Document schema of the plan and report JSON.
 pub const RECLAIM_SCHEMA: i64 = 1;
+
+/// Availability is not a concurrency guarantee. Kept in machine receipts as
+/// well as human plans so embeddings cannot confuse this executor with the broker.
+pub const LEGACY_SAFETY_WARNING: &str = "EXPERIMENTAL legacy reclaim: H75/H76/H101 remain open. Stop writers and namespace changes before use; neither --dry-run nor a rescue proves concurrency safety. Prefer save and recovery into a fresh directory.";
+
+pub fn legacy_safety() -> JsonValue {
+    JsonValue::Object(JsonObject::from([
+        ("availability", JsonValue::from("experimental")),
+        ("implementation", JsonValue::from("legacy")),
+        ("concurrent_writers_supported", JsonValue::Bool(false)),
+        ("quiescence_verified", JsonValue::Bool(false)),
+        ("protected_broker", JsonValue::Bool(false)),
+        (
+            "open_hazards",
+            JsonValue::Array(
+                ["H75", "H76", "H101"]
+                    .into_iter()
+                    .map(JsonValue::from)
+                    .collect(),
+            ),
+        ),
+        ("warning", JsonValue::from(LEGACY_SAFETY_WARNING)),
+    ]))
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ReclaimOptions {
@@ -706,6 +730,7 @@ impl ReclaimPlan {
         o.set("dry_run", JsonValue::Bool(dry_run));
         o.set("executed", JsonValue::Bool(false));
         o.set("verdict", JsonValue::from(self.verdict()));
+        o.set("safety", legacy_safety());
         o.set("workspace", JsonValue::Object(public_record(&self.record)));
         o.set("head", JsonValue::from(self.head.as_str()));
         o.set("operation", JsonValue::from(self.op.as_str()));
@@ -830,6 +855,7 @@ impl ResumePlan {
             ("dry_run", JsonValue::Bool(dry_run)),
             ("executed", JsonValue::Bool(false)),
             ("verdict", JsonValue::from("ok")),
+            ("safety", legacy_safety()),
             ("workspace", JsonValue::Object(public_record(&self.record))),
             (
                 "location",

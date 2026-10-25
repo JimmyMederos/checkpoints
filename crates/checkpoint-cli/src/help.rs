@@ -634,7 +634,7 @@ must already hold a saved project (run `ckpt save` first).",
     Verb {
         name: "ws reclaim",
         group: Group::Workspaces,
-        summary: "delete a workspace's whole tree, safely",
+        summary: "delete a workspace's tree (experimental; see known limits)",
         usage: &[
             "ckpt ws reclaim <name|id|path> [--dry-run] [--yes] [--keep-branch]",
             "    [--store <dir>] [--json]",
@@ -955,6 +955,9 @@ fn page(verb: &Verb) -> String {
     out.push('\n');
     out.push_str(verb.about);
     out.push('\n');
+    if matches!(verb.name, "ws reclaim" | "load" | "take" | "restore-files") {
+        out.push_str("\nKnown Linux limits: H75/H76/H101 include concurrent-write and namespace\nmutation hazards (H75 concerns reclaim; H101 also affects restore). These\ncommands are implemented, but rescue and --dry-run do not establish concurrency\nsafety. Stop writers and namespace changes. Prefer save and independent recovery\ninto a fresh directory; see docs/SUPPORTED-WORKFLOW.md. The protected broker\nprototype is separate and is not selected by these commands.\n");
+    }
     if !verb.flags.is_empty() {
         out.push_str("\nOptions:\n");
         let width = verb
