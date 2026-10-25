@@ -519,7 +519,15 @@ impl LinkedSession {
     }
 
     fn validate_pin(&self, journal: &Journal) -> Result<PinGeneration, CheckpointError> {
-        let pin = self.pins()?.snapshot(&self.config.operation_id)?;
+        self.validate_pin_with(journal, &self.pins()?)
+    }
+
+    fn validate_pin_with(
+        &self,
+        journal: &Journal,
+        pins: &BrokerPins<'_>,
+    ) -> Result<PinGeneration, CheckpointError> {
+        let pin = pins.snapshot(&self.config.operation_id)?;
         if pin.generation != journal.generation || pin.checkpoint_ids != journal.checkpoint_ids {
             return Err(failure(
                 "linked parent pin generation or immutable union differs",
@@ -533,8 +541,12 @@ impl LinkedSession {
         Ok(pin)
     }
 
-    fn verified_rescues(&self, journal: &Journal) -> Result<VerifiedRescues, CheckpointError> {
-        let generation = self.validate_pin(journal)?;
+    fn verified_rescues(
+        &self,
+        journal: &Journal,
+        pins: &BrokerPins<'_>,
+    ) -> Result<VerifiedRescues, CheckpointError> {
+        let generation = self.validate_pin_with(journal, pins)?;
         let reader = StoreReader::from_authority(&self.config.store, &self.authority)?;
         let mut archives = BTreeMap::new();
         for id in [&journal.worktree_checkpoint, &journal.common_checkpoint] {
@@ -585,11 +597,12 @@ impl LinkedSession {
         journal: &Journal,
         entry: &Entry,
         verified: &VerifiedRescues,
+        pins: &BrokerPins<'_>,
     ) -> Result<(), CheckpointError> {
         // Fresh registry authority is checked for every effect, even though the
         // immutable manifest was decoded once for this execution. Never carry
         // this proof into a restarted executor or across a generation change.
-        self.pins()?.retained_membership(&verified.generation)?;
+        pins.retained_membership(&verified.generation)?;
         let (id, path) = match entry.source_role.as_str() {
             "worktree" => (&journal.worktree_checkpoint, entry.path.clone()),
             "admin" => (
@@ -657,7 +670,10 @@ impl LinkedSession {
         let admission = admission_ref
             .as_mut()
             .ok_or_else(|| failure("restart cannot replay linked source paths"))?;
-        let verified = self.verified_rescues(&journal)?;
+        // Opening pin authority verifies closure too: hold this handle for
+        // the execution rather than reopening it before every leaf.
+        let pins = self.pins()?;
+        let verified = self.verified_rescues(&journal, &pins)?;
         let enrollment = LinkedEnrollment {
             work_tree_path: self.config.workspace.clone(),
             work_tree: self.config.source_identity,
@@ -700,7 +716,7 @@ impl LinkedSession {
         let _held = (&admission.files, &admission.directories);
         boundary("linked-before-first-effect");
         for index in 0..journal.entries.len() {
-            self.check_rescue(&journal, &journal.entries[index], &verified)?;
+            self.check_rescue(&journal, &journal.entries[index], &verified, &pins)?;
             if journal.entries[index].disposition != "pending" {
                 return Err(failure("fresh linked apply encountered nonpending entry"));
             }
@@ -735,7 +751,7 @@ impl LinkedSession {
                         boundary,
                         "linked-moved-durable",
                     )?;
-                    self.check_rescue(&journal, &entry, &verified)?;
+                    self.check_rescue(&journal, &entry, &verified, &pins)?;
                     self.set(
                         &mut journal,
                         index,
@@ -789,7 +805,7 @@ impl LinkedSession {
                         boundary,
                         "linked-directory-moved-durable",
                     )?;
-                    self.check_rescue(&journal, &entry, &verified)?;
+                    self.check_rescue(&journal, &entry, &verified, &pins)?;
                     self.set(
                         &mut journal,
                         index,
@@ -865,7 +881,10 @@ impl LinkedSession {
             return journal.value(&self.config);
         }
         let _execution = self.enter_execution()?;
-        let verified = self.verified_rescues(&journal)?;
+        // Opening pin authority verifies closure too: hold this handle for
+        // the execution rather than reopening it before every leaf.
+        let pins = self.pins()?;
+        let verified = self.verified_rescues(&journal, &pins)?;
         for index in 0..journal.entries.len() {
             let entry = journal.entries[index].clone();
             if entry.disposition == "removed" {
@@ -878,7 +897,7 @@ impl LinkedSession {
                     "linked entry is ambiguous or not moved; retain all data and parent pin",
                 ));
             }
-            self.check_rescue(&journal, &entry, &verified)?;
+            self.check_rescue(&journal, &entry, &verified, &pins)?;
             let protected = if entry.source_role == "worktree" {
                 &self.protected
             } else {
