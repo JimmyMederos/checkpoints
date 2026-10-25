@@ -373,8 +373,13 @@ pub trait DirHandle: Sized {
     fn rename(&self, from: &OsStr, dest_dir: &Self, to: &OsStr) -> io::Result<()>;
 
     /// Atomically rename without replacing an existing destination.
+    /// Backends without this capability must refuse, never replace.
     fn rename_noreplace(&self, from: &OsStr, dest_dir: &Self, to: &OsStr) -> io::Result<()> {
-        self.rename(from, dest_dir, to)
+        let _ = (from, dest_dir, to);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "atomic no-replace rename is unavailable",
+        ))
     }
 
     /// Best-effort removal of a direct child file (staging cleanup, and the

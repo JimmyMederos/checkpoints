@@ -709,12 +709,8 @@ pub(crate) fn canonical_spelling(path: &Path) -> std::path::PathBuf {
 /// in the counted try). All failures become the Windows-hint message with
 /// `error.code ?? error.message`.
 ///
-/// Parity note: the script's `symlink(2)` refuses with EEXIST when ANYTHING
-/// already occupies the target path, while `RootedDir::create_symlink` has
-/// the reconciler's unlink-for-replace discipline. Recovery is not
-/// reconciliation — the script never replaces — so an existing entry is
-/// detected by lstat first and reported as the EEXIST the script would
-/// produce (this is the harness's obstruction scenario).
+/// The final creation syscall refuses any occupied name atomically; a
+/// separate lstat check cannot authorize an unlink-for-replace operation.
 fn place_link(
     out: &Path,
     store_root: &PlatformRootedDir,
@@ -748,16 +744,7 @@ fn place_link(
             root.ensure_dir_all(&components[..components.len() - 1].join("/"))
                 .map_err(|err| code_or_message(&err))?;
         }
-        if root
-            .metadata(&rel)
-            .map_err(|err| code_or_message(&err))?
-            .is_some()
-        {
-            // Anything occupying the path: symlink() fails
-            // EEXIST. Synthesized with the errno spelling, like Node.
-            return Err("EEXIST".to_string());
-        }
-        root.create_symlink(&rel, target)
+        root.create_symlink_noreplace(&rel, target)
             .map_err(|err| code_or_message(&err))?;
         Ok(())
     })();

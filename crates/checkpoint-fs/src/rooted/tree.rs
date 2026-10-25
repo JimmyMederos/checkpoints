@@ -512,6 +512,23 @@ impl<D: DirHandle> RootedDir<D> {
         self.create_symlink_inner(rel, target, None)
     }
 
+    /// Create a symlink only at an absent name, with no unlink or replace
+    /// step. The parent is walked no-follow; an occupied destination,
+    /// including one planted concurrently, refuses at the creation syscall.
+    /// Parent directories are not auto-created.
+    pub fn create_symlink_noreplace(&self, rel: &str, target: &str) -> Result<(), CheckpointError> {
+        let components = validate_rel_path(rel)?;
+        let (dir, last) = self.walk_parent(&components, rel)?.ok_or_else(|| {
+            io_err(
+                io::Error::from(io::ErrorKind::NotFound),
+                "open link parent",
+                rel,
+            )
+        })?;
+        dir.create_symlink(OsStr::new(target), OsStr::new(last))
+            .map_err(|error| io_err(error, "create symlink without replacing", rel))
+    }
+
     /// [`Self::create_symlink`] that shows `guard` the entry about to be
     /// replaced (opened, if it is a regular file) right before the unlink, and
     /// replaces it only if the guard accepts.

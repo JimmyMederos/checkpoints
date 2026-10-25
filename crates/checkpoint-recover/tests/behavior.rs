@@ -87,6 +87,8 @@ fn recovery_writes_files_modes_and_receipt() {
         assert_eq!(mode_of(&out.join("src/nested/deep.txt")), 0o755);
     }
 
+    let out = dir.path().join("rebuilt-library");
+    let out_s = out.display().to_string();
     let outcome = recover(&store, ID, Some(&out), false, &default_policy(), false).unwrap();
     assert_eq!(outcome.exit_code, 0);
     assert_eq!(outcome.receipt.files, 2);

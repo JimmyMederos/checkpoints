@@ -604,3 +604,30 @@ fn no_replace_publication_preserves_existing_files_links_and_directories() {
         1
     );
 }
+
+#[test]
+fn no_replace_symlink_preserves_every_occupied_destination() {
+    let dir = TempDir::new("symlink-no-replace");
+    let root = StdRootedDir::open(dir.path()).unwrap();
+    std::fs::write(dir.path().join("file"), b"sentinel").unwrap();
+    std::fs::create_dir(dir.path().join("directory")).unwrap();
+    std::os::unix::fs::symlink("file", dir.path().join("link")).unwrap();
+    for name in ["file", "directory", "link"] {
+        let err = root
+            .create_symlink_noreplace(name, "new-target")
+            .unwrap_err();
+        assert_eq!(err.code, "EEXIST", "{name}: {err}");
+    }
+    assert_eq!(std::fs::read(dir.path().join("file")).unwrap(), b"sentinel");
+    assert_eq!(
+        std::fs::read_link(dir.path().join("link")).unwrap(),
+        Path::new("file")
+    );
+    assert!(dir.path().join("directory").is_dir());
+    root.create_symlink_noreplace("new", "../opaque-target")
+        .unwrap();
+    assert_eq!(
+        std::fs::read_link(dir.path().join("new")).unwrap(),
+        Path::new("../opaque-target")
+    );
+}
