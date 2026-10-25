@@ -20,6 +20,8 @@ pub const REGISTRY_FILE: &str = "broker-pins.json";
 #[cfg(feature = "broker-prototype")]
 mod managed;
 #[cfg(feature = "broker-prototype")]
+pub(crate) use managed::plan_digest;
+#[cfg(feature = "broker-prototype")]
 pub use managed::{BrokerPins, PinGeneration};
 
 #[derive(Default)]

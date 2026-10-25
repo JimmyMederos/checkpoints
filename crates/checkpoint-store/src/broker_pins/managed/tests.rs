@@ -98,9 +98,22 @@ fn age_objects(root: &Path) {
 
 fn terminal(publisher: &Publisher, receipt: &PinGeneration, disposition: &str) {
     publisher.rooted().ensure_dir_all("broker-ops").unwrap();
-    let object = JsonObject::from([
+    let observed = |device: u64, inode: u64| {
+        JsonValue::Object(JsonObject::from([
+            ("device", JsonValue::from(device.to_string())),
+            ("inode", JsonValue::from(inode.to_string())),
+        ]))
+    };
+    let store = publisher.rooted().identity();
+    let mut object = JsonObject::from([
         ("version", JsonValue::Int(1)),
         ("instance_id", JsonValue::from("instance")),
+        ("project_id", JsonValue::from("project")),
+        ("source_identity", observed(1, 2)),
+        ("store_identity", observed(store.device, store.inode)),
+        ("protected_identity", observed(1, 3)),
+        ("project_uid", JsonValue::Int(1000)),
+        ("mount_id", JsonValue::from("1")),
         (
             "operation_id",
             JsonValue::from(receipt.operation_id.as_str()),
@@ -119,12 +132,38 @@ fn terminal(publisher: &Publisher, receipt: &PinGeneration, disposition: &str) {
         ("state", JsonValue::from("complete")),
         (
             "leaves",
-            JsonValue::Array(vec![JsonValue::Object(JsonObject::from([
-                ("slot_id", JsonValue::from("slot-one")),
-                ("disposition", JsonValue::from(disposition)),
-            ]))]),
+            JsonValue::Array(vec![
+                JsonValue::Object(JsonObject::from([
+                    ("path", JsonValue::from("one.txt")),
+                    ("slot_id", JsonValue::from("slot-one")),
+                    ("identity", observed(1, 4)),
+                    ("disposition", JsonValue::from(disposition)),
+                ])),
+                JsonValue::Object(JsonObject::from([
+                    ("path", JsonValue::from("sub/two.txt")),
+                    ("slot_id", JsonValue::from("slot-two")),
+                    ("identity", observed(1, 5)),
+                    ("disposition", JsonValue::from(disposition)),
+                ])),
+            ]),
         ),
     ]);
+    object.set(
+        "plan_digest",
+        JsonValue::from(plan_digest(&object).unwrap()),
+    );
+    let plan_rel = format!("broker-ops/{}.plan.json", receipt.operation_id);
+    if publisher.rooted().metadata(&plan_rel).unwrap().is_none() {
+        let mut plan = object.clone();
+        plan.set("state", JsonValue::from("active"));
+        durable_write_via_tmp_verified(
+            publisher,
+            &plan_rel,
+            &canonical_bytes(&JsonValue::Object(stamp_config(&plan).unwrap())).unwrap(),
+            TERMINAL_BUDGET,
+        )
+        .unwrap();
+    }
     let bytes = canonical_bytes(&JsonValue::Object(stamp_config(&object).unwrap())).unwrap();
     durable_write_via_tmp_verified(
         publisher,
@@ -248,7 +287,39 @@ fn release_requires_exact_current_terminal_receipt_and_all_terminal_leaves() {
         pins.finish("operation").is_err(),
         "terminal receipt must bind the complete union"
     );
+    terminal(&publisher, &second, "removed");
+    let terminal_rel = "broker-ops/operation.json";
+    let mut omitted = read_stamped(publisher.rooted(), terminal_rel, TERMINAL_BUDGET).unwrap();
+    let mut leaves = omitted
+        .get("leaves")
+        .and_then(JsonValue::as_array)
+        .unwrap()
+        .to_vec();
+    leaves.pop();
+    omitted.set("leaves", JsonValue::Array(leaves));
+    durable_write_via_tmp_verified(
+        &publisher,
+        terminal_rel,
+        &canonical_bytes(&JsonValue::Object(stamp_config(&omitted).unwrap())).unwrap(),
+        TERMINAL_BUDGET,
+    )
+    .unwrap();
+    assert!(
+        pins.finish("operation").is_err(),
+        "omitted planned leaf cannot release pins"
+    );
+    let plan_path = fixture.root().join("broker-ops/operation.plan.json");
+    let plan = std::fs::read(&plan_path).unwrap();
+    std::fs::remove_file(&plan_path).unwrap();
     terminal(&publisher, &second, "returned");
+    // The test helper recreates a plan only while absent; remove it again to
+    // exercise the missing immutable authority, then restore the original.
+    std::fs::remove_file(&plan_path).unwrap();
+    assert!(
+        pins.finish("operation").is_err(),
+        "missing immutable plan cannot release pins"
+    );
+    std::fs::write(plan_path, plan).unwrap();
     pins.finish("operation").unwrap();
 }
 

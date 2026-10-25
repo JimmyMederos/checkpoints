@@ -73,6 +73,92 @@ fn field<'a>(object: &'a JsonObject, key: &str) -> Result<&'a str, CheckpointErr
         .ok_or_else(|| pin_error(format!("broker metadata has no string {key:?}")))
 }
 
+fn identity(value: &JsonValue) -> Result<(u64, u64), CheckpointError> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| pin_error("invalid broker plan identity"))?;
+    let parse = |key| {
+        field(object, key)?
+            .parse::<u64>()
+            .map_err(|_| pin_error("invalid broker plan identity number"))
+    };
+    Ok((parse("device")?, parse("inode")?))
+}
+
+/// The shared immutable plan projection. Mutable rescue bindings, outcome
+/// fields and pin generations are deliberately excluded; original leaf
+/// membership and enrolled roots/UID/mount are fixed across all passes.
+pub(crate) fn plan_digest(object: &JsonObject) -> Result<String, CheckpointError> {
+    if !token(field(object, "instance_id")?) || !token(field(object, "operation_id")?) {
+        return Err(pin_error("invalid broker plan instance or operation"));
+    }
+    for key in ["source_identity", "store_identity", "protected_identity"] {
+        identity(
+            object
+                .get(key)
+                .ok_or_else(|| pin_error("missing broker plan identity"))?,
+        )?;
+    }
+    if object
+        .get("project_uid")
+        .and_then(JsonValue::as_int)
+        .and_then(|uid| u32::try_from(uid).ok())
+        .is_none()
+        || field(object, "mount_id")?.parse::<u64>().is_err()
+    {
+        return Err(pin_error("invalid broker plan owner or mount"));
+    }
+    let leaves = object
+        .get("leaves")
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| pin_error("broker plan has no leaves"))?;
+    if leaves.is_empty() || leaves.len() > 256 {
+        return Err(pin_error("broker plan leaf bound exceeded"));
+    }
+    let mut paths = BTreeSet::new();
+    let mut slots = BTreeSet::new();
+    let mut projected = Vec::new();
+    for leaf in leaves {
+        let leaf = leaf
+            .as_object()
+            .ok_or_else(|| pin_error("invalid broker plan leaf"))?;
+        let path = field(leaf, "path")?;
+        if checkpoint_fs::validate_rel_path(path)?.is_empty() || !paths.insert(path.to_string()) {
+            return Err(pin_error("invalid or repeated broker plan leaf path"));
+        }
+        let slot = field(leaf, "slot_id")?;
+        if !token(slot) || !slots.insert(slot.to_string()) {
+            return Err(pin_error("invalid or repeated broker plan slot"));
+        }
+        let observed = leaf
+            .get("identity")
+            .ok_or_else(|| pin_error("missing broker leaf identity"))?;
+        identity(observed)?;
+        projected.push(JsonValue::Object(JsonObject::from([
+            ("path", JsonValue::from(path)),
+            ("slot_id", JsonValue::from(slot)),
+            ("identity", observed.clone()),
+        ])));
+    }
+    let mut projection = JsonObject::new();
+    for key in [
+        "instance_id",
+        "operation_id",
+        "source_identity",
+        "store_identity",
+        "protected_identity",
+        "project_uid",
+        "mount_id",
+    ] {
+        projection.set(
+            key,
+            object.get(key).expect("validated plan binding").clone(),
+        );
+    }
+    projection.set("leaves", JsonValue::Array(projected));
+    checkpoint_format::hash_canonical(&JsonValue::Object(projection))
+}
+
 fn read_config(
     root: &std::path::Path,
     authority: &PlatformRootedDir,
@@ -620,9 +706,33 @@ impl<'a> BrokerPins<'a> {
                 &format!("broker-ops/{operation_id}.json"),
                 TERMINAL_BUDGET,
             )?;
+            let plan = read_stamped(
+                authority,
+                &format!("broker-ops/{operation_id}.plan.json"),
+                TERMINAL_BUDGET,
+            )?;
+            let digest = plan_digest(&plan)?;
+            let store_identity = authority.identity();
+            if plan.get("version") != Some(&JsonValue::Int(VERSION))
+                || field(&plan, "instance_id")? != self.instance_id
+                || field(&plan, "operation_id")? != operation_id
+                || field(&plan, "project_id")? != registry.project
+                || field(&plan, "plan_digest")? != digest
+                || identity(
+                    plan.get("store_identity")
+                        .ok_or_else(|| pin_error("missing enrolled store identity"))?,
+                )? != (store_identity.device, store_identity.inode)
+                || field(&terminal, "plan_digest")? != digest
+                || plan_digest(&terminal)? != digest
+            {
+                return Err(pin_error(
+                    "terminal outcomes do not cover the exact immutable enrolled plan",
+                ));
+            }
             if terminal.get("version") != Some(&JsonValue::Int(VERSION))
                 || field(&terminal, "instance_id")? != self.instance_id
                 || field(&terminal, "operation_id")? != operation_id
+                || field(&terminal, "project_id")? != registry.project
                 || terminal.get("pin_generation")
                     != Some(&JsonValue::Int(receipt.generation as i64))
                 || field(&terminal, "state")? != "complete"
