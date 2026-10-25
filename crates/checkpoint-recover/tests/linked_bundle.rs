@@ -191,3 +191,62 @@ fn bundle_restores_usable_git_without_touching_originals_or_retaining_live_regis
     .is_err());
     assert!(!invalid.exists());
 }
+
+#[test]
+fn incomplete_or_external_object_archives_never_publish_a_usable_bundle_receipt() {
+    use std::os::unix::fs::PermissionsExt;
+    for unsupported in [
+        "objects/info/alternates",
+        "objects/info/http-alternates",
+        "shallow",
+        "objects/pack/pack-abc.promisor",
+        "missing-content",
+    ] {
+        let temp = TempDir::new("bundle-refusal");
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let source = temp.path().join("source");
+        let common = temp.path().join("common");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir_all(common.join("worktrees/lane")).unwrap();
+        std::fs::write(source.join(".git"), b"gitdir: /original/worktrees/lane\n").unwrap();
+        std::fs::write(source.join("notes"), b"unique data\n").unwrap();
+        std::fs::write(common.join("worktrees/lane/gitdir"), b"/original/.git\n").unwrap();
+        std::fs::write(common.join("worktrees/lane/commondir"), b"../..\n").unwrap();
+        std::fs::write(common.join("config"), b"[core]\nbare = false\n").unwrap();
+        if unsupported != "missing-content" {
+            let path = common.join(unsupported);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"/outside/original/objects\n").unwrap();
+        }
+        let store = temp.path().join("store");
+        let work_id = "c".repeat(64);
+        let common_id = "d".repeat(64);
+        archive(&store, &source, &work_id);
+        archive(&store, &common, &common_id);
+        if unsupported == "missing-content" {
+            let hash = checkpoint_format::sha256_hex(b"unique data\n");
+            std::fs::remove_file(store.join("objects").join(&hash[..2]).join(hash)).unwrap();
+        }
+        let before = tree_snapshot(&store);
+        let out = temp.path().join("partial");
+        assert!(
+            recover_linked_bundle(
+                &store,
+                &work_id,
+                &common_id,
+                "lane",
+                &out,
+                &BudgetPolicy::new()
+            )
+            .is_err(),
+            "{unsupported}"
+        );
+        assert!(out.is_dir(), "partial output must remain for inspection");
+        assert!(!out.join("RECOVERY.json").exists());
+        assert_eq!(tree_snapshot(&store), before);
+        assert_eq!(
+            std::fs::read(source.join("notes")).unwrap(),
+            b"unique data\n"
+        );
+    }
+}

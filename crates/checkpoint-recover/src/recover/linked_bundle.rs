@@ -56,6 +56,36 @@ pub fn recover_linked_bundle(
         }
     }
     bundle.revalidate_binding().map_err(error)?;
+    // These inputs are outside managed capture admission, but the independent
+    // recovery entry point must refuse them too: a usable copy may not depend
+    // on objects still held by an original repository or a remote promisor.
+    for path in [
+        "git-common/objects/info/alternates",
+        "git-common/objects/info/http-alternates",
+        "git-common/shallow",
+    ] {
+        if bundle.metadata(path).map_err(error)?.is_some() {
+            return Err(error("external or incomplete object database is unsupported; raw recovered files retained"));
+        }
+    }
+    for entry in bundle
+        .read_dir_bounded(
+            "git-common/objects/pack",
+            ByteBudget::custom("linked-pack-entries", 2048),
+        )
+        .map_err(error)?
+        .unwrap_or_default()
+    {
+        if entry
+            .name
+            .to_str()
+            .is_none_or(|name| name.ends_with(".promisor"))
+        {
+            return Err(error(
+                "promisor or unsupported pack metadata; raw recovered files retained",
+            ));
+        }
+    }
     bundle
         .ensure_dir_all("original-metadata/other-worktrees")
         .map_err(error)?;
