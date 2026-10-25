@@ -75,6 +75,43 @@ pub fn recover(
     policy: &BudgetPolicy,
     allow_privileged_modes: bool,
 ) -> Result<Outcome, RecoverError> {
+    recover_inner(
+        store,
+        reference,
+        out,
+        verify_only,
+        policy,
+        allow_privileged_modes,
+        false,
+    )
+}
+
+/// Explicit independent reader for version 1 linked directory archives.
+/// Ordinary recovery remains unchanged. Privileged modes are always stripped.
+#[cfg(all(feature = "linked-archive-prototype", target_os = "linux"))]
+pub fn recover_linked_archive(
+    store: &Path,
+    reference: &str,
+    out: &Path,
+    policy: &BudgetPolicy,
+) -> Result<Outcome, RecoverError> {
+    recover_inner(store, reference, Some(out), false, policy, false, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recover_inner(
+    store: &Path,
+    reference: &str,
+    out: Option<&Path>,
+    verify_only: bool,
+    policy: &BudgetPolicy,
+    allow_privileged_modes: bool,
+    linked_archive: bool,
+) -> Result<Outcome, RecoverError> {
+    #[cfg(not(all(feature = "linked-archive-prototype", target_os = "linux")))]
+    if linked_archive {
+        return Err(RecoverError::new("linked archive recovery is unavailable"));
+    }
     let store_root = StoreRoot::open(store)?;
     let rows = store_root.list_records(policy)?;
     let found = find_record(&rows, reference)?;
@@ -146,6 +183,11 @@ pub fn recover(
         }
     };
 
+    #[cfg(all(feature = "linked-archive-prototype", target_os = "linux"))]
+    let archive = linked_archive
+        .then(|| linked_archive::Archive::parse(payload))
+        .transpose()?;
+
     let mut files: u64 = 0;
     let mut links: u64 = 0;
     let mut bytes: u64 = 0;
@@ -164,6 +206,16 @@ pub fn recover(
     let mut out_authority: Option<Rc<OutAuthority>> = None;
     let writing = out.is_some() && !verify_only;
     let mut deferred_links: Vec<(&str, Vec<String>, &checkpoint_format::JsonObject)> = Vec::new();
+
+    #[cfg(all(feature = "linked-archive-prototype", target_os = "linux"))]
+    if let Some(archive) = &archive {
+        let authority = ensure_out_authority(
+            out.expect("linked archive requires out"),
+            store_root.handle(),
+            &mut out_authority,
+        )?;
+        archive.create_directories(&authority.root)?;
+    }
 
     for entry in entries {
         let Some(entry) = entry.as_object() else {
@@ -368,6 +420,12 @@ pub fn recover(
         }
     }
 
+    #[cfg(all(feature = "linked-archive-prototype", target_os = "linux"))]
+    if let Some(archive) = &archive {
+        let authority = out_authority.as_ref().expect("linked output acquired");
+        privileged_modes_stripped += archive.apply_modes(&authority.root)?;
+    }
+
     let checkpoint = match record.get("short_serial") {
         Some(JsonValue::Str(serial)) => serial.clone(),
         // `short_serial ?? id.slice(0, 12)` — null falls through like absent.
@@ -411,6 +469,23 @@ pub fn recover(
     };
     let exit_code = if receipt.bad.is_empty() { 0 } else { 1 };
     let receipt_json = render_receipt(&receipt);
+    #[cfg(all(feature = "linked-archive-prototype", target_os = "linux"))]
+    let receipt_json = if let Some(archive) = &archive {
+        let mut value = parse_json_bytes(receipt_json.as_bytes())
+            .map_err(|e| RecoverError::new(e.to_string()))?
+            .into_object()
+            .expect("receipt object");
+        value.set("linked_archive_version", JsonValue::Int(1));
+        value.set(
+            "directories",
+            JsonValue::Int(archive.directory_count() as i64),
+        );
+        checkpoint_format::canonicalize(&JsonValue::Object(value))
+            .map_err(|e| RecoverError::new(e.to_string()))?
+    } else {
+        receipt_json
+    };
+
     Ok(Outcome {
         receipt,
         receipt_json,
@@ -680,3 +755,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(feature = "linked-archive-prototype", target_os = "linux"))]
+mod linked_archive;
