@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 
 use checkpoint_format::config::{decode_config, stamp_config, STORE_FILE};
 use checkpoint_format::{
-    canonical_bytes, parse_plain_json, CheckpointError, ContentHash, JsonObject, JsonValue,
-    RecordId, StoreConfig,
+    canonical_bytes, parse_json, CheckpointError, ContentHash, JsonObject, JsonValue, RecordId,
+    StoreConfig,
 };
 use checkpoint_fs::{ByteBudget, PlatformRootedDir};
 use checkpoint_history::{ObjectKind, Root, RootKind, StoreReader, WalkOutcome};
@@ -197,7 +197,7 @@ fn read_stamped(
         .ok_or_else(|| pin_error(format!("required broker metadata {rel:?} is missing")))?;
     let text = std::str::from_utf8(&bytes)
         .map_err(|_| pin_error(format!("broker metadata {rel:?} is not UTF-8")))?;
-    let object = parse_plain_json(text)?
+    let object = parse_json(text)?
         .into_object()
         .ok_or_else(|| pin_error("broker metadata is not an object"))?;
     let stamped = stamp_config(&object)?;

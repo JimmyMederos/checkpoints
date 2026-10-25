@@ -829,12 +829,12 @@ mod tests {
         let _cleanup = Cleanup(path.clone());
         std::fs::create_dir(path.join("nested")).unwrap();
         std::fs::write(path.join("top"), b"one").unwrap();
-        std::fs::write(path.join("nested/file"), b"two").unwrap();
+        std::fs::write(path.join("nested/file.txt"), b"two").unwrap();
         let root = PlatformRootedDir::open(&path).unwrap();
         let observed = inventory(&root).unwrap();
         assert_eq!(
             observed.keys().map(String::as_str).collect::<Vec<_>>(),
-            ["nested/file", "top"]
+            ["nested/file.txt", "top"]
         );
         for (relative, identity) in observed {
             let metadata = std::fs::metadata(path.join(relative)).unwrap();
@@ -849,7 +849,7 @@ mod tests {
         std::fs::write(path.join(".git"), b"gitdir: somewhere").unwrap();
         assert_eq!(inventory(&root).unwrap_err().code, "broker/profile-refused");
         assert_eq!(std::fs::read(path.join("top")).unwrap(), b"one");
-        assert_eq!(std::fs::read(path.join("nested/file")).unwrap(), b"two");
+        assert_eq!(std::fs::read(path.join("nested/file.txt")).unwrap(), b"two");
         std::fs::remove_file(path.join(".git")).unwrap();
         for i in 0..MAX_ENTRIES {
             std::fs::write(path.join(format!("wide-{i}")), []).unwrap();
