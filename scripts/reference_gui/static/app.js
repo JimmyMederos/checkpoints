@@ -12,7 +12,85 @@ async function api(path, data) {
  const response=await fetch(base+"api/"+path,{method:data?"POST":"GET",headers:{"X-Session-Token":token,...(data?{"Content-Type":"application/json"}:{})},...(data?{body:JSON.stringify(data)}:{})});
  const result=await response.json(); if(!response.ok)throw new Error(result.error||"Local server refused the request"); return result;
 }
-function controls() { for(const id of ["refresh","adopt-open","save-open","status-refresh","history-refresh","init"]) {const el=$(id); if(el)el.disabled=state.busy||!state.project||(["save-open","status-refresh","history-refresh"].includes(id)&&!state.selected);} for(const e of document.querySelectorAll("form button[type=submit]"))e.disabled=state.busy; }
+function lifecycleModel(row) {
+ const linked = row.backend === "broker-linked-prototype";
+ const reclaim = row.reclaim || {};
+ const recorded = row.state || "unknown";
+ const restricted = !row.project && (recorded !== "ready" || row.health !== "ok" || linked);
+ const titles = {preserved:"Workspace preserved",reclaiming:"Workspace operation incomplete",reclaimed:"Workspace reclaimed",damaged:"Workspace record damaged"};
+ const descriptions = {
+  preserved:"This workspace was preserved. Its recorded rescue remains available; this view does not claim that its original path is complete.",
+  reclaiming:"An operation is incomplete. Files may have moved or been removed. Inspect the recorded phase and rescue before relying on the original path.",
+  reclaimed:"This workspace has been reclaimed. Use its recorded rescue to recover a separate file copy.",
+  damaged:"The registry entry could not be read. No save, file status or recovery reference can be inferred from it."
+ };
+ const exact = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value) ? value : null;
+ return {
+  restricted, linked, state:recorded,
+  title:titles[recorded] || (linked ? "Linked workspace record" : "Working tree unavailable"),
+  description:descriptions[recorded] || "This record is not available for ordinary save and file-status actions. Inspect its recorded health and rescue references.",
+  checkpoint:exact(reclaim.rescue_checkpoint),
+  head:typeof row.rescue_head === "string" ? row.rescue_head : null,
+  note:typeof reclaim.note === "string" ? reclaim.note : null,
+  details:[
+   ["Registry state",recorded], ["Recorded phase",reclaim.phase], ["Operation",reclaim.op],
+   ["Recorded artifact location",reclaim.trash_path], ["Path health",row.health],
+   ["Started",reclaim.started_at], ["Completed",reclaim.reclaimed_at],
+   ["Registry file",row.damage?.file], ["Read failure",row.damage?.reason]
+  ].filter(([,value]) => value !== undefined && value !== null && value !== "")
+ };
+}
+function rowKey(row) { return row.workspace_id || row.path || row.damage?.file || row.name; }
+function controls() {
+ const restricted = state.selected && lifecycleModel(state.selected).restricted;
+ for(const id of ["refresh","adopt-open","save-open","status-refresh","history-refresh","init"]) {
+  const el=$(id);
+  if(el) el.disabled=state.busy || !state.project ||
+   (["save-open","status-refresh","history-refresh"].includes(id) && (!state.selected || restricted));
+ }
+ for(const e of document.querySelectorAll("form button[type=submit]"))e.disabled=state.busy;
+}
+function chooseRecovery(row, button=null) {
+ state.checkpoint=row;
+ for(const e of $("history").children)e.classList.toggle("selected",e===button);
+ $("recover-id").textContent=row.id;
+ $("recovery-scope").textContent="Ordinary file recovery copies archived files and links into a fresh directory. It does not reconstruct or relocate a usable Git repository.";
+ $("recover-panel").hidden=false;
+ $("recovery-result").replaceChildren();
+ $("out").value="";
+}
+function renderLifecycle(row, model) {
+ const target=$("status");target.replaceChildren();$("policy").textContent="";
+ const banner=node("div","saved-banner lifecycle-banner");
+ banner.append(node("span","saved-symbol","▤"));
+ const intro=node("div");intro.append(node("h3","",model.title),node("p","subtle",model.description));
+ banner.append(intro);target.append(banner);
+ if(model.note)target.append(node("p","lifecycle-note",model.note));
+ const details=node("dl","lifecycle-details");
+ for(const [label,value] of model.details)details.append(node("dt","",label),node("dd","",String(value)));
+ if(model.head)details.append(node("dt","","Recorded rescue head"),node("dd","path",model.head));
+ if(model.checkpoint)details.append(node("dt","",model.linked?"Retained worktree checkpoint":"Original rescue checkpoint"),node("dd","path",model.checkpoint));
+ target.append(details);
+ const history=$("history");history.replaceChildren();$("history-title").textContent="Recorded rescue";
+ $("history-context").textContent="References from the workspace registry. No new snapshot has been created.";
+ if(model.linked) {
+  history.append(node("h3","","Linked Git recovery needs both archives"));
+  if(model.checkpoint)history.append(node("p","subtle","Retained worktree checkpoint"),node("code","path",model.checkpoint));
+  history.append(node("p","lifecycle-note","The registry records the worktree rescue but does not include the common Git checkpoint. Read the operation journal with the documented linked status command to obtain both immutable checkpoint IDs and the worktree ID."));
+  history.append(node("pre","","linked_transaction status /absolute/request.json"));
+  history.append(node("p","subtle","Then use the documented independent linked bundle recovery command. Ordinary file recovery does not create a usable linked Git repository. This interface does not run privileged lifecycle or bundle commands."));
+  history.append(node("code","path","docs/LINKED-WORKTREE-PROTOTYPE.md"));
+  return;
+ }
+ if(model.checkpoint) {
+  const rescue=node("button","checkpoint");rescue.type="button";
+  rescue.append(node("strong","","Original file rescue"),node("code","path",model.checkpoint),node("span","","Recover files into a fresh directory"));
+  rescue.addEventListener("click",()=>chooseRecovery({id:model.checkpoint},rescue));history.append(rescue);
+  history.append(node("p","subtle","File-only recovery does not reconstruct a Git repository or resume the interrupted operation."));
+ } else {
+  history.append(node("p","empty small","No immutable rescue checkpoint is recorded in this entry. Inspect its recorded rescue head and the operation record before selecting a recovery reference."));
+ }
+}
 async function run(action, fields={}) {
  if(state.busy)throw new Error("A command is already running");
  state.busy=true; controls(); notice(labels[action]+"…");
@@ -22,6 +100,7 @@ async function run(action, fields={}) {
    const {jobs}=await api("jobs"); state.jobs=jobs; renderJobs();
    const job=jobs.find(j=>j.id===id); if(!job)throw new Error("Command result is no longer available");
    if(job.finished!==null) {
+    if(job.state==="cannot_tell" && action==="workspaces" && Array.isArray(job.result?.workspaces)) {notice("Some registry entries could not be read; the available rows and damaged entries are shown.","error");return job.result;}
     if(job.state!=="succeeded") {const detail=job.result?.error?.message||job.result?.message||job.stderr||job.stdout||job.state; const error=new Error(`${labels[action]}: ${String(detail).slice(0,700)}`);error.job=job;throw error;}
     notice(labels[action]+" completed.","success"); return job.result;
    }
@@ -45,22 +124,29 @@ function renderJobs() {
 async function refreshTrees() {
  const result=await run("workspaces"); const nav=$("trees");nav.replaceChildren();
  const project={name:pathName(state.project),path:state.project,project:true};
- const rows=[project,...(result?.workspaces||[])];
+ const damaged=(result?.damaged||[]).map(row=>({name:"Damaged registry entry",state:"damaged",health:"unreadable",damage:row}));
+ const rows=[project,...(result?.workspaces||[]),...damaged];
  if(result?.damaged?.length)notice(`${result.damaged.length} registry entries could not be read. See command activity.`,"error");
- for(const row of rows){const b=node("button","tree"+(state.selected?.path===row.path?" selected":""));b.type="button";b.append(node("strong","",row.name),node("span","",row.project?"Project directory":row.health||row.state||"Registered tree"));b.addEventListener("click",()=>launch(()=>selectTree(row)));nav.append(b);}
+ for(const row of rows){const b=node("button","tree"+(state.selected&&rowKey(state.selected)===rowKey(row)?" selected":""));b.type="button";b.dataset.key=rowKey(row);b.append(node("strong","",row.name),node("span","",row.project?"Project directory":lifecycleModel(row).restricted?row.state||"Unavailable":row.health||"Registered tree"));b.addEventListener("click",()=>launch(()=>selectTree(row)));nav.append(b);}
  if(!state.selected)state.selected=project;
+ else state.selected=rows.find(row=>rowKey(row)===rowKey(state.selected))||project;
+ controls();
  return rows;
 }
 async function selectTree(row) {
  if(state.busy)return;
  state.selected=row;state.checkpoint=null;$("recover-panel").hidden=true;
- $("tree-kind").textContent=row.project?"Project directory":"Registered working tree";$("tree-title").textContent=row.name;$("tree-path").textContent=row.path;
- for(const b of $("trees").querySelectorAll("button"))b.classList.toggle("selected",b.querySelector("strong").textContent===row.name);
+ const lifecycle=lifecycleModel(row);
+ $("tree-kind").textContent=row.project?"Project directory":lifecycle.restricted?"Workspace lifecycle":"Registered working tree";$("tree-title").textContent=row.name;$("tree-path").textContent=row.path||row.damage?.file||"Original path unavailable";
+ for(const b of $("trees").querySelectorAll("button"))b.classList.toggle("selected",b.dataset.key===rowKey(row));
+ controls();
+ if(lifecycle.restricted){renderLifecycle(row,lifecycle);notice(lifecycle.title+". Save and file-status actions are unavailable; inspect the recorded rescue.");return;}
+ $("history-title").textContent="Checkpoint history";
  $("history").replaceChildren(node("p","empty small","Reading this tree's history…"));
  try{await refreshStatus();}catch(error){$("status").replaceChildren(node("p","empty small","Current files could not be fully checked. Read the command result in Activity."));}
  await refreshHistory();
 }
-async function refreshStatus(){const result=await run("status",{tree:state.selected.path});renderStatus(result);}
+async function refreshStatus(){if(!state.selected||lifecycleModel(state.selected).restricted)return;const result=await run("status",{tree:state.selected.path});renderStatus(result);}
 function renderStatus(result) {
  const target=$("status");target.replaceChildren();if(!result){target.append(node("p","empty small","The command returned no structured status. See Activity."));return;}
  const saved=result.saved||{};const words={saved:"Files match a saved checkpoint",unsaved:"Files have changed since the checkpoint",no_store:"No checkpoint store found",no_head:"No checkpoint saved yet",cannot_tell:"Some files could not be checked"};
@@ -70,12 +156,12 @@ function renderStatus(result) {
  if(saved.sample?.length){const sample=node("div","sample-paths");sample.append(node("p","subtle","Changed paths (sample)"));for(const path of saved.sample)sample.append(node("code","",path));target.append(sample);}
  const p=result.policy;$("policy").textContent=p?`Capture policy: ${p.file||p.source||"reported by command"}. Inspect Activity for the complete policy and notices.`:"";
 }
-async function refreshHistory(){const result=await run("history",{ref:state.selected.project?"":state.selected.workspace_id});const parent=$("history");parent.replaceChildren();$("history-context").textContent=`${state.selected.name} · newest first, up to 50 checkpoints`;for(const row of result?.entries||[]){const b=node("button","checkpoint");b.type="button";b.append(node("strong","",row.message||"Checkpoint "+(row.short_serial||row.id?.slice(0,8)||"")),node("code","",row.id?.slice(0,12)||"Unknown ID"),node("span","",row.ts?new Date(row.ts).toLocaleString():row.state||"No timestamp"));b.disabled=row.state!=="present";b.addEventListener("click",()=>{state.checkpoint=row;for(const e of parent.children)e.classList.toggle("selected",e===b);$("recover-id").textContent=row.id;$("recover-panel").hidden=false;$("recovery-result").replaceChildren();$("out").value="";});parent.append(b);}if(!parent.children.length)parent.append(node("p","empty small","No checkpoints in this history. Save the tree to create one."));}
+async function refreshHistory(){if(!state.selected||lifecycleModel(state.selected).restricted)return;const result=await run("history",{ref:state.selected.project?"":state.selected.workspace_id});const parent=$("history");parent.replaceChildren();$("history-context").textContent=`${state.selected.name} · newest first, up to 50 checkpoints`;for(const row of result?.entries||[]){const b=node("button","checkpoint");b.type="button";b.append(node("strong","",row.message||"Checkpoint "+(row.short_serial||row.id?.slice(0,8)||"")),node("code","",row.id?.slice(0,12)||"Unknown ID"),node("span","",row.ts?new Date(row.ts).toLocaleString():row.state||"No timestamp"));b.disabled=row.state!=="present";b.addEventListener("click",()=>chooseRecovery(row,b));parent.append(b);}if(!parent.children.length)parent.append(node("p","empty small","No checkpoints in this history. Save the tree to create one."));}
 async function openProject(){state.project=$("project").value.trim();state.store=$("store").value.trim();state.selected=null;state.checkpoint=null;$("recover-panel").hidden=true;$("history").replaceChildren(node("p","empty small","History has not been read for this project."));$("history-context").textContent="Select a working tree to see its history.";$("policy").textContent="";$("tree-title").textContent=pathName(state.project);$("tree-path").textContent=state.project;controls();try{const rows=await refreshTrees();await selectTree(rows[0]);}catch(error){$("status").replaceChildren();const empty=node("div","empty");empty.append(node("h3","","Project has not been opened"),node("p","","Review the command error in Activity. If this is a new project, initialize its checkpoint store."));const button=node("button","secondary","Initialize checkpoint store");button.id="init";button.addEventListener("click",()=>launch(initialize));empty.append(button);$("status").append(empty);}}
 async function initialize(){await run("initialize");await openProject();}
-$("connect-form").addEventListener("submit",e=>{e.preventDefault();launch(openProject);});$("refresh").addEventListener("click",()=>launch(refreshTrees));$("status-refresh").addEventListener("click",()=>launch(refreshStatus));$("history-refresh").addEventListener("click",()=>launch(refreshHistory));$("init").addEventListener("click",()=>launch(initialize));
+$("connect-form").addEventListener("submit",e=>{e.preventDefault();launch(openProject);});$("refresh").addEventListener("click",()=>launch(async()=>{await refreshTrees();await selectTree(state.selected);}));$("status-refresh").addEventListener("click",()=>launch(refreshStatus));$("history-refresh").addEventListener("click",()=>launch(refreshHistory));$("init").addEventListener("click",()=>launch(initialize));
 $("adopt-open").addEventListener("click",()=>$("adopt-dialog").showModal());$("adopt-form").addEventListener("submit",e=>{e.preventDefault();launch(async()=>{$("adopt-dialog").close();await run("adopt",{tree:$("adopt-path").value.trim(),workspace:$("adopt-name").value.trim()});await refreshTrees();});});
-$("save-open").addEventListener("click",()=>{$("save-context").textContent=`Save the current files in ${state.selected.path}. Files being edited concurrently may change during capture.`;$("message-label").hidden=!state.selected.project;$("save-dialog").showModal();});$("save-form").addEventListener("submit",e=>{e.preventDefault();launch(async()=>{$("save-dialog").close();const selected=state.selected;const result=await run(selected.project?"save_project":"save_workspace",selected.project?{message:$("message").value}:{workspace:selected.workspace_id});await refreshStatus();await refreshHistory();notice(result?.unchanged?"The tree is unchanged; no new checkpoint was written.":"Checkpoint saved. History is refreshed.","success");});});
-$("recover-form").addEventListener("submit",e=>{e.preventDefault();launch(async()=>{$("recovery-result").replaceChildren();const result=await run("recover",{ref:state.checkpoint.id,out:$("out").value.trim()});$("recovery-result").textContent=result?`${result.files} files and ${result.links} links recovered (${bytes(result.bytes)}). Receipt reports ${result.corrupt} bad entries. Output: ${result.out}`:"Command completed without a structured receipt. Inspect Activity before relying on the copy.";});});
+$("save-open").addEventListener("click",()=>{if(!state.selected||lifecycleModel(state.selected).restricted)return;$("save-context").textContent=`Save the current files in ${state.selected.path}. Files being edited concurrently may change during capture.`;$("message-label").hidden=!state.selected.project;$("save-dialog").showModal();});$("save-form").addEventListener("submit",e=>{e.preventDefault();launch(async()=>{$("save-dialog").close();const selected=state.selected;if(!selected||lifecycleModel(selected).restricted)return;const result=await run(selected.project?"save_project":"save_workspace",selected.project?{message:$("message").value}:{workspace:selected.workspace_id});await refreshStatus();await refreshHistory();notice(result?.unchanged?"The tree is unchanged; no new checkpoint was written.":"Checkpoint saved. History is refreshed.","success");});});
+$("recover-form").addEventListener("submit",e=>{e.preventDefault();launch(async()=>{if(!state.checkpoint)return;$("recovery-result").replaceChildren();const result=await run("recover",{ref:state.checkpoint.id,out:$("out").value.trim()});$("recovery-result").textContent=result?`${result.files} files and ${result.links} links recovered (${bytes(result.bytes)}). Receipt reports ${result.corrupt} bad entries. Output: ${result.out}`:"Command completed without a structured receipt. Inspect Activity before relying on the copy.";});});
 for(const b of document.querySelectorAll("[data-close]"))b.addEventListener("click",()=>$(b.dataset.close).close());$("activity-toggle").addEventListener("click",()=>$("activity").hidden=!$("activity").hidden);$("activity-close").addEventListener("click",()=>$("activity").hidden=true);
 launch(async()=>{const session=await api("session");state.connected=true;$("connection").textContent="Connected";$("project").value=session.project;$("store").value=session.store;for(const [name,binary]of Object.entries(session.binaries)){const d=node("div","binary");d.append(node("strong","",name),node("code","",binary.path),node("code","","SHA-256 "+binary.sha256));$("binaries").append(d);}notice("Open the project to read working trees and checkpoint history.");state.project=session.project;state.store=session.store;controls();});

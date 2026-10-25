@@ -27,8 +27,16 @@ Choose **Open project** to read its registry. For a new project, initialize its
 store, then save a project checkpoint before adding and saving another working
 tree. Click a checkpoint in history to recover its files into a new output path.
 Recovery retains partial output on failure; retry into another path. **Activity**
-shows the actual argv, working directory, exit status, stdout and stderr. An
-unchanged save is reported without inventing a new checkpoint.
+shows the actual argv, working directory, exit status, stdout and stderr.
+Preserved, reclaiming, reclaimed, damaged or unavailable workspace rows show
+recorded lifecycle state, phase, note and rescue references instead of attempting
+save or file-status commands against the original path. An ordinary rescue
+checkpoint can be copied into a fresh directory with explicit file-only scope.
+Linked prototype rows display the recorded worktree rescue; the current registry
+does not contain the common Git checkpoint ID. They direct the operator to the
+linked status journal and documented independent bundle recovery workflow. The
+GUI does not expose those privileged commands or treat a file copy as usable Git.
+An unchanged save is reported without inventing a new checkpoint.
 
 The server binds only `127.0.0.1`. It checks the exact Host, Origin and per-session
 authentication token, serves a fixed asset list, uses no shell, and accepts only
@@ -57,3 +65,9 @@ python3 -m unittest discover -s scripts/reference_gui/tests -p test_server.py -v
 Without both executable environment variables, the real workflow test explicitly
 skips; boundary tests still run using purpose-built child executables. Browser
 visual/accessibility review is separate from these server tests.
+
+Run lifecycle renderer/control checks without a browser or dependencies:
+
+```sh
+node --test scripts/reference_gui/tests/test_lifecycle.cjs
+```
