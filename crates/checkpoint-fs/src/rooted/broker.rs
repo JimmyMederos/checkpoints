@@ -33,7 +33,9 @@ use crate::{validate_rel_path, StdRootedDir};
 pub const SLOT_FILE_NAME: &str = "old";
 const OLD: &str = SLOT_FILE_NAME;
 
+mod custody;
 mod linked;
+pub use custody::read_supervisor_handover_pipe;
 pub use linked::{
     create_linked_archive_output, set_linked_archive_root_mode, EmptyDirectoryScope,
     LinkedMetadataLeaf, ManagedRootBoundary, ManagedRootOwner, ManagedRootRegistration,
