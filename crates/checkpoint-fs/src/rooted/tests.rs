@@ -532,14 +532,14 @@ fn exclusive_child_root_refuses_every_occupied_name() {
     let child = root.create_child_root_exclusive("new").unwrap();
     assert_eq!(child.root_entries().unwrap().len(), 0);
     assert_eq!(
-        root.create_child_root_exclusive("new").unwrap_err().code,
+        root.create_child_root_exclusive("new").err().unwrap().code,
         "EEXIST"
     );
     std::fs::write(dir.path().join("file"), b"sentinel").unwrap();
     std::os::unix::fs::symlink("new", dir.path().join("link")).unwrap();
     for name in ["file", "link"] {
         assert_eq!(
-            root.create_child_root_exclusive(name).unwrap_err().code,
+            root.create_child_root_exclusive(name).err().unwrap().code,
             "EEXIST"
         );
     }
