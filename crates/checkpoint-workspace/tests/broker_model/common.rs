@@ -1,3 +1,4 @@
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt::{self, Debug};
 use std::hash::Hash;
@@ -111,9 +112,9 @@ pub fn explore<S: Clone + Eq + Hash + Debug>(
                     after: step.next,
                 });
             }
-            if !seen.contains_key(&step.next) {
+            if let Entry::Vacant(entry) = seen.entry(step.next.clone()) {
                 let next_index = nodes.len();
-                seen.insert(step.next.clone(), next_index);
+                entry.insert(next_index);
                 nodes.push(Node {
                     state: step.next,
                     parent: Some((index, step.action)),
