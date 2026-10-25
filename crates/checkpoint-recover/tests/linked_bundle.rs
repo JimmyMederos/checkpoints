@@ -229,17 +229,25 @@ fn incomplete_or_external_object_archives_never_publish_a_usable_bundle_receipt(
         }
         let before = tree_snapshot(&store);
         let out = temp.path().join("partial");
+        let refusal = recover_linked_bundle(
+            &store,
+            &work_id,
+            &common_id,
+            "lane",
+            &out,
+            &BudgetPolicy::new(),
+        )
+        .unwrap_err();
+        let expected = if unsupported == "missing-content" {
+            "recovery incomplete"
+        } else if unsupported.ends_with(".promisor") {
+            "promisor or unsupported pack metadata"
+        } else {
+            "external or incomplete object database"
+        };
         assert!(
-            recover_linked_bundle(
-                &store,
-                &work_id,
-                &common_id,
-                "lane",
-                &out,
-                &BudgetPolicy::new()
-            )
-            .is_err(),
-            "{unsupported}"
+            refusal.message.contains(expected),
+            "{unsupported}: {refusal}"
         );
         assert!(out.is_dir(), "partial output must remain for inspection");
         assert!(!out.join("RECOVERY.json").exists());
