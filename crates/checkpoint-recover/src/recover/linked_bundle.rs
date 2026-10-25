@@ -192,6 +192,7 @@ pub fn recover_linked_bundle(
             JsonValue::from("inert; original config retained for selective review"),
         ),
         ("archive_pins_released", JsonValue::Bool(false)),
+        ("git_object_graph_verified", JsonValue::Bool(false)),
         ("power_loss_durable", JsonValue::Bool(false)),
     ]);
     let bytes =
