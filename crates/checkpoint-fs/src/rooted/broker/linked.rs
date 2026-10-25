@@ -6,6 +6,61 @@
 use super::*;
 use std::os::unix::fs::PermissionsExt;
 
+/// Create a fresh private recovery child through a held, B-owned parent.
+/// Same-UID callers are trusted; this is not isolation from another B process.
+/// Existing names are refused and no failed creation is automatically removed.
+pub fn create_linked_archive_output(
+    parent: &StdRootedDir,
+    name: &str,
+) -> Result<StdRootedDir, CheckpointError> {
+    let parts = validate_rel_path(name)?;
+    if parts.len() != 1 || parts[0] != name {
+        return Err(refused(
+            "fs/path-invalid",
+            "archive output name must be one normal component",
+        ));
+    }
+    parent.revalidate_binding()?;
+    parent.check_not_forbidden(&parent.root, "<archive-parent>")?;
+    let binding = parent.acquired_from.as_ref().ok_or_else(|| {
+        refused(
+            "fs/broker-root-unbound",
+            "archive output parent has no independent binding",
+        )
+    })?;
+    let metadata = parent
+        .root
+        .broker_file()
+        .metadata()
+        .map_err(|error| io_err(error, "inspect archive output parent", "<archive-parent>"))?;
+    if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o022 != 0 {
+        return Err(refused(
+            "fs/broker-protected-permissions",
+            "archive output parent must be B-owned without foreign write rights",
+        ));
+    }
+    no_acl(parent.root.broker_file())?;
+    // 0700 at the creation syscall: an ambient permissive umask must not
+    // create a foreign-writable interval before we acquire the child handle.
+    rustix::fs::mkdirat(
+        parent.root.broker_file(),
+        OsStr::new(name),
+        rustix::fs::Mode::from_raw_mode(0o700),
+    )
+    .map_err(|error| io_err(error.into(), "create exclusive archive output", name))?;
+    let mut child = parent.open_child_root_no_xdev(name)?;
+    child.acquired_from = Some(binding.join(name));
+    child
+        .root
+        .broker_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o700))
+        .map_err(|error| io_err(error, "set fresh archive output mode", name))?;
+    child.revalidate_binding()?;
+    sync_directory(&child.root, "sync fresh archive output")?;
+    sync_directory(&parent.root, "sync archive output parent")?;
+    Ok(child)
+}
+
 /// Restore an explicitly archived root mode through its held directory handle.
 /// The consumer must remove privileged bits according to its recovery policy.
 /// No pathname is reopened for the effect; a changed root binding refuses.

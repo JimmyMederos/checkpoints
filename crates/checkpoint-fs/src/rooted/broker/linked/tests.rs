@@ -454,3 +454,37 @@ fn archive_root_mode_uses_held_binding_and_rejects_invalid_bits() {
     assert_eq!(fs::metadata(&original).unwrap().mode() & 0o7777, 0o750);
     assert_eq!(fs::metadata(&f.source_path).unwrap().mode() & 0o7777, 0o700);
 }
+
+#[test]
+#[ignore = "requires explicit reviewed ext4 parent; set CHECKPOINT_BROKER_TEST_PARENT"]
+fn archive_output_is_exclusive_private_and_parent_bound() {
+    let f = Fixture::new();
+    let parent = StdRootedDir::open(&f.path).unwrap();
+    assert!(create_linked_archive_output(&parent, "../escape").is_err());
+    let child = create_linked_archive_output(&parent, "fresh-recovery").unwrap();
+    assert_eq!(
+        fs::metadata(f.path.join("fresh-recovery")).unwrap().mode() & 0o7777,
+        0o700
+    );
+    fs::write(f.path.join("fresh-recovery/keep"), b"must not replace").unwrap();
+    assert!(create_linked_archive_output(&parent, "fresh-recovery").is_err());
+    assert_eq!(
+        fs::read(f.path.join("fresh-recovery/keep")).unwrap(),
+        b"must not replace"
+    );
+    fs::set_permissions(&f.path, fs::Permissions::from_mode(0o770)).unwrap();
+    assert_eq!(
+        create_linked_archive_output(&parent, "denied")
+            .err()
+            .unwrap()
+            .code,
+        "fs/broker-protected-permissions"
+    );
+    assert!(!f.path.join("denied").exists());
+    fs::set_permissions(&f.path, fs::Permissions::from_mode(0o700)).unwrap();
+    let replacement = f.path.join("replacement");
+    fs::rename(f.path.join("fresh-recovery"), &replacement).unwrap();
+    fs::create_dir(f.path.join("fresh-recovery")).unwrap();
+    assert!(set_linked_archive_root_mode(&child, 0o750).is_err());
+    assert_eq!(fs::metadata(&replacement).unwrap().mode() & 0o7777, 0o700);
+}

@@ -35,8 +35,9 @@ const OLD: &str = SLOT_FILE_NAME;
 
 mod linked;
 pub use linked::{
-    set_linked_archive_root_mode, EmptyDirectoryScope, LinkedMetadataLeaf, ManagedRootBoundary,
-    ManagedRootOwner, ManagedRootRegistration, MovedDirectory, PreparedDirectory,
+    create_linked_archive_output, set_linked_archive_root_mode, EmptyDirectoryScope,
+    LinkedMetadataLeaf, ManagedRootBoundary, ManagedRootOwner, ManagedRootRegistration,
+    MovedDirectory, PreparedDirectory,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
