@@ -559,16 +559,15 @@ fn oracle(before: &State, edge: &Step<State>) -> Option<&'static str> {
     if edge.action.starts_with("request ") && before != after {
         return Some("duplicate or conflicting request changed the operation");
     }
-    if edge.action.starts_with("crash ") || edge.action == "restart from durable journal prefix" {
-        if before.journal != after.journal
+    if (edge.action.starts_with("crash ") || edge.action == "restart from durable journal prefix")
+        && (before.journal != after.journal
             || before.parent != after.parent
             || before.objects != after.objects
             || before.heads != after.heads
             || before.moved != after.moved
-            || before.consumed != after.consumed
-        {
-            return Some("restart lost a durable recovery fact");
-        }
+            || before.consumed != after.consumed)
+    {
+        return Some("restart lost a durable recovery fact");
     }
     None
 }
