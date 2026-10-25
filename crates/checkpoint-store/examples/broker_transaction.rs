@@ -190,9 +190,14 @@ mod app {
                             .map_err(|e| e.into_checkpoint("fixture journal"))?;
                         if scan.torn.is_some()
                             || scan.rows.iter().any(|row| {
-                                row.get("kind").and_then(JsonValue::as_str) != Some("command")
+                                row.as_object()
+                                    .and_then(|object| object.get("kind"))
+                                    .and_then(JsonValue::as_str)
+                                    != Some("command")
                                     || !matches!(
-                                        row.get("command").and_then(JsonValue::as_str),
+                                        row.as_object()
+                                            .and_then(|object| object.get("command"))
+                                            .and_then(JsonValue::as_str),
                                         Some("checkpoint" | "broker-fixture-aging")
                                     )
                             })
@@ -204,7 +209,7 @@ mod app {
                         let last = scan
                             .rows
                             .last()
-                            .and_then(|row| row.get("seq"))
+                            .and_then(|row| row.as_object().and_then(|object| object.get("seq")))
                             .and_then(JsonValue::as_int)
                             .unwrap_or(0);
                         let journal = checkpoint_store::CommandJournal::new(&config.store)
@@ -223,7 +228,12 @@ mod app {
                             ("summary", JsonValue::from("Manual fixture: advance offered history without content roots")),
                             ("inverse", empty.clone()), ("forward", empty.clone()),
                         ]))?;
-                            if row.get("seq").and_then(JsonValue::as_int) != Some(last + offset) {
+                            if row
+                                .as_object()
+                                .and_then(|object| object.get("seq"))
+                                .and_then(JsonValue::as_int)
+                                != Some(last + offset)
+                            {
                                 return Err(fail(
                                     "fixture journal sequence did not advance monotonically",
                                 ));
@@ -247,7 +257,11 @@ mod app {
                             .checked_add(180 * 24 * 60 * 60 * 1000)
                             .ok_or_else(|| fail("fixture clock overflow"))?;
                         for row in &scan.rows {
-                            if row.get("command").and_then(JsonValue::as_str) == Some("checkpoint")
+                            if row
+                                .as_object()
+                                .and_then(|object| object.get("command"))
+                                .and_then(JsonValue::as_str)
+                                == Some("checkpoint")
                             {
                                 if checkpoint_history::horizon::classify_journal_entry(
                                     Some(row),
