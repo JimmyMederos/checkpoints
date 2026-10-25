@@ -168,21 +168,18 @@ fn partial_restore_refusal(json_output: bool) {
     if json_output {
         args.push("--json");
     }
-    let out = run_paused(&temp.0, "restore:mid-write", &args, || {
+    let out = run_paused(&temp.0, "materialize:before-file-publish", &args, || {
         // An armed seam makes the executor's file pool sequential. This is
-        // after a real replacement, before b.txt's last look, on both OSes.
+        // before a.txt's replacement and b.txt's last look, on both OSes.
         let now = files(&temp);
-        assert_eq!(now["a.txt"], saved()["a.txt"]);
+        assert_eq!(now["a.txt"], before["a.txt"]);
         assert_eq!(now["b.txt"], before["b.txt"]);
-        write(&temp, "b.txt", "LATE EDIT AFTER a.txt WAS REPLACED\n");
+        write(&temp, "b.txt", "LATE EDIT AFTER THE RESCUE\n");
     });
     assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
     let now = files(&temp);
     assert_eq!(now["a.txt"], saved()["a.txt"], "{now:?}");
-    assert_eq!(
-        now["b.txt"], "LATE EDIT AFTER a.txt WAS REPLACED\n",
-        "{now:?}"
-    );
+    assert_eq!(now["b.txt"], "LATE EDIT AFTER THE RESCUE\n", "{now:?}");
     assert_eq!(now["c.txt"], before["c.txt"], "{now:?}");
 
     let record_path = temp.0.join(".checkpoints/restore/restore-intent.json");
