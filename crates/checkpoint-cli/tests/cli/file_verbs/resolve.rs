@@ -1135,7 +1135,8 @@ pub(super) fn assert_stopped_untouched(out: &Outcome, file: &str) {
     );
     assert!(out.stderr.contains(file), "{}", out.stderr);
     assert!(
-        out.stderr.contains("Nothing was deleted or overwritten"),
+        out.stderr
+            .contains("This path was not deleted or overwritten"),
         "{}",
         out.stderr
     );
@@ -1212,7 +1213,8 @@ fn a_file_edited_after_the_rescue_is_not_overwritten_by_continue() {
         out.stderr
     );
     assert!(
-        out.stderr.contains("Nothing was deleted or overwritten"),
+        out.stderr
+            .contains("This path was not deleted or overwritten"),
         "{}",
         out.stderr
     );
@@ -2568,7 +2570,8 @@ fn a_link_is_not_written_over_an_entry_that_changed_after_the_rescue() {
             out.stderr
         );
         assert!(
-            out.stderr.contains("Nothing was deleted or overwritten"),
+            out.stderr
+                .contains("This path was not deleted or overwritten"),
             "{late}: {}",
             out.stderr
         );

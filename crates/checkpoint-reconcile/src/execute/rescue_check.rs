@@ -17,9 +17,10 @@
 //!
 //! WHERE IT RUNS. The file system layer moves the entry to a private name
 //! first and calls this on the moved entry (`checkpoint-fs`
-//! `rooted/displace.rs`), so the content cannot change by name between this
-//! check and the removal (docs/HAZARDS.md S2-2). On a filesystem that cannot
-//! do that the check runs on the entry in place.
+//! `rooted/displace.rs`). A writer can reuse the original name; the aside
+//! name itself remains visible to same-user processes (docs/HAZARDS.md H101).
+//! Existing writable handles remain a residual too (H76). On a filesystem
+//! that cannot move it aside the check runs on the entry in place.
 //!
 //! Cost: one read of each file that is deleted or replaced (the rescue read
 //! every file once already). A size that differs from the recorded one is a
@@ -91,7 +92,8 @@ pub(crate) fn check(
         "restore/changed-after-rescue",
         format!(
             "refusing to {what_next} {rel}: it {how}, so what it holds now is in no rescue. \
-             Nothing was deleted or overwritten. The restore stops here and its record stays; {resolve_with} \
+             This path was not deleted or overwritten. Earlier paths may already have been deleted \
+             or overwritten. The restore stops here and its record stays; {resolve_with} \
              takes a new rescue that includes it and carries on."
         ),
         JsonObject::from([("path", JsonValue::from(rel))]),
@@ -197,7 +199,15 @@ mod tests {
         let said = verdict(&rescued, "f.txt", Existing::File(&file)).expect("refused");
         assert!(said.contains("was changed after the rescue"), "{said}");
         assert!(
-            said.contains("Nothing was deleted or overwritten"),
+            said.contains("This path was not deleted or overwritten"),
+            "{said}"
+        );
+        assert!(
+            said.contains("Earlier paths may already have been deleted or overwritten"),
+            "{said}"
+        );
+        assert!(
+            !said.contains("Nothing was deleted or overwritten"),
             "{said}"
         );
         assert!(said.contains("`ckpt load --continue`"), "{said}");

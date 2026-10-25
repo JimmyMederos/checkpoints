@@ -15,10 +15,10 @@
 //! writes the name creates a new file, which nothing touches.
 
 use super::resolve::{
-    code_of, edit_all, files, project, rescues_made_since, saved, some_rescue_holds, write,
-    LOAD_YES,
+    code_of, edit_all, edited, files, project, rescue_contents, rescues_made_since, saved,
+    some_rescue_holds, write, LOAD_YES,
 };
-use super::support::{run, run_paused};
+use super::support::{json, run, run_paused};
 
 /// The seam inside the last look: the file has been moved aside and found to
 /// be exactly what the rescue holds; nothing has been removed.
@@ -125,7 +125,8 @@ fn a_write_through_a_memory_mapping_after_the_rescue_is_not_overwritten() {
     );
     assert!(out.stderr.contains("b.txt"), "{}", out.stderr);
     assert!(
-        out.stderr.contains("Nothing was deleted or overwritten"),
+        out.stderr
+            .contains("This path was not deleted or overwritten"),
         "{}",
         out.stderr
     );
@@ -150,6 +151,125 @@ fn a_write_through_a_memory_mapping_after_the_rescue_is_not_overwritten() {
             .any(|r| r.get("b.txt").is_some_and(|t| t.contains("SECOND"))),
         "no rescue holds the second store: {rescues:?}"
     );
+}
+
+/// R18(1): the refusal describes the path it protected, even when an earlier
+/// replacement has already landed. Exercise both public error renderings and
+/// read back the exact rescue named in the durable interrupted-restore record.
+fn partial_restore_refusal(json_output: bool) {
+    let temp = project(if json_output {
+        "partial-json"
+    } else {
+        "partial-text"
+    });
+    edit_all(&temp);
+    let before = edited();
+    let mut args = LOAD_YES.to_vec();
+    if json_output {
+        args.push("--json");
+    }
+    let out = run_paused(&temp.0, "restore:mid-write", &args, || {
+        // An armed seam makes the executor's file pool sequential. This is
+        // after a real replacement, before b.txt's last look, on both OSes.
+        let now = files(&temp);
+        assert_eq!(now["a.txt"], saved()["a.txt"]);
+        assert_eq!(now["b.txt"], before["b.txt"]);
+        write(&temp, "b.txt", "LATE EDIT AFTER a.txt WAS REPLACED\n");
+    });
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    let now = files(&temp);
+    assert_eq!(now["a.txt"], saved()["a.txt"], "{now:?}");
+    assert_eq!(
+        now["b.txt"], "LATE EDIT AFTER a.txt WAS REPLACED\n",
+        "{now:?}"
+    );
+    assert_eq!(now["c.txt"], before["c.txt"], "{now:?}");
+
+    let record_path = temp.0.join(".checkpoints/restore/restore-intent.json");
+    let record =
+        checkpoint_format::parse_json(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+    let record = record.as_object().unwrap();
+    assert_eq!(
+        record.get("phase").and_then(|v| v.as_str()),
+        Some("writing")
+    );
+    let head = record.get("rescue_head").and_then(|v| v.as_str()).unwrap();
+    let rescue_ref = record.get("rescue_ref").and_then(|v| v.as_str()).unwrap();
+
+    let message = if json_output {
+        let doc = json(&out);
+        let doc = doc.as_object().unwrap();
+        assert_eq!(
+            doc.get("code").and_then(|v| v.as_str()),
+            Some("restore/changed-after-rescue")
+        );
+        let details = doc.get("details").unwrap().as_object().unwrap();
+        assert_eq!(details.get("path").and_then(|v| v.as_str()), Some("b.txt"));
+        assert_eq!(
+            details.get("rescue_head").and_then(|v| v.as_str()),
+            Some(head)
+        );
+        assert_eq!(
+            details.get("rescue_ref").and_then(|v| v.as_str()),
+            Some(rescue_ref)
+        );
+        doc.get("message")
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string()
+    } else {
+        assert_eq!(
+            code_of(&out),
+            "restore/changed-after-rescue",
+            "{}",
+            out.stderr
+        );
+        assert!(out.stderr.contains("b.txt"), "{}", out.stderr);
+        out.stderr.clone()
+    };
+    assert!(
+        message.contains("This path was not deleted or overwritten"),
+        "{message}"
+    );
+    assert!(
+        message.contains("Earlier paths may already have been deleted or overwritten"),
+        "{message}"
+    );
+    assert!(
+        !message.contains("Nothing was deleted or overwritten"),
+        "{message}"
+    );
+    assert!(message.contains("its record stays"), "{message}");
+    assert!(message.contains("`ckpt load --continue`"), "{message}");
+    assert!(message.contains(&format!("head \"{head}\"")), "{message}");
+    assert!(message.contains(rescue_ref), "{message}");
+
+    // Abort really restores the pre-attempt tree, releasing the record so
+    // the named rescue can also be materialized and compared independently.
+    let abort = run(&temp.0, &["load", "--abort", "--yes", "--confirm-unusual"]);
+    assert_eq!(abort.code, 0, "{}{}", abort.stdout, abort.stderr);
+    assert_eq!(files(&temp), before);
+    let completed =
+        checkpoint_format::parse_json(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+    assert_eq!(
+        completed
+            .as_object()
+            .unwrap()
+            .get("phase")
+            .and_then(|v| v.as_str()),
+        Some("complete")
+    );
+    assert_eq!(rescue_contents(&temp, head), before);
+}
+
+#[test]
+fn a_partial_restore_refusal_reports_prior_changes_in_text() {
+    partial_restore_refusal(false);
+}
+
+#[test]
+fn a_partial_restore_refusal_reports_prior_changes_in_json() {
+    partial_restore_refusal(true);
 }
 
 /// Try to write a file by name, as a program would; report whether it could.
