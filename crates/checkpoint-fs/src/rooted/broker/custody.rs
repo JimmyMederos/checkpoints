@@ -37,10 +37,13 @@ pub fn read_supervisor_handover_pipe(fd: u32) -> Result<Vec<u8>, CheckpointError
         .open(&path)
         .map_err(|_| fail())?;
     let metadata = file.metadata().map_err(|_| fail())?;
+    let acquired_link =
+        std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).map_err(|_| fail())?;
     if !metadata.file_type().is_fifo()
         || metadata.uid() != 0
         || metadata.ino() != inode
         || metadata.mode() & 0o222 != 0
+        || acquired_link != link
     {
         return Err(fail());
     }
