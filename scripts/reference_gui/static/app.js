@@ -60,7 +60,7 @@ function chooseRecovery(row, button=null) {
  $("out").value="";
 }
 function renderLifecycle(row, model) {
- const target=$("status");target.replaceChildren();$("policy").textContent="";
+ const target=$("status");target.replaceChildren();$("status-title").textContent="Workspace lifecycle";$("policy").textContent="";
  const banner=node("div","saved-banner lifecycle-banner");
  banner.append(node("span","saved-symbol","▤"));
  const intro=node("div");intro.append(node("h3","",model.title),node("p","subtle",model.description));
@@ -79,6 +79,8 @@ function renderLifecycle(row, model) {
   history.append(node("p","lifecycle-note","The registry records the worktree rescue but does not include the common Git checkpoint. Read the operation journal with the documented linked status command to obtain both immutable checkpoint IDs and the worktree ID."));
   history.append(node("pre","","linked_transaction status /absolute/request.json"));
   history.append(node("p","subtle","Then use the documented independent linked bundle recovery command. Ordinary file recovery does not create a usable linked Git repository. This interface does not run privileged lifecycle or bundle commands."));
+  history.append(node("p","subtle","Bundle command template; fill the IDs and worktree name from linked status:"));
+  history.append(node("pre","","linked_archive_recover bundle --store STORE --worktree-checkpoint WORKTREE_CHECKPOINT --common-checkpoint COMMON_CHECKPOINT --worktree-id WORKTREE_ID --out NEW_BUNDLE"));
   history.append(node("code","path","docs/LINKED-WORKTREE-PROTOTYPE.md"));
   return;
  }
@@ -148,6 +150,7 @@ async function selectTree(row) {
 }
 async function refreshStatus(){if(!state.selected||lifecycleModel(state.selected).restricted)return;const result=await run("status",{tree:state.selected.path});renderStatus(result);}
 function renderStatus(result) {
+ $("status-title").textContent="Current files";
  const target=$("status");target.replaceChildren();if(!result){target.append(node("p","empty small","The command returned no structured status. See Activity."));return;}
  const saved=result.saved||{};const words={saved:"Files match a saved checkpoint",unsaved:"Files have changed since the checkpoint",no_store:"No checkpoint store found",no_head:"No checkpoint saved yet",cannot_tell:"Some files could not be checked"};
  const banner=node("div","saved-banner");banner.append(node("span","saved-symbol",saved.state==="saved"?"✓":"▤"));const copy=node("div");copy.append(node("h3","",words[saved.state]||"Status returned"),node("p","subtle",saved.state==="unsaved"?`${saved.added} added, ${saved.modified} modified, ${saved.removed} removed`:saved.reason||"Save a checkpoint before making your next change."));if(saved.checkpoint)copy.append(node("code","path",saved.checkpoint.slice(0,16)));banner.append(copy);target.append(banner);

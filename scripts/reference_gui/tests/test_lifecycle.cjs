@@ -23,7 +23,7 @@ class Element {
 function content(element) {
   return [element.textContent,...element.children.map(content)].join(" ");
 }
-async function app() {
+async function app(listing=null) {
   const elements=new Map(); const calls=[];
   const document={
     getElementById(id) { if(!elements.has(id))elements.set(id,new Element());return elements.get(id); },
@@ -33,8 +33,14 @@ async function app() {
   const context=vm.createContext({document,location:{pathname:"/s/test-session/"},console,
     setTimeout,Intl,Date,fetch:async(url,options)=>{
       calls.push({url,options});
-      assert.ok(url.endsWith("api/session"), "restricted selection must not issue any command");
-      return {ok:true,json:async()=>({project:"/fixture/project",store:"/fixture/store",binaries:{}})};
+      if(url.endsWith("api/session"))return {ok:true,json:async()=>({project:"/fixture/project",store:"/fixture/store",binaries:{}})};
+      assert.ok(listing,"restricted selection must not issue any command");
+      if(options.method==="POST"){
+        assert.equal(JSON.parse(options.body).action,"workspaces");
+        return {ok:true,json:async()=>({id:"partial-registry"})};
+      }
+      return {ok:true,json:async()=>({jobs:[{id:"partial-registry",action:"workspaces",state:"cannot_tell",finished:1,
+        started:0,exit_code:3,result:listing,stdout:JSON.stringify(listing),stderr:"",argv:["ckpt","ws","list"],cwd:"/fixture/project"}]})};
     }});
   vm.runInContext(fs.readFileSync(path.join(__dirname,"../static/app.js"),"utf8"),context);
   await new Promise(resolve=>setImmediate(resolve));
@@ -92,6 +98,7 @@ test("linked preservation keeps common checkpoint unknown and directs to journal
   assert.match(actual,/does not include the common Git checkpoint/);
   assert.match(actual,/linked_transaction status \/absolute\/request.json/);
   assert.match(actual,/independent linked bundle recovery/);
+  assert.match(actual,/linked_archive_recover bundle --store STORE/);
   assert.match(actual,/docs\/LINKED-WORKTREE-PROTOTYPE.md/);
   assert.equal(history.children.some(e=>e.tagName==="button"),false,"ordinary recovery must not masquerade as linked Git recovery");
   assert.equal(ui.elements.get("recover-panel").hidden,true);
@@ -114,4 +121,20 @@ test("ready healthy ordinary workspaces keep save/status/history available",asyn
   vm.runInContext("state.selected=fixtureRow; controls()",ui.context);
   for(const id of ["save-open","status-refresh","history-refresh"])
     assert.equal(ui.elements.get(id).disabled,false,id);
+});
+
+
+test("partial registry listing keeps readable rows and exposes damaged record details",async()=>{
+  const damage={file:"workspaces/ws-broken.json",reason:"invalid registry JSON"};
+  const ui=await app({workspaces:[{...row("ready"),health:"ok",reclaim:null}],damaged:[damage]});
+  const rows=await vm.runInContext("refreshTrees()",ui.context);
+  assert.equal(rows.length,3,"project, readable workspace and damaged entry must remain available");
+  const damaged=rows.find(row=>row.state==="damaged");
+  assert.ok(damaged);
+  assert.ok(content(ui.elements.get("trees")).includes("retained-agent"));
+  await ui.select(damaged);
+  assert.ok(content(ui.elements.get("status")).includes(damage.file));
+  assert.ok(content(ui.elements.get("status")).includes(damage.reason));
+  assert.equal(ui.calls.length,3,"selecting the damaged row must not invoke a file walk or head history");
+  assert.equal(ui.elements.get("save-open").disabled,true);
 });
