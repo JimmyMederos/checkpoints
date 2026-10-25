@@ -343,7 +343,7 @@ impl BrokerSession {
             config
                 .root_id()
                 .ok_or_else(|| failure("broker/enrollment", "missing root ID"))?,
-            || now_ms,
+            move || now_ms,
             &args,
         )?;
         Ok((receipt.record.id().into_string(), payload))
