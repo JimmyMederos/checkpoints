@@ -1,7 +1,7 @@
 //! Root supervisor channel for the fresh managed-writer experiment. A JSON
 //! file, environment assertion, user-owned pipe or socket is not authority.
 use super::*;
-use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 
 /// Consume a complete, already closed, root-owned anonymous pipe. The trusted
 /// supervisor creates this pipe only after its controlled writer namespace
@@ -29,15 +29,19 @@ pub fn read_supervisor_handover_pipe(fd: u32) -> Result<Vec<u8>, CheckpointError
         .and_then(|label| label.strip_suffix(']'))
         .and_then(|label| label.parse::<u64>().ok())
         .ok_or_else(fail)?;
-    let file = File::open(&path).map_err(|_| fail())?;
+    // NONBLOCK belongs on the open itself: reopening a pipe with no writers
+    // must not wait for a writer before we can inspect the returned handle.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+        .open(&path)
+        .map_err(|_| fail())?;
     let metadata = file.metadata().map_err(|_| fail())?;
     if !metadata.file_type().is_fifo() || metadata.uid() != 0 || metadata.ino() != inode {
         return Err(fail());
     }
     // An idle/unclosed channel refuses immediately. No external process can
     // keep this admission call blocked waiting for an asserted handover.
-    let flags = rustix::fs::fcntl_getfl(&file).map_err(|_| fail())?;
-    rustix::fs::fcntl_setfl(&file, flags | rustix::fs::OFlags::NONBLOCK).map_err(|_| fail())?;
     let mut bytes = Vec::new();
     file.take(4097)
         .read_to_end(&mut bytes)
@@ -53,6 +57,16 @@ mod tests {
     use super::*;
     use std::process::{Command, Stdio};
 
+    fn bounded_read(fd: u32) -> Result<Vec<u8>, CheckpointError> {
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            send.send(read_supervisor_handover_pipe(fd)).ok();
+        });
+        receive
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("handover inspection blocked on a pipe")
+    }
+
     #[test]
     fn anonymous_pipe_owner_must_be_root() {
         let mut child = Command::new("/usr/bin/printf")
@@ -62,12 +76,51 @@ mod tests {
             .unwrap();
         let pipe = child.stdout.take().unwrap();
         assert!(child.wait().unwrap().success());
-        let result = read_supervisor_handover_pipe(pipe.as_raw_fd() as u32);
+        let result = bounded_read(pipe.as_raw_fd() as u32);
         if rustix::process::geteuid().as_raw() == 0 {
             assert_eq!(result.unwrap(), b"closed receipt");
         } else {
             assert_eq!(result.unwrap_err().code, "fs/broker-handover-unavailable");
         }
+    }
+
+    #[test]
+    fn open_writer_and_empty_closed_pipe_refuse_without_waiting_for_a_writer() {
+        let mut child = Command::new("/usr/bin/python3")
+            .args([
+                "-I",
+                "-c",
+                "import os; os.write(1,b'open receipt'); os.write(2,b'R'); os.read(0,1)",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pipe = child.stdout.take().unwrap();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_exact(&mut [0_u8; 1])
+            .unwrap();
+        assert_eq!(
+            bounded_read(pipe.as_raw_fd() as u32).unwrap_err().code,
+            "fs/broker-handover-unavailable"
+        );
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+
+        let mut child = Command::new("/usr/bin/true")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pipe = child.stdout.take().unwrap();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(
+            bounded_read(pipe.as_raw_fd() as u32).unwrap_err().code,
+            "fs/broker-handover-unavailable"
+        );
     }
 
     #[test]
