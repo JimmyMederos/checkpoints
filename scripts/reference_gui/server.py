@@ -57,10 +57,13 @@ def executable(raw):
     stat = path.stat()
     if stat.st_size > 256 * 1024 * 1024:
         raise Invalid("Executable is larger than the identity hashing limit")
+    before = identity(path)
     with path.open("rb") as source:
         digest = hashlib.file_digest(source, "sha256").hexdigest()
+    if identity(path) != before:
+        raise Invalid("Executable changed while reading its identity; try again")
     return {"path": str(path), "sha256": digest, "bytes": stat.st_size,
-            "version": "No version flag; identified by SHA-256", "identity": identity(path)}
+            "version": "No version flag; identified by SHA-256", "identity": before}
 
 
 def identity(path):
@@ -128,6 +131,7 @@ class Application:
         self.lock = threading.Lock()
         self.jobs = deque(maxlen=MAX_JOBS)
         self.active = False
+        self.worker = None
         self.stopping = threading.Event()
         # Git and Checkpoints overrides, hooks, loaders and credentials from
         # the launcher's environment are not passed to child commands.
@@ -146,7 +150,8 @@ class Application:
                    "argv": argv, "cwd": cwd, "state": "queued", "started": time.time(),
                    "finished": None, "exit_code": None, "stdout": "", "stderr": "", "result": None}
             self.jobs.appendleft(job)
-        threading.Thread(target=self.run, args=(job,), daemon=True).start()
+        self.worker = threading.Thread(target=self.run, args=(job,))
+        self.worker.start()
         return job["id"]
 
     def run(self, job):
@@ -221,6 +226,12 @@ class Application:
                 job["state"] = "failed"
                 job["stderr"] += str(error)
         finally:
+            if process is not None and process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait()
             with self.lock:
                 job["finished"] = time.time()
                 self.active = False
@@ -348,6 +359,8 @@ def main():
         pass
     finally:
         app.stopping.set()
+        if app.worker is not None:
+            app.worker.join()
         server.server_close()
 
 

@@ -45,11 +45,12 @@ class Harness:
         status, result = self.request("POST", "api/jobs", {"action": action,
             "project": self.app.project, "store": self.app.store, **fields})
         self.assertEqual(status, 202, result)
+        job_id = result["id"]
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline:
             status, result = self.request("GET", "api/jobs")
             self.assertEqual(status, 200)
-            job = next(job for job in result["jobs"] if job["id"] == self.app.snapshot()[0]["id"])
+            job = next(job for job in result["jobs"] if job["id"] == job_id)
             if job["finished"] is not None:
                 return job
             time.sleep(0.02)
@@ -130,6 +131,29 @@ class BoundaryTests(Harness, unittest.TestCase):
         job = self.run_action("initialize")
         self.assertEqual(job["state"], "output_limit")
         self.assertLessEqual(len(job["stdout"].encode()), server.MAX_OUTPUT)
+
+    def test_server_stop_terminates_an_actual_running_child(self):
+        self.stop()
+        pid_file = self.root / "child.pid"
+        self.binary.write_text(
+            "#!/usr/bin/python3\nimport os,time\n"
+            f"open({str(pid_file)!r},'w').write(str(os.getpid()))\n"
+            "time.sleep(20)\n"
+        )
+        self.start(self.binary, self.binary, self.root)
+        payload = {"action":"initialize","project":str(self.root),"store":str(self.root/"store")}
+        self.assertEqual(self.request("POST", "api/jobs", payload)[0], 202)
+        deadline = time.monotonic()+3
+        while not pid_file.exists() and time.monotonic()<deadline:
+            time.sleep(0.01)
+        self.assertTrue(pid_file.exists(), "the child must reach its running state")
+        pid = int(pid_file.read_text())
+        self.app.stopping.set()
+        self.app.worker.join(3)
+        self.assertFalse(self.app.worker.is_alive())
+        self.assertEqual(self.app.snapshot()[0]["state"], "server_stopped")
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
 
     def test_assets_and_body_boundary_do_not_expose_other_files(self):
         status, _ = self.request("GET", "../server.py")
