@@ -73,7 +73,7 @@ pub const RECLAIM_SCHEMA: i64 = 1;
 
 /// Availability is not a concurrency guarantee. Kept in machine receipts as
 /// well as human plans so embeddings cannot confuse this executor with the broker.
-pub const LEGACY_SAFETY_WARNING: &str = "EXPERIMENTAL legacy reclaim: H75/H76/H101 remain open. Stop writers and namespace changes before use; neither --dry-run nor a rescue proves concurrency safety. Prefer save and recovery into a fresh directory.";
+pub const LEGACY_SAFETY_WARNING: &str = "EXPERIMENTAL legacy reclaim: H75/H101 remain open; H76 has documented residual limits. Stop writers and namespace changes before use; neither --dry-run nor a rescue proves concurrency safety. Prefer save and recovery into a fresh directory.";
 
 pub fn legacy_safety() -> JsonValue {
     JsonValue::Object(JsonObject::from([
@@ -84,12 +84,11 @@ pub fn legacy_safety() -> JsonValue {
         ("protected_broker", JsonValue::Bool(false)),
         (
             "open_hazards",
-            JsonValue::Array(
-                ["H75", "H76", "H101"]
-                    .into_iter()
-                    .map(JsonValue::from)
-                    .collect(),
-            ),
+            JsonValue::Array(["H75", "H101"].into_iter().map(JsonValue::from).collect()),
+        ),
+        (
+            "residual_hazards",
+            JsonValue::Array(vec![JsonValue::from("H76")]),
         ),
         ("warning", JsonValue::from(LEGACY_SAFETY_WARNING)),
     ]))
