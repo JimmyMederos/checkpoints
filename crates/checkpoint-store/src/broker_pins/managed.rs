@@ -512,7 +512,7 @@ impl<'a> BrokerPins<'a> {
                 integrity: String::new(),
             };
             registry.write(publisher)?;
-            crate::seam::crash_point("broker-pins:registry-before-marker");
+            checkpoint_format::seam::broker_pin_crash_point("broker-pins:registry-before-marker");
             let mut object = config.value().clone();
             object.set(
                 CONFIG_KEY,
@@ -603,7 +603,9 @@ impl<'a> BrokerPins<'a> {
                 &registry.snapshot().roots,
             )?;
             registry.write(self.publisher)?;
-            crate::seam::crash_point("broker-pins:begin-durable-before-return");
+            checkpoint_format::seam::broker_pin_crash_point(
+                "broker-pins:begin-durable-before-return",
+            );
             Ok(registry
                 .operations
                 .last()
@@ -666,7 +668,9 @@ impl<'a> BrokerPins<'a> {
                 &registry.snapshot().roots,
             )?;
             registry.write(self.publisher)?;
-            crate::seam::crash_point("broker-pins:extend-durable-before-return");
+            checkpoint_format::seam::broker_pin_crash_point(
+                "broker-pins:extend-durable-before-return",
+            );
             Ok(registry.operations[index].receipt())
         })
     }
@@ -786,7 +790,9 @@ impl<'a> BrokerPins<'a> {
                 )?;
                 registry.operations[index].released = true;
                 registry.write(self.publisher)?;
-                crate::seam::crash_point("broker-pins:release-durable-before-return");
+                checkpoint_format::seam::broker_pin_crash_point(
+                    "broker-pins:release-durable-before-return",
+                );
             }
             Ok(receipt)
         })
