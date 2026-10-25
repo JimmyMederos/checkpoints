@@ -96,6 +96,8 @@ jobs:
       - run: rustup toolchain install
       - run: cargo clippy --locked -p checkpoint-store --features broker-prototype --all-targets -- -D warnings
       - run: cargo test --locked -p checkpoint-store --features broker-prototype --lib broker_pins::managed::tests
+      - if: matrix.os == 'linux'
+        run: cargo test --locked -p checkpoint-store --features broker-prototype --lib broker::tests
       - run: cargo test --locked -p checkpoint-store --features broker-prototype --test broker_pin_admission --test gc_compatibility
       - run: cargo test --locked -p checkpoint-format --features broker-prototype --test broker_pin_crash_protocol
 
