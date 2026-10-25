@@ -797,3 +797,65 @@ fn registered_status_accepts_store_aliases_and_refuses_marker_links() {
         assert!(!out.stderr.is_empty());
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_new_workspace_at_a_reclaimed_path_gets_its_own_status_and_no_saved_head() {
+    let fixture = Registered::new("registered-reused-path");
+    fixture.save();
+    let marker = fixture.tree.path().join(".checkpoint-workspace");
+    let historical_marker = fs::read(&marker).unwrap();
+    let reclaimed = fixture
+        .project
+        .ckpt(&["ws", "reclaim", "agent", "--yes", "--json"]);
+    assert_eq!(reclaimed.code, 0, "{}", reclaimed.stderr);
+    assert!(!fixture.tree.path().exists());
+    fixture.tree.write("a.txt", "replacement tree\n");
+    fixture.tree.write(".ckptignore", "target/\n");
+    let adopted = fixture.project.ckpt(&[
+        "ws",
+        "adopt",
+        fixture.tree.path().to_str().unwrap(),
+        "--name",
+        "agent",
+        "--json",
+    ]);
+    assert_eq!(adopted.code, 0, "{}", adopted.stderr);
+    let id = text(&json(&adopted), &["workspace", "workspace_id"]).to_owned();
+    assert_ne!(id, fixture.id);
+    let before = fixture.status();
+    assert_eq!(before.code, 0, "{}", before.stderr);
+    assert_eq!(text(&json(&before), &["saved", "state"]), "no_head");
+    let saved = fixture.save();
+    assert_eq!(text(&saved, &["head"]), id);
+    let after = fixture.status();
+    assert_eq!(after.code, 0, "{}", after.stderr);
+    assert_eq!(text(&json(&after), &["saved", "state"]), "saved");
+    assert_eq!(text(&json(&after), &["saved", "head"]), id);
+    let listing = fixture.list();
+    assert_eq!(listing.code, 0, "{}", listing.stderr);
+    let doc = json(&listing);
+    let rows = get(&doc, &["workspaces"]).as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let live = rows
+        .iter()
+        .find(|row| text(row, &["workspace_id"]) == id)
+        .unwrap();
+    assert_eq!(text(live, &["status", "saved", "head"]), id);
+    let historical = rows
+        .iter()
+        .find(|row| text(row, &["workspace_id"]) == fixture.id)
+        .unwrap();
+    assert_eq!(text(historical, &["state"]), "reclaimed");
+    assert!(historical.as_object().unwrap().get("status").is_none());
+
+    // Old identity cannot authorize status for the replacement directory.
+    fs::write(&marker, historical_marker).unwrap();
+    let stale = fixture.status();
+    assert_eq!(stale.code, 1, "{}", stale.stdout);
+    assert!(
+        stale.stderr.contains("ws/status-identity"),
+        "{}",
+        stale.stderr
+    );
+}

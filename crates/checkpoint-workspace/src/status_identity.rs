@@ -8,7 +8,9 @@ use checkpoint_format::error::refusal;
 use checkpoint_format::{parse_json_bytes, CheckpointError, JsonObject};
 use checkpoint_fs::{ByteBudget, PlatformRootedDir};
 
-use crate::registry::{canonical_tree, Registry, MARKER_FILE, REGISTRY_SCHEMA, STATE_READY};
+use crate::registry::{
+    canonical_tree, Registry, MARKER_FILE, REGISTRY_SCHEMA, STATE_READY, STATE_RECLAIMED,
+};
 
 struct StatusMarker {
     workspace_id: String,
@@ -79,6 +81,9 @@ pub(crate) fn head(root: &Path, store: &Path) -> Result<Option<String>, Checkpoi
     let at_path: Vec<_> = listing
         .records
         .iter()
+        // Reclaimed records are history. A newly adopted tree at the same
+        // path has a fresh identity and must not conflict with that history.
+        .filter(|record| record.state != STATE_RECLAIMED)
         .filter(|record| {
             canonical_tree(Path::new(&record.path)).ok().as_ref() == Some(&canonical_root)
         })
