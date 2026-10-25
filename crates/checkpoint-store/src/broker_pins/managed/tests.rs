@@ -3,6 +3,9 @@ use crate::{garbage_collect, init_store, GcRequest, LaneSpec, MintArgs, RecordWr
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[path = "linked/tests.rs"]
+mod linked_protocol;
+
 struct Fixture {
     base: PathBuf,
 }

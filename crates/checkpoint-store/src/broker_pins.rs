@@ -22,7 +22,7 @@ mod managed;
 #[cfg(all(feature = "broker-prototype", target_os = "linux"))]
 pub(crate) use managed::plan_digest;
 #[cfg(feature = "broker-prototype")]
-pub use managed::{BrokerPins, PinGeneration};
+pub use managed::{linked_plan_digest, BrokerPins, PinGeneration};
 
 #[derive(Default, PartialEq)]
 pub(crate) struct PinSnapshot {
