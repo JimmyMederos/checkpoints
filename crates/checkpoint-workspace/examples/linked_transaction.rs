@@ -342,11 +342,11 @@ mod app {
                 .payload,
             );
         }
-        let handover = if command == "managed-transact" {
+        let handover = if matches!(command, "managed-transact" | "managed-capture") {
             let fd = std::env::var("CHECKPOINT_MANAGED_HANDOVER_FD")
                 .ok()
                 .and_then(|value| value.parse::<u32>().ok())
-                .ok_or_else(|| fail("managed-transact requires supervisor handover channel"))?;
+                .ok_or_else(|| fail("managed command requires supervisor handover channel"))?;
             Some(
                 checkpoint_workspace::managed_writer::WriterHandover::read_from_supervisor_pipe(
                     fd, &config,
@@ -357,6 +357,14 @@ mod app {
         };
         let session = LinkedSession::open(config.clone())?;
         match command {
+            "managed-capture" => {
+                session.begin_managed(
+                    handover.ok_or_else(|| fail("missing managed handover"))?,
+                    now,
+                    &boundary,
+                )?;
+                session.preserve(now, &boundary)
+            }
             "managed-transact" => {
                 session.begin_managed(
                     handover.ok_or_else(|| fail("missing managed handover"))?,
