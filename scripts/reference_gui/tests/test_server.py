@@ -11,10 +11,15 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
+from types import SimpleNamespace
 
 SPEC = importlib.util.spec_from_file_location("reference_server", Path(__file__).parents[1] / "server.py")
 server = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(server)
+REHEARSAL_SPEC = importlib.util.spec_from_file_location("reference_rehearsal", Path(__file__).parents[1] / "rehearse_repository.py")
+rehearsal = importlib.util.module_from_spec(REHEARSAL_SPEC)
+REHEARSAL_SPEC.loader.exec_module(rehearsal)
 
 
 class Harness:
@@ -214,6 +219,24 @@ class BoundaryTests(Harness, unittest.TestCase):
         response.read()
         connection.close()
         self.assertEqual(self.app.snapshot(), [])
+
+    def test_rehearsal_startup_deadline_reaps_its_exact_owned_child(self):
+        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
+            stdout=subprocess.PIPE)
+        try:
+            with mock.patch.object(rehearsal.subprocess, "Popen", return_value=process):
+                with self.assertRaisesRegex(TimeoutError, "startup deadline"):
+                    rehearsal.Session(SimpleNamespace(ckpt=self.binary, recover=self.binary),
+                        self.root, self.root, 99, startup_timeout=0.1)
+            self.assertIsNotNone(process.poll(), "constructor failure must wait for its child")
+            self.assertTrue(process.stdout.closed)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(process.pid, 0)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=3)
+            process.stdout.close()
 
 
 @unittest.skipUnless(os.getenv("CKPT_REFERENCE_CKPT") and os.getenv("CKPT_REFERENCE_RECOVER"),

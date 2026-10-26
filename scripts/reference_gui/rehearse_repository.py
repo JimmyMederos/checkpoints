@@ -10,6 +10,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import selectors
 import stat
 import subprocess
 import sys
@@ -38,19 +39,62 @@ def write_json(path, data):
     path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
 
 
+def startup_url(process, timeout):
+    deadline = time.monotonic() + timeout
+    output = bytearray()
+    with selectors.DefaultSelector() as selector:
+        selector.register(process.stdout, selectors.EVENT_READ)
+        while b"\n" not in output:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not selector.select(remaining):
+                raise TimeoutError("reference server did not announce its session before the startup deadline")
+            chunk = os.read(process.stdout.fileno(), 512 - len(output))
+            if not chunk:
+                raise RuntimeError("reference server exited before announcing its session")
+            output.extend(chunk)
+            if len(output) == 512 and b"\n" not in output:
+                raise RuntimeError("reference server startup line exceeds its bound")
+    url = urlsplit(output.split(b"\n", 1)[0].decode("ascii"))
+    if url.scheme != "http" or url.hostname != "127.0.0.1" or not url.port or not url.path.startswith("/s/"):
+        raise RuntimeError("reference server must announce a loopback session URL")
+    return url
+
+
+def stop_owned(process):
+    """Stop only the Popen child this Session created; never find PIDs by name."""
+    if process.poll() is None:
+        process.terminate()
+    try:
+        return process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=5)
+        raise RuntimeError("reference server needed forced shutdown; inspect its store and stderr")
+    finally:
+        process.stdout.close()
+
+
 class Session:
-    def __init__(self, args, project, lab, ordinal):
+    def __init__(self, args, project, lab, ordinal, startup_timeout=10):
         self.project = project
         self.store = project / ".checkpoints"
         self.lab = lab
         self.ordinal = ordinal
         self.jobs = []
         self.stderr = (lab / f"server-{ordinal}.stderr").open("w")
-        self.process = subprocess.Popen([sys.executable, str(Path(__file__).with_name("server.py")),
-            "--ckpt", str(args.ckpt), "--recover", str(args.recover), "--project", str(project)],
-            stdout=subprocess.PIPE, stderr=self.stderr, text=True)
-        self.url = urlsplit(self.process.stdout.readline().strip())
-        assert self.url.hostname == "127.0.0.1", "server must print a loopback session URL"
+        self.process = None
+        try:
+            self.process = subprocess.Popen([sys.executable, str(Path(__file__).with_name("server.py")),
+                "--ckpt", str(args.ckpt), "--recover", str(args.recover), "--project", str(project)],
+                stdout=subprocess.PIPE, stderr=self.stderr)
+            self.url = startup_url(self.process, startup_timeout)
+        except BaseException:
+            try:
+                if self.process is not None:
+                    stop_owned(self.process)
+            finally:
+                self.stderr.close()
+            raise
 
     def request(self, method, suffix, data=None):
         connection = http.client.HTTPConnection(self.url.hostname, self.url.port, timeout=10)
@@ -81,10 +125,10 @@ class Session:
         raise AssertionError(f"{action} did not finish")
 
     def close(self):
-        self.process.terminate()
-        assert self.process.wait(timeout=10) == 0
-        self.process.stdout.close()
-        self.stderr.close()
+        try:
+            assert stop_owned(self.process) == 0
+        finally:
+            self.stderr.close()
 
 
 def main():
@@ -101,7 +145,8 @@ def main():
     original, tree, project = (args.lab / name for name in ("original", "agent", "project"))
     env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
     def git(*argv):
-        return subprocess.check_output(["git", "-c", "core.hooksPath=/dev/null", *map(str, argv)], env=env)
+        return subprocess.check_output(["git", "-c", "core.hooksPath=/dev/null", *map(str, argv)],
+            env=env, timeout=60)
     git("clone", "--no-local", "--no-hardlinks", "--no-checkout", args.source, original)
     git("-C", original, "checkout", "--detach", args.revision)
     revision = git("-C", original, "rev-parse", "HEAD").decode().strip()
