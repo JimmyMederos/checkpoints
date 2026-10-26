@@ -26,7 +26,7 @@ fn retained_scope_subprocess() {
     let id = std::env::var("CKPT_RETENTION_CONTROL_ID").unwrap();
     if mode == "holder" {
         let receipt = pins.snapshot("operation").unwrap();
-        pins.with_retained_membership(&receipt, |retained| {
+        pins.with_retained_membership(&receipt, |retained| -> Result<(), CheckpointError> {
             retained.check()?;
             std::fs::write(
                 std::env::var_os("CKPT_RETENTION_CONTROL_READY").unwrap(),
