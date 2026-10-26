@@ -60,6 +60,28 @@ class RehearsalControls(unittest.TestCase):
         self.assertNotEqual((exported / 'b.txt').stat().st_ino, (repo / 'b.txt').stat().st_ino)
         self.assertEqual(r.inventory(repo), original)
 
+    def test_gitlinks_refuse_by_default_and_explicit_omission_retains_exact_commit(self):
+        repo, commit = self.repo()
+        self.git(repo, 'update-index', '--add', '--cacheinfo', '160000,' + commit + ',submodules/example')
+        self.git(repo, 'commit', '-qm', 'Add deliberately uninitialized gitlink')
+        revision = self.git(repo, 'rev-parse', 'HEAD').decode().strip()
+        before = r.inventory(repo)
+        refused = self.root / 'refused'
+        refused.mkdir()
+        with self.assertRaisesRegex(RuntimeError, 'gitlinks refuse by default'):
+            r.export_tree(repo, revision, refused / 'tree', self.commands)
+        omitted = [{'path': 'submodules/example', 'commit': commit}]
+        self.assertEqual(json.loads((refused / 'gitlink-policy.json').read_text())['omitted_gitlinks'], omitted)
+        allowed = self.root / 'allowed'
+        allowed.mkdir()
+        r.export_tree(repo, revision, allowed / 'tree', self.commands, allow_uninitialized_gitlinks=True)
+        declaration = json.loads((allowed / 'export.json').read_text())
+        self.assertEqual(declaration['gitlink_policy'], 'uninitialized-gitlinks-omitted')
+        self.assertEqual(declaration['omitted_gitlinks'], omitted)
+        self.assertFalse((allowed / 'tree/submodules/example').exists())
+        self.assertEqual((allowed / 'tree/a.txt').read_bytes(), b'original bytes\n')
+        self.assertEqual(r.inventory(repo), before)
+
     def test_inventory_detects_bytes_mode_links_missing_and_extra_without_following(self):
         tree = self.root / 'tree'
         tree.mkdir()

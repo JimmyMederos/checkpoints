@@ -157,12 +157,14 @@ def git(repo, *args):
     return ['git', '--no-optional-locks', '-C', str(repo), *args]
 
 
-def export_tree(repo, revision, out, commands):
+def export_tree(repo, revision, out, commands, allow_uninitialized_gitlinks=False):
     require(re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', revision) is not None, 'need full commit SHA')
     resolved = commands.run(git(repo, 'rev-parse', revision + '^{commit}'), 'resolve').decode().strip()
     require(resolved == revision, 'commit mismatch')
     raw = commands.run(git(repo, 'ls-tree', '-rlz', revision), 'tree')
     entries = []
+    git_tree = []
+    omitted_gitlinks = []
     for row in raw.split(b'\0'):
         if not row:
             continue
@@ -172,8 +174,20 @@ def export_tree(repo, revision, out, commands):
         parts = path.split('/')
         require(not path.startswith('/') and all(p not in {'..', '.', ''} for p in parts), 'unsafe Git path')
         require(parts[0] not in RESERVED, 'fixture name collision')
-        require(kind == b'blob' and mode in {b'100644', b'100755', b'120000'}, 'submodule/unsupported Git mode at ' + path)
+        git_tree.append({'path': path, 'mode': mode.decode(), 'kind': kind.decode(),
+                         'oid': oid.decode(), 'bytes': None if length == b'-' else int(length)})
+        if kind == b'commit' and mode == b'160000':
+            omitted_gitlinks.append({'path': path, 'commit': oid.decode()})
+            continue
+        require(kind == b'blob' and mode in {b'100644', b'100755', b'120000'}, 'unsupported Git mode at ' + path)
         entries.append((mode, oid, int(length), path))
+    dump(out.parent / 'git-tree.json', git_tree)
+    dump(out.parent / 'gitlink-policy.json', {
+        'policy': 'uninitialized-gitlinks-omitted' if allow_uninitialized_gitlinks else 'strict-refusal',
+        'omitted_gitlinks': omitted_gitlinks,
+        'scope': 'committed blobs only; gitlink commits and submodule working contents are not exported'})
+    require(allow_uninitialized_gitlinks or not omitted_gitlinks,
+            'gitlinks refuse by default; see gitlink-policy.json; explicitly allow only uninitialized gitlink omission')
     out.mkdir()
     # Streaming raw blobs bypass export-ignore/export-subst and all checkout filters.
     # A Linux alarm bounds blocking batch reads; finally always kills/reaps Git.
@@ -229,7 +243,10 @@ def export_tree(repo, revision, out, commands):
     inv = inventory(out)
     dump(out.parent / 'inventory.json', inv)
     dump(out.parent / 'export.json', {'commit': revision, 'source': str(repo), 'entries': len(entries),
-                                    'inventory_sha256': sha(out.parent / 'inventory.json'), 'sizes': sizes(out)})
+                                    'inventory_sha256': sha(out.parent / 'inventory.json'),
+                                    'git_tree_sha256': sha(out.parent / 'git-tree.json'),
+                                    'gitlink_policy': 'uninitialized-gitlinks-omitted' if allow_uninitialized_gitlinks else 'strict-refusal',
+                                    'omitted_gitlinks': omitted_gitlinks, 'sizes': sizes(out)})
 
 
 def freeze(args, root, commands):
@@ -242,7 +259,9 @@ def freeze(args, root, commands):
         names.add(name)
         destination = root / name
         destination.mkdir()
-        export_tree(Path(item['repo']).resolve(strict=True), item['commit'], destination / 'tree', commands)
+        export_tree(Path(item['repo']).resolve(strict=True), item['commit'], destination / 'tree', commands,
+                    args.allow_uninitialized_gitlinks)
+        item['extraction'] = json.loads((destination / 'export.json').read_text())
     dump(root / 'corpus.json', manifest)
 
 
@@ -374,7 +393,7 @@ def run(args, root, commands):
         require(re.fullmatch('[a-zA-Z0-9_-]+', b['name']), 'invalid build name')
     dump(root / 'builds.json', builds)
     dump(root / 'protocol.json', {'version': 1, 'rounds': 3, 'selection_policy_utf8': POLICY.decode(),
-                                'source_corpus': str(args.corpus), 'cache': 'warm OS cache; no eviction',
+                                'source_corpus': str(args.corpus), 'corpus_extraction': corpus, 'cache': 'warm OS cache; no eviction',
                                 'build_provenance': 'operator declared; binary SHA256 observed',
                                 'git_scope': 'fresh local baseline metadata only; not original Git backup'})
     for item in corpus:
@@ -403,6 +422,8 @@ def main():
     sub = parser.add_subparsers(dest='action', required=True)
     freeze_parser = sub.add_parser('freeze')
     freeze_parser.add_argument('--manifest', type=Path, required=True)
+    freeze_parser.add_argument('--allow-uninitialized-gitlinks', action='store_true',
+                               help='explicitly omit gitlink paths/commits; export their committed blob siblings only')
     run_parser = sub.add_parser('run')
     run_parser.add_argument('--corpus', type=Path, required=True)
     run_parser.add_argument('--builds', type=Path, required=True)

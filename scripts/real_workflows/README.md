@@ -18,9 +18,19 @@ The printed exclusive `real-workflow-freeze-*` directory contains raw Git blob
 exports and independently hashed inventories. It uses `ls-tree` and streaming
 `cat-file`, bypassing checkout filters, export-ignore, export-subst, dirty working
 files, untracked originals, generated dependencies, and hardlinks. No remote is
-contacted. Commit IDs must be complete. Gitlinks/submodules, non-UTF-8 paths or
+contacted. Commit IDs must be complete. By default gitlinks/submodules, non-UTF-8 paths or
 link targets, special modes, unsafe paths and fixture-name collisions refuse;
 a failed export remains available. Only ordinary 0644/0755 Git modes are exported.
+`git-tree.json` retains every Git-tree path/mode/object ID, including gitlinks.
+For a repository whose gitlinks are deliberately uninitialized, freeze may use
+`--allow-uninitialized-gitlinks`. This explicitly exports only the committed blob
+tree: no gitlink directory, referenced commit contents or local submodule files
+are exported. `gitlink-policy.json` and `export.json` retain every omitted path
+and commit ID; that declaration follows the corpus into run `protocol.json`.
+Label results "committed blob tree with uninitialized gitlinks", never complete
+repository/submodule recovery. The option neither fetches submodules nor depends
+on `.gitmodules`. Default refusal also retains the complete Git-tree inventory
+and gitlink policy, so unsupported inputs have concrete evidence.
 Symlinks retain their target text and are never followed. Frozen bytes are
 checked before and after every corpus run. Full trees can be large: review
 `export.json` and available disk capacity before the run. Each build and each of
