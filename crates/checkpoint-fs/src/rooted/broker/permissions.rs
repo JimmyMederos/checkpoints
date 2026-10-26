@@ -47,7 +47,7 @@ pub(super) fn parent_mutation_access(
 }
 
 impl ProtectedRoot {
-    fn preflight_parent_access_as(
+    pub(super) fn preflight_parent_access_as(
         &self,
         source: &StdRootedDir,
         child_path: &str,
