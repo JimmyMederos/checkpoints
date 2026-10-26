@@ -126,9 +126,39 @@ mod app {
         }
         let command = args[0].as_str();
         let (config, now) = config(&args[1])?;
-        if args.len() != 2 {
-            return Err(fail("unexpected arguments"));
-        }
+        let authorization = if command == "authorized-finish" {
+            if args.len() != 3 {
+                return Err(fail(
+                    "authorized-finish requires an exact authorization file",
+                ));
+            }
+            let path = &args[2];
+            let metadata = std::fs::symlink_metadata(path)
+                .map_err(|_| fail("release authorization cannot be inspected"))?;
+            if !metadata.is_file() || metadata.len() > 64 * 1024 {
+                return Err(fail("release authorization must be a bounded regular file"));
+            }
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            std::fs::File::open(path)
+                .map_err(|_| fail("release authorization cannot be opened"))?
+                .take(64 * 1024 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| fail("release authorization cannot be read"))?;
+            if bytes.len() > 64 * 1024 {
+                return Err(fail("release authorization exceeds byte bound"));
+            }
+            Some(
+                checkpoint_format::parse_json_bytes(&bytes)?
+                    .into_object()
+                    .ok_or_else(|| fail("release authorization must be an object"))?,
+            )
+        } else {
+            if args.len() != 2 {
+                return Err(fail("unexpected arguments"));
+            }
+            None
+        };
         if command == "enroll" {
             let _boundary = ProtectedRoot::open(
                 &config.store,
@@ -381,6 +411,30 @@ mod app {
             "apply" => session.apply(&boundary),
             "resume" => session.resume(&boundary),
             "finish" => session.finish(now, &boundary),
+            "authorized-finish" => session.finish_authorized(
+                authorization
+                    .as_ref()
+                    .ok_or_else(|| fail("missing release authorization"))?,
+                now,
+                &boundary,
+            ),
+            "retain-worktree-head" => {
+                // Dedicated manual-fixture control: exercise the real head
+                // writer, never synthesize a retention root by editing JSON.
+                if config.project_id != "conformance/project" {
+                    return Err(fail("retention control requires manual fixture project"));
+                }
+                let journal = session.inspect()?;
+                let id = text(&journal, "worktree_checkpoint")?;
+                checkpoint_store::with_lock(&config.store, "broker-fixture-retain-head", |_| {
+                    let publisher = checkpoint_store::Publisher::open(&config.store)?;
+                    checkpoint_store::HeadStore::new(&publisher).create(
+                        "fixture-kept-worktree",
+                        id,
+                        &checkpoint_store::heads::CreateOptions::default(),
+                    )
+                })
+            }
             "preserve" => session.preserve(now, &boundary),
             "abandon-before-effects" => session.abandon_before_effects(now, &boundary),
             "status" => session.inspect(),

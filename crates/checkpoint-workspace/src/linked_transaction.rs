@@ -11,6 +11,7 @@
 //! this process's fresh admission can move source names; restart acts solely
 //! on durable MOVED protected slots. Retained FDs/mappings/hardlinks remain H76.
 
+mod release;
 mod state;
 
 use std::cell::{Cell, RefCell};
@@ -1149,6 +1150,22 @@ impl LinkedSession {
             "Archived Git pointers retain their original bytes; relocation is a separate operation on recovered copies.",
         ].into_iter().map(JsonValue::from).collect()));
         Ok(value)
+    }
+
+    /// Explicit operator intent for one exact archive release. This is a stale
+    /// request guard, not authentication: the caller still holds trusted broker
+    /// authority. It never permits a preserved/incomplete operation to finish.
+    /// The executor guard keeps the journal stable until `finish`; the store
+    /// independently rechecks current generation/union before pin release.
+    pub fn finish_authorized(
+        &self,
+        authorization: &JsonObject,
+        now_ms: u64,
+        boundary: &dyn Fn(&str),
+    ) -> Result<JsonObject, CheckpointError> {
+        let journal = Journal::read(&self.authority, &self.config)?;
+        release::validate_authorization(authorization, &journal.value(&self.config)?)?;
+        self.finish(now_ms, boundary)
     }
 
     /// Commit actual workspace state before the parent's terminal receipt and
