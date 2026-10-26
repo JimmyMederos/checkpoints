@@ -82,6 +82,28 @@ class RehearsalControls(unittest.TestCase):
         self.assertEqual((allowed / 'tree/a.txt').read_bytes(), b'original bytes\n')
         self.assertEqual(r.inventory(repo), before)
 
+    def test_baseline_disables_automatic_maintenance_before_writes_and_packs_foreground(self):
+        repo, _ = self.repo()
+        for key, value in [('gc.auto', '1'), ('gc.autoDetach', 'true'), ('maintenance.auto', 'true')]:
+            self.git(repo, 'config', key, value)
+        for n in range(700):
+            (repo / ('many-%04d.txt' % n)).write_text('unique retained blob %d\n' % n)
+        r.prepare_git_baseline(repo, self.commands)
+        self.assertEqual(self.git(repo, 'config', '--get', 'gc.auto').strip(), b'0')
+        self.assertEqual(self.git(repo, 'config', '--get', 'gc.autoDetach').strip(), b'false')
+        self.assertEqual(self.git(repo, 'config', '--get', 'maintenance.auto').strip(), b'false')
+        count = self.git(repo, 'count-objects', '-v').decode()
+        self.assertIn('count: 0\n', count)
+        self.assertTrue(list((repo / '.git/objects/pack').glob('*.pack')))
+        self.assertFalse((repo / '.git/gc.pid').exists())
+        before = r.inventory(repo / '.git')
+        self.git(repo, 'status', '--porcelain')
+        self.assertEqual(r.inventory(repo / '.git'), before)
+        rows = [json.loads(line) for line in (self.root / 'commands.jsonl').read_text().splitlines()]
+        packing = [row for row in rows if row['label'] == 'git-foreground-pack']
+        self.assertEqual(len(packing), 1)
+        self.assertIn('--no-detach', packing[0]['argv'])
+
     def test_inventory_detects_bytes_mode_links_missing_and_extra_without_following(self):
         tree = self.root / 'tree'
         tree.mkdir()

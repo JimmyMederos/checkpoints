@@ -286,6 +286,23 @@ def status_check(value, expected, changes=None):
         require(all(value['saved'][key] == n for key, n in changes.items()), 'wrong change counts')
 
 
+def prepare_git_baseline(source, commands):
+    """Finish all owned Git object maintenance before taking the witness."""
+    commands.run(git(source, 'init', '--quiet'), 'git-init')
+    # Set these before add/commit can ask Git to spawn background maintenance.
+    for key, value in [('user.name', 'Workflow rehearsal'), ('user.email', 'rehearsal@example.invalid'),
+                       ('core.hooksPath', '/dev/null'), ('commit.gpgsign', 'false'),
+                       ('gc.auto', '0'), ('gc.autoDetach', 'false'),
+                       ('maintenance.auto', 'false'), ('maintenance.autoDetach', 'false')]:
+        commands.run(git(source, 'config', key, value), 'git-config')
+    commands.run(git(source, 'add', '--all', '--force'), 'git-add')
+    commands.run(git(source, 'commit', '--quiet', '--no-verify', '-m', 'Frozen corpus baseline'), 'git-commit')
+    # A realistic packed metadata baseline, with an explicitly foreground GC.
+    # Only this owned repository is affected; no original history is present.
+    commands.run(git(source, 'gc', '--no-detach', '--prune=never'), 'git-foreground-pack')
+    require(not (source / '.git/gc.pid').exists(), 'Git maintenance still active after foreground baseline')
+
+
 def run_round(root, commands, tree, build, round_number):
     source, store = root / 'source', root / 'store'
     shutil.copytree(tree, source, symlinks=True, copy_function=shutil.copy2)
@@ -295,12 +312,7 @@ def run_round(root, commands, tree, build, round_number):
         policy.unlink()
     policy.write_bytes(POLICY)
     # Each owned copy has fresh, local Git metadata; never shares original objects.
-    commands.run(git(source, 'init', '--quiet'), 'git-init')
-    for key, value in [('user.name', 'Workflow rehearsal'), ('user.email', 'rehearsal@example.invalid'),
-                       ('core.hooksPath', '/dev/null'), ('commit.gpgsign', 'false')]:
-        commands.run(git(source, 'config', key, value), 'git-config')
-    commands.run(git(source, 'add', '--all', '--force'), 'git-add')
-    commands.run(git(source, 'commit', '--quiet', '--no-verify', '-m', 'Frozen corpus baseline'), 'git-commit')
+    prepare_git_baseline(source, commands)
     notes = source / 'real-workflow-notes'
     notes.mkdir()
     (notes / 'agent notes.md').write_bytes(b'Untracked agent plan before save.\n')

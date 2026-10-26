@@ -68,6 +68,11 @@ instrumentation separately.
 
 Each round copies the frozen tree with real file copies and preserved symlinks,
 then creates a fresh local Git repository and baseline commit with hooks disabled.
+Before `git add` or `git commit`, local configuration disables automatic GC and
+maintenance, including detached modes. A bounded foreground
+`git gc --no-detach --prune=never` finishes packing the owned baseline before its
+Git metadata witness is taken. This prevents delayed automatic GC from racing
+the preservation check; packing is setup, not ordinary save/status timing.
 This local repository supports meaningful tracked/untracked status; it is **not
 an original Git history backup**. No original hooks, config, index or object store
 are copied. The driver independently verifies local Git metadata preservation
