@@ -109,6 +109,38 @@ mod tests {
     }
 
     #[test]
+    fn retained_rooted_directories_add_one_descriptor_each_without_ancestor_chains() {
+        const CHILD: &str = "CHECKPOINT_DIRECTORY_DESCRIPTOR_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let path = std::env::temp_dir().join(format!("linked-fd-depth-{}", std::process::id()));
+            let deep = path.join("a/b/c/d/e/f/g/h/i/j/k/l");
+            std::fs::create_dir_all(&deep).unwrap();
+            let before = check_linked_descriptor_budget(0).unwrap().observed_open;
+            let witnesses: Vec<_> = (0..5)
+                .map(|_| crate::PlatformRootedDir::open(&deep).unwrap())
+                .collect();
+            let retained = check_linked_descriptor_budget(0).unwrap().observed_open;
+            assert_eq!(retained, before + witnesses.len() as u64);
+            drop(witnesses);
+            assert_eq!(
+                check_linked_descriptor_budget(0).unwrap().observed_open,
+                before
+            );
+            std::fs::remove_dir_all(path).unwrap();
+            return;
+        }
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "rooted::broker::resources::tests::retained_rooted_directories_add_one_descriptor_each_without_ancestor_chains", "--nocapture"])
+            .env(CHILD, "1").output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+        assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+    }
+
+    #[test]
     fn low_process_limit_refuses_without_changing_parent_limits() {
         const CHILD: &str = "CHECKPOINT_DESCRIPTOR_BUDGET_CHILD";
         if std::env::var_os(CHILD).is_some() {

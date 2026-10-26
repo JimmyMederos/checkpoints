@@ -194,6 +194,7 @@ fn fs_owned_refusal_snapshot_is_exact() {
         "fs/aside-lost",
         "fs/broker-content-changed",
         "fs/broker-content-invalid",
+        "fs/broker-descriptor-budget",
         "fs/broker-directory-identity-changed",
         "fs/broker-directory-not-empty",
         "fs/broker-directory-scope",
