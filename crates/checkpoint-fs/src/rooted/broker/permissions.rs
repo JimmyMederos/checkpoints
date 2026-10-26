@@ -18,12 +18,13 @@ pub(super) fn parent_mutation_access(
     }
     // Query the kernel with the executor's actual effective credentials and
     // this exact held inode. In particular, mode bits alone do not describe
-    // named-user ACL permissions. Unsupported flags/syscalls refuse too.
+    // named-user ACL permissions. Dot is resolved only against this held
+    // directory FD; no ambient source pathname is consulted. Errors refuse.
     rustix::fs::accessat(
         parent.broker_file(),
-        "",
+        ".",
         rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK,
-        rustix::fs::AtFlags::EMPTY_PATH | rustix::fs::AtFlags::EACCESS,
+        rustix::fs::AtFlags::EACCESS,
     )
     .map_err(|error| {
         checkpoint_format::error::refusal(
