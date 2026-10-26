@@ -1,5 +1,6 @@
-//! Durable immutable-id pin generations. All public entry points acquire
-//! the existing store lock themselves. Never call them while holding it.
+//! Durable immutable-id pin generations. BrokerPins entry points acquire
+//! the existing store lock themselves. Never call them while holding it;
+//! a scoped RetainedMembership check uses the lock already held by its caller.
 
 use std::collections::BTreeSet;
 
@@ -12,7 +13,7 @@ use checkpoint_fs::{ByteBudget, PlatformRootedDir};
 use checkpoint_history::{ObjectKind, Root, RootKind, StoreReader, WalkOutcome};
 
 use super::{pin_error, requires_registry, PinSnapshot, CONFIG_KEY, REGISTRY_FILE};
-use crate::lock::with_lock_on_authority;
+use crate::lock::{lock_wait, with_lock_on_authority, StoreLock};
 use crate::publish::Publisher;
 use crate::record::durable_write_via_tmp_verified;
 
@@ -42,10 +43,50 @@ pub struct PinGeneration {
 /// save-to-begin interval permits GC: `begin` freshly verifies the entire
 /// closure under the store lock and refuses if anything was lost. No source
 /// effect is permitted before its successful durable receipt. Locks are not
-/// retained between requests or during leaf execution.
+/// retained between requests. `with_retained_membership` can explicitly
+/// retain one across a caller-bounded cohort of leaf effects.
 pub struct BrokerPins<'a> {
     publisher: &'a Publisher,
     instance_id: String,
+}
+
+/// A callback-scoped retention check under an already held mutation lock.
+/// It cannot be constructed, cloned or carried into a later execution.
+pub struct RetainedMembership<'a> {
+    publisher: &'a Publisher,
+    instance_id: &'a str,
+    verified: &'a PinGeneration,
+}
+
+impl RetainedMembership<'_> {
+    /// Fresh authority and exact active-generation checks before each effect.
+    /// The caller must still verify the affected rescue bytes and held source.
+    pub fn check(&self) -> Result<(), CheckpointError> {
+        let _profile = checkpoint_fs::profile::span(checkpoint_fs::profile::Metric::PinMembership);
+        let _locked = checkpoint_fs::profile::span(checkpoint_fs::profile::Metric::PinLocked);
+        let authority = self.publisher.rooted();
+        authority.revalidate_binding()?;
+        let config = read_config(&self.publisher.paths().root, authority)?;
+        let registry = load(authority, &config, Some(self.instance_id))?;
+        require_membership(&registry, self.verified)
+    }
+}
+
+fn require_membership(
+    registry: &Registry,
+    verified: &PinGeneration,
+) -> Result<(), CheckpointError> {
+    let operation = registry
+        .operations
+        .iter()
+        .find(|operation| operation.id == verified.operation_id)
+        .ok_or_else(|| pin_error("unknown broker operation"))?;
+    if operation.released || operation.receipt() != *verified {
+        return Err(pin_error(
+            "verified broker retention changed or was released",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -778,18 +819,49 @@ impl<'a> BrokerPins<'a> {
     pub fn retained_membership(&self, verified: &PinGeneration) -> Result<(), CheckpointError> {
         let _profile = checkpoint_fs::profile::span(checkpoint_fs::profile::Metric::PinMembership);
         self.locked("broker-pin-retained", |registry, _| {
-            let operation = registry
-                .operations
-                .iter()
-                .find(|operation| operation.id == verified.operation_id)
-                .ok_or_else(|| pin_error("unknown broker operation"))?;
-            if operation.released || operation.receipt() != *verified {
-                return Err(pin_error(
-                    "verified broker retention changed or was released",
-                ));
-            }
-            Ok(())
+            require_membership(registry, verified)
         })
+    }
+
+    /// Exclude GC, extension and release during a caller-bounded effect cohort.
+    /// Admission requires a closure-verified generation from this execution;
+    /// call `check` again before every effect. Do not call locking store APIs
+    /// inside the callback. Normal/refusal release semantics match `locked`.
+    /// Panic or process death promises no cleanup: pins and conservative
+    /// journals remain authoritative and the existing stale-lock rules apply.
+    pub fn with_retained_membership<T>(
+        &self,
+        verified: &PinGeneration,
+        f: impl FnOnce(&RetainedMembership<'_>) -> Result<T, CheckpointError>,
+    ) -> Result<T, CheckpointError> {
+        let root = &self.publisher.paths().root;
+        let authority = self.publisher.rooted();
+        let mut lock = {
+            // Time acquisition separately from callback journal/source work.
+            let _profile =
+                checkpoint_fs::profile::span(checkpoint_fs::profile::Metric::PinMembership);
+            let _locked = checkpoint_fs::profile::span(checkpoint_fs::profile::Metric::PinLocked);
+            let mut lock = StoreLock::new_on_authority(root, authority)?;
+            lock.acquire_waiting("broker-pin-retained-cohort", lock_wait())?;
+            lock
+        };
+        let retained = RetainedMembership {
+            publisher: self.publisher,
+            instance_id: &self.instance_id,
+            verified,
+        };
+        let outcome = retained.check().and_then(|()| f(&retained));
+        let release = {
+            let _profile =
+                checkpoint_fs::profile::span(checkpoint_fs::profile::Metric::PinMembership);
+            let _locked = checkpoint_fs::profile::span(checkpoint_fs::profile::Metric::PinLocked);
+            lock.release()
+        };
+        match (outcome, release) {
+            (work, Ok(_)) => work,
+            (Ok(_), Err(release)) => Err(release),
+            (Err(work), Err(_)) => Err(work),
+        }
     }
 
     /// Release only after the coordinator's fixed, integrity-stamped terminal

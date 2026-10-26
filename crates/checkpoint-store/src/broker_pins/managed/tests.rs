@@ -6,6 +6,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[path = "linked/tests.rs"]
 mod linked_protocol;
 
+#[cfg(target_os = "linux")]
+#[path = "retention_tests.rs"]
+mod retention_cohort;
+
 struct Fixture {
     base: PathBuf,
 }
