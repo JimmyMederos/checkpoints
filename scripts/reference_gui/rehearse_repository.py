@@ -141,7 +141,18 @@ def main():
         assert selected["policy"]["source"] == "tree" and selected["policy"]["patterns"] == 2
         expected = manifest(tree, (".git", ".checkpoint-workspace", "target", "internal/scratch"))
         write_json(args.lab / "expected-selected.json", expected)
-        assert session.run("save_workspace", workspace=workspace)["unchanged"]
+        # Agent/event pipes are not ordinary source files: require an explicit
+        # skip receipt even when the selected regular files have not changed.
+        event_pipe = tree / "internal/agent-events.pipe"
+        os.mkfifo(event_pipe, 0o600)
+        try:
+            unchanged = session.run("save_workspace", workspace=workspace)
+            assert unchanged["unchanged"]
+            assert any(notice["code"] == "files/special-files-skipped" and
+                any(row["path"] == "internal/agent-events.pipe" for row in notice["rows"])
+                for notice in unchanged["notices"]), "special-file skip must be reported"
+        finally:
+            event_pipe.unlink()
         notes.write_text("Later draft: this must not replace the selected historical note.\n")
         with readme.open("a") as output:
             output.write("\nLater review draft, outside the selected checkpoint.\n")
