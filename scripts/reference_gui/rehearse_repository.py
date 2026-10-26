@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import selectors
+import signal
 import stat
 import subprocess
 import sys
@@ -70,6 +71,26 @@ def stop_owned(process):
         process.kill()
         process.wait(timeout=5)
         raise RuntimeError("reference server needed forced shutdown; inspect its store and stderr")
+    finally:
+        process.stdout.close()
+
+
+def git_bytes(argv, env, timeout=60):
+    """Bound ordinary Git and its process group; reap the exact owned leader."""
+    process = subprocess.Popen(argv, stdout=subprocess.PIPE, env=env, start_new_session=True)
+    try:
+        try:
+            output, _ = process.communicate(timeout=timeout)
+        except BaseException:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait(timeout=5)
+            raise
+        if process.returncode:
+            raise subprocess.CalledProcessError(process.returncode, argv, output)
+        return output
     finally:
         process.stdout.close()
 
@@ -145,8 +166,7 @@ def main():
     original, tree, project = (args.lab / name for name in ("original", "agent", "project"))
     env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
     def git(*argv):
-        return subprocess.check_output(["git", "-c", "core.hooksPath=/dev/null", *map(str, argv)],
-            env=env, timeout=60)
+        return git_bytes(["git", "-c", "core.hooksPath=/dev/null", *map(str, argv)], env)
     git("clone", "--no-local", "--no-hardlinks", "--no-checkout", args.source, original)
     git("-C", original, "checkout", "--detach", args.revision)
     revision = git("-C", original, "rev-parse", "HEAD").decode().strip()

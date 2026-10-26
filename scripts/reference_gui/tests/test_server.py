@@ -238,6 +238,38 @@ class BoundaryTests(Harness, unittest.TestCase):
                 process.wait(timeout=3)
             process.stdout.close()
 
+    def test_rehearsal_git_timeout_stops_group_and_reaps_exact_leader(self):
+        # An isolated test subreaper can also collect the real grandchild after
+        # the helper stops its group, leaving no orphan/zombie test workload.
+        # Production helper custody promises only group stop + leader reap.
+        control = r'''
+import ctypes,importlib.util,json,os,pathlib,signal,subprocess,sys,time
+libc=ctypes.CDLL(None,use_errno=True)
+assert libc.prctl(36,1,0,0,0) == 0
+spec=importlib.util.spec_from_file_location('rehearsal',sys.argv[1])
+r=importlib.util.module_from_spec(spec);spec.loader.exec_module(r)
+ready=pathlib.Path(sys.argv[2])
+work="import json,os,time; child=os.fork(); " + \
+     "open("+repr(str(ready))+",'w').write(json.dumps({'parent':os.getpid(),'child':child})) if child else None; time.sleep(30)"
+try:
+    r.git_bytes([sys.executable,'-c',work],dict(os.environ),timeout=0.4)
+    raise AssertionError('timeout guard did not fire')
+except subprocess.TimeoutExpired:
+    pass
+assert ready.exists(), 'actual descendant must start before the timeout'
+pids=json.loads(ready.read_text())
+assert pids['child'] > 0
+found,status=os.waitpid(pids['child'],0)
+assert found == pids['child'] and os.waitstatus_to_exitcode(status) == -signal.SIGKILL
+try:
+    os.waitpid(pids['parent'],os.WNOHANG)
+    raise AssertionError('helper left its leader unreaped')
+except ChildProcessError:
+    pass
+'''
+        subprocess.run([sys.executable, '-I', '-c', control, str(Path(rehearsal.__file__)),
+                        str(self.root / 'git-timeout-ready.json')], check=True, timeout=8)
+
 
 @unittest.skipUnless(os.getenv("CKPT_REFERENCE_CKPT") and os.getenv("CKPT_REFERENCE_RECOVER"),
                      "Set CKPT_REFERENCE_CKPT and CKPT_REFERENCE_RECOVER to run the real workflow")
