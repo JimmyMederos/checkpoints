@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Summarize complete three-round receipts; RSS is raw wait4, not post-exec CLI RSS."""
+"""Summarize complete receipts, keeping legacy outer and qualified inner RSS apart."""
 import argparse
 from collections import defaultdict
 import json
+import hashlib
 import math
 import re
 from pathlib import Path
@@ -25,6 +26,9 @@ SETUP_LABELS = {'git-version', 'filesystem', 'git-init', 'git-config', 'git-add'
 SIZE_NAMES = {'source', 'store', 'recovered-initial', 'recovered-edited', 'recovered-final'}
 RSS_SCOPE = ('Raw Linux wait4 ru_maxrss; includes inherited pre-exec Python memory. '
              'Not isolated post-exec CLI RSS or aggregate concurrent process-tree memory.')
+INNER_RSS_SCOPE = ('Inner GNU time child ru_maxrss, with a small supervisor/cwd-launcher floor; '
+                   'may include maxima from waited descendants, not aggregate concurrent '
+                   'process-tree memory or a perfect exec-only allocation measurement.')
 
 
 def require(condition, message):
@@ -88,6 +92,36 @@ def validate_provenance(protocol, builds):
     return corpus
 
 
+def validate_supervisor(value):
+    require(isinstance(value, dict) and isinstance(value.get('path'), str)
+            and Path(value['path']).is_absolute(), 'invalid RSS supervisor path')
+    require(isinstance(value.get('sha256'), str) and SHA256.fullmatch(value['sha256']),
+            'invalid RSS supervisor hash')
+    require(integer(value.get('bytes')) and value['bytes'] > 0, 'invalid RSS supervisor size')
+    require(isinstance(value.get('version'), str) and value['version'].startswith('time (GNU Time) '),
+            'invalid RSS supervisor version')
+
+
+def validate_inner(row, protocol, root):
+    value = row['rss_measurement']
+    require(value['method'] == 'gnu-time-v1' and value['available'] is True,
+            'missing qualified inner RSS measurement')
+    require(integer(value['peak_rss_kib']) and value['child_exit_code'] == row['exit_code']
+            and type(value['child_exit_code']) is int and row['outer_exit_code'] == 0
+            and type(row['outer_exit_code']) is int, 'invalid inner RSS counters or exit')
+    require(value['supervisor'] == protocol['rss_supervisor'], 'RSS supervisor provenance differs')
+    path = value['raw_report']
+    require(isinstance(path, str) and path and not Path(path).is_absolute()
+            and all(part not in {'', '.', '..'} for part in path.split('/')),
+            'invalid inner RSS raw report path')
+    with (root / path).open('rb') as stream:
+        raw = stream.read(4097)
+    require(len(raw) <= 4096 and raw == ('real-workflow-time-v1 %d 0\n' % value['peak_rss_kib']).encode('ascii')
+            and hashlib.sha256(raw).hexdigest() == value['raw_report_sha256'],
+            'inner RSS raw report differs from receipt')
+    require(isinstance(value['scope'], str) and value['scope'], 'missing inner RSS scope')
+
+
 def validate_row(row):
     require(type(row['exit_code']) is int and row['exit_code'] == 0
             and row['timed_out'] is False, 'failed command in completed run')
@@ -115,14 +149,21 @@ def summarize(root):
     if not (root / 'SUCCESS').is_file() or (root / 'FAILED.txt').exists():
         raise ValueError('refusing incomplete or failed run')
     protocol = json.loads((root / 'protocol.json').read_text())
-    if type(protocol['version']) is not int or protocol['version'] != 1 or type(protocol['rounds']) is not int or protocol['rounds'] != 3:
+    if type(protocol['version']) is not int or protocol['version'] not in {1, 2} or type(protocol['rounds']) is not int or protocol['rounds'] != 3:
         raise ValueError('unsupported measurement protocol')
+    if protocol['version'] == 2:
+        require(protocol['rss_method'] == 'gnu-time-v1', 'unsupported inner RSS method')
+        validate_supervisor(protocol['rss_supervisor'])
     builds = json.loads((root / 'builds.json').read_text())
     corpus = validate_provenance(protocol, builds)
     grouped = defaultdict(list)
     for line in (root / 'commands.jsonl').read_text().splitlines():
         row = json.loads(line)
         validate_row(row)
+        if protocol['version'] == 2:
+            validate_inner(row, protocol, root)
+        else:
+            require('rss_measurement' not in row, 'inner RSS requires protocol v2')
         context = row['context']
         if 'phase' in context:
             require(type(context['round']) is int and context['round'] in {1, 2, 3}, 'invalid measured round')
@@ -165,12 +206,18 @@ def summarize(root):
                     'samples_input_blocks': [r['input_blocks'] for r in rows],
                     'samples_output_blocks': [r['output_blocks'] for r in rows],
                 }
+                if protocol['version'] == 2:
+                    inner = [r['rss_measurement']['peak_rss_kib'] / 1024 for r in rows]
+                    phases[phase].update(samples_inner_child_rss_mib=inner,
+                                         peak_inner_child_rss_mib=max(inner),
+                                         inner_child_rss_scope=INNER_RSS_SCOPE)
             cases.append({'corpus': c, 'build': b, 'phases': phases, 'sizes_by_round': sizes})
     return {'run': str(root), 'protocol': protocol, 'cases': cases,
             'build_provenance': 'Source SHA and profile are operator declarations. Binary SHA256 and size '
                                 'are observations retained by the rehearsal; this summary performs no build reconstruction.',
             'scope': 'Warm shared-host measurements; three samples, no tail-latency or cold-cache claim. '
-                     + RSS_SCOPE}
+                     + RSS_SCOPE + (' ' + INNER_RSS_SCOPE if protocol['version'] == 2 else
+                                    ' Legacy receipts are unqualified for CLI RSS.')}
 
 
 if __name__ == '__main__':

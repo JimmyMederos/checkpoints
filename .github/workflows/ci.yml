@@ -112,6 +112,8 @@ jobs:
       - if: matrix.os == 'linux'
         run: cargo test --locked -p checkpoint-fs --features broker-prototype --test public_contract
       - if: matrix.os == 'linux'
+        run: cargo test --locked -p checkpoint-fs --features broker-prototype --test profile_diagnostics
+      - if: matrix.os == 'linux'
         run: cargo test --locked -p checkpoint-recover --features linked-archive-prototype --test linked_archive --test linked_bundle
 
 
@@ -201,6 +203,8 @@ jobs:
           python3 -I -m unittest discover -s scripts/real_workflows -p 'test_rehearse.py' -v
           python3 -I -m unittest discover -s scripts/real_workflows -p 'test_summarize.py' -v
           python3 -I -m unittest discover -s scripts -p 'test_managed_repository_fixture.py' -v
+          python3 -I -m unittest discover -s scripts -p 'test_broker_profile_fixture.py' -v
+          python3 -I -m unittest discover -s scripts -p 'test_local_file_executor.py' -v
       - name: Fail if any test skipped
         shell: bash
         run: |

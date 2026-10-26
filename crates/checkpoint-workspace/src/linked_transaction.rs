@@ -160,6 +160,7 @@ impl LinkedSession {
     }
 
     pub fn open(config: LinkedConfig) -> Result<Self, CheckpointError> {
+        let _profile = checkpoint_fs::profile::span(checkpoint_fs::profile::Metric::SessionOpen);
         state::validate_config(&config)?;
         let registration = |protected_identity, source_identity| Registration {
             project_uid: config.project_uid,
@@ -260,6 +261,7 @@ impl LinkedSession {
         now_ms: u64,
         boundary: &dyn Fn(&str),
     ) -> Result<JsonObject, CheckpointError> {
+        let _profile = checkpoint_fs::profile::span(checkpoint_fs::profile::Metric::Admission);
         if self
             .authority
             .metadata(&state::journal_path(&self.config))?
@@ -627,6 +629,7 @@ impl LinkedSession {
         verified: &VerifiedRescues,
         pins: &BrokerPins<'_>,
     ) -> Result<(), CheckpointError> {
+        let _profile = checkpoint_fs::profile::span(checkpoint_fs::profile::Metric::RescueCheck);
         // Fresh registry authority is checked for every effect, even though the
         // immutable manifest was decoded once for this execution. Never carry
         // this proof into a restarted executor or across a generation change.
@@ -682,6 +685,9 @@ impl LinkedSession {
     /// Sole fresh execution, requiring all original live handles. No pin
     /// release occurs here: callers can verify recovery/GC before `finish`.
     pub fn apply(&self, boundary: &dyn Fn(&str)) -> Result<JsonObject, CheckpointError> {
+        let _profile = checkpoint_fs::profile::span(checkpoint_fs::profile::Metric::Apply);
+        let _verification =
+            checkpoint_fs::profile::span(checkpoint_fs::profile::Metric::Verification);
         let mut journal = Journal::read(&self.authority, &self.config)?;
         if journal.state != "active" {
             return Err(failure(
@@ -742,6 +748,7 @@ impl LinkedSession {
         )?;
         // These handles remain live until every admitted source move ends.
         let _held = (&admission.files, &admission.directories);
+        drop(_verification);
         boundary("linked-before-first-effect");
         for index in 0..journal.entries.len() {
             self.check_rescue(&journal, &journal.entries[index], &verified, &pins)?;
@@ -1648,7 +1655,11 @@ impl LinkedSession {
                 .metadata()
                 .map_err(|_| failure("cannot inspect verified archive source"))?;
             let actual = (
-                checkpoint_format::sha256_hex(&bytes),
+                {
+                    let _profile_hash =
+                        checkpoint_fs::profile::span(checkpoint_fs::profile::Metric::SourceHash);
+                    checkpoint_format::sha256_hex(&bytes)
+                },
                 bytes.len() as u64,
                 metadata.mode() & checkpoint_fs::MODE_MASK,
             );
@@ -1673,6 +1684,7 @@ impl LinkedSession {
         held: &mut Vec<File>,
         directories: &mut Vec<PlatformRootedDir>,
     ) -> Result<(String, RescueRows), CheckpointError> {
+        let _profile = checkpoint_fs::profile::span(checkpoint_fs::profile::Metric::ArchiveCapture);
         let mut entries = Vec::new();
         let mut archive_directories = Vec::new();
         let mut rows = BTreeMap::new();
@@ -1686,6 +1698,8 @@ impl LinkedSession {
                 ])));
                 continue;
             }
+            let _profile_file =
+                checkpoint_fs::profile::span(checkpoint_fs::profile::Metric::ArchiveFile);
             let file = root
                 .open_regular_file(path)?
                 .ok_or_else(|| failure("archive source vanished"))?;

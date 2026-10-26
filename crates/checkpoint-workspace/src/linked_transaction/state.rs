@@ -306,6 +306,7 @@ pub(super) fn write_plan(
     config: &LinkedConfig,
     journal: &Journal,
 ) -> Result<(), CheckpointError> {
+    let _profile = checkpoint_fs::profile::span(checkpoint_fs::profile::Metric::PlanPublish);
     if authority
         .create_file_exclusive_durable(&plan_path(config), &stamped(&journal.value(config)?)?)?
         .is_none()
@@ -352,6 +353,8 @@ impl Journal {
         authority: &PlatformRootedDir,
         config: &LinkedConfig,
     ) -> Result<(), CheckpointError> {
+        let _profile =
+            checkpoint_fs::profile::span(checkpoint_fs::profile::Metric::JournalFullPublish);
         authority.durable_write(
             &journal_path(config),
             &stamped(&self.value(config)?)?,
@@ -423,6 +426,8 @@ impl Journal {
         if self.format == 2 {
             return self.write(authority, config);
         }
+        let _profile =
+            checkpoint_fs::profile::span(checkpoint_fs::profile::Metric::JournalProgressPublish);
         if self.format != 3
             || self.state != "active"
             || self.plan_integrity.is_empty()
@@ -485,6 +490,7 @@ impl Journal {
         authority: &PlatformRootedDir,
         config: &LinkedConfig,
     ) -> Result<Self, CheckpointError> {
+        let _profile = checkpoint_fs::profile::span(checkpoint_fs::profile::Metric::JournalRead);
         let current = read_stamped(authority, &journal_path(config))?;
         let plan = read_stamped(authority, &plan_path(config))?;
         let mut journal = Self::decode(&current, &plan, config)?;

@@ -110,6 +110,8 @@ mod app {
             // A parent-owned fixture controller releases this one boundary by
             // writing one line or kills its exact child. EOF is a refusal to
             // proceed, not permission to continue a destructive operation.
+            let _profile_pause =
+                checkpoint_fs::profile::span(checkpoint_fs::profile::Metric::FixturePause);
             let mut line = String::new();
             if std::io::stdin().read_line(&mut line).unwrap_or(0) == 0 || line.trim() != "continue"
             {
@@ -379,7 +381,24 @@ mod app {
     }
 
     pub fn main() {
-        match run(&std::env::args().skip(1).collect::<Vec<_>>()) {
+        if std::env::var("CHECKPOINT_BROKER_PROFILE").as_deref() == Ok("1") {
+            checkpoint_fs::profile::enable();
+        }
+        let result = {
+            let _profile_command =
+                checkpoint_fs::profile::span(checkpoint_fs::profile::Metric::Command);
+            run(&std::env::args().skip(1).collect::<Vec<_>>())
+        };
+        // Diagnostics never authorize effects or replace the ordinary result.
+        // A killed/panicking/explicit pause-EOF process has no complete totals.
+        if let Some(value) = checkpoint_fs::profile::summary() {
+            if let Ok(encoded) = checkpoint_format::canonicalize(&JsonValue::Object(value)) {
+                let mut out = std::io::stdout().lock();
+                let _ = writeln!(out, "{encoded}");
+                let _ = out.flush();
+            }
+        }
+        match result {
             Ok(value) => emit(JsonObject::from([
                 ("kind", JsonValue::from("result")),
                 ("ok", JsonValue::Bool(true)),

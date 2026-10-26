@@ -338,6 +338,8 @@ impl<D: DirHandle> StagedPublication<'_, D> {
     /// many staged files concurrently (it takes `&self`), BEFORE promoting
     /// any of them. Does not consume or alter the staging.
     pub fn sync_file(&self) -> Result<(), CheckpointError> {
+        #[cfg(feature = "broker-prototype")]
+        let _profile = crate::profile::sync_span(true);
         self.staged_file
             .sync_all()
             .map_err(|e| io_err(e, "fsync file", &self.staging))
@@ -630,6 +632,8 @@ impl<D: DirHandle> RootedDir<D> {
                 .write_all(bytes)
                 .map_err(|e| io_err(e, "write staging", tmp_rel))?;
             if options.fsync {
+                #[cfg(feature = "broker-prototype")]
+                let _profile = crate::profile::sync_span(true);
                 staged
                     .sync_all()
                     .map_err(|e| io_err(e, "fsync file", tmp_rel))?;
@@ -681,6 +685,8 @@ fn finish_write<D: DirHandle>(
         .write_all(bytes)
         .map_err(|e| io_err(e, "write staging", rel))?;
     if options.fsync {
+        #[cfg(feature = "broker-prototype")]
+        let _profile = crate::profile::sync_span(true);
         staged
             .sync_all()
             .map_err(|e| io_err(e, "fsync file", rel))?;

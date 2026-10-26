@@ -708,9 +708,16 @@ impl Publisher {
         label: &str,
         bytes: &[u8],
     ) -> Result<PublishedReceipt, CheckpointError> {
+        #[cfg(feature = "broker-prototype")]
+        let _profile = checkpoint_fs::profile::span(checkpoint_fs::profile::Metric::BlobPublish);
         // pathFor's regex gate over the address we just computed — always
         // true for sha256_hex output, kept because the gate owns the code.
-        let hash = ContentHash::new(sha256_hex(bytes))?;
+        let hash = {
+            #[cfg(feature = "broker-prototype")]
+            let _profile_hash =
+                checkpoint_fs::profile::span(checkpoint_fs::profile::Metric::BlobHash);
+            ContentHash::new(sha256_hex(bytes))?
+        };
         let size = bytes.len() as u64;
         // Dedup verification is ROLE-DERIVED: the expected size is exactly
         // this call's payload length (see `verified_object_at_address`).

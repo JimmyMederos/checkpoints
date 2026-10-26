@@ -708,6 +708,7 @@ impl<'a> PreparedLeaf<'a> {
         self,
         boundary: &dyn Fn(&str),
     ) -> Result<MovedLeaf<'a>, CheckpointError> {
+        let _profile = crate::profile::span(crate::profile::Metric::NamespaceMove);
         let (fresh_parent, fresh_name) =
             self.protected
                 .source_parent_as(self.source, &self.source_rel, self.owner)?;
@@ -913,6 +914,7 @@ impl MovedLeaf<'_> {
         max_bytes: u64,
         boundary: &dyn Fn(&str),
     ) -> Result<(), CheckpointError> {
+        let _profile = crate::profile::span(crate::profile::Metric::NamespaceUnlink);
         self.revalidate()?;
         let max_bytes = max_bytes.min(self.max_bytes);
         if expected_mode & !crate::MODE_MASK != 0 {
