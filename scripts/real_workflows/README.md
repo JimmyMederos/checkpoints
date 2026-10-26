@@ -120,3 +120,14 @@ A run writes `SUCCESS` only when all comparisons pass. `FAILED.txt`, partial
 sources/stores/recoveries, logs and comparisons remain on failure. There is no
 cleanup command. Inspect owned evidence before any separate manual cleanup;
 never recursively remove the input repositories or the results parent.
+
+Summarize a completed run without pooling different phases:
+
+```sh
+python3 scripts/real_workflows/summarize.py /absolute/real-workflow-run-UNIQUE > summary.json
+```
+
+The summarizer requires `SUCCESS`, no failure marker, successful comparisons,
+and exactly three distinct rounds for every corpus/build/phase. It reports all
+samples, median/range, peak child RSS, CPU and block counters, and retained source
+and store sizes. Three samples do not establish tail latency.
