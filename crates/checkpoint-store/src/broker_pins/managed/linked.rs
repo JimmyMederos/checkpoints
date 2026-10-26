@@ -1,7 +1,8 @@
 //! Version 2 linked-parent pins. No regular child transaction can release them.
 use super::*;
 
-const ENTRY_LIMIT: usize = 256;
+const ENTRY_LIMIT: usize = 2048;
+const LINKED_TERMINAL_BUDGET: ByteBudget = ByteBudget::custom("linked-terminal", 4 * 1024 * 1024);
 const WORKSPACE_BUDGET: ByteBudget = ByteBudget::custom("linked-workspace-record", 256 * 1024);
 const BINDINGS: &[&str] = &[
     "instance_id",
@@ -104,7 +105,12 @@ pub fn linked_plan_digest(object: &JsonObject) -> Result<String, CheckpointError
         .get("entries")
         .and_then(JsonValue::as_array)
         .ok_or_else(|| pin_error("linked plan has no entry inventory"))?;
-    if entries.is_empty() || entries.len() > ENTRY_LIMIT {
+    let entry_limit = match object.get("version").and_then(JsonValue::as_int) {
+        Some(2) => 256,
+        Some(3) => ENTRY_LIMIT,
+        _ => return Err(pin_error("unsupported linked operation format")),
+    };
+    if entries.is_empty() || entries.len() > entry_limit {
         return Err(pin_error("linked plan entry bound exceeded"));
     }
     let mut keys = BTreeSet::new();
@@ -193,16 +199,26 @@ pub fn linked_plan_digest(object: &JsonObject) -> Result<String, CheckpointError
     checkpoint_format::hash_canonical(&JsonValue::Object(projection))
 }
 
+fn read_linked_stamped(
+    authority: &PlatformRootedDir,
+    path: &str,
+) -> Result<JsonObject, CheckpointError> {
+    let object = read_stamped(authority, path, LINKED_TERMINAL_BUDGET)?;
+    if object.get("version") == Some(&JsonValue::Int(2)) {
+        // Legacy v2 keeps its exact original byte bound as well as its
+        // original 256-entry cap. The wider budget belongs only to v3.
+        read_stamped(authority, path, TERMINAL_BUDGET)
+    } else {
+        Ok(object)
+    }
+}
+
 pub(super) fn load_plan(
     registry: &Registry,
     authority: &PlatformRootedDir,
     operation_id: &str,
 ) -> Result<(JsonObject, String), CheckpointError> {
-    let plan = read_stamped(
-        authority,
-        &format!("linked-ops/{operation_id}.plan.json"),
-        TERMINAL_BUDGET,
-    )?;
+    let plan = read_linked_stamped(authority, &format!("linked-ops/{operation_id}.plan.json"))?;
     let digest = linked_plan_digest(&plan)?;
     let store = authority.identity();
     if !matches!(plan.get("version").and_then(JsonValue::as_int), Some(2 | 3))
@@ -322,11 +338,8 @@ impl<'a> BrokerPins<'a> {
                     "linked immutable plan changed after pin registration",
                 ));
             }
-            let terminal = read_stamped(
-                authority,
-                &format!("linked-ops/{operation_id}.json"),
-                TERMINAL_BUDGET,
-            )?;
+            let terminal =
+                read_linked_stamped(authority, &format!("linked-ops/{operation_id}.json"))?;
             if terminal.get("version") != plan.get("version")
                 || field(&terminal, "state")? != "complete"
                 || field(&terminal, "plan_digest")? != digest

@@ -11,7 +11,8 @@ use checkpoint_store::broker_pins::linked_plan_digest;
 
 use super::{failure, InventoryRow, LinkedConfig, MAX_ENTRIES};
 
-const BUDGET: ByteBudget = ByteBudget::custom("linked-operation", 1024 * 1024);
+const BUDGET: ByteBudget = ByteBudget::custom("linked-operation", 4 * 1024 * 1024);
+const LEGACY_BUDGET: ByteBudget = ByteBudget::custom("linked-v2-operation", 1024 * 1024);
 const PROGRESS_BUDGET: ByteBudget = ByteBudget::custom("linked-entry-progress", 4096);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -246,7 +247,14 @@ pub(super) fn plan_path(config: &LinkedConfig) -> String {
 }
 
 fn stamped(object: &JsonObject) -> Result<Vec<u8>, CheckpointError> {
-    stamped_bounded(object, BUDGET)
+    stamped_bounded(
+        object,
+        if object.get("version") == Some(&JsonValue::Int(2)) {
+            LEGACY_BUDGET
+        } else {
+            BUDGET
+        },
+    )
 }
 
 fn stamped_bounded(object: &JsonObject, budget: ByteBudget) -> Result<Vec<u8>, CheckpointError> {
@@ -279,6 +287,12 @@ fn read_stamped_optional(
     let object = value
         .as_object()
         .ok_or_else(|| failure("linked operation is not an object"))?;
+    if object.get("version") == Some(&JsonValue::Int(2)) && bytes.len() as u64 > LEGACY_BUDGET.bytes
+    {
+        return Err(failure(
+            "legacy linked operation exceeds 1MiB journal budget",
+        ));
+    }
     if text(object, "integrity")?
         != hash_canonical(&JsonValue::Object(omit(object, &["integrity"])))?
     {
@@ -555,7 +569,8 @@ impl Journal {
             .iter()
             .map(Entry::read)
             .collect::<Result<Vec<_>, _>>()?;
-        if entries.len() > MAX_ENTRIES || entries.len() != plan_entries.len() {
+        let entry_limit = if format == 2 { 256 } else { MAX_ENTRIES };
+        if entries.len() > entry_limit || entries.len() != plan_entries.len() {
             return Err(failure("linked immutable entry count differs"));
         }
         for (entry, expected) in entries.iter().zip(&plan_entries) {
@@ -979,6 +994,35 @@ mod tests {
     }
 
     #[test]
+    fn linked_plan_byte_budgets_are_independent_of_count_and_progress_budgets() {
+        let (config, journal) = fixture();
+        let mut object = journal.value(&config).unwrap();
+        object.set(
+            "bounded_fixture_padding",
+            JsonValue::from("x".repeat(1024 * 1024)),
+        );
+        assert!(
+            stamped(&object).is_ok(),
+            "v3 permits a bounded plan over 1MiB"
+        );
+        object.set("version", JsonValue::Int(2));
+        assert!(
+            stamped(&object).is_err(),
+            "v2 keeps its original 1MiB budget"
+        );
+        object.set("version", JsonValue::Int(3));
+        object.set(
+            "bounded_fixture_padding",
+            JsonValue::from("x".repeat(4 * 1024 * 1024)),
+        );
+        assert!(
+            stamped(&object).is_err(),
+            "v3 refuses above 4MiB even at three entries"
+        );
+        assert!(stamped_bounded(&object, PROGRESS_BUDGET).is_err());
+    }
+
+    #[test]
     fn fresh_progress_writer_rejects_regression_skips_and_terminal_effects() {
         let (_, mut journal) = fixture();
         assert!(journal.advance(0, "removed").is_err());
@@ -1025,6 +1069,13 @@ mod tests {
         let full = stamped(&large.value(&config).unwrap()).unwrap();
         assert!(full.len() > large_progress.len() * 100);
         assert_eq!(large.entries.len(), MAX_ENTRIES);
+        // The larger format's count bound is checked independently of bytes;
+        // no caller may use a larger journal allowance to widen legacy v2.
+        let mut legacy = large.clone();
+        legacy.format = 2;
+        assert!(legacy.value(&config).is_err());
+        large.entries.push(large.entries[0].clone());
+        assert!(large.value(&config).is_err());
     }
 
     #[test]

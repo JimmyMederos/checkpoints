@@ -37,7 +37,7 @@ use crate::linked_eligibility::{
 use crate::registry::{ReclaimInfo, Record, Registry, VcsCleanup};
 use state::{Entry, Journal};
 
-const MAX_ENTRIES: usize = 256;
+const MAX_ENTRIES: usize = 2048;
 const MAX_ARCHIVE_ENTRIES: usize = 2048;
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
@@ -341,6 +341,15 @@ impl LinkedSession {
             .checked_add(common_inventory.0.len())
             .ok_or_else(|| failure("linked descriptor inventory overflow"))?;
         checkpoint_fs::broker::check_linked_descriptor_budget(held_demand as u64)?;
+        if worktree_inventory
+            .0
+            .len()
+            .checked_add(admin_inventory.0.len())
+            .and_then(|entries| entries.checked_add(2))
+            .is_none_or(|entries| entries > MAX_ENTRIES)
+        {
+            return Err(failure("linked removal plan exceeds 2048 entries"));
+        }
         let mut files = Vec::new();
         let mut directories = Vec::new();
         let (worktree_checkpoint, worktree_rows) = self.archive(
@@ -453,7 +462,7 @@ impl LinkedSession {
             admin_inventory_root_mode(&common_reader, &common_checkpoint, &git_prefix)?,
         ));
         if entries.len() > MAX_ENTRIES {
-            return Err(failure("linked removal plan exceeds 256 entries"));
+            return Err(failure("linked removal plan exceeds 2048 entries"));
         }
         for (index, entry) in entries.iter_mut().enumerate() {
             entry.key = format!("entry-{index:04}");
