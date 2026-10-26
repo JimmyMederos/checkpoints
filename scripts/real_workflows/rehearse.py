@@ -93,7 +93,7 @@ class Commands:
         self.env = {k: v for k, v in os.environ.items()
                     if not k.startswith(('CHECKPOINT_', 'CKPT_', 'GIT_'))}
         self.env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null',
-                        GIT_OPTIONAL_LOCKS='0', GIT_TERMINAL_PROMPT='0', LC_ALL='C')
+                        GIT_OPTIONAL_LOCKS='0', GIT_NO_REPLACE_OBJECTS='1', GIT_TERMINAL_PROMPT='0', LC_ALL='C')
 
     def run(self, argv, label, cwd=None, json_output=False):
         """posix_spawn + wait4 isolates child rusage from all earlier commands."""
@@ -169,7 +169,7 @@ def export_tree(repo, revision, out, commands):
         metadata, raw_path = row.split(b'\t', 1)
         mode, kind, oid, length = metadata.split()
         path = raw_path.decode('utf-8', errors='strict')
-        parts = PurePosixPath(path).parts
+        parts = path.split('/')
         require(not path.startswith('/') and all(p not in {'..', '.', ''} for p in parts), 'unsafe Git path')
         require(parts[0] not in RESERVED, 'fixture name collision')
         require(kind == b'blob' and mode in {b'100644', b'100755', b'120000'}, 'submodule/unsupported Git mode at ' + path)
