@@ -227,10 +227,25 @@ impl StagedProgress<'_> {
             return Err(failure("staged linked progress name changed identity"));
         }
         let mut observed = vec![0; expected.len()];
-        file.read_exact_at(&mut observed, 0)
+        // The original staging handle is write-only by backend contract.
+        // Read through the independently opened no-follow name only AFTER
+        // proving it is the same held inode; retain both until comparison ends.
+        named
+            .read_exact_at(&mut observed, 0)
             .map_err(|_| failure("cannot read staged linked progress"))?;
-        if observed != expected {
-            return Err(failure("staged linked progress bytes changed"));
+        let after = named
+            .metadata()
+            .map_err(|_| failure("cannot reinspect staged linked progress"))?;
+        if observed != expected
+            || after.len() != metadata.len()
+            || after.nlink() != metadata.nlink()
+            || after.mode() != metadata.mode()
+            || after.mtime() != metadata.mtime()
+            || after.mtime_nsec() != metadata.mtime_nsec()
+            || after.ctime() != metadata.ctime()
+            || after.ctime_nsec() != metadata.ctime_nsec()
+        {
+            return Err(failure("staged linked progress bytes or metadata changed"));
         }
         drop(named);
         let forecast = self.records.remove(0);
