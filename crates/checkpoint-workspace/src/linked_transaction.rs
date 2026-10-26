@@ -332,6 +332,15 @@ impl LinkedSession {
             broker_uid(&self.config.common)?,
             true,
         )?;
+        // Archive capture retains every file and directory witness across both
+        // inventories. Refuse before publication rather than dropping handles
+        // or reaching the first source effect with insufficient headroom.
+        let held_demand = worktree_inventory
+            .0
+            .len()
+            .checked_add(common_inventory.0.len())
+            .ok_or_else(|| failure("linked descriptor inventory overflow"))?;
+        checkpoint_fs::broker::check_linked_descriptor_budget(held_demand as u64)?;
         let mut files = Vec::new();
         let mut directories = Vec::new();
         let (worktree_checkpoint, worktree_rows) = self.archive(
