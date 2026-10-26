@@ -592,7 +592,7 @@ impl Journal {
             common_checkpoint,
             generation,
             state,
-            plan_integrity: text(plan, "integrity").unwrap_or("").to_string(),
+            plan_integrity: hash_canonical(&JsonValue::Object(omit(plan, &["integrity"])))?,
             plan_digest: digest,
         })
     }
