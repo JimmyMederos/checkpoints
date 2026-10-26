@@ -143,7 +143,7 @@ test("status names actual policy exclusions, protected metadata and unreadable p
   const ui=await app();
   ui.context.fixtureStatus={saved:{state:"cannot_tell",reason:"unreadable file"},
     policy:{file:"/fixture/tree/.ckptignore",patterns:2,inherited:false,warning:"Tree policy overrides project policy"},
-    protected:[".git",".checkpoint-workspace"],mounts:["mounted-cache"],
+    protected:{count:2,paths:[".git",".checkpoint-workspace"]},mounts:{count:1,paths:["mounted-cache"]},
     classes:{ignored:{files:2,bytes:30,largest:[{path:"build/"}]},cannot_tell:{paths:[{path:"private.txt",code:"fs/permission"}]}}};
   vm.runInContext("renderStatus(fixtureStatus)",ui.context);
   const actual=content(ui.elements.get("status"));
@@ -157,10 +157,18 @@ test("status names actual policy exclusions, protected metadata and unreadable p
 test("successful and unchanged saves retain reported capture notices",async()=>{
   for(const unchanged of [false,true]) {
     const ui=await app();
-    ui.context.fixtureSave={unchanged,notices:[{code:"files/special-file-skipped",rows:[{path:"agent.sock",kind:"socket"}]}]};
+    ui.context.fixtureSave={checkpoint_id:checkpoint,unchanged,notices:[{code:"files/special-files-skipped",rows:[{path:"agent.sock",kind:"socket"}]}]};
     vm.runInContext("showSaveResult(fixtureSave)",ui.context);
-    assert.match(content(ui.elements.get("status")),/files\/special-file-skipped.*agent.sock.*socket/);
+    assert.match(content(ui.elements.get("status")),/files\/special-files-skipped.*agent.sock.*socket/);
     assert.match(ui.elements.get("notice").textContent,/Capture notices were reported/);
     assert.equal(ui.elements.get("notice").className,"notice error");
   }
+});
+
+test("post-save status uncertainty remains visible after successful history refresh",async()=>{
+  const ui=await app();
+  ui.context.fixtureSave={checkpoint_id:checkpoint,unchanged:false,notices:[]};
+  vm.runInContext('notice("Read checkpoint history completed.","success"); showSaveResult(fixtureSave,{verdict:"cannot_tell"})',ui.context);
+  assert.match(ui.elements.get("notice").textContent,/Some current files could not be checked/);
+  assert.equal(ui.elements.get("notice").className,"notice error");
 });

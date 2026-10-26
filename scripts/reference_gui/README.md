@@ -87,3 +87,17 @@ Run lifecycle renderer/control checks without a browser or dependencies:
 ```sh
 node --test scripts/reference_gui/tests/test_lifecycle.cjs
 ```
+
+For a retained real repository rehearsal, this command clones a Checkpoints
+revision into an isolated lab, edits its documentation and executable mode,
+saves Git-ignored notes, restarts the HTTP server, then independently compares
+an older recovered version's paths, hashes and modes. It also checks the active
+source, Git metadata after adoption, and isolated original snapshot stay intact.
+The lab must not exist; all outputs and raw jobs remain there for review.
+
+```sh
+python3 scripts/reference_gui/rehearse_repository.py \
+  --source "$PWD" --revision HEAD --lab /absolute/path/to/new-lab \
+  --ckpt "$PWD/target/release/ckpt" \
+  --recover "$PWD/target/release/checkpoint-recover"
+```
