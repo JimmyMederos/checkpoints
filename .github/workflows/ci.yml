@@ -201,6 +201,7 @@ jobs:
           python3 -I -m unittest discover -s scripts/real_workflows -p 'test_rehearse.py' -v
           python3 -I -m unittest discover -s scripts/real_workflows -p 'test_summarize.py' -v
           python3 -I -m unittest discover -s scripts -p 'test_managed_repository_fixture.py' -v
+          python3 -I -m unittest discover -s scripts -p 'test_broker_profile_fixture.py' -v
       - name: Fail if any test skipped
         shell: bash
         run: |
