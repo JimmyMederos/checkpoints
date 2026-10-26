@@ -244,28 +244,42 @@ class BoundaryTests(Harness, unittest.TestCase):
         # Production helper custody promises only group stop + leader reap.
         control = r'''
 import ctypes,importlib.util,json,os,pathlib,signal,subprocess,sys,time
+from unittest import mock
 libc=ctypes.CDLL(None,use_errno=True)
 assert libc.prctl(36,1,0,0,0) == 0
 spec=importlib.util.spec_from_file_location('rehearsal',sys.argv[1])
 r=importlib.util.module_from_spec(spec);spec.loader.exec_module(r)
 ready=pathlib.Path(sys.argv[2])
-work="import json,os,time; child=os.fork(); " + \
-     "open("+repr(str(ready))+",'w').write(json.dumps({'parent':os.getpid(),'child':child})) if child else None; time.sleep(30)"
+work="import json,os,time\nchild=os.fork()\nif child:\n" + \
+     "    with open("+repr(str(ready)+'.tmp')+",'w') as out: json.dump({'parent':os.getpid(),'child':child},out)\n" + \
+     "    os.replace("+repr(str(ready)+'.tmp')+","+repr(str(ready))+")\ntime.sleep(30)\n"
+process=subprocess.Popen([sys.executable,'-c',work],stdout=subprocess.PIPE,start_new_session=True)
 try:
-    r.git_bytes([sys.executable,'-c',work],dict(os.environ),timeout=0.4)
-    raise AssertionError('timeout guard did not fire')
-except subprocess.TimeoutExpired:
-    pass
-assert ready.exists(), 'actual descendant must start before the timeout'
-pids=json.loads(ready.read_text())
-assert pids['child'] > 0
-found,status=os.waitpid(pids['child'],0)
-assert found == pids['child'] and os.waitstatus_to_exitcode(status) == -signal.SIGKILL
-try:
-    os.waitpid(pids['parent'],os.WNOHANG)
-    raise AssertionError('helper left its leader unreaped')
-except ChildProcessError:
-    pass
+    deadline=time.monotonic()+3
+    while not ready.exists() and time.monotonic()<deadline: time.sleep(.01)
+    assert ready.exists(), 'actual descendant must start before timing the helper'
+    pids=json.loads(ready.read_text())
+    with mock.patch.object(r.subprocess,'Popen',return_value=process):
+        try:
+            r.git_bytes([sys.executable,'-c',work],dict(os.environ),timeout=0.1)
+            raise AssertionError('timeout guard did not fire')
+        except subprocess.TimeoutExpired:
+            pass
+    assert pids['child'] > 0
+    found,status=os.waitpid(pids['child'],0)
+    assert found == pids['child'] and os.waitstatus_to_exitcode(status) == -signal.SIGKILL
+    try:
+        os.waitpid(pids['parent'],os.WNOHANG)
+        raise AssertionError('helper left its leader unreaped')
+    except ChildProcessError:
+        pass
+finally:
+    try: os.killpg(process.pid,signal.SIGKILL)
+    except ProcessLookupError: pass
+    process.wait(timeout=3)
+    if ready.exists():
+        try: os.waitpid(json.loads(ready.read_text())['child'],0)
+        except ChildProcessError: pass
 '''
         subprocess.run([sys.executable, '-I', '-c', control, str(Path(rehearsal.__file__)),
                         str(self.root / 'git-timeout-ready.json')], check=True, timeout=8)
