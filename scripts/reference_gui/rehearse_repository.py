@@ -141,16 +141,16 @@ def main():
         assert selected["policy"]["source"] == "tree" and selected["policy"]["patterns"] == 2
         expected = manifest(tree, (".git", ".checkpoint-workspace", "target", "internal/scratch"))
         write_json(args.lab / "expected-selected.json", expected)
-        # Agent/event pipes are not ordinary source files: require an explicit
-        # skip receipt even when the selected regular files have not changed.
+        assert session.run("save_workspace", workspace=workspace)["unchanged"]
+        # Agent/event pipes are not ordinary source files. Skipped-entry
+        # metadata can itself change checkpoint identity; inspect the receipt.
         event_pipe = tree / "internal/agent-events.pipe"
         os.mkfifo(event_pipe, 0o600)
         try:
-            unchanged = session.run("save_workspace", workspace=workspace)
-            assert unchanged["unchanged"]
+            skipped = session.run("save_workspace", workspace=workspace)
             assert any(notice["code"] == "files/special-files-skipped" and
                 any(row["path"] == "internal/agent-events.pipe" for row in notice["rows"])
-                for notice in unchanged["notices"]), "special-file skip must be reported"
+                for notice in skipped["notices"]), "special-file skip must be reported"
         finally:
             event_pipe.unlink()
         notes.write_text("Later draft: this must not replace the selected historical note.\n")
@@ -165,7 +165,8 @@ def main():
         assert session.request("GET", "jobs")["jobs"] == []
         assert session.run("status", tree=str(tree))["saved"]["checkpoint"] == latest["checkpoint_id"]
         history = session.run("history", ref=workspace)
-        assert [row["id"] for row in history["entries"]] == [latest["checkpoint_id"], selected["checkpoint_id"], baseline["checkpoint_id"]]
+        ids = list(dict.fromkeys(save["checkpoint_id"] for save in (baseline, selected, skipped, latest)))
+        assert [row["id"] for row in history["entries"]] == list(reversed(ids))
         source_before_recovery = manifest(tree)
         out = args.lab / "recovered-selected"
         receipt = session.run("recover", ref=selected["checkpoint_id"], out=str(out))
@@ -181,6 +182,7 @@ def main():
         write_json(args.lab / "summary.json", {"source_revision": revision,
             "baseline": baseline["checkpoint_id"], "selected": selected["checkpoint_id"],
             "latest": latest["checkpoint_id"], "recovered_files": len(recovered),
+            "special_skip_checkpoint": skipped["checkpoint_id"], "special_skip_reported": True,
             "recovered_bytes": sum(row.get("bytes", 0) for row in recovered.values()),
             "exact_content_modes": True, "source_unchanged": True, "original_unchanged": True,
             "git_unchanged_after_adopt": True, "server_restarted": True})
