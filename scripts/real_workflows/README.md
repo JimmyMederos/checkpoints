@@ -105,9 +105,16 @@ executable and a symlink; ignored scratch content must be absent in recovery.
 `commands.jsonl` and per-command raw stdout/stderr/argv/receipt files retain
 wall nanoseconds, exit, timeout, user/system seconds, Linux wait4 peak child RSS
 in KiB and block I/O operation counters. `posix_spawn` plus a dedicated `wait4`
-collects each child's usage, avoiding cumulative `RUSAGE_CHILDREN` maxima. Peak
-RSS is the child's Linux high water mark (including the maximum inherited from
-waited descendants), **not total concurrent process-tree memory**. Timings include
+collects each child's usage, avoiding cumulative `RUSAGE_CHILDREN` maxima.
+**The raw `ru_maxrss` counter includes inherited pre-exec Python memory. It does
+not isolate CLI memory usage after exec.** A control with the same tiny target
+and a larger measurement parent reproduced this floor; constant phase values
+must not be read as equal application memory requirements. The counter can also
+include the maximum from waited descendants; it is not total concurrent
+process-tree memory. Keep existing raw values for auditability, without baseline
+subtraction or a claim about CLI allocation/peak bounds. A future RSS protocol
+needs a small post-exec supervisor and fresh qualification; these runs have not
+measured that quantity. Timings include
 process launch and output writes, exclude inventory comparisons and receipt I/O,
 and do not separate hashing, CAS or publication. Block counters are kernel
 accounting units, not bytes read or written by the application.
@@ -134,7 +141,8 @@ python3 scripts/real_workflows/summarize.py /absolute/real-workflow-run-UNIQUE >
 
 The summarizer requires `SUCCESS`, no failure marker, successful comparisons,
 and exactly three distinct rounds for every corpus/build/phase. It reports all
-samples, median/range, peak child RSS, CPU and block counters, and retained source
+samples, median/range, raw wait4 RSS with explicit pre-exec-inheritance metadata,
+CPU and block counters, and retained source
 and store sizes. Recorded `protocol.json` corpus extraction is authoritative;
 the summary does not read an external freeze directory, so moving or changing
 that directory cannot relabel measured commits or gitlink omissions. Corpus and

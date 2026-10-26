@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Retained, Linux-only real Git-tree save/status/recovery qualification."""
+"""Retained Linux real Git-tree rehearsal; raw wait4 RSS includes pre-exec memory."""
 import argparse
 import hashlib
 import json
@@ -96,7 +96,7 @@ class Commands:
                         GIT_OPTIONAL_LOCKS='0', GIT_NO_REPLACE_OBJECTS='1', GIT_TERMINAL_PROMPT='0', LC_ALL='C')
 
     def run(self, argv, label, cwd=None, json_output=False):
-        """posix_spawn + wait4 isolates child rusage from all earlier commands."""
+        """Collect child rusage; raw ru_maxrss can include inherited pre-exec memory."""
         self.counter += 1
         prefix = self.logs / ('%04d-' % self.counter + label)
         argv = [str(a) for a in argv]

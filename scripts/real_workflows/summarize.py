@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Summarize only complete three-round real-workflow receipts; no new runs."""
+"""Summarize complete three-round receipts; RSS is raw wait4, not post-exec CLI RSS."""
 import argparse
 from collections import defaultdict
 import json
@@ -23,6 +23,8 @@ SHA256 = re.compile(r'[0-9a-f]{64}')
 SETUP_LABELS = {'git-version', 'filesystem', 'git-init', 'git-config', 'git-add',
                 'git-commit', 'git-foreground-pack'}
 SIZE_NAMES = {'source', 'store', 'recovered-initial', 'recovered-edited', 'recovered-final'}
+RSS_SCOPE = ('Raw Linux wait4 ru_maxrss; includes inherited pre-exec Python memory. '
+             'Not isolated post-exec CLI RSS or aggregate concurrent process-tree memory.')
 
 
 def require(condition, message):
@@ -154,7 +156,10 @@ def summarize(root):
                     'samples_seconds': wall,
                     'median_seconds': statistics.median(wall),
                     'min_seconds': min(wall), 'max_seconds': max(wall),
+                    # Legacy field name retained; the explicit scope prevents treating
+                    # inherited pre-exec memory as measured CLI allocation.
                     'peak_child_rss_mib': max(r['peak_rss_kib'] for r in rows) / 1024,
+                    'peak_child_rss_mib_scope': RSS_SCOPE,
                     'samples_user_seconds': [r['user_seconds'] for r in rows],
                     'samples_system_seconds': [r['system_seconds'] for r in rows],
                     'samples_input_blocks': [r['input_blocks'] for r in rows],
@@ -165,7 +170,7 @@ def summarize(root):
             'build_provenance': 'Source SHA and profile are operator declarations. Binary SHA256 and size '
                                 'are observations retained by the rehearsal; this summary performs no build reconstruction.',
             'scope': 'Warm shared-host measurements; three samples, no tail-latency or cold-cache claim. '
-                     'RSS is peak child usage, not aggregate concurrent process-tree memory.'}
+                     + RSS_SCOPE}
 
 
 if __name__ == '__main__':

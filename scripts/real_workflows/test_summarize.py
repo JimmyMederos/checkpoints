@@ -68,6 +68,9 @@ class SummaryControls(unittest.TestCase):
         self.assertEqual(phases['nochange-save']['sample_rounds'], [1, 2, 3])
         self.assertEqual(phases['nochange-save']['samples_seconds'], [1, 2, 3])
         self.assertEqual(phases['nochange-save']['median_seconds'], 2)
+        self.assertEqual(phases['nochange-save']['peak_child_rss_mib'], 1)
+        self.assertIn('inherited pre-exec', phases['nochange-save']['peak_child_rss_mib_scope'])
+        self.assertIn('Not isolated post-exec CLI RSS', result['scope'])
         self.assertEqual(result['cases'][0]['build'], self.builds[0])
         self.assertIn('operator declarations', result['build_provenance'])
 
