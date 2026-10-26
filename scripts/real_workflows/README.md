@@ -135,4 +135,17 @@ python3 scripts/real_workflows/summarize.py /absolute/real-workflow-run-UNIQUE >
 The summarizer requires `SUCCESS`, no failure marker, successful comparisons,
 and exactly three distinct rounds for every corpus/build/phase. It reports all
 samples, median/range, peak child RSS, CPU and block counters, and retained source
-and store sizes. Three samples do not establish tail latency.
+and store sizes. Recorded `protocol.json` corpus extraction is authoritative;
+the summary does not read an external freeze directory, so moving or changing
+that directory cannot relabel measured commits or gitlink omissions. Corpus and
+build names must be unique; source commits, binary hash/size declarations,
+finite nonnegative counters, all recovered-version size inventories and exact
+comparison outcomes are validated. Source SHA/profile remain operator build
+declarations; the summary copies binary observations without rebuilding or
+rehashing executable paths. Three samples do not establish tail latency.
+
+Summary-only negative controls perform no Git or CLI workload:
+
+```sh
+python3 scripts/real_workflows/test_summarize.py
+```
