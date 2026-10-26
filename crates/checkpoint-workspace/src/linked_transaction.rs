@@ -11,6 +11,7 @@
 //! this process's fresh admission can move source names; restart acts solely
 //! on durable MOVED protected slots. Retained FDs/mappings/hardlinks remain H76.
 
+mod progress;
 mod state;
 
 use std::cell::{Cell, RefCell};
@@ -750,142 +751,180 @@ impl LinkedSession {
         let _held = (&admission.files, &admission.directories);
         drop(_verification);
         boundary("linked-before-first-effect");
-        for index in 0..journal.entries.len() {
-            self.check_rescue(&journal, &journal.entries[index], &verified, &pins)?;
-            if journal.entries[index].disposition != "pending" {
-                return Err(failure("fresh linked apply encountered nonpending entry"));
+        progress::with_pool(journal.format == 3, &self.authority, |pool| {
+            for index in 0..journal.entries.len() {
+                self.check_rescue(&journal, &journal.entries[index], &verified, &pins)?;
+                if journal.entries[index].disposition != "pending" {
+                    return Err(failure("fresh linked apply encountered nonpending entry"));
+                }
+                let entry = journal.entries[index].clone();
+                let mut staged_progress = match pool {
+                    Some(pool) => {
+                        Some(journal.stage_progress(&self.authority, &self.config, index, pool)?)
+                    }
+                    None => None,
+                };
+                match entry.kind.as_str() {
+                    "file" => {
+                        let (protected, source) = if entry.source_role == "worktree" {
+                            (&self.protected, &admission.source)
+                        } else {
+                            (&self.admin_protected, &admission.git)
+                        };
+                        let slot = entry.slot()?;
+                        let prepared = match metadata_role(&entry.source_role, &entry.path) {
+                            Some(role) => protected.prepare_linked_metadata(source, role, slot)?,
+                            None => protected.prepare_regular(source, &entry.path, slot)?,
+                        };
+                        if prepared.identity() != entry.identity {
+                            return Err(failure("admitted linked file identity changed"));
+                        }
+                        self.set_staged(
+                            &mut journal,
+                            index,
+                            &mut staged_progress,
+                            "prepared",
+                            boundary,
+                            "linked-move-intent-durable",
+                        )?;
+                        let mut moved = prepared.move_into_slot_observed(boundary)?;
+                        self.set_staged(
+                            &mut journal,
+                            index,
+                            &mut staged_progress,
+                            "moved",
+                            boundary,
+                            "linked-moved-durable",
+                        )?;
+                        self.check_rescue(&journal, &entry, &verified, &pins)?;
+                        self.set_staged(
+                            &mut journal,
+                            index,
+                            &mut staged_progress,
+                            "delete-intent",
+                            boundary,
+                            "linked-delete-intent-durable",
+                        )?;
+                        moved.compare_and_unlink_observed(
+                            entry.size,
+                            &entry.hash,
+                            entry.mode,
+                            MAX_FILE_BYTES,
+                            boundary,
+                        )?;
+                        self.set_staged(
+                            &mut journal,
+                            index,
+                            &mut staged_progress,
+                            "removed",
+                            boundary,
+                            "linked-removed-durable",
+                        )?;
+                    }
+                    "directory" => {
+                        let (protected, source) = if entry.source_role == "worktree" {
+                            (&self.protected, &admission.source)
+                        } else {
+                            (&self.admin_protected, &admission.git)
+                        };
+                        let scope = directory_scope(&entry.source_role, &entry.path)?;
+                        let prepared = protected.prepare_empty_directory(
+                            source,
+                            &entry.path,
+                            scope,
+                            entry.slot()?,
+                        )?;
+                        if prepared.identity() != entry.identity {
+                            return Err(failure("admitted linked directory identity changed"));
+                        }
+                        self.set_staged(
+                            &mut journal,
+                            index,
+                            &mut staged_progress,
+                            "prepared",
+                            boundary,
+                            "linked-directory-intent-durable",
+                        )?;
+                        let mut moved = prepared.move_into_slot_observed(boundary)?;
+                        self.set_staged(
+                            &mut journal,
+                            index,
+                            &mut staged_progress,
+                            "moved",
+                            boundary,
+                            "linked-directory-moved-durable",
+                        )?;
+                        self.check_rescue(&journal, &entry, &verified, &pins)?;
+                        self.set_staged(
+                            &mut journal,
+                            index,
+                            &mut staged_progress,
+                            "delete-intent",
+                            boundary,
+                            "linked-directory-delete-intent-durable",
+                        )?;
+                        moved.remove_if_empty_matching_mode_observed(entry.mode, boundary)?;
+                        self.set_staged(
+                            &mut journal,
+                            index,
+                            &mut staged_progress,
+                            "removed",
+                            boundary,
+                            "linked-directory-removed-durable",
+                        )?;
+                    }
+                    "managed-root" => {
+                        self.set_staged(
+                            &mut journal,
+                            index,
+                            &mut staged_progress,
+                            "root-intent",
+                            boundary,
+                            "linked-root-intent-durable",
+                        )?;
+                        if entry.source_role == "worktree-parent" {
+                            admission
+                                .source_root
+                                .remove_if_empty_matching_mode_observed(entry.mode, boundary)?;
+                        } else {
+                            admission
+                                .git_root
+                                .remove_if_empty_matching_mode_observed(entry.mode, boundary)?;
+                        }
+                        self.set_staged(
+                            &mut journal,
+                            index,
+                            &mut staged_progress,
+                            "removed",
+                            boundary,
+                            "linked-root-removed-durable",
+                        )?;
+                    }
+                    _ => return Err(failure("unknown linked effect kind")),
+                }
             }
-            let entry = journal.entries[index].clone();
-            match entry.kind.as_str() {
-                "file" => {
-                    let (protected, source) = if entry.source_role == "worktree" {
-                        (&self.protected, &admission.source)
-                    } else {
-                        (&self.admin_protected, &admission.git)
-                    };
-                    let slot = entry.slot()?;
-                    let prepared = match metadata_role(&entry.source_role, &entry.path) {
-                        Some(role) => protected.prepare_linked_metadata(source, role, slot)?,
-                        None => protected.prepare_regular(source, &entry.path, slot)?,
-                    };
-                    if prepared.identity() != entry.identity {
-                        return Err(failure("admitted linked file identity changed"));
-                    }
-                    self.set(
-                        &mut journal,
-                        index,
-                        "prepared",
-                        boundary,
-                        "linked-move-intent-durable",
-                    )?;
-                    let mut moved = prepared.move_into_slot_observed(boundary)?;
-                    self.set(
-                        &mut journal,
-                        index,
-                        "moved",
-                        boundary,
-                        "linked-moved-durable",
-                    )?;
-                    self.check_rescue(&journal, &entry, &verified, &pins)?;
-                    self.set(
-                        &mut journal,
-                        index,
-                        "delete-intent",
-                        boundary,
-                        "linked-delete-intent-durable",
-                    )?;
-                    moved.compare_and_unlink_observed(
-                        entry.size,
-                        &entry.hash,
-                        entry.mode,
-                        MAX_FILE_BYTES,
-                        boundary,
-                    )?;
-                    self.set(
-                        &mut journal,
-                        index,
-                        "removed",
-                        boundary,
-                        "linked-removed-durable",
-                    )?;
-                }
-                "directory" => {
-                    let (protected, source) = if entry.source_role == "worktree" {
-                        (&self.protected, &admission.source)
-                    } else {
-                        (&self.admin_protected, &admission.git)
-                    };
-                    let scope = directory_scope(&entry.source_role, &entry.path)?;
-                    let prepared = protected.prepare_empty_directory(
-                        source,
-                        &entry.path,
-                        scope,
-                        entry.slot()?,
-                    )?;
-                    if prepared.identity() != entry.identity {
-                        return Err(failure("admitted linked directory identity changed"));
-                    }
-                    self.set(
-                        &mut journal,
-                        index,
-                        "prepared",
-                        boundary,
-                        "linked-directory-intent-durable",
-                    )?;
-                    let mut moved = prepared.move_into_slot_observed(boundary)?;
-                    self.set(
-                        &mut journal,
-                        index,
-                        "moved",
-                        boundary,
-                        "linked-directory-moved-durable",
-                    )?;
-                    self.check_rescue(&journal, &entry, &verified, &pins)?;
-                    self.set(
-                        &mut journal,
-                        index,
-                        "delete-intent",
-                        boundary,
-                        "linked-directory-delete-intent-durable",
-                    )?;
-                    moved.remove_if_empty_matching_mode_observed(entry.mode, boundary)?;
-                    self.set(
-                        &mut journal,
-                        index,
-                        "removed",
-                        boundary,
-                        "linked-directory-removed-durable",
-                    )?;
-                }
-                "managed-root" => {
-                    self.set(
-                        &mut journal,
-                        index,
-                        "root-intent",
-                        boundary,
-                        "linked-root-intent-durable",
-                    )?;
-                    if entry.source_role == "worktree-parent" {
-                        admission
-                            .source_root
-                            .remove_if_empty_matching_mode_observed(entry.mode, boundary)?;
-                    } else {
-                        admission
-                            .git_root
-                            .remove_if_empty_matching_mode_observed(entry.mode, boundary)?;
-                    }
-                    self.set(
-                        &mut journal,
-                        index,
-                        "removed",
-                        boundary,
-                        "linked-root-removed-durable",
-                    )?;
-                }
-                _ => return Err(failure("unknown linked effect kind")),
-            }
-        }
+            Ok(())
+        })?;
         journal.value(&self.config)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn set_staged(
+        &self,
+        journal: &mut Journal,
+        index: usize,
+        staged: &mut Option<state::StagedProgress<'_>>,
+        disposition: &str,
+        boundary: &dyn Fn(&str),
+        label: &str,
+    ) -> Result<(), CheckpointError> {
+        journal.advance(index, disposition)?;
+        match staged {
+            Some(staged) => staged.publish(&self.authority, &self.config, journal, index)?,
+            None => journal.write_progress(&self.authority, &self.config, index)?,
+        }
+        boundary(label);
+        Ok(())
     }
 
     fn set(

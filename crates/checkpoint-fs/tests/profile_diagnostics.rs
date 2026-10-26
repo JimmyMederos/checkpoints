@@ -29,6 +29,8 @@ fn opt_in_nested_thread_and_bounded_failure_accounting() {
     assert!(profile::summary().is_none());
     drop(profile::span(Metric::Command));
     assert!(profile::summary().is_none());
+    drop(profile::sync_context(Metric::JournalProgressPublish));
+    assert!(profile::summary().is_none());
     profile::enable();
     let command = profile::span(Metric::Command);
     {
@@ -133,6 +135,54 @@ fn opt_in_nested_thread_and_bounded_failure_accounting() {
             0
         );
     }
+    // A worker context adds no timed frame/counter and restores lexically.
+    let before = profile::summary().unwrap();
+    std::thread::spawn(|| {
+        let _context = profile::sync_context(Metric::JournalProgressPublish);
+        {
+            let _nested = profile::sync_context(Metric::JournalProgressPublish);
+            drop(profile::sync_span(true));
+        }
+        drop(profile::sync_span(false));
+    })
+    .join()
+    .unwrap();
+    // Outside the worker context, this is an ordinary unclassified sync.
+    drop(profile::sync_span(true));
+    let after = profile::summary().unwrap();
+    assert_eq!(
+        number(&row(&after, "journal_progress_publish"), "count"),
+        number(&row(&before, "journal_progress_publish"), "count")
+    );
+    assert_eq!(
+        number(&row(&after, "journal_file_sync"), "count"),
+        number(&row(&before, "journal_file_sync"), "count") + 1
+    );
+    assert_eq!(
+        number(&row(&after, "journal_directory_sync"), "count"),
+        number(&row(&before, "journal_directory_sync"), "count") + 1
+    );
+    assert_eq!(
+        number(&row(&after, "file_sync"), "count"),
+        number(&row(&before, "file_sync"), "count") + 1
+    );
+    assert_eq!(number(&after, "active_spans"), 0);
+    assert_eq!(
+        after.get("inconsistent").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    let verification = profile::span(Metric::Verification);
+    {
+        let _context = profile::sync_context(Metric::JournalProgressPublish);
+        drop(profile::sync_span(false));
+    }
+    drop(verification);
+    let nested = profile::summary().unwrap();
+    assert_eq!(number(&nested, "active_spans"), 0);
+    assert_eq!(
+        nested.get("inconsistent").and_then(JsonValue::as_bool),
+        Some(false)
+    );
     // Nesting beyond the fixed stack is diagnostic uncertainty, never a panic
     // or a refusal of the operation being observed. Drop in lexical order.
     let mut spans = Vec::new();

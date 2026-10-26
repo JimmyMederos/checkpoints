@@ -4,7 +4,7 @@
 //! children on the same thread, including fixture pauses. Uninstrumented work
 //! remains in the enclosing span. No filesystem authority or outcome lives here.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -94,6 +94,7 @@ struct Stack {
     depth: usize,
 }
 thread_local! {
+    static SYNC_CONTEXT: Cell<(Option<Metric>, usize)> = const { Cell::new((None, 0)) };
     static STACK: RefCell<Stack> = const { RefCell::new(Stack {
         frames: [Frame { metric: Metric::Command, children: 0 }; MAX_DEPTH],
         depth: 0,
@@ -161,6 +162,59 @@ pub fn span(metric: Metric) -> Span {
     result
 }
 
+/// Diagnostic context propagated to an I/O worker without adding a timed
+/// span or pretending worker time belongs to the caller's exclusive stack.
+#[must_use]
+pub struct SyncContext {
+    previous: (Option<Metric>, usize),
+    enabled: bool,
+    _same_thread: PhantomData<Rc<()>>,
+}
+
+pub fn sync_context(metric: Metric) -> SyncContext {
+    let mut result = SyncContext {
+        previous: (None, 0),
+        enabled: false,
+        _same_thread: PhantomData,
+    };
+    if !ENABLED.load(Ordering::Relaxed) {
+        return result;
+    }
+    let installed = SYNC_CONTEXT
+        .try_with(|slot| {
+            let previous = slot.get();
+            if previous.1 >= MAX_DEPTH {
+                return false;
+            }
+            result.previous = previous;
+            slot.set((Some(metric), previous.1 + 1));
+            true
+        })
+        .unwrap_or(false);
+    result.enabled = installed;
+    if !installed {
+        INCONSISTENT.store(true, Ordering::Relaxed);
+    }
+    result
+}
+
+impl Drop for SyncContext {
+    fn drop(&mut self) {
+        if self.enabled
+            && SYNC_CONTEXT
+                .try_with(|slot| {
+                    if slot.get().1 != self.previous.1 + 1 {
+                        INCONSISTENT.store(true, Ordering::Relaxed);
+                    }
+                    slot.set(self.previous);
+                })
+                .is_err()
+        {
+            INCONSISTENT.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Attribute an actual sync call to the nearest enclosing publication/lock.
 /// Directory walks, validation, callbacks and fixture pauses remain outside it.
 pub fn sync_span(file: bool) -> Span {
@@ -219,6 +273,19 @@ pub fn sync_span(file: bool) -> Span {
         })
         .ok()
         .flatten();
+    let context = context.or_else(|| {
+        SYNC_CONTEXT
+            .try_with(|slot| match slot.get().0 {
+                Some(Metric::JournalProgressPublish) => Some(if file {
+                    Metric::JournalFileSync
+                } else {
+                    Metric::JournalDirectorySync
+                }),
+                _ => None,
+            })
+            .ok()
+            .flatten()
+    });
     span(context.unwrap_or(if file {
         Metric::FileSync
     } else {
