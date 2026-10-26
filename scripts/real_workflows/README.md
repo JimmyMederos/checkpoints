@@ -1,0 +1,112 @@
+# Real repository save/status/recovery rehearsal (Linux)
+
+This dependency-free Python 3 driver qualifies real committed Git trees with
+ordinary `ckpt save`, `ckpt ws status`, and standalone `checkpoint-recover`.
+It never checks out or edits originals, runs repository code, installs dependencies,
+changes privileges, evicts caches, or removes evidence. Run from a trusted checkout
+with existing release binaries; the output parent must already exist.
+
+First review the manifest (the example records observed local commits, not a
+promise those repositories will always be present). Freeze only the repositories
+you intend to measure:
+
+```sh
+python3 scripts/real_workflows/rehearse.py --parent /path/on/a/local/disk freeze --manifest scripts/real_workflows/local-corpus.example.json
+```
+
+The printed exclusive `real-workflow-freeze-*` directory contains raw Git blob
+exports and independently hashed inventories. It uses `ls-tree` and streaming
+`cat-file`, bypassing checkout filters, export-ignore, export-subst, dirty working
+files, untracked originals, generated dependencies, and hardlinks. No remote is
+contacted. Commit IDs must be complete. Gitlinks/submodules, non-UTF-8 paths or
+link targets, special modes, unsafe paths and fixture-name collisions refuse;
+a failed export remains available. Only ordinary 0644/0755 Git modes are exported.
+Symlinks retain their target text and are never followed. Frozen bytes are
+checked before and after every corpus run. Full trees can be large: review
+`export.json` and available disk capacity before the run. Each build and each of
+three rounds retains a source, store, three recovered versions, and inventories.
+
+Create a JSON builds file with one or more objects:
+
+```json
+[
+  {
+    "name": "candidate",
+    "ckpt": "/absolute/immutable/release/ckpt",
+    "recover": "/absolute/immutable/release/checkpoint-recover",
+    "source_sha": "FULL_40_OR_64_HEX_SOURCE_SHA",
+    "profile": "release",
+    "compiler": "record exact rustc -Vv output or retained log path",
+    "build_log": "/absolute/retained/build.log",
+    "source_dirty": false
+  }
+]
+```
+
+```sh
+python3 scripts/real_workflows/rehearse.py --parent /path/on/a/local/disk --timeout 300 run --corpus /absolute/real-workflow-freeze-UNIQUE --builds /absolute/builds.json
+```
+
+The driver observes SHA256 and size of both executable files before and after.
+Source SHA, profile, compiler, build log and cleanliness are operator-supplied
+build provenance; hashes cannot prove a binary was built from that source.
+Keep the actual build logs. The driver hashes itself, captures host/load/filesystem
+probes and removes `CHECKPOINT_*`, `CKPT_*`, and inherited `GIT_*` environment
+variables from children. It disables global/system Git configuration and optional
+Git index writes. Other environment variables are inherited; record external
+instrumentation separately.
+
+Each round copies the frozen tree with real file copies and preserved symlinks,
+then creates a fresh local Git repository and baseline commit with hooks disabled.
+This local repository supports meaningful tracked/untracked status; it is **not
+an original Git history backup**. No original hooks, config, index or object store
+are copied. The driver independently verifies local Git metadata preservation
+across Checkpoints commands. Original Git backup remains a separate responsibility;
+recovery here promises selected working files only.
+
+Selection is explicitly controlled, **not a test of each repository's default
+policy**. The original `.ckptignore` and its hash remain in the frozen inventory.
+Only the owned round's root policy becomes one anchored exclusion:
+`/real-workflow-ignored/`. All otherwise eligible files are selected, including
+tracked code and deliberately untracked notes. The independent inventory oracle
+excludes `.git`, `.jj`, `.sl` segments, the root `.checkpoint-workspace`, and that
+one ignored fixture directory. Stores are outside the source tree. Directory
+modes, empty directories, ACLs and xattrs are outside the comparison. Ordinary
+file modes, exact paths, streamed SHA256 byte digests, entry type, and symlink
+targets are compared; no recovery-side links are followed.
+
+Each of three fresh rounds measures initialization, initial save, clean status,
+no-change save, clean status, then a one-byte edit in a real tracked source file
+with identical length and exact restored mtime. Status must count one modified
+path; save must publish a different checkpoint and status must become saved.
+Then another tracked file is deleted and an untracked note added. Status must
+count exactly one addition and removal; save and clean status follow. Every CLI
+invocation is a fresh process. Recovery of all three historical checkpoints
+happens after these edits, into distinct paths that do not exist. Independent
+inventories and receipt file/link counts must agree. Source and local Git
+metadata must remain unchanged by recovery. The notes include mode 0640, an
+executable and a symlink; ignored scratch content must be absent in recovery.
+
+`commands.jsonl` and per-command raw stdout/stderr/argv/receipt files retain
+wall nanoseconds, exit, timeout, user/system seconds, Linux wait4 peak child RSS
+in KiB and block I/O operation counters. `posix_spawn` plus a dedicated `wait4`
+collects each child's usage, avoiding cumulative `RUSAGE_CHILDREN` maxima. Peak
+RSS is the child's Linux high water mark (including the maximum inherited from
+waited descendants), **not total concurrent process-tree memory**. Timings include
+process launch and output writes, exclude inventory comparisons and receipt I/O,
+and do not separate hashing, CAS or publication. Block counters are kernel
+accounting units, not bytes read or written by the application.
+
+The process group is killed and the direct child reaped on timeout/interruption.
+Exports also have a bounded alarm and kill/reap path. There are no performance
+thresholds. Warm caches and setup/readback affect results; no cold-cache or
+isolated-host claim follows. Build order alternates each round; three rounds are
+odd, so first position is not balanced. Compare like profiles and disclose host
+load, corpus selection, all samples and retained failures. Review commands by
+`context`/`label`; initial save, no-change save, changed saves and recoveries have
+separate command rows. Summaries must not pool them as one verb.
+
+A run writes `SUCCESS` only when all comparisons pass. `FAILED.txt`, partial
+sources/stores/recoveries, logs and comparisons remain on failure. There is no
+cleanup command. Inspect owned evidence before any separate manual cleanup;
+never recursively remove the input repositories or the results parent.
