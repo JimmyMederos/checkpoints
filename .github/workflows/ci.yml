@@ -191,10 +191,13 @@ jobs:
       - name: Real repository rehearsal controls (unprivileged)
         shell: bash
         env:
-          CKPT_REAL_BIN: ${{ github.workspace }}/target/debug/ckpt
-          RECOVER_REAL_BIN: ${{ github.workspace }}/target/debug/checkpoint-recover
+          CKPT_REAL_BIN: ${{ github.workspace }}/target/release/ckpt
+          RECOVER_REAL_BIN: ${{ github.workspace }}/target/release/checkpoint-recover
+          REAL_SOURCE_SHA: ${{ github.sha }}
         run: |
+          cargo build --locked --release -p checkpoint-cli -p checkpoint-recover --bins
           python3 -I -m unittest discover -s scripts/real_workflows -p 'test_rehearse.py' -v
+          python3 -I -m unittest discover -s scripts/real_workflows -p 'test_summarize.py' -v
           python3 -I -m unittest discover -s scripts -p 'test_managed_repository_fixture.py' -v
       - name: Fail if any test skipped
         shell: bash
