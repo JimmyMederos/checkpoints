@@ -2,6 +2,7 @@
 """Retained summary controls; all inputs are tiny JSON receipts, no CLI runs."""
 import importlib.util
 import json
+import hashlib
 from pathlib import Path
 import tempfile
 import unittest
@@ -73,6 +74,49 @@ class SummaryControls(unittest.TestCase):
         self.assertIn('Not isolated post-exec CLI RSS', result['scope'])
         self.assertEqual(result['cases'][0]['build'], self.builds[0])
         self.assertIn('operator declarations', result['build_provenance'])
+
+    def qualify_inner_rows(self):
+        supervisor = dict(path='/usr/bin/time', sha256='2' * 64, bytes=27232,
+                          version='time (GNU Time) 1.9')
+        self.protocol.update(version=2, rss_method='gnu-time-v1', rss_supervisor=supervisor)
+        self.write('protocol.json', self.protocol)
+        for n, row in enumerate(self.rows):
+            raw = b'real-workflow-time-v1 2048 0\n'
+            path = 'inner-%d.time' % n
+            (self.root / path).write_bytes(raw)
+            row.update(outer_exit_code=0, rss_measurement=dict(method='gnu-time-v1', available=True,
+                       peak_rss_kib=2048, child_exit_code=0, supervisor=supervisor,
+                       raw_report=path, raw_report_sha256=hashlib.sha256(raw).hexdigest(),
+                       scope=s.INNER_RSS_SCOPE))
+        self.save_rows()
+
+    def test_v2_keeps_outer_and_inner_separate_and_rejects_tampered_report(self):
+        self.qualify_inner_rows()
+        result = s.summarize(self.root)
+        phase = result['cases'][0]['phases']['initial-save']
+        self.assertEqual(phase['peak_child_rss_mib'], 1)
+        self.assertEqual(phase['samples_inner_child_rss_mib'], [2, 2, 2])
+        self.assertEqual(phase['peak_inner_child_rss_mib'], 2)
+        self.assertIn('small supervisor', phase['inner_child_rss_scope'])
+        (self.root / self.rows[0]['rss_measurement']['raw_report']).write_text('real-workflow-time-v1 9999 0\n')
+        with self.assertRaisesRegex(ValueError, 'raw report differs'):
+            s.summarize(self.root)
+
+    def test_v2_unavailable_mixed_or_mismatched_supervisor_measurement_refuses(self):
+        self.qualify_inner_rows()
+        original = json.loads(json.dumps(self.rows[0]))
+        for field, value in [('available', False), ('peak_rss_kib', True),
+                             ('child_exit_code', True), ('supervisor', {}), ('raw_report', '../outside')]:
+            self.rows[0] = json.loads(json.dumps(original))
+            self.rows[0]['rss_measurement'][field] = value
+            self.save_rows()
+            with self.assertRaises(ValueError):
+                s.summarize(self.root)
+        self.rows[0] = original
+        self.rows[0].pop('rss_measurement')
+        self.save_rows()
+        with self.assertRaises(KeyError):
+            s.summarize(self.root)
 
     def test_external_corpus_change_or_removal_cannot_change_recorded_provenance(self):
         changed = [{**self.corpus[0], 'commit': '9' * 40}]

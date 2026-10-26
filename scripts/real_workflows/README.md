@@ -1,6 +1,6 @@
 # Real repository save/status/recovery rehearsal (Linux)
 
-This dependency-free Python 3 driver qualifies real committed Git trees with
+This Python 3 driver, using the existing `/usr/bin/time` GNU time executable, qualifies real committed Git trees with
 ordinary `ckpt save`, `ckpt ws status`, and standalone `checkpoint-recover`.
 It never checks out or edits originals, runs repository code, installs dependencies,
 changes privileges, evicts caches, or removes evidence. Run from a trusted checkout
@@ -103,23 +103,43 @@ metadata must remain unchanged by recovery. The notes include mode 0640, an
 executable and a symlink; ignored scratch content must be absent in recovery.
 
 `commands.jsonl` and per-command raw stdout/stderr/argv/receipt files retain
-wall nanoseconds, exit, timeout, user/system seconds, Linux wait4 peak child RSS
-in KiB and block I/O operation counters. `posix_spawn` plus a dedicated `wait4`
-collects each child's usage, avoiding cumulative `RUSAGE_CHILDREN` maxima.
-**The raw `ru_maxrss` counter includes inherited pre-exec Python memory. It does
-not isolate CLI memory usage after exec.** A control with the same tiny target
-and a larger measurement parent reproduced this floor; constant phase values
-must not be read as equal application memory requirements. The counter can also
-include the maximum from waited descendants; it is not total concurrent
-process-tree memory. Keep existing raw values for auditability, without baseline
-subtraction or a claim about CLI allocation/peak bounds. A future RSS protocol
-needs a small post-exec supervisor and fresh qualification; these runs have not
-measured that quantity. Timings include
-process launch and output writes, exclude inventory comparisons and receipt I/O,
-and do not separate hashing, CAS or publication. Block counters are kernel
-accounting units, not bytes read or written by the application.
+wall nanoseconds, child exit, timeout, user/system seconds and block I/O counters.
+Protocol v2 launches the command through the existing native GNU `time` at
+`/usr/bin/time`, after exec has replaced the large Python parent. The supervisor's
+resolved path, SHA256, byte size and complete `--version` output are retained in
+`rss-supervisor.json`, protocol, command and receipt metadata; its hash is checked
+before and after every invocation. A missing/non-GNU supervisor refuses. This
+host's version string may say `UNKNOWN`; the observed binary hash still binds it.
+`LC_ALL=C` and an explicit output format make its separately retained `.time`
+report parseable. A bounded parser checks the marker, exit and signal diagnostic.
+The report hash binds each completed inner measurement.
 
-The process group is killed and the direct child reaped on timeout/interruption.
+`rss_measurement.peak_rss_kib` records GNU time's inner child high-water RSS in KiB,
+independent of the Python parent's current size. It still has a small native
+supervisor/cwd-shell launcher floor and can include the maximum from waited
+descendants. It is neither aggregate concurrent process-tree memory nor a perfect
+exec-only allocation measurement. No baseline subtraction is applied. On timeout
+the killed supervisor cannot finish its report: the inner measurement is explicitly
+unavailable (`null`), never silently replaced by the outer counter. Child signal
+exits retain negative signal numbers; `outer_exit_code` separately records the
+supervisor's exit status. Ordinary nonzero child exits remain available for audit.
+
+The legacy `peak_rss_kib` field continues to record the **raw outer** Linux `wait4`
+`ru_maxrss`. It includes inherited pre-exec Python memory and is unqualified for CLI
+memory. The dedicated `wait4` avoids cumulative earlier-child maxima but cannot
+remove that inherited floor. Existing protocol-v1 receipts are read with this
+explicit limitation; a new inner counter cannot retrospectively qualify old runs.
+
+Timings include supervisor/command launch and output writes, exclude inventory
+comparisons, supervisor hashing and receipt I/O, and do not separate hashing, CAS
+or publication. CPU/block counters remain the raw outer supervisor/child counters;
+block counters are kernel accounting units, not application byte counts.
+
+The process group, including the supervisor and owned descendants, is killed and
+the direct supervisor child reaped on timeout/interruption. The runner does not
+become a global subreaper: killed orphan descendants are adopted by the existing
+host reaper. The focused control uses its own isolated subreaper to prove the
+owned grandchild was killed and to reap it without changing the caller.
 Exports also have a bounded alarm and kill/reap path. There are no performance
 thresholds. Warm caches and setup/readback affect results; no cold-cache or
 isolated-host claim follows. Build order alternates each round; three rounds are
@@ -141,7 +161,9 @@ python3 scripts/real_workflows/summarize.py /absolute/real-workflow-run-UNIQUE >
 
 The summarizer requires `SUCCESS`, no failure marker, successful comparisons,
 and exactly three distinct rounds for every corpus/build/phase. It reports all
-samples, median/range, raw wait4 RSS with explicit pre-exec-inheritance metadata,
+samples, median/range, legacy raw outer wait4 RSS with explicit inheritance metadata,
+and, for protocol v2, separate inner child RSS samples/maximum/scope with validated
+supervisor provenance and raw report hashes,
 CPU and block counters, and retained source
 and store sizes. Recorded `protocol.json` corpus extraction is authoritative;
 the summary does not read an external freeze directory, so moving or changing
@@ -157,3 +179,16 @@ Summary-only negative controls perform no Git or CLI workload:
 ```sh
 python3 scripts/real_workflows/test_summarize.py
 ```
+
+Focused process controls retain evidence under `TMPDIR` (or `/tmp`) and include
+an inflated 64 MiB parent, a known 96 MiB allocating child, nonzero/signal exits,
+and an isolated timeout/owned-grandchild kill/reap control. The optional immutable
+CLI pair enables the tiny three-round real save/status/recovery smoke only:
+
+```sh
+python3 scripts/real_workflows/test_rehearse.py
+CKPT_REAL_BIN=/absolute/immutable/ckpt RECOVER_REAL_BIN=/absolute/immutable/checkpoint-recover REAL_SOURCE_SHA=FULL_SOURCE_SHA python3 scripts/real_workflows/test_rehearse.py
+```
+
+These controls qualify the accounting mechanism. They do not supply new resource
+measurements for the historically retained corpora; those require fresh serial runs.

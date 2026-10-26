@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Retained Linux real Git-tree rehearsal; raw wait4 RSS includes pre-exec memory."""
+"""Retained Linux rehearsal with distinct outer wait4 and inner GNU time RSS."""
 import argparse
 import hashlib
 import json
@@ -16,6 +16,12 @@ import time
 
 POLICY = b'# Real workflow protocol v1: all eligible files except this fixture\n/real-workflow-ignored/\n'
 RESERVED = {'real-workflow-notes', 'real-workflow-ignored'}
+RSS_METHOD = 'gnu-time-v1'
+RSS_SCOPE = ('Inner GNU time child ru_maxrss in KiB, with a small supervisor/cwd-launcher '
+             'floor; may include maxima from waited descendants, not aggregate concurrent '
+             'process-tree memory or a perfect exec-only allocation measurement.')
+TIME_FORMAT = 'real-workflow-time-v1 %M %x'
+
 
 
 def require(condition, message):
@@ -84,6 +90,54 @@ def compare(expected, actual, path):
     require(report['equal'], 'inventory mismatch; see ' + str(path))
 
 
+class MemorySupervisor:
+    """A native post-exec supervisor avoids the large Python parent's RSS floor."""
+    def __init__(self, env):
+        self.path = Path('/usr/bin/time').resolve(strict=True)
+        self.digest = sha(self.path)
+        version = subprocess.run([str(self.path), '--version'], env=env,
+                                 capture_output=True, text=True, timeout=5, check=True).stdout
+        require(version.startswith('time (GNU Time) '), 'GNU time required at /usr/bin/time')
+        self.identity = dict(path=str(self.path), sha256=self.digest,
+                             bytes=self.path.stat().st_size, version=version)
+
+    def verify(self):
+        require(sha(self.path) == self.digest, 'RSS supervisor binary changed')
+
+    def measurement(self, report, outer_exit, timed_out):
+        result = dict(method=RSS_METHOD, supervisor=self.identity, scope=RSS_SCOPE,
+                      raw_report=str(report), available=False, peak_rss_kib=None,
+                      child_exit_code=None)
+        if timed_out:
+            result['unavailable_reason'] = 'process group killed at deadline; no complete inner measurement'
+            return result
+        with report.open('r', encoding='ascii') as stream:
+            raw = stream.read(4097)
+        require(len(raw) <= 4096, 'oversized GNU time report')
+        lines = raw.splitlines()
+        require(len(lines) in {1, 2}, 'invalid GNU time report')
+        match = re.fullmatch(r'real-workflow-time-v1 ([0-9]+) ([0-9]+)', lines[-1])
+        require(match is not None, 'missing GNU time measurement marker')
+        peak, child_status = map(int, match.groups())
+        child_exit = child_status
+        if len(lines) == 2:
+            signaled = re.fullmatch(r'Command terminated by signal ([0-9]+)', lines[0])
+            nonzero = re.fullmatch(r'Command exited with non-zero status ([0-9]+)', lines[0])
+            require(signaled is not None or nonzero is not None, 'unexpected GNU time diagnostic')
+            if signaled:
+                signum = int(signaled[1])
+                require(signum in signal.valid_signals() and child_status == 0
+                        and outer_exit == 128 + signum, 'inconsistent GNU time signal report')
+                child_exit = -signum
+            else:
+                require(int(nonzero[1]) == child_status != 0, 'inconsistent GNU time exit report')
+        require(outer_exit == (128 - child_exit if child_exit < 0 else child_exit),
+                'inner and outer command exit disagree')
+        result.update(available=True, peak_rss_kib=peak, child_exit_code=child_exit,
+                      raw_report_sha256=sha(report))
+        return result
+
+
 class Commands:
     def __init__(self, root, timeout):
         self.root, self.timeout, self.counter = root, timeout, 0
@@ -94,16 +148,23 @@ class Commands:
                     if not k.startswith(('CHECKPOINT_', 'CKPT_', 'GIT_'))}
         self.env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null',
                         GIT_OPTIONAL_LOCKS='0', GIT_NO_REPLACE_OBJECTS='1', GIT_TERMINAL_PROMPT='0', LC_ALL='C')
+        self.memory = MemorySupervisor(self.env)
+        dump(root / 'rss-supervisor.json', self.memory.identity)
 
     def run(self, argv, label, cwd=None, json_output=False):
-        """Collect child rusage; raw ru_maxrss can include inherited pre-exec memory."""
+        """Preserve raw outer usage; measure inner child after native supervisor exec."""
         self.counter += 1
         prefix = self.logs / ('%04d-' % self.counter + label)
         argv = [str(a) for a in argv]
         # cwd is implemented by a tiny shell exec; no interpolated command text.
         if cwd is not None:
             argv = ['/bin/sh', '-c', 'cd -- "$1" && shift && exec "$@"', 'rehearsal', str(cwd), *argv]
-        dump(prefix.with_suffix('.command.json'), {'argv': argv, 'timeout_seconds': self.timeout})
+        report = prefix.with_suffix('.time')
+        spawn_argv = [str(self.memory.path), '-o', str(report), '-f', TIME_FORMAT, '--', *argv]
+        self.memory.verify()
+        dump(prefix.with_suffix('.command.json'), {'argv': argv, 'spawn_argv': spawn_argv,
+                                                  'timeout_seconds': self.timeout,
+                                                  'rss_supervisor': self.memory.identity})
         out, err = prefix.with_suffix('.stdout'), prefix.with_suffix('.stderr')
         start = time.monotonic_ns()
         pid = None
@@ -112,7 +173,7 @@ class Commands:
         try:
             actions = [(os.POSIX_SPAWN_OPEN, 1, str(out), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
                        (os.POSIX_SPAWN_OPEN, 2, str(err), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)]
-            pid = os.posix_spawnp(argv[0], argv, self.env, file_actions=actions, setsid=True)
+            pid = os.posix_spawn(spawn_argv[0], spawn_argv, self.env, file_actions=actions, setsid=True)
             def expired(_signum, _frame):
                 raise TimeoutError('command timed out')
             old = signal.signal(signal.SIGALRM, expired)
@@ -122,14 +183,24 @@ class Commands:
                     _, status, usage = os.wait4(pid, 0)
                 except TimeoutError:
                     timed_out = True
-                    os.killpg(pid, signal.SIGKILL)
+                    try:
+                        os.killpg(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
                     _, status, usage = os.wait4(pid, 0)
                 reaped = True
             finally:
                 signal.setitimer(signal.ITIMER_REAL, 0)
                 signal.signal(signal.SIGALRM, old)
-            receipt = dict(context=self.context.copy(), label=label, argv=argv, wall_ns=time.monotonic_ns() - start,
-                           exit_code=os.waitstatus_to_exitcode(status), timed_out=timed_out,
+            wall_ns = time.monotonic_ns() - start
+            outer_exit = os.waitstatus_to_exitcode(status)
+            self.memory.verify()
+            measurement = self.memory.measurement(report, outer_exit, timed_out)
+            measurement['raw_report'] = str(report.relative_to(self.root))
+            receipt = dict(context=self.context.copy(), label=label, argv=argv, spawn_argv=spawn_argv,
+                           wall_ns=wall_ns, outer_exit_code=outer_exit,
+                           exit_code=outer_exit if timed_out else measurement['child_exit_code'],
+                           timed_out=timed_out, rss_measurement=measurement,
                            user_seconds=usage.ru_utime, system_seconds=usage.ru_stime,
                            peak_rss_kib=usage.ru_maxrss, input_blocks=usage.ru_inblock,
                            output_blocks=usage.ru_oublock, log=str(prefix.relative_to(self.root)))
@@ -149,7 +220,14 @@ class Commands:
                 except ChildProcessError:
                     pass
             if not prefix.with_suffix('.receipt.json').exists():
-                dump(prefix.with_suffix('.receipt.json'), {'error': str(e), 'argv': argv})
+                dump(prefix.with_suffix('.receipt.json'), {
+                    'error': str(e), 'error_type': type(e).__name__, 'argv': argv,
+                    'spawn_argv': spawn_argv,
+                    'rss_measurement': dict(method=RSS_METHOD, supervisor=self.memory.identity,
+                                            scope=RSS_SCOPE, available=False, peak_rss_kib=None,
+                                            child_exit_code=None,
+                                            raw_report=str(report.relative_to(self.root)),
+                                            unavailable_reason='command interrupted or measurement failed')})
             raise
 
 
@@ -404,7 +482,8 @@ def run(args, root, commands):
     for b in builds:
         require(re.fullmatch('[a-zA-Z0-9_-]+', b['name']), 'invalid build name')
     dump(root / 'builds.json', builds)
-    dump(root / 'protocol.json', {'version': 1, 'rounds': 3, 'selection_policy_utf8': POLICY.decode(),
+    dump(root / 'protocol.json', {'version': 2, 'rss_method': RSS_METHOD,
+                                'rss_supervisor': commands.memory.identity, 'rounds': 3, 'selection_policy_utf8': POLICY.decode(),
                                 'source_corpus': str(args.corpus), 'corpus_extraction': corpus, 'cache': 'warm OS cache; no eviction',
                                 'build_provenance': 'operator declared; binary SHA256 observed',
                                 'git_scope': 'fresh local baseline metadata only; not original Git backup'})

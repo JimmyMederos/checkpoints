@@ -9,7 +9,9 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
+from unittest import mock
 
 SPEC = importlib.util.spec_from_file_location('rehearse', Path(__file__).with_name('rehearse.py'))
 r = importlib.util.module_from_spec(SPEC)
@@ -122,27 +124,128 @@ class RehearsalControls(unittest.TestCase):
         self.assertEqual(report['extra'], ['extra'])
         self.assertEqual(report['changed'], ['file'])
 
-    def test_nonzero_and_timeout_keep_logs_and_reap(self):
+    def test_nonzero_keeps_logs_and_measured_exit(self):
         with self.assertRaisesRegex(RuntimeError, 'command failed'):
             self.commands.run(['/bin/sh', '-c', 'echo diagnostic >&2; exit 7'], 'nonzero')
         failed = json.loads((self.commands.logs / '0001-nonzero.receipt.json').read_text())
         self.assertEqual(failed['exit_code'], 7)
+        self.assertEqual(failed['rss_measurement']['child_exit_code'], 7)
+        self.assertTrue(failed['rss_measurement']['available'])
         self.assertIn('diagnostic', (self.commands.logs / '0001-nonzero.stderr').read_text())
-        self.commands.timeout = 0.1
-        with self.assertRaisesRegex(RuntimeError, 'command failed'):
-            self.commands.run(['/bin/sh', '-c', 'echo $$; sleep 30'], 'timeout')
-        timeout = json.loads((self.commands.logs / '0002-timeout.receipt.json').read_text())
-        self.assertTrue(timeout['timed_out'])
-        pid = int((self.commands.logs / '0002-timeout.stdout').read_text())
-        with self.assertRaises(ProcessLookupError):
-            os.kill(pid, 0)
 
     def test_wait4_rss_is_per_command_not_previous_child_maximum(self):
         self.commands.run([sys.executable, '-c', 'x=bytearray(96*1024*1024); print(len(x))'], 'large')
         self.commands.run([sys.executable, '-c', 'print("small")'], 'small')
         large = json.loads((self.commands.logs / '0001-large.receipt.json').read_text())
         small = json.loads((self.commands.logs / '0002-small.receipt.json').read_text())
-        self.assertGreater(large['peak_rss_kib'], small['peak_rss_kib'] * 2)
+        self.assertGreater(large['rss_measurement']['peak_rss_kib'],
+                           small['rss_measurement']['peak_rss_kib'] * 2)
+
+    def test_inflated_parent_does_not_become_inner_child_rss(self):
+        self.commands.run(['/bin/true'], 'before')
+        inflated = bytearray(64 * 1024 * 1024)
+        self.commands.run(['/bin/true'], 'inflated')
+        self.commands.run([sys.executable, '-c', 'x=bytearray(96*1024*1024); print(len(x))'], 'allocated')
+        rows = [json.loads((self.commands.logs / name).read_text()) for name in
+                ['0001-before.receipt.json', '0002-inflated.receipt.json', '0003-allocated.receipt.json']]
+        before, after, allocated = rows
+        self.assertEqual(len(inflated), 64 * 1024 * 1024)
+        self.assertGreater(after['peak_rss_kib'], before['peak_rss_kib'] + 48 * 1024)
+        self.assertLess(after['rss_measurement']['peak_rss_kib'], 16 * 1024)
+        self.assertLess(abs(after['rss_measurement']['peak_rss_kib'] -
+                            before['rss_measurement']['peak_rss_kib']), 8 * 1024)
+        self.assertGreater(allocated['rss_measurement']['peak_rss_kib'], 96 * 1024)
+        self.assertEqual(self.commands.env['LC_ALL'], 'C')
+        self.assertEqual(after['rss_measurement']['supervisor'],
+                         json.loads((self.root / 'rss-supervisor.json').read_text()))
+
+    def test_signal_exit_is_distinct_from_same_number_normal_exit(self):
+        for label, code, expected, outer in [('normal', 'exit 143', 143, 143),
+                                             ('signal', 'kill -TERM $$', -15, 143)]:
+            with self.assertRaisesRegex(RuntimeError, 'command failed'):
+                self.commands.run(['/bin/sh', '-c', code], label)
+            row = json.loads((self.commands.logs / ('%04d-' % self.commands.counter + label + '.receipt.json')).read_text())
+            self.assertEqual(row['exit_code'], expected)
+            self.assertEqual(row['outer_exit_code'], outer)
+            self.assertEqual(row['rss_measurement']['child_exit_code'], expected)
+            self.assertTrue(row['rss_measurement']['available'])
+
+    def test_timeout_kills_owned_grandchild_and_reaps_leader_in_isolated_subreaper(self):
+        # Subreaper applies only to this disposable helper, never the test runner.
+        helper = self.root / 'subreaper.py'
+        helper.write_text(textwrap.dedent("""
+            import ctypes, importlib.util, json, os, pathlib, sys, time
+            assert ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) == 0
+            spec = importlib.util.spec_from_file_location('runner', sys.argv[1])
+            r = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(r)
+            root = pathlib.Path(sys.argv[2])
+            root.mkdir()
+            mode = sys.argv[3]
+            c = r.Commands(root, 0.3 if mode == 'timeout' else 10)
+            code = ('import os,pathlib,sys,time; p=os.fork(); print(os.getpid(),flush=True); '
+                    'pathlib.Path(sys.argv[1]+str(os.getpid())).write_text("ready"); time.sleep(30)')
+            if mode == 'interrupt':
+                def interrupted_wait(pid, options):
+                    deadline = time.monotonic() + 3
+                    while len(list(root.glob('ready-*'))) != 2 and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    assert len(list(root.glob('ready-*'))) == 2
+                    raise KeyboardInterrupt()
+                os.wait4 = interrupted_wait
+            try:
+                c.run([sys.executable, '-c', code, str(root / 'ready-')], 'owned-timeout')
+                raise AssertionError('deadline did not fire')
+            except RuntimeError as error:
+                assert mode == 'timeout' and 'command failed' in str(error)
+            except KeyboardInterrupt:
+                assert mode == 'interrupt'
+            row = json.loads((c.logs / '0001-owned-timeout.receipt.json').read_text())
+            if mode == 'timeout':
+                assert row['timed_out'] and row['exit_code'] == -9
+            else:
+                assert row['error_type'] == 'KeyboardInterrupt'
+            assert row['rss_measurement']['available'] is False
+            assert row['rss_measurement']['peak_rss_kib'] is None
+            pids = {int(p) for p in (c.logs / '0001-owned-timeout.stdout').read_text().split()}
+            assert len(pids) == 2
+            reaped = set()
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                try:
+                    pid, status = os.waitpid(-1, os.WNOHANG)
+                except ChildProcessError:
+                    break
+                if pid:
+                    assert os.waitstatus_to_exitcode(status) == -9
+                    reaped.add(pid)
+                else:
+                    time.sleep(0.01)
+            assert reaped == pids, (reaped, pids)
+            for pid in pids:
+                assert not pathlib.Path('/proc', str(pid)).exists()
+            (root / 'reaped.json').write_text(json.dumps(sorted(reaped)))
+        """))
+        for mode in ['timeout', 'interrupt']:
+            result = subprocess.run([sys.executable, str(helper), str(Path(r.__file__).resolve()),
+                                     str(self.root / ('isolated-' + mode)), mode],
+                                    capture_output=True, text=True, timeout=10)
+            (self.root / (mode + '-subreaper.stdout')).write_text(result.stdout)
+            (self.root / (mode + '-subreaper.stderr')).write_text(result.stderr)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_supervisor_identity_and_malformed_reports_refuse(self):
+        report = self.root / 'invalid.time'
+        for raw in ['x' * 4097, 'real-workflow-time-v1 20 1\n',
+                    'unexpected diagnostic\nreal-workflow-time-v1 20 0\n',
+                    'Command terminated by signal 15\nreal-workflow-time-v1 20 0\n']:
+            report.write_text(raw)
+            with self.assertRaises(RuntimeError):
+                self.commands.memory.measurement(report, 0, False)
+        with mock.patch.object(r, 'sha', return_value='changed'):
+            with self.assertRaisesRegex(RuntimeError, 'RSS supervisor binary changed'):
+                self.commands.run(['/bin/true'], 'changed-supervisor')
+        self.assertFalse((self.commands.logs / '0001-changed-supervisor.stdout').exists())
 
     def test_status_negative_control_rejects_false_clean_or_wrong_counts(self):
         value = {'verdict': 'ok', 'vcs': {'kind': 'git'},
