@@ -4,6 +4,9 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import signal
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -26,6 +29,8 @@ class Harness:
         self.http.shutdown()
         self.http.server_close()
         self.worker.join(3)
+        if self.app.worker is not None:
+            self.app.worker.join(3)
 
     def request(self, method, endpoint, data=None, headers=None):
         body = json.dumps(data) if data is not None else None
@@ -155,6 +160,49 @@ class BoundaryTests(Harness, unittest.TestCase):
         with self.assertRaises(ProcessLookupError):
             os.kill(pid, 0)
 
+    def test_sigterm_cli_shutdown_stops_child_and_restart_rotates_session(self):
+        self.stop()
+        pid_file = self.root / "signal-child.pid"
+        self.binary.write_text(
+            "#!/usr/bin/python3\nimport os,time\n"
+            f"open({str(pid_file)!r},'w').write(str(os.getpid()))\n"
+            "time.sleep(20)\n"
+        )
+        process = subprocess.Popen([sys.executable, str(Path(server.__file__)),
+            "--ckpt", str(self.binary), "--recover", str(self.binary), "--project", str(self.root)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            from urllib.parse import urlsplit
+            url = urlsplit(process.stdout.readline().strip())
+            self.assertEqual(url.hostname, "127.0.0.1")
+            connection = http.client.HTTPConnection(url.hostname, url.port, timeout=3)
+            connection.request("POST", url.path + "api/jobs", json.dumps({"action":"initialize",
+                "project":str(self.root), "store":str(self.root/"store")}),
+                {"Origin":f"http://{url.netloc}", "X-Session-Token":url.path.split("/")[2],
+                 "Content-Type":"application/json"})
+            response = connection.getresponse()
+            self.assertEqual(response.status, 202)
+            response.read()
+            connection.close()
+            deadline = time.monotonic()+3
+            while not pid_file.exists() and time.monotonic()<deadline:
+                time.sleep(0.01)
+            self.assertTrue(pid_file.exists(), "actual child must start before SIGTERM")
+            pid = int(pid_file.read_text())
+            process.send_signal(signal.SIGTERM)
+            self.assertEqual(process.wait(timeout=5), 0)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+            self.start(self.binary, self.binary, self.root)
+            self.assertEqual(self.app.snapshot(), [], "new sessions must not invent old job outcomes")
+            self.assertNotEqual(self.app.token, url.path.split("/")[2])
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            process.stdout.close()
+            process.stderr.close()
+
     def test_assets_and_body_boundary_do_not_expose_other_files(self):
         status, _ = self.request("GET", "../server.py")
         self.assertEqual(status, 404)
@@ -196,6 +244,14 @@ class RealWorkflow(Harness, unittest.TestCase):
                 status=succeeded("status", tree=str(tree))
                 self.assertEqual(status["saved"]["state"], "unsaved", status)
                 second=succeeded("save_workspace", workspace=workspace)["checkpoint_id"]
+                history=succeeded("history", ref=workspace)
+                self.assertEqual([row["id"] for row in history["entries"]], [second, first])
+                old_token = self.app.token
+                self.stop()
+                self.start(os.environ["CKPT_REFERENCE_CKPT"], os.environ["CKPT_REFERENCE_RECOVER"], project)
+                self.assertNotEqual(self.app.token, old_token)
+                self.assertEqual(self.app.snapshot(), [])
+                self.assertEqual(succeeded("status", tree=str(tree))["saved"]["checkpoint"], second)
                 history=succeeded("history", ref=workspace)
                 self.assertEqual([row["id"] for row in history["entries"]], [second, first])
                 for id, name, expected in [(first,"one",b"before edit\n"),(second,"two",b"after edit\n")]:

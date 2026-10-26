@@ -138,3 +138,29 @@ test("partial registry listing keeps readable rows and exposes damaged record de
   assert.equal(ui.calls.length,3,"selecting the damaged row must not invoke a file walk or head history");
   assert.equal(ui.elements.get("save-open").disabled,true);
 });
+
+test("status names actual policy exclusions, protected metadata and unreadable paths",async()=>{
+  const ui=await app();
+  ui.context.fixtureStatus={saved:{state:"cannot_tell",reason:"unreadable file"},
+    policy:{file:"/fixture/tree/.ckptignore",patterns:2,inherited:false,warning:"Tree policy overrides project policy"},
+    protected:[".git",".checkpoint-workspace"],mounts:["mounted-cache"],
+    classes:{ignored:{files:2,bytes:30,largest:[{path:"build/"}]},cannot_tell:{paths:[{path:"private.txt",code:"fs/permission"}]}}};
+  vm.runInContext("renderStatus(fixtureStatus)",ui.context);
+  const actual=content(ui.elements.get("status"));
+  for(const text of [".git",".checkpoint-workspace","mounted-cache","build/","private.txt","fs/permission"])
+    assert.ok(actual.includes(text),text);
+  assert.match(ui.elements.get("policy").textContent,/2 patterns/);
+  assert.match(ui.elements.get("policy").textContent,/Tree policy overrides/);
+  assert.match(ui.elements.get("policy").textContent,/\.gitignore does not control/);
+});
+
+test("successful and unchanged saves retain reported capture notices",async()=>{
+  for(const unchanged of [false,true]) {
+    const ui=await app();
+    ui.context.fixtureSave={unchanged,notices:[{code:"files/special-file-skipped",rows:[{path:"agent.sock",kind:"socket"}]}]};
+    vm.runInContext("showSaveResult(fixtureSave)",ui.context);
+    assert.match(content(ui.elements.get("status")),/files\/special-file-skipped.*agent.sock.*socket/);
+    assert.match(ui.elements.get("notice").textContent,/Capture notices were reported/);
+    assert.equal(ui.elements.get("notice").className,"notice error");
+  }
+});

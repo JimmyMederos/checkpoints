@@ -37,6 +37,10 @@ does not contain the common Git checkpoint ID. They direct the operator to the
 linked status journal and documented independent bundle recovery workflow. The
 GUI does not expose those privileged commands or treat a file copy as usable Git.
 An unchanged save is reported without inventing a new checkpoint.
+Current files lists the reported checkpoint policy, protected metadata, excluded
+roots and unreadable paths. A successful save can still have capture notices;
+the interface keeps their codes and sampled paths visible after refreshing
+status and history. Review Activity for the full bounded command output.
 
 The server binds only `127.0.0.1`. It checks the exact Host, Origin and per-session
 authentication token, serves a fixed asset list, uses no shell, and accepts only
@@ -48,6 +52,18 @@ a timeout or an output limit can interrupt a save; inspect its result and the
 store before retrying. The GUI does not claim transaction cancellation or
 power-loss durability. Workspace status compares against that workspace's head;
 project status compares against the project head.
+
+Activity is held in memory for this server session. Restarting the server rotates
+the private URL and clears Activity; checkpoint history remains in the store.
+After an interrupted request, open the new session URL, reopen the same project
+and store, and read the selected tree's status and history before retrying. A
+save may have published its checkpoint before interruption, even if its receipt
+did not reach the browser. Keep the full checkpoint IDs from successful receipts.
+Recover an exact ID into a fresh output path and compare its contents when the
+outcome is uncertain. Keep any partial recovery directory for inspection and
+choose another path for a retry. Ctrl-C and SIGTERM stop and join the active
+command; this is process cleanup, not transaction rollback. A forcibly killed
+server cannot report or certify the outcome of its children.
 
 The browser can select directories and the store path, but cannot choose an
 executable or supply arbitrary command arguments. This is a local operator tool,
