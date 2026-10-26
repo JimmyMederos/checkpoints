@@ -320,6 +320,29 @@ impl ProtectedRoot {
         })
     }
 
+    /// Observe the exact typed metadata parent's effective mutation access.
+    /// No slot is reserved and no move authority is returned.
+    pub fn preflight_metadata_parent_access(
+        &self,
+        source: &StdRootedDir,
+        role: LinkedMetadataLeaf,
+        expected_parent: HandleIdentity,
+    ) -> Result<(), CheckpointError> {
+        self.preflight_parent_access_as(source, role.relative_path(), expected_parent, role.owner())
+    }
+
+    /// Observe the scoped directory's parent before any source effects.
+    pub fn preflight_directory_parent_access(
+        &self,
+        source: &StdRootedDir,
+        rel: &str,
+        scope: EmptyDirectoryScope,
+        expected_parent: HandleIdentity,
+    ) -> Result<(), CheckpointError> {
+        scope.validate(rel)?;
+        self.preflight_parent_access_as(source, rel, expected_parent, scope.owner())
+    }
+
     /// Missing is uncertainty, never a reconstructed removal receipt.
     pub fn reopen_empty_directory<'a>(
         &'a self,
@@ -728,6 +751,17 @@ impl ManagedRootBoundary {
             }
         }
         require_mount(child.broker_file(), registration.mount_id)
+    }
+
+    /// Read-only access observation for this managed child's held parent.
+    /// Existing enrollment/identity/mount checks remain required at removal.
+    pub fn preflight_parent_access(&self) -> Result<(), CheckpointError> {
+        self.revalidate_child()?;
+        super::permissions::parent_mutation_access(
+            &self.parent.root,
+            self.registration.parent_identity,
+            &self.registration.child_name,
+        )
     }
 
     pub fn identity(&self) -> HandleIdentity {

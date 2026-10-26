@@ -11,7 +11,9 @@ use checkpoint_store::broker_pins::linked_plan_digest;
 
 use super::{failure, InventoryRow, LinkedConfig, MAX_ENTRIES};
 
-const BUDGET: ByteBudget = ByteBudget::custom("linked-operation", 1024 * 1024);
+const BUDGET: ByteBudget = ByteBudget::custom("linked-operation", 4 * 1024 * 1024);
+const LEGACY_BUDGET: ByteBudget = ByteBudget::custom("linked-v2-operation", 1024 * 1024);
+const PROGRESS_BUDGET: ByteBudget = ByteBudget::custom("linked-entry-progress", 4096);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Entry {
@@ -163,6 +165,10 @@ pub(super) struct Journal {
     pub common_checkpoint: String,
     pub generation: u64,
     pub state: String,
+    pub format: i64,
+    // Cached once from the immutable plan, never rebuilt per effect.
+    pub plan_integrity: String,
+    pub plan_digest: String,
 }
 
 pub(super) fn text<'a>(object: &'a JsonObject, key: &str) -> Result<&'a str, CheckpointError> {
@@ -202,7 +208,7 @@ pub(super) fn id_value(identity: HandleIdentity) -> JsonValue {
 
 fn projection(config: &LinkedConfig) -> Result<JsonObject, CheckpointError> {
     Ok(JsonObject::from([
-        ("version", JsonValue::Int(2)),
+        ("version", JsonValue::Int(3)),
         ("instance_id", JsonValue::from(config.instance_id.clone())),
         ("operation_id", JsonValue::from(config.operation_id.clone())),
         ("project_id", JsonValue::from(config.project_id.clone())),
@@ -241,32 +247,58 @@ pub(super) fn plan_path(config: &LinkedConfig) -> String {
 }
 
 fn stamped(object: &JsonObject) -> Result<Vec<u8>, CheckpointError> {
+    stamped_bounded(
+        object,
+        if object.get("version") == Some(&JsonValue::Int(2)) {
+            LEGACY_BUDGET
+        } else {
+            BUDGET
+        },
+    )
+}
+
+fn stamped_bounded(object: &JsonObject, budget: ByteBudget) -> Result<Vec<u8>, CheckpointError> {
     let mut value = omit(object, &["integrity"]);
     value.set(
         "integrity",
         JsonValue::from(hash_canonical(&JsonValue::Object(value.clone()))?),
     );
     let bytes = canonical_bytes(&JsonValue::Object(value))?;
-    if bytes.len() as u64 > BUDGET.bytes {
-        return Err(failure("linked operation exceeds 1MiB journal budget"));
+    if bytes.len() as u64 > budget.bytes {
+        return Err(failure("linked operation exceeds its journal byte budget"));
     }
     Ok(bytes)
 }
 
 fn read_stamped(authority: &PlatformRootedDir, path: &str) -> Result<JsonObject, CheckpointError> {
-    let bytes = authority
-        .read_file_bounded(path, BUDGET)?
-        .ok_or_else(|| failure("missing linked operation authority"))?;
+    read_stamped_optional(authority, path, BUDGET)?
+        .ok_or_else(|| failure("missing linked operation authority"))
+}
+
+fn read_stamped_optional(
+    authority: &PlatformRootedDir,
+    path: &str,
+    budget: ByteBudget,
+) -> Result<Option<JsonObject>, CheckpointError> {
+    let Some(bytes) = authority.read_file_bounded(path, budget)? else {
+        return Ok(None);
+    };
     let value = parse_json_bytes(&bytes)?;
     let object = value
         .as_object()
         .ok_or_else(|| failure("linked operation is not an object"))?;
+    if object.get("version") == Some(&JsonValue::Int(2)) && bytes.len() as u64 > LEGACY_BUDGET.bytes
+    {
+        return Err(failure(
+            "legacy linked operation exceeds 1MiB journal budget",
+        ));
+    }
     if text(object, "integrity")?
         != hash_canonical(&JsonValue::Object(omit(object, &["integrity"])))?
     {
         return Err(failure("linked operation integrity differs"));
     }
-    Ok(object.clone())
+    Ok(Some(object.clone()))
 }
 
 pub(super) fn write_plan(
@@ -286,6 +318,7 @@ pub(super) fn write_plan(
 impl Journal {
     pub fn value(&self, config: &LinkedConfig) -> Result<JsonObject, CheckpointError> {
         let mut value = projection(config)?;
+        value.set("version", JsonValue::Int(self.format));
         value.set(
             "entries",
             JsonValue::Array(self.entries.iter().map(Entry::value).collect()),
@@ -327,13 +360,150 @@ impl Journal {
         Ok(())
     }
 
+    fn progress_path(&self, config: &LinkedConfig, index: usize) -> String {
+        format!(
+            "linked-ops/{}.{}.progress.json",
+            config.operation_id, self.entries[index].key
+        )
+    }
+
+    fn progress_value(&self, config: &LinkedConfig, index: usize) -> JsonObject {
+        JsonObject::from([
+            ("version", JsonValue::Int(1)),
+            ("instance_id", JsonValue::from(config.instance_id.clone())),
+            ("operation_id", JsonValue::from(config.operation_id.clone())),
+            (
+                "plan_integrity",
+                JsonValue::from(self.plan_integrity.clone()),
+            ),
+            ("plan_digest", JsonValue::from(self.plan_digest.clone())),
+            ("pin_generation", JsonValue::Int(self.generation as i64)),
+            (
+                "entry_key",
+                JsonValue::from(self.entries[index].key.clone()),
+            ),
+            (
+                "disposition",
+                JsonValue::from(self.entries[index].disposition.clone()),
+            ),
+        ])
+    }
+
+    pub fn advance(&mut self, index: usize, disposition: &str) -> Result<(), CheckpointError> {
+        let entry = &mut self.entries[index];
+        let allowed = if entry.kind == "managed-root" {
+            matches!(
+                (entry.disposition.as_str(), disposition),
+                ("pending", "root-intent") | ("root-intent", "removed")
+            )
+        } else {
+            matches!(
+                (entry.disposition.as_str(), disposition),
+                ("pending", "prepared")
+                    | ("prepared", "moved")
+                    | ("moved", "delete-intent")
+                    | ("delete-intent", "delete-intent" | "removed")
+            )
+        };
+        if self.state != "active" || !allowed {
+            return Err(failure("invalid linked entry progress transition"));
+        }
+        entry.disposition = disposition.to_string();
+        Ok(())
+    }
+
+    pub fn write_progress(
+        &self,
+        authority: &PlatformRootedDir,
+        config: &LinkedConfig,
+        index: usize,
+    ) -> Result<(), CheckpointError> {
+        // A v2 operation remains a full-journal operation for its lifetime.
+        // Old readers cannot see sidecars, so never create them under v2.
+        if self.format == 2 {
+            return self.write(authority, config);
+        }
+        if self.format != 3
+            || self.state != "active"
+            || self.plan_integrity.is_empty()
+            || self.plan_digest.is_empty()
+        {
+            return Err(failure("linked progress has no immutable plan binding"));
+        }
+        authority.durable_write(
+            &self.progress_path(config, index),
+            &stamped_bounded(&self.progress_value(config, index), PROGRESS_BUDGET)?,
+            PublishOptions::DURABLE,
+        )?;
+        Ok(())
+    }
+
+    fn overlay_progress(
+        &mut self,
+        config: &LinkedConfig,
+        index: usize,
+        progress: &JsonObject,
+    ) -> Result<(), CheckpointError> {
+        let expected = self.progress_value(config, index);
+        for key in [
+            "version",
+            "instance_id",
+            "operation_id",
+            "plan_integrity",
+            "plan_digest",
+            "pin_generation",
+            "entry_key",
+        ] {
+            if progress.get(key) != expected.get(key) {
+                return Err(failure(
+                    "linked entry progress differs from immutable operation",
+                ));
+            }
+        }
+        let disposition = text(progress, "disposition")?;
+        let entry = &mut self.entries[index];
+        let sequence: &[&str] = if entry.kind == "managed-root" {
+            &["pending", "root-intent", "removed"]
+        } else {
+            &["pending", "prepared", "moved", "delete-intent", "removed"]
+        };
+        let rank = |value: &str| sequence.iter().position(|candidate| *candidate == value);
+        let prior = rank(&entry.disposition)
+            .ok_or_else(|| failure("linked aggregate outcome is invalid for entry kind"))?;
+        let next = rank(disposition)
+            .ok_or_else(|| failure("linked progress outcome is invalid for entry kind"))?;
+        if next < prior || (self.state != "active" && next != prior) {
+            return Err(failure(
+                "linked progress regresses or changes terminal outcome",
+            ));
+        }
+        entry.disposition = disposition.to_string();
+        Ok(())
+    }
+
     pub fn read(
         authority: &PlatformRootedDir,
         config: &LinkedConfig,
     ) -> Result<Self, CheckpointError> {
         let current = read_stamped(authority, &journal_path(config))?;
         let plan = read_stamped(authority, &plan_path(config))?;
-        Self::decode(&current, &plan, config)
+        let mut journal = Self::decode(&current, &plan, config)?;
+        // Only acknowledged, individually bound progress is overlaid. Missing
+        // files retain the aggregate outcome; absence never means removed.
+        for index in 0..if journal.format == 3 {
+            journal.entries.len()
+        } else {
+            0
+        } {
+            if let Some(progress) = read_stamped_optional(
+                authority,
+                &journal.progress_path(config, index),
+                PROGRESS_BUDGET,
+            )? {
+                journal.overlay_progress(config, index, &progress)?;
+            }
+        }
+        Ok(journal)
     }
 
     /// The trusted store has an immutable plan but no outcome journal. In
@@ -365,7 +535,13 @@ impl Journal {
         plan: &JsonObject,
         config: &LinkedConfig,
     ) -> Result<Self, CheckpointError> {
-        for (key, value) in projection(config)?.iter() {
+        let format = number(plan, "version")?;
+        if !matches!(format, 2 | 3) || current.get("version") != plan.get("version") {
+            return Err(failure("unsupported or changed linked journal format"));
+        }
+        let mut expected = projection(config)?;
+        expected.set("version", JsonValue::Int(format as i64));
+        for (key, value) in expected.iter() {
             if plan.get(key) != Some(value) || current.get(key) != Some(value) {
                 return Err(failure("linked journal enrollment differs from supervisor"));
             }
@@ -393,7 +569,8 @@ impl Journal {
             .iter()
             .map(Entry::read)
             .collect::<Result<Vec<_>, _>>()?;
-        if entries.len() > MAX_ENTRIES || entries.len() != plan_entries.len() {
+        let entry_limit = if format == 2 { 256 } else { MAX_ENTRIES };
+        if entries.len() > entry_limit || entries.len() != plan_entries.len() {
             return Err(failure("linked immutable entry count differs"));
         }
         for (entry, expected) in entries.iter().zip(&plan_entries) {
@@ -451,6 +628,9 @@ impl Journal {
             common_checkpoint,
             generation,
             state,
+            format: format as i64,
+            plan_integrity: hash_canonical(&JsonValue::Object(omit(plan, &["integrity"])))?,
+            plan_digest: digest,
         })
     }
 }
@@ -574,8 +754,328 @@ mod tests {
             common_checkpoint: "b".repeat(64),
             generation: 1,
             state: "active".into(),
+            format: 3,
+            plan_integrity: String::new(),
+            plan_digest: String::new(),
         };
         (config, journal)
+    }
+
+    struct DiskFixture {
+        path: PathBuf,
+        authority: PlatformRootedDir,
+        config: LinkedConfig,
+    }
+
+    impl DiskFixture {
+        fn new() -> Self {
+            Self::with_format(3)
+        }
+
+        fn with_format(format: i64) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SERIAL: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "linked-progress-{}-{}",
+                std::process::id(),
+                SERIAL.fetch_add(1, Ordering::Relaxed),
+            ));
+            std::fs::create_dir(&path).unwrap();
+            let authority = PlatformRootedDir::open(&path).unwrap();
+            authority.ensure_dir_all("linked-ops").unwrap();
+            let (config, mut journal) = fixture();
+            journal.format = format;
+            write_plan(&authority, &config, &journal).unwrap();
+            journal.write(&authority, &config).unwrap();
+            Self {
+                path,
+                authority,
+                config,
+            }
+        }
+
+        fn read(&self) -> Result<Journal, CheckpointError> {
+            Journal::read(&self.authority, &self.config)
+        }
+
+        fn put_progress(&self, journal: &Journal, index: usize, object: &JsonObject) {
+            self.authority
+                .durable_write(
+                    &journal.progress_path(&self.config, index),
+                    &stamped_bounded(object, PROGRESS_BUDGET).unwrap(),
+                    PublishOptions::DURABLE,
+                )
+                .unwrap();
+        }
+    }
+
+    impl Drop for DiskFixture {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.path).unwrap();
+        }
+    }
+
+    #[test]
+    fn legacy_v2_progress_stays_full_journal_and_preserves_exact_outcomes() {
+        let disk = DiskFixture::with_format(2);
+        let mut journal = disk.read().unwrap();
+        assert_eq!(journal.format, 2);
+        for disposition in ["prepared", "moved", "delete-intent"] {
+            journal.advance(0, disposition).unwrap();
+            journal
+                .write_progress(&disk.authority, &disk.config, 0)
+                .unwrap();
+            assert!(!disk
+                .path
+                .join(journal.progress_path(&disk.config, 0))
+                .exists());
+            let aggregate = read_stamped(&disk.authority, &journal_path(&disk.config)).unwrap();
+            assert_eq!(aggregate.get("version"), Some(&JsonValue::Int(2)));
+            assert_eq!(disk.read().unwrap().entries[0].disposition, disposition);
+        }
+        // v2 authority never consumes sidecars, even ones a newer writer would
+        // reject. Its full aggregate remains the complete source of outcomes.
+        disk.authority
+            .durable_write(
+                &journal.progress_path(&disk.config, 0),
+                b"not v2 authority",
+                PublishOptions::DURABLE,
+            )
+            .unwrap();
+        journal.state = "preserved".into();
+        for _ in 0..2 {
+            journal.write(&disk.authority, &disk.config).unwrap();
+            let preserved = disk.read().unwrap();
+            assert_eq!(preserved.format, 2);
+            assert_eq!(preserved.state, "preserved");
+            assert_eq!(preserved.entries[0].disposition, "delete-intent");
+            assert_eq!(preserved.entries[1].disposition, "pending");
+        }
+    }
+
+    #[test]
+    fn journal_format_is_bound_to_plan_and_v3_has_distinct_membership_digest() {
+        let (config, mut journal) = fixture();
+        let v3 = journal.value(&config).unwrap();
+        journal.format = 2;
+        let v2 = journal.value(&config).unwrap();
+        assert_ne!(v3.get("plan_digest"), v2.get("plan_digest"));
+        assert!(Journal::decode(&v2, &v3, &config).is_err());
+        assert!(Journal::decode(&v3, &v2, &config).is_err());
+        let mut unknown = v3;
+        unknown.set("version", JsonValue::Int(4));
+        assert!(Journal::decode(&unknown, &unknown, &config).is_err());
+    }
+
+    #[test]
+    fn entry_progress_preserves_uncertainty_without_rewriting_full_inventory() {
+        let disk = DiskFixture::new();
+        let aggregate = std::fs::read(disk.path.join(journal_path(&disk.config))).unwrap();
+        let mut journal = disk.read().unwrap();
+        assert!(!journal.plan_integrity.is_empty());
+        for disposition in ["prepared", "moved", "delete-intent", "removed"] {
+            journal.entries[0].disposition = disposition.into();
+            journal
+                .write_progress(&disk.authority, &disk.config, 0)
+                .unwrap();
+            let replayed = disk.read().unwrap();
+            assert_eq!(replayed.entries[0].disposition, disposition);
+            assert_eq!(replayed.entries[1].disposition, "pending");
+            assert_eq!(replayed.state, "active");
+            assert_eq!(
+                std::fs::read(disk.path.join(journal_path(&disk.config))).unwrap(),
+                aggregate
+            );
+            assert!(
+                std::fs::metadata(disk.path.join(journal.progress_path(&disk.config, 0)))
+                    .unwrap()
+                    .len()
+                    < 1024
+            );
+        }
+        // Losing a progress file loses acknowledgement. A source/slot being
+        // absent is never consulted, and therefore can never promote removal.
+        std::fs::remove_file(disk.path.join(journal.progress_path(&disk.config, 0))).unwrap();
+        assert_eq!(disk.read().unwrap().entries[0].disposition, "pending");
+    }
+
+    #[test]
+    fn corrupt_stale_cross_operation_and_wrong_kind_progress_refuse() {
+        let disk = DiskFixture::new();
+        let mut journal = disk.read().unwrap();
+        journal.entries[0].disposition = "moved".into();
+        let valid = journal.progress_value(&disk.config, 0);
+        for key in [
+            "version",
+            "instance_id",
+            "operation_id",
+            "plan_integrity",
+            "plan_digest",
+            "pin_generation",
+            "entry_key",
+            "disposition",
+        ] {
+            let mut wrong = valid.clone();
+            wrong.set(key, JsonValue::from("wrong"));
+            disk.put_progress(&journal, 0, &wrong);
+            assert!(
+                disk.read().is_err(),
+                "wrong {key} must refuse even with valid integrity"
+            );
+        }
+        let mut wrong_kind = valid.clone();
+        wrong_kind.set("disposition", JsonValue::from("root-intent"));
+        disk.put_progress(&journal, 0, &wrong_kind);
+        assert!(disk.read().is_err());
+        disk.authority
+            .durable_write(
+                &journal.progress_path(&disk.config, 0),
+                b"corrupt",
+                PublishOptions::DURABLE,
+            )
+            .unwrap();
+        assert!(disk.read().is_err());
+        disk.put_progress(&journal, 0, &valid);
+        assert_eq!(disk.read().unwrap().entries[0].disposition, "moved");
+        // A full aggregate can also come from an older executor version.
+        journal.entries[0].disposition = "delete-intent".into();
+        journal.write(&disk.authority, &disk.config).unwrap();
+        assert!(
+            disk.read().is_err(),
+            "stale progress must not regress full aggregate"
+        );
+    }
+
+    #[test]
+    fn full_terminal_materialization_and_preserve_retry_keep_exact_outcomes() {
+        let disk = DiskFixture::new();
+        let mut journal = disk.read().unwrap();
+        journal.entries[0].disposition = "prepared".into();
+        journal
+            .write_progress(&disk.authority, &disk.config, 0)
+            .unwrap();
+        let stale = journal.progress_value(&disk.config, 0);
+        journal = disk.read().unwrap();
+        journal.state = "preserved".into();
+        for _ in 0..2 {
+            journal.write(&disk.authority, &disk.config).unwrap();
+            journal = disk.read().unwrap();
+            assert_eq!(journal.state, "preserved");
+            assert_eq!(journal.entries[0].disposition, "prepared");
+            assert_eq!(journal.entries[1].disposition, "pending");
+        }
+        let disk = DiskFixture::new();
+        let mut journal = disk.read().unwrap();
+        // A completed aggregate is still the full independent pin-release
+        // verifier input. Sidecars cannot change that terminal evidence.
+        for index in 0..journal.entries.len() {
+            journal.entries[index].disposition = "removed".into();
+            journal
+                .write_progress(&disk.authority, &disk.config, index)
+                .unwrap();
+        }
+        journal.state = "complete".into();
+        journal.write(&disk.authority, &disk.config).unwrap();
+        let aggregate = read_stamped(&disk.authority, &journal_path(&disk.config)).unwrap();
+        let plan = read_stamped(&disk.authority, &plan_path(&disk.config)).unwrap();
+        assert!(Journal::decode(&aggregate, &plan, &disk.config)
+            .unwrap()
+            .entries
+            .iter()
+            .all(|entry| entry.disposition == "removed"));
+        assert_eq!(disk.read().unwrap().state, "complete");
+        disk.put_progress(&journal, 0, &stale);
+        assert!(
+            disk.read().is_err(),
+            "stale sidecars cannot roll back terminal evidence"
+        );
+        std::fs::remove_file(disk.path.join(journal.progress_path(&disk.config, 0))).unwrap();
+        assert_eq!(disk.read().unwrap().entries[0].disposition, "removed");
+    }
+
+    #[test]
+    fn linked_plan_byte_budgets_are_independent_of_count_and_progress_budgets() {
+        let (config, journal) = fixture();
+        let mut object = journal.value(&config).unwrap();
+        object.set(
+            "bounded_fixture_padding",
+            JsonValue::from("x".repeat(1024 * 1024)),
+        );
+        assert!(
+            stamped(&object).is_ok(),
+            "v3 permits a bounded plan over 1MiB"
+        );
+        object.set("version", JsonValue::Int(2));
+        assert!(
+            stamped(&object).is_err(),
+            "v2 keeps its original 1MiB budget"
+        );
+        object.set("version", JsonValue::Int(3));
+        object.set(
+            "bounded_fixture_padding",
+            JsonValue::from("x".repeat(4 * 1024 * 1024)),
+        );
+        assert!(
+            stamped(&object).is_err(),
+            "v3 refuses above 4MiB even at three entries"
+        );
+        assert!(stamped_bounded(&object, PROGRESS_BUDGET).is_err());
+    }
+
+    #[test]
+    fn fresh_progress_writer_rejects_regression_skips_and_terminal_effects() {
+        let (_, mut journal) = fixture();
+        assert!(journal.advance(0, "removed").is_err());
+        assert!(journal.advance(0, "root-intent").is_err());
+        for disposition in [
+            "prepared",
+            "moved",
+            "delete-intent",
+            "delete-intent",
+            "removed",
+        ] {
+            journal.advance(0, disposition).unwrap();
+        }
+        assert!(journal.advance(0, "prepared").is_err());
+        assert!(journal.advance(1, "prepared").is_err());
+        journal.advance(1, "root-intent").unwrap();
+        journal.advance(1, "removed").unwrap();
+        journal.state = "preserved".into();
+        assert!(journal.advance(2, "root-intent").is_err());
+    }
+
+    #[test]
+    fn progress_record_cost_is_independent_of_full_inventory_length() {
+        let (config, mut small) = fixture();
+        small.plan_integrity = "a".repeat(64);
+        small.plan_digest = "b".repeat(64);
+        let mut large = small.clone();
+        let mut entries = Vec::new();
+        for index in 0..MAX_ENTRIES - 2 {
+            let mut entry = small.entries[0].clone();
+            entry.key = format!("entry-{index:04}");
+            entry.path = format!("file-{index:04}.txt");
+            entry.record_path = entry.path.clone();
+            entry.slot_id = Some(format!("slot-{index:04}"));
+            entries.push(entry);
+        }
+        entries.extend_from_slice(&small.entries[1..]);
+        large.entries = entries;
+        let small_progress =
+            stamped_bounded(&small.progress_value(&config, 0), PROGRESS_BUDGET).unwrap();
+        let large_progress =
+            stamped_bounded(&large.progress_value(&config, 0), PROGRESS_BUDGET).unwrap();
+        assert!(large_progress.len().abs_diff(small_progress.len()) < 16);
+        let full = stamped(&large.value(&config).unwrap()).unwrap();
+        assert!(full.len() > large_progress.len() * 100);
+        assert_eq!(large.entries.len(), MAX_ENTRIES);
+        // The larger format's count bound is checked independently of bytes;
+        // no caller may use a larger journal allowance to widen legacy v2.
+        let mut legacy = large.clone();
+        legacy.format = 2;
+        assert!(legacy.value(&config).is_err());
+        large.entries.push(large.entries[0].clone());
+        assert!(large.value(&config).is_err());
     }
 
     #[test]

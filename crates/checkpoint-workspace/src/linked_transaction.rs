@@ -37,7 +37,7 @@ use crate::linked_eligibility::{
 use crate::registry::{ReclaimInfo, Record, Registry, VcsCleanup};
 use state::{Entry, Journal};
 
-const MAX_ENTRIES: usize = 256;
+const MAX_ENTRIES: usize = 2048;
 const MAX_ARCHIVE_ENTRIES: usize = 2048;
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
@@ -332,6 +332,31 @@ impl LinkedSession {
             broker_uid(&self.config.common)?,
             true,
         )?;
+        // Archive capture retains every file and directory witness across both
+        // inventories. Refuse before publication rather than dropping handles
+        // or reaching the first source effect with insufficient headroom.
+        let held_demand = worktree_inventory
+            .0
+            .len()
+            .checked_add(common_inventory.0.len())
+            .ok_or_else(|| failure("linked descriptor inventory overflow"))?;
+        checkpoint_fs::broker::check_linked_descriptor_budget(held_demand as u64)?;
+        if worktree_inventory
+            .0
+            .len()
+            .checked_add(admin_inventory.0.len())
+            .and_then(|entries| entries.checked_add(2))
+            .is_none_or(|entries| entries > MAX_ENTRIES)
+        {
+            return Err(failure("linked removal plan exceeds 2048 entries"));
+        }
+        // Observe effective mutation permission for each distinct parent in
+        // the full removal scope before publishing rescue archives. This is
+        // not a reservation: later kernel effects retain all existing checks.
+        preflight_mutation_parents(&self.protected, &source, &worktree_inventory, "worktree")?;
+        preflight_mutation_parents(&self.admin_protected, &git, &admin_inventory, "admin")?;
+        source_root.preflight_parent_access()?;
+        git_root.preflight_parent_access()?;
         let mut files = Vec::new();
         let mut directories = Vec::new();
         let (worktree_checkpoint, worktree_rows) = self.archive(
@@ -444,7 +469,7 @@ impl LinkedSession {
             admin_inventory_root_mode(&common_reader, &common_checkpoint, &git_prefix)?,
         ));
         if entries.len() > MAX_ENTRIES {
-            return Err(failure("linked removal plan exceeds 256 entries"));
+            return Err(failure("linked removal plan exceeds 2048 entries"));
         }
         for (index, entry) in entries.iter_mut().enumerate() {
             entry.key = format!("entry-{index:04}");
@@ -459,6 +484,9 @@ impl LinkedSession {
             common_checkpoint,
             generation: 1,
             state: "active".to_string(),
+            format: 3,
+            plan_integrity: String::new(),
+            plan_digest: String::new(),
         };
         journal.checkpoint_ids.sort();
         journal.checkpoint_ids.dedup();
@@ -861,8 +889,8 @@ impl LinkedSession {
         boundary: &dyn Fn(&str),
         label: &str,
     ) -> Result<(), CheckpointError> {
-        journal.entries[index].disposition = disposition.to_string();
-        journal.write(&self.authority, &self.config)?;
+        journal.advance(index, disposition)?;
+        journal.write_progress(&self.authority, &self.config, index)?;
         boundary(label);
         Ok(())
     }
@@ -1381,6 +1409,49 @@ fn inventory(
     }
     root.revalidate_binding()?;
     Ok(Inventory(rows))
+}
+
+fn preflight_mutation_parents(
+    protected: &ProtectedRoot,
+    root: &PlatformRootedDir,
+    inventory: &Inventory,
+    role: &str,
+) -> Result<(), CheckpointError> {
+    let mut checked = std::collections::BTreeSet::new();
+    for (path, row) in &inventory.0 {
+        let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+        if !checked.insert(parent) {
+            continue;
+        }
+        let expected = if parent.is_empty() {
+            root.identity()
+        } else {
+            let parent = inventory
+                .0
+                .get(parent)
+                .ok_or_else(|| failure("mutation parent missing from complete inventory"))?;
+            if parent.kind != "directory" {
+                return Err(failure("mutation parent is not a directory"));
+            }
+            parent.identity
+        };
+        if row.kind == "directory" {
+            protected.preflight_directory_parent_access(
+                root,
+                path,
+                directory_scope(role, path)?,
+                expected,
+            )?;
+        } else if let Some(metadata) = metadata_role(role, path) {
+            protected.preflight_metadata_parent_access(root, metadata, expected)?;
+        } else if role == "worktree" {
+            ordinary_path(path)?;
+            protected.preflight_regular_parent_access(root, path, expected)?;
+        } else {
+            return Err(failure("unsupported per-worktree metadata file"));
+        }
+    }
+    Ok(())
 }
 
 fn ordinary_path(path: &str) -> Result<(), CheckpointError> {

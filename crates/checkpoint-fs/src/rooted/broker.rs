@@ -35,12 +35,15 @@ const OLD: &str = SLOT_FILE_NAME;
 
 mod custody;
 mod linked;
+mod permissions;
+mod resources;
 pub use custody::read_supervisor_handover_pipe;
 pub use linked::{
     create_linked_archive_output, set_linked_archive_root_mode, EmptyDirectoryScope,
     LinkedMetadataLeaf, ManagedRootBoundary, ManagedRootOwner, ManagedRootRegistration,
     MovedDirectory, PreparedDirectory,
 };
+pub use resources::{check_linked_descriptor_budget, LinkedDescriptorBudget};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SourceOwner {

@@ -159,6 +159,9 @@ class Application:
         overflow = threading.Event()
         try:
             with self.lock:
+                if self.stopping.is_set():
+                    job["state"] = "server_stopped"
+                    return
                 job["state"] = "running"
             process = subprocess.Popen(job["argv"], cwd=job["cwd"], env=self.env,
                                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -352,6 +355,12 @@ def main():
         parser.error("store must be an absolute path")
     app = Application(args.ckpt, args.recover, args.project, args.store, args.timeout)
     server = Server(app, args.port)
+    # Service managers and ordinary `kill` use SIGTERM, not KeyboardInterrupt.
+    # Route both through the same child-stop/join path before closing the app.
+    def terminate(_signum, _frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, terminate)
     print(app.origin + app.prefix, flush=True)
     try:
         server.serve_forever()

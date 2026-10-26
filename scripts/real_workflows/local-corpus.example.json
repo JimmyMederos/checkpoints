@@ -1,0 +1,5 @@
+[
+  {"name": "checkpoints", "repo": "/home/user", "commit": "bbeb686c2c0ffe873006fad3694927891fccf848"},
+  {"name": "opencode", "repo": "/home/user", "commit": "615411d5271f43e0edd6a5f5d8d47ce0a8a5d92e"},
+  {"name": "llama-cpp", "repo": "/home/user", "commit": "434ddbbc0e30522e897670681e503b797c12b7c1"}
+]
