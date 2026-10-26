@@ -294,21 +294,23 @@ def run_round(root, commands, tree, build, round_number):
     (ignored / 'scratch.bin').write_bytes(b'not selected\n')
     before_git = inventory(source / '.git')
     ckpt, recover = build['ckpt'], build['recover']
-    def ck(verb, *extra):
+    def ck(verb, *extra, phase=None):
+        commands.context['phase'] = phase or verb
         return commands.run([ckpt, verb, '--store', store, '--root', source, '--json', *extra], verb,
                             cwd=source, json_output=True)
-    def status():
+    def status(phase):
+        commands.context['phase'] = phase
         return commands.run([ckpt, 'ws', 'status', source, '--store', store, '--json'], 'status',
                             cwd=source, json_output=True)
     ck('init', '--project', 'real-workflow')
     expected = inventory(source, selected=True)
     dump(root / 'expected-initial.json', expected)
-    first = ck('save')
+    first = ck('save', phase='initial-save')
     require(first['unchanged'] is False, 'initial save unchanged')
-    status_check(status(), 'saved')
-    unchanged = ck('save')
+    status_check(status('initial-clean-status'), 'saved')
+    unchanged = ck('save', phase='nochange-save')
     require(unchanged['unchanged'] is True and unchanged['checkpoint_id'] == first['checkpoint_id'], 'no-change save wrote checkpoint')
-    status_check(status(), 'saved')
+    status_check(status('nochange-clean-status'), 'saved')
     # Real tracked file, not the fixture note; preserve exact mtime and file length.
     candidates = [p for p, e in expected.items() if e['kind'] == 'file' and e['size'] > 0
                   and not p.startswith('real-workflow-') and p != '.ckptignore']
@@ -324,10 +326,10 @@ def run_round(root, commands, tree, build, round_number):
             'edit metadata preservation failed')
     dump(root / 'controlled-edit.json', {'path': str(edited.relative_to(source)), 'size': stamp.st_size,
                                         'mtime_ns': stamp.st_mtime_ns})
-    status_check(status(), 'unsaved', {'added': 0, 'modified': 1, 'removed': 0})
-    second = ck('save')
+    status_check(status('preserved-mtime-dirty-status'), 'unsaved', {'added': 0, 'modified': 1, 'removed': 0})
+    second = ck('save', phase='preserved-mtime-edit-save')
     require(second['unchanged'] is False and second['checkpoint_id'] != first['checkpoint_id'], 'edit not saved')
-    status_check(status(), 'saved')
+    status_check(status('edited-clean-status'), 'saved')
     edited_expected = inventory(source, selected=True)
     dump(root / 'expected-edited.json', edited_expected)
     # Delete a tracked source file and add untracked note, while retaining edit.
@@ -335,10 +337,10 @@ def run_round(root, commands, tree, build, round_number):
     require(deleted is not None, 'need two nonempty tracked files')
     (source / deleted).unlink()
     (notes / 'followup.txt').write_bytes(b'Untracked follow-up after deletion.\n')
-    status_check(status(), 'unsaved', {'added': 1, 'modified': 0, 'removed': 1})
-    third = ck('save')
+    status_check(status('delete-add-dirty-status'), 'unsaved', {'added': 1, 'modified': 0, 'removed': 1})
+    third = ck('save', phase='delete-add-save')
     require(third['unchanged'] is False and third['checkpoint_id'] != second['checkpoint_id'], 'delete/add not saved')
-    status_check(status(), 'saved')
+    status_check(status('final-clean-status'), 'saved')
     final_expected = inventory(source, selected=True)
     dump(root / 'expected-final.json', final_expected)
     source_before_recovery = inventory(source)
@@ -346,6 +348,7 @@ def run_round(root, commands, tree, build, round_number):
                               ('final', third, final_expected)]:
         out = root / ('recovered-' + label)
         require(not os.path.lexists(out), 'recovery path exists')
+        commands.context['phase'] = 'recover-' + label
         receipt = commands.run([recover, '--store', store, '--ref', save['checkpoint_id'], '--out', out],
                                'recover-' + label, cwd=source, json_output=True)
         require(receipt['corrupt'] == 0 and receipt['bad'] == [], 'bad recovery receipt')
