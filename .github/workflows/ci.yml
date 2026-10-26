@@ -208,6 +208,12 @@ jobs:
           python3 -I -m unittest discover -s scripts -p 'test_file_transport.py' -v
           python3 -I -m unittest discover -s scripts -p 'test_managed_codex_agent.py' -v
           python3 -I -m unittest discover -s scripts -p 'test_agent_task_contract.py' -v
+          python3 -I -m unittest discover -s scripts -p 'test_managed_agent_preflight.py' -v
+          python3 -I -m unittest discover -s scripts -p 'test_useful_task.py' -v
+          python3 -I -m unittest discover -s scripts -p 'test_useful_readback.py' -v
+          python3 -I -m unittest discover -s scripts -p 'test_archive_lifecycle.py' -v
+          python3 -I -m unittest discover -s scripts -p 'test_retirement_timing_review.py' -v
+          python3 -I -m unittest discover -s scripts -p 'test_retirement_fixture_controls.py' -v
       - name: Fail if any test skipped
         shell: bash
         run: |

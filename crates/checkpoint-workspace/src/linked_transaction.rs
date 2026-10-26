@@ -11,6 +11,7 @@
 //! this process's fresh admission can move source names; restart acts solely
 //! on durable MOVED protected slots. Retained FDs/mappings/hardlinks remain H76.
 
+mod release;
 mod state;
 
 use std::cell::{Cell, RefCell};
@@ -38,6 +39,8 @@ use crate::registry::{ReclaimInfo, Record, Registry, VcsCleanup};
 use state::{Entry, Journal};
 
 const MAX_ENTRIES: usize = 2048;
+// Bound store exclusion by entry count; no wall-time guarantee is implied.
+const RETENTION_COHORT_ENTRIES: usize = 16;
 const MAX_ARCHIVE_ENTRIES: usize = 2048;
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
@@ -627,13 +630,13 @@ impl LinkedSession {
         journal: &Journal,
         entry: &Entry,
         verified: &VerifiedRescues,
-        pins: &BrokerPins<'_>,
+        retained_check: &dyn Fn() -> Result<(), CheckpointError>,
     ) -> Result<(), CheckpointError> {
         let _profile = checkpoint_fs::profile::span(checkpoint_fs::profile::Metric::RescueCheck);
         // Fresh registry authority is checked for every effect, even though the
         // immutable manifest was decoded once for this execution. Never carry
         // this proof into a restarted executor or across a generation change.
-        pins.retained_membership(&verified.generation)?;
+        retained_check()?;
         let (id, path) = match entry.source_role.as_str() {
             "worktree" => (&journal.worktree_checkpoint, entry.path.clone()),
             "admin" => (
@@ -750,140 +753,171 @@ impl LinkedSession {
         let _held = (&admission.files, &admission.directories);
         drop(_verification);
         boundary("linked-before-first-effect");
-        for index in 0..journal.entries.len() {
-            self.check_rescue(&journal, &journal.entries[index], &verified, &pins)?;
-            if journal.entries[index].disposition != "pending" {
-                return Err(failure("fresh linked apply encountered nonpending entry"));
+        let mut next = 0;
+        while next < journal.entries.len() {
+            let start = next;
+            let root_step = journal.entries[start].kind == "managed-root";
+            let end = if root_step {
+                start + 1
+            } else {
+                (start..journal.entries.len().min(start + RETENTION_COHORT_ENTRIES))
+                    .find(|index| journal.entries[*index].kind == "managed-root")
+                    .unwrap_or(journal.entries.len().min(start + RETENTION_COHORT_ENTRIES))
+            };
+            let mut run = |retained_check: &dyn Fn() -> Result<(), CheckpointError>| {
+                for index in start..end {
+                    self.check_rescue(
+                        &journal,
+                        &journal.entries[index],
+                        &verified,
+                        retained_check,
+                    )?;
+                    if journal.entries[index].disposition != "pending" {
+                        return Err(failure("fresh linked apply encountered nonpending entry"));
+                    }
+                    let entry = journal.entries[index].clone();
+                    match entry.kind.as_str() {
+                        "file" => {
+                            let (protected, source) = if entry.source_role == "worktree" {
+                                (&self.protected, &admission.source)
+                            } else {
+                                (&self.admin_protected, &admission.git)
+                            };
+                            let slot = entry.slot()?;
+                            let prepared = match metadata_role(&entry.source_role, &entry.path) {
+                                Some(role) => {
+                                    protected.prepare_linked_metadata(source, role, slot)?
+                                }
+                                None => protected.prepare_regular(source, &entry.path, slot)?,
+                            };
+                            if prepared.identity() != entry.identity {
+                                return Err(failure("admitted linked file identity changed"));
+                            }
+                            self.set(
+                                &mut journal,
+                                index,
+                                "prepared",
+                                boundary,
+                                "linked-move-intent-durable",
+                            )?;
+                            let mut moved = prepared.move_into_slot_observed(boundary)?;
+                            self.set(
+                                &mut journal,
+                                index,
+                                "moved",
+                                boundary,
+                                "linked-moved-durable",
+                            )?;
+                            self.check_rescue(&journal, &entry, &verified, retained_check)?;
+                            self.set(
+                                &mut journal,
+                                index,
+                                "delete-intent",
+                                boundary,
+                                "linked-delete-intent-durable",
+                            )?;
+                            moved.compare_and_unlink_observed(
+                                entry.size,
+                                &entry.hash,
+                                entry.mode,
+                                MAX_FILE_BYTES,
+                                boundary,
+                            )?;
+                            self.set(
+                                &mut journal,
+                                index,
+                                "removed",
+                                boundary,
+                                "linked-removed-durable",
+                            )?;
+                        }
+                        "directory" => {
+                            let (protected, source) = if entry.source_role == "worktree" {
+                                (&self.protected, &admission.source)
+                            } else {
+                                (&self.admin_protected, &admission.git)
+                            };
+                            let scope = directory_scope(&entry.source_role, &entry.path)?;
+                            let prepared = protected.prepare_empty_directory(
+                                source,
+                                &entry.path,
+                                scope,
+                                entry.slot()?,
+                            )?;
+                            if prepared.identity() != entry.identity {
+                                return Err(failure("admitted linked directory identity changed"));
+                            }
+                            self.set(
+                                &mut journal,
+                                index,
+                                "prepared",
+                                boundary,
+                                "linked-directory-intent-durable",
+                            )?;
+                            let mut moved = prepared.move_into_slot_observed(boundary)?;
+                            self.set(
+                                &mut journal,
+                                index,
+                                "moved",
+                                boundary,
+                                "linked-directory-moved-durable",
+                            )?;
+                            self.check_rescue(&journal, &entry, &verified, retained_check)?;
+                            self.set(
+                                &mut journal,
+                                index,
+                                "delete-intent",
+                                boundary,
+                                "linked-directory-delete-intent-durable",
+                            )?;
+                            moved.remove_if_empty_matching_mode_observed(entry.mode, boundary)?;
+                            self.set(
+                                &mut journal,
+                                index,
+                                "removed",
+                                boundary,
+                                "linked-directory-removed-durable",
+                            )?;
+                        }
+                        "managed-root" => {
+                            self.set(
+                                &mut journal,
+                                index,
+                                "root-intent",
+                                boundary,
+                                "linked-root-intent-durable",
+                            )?;
+                            if entry.source_role == "worktree-parent" {
+                                admission
+                                    .source_root
+                                    .remove_if_empty_matching_mode_observed(entry.mode, boundary)?;
+                            } else {
+                                admission
+                                    .git_root
+                                    .remove_if_empty_matching_mode_observed(entry.mode, boundary)?;
+                            }
+                            self.set(
+                                &mut journal,
+                                index,
+                                "removed",
+                                boundary,
+                                "linked-root-removed-durable",
+                            )?;
+                        }
+                        _ => return Err(failure("unknown linked effect kind")),
+                    }
+                }
+                Ok(())
+            };
+            if root_step {
+                // Root boundaries keep their existing individual lifecycle.
+                run(&|| pins.retained_membership(&verified.generation))?;
+            } else {
+                pins.with_retained_membership(&verified.generation, |retained| {
+                    run(&|| retained.check())
+                })?;
             }
-            let entry = journal.entries[index].clone();
-            match entry.kind.as_str() {
-                "file" => {
-                    let (protected, source) = if entry.source_role == "worktree" {
-                        (&self.protected, &admission.source)
-                    } else {
-                        (&self.admin_protected, &admission.git)
-                    };
-                    let slot = entry.slot()?;
-                    let prepared = match metadata_role(&entry.source_role, &entry.path) {
-                        Some(role) => protected.prepare_linked_metadata(source, role, slot)?,
-                        None => protected.prepare_regular(source, &entry.path, slot)?,
-                    };
-                    if prepared.identity() != entry.identity {
-                        return Err(failure("admitted linked file identity changed"));
-                    }
-                    self.set(
-                        &mut journal,
-                        index,
-                        "prepared",
-                        boundary,
-                        "linked-move-intent-durable",
-                    )?;
-                    let mut moved = prepared.move_into_slot_observed(boundary)?;
-                    self.set(
-                        &mut journal,
-                        index,
-                        "moved",
-                        boundary,
-                        "linked-moved-durable",
-                    )?;
-                    self.check_rescue(&journal, &entry, &verified, &pins)?;
-                    self.set(
-                        &mut journal,
-                        index,
-                        "delete-intent",
-                        boundary,
-                        "linked-delete-intent-durable",
-                    )?;
-                    moved.compare_and_unlink_observed(
-                        entry.size,
-                        &entry.hash,
-                        entry.mode,
-                        MAX_FILE_BYTES,
-                        boundary,
-                    )?;
-                    self.set(
-                        &mut journal,
-                        index,
-                        "removed",
-                        boundary,
-                        "linked-removed-durable",
-                    )?;
-                }
-                "directory" => {
-                    let (protected, source) = if entry.source_role == "worktree" {
-                        (&self.protected, &admission.source)
-                    } else {
-                        (&self.admin_protected, &admission.git)
-                    };
-                    let scope = directory_scope(&entry.source_role, &entry.path)?;
-                    let prepared = protected.prepare_empty_directory(
-                        source,
-                        &entry.path,
-                        scope,
-                        entry.slot()?,
-                    )?;
-                    if prepared.identity() != entry.identity {
-                        return Err(failure("admitted linked directory identity changed"));
-                    }
-                    self.set(
-                        &mut journal,
-                        index,
-                        "prepared",
-                        boundary,
-                        "linked-directory-intent-durable",
-                    )?;
-                    let mut moved = prepared.move_into_slot_observed(boundary)?;
-                    self.set(
-                        &mut journal,
-                        index,
-                        "moved",
-                        boundary,
-                        "linked-directory-moved-durable",
-                    )?;
-                    self.check_rescue(&journal, &entry, &verified, &pins)?;
-                    self.set(
-                        &mut journal,
-                        index,
-                        "delete-intent",
-                        boundary,
-                        "linked-directory-delete-intent-durable",
-                    )?;
-                    moved.remove_if_empty_matching_mode_observed(entry.mode, boundary)?;
-                    self.set(
-                        &mut journal,
-                        index,
-                        "removed",
-                        boundary,
-                        "linked-directory-removed-durable",
-                    )?;
-                }
-                "managed-root" => {
-                    self.set(
-                        &mut journal,
-                        index,
-                        "root-intent",
-                        boundary,
-                        "linked-root-intent-durable",
-                    )?;
-                    if entry.source_role == "worktree-parent" {
-                        admission
-                            .source_root
-                            .remove_if_empty_matching_mode_observed(entry.mode, boundary)?;
-                    } else {
-                        admission
-                            .git_root
-                            .remove_if_empty_matching_mode_observed(entry.mode, boundary)?;
-                    }
-                    self.set(
-                        &mut journal,
-                        index,
-                        "removed",
-                        boundary,
-                        "linked-root-removed-durable",
-                    )?;
-                }
-                _ => return Err(failure("unknown linked effect kind")),
-            }
+            next = end;
         }
         journal.value(&self.config)
     }
@@ -932,7 +966,9 @@ impl LinkedSession {
                     "linked entry is ambiguous or not moved; retain all data and parent pin",
                 ));
             }
-            self.check_rescue(&journal, &entry, &verified, &pins)?;
+            self.check_rescue(&journal, &entry, &verified, &|| {
+                pins.retained_membership(&verified.generation)
+            })?;
             let protected = if entry.source_role == "worktree" {
                 &self.protected
             } else {
@@ -1149,6 +1185,22 @@ impl LinkedSession {
             "Archived Git pointers retain their original bytes; relocation is a separate operation on recovered copies.",
         ].into_iter().map(JsonValue::from).collect()));
         Ok(value)
+    }
+
+    /// Explicit operator intent for one exact archive release. This is a stale
+    /// request guard, not authentication: the caller still holds trusted broker
+    /// authority. It never permits a preserved/incomplete operation to finish.
+    /// The executor guard keeps the journal stable until `finish`; the store
+    /// independently rechecks current generation/union before pin release.
+    pub fn finish_authorized(
+        &self,
+        authorization: &JsonObject,
+        now_ms: u64,
+        boundary: &dyn Fn(&str),
+    ) -> Result<JsonObject, CheckpointError> {
+        let journal = Journal::read(&self.authority, &self.config)?;
+        release::validate_authorization(authorization, &journal.value(&self.config)?)?;
+        self.finish(now_ms, boundary)
     }
 
     /// Commit actual workspace state before the parent's terminal receipt and
