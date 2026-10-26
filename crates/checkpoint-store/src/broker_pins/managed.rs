@@ -416,6 +416,7 @@ fn verify_closure(
     authority: &PlatformRootedDir,
     roots: &[Root],
 ) -> Result<(), CheckpointError> {
+    let _profile = checkpoint_fs::profile::span(checkpoint_fs::profile::Metric::PinClosure);
     let store = StoreReader::from_authority(root, authority)?;
     let config = read_config(root, authority)?;
     for root in roots {
@@ -567,6 +568,7 @@ impl<'a> BrokerPins<'a> {
 
     /// Restart binds the independently enrolled instance, never initializes.
     pub fn open(publisher: &'a Publisher, instance_id: &str) -> Result<Self, CheckpointError> {
+        let _profile = checkpoint_fs::profile::span(checkpoint_fs::profile::Metric::PinOpen);
         let pins = Self {
             publisher,
             instance_id: instance_id.to_string(),
@@ -586,6 +588,7 @@ impl<'a> BrokerPins<'a> {
         command: &str,
         f: impl FnOnce(&mut Registry, &PlatformRootedDir) -> Result<T, CheckpointError>,
     ) -> Result<T, CheckpointError> {
+        let _profile = checkpoint_fs::profile::span(checkpoint_fs::profile::Metric::PinLocked);
         let root = &self.publisher.paths().root;
         let authority = self.publisher.rooted();
         with_lock_on_authority(root, authority, command, |_| {
@@ -773,6 +776,7 @@ impl<'a> BrokerPins<'a> {
     /// B-private CAS and pin-aware GC remain the only store mutation paths.
     /// The affected leaf's rescue bytes still need verification before removal.
     pub fn retained_membership(&self, verified: &PinGeneration) -> Result<(), CheckpointError> {
+        let _profile = checkpoint_fs::profile::span(checkpoint_fs::profile::Metric::PinMembership);
         self.locked("broker-pin-retained", |registry, _| {
             let operation = registry
                 .operations

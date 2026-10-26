@@ -392,6 +392,7 @@ impl<'a> PreparedDirectory<'a> {
         self,
         boundary: &dyn Fn(&str),
     ) -> Result<MovedDirectory<'a>, CheckpointError> {
+        let _profile = crate::profile::span(crate::profile::Metric::NamespaceMove);
         let (fresh_parent, fresh_name) =
             self.protected
                 .source_parent_as(self.source, &self.source_rel, self.scope.owner())?;
@@ -538,6 +539,7 @@ impl MovedDirectory<'_> {
         expected_mode: Option<u32>,
         boundary: &dyn Fn(&str),
     ) -> Result<(), CheckpointError> {
+        let _profile = crate::profile::span(crate::profile::Metric::NamespaceRmdir);
         self.revalidate()?;
         // No traversal or recursive cleanup. Kernel emptiness is decisive
         // even when an old U dirfd introduces a new entry after our check.
@@ -834,6 +836,7 @@ impl ManagedRootBoundary {
         expected_mode: Option<u32>,
         boundary: &dyn Fn(&str),
     ) -> Result<(), CheckpointError> {
+        let _profile = crate::profile::span(crate::profile::Metric::NamespaceRmdir);
         self.revalidate_child()?;
         if let Some(mode) = expected_mode {
             require_directory_mode(&self.child, mode)?;

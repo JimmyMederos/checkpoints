@@ -446,6 +446,8 @@ impl StoreLock {
     /// Acquire the lock for `command`. At most two
     /// claim attempts; every reclaim is recorded as a notice datum.
     pub fn acquire(&mut self, command: &str) -> Result<(), CheckpointError> {
+        #[cfg(feature = "broker-prototype")]
+        let _profile = checkpoint_fs::profile::span(checkpoint_fs::profile::Metric::LockAcquire);
         // Ensure the store root itself.
         if self.authority.is_none() {
             std::fs::create_dir_all(&self.root)
@@ -591,6 +593,9 @@ impl StoreLock {
         command: &str,
         wait: Option<Duration>,
     ) -> Result<(), CheckpointError> {
+        #[cfg(feature = "broker-prototype")]
+        let _profile =
+            checkpoint_fs::profile::span(checkpoint_fs::profile::Metric::LockAcquireWaiting);
         let Some(limit) = wait else {
             return self.acquire(command);
         };
@@ -620,6 +625,8 @@ impl StoreLock {
     /// on disk is somebody else's now); the `lock-not-ours-at-release` notice
     /// records it either way.
     pub fn release(&mut self) -> Result<bool, CheckpointError> {
+        #[cfg(feature = "broker-prototype")]
+        let _profile = checkpoint_fs::profile::span(checkpoint_fs::profile::Metric::LockRelease);
         if !self.held {
             return Ok(false);
         }
@@ -1487,7 +1494,11 @@ fn sync_root_dir(root: &Path) -> Result<(), CheckpointError> {
     #[cfg(unix)]
     {
         std::fs::File::open(root)
-            .and_then(|dir| dir.sync_all())
+            .and_then(|dir| {
+                #[cfg(feature = "broker-prototype")]
+                let _profile = checkpoint_fs::profile::sync_span(false);
+                dir.sync_all()
+            })
             .map_err(|e| io_err(e, "sync store root dir", &root.display().to_string()))
     }
     #[cfg(not(unix))]

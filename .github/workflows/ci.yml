@@ -112,6 +112,8 @@ jobs:
       - if: matrix.os == 'linux'
         run: cargo test --locked -p checkpoint-fs --features broker-prototype --test public_contract
       - if: matrix.os == 'linux'
+        run: cargo test --locked -p checkpoint-fs --features broker-prototype --test profile_diagnostics
+      - if: matrix.os == 'linux'
         run: cargo test --locked -p checkpoint-recover --features linked-archive-prototype --test linked_archive --test linked_bundle
 
 

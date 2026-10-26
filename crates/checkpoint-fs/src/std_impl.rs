@@ -456,6 +456,8 @@ impl DirHandle for StdDir {
     }
 
     fn sync_dir(&self) -> io::Result<bool> {
+        #[cfg(feature = "broker-prototype")]
+        let _profile = crate::profile::sync_span(false);
         // fsync on a directory handle is a real POSIX guarantee (R5).
         self.file.sync_all()?;
         Ok(true)

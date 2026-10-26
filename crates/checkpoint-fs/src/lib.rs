@@ -37,6 +37,8 @@ pub mod lockfile;
 pub mod mounts;
 pub mod ntfs;
 pub mod path;
+#[cfg(feature = "broker-prototype")]
+pub mod profile;
 pub mod rooted;
 
 pub use backend::{
