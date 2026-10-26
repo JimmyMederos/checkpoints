@@ -35,6 +35,7 @@ const OLD: &str = SLOT_FILE_NAME;
 
 mod custody;
 mod linked;
+mod permissions;
 mod resources;
 pub use custody::read_supervisor_handover_pipe;
 pub use linked::{

@@ -209,6 +209,7 @@ fn fs_owned_refusal_snapshot_is_exact() {
         "fs/broker-mount-mismatch",
         "fs/broker-mount-unavailable",
         "fs/broker-move-sync-failed",
+        "fs/broker-parent-permission",
         "fs/broker-principals",
         "fs/broker-protected-acl",
         "fs/broker-protected-metadata",

@@ -350,6 +350,13 @@ impl LinkedSession {
         {
             return Err(failure("linked removal plan exceeds 2048 entries"));
         }
+        // Observe effective mutation permission for each distinct parent in
+        // the full removal scope before publishing rescue archives. This is
+        // not a reservation: later kernel effects retain all existing checks.
+        preflight_mutation_parents(&self.protected, &source, &worktree_inventory, "worktree")?;
+        preflight_mutation_parents(&self.admin_protected, &git, &admin_inventory, "admin")?;
+        source_root.preflight_parent_access()?;
+        git_root.preflight_parent_access()?;
         let mut files = Vec::new();
         let mut directories = Vec::new();
         let (worktree_checkpoint, worktree_rows) = self.archive(
@@ -1402,6 +1409,49 @@ fn inventory(
     }
     root.revalidate_binding()?;
     Ok(Inventory(rows))
+}
+
+fn preflight_mutation_parents(
+    protected: &ProtectedRoot,
+    root: &PlatformRootedDir,
+    inventory: &Inventory,
+    role: &str,
+) -> Result<(), CheckpointError> {
+    let mut checked = std::collections::BTreeSet::new();
+    for (path, row) in &inventory.0 {
+        let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+        if !checked.insert(parent) {
+            continue;
+        }
+        let expected = if parent.is_empty() {
+            root.identity()
+        } else {
+            let parent = inventory
+                .0
+                .get(parent)
+                .ok_or_else(|| failure("mutation parent missing from complete inventory"))?;
+            if parent.kind != "directory" {
+                return Err(failure("mutation parent is not a directory"));
+            }
+            parent.identity
+        };
+        if row.kind == "directory" {
+            protected.preflight_directory_parent_access(
+                root,
+                path,
+                directory_scope(role, path)?,
+                expected,
+            )?;
+        } else if let Some(metadata) = metadata_role(role, path) {
+            protected.preflight_metadata_parent_access(root, metadata, expected)?;
+        } else if role == "worktree" {
+            ordinary_path(path)?;
+            protected.preflight_regular_parent_access(root, path, expected)?;
+        } else {
+            return Err(failure("unsupported per-worktree metadata file"));
+        }
+    }
+    Ok(())
 }
 
 fn ordinary_path(path: &str) -> Result<(), CheckpointError> {
