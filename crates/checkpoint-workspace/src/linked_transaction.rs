@@ -459,6 +459,8 @@ impl LinkedSession {
             common_checkpoint,
             generation: 1,
             state: "active".to_string(),
+            plan_integrity: String::new(),
+            plan_digest: String::new(),
         };
         journal.checkpoint_ids.sort();
         journal.checkpoint_ids.dedup();
@@ -861,8 +863,8 @@ impl LinkedSession {
         boundary: &dyn Fn(&str),
         label: &str,
     ) -> Result<(), CheckpointError> {
-        journal.entries[index].disposition = disposition.to_string();
-        journal.write(&self.authority, &self.config)?;
+        journal.advance(index, disposition)?;
+        journal.write_progress(&self.authority, &self.config, index)?;
         boundary(label);
         Ok(())
     }
