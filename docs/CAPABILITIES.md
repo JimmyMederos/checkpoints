@@ -87,9 +87,10 @@ archive for every leaf. It relies on the prototype's B-private immutable CAS and
 pin-aware GC; membership alone is not blob-integrity evidence. Initial admission,
 preservation and finalization still verify complete closure. Existing 256 removal
 entry, 2048 archive entry, 16 MiB file and 128 MiB archive bounds remain; this change
-does not qualify large repositories by increasing constants. Each per-entry transition publishes a separately stamped record bounded to
+does not qualify large repositories by increasing constants. New version 3 operations publish each per-entry transition as a separately stamped record bounded to
 4 KiB, bound to the exact immutable plan, operation, entry and pin generation.
 Inspection reconstructs acknowledged progress; missing progress never proves
 removal. Initial and terminal transitions still publish the complete bounded
 operation record, including all outcomes required by the independent pin-release
-verifier. The 256-entry admission bound remains pending new qualification.
+verifier. Legacy version 2 operations continue to publish full journals; old readers refuse
+version 3. The 256-entry admission bound remains pending new qualification.

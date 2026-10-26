@@ -176,6 +176,13 @@ pub fn linked_plan_digest(object: &JsonObject) -> Result<String, CheckpointError
         ));
     }
     let mut projection = JsonObject::new();
+    match object.get("version").and_then(JsonValue::as_int) {
+        Some(2) => {} // Preserve existing v2 digests exactly.
+        Some(3) => {
+            projection.set("version", JsonValue::Int(3));
+        }
+        _ => return Err(pin_error("unsupported linked operation format")),
+    }
     for key in BINDINGS {
         projection.set(
             *key,
@@ -198,7 +205,7 @@ pub(super) fn load_plan(
     )?;
     let digest = linked_plan_digest(&plan)?;
     let store = authority.identity();
-    if plan.get("version") != Some(&JsonValue::Int(LINKED_VERSION))
+    if !matches!(plan.get("version").and_then(JsonValue::as_int), Some(2 | 3))
         || field(&plan, "instance_id")? != registry.instance
         || field(&plan, "operation_id")? != operation_id
         || field(&plan, "project_id")? != registry.project
@@ -320,7 +327,7 @@ impl<'a> BrokerPins<'a> {
                 &format!("linked-ops/{operation_id}.json"),
                 TERMINAL_BUDGET,
             )?;
-            if terminal.get("version") != Some(&JsonValue::Int(LINKED_VERSION))
+            if terminal.get("version") != plan.get("version")
                 || field(&terminal, "state")? != "complete"
                 || field(&terminal, "plan_digest")? != digest
                 || linked_plan_digest(&terminal)? != digest

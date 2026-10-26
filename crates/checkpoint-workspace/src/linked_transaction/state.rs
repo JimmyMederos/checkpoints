@@ -164,6 +164,7 @@ pub(super) struct Journal {
     pub common_checkpoint: String,
     pub generation: u64,
     pub state: String,
+    pub format: i64,
     // Cached once from the immutable plan, never rebuilt per effect.
     pub plan_integrity: String,
     pub plan_digest: String,
@@ -206,7 +207,7 @@ pub(super) fn id_value(identity: HandleIdentity) -> JsonValue {
 
 fn projection(config: &LinkedConfig) -> Result<JsonObject, CheckpointError> {
     Ok(JsonObject::from([
-        ("version", JsonValue::Int(2)),
+        ("version", JsonValue::Int(3)),
         ("instance_id", JsonValue::from(config.instance_id.clone())),
         ("operation_id", JsonValue::from(config.operation_id.clone())),
         ("project_id", JsonValue::from(config.project_id.clone())),
@@ -303,6 +304,7 @@ pub(super) fn write_plan(
 impl Journal {
     pub fn value(&self, config: &LinkedConfig) -> Result<JsonObject, CheckpointError> {
         let mut value = projection(config)?;
+        value.set("version", JsonValue::Int(self.format));
         value.set(
             "entries",
             JsonValue::Array(self.entries.iter().map(Entry::value).collect()),
@@ -402,7 +404,16 @@ impl Journal {
         config: &LinkedConfig,
         index: usize,
     ) -> Result<(), CheckpointError> {
-        if self.state != "active" || self.plan_integrity.is_empty() || self.plan_digest.is_empty() {
+        // A v2 operation remains a full-journal operation for its lifetime.
+        // Old readers cannot see sidecars, so never create them under v2.
+        if self.format == 2 {
+            return self.write(authority, config);
+        }
+        if self.format != 3
+            || self.state != "active"
+            || self.plan_integrity.is_empty()
+            || self.plan_digest.is_empty()
+        {
             return Err(failure("linked progress has no immutable plan binding"));
         }
         authority.durable_write(
@@ -465,7 +476,11 @@ impl Journal {
         let mut journal = Self::decode(&current, &plan, config)?;
         // Only acknowledged, individually bound progress is overlaid. Missing
         // files retain the aggregate outcome; absence never means removed.
-        for index in 0..journal.entries.len() {
+        for index in 0..if journal.format == 3 {
+            journal.entries.len()
+        } else {
+            0
+        } {
             if let Some(progress) = read_stamped_optional(
                 authority,
                 &journal.progress_path(config, index),
@@ -506,7 +521,13 @@ impl Journal {
         plan: &JsonObject,
         config: &LinkedConfig,
     ) -> Result<Self, CheckpointError> {
-        for (key, value) in projection(config)?.iter() {
+        let format = number(plan, "version")?;
+        if !matches!(format, 2 | 3) || current.get("version") != plan.get("version") {
+            return Err(failure("unsupported or changed linked journal format"));
+        }
+        let mut expected = projection(config)?;
+        expected.set("version", JsonValue::Int(format as i64));
+        for (key, value) in expected.iter() {
             if plan.get(key) != Some(value) || current.get(key) != Some(value) {
                 return Err(failure("linked journal enrollment differs from supervisor"));
             }
@@ -592,6 +613,7 @@ impl Journal {
             common_checkpoint,
             generation,
             state,
+            format: format as i64,
             plan_integrity: hash_canonical(&JsonValue::Object(omit(plan, &["integrity"])))?,
             plan_digest: digest,
         })
@@ -717,6 +739,7 @@ mod tests {
             common_checkpoint: "b".repeat(64),
             generation: 1,
             state: "active".into(),
+            format: 3,
             plan_integrity: String::new(),
             plan_digest: String::new(),
         };
@@ -731,6 +754,10 @@ mod tests {
 
     impl DiskFixture {
         fn new() -> Self {
+            Self::with_format(3)
+        }
+
+        fn with_format(format: i64) -> Self {
             use std::sync::atomic::{AtomicU64, Ordering};
             static SERIAL: AtomicU64 = AtomicU64::new(0);
             let path = std::env::temp_dir().join(format!(
@@ -741,7 +768,8 @@ mod tests {
             std::fs::create_dir(&path).unwrap();
             let authority = PlatformRootedDir::open(&path).unwrap();
             authority.ensure_dir_all("linked-ops").unwrap();
-            let (config, journal) = fixture();
+            let (config, mut journal) = fixture();
+            journal.format = format;
             write_plan(&authority, &config, &journal).unwrap();
             journal.write(&authority, &config).unwrap();
             Self {
@@ -770,6 +798,58 @@ mod tests {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.path).unwrap();
         }
+    }
+
+    #[test]
+    fn legacy_v2_progress_stays_full_journal_and_preserves_exact_outcomes() {
+        let disk = DiskFixture::with_format(2);
+        let mut journal = disk.read().unwrap();
+        assert_eq!(journal.format, 2);
+        for disposition in ["prepared", "moved", "delete-intent"] {
+            journal.advance(0, disposition).unwrap();
+            journal
+                .write_progress(&disk.authority, &disk.config, 0)
+                .unwrap();
+            assert!(!disk
+                .path
+                .join(journal.progress_path(&disk.config, 0))
+                .exists());
+            let aggregate = read_stamped(&disk.authority, &journal_path(&disk.config)).unwrap();
+            assert_eq!(aggregate.get("version"), Some(&JsonValue::Int(2)));
+            assert_eq!(disk.read().unwrap().entries[0].disposition, disposition);
+        }
+        // v2 authority never consumes sidecars, even ones a newer writer would
+        // reject. Its full aggregate remains the complete source of outcomes.
+        disk.authority
+            .durable_write(
+                &journal.progress_path(&disk.config, 0),
+                b"not v2 authority",
+                PublishOptions::DURABLE,
+            )
+            .unwrap();
+        journal.state = "preserved".into();
+        for _ in 0..2 {
+            journal.write(&disk.authority, &disk.config).unwrap();
+            let preserved = disk.read().unwrap();
+            assert_eq!(preserved.format, 2);
+            assert_eq!(preserved.state, "preserved");
+            assert_eq!(preserved.entries[0].disposition, "delete-intent");
+            assert_eq!(preserved.entries[1].disposition, "pending");
+        }
+    }
+
+    #[test]
+    fn journal_format_is_bound_to_plan_and_v3_has_distinct_membership_digest() {
+        let (config, mut journal) = fixture();
+        let v3 = journal.value(&config).unwrap();
+        journal.format = 2;
+        let v2 = journal.value(&config).unwrap();
+        assert_ne!(v3.get("plan_digest"), v2.get("plan_digest"));
+        assert!(Journal::decode(&v2, &v3, &config).is_err());
+        assert!(Journal::decode(&v3, &v2, &config).is_err());
+        let mut unknown = v3;
+        unknown.set("version", JsonValue::Int(4));
+        assert!(Journal::decode(&unknown, &unknown, &config).is_err());
     }
 
     #[test]

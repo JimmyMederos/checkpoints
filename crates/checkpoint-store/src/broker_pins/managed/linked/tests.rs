@@ -437,3 +437,36 @@ fn linked_protocol_separation_and_registry_version_mismatch_are_fail_closed() {
     write_object(&publisher, REGISTRY_FILE, &original, true);
     assert!(BrokerPins::enable_fresh(&publisher, "instance").is_err());
 }
+
+#[test]
+fn v2_and_v3_plans_require_their_own_complete_terminal_format() {
+    for version in [2, 3] {
+        let fixture = Fixture::new();
+        let publisher = fixture.publisher();
+        let pins = BrokerPins::enable_fresh_linked(&publisher, "instance").unwrap();
+        let (a, _) = record(&publisher, b"complete rescue");
+        let mut plan = linked_plan(&publisher, std::slice::from_ref(&a));
+        plan.set("version", JsonValue::Int(version));
+        plan.set(
+            "plan_digest",
+            JsonValue::from(linked_plan_digest(&plan).unwrap()),
+        );
+        write_plan(&publisher, &plan);
+        let receipt = pins.begin_linked("linked-op", &[a]).unwrap();
+        let terminal = completed(&plan, &receipt);
+        let mut mismatched = terminal.clone();
+        mismatched.set("version", JsonValue::Int(if version == 2 { 3 } else { 2 }));
+        write_object(&publisher, "linked-ops/linked-op.json", &mismatched, true);
+        write_object(
+            &publisher,
+            "workspaces/ws-abcd.json",
+            &workspace(&plan, &receipt),
+            false,
+        );
+        assert!(pins.finish_linked("linked-op").is_err());
+        assert_eq!(pins.snapshot("linked-op").unwrap(), receipt);
+        write_object(&publisher, "linked-ops/linked-op.json", &terminal, true);
+        pins.finish_linked("linked-op").unwrap();
+        assert!(pins.snapshot("linked-op").is_err());
+    }
+}

@@ -459,6 +459,7 @@ impl LinkedSession {
             common_checkpoint,
             generation: 1,
             state: "active".to_string(),
+            format: 3,
             plan_integrity: String::new(),
             plan_digest: String::new(),
         };
