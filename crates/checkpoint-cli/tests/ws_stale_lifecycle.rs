@@ -656,3 +656,80 @@ fn moving_a_tree_back_clears_its_release() {
     assert!(action(&doc, "w1").is_none(), "not taken again");
     assert!(tree.join("src/lib.rs").exists());
 }
+
+/// Re-review finding 1: a purge that crashed before its delete can still be
+/// moved back, and `ws list` says what to do.
+#[test]
+fn a_purge_that_crashed_before_deleting_can_be_moved_back() {
+    if !sudo_ok("purge-crash-back") {
+        return;
+    }
+    let sb = Sandbox::new("stale-purge-crash");
+    let tree = sb.tree("w1");
+    let id = sb.adopt(&tree);
+    stale_yes(&sb, &["--grace", "0s"]);
+    let crashed = sb.ckpt_crash(
+        "ws-reclaim:trash-verified-rescue-unstamped",
+        &[
+            "ws",
+            "reclaim",
+            "--stale",
+            "--yes",
+            "--sudo-scan",
+            "--idle",
+            "0s",
+        ],
+    );
+    assert_ne!(crashed.code, 0);
+    let record = sb.record(&id);
+    assert_eq!(text(&record, &["reclaim", "phase"]), "purging");
+    let list = sb.ckpt(&["ws", "list"]);
+    assert!(
+        list.stdout.contains("a purge stopped part way"),
+        "{}",
+        list.stdout
+    );
+    let plain = sb.ckpt(&["ws", "reclaim", "w1", "--yes"]);
+    assert!(plain.stderr.contains("ws/quarantined"), "{}", plain.stderr);
+    let back = sb.ckpt(&["ws", "reclaim", "w1", "--move-back"]);
+    assert_eq!(back.code, 0, "{}{}", back.stdout, back.stderr);
+    assert!(tree.join("src/lib.rs").exists());
+    assert_eq!(text(&sb.record(&id), &["state"]), "ready");
+}
+
+/// Re-review finding 2: a purge whose content check passed and whose delete
+/// crashed part way is finished by the timer's `--purge-only` run.
+#[test]
+fn a_purge_that_crashed_mid_delete_is_finished_by_purge_only() {
+    if !sudo_ok("purge-crash-finish") {
+        return;
+    }
+    let sb = Sandbox::new("stale-purge-finish");
+    let tree = sb.tree("w1");
+    let id = sb.adopt(&tree);
+    stale_yes(&sb, &["--grace", "0s"]);
+    let crashed = sb.ckpt_crash(
+        "ws-reclaim:mid-delete",
+        &[
+            "ws",
+            "reclaim",
+            "--stale",
+            "--yes",
+            "--sudo-scan",
+            "--idle",
+            "0s",
+        ],
+    );
+    assert_ne!(crashed.code, 0);
+    assert_eq!(text(&sb.record(&id), &["reclaim", "phase"]), "deleting");
+    let (_, doc) = stale_yes(&sb, &["--purge-only"]);
+    assert_eq!(verdict(&doc, "w1"), "finish");
+    assert_eq!(
+        text(action(&doc, "w1").unwrap(), &["result"]),
+        "purged",
+        "{doc:?}"
+    );
+    assert_eq!(text(&sb.record(&id), &["state"]), "reclaimed");
+    let back = sb.restored(&id, &sb.0.join("recovered"));
+    assert!(back.iter().any(|(p, _)| p == "docs/notes.md"), "{back:?}");
+}

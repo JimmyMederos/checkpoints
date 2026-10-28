@@ -311,6 +311,11 @@ pub(crate) fn cmd_ws_reclaim_stale(
                 "purge",
                 reclaim::purge(&registry, &ident, j.record.clone(), &stale),
             )),
+            "finish" => Some((
+                "purge",
+                reclaim::plan(&registry, j.record.clone(), &ReclaimOptions::default())
+                    .and_then(|plan| reclaim::execute(&registry, &ident, plan)),
+            )),
             "interrupted" => Some((
                 "quarantine",
                 reclaim::plan(&registry, j.record.clone(), &STALE_PLAN)
@@ -478,6 +483,17 @@ fn judge(
     }
     let stale_info = record.reclaim.as_ref().filter(|i| i.due_at.is_some());
     let reclaiming = record.state == "reclaiming";
+    // A purge whose content check passed and whose delete stopped part way:
+    // finished as an ordinary reclaim finishes (the timer's job too).
+    if reclaiming && stale_info.is_some_and(|i| i.phase == "deleting") {
+        judged.stage = Some("finish");
+        judged.reasons.push(Reason::skip(
+            "ws/quarantined",
+            "its purge matched the rescue and its delete stopped part way; this run finishes it"
+                .to_string(),
+        ));
+        return judged;
+    }
     // A purge that stopped part way: purged again, every check repeated.
     if reclaiming && stale_info.is_some_and(|i| i.phase == "purging") {
         judged.stage = Some("due");
@@ -659,7 +675,7 @@ fn activity_reasons(
 ///   "workspaces": [ {
 ///       "workspace": { <registry record without marker_nonce> },
 ///       "verdict": "candidate" | "skip" | "cannot_tell"
-///                | "quarantined" | "due" | "held" | "interrupted",
+///                | "quarantined" | "due" | "held" | "interrupted" | "finish",
 ///       "reasons": [ { "code", "message", "cannot_tell" } ],
 ///       "idle_seconds": n | null,
 ///       "newest_change": { "at", "path" } | null,
@@ -691,7 +707,7 @@ fn stale_json(judged: &[Judged], idle: Duration, released_only: bool, damaged: u
                     frees += fb;
                 }
             }
-            "skip" | "quarantined" | "due" | "held" | "interrupted" => skipped += 1,
+            "skip" | "quarantined" | "due" | "held" | "interrupted" | "finish" => skipped += 1,
             _ => unknown += 1,
         }
         let mut o = JsonObject::new();
@@ -838,6 +854,7 @@ fn stale_lines(
                     "due" => "DUE ",
                     "held" => "HELD",
                     "interrupted" => "REDO",
+                    "finish" => "DUE ",
                     _ => "????",
                 };
                 lines.push(format!("  {label}  {}{released}{quiet}", r.name));

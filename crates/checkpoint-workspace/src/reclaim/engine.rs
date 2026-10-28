@@ -687,6 +687,7 @@ impl<'a> Run<'a> {
     /// Put the record back to `ready` after a rename that did not happen.
     fn rollback_intent(&self) -> Result<(), CheckpointError> {
         let op = self.op.clone();
+        let stale = self.stale.is_some();
         // The tree is back at its path: a quarantine lock of this operation
         // goes (only that one; H114).
         if let Some(cleanup) = self.current().reclaim.and_then(|i| i.vcs_cleanup) {
@@ -697,6 +698,11 @@ impl<'a> Run<'a> {
                 if r.reclaim.as_ref().is_some_and(|i| i.op == op) {
                     r.state = STATE_READY.to_string();
                     r.reclaim = None;
+                    // A stale reclaim stopped because the tree is in use or
+                    // changed: it is not done with, whatever its release said.
+                    if stale {
+                        r.released_at = None;
+                    }
                 }
                 Ok(())
             })
@@ -1125,6 +1131,12 @@ impl<'a> Run<'a> {
 
     /// [`Self::undo_rename`] refusing with `code`.
     fn undo_rename_as(&self, trash: &Trash, why: &str, code: &'static str) -> CheckpointError {
+        // A purge never moves the tree back on its own: whatever stops it
+        // (a check that cannot be completed, a refusing history, a change)
+        // holds the tree in quarantine, where `--move-back` returns it.
+        if self.purging {
+            return self.hold(why);
+        }
         let back = trash.parent.rename_noreplace(&trash.rel(), &trash.name);
         match back {
             Ok(()) => match self.rollback_intent() {
@@ -1921,19 +1933,31 @@ fn iso_after(after: std::time::Duration) -> String {
 /// A quarantined (or quarantining) workspace that an ordinary reclaim was
 /// asked to finish: it waits for its purge.
 pub(crate) fn quarantine_pending(record: &Record) -> CheckpointError {
-    let due = record
-        .reclaim
-        .as_ref()
-        .and_then(|i| i.due_at.clone())
-        .unwrap_or_default();
-    refusal(
-        "ws/quarantined",
-        format!(
+    let info = record.reclaim.as_ref();
+    let due = info.and_then(|i| i.due_at.clone()).unwrap_or_default();
+    let in_trash = info.is_some_and(|i| Path::new(&i.trash_path).exists());
+    let message = match info.map(|i| i.phase.as_str()) {
+        Some(PHASE_PURGING) => format!(
+            "a purge of {} stopped part way; `ckpt ws reclaim --stale --yes` purges it again \
+             (every check repeated), `ckpt ws reclaim {} --move-back` returns it",
+            record.name, record.name
+        ),
+        Some(PHASE_INTENT) if !in_trash => format!(
+            "a stale reclaim of {} stopped before moving it into quarantine; `ckpt ws reclaim \
+             --stale --yes` continues it (every check repeated), `ckpt ws reclaim {} \
+             --move-back` returns it to ready",
+            record.name, record.name
+        ),
+        _ => format!(
             "{} is in quarantine until {due}; `ckpt ws reclaim --stale --yes` deletes it after \
              that (if it still matches its rescue), and `ckpt ws reclaim {} --move-back` \
              returns it now",
             record.name, record.name
         ),
+    };
+    refusal(
+        "ws/quarantined",
+        message,
         JsonObject::from([
             (
                 "workspace_id",
@@ -2189,10 +2213,10 @@ pub fn purge(
 /// Its ignored output, freed when it was quarantined, does not come back.
 pub fn move_back(registry: &Registry, record: Record) -> Result<Record, CheckpointError> {
     let interrupted = record.state == STATE_RECLAIMING
-        && record
-            .reclaim
-            .as_ref()
-            .is_some_and(|i| i.due_at.is_some() && i.phase == PHASE_INTENT);
+        && record.reclaim.as_ref().is_some_and(|i| {
+            i.due_at.is_some()
+                && (i.phase == PHASE_INTENT || (i.phase == PHASE_PURGING && !i.delete_started))
+        });
     if record.state != STATE_QUARANTINED && record.state != STATE_HELD && !interrupted {
         return Err(refusal(
             "ws/not-quarantined",

@@ -587,8 +587,9 @@ moved into the trash area, looked at again (`ws/stale-changed` or
 freed, and becomes `quarantined` until `reclaim.due_at` (`--grace`, default
 `24h`). Each `due` workspace is purged: something using it, a tree that is
 not the one quarantined, or any difference between its files' content and
-the rescue holds it (`ws/stale-held`, state `held`, nothing deletes it); a
-look that cannot be completed leaves it quarantined (`ws/cannot-tell`); a
+the rescue holds it (`ws/stale-held`, state `held`, nothing deletes it); an
+activity look that cannot be completed leaves it quarantined (`ws/cannot-tell`),
+and anything that stops it later holds it; a
 tree that matches is deleted as an ordinary reclaim finishes. The document
 adds `actions`. Without `--dry-run` or `--yes` the report is printed and the
 run refuses with `ws/reclaim-needs-yes`. `--purge-only` (with `--yes`) only
@@ -596,7 +597,11 @@ purges due quarantines and takes no new tree: what a timer runs. One acting
 run (`--yes`, or `--move-back`) holds the store's stale-run lock at a time;
 another refuses with `ws/stale-busy` and does nothing. A purge under way is
 in phase `purging`; one that stopped is purged again by the next run, with
-every check repeated. A tree moved back is no longer released.
+every check repeated, or moved back with `--move-back`. A purge never moves a
+tree back by itself: anything that stops it holds the tree. One whose delete
+had begun (its content had matched) is finished by the next run, `--purge-only`
+included. A tree moved back, or sent back because it was in use, is no longer
+released.
 
 A linked git worktree's registration is locked for the quarantine, before
 the move, with the reason `ckpt-quarantine <workspace> <op>`, so `git

@@ -732,10 +732,21 @@ pub(crate) fn state_note(record: &Record) -> Option<String> {
                 .as_ref()
                 .is_some_and(|i| i.due_at.is_some()) =>
         {
-            Some(format!(
-                "RECLAIMING: a stale reclaim stopped before its quarantine; `ckpt ws reclaim --stale --yes` finishes it, `ckpt ws reclaim {} --move-back` returns it",
-                record.name
-            ))
+            let phase = record.reclaim.as_ref().map_or("", |i| i.phase.as_str());
+            Some(match phase {
+                "deleting" => format!(
+                    "RECLAIMING: its purge matched the rescue and the delete stopped part way; `ckpt ws reclaim --stale --yes` (or `ckpt ws reclaim {} --yes`) finishes it",
+                    record.name
+                ),
+                "purging" => format!(
+                    "RECLAIMING: a purge stopped part way; `ckpt ws reclaim --stale --yes` purges it again (every check repeated), `ckpt ws reclaim {} --move-back` returns it",
+                    record.name
+                ),
+                _ => format!(
+                    "RECLAIMING: a stale reclaim stopped before its quarantine; `ckpt ws reclaim --stale --yes` continues it, `ckpt ws reclaim {} --move-back` returns it",
+                    record.name
+                ),
+            })
         }
         STATE_RECLAIMING => Some(format!(
             "RECLAIMING: finish it with `ckpt ws reclaim {} --yes`",
