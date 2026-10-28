@@ -13,7 +13,8 @@
 //!
 //! - its directory sits directly under `<common>/worktrees/`;
 //! - its `gitdir` file names the `.git` path the tree had;
-//! - it is not locked.
+//! - it is not locked (a lock a stale reclaim's quarantine took itself, see
+//!   [`quarantine_lock`], does not count: it is this reclaim's).
 //!
 //! Anything else is reported (`skipped`, with why and the command to run)
 //! and never forced. The entry is removed through the same handle-relative
@@ -36,6 +37,101 @@ fn finished(cleanup: &VcsCleanup, state: &str, detail: impl Into<String>) -> Vcs
 
 /// `<parent resolved>/<name>/.git` for a `.git` path whose tree no longer
 /// exists, so it compares with a path that was resolved while it did.
+/// The reason a stale reclaim writes into a quarantined linked worktree's
+/// `locked` file (docs/HAZARDS.md H114): git then neither lists the moved
+/// worktree as prunable nor lets `git worktree prune` remove its
+/// registration while it waits.
+pub(crate) const QUARANTINE_LOCK: &str = "ckpt-quarantine";
+
+fn lock_reason(workspace_id: &str, op: &str) -> String {
+    format!("{QUARANTINE_LOCK} {workspace_id} {op}: moved into the trash area until its purge\n")
+}
+
+/// Is the registration at `admin` locked by a stale reclaim's quarantine
+/// (any workspace, any operation)? A lock of anyone else's is not.
+pub(crate) fn is_quarantine_lock(admin: &Path) -> bool {
+    std::fs::read_to_string(admin.join("locked"))
+        .is_ok_and(|text| text.starts_with(&format!("{QUARANTINE_LOCK} ")))
+}
+
+/// The recorded registration, shown to be this tree's: directly under
+/// `<common>/worktrees/`, a directory, its `gitdir` naming the tree's `.git`.
+fn proven_entry(cleanup: &VcsCleanup) -> Result<PathBuf, String> {
+    if cleanup.kind != "git-worktree" {
+        return Err("an unknown kind of version-control bookkeeping".to_string());
+    }
+    let admin = PathBuf::from(&cleanup.admin_dir);
+    let worktrees = Path::new(&cleanup.common_dir).join("worktrees");
+    if admin.parent() != Some(worktrees.as_path()) {
+        return Err(format!(
+            "{} is not directly under {}",
+            admin.display(),
+            worktrees.display()
+        ));
+    }
+    match std::fs::symlink_metadata(&admin) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err("the registration is not a directory".to_string()),
+        Err(err) => return Err(format!("the registration cannot be inspected: {err}")),
+    }
+    let said = std::fs::read_to_string(admin.join("gitdir"))
+        .map_err(|err| format!("its gitdir file cannot be read: {err}"))?;
+    if normalized(said.trim()) != normalized(&cleanup.gitdir_expect) {
+        return Err(format!(
+            "its gitdir names {}, not {}",
+            said.trim(),
+            cleanup.gitdir_expect
+        ));
+    }
+    Ok(admin)
+}
+
+/// Lock the recorded registration for a quarantine. Writes the `locked`
+/// file only when there is none (`create_new`): a lock of the user's makes
+/// this an error (the plan refuses a locked worktree before it gets here),
+/// and an existing quarantine lock of this operation is kept (a resumed run).
+pub(crate) fn quarantine_lock(
+    cleanup: &VcsCleanup,
+    workspace_id: &str,
+    op: &str,
+) -> Result<(), String> {
+    let admin = proven_entry(cleanup)?;
+    let reason = lock_reason(workspace_id, op);
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(admin.join("locked"))
+    {
+        Ok(mut file) => {
+            use std::io::Write as _;
+            file.write_all(reason.as_bytes())
+                .and_then(|()| file.sync_all())
+                .map_err(|err| format!("the lock could not be written: {err}"))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            match std::fs::read_to_string(admin.join("locked")) {
+                Ok(text) if text == reason => Ok(()),
+                _ => {
+                    Err("the worktree is locked by someone else (`git worktree lock`)".to_string())
+                }
+            }
+        }
+        Err(err) => Err(format!("the lock could not be written: {err}")),
+    }
+}
+
+/// Remove this operation's quarantine lock, and only it. Best effort: a
+/// registration that is gone or locked by someone else is left as it is.
+pub(crate) fn quarantine_unlock(cleanup: &VcsCleanup, workspace_id: &str, op: &str) {
+    let Ok(admin) = proven_entry(cleanup) else {
+        return;
+    };
+    let lock = admin.join("locked");
+    if std::fs::read_to_string(&lock).is_ok_and(|text| text == lock_reason(workspace_id, op)) {
+        let _ = std::fs::remove_file(&lock);
+    }
+}
+
 fn normalized(dotgit: &str) -> PathBuf {
     let path = Path::new(dotgit);
     let resolved = (|| {
@@ -106,7 +202,7 @@ pub fn run(cleanup: &VcsCleanup) -> VcsCleanup {
             ),
         );
     }
-    if std::fs::symlink_metadata(admin.join("locked")).is_ok() {
+    if std::fs::symlink_metadata(admin.join("locked")).is_ok() && !is_quarantine_lock(admin) {
         return finished(
             cleanup,
             "skipped",

@@ -591,7 +591,15 @@ the rescue holds it (`ws/stale-held`, state `held`, nothing deletes it); a
 look that cannot be completed leaves it quarantined (`ws/cannot-tell`); a
 tree that matches is deleted as an ordinary reclaim finishes. The document
 adds `actions`. Without `--dry-run` or `--yes` the report is printed and the
-run refuses with `ws/reclaim-needs-yes`.
+run refuses with `ws/reclaim-needs-yes`. `--purge-only` (with `--yes`) only
+purges due quarantines and takes no new tree: what a timer runs.
+
+A linked git worktree's registration is locked for the quarantine, before
+the move, with the reason `ckpt-quarantine <workspace> <op>`, so `git
+worktree prune` keeps it while it waits; the purge removes the registration,
+and moving the tree back removes that lock (only that one). A worktree the
+user locked is never quarantined (`ws/worktree-locked`). `ckpt ws list`
+shows `QUARANTINED` (until when, and where) and `HELD` (and why).
 
 An ordinary `ckpt ws reclaim <workspace>` refuses a quarantined workspace
 (`ws/quarantined`, with `due_at`) or a held one (`ws/stale-held`), and a run

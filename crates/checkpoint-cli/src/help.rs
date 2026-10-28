@@ -658,7 +658,7 @@ Changes the registry record only, never the tree.",
         usage: &[
             "ckpt ws reclaim <name|id|path> [--dry-run] [--yes] [--keep-branch]",
             "ckpt ws reclaim --stale [--dry-run] [--yes] [--idle <age>] [--grace <age>]",
-            "    [--released-only] [--sudo-scan]",
+            "    [--released-only] [--sudo-scan] [--purge-only]",
             "ckpt ws reclaim <name|id|path> --move-back",
         ],
         about: "\
@@ -710,6 +710,10 @@ cannot-tell unless --sudo-scan reads them through sudo -n.",
             (
                 "--move-back",
                 "return a quarantined or held tree to its path",
+            ),
+            (
+                "--purge-only",
+                "with --stale --yes: only purge due quarantines (for a timer)",
             ),
         ],
         exit: "3 when something could not be read or compared.",

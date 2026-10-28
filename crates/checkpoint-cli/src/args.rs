@@ -170,7 +170,7 @@ pub(crate) const TAKES_VALUE: [&str; 18] = [
 /// (which its tests pin); [`reject_unknown_flags`] is the
 /// separate check that a flag no verb reads is a typo, not a no-op. A verb
 /// that grows a flag must add it here, or it exits 2.
-pub(crate) const BOOLEAN_FLAGS: [&str; 26] = [
+pub(crate) const BOOLEAN_FLAGS: [&str; 27] = [
     "json",
     "help",
     "yes",
@@ -195,6 +195,7 @@ pub(crate) const BOOLEAN_FLAGS: [&str; 26] = [
     "released-only",
     "sudo-scan",
     "move-back",
+    "purge-only",
     "continue",
     "abort",
 ];

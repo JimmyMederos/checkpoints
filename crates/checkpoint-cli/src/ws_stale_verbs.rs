@@ -4,7 +4,8 @@
 //! ```text
 //! ckpt ws release <name|id|path> [--undo] [--store <dir>] [--json]
 //! ckpt ws reclaim --stale (--dry-run | --yes) [--idle <age>] [--grace <age>]
-//!                 [--released-only] [--sudo-scan] [--store <dir>] [--json]
+//!                 [--released-only] [--sudo-scan] [--purge-only]
+//!                 [--store <dir>] [--json]
 //! ckpt ws reclaim <name|id|path> --move-back [--store <dir>] [--json]
 //! ```
 //!
@@ -243,6 +244,9 @@ pub(crate) fn cmd_ws_reclaim_stale(
     let grace = age_flag("grace", DEFAULT_GRACE)?;
     let released_only = parsed.flag_bool("released-only");
     let sudo_scan = parsed.flag_bool("sudo-scan");
+    // Only finish quarantines that exist (what a timer runs): no new tree
+    // is taken.
+    let purge_only = parsed.flag_bool("purge-only");
     let opened = resolve_store(parsed)?;
     // As for `ws reclaim --yes`: a restore cannot begin in a workspace while
     // this run may be moving it (docs/HAZARDS.md R13).
@@ -284,6 +288,7 @@ pub(crate) fn cmd_ws_reclaim_stale(
     for j in &judged {
         let name = j.record.name.clone();
         let outcome = match j.verdict() {
+            "candidate" | "interrupted" if purge_only => None,
             "candidate" => Some((
                 "quarantine",
                 reclaim::plan(&registry, j.record.clone(), &ReclaimOptions::default())

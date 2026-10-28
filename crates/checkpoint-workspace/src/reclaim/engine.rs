@@ -525,6 +525,25 @@ impl<'a> Run<'a> {
             let _ = self.rollback_intent();
             return Err(refusal(blocker.code, blocker.message, JsonObject::new()));
         }
+        // A stale reclaim locks a linked worktree's registration BEFORE the
+        // move, so git never sees it prunable while it waits (H114).
+        if self.stale.is_some() {
+            if let Some(cleanup) = self.current().reclaim.and_then(|i| i.vcs_cleanup) {
+                if let Err(why) =
+                    super::cleanup::quarantine_lock(&cleanup, &record.workspace_id, &self.op)
+                {
+                    let _ = self.rollback_intent();
+                    return Err(refusal(
+                        "ws/worktree-locked",
+                        format!(
+                            "the git worktree registration could not be locked for the quarantine \
+                             ({why}); the tree was left in place"
+                        ),
+                        JsonObject::new(),
+                    ));
+                }
+            }
+        }
         drop(tree);
         if let Err(err) = trash.parent.rename_noreplace(&trash.name, &trash.rel()) {
             let rolled = self.rollback_intent();
@@ -664,6 +683,11 @@ impl<'a> Run<'a> {
     /// Put the record back to `ready` after a rename that did not happen.
     fn rollback_intent(&self) -> Result<(), CheckpointError> {
         let op = self.op.clone();
+        // The tree is back at its path: a quarantine lock of this operation
+        // goes (only that one; H114).
+        if let Some(cleanup) = self.current().reclaim.and_then(|i| i.vcs_cleanup) {
+            super::cleanup::quarantine_unlock(&cleanup, &self.record.workspace_id, &op);
+        }
         self.registry
             .update("ws-reclaim", &self.record.workspace_id, |r| {
                 if r.reclaim.as_ref().is_some_and(|i| i.op == op) {
@@ -2193,6 +2217,9 @@ pub fn move_back(registry: &Registry, record: Record) -> Result<Record, Checkpoi
                 JsonObject::new(),
             )
         })?;
+    if let Some(cleanup) = &info.vcs_cleanup {
+        super::cleanup::quarantine_unlock(cleanup, &record.workspace_id, &info.op);
+    }
     let now = now_iso();
     let (record, ()) = registry.update("ws-reclaim", &record.workspace_id, |r| {
         if r.reclaim.as_ref().is_some_and(|i| i.op == info.op) {

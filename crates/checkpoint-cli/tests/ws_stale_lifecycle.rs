@@ -361,3 +361,133 @@ fn a_crash_before_the_quarantine_is_recorded_never_becomes_an_early_delete() {
         "the finished quarantine freed the build output"
     );
 }
+
+/// A linked worktree of `<sb>/repos/r1` at `<ws>/wt1` on branch `feat`
+/// (pushed), with an uncommitted edit, adopted.
+fn linked_worktree(sb: &Sandbox) -> (PathBuf, PathBuf, String) {
+    let main = ws_sandbox::repo(sb, "r1");
+    ws_sandbox::with_origin(sb, &main, "r1");
+    let wt = sb.ws_dir().join("wt1");
+    ws_sandbox::git(
+        &main,
+        &["worktree", "add", "-q", "-b", "feat", wt.to_str().unwrap()],
+    );
+    ws_sandbox::git(&main, &["push", "-q", "origin", "feat"]);
+    ws_sandbox::write(&wt, "src/main.rs", "fn main() { /* edited */ }\n");
+    let id = sb.adopt(&wt);
+    (main, wt, id)
+}
+
+fn worktree_list(main: &Path) -> String {
+    ws_sandbox::git(main, &["worktree", "list", "--porcelain"])
+}
+
+/// H114: the quarantine locks the linked worktree's registration with its
+/// own reason, so `git worktree prune` leaves it; the purge removes the
+/// registration (the branch stays in the shared repository).
+#[test]
+fn a_quarantined_linked_worktree_is_locked_against_prune_and_its_purge_unregisters_it() {
+    if !sudo_ok("h114-purge") || !ws_sandbox::git_available() {
+        return;
+    }
+    let sb = Sandbox::new("stale-h114");
+    let (main, wt, id) = linked_worktree(&sb);
+    let (_, doc) = stale_yes(&sb, &["--grace", "0s"]);
+    assert_eq!(
+        text(action(&doc, "wt1").unwrap(), &["result"]),
+        "quarantined",
+        "{doc:?}"
+    );
+    let admin = main.join(".git/worktrees/wt1");
+    let lock = fs::read_to_string(admin.join("locked")).expect("locked");
+    assert!(
+        lock.starts_with(&format!("ckpt-quarantine {id} ")),
+        "{lock}"
+    );
+    ws_sandbox::git(&main, &["worktree", "prune"]);
+    assert!(admin.is_dir(), "prune left the locked registration");
+    assert!(worktree_list(&main).contains("locked"));
+    assert!(!wt.exists());
+
+    let (_, doc) = stale_yes(&sb, &[]);
+    assert_eq!(
+        text(action(&doc, "wt1").unwrap(), &["result"]),
+        "purged",
+        "{doc:?}"
+    );
+    assert!(
+        !admin.exists(),
+        "the purge removed the registration, lock and all"
+    );
+    assert!(!worktree_list(&main).contains("wt1"));
+    assert!(ws_sandbox::git(&main, &["branch", "--list", "feat"]).contains("feat"));
+    assert_eq!(text(&sb.record(&id), &["state"]), "reclaimed");
+}
+
+#[test]
+fn moving_a_quarantined_linked_worktree_back_removes_only_its_own_lock() {
+    if !sudo_ok("h114-back") || !ws_sandbox::git_available() {
+        return;
+    }
+    let sb = Sandbox::new("stale-h114-back");
+    let (main, wt, _id) = linked_worktree(&sb);
+    stale_yes(&sb, &["--grace", "24h"]);
+    let admin = main.join(".git/worktrees/wt1");
+    assert!(admin.join("locked").exists());
+    let back = sb.ckpt(&["ws", "reclaim", "wt1", "--move-back"]);
+    assert_eq!(back.code, 0, "{}{}", back.stdout, back.stderr);
+    assert!(
+        !admin.join("locked").exists(),
+        "our lock went with the quarantine"
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("src/main.rs")).unwrap(),
+        "fn main() { /* edited */ }\n"
+    );
+    assert!(ws_sandbox::git(&wt, &["status", "--porcelain"]).contains("src/main.rs"));
+}
+
+#[test]
+fn a_worktree_the_user_locked_is_never_quarantined() {
+    if !sudo_ok("h114-user-lock") || !ws_sandbox::git_available() {
+        return;
+    }
+    let sb = Sandbox::new("stale-h114-user");
+    let (main, wt, id) = linked_worktree(&sb);
+    ws_sandbox::git(
+        &main,
+        &["worktree", "lock", "--reason", "mine", wt.to_str().unwrap()],
+    );
+    let before = snapshot(&wt);
+    let (_, doc) = stale_yes(&sb, &["--grace", "0s"]);
+    assert_ne!(verdict(&doc, "wt1"), "candidate");
+    assert!(action(&doc, "wt1").is_none());
+    assert_eq!(snapshot(&wt), before);
+    assert_eq!(
+        fs::read_to_string(main.join(".git/worktrees/wt1/locked"))
+            .unwrap()
+            .trim(),
+        "mine"
+    );
+    assert_eq!(text(&sb.record(&id), &["state"]), "ready");
+}
+
+/// What a timer runs: due quarantines are purged, no new tree is taken.
+#[test]
+fn purge_only_finishes_due_quarantines_and_takes_no_new_tree() {
+    if !sudo_ok("purge-only") {
+        return;
+    }
+    let sb = Sandbox::new("stale-purge-only");
+    let first = sb.tree("w1");
+    sb.adopt(&first);
+    stale_yes(&sb, &["--grace", "0s"]);
+    let second = sb.tree("w2");
+    let id2 = sb.adopt(&second);
+    let (_, doc) = stale_yes(&sb, &["--purge-only"]);
+    assert_eq!(text(action(&doc, "w1").unwrap(), &["result"]), "purged");
+    assert_eq!(verdict(&doc, "w2"), "candidate");
+    assert!(action(&doc, "w2").is_none(), "not taken");
+    assert!(second.join("target").exists());
+    assert_eq!(text(&sb.record(&id2), &["state"]), "ready");
+}
