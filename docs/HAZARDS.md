@@ -199,6 +199,65 @@ limitation** (documented, reported, not fixed), or **hostile environment**
 | H116 | S3 | The purge's final proof (the ordinary reclaim's) finds a change made after the purge compared content, saves it as a delta rescue and deletes the tree, where the promise says a changed tree is held | a change found while purging, before the delete begins, holds the tree. Once the delete has begun (its content had matched), a stopped one is finished like any resumed reclaim: a change written into the half-deleted tree is saved as a second rescue checkpoint and then deleted, not held | by reading (the window is between two whole-tree comparisons) | closed before the delete; after it, rescued not held |
 | H111 | S2 | The idle rule is fooled (a tool that rewrites old timestamps, a task paused longer than `--idle`) and an active or resumable tree is called idle | idle is never sufficient alone: released state for managed trees, the holder scan at steps 1, 3 and 6, the grace period, and the purge-time content comparison. The marker `ws adopt` writes (and the root and `.git/info/exclude` change it causes) is not counted as activity unless a later change follows: found on the first real run, where every freshly adopted tree read as changed seconds ago | `activity.rs`: `the_marker_write_is_not_activity_but_a_later_change_is` | open, v1 blocker |
 
+### Agent sessions: `ws run`, released by the operating system
+
+Status: proposed 2026-10-28, not implemented.
+
+An agent cannot be trusted to say it is done, and Checkpoints must work
+without any particular harness. So the release comes from the operating
+system's own record of the agent's processes, not from the agent.
+
+`ckpt ws run <workspace> -- <command...>` starts any command (an agent, a
+shell) in the workspace's tree inside a systemd user scope of its own,
+`ckpt-ws-<workspace id>-<random>.scope`. Every process the command starts,
+background daemons included, stays in that scope: a process of the user can
+leave it only by asking the user's systemd to put it elsewhere. Before the
+command starts, the record gets its `session` (the scope's name and start
+time) and loses any `released_at`: the workspace is in use.
+
+- **In session** while the scope exists with any process in it, read from
+  systemd (`ActiveState`) and the scope's `cgroup.procs`, which the user can
+  read without privilege even for processes that forbid inspection. A stale
+  reclaim never takes a workspace in session (`stale/in-session`), whatever
+  its idle time.
+- **Ended** when systemd no longer has the scope: it is collected when its
+  last process exits, crashes or is killed, and is gone after a reboot.
+  Whoever sees the end first records `released_at` (the time it was seen) and
+  clears `session`: `ws run` itself when its command returns and nothing is
+  left in the scope, otherwise the next stale reclaim that acts. A report
+  (`--dry-run`, `ws list`) shows it as ended and writes nothing.
+- A look at systemd that fails or gives an answer it does not understand is
+  cannot-tell, never "ended".
+- `ws run` refuses a workspace that is not ready (a quarantined one names
+  `--move-back`), one already in session (`ws/session-active`), and a machine
+  without a reachable user systemd (`ws/run-unsupported`): v1 has no weaker
+  fallback.
+
+What ending a session does not do: it does not delete anything, and it does
+not shorten anything. A released workspace still needs the idle time, the
+holder scan, the quarantine and the purge-time comparison. Starting `ws run`
+again on a workspace before it is taken makes it in use again.
+
+### Timer policy
+
+The hourly run is `ckpt ws reclaim --stale --yes --released-only --sudo-scan`:
+
+- (a) a released workspace (its `ws run` session ended, or `ws release` by
+  hand) that passes every other check is quarantined, and due quarantines are
+  purged, without anyone acting;
+- (c) a workspace that passes every check except release is reported as
+  `approve`, and `ckpt ws release <workspace>` is the approval: the next run
+  takes it. Nothing unreleased is taken automatically.
+
+### Session hazards
+
+| ID | Sev | Hazard | Mitigation | Test | Status |
+|---|---|---|---|---|---|
+| H117 | S2 | A session read as ended while its processes run (a systemd query that failed, a scope renamed, a unit name reused) releases a workspace in use | only "unit not found" and "inactive with no processes" read as ended; any error, an unknown state or a scope with processes is in session or cannot-tell; scope names carry a random part; the holder scan, idle time and grace still apply after a release | | open, v1 blocker |
+| H118 | S2 | A process started in the tree outside `ws run` after its session ended (a person's shell, another agent) | the session only adds evidence: the holder scan and idle time apply to every tree, released or not | | open, v1 blocker |
+| H119 | S3 | Two `ws run` of one workspace at once: the first to end would release it while the second still works | one session per workspace; the second refuses `ws/session-active` while the first's scope exists | | open, v1 blocker |
+| H120 | S3 | An agent that ends its session meaning to resume much later (`codex resume`) finds its tree quarantined | resuming through `ws run` refuses a quarantined workspace and names `--move-back`, which returns it whole minus build output; the grace period is the window | | open, accepted |
+
 ## Capture and store
 
 | ID | Sev | Hazard | Mitigation | Test | Status |
