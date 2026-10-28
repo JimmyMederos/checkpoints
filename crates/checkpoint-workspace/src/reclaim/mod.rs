@@ -50,7 +50,7 @@ use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 use checkpoint_fs::PlatformRootedDir;
 use checkpoint_store::{random_bytes_from, GetrandomSource};
 
-pub use engine::{execute, ReclaimReport};
+pub use engine::{execute, move_back, purge, quarantine, ReclaimReport, StaleOptions};
 pub use rescue::{
     head_name, save_workspace, ObjectsVerified, SaveNotice, SaveOutcome, SaveReceipt, StoreIdentity,
 };
@@ -257,6 +257,29 @@ pub fn plan(
                         .as_ref()
                         .and_then(|i| i.note.as_deref())
                         .unwrap_or("no detail was recorded")
+                ),
+                JsonObject::from([(
+                    "workspace_id",
+                    JsonValue::from(record.workspace_id.as_str()),
+                )]),
+            ))
+        }
+        // A stale reclaim's quarantine is finished by its purge, never by
+        // an ordinary reclaim (docs/HAZARDS.md, Agent-box reclaim).
+        crate::registry::STATE_QUARANTINED => return Err(engine::quarantine_pending(&record)),
+        crate::registry::STATE_HELD => {
+            return Err(refusal(
+                "ws/stale-held",
+                format!(
+                    "{} is held in the trash area ({}); nothing deletes it. `ckpt ws reclaim {} \
+                     --move-back` returns it",
+                    record.name,
+                    record
+                        .reclaim
+                        .as_ref()
+                        .and_then(|i| i.note.as_deref())
+                        .unwrap_or("no reason was recorded"),
+                    record.name
                 ),
                 JsonObject::from([(
                     "workspace_id",

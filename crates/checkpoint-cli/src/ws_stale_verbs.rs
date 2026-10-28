@@ -3,8 +3,9 @@
 //!
 //! ```text
 //! ckpt ws release <name|id|path> [--undo] [--store <dir>] [--json]
-//! ckpt ws reclaim --stale --dry-run [--idle <age>] [--released-only]
-//!                 [--sudo-scan] [--store <dir>] [--json]
+//! ckpt ws reclaim --stale (--dry-run | --yes) [--idle <age>] [--grace <age>]
+//!                 [--released-only] [--sudo-scan] [--store <dir>] [--json]
+//! ckpt ws reclaim <name|id|path> --move-back [--store <dir>] [--json]
 //! ```
 //!
 //! `ws release` records that the agent or person that owns a workspace is
@@ -12,10 +13,19 @@
 //! `--undo` takes it back. It changes the registry record only.
 //!
 //! `ws reclaim --stale --dry-run` looks at every registered workspace and
-//! says which ones a stale reclaim would take and why each other one is left
-//! alone. It writes nothing. Running it without `--dry-run` refuses: this
-//! step of the build only reports. Exit 0, or 3 when any workspace could not
-//! be judged (an unreadable path or process, a plan that could not tell).
+//! says which ones a stale reclaim would take, which quarantined ones are
+//! due, and why each other one is left alone. It writes nothing.
+//!
+//! `--yes` acts on that report: each candidate is rescued, moved into
+//! quarantine, looked at again (moved back if anything uses it) and has its
+//! ignored output freed; each quarantined workspace whose `--grace` has
+//! passed is purged, which compares every file's content with the rescue and
+//! deletes only a tree that matches (anything else is held). Without either
+//! flag it prints the report and refuses. Exit 0, or 3 when any workspace
+//! could not be judged.
+//!
+//! `--move-back` returns a quarantined or held tree to its path as a ready
+//! workspace (without the ignored output its quarantine freed).
 
 use std::io::Write;
 use std::path::Path;
@@ -24,8 +34,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use checkpoint_format::error::refusal;
 use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_workspace::activity::{self, Activity};
-use checkpoint_workspace::reclaim::{self, public_record, Plan, ReclaimOptions};
-use checkpoint_workspace::registry::{liveness, Record, Registry, STATE_READY};
+use checkpoint_workspace::reclaim::{self, public_record, Plan, ReclaimOptions, StaleOptions};
+use checkpoint_workspace::registry::{
+    liveness, Record, Registry, STATE_HELD, STATE_QUARANTINED, STATE_READY,
+};
 
 use crate::args::ParsedArgs;
 use crate::emit::{bytes, emit};
@@ -35,6 +47,8 @@ const SCHEMA: i64 = 1;
 
 /// `--idle` when not given.
 const DEFAULT_IDLE: Duration = Duration::from_secs(24 * 60 * 60);
+/// `--grace` when not given.
+const DEFAULT_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
 
 fn usage(message: &str, got: String) -> CliError {
     refusal(
@@ -175,11 +189,16 @@ struct Judged {
     /// reclaim plan, when one was made.
     sizes: Option<(u64, u64, u64, u64)>,
     plan_verdict: Option<&'static str>,
+    /// A workspace a stale reclaim already took: `quarantined` (waiting),
+    /// `due` (its purge may run) or `held`.
+    stage: Option<&'static str>,
 }
 
 impl Judged {
     fn verdict(&self) -> &'static str {
-        if self.reasons.iter().any(|r| r.cannot_tell) {
+        if let Some(stage) = self.stage {
+            stage
+        } else if self.reasons.iter().any(|r| r.cannot_tell) {
             "cannot_tell"
         } else if self.reasons.is_empty() {
             "candidate"
@@ -199,27 +218,40 @@ pub(crate) fn cmd_ws_reclaim_stale(
             parsed.positional[1..].join(" "),
         ));
     }
-    if !parsed.flag_bool("dry-run") {
-        return Err(refusal(
-            "ws/stale-dry-run-only",
-            "ws reclaim --stale only reports for now: run it with --dry-run (docs/HAZARDS.md, Agent-box reclaim)",
-            JsonObject::new(),
-        )
-        .into());
+    let dry_run = parsed.flag_bool("dry-run");
+    let yes = parsed.flag_bool("yes");
+    if dry_run && yes {
+        return Err(usage(
+            "--dry-run and --yes contradict each other: --dry-run changes nothing",
+            "--dry-run --yes".to_string(),
+        ));
     }
-    let idle = match parsed.flag("idle") {
-        None => DEFAULT_IDLE,
-        Some(text) => parse_age(text).ok_or_else(|| {
-            usage(
-                "--idle takes an age: a whole number and s, m, h or d (for example 24h)",
-                text.to_string(),
-            )
-        })?,
+    let age_flag = |flag: &str, default: Duration| -> Result<Duration, CliError> {
+        match parsed.flag(flag) {
+            None => Ok(default),
+            Some(text) => parse_age(text).ok_or_else(|| {
+                usage(
+                    &format!(
+                        "--{flag} takes an age: a whole number and s, m, h or d (for example 24h)"
+                    ),
+                    text.to_string(),
+                )
+            }),
+        }
     };
+    let idle = age_flag("idle", DEFAULT_IDLE)?;
+    let grace = age_flag("grace", DEFAULT_GRACE)?;
     let released_only = parsed.flag_bool("released-only");
     let sudo_scan = parsed.flag_bool("sudo-scan");
     let opened = resolve_store(parsed)?;
-    checkpoint_verbs::restore_guard::RestoreGuard::probe(&opened.root)?;
+    // As for `ws reclaim --yes`: a restore cannot begin in a workspace while
+    // this run may be moving it (docs/HAZARDS.md R13).
+    let _restore_hold = if yes {
+        Some(checkpoint_verbs::restore_guard::RestoreGuard::acquire_shared(&opened.root)?)
+    } else {
+        checkpoint_verbs::restore_guard::RestoreGuard::probe(&opened.root)?;
+        None
+    };
     let registry = Registry::open(&opened.root);
     let listing = registry.list()?;
     let now = SystemTime::now();
@@ -230,13 +262,150 @@ pub(crate) fn cmd_ws_reclaim_stale(
         .collect();
     let cannot_tell =
         !listing.damaged.is_empty() || judged.iter().any(|j| j.verdict() == "cannot_tell");
+    let mut doc = stale_json(&judged, idle, released_only, listing.damaged.len());
+    let mut lines = stale_lines(&judged, idle, listing.damaged.len(), !yes);
+    if !yes {
+        emit(parsed, &doc, &lines, stdout)?;
+        if !dry_run {
+            return Err(refusal(
+                "ws/reclaim-needs-yes",
+                "ws reclaim --stale printed what it would do and did nothing: run it again with --yes to go ahead, or --dry-run to only look",
+                JsonObject::new(),
+            )
+            .into());
+        }
+        return Ok(if cannot_tell { 3 } else { 0 });
+    }
+    // --yes: act on the report.
+    let stale = StaleOptions { grace, sudo_scan };
+    let ident = reclaim::identity_from(opened.config.project_id(), opened.config.root_id());
+    let mut actions = Vec::new();
+    let mut any_unknown = cannot_tell;
+    for j in &judged {
+        let name = j.record.name.clone();
+        let outcome = match j.verdict() {
+            "candidate" => Some((
+                "quarantine",
+                reclaim::plan(&registry, j.record.clone(), &ReclaimOptions::default())
+                    .and_then(|plan| reclaim::quarantine(&registry, &ident, plan, &stale)),
+            )),
+            "due" => Some((
+                "purge",
+                reclaim::purge(&registry, &ident, j.record.clone(), &stale),
+            )),
+            "interrupted" => Some((
+                "quarantine",
+                reclaim::plan(&registry, j.record.clone(), &ReclaimOptions::default())
+                    .and_then(|plan| reclaim::quarantine(&registry, &ident, plan, &stale)),
+            )),
+            _ => None,
+        };
+        let Some((action, result)) = outcome else {
+            continue;
+        };
+        let mut row = JsonObject::new();
+        row.set("workspace", JsonValue::from(name.as_str()));
+        row.set("action", JsonValue::from(action));
+        match result {
+            Ok(report) => {
+                // What the record now says, never what was intended.
+                let done = match report.record.state.as_str() {
+                    "quarantined" => "quarantined",
+                    "reclaimed" if action == "purge" => "purged",
+                    other => {
+                        any_unknown = true;
+                        lines.push(format!(
+                            "  UNEXPECTED  {name}: the {action} ended with the workspace {other}"
+                        ));
+                        "unexpected"
+                    }
+                };
+                row.set("result", JsonValue::from(done));
+                row.set("bytes_freed", count(report.bytes_freed));
+                row.set(
+                    "rescue_checkpoint",
+                    report
+                        .rescue_checkpoint
+                        .as_deref()
+                        .map_or(JsonValue::Null, JsonValue::from),
+                );
+                let due = report
+                    .record
+                    .reclaim
+                    .as_ref()
+                    .and_then(|i| i.due_at.clone())
+                    .unwrap_or_default();
+                lines.push(if done == "purged" {
+                    format!(
+                        "  PURGED      {name}: matched its rescue and was deleted ({} freed)",
+                        bytes(report.bytes_freed as f64)
+                    )
+                } else {
+                    format!(
+                        "  QUARANTINED {name}: {} of build output freed; the rest waits until {due}",
+                        bytes(report.bytes_freed as f64)
+                    )
+                });
+            }
+            Err(err) => {
+                let result = match err.code {
+                    "ws/stale-held" => "held",
+                    "ws/cannot-tell" => "cannot_tell",
+                    _ => "refused",
+                };
+                any_unknown |= result == "cannot_tell";
+                row.set("result", JsonValue::from(result));
+                row.set("code", JsonValue::from(err.code));
+                row.set("message", JsonValue::from(err.message.as_str()));
+                lines.push(format!(
+                    "  {:<11} {name}: {}: {}",
+                    result.to_uppercase(),
+                    err.code,
+                    err.message
+                ));
+            }
+        }
+        actions.push(JsonValue::Object(row));
+    }
+    if actions.is_empty() {
+        lines.push("Nothing to do.".to_string());
+    }
+    if let JsonValue::Object(o) = &mut doc {
+        o.set("dry_run", JsonValue::Bool(false));
+        o.set("grace_seconds", count(grace.as_secs()));
+        o.set("actions", JsonValue::Array(actions));
+    }
+    emit(parsed, &doc, &lines, stdout)?;
+    Ok(if any_unknown { 3 } else { 0 })
+}
+
+// ---------------------------------------------------------------------
+// ws reclaim <ws> --move-back
+// ---------------------------------------------------------------------
+
+pub(crate) fn cmd_ws_move_back(
+    parsed: &ParsedArgs,
+    selector: &str,
+    stdout: &mut impl Write,
+) -> Result<i32, CliError> {
+    let opened = resolve_store(parsed)?;
+    let registry = Registry::open(&opened.root);
+    let record = registry.resolve(selector)?;
+    let record = reclaim::move_back(&registry, record)?;
+    let mut doc = JsonObject::new();
+    doc.set("schema", JsonValue::Int(SCHEMA));
+    doc.set("action", JsonValue::from("moved-back"));
+    doc.set("workspace", JsonValue::Object(public_record(&record)));
     emit(
         parsed,
-        &stale_json(&judged, idle, released_only, listing.damaged.len()),
-        &stale_lines(&judged, idle, listing.damaged.len()),
+        &JsonValue::Object(doc),
+        &[format!(
+            "moved {} back to {}: it is a ready workspace again (its ignored output, freed in quarantine, is not restored)",
+            record.name, record.path
+        )],
         stdout,
     )?;
-    Ok(if cannot_tell { 3 } else { 0 })
+    Ok(0)
 }
 
 fn judge(
@@ -254,7 +423,55 @@ fn judge(
         reasons: Vec::new(),
         sizes: None,
         plan_verdict: None,
+        stage: None,
     };
+    if record.state == STATE_QUARANTINED || record.state == STATE_HELD {
+        let info = record.reclaim.as_ref();
+        let due_at = info.and_then(|i| i.due_at.clone()).unwrap_or_default();
+        if record.state == STATE_HELD {
+            judged.stage = Some("held");
+            judged.reasons.push(Reason::skip(
+                "ws/stale-held",
+                format!(
+                    "held in {}: {}; `ckpt ws reclaim {} --move-back` returns it",
+                    info.map_or("", |i| i.trash_path.as_str()),
+                    info.and_then(|i| i.note.as_deref())
+                        .unwrap_or("no reason recorded"),
+                    record.name
+                ),
+            ));
+        } else {
+            let due = checkpoint_format::parse_iso_ms_utc(&due_at).is_some_and(|due| {
+                now.duration_since(UNIX_EPOCH)
+                    .is_ok_and(|n| i64::try_from(n.as_millis()).unwrap_or(i64::MAX) >= due)
+            });
+            judged.stage = Some(if due { "due" } else { "quarantined" });
+            judged.reasons.push(Reason::skip(
+                "ws/quarantined",
+                if due {
+                    format!("quarantined, due since {due_at}: a purge compares it with its rescue and deletes it if unchanged")
+                } else {
+                    format!("quarantined until {due_at}")
+                },
+            ));
+        }
+        return judged;
+    }
+    // A stale reclaim that stopped between its move and its quarantine
+    // record: the next run finishes the quarantine.
+    if record.state == "reclaiming"
+        && record
+            .reclaim
+            .as_ref()
+            .is_some_and(|i| i.due_at.is_some() && i.phase == "intent")
+    {
+        judged.stage = Some("interrupted");
+        judged.reasons.push(Reason::skip(
+            "ws/quarantined",
+            "a stale reclaim of it stopped before its quarantine was recorded; this run finishes the quarantine".to_string(),
+        ));
+        return judged;
+    }
     if record.state != STATE_READY {
         judged.reasons.push(Reason::skip(
             "stale/not-ready",
@@ -412,7 +629,8 @@ fn activity_reasons(
 ///   "idle_seconds": n, "released_only": bool, "damaged_registry_files": n,
 ///   "workspaces": [ {
 ///       "workspace": { <registry record without marker_nonce> },
-///       "verdict": "candidate" | "skip" | "cannot_tell",
+///       "verdict": "candidate" | "skip" | "cannot_tell"
+///                | "quarantined" | "due" | "held" | "interrupted",
 ///       "reasons": [ { "code", "message", "cannot_tell" } ],
 ///       "idle_seconds": n | null,
 ///       "newest_change": { "at", "path" } | null,
@@ -423,6 +641,11 @@ fn activity_reasons(
 ///       "frees": { "files", "bytes" } | null } ],
 ///   "totals": { "candidates", "skipped", "cannot_tell", "saves_bytes", "frees_bytes" } }
 /// ```
+///
+/// With `--yes`, `dry_run` is false and the document adds `grace_seconds`
+/// and `actions`: `[ { "workspace", "action": "quarantine" | "purge",
+/// "result": "quarantined" | "purged" | "held" | "cannot_tell" | "refused",
+/// "bytes_freed"?, "rescue_checkpoint"?, "code"?, "message"? } ]`.
 ///
 /// `saves` and `frees` are the reclaim plan's: what a rescue would hold and
 /// what `.ckptignore` designates disposable. Totals count candidates only.
@@ -439,7 +662,7 @@ fn stale_json(judged: &[Judged], idle: Duration, released_only: bool, damaged: u
                     frees += fb;
                 }
             }
-            "skip" => skipped += 1,
+            "skip" | "quarantined" | "due" | "held" | "interrupted" => skipped += 1,
             _ => unknown += 1,
         }
         let mut o = JsonObject::new();
@@ -541,9 +764,15 @@ fn stale_json(judged: &[Judged], idle: Duration, released_only: bool, damaged: u
     ]))
 }
 
-fn stale_lines(judged: &[Judged], idle: Duration, damaged: usize) -> Vec<String> {
+fn stale_lines(
+    judged: &[Judged],
+    idle: Duration,
+    damaged: usize,
+    only_looking: bool,
+) -> Vec<String> {
     let mut lines = vec![format!(
-        "ws reclaim --stale (dry run): {} workspaces, idle means no change for {}",
+        "ws reclaim --stale{}: {} workspaces, idle means no change for {}",
+        if only_looking { " (dry run)" } else { "" },
         judged.len(),
         age(idle)
     )];
@@ -574,7 +803,14 @@ fn stale_lines(judged: &[Judged], idle: Duration, damaged: usize) -> Vec<String>
                 ));
             }
             verdict => {
-                let label = if verdict == "skip" { "SKIP" } else { "????" };
+                let label = match verdict {
+                    "skip" => "SKIP",
+                    "quarantined" => "WAIT",
+                    "due" => "DUE ",
+                    "held" => "HELD",
+                    "interrupted" => "REDO",
+                    _ => "????",
+                };
                 lines.push(format!("  {label}  {}{released}{quiet}", r.name));
                 for reason in &j.reasons {
                     lines.push(format!("          {}: {}", reason.code, reason.message));
@@ -587,10 +823,13 @@ fn stale_lines(judged: &[Judged], idle: Duration, damaged: usize) -> Vec<String>
             "  {damaged} registry files could not be read (see `ckpt ws list`)"
         ));
     }
-    lines.push(format!(
-        "{candidates} would be taken, freeing {} of build output now; their saved files would wait in quarantine first. Nothing was changed.",
-        bytes(frees as f64)
-    ));
+    let due = judged.iter().filter(|j| j.verdict() == "due").count();
+    if only_looking {
+        lines.push(format!(
+            "{candidates} would be quarantined, freeing {} of build output now; {due} quarantined would be purged if they still match. Nothing was changed.",
+            bytes(frees as f64)
+        ));
+    }
     lines
 }
 

@@ -77,6 +77,18 @@ pub const STATE_RECLAIMED: &str = "reclaimed";
 /// Terminal linked preservation: archives remain pinned, physical remnants
 /// are retained, and this identity cannot be reactivated by ordinary adoption.
 pub const STATE_PRESERVED: &str = "preserved";
+/// A stale reclaim (`ws reclaim --stale`) moved the tree into the trash area,
+/// rescued and verified, and freed its disposable output; it waits there until
+/// `reclaim.due_at`, when a purge compares it with the rescue again before
+/// deleting it (docs/HAZARDS.md, Agent-box reclaim). A state of its own, not
+/// `reclaiming`: a binary that predates it plans a fresh reclaim of a path
+/// that is gone, and refuses, instead of resuming the delete early.
+pub const STATE_QUARANTINED: &str = "quarantined";
+/// A quarantined tree that did not match its rescue when the purge looked,
+/// or that something was using: it stays in the trash area and nothing
+/// deletes it. `reclaim.note` says why; `ws reclaim <ws> --move-back` returns
+/// it to its path.
+pub const STATE_HELD: &str = "held";
 /// A reclaim whose tree is gone and whose rescue could not be verified: the
 /// record says so instead of `reclaimed`, and `ws reclaim` will not retry it.
 pub const STATE_DAMAGED: &str = "damaged";
@@ -162,6 +174,10 @@ pub struct ReclaimInfo {
     pub bytes_freed: Option<u64>,
     pub vcs_cleanup: Option<VcsCleanup>,
     pub note: Option<String>,
+    /// Set for a stale reclaim, BEFORE the tree moves: when its quarantine
+    /// ends. A run that resumes this reclaim finishes the quarantine and
+    /// never deletes before this time (`None` for an ordinary reclaim).
+    pub due_at: Option<String>,
 }
 
 /// Reclaim began; the tree may still stand at the record's path.
@@ -304,6 +320,9 @@ impl ReclaimInfo {
                 .map_or(JsonValue::Null, VcsCleanup::to_json),
         );
         o.set("note", opt(&self.note));
+        if self.due_at.is_some() {
+            o.set("due_at", opt(&self.due_at));
+        }
         JsonValue::Object(o)
     }
 
@@ -350,6 +369,7 @@ impl ReclaimInfo {
                 Some(value) => Some(VcsCleanup::from_json(value)?),
             },
             note: maybe("note"),
+            due_at: maybe("due_at"),
         })
     }
 }

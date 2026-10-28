@@ -1,0 +1,363 @@
+//! `ckpt ws reclaim --stale --yes`: quarantine, purge, hold and move back
+//! (docs/HAZARDS.md, "Agent-box reclaim", Sequence). Every test drives the
+//! compiled CLI on real trees.
+//!
+//! A machine always has processes of the user that do not allow inspection
+//! (`ssh-agent`, `systemd --user`), and a stale reclaim never acts on a tree
+//! it cannot clear of them, so these tests need `--sudo-scan` and therefore
+//! passwordless sudo; without it each one says SKIPPED loudly and passes.
+#![cfg(target_os = "linux")]
+#![allow(dead_code)]
+
+#[path = "cli/ws_sandbox.rs"]
+mod ws_sandbox;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use checkpoint_format::JsonValue;
+use ws_sandbox::{files_under, get, int, json, snapshot, text, Out, Sandbox};
+
+fn sudo_ok(test: &str) -> bool {
+    let ok = Command::new("sudo")
+        .args(["-n", "true"])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok {
+        eprintln!("SKIPPED {test}: needs passwordless sudo for --sudo-scan");
+    }
+    ok
+}
+
+/// `ws reclaim --stale --yes --sudo-scan --idle 0s --json` plus `extra`.
+fn stale_yes(sb: &Sandbox, extra: &[&str]) -> (Out, JsonValue) {
+    let mut args = vec![
+        "ws",
+        "reclaim",
+        "--stale",
+        "--yes",
+        "--sudo-scan",
+        "--idle",
+        "0s",
+        "--json",
+    ];
+    args.extend_from_slice(extra);
+    let out = sb.ckpt(&args);
+    assert!(
+        out.code == 0 || out.code == 3,
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    let doc = json(&out);
+    (out, doc)
+}
+
+fn action<'a>(doc: &'a JsonValue, name: &str) -> Option<&'a JsonValue> {
+    get(doc, &["actions"])
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| text(a, &["workspace"]) == name)
+}
+
+fn verdict(doc: &JsonValue, name: &str) -> String {
+    get(doc, &["workspaces"])
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| text(w, &["workspace", "name"]) == name)
+        .map(|w| text(w, &["verdict"]).to_string())
+        .unwrap_or_default()
+}
+
+/// The single tree in the sandbox's trash area.
+fn quarantined_tree(sb: &Sandbox) -> PathBuf {
+    let trash = sb.ws_dir().join(".ckpt-trash");
+    let mut entries: Vec<PathBuf> = fs::read_dir(&trash)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    entries.pop().unwrap()
+}
+
+/// The project files of `sb.tree(..)` (what a rescue must hold): without
+/// the build output, and without the marker (registry metadata, never in a
+/// rescue).
+fn project_files(tree: &Path) -> Vec<(String, String)> {
+    files_under(tree)
+        .into_iter()
+        .filter(|(path, _)| !path.starts_with("target/") && path != ".checkpoint-workspace")
+        .collect()
+}
+
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn a_stale_tree_is_quarantined_then_purged_and_its_work_comes_back_from_the_rescue() {
+    if !sudo_ok("lifecycle") {
+        return;
+    }
+    let sb = Sandbox::new("stale-life");
+    let tree = sb.tree("w1");
+    let id = sb.adopt(&tree);
+    let project = project_files(&tree);
+    assert!(project.iter().any(|(p, _)| p == "docs/notes.md"));
+
+    // 1. Quarantine: rescued, moved aside, build output freed, project kept.
+    let (_, doc) = stale_yes(&sb, &["--grace", "0s"]);
+    let act = action(&doc, "w1").expect("w1 was acted on");
+    assert_eq!(text(act, &["result"]), "quarantined", "{act:?}");
+    assert_eq!(int(act, &["bytes_freed"]), 250_000);
+    assert!(!tree.exists(), "the tree left its path");
+    let held = quarantined_tree(&sb);
+    assert!(!held.join("target").exists(), "build output freed");
+    for (path, body) in &project {
+        assert_eq!(
+            &fs::read_to_string(held.join(path)).unwrap(),
+            body,
+            "{path}"
+        );
+    }
+    let record = sb.record(&id);
+    assert_eq!(text(&record, &["state"]), "quarantined");
+    assert!(!text(&record, &["reclaim", "due_at"]).is_empty());
+
+    // 2. Purge: due (grace 0s), unchanged, so deleted.
+    let (_, doc) = stale_yes(&sb, &[]);
+    assert_eq!(verdict(&doc, "w1"), "due");
+    let act = action(&doc, "w1").expect("w1 was purged");
+    assert_eq!(text(act, &["result"]), "purged", "{act:?}");
+    assert!(!held.exists(), "the quarantined tree is gone");
+    assert_eq!(text(&sb.record(&id), &["state"]), "reclaimed");
+
+    // 3. The work comes back from the rescue.
+    let back = sb.restored(&id, &sb.0.join("recovered"));
+    let back: Vec<(String, String)> = back
+        .into_iter()
+        .filter(|(p, _)| p != ".checkpoint-workspace")
+        .collect();
+    assert_eq!(back, project);
+}
+
+#[test]
+fn the_grace_period_holds_and_an_ordinary_reclaim_cannot_cut_it_short() {
+    if !sudo_ok("grace") {
+        return;
+    }
+    let sb = Sandbox::new("stale-grace");
+    let tree = sb.tree("w1");
+    sb.adopt(&tree);
+    let (_, doc) = stale_yes(&sb, &["--grace", "24h"]);
+    assert_eq!(
+        text(action(&doc, "w1").unwrap(), &["result"]),
+        "quarantined"
+    );
+    let held = quarantined_tree(&sb);
+    let before = snapshot(&held);
+
+    let (_, doc) = stale_yes(&sb, &[]);
+    assert_eq!(verdict(&doc, "w1"), "quarantined");
+    assert!(action(&doc, "w1").is_none(), "not due: nothing is done");
+
+    let plain = sb.ckpt(&["ws", "reclaim", "w1", "--yes"]);
+    assert_eq!(plain.code, 1, "{}{}", plain.stdout, plain.stderr);
+    assert!(plain.stderr.contains("ws/quarantined"), "{}", plain.stderr);
+    assert_eq!(snapshot(&held), before, "nothing in quarantine was touched");
+}
+
+#[test]
+fn a_file_changed_in_quarantine_is_held_and_move_back_returns_it_with_the_change() {
+    if !sudo_ok("held") {
+        return;
+    }
+    let sb = Sandbox::new("stale-held");
+    let tree = sb.tree("w1");
+    let id = sb.adopt(&tree);
+    stale_yes(&sb, &["--grace", "0s"]);
+    let held = quarantined_tree(&sb);
+    fs::write(held.join("docs/notes.md"), "written after the rescue\n").unwrap();
+
+    let (_, doc) = stale_yes(&sb, &[]);
+    let act = action(&doc, "w1").unwrap();
+    assert_eq!(text(act, &["result"]), "held", "{act:?}");
+    assert_eq!(text(act, &["code"]), "ws/stale-held");
+    assert!(
+        held.join("docs/notes.md").exists(),
+        "a held tree is not deleted"
+    );
+    assert_eq!(text(&sb.record(&id), &["state"]), "held");
+
+    // Held: a later run leaves it alone, an ordinary reclaim refuses.
+    let (_, doc) = stale_yes(&sb, &[]);
+    assert_eq!(verdict(&doc, "w1"), "held");
+    assert!(action(&doc, "w1").is_none());
+    let plain = sb.ckpt(&["ws", "reclaim", "w1", "--yes"]);
+    assert!(plain.stderr.contains("ws/stale-held"), "{}", plain.stderr);
+    assert!(held.exists());
+
+    let back = sb.ckpt(&["ws", "reclaim", "w1", "--move-back", "--json"]);
+    assert_eq!(back.code, 0, "{}{}", back.stdout, back.stderr);
+    assert_eq!(text(&json(&back), &["action"]), "moved-back");
+    assert_eq!(
+        fs::read_to_string(tree.join("docs/notes.md")).unwrap(),
+        "written after the rescue\n"
+    );
+    assert!(!held.exists());
+    let record = sb.record(&id);
+    assert_eq!(text(&record, &["state"]), "ready");
+    assert!(record.as_object().unwrap().get("reclaim").is_none());
+}
+
+#[test]
+fn a_process_in_a_quarantined_tree_when_its_purge_comes_holds_it() {
+    if !sudo_ok("purge-in-use") {
+        return;
+    }
+    let sb = Sandbox::new("stale-purge-held");
+    let tree = sb.tree("w1");
+    sb.adopt(&tree);
+    stale_yes(&sb, &["--grace", "0s"]);
+    let held = quarantined_tree(&sb);
+    let _agent = Running(
+        Command::new("sleep")
+            .arg("60")
+            .current_dir(held.join("src"))
+            .spawn()
+            .unwrap(),
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    let (_, doc) = stale_yes(&sb, &[]);
+    let act = action(&doc, "w1").unwrap();
+    assert_eq!(text(act, &["result"]), "held", "{act:?}");
+    assert!(text(act, &["message"]).contains("sleep"), "{act:?}");
+    assert!(held.join("src/lib.rs").exists());
+}
+
+/// H106: an agent starts in the tree after the candidate scan, before the
+/// move. The rescan after the move sees it; the tree goes back and NOTHING
+/// is deleted, build output included.
+#[test]
+fn an_agent_that_starts_in_the_tree_just_before_the_move_sends_it_back_untouched() {
+    if !sudo_ok("h106") {
+        return;
+    }
+    let sb = Sandbox::new("stale-h106");
+    let tree = sb.tree("w1");
+    let id = sb.adopt(&tree);
+    let before = snapshot(&tree);
+    let signal = sb.0.join("pause.signal");
+    let release = sb.0.join("pause.release");
+    let child = Command::new(ws_sandbox::BIN)
+        .current_dir(sb.project())
+        .args([
+            "ws",
+            "reclaim",
+            "--stale",
+            "--yes",
+            "--sudo-scan",
+            "--idle",
+            "0s",
+            "--json",
+        ])
+        .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
+        .env(
+            "CHECKPOINT_PAUSE_AT",
+            "ws-reclaim:intent-recorded-before-rename",
+        )
+        .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
+        .env("CHECKPOINT_PAUSE_RELEASE", &release)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !signal.exists() {
+        assert!(Instant::now() < deadline, "the pause never engaged");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _agent = Running(
+        Command::new("sleep")
+            .arg("60")
+            .current_dir(&tree)
+            .spawn()
+            .unwrap(),
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    fs::write(&release, "go").unwrap();
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let doc = checkpoint_format::parse_json(&stdout).unwrap();
+    let act = action(&doc, "w1").expect("w1 was attempted");
+    assert_eq!(text(act, &["code"]), "ws/stale-in-use", "{act:?}");
+    assert_eq!(
+        snapshot(&tree),
+        before,
+        "moved back with everything, target/ included"
+    );
+    let trash_holds_something = sb
+        .ws_dir()
+        .join(".ckpt-trash")
+        .read_dir()
+        .is_ok_and(|mut d| d.next().is_some());
+    assert!(!trash_holds_something, "nothing is left in the trash area");
+    assert_eq!(text(&sb.record(&id), &["state"]), "ready");
+}
+
+/// A crash after the move, before the quarantine is recorded, leaves a
+/// `reclaiming` record whose `due_at` says it was a stale reclaim: an
+/// ordinary resume refuses, and the next stale run finishes the quarantine.
+#[test]
+fn a_crash_before_the_quarantine_is_recorded_never_becomes_an_early_delete() {
+    if !sudo_ok("crash") {
+        return;
+    }
+    let sb = Sandbox::new("stale-crash");
+    let tree = sb.tree("w1");
+    let id = sb.adopt(&tree);
+    let crashed = sb.ckpt_crash(
+        "ws-reclaim:renamed-to-trash-unverified",
+        &[
+            "ws",
+            "reclaim",
+            "--stale",
+            "--yes",
+            "--sudo-scan",
+            "--idle",
+            "0s",
+            "--grace",
+            "24h",
+        ],
+    );
+    assert_ne!(crashed.code, 0);
+    let record = sb.record(&id);
+    assert_eq!(text(&record, &["state"]), "reclaiming");
+    assert!(!text(&record, &["reclaim", "due_at"]).is_empty());
+    let held = quarantined_tree(&sb);
+    let before = snapshot(&held);
+
+    let plain = sb.ckpt(&["ws", "reclaim", "w1", "--yes"]);
+    assert_eq!(plain.code, 1, "{}{}", plain.stdout, plain.stderr);
+    assert!(plain.stderr.contains("ws/quarantined"), "{}", plain.stderr);
+    assert_eq!(snapshot(&held), before);
+
+    let (_, doc) = stale_yes(&sb, &[]);
+    let _ = doc;
+    let record = sb.record(&id);
+    assert_eq!(text(&record, &["state"]), "quarantined", "{record:?}");
+    assert!(held.join("src/lib.rs").exists());
+    assert!(
+        !held.join("target").exists(),
+        "the finished quarantine freed the build output"
+    );
+}

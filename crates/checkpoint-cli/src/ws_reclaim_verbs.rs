@@ -220,6 +220,9 @@ pub(crate) fn cmd_ws_reclaim(
         return crate::ws_stale_verbs::cmd_ws_reclaim_stale(parsed, stdout);
     }
     let selector = one_selector(parsed, "reclaim")?;
+    if parsed.flag_bool("move-back") {
+        return crate::ws_stale_verbs::cmd_ws_move_back(parsed, selector, stdout);
+    }
     let dry_run = parsed.flag_bool("dry-run");
     let yes = parsed.flag_bool("yes");
     if dry_run && yes {

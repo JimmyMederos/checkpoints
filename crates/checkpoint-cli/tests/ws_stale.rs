@@ -253,7 +253,7 @@ fn files_owned_by_another_account_keep_the_tree_out() {
 }
 
 #[test]
-fn the_report_writes_nothing_and_a_real_run_refuses_for_now() {
+fn the_report_writes_nothing_and_a_run_without_yes_refuses() {
     let sb = Sandbox::new("stale-nothing");
     let tree = sb.tree("w1");
     let id = sb.adopt(&tree);
@@ -280,8 +280,8 @@ fn the_report_writes_nothing_and_a_real_run_refuses_for_now() {
     let real = sb.ckpt(&["ws", "reclaim", "--stale", "--idle", "0s", "--json"]);
     assert_eq!(real.code, 1, "{}{}", real.stdout, real.stderr);
     assert!(
-        real.stdout.contains("ws/stale-dry-run-only")
-            || real.stderr.contains("ws/stale-dry-run-only")
+        real.stdout.contains("ws/reclaim-needs-yes")
+            || real.stderr.contains("ws/reclaim-needs-yes")
     );
 
     assert_eq!(snapshot(&tree), before_tree);

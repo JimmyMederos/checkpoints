@@ -1361,6 +1361,7 @@ impl LinkedSession {
                     } else {
                         "unshipped broker-linked-prototype; no physical freed-space claim"
                     }.to_string()),
+                    due_at: None,
                 }),
             };
             registry.write_record(&self.authority, &record)

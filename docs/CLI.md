@@ -549,8 +549,7 @@ recorded when it began.
 
 ## Stale workspaces: `ws release` and `ws reclaim --stale`
 
-The agent-box reclaim ([HAZARDS.md](HAZARDS.md#agent-box-reclaim-ws-reclaim---stale-the-v1-safety-model))
-is being built in steps. The first step reports and changes nothing.
+The agent-box reclaim ([HAZARDS.md](HAZARDS.md#agent-box-reclaim-ws-reclaim---stale-the-v1-safety-model)).
 
 `ckpt ws release <workspace>` records `released_at` in a ready workspace's
 registry record: the agent or person that owns it is done with it. `--undo`
@@ -558,14 +557,17 @@ removes it. Any other state refuses with `ws/not-ready`. A record written by
 an older binary has no `released_at` and reads as not released.
 
 `ckpt ws reclaim --stale --dry-run` judges every registered workspace and
-writes nothing. Each row's `verdict` is `candidate`, `skip` or `cannot_tell`,
-with every reason. A row is a candidate only when none of these apply:
+writes nothing. Each row's `verdict` is `candidate`, `skip`, `cannot_tell`,
+or, for a workspace a stale reclaim already took, `quarantined` (waiting),
+`due` (its grace has passed) or `held`. A ready workspace is a candidate
+only when none of these apply:
 
 - `stale/not-ready`, `stale/not-present`: not a ready workspace with its tree
   and marker in place;
 - `stale/not-released`: `--released-only` and no `ws release`;
 - `stale/recent-change`: an entry's change time (`ctime`) is newer than
-  `--idle` (default `24h`; `30s`, `90m`, `7d` are other ages);
+  `--idle` (default `24h`; `30s`, `90m`, `7d` are other ages). The marker
+  `ws adopt` wrote, and the root change it caused, do not count;
 - `stale/in-use`: a process of the user has its current directory, its root,
   an open file or a memory mapping under the tree (listed in `holders`);
 - `stale/foreign-owned`: an entry is owned by another account;
@@ -579,8 +581,29 @@ with every reason. A row is a candidate only when none of these apply:
 - any blocker of the `ws reclaim` plan (`ws/...`), whose `saves` and `frees`
   sizes the row also carries.
 
-Exit 0, or 3 when any row is `cannot_tell` or a registry file is damaged.
-Without `--dry-run`, `--stale` refuses with `ws/stale-dry-run-only`.
+`--yes` acts on the same report. Each candidate is rescued and verified,
+moved into the trash area, looked at again (`ws/stale-changed` or
+`ws/stale-in-use` move it back untouched), has what `.ckptignore` names
+freed, and becomes `quarantined` until `reclaim.due_at` (`--grace`, default
+`24h`). Each `due` workspace is purged: something using it, a tree that is
+not the one quarantined, or any difference between its files' content and
+the rescue holds it (`ws/stale-held`, state `held`, nothing deletes it); a
+look that cannot be completed leaves it quarantined (`ws/cannot-tell`); a
+tree that matches is deleted as an ordinary reclaim finishes. The document
+adds `actions`. Without `--dry-run` or `--yes` the report is printed and the
+run refuses with `ws/reclaim-needs-yes`.
+
+An ordinary `ckpt ws reclaim <workspace>` refuses a quarantined workspace
+(`ws/quarantined`, with `due_at`) or a held one (`ws/stale-held`), and a run
+that resumes a stale reclaim interrupted before its quarantine was recorded
+finishes the quarantine instead of deleting. `ckpt ws reclaim <workspace>
+--move-back` returns a quarantined or held tree to its path as a ready
+workspace (`ws/not-quarantined` for any other state, `ws/move-back-failed`
+when the path is taken); the build output freed in quarantine does not come
+back.
+
+Exit 0, or 3 when any row or action is `cannot_tell` or a registry file is
+damaged.
 
 ## Root identity
 
