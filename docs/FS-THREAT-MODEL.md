@@ -29,6 +29,17 @@ Checkpoints must fail safely against all of the following. "Hostile" covers a
 malicious writer and an ordinary accident alike; the engine cannot tell them
 apart and does not need to.
 
+This is the model for the filesystem boundary itself: what a single operation
+does when a path, a file or the store is not what it expects. It does not
+promise that a destructive workflow is safe against a program under the same
+account that keeps writing with deliberate timing, or against other accounts
+on the machine. Which of those a workflow must survive is set per workflow in
+[`HAZARDS.md`](HAZARDS.md): `ws reclaim --stale` targets one user's
+cooperating agents and records its accepted limits there
+([Agent-box reclaim](HAZARDS.md#agent-box-reclaim-ws-reclaim---stale-the-v1-safety-model));
+the hostile-writer case is the protected-leaf broker's
+([LINUX-DELETION-BROKER.md](LINUX-DELETION-BROKER.md)).
+
 - A1. **Hostile store contents.** Tampered or corrupt objects, records, configs,
   journals, locks. Detection is hash-based (STORE-FORMAT §4). The honest limit
   is that the config hash is unkeyed, so a store writer can recompute it.
