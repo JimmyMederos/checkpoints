@@ -491,3 +491,168 @@ fn purge_only_finishes_due_quarantines_and_takes_no_new_tree() {
     assert!(second.join("target").exists());
     assert_eq!(text(&sb.record(&id2), &["state"]), "ready");
 }
+
+/// Review finding 1: two acting runs never interleave on one store. A run
+/// paused mid-way holds the run lock; a second run and a move-back refuse
+/// `ws/stale-busy` and change nothing.
+#[test]
+fn a_second_stale_run_or_move_back_while_one_is_running_refuses_busy() {
+    if !sudo_ok("busy") {
+        return;
+    }
+    let sb = Sandbox::new("stale-busy");
+    let tree = sb.tree("w1");
+    let id = sb.adopt(&tree);
+    let signal = sb.0.join("pause.signal");
+    let release = sb.0.join("pause.release");
+    let first = Command::new(ws_sandbox::BIN)
+        .current_dir(sb.project())
+        .args([
+            "ws",
+            "reclaim",
+            "--stale",
+            "--yes",
+            "--sudo-scan",
+            "--idle",
+            "0s",
+            "--json",
+        ])
+        .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
+        .env(
+            "CHECKPOINT_PAUSE_AT",
+            "ws-reclaim:intent-recorded-before-rename",
+        )
+        .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
+        .env("CHECKPOINT_PAUSE_RELEASE", &release)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !signal.exists() {
+        assert!(Instant::now() < deadline, "the pause never engaged");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let second = sb.ckpt(&[
+        "ws",
+        "reclaim",
+        "--stale",
+        "--yes",
+        "--sudo-scan",
+        "--idle",
+        "0s",
+    ]);
+    let back = sb.ckpt(&["ws", "reclaim", "w1", "--move-back"]);
+    fs::write(&release, "go").unwrap();
+    let first = first.wait_with_output().unwrap();
+    assert_eq!(second.code, 1, "{}{}", second.stdout, second.stderr);
+    assert!(second.stderr.contains("ws/stale-busy"), "{}", second.stderr);
+    assert!(back.stderr.contains("ws/stale-busy"), "{}", back.stderr);
+    assert_eq!(
+        first.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(text(&sb.record(&id), &["state"]), "quarantined");
+}
+
+/// Review finding 2: a stale reclaim that crashed BEFORE its move leaves
+/// the tree in place with `due_at`; an ordinary reclaim must not delete it.
+#[test]
+fn an_ordinary_reclaim_refuses_a_stale_reclaim_that_crashed_before_its_move() {
+    if !sudo_ok("crash-before-move") {
+        return;
+    }
+    let sb = Sandbox::new("stale-crash-in-place");
+    let tree = sb.tree("w1");
+    let id = sb.adopt(&tree);
+    let crashed = sb.ckpt_crash(
+        "ws-reclaim:intent-recorded-tree-in-place",
+        &[
+            "ws",
+            "reclaim",
+            "--stale",
+            "--yes",
+            "--sudo-scan",
+            "--idle",
+            "0s",
+        ],
+    );
+    assert_ne!(crashed.code, 0);
+    let before = snapshot(&tree);
+    let plain = sb.ckpt(&["ws", "reclaim", "w1", "--yes"]);
+    assert_eq!(plain.code, 1, "{}{}", plain.stdout, plain.stderr);
+    assert!(plain.stderr.contains("ws/quarantined"), "{}", plain.stderr);
+    assert_eq!(snapshot(&tree), before, "nothing was deleted");
+    assert_eq!(text(&sb.record(&id), &["state"]), "reclaiming");
+
+    // Review finding 4: move-back recovers it in place.
+    let back = sb.ckpt(&["ws", "reclaim", "w1", "--move-back"]);
+    assert_eq!(back.code, 0, "{}{}", back.stdout, back.stderr);
+    assert_eq!(snapshot(&tree), before);
+    assert_eq!(text(&sb.record(&id), &["state"]), "ready");
+}
+
+/// Review finding 3: continuing a stale reclaim that crashed before its move
+/// looks at activity again: edits since then keep the tree out.
+#[test]
+fn continuing_an_interrupted_quarantine_still_respects_idle() {
+    if !sudo_ok("interrupted-idle") {
+        return;
+    }
+    let sb = Sandbox::new("stale-interrupted-idle");
+    let tree = sb.tree("w1");
+    let id = sb.adopt(&tree);
+    let crashed = sb.ckpt_crash(
+        "ws-reclaim:intent-recorded-tree-in-place",
+        &[
+            "ws",
+            "reclaim",
+            "--stale",
+            "--yes",
+            "--sudo-scan",
+            "--idle",
+            "0s",
+        ],
+    );
+    assert_ne!(crashed.code, 0);
+    ws_sandbox::write(&tree, "src/new.rs", "fn fresh() {}\n");
+    let out = sb.ckpt(&["ws", "reclaim", "--stale", "--yes", "--sudo-scan", "--json"]);
+    let doc = json(&out);
+    assert!(action(&doc, "w1").is_none(), "{}", out.stdout);
+    assert!(tree.join("target").exists(), "build output kept");
+    assert!(tree.join("src/new.rs").exists());
+    let (_, doc) = stale_yes(&sb, &[]);
+    assert_eq!(
+        text(action(&doc, "w1").unwrap(), &["result"]),
+        "quarantined"
+    );
+    assert_eq!(text(&sb.record(&id), &["state"]), "quarantined");
+}
+
+/// Review finding 5: a tree taken back is no longer released.
+#[test]
+fn moving_a_tree_back_clears_its_release() {
+    if !sudo_ok("move-back-release") {
+        return;
+    }
+    let sb = Sandbox::new("stale-unrelease");
+    let tree = sb.tree("w1");
+    let id = sb.adopt(&tree);
+    assert_eq!(sb.ckpt(&["ws", "release", "w1"]).code, 0);
+    let (_, doc) = stale_yes(&sb, &["--released-only", "--grace", "24h"]);
+    assert_eq!(
+        text(action(&doc, "w1").unwrap(), &["result"]),
+        "quarantined"
+    );
+    assert_eq!(sb.ckpt(&["ws", "reclaim", "w1", "--move-back"]).code, 0);
+    let record = sb.record(&id);
+    assert!(
+        record.as_object().unwrap().get("released_at").is_none(),
+        "{record:?}"
+    );
+    let (_, doc) = stale_yes(&sb, &["--released-only"]);
+    assert!(action(&doc, "w1").is_none(), "not taken again");
+    assert!(tree.join("src/lib.rs").exists());
+}

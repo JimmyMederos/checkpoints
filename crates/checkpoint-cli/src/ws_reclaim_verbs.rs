@@ -249,6 +249,7 @@ pub(crate) fn cmd_ws_reclaim(
     let ident = reclaim::identity_from(opened.config.project_id(), opened.config.root_id());
     let options = ReclaimOptions {
         keep_branch: parsed.flag_bool("keep-branch"),
+        stale: false,
     };
     let name = record.name.clone();
     let plan = reclaim::plan(&registry, record, &options)?;

@@ -260,6 +260,10 @@ pub struct StaleOptions {
 /// the same: [`STATE_QUARANTINED`], [`STATE_HELD`]).
 const PHASE_QUARANTINED: &str = "quarantined";
 const PHASE_HELD: &str = "held";
+/// A purge passed its checks and goes on to the delete. Its own phase, so a
+/// purge under way is never read as an interrupted quarantine; a crash here
+/// is purged again (every check repeated), never resumed by an ordinary run.
+pub(crate) const PHASE_PURGING: &str = "purging";
 
 /// The tree proven against its rescue: the tip it was proven against and what
 /// the delete may remove.
@@ -802,8 +806,8 @@ impl<'a> Run<'a> {
                 .reclaim
                 .as_ref()
                 .is_some_and(|info| info.due_at.is_some());
-        if quarantine && phase == PHASE_INTENT && !self.purging {
-            if self.stale.is_none() {
+        if quarantine && !self.purging && (phase == PHASE_INTENT || phase == PHASE_PURGING) {
+            if self.stale.is_none() || phase == PHASE_PURGING {
                 return Err(quarantine_pending(&self.record));
             }
             return self.quarantine(trash, tree, recorded_tip);
@@ -846,7 +850,7 @@ impl<'a> Run<'a> {
                 self.registry
                     .update("ws-reclaim", &self.record.workspace_id, |r| {
                         match r.reclaim.as_mut() {
-                            Some(info) if info.op == self.op => {
+                            Some(info) if info.op == self.op && r.state == STATE_RECLAIMING => {
                                 info.phase = PHASE_DELETING.to_string();
                                 info.rescue_checkpoint = Some(tip_now.clone());
                                 if let Some(note) = &note {
@@ -978,6 +982,11 @@ impl<'a> Run<'a> {
                 self.bytes_verified += proven_now.bytes;
                 let known = self.known_from(&check.walked, &tip)?;
                 return Ok(Settled { tip, known });
+            }
+            // A purge compared the tree with its rescue a moment ago: a change
+            // since is activity, and holds the tree (never saved and deleted).
+            if self.purging {
+                return Err(self.hold("it changed after the purge compared it with its rescue"));
             }
             // Written to after the rescue: a delta rescue from here.
             let receipt = save_and_tag(
@@ -1782,7 +1791,11 @@ impl<'a> Run<'a> {
             .registry
             .update("ws-reclaim", &self.record.workspace_id, |r| {
                 match r.reclaim.as_mut() {
-                    Some(info) if info.op == self.op => {
+                    Some(info)
+                        if info.op == self.op
+                            && r.state == STATE_RECLAIMING
+                            && info.phase == PHASE_INTENT =>
+                    {
                         info.phase = PHASE_QUARANTINED.to_string();
                         info.rescue_checkpoint = Some(tip.clone());
                         info.bytes_freed = Some(freed.bytes);
@@ -1819,7 +1832,12 @@ impl<'a> Run<'a> {
         let written = self
             .registry
             .update("ws-reclaim", &self.record.workspace_id, |r| {
-                if let Some(info) = r.reclaim.as_mut().filter(|i| i.op == op) {
+                let holdable = r.state == STATE_RECLAIMING || r.state == STATE_QUARANTINED;
+                if let Some(info) = r
+                    .reclaim
+                    .as_mut()
+                    .filter(|i| i.op == op && holdable && !i.delete_started)
+                {
                     info.phase = PHASE_HELD.to_string();
                     info.note = Some(note.clone());
                     r.state = STATE_HELD.to_string();
@@ -2041,7 +2059,12 @@ pub fn purge(
     record: Record,
     stale: &StaleOptions,
 ) -> Result<ReclaimReport, CheckpointError> {
-    if record.state != STATE_QUARANTINED {
+    let crashed_purge = record.state == STATE_RECLAIMING
+        && record
+            .reclaim
+            .as_ref()
+            .is_some_and(|i| i.due_at.is_some() && i.phase == PHASE_PURGING);
+    if record.state != STATE_QUARANTINED && !crashed_purge {
         return Err(refusal(
             "ws/not-quarantined",
             format!("{} is {}, not quarantined", record.name, record.state),
@@ -2138,8 +2161,12 @@ pub fn purge(
     let now = now_iso();
     let (updated, ()) = registry.update("ws-reclaim", &record.workspace_id, |r| {
         match r.reclaim.as_mut() {
-            Some(i) if i.op == info.op && r.state == STATE_QUARANTINED => {
-                i.phase = PHASE_INTENT.to_string();
+            Some(i)
+                if i.op == info.op
+                    && (r.state == STATE_QUARANTINED
+                        || (r.state == STATE_RECLAIMING && i.phase == PHASE_PURGING)) =>
+            {
+                i.phase = PHASE_PURGING.to_string();
                 r.state = STATE_RECLAIMING.to_string();
                 r.last_seen_at = now.clone();
                 Ok(())
@@ -2153,7 +2180,7 @@ pub fn purge(
     })?;
     run.record = updated;
     run.purging = true;
-    let mut report = run.in_trash(trash, in_trash, PHASE_INTENT, tip)?;
+    let mut report = run.in_trash(trash, in_trash, PHASE_PURGING, tip)?;
     report.resumed = true;
     Ok(report)
 }
@@ -2190,33 +2217,61 @@ pub fn move_back(registry: &Registry, record: Record) -> Result<Record, Checkpoi
     };
     let run = Run::new(registry, &ident, &record, &info.op);
     let trash = run.reopen_trash(&record, &info)?;
-    let in_trash = trash.root.open_child_root(&trash.op)?;
-    if info.dir_identity.as_deref() != Some(identity_text(in_trash.identity()).as_str()) {
-        return Err(refusal(
-            "ws/trash-mismatch",
-            format!(
-                "{} is not the directory that was quarantined; it was not moved",
-                trash.path.display()
-            ),
-            JsonObject::new(),
-        ));
-    }
-    drop(in_trash);
-    trash
-        .parent
-        .rename_noreplace(&trash.rel(), &trash.name)
-        .map_err(|err| {
+    let in_trash_now = trash.root.metadata(&trash.op)?.is_some();
+    if in_trash_now {
+        let in_trash = trash.root.open_child_root(&trash.op)?;
+        if info.dir_identity.as_deref() != Some(identity_text(in_trash.identity()).as_str()) {
+            return Err(refusal(
+                "ws/trash-mismatch",
+                format!(
+                    "{} is not the directory that was quarantined; it was not moved",
+                    trash.path.display()
+                ),
+                JsonObject::new(),
+            ));
+        }
+        drop(in_trash);
+        trash
+            .parent
+            .rename_noreplace(&trash.rel(), &trash.name)
+            .map_err(|err| {
+                refusal(
+                    "ws/move-back-failed",
+                    format!(
+                        "could not move {} back to {}: {} (is something at that path now?)",
+                        trash.path.display(),
+                        record.path,
+                        err.message
+                    ),
+                    JsonObject::new(),
+                )
+            })?;
+    } else {
+        // A stale reclaim interrupted before its move: the tree must still
+        // be at its path, and be the one the reclaim began with.
+        let here = PlatformRootedDir::open(Path::new(&record.path)).map_err(|err| {
             refusal(
                 "ws/move-back-failed",
                 format!(
-                    "could not move {} back to {}: {} (is something at that path now?)",
-                    trash.path.display(),
-                    record.path,
-                    err.message
+                    "{} is neither in the trash area nor at {} ({})",
+                    record.name, record.path, err.message
                 ),
                 JsonObject::new(),
             )
         })?;
+        if !interrupted
+            || info.dir_identity.as_deref() != Some(identity_text(here.identity()).as_str())
+        {
+            return Err(refusal(
+                "ws/move-back-failed",
+                format!(
+                    "{} is not in the trash area, and {} is not the tree that was quarantined",
+                    record.name, record.path
+                ),
+                JsonObject::new(),
+            ));
+        }
+    }
     if let Some(cleanup) = &info.vcs_cleanup {
         super::cleanup::quarantine_unlock(cleanup, &record.workspace_id, &info.op);
     }
@@ -2225,6 +2280,9 @@ pub fn move_back(registry: &Registry, record: Record) -> Result<Record, Checkpoi
         if r.reclaim.as_ref().is_some_and(|i| i.op == info.op) {
             r.state = STATE_READY.to_string();
             r.reclaim = None;
+            // Taken back: no longer released, or a later run would take it
+            // again as soon as it is idle.
+            r.released_at = None;
             r.last_seen_at = now.clone();
         }
         Ok(())

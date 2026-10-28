@@ -16,6 +16,10 @@
 //!   `/proc` entries could not be read (H106, H107). Other accounts'
 //!   processes cannot be inspected without privilege and are only counted.
 
+// The walk and the process scan are Unix and Linux only; elsewhere their
+// helpers stand unused (and `observe` reports what it could not do).
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
+
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 

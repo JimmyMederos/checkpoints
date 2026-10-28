@@ -99,6 +99,10 @@ pub struct ReclaimOptions {
     /// The owner's statement that commits left on a branch in a shared
     /// repository are intended (see [`vcs`]).
     pub keep_branch: bool,
+    /// The plan is for a stale reclaim (`ws reclaim --stale`), which may
+    /// pick up a stale reclaim that stopped before its move. An ordinary
+    /// reclaim refuses one (H113).
+    pub stale: bool,
 }
 
 /// What the rescue will have to do.
@@ -290,6 +294,11 @@ pub fn plan(
         STATE_RECLAIMING => {
             if let Some(resume) = resume_location(&record)? {
                 return Ok(Plan::Resume(Box::new(resume)));
+            }
+            // In place, with a stale reclaim's `due_at`: its quarantine was
+            // interrupted before the move. Only a stale run continues it.
+            if !options.stale && record.reclaim.as_ref().is_some_and(|i| i.due_at.is_some()) {
+                return Err(engine::quarantine_pending(&record));
             }
         }
         _ => {}

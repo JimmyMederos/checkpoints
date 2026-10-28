@@ -809,6 +809,34 @@ impl Registry {
         })
     }
 
+    /// The lock a stale reclaim run (`ws reclaim --stale --yes`) and a
+    /// `--move-back` hold for their whole duration, so two of them never act
+    /// on the same store at once (a timer overlapping a person's run). Not
+    /// the store lock: the reclaim takes that one in short turns while it
+    /// works. `ws/stale-busy` when another run holds it.
+    pub fn stale_run_lock(&self) -> Result<std::fs::File, CheckpointError> {
+        let dir = self.store.join(REGISTRY_DIR);
+        let busy = |why: String| {
+            refusal(
+                "ws/stale-busy",
+                format!("another stale reclaim or move-back is running on this store ({why}); nothing was done"),
+                JsonObject::new(),
+            )
+        };
+        std::fs::create_dir_all(&dir).map_err(|err| busy(err.to_string()))?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(dir.join(".stale-run.lock"))
+            .map_err(|err| busy(err.to_string()))?;
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => Err(busy("its lock is held".to_string())),
+            Err(std::fs::TryLockError::Error(err)) => Err(busy(err.to_string())),
+        }
+    }
+
     /// Mark a ready workspace released (`released`) or in use again, under
     /// the store lock. Only a `ready` record can change: a reclaim in
     /// progress or done owns the record's lifecycle. Releasing twice keeps

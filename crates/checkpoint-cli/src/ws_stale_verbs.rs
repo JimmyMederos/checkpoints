@@ -48,6 +48,13 @@ const SCHEMA: i64 = 1;
 
 /// `--idle` when not given.
 const DEFAULT_IDLE: Duration = Duration::from_secs(24 * 60 * 60);
+/// How a stale run plans: it may continue a stale reclaim interrupted
+/// before its move (an ordinary reclaim refuses one).
+const STALE_PLAN: ReclaimOptions = ReclaimOptions {
+    keep_branch: false,
+    stale: true,
+};
+
 /// `--grace` when not given.
 const DEFAULT_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -257,6 +264,12 @@ pub(crate) fn cmd_ws_reclaim_stale(
         None
     };
     let registry = Registry::open(&opened.root);
+    // One acting run per store at a time (a timer overlapping a person).
+    let _run_lock = if yes {
+        Some(registry.stale_run_lock()?)
+    } else {
+        None
+    };
     let listing = registry.list()?;
     let now = SystemTime::now();
     let judged: Vec<Judged> = listing
@@ -291,7 +304,7 @@ pub(crate) fn cmd_ws_reclaim_stale(
             "candidate" | "interrupted" if purge_only => None,
             "candidate" => Some((
                 "quarantine",
-                reclaim::plan(&registry, j.record.clone(), &ReclaimOptions::default())
+                reclaim::plan(&registry, j.record.clone(), &STALE_PLAN)
                     .and_then(|plan| reclaim::quarantine(&registry, &ident, plan, &stale)),
             )),
             "due" => Some((
@@ -300,7 +313,7 @@ pub(crate) fn cmd_ws_reclaim_stale(
             )),
             "interrupted" => Some((
                 "quarantine",
-                reclaim::plan(&registry, j.record.clone(), &ReclaimOptions::default())
+                reclaim::plan(&registry, j.record.clone(), &STALE_PLAN)
                     .and_then(|plan| reclaim::quarantine(&registry, &ident, plan, &stale)),
             )),
             _ => None,
@@ -395,6 +408,7 @@ pub(crate) fn cmd_ws_move_back(
 ) -> Result<i32, CliError> {
     let opened = resolve_store(parsed)?;
     let registry = Registry::open(&opened.root);
+    let _run_lock = registry.stale_run_lock()?;
     let record = registry.resolve(selector)?;
     let record = reclaim::move_back(&registry, record)?;
     let mut doc = JsonObject::new();
@@ -462,14 +476,22 @@ fn judge(
         }
         return judged;
     }
-    // A stale reclaim that stopped between its move and its quarantine
-    // record: the next run finishes the quarantine.
-    if record.state == "reclaiming"
-        && record
-            .reclaim
-            .as_ref()
-            .is_some_and(|i| i.due_at.is_some() && i.phase == "intent")
-    {
+    let stale_info = record.reclaim.as_ref().filter(|i| i.due_at.is_some());
+    let reclaiming = record.state == "reclaiming";
+    // A purge that stopped part way: purged again, every check repeated.
+    if reclaiming && stale_info.is_some_and(|i| i.phase == "purging") {
+        judged.stage = Some("due");
+        judged.reasons.push(Reason::skip(
+            "ws/quarantined",
+            "a purge of it stopped part way; this run purges it again, every check repeated"
+                .to_string(),
+        ));
+        return judged;
+    }
+    let interrupted = reclaiming && stale_info.is_some_and(|i| i.phase == "intent");
+    if interrupted && stale_info.is_some_and(|i| Path::new(&i.trash_path).exists()) {
+        // Stopped after its move, before its quarantine was recorded: the
+        // quarantine is finished (it looks for activity again after the move).
         judged.stage = Some("interrupted");
         judged.reasons.push(Reason::skip(
             "ws/quarantined",
@@ -477,7 +499,9 @@ fn judge(
         ));
         return judged;
     }
-    if record.state != STATE_READY {
+    // Stopped before its move, the tree still at its path: judged like any
+    // ready workspace (idle, holders, ownership, release, the plan).
+    if record.state != STATE_READY && !interrupted {
         judged.reasons.push(Reason::skip(
             "stale/not-ready",
             format!("it is {}, not ready", record.state),
@@ -511,7 +535,7 @@ fn judge(
     // The existing reclaim checks: uncommitted and unpushed work, stashes,
     // nested repositories, mounts, what is saved and what is freed. A plan
     // writes nothing.
-    match reclaim::plan(registry, record.clone(), &ReclaimOptions::default()) {
+    match reclaim::plan(registry, record.clone(), &STALE_PLAN) {
         Ok(Plan::Fresh(plan)) => {
             judged.plan_verdict = Some(plan.verdict());
             let (saved_files, saved_bytes) = plan.saved_totals();

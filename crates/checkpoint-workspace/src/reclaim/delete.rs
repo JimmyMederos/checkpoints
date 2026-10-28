@@ -493,6 +493,11 @@ fn remove_into(
                         // reclaim: that is the goal.
                         continue;
                     };
+                    // Ignored-only never changes a project directory's
+                    // mode (directory modes are not in the rescue: H10).
+                    if known.only_ignored && region != Region::Ignored {
+                        return Err(first);
+                    }
                     match meta.mode {
                         Some(mode) => {
                             dir.chmod_dir(name, mode | 0o700)?;
@@ -511,8 +516,9 @@ fn remove_into(
                     &here,
                 ));
             }
+            let keeps_mode = known.only_ignored && region != Region::Ignored;
             if let Some(mode) = dir.metadata(name)?.and_then(|meta| meta.mode) {
-                if mode & 0o700 != 0o700 {
+                if mode & 0o700 != 0o700 && !keeps_mode {
                     dir.chmod_dir(name, mode | 0o700)?;
                 }
             }
@@ -669,6 +675,41 @@ mod tests {
         ] {
             assert!(root.join(kept).exists(), "{kept} must stay");
         }
+    }
+
+    /// Review: ignored-only never changes a project directory's mode (they
+    /// are not in the rescue, H10). An ignored root it cannot reach without
+    /// that stops the walk instead.
+    #[test]
+    fn ignored_only_never_changes_a_project_directorys_mode() {
+        let temp = Temp::new("ignored-only-mode");
+        let root = temp.path().join("tree");
+        std::fs::create_dir_all(root.join("locked/target")).unwrap();
+        std::fs::write(root.join("locked/target/x.o"), "o").unwrap();
+        std::fs::set_permissions(root.join("locked"), std::fs::Permissions::from_mode(0o500))
+            .unwrap();
+        let full = Known {
+            ignored: ["locked/target".to_string()].into_iter().collect(),
+            ..Known::default()
+        };
+        let dir = PlatformRootedDir::open(&root).unwrap();
+        let result = remove_known(&dir, &full.ignored_only(), &mut |_| {});
+        let mode = std::fs::metadata(root.join("locked"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        std::fs::set_permissions(root.join("locked"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        assert_eq!(mode, 0o500, "the project directory's mode is untouched");
+        // Its contents could go (`target/` itself is writable), but removing
+        // `target/` from the read-only project directory needs a chmod the
+        // walk will not make: it stops there instead.
+        assert!(
+            result.is_err(),
+            "the walk stops rather than chmod: {result:?}"
+        );
+        assert!(root.join("locked/target").is_dir());
     }
 
     #[test]
