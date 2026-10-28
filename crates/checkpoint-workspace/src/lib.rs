@@ -29,6 +29,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod activity;
 pub mod classify;
 pub mod git;
 mod git_metadata;

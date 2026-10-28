@@ -637,12 +637,29 @@ must already hold a saved project (run `ckpt save` first).",
         examples: &["ckpt ws save agent-2"],
     },
     Verb {
+        name: "ws release",
+        group: Group::Workspaces,
+        summary: "say a workspace's agent is done with it",
+        usage: &["ckpt ws release <name|id|path> [--undo] [--store <dir>] [--json]"],
+        about: "\
+Records that the agent or person that owns a workspace is done with it.
+`ckpt ws reclaim --stale` treats that as the strongest sign the tree may be
+cleaned up; it still checks that the tree is idle and that no process uses
+it. --undo takes the release back. Only a ready workspace can be released.
+Changes the registry record only, never the tree.",
+        flags: &[("--undo", "the workspace is in use again: not released")],
+        exit: "",
+        examples: &["ckpt ws release agent-2", "ckpt ws release agent-2 --undo"],
+    },
+    Verb {
         name: "ws reclaim",
         group: Group::Workspaces,
         summary: "delete a workspace's tree (experimental; see known limits)",
         usage: &[
             "ckpt ws reclaim <name|id|path> [--dry-run] [--yes] [--keep-branch]",
             "    [--store <dir>] [--json]",
+            "ckpt ws reclaim --stale --dry-run [--idle <age>] [--released-only]",
+            "    [--sudo-scan] [--store <dir>] [--json]",
         ],
         about: "\
 Deletes a workspace's whole tree. First its project data is saved on the
@@ -659,7 +676,13 @@ stashes or a merge or rebase in progress, or nested repositories. The tree
 is renamed into a trash area beside it, then deleted. A reclaim that
 stopped is finished by running the same command again. A reclaimed
 workspace comes back from its rescue head with
-`ckpt restore-files <head> --root <empty dir> --yes`.",
+`ckpt restore-files <head> --root <empty dir> --yes`.
+
+--stale --dry-run says, for every workspace, whether a stale reclaim would
+take it, or why not: changed within --idle (24h), used by a process, files
+of another account, not released (--released-only), or the plan refuses.
+Uninspectable processes of yours mean cannot-tell unless --sudo-scan. It
+writes nothing; without --dry-run, --stale refuses for now.",
         flags: &[
             ("--dry-run", "print the plan and change nothing"),
             ("--yes", "go ahead (after reading the plan)"),
@@ -667,12 +690,28 @@ workspace comes back from its rescue head with
                 "--keep-branch",
                 "leave the branch of a linked git worktree in the shared repository",
             ),
-            ("--stale", "not available yet"),
+            (
+                "--stale",
+                "every workspace: which a stale reclaim would take (with --dry-run)",
+            ),
+            (
+                "--idle <age>",
+                "with --stale: no change for this long (24h, 90m, 7d)",
+            ),
+            (
+                "--released-only",
+                "with --stale: only workspaces marked `ws release`",
+            ),
+            (
+                "--sudo-scan",
+                "with --stale: inspect your uninspectable processes through sudo -n (reads only)",
+            ),
         ],
         exit: "3 when something could not be read or compared.",
         examples: &[
             "ckpt ws reclaim agent-2 --dry-run",
             "ckpt ws reclaim agent-2 --yes",
+            "ckpt ws reclaim --stale --dry-run --idle 48h",
         ],
     },
     // ------------------------------------------------------------ maintenance
@@ -913,7 +952,7 @@ Usage: ckpt <command> [options]       ckpt help <command> for one command
                 }
                 out.push_str(&format!(
                     "  {:<14}{}\n",
-                    "ws <sub>", "status, adopt, list, save, reclaim (`ckpt help ws`)"
+                    "ws <sub>", "status, adopt, list, save, release, reclaim (`ckpt help ws`)"
                 ));
                 continue;
             }
@@ -1180,6 +1219,10 @@ mod tests {
             (
                 include_str!("ws_reclaim_verbs.rs"),
                 &["ws save", "ws reclaim"],
+            ),
+            (
+                include_str!("ws_stale_verbs.rs"),
+                &["ws release", "ws reclaim"],
             ),
             (
                 include_str!("ws_registry_verbs.rs"),

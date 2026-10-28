@@ -1309,6 +1309,7 @@ impl LinkedSession {
                     .unwrap_or_else(|| ts.clone()),
                 last_seen_at: ts.clone(),
                 rescue_head: Some(format!("broker-{}-worktree", self.config.operation_id)),
+                released_at: None,
                 marker_nonce: self.config.marker_nonce.clone(),
                 reclaim: Some(ReclaimInfo {
                     op: self.config.operation_id.clone(),

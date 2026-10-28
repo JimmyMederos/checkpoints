@@ -58,6 +58,7 @@ mod travel_verbs;
 mod upgrade_verb;
 mod ws_reclaim_verbs;
 mod ws_registry_verbs;
+mod ws_stale_verbs;
 mod ws_verbs;
 
 use std::io::Write;

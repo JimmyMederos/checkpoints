@@ -53,8 +53,10 @@ unreadable; **S4** wrong report, no loss.
 
 ## Agent-box reclaim (`ws reclaim --stale`): the v1 safety model
 
-Status: proposed 2026-10-28, not implemented. Nothing in this section changes
-existing behaviour or closes a hazard elsewhere in this file.
+Status: proposed 2026-10-28. Built so far: the activity evidence, `ws release`
+and the read-only report `ws reclaim --stale --dry-run` ([CLI.md](CLI.md#stale-workspaces-ws-release-and-ws-reclaim---stale)).
+Nothing deletes yet, and nothing in this section closes a hazard elsewhere in
+this file.
 
 ### Who it protects, and against what
 
@@ -185,7 +187,7 @@ limitation** (documented, reported, not fixed), or **hostile environment**
 | ID | Sev | Hazard | Mitigation | Test | Status |
 |---|---|---|---|---|---|
 | H106 | S2 | A process starts using a tree between the candidate scan and the quarantine rename (an agent launched or resumed into an "idle" tree) | nothing is deleted before step 3; the rename makes old paths fail; step 3 rescans and moves the tree back | | open, v1 blocker |
-| H107 | S2 | The process scan misses a holder: another account's processes, other PID namespaces (containers), or `/proc` entries the user cannot read | another account's processes cannot be inspected without privilege, and every machine has some (root's), so v1 does not refuse on them: they are outside the single-user model. The common case, a test run under `sudo` inside the tree, leaves root-owned files and is refused by the ownership rule; run with `sudo`, the scan covers every process. The user's own processes that cannot be read refuse. Containers are out of scope for v1 | | open, v1 blocker |
+| H107 | S2 | The process scan misses a holder: another account's processes, other PID namespaces (containers), or `/proc` entries the user cannot read | another account's processes cannot be inspected without privilege, and every machine has some (root's), so v1 does not refuse on them: they are outside the single-user model. The common case, a test run under `sudo` inside the tree, leaves root-owned files and is refused by the ownership rule. The user's own processes that cannot be read make the tree cannot-tell. Found on the first real machine: such processes always exist (`ssh-agent`, `systemd --user`), and Codex marks itself not dumpable while it works in its tree, so `--sudo-scan` reads them through `sudo -n` (read-only). Containers are out of scope for v1 | `ws_stale.rs`: `a_process_in_the_tree_or_holding_a_file_keeps_it_out`, `an_uninspectable_process_working_in_the_tree_is_cannot_tell_and_sudo_scan_finds_it`, `files_owned_by_another_account_keep_the_tree_out`; `activity.rs`: `a_mapping_with_its_descriptor_closed_is_a_holder` | open, v1 blocker (scan built; rescan at quarantine and purge not yet) |
 | H108 | S2 | A file is written or its name swapped in the instant between step 6's last check and the unlink (H76/H101 in quarantine) | the window is only reachable after a full grace period of inactivity; the tree is user-owned and every check has passed | | accepted v1 limitation |
 | H109 | S4 | Quarantine is never purged (no later run), so space is not freed; or the trash is on a different filesystem and the rename would copy | step 2 is a rename on the same mount only and refuses otherwise; `ws list` shows trees due and held | | open, v1 blocker |
 | H110 | S3 | A tree marked `held` is forgotten and its unsaved difference is never looked at | `held` is reported on every run and by `ws list`; nothing deletes a held tree | | open, v1 blocker |

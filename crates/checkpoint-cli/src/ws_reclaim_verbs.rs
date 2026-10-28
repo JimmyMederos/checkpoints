@@ -216,13 +216,10 @@ pub(crate) fn cmd_ws_reclaim(
     parsed: &ParsedArgs,
     stdout: &mut impl Write,
 ) -> Result<i32, CliError> {
-    let selector = one_selector(parsed, "reclaim")?;
     if parsed.flag_bool("stale") {
-        return Err(usage(
-            "ws reclaim --stale is not available yet (stale policy is a later step)",
-            "--stale".to_string(),
-        ));
+        return crate::ws_stale_verbs::cmd_ws_reclaim_stale(parsed, stdout);
     }
+    let selector = one_selector(parsed, "reclaim")?;
     let dry_run = parsed.flag_bool("dry-run");
     let yes = parsed.flag_bool("yes");
     if dry_run && yes {

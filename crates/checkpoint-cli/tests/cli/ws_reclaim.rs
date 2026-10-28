@@ -253,8 +253,14 @@ fn without_yes_the_plan_is_printed_and_the_run_refuses() {
     let both = sb.ckpt(&["ws", "reclaim", "alpha", "--dry-run", "--yes"]);
     assert_eq!(both.code, 2);
     assert!(both.stderr.contains("cli/usage"), "{}", both.stderr);
+    // --stale only reports so far (docs/HAZARDS.md, Agent-box reclaim).
     let stale = sb.ckpt(&["ws", "reclaim", "--stale"]);
-    assert_eq!(stale.code, 2);
+    assert_eq!(stale.code, 1);
+    assert!(
+        stale.stderr.contains("ws/stale-dry-run-only"),
+        "{}",
+        stale.stderr
+    );
     assert!(sb.ckpt(&["ws", "reclaim"]).stderr.contains("cli/usage"));
     assert!(sb
         .ckpt(&["ws", "reclaim", "nobody", "--yes"])

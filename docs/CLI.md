@@ -97,7 +97,7 @@ working directory to the nearest directory that holds a `.checkpoints`.
   working directory: text output ends with `store: <path>` and `--json` documents
   carry `store`. The mutating verbs are `save`, `fork`, `delete`, `overwrite`,
   `undo`, `redo`, `load`, `take`, `restore-files`, `gc`, `upgrade`, and
-  `ws adopt`, `ws save` and `ws reclaim`.
+  `ws adopt`, `ws save`, `ws release` and `ws reclaim`.
 - **`init` never discovers.** It creates a store where it stands, or where
   `--store` says, and never adopts one further up.
 - **Restore verbs do not follow the store's directory.** `load`, `take` and
@@ -546,6 +546,41 @@ In `--json` documents the same facts are the `policy` object (`source`,
 is the hash of the effective file. A reclaim refuses (`ws/policy-changed`) if
 the policy differs from the one its plan showed, or, when resumed, from the one
 recorded when it began.
+
+## Stale workspaces: `ws release` and `ws reclaim --stale`
+
+The agent-box reclaim ([HAZARDS.md](HAZARDS.md#agent-box-reclaim-ws-reclaim---stale-the-v1-safety-model))
+is being built in steps. The first step reports and changes nothing.
+
+`ckpt ws release <workspace>` records `released_at` in a ready workspace's
+registry record: the agent or person that owns it is done with it. `--undo`
+removes it. Any other state refuses with `ws/not-ready`. A record written by
+an older binary has no `released_at` and reads as not released.
+
+`ckpt ws reclaim --stale --dry-run` judges every registered workspace and
+writes nothing. Each row's `verdict` is `candidate`, `skip` or `cannot_tell`,
+with every reason. A row is a candidate only when none of these apply:
+
+- `stale/not-ready`, `stale/not-present`: not a ready workspace with its tree
+  and marker in place;
+- `stale/not-released`: `--released-only` and no `ws release`;
+- `stale/recent-change`: an entry's change time (`ctime`) is newer than
+  `--idle` (default `24h`; `30s`, `90m`, `7d` are other ages);
+- `stale/in-use`: a process of the user has its current directory, its root,
+  an open file or a memory mapping under the tree (listed in `holders`);
+- `stale/foreign-owned`: an entry is owned by another account;
+- `stale/unreadable`, `stale/process-unreadable`,
+  `stale/process-scan-unavailable`, `stale/sudo-scan-failed` (cannot tell):
+  an entry, or one of the user's processes, could not be looked at. A process
+  that marks itself not dumpable (`ssh-agent`, `systemd --user`, Codex) cannot
+  be inspected without privilege and is listed in `uninspectable`;
+  `--sudo-scan` reads those processes' `/proc` links through `sudo -n` (it only
+  reads, and never prompts);
+- any blocker of the `ws reclaim` plan (`ws/...`), whose `saves` and `frees`
+  sizes the row also carries.
+
+Exit 0, or 3 when any row is `cannot_tell` or a registry file is damaged.
+Without `--dry-run`, `--stale` refuses with `ws/stale-dry-run-only`.
 
 ## Root identity
 

@@ -107,6 +107,12 @@ pub struct Record {
     pub created_at: String,
     pub last_seen_at: String,
     pub rescue_head: Option<String>,
+    /// When the agent or person that owns the tree said it is done with it
+    /// (`ws release`): the strongest activity evidence `ws reclaim --stale`
+    /// has (docs/HAZARDS.md, Agent-box reclaim). `None` until then, and
+    /// after `ws release --undo`. A binary that predates the field drops it
+    /// when it rewrites the record, which reads as "not released".
+    pub released_at: Option<String>,
     pub marker_nonce: String,
     /// Present from the moment a reclaim starts.
     pub reclaim: Option<ReclaimInfo>,
@@ -209,6 +215,9 @@ impl Record {
         if self.rescue_head.is_some() {
             o.set("rescue_head", opt(&self.rescue_head));
         }
+        if self.released_at.is_some() {
+            o.set("released_at", opt(&self.released_at));
+        }
         o.set("marker_nonce", JsonValue::from(self.marker_nonce.as_str()));
         if let Some(reclaim) = &self.reclaim {
             o.set("reclaim", reclaim.to_json());
@@ -251,6 +260,7 @@ impl Record {
             created_at: req("created_at")?,
             last_seen_at: req("last_seen_at")?,
             rescue_head: maybe("rescue_head"),
+            released_at: maybe("released_at"),
             marker_nonce: req("marker_nonce")?,
             reclaim: match o.get("reclaim") {
                 None | Some(JsonValue::Null) => None,
@@ -779,6 +789,39 @@ impl Registry {
         })
     }
 
+    /// Mark a ready workspace released (`released`) or in use again, under
+    /// the store lock. Only a `ready` record can change: a reclaim in
+    /// progress or done owns the record's lifecycle. Releasing twice keeps
+    /// the first time.
+    pub fn set_released(
+        &self,
+        workspace_id: &str,
+        released: bool,
+    ) -> Result<Record, CheckpointError> {
+        let (record, ()) = self.update("ws release", workspace_id, |record| {
+            if record.state != STATE_READY {
+                return Err(refusal(
+                    "ws/not-ready",
+                    format!(
+                        "workspace {} is {}, not ready: only a ready workspace can be released or taken back",
+                        record.name, record.state
+                    ),
+                    detail([
+                        ("workspace_id", JsonValue::from(record.workspace_id.as_str())),
+                        ("state", JsonValue::from(record.state.as_str())),
+                    ]),
+                ));
+            }
+            if !released {
+                record.released_at = None;
+            } else if record.released_at.is_none() {
+                record.released_at = Some(now_iso());
+            }
+            Ok(())
+        })?;
+        Ok(record)
+    }
+
     /// Register an existing working tree. See the module docs for what it
     /// writes; it never moves, renames or deletes anything.
     pub fn adopt(&self, request: AdoptRequest<'_>) -> Result<AdoptOutcome, CheckpointError> {
@@ -996,6 +1039,7 @@ impl Registry {
             created_at: now.clone(),
             last_seen_at: now,
             rescue_head: None,
+            released_at: None,
             marker_nonce: hex(&nonce_bytes),
             reclaim: None,
         };
