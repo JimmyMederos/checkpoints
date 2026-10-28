@@ -7,7 +7,8 @@
 //! them; the caller decides. What it reports:
 //!
 //! - the newest change time (`ctime`) of any entry, which a program cannot
-//!   set back (H111);
+//!   set back (H111), leaving out what `ws adopt` itself wrote
+//!   ([`OWN_WRITES`]);
 //! - entries owned by another account (a test run under `sudo` leaves root's
 //!   files: H107);
 //! - processes of this user whose current directory, root, an open file or
@@ -20,6 +21,19 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// How many paths of each kind are kept for the report; counts stay exact.
 const SAMPLES: usize = 5;
+
+/// Entries `ws adopt` itself changes when it writes the marker: the marker,
+/// the root directory that gains it, and a standalone clone's
+/// `.git/info/exclude` (and its directory) that names it. Their change time
+/// is not the tree's activity when it is no later than the marker's own
+/// change time plus [`OWN_WRITE_SLACK`]; any later change still counts.
+const OWN_WRITES: [&str; 4] = [
+    crate::registry::MARKER_FILE,
+    ".",
+    ".git/info",
+    ".git/info/exclude",
+];
+const OWN_WRITE_SLACK: Duration = Duration::from_secs(2);
 
 /// A process that holds the tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +108,7 @@ fn walk(tree: &Path, activity: &mut Activity) {
             return;
         }
     };
+    let mut own_writes: Vec<(SystemTime, String)> = Vec::new();
     let mut stack: Vec<PathBuf> = vec![PathBuf::new()];
     while let Some(rel) = stack.pop() {
         let full = tree.join(&rel);
@@ -116,12 +131,10 @@ fn walk(tree: &Path, activity: &mut Activity) {
                 u64::try_from(meta.ctime()).unwrap_or(0),
                 u32::try_from(meta.ctime_nsec()).unwrap_or(0),
             );
-        if activity
-            .newest_change
-            .as_ref()
-            .is_none_or(|(newest, _)| ctime > *newest)
-        {
-            activity.newest_change = Some((ctime, shown.clone()));
+        if OWN_WRITES.contains(&shown.as_str()) {
+            own_writes.push((ctime, shown.clone()));
+        } else {
+            note_change(activity, ctime, &shown);
         }
         if me.is_some_and(|me| meta.uid() != me) {
             activity.foreign_owned += 1;
@@ -147,6 +160,27 @@ fn walk(tree: &Path, activity: &mut Activity) {
             }
             Err(_) => note_unreadable(activity, &shown),
         }
+    }
+    let marker_time = own_writes
+        .iter()
+        .find(|(_, path)| path == crate::registry::MARKER_FILE)
+        .map(|(at, _)| *at);
+    for (ctime, path) in own_writes {
+        let explained = path == crate::registry::MARKER_FILE
+            || marker_time.is_some_and(|marker| ctime <= marker + OWN_WRITE_SLACK);
+        if !explained {
+            note_change(activity, ctime, &path);
+        }
+    }
+}
+
+fn note_change(activity: &mut Activity, ctime: SystemTime, path: &str) {
+    if activity
+        .newest_change
+        .as_ref()
+        .is_none_or(|(newest, _)| ctime > *newest)
+    {
+        activity.newest_change = Some((ctime, path.to_string()));
     }
 }
 
@@ -579,6 +613,37 @@ mod tests {
             .expect("mapping holder");
         assert_eq!(held.how, "map");
         assert!(held.path.ends_with("/tree/src/db.bin"), "{}", held.path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `ws adopt` writes the marker into the root: that is not the tree's
+    /// activity. A change after it is.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_marker_write_is_not_activity_but_a_later_change_is() {
+        let dir = scratch("own-write");
+        let tree = dir.join("tree");
+        let before = observe(&tree).newest_change.unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        std::fs::write(tree.join(crate::registry::MARKER_FILE), "{}").unwrap();
+        let after = observe(&tree).newest_change.unwrap();
+        assert_eq!(
+            after, before,
+            "the marker and the root it changed are left out"
+        );
+
+        std::thread::sleep(OWN_WRITE_SLACK + Duration::from_millis(200));
+        std::fs::remove_file(tree.join("src/lib.rs")).unwrap();
+        let (_, path) = observe(&tree).newest_change.unwrap();
+        assert_eq!(path, "src", "a later delete changes its directory");
+
+        std::thread::sleep(OWN_WRITE_SLACK + Duration::from_millis(200));
+        std::fs::write(tree.join("top.txt"), "x").unwrap();
+        let (_, path) = observe(&tree).newest_change.unwrap();
+        assert_eq!(path, "top.txt");
+        std::fs::remove_file(tree.join("top.txt")).unwrap();
+        let (_, path) = observe(&tree).newest_change.unwrap();
+        assert_eq!(path, ".", "a later change to the root itself counts");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
