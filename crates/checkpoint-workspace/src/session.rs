@@ -11,6 +11,8 @@ use std::process::{Command, Stdio};
 use checkpoint_format::CheckpointError;
 use checkpoint_store::{random_bytes_from, GetrandomSource};
 
+use crate::registry::Session;
+
 /// What systemd says about a session's scope.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScopeState {
@@ -22,6 +24,41 @@ pub enum ScopeState {
     Ended,
     /// systemd could not be asked, or answered something not understood.
     CannotTell(String),
+}
+
+/// `<pid>:<start time>` of process `pid` (`/proc/<pid>/stat` field 22,
+/// clock ticks since boot): a pid that was reused has another start time.
+/// `None` when it cannot be read.
+pub fn process_identity(pid: u32) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // Fields after the command, which is in parentheses and may hold spaces.
+    let rest = &stat[stat.rfind(')')? + 1..];
+    let start = rest.split_whitespace().nth(19)?;
+    Some(format!("{pid}:{start}"))
+}
+
+/// This process's identity, for [`Session::runner`].
+pub fn own_identity() -> Option<String> {
+    process_identity(std::process::id())
+}
+
+/// Is the `ckpt ws run` process named by `runner` still alive?
+fn runner_alive(runner: &str) -> bool {
+    runner
+        .split_once(':')
+        .and_then(|(pid, _)| pid.parse::<u32>().ok())
+        .and_then(process_identity)
+        .is_some_and(|now| now == runner)
+}
+
+/// The session's state: in session while the `ckpt ws run` that started it
+/// lives (from before its scope exists until its command returns), and
+/// after that while its scope holds a process.
+pub fn session_state(session: &Session) -> ScopeState {
+    if session.runner.as_deref().is_some_and(runner_alive) {
+        return ScopeState::Running { processes: 1 };
+    }
+    scope_state(&session.unit)
 }
 
 /// A fresh scope name for `workspace_id`: the random part keeps a name from
@@ -186,5 +223,26 @@ mod tests {
             "{a}"
         );
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn a_live_runner_keeps_a_session_whose_scope_does_not_exist_yet() {
+        let mine = own_identity().expect("own identity");
+        let starting = Session {
+            unit: "ckpt-ws-test-never-created.scope".into(),
+            started_at: "now".into(),
+            runner: Some(mine.clone()),
+        };
+        assert!(matches!(
+            session_state(&starting),
+            ScopeState::Running { .. }
+        ));
+        // A pid with another start time is not the runner.
+        let (pid, _) = mine.split_once(':').unwrap();
+        let reused = Session {
+            runner: Some(format!("{pid}:1")),
+            ..starting
+        };
+        assert_ne!(session_state(&reused), ScopeState::Running { processes: 1 });
     }
 }

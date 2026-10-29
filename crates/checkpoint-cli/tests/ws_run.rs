@@ -246,3 +246,138 @@ fn ws_run_needs_the_command_after_a_double_dash() {
     let out = sb.ckpt(&["ws", "run", "w1", "codex"]);
     assert_eq!(out.code, 2, "{}{}", out.stdout, out.stderr);
 }
+
+/// PR #37 review, finding 1: in the gap between the session being recorded
+/// and systemd creating the scope, the session is live (its runner is), so
+/// a second `ws run` refuses and a report says in session.
+#[test]
+fn a_session_is_live_before_its_scope_exists() {
+    if !user_systemd("startup-gap") || !sudo_ok("startup-gap") {
+        return;
+    }
+    let sb = Sandbox::new("ws-run-gap");
+    let tree = sb.tree("w1");
+    let id = sb.adopt(&tree);
+    // A systemd-run that takes its time before doing its job.
+    let slow = sb.0.join("slowbin");
+    std::fs::create_dir_all(&slow).unwrap();
+    let real = String::from_utf8(
+        Command::new("sh")
+            .args(["-c", "command -v systemd-run"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    ws_sandbox::write(
+        &slow,
+        "systemd-run",
+        &format!("#!/bin/sh\nsleep 3\nexec {} \"$@\"\n", real.trim()),
+    );
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(
+        slow.join("systemd-run"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let path = format!(
+        "{}:{}",
+        slow.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut first = Command::new(ws_sandbox::BIN)
+        .current_dir(sb.project())
+        .args(["ws", "run", "w1", "--", "true"])
+        .env("PATH", &path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_until("the session to be recorded", || {
+        session_of(&sb, &id).is_some()
+    });
+    let second = sb.ckpt(&["ws", "run", "w1", "--", "true"]);
+    assert_eq!(second.code, 1, "{}{}", second.stdout, second.stderr);
+    assert!(
+        second.stderr.contains("ws/session-active"),
+        "{}",
+        second.stderr
+    );
+    let doc = report(&sb, &["--dry-run", "--released-only"]);
+    assert!(
+        codes(row(&doc, "w1")).contains(&"stale/in-session".to_string()),
+        "{doc:?}"
+    );
+    assert!(first.wait().unwrap().success());
+    assert!(released(&sb, &id), "released once it really ended");
+}
+
+/// Finding 2: `ws release --undo` keeps the workspace even after a session
+/// ended without anyone recording it.
+#[test]
+fn undo_takes_back_the_release_an_ended_session_implies() {
+    if !user_systemd("undo-ended") || !sudo_ok("undo-ended") {
+        return;
+    }
+    let sb = Sandbox::new("ws-run-undo");
+    let tree = sb.tree("w1");
+    let id = sb.adopt(&tree);
+    let stop = sb.0.join("stop");
+    let script = format!(
+        "(while [ ! -e {} ]; do sleep 0.1; done) </dev/null >/dev/null 2>&1 & exit 0",
+        ws_sandbox::sh_quote(stop.to_str().unwrap())
+    );
+    assert_eq!(
+        sb.ckpt(&["ws", "run", "w1", "--", "sh", "-c", &script])
+            .code,
+        0
+    );
+    let unit = session_of(&sb, &id).unwrap();
+    std::fs::write(&stop, "").unwrap();
+    wait_until("the scope to go", || {
+        !Command::new("systemctl")
+            .args(["--user", "is-active", "--quiet", &unit])
+            .status()
+            .is_ok_and(|s| s.success())
+    });
+    assert_eq!(sb.ckpt(&["ws", "release", "w1", "--undo"]).code, 0);
+    assert_eq!(session_of(&sb, &id), None);
+    assert!(!released(&sb, &id));
+    let doc = report(&sb, &["--dry-run", "--released-only"]);
+    assert_eq!(text(row(&doc, "w1"), &["verdict"]), "approve", "{doc:?}");
+}
+
+/// Finding 3: a command that never starts records nothing.
+#[test]
+fn a_command_that_never_starts_records_nothing() {
+    if !user_systemd("never-starts") {
+        return;
+    }
+    let sb = Sandbox::new("ws-run-nostart");
+    let tree = sb.tree("w1");
+    let id = sb.adopt(&tree);
+    assert_eq!(sb.ckpt(&["ws", "release", "w1"]).code, 0);
+    let before = sb.record(&id);
+    let out = sb.ckpt(&["ws", "run", "w1", "--", "/nonexistent/agent"]);
+    assert_eq!(out.code, 127, "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("did not start"), "{}", out.stderr);
+    let after = sb.record(&id);
+    assert_eq!(session_of(&sb, &id), None);
+    assert_eq!(
+        text(&after, &["released_at"]),
+        text(&before, &["released_at"]),
+        "the release it replaced is back"
+    );
+}
+
+/// Finding 6: `ws run` refuses a tree that is no longer the workspace's.
+#[test]
+fn ws_run_refuses_a_tree_whose_marker_does_not_agree() {
+    let sb = Sandbox::new("ws-run-marker");
+    let tree = sb.tree("w1");
+    sb.adopt(&tree);
+    std::fs::remove_file(tree.join(".checkpoint-workspace")).unwrap();
+    let out = sb.ckpt(&["ws", "run", "w1", "--", "true"]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("ws/marker-mismatch"), "{}", out.stderr);
+}

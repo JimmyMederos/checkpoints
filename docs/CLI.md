@@ -640,10 +640,22 @@ that when its command returns and the scope is empty, otherwise the next
 acting stale run does (a report writes nothing; `ws list` shows the session).
 A look at systemd that fails is `stale/session-unknown` (cannot tell).
 
+The session is live from the moment it is recorded: the `ckpt ws run`
+process is part of it (`session.runner`, pid and start time) until its
+command returns, so the moment before systemd has created the scope is in
+session too. A command that never started (systemd-run failed, the command
+was not found: exit 127) records nothing, and the earlier release is put
+back. `ws release --undo` also takes back the release an ended session
+implies. A stale reclaim that finds the session or the release changed since
+it judged the workspace refuses before writing (`ws/stale-changed`).
+Processes that tmux, `systemd-run` or a container runtime start outside the
+scope are not part of the session (HAZARDS H118).
+
 Refusals: `ws/run-unsupported` (no reachable user systemd), `ws/not-ready`
-(a quarantined or held workspace names `--move-back`), `ws/session-active`
-(a session is still running), `ws/run-failed` (systemd-run could not start;
-nothing is recorded).
+(a quarantined or held workspace names `--move-back`), `ws/marker-mismatch`
+(the tree is missing, moved or not this workspace's), `ws/session-active`
+(a session is still running), `ws/run-failed` (systemd-run could not be
+run; nothing is recorded).
 
 With `--released-only`, a workspace that passes every check except its
 release is reported `approve` (`ASK` in text): `ckpt ws release <workspace>`

@@ -433,8 +433,8 @@ fn list_lines(store: &std::path::Path, listing: &Listing, rows: &[Row]) -> Vec<S
             lines.push(format!("      {note}"));
         }
         if let Some(session) = &row.record.session {
-            use checkpoint_workspace::session::{scope_state, ScopeState};
-            lines.push(match scope_state(&session.unit) {
+            use checkpoint_workspace::session::{session_state, ScopeState};
+            lines.push(match session_state(session) {
                 ScopeState::Running { processes } => format!(
                     "      in session since {} ({processes} process(es) in {})",
                     session.started_at, session.unit

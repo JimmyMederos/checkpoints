@@ -140,6 +140,10 @@ pub struct Session {
     /// `ckpt-ws-<workspace id>-<random>.scope`.
     pub unit: String,
     pub started_at: String,
+    /// `<pid>:<start time>` of the `ckpt ws run` process that started it:
+    /// while that process lives the session is live, scope or no scope yet
+    /// (H119: the scope is created after the session is recorded).
+    pub runner: Option<String>,
 }
 
 /// What a reclaim has done and is about to do, durable in the record.
@@ -252,6 +256,7 @@ impl Record {
                 JsonValue::Object(JsonObject::from([
                     ("unit", JsonValue::from(session.unit.as_str())),
                     ("started_at", JsonValue::from(session.started_at.as_str())),
+                    ("runner", opt(&session.runner)),
                 ])),
             );
         }
@@ -311,6 +316,10 @@ impl Record {
                     Some(Session {
                         unit: field("unit")?,
                         started_at: field("started_at")?,
+                        runner: s
+                            .get("runner")
+                            .and_then(JsonValue::as_str)
+                            .map(str::to_owned),
                     })
                 }
             },
@@ -882,6 +891,7 @@ impl Registry {
         &self,
         workspace_id: &str,
         unit: &str,
+        runner: Option<String>,
         ended: Option<&str>,
     ) -> Result<Record, CheckpointError> {
         let (record, ()) = self.update("ws run", workspace_id, |record| {
@@ -918,12 +928,48 @@ impl Registry {
             record.session = Some(Session {
                 unit: unit.to_string(),
                 started_at: now_iso(),
+                runner: runner.clone(),
             });
             record.released_at = None;
             record.last_seen_at = now_iso();
             Ok(())
         })?;
         Ok(record)
+    }
+
+    /// The session in `unit` never started (its scope never ran the
+    /// command): clear it and put back the release it replaced. Nothing is
+    /// recorded as having happened.
+    pub fn abandon_session(
+        &self,
+        workspace_id: &str,
+        unit: &str,
+        released_before: Option<String>,
+    ) -> Result<(), CheckpointError> {
+        self.update("ws run", workspace_id, |record| {
+            if record.session.as_ref().is_some_and(|s| s.unit == unit) {
+                record.session = None;
+                record.released_at = released_before.clone();
+            }
+            Ok(())
+        })
+        .map(|_| ())
+    }
+
+    /// Clear a session shown to have ended WITHOUT recording a release
+    /// (`ws release --undo`: the person keeps the workspace).
+    pub fn clear_ended_session(
+        &self,
+        workspace_id: &str,
+        unit: &str,
+    ) -> Result<(), CheckpointError> {
+        self.update("ws release", workspace_id, |record| {
+            if record.session.as_ref().is_some_and(|s| s.unit == unit) {
+                record.session = None;
+            }
+            Ok(())
+        })
+        .map(|_| ())
     }
 
     /// The session in `unit` was seen to end: clear it and record the

@@ -137,6 +137,15 @@ pub(crate) fn cmd_ws_release(
     let opened = resolve_store(parsed)?;
     let registry = Registry::open(&opened.root);
     let record = registry.resolve(selector)?;
+    // Taking a release back also takes back the release an ended session
+    // implies (PR #37 review, finding 2).
+    if undo {
+        if let Some(current) = &record.session {
+            if session::session_state(current) == ScopeState::Ended {
+                registry.clear_ended_session(&record.workspace_id, &current.unit)?;
+            }
+        }
+    }
     let record = registry.set_released(&record.workspace_id, !undo)?;
     let mut doc = JsonObject::new();
     doc.set("schema", JsonValue::Int(SCHEMA));
@@ -299,7 +308,11 @@ pub(crate) fn cmd_ws_reclaim_stale(
         return Ok(if cannot_tell { 3 } else { 0 });
     }
     // --yes: act on the report.
-    let stale = StaleOptions { grace, sudo_scan };
+    let stale = StaleOptions {
+        grace,
+        sudo_scan,
+        released_only,
+    };
     let ident = reclaim::identity_from(opened.config.project_id(), opened.config.root_id());
     let mut actions = Vec::new();
     let mut any_unknown = cannot_tell;
@@ -307,16 +320,24 @@ pub(crate) fn cmd_ws_reclaim_stale(
         let name = j.record.name.clone();
         // A session systemd shows ended is recorded as the release it is,
         // before the workspace is taken.
+        // The reclaim compares the record with what was judged when it
+        // writes its intent (finding 4): judged, with the ended session
+        // recorded as the release it is.
+        let mut judged_record = j.record.clone();
         if let (Some(unit), "candidate") = (&j.ended_session, j.verdict()) {
             if !purge_only {
-                let _ = registry.end_session(&j.record.workspace_id, unit);
+                match registry.end_session(&j.record.workspace_id, unit) {
+                    Ok(true) => judged_record.session = None,
+                    // Someone else changed the session since: not taken.
+                    _ => continue,
+                }
             }
         }
         let outcome = match j.verdict() {
             "candidate" | "interrupted" if purge_only => None,
             "candidate" => Some((
                 "quarantine",
-                reclaim::plan(&registry, j.record.clone(), &STALE_PLAN)
+                reclaim::plan(&registry, judged_record, &STALE_PLAN)
                     .and_then(|plan| reclaim::quarantine(&registry, &ident, plan, &stale)),
             )),
             "due" => Some((
@@ -448,6 +469,19 @@ pub(crate) fn cmd_ws_run(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
     let opened = resolve_store(parsed)?;
     let registry = Registry::open(&opened.root);
     let record = registry.resolve(selector)?;
+    // The tree must still be this workspace's (PR #37 review, finding 6).
+    // (A workspace that is not ready is refused below, naming its way out.)
+    if record.state == STATE_READY && !liveness(&record).is_ok() {
+        return Err(refusal(
+            "ws/marker-mismatch",
+            format!(
+                "{} is not the tree registered as {} (missing, moved or its marker does not agree); see `ckpt ws list`",
+                record.path, record.name
+            ),
+            JsonObject::new(),
+        )
+        .into());
+    }
     session::user_systemd().map_err(|why| {
         refusal(
             "ws/run-unsupported",
@@ -458,7 +492,7 @@ pub(crate) fn cmd_ws_run(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
     // An earlier session must be shown to have ended before a new one.
     let ended = match &record.session {
         None => None,
-        Some(earlier) => match session::scope_state(&earlier.unit) {
+        Some(earlier) => match session::session_state(earlier) {
             ScopeState::Ended => Some(earlier.unit.clone()),
             ScopeState::Running { .. } => {
                 return Err(refusal(
@@ -484,31 +518,59 @@ pub(crate) fn cmd_ws_run(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
             }
         },
     };
+    let released_before = record.released_at.clone();
     let unit = session::new_unit(&record.workspace_id)?;
-    let record = registry.begin_session(&record.workspace_id, &unit, ended.as_deref())?;
+    // The runner (this process) keeps the session live from now until its
+    // command returns, before systemd has created the scope (finding 1).
+    let record = registry.begin_session(
+        &record.workspace_id,
+        &unit,
+        session::own_identity(),
+        ended.as_deref(),
+    )?;
+    // Proof that the scope ran the command: written inside the scope, just
+    // before the command is exec'd, only once it is found (finding 3).
+    let started = opened
+        .root
+        .join(checkpoint_workspace::registry::REGISTRY_DIR)
+        .join(format!(".{unit}.started"));
+    let _ = std::fs::remove_file(&started);
     let status = std::process::Command::new("systemd-run")
         .args(["--user", "--scope", "--quiet", "--collect"])
         .arg(format!("--unit={unit}"))
-        .arg("--")
+        .args([
+            "--",
+            "/bin/sh",
+            "-c",
+            "command -v \"$1\" >/dev/null 2>&1 || { echo \"ckpt ws run: $1: command not found\" >&2; exit 127; }; : > \"$0\" && exec \"$@\"",
+        ])
+        .arg(&started)
         .args(&parsed.rest)
         .current_dir(&record.path)
         .status();
+    let began = std::fs::symlink_metadata(&started).is_ok();
+    let _ = std::fs::remove_file(&started);
     let status = match status {
-        Ok(status) => status,
-        Err(err) => {
-            // Nothing started: the session never was (no release either).
-            let _ = registry.update("ws run", &record.workspace_id, |r| {
-                if r.session.as_ref().is_some_and(|s| s.unit == unit) {
-                    r.session = None;
+        Ok(status) if began => status,
+        other => {
+            // The command never ran: nothing is recorded, and the release
+            // the session replaced is put back.
+            let _ = registry.abandon_session(&record.workspace_id, &unit, released_before);
+            return match other {
+                Ok(status) => {
+                    eprintln!(
+                        "ckpt: {}: the command did not start; nothing was recorded",
+                        record.name
+                    );
+                    Ok(status.code().unwrap_or(1))
                 }
-                Ok(())
-            });
-            return Err(refusal(
-                "ws/run-failed",
-                format!("systemd-run could not be started: {err}"),
-                JsonObject::new(),
-            )
-            .into());
+                Err(err) => Err(refusal(
+                    "ws/run-failed",
+                    format!("systemd-run could not be started: {err}; nothing was recorded"),
+                    JsonObject::new(),
+                )
+                .into()),
+            };
         }
     };
     match session::scope_state(&unit) {
@@ -660,7 +722,7 @@ fn judge(
     }
     // A `ws run` session: in session is in use; ended is released.
     if let Some(current) = &record.session {
-        match session::scope_state(&current.unit) {
+        match session::session_state(current) {
             ScopeState::Ended => judged.ended_session = Some(current.unit.clone()),
             ScopeState::Running { processes } => judged.reasons.push(Reason::skip(
                 "stale/in-session",

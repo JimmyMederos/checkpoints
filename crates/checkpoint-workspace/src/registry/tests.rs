@@ -66,6 +66,7 @@ fn record_round_trips_through_json() {
         session: Some(Session {
             unit: "ckpt-ws-ws-00ff-0123.scope".into(),
             started_at: "2026-10-21T00:00:00.000Z".into(),
+            runner: Some("123:456".into()),
         }),
         marker_nonce: "n".into(),
         reclaim: None,
@@ -606,12 +607,12 @@ fn a_session_marks_the_workspace_in_use_and_its_end_releases_it() {
     registry.set_released(&id, true).unwrap();
 
     let begun = registry
-        .begin_session(&id, "ckpt-ws-a.scope", None)
+        .begin_session(&id, "ckpt-ws-a.scope", None, None)
         .unwrap();
     assert_eq!(begun.session.as_ref().unwrap().unit, "ckpt-ws-a.scope");
     assert_eq!(begun.released_at, None, "a session is use");
     let err = registry
-        .begin_session(&id, "ckpt-ws-b.scope", None)
+        .begin_session(&id, "ckpt-ws-b.scope", None, None)
         .unwrap_err();
     assert_eq!(err.code, "ws/session-active");
 
@@ -625,10 +626,10 @@ fn a_session_marks_the_workspace_in_use_and_its_end_releases_it() {
 
     // A session shown to have ended may be replaced by a new one.
     registry
-        .begin_session(&id, "ckpt-ws-c.scope", None)
+        .begin_session(&id, "ckpt-ws-c.scope", None, None)
         .unwrap();
     registry
-        .begin_session(&id, "ckpt-ws-d.scope", Some("ckpt-ws-c.scope"))
+        .begin_session(&id, "ckpt-ws-d.scope", None, Some("ckpt-ws-c.scope"))
         .unwrap();
     assert_eq!(
         registry.resolve(&id).unwrap().session.unwrap().unit,
