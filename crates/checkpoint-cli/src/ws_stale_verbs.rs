@@ -549,7 +549,7 @@ pub(crate) fn cmd_ws_run(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
         .join(format!(".{unit}.started"));
     let _ = std::fs::remove_file(&started);
     sweep_start_markers(&opened.root);
-    let status = std::process::Command::new("systemd-run")
+    let child = std::process::Command::new("systemd-run")
         .args(["--user", "--scope", "--quiet", "--collect"])
         .arg(format!("--unit={unit}"))
         .args([
@@ -561,19 +561,36 @@ pub(crate) fn cmd_ws_run(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
         .arg(&started)
         .args(&parsed.rest)
         .current_dir(&record.path)
-        .status();
-    let began = std::fs::symlink_metadata(&started).is_ok();
-    let _ = std::fs::remove_file(&started);
+        .spawn();
+    // The marker is looked for WHILE the command runs and removed the moment
+    // it is seen, so only a marker whose ckpt died ever grows old enough to
+    // be swept (PR #37 re-review: a swept live marker read as "never
+    // started").
+    let mut began = false;
+    let status = child.and_then(|mut child| loop {
+        if !began && std::fs::symlink_metadata(&started).is_ok() {
+            began = true;
+            let _ = std::fs::remove_file(&started);
+        }
+        if let Some(status) = child.try_wait()? {
+            if !began && std::fs::symlink_metadata(&started).is_ok() {
+                began = true;
+                let _ = std::fs::remove_file(&started);
+            }
+            break Ok(status);
+        }
+        std::thread::sleep(Duration::from_millis(if began { 200 } else { 20 }));
+    });
+    // Never abandon a session whose scope still holds processes, whatever
+    // the marker says.
+    let scope_after = session::scope_state(&unit);
+    let not_started = |status: &std::process::ExitStatus| {
+        scope_after == ScopeState::Ended && (!began || matches!(status.code(), Some(126 | 127)))
+    };
     let status = match status {
         // 126/127 with nothing left in the scope: the shell could not run
         // the command it found (a bad interpreter, no execute bit).
-        Ok(status)
-            if began
-                && !(matches!(status.code(), Some(126 | 127))
-                    && session::scope_state(&unit) == ScopeState::Ended) =>
-        {
-            status
-        }
+        Ok(status) if !not_started(&status) => status,
         other => {
             // The command never ran: nothing is recorded, and the release
             // the session replaced is put back.
@@ -595,7 +612,7 @@ pub(crate) fn cmd_ws_run(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
             };
         }
     };
-    match session::scope_state(&unit) {
+    match scope_after {
         ScopeState::Ended => {
             let _ = registry.end_session(&record.workspace_id, &unit);
             eprintln!("ckpt: {} released: its session ended", record.name);

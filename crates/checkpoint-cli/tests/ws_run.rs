@@ -449,3 +449,62 @@ fn undo_during_a_running_session_keeps_the_workspace_after_it_ends() {
     );
     assert!(!released(&sb, &id));
 }
+
+/// PR #37 re-review: another `ws run` sweeping start markers while a long
+/// session runs must not make that session read as "never started". The
+/// marker is consumed as soon as the command starts, and a scope that still
+/// holds processes is never abandoned.
+#[test]
+fn a_long_session_survives_another_run_sweeping_markers() {
+    if !user_systemd("sweep-live") || !sudo_ok("sweep-live") {
+        return;
+    }
+    let sb = Sandbox::new("ws-run-sweep");
+    let first = sb.tree("w1");
+    let id = sb.adopt(&first);
+    let second = sb.tree("w2");
+    sb.adopt(&second);
+    assert_eq!(sb.ckpt(&["ws", "release", "w1"]).code, 0);
+    let go = sb.0.join("go");
+    let stop = sb.0.join("stop");
+    let script = format!(
+        "while [ ! -e {go} ]; do sleep 0.1; done; (while [ ! -e {stop} ]; do sleep 0.1; done) </dev/null >/dev/null 2>&1 & exit 0",
+        go = ws_sandbox::sh_quote(go.to_str().unwrap()),
+        stop = ws_sandbox::sh_quote(stop.to_str().unwrap())
+    );
+    let mut long = Command::new(ws_sandbox::BIN)
+        .current_dir(sb.project())
+        .args(["ws", "run", "w1", "--", "sh", "-c", &script])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_until("the session to be recorded", || {
+        session_of(&sb, &id).is_some()
+    });
+    let unit = session_of(&sb, &id).unwrap();
+    let markers = sb.store().join("workspaces");
+    wait_until("the start marker to be consumed", || {
+        !markers.join(format!(".{unit}.started")).exists()
+    });
+    // Another run in the same store (which sweeps markers) meanwhile.
+    assert_eq!(sb.ckpt(&["ws", "run", "w2", "--", "true"]).code, 0);
+    std::fs::write(&go, "").unwrap();
+    assert!(long.wait().unwrap().success());
+    // Its child is still in the scope: in session, not abandoned.
+    assert_eq!(session_of(&sb, &id).as_deref(), Some(unit.as_str()));
+    let doc = report(&sb, &["--dry-run", "--released-only"]);
+    assert!(
+        codes(row(&doc, "w1")).contains(&"stale/in-session".to_string()),
+        "{doc:?}"
+    );
+    std::fs::write(&stop, "").unwrap();
+    wait_until("the scope to go", || {
+        !Command::new("systemctl")
+            .args(["--user", "is-active", "--quiet", &unit])
+            .status()
+            .is_ok_and(|s| s.success())
+    });
+    let doc = report(&sb, &["--dry-run", "--released-only"]);
+    assert_eq!(text(row(&doc, "w1"), &["verdict"]), "candidate", "{doc:?}");
+}
