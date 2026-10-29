@@ -77,6 +77,18 @@ pub const STATE_RECLAIMED: &str = "reclaimed";
 /// Terminal linked preservation: archives remain pinned, physical remnants
 /// are retained, and this identity cannot be reactivated by ordinary adoption.
 pub const STATE_PRESERVED: &str = "preserved";
+/// A stale reclaim (`ws reclaim --stale`) moved the tree into the trash area,
+/// rescued and verified, and freed its disposable output; it waits there until
+/// `reclaim.due_at`, when a purge compares it with the rescue again before
+/// deleting it (docs/HAZARDS.md, Agent-box reclaim). A state of its own, not
+/// `reclaiming`: a binary that predates it plans a fresh reclaim of a path
+/// that is gone, and refuses, instead of resuming the delete early.
+pub const STATE_QUARANTINED: &str = "quarantined";
+/// A quarantined tree that did not match its rescue when the purge looked,
+/// or that something was using: it stays in the trash area and nothing
+/// deletes it. `reclaim.note` says why; `ws reclaim <ws> --move-back` returns
+/// it to its path.
+pub const STATE_HELD: &str = "held";
 /// A reclaim whose tree is gone and whose rescue could not be verified: the
 /// record says so instead of `reclaimed`, and `ws reclaim` will not retry it.
 pub const STATE_DAMAGED: &str = "damaged";
@@ -107,6 +119,12 @@ pub struct Record {
     pub created_at: String,
     pub last_seen_at: String,
     pub rescue_head: Option<String>,
+    /// When the agent or person that owns the tree said it is done with it
+    /// (`ws release`): the strongest activity evidence `ws reclaim --stale`
+    /// has (docs/HAZARDS.md, Agent-box reclaim). `None` until then, and
+    /// after `ws release --undo`. A binary that predates the field drops it
+    /// when it rewrites the record, which reads as "not released".
+    pub released_at: Option<String>,
     pub marker_nonce: String,
     /// Present from the moment a reclaim starts.
     pub reclaim: Option<ReclaimInfo>,
@@ -156,6 +174,10 @@ pub struct ReclaimInfo {
     pub bytes_freed: Option<u64>,
     pub vcs_cleanup: Option<VcsCleanup>,
     pub note: Option<String>,
+    /// Set for a stale reclaim, BEFORE the tree moves: when its quarantine
+    /// ends. A run that resumes this reclaim finishes the quarantine and
+    /// never deletes before this time (`None` for an ordinary reclaim).
+    pub due_at: Option<String>,
 }
 
 /// Reclaim began; the tree may still stand at the record's path.
@@ -209,6 +231,9 @@ impl Record {
         if self.rescue_head.is_some() {
             o.set("rescue_head", opt(&self.rescue_head));
         }
+        if self.released_at.is_some() {
+            o.set("released_at", opt(&self.released_at));
+        }
         o.set("marker_nonce", JsonValue::from(self.marker_nonce.as_str()));
         if let Some(reclaim) = &self.reclaim {
             o.set("reclaim", reclaim.to_json());
@@ -251,6 +276,7 @@ impl Record {
             created_at: req("created_at")?,
             last_seen_at: req("last_seen_at")?,
             rescue_head: maybe("rescue_head"),
+            released_at: maybe("released_at"),
             marker_nonce: req("marker_nonce")?,
             reclaim: match o.get("reclaim") {
                 None | Some(JsonValue::Null) => None,
@@ -294,6 +320,9 @@ impl ReclaimInfo {
                 .map_or(JsonValue::Null, VcsCleanup::to_json),
         );
         o.set("note", opt(&self.note));
+        if self.due_at.is_some() {
+            o.set("due_at", opt(&self.due_at));
+        }
         JsonValue::Object(o)
     }
 
@@ -340,6 +369,7 @@ impl ReclaimInfo {
                 Some(value) => Some(VcsCleanup::from_json(value)?),
             },
             note: maybe("note"),
+            due_at: maybe("due_at"),
         })
     }
 }
@@ -779,6 +809,67 @@ impl Registry {
         })
     }
 
+    /// The lock a stale reclaim run (`ws reclaim --stale --yes`) and a
+    /// `--move-back` hold for their whole duration, so two of them never act
+    /// on the same store at once (a timer overlapping a person's run). Not
+    /// the store lock: the reclaim takes that one in short turns while it
+    /// works. `ws/stale-busy` when another run holds it.
+    pub fn stale_run_lock(&self) -> Result<std::fs::File, CheckpointError> {
+        let dir = self.store.join(REGISTRY_DIR);
+        let busy = |why: String| {
+            refusal(
+                "ws/stale-busy",
+                format!("another stale reclaim or move-back is running on this store ({why}); nothing was done"),
+                JsonObject::new(),
+            )
+        };
+        std::fs::create_dir_all(&dir).map_err(|err| busy(err.to_string()))?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(dir.join(".stale-run.lock"))
+            .map_err(|err| busy(err.to_string()))?;
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => Err(busy("its lock is held".to_string())),
+            Err(std::fs::TryLockError::Error(err)) => Err(busy(err.to_string())),
+        }
+    }
+
+    /// Mark a ready workspace released (`released`) or in use again, under
+    /// the store lock. Only a `ready` record can change: a reclaim in
+    /// progress or done owns the record's lifecycle. Releasing twice keeps
+    /// the first time.
+    pub fn set_released(
+        &self,
+        workspace_id: &str,
+        released: bool,
+    ) -> Result<Record, CheckpointError> {
+        let (record, ()) = self.update("ws release", workspace_id, |record| {
+            if record.state != STATE_READY {
+                return Err(refusal(
+                    "ws/not-ready",
+                    format!(
+                        "workspace {} is {}, not ready: only a ready workspace can be released or taken back",
+                        record.name, record.state
+                    ),
+                    detail([
+                        ("workspace_id", JsonValue::from(record.workspace_id.as_str())),
+                        ("state", JsonValue::from(record.state.as_str())),
+                    ]),
+                ));
+            }
+            if !released {
+                record.released_at = None;
+            } else if record.released_at.is_none() {
+                record.released_at = Some(now_iso());
+            }
+            Ok(())
+        })?;
+        Ok(record)
+    }
+
     /// Register an existing working tree. See the module docs for what it
     /// writes; it never moves, renames or deletes anything.
     pub fn adopt(&self, request: AdoptRequest<'_>) -> Result<AdoptOutcome, CheckpointError> {
@@ -996,6 +1087,7 @@ impl Registry {
             created_at: now.clone(),
             last_seen_at: now,
             rescue_head: None,
+            released_at: None,
             marker_nonce: hex(&nonce_bytes),
             reclaim: None,
         };

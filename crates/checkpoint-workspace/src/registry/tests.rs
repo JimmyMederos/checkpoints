@@ -62,6 +62,7 @@ fn record_round_trips_through_json() {
         created_at: "2026-10-20T00:00:00.000Z".into(),
         last_seen_at: "2026-10-20T00:00:00.000Z".into(),
         rescue_head: Some("rescue-1".into()),
+        released_at: Some("2026-10-21T00:00:00.000Z".into()),
         marker_nonce: "n".into(),
         reclaim: None,
     };
@@ -98,6 +99,7 @@ fn record_round_trips_through_json() {
             detail: None,
         }),
         note: None,
+        due_at: Some("2026-10-22T00:00:00.000Z".into()),
     });
     assert_eq!(
         Record::from_json(&reclaiming.to_json()).unwrap(),
@@ -538,4 +540,55 @@ fn concurrent_adopts_of_the_same_path_yield_one_workspace() {
         1
     );
     assert!(liveness(&listing.records[0]).is_ok());
+}
+
+#[test]
+fn release_marks_a_ready_workspace_keeps_the_first_time_and_undo_clears_it() {
+    let sb = Sandbox::new("release");
+    let registry = sb.registry();
+    let tree = sb.tree("w1");
+    let id = adopt(&registry, &tree).record.workspace_id;
+    assert_eq!(registry.resolve(&id).unwrap().released_at, None);
+
+    let first = registry.set_released(&id, true).unwrap();
+    let when = first.released_at.clone().expect("released");
+    let again = registry.set_released(&id, true).unwrap();
+    assert_eq!(again.released_at.as_deref(), Some(when.as_str()));
+    assert_eq!(registry.resolve(&id).unwrap().released_at, Some(when));
+
+    let undone = registry.set_released(&id, false).unwrap();
+    assert_eq!(undone.released_at, None);
+    assert_eq!(registry.resolve(&id).unwrap().released_at, None);
+}
+
+#[test]
+fn only_a_ready_workspace_can_be_released_and_a_refusal_writes_nothing() {
+    let sb = Sandbox::new("release-state");
+    let registry = sb.registry();
+    let tree = sb.tree("w1");
+    let id = adopt(&registry, &tree).record.workspace_id;
+    registry
+        .update("test", &id, |record| {
+            record.state = STATE_RECLAIMING.into();
+            Ok(())
+        })
+        .unwrap();
+    let err = registry.set_released(&id, true).unwrap_err();
+    assert_eq!(err.code, "ws/not-ready");
+    let record = registry.resolve(&id).unwrap();
+    assert_eq!(record.released_at, None);
+    assert_eq!(record.state, STATE_RECLAIMING);
+}
+
+#[test]
+fn a_record_written_before_released_at_existed_reads_as_not_released() {
+    let sb = Sandbox::new("release-old");
+    let registry = sb.registry();
+    let tree = sb.tree("w1");
+    let record = adopt(&registry, &tree).record;
+    let mut json = record.to_json();
+    if let JsonValue::Object(o) = &mut json {
+        assert!(o.get("released_at").is_none(), "absent when not released");
+    }
+    assert_eq!(Record::from_json(&json).unwrap().released_at, None);
 }

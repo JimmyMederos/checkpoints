@@ -51,6 +51,154 @@ unreadable; **S4** wrong report, no loss.
 | H9 | S2 | A standalone clone's `.git` holds data no blocker checks (hooks, local config, notes and other refs, reflog-only commits, `alternates` borrowers) | | | open, not yet scheduled |
 | H10 | S3 | Empty directories, modes, xattrs, ACLs and the git index are not in the rescue and are not mentioned in the plan | | | open, not yet scheduled |
 
+## Agent-box reclaim (`ws reclaim --stale`): the v1 safety model
+
+Status: built 2026-10-28 on branch `docs/agent-box-reclaim`: the activity
+evidence, `ws release`, `ws reclaim --stale` (`--dry-run`, `--yes` quarantine
+and purge) and `--move-back` ([CLI.md](CLI.md#stale-workspaces-ws-release-and-ws-reclaim---stale)).
+The `released` gate for managed agents is opt-in (`--released-only`), not yet
+automatic. Nothing in this section closes a hazard elsewhere in this file.
+
+### Who it protects, and against what
+
+The first user is one person's own machine running many coding agents, each in
+its own working tree, under that person's account. Disks fill with build
+output and finished trees; cleanup today is done by hand or by scripts that do
+not know what is safe to delete. On that machine, data is realistically lost by:
+
+1. deleting a tree an agent is still working in, or that a delayed or resumed
+   task returns to;
+2. deleting commits or edits that exist nowhere else (uncommitted work,
+   unpushed commits, a detached HEAD no ref holds);
+3. a bug in Checkpoints itself (a wrong path, a wrong check);
+4. a program under the same account deliberately sabotaging the cleanup.
+
+v1 is for cooperating agents: mistakes, crashes, abandoned and resumed work.
+It is designed to stop 1 and 2, to give 3 several independent chances to be
+caught before bytes are gone (rescue verification, quarantine, the purge-time
+comparison), and to turn most of 4 into a held tree and a report instead of a
+silent loss. Defending against 4, and against other accounts on the machine,
+is outside v1 and remains the protected-leaf broker's job
+([LINUX-DELETION-BROKER.md](LINUX-DELETION-BROKER.md)). v1 refuses, rather
+than proceeds, when it sees signs that it is not on a single-user machine
+(below). Each claim is a design until the hazards below are closed by tests.
+
+The protections already built for `ws reclaim` (mounts, nested repositories,
+uncommitted and unpushed work, unreadable git state, interrupted reclaims) are
+ordinary requirements, not attack defences, and all of them apply to v1.
+
+### The promise
+
+> A reclaim deletes only two things: what the user's `.ckptignore` designates
+> disposable, and files whose content a verified rescue holds. Neither is
+> deleted while the tree shows activity, and rescued files are deleted only
+> after an unchanged grace period in quarantine.
+
+What the rescue holds is the selected files' content and ordinary file modes.
+It does **not** hold what H9 and H10 list (a standalone clone's git-local
+data, empty directories, directory modes, xattrs, ACLs, the git index); those
+are refused or need explicit consent, as `ws reclaim` already requires. A
+`.ckptignore` is the user's disposal policy, not proof that the files can be
+rebuilt: every plan prints the policy file and every ignored root (H4, H8), and
+the user owns that choice.
+
+### Activity evidence
+
+No single signal proves a tree is abandoned. v1 combines them and treats any
+one of them as a reason to leave the tree alone:
+
+- **released** (strongest, when present): the agent harness that owns the
+  workspace marks it released when the task ends (`ws release`, a registry
+  state). A managed tree that is not released is never a candidate, whatever
+  its age;
+- **idle**: nothing in the tree changed (newest `ctime`, which a program
+  cannot set back) for at least `--idle` (default 24 h);
+- **no holder**: no process of the user has its current directory, root, an
+  open file or a memory mapping under the tree (`/proc/<pid>/{cwd,root,fd,maps}`);
+- **ownership**: every entry is owned by the user; a file owned by another
+  account (for example root, left by a test run under `sudo`) refuses.
+
+The existing `ws reclaim` blockers must also pass: uncommitted or unpushed
+work is rescued or refuses; stashes, merges and rebases in progress, nested
+repositories, detached HEAD commits no ref holds (`ws/detached-commits`) and
+mounts (H1) refuse.
+
+### Sequence
+
+1. **Rescue.** Save the tree's selected files to the workspace's rescue head
+   and verify it (every object read back and hashed), as `ws reclaim` does
+   today. Nothing is deleted yet.
+2. **Quarantine.** Move the whole tree into the trash beside it (one rename on
+   the same mount). After the rename no program can newly open its files by
+   their old paths, and an agent that returns finds its tree missing rather
+   than half-deleted.
+3. **Rescan.** Repeat the activity checks against the quarantined tree. If
+   anything holds it or changed it, move it back and report. Nothing has been
+   deleted, so moving back loses nothing.
+4. **Free disposable output.** Only now delete the ignored roots measured in
+   the plan. This frees most of the bytes.
+5. **Grace period.** Keep the rest in quarantine for `--grace` (default 24 h).
+   The workspace record says where it is and when it is due.
+6. **Purge.** On a run after the grace period, first repeat the activity checks
+   (holder, ownership, and that the workspace was not reactivated), then read
+   every remaining file and compare its content, not its stat identity, with
+   the rescue manifest. Any activity, difference, extra file or missing file
+   keeps the tree in quarantine, marks the workspace `held`, and reports it.
+   Only an inactive tree that matches exactly is deleted.
+
+Until step 6 the tree can be moved back as it is (minus disposable output);
+after it, it comes back from its rescue head.
+
+### What this does and does not cover
+
+- H5 / H75 (a write after the last verification): a write before step 2 is
+  caught by the idle rule or step 1's verification; a write after it, by a
+  process that held the file or resumed later, is caught by step 3, by step
+  6's activity check, or by step 6's content comparison. Content, not stat
+  identity, decides.
+- H76 / H101 (a write or a name swap in the instant between step 6's last
+  check and the unlink): not closed. A cooperating agent writing in that
+  instant is possible: it has to have stayed idle and unheld through the
+  whole grace period (and, if managed, been released) and then resume in that
+  window. The remaining exposure is that window, and it is accepted for v1
+  (H108).
+- A bug in Checkpoints that deletes the wrong thing has to get past the rescue
+  verification, the quarantine rescan and the step-6 comparison. A bad
+  `.ckptignore` is the only way to lose files without a grace period, and the
+  plan prints it.
+
+### How the existing hazards apply to v1
+
+Every hazard stays in the register. For `--stale`, each is one of: **v1
+blocker** (must be closed by a test before `--stale` ships), **accepted v1
+limitation** (documented, reported, not fixed), or **hostile environment**
+(future broker work; outside v1).
+
+| Hazard | v1 classification |
+|---|---|
+| H1–H8 (mounts, nested repositories, uncommitted work, plan disclosure, late writes, resume) | v1 blocker (closed today; must stay closed on the `--stale` path) |
+| H9, H10 (what a rescue does not hold) | accepted v1 limitation: refused or consented, never silent |
+| H75 (late write through a dirty mapping) | v1 blocker for cooperating agents: the step-6 content comparison is the fix on this path |
+| H76, H101 (the instant before unlink) | accepted v1 limitation (H108); hostile environment beyond it |
+| H106, H107, H109–H111 | v1 blocker |
+| H108 | accepted v1 limitation |
+
+### New hazards
+
+| ID | Sev | Hazard | Mitigation | Test | Status |
+|---|---|---|---|---|---|
+| H106 | S2 | A process starts using a tree between the candidate scan and the quarantine rename (an agent launched or resumed into an "idle" tree) | nothing is deleted before step 3; the rename makes old paths fail; step 3 rescans and moves the tree back | `ws_stale_lifecycle.rs`: `an_agent_that_starts_in_the_tree_just_before_the_move_sends_it_back_untouched` (an agent started at the `intent-recorded-before-rename` pause; the tree comes back byte for byte, build output included) | closed for v1 |
+| H107 | S2 | The process scan misses a holder: another account's processes, other PID namespaces (containers), or `/proc` entries the user cannot read | another account's processes cannot be inspected without privilege, and every machine has some (root's), so v1 does not refuse on them: they are outside the single-user model. The common case, a test run under `sudo` inside the tree, leaves root-owned files and is refused by the ownership rule. The user's own processes that cannot be read make the tree cannot-tell. Found on the first real machine: such processes always exist (`ssh-agent`, `systemd --user`), and Codex marks itself not dumpable while it works in its tree, so `--sudo-scan` reads them through `sudo -n` (read-only). Containers are out of scope for v1 | `ws_stale.rs`: `a_process_in_the_tree_or_holding_a_file_keeps_it_out`, `an_uninspectable_process_working_in_the_tree_is_cannot_tell_and_sudo_scan_finds_it`, `files_owned_by_another_account_keep_the_tree_out`; `activity.rs`: `a_mapping_with_its_descriptor_closed_is_a_holder` | open, v1 blocker (scan built and repeated after the move and at the purge; containers and per-thread working directories are outside v1) |
+| H108 | S2 | A file is written or its name swapped in the instant between step 6's last check and the unlink (H76/H101 in quarantine) | the window is only reachable after a full grace period of inactivity; the tree is user-owned and every check has passed | | accepted v1 limitation |
+| H109 | S4 | Quarantine is never purged (no later run), so space is not freed; or the trash is on a different filesystem and the rename would copy | step 2 is the existing reclaim's same-parent `rename_noreplace` (no copy); `ws reclaim --stale --dry-run` lists `quarantined`, `due` and `held` | `ws_stale_lifecycle.rs`: `the_grace_period_holds_and_an_ordinary_reclaim_cannot_cut_it_short` | `--purge-only` is what a timer runs (`purge_only_finishes_due_quarantines_and_takes_no_new_tree`); open: no timer ships with the product |
+| H110 | S3 | A tree marked `held` is forgotten and its unsaved difference is never looked at | `held` is reported by every `--stale` run with its reason; nothing deletes a held tree; `--move-back` returns it with the difference | `ws_stale_lifecycle.rs`: `a_file_changed_in_quarantine_is_held_and_move_back_returns_it_with_the_change`, `a_process_in_a_quarantined_tree_when_its_purge_comes_holds_it` | closed for deletion; reminding a person is open |
+| H112 | S2 | A stale run decides quarantine-or-delete from its record as it was BEFORE it wrote its intent (which is where `due_at` lives), sees an ordinary reclaim, and deletes the tree with no grace period. Found by the first lifecycle test: the run reported `quarantined` and the tree was gone (its rescue was whole: the ordinary reclaim's guarantees held) | the run's own mode decides (`stale`), the record is re-read for a resume, a stale run that is not a purge cannot reach the delete (`ws/stale-invariant`), and the CLI reports the state the record ends in, not the intended one | `ws_stale_lifecycle.rs`: `a_stale_tree_is_quarantined_then_purged_and_its_work_comes_back_from_the_rescue` (asserts the quarantined tree and its files exist) | closed |
+| H113 | S2 | A crash after the quarantine move and before the quarantine is recorded leaves a `reclaiming` record; an ordinary `ws reclaim --yes` would resume it into the delete with no grace | `due_at` is written with the intent, BEFORE the move. An ordinary reclaim of a record with `due_at` refuses `ws/quarantined` whether the tree is still in place or already in the trash (the independent review found the in-place case deleted it); a `--stale` run continues it, in place with every activity check repeated; `--move-back` recovers either. A binary older than `due_at` would still resume it into the delete (accepted: the window is one crash wide) | `ws_stale_lifecycle.rs`: `a_crash_before_the_quarantine_is_recorded_never_becomes_an_early_delete`, `an_ordinary_reclaim_refuses_a_stale_reclaim_that_crashed_before_its_move`, `continuing_an_interrupted_quarantine_still_respects_idle` | closed for this binary |
+| H114 | S3 | A quarantined linked worktree is listed by git as `prunable` (its path is gone); `git worktree prune` during the grace period removes its administrative directory (index, per-worktree HEAD, reflog), so a moved-back tree needs `git worktree repair` and its staged-only content is lost. Its commits and branch live in the shared repository and its files in the rescue. Found on the first real run | the quarantine locks the registration BEFORE the move (`ckpt-quarantine <workspace> <op>`, written only when no lock exists); reclaim's checks and its cleanup treat that lock as their own and any other lock as the user's (`ws/worktree-locked`, never quarantined); every way back to the path removes only that lock; a held tree keeps it | `ws_stale_lifecycle.rs`: `a_quarantined_linked_worktree_is_locked_against_prune_and_its_purge_unregisters_it` (`git worktree prune` run during the quarantine), `moving_a_quarantined_linked_worktree_back_removes_only_its_own_lock`, `a_worktree_the_user_locked_is_never_quarantined` | closed |
+| H115 | S2 | Two acting stale runs on one store at once (a timer overlapping a person): the second reads a purge in progress as an interrupted quarantine and resumes it, leaving a record that says `quarantined` for a deleted tree, or moves back a tree being deleted. Found by the independent review, by experiment | every `--stale --yes` and `--move-back` holds an exclusive run lock for its whole run (`ws/stale-busy`); a purge has its own phase (`purging`), so it is never read as interrupted, and a crashed one is purged again with every check, never resumed by an ordinary run; record updates check state and phase, not only the operation id | `ws_stale_lifecycle.rs`: `a_second_stale_run_or_move_back_while_one_is_running_refuses_busy`, `a_purge_that_crashed_before_deleting_can_be_moved_back`, `a_purge_that_crashed_mid_delete_is_finished_by_purge_only`; the re-review crashed a purge at six points and killed a lock holder (`kill -9`) | closed |
+| H116 | S3 | The purge's final proof (the ordinary reclaim's) finds a change made after the purge compared content, saves it as a delta rescue and deletes the tree, where the promise says a changed tree is held | a change found while purging, before the delete begins, holds the tree. Once the delete has begun (its content had matched), a stopped one is finished like any resumed reclaim: a change written into the half-deleted tree is saved as a second rescue checkpoint and then deleted, not held | by reading (the window is between two whole-tree comparisons) | closed before the delete; after it, rescued not held |
+| H111 | S2 | The idle rule is fooled (a tool that rewrites old timestamps, a task paused longer than `--idle`) and an active or resumable tree is called idle | idle is never sufficient alone: released state for managed trees, the holder scan at steps 1, 3 and 6, the grace period, and the purge-time content comparison. The marker `ws adopt` writes (and the root and `.git/info/exclude` change it causes) is not counted as activity unless a later change follows: found on the first real run, where every freshly adopted tree read as changed seconds ago | `activity.rs`: `the_marker_write_is_not_activity_but_a_later_change_is` | open, v1 blocker |
+
 ## Capture and store
 
 | ID | Sev | Hazard | Mitigation | Test | Status |

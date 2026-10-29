@@ -420,6 +420,8 @@ fn list_lines(store: &std::path::Path, listing: &Listing, rows: &[Row]) -> Vec<S
             STATE_RECLAIMED => "RECLAIMED",
             STATE_PRESERVED => "PRESERVED",
             STATE_DAMAGED => "DAMAGED",
+            checkpoint_workspace::registry::STATE_QUARANTINED => "QUARANTINED",
+            checkpoint_workspace::registry::STATE_HELD => "HELD",
             _ => health_text(health(&row.live)),
         };
         let line = format!(

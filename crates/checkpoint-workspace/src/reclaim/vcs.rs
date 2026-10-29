@@ -455,7 +455,10 @@ pub fn probe(root: &Path) -> VcsReclaim {
     } else {
         0
     };
-    let locked = linked && std::fs::symlink_metadata(git_dir.join("locked")).is_ok();
+    // A lock a stale reclaim's quarantine took is that reclaim's own (H114).
+    let locked = linked
+        && std::fs::symlink_metadata(git_dir.join("locked")).is_ok()
+        && !super::cleanup::is_quarantine_lock(&git_dir);
     VcsReclaim::Git(Box::new(GitReclaim {
         storage,
         linked,

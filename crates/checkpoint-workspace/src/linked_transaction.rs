@@ -1309,6 +1309,7 @@ impl LinkedSession {
                     .unwrap_or_else(|| ts.clone()),
                 last_seen_at: ts.clone(),
                 rescue_head: Some(format!("broker-{}-worktree", self.config.operation_id)),
+                released_at: None,
                 marker_nonce: self.config.marker_nonce.clone(),
                 reclaim: Some(ReclaimInfo {
                     op: self.config.operation_id.clone(),
@@ -1360,6 +1361,7 @@ impl LinkedSession {
                     } else {
                         "unshipped broker-linked-prototype; no physical freed-space claim"
                     }.to_string()),
+                    due_at: None,
                 }),
             };
             registry.write_record(&self.authority, &record)

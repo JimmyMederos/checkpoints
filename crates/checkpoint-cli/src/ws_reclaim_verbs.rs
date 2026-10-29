@@ -216,12 +216,12 @@ pub(crate) fn cmd_ws_reclaim(
     parsed: &ParsedArgs,
     stdout: &mut impl Write,
 ) -> Result<i32, CliError> {
-    let selector = one_selector(parsed, "reclaim")?;
     if parsed.flag_bool("stale") {
-        return Err(usage(
-            "ws reclaim --stale is not available yet (stale policy is a later step)",
-            "--stale".to_string(),
-        ));
+        return crate::ws_stale_verbs::cmd_ws_reclaim_stale(parsed, stdout);
+    }
+    let selector = one_selector(parsed, "reclaim")?;
+    if parsed.flag_bool("move-back") {
+        return crate::ws_stale_verbs::cmd_ws_move_back(parsed, selector, stdout);
     }
     let dry_run = parsed.flag_bool("dry-run");
     let yes = parsed.flag_bool("yes");
@@ -249,6 +249,7 @@ pub(crate) fn cmd_ws_reclaim(
     let ident = reclaim::identity_from(opened.config.project_id(), opened.config.root_id());
     let options = ReclaimOptions {
         keep_branch: parsed.flag_bool("keep-branch"),
+        stale: false,
     };
     let name = record.name.clone();
     let plan = reclaim::plan(&registry, record, &options)?;
@@ -725,8 +726,49 @@ pub(crate) fn state_note(record: &Record) -> Option<String> {
     match record.state.as_str() {
         STATE_PRESERVED => Some("PRESERVED: recovery archives retained; physical remnants may remain; no further deletion is allowed".to_string()),
         STATE_RECLAIMING if record.backend == "broker-linked-prototype" => Some("RECLAIMING: use the linked operation status and preserve commands; ordinary reclaim cannot resume this operation".to_string()),
+        STATE_RECLAIMING
+            if record
+                .reclaim
+                .as_ref()
+                .is_some_and(|i| i.due_at.is_some()) =>
+        {
+            let phase = record.reclaim.as_ref().map_or("", |i| i.phase.as_str());
+            Some(match phase {
+                "deleting" => format!(
+                    "RECLAIMING: its purge matched the rescue and the delete stopped part way; `ckpt ws reclaim --stale --yes` (or `ckpt ws reclaim {} --yes`) finishes it",
+                    record.name
+                ),
+                "purging" => format!(
+                    "RECLAIMING: a purge stopped part way; `ckpt ws reclaim --stale --yes` purges it again (every check repeated), `ckpt ws reclaim {} --move-back` returns it",
+                    record.name
+                ),
+                _ => format!(
+                    "RECLAIMING: a stale reclaim stopped before its quarantine; `ckpt ws reclaim --stale --yes` continues it, `ckpt ws reclaim {} --move-back` returns it",
+                    record.name
+                ),
+            })
+        }
         STATE_RECLAIMING => Some(format!(
             "RECLAIMING: finish it with `ckpt ws reclaim {} --yes`",
+            record.name
+        )),
+        checkpoint_workspace::registry::STATE_QUARANTINED => {
+            let info = record.reclaim.as_ref();
+            Some(format!(
+                "quarantined in {} until {}; then `ckpt ws reclaim --stale --yes` deletes it if it still matches its rescue; `ckpt ws reclaim {} --move-back` returns it now",
+                info.map_or("", |i| i.trash_path.as_str()),
+                info.and_then(|i| i.due_at.as_deref()).unwrap_or("?"),
+                record.name
+            ))
+        }
+        checkpoint_workspace::registry::STATE_HELD => Some(format!(
+            "HELD in {}: {}; nothing deletes it; `ckpt ws reclaim {} --move-back` returns it",
+            record.reclaim.as_ref().map_or("", |i| i.trash_path.as_str()),
+            record
+                .reclaim
+                .as_ref()
+                .and_then(|i| i.note.as_deref())
+                .unwrap_or("no reason recorded"),
             record.name
         )),
         STATE_DAMAGED => Some(format!(

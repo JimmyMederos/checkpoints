@@ -95,6 +95,9 @@ pub struct Known {
     /// Remove anything, with no accounting: only for a directory whose
     /// contents are disposable by nature (see [`remove_contents`]).
     unrestricted: bool,
+    /// Remove ONLY the ignored roots (see [`Known::ignored_only`]): project
+    /// data, protected metadata and the directories that hold them stay.
+    only_ignored: bool,
 }
 
 impl Known {
@@ -155,6 +158,35 @@ impl Known {
             .cloned()
             .collect();
         known
+    }
+
+    /// The same accounting, limited to the ignored roots: what a stale
+    /// reclaim frees when it quarantines a tree (docs/HAZARDS.md, Agent-box
+    /// reclaim, step 4). The walk enters only directories on the way to an
+    /// ignored root; every file outside one, the root `.git`, the marker and
+    /// every directory that is not itself ignored are left exactly as they
+    /// are, and the before-`.git` gate is never asked (nothing of the
+    /// repository is touched). Inside an ignored root the usual refusals
+    /// stand: a store, a bare repository or version-control metadata that
+    /// appeared there since the plan stops the walk.
+    pub fn ignored_only(&self) -> Known {
+        Known {
+            files: HashMap::new(),
+            ignored: self.ignored.clone(),
+            protected: HashSet::new(),
+            unrestricted: false,
+            only_ignored: true,
+        }
+    }
+
+    /// Does an ignored root lie at or beneath `rel`?
+    fn leads_to_ignored(&self, rel: &str) -> bool {
+        self.ignored.iter().any(|root| {
+            root == rel
+                || root
+                    .strip_prefix(rel)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
     }
 
     fn unrestricted() -> Known {
@@ -405,12 +437,17 @@ fn remove_into(
                 shown,
             ));
         };
-        if at_root && is_git_name(&entry.name) && !known.unrestricted {
-            (w.before_git)()?;
-        }
         let here = format!("{shown}/{name}");
         let rel = here.trim_start_matches('/');
         let region = known.region(rel, inherited);
+        // Ignored-only: everything that is not an ignored root, or on the way
+        // to one, is left alone (and so is the repository: no gate).
+        if known.only_ignored && region != Region::Ignored && !known.leads_to_ignored(rel) {
+            continue;
+        }
+        if at_root && is_git_name(&entry.name) && !known.unrestricted && !known.only_ignored {
+            (w.before_git)()?;
+        }
         if region == Region::Ignored
             && crate::observe::is_metadata_name(name)
             && !known.unrestricted
@@ -456,6 +493,11 @@ fn remove_into(
                         // reclaim: that is the goal.
                         continue;
                     };
+                    // Ignored-only never changes a project directory's
+                    // mode (directory modes are not in the rescue: H10).
+                    if known.only_ignored && region != Region::Ignored {
+                        return Err(first);
+                    }
                     match meta.mode {
                         Some(mode) => {
                             dir.chmod_dir(name, mode | 0o700)?;
@@ -474,13 +516,20 @@ fn remove_into(
                     &here,
                 ));
             }
+            let keeps_mode = known.only_ignored && region != Region::Ignored;
             if let Some(mode) = dir.metadata(name)?.and_then(|meta| meta.mode) {
-                if mode & 0o700 != 0o700 {
+                if mode & 0o700 != 0o700 && !keeps_mode {
                     dir.chmod_dir(name, mode | 0o700)?;
                 }
             }
             remove_into(&child, &here, region, known, w)?;
             drop(child);
+            // Ignored-only: a directory on the way to an ignored root is
+            // project structure, kept even when it is left empty.
+            if known.only_ignored && region != Region::Ignored {
+                (w.after_each)(w.removed.files + w.removed.dirs);
+                continue;
+            }
             match dir.remove_empty_dir(name) {
                 Ok(()) => w.removed.dirs += 1,
                 // Gone already (another run finishing the same reclaim).
@@ -495,6 +544,9 @@ fn remove_into(
                 // Gone since the listing: that is the goal.
                 None => continue,
             };
+            if known.only_ignored && region != Region::Ignored {
+                continue;
+            }
             if region == Region::Data && !known.unrestricted {
                 // Project data: only a file the rescue holds, unchanged.
                 match known.files.get(rel) {
@@ -558,6 +610,124 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn ignored_only_frees_the_ignored_roots_and_leaves_everything_else() {
+        let temp = Temp::new("ignored-only");
+        let root = temp.path().join("tree");
+        for (rel, body) in [
+            ("src/lib.rs", "pub fn a() {}\n"),
+            ("notes.md", "notes\n"),
+            ("target/debug/app", "binary"),
+            ("target/debug/deps/x.rlib", "rlib"),
+            ("crates/a/target/b.o", "object"),
+            ("crates/a/src/lib.rs", "fn b() {}\n"),
+            (".git/HEAD", "ref: refs/heads/main\n"),
+            (".checkpoint-workspace", "{}"),
+            ("build.log", "log"),
+        ] {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        std::fs::create_dir_all(root.join("empty-project-dir")).unwrap();
+        let full = Known {
+            files: HashMap::from([(
+                "src/lib.rs".to_string(),
+                Witness::Content {
+                    hash: "not consulted".to_string(),
+                    size: 0,
+                },
+            )]),
+            ignored: ["target", "crates/a/target", "build.log"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            protected: [".git".to_string()].into_iter().collect(),
+            unrestricted: false,
+            only_ignored: false,
+        };
+        let dir = PlatformRootedDir::open(&root).unwrap();
+        let mut gate_asked = false;
+        let removed = remove_known_gated(&dir, &full.ignored_only(), &mut |_| {}, &mut || {
+            gate_asked = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            !gate_asked,
+            "the repository is not touched, so its gate is not asked"
+        );
+        assert_eq!(removed.files, 4, "{removed:?}");
+        assert_eq!(removed.bytes, 6 + 4 + 6 + 3);
+        for gone in ["target", "crates/a/target", "build.log"] {
+            assert!(!root.join(gone).exists(), "{gone} should be freed");
+        }
+        for kept in [
+            "src/lib.rs",
+            "notes.md",
+            "crates/a/src/lib.rs",
+            ".git/HEAD",
+            ".checkpoint-workspace",
+            "empty-project-dir",
+            "crates/a",
+        ] {
+            assert!(root.join(kept).exists(), "{kept} must stay");
+        }
+    }
+
+    /// Review: ignored-only never changes a project directory's mode (they
+    /// are not in the rescue, H10). An ignored root it cannot reach without
+    /// that stops the walk instead.
+    #[test]
+    fn ignored_only_never_changes_a_project_directorys_mode() {
+        let temp = Temp::new("ignored-only-mode");
+        let root = temp.path().join("tree");
+        std::fs::create_dir_all(root.join("locked/target")).unwrap();
+        std::fs::write(root.join("locked/target/x.o"), "o").unwrap();
+        std::fs::set_permissions(root.join("locked"), std::fs::Permissions::from_mode(0o500))
+            .unwrap();
+        let full = Known {
+            ignored: ["locked/target".to_string()].into_iter().collect(),
+            ..Known::default()
+        };
+        let dir = PlatformRootedDir::open(&root).unwrap();
+        let result = remove_known(&dir, &full.ignored_only(), &mut |_| {});
+        let mode = std::fs::metadata(root.join("locked"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        std::fs::set_permissions(root.join("locked"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        assert_eq!(mode, 0o500, "the project directory's mode is untouched");
+        // Its contents could go (`target/` itself is writable), but removing
+        // `target/` from the read-only project directory needs a chmod the
+        // walk will not make: it stops there instead.
+        assert!(
+            result.is_err(),
+            "the walk stops rather than chmod: {result:?}"
+        );
+        assert!(root.join("locked/target").is_dir());
+    }
+
+    #[test]
+    fn ignored_only_still_refuses_a_repository_that_appeared_inside_an_ignored_root() {
+        let temp = Temp::new("ignored-only-repo");
+        let root = temp.path().join("tree");
+        std::fs::create_dir_all(root.join("target/vendored/.git")).unwrap();
+        std::fs::write(root.join("target/vendored/.git/HEAD"), "x").unwrap();
+        std::fs::write(root.join("keep.txt"), "x").unwrap();
+        let full = Known {
+            ignored: ["target".to_string()].into_iter().collect(),
+            ..Known::default()
+        };
+        let dir = PlatformRootedDir::open(&root).unwrap();
+        let err = remove_known(&dir, &full.ignored_only(), &mut |_| {}).unwrap_err();
+        assert_eq!(err.code, "ws/changed-after-verify", "{}", err.message);
+        assert!(root.join("target/vendored/.git/HEAD").exists());
+        assert!(root.join("keep.txt").exists());
     }
 
     #[test]

@@ -97,7 +97,7 @@ working directory to the nearest directory that holds a `.checkpoints`.
   working directory: text output ends with `store: <path>` and `--json` documents
   carry `store`. The mutating verbs are `save`, `fork`, `delete`, `overwrite`,
   `undo`, `redo`, `load`, `take`, `restore-files`, `gc`, `upgrade`, and
-  `ws adopt`, `ws save` and `ws reclaim`.
+  `ws adopt`, `ws save`, `ws release` and `ws reclaim`.
 - **`init` never discovers.** It creates a store where it stands, or where
   `--store` says, and never adopts one further up.
 - **Restore verbs do not follow the store's directory.** `load`, `take` and
@@ -546,6 +546,81 @@ In `--json` documents the same facts are the `policy` object (`source`,
 is the hash of the effective file. A reclaim refuses (`ws/policy-changed`) if
 the policy differs from the one its plan showed, or, when resumed, from the one
 recorded when it began.
+
+## Stale workspaces: `ws release` and `ws reclaim --stale`
+
+The agent-box reclaim ([HAZARDS.md](HAZARDS.md#agent-box-reclaim-ws-reclaim---stale-the-v1-safety-model)).
+
+`ckpt ws release <workspace>` records `released_at` in a ready workspace's
+registry record: the agent or person that owns it is done with it. `--undo`
+removes it. Any other state refuses with `ws/not-ready`. A record written by
+an older binary has no `released_at` and reads as not released.
+
+`ckpt ws reclaim --stale --dry-run` judges every registered workspace and
+writes nothing. Each row's `verdict` is `candidate`, `skip`, `cannot_tell`,
+or, for a workspace a stale reclaim already took, `quarantined` (waiting),
+`due` (its grace has passed) or `held`. A ready workspace is a candidate
+only when none of these apply:
+
+- `stale/not-ready`, `stale/not-present`: not a ready workspace with its tree
+  and marker in place;
+- `stale/not-released`: `--released-only` and no `ws release`;
+- `stale/recent-change`: an entry's change time (`ctime`) is newer than
+  `--idle` (default `24h`; `30s`, `90m`, `7d` are other ages). The marker
+  `ws adopt` wrote, and the root change it caused, do not count;
+- `stale/in-use`: a process of the user has its current directory, its root,
+  an open file or a memory mapping under the tree (listed in `holders`);
+- `stale/foreign-owned`: an entry is owned by another account;
+- `stale/unreadable`, `stale/process-unreadable`,
+  `stale/process-scan-unavailable`, `stale/sudo-scan-failed` (cannot tell):
+  an entry, or one of the user's processes, could not be looked at. A process
+  that marks itself not dumpable (`ssh-agent`, `systemd --user`, Codex) cannot
+  be inspected without privilege and is listed in `uninspectable`;
+  `--sudo-scan` reads those processes' `/proc` links through `sudo -n` (it only
+  reads, and never prompts);
+- any blocker of the `ws reclaim` plan (`ws/...`), whose `saves` and `frees`
+  sizes the row also carries.
+
+`--yes` acts on the same report. Each candidate is rescued and verified,
+moved into the trash area, looked at again (`ws/stale-changed` or
+`ws/stale-in-use` move it back untouched), has what `.ckptignore` names
+freed, and becomes `quarantined` until `reclaim.due_at` (`--grace`, default
+`24h`). Each `due` workspace is purged: something using it, a tree that is
+not the one quarantined, or any difference between its files' content and
+the rescue holds it (`ws/stale-held`, state `held`, nothing deletes it); an
+activity look that cannot be completed leaves it quarantined (`ws/cannot-tell`),
+and anything that stops it later holds it; a
+tree that matches is deleted as an ordinary reclaim finishes. The document
+adds `actions`. Without `--dry-run` or `--yes` the report is printed and the
+run refuses with `ws/reclaim-needs-yes`. `--purge-only` (with `--yes`) only
+purges due quarantines and takes no new tree: what a timer runs. One acting
+run (`--yes`, or `--move-back`) holds the store's stale-run lock at a time;
+another refuses with `ws/stale-busy` and does nothing. A purge under way is
+in phase `purging`; one that stopped is purged again by the next run, with
+every check repeated, or moved back with `--move-back`. A purge never moves a
+tree back by itself: anything that stops it holds the tree. One whose delete
+had begun (its content had matched) is finished by the next run, `--purge-only`
+included. A tree moved back, or sent back because it was in use, is no longer
+released.
+
+A linked git worktree's registration is locked for the quarantine, before
+the move, with the reason `ckpt-quarantine <workspace> <op>`, so `git
+worktree prune` keeps it while it waits; the purge removes the registration,
+and moving the tree back removes that lock (only that one). A worktree the
+user locked is never quarantined (`ws/worktree-locked`). `ckpt ws list`
+shows `QUARANTINED` (until when, and where) and `HELD` (and why).
+
+An ordinary `ckpt ws reclaim <workspace>` refuses a quarantined workspace
+(`ws/quarantined`, with `due_at`) or a held one (`ws/stale-held`), and a run
+that resumes a stale reclaim interrupted before its quarantine was recorded
+finishes the quarantine instead of deleting. `ckpt ws reclaim <workspace>
+--move-back` returns a quarantined or held tree to its path as a ready
+workspace (`ws/not-quarantined` for any other state, `ws/move-back-failed`
+when the path is taken); the build output freed in quarantine does not come
+back.
+
+Exit 0, or 3 when any row or action is `cannot_tell` or a registry file is
+damaged.
 
 ## Root identity
 

@@ -637,29 +637,49 @@ must already hold a saved project (run `ckpt save` first).",
         examples: &["ckpt ws save agent-2"],
     },
     Verb {
+        name: "ws release",
+        group: Group::Workspaces,
+        summary: "say a workspace's agent is done with it",
+        usage: &["ckpt ws release <name|id|path> [--undo] [--store <dir>] [--json]"],
+        about: "\
+Records that the agent or person that owns a workspace is done with it.
+`ckpt ws reclaim --stale` treats that as the strongest sign the tree may be
+cleaned up; it still checks that the tree is idle and that no process uses
+it. --undo takes the release back. Only a ready workspace can be released.
+Changes the registry record only, never the tree.",
+        flags: &[("--undo", "the workspace is in use again: not released")],
+        exit: "",
+        examples: &["ckpt ws release agent-2", "ckpt ws release agent-2 --undo"],
+    },
+    Verb {
         name: "ws reclaim",
         group: Group::Workspaces,
         summary: "delete a workspace's tree (experimental; see known limits)",
         usage: &[
             "ckpt ws reclaim <name|id|path> [--dry-run] [--yes] [--keep-branch]",
-            "    [--store <dir>] [--json]",
+            "ckpt ws reclaim --stale [--dry-run] [--yes] [--idle <age>] [--grace <age>]",
+            "    [--released-only] [--sudo-scan] [--purge-only]",
+            "ckpt ws reclaim <name|id|path> --move-back",
         ],
         about: "\
 Deletes a workspace's whole tree. First its project data is saved on the
 workspace's rescue head and verified (every object read back and hashed,
 the tree compared again) BEFORE anything is deleted. What .ckptignore names
 (build output) is freed without a rescue and its size is printed first.
+--dry-run prints the plan; without --yes it is printed and refused. It
+refuses on unreadable paths (exit 3), unpushed commits (push, or
+--keep-branch for a linked worktree), stashes, a merge or rebase, nested
+repositories. The tree is renamed into a trash area beside it, then
+deleted; rerun to finish a reclaim that stopped.
 
---dry-run prints that plan and writes nothing; without --yes the command
-prints it and refuses. It also refuses when a path cannot be read (exit 3),
-when git commits would be lost (unpushed commits: push first, or
---keep-branch for a linked worktree, whose commits stay in the shared
-repository; a standalone clone cannot keep anything), when there are
-stashes or a merge or rebase in progress, or nested repositories. The tree
-is renamed into a trash area beside it, then deleted. A reclaim that
-stopped is finished by running the same command again. A reclaimed
-workspace comes back from its rescue head with
-`ckpt restore-files <head> --root <empty dir> --yes`.",
+--stale works on every workspace. A ready one is taken when it is idle
+(no change for --idle, 24h), no process uses it, all of it is yours (and,
+with --released-only, it was `ws release`d): rescued, moved into
+quarantine, looked at again, its build output freed. After --grace (24h)
+a run compares every remaining file with the rescue and deletes the tree
+only if it matches; otherwise it is held. --move-back returns a
+quarantined or held tree. Uninspectable processes of yours mean
+cannot-tell unless --sudo-scan reads them through sudo -n.",
         flags: &[
             ("--dry-run", "print the plan and change nothing"),
             ("--yes", "go ahead (after reading the plan)"),
@@ -667,12 +687,41 @@ workspace comes back from its rescue head with
                 "--keep-branch",
                 "leave the branch of a linked git worktree in the shared repository",
             ),
-            ("--stale", "not available yet"),
+            (
+                "--stale",
+                "every workspace: quarantine the stale, purge the due",
+            ),
+            (
+                "--idle <age>",
+                "with --stale: no change for this long (24h, 90m, 7d)",
+            ),
+            (
+                "--grace <age>",
+                "with --stale: how long quarantine lasts (24h)",
+            ),
+            (
+                "--released-only",
+                "with --stale: only workspaces marked `ws release`",
+            ),
+            (
+                "--sudo-scan",
+                "with --stale: inspect your uninspectable processes (sudo -n)",
+            ),
+            (
+                "--move-back",
+                "return a quarantined or held tree to its path",
+            ),
+            (
+                "--purge-only",
+                "with --stale --yes: only purge due quarantines (for a timer)",
+            ),
         ],
         exit: "3 when something could not be read or compared.",
         examples: &[
             "ckpt ws reclaim agent-2 --dry-run",
             "ckpt ws reclaim agent-2 --yes",
+            "ckpt ws reclaim --stale --dry-run --idle 48h",
+            "ckpt ws reclaim --stale --yes --sudo-scan",
         ],
     },
     // ------------------------------------------------------------ maintenance
@@ -913,7 +962,7 @@ Usage: ckpt <command> [options]       ckpt help <command> for one command
                 }
                 out.push_str(&format!(
                     "  {:<14}{}\n",
-                    "ws <sub>", "status, adopt, list, save, reclaim (`ckpt help ws`)"
+                    "ws <sub>", "status, adopt, list, save, release, reclaim (`ckpt help ws`)"
                 ));
                 continue;
             }
@@ -1180,6 +1229,10 @@ mod tests {
             (
                 include_str!("ws_reclaim_verbs.rs"),
                 &["ws save", "ws reclaim"],
+            ),
+            (
+                include_str!("ws_stale_verbs.rs"),
+                &["ws release", "ws reclaim"],
             ),
             (
                 include_str!("ws_registry_verbs.rs"),
