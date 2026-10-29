@@ -591,6 +591,18 @@ pub(crate) fn cmd_ws_run(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
         // 126/127 with nothing left in the scope: the shell could not run
         // the command it found (a bad interpreter, no execute bit).
         Ok(status) if !not_started(&status) => status,
+        // Waiting on the command failed while its scope still runs: the
+        // session goes on, and is never abandoned (re-review residual).
+        Err(err) if scope_after != ScopeState::Ended => {
+            return Err(refusal(
+                "ws/run-failed",
+                format!(
+                    "waiting on the command failed ({err}); its session goes on in {unit} and is released when it ends"
+                ),
+                JsonObject::new(),
+            )
+            .into());
+        }
         other => {
             // The command never ran: nothing is recorded, and the release
             // the session replaced is put back.
