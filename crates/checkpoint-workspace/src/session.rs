@@ -225,6 +225,8 @@ mod tests {
         assert_ne!(a, b);
     }
 
+    // Process identities come from /proc.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_live_runner_keeps_a_session_whose_scope_does_not_exist_yet() {
         let mine = own_identity().expect("own identity");
