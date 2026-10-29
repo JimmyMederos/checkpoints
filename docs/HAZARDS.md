@@ -199,6 +199,70 @@ limitation** (documented, reported, not fixed), or **hostile environment**
 | H116 | S3 | The purge's final proof (the ordinary reclaim's) finds a change made after the purge compared content, saves it as a delta rescue and deletes the tree, where the promise says a changed tree is held | a change found while purging, before the delete begins, holds the tree. Once the delete has begun (its content had matched), a stopped one is finished like any resumed reclaim: a change written into the half-deleted tree is saved as a second rescue checkpoint and then deleted, not held | by reading (the window is between two whole-tree comparisons) | closed before the delete; after it, rescued not held |
 | H111 | S2 | The idle rule is fooled (a tool that rewrites old timestamps, a task paused longer than `--idle`) and an active or resumable tree is called idle | idle is never sufficient alone: released state for managed trees, the holder scan at steps 1, 3 and 6, the grace period, and the purge-time content comparison. The marker `ws adopt` writes (and the root and `.git/info/exclude` change it causes) is not counted as activity unless a later change follows: found on the first real run, where every freshly adopted tree read as changed seconds ago | `activity.rs`: `the_marker_write_is_not_activity_but_a_later_change_is` | open, v1 blocker |
 
+### Agent sessions: `ws run`, released by the operating system
+
+Status: built 2026-10-28 (branch `feat/ws-run`, stacked on PR #36).
+
+An agent cannot be trusted to say it is done, and Checkpoints must work
+without any particular harness. So the release comes from the operating
+system's own record of the agent's processes, not from the agent.
+
+`ckpt ws run <workspace> -- <command...>` starts any command (an agent, a
+shell) in the workspace's tree inside a systemd user scope of its own,
+`ckpt-ws-<workspace id>-<random>.scope`. Every process the command starts,
+background daemons included, stays in that scope: a process of the user can
+leave it only by asking the user's systemd to put it elsewhere. Before the
+command starts, the record gets its `session` (the scope's name and start
+time) and loses any `released_at`: the workspace is in use.
+
+- **In session** while the `ckpt ws run` process that started it lives (it
+  is recorded with the session, as pid and start time, before systemd has
+  created the scope), and after that while the scope exists with any
+  process in it, read from
+  systemd (`ActiveState`) and the scope's `cgroup.procs`, which the user can
+  read without privilege even for processes that forbid inspection. A stale
+  reclaim never takes a workspace in session (`stale/in-session`), whatever
+  its idle time.
+- **Ended** when systemd no longer has the scope: it is collected when its
+  last process exits, crashes or is killed, and is gone after a reboot.
+  Whoever sees the end first records `released_at` (the time it was seen) and
+  clears `session`: `ws run` itself when its command returns and nothing is
+  left in the scope, otherwise the next stale reclaim that acts. A report
+  (`--dry-run`, `ws list`) shows it as ended and writes nothing.
+- A look at systemd that fails or gives an answer it does not understand is
+  cannot-tell, never "ended".
+- `ws run` refuses a workspace that is not ready (a quarantined one names
+  `--move-back`), one already in session (`ws/session-active`), and a machine
+  without a reachable user systemd (`ws/run-unsupported`): v1 has no weaker
+  fallback.
+
+What ending a session does not do: it does not delete anything, and it does
+not shorten anything. A released workspace still needs the idle time, the
+holder scan, the quarantine and the purge-time comparison. Starting `ws run`
+again on a workspace before it is taken makes it in use again.
+
+### Timer policy
+
+The hourly run is `ckpt ws reclaim --stale --yes --released-only --sudo-scan`:
+
+- (a) a released workspace (its `ws run` session ended, or `ws release` by
+  hand) that passes every other check is quarantined, and due quarantines are
+  purged, without anyone acting;
+- (c) a workspace that passes every check except release is reported as
+  `approve`, and `ckpt ws release <workspace>` is the approval: the next run
+  takes it. Nothing unreleased is taken automatically.
+
+### Session hazards
+
+| ID | Sev | Hazard | Mitigation | Test | Status |
+|---|---|---|---|---|---|
+| H117 | S2 | A session read as ended while its processes run (a systemd query that failed, a scope renamed, a unit name reused) releases a workspace in use | only "unit not found" and "inactive with no processes" read as ended; any error, an unknown state or a scope with processes is in session or cannot-tell (an active scope with no process yet is still in session); scope names carry a random part; the holder scan, idle time and grace still apply after a release | `session.rs`: `only_not_found_or_inactive_and_empty_reads_as_ended`, `anything_not_understood_is_cannot_tell_never_ended`, `unit_names_are_fresh_each_time`; `ws_run.rs`: `a_child_left_running_keeps_the_session_until_it_ends_whatever_the_agent_did` | closed for v1 |
+| H118 | S2 | A process started in the tree outside `ws run` after its session ended (a person's shell, another agent), or work that left the scope while the session ran: tmux built with systemd support puts new panes in scopes of their own, and `systemd-run --user`, podman or `docker -d` start processes outside it | the session only adds evidence: the holder scan and idle time apply to every tree, released or not. After a session ends they are what stands between the tree and quarantine, so an agent that hands its work to tmux, systemd or a container must not count on the session | `ws_run.rs`: the lingering-child test also reports the child as `stale/in-use` | closed |
+| H119 | S3 | Two `ws run` of one workspace at once: the first to end would release it while the second still works. The independent review found the gap: between the session being recorded and systemd creating its scope, "no such scope" read as ended | one session per workspace; the session is live while its runner lives (pid and start time), so the gap is in session; the second refuses `ws/session-active`. Accepted residuals: a runner killed with SIGKILL inside the gap itself (tens of milliseconds, systemd-run still starting the scope), and a runner in a PID namespace of its own (a sandboxed ckpt), whose pid the host cannot see; in both the holder scan still sees the starting process in the tree | `ws_run.rs`: `a_session_is_live_before_its_scope_exists` (a slowed systemd-run holds the gap open), `a_child_left_running_keeps_the_session_until_it_ends_whatever_the_agent_did`; `session.rs`: `a_live_runner_keeps_a_session_whose_scope_does_not_exist_yet`; `registry/tests.rs`: `a_session_marks_the_workspace_in_use_and_its_end_releases_it` | closed |
+| H121 | S2 | A session that never started (systemd-run failed, the command was not found) reads as ended and releases a workspace nobody released; or a `ws release --undo` after an ended session is ignored because the ended session still implies a release; or a `ws run` begun after a stale run judged the workspace does not stop its quarantine. All three found by the independent review, by experiment | a marker written inside the scope just before the command is exec'd proves the command started; ckpt looks for it while the command runs and removes it on sight (so only a dead ckpt's marker ever ages into the hourly sweep: the re-review found a sweep of a live session's marker made it read as never started); a session is abandoned only when its scope is empty, and then the earlier release is put back. `--undo` clears an ended session. The reclaim's intent write compares the session (and, with `--released-only`, the release) with what was judged, under the registry lock (`ws/stale-changed`) | `ws_run.rs`: `a_command_that_never_starts_records_nothing`, `a_script_that_cannot_be_executed_records_nothing`, `a_long_session_survives_another_run_sweeping_markers`, `undo_takes_back_the_release_an_ended_session_implies`, `undo_during_a_running_session_keeps_the_workspace_after_it_ends`; the intent check timed by the review | closed |
+| H122 | S4 | Ctrl-C at `ckpt ws run` ends ckpt while an agent that traps SIGINT goes on: the shell takes the terminal back too early and ckpt does not record the session's end | safe as it stands: the scope keeps the workspace in session, and the next acting stale run records the end. Ignoring SIGINT in ckpt while it waits needs signal handling the CLI does not have (it forbids `unsafe`) | found by the independent review | open, known limitation |
+| H120 | S3 | An agent that ends its session meaning to resume much later (`codex resume`) finds its tree quarantined | resuming through `ws run` refuses a quarantined workspace and names `--move-back`, which returns it whole minus build output; the grace period is the window | `ws_run.rs`: `ws_run_refuses_a_quarantined_workspace_and_names_move_back` | accepted v1 limitation |
+
 ## Capture and store
 
 | ID | Sev | Hazard | Mitigation | Test | Status |

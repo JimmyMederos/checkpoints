@@ -39,6 +39,7 @@ use checkpoint_workspace::reclaim::{self, public_record, Plan, ReclaimOptions, S
 use checkpoint_workspace::registry::{
     liveness, Record, Registry, STATE_HELD, STATE_QUARANTINED, STATE_READY,
 };
+use checkpoint_workspace::session::{self, ScopeState};
 
 use crate::args::ParsedArgs;
 use crate::emit::{bytes, emit};
@@ -136,6 +137,15 @@ pub(crate) fn cmd_ws_release(
     let opened = resolve_store(parsed)?;
     let registry = Registry::open(&opened.root);
     let record = registry.resolve(selector)?;
+    // Taking a release back also takes back the release an ended session
+    // implies (PR #37 review, finding 2).
+    if undo {
+        if let Some(current) = &record.session {
+            if session::session_state(current) == ScopeState::Ended {
+                registry.clear_ended_session(&record.workspace_id, &current.unit)?;
+            }
+        }
+    }
     let record = registry.set_released(&record.workspace_id, !undo)?;
     let mut doc = JsonObject::new();
     doc.set("schema", JsonValue::Int(SCHEMA));
@@ -198,8 +208,12 @@ struct Judged {
     sizes: Option<(u64, u64, u64, u64)>,
     plan_verdict: Option<&'static str>,
     /// A workspace a stale reclaim already took: `quarantined` (waiting),
-    /// `due` (its purge may run) or `held`.
+    /// `due` (its purge may run) or `held`; or `approve`: everything but a
+    /// release says it may be taken.
     stage: Option<&'static str>,
+    /// Its `ws run` session's scope, which systemd shows has ended: the
+    /// workspace counts as released, and an acting run records that.
+    ended_session: Option<String>,
 }
 
 impl Judged {
@@ -294,17 +308,49 @@ pub(crate) fn cmd_ws_reclaim_stale(
         return Ok(if cannot_tell { 3 } else { 0 });
     }
     // --yes: act on the report.
-    let stale = StaleOptions { grace, sudo_scan };
+    let stale = StaleOptions {
+        grace,
+        sudo_scan,
+        released_only,
+    };
     let ident = reclaim::identity_from(opened.config.project_id(), opened.config.root_id());
     let mut actions = Vec::new();
     let mut any_unknown = cannot_tell;
     for j in &judged {
         let name = j.record.name.clone();
+        // A session systemd shows ended is recorded as the release it is,
+        // before the workspace is taken.
+        // The reclaim compares the record with what was judged when it
+        // writes its intent (finding 4): judged, with the ended session
+        // recorded as the release it is.
+        let mut judged_record = j.record.clone();
+        if let (Some(unit), "candidate") = (&j.ended_session, j.verdict()) {
+            if !purge_only {
+                match registry.end_session(&j.record.workspace_id, unit) {
+                    Ok(true) => judged_record.session = None,
+                    // Someone else changed the session since: not taken,
+                    // and said so.
+                    _ => {
+                        lines.push(format!(
+                            "  {:<11} {}: ws/stale-changed: its session changed after it was judged",
+                            "REFUSED", j.record.name
+                        ));
+                        actions.push(JsonValue::Object(JsonObject::from([
+                            ("workspace", JsonValue::from(j.record.name.as_str())),
+                            ("action", JsonValue::from("quarantine")),
+                            ("result", JsonValue::from("refused")),
+                            ("code", JsonValue::from("ws/stale-changed")),
+                        ])));
+                        continue;
+                    }
+                }
+            }
+        }
         let outcome = match j.verdict() {
             "candidate" | "interrupted" if purge_only => None,
             "candidate" => Some((
                 "quarantine",
-                reclaim::plan(&registry, j.record.clone(), &STALE_PLAN)
+                reclaim::plan(&registry, judged_record, &STALE_PLAN)
                     .and_then(|plan| reclaim::quarantine(&registry, &ident, plan, &stale)),
             )),
             "due" => Some((
@@ -403,6 +449,225 @@ pub(crate) fn cmd_ws_reclaim_stale(
 }
 
 // ---------------------------------------------------------------------
+// ws run <ws> -- <command...>
+// ---------------------------------------------------------------------
+
+/// Start `command` in the workspace's tree inside a systemd user scope of
+/// its own (docs/HAZARDS.md, Agent sessions). The command owns stdin,
+/// stdout and stderr; ckpt's own lines go to stderr. Exits with the
+/// command's exit code (1 when it was killed by a signal).
+pub(crate) fn cmd_ws_run(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
+    let _ = stdout;
+    let selector = match parsed.positional.len() {
+        2 => parsed.positional[1].as_str(),
+        n if n < 2 => {
+            return Err(usage(
+                "ws run takes the workspace and then, after --, the command to run in it",
+                String::new(),
+            ))
+        }
+        _ => {
+            return Err(usage(
+                "ws run takes one workspace; put the command after --",
+                parsed.positional[2..].join(" "),
+            ))
+        }
+    };
+    if parsed.rest.is_empty() {
+        return Err(usage(
+            "ws run needs the command to run after -- (for example: ckpt ws run agent-2 -- codex)",
+            String::new(),
+        ));
+    }
+    let opened = resolve_store(parsed)?;
+    let registry = Registry::open(&opened.root);
+    let record = registry.resolve(selector)?;
+    // The tree must still be this workspace's (PR #37 review, finding 6).
+    // (A workspace that is not ready is refused below, naming its way out.)
+    if record.state == STATE_READY && !liveness(&record).is_ok() {
+        return Err(refusal(
+            "ws/marker-mismatch",
+            format!(
+                "{} is not the tree registered as {} (missing, moved or its marker does not agree); see `ckpt ws list`",
+                record.path, record.name
+            ),
+            JsonObject::new(),
+        )
+        .into());
+    }
+    session::user_systemd().map_err(|why| {
+        refusal(
+            "ws/run-unsupported",
+            format!("ws run needs a user systemd to keep the session's processes together: {why}"),
+            JsonObject::new(),
+        )
+    })?;
+    // An earlier session must be shown to have ended before a new one.
+    let ended = match &record.session {
+        None => None,
+        Some(earlier) => match session::session_state(earlier) {
+            ScopeState::Ended => Some(earlier.unit.clone()),
+            ScopeState::Running { .. } => {
+                return Err(refusal(
+                    "ws/session-active",
+                    format!(
+                        "{} already has a session running ({}); one at a time",
+                        record.name, earlier.unit
+                    ),
+                    JsonObject::new(),
+                )
+                .into())
+            }
+            ScopeState::CannotTell(why) => {
+                return Err(refusal(
+                    "ws/cannot-tell",
+                    format!(
+                        "whether {}'s earlier session ended cannot be told: {why}",
+                        record.name
+                    ),
+                    JsonObject::new(),
+                )
+                .into())
+            }
+        },
+    };
+    let released_before = record.released_at.clone();
+    let unit = session::new_unit(&record.workspace_id)?;
+    // The runner (this process) keeps the session live from now until its
+    // command returns, before systemd has created the scope (finding 1).
+    let record = registry.begin_session(
+        &record.workspace_id,
+        &unit,
+        session::own_identity(),
+        ended.as_deref(),
+    )?;
+    // Proof that the scope ran the command: written inside the scope, just
+    // before the command is exec'd, only once it is found (finding 3).
+    let started = opened
+        .root
+        .join(checkpoint_workspace::registry::REGISTRY_DIR)
+        .join(format!(".{unit}.started"));
+    let _ = std::fs::remove_file(&started);
+    sweep_start_markers(&opened.root);
+    let child = std::process::Command::new("systemd-run")
+        .args(["--user", "--scope", "--quiet", "--collect"])
+        .arg(format!("--unit={unit}"))
+        .args([
+            "--",
+            "/bin/sh",
+            "-c",
+            "command -v \"$1\" >/dev/null 2>&1 || { echo \"ckpt ws run: $1: command not found\" >&2; exit 127; }; : > \"$0\" && exec \"$@\"",
+        ])
+        .arg(&started)
+        .args(&parsed.rest)
+        .current_dir(&record.path)
+        .spawn();
+    // The marker is looked for WHILE the command runs and removed the moment
+    // it is seen, so only a marker whose ckpt died ever grows old enough to
+    // be swept (PR #37 re-review: a swept live marker read as "never
+    // started").
+    let mut began = false;
+    let status = child.and_then(|mut child| loop {
+        if !began && std::fs::symlink_metadata(&started).is_ok() {
+            began = true;
+            let _ = std::fs::remove_file(&started);
+        }
+        if let Some(status) = child.try_wait()? {
+            if !began && std::fs::symlink_metadata(&started).is_ok() {
+                began = true;
+                let _ = std::fs::remove_file(&started);
+            }
+            break Ok(status);
+        }
+        std::thread::sleep(Duration::from_millis(if began { 200 } else { 20 }));
+    });
+    // Never abandon a session whose scope still holds processes, whatever
+    // the marker says.
+    let scope_after = session::scope_state(&unit);
+    let not_started = |status: &std::process::ExitStatus| {
+        scope_after == ScopeState::Ended && (!began || matches!(status.code(), Some(126 | 127)))
+    };
+    let status = match status {
+        // 126/127 with nothing left in the scope: the shell could not run
+        // the command it found (a bad interpreter, no execute bit).
+        Ok(status) if !not_started(&status) => status,
+        // Waiting on the command failed while its scope still runs: the
+        // session goes on, and is never abandoned (re-review residual).
+        Err(err) if scope_after != ScopeState::Ended => {
+            return Err(refusal(
+                "ws/run-failed",
+                format!(
+                    "waiting on the command failed ({err}); its session goes on in {unit} and is released when it ends"
+                ),
+                JsonObject::new(),
+            )
+            .into());
+        }
+        other => {
+            // The command never ran: nothing is recorded, and the release
+            // the session replaced is put back.
+            let _ = registry.abandon_session(&record.workspace_id, &unit, released_before);
+            return match other {
+                Ok(status) => {
+                    eprintln!(
+                        "ckpt: {}: the command did not start; nothing was recorded",
+                        record.name
+                    );
+                    Ok(status.code().unwrap_or(1))
+                }
+                Err(err) => Err(refusal(
+                    "ws/run-failed",
+                    format!("systemd-run could not be started: {err}; nothing was recorded"),
+                    JsonObject::new(),
+                )
+                .into()),
+            };
+        }
+    };
+    match scope_after {
+        ScopeState::Ended => {
+            let _ = registry.end_session(&record.workspace_id, &unit);
+            eprintln!("ckpt: {} released: its session ended", record.name);
+        }
+        ScopeState::Running { processes } => eprintln!(
+            "ckpt: {}'s session goes on: {processes} process(es) still in {unit}; it is released when they end",
+            record.name
+        ),
+        ScopeState::CannotTell(why) => eprintln!(
+            "ckpt: whether {}'s session ended cannot be told ({why}); a later stale reclaim looks again",
+            record.name
+        ),
+    }
+    Ok(status.code().unwrap_or(1))
+}
+
+/// Start markers left by a `ws run` that was killed are older than any
+/// start-up: remove those over an hour old (clutter; the registry ignores
+/// them).
+fn sweep_start_markers(store: &Path) {
+    let dir = store.join(checkpoint_workspace::registry::REGISTRY_DIR);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !(name.starts_with(".ckpt-ws-") && name.ends_with(".scope.started")) {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > Duration::from_secs(60 * 60));
+        if old {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
 // ws reclaim <ws> --move-back
 // ---------------------------------------------------------------------
 
@@ -448,6 +713,7 @@ fn judge(
         sizes: None,
         plan_verdict: None,
         stage: None,
+        ended_session: None,
     };
     if record.state == STATE_QUARANTINED || record.state == STATE_HELD {
         let info = record.reclaim.as_ref();
@@ -531,10 +797,35 @@ fn judge(
         ));
         return judged;
     }
-    if released_only && record.released_at.is_none() {
+    // A `ws run` session: in session is in use; ended is released.
+    if let Some(current) = &record.session {
+        match session::session_state(current) {
+            // Ended: a release, unless `--undo` said to keep it.
+            ScopeState::Ended if !current.keep => {
+                judged.ended_session = Some(current.unit.clone());
+            }
+            ScopeState::Ended => {}
+            ScopeState::Running { processes } => judged.reasons.push(Reason::skip(
+                "stale/in-session",
+                format!(
+                    "its `ws run` session is running ({} process(es) in {})",
+                    processes, current.unit
+                ),
+            )),
+            ScopeState::CannotTell(why) => judged.reasons.push(Reason::unknown(
+                "stale/session-unknown",
+                format!("whether its `ws run` session ended cannot be told: {why}"),
+            )),
+        }
+    }
+    let released = record.released_at.is_some() || judged.ended_session.is_some();
+    if released_only && !released {
         judged.reasons.push(Reason::skip(
             "stale/not-released",
-            "it has not been released (`ckpt ws release`)".to_string(),
+            format!(
+                "it has not been released: `ckpt ws release {}` approves it",
+                record.name
+            ),
         ));
     }
     let mut seen = activity::observe(Path::new(&record.path));
@@ -572,6 +863,10 @@ fn judge(
             "a reclaim of it has already begun".to_string(),
         )),
         Err(err) => judged.reasons.push(Reason::unknown(err.code, err.message)),
+    }
+    // (c): everything but a release says it may go. `ws release` approves.
+    if judged.reasons.len() == 1 && judged.reasons[0].code == "stale/not-released" {
+        judged.stage = Some("approve");
     }
     judged
 }
@@ -675,7 +970,8 @@ fn activity_reasons(
 ///   "workspaces": [ {
 ///       "workspace": { <registry record without marker_nonce> },
 ///       "verdict": "candidate" | "skip" | "cannot_tell"
-///                | "quarantined" | "due" | "held" | "interrupted" | "finish",
+///                | "quarantined" | "due" | "held" | "interrupted" | "finish"
+///                | "approve",
 ///       "reasons": [ { "code", "message", "cannot_tell" } ],
 ///       "idle_seconds": n | null,
 ///       "newest_change": { "at", "path" } | null,
@@ -707,7 +1003,9 @@ fn stale_json(judged: &[Judged], idle: Duration, released_only: bool, damaged: u
                     frees += fb;
                 }
             }
-            "skip" | "quarantined" | "due" | "held" | "interrupted" | "finish" => skipped += 1,
+            "skip" | "quarantined" | "due" | "held" | "interrupted" | "finish" | "approve" => {
+                skipped += 1
+            }
             _ => unknown += 1,
         }
         let mut o = JsonObject::new();
@@ -855,6 +1153,7 @@ fn stale_lines(
                     "held" => "HELD",
                     "interrupted" => "REDO",
                     "finish" => "DUE ",
+                    "approve" => "ASK ",
                     _ => "????",
                 };
                 lines.push(format!("  {label}  {}{released}{quiet}", r.name));

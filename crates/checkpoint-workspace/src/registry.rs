@@ -125,9 +125,28 @@ pub struct Record {
     /// after `ws release --undo`. A binary that predates the field drops it
     /// when it rewrites the record, which reads as "not released".
     pub released_at: Option<String>,
+    /// The `ws run` session using the tree (docs/HAZARDS.md, Agent
+    /// sessions): its systemd user scope and when it began. `None` when no
+    /// session was started, or the last one was seen to end.
+    pub session: Option<Session>,
     pub marker_nonce: String,
     /// Present from the moment a reclaim starts.
     pub reclaim: Option<ReclaimInfo>,
+}
+
+/// A `ws run` session: the systemd user scope its processes live in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Session {
+    /// `ckpt-ws-<workspace id>-<random>.scope`.
+    pub unit: String,
+    pub started_at: String,
+    /// `<pid>:<start time>` of the `ckpt ws run` process that started it:
+    /// while that process lives the session is live, scope or no scope yet
+    /// (H119: the scope is created after the session is recorded).
+    pub runner: Option<String>,
+    /// `ws release --undo` while the session ran: its end is not a release
+    /// (the person keeps the workspace).
+    pub keep: bool,
 }
 
 /// What a reclaim has done and is about to do, durable in the record.
@@ -234,6 +253,17 @@ impl Record {
         if self.released_at.is_some() {
             o.set("released_at", opt(&self.released_at));
         }
+        if let Some(session) = &self.session {
+            o.set(
+                "session",
+                JsonValue::Object(JsonObject::from([
+                    ("unit", JsonValue::from(session.unit.as_str())),
+                    ("started_at", JsonValue::from(session.started_at.as_str())),
+                    ("runner", opt(&session.runner)),
+                    ("keep", JsonValue::Bool(session.keep)),
+                ])),
+            );
+        }
         o.set("marker_nonce", JsonValue::from(self.marker_nonce.as_str()));
         if let Some(reclaim) = &self.reclaim {
             o.set("reclaim", reclaim.to_json());
@@ -277,6 +307,27 @@ impl Record {
             last_seen_at: req("last_seen_at")?,
             rescue_head: maybe("rescue_head"),
             released_at: maybe("released_at"),
+            session: match o.get("session") {
+                None | Some(JsonValue::Null) => None,
+                Some(value) => {
+                    let s = value.as_object().ok_or("session is not a JSON object")?;
+                    let field = |key: &str| {
+                        s.get(key)
+                            .and_then(JsonValue::as_str)
+                            .map(str::to_owned)
+                            .ok_or(format!("session: missing string field `{key}`"))
+                    };
+                    Some(Session {
+                        unit: field("unit")?,
+                        started_at: field("started_at")?,
+                        runner: s
+                            .get("runner")
+                            .and_then(JsonValue::as_str)
+                            .map(str::to_owned),
+                        keep: s.get("keep") == Some(&JsonValue::Bool(true)),
+                    })
+                }
+            },
             marker_nonce: req("marker_nonce")?,
             reclaim: match o.get("reclaim") {
                 None | Some(JsonValue::Null) => None,
@@ -837,6 +888,114 @@ impl Registry {
         }
     }
 
+    /// Record that a `ws run` session in `unit` is about to start: the
+    /// workspace is in use (no longer released). Only a ready workspace with
+    /// no session on record; the caller has shown any earlier session ended
+    /// and passes `ended` to clear it.
+    pub fn begin_session(
+        &self,
+        workspace_id: &str,
+        unit: &str,
+        runner: Option<String>,
+        ended: Option<&str>,
+    ) -> Result<Record, CheckpointError> {
+        let (record, ()) = self.update("ws run", workspace_id, |record| {
+            if record.state != STATE_READY {
+                return Err(refusal(
+                    "ws/not-ready",
+                    format!(
+                        "workspace {} is {}, not ready{}",
+                        record.name,
+                        record.state,
+                        if record.state == STATE_QUARANTINED || record.state == STATE_HELD {
+                            format!("; `ckpt ws reclaim {} --move-back` returns it", record.name)
+                        } else {
+                            String::new()
+                        }
+                    ),
+                    detail([("state", JsonValue::from(record.state.as_str()))]),
+                ));
+            }
+            match (&record.session, ended) {
+                (None, _) => {}
+                (Some(current), Some(gone)) if current.unit == gone => {}
+                (Some(current), _) => {
+                    return Err(refusal(
+                        "ws/session-active",
+                        format!(
+                            "workspace {} already has a session ({}); one at a time",
+                            record.name, current.unit
+                        ),
+                        detail([("unit", JsonValue::from(current.unit.as_str()))]),
+                    ));
+                }
+            }
+            record.session = Some(Session {
+                unit: unit.to_string(),
+                started_at: now_iso(),
+                runner: runner.clone(),
+                keep: false,
+            });
+            record.released_at = None;
+            record.last_seen_at = now_iso();
+            Ok(())
+        })?;
+        Ok(record)
+    }
+
+    /// The session in `unit` never started (its scope never ran the
+    /// command): clear it and put back the release it replaced. Nothing is
+    /// recorded as having happened.
+    pub fn abandon_session(
+        &self,
+        workspace_id: &str,
+        unit: &str,
+        released_before: Option<String>,
+    ) -> Result<(), CheckpointError> {
+        self.update("ws run", workspace_id, |record| {
+            if record.session.as_ref().is_some_and(|s| s.unit == unit) {
+                record.session = None;
+                record.released_at = released_before.clone();
+            }
+            Ok(())
+        })
+        .map(|_| ())
+    }
+
+    /// Clear a session shown to have ended WITHOUT recording a release
+    /// (`ws release --undo`: the person keeps the workspace).
+    pub fn clear_ended_session(
+        &self,
+        workspace_id: &str,
+        unit: &str,
+    ) -> Result<(), CheckpointError> {
+        self.update("ws release", workspace_id, |record| {
+            if record.session.as_ref().is_some_and(|s| s.unit == unit) {
+                record.session = None;
+            }
+            Ok(())
+        })
+        .map(|_| ())
+    }
+
+    /// The session in `unit` was seen to end: clear it and record the
+    /// release (if none is recorded). Only when that is still the record's
+    /// session; anything else is left alone. Returns whether it wrote.
+    pub fn end_session(&self, workspace_id: &str, unit: &str) -> Result<bool, CheckpointError> {
+        let (_, wrote) = self.update("ws run", workspace_id, |record| {
+            if record.session.as_ref().is_none_or(|s| s.unit != unit) {
+                return Ok(false);
+            }
+            let keep = record.session.as_ref().is_some_and(|s| s.keep);
+            record.session = None;
+            if record.released_at.is_none() && !keep {
+                record.released_at = Some(now_iso());
+            }
+            Ok(true)
+        })?;
+        Ok(wrote)
+    }
+
     /// Mark a ready workspace released (`released`) or in use again, under
     /// the store lock. Only a `ready` record can change: a reclaim in
     /// progress or done owns the record's lifecycle. Releasing twice keeps
@@ -864,6 +1023,11 @@ impl Registry {
                 record.released_at = None;
             } else if record.released_at.is_none() {
                 record.released_at = Some(now_iso());
+            }
+            // A running session's end follows the latest word: kept after
+            // `--undo`, a release again after `ws release`.
+            if let Some(session) = record.session.as_mut() {
+                session.keep = !released;
             }
             Ok(())
         })?;
@@ -1088,6 +1252,7 @@ impl Registry {
             last_seen_at: now,
             rescue_head: None,
             released_at: None,
+            session: None,
             marker_nonce: hex(&nonce_bytes),
             reclaim: None,
         };

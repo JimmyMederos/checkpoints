@@ -38,9 +38,10 @@ pub(crate) fn cmd_ws(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32
         Some("save") => crate::ws_reclaim_verbs::cmd_ws_save(parsed, stdout),
         Some("reclaim") => crate::ws_reclaim_verbs::cmd_ws_reclaim(parsed, stdout),
         Some("release") => crate::ws_stale_verbs::cmd_ws_release(parsed, stdout),
+        Some("run") => crate::ws_stale_verbs::cmd_ws_run(parsed, stdout),
         other => Err(refusal(
             "cli/usage",
-            "ws takes a subcommand: `ckpt ws status`, `adopt`, `list`, `save`, `release` or `reclaim` (see `ckpt help`)",
+            "ws takes a subcommand: `ckpt ws status`, `adopt`, `list`, `save`, `run`, `release` or `reclaim` (see `ckpt help`)",
             JsonObject::from([("subcommand", other.map_or(JsonValue::Null, JsonValue::from))]),
         )
         .into()),

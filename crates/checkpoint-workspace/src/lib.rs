@@ -44,6 +44,7 @@ pub mod policy;
 pub mod reclaim;
 pub mod registry;
 pub mod saved;
+pub mod session;
 pub mod starter;
 pub mod status;
 mod status_identity;

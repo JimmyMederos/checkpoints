@@ -254,6 +254,8 @@ pub struct StaleOptions {
     pub grace: std::time::Duration,
     /// Read the user's uninspectable processes through `sudo -n`.
     pub sudo_scan: bool,
+    /// Only released workspaces are taken (`--released-only`).
+    pub released_only: bool,
 }
 
 /// Phases of a stale reclaim, in `reclaim.phase` (the record's state says
@@ -673,6 +675,28 @@ impl<'a> Run<'a> {
                         ),
                         JsonObject::new(),
                     ));
+                }
+                // A stale reclaim acts on what it judged: a session begun, or
+                // a release taken back, since then stops it here, under the
+                // lock, before anything is written (PR #37 review, finding 4).
+                if let Some(stale) = &self.stale {
+                    let changed = if r.session != self.record.session {
+                        Some("a `ws run` session began")
+                    } else if stale.released_only && r.released_at.is_none() {
+                        Some("its release was taken back")
+                    } else {
+                        None
+                    };
+                    if let Some(what) = changed {
+                        return Err(refusal(
+                            "ws/stale-changed",
+                            format!(
+                                "{} changed after it was judged ({what}); nothing was written",
+                                r.name
+                            ),
+                            JsonObject::new(),
+                        ));
+                    }
                 }
                 r.state = STATE_RECLAIMING.to_string();
                 r.rescue_head = Some(self.head.clone());
@@ -1766,6 +1790,7 @@ impl<'a> Run<'a> {
         let stale = self.stale.clone().unwrap_or(StaleOptions {
             grace: std::time::Duration::from_secs(24 * 60 * 60),
             sudo_scan: false,
+            released_only: false,
         });
         self.recheck_history(&trash)?;
         let settled = self.settle(&trash, false, &recorded_tip)?;

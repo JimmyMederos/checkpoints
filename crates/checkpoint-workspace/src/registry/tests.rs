@@ -63,6 +63,12 @@ fn record_round_trips_through_json() {
         last_seen_at: "2026-10-20T00:00:00.000Z".into(),
         rescue_head: Some("rescue-1".into()),
         released_at: Some("2026-10-21T00:00:00.000Z".into()),
+        session: Some(Session {
+            unit: "ckpt-ws-ws-00ff-0123.scope".into(),
+            started_at: "2026-10-21T00:00:00.000Z".into(),
+            runner: Some("123:456".into()),
+            keep: true,
+        }),
         marker_nonce: "n".into(),
         reclaim: None,
     };
@@ -591,4 +597,43 @@ fn a_record_written_before_released_at_existed_reads_as_not_released() {
         assert!(o.get("released_at").is_none(), "absent when not released");
     }
     assert_eq!(Record::from_json(&json).unwrap().released_at, None);
+}
+
+#[test]
+fn a_session_marks_the_workspace_in_use_and_its_end_releases_it() {
+    let sb = Sandbox::new("session");
+    let registry = sb.registry();
+    let tree = sb.tree("w1");
+    let id = adopt(&registry, &tree).record.workspace_id;
+    registry.set_released(&id, true).unwrap();
+
+    let begun = registry
+        .begin_session(&id, "ckpt-ws-a.scope", None, None)
+        .unwrap();
+    assert_eq!(begun.session.as_ref().unwrap().unit, "ckpt-ws-a.scope");
+    assert_eq!(begun.released_at, None, "a session is use");
+    let err = registry
+        .begin_session(&id, "ckpt-ws-b.scope", None, None)
+        .unwrap_err();
+    assert_eq!(err.code, "ws/session-active");
+
+    // Ending another unit changes nothing; ending ours releases.
+    assert!(!registry.end_session(&id, "ckpt-ws-b.scope").unwrap());
+    assert!(registry.resolve(&id).unwrap().session.is_some());
+    assert!(registry.end_session(&id, "ckpt-ws-a.scope").unwrap());
+    let ended = registry.resolve(&id).unwrap();
+    assert_eq!(ended.session, None);
+    assert!(ended.released_at.is_some());
+
+    // A session shown to have ended may be replaced by a new one.
+    registry
+        .begin_session(&id, "ckpt-ws-c.scope", None, None)
+        .unwrap();
+    registry
+        .begin_session(&id, "ckpt-ws-d.scope", None, Some("ckpt-ws-c.scope"))
+        .unwrap();
+    assert_eq!(
+        registry.resolve(&id).unwrap().session.unwrap().unit,
+        "ckpt-ws-d.scope"
+    );
 }

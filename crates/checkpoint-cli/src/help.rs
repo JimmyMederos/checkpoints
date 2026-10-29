@@ -637,6 +637,28 @@ must already hold a saved project (run `ckpt save` first).",
         examples: &["ckpt ws save agent-2"],
     },
     Verb {
+        name: "ws run",
+        group: Group::Workspaces,
+        summary: "run an agent (any command) in a workspace, released when it ends",
+        usage: &["ckpt ws run <name|id|path> [--store <dir>] -- <command> [args...]"],
+        about: "\
+Runs the command in the workspace's tree inside a systemd user scope of its
+own. Every process it starts stays in the scope. While any of them runs the
+workspace is in session, and a stale reclaim never takes it; when systemd
+no longer has the scope (the last process exited, crashed or was killed,
+or the machine restarted) the workspace is released, whatever the agent
+remembered to do. Releasing still waits for idle time, quarantine and the
+purge's comparison. Needs a user systemd (Linux). One session at a time.
+The command keeps the terminal; ckpt's own lines go to stderr. Exits with
+the command's exit code.",
+        flags: &[],
+        exit: "the command's exit code (1 when it was killed by a signal).",
+        examples: &[
+            "ckpt ws run agent-2 -- codex",
+            "ckpt ws run agent-2 -- claude",
+        ],
+    },
+    Verb {
         name: "ws release",
         group: Group::Workspaces,
         summary: "say a workspace's agent is done with it",
@@ -962,7 +984,7 @@ Usage: ckpt <command> [options]       ckpt help <command> for one command
                 }
                 out.push_str(&format!(
                     "  {:<14}{}\n",
-                    "ws <sub>", "status, adopt, list, save, release, reclaim (`ckpt help ws`)"
+                    "ws <sub>", "status, adopt, list, save, run, release, reclaim (`ckpt help ws`)"
                 ));
                 continue;
             }
@@ -1232,7 +1254,7 @@ mod tests {
             ),
             (
                 include_str!("ws_stale_verbs.rs"),
-                &["ws release", "ws reclaim"],
+                &["ws release", "ws reclaim", "ws run"],
             ),
             (
                 include_str!("ws_registry_verbs.rs"),
