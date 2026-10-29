@@ -67,6 +67,7 @@ fn record_round_trips_through_json() {
             unit: "ckpt-ws-ws-00ff-0123.scope".into(),
             started_at: "2026-10-21T00:00:00.000Z".into(),
             runner: Some("123:456".into()),
+            keep: true,
         }),
         marker_nonce: "n".into(),
         reclaim: None,

@@ -144,6 +144,9 @@ pub struct Session {
     /// while that process lives the session is live, scope or no scope yet
     /// (H119: the scope is created after the session is recorded).
     pub runner: Option<String>,
+    /// `ws release --undo` while the session ran: its end is not a release
+    /// (the person keeps the workspace).
+    pub keep: bool,
 }
 
 /// What a reclaim has done and is about to do, durable in the record.
@@ -257,6 +260,7 @@ impl Record {
                     ("unit", JsonValue::from(session.unit.as_str())),
                     ("started_at", JsonValue::from(session.started_at.as_str())),
                     ("runner", opt(&session.runner)),
+                    ("keep", JsonValue::Bool(session.keep)),
                 ])),
             );
         }
@@ -320,6 +324,7 @@ impl Record {
                             .get("runner")
                             .and_then(JsonValue::as_str)
                             .map(str::to_owned),
+                        keep: s.get("keep") == Some(&JsonValue::Bool(true)),
                     })
                 }
             },
@@ -929,6 +934,7 @@ impl Registry {
                 unit: unit.to_string(),
                 started_at: now_iso(),
                 runner: runner.clone(),
+                keep: false,
             });
             record.released_at = None;
             record.last_seen_at = now_iso();
@@ -980,8 +986,9 @@ impl Registry {
             if record.session.as_ref().is_none_or(|s| s.unit != unit) {
                 return Ok(false);
             }
+            let keep = record.session.as_ref().is_some_and(|s| s.keep);
             record.session = None;
-            if record.released_at.is_none() {
+            if record.released_at.is_none() && !keep {
                 record.released_at = Some(now_iso());
             }
             Ok(true)
@@ -1016,6 +1023,11 @@ impl Registry {
                 record.released_at = None;
             } else if record.released_at.is_none() {
                 record.released_at = Some(now_iso());
+            }
+            // A running session's end follows the latest word: kept after
+            // `--undo`, a release again after `ws release`.
+            if let Some(session) = record.session.as_mut() {
+                session.keep = !released;
             }
             Ok(())
         })?;

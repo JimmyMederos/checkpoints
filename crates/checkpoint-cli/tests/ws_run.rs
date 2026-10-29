@@ -381,3 +381,71 @@ fn ws_run_refuses_a_tree_whose_marker_does_not_agree() {
     assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
     assert!(out.stderr.contains("ws/marker-mismatch"), "{}", out.stderr);
 }
+
+/// Re-review A: a script the shell finds but cannot run (a bad interpreter)
+/// never started either.
+#[test]
+fn a_script_that_cannot_be_executed_records_nothing() {
+    if !user_systemd("bad-interpreter") {
+        return;
+    }
+    let sb = Sandbox::new("ws-run-badinterp");
+    let tree = sb.tree("w1");
+    let id = sb.adopt(&tree);
+    ws_sandbox::write(&tree, "broken.sh", "#!/nonexistent/interpreter\n");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(
+        tree.join("broken.sh"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let out = sb.ckpt(&["ws", "run", "w1", "--", "./broken.sh"]);
+    assert!(
+        matches!(out.code, 126 | 127),
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(out.stderr.contains("did not start"), "{}", out.stderr);
+    assert_eq!(session_of(&sb, &id), None);
+    assert!(!released(&sb, &id));
+}
+
+/// Re-review C: `ws release --undo` while the session runs keeps the
+/// workspace after the session ends.
+#[test]
+fn undo_during_a_running_session_keeps_the_workspace_after_it_ends() {
+    if !user_systemd("undo-running") || !sudo_ok("undo-running") {
+        return;
+    }
+    let sb = Sandbox::new("ws-run-undo-running");
+    let tree = sb.tree("w1");
+    let id = sb.adopt(&tree);
+    let stop = sb.0.join("stop");
+    let script = format!(
+        "(while [ ! -e {} ]; do sleep 0.1; done) </dev/null >/dev/null 2>&1 & exit 0",
+        ws_sandbox::sh_quote(stop.to_str().unwrap())
+    );
+    assert_eq!(
+        sb.ckpt(&["ws", "run", "w1", "--", "sh", "-c", &script])
+            .code,
+        0
+    );
+    let unit = session_of(&sb, &id).unwrap();
+    assert_eq!(sb.ckpt(&["ws", "release", "w1", "--undo"]).code, 0);
+    std::fs::write(&stop, "").unwrap();
+    wait_until("the scope to go", || {
+        !Command::new("systemctl")
+            .args(["--user", "is-active", "--quiet", &unit])
+            .status()
+            .is_ok_and(|s| s.success())
+    });
+    let doc = report(&sb, &["--dry-run", "--released-only"]);
+    assert_eq!(text(row(&doc, "w1"), &["verdict"]), "approve", "{doc:?}");
+    let doc = report(&sb, &["--yes", "--released-only"]);
+    assert!(
+        get(&doc, &["actions"]).as_array().unwrap().is_empty(),
+        "{doc:?}"
+    );
+    assert!(!released(&sb, &id));
+}

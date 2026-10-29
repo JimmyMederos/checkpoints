@@ -232,6 +232,7 @@ mod tests {
             unit: "ckpt-ws-test-never-created.scope".into(),
             started_at: "now".into(),
             runner: Some(mine.clone()),
+            keep: false,
         };
         assert!(matches!(
             session_state(&starting),

@@ -328,8 +328,21 @@ pub(crate) fn cmd_ws_reclaim_stale(
             if !purge_only {
                 match registry.end_session(&j.record.workspace_id, unit) {
                     Ok(true) => judged_record.session = None,
-                    // Someone else changed the session since: not taken.
-                    _ => continue,
+                    // Someone else changed the session since: not taken,
+                    // and said so.
+                    _ => {
+                        lines.push(format!(
+                            "  {:<11} {}: ws/stale-changed: its session changed after it was judged",
+                            "REFUSED", j.record.name
+                        ));
+                        actions.push(JsonValue::Object(JsonObject::from([
+                            ("workspace", JsonValue::from(j.record.name.as_str())),
+                            ("action", JsonValue::from("quarantine")),
+                            ("result", JsonValue::from("refused")),
+                            ("code", JsonValue::from("ws/stale-changed")),
+                        ])));
+                        continue;
+                    }
                 }
             }
         }
@@ -535,6 +548,7 @@ pub(crate) fn cmd_ws_run(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
         .join(checkpoint_workspace::registry::REGISTRY_DIR)
         .join(format!(".{unit}.started"));
     let _ = std::fs::remove_file(&started);
+    sweep_start_markers(&opened.root);
     let status = std::process::Command::new("systemd-run")
         .args(["--user", "--scope", "--quiet", "--collect"])
         .arg(format!("--unit={unit}"))
@@ -551,7 +565,15 @@ pub(crate) fn cmd_ws_run(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
     let began = std::fs::symlink_metadata(&started).is_ok();
     let _ = std::fs::remove_file(&started);
     let status = match status {
-        Ok(status) if began => status,
+        // 126/127 with nothing left in the scope: the shell could not run
+        // the command it found (a bad interpreter, no execute bit).
+        Ok(status)
+            if began
+                && !(matches!(status.code(), Some(126 | 127))
+                    && session::scope_state(&unit) == ScopeState::Ended) =>
+        {
+            status
+        }
         other => {
             // The command never ran: nothing is recorded, and the release
             // the session replaced is put back.
@@ -588,6 +610,32 @@ pub(crate) fn cmd_ws_run(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
         ),
     }
     Ok(status.code().unwrap_or(1))
+}
+
+/// Start markers left by a `ws run` that was killed are older than any
+/// start-up: remove those over an hour old (clutter; the registry ignores
+/// them).
+fn sweep_start_markers(store: &Path) {
+    let dir = store.join(checkpoint_workspace::registry::REGISTRY_DIR);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !(name.starts_with(".ckpt-ws-") && name.ends_with(".scope.started")) {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > Duration::from_secs(60 * 60));
+        if old {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -723,7 +771,11 @@ fn judge(
     // A `ws run` session: in session is in use; ended is released.
     if let Some(current) = &record.session {
         match session::session_state(current) {
-            ScopeState::Ended => judged.ended_session = Some(current.unit.clone()),
+            // Ended: a release, unless `--undo` said to keep it.
+            ScopeState::Ended if !current.keep => {
+                judged.ended_session = Some(current.unit.clone());
+            }
+            ScopeState::Ended => {}
             ScopeState::Running { processes } => judged.reasons.push(Reason::skip(
                 "stale/in-session",
                 format!(

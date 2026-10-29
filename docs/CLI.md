@@ -645,8 +645,10 @@ process is part of it (`session.runner`, pid and start time) until its
 command returns, so the moment before systemd has created the scope is in
 session too. A command that never started (systemd-run failed, the command
 was not found: exit 127) records nothing, and the earlier release is put
-back. `ws release --undo` also takes back the release an ended session
-implies. A stale reclaim that finds the session or the release changed since
+back (a script the shell finds but cannot run, exit 126 or 127, counts as
+not started). `ws release --undo` also takes back the release an ended
+session implies, and during a running session it keeps the workspace after
+the session ends (`session.keep`; `ws release` again undoes that). A stale reclaim that finds the session or the release changed since
 it judged the workspace refuses before writing (`ws/stale-changed`).
 Processes that tmux, `systemd-run` or a container runtime start outside the
 scope are not part of the session (HAZARDS H118).
