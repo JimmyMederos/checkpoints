@@ -432,6 +432,26 @@ fn list_lines(store: &std::path::Path, listing: &Listing, rows: &[Row]) -> Vec<S
         if let Some(note) = crate::ws_reclaim_verbs::state_note(&row.record) {
             lines.push(format!("      {note}"));
         }
+        if let Some(session) = &row.record.session {
+            use checkpoint_workspace::session::{scope_state, ScopeState};
+            lines.push(match scope_state(&session.unit) {
+                ScopeState::Running { processes } => format!(
+                    "      in session since {} ({processes} process(es) in {})",
+                    session.started_at, session.unit
+                ),
+                ScopeState::Ended => format!(
+                    "      its session ({}) ended: released at the next stale reclaim",
+                    session.unit
+                ),
+                ScopeState::CannotTell(why) => {
+                    format!("      session {}: cannot tell ({why})", session.unit)
+                }
+            });
+        } else if let Some(at) = &row.record.released_at {
+            if row.record.state == STATE_READY {
+                lines.push(format!("      released {at}"));
+            }
+        }
         if row.record.state == STATE_READY {
             match &row.live.path {
                 PathState::Unreadable(why) => {

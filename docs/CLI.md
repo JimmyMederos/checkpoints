@@ -622,6 +622,34 @@ back.
 Exit 0, or 3 when any row or action is `cannot_tell` or a registry file is
 damaged.
 
+## Agent sessions: `ws run`
+
+`ckpt ws run <workspace> -- <command> [args...]` runs the command in the
+workspace's tree inside a systemd user scope of its own
+(`ckpt-ws-<workspace id>-<random>.scope`; see
+[HAZARDS.md](HAZARDS.md#agent-sessions-ws-run-released-by-the-operating-system)).
+Everything after `--` is the command, verbatim. The command keeps stdin,
+stdout and stderr; ckpt's own lines go to stderr; the exit code is the
+command's (1 when a signal ended it). Before it starts, the record gets
+`session` (`unit`, `started_at`) and loses `released_at`.
+
+While systemd has the scope with any process in it, `ws reclaim --stale`
+skips the workspace (`stale/in-session`). When systemd no longer has it, the
+session has ended and the workspace counts as released: `ws run` records
+that when its command returns and the scope is empty, otherwise the next
+acting stale run does (a report writes nothing; `ws list` shows the session).
+A look at systemd that fails is `stale/session-unknown` (cannot tell).
+
+Refusals: `ws/run-unsupported` (no reachable user systemd), `ws/not-ready`
+(a quarantined or held workspace names `--move-back`), `ws/session-active`
+(a session is still running), `ws/run-failed` (systemd-run could not start;
+nothing is recorded).
+
+With `--released-only`, a workspace that passes every check except its
+release is reported `approve` (`ASK` in text): `ckpt ws release <workspace>`
+approves it, and the next acting run takes it. The hourly run is
+`ckpt ws reclaim --stale --yes --released-only --sudo-scan`.
+
 ## Root identity
 
 A checkpoint records `root_id`, and `restore-files`, `load`, `take` and the

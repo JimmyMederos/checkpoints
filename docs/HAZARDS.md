@@ -201,7 +201,7 @@ limitation** (documented, reported, not fixed), or **hostile environment**
 
 ### Agent sessions: `ws run`, released by the operating system
 
-Status: proposed 2026-10-28, not implemented.
+Status: built 2026-10-28 (branch `feat/ws-run`, stacked on PR #36).
 
 An agent cannot be trusted to say it is done, and Checkpoints must work
 without any particular harness. So the release comes from the operating
@@ -253,10 +253,10 @@ The hourly run is `ckpt ws reclaim --stale --yes --released-only --sudo-scan`:
 
 | ID | Sev | Hazard | Mitigation | Test | Status |
 |---|---|---|---|---|---|
-| H117 | S2 | A session read as ended while its processes run (a systemd query that failed, a scope renamed, a unit name reused) releases a workspace in use | only "unit not found" and "inactive with no processes" read as ended; any error, an unknown state or a scope with processes is in session or cannot-tell; scope names carry a random part; the holder scan, idle time and grace still apply after a release | | open, v1 blocker |
-| H118 | S2 | A process started in the tree outside `ws run` after its session ended (a person's shell, another agent) | the session only adds evidence: the holder scan and idle time apply to every tree, released or not | | open, v1 blocker |
-| H119 | S3 | Two `ws run` of one workspace at once: the first to end would release it while the second still works | one session per workspace; the second refuses `ws/session-active` while the first's scope exists | | open, v1 blocker |
-| H120 | S3 | An agent that ends its session meaning to resume much later (`codex resume`) finds its tree quarantined | resuming through `ws run` refuses a quarantined workspace and names `--move-back`, which returns it whole minus build output; the grace period is the window | | open, accepted |
+| H117 | S2 | A session read as ended while its processes run (a systemd query that failed, a scope renamed, a unit name reused) releases a workspace in use | only "unit not found" and "inactive with no processes" read as ended; any error, an unknown state or a scope with processes is in session or cannot-tell (an active scope with no process yet is still in session); scope names carry a random part; the holder scan, idle time and grace still apply after a release | `session.rs`: `only_not_found_or_inactive_and_empty_reads_as_ended`, `anything_not_understood_is_cannot_tell_never_ended`, `unit_names_are_fresh_each_time`; `ws_run.rs`: `a_child_left_running_keeps_the_session_until_it_ends_whatever_the_agent_did` | closed for v1 |
+| H118 | S2 | A process started in the tree outside `ws run` after its session ended (a person's shell, another agent) | the session only adds evidence: the holder scan and idle time apply to every tree, released or not | `ws_run.rs`: the lingering-child test also reports the child as `stale/in-use` | closed |
+| H119 | S3 | Two `ws run` of one workspace at once: the first to end would release it while the second still works | one session per workspace; the second refuses `ws/session-active` while the first's scope exists | `ws_run.rs`: `a_child_left_running_keeps_the_session_until_it_ends_whatever_the_agent_did`; `registry/tests.rs`: `a_session_marks_the_workspace_in_use_and_its_end_releases_it` | closed |
+| H120 | S3 | An agent that ends its session meaning to resume much later (`codex resume`) finds its tree quarantined | resuming through `ws run` refuses a quarantined workspace and names `--move-back`, which returns it whole minus build output; the grace period is the window | `ws_run.rs`: `ws_run_refuses_a_quarantined_workspace_and_names_move_back` | accepted v1 limitation |
 
 ## Capture and store
 
