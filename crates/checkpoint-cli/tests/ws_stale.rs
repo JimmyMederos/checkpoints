@@ -218,6 +218,52 @@ fn unpushed_commits_are_reported_by_the_reclaim_plan() {
     );
 }
 
+/// A stale reclaim never keeps a branch: `--keep-branch` with `--stale` is
+/// refused, not ignored, and a linked worktree with unpushed commits says
+/// to push, naming `--keep-branch` only for the reclaim by hand.
+#[test]
+fn keep_branch_is_refused_with_stale_and_the_row_does_not_offer_it() {
+    if !git_available() {
+        eprintln!("SKIPPED: git is not available");
+        return;
+    }
+    let sb = Sandbox::new("stale-keep-branch");
+    for extra in [&["--dry-run"][..], &["--yes"][..]] {
+        let mut args = vec!["ws", "reclaim", "--stale", "--keep-branch"];
+        args.extend_from_slice(extra);
+        let out = sb.ckpt(&args);
+        assert_eq!(out.code, 2, "{extra:?}: {}{}", out.stdout, out.stderr);
+        assert!(out.stderr.contains("cli/usage"), "{}", out.stderr);
+        assert!(out.stderr.contains("--keep-branch"), "{}", out.stderr);
+    }
+    let main = ws_sandbox::repo(&sb, "r1");
+    ws_sandbox::with_origin(&sb, &main, "r1");
+    let wt = sb.ws_dir().join("wt1");
+    git(
+        &main,
+        &["worktree", "add", "-q", "-b", "feat", wt.to_str().unwrap()],
+    );
+    ws_sandbox::write(&wt, "src/new.rs", "fn new() {}\n");
+    git(&wt, &["add", "-A"]);
+    git(&wt, &["commit", "-q", "-m", "local only"]);
+    sb.adopt(&wt);
+    let (_, doc) = stale(&sb, &["--idle", "0s"]);
+    let reasons = get(row(&doc, "wt1"), &["reasons"]).as_array().unwrap();
+    let unpushed = reasons
+        .iter()
+        .find(|r| text(r, &["code"]) == "ws/unpushed-commits")
+        .unwrap_or_else(|| panic!("{reasons:?}"));
+    let message = text(unpushed, &["message"]);
+    assert!(
+        !message.contains("pass --keep-branch"),
+        "a stale run does not take the flag: {message}"
+    );
+    assert!(
+        message.contains("ckpt ws reclaim wt1 --keep-branch"),
+        "{message}"
+    );
+}
+
 /// H123: the stale reclaim judges with the ordinary plan, so an untracked
 /// file under an ignored path keeps the tree out of it too.
 #[test]

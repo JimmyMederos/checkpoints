@@ -35,7 +35,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use checkpoint_format::error::refusal;
 use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_workspace::activity::{self, Activity};
-use checkpoint_workspace::reclaim::{self, public_record, Plan, ReclaimOptions, StaleOptions};
+use checkpoint_workspace::reclaim::{
+    self, public_record, Plan, ReclaimOptions, StaleOptions, VcsReclaim,
+};
 use checkpoint_workspace::registry::{
     liveness, Record, Registry, STATE_HELD, STATE_QUARANTINED, STATE_READY,
 };
@@ -238,6 +240,16 @@ pub(crate) fn cmd_ws_reclaim_stale(
         return Err(usage(
             "ws reclaim --stale looks at every workspace and takes no name",
             parsed.positional[1..].join(" "),
+        ));
+    }
+    // A stale reclaim never keeps a branch: a linked worktree with unpushed
+    // commits is left alone. The flag is refused, never ignored.
+    if parsed.flag_bool("keep-branch") {
+        return Err(usage(
+            "--keep-branch is not taken with --stale: a stale reclaim leaves a worktree with \
+             unpushed commits alone. Push them, or reclaim it by hand with \
+             `ckpt ws reclaim <name> --keep-branch`",
+            "--keep-branch".to_string(),
         ));
     }
     let dry_run = parsed.flag_bool("dry-run");
@@ -870,9 +882,24 @@ fn judge(
                 judged.sizes = Some((saved_files, saved_bytes, ignored.files, ignored.bytes));
             }
             for blocker in &plan.blockers {
+                // The plan's own text offers --keep-branch, which a stale
+                // run does not take.
+                let message = match (&plan.vcs, blocker.code) {
+                    (VcsReclaim::Git(git), "ws/unpushed-commits") => format!(
+                        "{} commit(s) on {} are not on any remote, and a stale reclaim never \
+                         keeps a branch: push them, or reclaim it by hand with \
+                         `ckpt ws reclaim {} --keep-branch`",
+                        git.unpushed_head,
+                        git.branch
+                            .as_deref()
+                            .map_or("its detached HEAD".to_string(), |b| format!("branch {b}")),
+                        record.name
+                    ),
+                    _ => blocker.message.clone(),
+                };
                 judged.reasons.push(Reason {
                     code: blocker.code,
-                    message: blocker.message.clone(),
+                    message,
                     cannot_tell: blocker.cannot_tell,
                 });
             }

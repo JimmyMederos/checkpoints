@@ -579,7 +579,9 @@ only when none of these apply:
   `--sudo-scan` reads those processes' `/proc` links through `sudo -n` (it only
   reads, and never prompts);
 - any blocker of the `ws reclaim` plan (`ws/...`), whose `saves` and `frees`
-  sizes the row also carries.
+  sizes the row also carries. A stale reclaim never keeps a branch: a linked
+  worktree with unpushed commits stays `ws/unpushed-commits` until they are
+  pushed, and `--keep-branch` with `--stale` is refused (`cli/usage`).
 
 `--yes` acts on the same report. Each candidate is rescued and verified,
 moved into the trash area, looked at again (`ws/stale-changed` or
