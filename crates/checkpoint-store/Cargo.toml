@@ -5,11 +5,6 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
-[features]
-# Unshipped, fresh B-private fixture stores only. Ordinary GC still detects
-# managed markers and refuses when this implementation is not compiled.
-broker-prototype = ["checkpoint-fs/broker-prototype", "checkpoint-format/broker-prototype"]
-
 [dependencies]
 checkpoint-format = { path = "../checkpoint-format" }
 checkpoint-fs = { path = "../checkpoint-fs" }
@@ -24,10 +19,6 @@ getrandom = { workspace = true }
 zeroize = { workspace = true }
 [dev-dependencies]
 sha2 = { workspace = true }
-
-[[example]]
-name = "broker_transaction"
-required-features = ["broker-prototype"]
 
 [[test]]
 name = "crash_seams"

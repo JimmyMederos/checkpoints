@@ -298,7 +298,10 @@ pub fn garbage_collect(request: GcRequest) -> Result<GcOutcome, CheckpointError>
     }
 
     let authority = PlatformRootedDir::open(&request.root)?;
-    #[cfg(not(feature = "broker-prototype"))]
+    // A store written by a broker-prototype build (archived at tag
+    // `archive/prototypes-2026-11-02`) is refused before the lock and before
+    // any pending recovery; `broker_pins::gc_snapshot` refuses it again
+    // under the lock.
     {
         let config =
             validate_store_config(&request.root, &authority, request.project_id.as_deref())?;

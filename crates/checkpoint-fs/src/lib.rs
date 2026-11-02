@@ -37,8 +37,6 @@ pub mod lockfile;
 pub mod mounts;
 pub mod ntfs;
 pub mod path;
-#[cfg(feature = "broker-prototype")]
-pub mod profile;
 pub mod rooted;
 
 pub use backend::{
@@ -50,8 +48,6 @@ pub use path::{
     lexical_resolve, relative_posix_prefix, validate_child_name, validate_rel_path,
     MAX_PATH_COMPONENTS,
 };
-#[cfg(all(feature = "broker-prototype", target_os = "linux"))]
-pub use rooted::broker;
 pub use rooted::{
     ContentExpectation, Existing, ExistingGuard, FileObservation, PublishOptions, PublishOutcome,
     RemovalWitness, RootedDir, StagedPublication, StagedRemoval, StreamOutcome, SymlinkOutcome,

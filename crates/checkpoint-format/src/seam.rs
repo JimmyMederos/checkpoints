@@ -10,7 +10,6 @@ use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Exhaustive production list; extend only with the capability that fires it.
-/// The opt-in broker prototype has its own separate register below.
 /// The one exhaustive production register: the verb-owned names
 /// (`checkpoint_store::verbs::VERB_CRASH_POINTS`, whose wrapper delegates
 /// to this leaf) are registered here too — the
@@ -478,28 +477,6 @@ pub fn pause_point(name: &str) {
 pub fn crash_point(name: &str) {
     if !CRASH_POINTS.contains(&name) {
         panic!("unknown crash point: {name}");
-    }
-    crash_at_registered_point(name);
-}
-
-/// The unshipped broker capability's separate, feature-gated register.
-/// These are not production `CRASH_POINTS`: ordinary save/verb crash suites
-/// cannot exercise this fresh managed-store profile. Its protocol checks
-/// live in `tests/broker_pin_crash_protocol.rs` under the same feature.
-#[cfg(feature = "broker-prototype")]
-pub const BROKER_PIN_CRASH_POINTS: &[&str] = &[
-    "broker-pins:registry-before-marker",
-    "broker-pins:begin-durable-before-return",
-    "broker-pins:extend-durable-before-return",
-    "broker-pins:release-durable-before-return",
-];
-
-/// Strictly registered prototype boundary with the same two-key arming,
-/// synchronous announcement and abort semantics as `crash_point`.
-#[cfg(feature = "broker-prototype")]
-pub fn broker_pin_crash_point(name: &str) {
-    if !BROKER_PIN_CRASH_POINTS.contains(&name) {
-        panic!("unknown broker pin crash point: {name}");
     }
     crash_at_registered_point(name);
 }

@@ -37,8 +37,9 @@ on the machine. Which of those a workflow must survive is set per workflow in
 [`HAZARDS.md`](HAZARDS.md): `ws reclaim --stale` targets one user's
 cooperating agents and records its accepted limits there
 ([Agent-box reclaim](HAZARDS.md#agent-box-reclaim-ws-reclaim---stale-the-v1-safety-model));
-the hostile-writer case is the protected-leaf broker's
-([LINUX-DELETION-BROKER.md](LINUX-DELETION-BROKER.md)).
+the hostile-writer case was left to a separate-principal protected-leaf
+broker, whose design and prototype are archived at tag
+`archive/prototypes-2026-11-02` (not on main).
 
 - A1. **Hostile store contents.** Tampered or corrupt objects, records, configs,
   journals, locks. Detection is hash-based (STORE-FORMAT §4). The honest limit

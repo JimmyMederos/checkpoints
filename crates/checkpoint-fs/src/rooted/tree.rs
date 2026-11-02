@@ -36,12 +36,8 @@ impl<D: DirHandle> RootedDir<D> {
         };
         file.write_all(bytes)
             .map_err(|error| io_err(error, "write exclusive file", rel))?;
-        {
-            #[cfg(feature = "broker-prototype")]
-            let _profile = crate::profile::sync_span(true);
-            file.sync_all()
-                .map_err(|error| io_err(error, "sync exclusive file", rel))?;
-        }
+        file.sync_all()
+            .map_err(|error| io_err(error, "sync exclusive file", rel))?;
         dir.sync_dir()
             .map_err(|error| io_err(error, "sync exclusive-file parent", rel))?;
         let metadata = file
@@ -268,14 +264,10 @@ impl<D: DirHandle> RootedDir<D> {
             .file
             .set_len(0)
             .map_err(|e| io_err(e, "truncate verified removal transition", "gc/removals"))?;
-        {
-            #[cfg(feature = "broker-prototype")]
-            let _profile = crate::profile::sync_span(true);
-            staged
-                .file
-                .sync_all()
-                .map_err(|e| io_err(e, "sync verified removal transition", "gc/removals"))?;
-        }
+        staged
+            .file
+            .sync_all()
+            .map_err(|e| io_err(e, "sync verified removal transition", "gc/removals"))?;
         Ok(())
     }
 

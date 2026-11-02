@@ -109,11 +109,10 @@ A future migration must demonstrate all of the following before use:
 - Broker pins, old/new GC, head changes, repair, upgrade and downgrade behavior
   preserve the intended recovery closure, including broker unavailability.
 
-These are still open design and qualification requirements. The
-[broker proposal](LINUX-DELETION-BROKER.md), H75/H101 and reclaim PR #7 remain
-unqualified for product activation by this change.
-
-The [legacy migration witnesses](LEGACY-MIGRATION-WITNESSES.md) separately
-exercise receipt scanning at a named old revision and model the distinction
-between draining old operations and preventing new old-process admission.
-They do not supply a deployed migration barrier.
+These are still open design and qualification requirements. No migration or
+broker is on main: the broker proposal, its prototype, the legacy migration
+witnesses' write-up and the in-memory migration model are archived at tag
+`archive/prototypes-2026-11-02`. The legacy receipt-scanning regression tests stay
+(`checkpoint-store` and `checkpoint-cli` `tests/gc_namespace.rs`), and current
+GC still refuses a store that carries a broker pin marker or registry
+(`checkpoint-store/tests/broker_pin_admission.rs`).

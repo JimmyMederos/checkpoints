@@ -21,11 +21,6 @@ use crate::receipt::{render_receipt, BadEntry, Receipt};
 use crate::store::{find_record, js_display, StoreRoot};
 use crate::{slice12, RecoverError};
 
-#[cfg(all(feature = "linked-archive-prototype", target_os = "linux"))]
-mod linked_bundle;
-#[cfg(all(feature = "linked-archive-prototype", target_os = "linux"))]
-pub use linked_bundle::recover_linked_bundle;
-
 // Unit tests can force a namespace swap after acquiring the output handle,
 // before the first entry effect. The callback is thread-local and one-shot;
 // production builds expose no hook or additional execution path.
@@ -91,43 +86,6 @@ pub fn recover(
     policy: &BudgetPolicy,
     allow_privileged_modes: bool,
 ) -> Result<Outcome, RecoverError> {
-    recover_inner(
-        store,
-        reference,
-        out,
-        verify_only,
-        policy,
-        allow_privileged_modes,
-        false,
-    )
-}
-
-/// Explicit independent reader for version 1 linked directory archives.
-/// Ordinary recovery remains unchanged. Privileged modes are always stripped.
-#[cfg(all(feature = "linked-archive-prototype", target_os = "linux"))]
-pub fn recover_linked_archive(
-    store: &Path,
-    reference: &str,
-    out: &Path,
-    policy: &BudgetPolicy,
-) -> Result<Outcome, RecoverError> {
-    recover_inner(store, reference, Some(out), false, policy, false, true)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn recover_inner(
-    store: &Path,
-    reference: &str,
-    out: Option<&Path>,
-    verify_only: bool,
-    policy: &BudgetPolicy,
-    allow_privileged_modes: bool,
-    linked_archive: bool,
-) -> Result<Outcome, RecoverError> {
-    #[cfg(not(all(feature = "linked-archive-prototype", target_os = "linux")))]
-    if linked_archive {
-        return Err(RecoverError::new("linked archive recovery is unavailable"));
-    }
     let store_root = StoreRoot::open(store)?;
     let rows = store_root.list_records(policy)?;
     let found = find_record(&rows, reference)?;
@@ -199,11 +157,6 @@ fn recover_inner(
         }
     };
 
-    #[cfg(all(feature = "linked-archive-prototype", target_os = "linux"))]
-    let archive = linked_archive
-        .then(|| linked_archive::Archive::parse(payload))
-        .transpose()?;
-
     let mut files: u64 = 0;
     let mut links: u64 = 0;
     let mut bytes: u64 = 0;
@@ -221,7 +174,7 @@ fn recover_inner(
     // Failed runs retain their partial output for inspection; retry with a
     // new destination rather than deleting or replacing existing data.
     let writing = out.is_some() && !verify_only;
-    let mut out_authority: Option<Rc<OutAuthority>> = if writing && !linked_archive {
+    let mut out_authority: Option<Rc<OutAuthority>> = if writing {
         Some(Rc::new(acquire_out_authority(
             out.expect("writing implies out"),
             store_root.handle(),
@@ -230,17 +183,6 @@ fn recover_inner(
         None
     };
     let mut deferred_links: Vec<(&str, Vec<String>, &checkpoint_format::JsonObject)> = Vec::new();
-
-    #[cfg(all(feature = "linked-archive-prototype", target_os = "linux"))]
-    if let Some(archive) = &archive {
-        let root = linked_archive::acquire_output(
-            out.expect("linked archive requires out"),
-            store_root.handle(),
-        )?;
-        archive.create_directories(&root)?;
-        out_authority = Some(Rc::new(OutAuthority { root }));
-    }
-    let mut linked_actual_bytes = 0u64;
 
     #[cfg(test)]
     if out_authority.is_some() {
@@ -305,18 +247,7 @@ fn recover_inner(
             })?,
         };
         let path_for_bad = entry_path.unwrap_or("undefined").to_string();
-        let read = if linked_archive {
-            store_root.read_blob_budget(
-                hash,
-                ByteBudget::custom(
-                    "linked-archive-content",
-                    (16 * 1024 * 1024).min(128 * 1024 * 1024 - linked_actual_bytes),
-                ),
-            )
-        } else {
-            store_root.read_blob(policy, hash)
-        };
-        let content = match read {
+        let content = match store_root.read_blob(policy, hash) {
             Ok(content) => content,
             // HANDLER parity: missing or corrupt bytes cost exactly this one
             // entry, named by path; the rest of the checkpoint still comes back.
@@ -328,16 +259,6 @@ fn recover_inner(
                 continue;
             }
         };
-        if linked_archive {
-            linked_actual_bytes += content.len() as u64;
-            if entry.get("size").and_then(JsonValue::as_int) != Some(content.len() as i64) {
-                bad.push(BadEntry {
-                    path: path_for_bad,
-                    error: "recover/linked-archive-invalid: actual content size differs".into(),
-                });
-                continue;
-            }
-        }
         // A size mismatch is RECORDED but the file is still counted and
         // written: the bytes are what the address says
         // they are, and the manifest's claim is what's wrong.
@@ -459,12 +380,6 @@ fn recover_inner(
         }
     }
 
-    #[cfg(all(feature = "linked-archive-prototype", target_os = "linux"))]
-    if let Some(archive) = &archive {
-        let authority = out_authority.as_ref().expect("linked output acquired");
-        privileged_modes_stripped += archive.apply_modes(&authority.root)?;
-    }
-
     let checkpoint = match record.get("short_serial") {
         Some(JsonValue::Str(serial)) => serial.clone(),
         // `short_serial ?? id.slice(0, 12)` — null falls through like absent.
@@ -508,22 +423,6 @@ fn recover_inner(
     };
     let exit_code = if receipt.bad.is_empty() { 0 } else { 1 };
     let receipt_json = render_receipt(&receipt);
-    #[cfg(all(feature = "linked-archive-prototype", target_os = "linux"))]
-    let receipt_json = if let Some(archive) = &archive {
-        let mut value = parse_json_bytes(receipt_json.as_bytes())
-            .map_err(|e| RecoverError::new(e.to_string()))?
-            .into_object()
-            .expect("receipt object");
-        value.set("linked_archive_version", JsonValue::Int(1));
-        value.set(
-            "directories",
-            JsonValue::Int(archive.directory_count() as i64),
-        );
-        checkpoint_format::canonicalize(&JsonValue::Object(value))
-            .map_err(|e| RecoverError::new(e.to_string()))?
-    } else {
-        receipt_json
-    };
 
     Ok(Outcome {
         receipt,
@@ -881,6 +780,3 @@ mod tests {
         );
     }
 }
-
-#[cfg(all(feature = "linked-archive-prototype", target_os = "linux"))]
-mod linked_archive;

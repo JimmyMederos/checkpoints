@@ -22,8 +22,6 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(all(feature = "broker-prototype", target_os = "linux"))]
-pub mod broker;
 pub mod broker_pins;
 
 mod gc;

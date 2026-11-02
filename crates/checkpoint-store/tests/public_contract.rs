@@ -150,30 +150,9 @@ fn store_owned_refusal_snapshot_is_exact() {
     }
 
     let expected = BTreeSet::from([
-        "broker/capture-incomplete",
-        "broker/clock",
-        "broker/enrollment",
-        "broker/executor",
-        "broker/executor-held",
-        "broker/journal-budget",
-        "broker/journal-invalid",
-        "broker/leaf-invalid",
-        "broker/live-admission-required",
-        "broker/lost-effect-acknowledgment",
-        "broker/mode-invalid",
-        "broker/nothing-to-rescue",
-        "broker/operation-exists",
-        "broker/operation-incomplete",
-        "broker/operation-invalid",
-        "broker/operation-missing",
-        "broker/operation-terminal",
-        "broker/pin-generation",
+        // Raised when a store carries broker pins (written by the broker
+        // prototype archived at tag `archive/prototypes-2026-11-02`).
         "broker/pins-unavailable",
-        "broker/profile-refused",
-        "broker/rescue-mismatch",
-        "broker/return-refused",
-        "broker/slot-absent",
-        "broker/source-changed",
         "cas/address-unverified",
         "cas/corrupt-object",
         "ceremony/confirmation-required",

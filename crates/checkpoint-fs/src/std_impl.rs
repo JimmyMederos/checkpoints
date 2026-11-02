@@ -137,13 +137,6 @@ pub struct StdDir {
 }
 
 impl StdDir {
-    /// Crate-private access for the opt-in protected-leaf authority. Never
-    /// export a protected directory descriptor to a broker client.
-    #[cfg(feature = "broker-prototype")]
-    pub(crate) fn broker_file(&self) -> &File {
-        &self.file
-    }
-
     fn new(file: File) -> Self {
         StdDir {
             file,
@@ -508,8 +501,6 @@ impl DirHandle for StdDir {
     }
 
     fn sync_dir(&self) -> io::Result<bool> {
-        #[cfg(feature = "broker-prototype")]
-        let _profile = crate::profile::sync_span(false);
         // fsync on a directory handle is a real POSIX guarantee (R5).
         self.file.sync_all()?;
         Ok(true)

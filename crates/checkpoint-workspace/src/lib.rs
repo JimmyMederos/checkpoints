@@ -33,12 +33,6 @@ pub mod activity;
 pub mod classify;
 pub mod git;
 mod git_metadata;
-#[cfg(feature = "native-linked-eligibility")]
-pub mod linked_eligibility;
-#[cfg(all(feature = "broker-linked-prototype", target_os = "linux"))]
-pub mod linked_transaction;
-#[cfg(all(feature = "broker-linked-prototype", target_os = "linux"))]
-pub mod managed_writer;
 pub mod observe;
 pub mod policy;
 pub mod reclaim;

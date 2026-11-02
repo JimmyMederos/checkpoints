@@ -16,10 +16,3 @@ sha2.workspace = true
 # bytes the binary verifies with) — no new dependency, no new sharing.
 [dev-dependencies]
 checkpoint-format = { path = "../checkpoint-format" }
-
-[features]
-linked-archive-prototype = ["checkpoint-fs/broker-prototype"]
-
-[[example]]
-name = "linked_archive_recover"
-required-features = ["linked-archive-prototype"]
