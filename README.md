@@ -51,8 +51,9 @@ cargo build --release -p checkpoint-cli -p checkpoint-recover
 Both binaries are built by that one command; `checkpoint-recover` is the tool
 you want on a rescue USB stick, so it is built by default and not by accident.
 For binaries to ship, `cargo build --profile dist -p checkpoint-cli -p
-checkpoint-recover` adds thin LTO and strips debug info (a 7 MB `ckpt` against
-34 MB for release, which keeps file and line numbers in backtraces).
+checkpoint-recover` adds thin LTO and strips debug info. On x86-64 Linux that
+is a 7.4 MB `ckpt` (0.8 MB `checkpoint-recover`) against 44 MB (10 MB) for
+release, which keeps file and line numbers in backtraces.
 
 ```sh
 cargo test --workspace      # the whole suite
@@ -108,19 +109,72 @@ deletion/replacement through a shared primitive. Use the fresh-output recovery
 workflow here; consult [its limits](docs/SUPPORTED-WORKFLOW.md#limits) before
 considering destructive commands.
 
+## Agent boxes: `ws run`, `ws release`, `ws reclaim --stale`
+
+Linux only, and experimental. For one person's machine running many coding
+agents, each in its own adopted working tree, these commands decide when a
+finished tree may be cleaned up and do it in stages:
+
+```sh
+ckpt ws run agent -- codex             # run the agent in a session of its own
+ckpt ws release agent                  # or say by hand that it is done (--undo takes it back)
+ckpt ws reclaim --stale --dry-run --sudo-scan   # what a run would take, and why the rest stay
+ckpt ws reclaim --stale --yes --released-only --sudo-scan
+ckpt ws reclaim agent --move-back      # return a quarantined or held tree
+```
+
+- `ws run` starts the command in the tree inside a systemd user scope. While
+  any process in the scope runs, no stale run takes the tree; when systemd no
+  longer has the scope (the agent exited, crashed, was killed, or the machine
+  restarted) the workspace counts as released. It needs a reachable user
+  systemd and has no fallback (`ws/run-unsupported`). Processes started
+  outside the scope (tmux panes in scopes of their own, `systemd-run --user`,
+  containers) are not part of the session. The command owns stdout, so
+  `ws run` has no `--json`.
+- A stale run takes a ready workspace only when nothing in it changed for
+  `--idle` (default 24h), no process of yours uses it, every entry is yours,
+  and, with `--released-only`, it was released. It rescues and verifies the
+  tree, moves it into quarantine beside it, looks again, and frees what
+  `.ckptignore` names. The rest is deleted only by a run after `--grace`
+  (default 24h), and only if every remaining file still matches the rescue;
+  otherwise the tree is held. `--move-back` returns a quarantined or held
+  tree; the freed build output does not come back.
+- `--sudo-scan`: some of your own processes mark themselves not dumpable
+  (`ssh-agent`, `systemd --user`, Codex while it works), and their open files
+  cannot be read without privilege, so without it every tree reads cannot
+  tell. It reads those processes' `/proc` links through `sudo -n`: read-only,
+  never prompts, and works only where `sudo -n` succeeds.
+- Nothing runs the stale reclaim on a schedule yet: no timer unit ships. The
+  intended hourly command is the `--yes --released-only --sudo-scan` line
+  above; `--purge-only` only finishes quarantines that are due.
+
+Limits: the design is for cooperating agents under one account. It does not
+defend against a hostile process, other accounts' processes or containers.
+The process scan (H107) and idle detection (H111) are open hazards, and the
+final delete is the ordinary reclaim's, so the instant before an unlink stays
+exposed (H76/H101, accepted here as H108). See the
+[agent-box safety model](docs/HAZARDS.md#agent-box-reclaim-ws-reclaim---stale-the-v1-safety-model)
+and [`docs/CLI.md`](docs/CLI.md#stale-workspaces-ws-release-and-ws-reclaim---stale).
+
 `ckpt --help` lists every verb. Exit codes, the `--json` output and the refusal
 envelope are specified in [`docs/CLI.md`](docs/CLI.md). Keep a store on a local
 filesystem: its lock is an OS file lock that network filesystems do not honour.
 
 ## Principles
 
-- **Rescue before destroy.** `load`, `overwrite`, `take`, `restore-files` and
-  `ws reclaim` capture the current tree onto its own head before the first
+- **Rescue before destroy.** `load`, `take`, `restore-files` and `ws reclaim`
+  capture the current tree onto a rescue head of its own before the first
   write or unlink. There is no flag to skip it. This does not make capture an
-  atomic snapshot of concurrent writers or close H75/H101.
-- **Consequence first.** Destructive verbs print what they will delete or
-  overwrite, in paths and bytes, and refuse without `--yes`. `--dry-run`
-  touches nothing.
+  atomic snapshot of concurrent writers or close H75/H101. The head verbs
+  change no files: `overwrite` keeps the checkpoint the head pointed at on a
+  new `pre-...` head, `delete` removes only a name (`ckpt undo` brings it
+  back), and `gc` deletes only objects that nothing reaches.
+- **Consequence first.** `load`, `take`, `restore-files` and `ws reclaim`
+  print what they will delete or overwrite, in paths and bytes: `--dry-run`
+  prints it and touches nothing, and without `--yes` they print it and
+  refuse. `overwrite` and `fork` refuse without `--yes` and say what would
+  move; `gc` without `--yes` is a preview. `delete` takes no `--yes`; it
+  refuses the current, a pinned or the last head without `--force`.
 - **Three answers, never two.** Intact, damaged, or cannot tell. Uncertainty is
   never promoted to either of the others.
 - **Authority stops at what you typed.** A whole-tree restore makes the tree
@@ -131,8 +185,12 @@ filesystem: its lock is an OS file lock that network filesystems do not honour.
 - **Crash safe.** A kill at any point leaves whole objects or operation-owned
   staging, never a half-written record. The test suite kills real processes at
   every named seam.
-- **Independent recovery.** `checkpoint-recover` shares no store code with the
-  engine and reads a store the engine can no longer open.
+- **Independent recovery.** `checkpoint-recover` uses none of the engine's
+  store, history or restore code. It shares two low-level crates with it,
+  `checkpoint-format` (canonical bytes and ids) and `checkpoint-fs` (rooted,
+  no-follow, bounded reads and writes), and otherwise depends only on `sha2`.
+  It reads a store the engine can no longer open, provided the records and
+  objects it needs are readable.
 
 ## Safety case
 
@@ -156,7 +214,7 @@ be moved forward with `ckpt upgrade`).
 
 | Platform | State |
 |---|---|
-| Linux | Supported for the [save and fresh-output recovery workflow](docs/SUPPORTED-WORKFLOW.md), including `ws adopt`, `ws status`, `ws list` and `ws save`. Destructive commands retain open H75/H101 limitations. The suite includes privileged tests that make real mounts. |
+| Linux | Supported for the [save and fresh-output recovery workflow](docs/SUPPORTED-WORKFLOW.md), including `ws adopt`, `ws status`, `ws list` and `ws save`. Destructive commands retain open H75/H101 limitations. `ws run`, `ws release` and `ws reclaim --stale` are experimental (see Agent boxes). The suite includes privileged tests that make real mounts. |
 | Windows | NTFS: `init`, `save`, `log`, `heads`, `diff`, `load`, `take`, `restore-files`, `gc`, `verify` and `prove` are supported and tested in CI. Open items are listed in the "Windows" section of `docs/HAZARDS.md` (no alternate data streams or ACLs, 8.3 short names unproven, no directory fsync). A tree that holds a symbolic link or junction is refused, not saved. `ckpt ws ...` is refused: not supported on Windows yet. |
 | macOS | Builds, but not supported: the filesystem backend is fail-closed and refuses every operation at runtime with `fs/platform-unavailable` until a certified one lands. |
 
@@ -173,7 +231,7 @@ be moved forward with `ckpt upgrade`).
 | `checkpoint-integrity` | verify, prove, sealed ENV envelopes |
 | `checkpoint-store` | the single write authority: save, heads, journal, lock, GC, upgrade |
 | `checkpoint-diff` | checkpoint and tree diffs |
-| `checkpoint-workspace` | content classes, git facts, `ws status`, the registry, `ws save`, `ws reclaim` |
+| `checkpoint-workspace` | content classes, git facts, `ws status`, the registry, `ws save`, `ws reclaim`, sessions and the stale reclaim |
 | `checkpoint-verbs` | load, take, rescue composition |
 | `checkpoint-restore` | restore facade |
 | `checkpoint-cli` | the `ckpt` binary |
