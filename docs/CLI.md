@@ -763,11 +763,20 @@ echo "$USER ALL=(root) NOPASSWD: /usr/local/libexec/ckpt-holder-scan" | sudo tee
 sudo chmod 0440 /etc/sudoers.d/ckpt-holder-scan && sudo visudo -c
 ```
 
-The helper only reads `/proc/<pid>/{cwd,root,fd,maps,status,stat}` for the
-pids it is given, reports a pid only when its real uid is `SUDO_UID`, discards
-what it read if the pid's uid or start time changed meanwhile (a reused pid),
-and refuses an argument that is not a plain decimal pid. If it is missing, not
-root-owned, or in a directory others can write, `ckpt` does not use it.
+The helper only reads `/proc` (`cwd`, `root`, `fd`, `maps`, `status`, `stat`
+of the pids it is given, and its own `status` and `loginuid`). It reports a
+pid only when the kernel would let you inspect it if it were dumpable: every
+uid is `SUDO_UID`, every gid is `SUDO_GID`, and it holds no capabilities, so a
+setuid, setgid or file-capability program you started prints nothing, and so
+does every other account's process. It refuses `SUDO_UID` 0 and a `SUDO_UID`
+that disagrees with a set audit login uid. A pid is reported whole or not at
+all (a list, link or `maps` file it cannot read whole leaves that pid cannot
+tell), and what it read is discarded if the pid's credentials or start time
+changed meanwhile (a reused pid). An argument that is not a plain decimal pid
+refuses the run. `ckpt` uses the helper only when the path's file name is
+`ckpt-holder-scan` and it is a regular root-owned file that no one else can
+write, under directories that are all root-owned and writable by no one
+else.
 
 ## Root identity
 

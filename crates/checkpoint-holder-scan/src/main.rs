@@ -7,7 +7,8 @@ use std::io::Write;
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let sudo_uid = std::env::var("SUDO_UID").ok();
-    match checkpoint_holder_scan::run(&argv, sudo_uid.as_deref()) {
+    let sudo_gid = std::env::var("SUDO_GID").ok();
+    match checkpoint_holder_scan::run(&argv, sudo_uid.as_deref(), sudo_gid.as_deref()) {
         Ok(out) => {
             let mut stdout = std::io::stdout().lock();
             if stdout

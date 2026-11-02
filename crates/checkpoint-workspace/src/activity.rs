@@ -298,12 +298,15 @@ done"#;
 /// unless `CKPT_HOLDER_SCAN` names another path.
 pub const HOLDER_SCAN_PATH: &str = "/usr/local/libexec/ckpt-holder-scan";
 
-/// The installed holder-scan helper, if it is safe to hand to sudo: a
-/// regular file owned by root that neither group nor others can write, in a
-/// directory owned by root that neither group nor others can write. A helper
-/// the user could replace would be a way to run anything as root, so one
-/// that fails these checks is not used (the shell scan is, and a sudoers
-/// rule that allows only the helper refuses that: cannot tell).
+/// The installed holder-scan helper, if it is safe to hand to sudo: an
+/// absolute path whose file name is `ckpt-holder-scan`, a regular file owned
+/// by root that neither group nor others can write, every directory above it
+/// owned by root and writable by neither group nor others. A helper the user
+/// could replace would be a way to run anything as root, and any other
+/// root-owned program (a shell, an interpreter) handed pids as arguments
+/// would do something else entirely, so one that fails these checks is not
+/// used (the shell scan is, and a sudoers rule that allows only the helper
+/// refuses that: cannot tell).
 #[cfg(target_os = "linux")]
 fn trusted_helper() -> Option<std::path::PathBuf> {
     let path = std::env::var_os("CKPT_HOLDER_SCAN")
@@ -315,14 +318,23 @@ fn trusted_helper() -> Option<std::path::PathBuf> {
 #[cfg(target_os = "linux")]
 fn trusted_helper_at(path: std::path::PathBuf) -> Option<std::path::PathBuf> {
     use std::os::unix::fs::MetadataExt;
-    if !path.is_absolute() {
+    if !path.is_absolute() || path.file_name()? != "ckpt-holder-scan" {
         return None;
     }
     let root_only = |meta: &std::fs::Metadata| meta.uid() == 0 && meta.mode() & 0o022 == 0;
     let file = std::fs::symlink_metadata(&path).ok()?;
-    let dir = std::fs::symlink_metadata(path.parent()?).ok()?;
-    (file.file_type().is_file() && root_only(&file) && dir.is_dir() && root_only(&dir))
-        .then_some(path)
+    if !(file.file_type().is_file() && root_only(&file)) {
+        return None;
+    }
+    // Every directory above it: a user-writable ancestor could swap any
+    // directory below it, and with it the helper.
+    for dir in path.ancestors().skip(1) {
+        let meta = std::fs::symlink_metadata(dir).ok()?;
+        if !(meta.is_dir() && root_only(&meta)) {
+            return None;
+        }
+    }
+    Some(path)
 }
 
 /// Inspect the processes [`observe`] could not, through `sudo -n` (never a
@@ -341,7 +353,7 @@ pub fn rescan_with_sudo(tree: &Path, activity: &mut Activity) -> Result<(), Stri
     match trusted_helper() {
         // The fixed helper a sudoers rule can allow on its own.
         Some(helper) => {
-            command.arg(helper);
+            command.arg("--").arg(helper);
         }
         // No helper installed: the shell scan, which only a sudoers rule
         // allowing `/bin/sh` (in practice `ALL`) lets through.
@@ -530,12 +542,11 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn only_a_root_owned_helper_in_a_root_owned_directory_is_handed_to_sudo() {
-        // A root-owned regular file in a root-owned, unwritable directory
-        // (`/usr/bin/*` entries can be symlinks, which are never used).
-        let system = PathBuf::from("/etc/passwd");
-        assert_eq!(trusted_helper_at(system.clone()), Some(system));
-        // A helper the user owns could be replaced with anything: never used.
+    fn only_a_root_owned_ckpt_holder_scan_under_root_owned_directories_is_used() {
+        // Root-owned and unwritable all the way up, but not the helper's name:
+        // a shell or an interpreter given pids would do something else.
+        assert_eq!(trusted_helper_at(PathBuf::from("/etc/passwd")), None);
+        // The right name in a directory the user owns: replaceable, never used.
         let dir = scratch("helper");
         let own = dir.join("ckpt-holder-scan");
         std::fs::write(&own, b"#!/bin/sh\n").unwrap();
@@ -543,9 +554,15 @@ mod tests {
         // A relative path, a missing file and a symlink are never used.
         assert_eq!(trusted_helper_at(PathBuf::from("ckpt-holder-scan")), None);
         assert_eq!(trusted_helper_at(dir.join("missing")), None);
-        let link = dir.join("link");
-        std::os::unix::fs::symlink("/etc/passwd", &link).unwrap();
-        assert_eq!(trusted_helper_at(link), None);
+        let link_dir = dir.join("bin");
+        std::fs::create_dir_all(&link_dir).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", link_dir.join("ckpt-holder-scan")).unwrap();
+        assert_eq!(trusted_helper_at(link_dir.join("ckpt-holder-scan")), None);
+        // Installed for real (root-owned, under root-owned directories): used.
+        let installed = PathBuf::from(HOLDER_SCAN_PATH);
+        if std::fs::symlink_metadata(&installed).is_ok() {
+            assert_eq!(trusted_helper_at(installed.clone()), Some(installed));
+        }
     }
 
     #[cfg(target_os = "linux")]
