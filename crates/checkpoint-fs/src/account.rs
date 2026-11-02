@@ -35,7 +35,7 @@ pub fn home_in_passwd(text: &str, uid: u32) -> Option<PathBuf> {
 }
 
 // The account database is a Unix file and its homes are POSIX paths; a
-// `/home/user` is not an absolute path on Windows, so the lookup is Unix-only
+// `/home/alice` is not an absolute path on Windows, so the lookup is Unix-only
 // by design (see the module docs).
 #[cfg(all(test, unix))]
 mod tests {
@@ -46,11 +46,11 @@ mod tests {
         let text = "root:x:0:0:root:/root:/bin/bash\n\
                     # a comment\n\
                     broken\n\
-                    jimmy:x:1000:1000:Jimmy,,,:/home/user:/bin/zsh\n\
+                    alice:x:1000:1000:Alice,,,:/home/alice:/bin/zsh\n\
                     rel:x:1001:1001::relative:/bin/sh\n";
         assert_eq!(
             home_in_passwd(text, 1000),
-            Some(PathBuf::from("/home/user"))
+            Some(PathBuf::from("/home/alice"))
         );
         assert_eq!(home_in_passwd(text, 0), Some(PathBuf::from("/root")));
         assert_eq!(
