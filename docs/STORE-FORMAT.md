@@ -270,6 +270,15 @@ Tests: `integrity/src/envelope/tests.rs :: sealed_envelope_structure_matches_the
 `truncated_tag_is_malformed_never_reduced_strength_accept`,
 `short_kdf_salt_and_wrong_length_keys_refuse_exactly`.
 
+The passphrase stretch's cost parameters (`settings.env_key_kdf.{N, r, p}`)
+are read from `store.json` and range-checked before any derivation, with the
+limits of `scryptSync` at its 512 MiB `maxmem`: a value that does not fit, `N`
+not a power of two above 1, `r` or `p` zero, or a memory cost past `maxmem` is
+`env/bad-kdf-params`, never a panic or an unbounded allocation. The defaults
+(`N` 2^15, `r` 8, `p` 1, 32 MiB) are unchanged. Tests:
+`integrity/tests/crypto_seal.rs :: out_of_range_scrypt_parameters_refuse_typed_never_panic`;
+`cli/src/store.rs :: out_of_range_kdf_parameters_in_the_config_refuse_typed`.
+
 ## 5. Legacy and retired states a valid store MAY carry
 
 A conforming reader MUST accept all of these. A writer MUST NOT mint the

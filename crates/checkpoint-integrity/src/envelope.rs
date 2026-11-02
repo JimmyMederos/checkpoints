@@ -102,8 +102,52 @@ impl KeyProvider for StaticKeyProvider {
     }
 }
 
+/// The `maxmem` the passphrase stretch is specified with
+/// (`scryptSync(..., {maxmem: 512 MiB})`).
+pub const SCRYPT_MAXMEM: u64 = 512 * 1024 * 1024;
+
+/// The cost parameters come from `store.json`, which anyone who can write
+/// the store controls (H128): range-check them before any derivation, with
+/// the limits `scryptSync` applies (OpenSSL's `EVP_PBE_scrypt`), so a
+/// crafted store refuses typed `env/bad-kdf-params` instead of panicking or
+/// asking for terabytes. `N` > 1 and a power of two; `r`, `p` >= 1;
+/// `p * r` < 2^30; `N` < 2^(16 r) when `r` < 16; and the memory
+/// `128 r (N + 2) + 128 r p` within [`SCRYPT_MAXMEM`].
+fn check_scrypt_params(n: u64, r: u32, p: u32) -> Result<(), CheckpointError> {
+    let (n_wide, r_wide, p_wide) = (n as u128, r as u128, p as u128);
+    let memory = 128 * r_wide * (n_wide + 2) + 128 * r_wide * p_wide;
+    let why = if n <= 1 || !n.is_power_of_two() {
+        Some("N must be a power of two greater than 1")
+    } else if r == 0 || p == 0 {
+        Some("r and p must be at least 1")
+    } else if r_wide * p_wide >= 1 << 30 {
+        Some("p * r must be under 2^30")
+    } else if r < 4 && n >= 1u64 << (16 * r) {
+        // From r = 4 on, 2^(16 r) is past every u64 N.
+        Some("N must be under 2^(16 r)")
+    } else if memory > SCRYPT_MAXMEM as u128 {
+        Some("the derivation would need more than the 512 MiB maxmem")
+    } else {
+        None
+    };
+    match why {
+        None => Ok(()),
+        Some(why) => Err(refusal(
+            "env/bad-kdf-params",
+            format!("the store's key-derivation parameters are out of range: {why}"),
+            JsonObject::from([
+                ("N", JsonValue::from(n.to_string())),
+                ("r", JsonValue::Int(r as i64)),
+                ("p", JsonValue::Int(p as i64)),
+                ("maxmem", JsonValue::Int(SCRYPT_MAXMEM as i64)),
+            ]),
+        )),
+    }
+}
+
 /// `keyFromPassphrase(passphrase, salt, {N, r, p})` — stretch typed key
-/// material into a real 256-bit key.
+/// material into a real 256-bit key. Out-of-range cost parameters refuse
+/// `env/bad-kdf-params` before any derivation runs.
 pub fn key_from_passphrase(
     passphrase: &str,
     salt: &[u8],
@@ -118,6 +162,7 @@ pub fn key_from_passphrase(
             JsonObject::from([("salt_bytes", JsonValue::Int(salt.len() as i64))]),
         ));
     }
+    check_scrypt_params(n, r, p)?;
     Ok(crypto::scrypt(
         passphrase.as_bytes(),
         salt,
