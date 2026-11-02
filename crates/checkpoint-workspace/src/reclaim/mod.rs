@@ -51,7 +51,9 @@ use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 use checkpoint_fs::PlatformRootedDir;
 use checkpoint_store::{random_bytes_from, GetrandomSource};
 
-pub use engine::{execute, move_back, purge, quarantine, ReclaimReport, StaleOptions};
+pub use engine::{
+    execute, move_back, purge, purge_not_begun, quarantine, ReclaimReport, StaleOptions,
+};
 pub use rescue::{
     head_name, save_workspace, ObjectsVerified, SaveNotice, SaveOutcome, SaveReceipt, StoreIdentity,
 };

@@ -839,8 +839,13 @@ impl<'a> Run<'a> {
                 .reclaim
                 .as_ref()
                 .is_some_and(|info| info.due_at.is_some());
-        if quarantine && !self.purging && (phase == PHASE_INTENT || phase == PHASE_PURGING) {
-            if self.stale.is_none() || phase == PHASE_PURGING {
+        // A purge that has not begun to delete (`purging`, or an older
+        // binary's `deleting` without `delete_started`) is purged again, never
+        // finished here (H116).
+        let purge_pending = phase == PHASE_PURGING
+            || (resumed_deleting && self.current().reclaim.as_ref().is_some_and(purge_not_begun));
+        if quarantine && !self.purging && (phase == PHASE_INTENT || purge_pending) {
+            if self.stale.is_none() || purge_pending {
                 return Err(quarantine_pending(&self.record));
             }
             return self.quarantine(trash, tree, recorded_tip);
@@ -1996,7 +2001,12 @@ pub(crate) fn quarantine_pending(record: &Record) -> CheckpointError {
     let info = record.reclaim.as_ref();
     let due = info.and_then(|i| i.due_at.clone()).unwrap_or_default();
     let in_trash = info.is_some_and(|i| Path::new(&i.trash_path).exists());
-    let message = match info.map(|i| i.phase.as_str()) {
+    let phase = match info {
+        Some(i) if purge_not_begun(i) => Some(PHASE_PURGING),
+        Some(i) => Some(i.phase.as_str()),
+        None => None,
+    };
+    let message = match phase {
         Some(PHASE_PURGING) => format!(
             "a purge of {} stopped part way; `ckpt ws reclaim --stale --yes` purges it again \
              (every check repeated), `ckpt ws reclaim {} --move-back` returns it",
@@ -2143,11 +2153,8 @@ pub fn purge(
     record: Record,
     stale: &StaleOptions,
 ) -> Result<ReclaimReport, CheckpointError> {
-    let crashed_purge = record.state == STATE_RECLAIMING
-        && record
-            .reclaim
-            .as_ref()
-            .is_some_and(|i| i.due_at.is_some() && i.phase == PHASE_PURGING);
+    let crashed_purge =
+        record.state == STATE_RECLAIMING && record.reclaim.as_ref().is_some_and(purge_not_begun);
     if record.state != STATE_QUARANTINED && !crashed_purge {
         return Err(refusal(
             "ws/not-quarantined",
@@ -2248,7 +2255,7 @@ pub fn purge(
             Some(i)
                 if i.op == info.op
                     && (r.state == STATE_QUARANTINED
-                        || (r.state == STATE_RECLAIMING && i.phase == PHASE_PURGING)) =>
+                        || (r.state == STATE_RECLAIMING && purge_not_begun(i))) =>
             {
                 i.phase = PHASE_PURGING.to_string();
                 r.state = STATE_RECLAIMING.to_string();
@@ -2269,14 +2276,24 @@ pub fn purge(
     Ok(report)
 }
 
+/// A stale purge that stopped before its delete began: `purging`, or the
+/// `deleting` an older binary recorded before its last look, with
+/// `delete_started` still false. It is purged again with every check, or
+/// moved back; never finished as an ordinary reclaim (H116).
+pub fn purge_not_begun(info: &ReclaimInfo) -> bool {
+    info.due_at.is_some()
+        && !info.delete_started
+        && (info.phase == PHASE_PURGING || info.phase == PHASE_DELETING)
+}
+
 /// Return a quarantined or held tree to its own path, as a ready workspace.
 /// Its ignored output, freed when it was quarantined, does not come back.
 pub fn move_back(registry: &Registry, record: Record) -> Result<Record, CheckpointError> {
     let interrupted = record.state == STATE_RECLAIMING
-        && record.reclaim.as_ref().is_some_and(|i| {
-            i.due_at.is_some()
-                && (i.phase == PHASE_INTENT || (i.phase == PHASE_PURGING && !i.delete_started))
-        });
+        && record
+            .reclaim
+            .as_ref()
+            .is_some_and(|i| i.due_at.is_some() && (i.phase == PHASE_INTENT || purge_not_begun(i)));
     if record.state != STATE_QUARANTINED && record.state != STATE_HELD && !interrupted {
         return Err(refusal(
             "ws/not-quarantined",

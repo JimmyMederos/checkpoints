@@ -737,7 +737,11 @@ pub(crate) fn state_note(record: &Record) -> Option<String> {
                 .as_ref()
                 .is_some_and(|i| i.due_at.is_some()) =>
         {
-            let phase = record.reclaim.as_ref().map_or("", |i| i.phase.as_str());
+            let phase = match record.reclaim.as_ref() {
+                Some(info) if checkpoint_workspace::reclaim::purge_not_begun(info) => "purging",
+                Some(info) => info.phase.as_str(),
+                None => "",
+            };
             Some(match phase {
                 "deleting" => format!(
                     "RECLAIMING: its purge matched the rescue and the delete stopped part way; `ckpt ws reclaim --stale --yes` (or `ckpt ws reclaim {} --yes`) finishes it",

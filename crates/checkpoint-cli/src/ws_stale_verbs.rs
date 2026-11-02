@@ -793,7 +793,7 @@ fn judge(
     let reclaiming = record.state == "reclaiming";
     // A purge whose content check passed and whose delete stopped part way:
     // finished as an ordinary reclaim finishes (the timer's job too).
-    if reclaiming && stale_info.is_some_and(|i| i.phase == "deleting") {
+    if reclaiming && stale_info.is_some_and(|i| i.phase == "deleting" && i.delete_started) {
         judged.stage = Some("finish");
         judged.reasons.push(Reason::skip(
             "ws/quarantined",
@@ -803,7 +803,9 @@ fn judge(
         return judged;
     }
     // A purge that stopped part way: purged again, every check repeated.
-    if reclaiming && stale_info.is_some_and(|i| i.phase == "purging") {
+    // An older binary recorded `deleting` before its last look; with no
+    // delete begun, that is a purge that stopped too (H116).
+    if reclaiming && stale_info.is_some_and(reclaim::purge_not_begun) {
         judged.stage = Some("due");
         judged.reasons.push(Reason::skip(
             "ws/quarantined",
