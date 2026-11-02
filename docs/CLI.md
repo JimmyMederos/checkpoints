@@ -420,7 +420,7 @@ person decides. These are the two answers. ckpt never runs either by itself.
 
 Destructive-command help names the accepted Linux H101 limitation and H76 residual limits. Ordinary
 `ws reclaim` remains an available **experimental legacy executor**, not the
-protected broker prototype (archived at tag `archive/prototypes-2026-11-02`, not on main). Its fresh and resume plans and completion JSON carry
+protected broker prototype (archived at git tag archive/prototypes-2026-11-02, not on main). Its fresh and resume plans and completion JSON carry
 an additive `safety` object: `availability: "experimental"`,
 `implementation: "legacy"`, `concurrent_writers_supported: false`,
 `quiescence_verified: false`, `protected_broker: false`, `open_hazards` (`[]`), `accepted_hazards` (`["H101"]`), and
