@@ -120,8 +120,9 @@ fn file_matches(
 }
 
 /// The SHA-256 of an open file's bytes from the start, through a duplicate of
-/// the handle.
-fn hash_open_file(file: &std::fs::File) -> std::io::Result<[u8; 32]> {
+/// the handle. Shared with `ws reclaim`, whose delete makes the same last look
+/// on the handle it removes (docs/HAZARDS.md H75).
+pub fn hash_open_file(file: &std::fs::File) -> std::io::Result<[u8; 32]> {
     use sha2::Digest;
     let mut reader = file.try_clone()?;
     reader.seek(std::io::SeekFrom::Start(0))?;

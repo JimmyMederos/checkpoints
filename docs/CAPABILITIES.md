@@ -10,7 +10,7 @@ for individual failure cases.
 | Ordinary save and independent recovery | Linux; ordinary NTFS commands on Windows. Selected file bytes, with the documented metadata and size limits. No atomic snapshot of active writers. |
 | Workspace adopt, status, list, save | Linux. Workspace heads are separate from the project head. Windows workspace commands refuse. |
 | Reference workbench | Local Linux loopback interface for ordinary save, status, history and fresh file recovery; inactive lifecycle states remain explicit. [Launch and limits](MANAGED-WORKFLOW.md). |
-| Legacy reclaim | Available, experimental. H75/H101 remain open; H76 has documented residual limits. Plans are advisory, do not verify writer quiescence, and do not select the protected prototype. |
+| Legacy reclaim | Available, experimental. H101 remains open; H76 has documented residual limits (H75 is closed). Plans are advisory, do not verify writer quiescence, and do not select the protected prototype. |
 | In-place load, take, restore-files | Implemented, with the documented Linux H101/H76 limitations and separate Windows limits. Fresh-output recovery is the recommended recovery workflow. |
 | Protected linked-worktree retirement | Opt-in Linux/ext4 examples, fresh separately owned managed environment only. See [prototype contract](LINKED-WORKTREE-PROTOTYPE.md). |
 | Native Git reader | Experimental consumer qualification; ordinary workspace Git subprocess callers have not all been replaced. |

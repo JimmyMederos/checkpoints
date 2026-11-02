@@ -10,7 +10,7 @@ people and AI agents spin up around it. Save working files, travel back to any
 save point, fork a line of work, pull a few files out of another line, or hand a
 tree you no longer need back to the disk. Destructive commands plan their
 changes and capture a rescue first, subject to the open limitations in the
-[safety case](docs/HAZARDS.md), including H75 and H101 on Linux.
+[safety case](docs/HAZARDS.md), including H101 and the H76 residual on Linux.
 
 Git keeps your commits, branches and collaboration history. Checkpoints adds
 save points for working files, including internal material outside Git. Workspace
@@ -21,8 +21,10 @@ checkpoint does not back up `.git` or replace a Git backup.
 
 - **Agents and worktrees multiply faster than disks.** `ckpt ws` knows which
   files in a working tree are valuable and which are rebuildable, saves the
-  valuable part, and checks the save before deletion. Linux reclaim still has
-  an open data-loss hazard (H75); see the supported workflow below.
+  valuable part, and checks the save before deletion, comparing each saved
+  file's content with it at the unlink. Linux reclaim still has an open
+  data-loss hazard (H101) and the H76 residual; see the supported workflow
+  below.
 - **Saves are cheap to repeat.** Objects are addressed by SHA-256 and small ones
   are packed. Repeated content adds no duplicate file-content objects; changes
   add new content. Saves still read selected file bytes and may write records,
@@ -103,10 +105,14 @@ checkpoint-recover --ref <serial>                  # no --out: a dry run, and it
 ```
 
 `ws reclaim` is implemented, but its presence is not a concurrency safety
-guarantee. H75 remains open in current reclaim; H101 also exposes Linux restore
-deletion/replacement through a shared primitive. Use the fresh-output recovery
-workflow here; consult [its limits](docs/SUPPORTED-WORKFLOW.md#limits) before
-considering destructive commands.
+guarantee. H75 (a late write through a memory mapping) is closed: reclaim now
+compares each saved file's content with the rescue on the handle it unlinks.
+H101 remains open and exposes Linux reclaim deletion and restore
+deletion/replacement through a shared primitive; H76 leaves a writer that
+already holds a file open able to write between that comparison and the unlink.
+Use the fresh-output recovery workflow here; consult
+[its limits](docs/SUPPORTED-WORKFLOW.md#limits) before considering destructive
+commands.
 
 `ckpt --help` lists every verb. Exit codes, the `--json` output and the refusal
 envelope are specified in [`docs/CLI.md`](docs/CLI.md). Keep a store on a local
@@ -117,7 +123,7 @@ filesystem: its lock is an OS file lock that network filesystems do not honour.
 - **Rescue before destroy.** `load`, `overwrite`, `take`, `restore-files` and
   `ws reclaim` capture the current tree onto its own head before the first
   write or unlink. There is no flag to skip it. This does not make capture an
-  atomic snapshot of concurrent writers or close H75/H101.
+  atomic snapshot of concurrent writers or close H101/H76.
 - **Consequence first.** Destructive verbs print what they will delete or
   overwrite, in paths and bytes, and refuse without `--yes`. `--dry-run`
   touches nothing.
@@ -156,7 +162,7 @@ be moved forward with `ckpt upgrade`).
 
 | Platform | State |
 |---|---|
-| Linux | Supported for the [save and fresh-output recovery workflow](docs/SUPPORTED-WORKFLOW.md), including `ws adopt`, `ws status`, `ws list` and `ws save`. Destructive commands retain open H75/H101 limitations. The suite includes privileged tests that make real mounts. |
+| Linux | Supported for the [save and fresh-output recovery workflow](docs/SUPPORTED-WORKFLOW.md), including `ws adopt`, `ws status`, `ws list` and `ws save`. Destructive commands retain the open H101 limitation and the H76 residual. The suite includes privileged tests that make real mounts. |
 | Windows | NTFS: `init`, `save`, `log`, `heads`, `diff`, `load`, `take`, `restore-files`, `gc`, `verify` and `prove` are supported and tested in CI. Open items are listed in the "Windows" section of `docs/HAZARDS.md` (no alternate data streams or ACLs, 8.3 short names unproven, no directory fsync). A tree that holds a symbolic link or junction is refused, not saved. `ckpt ws ...` is refused: not supported on Windows yet. |
 | macOS | Builds, but not supported: the filesystem backend is fail-closed and refuses every operation at runtime with `fs/platform-unavailable` until a certified one lands. |
 

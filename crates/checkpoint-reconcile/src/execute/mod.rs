@@ -23,6 +23,8 @@ mod rescue_intent;
 mod verify;
 mod write_pass;
 
+pub use rescue_check::hash_open_file;
+
 use std::path::PathBuf;
 
 use checkpoint_cas::BlobReader;

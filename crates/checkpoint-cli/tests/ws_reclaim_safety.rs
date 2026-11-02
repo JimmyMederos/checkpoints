@@ -606,19 +606,14 @@ mod mapped {
     }
 }
 
-/// REPRODUCTION, OPEN (docs/HAZARDS.md H75). `ws reclaim` decides that a
-/// file is unchanged since the rescue by its stat identity (size, times,
-/// inode), with the content hashed only for files modified within the racy
-/// margin or with another name. A program with the file mapped stores into a
-/// page that is already dirty AFTER the last verification: no time moves, the
-/// identity matches, and the reclaim deletes bytes that are in no rescue.
-/// The fix (not in this change: `ws reclaim` is another branch's code) is the
-/// one the restore executor now uses: compare the content of the file, on the
-/// handle, with the digest the saved manifest holds, before the delete. This
-/// test asserts the SAFE behaviour and FAILS on this code, which is why it is
-/// ignored; run it with `--ignored` to see the loss.
+/// H75 (docs/HAZARDS.md). A program with the file mapped stores into a page
+/// that is already dirty AFTER the last verification: no time moves and the
+/// stat identity (size, times, inode) matches. `ws reclaim` used to accept
+/// that identity as proof and deleted bytes that were in no rescue (exit 0,
+/// `db.bin` gone with `SECOND` in it). The delete now compares every saved
+/// file's content, on the handle it removes, with the digest the rescue
+/// manifest holds (the restore executor's last look, H74), and stops.
 #[test]
-#[ignore = "OPEN H75: fails until ws reclaim compares content with the saved manifest before it deletes"]
 fn a_write_through_a_memory_mapping_after_the_last_verification_stops_the_delete() {
     let sb = Sandbox::new("late-mmap");
     let tree = sb.tree("alpha");
