@@ -138,6 +138,20 @@ fn usage_error_is_exit_2_with_the_exact_message() {
 }
 
 #[test]
+fn help_is_exit_0_on_stdout_and_touches_no_store() {
+    let dir = TempDir::new("help");
+    for args in [&["--help"][..], &["-h"][..], &["--ref", "ab", "--help"][..]] {
+        let (code, stdout, stderr) = run_bin(args, dir.path());
+        assert_eq!(code, 0, "{args:?}: {stderr}");
+        assert_eq!(stderr, "", "{args:?}");
+        for needle in ["--list", "--ref", "--out", "--store", "dry", ".checkpoints"] {
+            assert!(stdout.contains(needle), "{args:?}: help omits {needle}");
+        }
+    }
+    assert!(!dir.path().join(".checkpoints").exists());
+}
+
+#[test]
 fn unreadable_records_dir_is_a_named_error_never_an_empty_store() {
     let dir = TempDir::new("norecords");
     let store = dir.path().join(".checkpoints"); // does not exist at all
