@@ -297,6 +297,58 @@ fn heal_of_all_torn_journal_writes_empty_file_then_seeds_seq_one() {
     );
 }
 
+/// H127: a SIGKILL mid-append can cut a row inside a multi-byte character
+/// (rows carry non-ASCII summaries verbatim), so the torn tail is not valid
+/// UTF-8. The torn-tail law applies to the raw bytes of that final
+/// unterminated line: tolerated, reported, healed by the next append —
+/// never a `json/invalid-utf8` that refuses every later write.
+#[test]
+fn a_torn_tail_cut_inside_a_character_is_tolerated_and_healed() {
+    let root = TempRoot::new("torn-utf8");
+    let intact_line = r#"{"kind":"command","seq":1,"summary":"A"}"#;
+    let mut bytes = format!("{intact_line}\n").into_bytes();
+    // "café" torn after the first byte of the two-byte "é".
+    bytes.extend_from_slice(b"{\"kind\":\"command\",\"seq\":2,\"summary\":\"caf\xc3");
+    std::fs::write(root.path().join(JOURNAL_FILE), &bytes).unwrap();
+
+    let (now, _) = clock();
+    let journal = journal_at(root.path(), now);
+    let scan = journal.scan().unwrap();
+    assert_eq!(scan.rows.len(), 1);
+    assert!(scan.torn.is_some(), "the tail is reported as torn");
+
+    let row = with_lock(root.path(), "save", |_lock| {
+        journal.append(&command("after crash", true))
+    })
+    .unwrap();
+    assert_eq!(field(&row, "seq"), &checkpoint_format::JsonValue::Int(2));
+    let on_disk = std::fs::read_to_string(root.path().join(JOURNAL_FILE)).unwrap();
+    let lines: Vec<&str> = on_disk.lines().collect();
+    assert_eq!(lines.len(), 2, "torn line removed, new row appended");
+    assert_eq!(lines[0], intact_line);
+    assert!(CommandJournal::new(root.path())
+        .scan()
+        .unwrap()
+        .torn
+        .is_none());
+}
+
+/// The tolerance is for the crash shape only: invalid UTF-8 in a line that
+/// was terminated (an interior line, or a final line with its newline) is
+/// not a torn append, and still refuses `json/invalid-utf8`.
+#[test]
+fn invalid_utf8_in_a_terminated_line_still_refuses() {
+    for tail in [&b"\n{\"seq\":3}\n"[..], &b"\n"[..]] {
+        let root = TempRoot::new("utf8-terminated");
+        let mut bytes = b"{\"seq\":1}\n{\"seq\":2,\"summary\":\"caf\xc3\"}".to_vec();
+        bytes.extend_from_slice(tail);
+        std::fs::write(root.path().join(JOURNAL_FILE), &bytes).unwrap();
+        let (now, _) = clock();
+        let err = journal_at(root.path(), now).scan().unwrap_err();
+        assert_eq!(err.code, "json/invalid-utf8");
+    }
+}
+
 // -- travel-target machinery -------------------------------------------------
 
 /// State-machine table over the undo/redo algebra:
