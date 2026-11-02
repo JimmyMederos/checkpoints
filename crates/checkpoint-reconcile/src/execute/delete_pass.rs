@@ -79,12 +79,12 @@ pub(crate) fn phase_delete_pass(
                 // THE LAST LOOK, on the open file the unlink acts on: a path
                 // that is not what was rescued (edited, replaced, or created
                 // after the rescue) is left exactly as it is.
-                let removed = match site.rescued {
-                    Some(rescued) => site.rooted.remove_entry_no_xdev_guarded(path, &|existing| {
-                        rescue_check::check(rescued, path, existing, "delete", &site.resolve_with)
-                    }),
-                    None => site.rooted.remove_entry_no_xdev(path),
-                };
+                // There is no unchecked delete: without the rescue's table
+                // the run stops here (H124).
+                let rescued = site.rescued.ok_or_else(super::write_pass::no_rescue_table)?;
+                let removed = site.rooted.remove_entry_no_xdev_guarded(path, &|existing| {
+                    rescue_check::check(rescued, path, existing, "delete", &site.resolve_with)
+                });
                 removed.map_err(|e| {
                     if e.code == "restore/changed-after-rescue" {
                         e

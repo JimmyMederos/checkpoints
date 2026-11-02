@@ -1,7 +1,10 @@
-//! ADMISSION (phases 1, 1b, 1d): who may run a destructive restore, and on
-//! what authority. One typed constructor classifies the durable record,
-//! validates resume binding, and carries the verdict forward so NO phase
-//! below ever re-derives it (and no `unreachable!` is needed anywhere).
+//! ADMISSION (phases 1, 1d): who may run a destructive restore, and on
+//! what authority. Every run is FRESH: it measures, is judged against its own
+//! confirmation receipt, and takes its own rescue. An interrupted record is
+//! never resumed: the old resume carried the old rescue forward and deleted
+//! or replaced files edited since the crash with nothing holding them
+//! (docs/HAZARDS.md H124). `--continue` / `--abort` supersede the record
+//! with a fresh run instead.
 
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 
@@ -11,20 +14,6 @@ use crate::describe::{RestoreInspection, RestoreIntent};
 use crate::LiveTreeAuthority;
 use std::path::Path;
 
-/// THE TYPED VERDICT of admission, AFTER measurement and (for fresh runs)
-/// consent verification: a fresh destructive run rides its VERIFIED
-/// confirmation receipt; a resumed run carries the recorded intent
-/// verbatim, admitted ONLY after the root witness and plan digest
-/// validated.
-pub(crate) enum Admission<'a> {
-    /// Fresh destructive run whose receipt was verified against this exact
-    /// measured consequence.
-    Fresh(VerifiedFresh<'a>),
-    /// Resumed run: binding (root witness + plan digest) ALREADY validated;
-    /// carries the recorded intent verbatim.
-    Resumed { prior: Box<RestoreIntent> },
-}
-
 /// A fresh run whose confirmation receipt has been judged against THIS
 /// announcement and assessment. `token` is present by construction —
 /// verification refuses a receipt-less fresh run itself — so no phase
@@ -33,27 +22,15 @@ pub(crate) struct VerifiedFresh<'a> {
     pub(crate) token: &'a ConsentToken,
 }
 
-/// The INTERMEDIATE verdict of [`admit`]: classification only. A fresh
-/// run is not yet admitted — its receipt is judged AFTER measurement,
-/// exactly where the ceremony always fired; a resumed run already carries
-/// its validated prior intent.
-///
-/// (No lifetime parameter: it carries no borrowed data — the resumed
-/// prior intent is owned.)
-pub(crate) enum PendingAdmission {
-    Fresh,
-    Resumed { prior: Box<RestoreIntent> },
-}
-
-/// The rescue identity a successful phase-2 capture — or a carried resume —
-/// hands to the durable intent: the reference, plus its discoverable head.
+/// The rescue identity a successful phase-2 capture hands to the durable
+/// intent: the reference, plus its discoverable head.
 pub(crate) struct WitnessedRescue {
     pub(crate) ref_: String,
     pub(crate) head: Option<String>,
     pub(crate) id: Option<String>,
-    /// What the rescue holds (`None` for a carried resume, whose rescue an
-    /// earlier process took).
-    pub(crate) digests: Option<crate::RescueDigests>,
+    /// What the rescue holds. Always known: every run takes its own rescue,
+    /// so every delete and replace is checked against it (H74, H124).
+    pub(crate) digests: crate::RescueDigests,
 }
 
 /// The receipt refusal, shared by the two typed doors that can observe a
@@ -126,20 +103,15 @@ pub(crate) fn check_supersede(
     }
 }
 
-/// Phase 1 + 1b — classification AND binding, the ONLY constructor of
-/// [`PendingAdmission::Resumed`]. RESUME IS NOT A CONSENT BYPASS: only a
-/// RESUMABLE (incomplete) intent admits resume, and only after the
-/// RECORDED root and plan validated against this run. A fresh run stays
-/// PENDING here — its consent is judged after measurement, by
-/// [`verify_consent`].
+/// Phase 1 — classification. A clean (or absent, or complete) record admits
+/// a fresh run, whose consent is judged after measurement by
+/// [`verify_consent`]; an interrupted or unreadable one blocks it, unless
+/// the run supersedes that exact record (`--continue` / `--abort`).
 pub(crate) fn admit(
-    authority: &LiveTreeAuthority,
     existing: &RestoreInspection,
-    resume: bool,
     supersede: Option<&RestoreIntent>,
-    plan: &RestorePlan,
     control_dir: &Path,
-) -> Result<PendingAdmission, CheckpointError> {
+) -> Result<(), CheckpointError> {
     // SUPERSEDING AN INTERRUPTED RESTORE (`--continue` / `--abort`) is a FRESH
     // run: it measures, asks for consent, probes the files and takes its own
     // rescue like any other. The only thing it is given is permission to
@@ -147,87 +119,19 @@ pub(crate) fn admit(
     // read: anything else (a different record, none, a finished one, an
     // unreadable one) means the world moved since, and nothing runs.
     if let Some(expected) = supersede {
-        if resume {
-            return Err(refuse(
-                "restore/supersede-with-resume",
-                "a run cannot both resume a recorded plan and supersede the record with a fresh one",
-                JsonObject::new(),
-            ));
-        }
-        check_supersede(existing, expected)?;
-        return Ok(PendingAdmission::Fresh);
+        return check_supersede(existing, expected);
     }
-    // RESUME IS NOT A CONSENT BYPASS: only a
-    // RESUMABLE (incomplete) intent admits resume. None / Complete /
-    // Unreadable get typed refusals — resume over corrupt evidence would
-    // capture a new rescue on top of it.
-    match (&existing, resume) {
-        // A fresh run over an incomplete restore refuses (the original law).
-        // RESUME BINDING: a resumed execution must
-        // be bound to the RECORDED root and plan before anything is
-        // derived — checked right here, inside the ONLY constructor of
-        // Admission::Resumed.
-        (RestoreInspection::Incomplete(prior), true) => {
-            let root_id = authority.identity_summary();
-            // LEGACY CLASSIFICATION: an intent written by the original
-            // JavaScript engine
-            // carries no plan_digest. It is INSPECTABLE but NOT
-            // resumable here — this engine cannot prove the supplied plan is
-            // the one that run recorded. Recovery path: recover from the
-            // recorded rescue ref, or let the original engine drive its own
-            // resume.
-            let Some(recorded_digest) = &prior.plan_digest else {
-                return Err(refuse(
-                    "restore/resume-legacy-intent",
-                    "this interrupted restore was recorded by an older tool that did not bind it to a plan, so ckpt cannot prove that a supplied plan matches it. Recover from the recorded rescue ref",
-                    JsonObject::new(),
-                ));
-            };
-            if prior.root_id != root_id || *recorded_digest != plan.digest(&root_id)? {
-                return Err(refuse(
-                    "restore/resume-plan-mismatch",
-                    "the supplied plan or live root does not match the recorded intent; recover from the rescue instead of resuming a different plan",
-                    JsonObject::new(),
-                ));
-            }
-            Ok(PendingAdmission::Resumed {
-                prior: prior.clone(),
-            })
-        }
-        (RestoreInspection::None, true) => Err(refuse(
-            "restore/resume-nothing-to-resume",
-            "resume was requested but no restore intent exists for this control directory",
-            JsonObject::new(),
-        )),
-        (RestoreInspection::Complete(_), true) => Err(refuse(
-            "restore/resume-already-complete",
-            "the recorded restore already completed; run a fresh restore instead",
-            JsonObject::new(),
-        )),
-        (RestoreInspection::Unreadable { reason }, true) => Err(refuse(
-            "restore/resume-intent-unreadable",
-            format!(
-                "the recorded intent is unreadable ({reason}); recover from the rescue explicitly instead of resuming over corrupt evidence"
-            ),
-            JsonObject::new(),
-        )),
-        // A fresh run over an incomplete or unreadable record refuses, and says
-        // what is half done and what to do by hand (see `interrupted_restore_advice`).
-        (RestoreInspection::Incomplete(_) | RestoreInspection::Unreadable { .. }, false) => {
-            Err(blocked_by_record(existing, control_dir)
-                .expect("an incomplete or unreadable record always blocks"))
-        }
-        // A fresh run with a clean (or absent) record: consent required —
-        // judged AFTER measurement, by verify_consent.
-        _ => Ok(PendingAdmission::Fresh),
+    // A fresh run over an incomplete or unreadable record refuses, and says
+    // what is half done and what to do by hand (see `interrupted_restore_advice`).
+    match blocked_by_record(existing, control_dir) {
+        Some(blocked) => Err(blocked),
+        None => Ok(()),
     }
 }
 
 /// Phase 1d — THE CONFIRMATION RECEIPT IS LOAD-BEARING and binds the
 /// exact plan, root, AND measured consequence. A file changed after
 /// consent stales the token even when inode and static plan did not.
-/// Reachable only for FRESH runs: the orchestrator matches on
-/// [`PendingAdmission`], so a resume can never re-judge consent here.
 /// Returns the VERIFIED receipt — the only constructor of
 /// [`VerifiedFresh`] — or refuses; a receipt-less fresh run keeps its
 /// verbatim refusal right here.
@@ -238,8 +142,6 @@ pub(crate) fn verify_consent<'a>(
     announcement: &crate::announce::Announcement,
     assessment: &crate::announce::Assessment,
 ) -> Result<VerifiedFresh<'a>, CheckpointError> {
-    // AUTHORITY ON A RESUME COMES FROM THE READABLE INTENT: binding was
-    // validated inside admit; this function runs on FRESH runs only.
     // THE CONFIRMATION RECEIPT IS LOAD-BEARING and binds the exact plan,
     // root, AND measured consequence. A file changed after consent
     // stales the token even when inode and static plan did not.

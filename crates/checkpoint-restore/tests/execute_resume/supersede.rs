@@ -83,7 +83,6 @@ fn exec(
     ctx: &RestoreContext,
     consent: bool,
     dry_run: bool,
-    resume: bool,
 ) -> Result<checkpoint_restore::execute::ExecuteOutcome, CheckpointError> {
     let auth = authority(&t.0);
     let plan = plan();
@@ -93,7 +92,6 @@ fn exec(
         &plan,
         &ExecuteArgs {
             control_dir: control.to_path_buf(),
-            resume,
             dry_run,
         },
         consent.then_some(&token),
@@ -154,16 +152,15 @@ fn superseding_the_exact_record_is_a_fresh_run_that_keeps_the_origin() {
     };
 
     // Not a consent bypass.
-    let err = exec(&t, &control, &ctx, false, false, false).unwrap_err();
+    let err = exec(&t, &control, &ctx, false, false).unwrap_err();
     assert_eq!(err.code, "restore/no-confirmation");
     assert!(t.0.join("f.txt").exists());
 
     // The rehearsal stands behind the same record, and changes nothing.
-    exec(&t, &control, &ctx, false, true, false).unwrap();
+    exec(&t, &control, &ctx, false, true).unwrap();
     assert!(t.0.join("f.txt").exists());
 
-    let outcome = exec(&t, &control, &ctx, true, false, false).unwrap();
-    assert!(!outcome.resumed, "a supersede is not a resume");
+    let outcome = exec(&t, &control, &ctx, true, false).unwrap();
     assert_eq!(outcome.rescue_ref.as_deref(), Some("pass-two@beef"));
     assert!(!t.0.join("f.txt").exists());
     match inspect_intent(&control).unwrap() {
@@ -213,7 +210,7 @@ fn a_record_other_than_the_one_given_is_refused_and_nothing_changes() {
             std::fs::remove_file(control.join("restore-intent.json")).unwrap();
         }
         for dry_run in [true, false] {
-            let err = exec(&t, &control, &ctx, true, dry_run, false).unwrap_err();
+            let err = exec(&t, &control, &ctx, true, dry_run).unwrap_err();
             assert_eq!(err.code, "restore/record-changed", "{label} dry={dry_run}");
             assert!(t.0.join("f.txt").exists(), "{label}");
         }
@@ -221,22 +218,13 @@ fn a_record_other_than_the_one_given_is_refused_and_nothing_changes() {
 }
 
 #[test]
-fn a_supersede_cannot_also_resume_and_needs_a_lineage() {
-    let (t, control, prior) = setup("supersede-misuse", Some(lineage()));
-    let ctx = RestoreContext {
-        target: None,
-        supersede: Some(prior),
-    };
-    let err = exec(&t, &control, &ctx, true, false, true).unwrap_err();
-    assert_eq!(err.code, "restore/supersede-with-resume");
-    assert!(t.0.join("f.txt").exists());
-
+fn a_supersede_needs_a_lineage() {
     let (t, control, prior) = setup("supersede-no-lineage", None);
     let ctx = RestoreContext {
         target: None,
         supersede: Some(prior),
     };
-    let err = exec(&t, &control, &ctx, true, false, false).unwrap_err();
+    let err = exec(&t, &control, &ctx, true, false).unwrap_err();
     assert_eq!(err.code, "restore/no-lineage");
     assert!(t.0.join("f.txt").exists(), "nothing was deleted");
 }
@@ -246,15 +234,7 @@ fn a_supersede_cannot_also_resume_and_needs_a_lineage() {
 fn an_ordinary_run_is_still_refused_by_the_record() {
     let (t, control, _prior) = setup("supersede-none", Some(lineage()));
     for dry_run in [true, false] {
-        let err = exec(
-            &t,
-            &control,
-            &RestoreContext::default(),
-            true,
-            dry_run,
-            false,
-        )
-        .unwrap_err();
+        let err = exec(&t, &control, &RestoreContext::default(), true, dry_run).unwrap_err();
         assert_eq!(err.code, "restore/incomplete-restore-present");
     }
     assert!(t.0.join("f.txt").exists());

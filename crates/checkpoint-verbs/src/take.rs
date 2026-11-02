@@ -310,7 +310,6 @@ pub fn take_files_with(
     let captured = captured_paths(publisher)?;
     let args = ExecuteArgs {
         control_dir: store_root.join("restore"),
-        resume: false,
         dry_run: true,
     };
     let preview = execute_restore_with(
@@ -427,7 +426,6 @@ pub fn take_files_with(
     };
     let real_args = ExecuteArgs {
         control_dir: store_root.join("restore"),
-        resume: false,
         dry_run: false,
     };
     let taken = execute_restore_with(

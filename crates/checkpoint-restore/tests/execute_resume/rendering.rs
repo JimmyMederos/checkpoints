@@ -38,7 +38,6 @@ fn root_override_renders_in_dry_run_and_real_run_lines() {
         &plan,
         &ExecuteArgs {
             control_dir: control.clone(),
-            resume: false,
             dry_run: true,
         },
         None,
@@ -71,7 +70,7 @@ fn root_override_renders_in_dry_run_and_real_run_lines() {
     let outcome = checkpoint_restore::execute::execute_restore::<FakeRescue>(
         &auth,
         &plan,
-        &args(&control, false),
+        &args(&control),
         Some(&token),
         Some(&FakeRescue {
             panic_if_called: false,
@@ -577,7 +576,6 @@ fn execute_outcome_carries_the_durable_intents_rescue_head() {
         &plan,
         &ExecuteArgs {
             control_dir: control.clone(),
-            resume: false,
             dry_run: false,
         },
         Some(&token),

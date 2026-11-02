@@ -548,8 +548,8 @@ U1 and U2 are enforced by the compiler, and `scripts/check-unsafe-policy.sh` (th
 | journal append | bare append; worst case a torn **last** line, healed on the next append | `store/tests/journal_write.rs :: heal_before_append_converts_torn_tail_to_clean_parseable_journal` |
 | lock acquire and release | staging plus `link()` EEXIST under the guard; release only if the stamp matches | `store/tests/lock.rs`, `store/tests/lock_guard.rs` |
 | quarantine | best-effort rename; a failure still refuses and never serves | `store/tests/cas_repair.rs :: unfileable_quarantine_refuses_and_leaves_the_damaged_bytes` |
-| restore content writes | rename-only atomicity, no fsync | `restore/tests/crash_seams_restore.rs` |
-| restore intent | durable rewrite per phase | `restore/tests/execute_resume/execution.rs :: incomplete_intent_refuses_fresh_and_resume_carries_the_rescue` |
+| restore content writes | rename-only atomicity; one `syncfs` before `complete` (H123) | `restore/tests/crash_seams_restore.rs` |
+| restore intent | durable rewrite per phase | `restore/tests/execute_resume/execution.rs :: an_interrupted_record_is_superseded_with_a_fresh_rescue_never_resumed` |
 | GC sweep | receipts before the first unlink; per-unlink receipt after; pack replacement durable before the old pack moves | `store/tests/crash_seams_gc.rs`, `store/tests/gc/receipts.rs` |
 | upgrade | schema rewrite first, loose files removed only after the pack is durable and read back | `cli/tests/upgrade_crash.rs` |
 | workspace reclaim | resumable state machine: rescue, verify, trash, delete, record | `cli/tests/ws_reclaim_crash.rs` |

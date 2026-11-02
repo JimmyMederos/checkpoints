@@ -219,7 +219,6 @@ pub fn restore_files(
         &planned.plan,
         &ExecuteArgs {
             control_dir: control_dir.clone(),
-            resume: false,
             dry_run: true,
         },
         None,
@@ -272,7 +271,6 @@ pub fn restore_files(
         &planned.plan,
         &ExecuteArgs {
             control_dir,
-            resume: false,
             dry_run: false,
         },
         Some(&token),

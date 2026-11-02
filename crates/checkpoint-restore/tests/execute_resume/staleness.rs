@@ -25,7 +25,7 @@ fn stale_or_missing_confirmation_refuses() {
     let auth = authority(&t.0);
     let control = t.0.join("control");
     std::fs::create_dir_all(&control).unwrap();
-    let a = args(&control, false);
+    let a = args(&control);
 
     // NO token at all refuses.
     let err = checkpoint_restore::execute::execute_restore::<FakeRescue>(
@@ -130,7 +130,7 @@ fn renamed_root_after_acquisition_blocks_rescue_and_mutation() {
     let _ = std::fs::remove_dir_all(&moved);
     std::fs::rename(&t.0, &moved).unwrap();
     let control = moved.join("control");
-    let a = args(&control, false);
+    let a = args(&control);
     let err = checkpoint_restore::execute::execute_restore::<FakeRescue>(
         &auth,
         &plan,
@@ -189,7 +189,7 @@ fn destination_change_after_confirmation_stales_the_token() {
     let err = checkpoint_restore::execute::execute_restore::<FakeRescue>(
         &auth,
         &plan,
-        &args(&control, false),
+        &args(&control),
         Some(&token),
         Some(&FakeRescue {
             panic_if_called: true,
@@ -238,7 +238,7 @@ fn new_uncaptured_file_in_plan_scope_stales_the_token() {
     let err = checkpoint_restore::execute::execute_restore::<FakeRescue>(
         &auth,
         &plan,
-        &args(&control, false),
+        &args(&control),
         Some(&token),
         Some(&FakeRescue {
             panic_if_called: true,
@@ -310,7 +310,7 @@ fn source_tip_movement_stales_the_token() {
     let err = checkpoint_restore::execute::execute_restore::<FakeRescue>(
         &auth,
         &plan,
-        &args(&control, false),
+        &args(&control),
         Some(&token),
         Some(&FakeRescue {
             panic_if_called: true,
@@ -381,7 +381,7 @@ fn boundary_policy_is_part_of_the_plan_identity() {
         let err = checkpoint_restore::execute::execute_restore::<FakeRescue>(
             &auth,
             &mutated,
-            &args(&control, false),
+            &args(&control),
             Some(&confirmed_with_inert),
             Some(&FakeRescue {
                 panic_if_called: true,
@@ -431,7 +431,7 @@ fn equal_total_delete_substitution_stales_the_token() {
     let err = checkpoint_restore::execute::execute_restore::<FakeRescue>(
         &auth,
         &plan,
-        &args(&control, false),
+        &args(&control),
         Some(&token),
         Some(&FakeRescue {
             panic_if_called: true,
@@ -506,7 +506,7 @@ fn moved_source_head_refuses_with_old_token() {
     let err = checkpoint_restore::execute::execute_restore::<FakeRescue>(
         &auth,
         &plan,
-        &args(&control, false),
+        &args(&control),
         Some(&token),
         Some(&FakeRescue {
             panic_if_called: true,
@@ -522,10 +522,10 @@ fn moved_source_head_refuses_with_old_token() {
 }
 
 #[test]
-fn legacy_js_intent_is_inspectable_but_not_rust_resumable() {
-    // An intent written by an older engine carries no plan_digest. It reads fine, but
-    // Rust REFUSES to resume it with a DEDICATED code rather than failing
-    // an opaque mismatch.
+fn legacy_js_intent_is_inspectable_and_blocks_a_fresh_run() {
+    // An intent written by an older engine carries no plan_digest. It reads
+    // fine, and blocks a fresh run like any interrupted record (nothing is
+    // ever resumed, H124).
     let t = TempRoot::new("legacy");
     std::fs::write(t.0.join("f.txt"), b"x").unwrap();
     let auth = authority(&t.0);
@@ -553,7 +553,7 @@ fn legacy_js_intent_is_inspectable_but_not_rust_resumable() {
         RestoreInspection::Incomplete(_) => {}
         other => panic!("legacy intent should inspect incomplete, got {other:?}"),
     }
-    // ...and resume gets the DEDICATED refusal with a recovery path.
+    // ...and a fresh run is refused before it takes a rescue.
     let plan = RestorePlan {
         source_tip: None,
         root_override: None,
@@ -567,13 +567,13 @@ fn legacy_js_intent_is_inspectable_but_not_rust_resumable() {
     let err = run(
         &t,
         &plan,
-        &args(&control, true),
+        &args(&control),
         &FakeRescue {
             panic_if_called: true,
         },
         None,
     )
     .unwrap_err();
-    assert_eq!(err.code, "restore/resume-legacy-intent");
+    assert_eq!(err.code, "restore/incomplete-restore-present");
     assert!(t.0.join("f.txt").exists());
 }

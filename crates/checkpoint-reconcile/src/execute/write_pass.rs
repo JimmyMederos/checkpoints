@@ -115,7 +115,7 @@ pub(crate) fn phase_write_pass(
             // LINKS ARE BARRIERS: they run alone, in manifest order, between
             // runs of file writes.
             guard_write(site, rel)?;
-            let replace_guard = replace_guard(site, rel);
+            let replace_guard = replace_guard(site, rel)?;
             // THE ENGINE: create_symlink unlinks-for-replace AS THE THING IT
             // IS; a DIRECTORY in the way is a typed refusal, never a removal.
             match site.authority.publish_effect(
@@ -124,7 +124,7 @@ pub(crate) fn phase_write_pass(
                     path: rel.to_string(),
                     target: target.clone(),
                 },
-                replace_guard.as_ref().map(|g| g as ExistingGuard<'_>),
+                Some(&replace_guard as ExistingGuard<'_>),
             ) {
                 Ok(_) => {}
                 Err(failure) => {
@@ -304,16 +304,28 @@ fn half_done_refusal(site: &Site<'_>, error: &CheckpointError) -> Option<Checkpo
 }
 
 /// The last look at what a write replaces: the file or link at `rel` must be
-/// what the rescue holds (`rescue_check.rs`). `None` on a resumed run, which
-/// has no rescue table.
+/// what the rescue holds (`rescue_check.rs`). There is no unguarded replace:
+/// a run without the rescue's table refuses (the old resume renamed over the
+/// name, H124).
 fn replace_guard<'s>(
     site: &'s Site<'_>,
     rel: &'s str,
-) -> Option<impl Fn(Existing<'_>) -> Result<(), CheckpointError> + 's> {
-    let rescued = site.rescued?;
-    Some(move |existing: Existing<'_>| {
+) -> Result<impl Fn(Existing<'_>) -> Result<(), CheckpointError> + 's, CheckpointError> {
+    let rescued = site.rescued.ok_or_else(no_rescue_table)?;
+    Ok(move |existing: Existing<'_>| {
         super::rescue_check::check(rescued, rel, existing, "replace", &site.resolve_with)
     })
+}
+
+/// The refusal of a delete or replace asked for with no rescue table: never
+/// reached by `execute_restore`, which takes the rescue first; restated so no
+/// path acts unchecked.
+pub(super) fn no_rescue_table() -> CheckpointError {
+    refusal(
+        "restore/no-rescue-table",
+        "refusing to delete or replace a file without knowing what the rescue holds",
+        JsonObject::new(),
+    )
 }
 
 /// Whether a run of file entries may be written concurrently: no path equals
@@ -417,11 +429,11 @@ fn write_one_file(
         claimed_size: Some(*size),
         claimed_mode: *mode,
     };
-    let replace_guard = replace_guard(site, rel);
+    let replace_guard = replace_guard(site, rel)?;
     match site.authority.publish_effect(
         &&CasBlobs(blob_reader),
         &effect,
-        replace_guard.as_ref().map(|g| g as ExistingGuard<'_>),
+        Some(&replace_guard as ExistingGuard<'_>),
     ) {
         Ok(_) => {}
         Err(failure) => {

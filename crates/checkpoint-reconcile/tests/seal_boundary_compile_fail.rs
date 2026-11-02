@@ -297,7 +297,6 @@ fn only_live_door_requires_typed_evidence(
         plan,
         &ExecuteArgs {
             control_dir: empty_control(),
-            resume: false,
             dry_run: false,
         },
         None,
