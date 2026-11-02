@@ -56,15 +56,18 @@ fn observation(entries: Vec<ObservedEntry>) -> TreeObservation {
 }
 
 /// The planner is pure, so these units pin it under the POSIX policy (a case
-/// sensitive destination whose modes are observable), whatever platform runs
-/// them. The platform default differs on Windows (`ReconcilePolicy::default`:
-/// case-insensitive, modes unobservable) and is pinned by the Windows tests
-/// at the end of this file.
+/// sensitive destination whose modes are observable, whose boundaries compare
+/// exactly and which has no short-name aliases), whatever platform runs them.
+/// Every name rule is spelled out: the platform default differs on Windows
+/// (`ReconcilePolicy::default`: case-insensitive, folded boundaries, aliases
+/// refused, modes unobservable) and is pinned by the Windows test below.
 fn posix_policy() -> ReconcilePolicy {
     ReconcilePolicy {
         case_insensitive: false,
         fold_destination_dirs: false,
         ntfs_names: false,
+        fold_boundaries: false,
+        refuse_aliases: false,
         mode_observable: true,
         ..ReconcilePolicy::default()
     }
@@ -753,13 +756,31 @@ fn other_vcs_metadata_and_the_root_workspace_marker_are_protected_too() {
 
 /// On Windows the default policy is the platform's: names fold case (NTFS) and
 /// a mode claim is never planned (Windows observes no POSIX modes, so a
-/// "differs" verdict would be invented).
+/// "differs" verdict would be invented). It protects at least what a
+/// case-insensitive destination on Linux does: boundaries fold and 8.3
+/// short-name aliases are refused (W23), with no filesystem asked.
 #[cfg(windows)]
 #[test]
 fn the_windows_default_policy_folds_case_and_ignores_modes() {
     let policy = ReconcilePolicy::default();
     assert!(policy.case_insensitive);
     assert!(!policy.mode_observable);
+    assert!(policy.ntfs_names && policy.fold_destination_dirs);
+    assert!(policy.fold_boundaries && policy.refuse_aliases);
+
+    let source = manifest(vec![
+        mfile(".GIT/hooks/post-checkout", 'a', 3, None),
+        mfile("ok.txt", 'b', 3, None),
+    ]);
+    let plan = plan_reconcile(&source, &observation(vec![]), &policy).unwrap();
+    assert_eq!(plan.summary.creates, 1, "{:?}", plan.effects);
+    assert!(plan.conflicts.contains(&Conflict::InertByBoundary {
+        path: ".GIT/hooks/post-checkout".to_string(),
+        boundary: Boundary::ProtectedName(".git".to_string()),
+    }));
+    let source = manifest(vec![mfile("GIT~1/hooks/post-checkout", 'a', 3, None)]);
+    let err = plan_reconcile(&source, &observation(vec![]), &policy).unwrap_err();
+    assert_eq!(err.code, "files/short-name-alias", "{}", err.message);
 
     let source = manifest(vec![
         mfile("README", 'a', 3, None),
