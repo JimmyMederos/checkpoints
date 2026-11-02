@@ -29,7 +29,10 @@
 //!    `reclaimed_at`), the moment GC retention starts
 //!    (`...:rescue-stamped-deleting-unrecorded`).
 //! 7. Record `phase: deleting` (`...:deleting-recorded-nothing-deleted`).
-//!    From here the rescue is final and a resume only deletes.
+//!    From here the rescue is final and a resume only deletes. A stale
+//!    purge stays `purging` here and records `deleting` with
+//!    `delete_started`, after the last look, so a purge stopped before its
+//!    first unlink is purged again with every check (H116).
 //! 8. **Delete** through the open handle (`...:mid-delete`,
 //!    `...:contents-deleted-root-standing`), remove the root, and witness
 //!    its absence (`...:tree-gone-record-unfinished`). A file the delete finds
@@ -874,7 +877,12 @@ impl<'a> Run<'a> {
                  both to get everything)"
             )
         });
-        if !resumed_deleting || note.is_some() {
+        // A purge stays `purging` until its first unlink, and writes
+        // `deleting` with `delete_started` (below). Stopped before then it
+        // is purged again: activity and content are looked at again, and a
+        // change holds the tree. Read as `deleting`, it would be finished as
+        // an ordinary reclaim, which saves a change and deletes (H116).
+        if !self.purging && (!resumed_deleting || note.is_some()) {
             let tip_now = tip.clone();
             let (updated, ()) =
                 self.registry
@@ -929,7 +937,8 @@ impl<'a> Run<'a> {
                 ));
             }
             let snapshot = self.last_look(&trash)?;
-            self.mark_delete_started(snapshot.as_deref())?;
+            let purged_tip = self.purging.then_some(tip.as_str());
+            self.mark_delete_started(snapshot.as_deref(), purged_tip)?;
             snapshot
         };
 
@@ -1361,13 +1370,31 @@ impl<'a> Run<'a> {
     }
 
     /// Record that the first unlink is about to happen (see `last_look`).
-    fn mark_delete_started(&mut self, snapshot: Option<&str>) -> Result<(), CheckpointError> {
+    /// A purge's `purged_tip` also records `phase: deleting` and its final
+    /// rescue here, in the same write (see [`Self::in_trash`]).
+    fn mark_delete_started(
+        &mut self,
+        snapshot: Option<&str>,
+        purged_tip: Option<&str>,
+    ) -> Result<(), CheckpointError> {
         let op = self.op.clone();
         let (updated, ()) = self
             .registry
             .update("ws-reclaim", &self.record.workspace_id, |r| {
+                let state = r.state.clone();
                 match r.reclaim.as_mut() {
                     Some(info) if info.op == op => {
+                        if let Some(tip) = purged_tip {
+                            if state != STATE_RECLAIMING || info.phase != PHASE_PURGING {
+                                return Err(refusal(
+                                    "ws/busy",
+                                    "the reclaim record changed under this run",
+                                    JsonObject::new(),
+                                ));
+                            }
+                            info.phase = PHASE_DELETING.to_string();
+                            info.rescue_checkpoint = Some(tip.to_string());
+                        }
                         info.delete_started = true;
                         info.history_snapshot = snapshot.map(str::to_string);
                         Ok(())
