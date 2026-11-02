@@ -256,7 +256,7 @@ fn canonical_rel(kind: &str, id: &str) -> Option<String> {
 ///
 /// One run claiming a target twice is unexplained and refuses. Two runs
 /// claiming the same target is the ordinary shape of two interrupted runs
-/// (H124): the second recovered the first, re-marked, decided to collect
+/// (H130): the second recovered the first, re-marked, decided to collect
 /// the same unreachable object and was killed before it closed the first.
 /// Each claim is validated on its own; the target is restored once, and
 /// stranded copies that disagree byte for byte refuse.

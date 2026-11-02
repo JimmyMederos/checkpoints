@@ -1021,7 +1021,7 @@ fn an_oversized_head_is_cannot_tell_never_damaged() {
     let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
 }
 
-/// H123: a valid record copied over another record's file is self-consistent
+/// H129: a valid record copied over another record's file is self-consistent
 /// (both hashes verify), so a read that checks only self-consistency serves
 /// the tip's record under the parent's name and verify — which takes the ids
 /// from filenames — calls the parent INTACT. The file is not the record its

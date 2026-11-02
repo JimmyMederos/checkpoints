@@ -468,7 +468,7 @@ fn duplicate_pending_targets_refuse_before_any_recovery_write() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// H124: two pending runs may claim one target (two interrupted runs), but
+/// H130: two pending runs may claim one target (two interrupted runs), but
 /// stranded copies that disagree byte for byte are not one object restored
 /// twice: refuse before any recovery write, both copies kept as evidence.
 #[test]

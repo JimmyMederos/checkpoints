@@ -60,7 +60,8 @@ Destructive commands are implemented, but this workflow does not use them.
 H75 (a late write through an already-dirty mapping evading the Linux
 `ws reclaim` deletion check) is closed: the delete now compares each saved
 file's content with the rescue on the handle it unlinks, and stops on any
-difference. OPEN H101 concerns replacement of the visible `ckpt-aside-*` name
+difference. H101, an accepted limitation (only a hostile same-user process
+reaches it), concerns replacement of the visible `ckpt-aside-*` name
 before a name-based final unlink. Its real CLI reproduction used the separate
 reclaim candidate from PR #7; source review also finds the shared primitive in
 current Linux restore deletion and replacement and, since H75's fix, in

@@ -252,8 +252,9 @@ and `ckpt show`.
   Linux: a program that already holds the file open (or mapped) can still write
   through it in the microseconds between the read and the removal (HAZARDS.md
   H74, H76).
-  H101 adds a separate OPEN Linux exposure: another same-user process can
+  H101 is a separate, accepted Linux limitation: another same-user process can
   replace the visible `ckpt-aside-*` name before its name-based final unlink.
+  Only a hostile program does that, and it could delete the files directly.
   The real CLI reproduction was on the separate reclaim candidate; current
   restore callers share the primitive by source review. No current restore CLI
   reproduction is claimed. A dry run or rescue is not a concurrency safety
@@ -415,12 +416,12 @@ person decides. These are the two answers. ckpt never runs either by itself.
 
 ## Help
 
-Destructive-command help names the open Linux H101 hazard and H76 residual limits. Ordinary
+Destructive-command help names the accepted Linux H101 limitation and H76 residual limits. Ordinary
 `ws reclaim` remains an available **experimental legacy executor**, not the
 protected broker prototype. Its fresh and resume plans and completion JSON carry
 an additive `safety` object: `availability: "experimental"`,
 `implementation: "legacy"`, `concurrent_writers_supported: false`,
-`quiescence_verified: false`, `protected_broker: false`, `open_hazards` (`["H101"]`), and
+`quiescence_verified: false`, `protected_broker: false`, `open_hazards` (`[]`), `accepted_hazards` (`["H101"]`), and
 `residual_hazards` (`["H76"]`).
 A plan's `verdict: "ok"` means its implemented checks found no blocker; it is
 not certification of quiescence or absence of these hazards. Human plans carry

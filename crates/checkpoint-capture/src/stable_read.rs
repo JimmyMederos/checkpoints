@@ -17,7 +17,7 @@
 //! 4. stream-hash the bytes under the ceiling;
 //! 5. RE-INSPECT THE SAME HANDLE: identity unchanged, type unchanged,
 //!    final size == bytes actually hashed, and the full stat tuple
-//!    (mtime, ctime, mode, ...) unchanged (H123);
+//!    (mtime, ctime, mode, ...) unchanged (H131);
 //! 6. any divergence → retry, up to [`MAX_STABILITY_ATTEMPTS`] attempts;
 //! 7. still changing → refuse `files/changed-during-capture`, naming the
 //!    path.
@@ -48,7 +48,7 @@
 //!     describes, completely and only, the content the handle produced.
 //!
 //! (b) Same-length in-place modification DURING hashing (same dev, inode,
-//!     and length). DETECTED in the common case (H123): a `write` moves the
+//!     and length). DETECTED in the common case (H131): a `write` moves the
 //!     inode's mtime and ctime, so the full stat tuple taken at observation
 //!     2 differs from observation 1 and the round is discarded and retried
 //!     like (d). Without that check a rewrite landing part-way through the
@@ -80,7 +80,7 @@
 //! type of that descriptor CANNOT change between them, so the stamp equality
 //! at observation 2 is one-inode PROVENANCE documentation whose operative
 //! content is LENGTH agreement (`total == stamp.len`) and the full stat
-//! tuple (H123). A path-level rename/replace AFTER open is outside this
+//! tuple (H131). A path-level rename/replace AFTER open is outside this
 //! handle-scoped protocol ("inspect the same handle again"): it is caught
 //! for certain only when it lands before/during open (window (a)). On Linux
 //! replacing the name usually moves the held inode's ctime too (its link
@@ -107,7 +107,7 @@
 //!    (1s–100ns granular depending on fs), settable by any writer
 //!    (utimensat), and btime is not portably observable, so an unchanged
 //!    tuple never lets a round skip reading or checks. The tuple is used
-//!    only the other way (H123): a CHANGED tuple across one round proves a
+//!    only the other way (H131): a CHANGED tuple across one round proves a
 //!    change and forces a retry. That can only discard rounds, never accept
 //!    one the length check would have refused.
 //! 4. fstat-after-close. REDUNDANT/impossible: observation 2 already fstats
@@ -386,7 +386,7 @@ where
         // halves of the stamp comparison are PROVENANCE documentation: dev/
         // ino/type of one held descriptor cannot change between two fstats.
         // The operative content is the LENGTH agreement and the FULL stat
-        // tuple (H123): a same-length rewrite in place during the read
+        // tuple (H131): a same-length rewrite in place during the read
         // moves mtime/ctime, and without that check the round would publish
         // bytes from before and after the write mixed together. See the
         // module scope note for what this means for post-open renames.

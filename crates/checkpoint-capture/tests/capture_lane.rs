@@ -537,7 +537,7 @@ fn shrink_mid_hash_is_detected_and_retried() {
 /// ctime, but only to the filesystem's timestamp granularity; setting mtime
 /// explicitly makes the change visible on every filesystem, so the tests
 /// below are deterministic. A write inside one timestamp tick that leaves
-/// the tuple unchanged is H123's documented residual, not tested here.
+/// the tuple unchanged is H131's documented residual, not tested here.
 fn rewrite_in_place(path: &Path, bytes: &[u8], stamp_secs: u64) {
     use std::io::Seek;
     let mut f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
@@ -548,8 +548,8 @@ fn rewrite_in_place(path: &Path, bytes: &[u8], stamp_secs: u64) {
     f.sync_all().unwrap();
 }
 
-/// WINDOW (b), H123 — a same-length in-place rewrite between the two
-/// observations of one round. Before H123 only dev/ino/len were compared,
+/// WINDOW (b), H131 — a same-length in-place rewrite between the two
+/// observations of one round. Before H131 only dev/ino/len were compared,
 /// so the round counted as stable and its bytes were published: a rewrite
 /// landing part-way through the read published bytes that never existed on
 /// disk together (reproduced 19/20 with a 32 MiB file rewritten
@@ -630,7 +630,7 @@ fn same_length_in_place_rewrite_mid_read_is_detected_and_retried() {
     assert_eq!(probe.rounds.get(), 2);
 }
 
-/// H123's bound: a writer that rewrites the file in place, at the same
+/// H131's bound: a writer that rewrites the file in place, at the same
 /// length, during every round never gets a round published; the capture
 /// refuses after the bounded attempts, naming the path.
 #[test]
@@ -681,7 +681,7 @@ fn same_length_in_place_rewrite_every_round_refuses() {
 
 /// Path-level inode swap AFTER open (rename/replace keeping the path),
 /// injected at the same seam. The held descriptor still names the OLD
-/// inode, whose dev/ino/len cannot change. Since H123 observation 2 also
+/// inode, whose dev/ino/len cannot change. Since H131 observation 2 also
 /// compares the full stat tuple, and replacing the name drops the old
 /// inode's link count, which moves its ctime: the round is discarded and
 /// the retry opens the replacement. That ctime move is Linux behavior, not

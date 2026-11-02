@@ -231,7 +231,7 @@ impl RecordStoreReader {
         })?;
         let record = decode_record(&text)?;
         // Both hashes are over the record's OWN content, so a valid record
-        // copied to another record's name verifies on its own (H123). The
+        // copied to another record's name verifies on its own (H129). The
         // read is bound to the id it was asked for: a file that is not the
         // record its name says is a statement about the bytes (verify reads
         // this code as damaged), never that record.

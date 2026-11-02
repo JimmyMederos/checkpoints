@@ -637,7 +637,7 @@ fn kill_at_transition(root: &Path, tag: &str) {
     let _ = std::fs::remove_file(signal);
 }
 
-/// H124: two runs killed one after the other. The second recovers the
+/// H130: two runs killed one after the other. The second recovers the
 /// first, re-marks, decides to collect the SAME unreachable objects and is
 /// killed before it closes the first, so two pending runs claim one
 /// canonical target (and, at the transition window, both hold a stranded

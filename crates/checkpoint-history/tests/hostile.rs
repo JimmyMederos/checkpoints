@@ -380,7 +380,7 @@ fn ordinary_store_reads_through_the_rooted_path() {
     assert_eq!(journal.scan().unwrap().rows.len(), 1);
 }
 
-/// H123: a valid record Y copied to X's filename verifies on its own (both
+/// H129: a valid record Y copied to X's filename verifies on its own (both
 /// hashes are over Y's content), so a read that checks only self-consistency
 /// served Y as X. The read is bound to the id it was asked for: a typed
 /// `record/misfiled` refusal naming both ids, from `read` and

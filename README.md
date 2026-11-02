@@ -108,8 +108,9 @@ checkpoint-recover --ref <serial>                  # no --out: a dry run, and it
 `ws reclaim` is implemented, but its presence is not a concurrency safety
 guarantee. H75 (a late write through a memory mapping) is closed: reclaim now
 compares each saved file's content with the rescue on the handle it unlinks.
-H101 remains open and exposes Linux reclaim deletion and restore
-deletion/replacement through a shared primitive; H76 leaves a writer that
+H101 is an accepted limitation: a hostile process running as you could swap
+a private temporary name in the instant before an unlink, but such a process
+could delete your files directly anyway; H76 leaves a writer that
 already holds a file open able to write between that comparison and the unlink.
 Use the fresh-output recovery workflow here; consult
 [its limits](docs/SUPPORTED-WORKFLOW.md#limits) before considering destructive
@@ -220,7 +221,7 @@ be moved forward with `ckpt upgrade`).
 
 | Platform | State |
 |---|---|
-| Linux | Supported for the [save and fresh-output recovery workflow](docs/SUPPORTED-WORKFLOW.md), including `ws adopt`, `ws status`, `ws list` and `ws save`. Destructive commands retain the open H101 limitation and the H76 residual. `ws run`, `ws release` and `ws reclaim --stale` are experimental (see Agent boxes). The suite includes privileged tests that make real mounts. |
+| Linux | Supported for the [save and fresh-output recovery workflow](docs/SUPPORTED-WORKFLOW.md), including `ws adopt`, `ws status`, `ws list` and `ws save`. Destructive commands retain the accepted H101 limitation and the H76 residual. `ws run`, `ws release` and `ws reclaim --stale` are experimental (see Agent boxes). The suite includes privileged tests that make real mounts. |
 | Windows | NTFS: `init`, `save`, `log`, `heads`, `diff`, `load`, `take`, `restore-files`, `gc`, `verify` and `prove` are supported and tested in CI. Open items are listed in the "Windows" section of `docs/HAZARDS.md` (no alternate data streams or ACLs, 8.3 short names unproven, no directory fsync). A tree that holds a symbolic link or junction is refused, not saved. `ckpt ws ...` is refused: not supported on Windows yet. |
 | macOS | Builds, but not supported: the filesystem backend is fail-closed and refuses every operation at runtime with `fs/platform-unavailable` until a certified one lands. |
 

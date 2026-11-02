@@ -202,7 +202,7 @@ fn dry_run_text_leads_with_the_consequence_and_changes_nothing() {
     for want in [
         "ws reclaim plan for alpha",
         "EXPERIMENTAL legacy reclaim",
-        "H101 remains open",
+        "H101 (accepted: only a hostile same-user process reaches it)",
         "the first checkpoint on head",
         "3 files, 43 B saved",
         "2 files, 244.1 KiB NOT saved (.ckptignore)",

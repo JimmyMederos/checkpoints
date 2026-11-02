@@ -19,7 +19,7 @@
 //! - a mount point anywhere in the tree refuses it ([`mounts`]), and the
 //!   delete never crosses one;
 //! - every saved file's content is compared with the rescue on the handle
-//!   the delete removes (H75), but H101 remains open and H76 has residual
+//!   the delete removes (H75); H101 is an accepted limitation and H76 has residual
 //!   limits. This legacy executor is experimental and cannot guarantee
 //!   preservation against concurrent writers or namespace mutation.
 //!
@@ -74,7 +74,7 @@ pub const RECLAIM_SCHEMA: i64 = 1;
 
 /// Availability is not a concurrency guarantee. Kept in machine receipts as
 /// well as human plans so embeddings cannot confuse this executor with the broker.
-pub const LEGACY_SAFETY_WARNING: &str = "EXPERIMENTAL legacy reclaim: H101 remains open; H76 has documented residual limits. Stop writers and namespace changes before use; neither --dry-run nor a rescue proves concurrency safety. Prefer save and recovery into a fresh directory.";
+pub const LEGACY_SAFETY_WARNING: &str = "EXPERIMENTAL legacy reclaim: H101 (accepted: only a hostile same-user process reaches it) and H76 have documented residual limits. Stop writers and namespace changes before use; neither --dry-run nor a rescue proves concurrency safety. Prefer save and recovery into a fresh directory.";
 
 pub fn legacy_safety() -> JsonValue {
     JsonValue::Object(JsonObject::from([
@@ -85,6 +85,10 @@ pub fn legacy_safety() -> JsonValue {
         ("protected_broker", JsonValue::Bool(false)),
         (
             "open_hazards",
+            JsonValue::Array(Vec::new()),
+        ),
+        (
+            "accepted_hazards",
             JsonValue::Array(vec![JsonValue::from("H101")]),
         ),
         (
