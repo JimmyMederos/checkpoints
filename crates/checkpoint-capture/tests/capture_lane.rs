@@ -896,6 +896,130 @@ fn unreadable_directory_refuses_the_capture() {
     assert!(sink.blobs.is_empty(), "no partial capture may survive");
 }
 
+/// Capture the tree at `base` with `.ckptignore` holding `ignore_body`.
+fn capture_with_ignore(
+    base: &Path,
+    ignore_body: &str,
+) -> Result<JsonValue, checkpoint_format::CheckpointError> {
+    std::fs::write(base.join(".ckptignore"), ignore_body).unwrap();
+    let root = StdRootedDir::open(base).unwrap();
+    let mut sink = MemorySink::default();
+    capture_files(base, &root, CaptureRequest::default(), &mut sink, &())
+        .map(|outcome| outcome.payload)
+}
+
+fn captured_paths(payload: &JsonValue) -> Vec<String> {
+    field(payload, "entries")
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| field(e, "path").as_str().unwrap().to_string())
+        .collect()
+}
+
+/// The ignore rules apply BEFORE the portability check on names. A colon
+/// (an ISO timestamp in a log name), a trailing dot or a trailing space is
+/// legal on Linux but refused as unportable; when `.ckptignore` excludes
+/// such a path the capture must skip it, or the refusal's own remedy
+/// ("exclude that path in .ckptignore") could never work.
+#[test]
+fn an_ignored_unportable_name_is_skipped_not_refused() {
+    let base = TempDir::new("ignored-unportable");
+    std::fs::write(base.path().join("run-2026-11-02T10:00.log"), b"x").unwrap();
+    std::fs::create_dir(base.path().join("cache.")).unwrap();
+    std::fs::write(base.path().join("cache./a"), b"a").unwrap();
+    std::fs::write(base.path().join("keep.txt"), b"k").unwrap();
+
+    let payload = capture_with_ignore(base.path(), "*.log\ncache./\n").unwrap();
+    assert_eq!(captured_paths(&payload), [".ckptignore", "keep.txt"]);
+}
+
+/// A name that is NOT ignored still refuses, naming the exact path and a
+/// `.ckptignore` line that excludes exactly it; adding that line lets the
+/// capture through.
+#[test]
+fn an_unportable_name_refuses_naming_the_path_and_a_line_that_excludes_it() {
+    for (dir, name) in [
+        ("logs", "run-2026-11-02T10:00.log"),
+        ("logs", "notes."),
+        ("logs", "draft "),
+        ("", "a\\b"),
+    ] {
+        let base = TempDir::new("unportable");
+        let rel = if dir.is_empty() {
+            name.to_string()
+        } else {
+            std::fs::create_dir(base.path().join(dir)).unwrap();
+            format!("{dir}/{name}")
+        };
+        std::fs::write(base.path().join(&rel), b"x").unwrap();
+        std::fs::write(base.path().join("keep.txt"), b"k").unwrap();
+
+        let err = capture_with_ignore(base.path(), "").unwrap_err();
+        assert_eq!(err.code, "files/unreadable-directory", "{err}");
+        assert_eq!(err.detail.get("path"), Some(&JsonValue::from(rel.as_str())));
+        assert_eq!(
+            err.detail.get("code"),
+            Some(&JsonValue::from("invalid-name"))
+        );
+        let line = err
+            .detail
+            .get("pattern")
+            .and_then(JsonValue::as_str)
+            .unwrap_or_else(|| panic!("no suggested pattern: {err:?}"))
+            .to_string();
+        assert!(err.message.contains(&line), "{err}");
+
+        let payload = capture_with_ignore(base.path(), &format!("{line}\n"))
+            .unwrap_or_else(|e| panic!("the suggested line {line:?} did not exclude {rel:?}: {e}"));
+        assert_eq!(captured_paths(&payload), [".ckptignore", "keep.txt"]);
+    }
+}
+
+/// A non-UTF-8 name: the refusal names the entry itself, its invalid bytes
+/// escaped as `\xNN`, not just its parent directory. The ignore rules match
+/// that escaped spelling, so both a wildcard and the suggested exact line
+/// exclude it.
+#[test]
+fn a_non_utf8_name_is_named_escaped_and_can_be_ignored() {
+    use std::os::unix::ffi::OsStrExt;
+    let base = TempDir::new("non-utf8");
+    std::fs::create_dir(base.path().join("logs")).unwrap();
+    let name = std::ffi::OsStr::from_bytes(b"caf\xe9.log");
+    if std::fs::write(base.path().join("logs").join(name), b"x").is_err() {
+        return; // a filesystem that insists on UTF-8 names cannot hold the fixture
+    }
+    std::fs::write(base.path().join("keep.txt"), b"k").unwrap();
+
+    let err = capture_with_ignore(base.path(), "").unwrap_err();
+    assert_eq!(err.code, "files/unreadable-directory", "{err}");
+    assert_eq!(
+        err.detail.get("path"),
+        Some(&JsonValue::from("logs/caf\\xe9.log"))
+    );
+    assert_eq!(
+        err.detail.get("code"),
+        Some(&JsonValue::from("invalid-name"))
+    );
+    assert!(err.message.contains("logs/caf\\xe9.log"), "{err}");
+    let line = err
+        .detail
+        .get("pattern")
+        .and_then(JsonValue::as_str)
+        .unwrap()
+        .to_string();
+    assert_eq!(line, "/logs/caf\\xe9.log");
+
+    for body in ["*.log\n".to_string(), format!("{line}\n")] {
+        let payload = capture_with_ignore(base.path(), &body).unwrap();
+        assert_eq!(
+            captured_paths(&payload),
+            [".ckptignore", "keep.txt"],
+            "{body}"
+        );
+    }
+}
+
 /// An unreadable FILE refuses typed too (`files/unreadable-file`).
 #[test]
 fn unreadable_file_refuses_typed() {
