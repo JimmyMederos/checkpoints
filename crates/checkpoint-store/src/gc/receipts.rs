@@ -646,7 +646,7 @@ struct PackSalvage {
 /// Publish each intact entry of a damaged stranded pack at its loose
 /// address (skipping an address already filled: content-addressed, so the
 /// same object), then record what was salvaged and what was not in
-/// `gc/<run>/salvage-<pack>.json` of the first claiming run. The copies are
+/// `gc/<run>/salvage-<pack>.json` of every run that holds a copy. The copies are
 /// left untouched. Every step is idempotent, so a crash part-way is
 /// finished by the next run.
 fn salvage_pack(
@@ -711,11 +711,19 @@ fn salvage_pack(
         ),
         ("at", JsonValue::from(iso_ms_utc(now as i64))),
     ]);
-    write_plain(
-        authority,
-        &format!("gc/{}/salvage-{}.json", plan.copies[0].run, plan.name),
-        JsonValue::Object(row.clone()),
-    )?;
+    // Every run that holds a copy keeps the receipt, so receipt retention
+    // keeps every copy (prune skips a run that holds one), not only the
+    // first claiming run's.
+    let mut runs: Vec<&str> = plan.copies.iter().map(|copy| copy.run.as_str()).collect();
+    runs.sort_unstable();
+    runs.dedup();
+    for run in runs {
+        write_plain(
+            authority,
+            &format!("gc/{run}/salvage-{}.json", plan.name),
+            JsonValue::Object(row.clone()),
+        )?;
+    }
     Ok(JsonValue::Object(row))
 }
 

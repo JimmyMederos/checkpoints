@@ -361,9 +361,9 @@ pub enum Judgement {
 /// exits first (`pthread_exit`) the process reads as a zombie at
 /// `/proc/<pid>` while its other threads run on. A thread that has exited is
 /// skipped; a process none of whose threads lives holds nothing.
-/// Descriptors are read for the first live thread and again for any thread
-/// whose descriptor list differs (an unshared table); `maps` is the same for
-/// every thread and is read through a live one. `maps` longer than
+/// Every live thread's descriptors are read (a table of its own can reuse
+/// the numbers of the shared one); `maps` is the same for every thread and
+/// is read through a live one whose `maps` is not empty. `maps` longer than
 /// [`MAX_MAPS_BYTES`] is unreadable, never clear.
 #[cfg(target_os = "linux")]
 pub fn judge_process(proc_dir: &std::path::Path, tree: &[u8]) -> Judgement {
@@ -385,7 +385,6 @@ pub fn judge_process(proc_dir: &std::path::Path, tree: &[u8]) -> Judgement {
         }
     }
     task_dirs.sort();
-    let mut fd_lists: Vec<Vec<std::ffi::OsString>> = Vec::new();
     let mut maps_read = false;
     'tasks: for task in &task_dirs {
         for how in ["cwd", "root"] {
@@ -400,36 +399,29 @@ pub fn judge_process(proc_dir: &std::path::Path, tree: &[u8]) -> Judgement {
                 Err(_) => return Judgement::Unreadable,
             }
         }
+        // Every thread's descriptors are read: a thread with a table of its
+        // own (`unshare(CLONE_FILES)`) can hold the same numbers as the
+        // others for different files, so equal lists prove nothing.
         let fd_dir = task.join("fd");
-        let mut names: Vec<std::ffi::OsString> = match std::fs::read_dir(&fd_dir) {
-            Ok(entries) => {
-                let mut names = Vec::new();
-                for entry in entries {
-                    match entry {
-                        Ok(entry) => names.push(entry.file_name()),
-                        Err(_) => return Judgement::Unreadable,
-                    }
-                }
-                names
-            }
+        let entries = match std::fs::read_dir(&fd_dir) {
+            Ok(entries) => entries,
             Err(err) if vanished(&err) => continue 'tasks,
             Err(_) => return Judgement::Unreadable,
         };
-        names.sort();
-        if !fd_lists.contains(&names) {
-            for name in &names {
-                match std::fs::read_link(fd_dir.join(name)) {
-                    Ok(target) if under(tree, target.as_os_str().as_bytes()) => {
-                        let path = target.as_os_str().as_bytes().to_vec();
-                        return Judgement::Holds { how: "fd", path };
-                    }
-                    Ok(_) => {}
-                    // Closed between the listing and the read: not a hold.
-                    Err(err) if vanished(&err) => {}
-                    Err(_) => return Judgement::Unreadable,
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return Judgement::Unreadable;
+            };
+            match std::fs::read_link(entry.path()) {
+                Ok(target) if under(tree, target.as_os_str().as_bytes()) => {
+                    let path = target.as_os_str().as_bytes().to_vec();
+                    return Judgement::Holds { how: "fd", path };
                 }
+                Ok(_) => {}
+                // Closed between the listing and the read: not a hold.
+                Err(err) if vanished(&err) => {}
+                Err(_) => return Judgement::Unreadable,
             }
-            fd_lists.push(names);
         }
         if !maps_read {
             let mut maps = Vec::new();
@@ -437,6 +429,10 @@ pub fn judge_process(proc_dir: &std::path::Path, tree: &[u8]) -> Judgement {
                 .and_then(|file| file.take(MAX_MAPS_BYTES + 1).read_to_end(&mut maps));
             match read {
                 Ok(_) if maps.len() as u64 > MAX_MAPS_BYTES => return Judgement::Unreadable,
+                // A thread past `exit_mm` reads an empty `maps` while its
+                // cwd and descriptors still answer: that says nothing about
+                // the process's mappings, so another live thread is asked.
+                Ok(_) if maps.is_empty() => {}
                 Ok(_) => {
                     maps_read = true;
                     if let Some(path) = maps

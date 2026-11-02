@@ -674,6 +674,34 @@ fn a_stranded_pack_whose_body_rotted_is_never_restored() {
     assert!(!root.join("gc/gc-0-old").exists(), "released, then pruned");
     std::fs::remove_dir_all(root).unwrap();
 
+    // Two runs each hold a rotted copy: every run holding a copy keeps the
+    // receipt, so retention keeps BOTH copies, not only the first run's.
+    let root = fixture();
+    let survivor_path = survivor(&root);
+    let bytes = std::fs::read(&survivor_path).unwrap();
+    let orphan = b"another orphan the runs meant to collect\n".to_vec();
+    let (good, name) = checkpoint_cas::pack::encode_pack(&[(&bytes, 1_000), (&orphan, 1_000)]);
+    let mut rotted = good.clone();
+    rotted[header + entry_header + bytes.len() + entry_header] ^= 0xff;
+    std::fs::remove_file(&survivor_path).unwrap();
+    let staged_a = strand_pack(&root, "gc-0-old-a", &name, &rotted);
+    let staged_b = strand_pack(&root, "gc-0-old-b", &name, &rotted);
+    gc_once(&root).expect("salvage across two runs");
+    for _ in 0..12 {
+        gc_once(&root).expect("GC keeps working");
+    }
+    for (run, staged) in [("gc-0-old-a", &staged_a), ("gc-0-old-b", &staged_b)] {
+        assert!(staged.is_file(), "{run}'s copy outlives retention");
+        assert!(
+            root.join("gc")
+                .join(run)
+                .join(format!("salvage-{name}.json"))
+                .is_file(),
+            "{run} holds the receipt"
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+
     // Two copies that both verify but differ in a header byte no index
     // covers: either serves the same verified objects, so one is restored.
     let root = fixture();

@@ -278,14 +278,22 @@ fn command_of(dir: &Path) -> String {
 
 /// What `sudo -n` prints for each pid: `pid NUL kind NUL text NUL`, where
 /// kind is `cwd`, `root`, `fd` (one record per descriptor) or `maps` (the
-/// whole file). Only reads: `readlink` and `cat` on `/proc`. A pid that
-/// exits meanwhile prints nothing.
+/// whole file), for EVERY thread under `/proc/<pid>/task` (a thread can
+/// have a cwd, root or descriptor table of its own, and a leader that
+/// exited first leaves `/proc/<pid>/cwd` gone while its threads run on; an
+/// empty `maps`, a thread past `exit_mm`, is not printed), then `clear` once
+/// the pid has been looked at. Only reads: `readlink` and `cat` on `/proc`.
+/// A pid that exits before it is looked at prints nothing. The
+/// `ckpt-holder-scan` helper replaces this where it is installed.
 const SUDO_SCAN: &str = r#"for p in "$@"; do
 d=/proc/$p
 [ -d "$d" ] || continue
-for k in cwd root; do t=$(readlink "$d/$k") && printf '%s\0%s\0%s\0' "$p" "$k" "$t"; done
-for f in "$d"/fd/*; do t=$(readlink "$f") && printf '%s\0fd\0%s\0' "$p" "$t"; done
-m=$(cat "$d/maps") && printf '%s\0maps\0%s\0' "$p" "$m"
+for t in "$d"/task/*; do
+for k in cwd root; do l=$(readlink "$t/$k") && printf '%s\0%s\0%s\0' "$p" "$k" "$l"; done
+for f in "$t"/fd/*; do l=$(readlink "$f") && printf '%s\0fd\0%s\0' "$p" "$l"; done
+m=$(cat "$t/maps") && [ -n "$m" ] && printf '%s\0maps\0%s\0' "$p" "$m"
+done
+printf '%s\0clear\0\0' "$p"
 done"#;
 
 /// The path a helper verdict carries, or a placeholder when it did not

@@ -49,6 +49,7 @@ fn known_posix_filesystems_are_exact() {
         (0x5846_5342_u32, "xfs (ascii-ci)"),
         (0x2FC1_2FC1, "zfs (casesensitivity)"),
         (0x794C_7630, "overlayfs (over either)"),
+        (0xF15F, "ecryptfs (plaintext names over either)"),
     ] {
         assert!(NameSemantics::linux_type_may_fold(magic), "{what}");
         assert!(
@@ -63,7 +64,6 @@ fn known_posix_filesystems_are_exact() {
         0x0102_1994,
         0x8584_58F6,
         0xCA45_1A4E,
-        0xF15F,
     ] {
         assert!(
             NameSemantics::linux_type_folds_only_by_flag(magic),

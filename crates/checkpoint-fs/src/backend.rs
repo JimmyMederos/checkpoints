@@ -244,8 +244,8 @@ impl NameSemantics {
     ///   ntfs-3g and exfat-fuse and cannot be told apart from `f_type`):
     ///   case-insensitive with Win32 names.
     /// - Known POSIX (the default): ext2/3/4, f2fs, btrfs, tmpfs, ramfs,
-    ///   bcachefs, ecryptfs ([`Self::linux_type_folds_only_by_flag`]) and
-    ///   xfs, zfs, overlayfs ([`Self::linux_type_may_fold`]). Several CAN
+    ///   bcachefs ([`Self::linux_type_folds_only_by_flag`]) and
+    ///   xfs, zfs, overlayfs, ecryptfs ([`Self::linux_type_may_fold`]). Several CAN
     ///   fold (casefold directories; xfs ascii-ci, zfs casesensitivity, an
     ///   overlay over either): the caller asks the directory itself
     ///   (`FS_CASEFOLD_FL`, and for the second group a case probe that folds
@@ -283,7 +283,7 @@ impl NameSemantics {
 
     /// Known POSIX types that fold case ONLY through a per-directory flag
     /// (`FS_CASEFOLD_FL`: ext4, f2fs, tmpfs, bcachefs), or never (btrfs,
-    /// ramfs, ecryptfs, which stacks and encrypts names): with the flag
+    /// ramfs): with the flag
     /// clear, a directory there is exact.
     pub fn linux_type_folds_only_by_flag(f_type: u32) -> bool {
         matches!(
@@ -294,19 +294,20 @@ impl NameSemantics {
             | 0x0102_1994 // TMPFS_MAGIC
             | 0x8584_58F6 // RAMFS_MAGIC
             | 0xCA45_1A4E // BCACHEFS_SUPER_MAGIC
-            | 0xF15F // ECRYPTFS_SUPER_MAGIC
         )
     }
 
     /// Known POSIX types that CAN fold case filesystem-wide without a flag
     /// to read (xfs ascii-ci, zfs casesensitivity=insensitive|mixed, an
-    /// overlay over either): only a case probe of the directory tells.
+    /// overlay or an ecryptfs with plaintext names over either): only a case
+    /// probe of the directory tells.
     pub fn linux_type_may_fold(f_type: u32) -> bool {
         matches!(
             f_type,
             0x5846_5342 // XFS_SUPER_MAGIC
             | 0x2FC1_2FC1 // ZFS_SUPER_MAGIC
             | 0x794C_7630 // OVERLAYFS_SUPER_MAGIC
+            | 0xF15F // ECRYPTFS_SUPER_MAGIC
         )
     }
 }

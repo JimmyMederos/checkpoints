@@ -547,8 +547,9 @@ impl DirHandle for StdDir {
             };
         }
         // A type that folds only through that flag (ext4, f2fs, tmpfs,
-        // btrfs, ramfs, bcachefs, ecryptfs) is exact here. One that can fold
-        // filesystem-wide without a flag (xfs ascii-ci, zfs, an overlay) is
+        // btrfs, ramfs, bcachefs) is exact here. One that can fold
+        // filesystem-wide without a flag (xfs ascii-ci, zfs, an overlay or
+        // ecryptfs over either) is
         // probed, and folds the boundaries when the probe cannot answer.
         if !NameSemantics::linux_type_may_fold(stat.f_type as u32) {
             return NameSemantics::default();
