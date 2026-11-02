@@ -62,6 +62,7 @@ fn cmd_ws_status(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cl
         Some(raw) => lexical_resolve(&cwd.join(raw)),
         None => lexical_resolve(&cwd),
     };
+    refuse_unless_a_directory(&root)?;
     let store: PathBuf = if parsed.flag("store").is_some() {
         resolve_store_root(parsed)?
     } else {
@@ -70,6 +71,29 @@ fn cmd_ws_status(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cl
     let status = workspace_status(&root, &store)?;
     emit(parsed, &status.to_json(), &status_lines(&status), stdout)?;
     Ok(if status.is_cannot_tell() { 3 } else { 0 })
+}
+
+/// A path that is not there, or not a directory, is a plain refusal naming
+/// it (`ws/no-such-path`, `ws/not-a-directory`, as `ws adopt` says), not the
+/// raw error of opening it. Anything else that stops a look is left to the
+/// status itself, which reports it as cannot-tell.
+fn refuse_unless_a_directory(root: &std::path::Path) -> Result<(), CliError> {
+    let shown = root.display().to_string();
+    let (code, message) = match std::fs::metadata(root) {
+        Ok(meta) if meta.is_dir() => return Ok(()),
+        Ok(_) => ("ws/not-a-directory", format!("{shown} is not a directory")),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (
+            "ws/no-such-path",
+            format!("{shown} does not exist (ws status looks at a working tree)"),
+        ),
+        Err(_) => return Ok(()),
+    };
+    Err(refusal(
+        code,
+        message,
+        JsonObject::from([("path", JsonValue::from(shown.as_str()))]),
+    )
+    .into())
 }
 
 pub(crate) fn short(id: &str) -> &str {

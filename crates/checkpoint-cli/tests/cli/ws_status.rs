@@ -162,6 +162,27 @@ fn ws_needs_a_known_subcommand() {
 }
 
 #[test]
+fn ws_status_of_a_path_that_is_not_a_tree_is_a_typed_refusal() {
+    let project = Project::new("no-path");
+    let out = project.ckpt(&["ws", "status", "nowhere"]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.starts_with("REFUSED [ws/no-such-path]") && out.stderr.contains("nowhere"),
+        "{}",
+        out.stderr
+    );
+    assert!(!out.stderr.contains("open root failed"), "{}", out.stderr);
+    std::fs::write(project.0.join("a-file"), "x").unwrap();
+    let out = project.ckpt(&["ws", "status", "a-file"]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.starts_with("REFUSED [ws/not-a-directory]"),
+        "{}",
+        out.stderr
+    );
+}
+
+#[test]
 fn the_usage_text_lists_the_ws_namespace() {
     let project = Project::new("help");
     let overview = project.ckpt(&["--help"]);
