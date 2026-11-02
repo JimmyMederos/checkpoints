@@ -613,6 +613,89 @@ fn pack_case(seam: &str, scale: usize) {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A child GC paused at `gc:transition-staged-before-unlink` and killed
+/// there: the one object it moved out is stranded in its run's `removals/`.
+fn kill_at_transition(root: &Path, tag: &str) {
+    let signal = root.with_extension(format!("{tag}-signal"));
+    let release = root.with_extension(format!("{tag}-release"));
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--probe", root.to_str().unwrap()])
+        .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
+        .env("CHECKPOINT_PAUSE_AT", "gc:transition-staged-before-unlink")
+        .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
+        .env("CHECKPOINT_PAUSE_RELEASE", &release)
+        .env("CHECKPOINT_RS_NOW_MS", CLOCK)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !signal.exists() {
+        assert!(Instant::now() < deadline, "transition pause did not engage");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    child.kill().unwrap();
+    assert!(!child.wait().unwrap().success());
+    let _ = std::fs::remove_file(signal);
+}
+
+/// H124: two runs killed one after the other. The second recovers the
+/// first, re-marks, decides to collect the SAME unreachable objects and is
+/// killed before it closes the first, so two pending runs claim one
+/// canonical target (and, at the transition window, both hold a stranded
+/// copy of it). A cold third run must recover both, close both and finish
+/// the collection — never refuse `gc/cannot-assess` forever.
+fn double_crash_case(seam: &str, scale: usize) {
+    let root = fixture(&format!("double-{}-{scale}", seam.replace(':', "-")));
+    let packed = seam.starts_with("gc:pack-");
+    let (loose, orphans, survivor) = if packed {
+        let (_pack, orphans, survivor) = add_packed_garbage(&root, scale);
+        (Vec::new(), orphans, Some(survivor))
+    } else {
+        let (record_count, blob_count) = match seam {
+            "gc:blob-deleted-index-unwritten" => (0, scale + 1),
+            _ => (scale, scale),
+        };
+        let (records, blobs) = add_garbage(&root, record_count, blob_count);
+        (records.into_iter().chain(blobs).collect(), Vec::new(), None)
+    };
+    if seam == "transition" {
+        kill_at_transition(&root, "first");
+        kill_at_transition(&root, "second");
+    } else {
+        killed_probe(&root, seam);
+        killed_probe(&root, seam);
+    }
+    let runs = run_dirs(&root);
+    assert_eq!(runs.len(), 2, "{seam}: two interrupted runs");
+    assert!(
+        runs.iter().all(|run| !run.join("done.json").exists()),
+        "{seam}: neither run closed"
+    );
+
+    plain_resume(&root);
+
+    for run in &runs {
+        assert!(run.join("done.json").is_file(), "{seam}: {run:?} closed");
+    }
+    assert!(
+        loose.iter().all(|path| !path.exists()),
+        "{seam}: survivors after resume: {:?}",
+        loose
+            .iter()
+            .filter(|path| path.exists())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        orphans.iter().all(|id| !readable(&root, id)),
+        "{seam}: orphans survived the resume"
+    );
+    if let Some(survivor) = survivor {
+        assert!(readable(&root, &survivor), "{seam}: survivor lost");
+    }
+    // And GC is not wedged: a further run succeeds too.
+    plain_resume(&root);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--probe") {
@@ -638,6 +721,17 @@ fn main() {
     }
     for scale in [2, 3] {
         recovery_publication_kill_case(scale);
+    }
+    for seam in [
+        "gc:receipts-written-nothing-swept",
+        "gc:blob-deleted-index-unwritten",
+        "gc:pack-replacements-durable-old-present",
+        "gc:pack-old-staged-unfinished",
+        "transition",
+    ] {
+        for scale in [1, 3] {
+            double_crash_case(seam, scale);
+        }
     }
     println!("ok - all GC crash prefixes and cold resumes are truthful");
 }
