@@ -514,6 +514,15 @@ pub(crate) fn cmd_ws_run(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
             JsonObject::new(),
         )
     })?;
+    // The command's arguments, the start marker's path included, must reach
+    // it as given: a systemd-run that expands `$NAME` is told not to.
+    let verbatim = session::systemd_run_verbatim_args().map_err(|why| {
+        refusal(
+            "ws/run-unsupported",
+            format!("whether systemd-run passes the command's arguments on as given cannot be told: {why}"),
+            JsonObject::new(),
+        )
+    })?;
     // An earlier session must be shown to have ended before a new one.
     let ended = match &record.session {
         None => None,
@@ -563,6 +572,7 @@ pub(crate) fn cmd_ws_run(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
     sweep_start_markers(&opened.root);
     let child = std::process::Command::new("systemd-run")
         .args(["--user", "--scope", "--quiet", "--collect"])
+        .args(&verbatim)
         .arg(format!("--unit={unit}"))
         .args(["--", "/bin/sh", "-c", START_WRAPPER])
         .arg(&started)
@@ -655,8 +665,9 @@ pub(crate) fn cmd_ws_run(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
 /// shell can tell will not run is refused before the marker, and a marker
 /// seen means the command started.
 ///
-/// systemd-run expands `$NAME` and `${...}` in its arguments, so the script
-/// uses positional parameters only (`$0`, `$1`.., `$@`).
+/// systemd-run is told not to expand `$NAME` in its arguments where it would
+/// (see `session::systemd_run_verbatim_args`); the script uses positional
+/// parameters only (`$0`, `$1`.., `$@`) all the same.
 const START_WRAPPER: &str = r##"set -- "$(command -v "$1")" "$@"
 [ -n "$1" ] || { echo "ckpt ws run: $2: command not found" >&2; exit 127; }
 case $1 in

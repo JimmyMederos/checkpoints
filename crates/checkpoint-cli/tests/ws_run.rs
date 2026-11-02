@@ -127,6 +127,40 @@ fn the_command_runs_in_the_tree_returns_its_exit_code_and_its_end_releases_the_w
     assert!(released(&sb, &id));
 }
 
+/// systemd-run (254 and later) expands `$NAME`, `${NAME}` and `$$` in every
+/// argument of a scope's command. The command's arguments reach it as
+/// typed, and a store whose path holds a `$` still gets its start marker.
+#[test]
+fn dollar_signs_reach_the_command_as_typed() {
+    if !user_systemd("run-dollars") {
+        return;
+    }
+    let sb = Sandbox::new("ws-run-$HOME-$$-${USER}");
+    assert!(sb.0.to_str().unwrap().contains("$HOME"));
+    let tree = sb.tree("w1");
+    let id = sb.adopt(&tree);
+    let typed = "$HOME ${USER} $$ $1";
+    let out = sb.ckpt(&[
+        "ws",
+        "run",
+        "w1",
+        "--",
+        "sh",
+        "-c",
+        "printf '%s' \"$1\" > said.txt",
+        "sh",
+        typed,
+    ]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(!out.stderr.contains("did not start"), "{}", out.stderr);
+    assert_eq!(
+        std::fs::read_to_string(tree.join("said.txt")).unwrap(),
+        typed
+    );
+    assert_eq!(session_of(&sb, &id), None);
+    assert!(released(&sb, &id), "its end is a release");
+}
+
 #[test]
 fn a_child_left_running_keeps_the_session_until_it_ends_whatever_the_agent_did() {
     if !user_systemd("run-child") || !sudo_ok("run-child") {
