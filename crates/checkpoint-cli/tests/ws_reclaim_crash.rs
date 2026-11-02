@@ -98,6 +98,7 @@ fn git_world(tag: &str) -> World {
         id,
         expected: pairs(&[
             (".ckptignore", "target/\n"),
+            (".gitignore", "target/\n"),
             ("notes/todo.md", "remember the milk\n"),
             ("src/main.rs", "fn main() { println!(\"edited\"); }\n"),
         ]),

@@ -290,7 +290,7 @@ fn an_untracked_file_under_an_ignored_path_is_refused_not_deleted() {
         };
         write(&dir, new_work, body);
         // Build output git ignores too: deleting it is the point of reclaim.
-        write(&dir, ".gitignore", "/build/\n");
+        write(&dir, ".gitignore", "target/\n/build/\n");
         write(&dir, "build/out.class", "compiled\n");
         let status = git(&dir, &["status", "--porcelain", "--untracked-files=all"]);
         assert!(status.contains("NewWork.java"), "{shape}: {status}");

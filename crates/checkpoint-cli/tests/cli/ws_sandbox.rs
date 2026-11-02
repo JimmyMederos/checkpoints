@@ -265,12 +265,15 @@ pub fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 /// A repository `<ws>/<name>-repo` with one commit holding `.ckptignore`
-/// (ignoring `target/`) and `src/main.rs`, on branch `main`.
+/// and `.gitignore` (both ignoring `target/`: build output git would list
+/// as untracked is refused under an ignored path, H123) and `src/main.rs`,
+/// on branch `main`.
 pub fn repo(sb: &Sandbox, name: &str) -> PathBuf {
     let dir = sb.0.join("repos").join(name);
     fs::create_dir_all(&dir).unwrap();
     git(&dir, &["init", "-q", "-b", "main"]);
     write(&dir, ".ckptignore", "target/\n");
+    write(&dir, ".gitignore", "target/\n");
     write(&dir, "src/main.rs", "fn main() {}\n");
     git(&dir, &["add", "-A"]);
     git(&dir, &["commit", "-q", "-m", "one"]);
