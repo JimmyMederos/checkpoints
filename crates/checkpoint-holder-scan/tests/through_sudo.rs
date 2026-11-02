@@ -1,6 +1,8 @@
 //! The helper as `ckpt` runs it: through `sudo -n`. These need passwordless
 //! sudo and print SKIPPED without it, like the other privileged tests.
 
+#![cfg(target_os = "linux")]
+
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 

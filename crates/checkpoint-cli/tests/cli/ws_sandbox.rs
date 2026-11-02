@@ -299,7 +299,8 @@ pub fn dirty(tree: &Path) {
 }
 
 /// A directory under the sandbox holding one executable `name` that never
-/// answers, to put ahead on PATH.
+/// answers, to put ahead on PATH. Unix only: it is a shell script.
+#[cfg(unix)]
 pub fn hanging(sb: &Sandbox, name: &str) -> PathBuf {
     let bin = sb.0.join("hangbin");
     write(&bin, name, "#!/bin/sh\nexec sleep 300\n");

@@ -35,6 +35,7 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(target_os = "linux")]
 use std::path::PathBuf;
 
 /// The most pids one run accepts; a scan names the user's uninspectable
@@ -132,6 +133,7 @@ pub fn stat_start_time(stat: &str) -> Option<u64> {
 
 /// Who a pid is right now: its real uid and start time. `None` when it is
 /// gone or unreadable.
+#[cfg(target_os = "linux")]
 fn identity(pid: u32) -> Option<(u32, u64)> {
     let dir = PathBuf::from(format!("/proc/{pid}"));
     let status = std::fs::read_to_string(dir.join("status")).ok()?;
@@ -139,6 +141,7 @@ fn identity(pid: u32) -> Option<(u32, u64)> {
     Some((status_uid(&status, 0)?, stat_start_time(&stat)?))
 }
 
+#[cfg(target_os = "linux")]
 fn record(out: &mut Vec<u8>, pid: u32, kind: &str, text: &[u8]) {
     out.extend_from_slice(pid.to_string().as_bytes());
     out.push(0);
@@ -148,6 +151,7 @@ fn record(out: &mut Vec<u8>, pid: u32, kind: &str, text: &[u8]) {
     out.push(0);
 }
 
+#[cfg(target_os = "linux")]
 fn scan_one(pid: u32, uid: u32, out: &mut Vec<u8>) {
     use std::io::Read;
     use std::os::unix::ffi::OsStrExt;
@@ -183,6 +187,11 @@ fn scan_one(pid: u32, uid: u32, out: &mut Vec<u8>) {
         out.extend_from_slice(&mine);
     }
 }
+
+/// Linux only: elsewhere there is no `/proc` to read, and [`run`] refuses
+/// before it gets here (the effective uid cannot be read).
+#[cfg(not(target_os = "linux"))]
+fn scan_one(_pid: u32, _uid: u32, _out: &mut Vec<u8>) {}
 
 #[cfg(test)]
 mod tests {
@@ -242,6 +251,7 @@ mod tests {
         assert_eq!(stat_start_time(&stat), Some(22));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn this_process_identity_is_readable() {
         let me = std::process::id();
