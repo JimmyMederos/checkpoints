@@ -167,6 +167,7 @@ fn history_protocol_code_vocabulary_is_exact() {
         "record/bad-parents",
         "record/bad-reference",
         "record/cycle",
+        "record/misfiled",
         "record/missing",
         "state/bad-manifest",
         "store/empty",

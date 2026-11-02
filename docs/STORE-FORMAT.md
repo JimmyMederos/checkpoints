@@ -192,6 +192,12 @@ available; see the README's History section).
   minted_record_verifies_and_decodes`, `content_tamper_fails_id_check`,
   `derived_key_tamper_fails_integrity_check`, `derived_keys_exclusion_is_exact`;
   `salvage/tests/hostile.rs :: tampered_record_fails_id_and_serial_tamper_fails_integrity`.
+- R3a. A read is bound to the id it was asked for: a record that verifies on
+  its own but is filed under another id (`records/<hh>/<X>.json` holding
+  record Y) is `record/misfiled`, which verify reports DAMAGED. Salvage
+  re-files such a record under its verified id. Tests: `history/tests/hostile.rs
+  :: a_record_filed_under_another_id_is_refused_not_served`;
+  `integrity/tests/verify.rs :: a_record_filed_under_another_records_id_is_damaged_not_intact`.
 - R4. Hashes verify over the **parsed** object, not the file bytes: a record
   file with non-canonical whitespace or key order still verifies if its content
   hashes match. Byte-canonicality is a write-side property. **Format-locked

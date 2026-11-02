@@ -379,3 +379,51 @@ fn ordinary_store_reads_through_the_rooted_path() {
     let journal = JournalReader::new(&root);
     assert_eq!(journal.scan().unwrap().rows.len(), 1);
 }
+
+/// H123: a valid record Y copied to X's filename verifies on its own (both
+/// hashes are over Y's content), so a read that checks only self-consistency
+/// served Y as X. The read is bound to the id it was asked for: a typed
+/// `record/misfiled` refusal naming both ids, from `read` and
+/// `read_if_present` alike.
+#[test]
+fn a_record_filed_under_another_id_is_refused_not_served() {
+    let root = temp_store("record-misfiled");
+    let paths = paths_of(&root);
+    let x = mint_record(
+        &paths,
+        "2026-01-01T00:00:00.000Z",
+        &[],
+        JsonObject::new(),
+        "x",
+    );
+    let y = mint_record(
+        &paths,
+        "2026-01-02T00:00:00.000Z",
+        &[],
+        JsonObject::new(),
+        "y",
+    );
+    let path_of = |id: &str| paths.records_dir.join(&id[..2]).join(format!("{id}.json"));
+    std::fs::copy(path_of(&y.id), path_of(&x.id)).unwrap();
+
+    let records = RecordStoreReader::new(&paths.records_dir);
+    let x_id = RecordId::new(x.id.clone()).unwrap();
+    let err = records.read(&x_id).unwrap_err();
+    assert_eq!(code_of(&err), "record/misfiled");
+    let checkpoint_history::Error::Checkpoint(refusal) = &err else {
+        panic!("typed refusal: {err:?}");
+    };
+    assert_eq!(
+        refusal.detail.get("id").and_then(JsonValue::as_str),
+        Some(x.id.as_str())
+    );
+    assert_eq!(
+        refusal.detail.get("found").and_then(JsonValue::as_str),
+        Some(y.id.as_str())
+    );
+    let err = records.read_if_present(&x_id).unwrap_err();
+    assert_eq!(code_of(&err), "record/misfiled");
+    // The record at its own name still reads.
+    let y_id = RecordId::new(y.id.clone()).unwrap();
+    assert_eq!(records.read(&y_id).unwrap().id().as_str(), y.id);
+}
