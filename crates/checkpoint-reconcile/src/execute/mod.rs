@@ -244,7 +244,13 @@ pub fn confirm_plan(
                 "restore/unusual-delete-set"
             },
             "refusing to confirm without a second confirmation: this delete set is unusual or cannot be assessed",
-            JsonObject::new(),
+            JsonObject::from([(
+                "recover",
+                JsonValue::from(
+                    "look at what it would delete with --dry-run; if that is what you want, run it \
+                     again with --confirm-unusual (beside --yes)",
+                ),
+            )]),
         ));
     }
     Ok(ConsentToken {

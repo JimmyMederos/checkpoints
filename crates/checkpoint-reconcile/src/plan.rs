@@ -585,7 +585,7 @@ pub fn plan_reconcile(
                     (
                         "recover",
                         JsonValue::Str(
-                            "restore into the original root, or pass accept_different_root to override"
+                            "restore into the original root, or add --accept-different-root to restore into this one (ReconcilePolicy::accept_different_root)"
                                 .to_string(),
                         ),
                     ),

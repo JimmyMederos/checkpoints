@@ -79,12 +79,17 @@ fn one_selector<'a>(parsed: &'a ParsedArgs, verb: &str) -> Result<&'a str, CliEr
 pub(crate) fn cmd_ws_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
     let selector = one_selector(parsed, "save")?;
     let opened = resolve_store(parsed)?;
-    let _restore_hold = checkpoint_verbs::interrupted::refuse_while_restore_open(
-        &opened.root,
-        "ws/interrupted-restore-present",
-    )?;
     let registry = Registry::open(&opened.root);
     let record = registry.resolve(selector)?;
+    // Refused only when the workspace is, holds or sits inside the
+    // interrupted restore's directory, or its head is one the record relies
+    // on (HAZARDS H126, R7).
+    let _restore_hold = checkpoint_verbs::interrupted::refuse_while_restore_open_unless_beside(
+        &opened.root,
+        "ws/interrupted-restore-present",
+        std::path::Path::new(&record.path),
+        reclaim::head_name(&record.workspace_id),
+    )?;
     let ident = reclaim::identity_from(opened.config.project_id(), opened.config.root_id());
     let outcome = reclaim::save_workspace(&registry, &ident, &record)?;
     emit(
