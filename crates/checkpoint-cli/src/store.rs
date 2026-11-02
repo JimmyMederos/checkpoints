@@ -24,6 +24,26 @@ pub const KEY_ID: &str = "checkpoint-env";
 pub const KEY_VERSION: i64 = 1;
 /// The variable that carries the sealing key.
 pub const ENV_KEY_VAR: &str = "CHECKPOINT_ENV_KEY";
+/// `1` turns the H125 legacy-key fallback off: only the documented key rule
+/// is tried. Unset, empty or `0` leaves it on; any other value refuses.
+pub const NO_LEGACY_KEYS_VAR: &str = "CHECKPOINT_NO_LEGACY_KEYS";
+
+/// Whether the retired key readings may be tried ([`NO_LEGACY_KEYS_VAR`]).
+fn legacy_keys_allowed() -> Result<bool, CliError> {
+    match std::env::var(NO_LEGACY_KEYS_VAR) {
+        Err(_) => Ok(true),
+        Ok(raw) => match raw.trim() {
+            "" | "0" => Ok(true),
+            "1" => Ok(false),
+            _ => Err(refusal(
+                "cli/usage",
+                format!("{NO_LEGACY_KEYS_VAR} takes 1 (no legacy key readings) or 0; got {raw:?}"),
+                JsonObject::from([("value", JsonValue::from(raw.as_str()))]),
+            )
+            .into()),
+        },
+    }
+}
 
 /// Test-only clock override (`CHECKPOINT_RS_NOW_MS`, epoch milliseconds).
 /// The history window, the graph's age verdicts and the reachability horizon
@@ -284,8 +304,16 @@ impl KeyInput {
     /// The key under the ONE documented rule
     /// ([`checkpoint_integrity::envelope::key_recipe`], the same for both
     /// routes), with the input's retired readings held back as lazy
-    /// fallbacks (H125).
+    /// fallbacks (H125) unless [`NO_LEGACY_KEYS_VAR`] turns them off.
     pub(crate) fn derive(&self, config: &StoreConfig) -> Result<Option<EnvKeyProvider>, CliError> {
+        self.derive_with(config, legacy_keys_allowed()?)
+    }
+
+    fn derive_with(
+        &self,
+        config: &StoreConfig,
+        allow_legacy: bool,
+    ) -> Result<Option<EnvKeyProvider>, CliError> {
         let Some(bytes) = self.bytes() else {
             return Ok(None);
         };
@@ -313,6 +341,7 @@ impl KeyInput {
             primary: StaticKeyProvider::new().insert(KEY_ID, &KEY_VERSION.to_string(), &material),
             legacy: legacy_key_recipes(bytes)
                 .into_iter()
+                .filter(|_| allow_legacy)
                 .map(|(rule, recipe)| LegacyKey {
                     rule,
                     recipe,
@@ -377,8 +406,19 @@ impl EnvKeyProvider {
             .get_or_init(|| match &candidate.recipe {
                 KeyRecipe::Raw(key) => Some(key.clone()),
                 KeyRecipe::Scrypt(text) => {
+                    // The cost parameters come from the store, which whoever
+                    // can write it controls (H128 bounds memory, not time).
+                    // A fallback is never worth more than the documented
+                    // cost: past the defaults the candidate is skipped and
+                    // the open fails as it would without it.
+                    let (salt, n, r, p) = kdf_params(&self.config).ok()?;
+                    if n > DEFAULT_SCRYPT_N || r > DEFAULT_SCRYPT_R || p > DEFAULT_SCRYPT_P {
+                        return None;
+                    }
                     self.scrypt_runs.set(self.scrypt_runs.get() + 1);
-                    stretch(text, &self.config).ok().map(Zeroizing::new)
+                    key_from_passphrase(text, &salt, n, r, p)
+                        .ok()
+                        .map(Zeroizing::new)
                 }
             })
             .as_ref()
@@ -403,7 +443,7 @@ impl KeyProvider for EnvKeyProvider {
     ) -> Option<Vec<u8>> {
         // Only for the id/version this provider answers at all: an envelope
         // sealed under another key id stays key-missing (cannot tell).
-        if !matches!(self.primary.get_key(key_id, key_version), Ok(Some(_))) {
+        if !self.primary.holds(key_id, key_version) {
             return None;
         }
         self.legacy_key(self.legacy.get(attempt)?)
@@ -415,7 +455,7 @@ impl KeyProvider for EnvKeyProvider {
         };
         if !self.warned.replace(true) {
             eprintln!(
-                "ckpt: warning: sealed values opened only under {}; to migrate, re-seal them with a key the current rule reads the same way (see `ckpt help options`), or pass the key that rule produced as 32 raw bytes in --key-file",
+                "ckpt: warning: sealed values opened only under {}; to migrate, re-seal them with a key the current rule reads the same way (see `ckpt help options`) or pass the key that rule produced as 32 raw bytes in --key-file, then set {NO_LEGACY_KEYS_VAR}=1 so the old reading is no longer accepted",
                 candidate.rule.describe()
             );
         }
@@ -557,6 +597,12 @@ pub fn load_key_provider(
 /// `keyFromPassphrase(text, Buffer.from(kdf.salt, "base64"), kdf)` — the
 /// store's own KDF block supplies salt and cost parameters.
 fn stretch(passphrase: &str, config: &StoreConfig) -> Result<Vec<u8>, CliError> {
+    let (salt, n, r, p) = kdf_params(config)?;
+    Ok(key_from_passphrase(passphrase, &salt, n, r, p)?)
+}
+
+/// The store's `settings.env_key_kdf`: salt and cost parameters, typed.
+fn kdf_params(config: &StoreConfig) -> Result<(Vec<u8>, u64, u32, u32), CliError> {
     let kdf = config
         .settings()
         .and_then(|s| s.get("env_key_kdf"))
@@ -581,7 +627,7 @@ fn stretch(passphrase: &str, config: &StoreConfig) -> Result<Vec<u8>, CliError> 
     let n = kdf_param(kdf, "N", DEFAULT_SCRYPT_N)?;
     let r = kdf_param(kdf, "r", DEFAULT_SCRYPT_R)?;
     let p = kdf_param(kdf, "p", DEFAULT_SCRYPT_P)?;
-    Ok(key_from_passphrase(passphrase, &salt, n, r, p)?)
+    Ok((salt, n, r, p))
 }
 
 /// One integer cost parameter of `settings.env_key_kdf`, absent = `default`.
@@ -815,15 +861,19 @@ mod tests {
     /// A decoded config whose KDF block is cheap (N = 2^10) so tests can
     /// stretch freely.
     fn cheap_kdf_config() -> StoreConfig {
+        kdf_config(1 << 10, 8, 1)
+    }
+
+    fn kdf_config(n: i64, r: i64, p: i64) -> StoreConfig {
         let kdf = JsonObject::from([
             ("algorithm", JsonValue::from("scrypt")),
             (
                 "salt",
                 JsonValue::from(checkpoint_integrity::b64::encode_standard(&[9u8; 16])),
             ),
-            ("N", JsonValue::Int(1 << 10)),
-            ("r", JsonValue::Int(8)),
-            ("p", JsonValue::Int(1)),
+            ("N", JsonValue::Int(n)),
+            ("r", JsonValue::Int(r)),
+            ("p", JsonValue::Int(p)),
         ]);
         let config = JsonObject::from([
             ("schema_version", JsonValue::from("1.0")),
@@ -955,5 +1005,122 @@ mod tests {
         let provider = env(key_b64);
         assert_eq!(opens(&provider, &[envelope]), 0);
         assert_eq!(provider.scrypt_runs(), 0);
+    }
+
+    /// Review of H125: a wrong 32-byte binary key file costs no scrypt at all
+    /// (the old environment reading is never offered for input no variable
+    /// could hold, and the old file reading agrees with the documented one).
+    #[test]
+    fn a_wrong_binary_key_file_runs_no_scrypt() {
+        let config = cheap_kdf_config();
+        let mut raw = vec![0xA5u8; 32];
+        raw[0] = 0xFF;
+        let provider = KeyInput::File(raw)
+            .derive_with(&config, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(opens(&provider, &sealed_under(&[8u8; 32])), 0);
+        assert_eq!(provider.scrypt_runs(), 0);
+
+        // A text 32-byte key file still gets the old environment reading
+        // (the same text may have been sealed through the variable).
+        let provider = KeyInput::File(b"0123456789abcdef0123456789abcdef".to_vec())
+            .derive_with(&config, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(opens(&provider, &sealed_under(&[8u8; 32])), 0);
+        assert_eq!(provider.scrypt_runs(), 1);
+    }
+
+    /// Review of H125: the store's cost parameters are untrusted; a fallback
+    /// stretch never runs above the documented defaults (it is skipped and
+    /// the open fails as without it). The documented key is unaffected.
+    #[test]
+    fn a_fallback_stretch_never_runs_above_the_default_cost() {
+        let key_b64 = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
+        // Cheap in absolute terms (so this test stays fast even if the cap
+        // broke), but p is above the default.
+        let costly = kdf_config(1 << 10, 8, 2);
+        let old_file = sealed_under(&stretch(key_b64, &costly).unwrap());
+        let provider = KeyInput::Environment(key_b64.to_string())
+            .derive_with(&costly, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(opens(&provider, &old_file), 0);
+        assert_eq!(provider.scrypt_runs(), 0);
+        // At the defaults' bounds the same fallback runs.
+        let cheap = cheap_kdf_config();
+        let old_file = sealed_under(&stretch(key_b64, &cheap).unwrap());
+        let provider = KeyInput::Environment(key_b64.to_string())
+            .derive_with(&cheap, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(opens(&provider, &old_file), 3);
+        assert_eq!(provider.scrypt_runs(), 1);
+    }
+
+    /// Values under the documented key and under a retired reading open in
+    /// one run (candidates are per value, nothing settles on one key), a
+    /// tampered value among them still fails, and the fallback is stretched
+    /// once. With the fallback turned off only the documented ones open.
+    #[test]
+    fn mixed_keys_open_per_value_and_tampering_still_fails() {
+        let config = cheap_kdf_config();
+        let key_b64 = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
+        let legacy = sealed_under(&stretch(key_b64, &config).unwrap());
+        let documented = sealed_under(&[7u8; 32]);
+        let mut tampered = documented[0].clone();
+        if let JsonValue::Object(object) = &mut tampered {
+            let mut tag = decode_lenient(object.get("tag").and_then(JsonValue::as_str).unwrap());
+            tag[0] ^= 1;
+            object.set(
+                "tag",
+                JsonValue::from(checkpoint_integrity::b64::encode_standard(&tag)),
+            );
+        }
+        // NAME_0 tampered (documented key), NAME_1 under the retired reading,
+        // NAME_2 under the documented key.
+        let order = [&tampered, &legacy[1], &documented[2]];
+        let provider = KeyInput::Environment(key_b64.to_string())
+            .derive_with(&config, true)
+            .unwrap()
+            .unwrap();
+        let opened: Vec<bool> = order
+            .iter()
+            .enumerate()
+            .map(|(i, envelope)| {
+                checkpoint_integrity::envelope::open_value(
+                    &provider,
+                    envelope,
+                    &JsonValue::from(format!("NAME_{i}")),
+                    &JsonValue::from("process"),
+                    Some(&JsonValue::from("cap")),
+                )
+                .is_ok()
+            })
+            .collect();
+        assert_eq!(opened, vec![false, true, true]);
+        assert_eq!(provider.scrypt_runs(), 1);
+
+        let strict = KeyInput::Environment(key_b64.to_string())
+            .derive_with(&config, false)
+            .unwrap()
+            .unwrap();
+        let opened: Vec<bool> = order
+            .iter()
+            .enumerate()
+            .map(|(i, envelope)| {
+                checkpoint_integrity::envelope::open_value(
+                    &strict,
+                    envelope,
+                    &JsonValue::from(format!("NAME_{i}")),
+                    &JsonValue::from("process"),
+                    Some(&JsonValue::from("cap")),
+                )
+                .is_ok()
+            })
+            .collect();
+        assert_eq!(opened, vec![false, false, true]);
+        assert_eq!(strict.scrypt_runs(), 0);
     }
 }
