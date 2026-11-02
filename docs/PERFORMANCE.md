@@ -198,8 +198,8 @@ preserved diagnostic paths. Tests impose no timing threshold.
 
 ```sh
 CARGO_TARGET_DIR="$WORK/perf-harness-target" cargo test --locked -p checkpoint-cli --test perf_harness -j2 -- --nocapture
-rustc --edition=2021 --test -D warnings scripts/perf/main.rs -o /path/on/a/local/disk
-/path/on/a/local/disk
+rustc --edition=2021 --test -D warnings scripts/perf/main.rs -o "$WORK/perf-harness-target/perf-harness-tests"
+"$WORK/perf-harness-target/perf-harness-tests"
 ```
 
 Use equivalent E: output paths on Windows. Its symlink unit test requires
