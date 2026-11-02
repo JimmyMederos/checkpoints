@@ -488,10 +488,11 @@ pub fn plan(
 
 /// The refusals about HISTORY that exists nowhere else: version-control
 /// metadata hidden under an ignored path, tracked files git was told not to
-/// watch or that have uncommitted edits under an ignored path, and the
-/// repository's own state (unpushed commits and the rest). The plan asks them
-/// before anything is written; a reclaim asks them again after the tree has
-/// moved into the trash, because a commit or an edit can land in between.
+/// watch or that have uncommitted edits under an ignored path, untracked
+/// files git does not ignore under an ignored path, and the repository's own
+/// state (unpushed commits and the rest). The plan asks them before anything is written; a reclaim asks them
+/// again after the tree has moved into the trash, because a commit or an edit
+/// can land in between.
 /// Returns the blockers and the version-control facts behind them.
 pub(crate) fn history_blockers(
     tree: &Path,
@@ -583,6 +584,37 @@ pub(crate) fn history_blockers(
                      would lose them: {}. Commit them, or stop ignoring their directory",
                     edited.len(),
                     edited
+                        .iter()
+                        .take(5)
+                        .copied()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            ));
+        }
+        // An untracked file git does not ignore, beneath a path `.ckptignore`
+        // ignores, is in no commit and in no rescue. `.ckptignore` is looser
+        // than git's rules (an unanchored name matches in any directory, and
+        // a trailing `/` matches a file too), so `build/` can cover a source
+        // package called `build` that git sees as new work (H123).
+        let mut untracked: Vec<&str> = facts
+            .untracked_paths
+            .iter()
+            .map(String::as_str)
+            .filter(|path| under_ignored(path.trim_end_matches('/')))
+            .collect();
+        untracked.sort_unstable();
+        if !untracked.is_empty() {
+            blockers.push(Blocker::verdict(
+                "ws/untracked-ignored",
+                format!(
+                    "{} untracked file(s) under an ignored path are in no commit, and \
+                     `.ckptignore` keeps them out of the rescue, so deleting the tree would \
+                     lose them: {}. `.ckptignore` matches a name in any directory, not only \
+                     at the root. Commit them or move them out of the ignored path; if they \
+                     are build output, add them to `.gitignore` as well",
+                    untracked.len(),
+                    untracked
                         .iter()
                         .take(5)
                         .copied()

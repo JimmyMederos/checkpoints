@@ -218,6 +218,32 @@ fn unpushed_commits_are_reported_by_the_reclaim_plan() {
     );
 }
 
+/// H123: the stale reclaim judges with the ordinary plan, so an untracked
+/// file under an ignored path keeps the tree out of it too.
+#[test]
+fn an_untracked_file_under_an_ignored_path_keeps_the_tree_out() {
+    if !git_available() {
+        eprintln!("SKIPPED: git is not available");
+        return;
+    }
+    let sb = Sandbox::new("stale-untracked-ignored");
+    let origin = ws_sandbox::repo(&sb, "r1");
+    let bare = ws_sandbox::with_origin(&sb, &origin, "r1");
+    let clone = sb.ws_dir().join("c1");
+    git(&sb.ws_dir(), &["clone", "-q", bare.to_str().unwrap(), "c1"]);
+    ws_sandbox::write(&clone, ".ckptignore", "target/\nbuild/\n");
+    ws_sandbox::write(&clone, "src/build/new_work.rs", "fn new_work() {}\n");
+    sb.adopt(&clone);
+    let (_, doc) = stale(&sb, &["--idle", "0s"]);
+    let c1 = row(&doc, "c1");
+    assert_ne!(verdict(c1), "candidate");
+    assert!(
+        codes(c1).contains(&"ws/untracked-ignored".to_string()),
+        "{:?}",
+        codes(c1)
+    );
+}
+
 #[test]
 fn files_owned_by_another_account_keep_the_tree_out() {
     let sudo = Command::new("sudo").args(["-n", "true"]).status();

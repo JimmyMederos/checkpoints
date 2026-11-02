@@ -392,6 +392,7 @@ mod tests {
             "ws/nested-vcs-ignored",
             "ws/hidden-changes-ignored",
             "ws/modified-tracked-ignored",
+            "ws/untracked-ignored",
             "ws/nested-mount",
             "ws/nested-subvolume",
             "ws/tree-is-mount",

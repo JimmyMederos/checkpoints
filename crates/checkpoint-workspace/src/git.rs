@@ -50,6 +50,9 @@ pub struct GitFacts {
     /// Untracked files git reports (git's own ignore rules apply), minus
     /// protected metadata such as the Checkpoints store.
     pub untracked: u64,
+    /// The untracked paths behind `untracked`, relative to the project root
+    /// (a wholly untracked directory keeps its trailing `/`).
+    pub untracked_paths: Vec<String>,
     /// Commits reachable from HEAD but from no remote-tracking ref. With no
     /// remote-tracking refs at all, every commit counts. `None` = unknown.
     pub unpushed: Option<u64>,
@@ -364,18 +367,20 @@ pub fn probe(root: &Path, is_protected: &(dyn Fn(&str) -> bool + Sync)) -> Vcs {
             .and_then(|out| String::from_utf8_lossy(&out).trim().parse::<u64>().ok())
     };
 
-    let untracked = status
+    let untracked_paths: Vec<String> = status
         .untracked
         .iter()
         .filter(|path| !is_protected(path.trim_end_matches('/')))
-        .count() as u64;
+        .cloned()
+        .collect();
     Vcs::Git(Box::new(GitFacts {
         toplevel,
         branch: status.branch,
         detached: status.detached,
         head: status.oid,
         modified: status.modified.len() as u64,
-        untracked,
+        untracked: untracked_paths.len() as u64,
+        untracked_paths,
         unpushed,
         in_progress: in_progress(Path::new(&git_dir)),
         view: VcsView {

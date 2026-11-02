@@ -255,6 +255,82 @@ fn a_committed_unmodified_tracked_file_under_an_ignored_path_is_safe_to_reclaim(
 }
 
 // ---------------------------------------------------------------------
+// H123: untracked files beneath an ignored path
+// ---------------------------------------------------------------------
+
+/// `.ckptignore` matches an unanchored name in any directory, so `build/`
+/// ignores a source package called `build` as well as the build output. A
+/// new file there that git does not ignore is in no commit and, being
+/// ignored, in no rescue: it is refused, in a standalone clone and in a
+/// linked worktree alike.
+#[test]
+fn an_untracked_file_under_an_ignored_path_is_refused_not_deleted() {
+    if !git_available() {
+        return;
+    }
+    let new_work = "src/main/java/com/acme/build/NewWork.java";
+    let body = "class NewWork { /* written today, committed nowhere */ }\n";
+    for shape in ["clone", "linked"] {
+        let sb = Sandbox::new("ig-untracked");
+        let main = repo(&sb, "r1");
+        write(&main, ".ckptignore", "target/\nbuild/\n");
+        git(&main, &["add", "-A"]);
+        git(&main, &["commit", "-q", "-m", "ignore build output"]);
+        with_origin(&sb, &main, "r1");
+        let (dir, name) = if shape == "linked" {
+            let wt = sb.ws_dir().join("wt1");
+            git(
+                &main,
+                &["worktree", "add", "-q", "-b", "feat", wt.to_str().unwrap()],
+            );
+            git(&main, &["push", "-q", "origin", "feat"]);
+            (wt, "wt1")
+        } else {
+            (main, "r1")
+        };
+        write(&dir, new_work, body);
+        // Build output git ignores too: deleting it is the point of reclaim.
+        write(&dir, ".gitignore", "/build/\n");
+        write(&dir, "build/out.class", "compiled\n");
+        let status = git(&dir, &["status", "--porcelain", "--untracked-files=all"]);
+        assert!(status.contains("NewWork.java"), "{shape}: {status}");
+        assert!(!status.contains("out.class"), "{shape}: {status}");
+        let id = sb.adopt(&dir);
+
+        let dry = sb.ckpt(&["ws", "reclaim", name, "--dry-run", "--json"]);
+        let doc = json(&dry);
+        assert_eq!(dry.code, 1, "{shape}: {}{}", dry.stdout, dry.stderr);
+        assert!(
+            blocker_codes(&doc).contains(&"ws/untracked-ignored".to_string()),
+            "{shape}: {}",
+            dry.stdout
+        );
+        assert!(
+            blocker_messages(&doc).contains(new_work),
+            "{shape}: the path is named: {}",
+            dry.stdout
+        );
+        // Git's own ignored output under the same root is not untracked
+        // work and is not named.
+        assert!(!blocker_messages(&doc).contains("out.class"), "{shape}");
+
+        let out = sb.ckpt(&["ws", "reclaim", name, "--yes", "--json"]);
+        assert_eq!(out.code, 1, "{shape}: {}{}", out.stdout, out.stderr);
+        assert!(
+            out.stderr.contains("ws/untracked-ignored"),
+            "{shape}: {}",
+            out.stderr
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join(new_work)).unwrap(),
+            body,
+            "{shape}"
+        );
+        assert_eq!(text(&sb.record(&id), &["state"]), "ready", "{shape}");
+    }
+}
+
+// ---------------------------------------------------------------------
 // H4: the plan says everything it will free
 // ---------------------------------------------------------------------
 
@@ -1058,6 +1134,7 @@ fn history_that_appears_between_the_plan_and_the_delete_moves_the_tree_back() {
         ("commit", "ws/clone-unpushed-commits"),
         ("edit-ignored", "ws/modified-tracked-ignored"),
         ("nested-repo", "ws/nested-vcs-ignored"),
+        ("untracked-ignored", "ws/untracked-ignored"),
     ] {
         let (sb, dir, id) = tracked_vendor("h29");
         // The plan said ok; the tree moved into the trash; then it stops.
@@ -1083,6 +1160,7 @@ fn history_that_appears_between_the_plan_and_the_delete_moves_the_tree_back() {
                 git(&trash, &["commit", "-q", "-am", "local only"]);
             }
             "edit-ignored" => write(&trash, "vendor/dep.c", "int dep(void) { return 42; }\n"),
+            "untracked-ignored" => write(&trash, "vendor/new.c", "int new_work(void);\n"),
             _ => {
                 fs::create_dir_all(trash.join("vendor/inner")).unwrap();
                 git(&trash.join("vendor/inner"), &["init", "-q", "-b", "main"]);
