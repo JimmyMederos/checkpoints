@@ -543,15 +543,16 @@ fn strand_pack(root: &std::path::Path, run: &str, name: &str, bytes: &[u8]) -> s
 /// H130 follow-up: a pack's name is the hash of its INDEX, so opening a
 /// stranded copy proves its index, not its body. A copy whose entry bytes
 /// rotted still opened, and recovery restored whichever validated copy it
-/// met first — run A's rotted one over run B's good one; with one claim the
-/// rotted copy was restored outright. Recovery now verifies every entry
-/// (header and content hash) before restoring: a verified copy is
-/// preferred, none verifying refuses, and verified copies that differ
-/// refuse.
+/// met first — run A's rotted one over run B's good one. Recovery now
+/// verifies every entry (header and content hash): any copy that verifies
+/// is restored (bytes the index does not cover may differ between copies;
+/// every one serves the same verified objects). When none verifies, GC is
+/// not wedged: the entries that verify in any copy are salvaged as loose
+/// objects, the copies stay where they are, and the objects no copy holds
+/// intact are named in a receipt and in the outcome.
 #[test]
 fn a_stranded_pack_whose_body_rotted_is_never_restored() {
-    // A pack holding one REACHABLE object (a copy of a loose blob the
-    // fixture's records reference), so the fresh run keeps it.
+    // The first loose blob of the fixture: REACHABLE from its records.
     let survivor = |root: &std::path::Path| {
         std::fs::read_dir(root.join("objects"))
             .unwrap()
@@ -569,14 +570,15 @@ fn a_stranded_pack_whose_body_rotted_is_never_restored() {
             })
         })
     };
-    let data_at = checkpoint_cas::pack::HEADER_LEN + checkpoint_cas::pack::ENTRY_HEADER_LEN;
+    let header = checkpoint_cas::pack::HEADER_LEN as usize;
+    let entry_header = checkpoint_cas::pack::ENTRY_HEADER_LEN as usize;
 
     // Run A's copy rotted, run B's is good: B's is restored.
     let root = fixture();
     let bytes = std::fs::read(survivor(&root)).unwrap();
     let (good, name) = checkpoint_cas::pack::encode_pack(&[(&bytes, 1_000)]);
     let mut rotted = good.clone();
-    rotted[data_at as usize] ^= 0xff;
+    rotted[header + entry_header] ^= 0xff;
     strand_pack(&root, "run-a", &name, &rotted);
     strand_pack(&root, "run-b", &name, &good);
     gc_once(&root).unwrap();
@@ -587,25 +589,54 @@ fn a_stranded_pack_whose_body_rotted_is_never_restored() {
     );
     std::fs::remove_dir_all(root).unwrap();
 
-    // The only copy rotted: refuse, install nothing.
+    // The only copy has one rotted entry: the intact entry (the reachable
+    // object, here held only by this pack) is salvaged as a loose object,
+    // the rotted one is named, the copy is kept, and GC goes on.
     let root = fixture();
-    let bytes = std::fs::read(survivor(&root)).unwrap();
-    let (good, name) = checkpoint_cas::pack::encode_pack(&[(&bytes, 1_000)]);
+    let survivor_path = survivor(&root);
+    let bytes = std::fs::read(&survivor_path).unwrap();
+    let orphan = b"an orphan the run meant to collect\n".to_vec();
+    let orphan_id = checkpoint_format::sha256_hex(&orphan);
+    let (good, name) = checkpoint_cas::pack::encode_pack(&[(&bytes, 1_000), (&orphan, 1_000)]);
     let mut rotted = good.clone();
-    rotted[data_at as usize] ^= 0xff;
+    rotted[header + entry_header + bytes.len() + entry_header] ^= 0xff;
+    std::fs::remove_file(&survivor_path).unwrap();
     let staged = strand_pack(&root, "run-a", &name, &rotted);
-    let error = gc_once(&root).unwrap_err();
-    assert_eq!(error.code, "gc/cannot-assess");
+    let outcome = gc_once(&root).expect("a rotted entry does not wedge GC");
+    assert!(
+        std::fs::read(&survivor_path).unwrap() == bytes,
+        "the intact entry is back at its loose address"
+    );
     assert!(!root
         .join("objects/pack")
         .join(format!("{name}.pack"))
         .exists());
-    assert!(std::fs::read(staged).unwrap() == rotted, "evidence kept");
-    assert!(!root.join("gc/run-a/done.json").exists());
+    assert!(
+        std::fs::read(&staged).unwrap() == rotted,
+        "the copy is kept"
+    );
+    let salvage = outcome
+        .payload
+        .get("pack_salvage")
+        .and_then(JsonValue::as_array)
+        .expect("the salvage is reported");
+    assert_eq!(salvage.len(), 1);
+    let row = salvage[0].as_object().unwrap();
+    assert_eq!(row.get("pack"), Some(&JsonValue::from(name.as_str())));
+    assert_eq!(
+        row.get("unrecoverable"),
+        Some(&JsonValue::Array(vec![JsonValue::from(orphan_id.as_str())]))
+    );
+    assert!(root.join("gc/run-a/done.json").exists());
+    assert!(root
+        .join("gc/run-a")
+        .join(format!("salvage-{name}.json"))
+        .is_file());
+    gc_once(&root).expect("and GC stays usable");
     std::fs::remove_dir_all(root).unwrap();
 
-    // Two copies that both verify but differ (a header byte no index
-    // covers): refuse rather than pick one.
+    // Two copies that both verify but differ in a header byte no index
+    // covers: either serves the same verified objects, so one is restored.
     let root = fixture();
     let bytes = std::fs::read(survivor(&root)).unwrap();
     let (good, name) = checkpoint_cas::pack::encode_pack(&[(&bytes, 1_000)]);
@@ -613,12 +644,9 @@ fn a_stranded_pack_whose_body_rotted_is_never_restored() {
     other[12] ^= 0x01;
     strand_pack(&root, "run-a", &name, &good);
     strand_pack(&root, "run-b", &name, &other);
-    let error = gc_once(&root).unwrap_err();
-    assert_eq!(error.code, "gc/cannot-assess");
-    assert!(!root
-        .join("objects/pack")
-        .join(format!("{name}.pack"))
-        .exists());
+    gc_once(&root).unwrap();
+    let restored = std::fs::read(root.join("objects/pack").join(format!("{name}.pack"))).unwrap();
+    assert!(restored == good || restored == other);
     std::fs::remove_dir_all(root).unwrap();
 }
 
