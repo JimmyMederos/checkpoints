@@ -520,6 +520,108 @@ fn two_runs_stranding_conflicting_bytes_for_one_target_refuse() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// One pending run named `run` that meant to replace pack `name` and was
+/// killed with `bytes` stranded under its transition name.
+fn strand_pack(root: &std::path::Path, run: &str, name: &str, bytes: &[u8]) -> std::path::PathBuf {
+    let dir = root.join("gc").join(run);
+    std::fs::create_dir_all(dir.join("removals")).unwrap();
+    let row = JsonValue::Object(JsonObject::from([
+        ("record_type", JsonValue::from("checkpoint-gc-pack")),
+        ("run", JsonValue::from(run)),
+        ("pack", JsonValue::from(name)),
+    ]));
+    std::fs::write(
+        dir.join("packs.jsonl"),
+        format!("{}\n", stringify_plain_json(&row).unwrap()),
+    )
+    .unwrap();
+    let staged = dir.join("removals").join(format!("pack-{name}"));
+    std::fs::write(&staged, bytes).unwrap();
+    staged
+}
+
+/// H130 follow-up: a pack's name is the hash of its INDEX, so opening a
+/// stranded copy proves its index, not its body. A copy whose entry bytes
+/// rotted still opened, and recovery restored whichever validated copy it
+/// met first — run A's rotted one over run B's good one; with one claim the
+/// rotted copy was restored outright. Recovery now verifies every entry
+/// (header and content hash) before restoring: a verified copy is
+/// preferred, none verifying refuses, and verified copies that differ
+/// refuse.
+#[test]
+fn a_stranded_pack_whose_body_rotted_is_never_restored() {
+    // A pack holding one REACHABLE object (a copy of a loose blob the
+    // fixture's records reference), so the fresh run keeps it.
+    let survivor = |root: &std::path::Path| {
+        std::fs::read_dir(root.join("objects"))
+            .unwrap()
+            .flat_map(|shard| std::fs::read_dir(shard.unwrap().path()).unwrap())
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.is_file())
+            .unwrap()
+    };
+    let gc_once = |root: &std::path::Path| {
+        with_clock("4102444800000", || {
+            garbage_collect(GcRequest {
+                root: root.to_path_buf(),
+                consented: true,
+                project_id: None,
+            })
+        })
+    };
+    let data_at = checkpoint_cas::pack::HEADER_LEN + checkpoint_cas::pack::ENTRY_HEADER_LEN;
+
+    // Run A's copy rotted, run B's is good: B's is restored.
+    let root = fixture();
+    let bytes = std::fs::read(survivor(&root)).unwrap();
+    let (good, name) = checkpoint_cas::pack::encode_pack(&[(&bytes, 1_000)]);
+    let mut rotted = good.clone();
+    rotted[data_at as usize] ^= 0xff;
+    strand_pack(&root, "run-a", &name, &rotted);
+    strand_pack(&root, "run-b", &name, &good);
+    gc_once(&root).unwrap();
+    let canonical = root.join("objects/pack").join(format!("{name}.pack"));
+    assert!(
+        std::fs::read(&canonical).unwrap() == good,
+        "the verified copy is restored, not the rotted one"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+
+    // The only copy rotted: refuse, install nothing.
+    let root = fixture();
+    let bytes = std::fs::read(survivor(&root)).unwrap();
+    let (good, name) = checkpoint_cas::pack::encode_pack(&[(&bytes, 1_000)]);
+    let mut rotted = good.clone();
+    rotted[data_at as usize] ^= 0xff;
+    let staged = strand_pack(&root, "run-a", &name, &rotted);
+    let error = gc_once(&root).unwrap_err();
+    assert_eq!(error.code, "gc/cannot-assess");
+    assert!(!root
+        .join("objects/pack")
+        .join(format!("{name}.pack"))
+        .exists());
+    assert!(std::fs::read(staged).unwrap() == rotted, "evidence kept");
+    assert!(!root.join("gc/run-a/done.json").exists());
+    std::fs::remove_dir_all(root).unwrap();
+
+    // Two copies that both verify but differ (a header byte no index
+    // covers): refuse rather than pick one.
+    let root = fixture();
+    let bytes = std::fs::read(survivor(&root)).unwrap();
+    let (good, name) = checkpoint_cas::pack::encode_pack(&[(&bytes, 1_000)]);
+    let mut other = good.clone();
+    other[12] ^= 0x01;
+    strand_pack(&root, "run-a", &name, &good);
+    strand_pack(&root, "run-b", &name, &other);
+    let error = gc_once(&root).unwrap_err();
+    assert_eq!(error.code, "gc/cannot-assess");
+    assert!(!root
+        .join("objects/pack")
+        .join(format!("{name}.pack"))
+        .exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn receipt_rows_keep_exact_field_order_and_done_discriminator() {
     let root = fixture();

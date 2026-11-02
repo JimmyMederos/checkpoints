@@ -266,8 +266,12 @@ pub(crate) fn recover_pending_transitions(
 ) -> Result<(), CheckpointError> {
     // canonical path -> validated stranded bytes, first claim wins
     let mut restore_plan: std::collections::BTreeMap<String, Vec<u8>> = Default::default();
-    // canonical pack path -> stranded transition path, first claim wins
-    let mut pack_restore_plan: std::collections::BTreeMap<String, String> = Default::default();
+    // canonical pack path -> every stranded copy whose index matches its
+    // name, in run order (the body is judged after every run is read)
+    let mut pack_candidates: std::collections::BTreeMap<
+        String,
+        Vec<(String, checkpoint_cas::pack::PackFile)>,
+    > = Default::default();
     for run in pending {
         let mut expected = std::collections::BTreeSet::new();
         for decision in &run.decisions {
@@ -433,11 +437,13 @@ pub(crate) fn recover_pending_transitions(
                 continue;
             }
             // A stranded old pack is put back only if it still is exactly
-            // the pack it claims to be (its index hashes to its name).
-            let valid = staged.try_clone().is_ok_and(|handle| {
-                checkpoint_cas::pack::PackFile::open(name.clone(), handle).is_ok()
-            });
-            if !valid {
+            // the pack it claims to be (its index hashes to its name; its
+            // body is checked against that index below).
+            let opened = staged
+                .try_clone()
+                .ok()
+                .and_then(|handle| checkpoint_cas::pack::PackFile::open(name.clone(), handle).ok());
+            let Some(opened) = opened else {
                 return Err(refusal(
                     "gc/cannot-assess",
                     "a stranded removal transition does not match its claimed pack",
@@ -446,13 +452,12 @@ pub(crate) fn recover_pending_transitions(
                         ("path", JsonValue::from(staged_rel)),
                     ]),
                 ));
-            }
+            };
             crate::seam::pause_point("gc:transition-validated-before-restore");
-            // A pack's name is the hash of its index, so two validated
-            // stranded copies of one name are the same pack: one restore.
-            pack_restore_plan
+            pack_candidates
                 .entry(format!("objects/pack/{name}.pack"))
-                .or_insert(staged_rel);
+                .or_default()
+                .push((staged_rel, opened));
         }
         if let Some(entries) = authority.read_dir_bounded(&removals_rel, ByteBudget::DIR_ENTRIES)? {
             for entry in entries {
@@ -475,6 +480,45 @@ pub(crate) fn recover_pending_transitions(
                 }
             }
         }
+    }
+    // The pack's NAME commits only to its index; the index commits to every
+    // entry's content address. A copy is restorable only when its body
+    // keeps those commitments (each entry header and content hash). Several
+    // pending runs may hold a copy of one pack (H130): a verified copy is
+    // preferred, none verifying refuses, and verified copies that differ
+    // byte for byte refuse rather than pick one. A target already present
+    // needs nothing, so its copies are not judged.
+    let mut pack_restore_plan: Vec<(String, String, checkpoint_cas::pack::PackFile)> = Vec::new();
+    for (rel, candidates) in pack_candidates {
+        if authority.metadata(&rel)?.is_some() {
+            continue;
+        }
+        let mut verified = candidates
+            .into_iter()
+            .filter(|(_, pack)| pack_body_verifies(pack));
+        let Some((staged_rel, chosen)) = verified.next() else {
+            return Err(refusal(
+                "gc/cannot-assess",
+                "no stranded copy of a pack GC meant to replace keeps its index's content addresses",
+                JsonObject::from([("path", JsonValue::from(rel.as_str()))]),
+            ));
+        };
+        for (other_rel, other) in verified {
+            if !same_bytes(&chosen.file, &other.file)
+                .map_err(|e| checkpoint_fs::error::io(e, "compare stranded packs", &other_rel))?
+            {
+                return Err(refusal(
+                    "gc/cannot-assess",
+                    "pending GC runs stranded conflicting bytes for the same pack",
+                    JsonObject::from([
+                        ("path", JsonValue::from(rel.as_str())),
+                        ("first", JsonValue::from(staged_rel.as_str())),
+                        ("second", JsonValue::from(other_rel.as_str())),
+                    ]),
+                ));
+            }
+        }
+        pack_restore_plan.push((rel, staged_rel, chosen));
     }
     crate::seam::pause_point("gc:recovery-preflight-complete-before-publish");
     let mut publish_plan = Vec::new();
@@ -518,15 +562,16 @@ pub(crate) fn recover_pending_transitions(
             })?;
         crate::seam::pause_point("gc:recovery-target-published");
     }
-    for (rel, staged_rel) in pack_restore_plan {
+    for (rel, staged_rel, chosen) in pack_restore_plan {
         // A pack's name is the hash of its index: the same name IS the same
         // content set, so an existing target needs nothing.
         if authority.metadata(&rel)?.is_some() {
             continue;
         }
-        let Some(mut source) = authority.open_regular_file(&staged_rel)? else {
-            continue;
-        };
+        // Copy from the handle that was verified, never the name again.
+        let mut source = &chosen.file;
+        std::io::Seek::rewind(&mut source)
+            .map_err(|e| checkpoint_fs::error::io(e, "rewind stranded pack", &staged_rel))?;
         let (parent, name) = rel.rsplit_once('/').ok_or_else(|| {
             refusal(
                 "gc/cannot-assess",
@@ -560,6 +605,44 @@ pub(crate) fn recover_pending_transitions(
         crate::seam::pause_point("gc:recovery-target-published");
     }
     Ok(())
+}
+
+/// Does every entry of `pack` keep what its index commits to: the entry
+/// header the index row implies, and bytes that hash to the entry's
+/// address? Any read failure is "not verified" (the caller refuses).
+fn pack_body_verifies(pack: &checkpoint_cas::pack::PackFile) -> bool {
+    let mut entries: Vec<&checkpoint_cas::pack::IndexEntry> = pack.index.entries.iter().collect();
+    entries.sort_unstable_by_key(|entry| entry.offset);
+    entries.into_iter().all(|entry| {
+        let expected = checkpoint_cas::pack::encode_entry_header(&entry.hash, entry.len);
+        pack.read_entry_header(entry)
+            .is_ok_and(|found| found == expected)
+            && pack.read_entry(entry).is_ok_and(|bytes| {
+                checkpoint_cas::pack::raw_from_hex(&checkpoint_format::sha256_hex(&bytes))
+                    == Some(entry.hash)
+            })
+    })
+}
+
+/// Byte-for-byte equality of two open files, read positionally.
+fn same_bytes(a: &std::fs::File, b: &std::fs::File) -> std::io::Result<bool> {
+    let len = a.metadata()?.len();
+    if b.metadata()?.len() != len {
+        return Ok(false);
+    }
+    let mut left = vec![0u8; 64 * 1024];
+    let mut right = vec![0u8; 64 * 1024];
+    let mut at = 0;
+    while at < len {
+        let n = (len - at).min(left.len() as u64) as usize;
+        checkpoint_cas::pack::read_exact_at(a, &mut left[..n], at)?;
+        checkpoint_cas::pack::read_exact_at(b, &mut right[..n], at)?;
+        if left[..n] != right[..n] {
+            return Ok(false);
+        }
+        at += n as u64;
+    }
+    Ok(true)
 }
 
 fn is_already_exists_code(code: &str) -> bool {
