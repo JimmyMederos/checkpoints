@@ -18,6 +18,7 @@
 use base64::alphabet;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use base64::Engine;
+use zeroize::Zeroizing;
 
 /// The crate engine behind both directions: standard alphabet; decoding
 /// tolerates present-or-absent padding because [`decode_lenient`] strips
@@ -72,11 +73,18 @@ pub fn decode_lenient(text: &str) -> Vec<u8> {
 /// bytes. This is the reading the store key rule uses for base64 key text
 /// ([`crate::envelope::key_recipe`]), where a lenient decoder would turn a
 /// typed passphrase into an unstretched key (H125).
-pub fn decode_strict(text: &str) -> Option<Vec<u8>> {
-    base64::engine::general_purpose::STANDARD
-        .decode(text)
-        .ok()
-        .filter(|bytes| ENGINE.encode(bytes) == text)
+///
+/// The text and the bytes are key material: the decoded bytes come back in
+/// a zeroizing buffer, the canonical re-encoding they are checked against
+/// is wiped too, and the comparison is constant-time.
+pub fn decode_strict(text: &str) -> Option<Zeroizing<Vec<u8>>> {
+    let bytes = Zeroizing::new(
+        base64::engine::general_purpose::STANDARD
+            .decode(text)
+            .ok()?,
+    );
+    let canonical = Zeroizing::new(ENGINE.encode(bytes.as_slice()));
+    crate::crypto::same_secret(canonical.as_bytes(), text.as_bytes()).then_some(bytes)
 }
 
 /// RFC 4648 standard encoding with padding — the exact bytes of the
@@ -116,9 +124,10 @@ mod tests {
 
     #[test]
     fn strict_accepts_only_the_canonical_encoding() {
-        assert_eq!(decode_strict("Zm9vYmFy").as_deref(), Some(&b"foobar"[..]));
-        assert_eq!(decode_strict("Zg==").as_deref(), Some(&b"f"[..]));
-        assert_eq!(decode_strict("").as_deref(), Some(&b""[..]));
+        let strict = |text: &str| decode_strict(text).map(|bytes| bytes.to_vec());
+        assert_eq!(strict("Zm9vYmFy").as_deref(), Some(&b"foobar"[..]));
+        assert_eq!(strict("Zg==").as_deref(), Some(&b"f"[..]));
+        assert_eq!(strict("").as_deref(), Some(&b""[..]));
         for bad in [
             "Zg",       // padding missing
             "Zh==",     // trailing bits set: not the canonical encoding of "f"
@@ -128,7 +137,7 @@ mod tests {
             "Zm8=AAAA", // data after padding
             "Zm9-",     // URL-safe alphabet
         ] {
-            assert_eq!(decode_strict(bad), None, "{bad:?}");
+            assert!(decode_strict(bad).is_none(), "{bad:?}");
         }
     }
 }

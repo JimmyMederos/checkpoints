@@ -551,3 +551,35 @@ fn a_fallback_never_rescues_tampering_or_malformation() {
     );
     assert_eq!(provider.asked.get(), 0);
 }
+
+#[test]
+fn input_no_variable_could_hold_gets_no_environment_reading() {
+    // 32 binary bytes: raw, and no fallback at all (the old file rule
+    // agrees; the old environment rule is not offered).
+    let mut raw = [0xA5u8; 32];
+    raw[0] = 0xFF;
+    assert_eq!(key_recipe(&raw).1, KeyDerivation::Raw);
+    assert!(legacy_key_recipes(&raw).is_empty());
+    // A NUL byte rules it out too.
+    let mut nul = [b'A'; 32];
+    nul[5] = 0;
+    assert!(legacy_key_recipes(&nul).is_empty());
+    // Other non-UTF-8 input is a passphrase, read lossily and trimmed.
+    let (recipe, derivation) = key_recipe(b"\xFFpass\xFE word\n");
+    assert_eq!(derivation, KeyDerivation::Scrypt);
+    assert_eq!(
+        passphrase_of(&recipe).as_deref(),
+        Some("\u{FFFD}pass\u{FFFD} word")
+    );
+    assert!(legacy_key_recipes(b"\xFFpass\xFE word\n").is_empty());
+}
+
+#[test]
+fn holds_checks_presence_without_handing_out_the_key() {
+    let provider = StaticKeyProvider::new().insert("k", "1", &[0x07; 32]);
+    assert!(provider.holds(&json(r#""k""#), &json("1")));
+    assert!(provider.holds(&json(r#""k""#), &json(r#""1""#)));
+    assert!(!provider.holds(&json(r#""k""#), &json("2")));
+    assert!(!provider.holds(&json(r#""other""#), &json("1")));
+    assert!(!provider.holds(&JsonValue::Null, &json("1")));
+}

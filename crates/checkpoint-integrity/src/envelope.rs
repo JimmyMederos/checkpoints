@@ -114,6 +114,20 @@ impl StaticKeyProvider {
     }
 }
 
+impl StaticKeyProvider {
+    /// Whether a key is held under (`key_id`, `String(key_version)`), without
+    /// copying it out.
+    pub fn holds(&self, key_id: &JsonValue, key_version: &JsonValue) -> bool {
+        let Some(id) = key_id.as_str() else {
+            return false;
+        };
+        let version = js_string(key_version);
+        self.table
+            .iter()
+            .any(|(kid, ver, _)| kid == id && *ver == version)
+    }
+}
+
 impl KeyProvider for StaticKeyProvider {
     fn get_key(
         &self,
@@ -346,7 +360,17 @@ impl KeyRecipe {
 /// becomes U+FFFD) with surrounding whitespace, a trailing newline included,
 /// trimmed.
 fn key_text(input: &[u8]) -> Zeroizing<String> {
-    Zeroizing::new(String::from_utf8_lossy(input).trim().to_string())
+    // The lossy conversion copies the input when it is not UTF-8: hold that
+    // copy in a zeroizing buffer too.
+    let whole = Zeroizing::new(String::from_utf8_lossy(input).into_owned());
+    Zeroizing::new(whole.trim().to_string())
+}
+
+/// Whether `input` could have been the value of an environment variable as
+/// the CLI reads one (valid UTF-8, no NUL): only such input was ever read
+/// by the retired environment rule.
+fn could_be_environment_value(input: &[u8]) -> bool {
+    std::str::from_utf8(input).is_ok() && !input.contains(&0)
 }
 
 /// THE store key rule (H125), the same for `--key-file` (the file's bytes)
@@ -372,7 +396,7 @@ pub fn key_recipe(input: &[u8]) -> (KeyRecipe, KeyDerivation) {
     }
     let text = key_text(input);
     if let Some(bytes) = b64::decode_strict(&text).filter(|bytes| bytes.len() == KEY_BYTES) {
-        return (KeyRecipe::Raw(Zeroizing::new(bytes)), KeyDerivation::Base64);
+        return (KeyRecipe::Raw(bytes), KeyDerivation::Base64);
     }
     (KeyRecipe::Scrypt(text), KeyDerivation::Scrypt)
 }
@@ -427,17 +451,26 @@ impl LegacyKeyRule {
 /// The retired readings of `input` that give a DIFFERENT key from
 /// [`key_recipe`]'s, each once, in a fixed order: the candidates to try
 /// when the documented key fails to authenticate a sealed value. Nothing is
-/// derived here. For any input at most one survives (32 bytes differ only
-/// under the old environment rule, strict base64 text only under the old
-/// file rule, other text only under the old environment rule), so the
+/// derived here. Both readings are offered whichever route the input came
+/// by (the same key text may have been sealed through the other route),
+/// except that the old environment reading is offered only for input an
+/// environment variable could hold (valid UTF-8, no NUL), so a binary key
+/// file never gets one. For any input at most one survives (32 bytes differ
+/// only under the old environment rule, strict base64 text only under the
+/// old file rule, other text only under the old environment rule), so the
 /// fallback costs at most one extra scrypt.
 pub fn legacy_key_recipes(input: &[u8]) -> Vec<(LegacyKeyRule, KeyRecipe)> {
     let (primary, _) = key_recipe(input);
     let mut out: Vec<(LegacyKeyRule, KeyRecipe)> = Vec::new();
-    for rule in [
-        LegacyKeyRule::EnvironmentLenientBase64,
-        LegacyKeyRule::KeyFileRawOrScrypt,
-    ] {
+    let rules: &[LegacyKeyRule] = if could_be_environment_value(input) {
+        &[
+            LegacyKeyRule::EnvironmentLenientBase64,
+            LegacyKeyRule::KeyFileRawOrScrypt,
+        ]
+    } else {
+        &[LegacyKeyRule::KeyFileRawOrScrypt]
+    };
+    for &rule in rules {
         let recipe = rule.recipe(input);
         if !recipe.same_as(&primary) && !out.iter().any(|(_, seen)| seen.same_as(&recipe)) {
             out.push((rule, recipe));
