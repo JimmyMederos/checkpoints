@@ -697,6 +697,72 @@ fn a_purge_that_crashed_before_deleting_can_be_moved_back() {
     assert_eq!(text(&sb.record(&id), &["state"]), "ready");
 }
 
+/// H116: a purge stopped after its rescue was final and before its delete
+/// began is still a purge. The next run looks for activity and compares the
+/// content again, so a file changed in the meantime holds the tree; it is
+/// never saved as a delta rescue and deleted. Each stop point is crashed in
+/// turn; the record says `purging` until the first unlink.
+#[test]
+fn a_purge_stopped_before_its_delete_began_is_purged_again_and_a_change_holds_it() {
+    if !sudo_ok("purge-crash-before-delete") {
+        return;
+    }
+    for seam in [
+        "ws-reclaim:rescue-stamped-deleting-unrecorded",
+        "ws-reclaim:deleting-recorded-nothing-deleted",
+    ] {
+        let sb = Sandbox::new("stale-purge-predelete");
+        let tree = sb.tree("w1");
+        let id = sb.adopt(&tree);
+        stale_yes(&sb, &["--grace", "0s"]);
+        let crashed = sb.ckpt_crash(
+            seam,
+            &[
+                "ws",
+                "reclaim",
+                "--stale",
+                "--yes",
+                "--sudo-scan",
+                "--idle",
+                "0s",
+            ],
+        );
+        assert!(
+            crashed.stdout.contains("CRASH-POINT"),
+            "{seam}: {}{}",
+            crashed.stdout,
+            crashed.stderr
+        );
+        let record = sb.record(&id);
+        assert_eq!(
+            text(&record, &["reclaim", "phase"]),
+            "purging",
+            "{seam}: {record:?}"
+        );
+        // Work lands in the quarantined tree before the next run.
+        let held = quarantined_tree(&sb);
+        ws_sandbox::write(&held, "docs/notes.md", "written after the purge stopped\n");
+
+        let (_, doc) = stale_yes(&sb, &["--purge-only"]);
+        assert_eq!(verdict(&doc, "w1"), "due", "{seam}: {doc:?}");
+        let act = action(&doc, "w1").expect("w1 was acted on");
+        assert_eq!(text(act, &["code"]), "ws/stale-held", "{seam}: {act:?}");
+        assert_eq!(text(&sb.record(&id), &["state"]), "held", "{seam}");
+        assert_eq!(
+            fs::read_to_string(held.join("docs/notes.md")).unwrap(),
+            "written after the purge stopped\n",
+            "{seam}"
+        );
+        let back = sb.ckpt(&["ws", "reclaim", "w1", "--move-back"]);
+        assert_eq!(back.code, 0, "{seam}: {}{}", back.stdout, back.stderr);
+        assert_eq!(
+            fs::read_to_string(tree.join("docs/notes.md")).unwrap(),
+            "written after the purge stopped\n",
+            "{seam}"
+        );
+    }
+}
+
 /// Re-review finding 2: a purge whose content check passed and whose delete
 /// crashed part way is finished by the timer's `--purge-only` run.
 #[test]

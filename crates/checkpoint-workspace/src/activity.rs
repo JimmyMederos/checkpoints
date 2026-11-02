@@ -297,14 +297,16 @@ done"#;
 /// Inspect the processes [`observe`] could not, through `sudo -n` (never a
 /// password prompt). Each one inspected leaves `unreadable_processes`, and
 /// becomes a holder if it holds the tree. `Err` when sudo is not available
-/// without a password or fails: nothing is changed then.
+/// without a password, fails or does not answer in time: nothing is changed
+/// then.
 #[cfg(target_os = "linux")]
 pub fn rescan_with_sudo(tree: &Path, activity: &mut Activity) -> Result<(), String> {
     use std::os::unix::ffi::OsStrExt;
     if activity.unreadable_processes.is_empty() {
         return Ok(());
     }
-    let out = std::process::Command::new("sudo")
+    let mut command = std::process::Command::new("sudo");
+    command
         .arg("-n")
         .arg("/bin/sh")
         .arg("-c")
@@ -316,9 +318,11 @@ pub fn rescan_with_sudo(tree: &Path, activity: &mut Activity) -> Result<(), Stri
                 .iter()
                 .map(|(pid, _)| pid.to_string()),
         )
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|err| format!("sudo could not be run: {err}"))?;
+        .stdin(std::process::Stdio::null());
+    // A sudo that does not answer in time is stopped: the scan failed, so
+    // the processes stay uninspected (cannot tell).
+    let out = crate::git::output_within(&mut command, crate::git::subprocess_timeout_secs())
+        .map_err(|err| err.reason("sudo"))?;
     if !out.status.success() && out.stdout.is_empty() {
         return Err(format!(
             "sudo -n refused (a password is needed, or sudo is not allowed): {}",

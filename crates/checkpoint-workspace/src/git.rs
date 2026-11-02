@@ -50,6 +50,9 @@ pub struct GitFacts {
     /// Untracked files git reports (git's own ignore rules apply), minus
     /// protected metadata such as the Checkpoints store.
     pub untracked: u64,
+    /// The untracked paths behind `untracked`, relative to the project root
+    /// (a wholly untracked directory keeps its trailing `/`).
+    pub untracked_paths: Vec<String>,
     /// Commits reachable from HEAD but from no remote-tracking ref. With no
     /// remote-tracking refs at all, every commit counts. `None` = unknown.
     pub unpushed: Option<u64>,
@@ -114,7 +117,6 @@ fn git_timeout_secs() -> u64 {
 /// repository's choosing, and it can hang), and optional locks are off. A git
 /// that does not answer within the deadline is killed.
 pub(crate) fn run(root: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
-    use std::io::Read;
     let mut command = Command::new("git");
     command
         .args(["-c", "core.fsmonitor=false"])
@@ -123,9 +125,7 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
         .args(args)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stdin(Stdio::null());
     for (name, _) in std::env::vars_os() {
         let Some(name) = name.to_str() else { continue };
         if matches!(
@@ -143,23 +143,82 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
             command.env_remove(name);
         }
     }
-    // Its own process group (Unix), so that the whole tree git starts, its
-    // filters and hooks included, can be killed when the deadline passes. A
-    // grandchild that outlives a killed git keeps git's pipes open.
+    let output = output_within(&mut command, git_timeout_secs()).map_err(|err| match err {
+        Bounded::Spawn(err) if err.kind() == std::io::ErrorKind::NotFound => GitError::Missing,
+        Bounded::Spawn(err) => GitError::Io(err.to_string()),
+        Bounded::Wait(message) => GitError::Io(message),
+        Bounded::TimedOut { seconds } => GitError::TimedOut { seconds },
+    })?;
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        Err(GitError::Failed {
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+}
+
+/// How long `systemctl` (a session's scope) or `sudo` (`--sudo-scan`) may
+/// take before it is killed and the answer is "cannot tell": seconds,
+/// default 30. A hang would otherwise hold the stale-run lock and stall
+/// every later run.
+pub const SUBPROCESS_TIMEOUT_ENV: &str = "CKPT_SUBPROCESS_TIMEOUT_SECS";
+const SUBPROCESS_TIMEOUT_DEFAULT_SECS: u64 = 30;
+
+pub(crate) fn subprocess_timeout_secs() -> u64 {
+    std::env::var(SUBPROCESS_TIMEOUT_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|s| *s > 0)
+        .unwrap_or(SUBPROCESS_TIMEOUT_DEFAULT_SECS)
+}
+
+/// Why [`output_within`] has no output.
+pub(crate) enum Bounded {
+    /// The program could not be started.
+    Spawn(std::io::Error),
+    /// Waiting on it failed.
+    Wait(String),
+    /// It did not finish within `seconds` and was killed.
+    TimedOut { seconds: u64 },
+}
+
+impl Bounded {
+    /// Why, for a person; `program` names what was run.
+    pub(crate) fn reason(&self, program: &str) -> String {
+        match self {
+            Bounded::Spawn(err) => format!("{program} could not be run: {err}"),
+            Bounded::Wait(message) => format!("waiting on {program} failed: {message}"),
+            Bounded::TimedOut { seconds } => format!(
+                "{program} did not answer within {seconds} s and was stopped (set \
+                 {SUBPROCESS_TIMEOUT_ENV} to allow longer)"
+            ),
+        }
+    }
+}
+
+/// Run `command` to completion with a deadline, collecting its output (the
+/// caller sets its stdin). A program that does not finish within `seconds`
+/// is killed with everything it started, and this returns at once: a
+/// question nobody answers is never waited on for good. Used for every
+/// program the workspace code asks something (git, systemctl, sudo).
+pub(crate) fn output_within(
+    command: &mut Command,
+    seconds: u64,
+) -> Result<std::process::Output, Bounded> {
+    use std::io::Read;
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    // Its own process group (Unix), so that the whole tree it starts (git's
+    // filters and hooks, say) can be killed when the deadline passes. A
+    // grandchild that outlives a killed program keeps its pipes open.
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    let mut child = command.spawn().map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            GitError::Missing
-        } else {
-            GitError::Io(err.to_string())
-        }
-    })?;
-    // Drain both pipes on threads so a chatty git cannot block on a full pipe
-    // while this waits for it.
+    let mut child = command.spawn().map_err(Bounded::Spawn)?;
+    // Drain both pipes on threads so a chatty program cannot block on a full
+    // pipe while this waits for it.
     let mut out_pipe = child.stdout.take();
     let mut err_pipe = child.stderr.take();
     let out_thread = std::thread::spawn(move || {
@@ -176,7 +235,6 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
         }
         buf
     });
-    let seconds = git_timeout_secs();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
     let status = loop {
         match child.try_wait() {
@@ -184,33 +242,37 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
                     kill_tree(&mut child);
-                    let _ = child.wait();
+                    // Reaped if it went; not waited for if it did not (a
+                    // program running as another account, such as sudo, may
+                    // refuse the signal).
+                    let reap_by = std::time::Instant::now() + std::time::Duration::from_secs(1);
+                    while matches!(child.try_wait(), Ok(None))
+                        && std::time::Instant::now() < reap_by
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
                     // The reader threads end when every holder of the pipes
                     // is gone; they are NOT waited for here, because a holder
                     // that escaped the kill must not hold this call hostage.
                     drop((out_thread, err_thread));
-                    return Err(GitError::TimedOut { seconds });
+                    return Err(Bounded::TimedOut { seconds });
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            Err(err) => return Err(GitError::Io(err.to_string())),
+            Err(err) => return Err(Bounded::Wait(err.to_string())),
         }
     };
-    let stdout = out_thread.join().unwrap_or_default();
-    let stderr = err_thread.join().unwrap_or_default();
-    if status.success() {
-        Ok(stdout)
-    } else {
-        Err(GitError::Failed {
-            stderr: String::from_utf8_lossy(&stderr).into_owned(),
-        })
-    }
+    Ok(std::process::Output {
+        status,
+        stdout: out_thread.join().unwrap_or_default(),
+        stderr: err_thread.join().unwrap_or_default(),
+    })
 }
 
-/// Kill git and everything it started. Unix: the process group (git was put
-/// in its own, see `run`), through the `kill` utility since this crate takes
-/// no unsafe and no libc. Windows: `taskkill /T`, which walks the tree. The
-/// direct child is killed regardless.
+/// Kill a program and everything it started. Unix: the process group (it was
+/// put in its own, see [`output_within`]), through the `kill` utility since
+/// this crate takes no unsafe and no libc. Windows: `taskkill /T`, which
+/// walks the tree. The direct child is killed regardless.
 fn kill_tree(child: &mut std::process::Child) {
     let pid = child.id();
     #[cfg(unix)]
@@ -364,18 +426,20 @@ pub fn probe(root: &Path, is_protected: &(dyn Fn(&str) -> bool + Sync)) -> Vcs {
             .and_then(|out| String::from_utf8_lossy(&out).trim().parse::<u64>().ok())
     };
 
-    let untracked = status
+    let untracked_paths: Vec<String> = status
         .untracked
         .iter()
         .filter(|path| !is_protected(path.trim_end_matches('/')))
-        .count() as u64;
+        .cloned()
+        .collect();
     Vcs::Git(Box::new(GitFacts {
         toplevel,
         branch: status.branch,
         detached: status.detached,
         head: status.oid,
         modified: status.modified.len() as u64,
-        untracked,
+        untracked: untracked_paths.len() as u64,
+        untracked_paths,
         unpushed,
         in_progress: in_progress(Path::new(&git_dir)),
         view: VcsView {
