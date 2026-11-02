@@ -8,6 +8,16 @@
 //!   negation cannot pull a protected path back in. The other version
 //!   control tools' metadata directories (`.jj`, `.sl`) are protected exactly
 //!   like `.git`: they are not project data and are never captured.
+//! - **ignore BEFORE name checks** (capture walks): a path `.ckptignore`
+//!   excludes is skipped before its name is checked for portability, so a
+//!   log named with an ISO timestamp (a colon) can be ignored instead of
+//!   refusing the save. A name that is not ignored and cannot be recorded
+//!   (colon, trailing dot or space, reserved device name, not UTF-8)
+//!   refuses `files/unreadable-directory` with code `invalid-name`, naming
+//!   the path and the exact `.ckptignore` line (`detail.pattern`) that
+//!   leaves it out. A non-UTF-8 name is named, and matched against the
+//!   ignore rules, with each invalid byte escaped as `\xNN`. An observing
+//!   walk ([`observe_tree`]) still checks names first; see `walk_dir`.
 //! - links are recorded AS LINKS (`{path, kind:"link", target}`) and never
 //!   followed; directories recurse WITHOUT emitting dir rows;
 //!   files carry `{path, kind:"file", size, mode}` where mode is `Some`
@@ -500,40 +510,22 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
 
     /// A name the cross-platform validator refuses (trailing dot/space,
     /// colon, reserved device shape — legal on Linux but not portable across
-    /// the engine) refuses the capture loudly with the same remedy as an
-    /// unreadable entry, rather than being silently dropped or captured
-    /// unportably. Every rel this walker builds is checked here, one new
-    /// component at a time, before it reaches any syscall.
+    /// the engine) refuses the capture loudly, naming the path and the
+    /// `.ckptignore` line that leaves it out, rather than being silently
+    /// dropped or captured unportably. Every rel this walker builds is
+    /// checked here, one new component at a time, before it reaches any
+    /// syscall.
     fn check_name(&self, rel: &str, name: &str, depth: usize) -> Result<(), CheckpointError> {
         match checkpoint_fs::validate_child_name(rel, name, depth) {
             Ok(()) => Ok(()),
-            Err(e) => Err(self.unreadable_entry(
+            Err(e) => Err(invalid_name(
                 rel,
-                "invalid-name",
                 format!(
                     "its name cannot be represented as a portable checkpoint path ({})",
                     e.message
                 ),
             )),
         }
-    }
-
-    fn unreadable_entry(&self, path: &str, code: &str, cause: String) -> CheckpointError {
-        refusal(
-            "files/unreadable-directory",
-            format!(
-                "cannot read the directory entry {path:?} ({code}); a capture must see the \
-                 whole tree to claim authority over it, so it refuses rather than recording a \
-                 manifest it knows is short — exclude that path in {REMEDY} if it does not \
-                 belong in the checkpoint, or make it readable"
-            ),
-            JsonObject::from([
-                ("path", JsonValue::from(path)),
-                ("code", JsonValue::from(code)),
-                ("remedy", JsonValue::from(REMEDY)),
-                ("cause", JsonValue::from(cause)),
-            ]),
-        )
     }
 
     /// Enumerate one directory through its open handle. An unreadable
@@ -651,39 +643,51 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
             if self.visited > self.budgets.max_entries {
                 return Err(self.entries_refusal(prefix));
             }
+            let join = |name: &str| {
+                let mut rel = String::with_capacity(name_at + name.len());
+                if let Some(prefix) = prefix {
+                    rel.push_str(prefix);
+                    rel.push('/');
+                }
+                rel.push_str(name);
+                rel
+            };
             let Some(name) = info.name.to_str() else {
                 if self.observe.is_some() {
                     let lossy = info.name.to_string_lossy();
-                    let path = match prefix {
-                        None => lossy.into_owned(),
-                        Some(prefix) => format!("{prefix}/{lossy}"),
-                    };
                     self.out.unreadable.push(UnreadableRow {
-                        path,
+                        path: join(&lossy),
                         code: "invalid-name".to_string(),
                     });
                     continue;
                 }
-                return Err(refusal(
-                    "files/unreadable-directory",
-                    "a directory entry has a non-UTF-8 name; ckpt records paths as text \
-                     and cannot claim it",
-                    JsonObject::from([
-                        ("path", JsonValue::from(self.describe(prefix))),
-                        ("code", JsonValue::from("invalid-name")),
-                        ("remedy", JsonValue::from(REMEDY)),
-                    ]),
+                // A capture matches the boundary and the ignore rules
+                // against the name with each invalid byte escaped as `\xNN`
+                // (a backslash is never in a portable name, so a valid name
+                // never spells one), so `.ckptignore` can leave it out.
+                let escaped = escape_name(&info.name);
+                let rel = join(&escaped);
+                if self.protection.protects(&escaped, &rel) || is_ignored(&rel, self.ignore) {
+                    continue;
+                }
+                return Err(invalid_name(
+                    &rel,
+                    "its name is not valid UTF-8 (the invalid bytes are shown as \\xNN); \
+                     ckpt records paths as text and cannot claim it"
+                        .to_string(),
                 ));
             };
-            let mut rel = String::with_capacity(name_at + name.len());
-            if let Some(prefix) = prefix {
-                rel.push_str(prefix);
-                rel.push('/');
-            }
-            rel.push_str(name);
-            if let Err(err) = self.check_name(&rel, name, depth) {
-                self.tolerate(&rel, err)?;
-                continue;
+            let rel = join(name);
+            // An observing walk checks the name first: it feeds `ws reclaim`,
+            // which deletes ignored roots by path, so a name the engine
+            // cannot represent stays an unreadable row there (cannot tell)
+            // rather than becoming an ignored root a delete would have to
+            // name.
+            if self.observe.is_some() {
+                if let Err(err) = self.check_name(&rel, name, depth) {
+                    self.tolerate(&rel, err)?;
+                    continue;
+                }
             }
             // CHECKED BEFORE THE IGNORE SET, DELIBERATELY
             // a `.ckptignore` negation must not
@@ -702,6 +706,12 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
                     });
                 }
                 continue;
+            }
+            // A capture checks the name only AFTER the ignore rules, so a
+            // path `.ckptignore` leaves out is never refused for its name —
+            // the refusal's own remedy is that ignore line.
+            if self.observe.is_none() {
+                self.check_name(&rel, name, depth)?;
             }
             // A mount point of any kind (a file bind-mounted over a file
             // included) is somebody else's data: named, never entered or read.
@@ -871,6 +881,43 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
         }
         self.walk_dir(&child, Some(rel), depth + 1)
     }
+}
+
+/// A name that is not valid UTF-8, as text: valid runs kept, each invalid
+/// byte written `\xNN` (lowercase hex). On Windows the bytes are the
+/// platform's WTF-8 spelling, so an unpaired surrogate shows as three.
+fn escape_name(name: &std::ffi::OsStr) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for chunk in name.as_encoded_bytes().utf8_chunks() {
+        out.push_str(chunk.valid());
+        for byte in chunk.invalid() {
+            let _ = write!(out, "\\x{byte:02x}");
+        }
+    }
+    out
+}
+
+/// The refusal for an entry whose name a checkpoint cannot record: it names
+/// the exact path and the `.ckptignore` line that leaves it out.
+fn invalid_name(path: &str, cause: String) -> CheckpointError {
+    let line = crate::ignore::exact_ignore_line(path);
+    refusal(
+        "files/unreadable-directory",
+        format!(
+            "cannot capture \"{path}\" (invalid-name): {cause}; a capture must see the whole \
+             tree to claim authority over it, so it refuses rather than recording a manifest \
+             it knows is short — add the line \"{line}\" to {REMEDY} if it does not belong \
+             in the checkpoint, or rename it"
+        ),
+        JsonObject::from([
+            ("path", JsonValue::from(path)),
+            ("code", JsonValue::from("invalid-name")),
+            ("remedy", JsonValue::from(REMEDY)),
+            ("pattern", JsonValue::from(line)),
+            ("cause", JsonValue::from(cause)),
+        ]),
+    )
 }
 
 #[cfg(test)]
