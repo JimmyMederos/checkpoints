@@ -44,7 +44,8 @@
 //!   is read.
 //!
 //! Output, per answered pid, is `pid NUL kind NUL path NUL` (the path empty
-//! when not shown, and for `clear`). A zombie holds nothing and is `clear`.
+//! when not shown, and for `clear`). Every live thread is asked (see
+//! [`judge_process`]); a process none of whose threads lives is `clear`.
 //!
 //! [`under`] and [`map_path`] are shared with `ckpt`'s own unprivileged scan,
 //! so both judge "holds the tree" by the same rule.
@@ -339,52 +340,122 @@ fn identity(pid: u32) -> Option<Identity> {
     identity_of(&status, &stat)
 }
 
-/// Does `pid` hold `tree`? `None` when any part could not be read whole.
+/// What looking at one process found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Judgement {
+    /// The process vanished while it was looked at.
+    Gone,
+    /// Some part could not be read whole: nothing can be said.
+    Unreadable,
+    /// No live thread of it holds the tree.
+    Clear,
+    /// The first hold found.
+    Holds { how: &'static str, path: Vec<u8> },
+}
+
+/// Does the process at `proc_dir` (`/proc/<pid>`) hold `tree`?
+///
+/// Every live thread is asked, not only the leader: a thread can have a
+/// working directory or root of its own (`unshare(CLONE_FS)`) and a
+/// descriptor table of its own (`unshare(CLONE_FILES)`), and when the leader
+/// exits first (`pthread_exit`) the process reads as a zombie at
+/// `/proc/<pid>` while its other threads run on. A thread that has exited is
+/// skipped; a process none of whose threads lives holds nothing.
+/// Descriptors are read for the first live thread and again for any thread
+/// whose descriptor list differs (an unshared table); `maps` is the same for
+/// every thread and is read through a live one. `maps` longer than
+/// [`MAX_MAPS_BYTES`] is unreadable, never clear.
 #[cfg(target_os = "linux")]
-fn judge(pid: u32, tree: &[u8]) -> Option<Verdict> {
+pub fn judge_process(proc_dir: &std::path::Path, tree: &[u8]) -> Judgement {
     use std::io::{ErrorKind, Read};
     use std::os::unix::ffi::OsStrExt;
-    let dir = PathBuf::from(format!("/proc/{pid}"));
-    for how in ["cwd", "root"] {
-        let target = std::fs::read_link(dir.join(how)).ok()?;
-        if under(tree, target.as_os_str().as_bytes()) {
-            let path = target.as_os_str().as_bytes().to_vec();
-            return Some(Verdict::Holds { how, path });
+    // NotFound / ESRCH: the thing being read went away.
+    let vanished =
+        |err: &std::io::Error| err.kind() == ErrorKind::NotFound || err.raw_os_error() == Some(3);
+    let tasks = match std::fs::read_dir(proc_dir.join("task")) {
+        Ok(tasks) => tasks,
+        Err(err) if vanished(&err) => return Judgement::Gone,
+        Err(_) => return Judgement::Unreadable,
+    };
+    let mut task_dirs = Vec::new();
+    for task in tasks {
+        match task {
+            Ok(task) => task_dirs.push(task.path()),
+            Err(_) => return Judgement::Unreadable,
         }
     }
-    for entry in std::fs::read_dir(dir.join("fd")).ok()? {
-        let entry = entry.ok()?;
-        match std::fs::read_link(entry.path()) {
-            Ok(target) if under(tree, target.as_os_str().as_bytes()) => {
-                let path = target.as_os_str().as_bytes().to_vec();
-                return Some(Verdict::Holds { how: "fd", path });
+    task_dirs.sort();
+    let mut fd_lists: Vec<Vec<std::ffi::OsString>> = Vec::new();
+    let mut maps_read = false;
+    'tasks: for task in &task_dirs {
+        for how in ["cwd", "root"] {
+            match std::fs::read_link(task.join(how)) {
+                Ok(target) if under(tree, target.as_os_str().as_bytes()) => {
+                    let path = target.as_os_str().as_bytes().to_vec();
+                    return Judgement::Holds { how, path };
+                }
+                Ok(_) => {}
+                // An exited (or zombie leader) thread: nothing more of it.
+                Err(err) if vanished(&err) => continue 'tasks,
+                Err(_) => return Judgement::Unreadable,
             }
-            Ok(_) => {}
-            // Closed between the listing and the read: it holds nothing.
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(_) => return None,
+        }
+        let fd_dir = task.join("fd");
+        let mut names: Vec<std::ffi::OsString> = match std::fs::read_dir(&fd_dir) {
+            Ok(entries) => {
+                let mut names = Vec::new();
+                for entry in entries {
+                    match entry {
+                        Ok(entry) => names.push(entry.file_name()),
+                        Err(_) => return Judgement::Unreadable,
+                    }
+                }
+                names
+            }
+            Err(err) if vanished(&err) => continue 'tasks,
+            Err(_) => return Judgement::Unreadable,
+        };
+        names.sort();
+        if !fd_lists.contains(&names) {
+            for name in &names {
+                match std::fs::read_link(fd_dir.join(name)) {
+                    Ok(target) if under(tree, target.as_os_str().as_bytes()) => {
+                        let path = target.as_os_str().as_bytes().to_vec();
+                        return Judgement::Holds { how: "fd", path };
+                    }
+                    Ok(_) => {}
+                    // Closed between the listing and the read: not a hold.
+                    Err(err) if vanished(&err) => {}
+                    Err(_) => return Judgement::Unreadable,
+                }
+            }
+            fd_lists.push(names);
+        }
+        if !maps_read {
+            let mut maps = Vec::new();
+            let read = std::fs::File::open(task.join("maps"))
+                .and_then(|file| file.take(MAX_MAPS_BYTES + 1).read_to_end(&mut maps));
+            match read {
+                Ok(_) if maps.len() as u64 > MAX_MAPS_BYTES => return Judgement::Unreadable,
+                Ok(_) => {
+                    maps_read = true;
+                    if let Some(path) = maps
+                        .split(|b| *b == b'\n')
+                        .filter_map(map_path)
+                        .find(|path| under(tree, path))
+                    {
+                        return Judgement::Holds {
+                            how: "map",
+                            path: path.to_vec(),
+                        };
+                    }
+                }
+                Err(err) if vanished(&err) => continue 'tasks,
+                Err(_) => return Judgement::Unreadable,
+            }
         }
     }
-    let mut maps = Vec::new();
-    std::fs::File::open(dir.join("maps"))
-        .ok()?
-        .take(MAX_MAPS_BYTES + 1)
-        .read_to_end(&mut maps)
-        .ok()?;
-    if maps.len() as u64 > MAX_MAPS_BYTES {
-        return None;
-    }
-    let held = maps
-        .split(|b| *b == b'\n')
-        .filter_map(map_path)
-        .find(|path| under(tree, path));
-    Some(match held {
-        Some(path) => Verdict::Holds {
-            how: "map",
-            path: path.to_vec(),
-        },
-        None => Verdict::Clear,
-    })
+    Judgement::Clear
 }
 
 #[cfg(target_os = "linux")]
@@ -395,18 +466,15 @@ fn scan_one(pid: u32, caller: Caller, tree: &[u8], out: &mut Vec<u8>) {
     if !before.owned_by(caller) {
         return;
     }
-    let verdict = if before.zombie {
-        // A zombie has released its files and mappings.
-        Some(Verdict::Clear)
-    } else {
-        judge(pid, tree)
+    let verdict = match judge_process(&PathBuf::from(format!("/proc/{pid}")), tree) {
+        Judgement::Clear => Verdict::Clear,
+        Judgement::Holds { how, path } => Verdict::Holds { how, path },
+        Judgement::Gone | Judgement::Unreadable => return,
     };
     // A pid that exited and was reused, or changed credentials, while it was
     // read must not lend its answer to the process it was before.
-    if let Some(verdict) = verdict {
-        if identity(pid).is_some_and(|after| after == before) {
-            out.extend_from_slice(&record(pid, &verdict, before.paths_visible_to(caller)));
-        }
+    if identity(pid).is_some_and(|after| after == before) {
+        out.extend_from_slice(&record(pid, &verdict, before.paths_visible_to(caller)));
     }
 }
 

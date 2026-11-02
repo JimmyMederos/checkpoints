@@ -486,56 +486,19 @@ enum Probe {
 }
 
 /// Does the process at `/proc/<pid>` hold the tree? The first hold found
-/// answers.
+/// answers. Every live thread is asked, by the same rule the privileged
+/// helper uses ([`checkpoint_holder_scan::judge_process`]).
 #[cfg(target_os = "linux")]
 fn holds(dir: &Path, tree: &[u8]) -> Probe {
-    use std::io::ErrorKind;
-    use std::os::unix::ffi::OsStrExt;
-    let gone_or_unreadable = |err: &std::io::Error| {
-        if err.kind() == ErrorKind::NotFound || err.raw_os_error() == Some(3) {
-            Probe::Gone
-        } else {
-            Probe::Unreadable
-        }
-    };
-    for link in ["cwd", "root"] {
-        match std::fs::read_link(dir.join(link)) {
-            Ok(target) => {
-                if under(tree, target.as_os_str().as_bytes()) {
-                    let how = if link == "cwd" { "cwd" } else { "root" };
-                    return Probe::Holds(how, target.to_string_lossy().into_owned());
-                }
-            }
-            Err(err) => return gone_or_unreadable(&err),
+    use checkpoint_holder_scan::Judgement;
+    match checkpoint_holder_scan::judge_process(dir, tree) {
+        Judgement::Gone => Probe::Gone,
+        Judgement::Unreadable => Probe::Unreadable,
+        Judgement::Clear => Probe::Clear,
+        Judgement::Holds { how, path } => {
+            Probe::Holds(how, String::from_utf8_lossy(&path).into_owned())
         }
     }
-    match std::fs::read_dir(dir.join("fd")) {
-        Ok(fds) => {
-            for fd in fds.flatten() {
-                // A descriptor closed between the listing and the read is
-                // not a hold.
-                if let Ok(target) = std::fs::read_link(fd.path()) {
-                    if under(tree, target.as_os_str().as_bytes()) {
-                        return Probe::Holds("fd", target.to_string_lossy().into_owned());
-                    }
-                }
-            }
-        }
-        Err(err) => return gone_or_unreadable(&err),
-    }
-    match std::fs::read(dir.join("maps")) {
-        Ok(maps) => {
-            for line in maps.split(|b| *b == b'\n') {
-                if let Some(path) = map_path(line) {
-                    if under(tree, path) {
-                        return Probe::Holds("map", String::from_utf8_lossy(path).into_owned());
-                    }
-                }
-            }
-        }
-        Err(err) => return gone_or_unreadable(&err),
-    }
-    Probe::Clear
 }
 
 #[cfg(test)]
