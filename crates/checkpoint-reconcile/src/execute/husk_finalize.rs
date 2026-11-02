@@ -39,6 +39,7 @@ pub(crate) fn phase_husk_pass(
             root_real,
             site.plan.store_root_real.as_deref(),
             &site.plan.floor_paths,
+            site.authority.name_semantics(),
         )
         .is_some()
         {

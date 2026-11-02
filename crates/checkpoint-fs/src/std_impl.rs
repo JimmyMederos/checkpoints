@@ -471,6 +471,30 @@ impl DirHandle for StdDir {
         Ok(true)
     }
 
+    fn name_semantics(&self) -> crate::backend::NameSemantics {
+        use crate::backend::NameSemantics;
+        // A filesystem that cannot be asked is not assumed to be POSIX.
+        let Ok(stat) = rustix::fs::fstatfs(&self.file) else {
+            return NameSemantics {
+                case_insensitive: true,
+                ntfs_names: true,
+            };
+        };
+        if let Some(semantics) = NameSemantics::of_linux_magic(stat.f_type as u32) {
+            return semantics;
+        }
+        // ext4 / f2fs `+F`: this directory folds case (Unicode full folding,
+        // which the NTFS fold approximates; HAZARDS W24). Only the root is
+        // asked: a casefold directory deeper in the tree is not seen.
+        const FS_CASEFOLD_FL: u32 = 0x4000_0000;
+        let casefold = rustix::fs::ioctl_getflags(&self.file)
+            .is_ok_and(|flags| flags.bits() & FS_CASEFOLD_FL != 0);
+        NameSemantics {
+            case_insensitive: casefold,
+            ntfs_names: false,
+        }
+    }
+
     fn identity(&self) -> io::Result<HandleIdentity> {
         let md = self.file.metadata()?;
         Ok(HandleIdentity {

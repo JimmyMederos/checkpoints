@@ -694,10 +694,6 @@ fn other_vcs_metadata_and_the_root_marker_are_boundaries_too() {
         (".jj/repo/store", ".jj"),
         ("src/.sl/x", ".sl"),
         (".checkpoint-workspace", ".checkpoint-workspace"),
-        // HAZARDS W23: NTFS opens `.git` for `.GIT`; every platform refuses.
-        (".GIT/hooks/post-checkout", ".git"),
-        ("src/.Sl/x", ".sl"),
-        (".Checkpoint-Workspace", ".checkpoint-workspace"),
     ] {
         let err = take(&w, &[selector], false, true).unwrap_err();
         assert_eq!(err.code, "take/path-in-boundary", "{selector}");
@@ -705,6 +701,23 @@ fn other_vcs_metadata_and_the_root_marker_are_boundaries_too() {
             err.detail.get("boundary"),
             Some(&checkpoint_format::JsonValue::from(boundary)),
             "{selector}"
+        );
+    }
+    // HAZARDS W23: a case variant is a boundary exactly where the
+    // destination opens `.git` for it (NTFS, FAT, SMB...); on this
+    // case-sensitive one it is an ordinary path (absent from the checkpoint).
+    let folds = checkpoint_fs::name_semantics_at(&w.project_main).folds_boundaries();
+    for selector in [
+        ".GIT/hooks/post-checkout",
+        "src/.Sl/x",
+        ".Checkpoint-Workspace",
+    ] {
+        let err = take(&w, &[selector], false, true).unwrap_err();
+        assert_eq!(
+            err.code == "take/path-in-boundary",
+            folds,
+            "{selector}: {}",
+            err.code
         );
     }
 }

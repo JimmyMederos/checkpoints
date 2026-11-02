@@ -170,6 +170,59 @@ pub enum SharingConflict {
     Unknown,
 }
 
+/// How a destination filesystem compares and accepts names. Both answers
+/// err toward `true` when the filesystem cannot be told apart: a `true` that
+/// was not needed refuses a restore the person can route around (`take` of
+/// the other paths) or leaves a `.GIT` directory unrestored; a `false` that
+/// was needed writes into `.git` or the store through `.GIT` or `GIT~1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NameSemantics {
+    /// Two names that differ only in case open one file (NTFS, FAT, exFAT,
+    /// SMB, a Linux casefold directory).
+    pub case_insensitive: bool,
+    /// Win32 name rules apply: 8.3 short names resolve to long names, a
+    /// trailing dot or space is stripped, device names are devices.
+    pub ntfs_names: bool,
+}
+
+impl NameSemantics {
+    /// This platform's own filesystem: NTFS on Windows, POSIX elsewhere.
+    pub const PLATFORM: NameSemantics = NameSemantics {
+        case_insensitive: cfg!(windows),
+        ntfs_names: cfg!(windows),
+    };
+
+    /// Compare the restore boundaries (`.git`, the store, the floors) under
+    /// the NTFS fold: wherever one name can open another.
+    pub fn folds_boundaries(self) -> bool {
+        self.case_insensitive || self.ntfs_names
+    }
+
+    /// The semantics a Linux filesystem magic (`statfs.f_type`) implies, or
+    /// `None` for a filesystem with POSIX names. FUSE is a transport, not a
+    /// filesystem: ntfs-3g, exfat-fuse, an SMB or cloud mount all arrive as
+    /// FUSE and cannot be told apart from `f_type`, so it is treated as the
+    /// strictest (the refusals are visible; a miss writes inside `.git`).
+    pub fn of_linux_magic(f_type: u32) -> Option<NameSemantics> {
+        const WINDOWS_LIKE: NameSemantics = NameSemantics {
+            case_insensitive: true,
+            ntfs_names: true,
+        };
+        match f_type {
+            0x4d44 // MSDOS_SUPER_MAGIC (vfat, msdos: short names, trailing dots)
+            | 0x2011_BAB0 // EXFAT_SUPER_MAGIC
+            | 0xFE53_4D42 // SMB2_MAGIC_NUMBER
+            | 0xFF53_4D42 // CIFS_SUPER_MAGIC
+            | 0x517B // SMB_SUPER_MAGIC
+            | 0x7366_746e // NTFS3_SUPER_MAGIC
+            | 0x5346_544e // NTFS_SB_MAGIC
+            | 0x6573_5546 // FUSE_SUPER_MAGIC (fuse and fuseblk)
+            => Some(WINDOWS_LIKE),
+            _ => None,
+        }
+    }
+}
+
 /// Witnessed identity of an opened handle (R2): device + inode on Unix.
 /// Windows returns `Ok(None)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -467,6 +520,14 @@ pub trait DirHandle: Sized {
     /// itself (see [`crate::FILESYSTEM_SYNC_AVAILABLE`]).
     fn sync_filesystem(&self) -> io::Result<bool> {
         Ok(false)
+    }
+
+    /// How the filesystem holding this directory compares and accepts names
+    /// (docs/HAZARDS.md W23, W24). The default is the platform's: NTFS on
+    /// Windows, case-sensitive POSIX names elsewhere. The Linux backend asks
+    /// the filesystem itself, since Linux mounts FAT, exFAT, SMB and NTFS too.
+    fn name_semantics(&self) -> NameSemantics {
+        NameSemantics::PLATFORM
     }
 
     /// Witness the identity of this handle (R2).

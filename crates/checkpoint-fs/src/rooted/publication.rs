@@ -544,6 +544,12 @@ impl<D: DirHandle> RootedDir<D> {
         dir.sync_dir().map_err(|e| io_err(e, "sync dir", rel))
     }
 
+    /// How the filesystem holding this root compares and accepts names
+    /// ([`DirHandle::name_semantics`], asked of the held root handle).
+    pub fn name_semantics(&self) -> crate::backend::NameSemantics {
+        self.root.name_semantics()
+    }
+
     /// Make everything written to the filesystem that holds this root
     /// durable in one barrier ([`DirHandle::sync_filesystem`]: `syncfs` on
     /// the root's own handle, never a path). Returns `false` where the

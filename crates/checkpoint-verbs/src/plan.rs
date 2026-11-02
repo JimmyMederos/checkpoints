@@ -308,7 +308,11 @@ pub fn build_restore_plan(
         store_prefix: relative_prefix(&real_root, store_root_real),
         floor_prefixes: relative_prefixes(&real_root, &floor_paths),
         ..ReconcilePolicy::default()
-    };
+    }
+    // The destination's own name rules (a FAT stick or SMB share on Linux
+    // is judged like Windows; HAZARDS W23, W24), asked of the same handle the
+    // executor acts through.
+    .for_destination(authority.name_semantics());
     let rp = plan_reconcile(&manifest, &observation, &policy)?;
 
     // EFFECTIVE SELECTION: caller scope first, then the

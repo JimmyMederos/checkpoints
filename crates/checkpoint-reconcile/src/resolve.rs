@@ -56,53 +56,79 @@ pub(crate) fn boundary_for(
     root_real: &Path,
     store_root_real: Option<&Path>,
     floor_paths: &[PathBuf],
+    names: checkpoint_fs::NameSemantics,
 ) -> Option<String> {
-    // Boundaries compare names under NTFS's case fold on every platform
-    // (docs/HAZARDS.md W23): the same rule as the planner's BoundaryPolicy.
-    // Containment (`is_inside_dir`) never folds: a fold there would call
-    // more places inside, the unsafe direction.
-    if let Some(store) = store_root_real {
-        if is_inside_dir_any_case(store, resolved) {
-            return Some("checkpoint-store".to_string());
+    // Where the destination opens one name for another, boundaries compare
+    // under NTFS's case fold (docs/HAZARDS.md W23), the same rule as the
+    // planner's BoundaryPolicy; elsewhere exactly, since `.GIT` there is
+    // project data. Containment (`is_inside_dir`) never folds: a fold there
+    // would call more places inside, the unsafe direction.
+    let fold = names.folds_boundaries();
+    let inside = |dir: &Path| {
+        if fold {
+            is_inside_dir_any_case(dir, resolved)
+        } else {
+            is_inside_dir(dir, resolved)
         }
+    };
+    if store_root_real.is_some_and(inside) {
+        return Some("checkpoint-store".to_string());
     }
-    for floor in floor_paths {
-        if is_inside_dir_any_case(floor, resolved) {
-            return Some("state-lane-floor".to_string());
-        }
+    if floor_paths.iter().any(|floor| inside(floor)) {
+        return Some("state-lane-floor".to_string());
     }
     let rel = resolved.strip_prefix(root_real).unwrap_or(resolved);
-    let names: Vec<String> = rel
+    let components: Vec<String> = rel
         .components()
         .filter_map(|segment| match segment {
             Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
             _ => None,
         })
         .collect();
-    checkpoint_fs::ntfs::protected_metadata_name_any_case(&names.join("/")).map(str::to_string)
+    let joined = components.join("/");
+    let protected = if fold {
+        checkpoint_fs::ntfs::protected_metadata_name_any_case(&joined)
+    } else {
+        checkpoint_format::layout::protected_metadata_name(&joined)
+    };
+    protected.map(str::to_string)
 }
 
 /// [`boundary_for`] for a path about to be WRITTEN. A name being created
-/// comes from the manifest, and on Windows an 8.3 alias in it reaches
-/// whatever the volume named it for (`GIT~1` is `.git`, W23). The planner
-/// refuses these before anything changes on an NTFS destination; this is the
-/// executor's own copy of that rule. Deletes and husks use [`boundary_for`]:
-/// their names come from a directory listing, which spells the long name.
+/// comes from the manifest, and on a Win32-named destination (Windows, or
+/// FAT, exFAT, SMB, NTFS mounted on Linux) an 8.3 alias in it reaches
+/// whatever the volume named it for (`GIT~1` is `.git`), and a trailing dot
+/// or space is stripped (`.git.` is `.git`; W23, W24). The planner refuses
+/// these before anything changes; this is the executor's own copy of that
+/// rule. Deletes and husks use [`boundary_for`]: their names come from a
+/// directory listing, which spells the long name.
 pub(crate) fn write_boundary_for(
     resolved: &Path,
     root_real: &Path,
     store_root_real: Option<&Path>,
     floor_paths: &[PathBuf],
+    names: checkpoint_fs::NameSemantics,
 ) -> Option<String> {
-    if let Some(boundary) = boundary_for(resolved, root_real, store_root_real, floor_paths) {
+    if let Some(boundary) = boundary_for(resolved, root_real, store_root_real, floor_paths, names) {
         return Some(boundary);
     }
+    if !names.folds_boundaries() {
+        return None;
+    }
     let rel = resolved.strip_prefix(root_real).unwrap_or(resolved);
-    let alias = rel.components().any(|segment| match segment {
-        Component::Normal(name) => checkpoint_fs::ntfs::may_be_short_name(&name.to_string_lossy()),
-        _ => false,
-    });
-    (cfg!(windows) && alias).then(|| "possible-8.3-short-name".to_string())
+    rel.components().find_map(|segment| match segment {
+        Component::Normal(name) => {
+            let name = name.to_string_lossy();
+            if checkpoint_fs::ntfs::may_be_short_name(&name) {
+                Some("possible-8.3-short-name".to_string())
+            } else if names.ntfs_names && checkpoint_fs::ntfs::unwritable_reason(&name).is_some() {
+                Some("name-the-destination-rewrites".to_string())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    })
 }
 
 /// [`is_inside_dir`] with each component compared under the NTFS fold. For
@@ -199,7 +225,13 @@ pub fn resolve_for_unlink(
     // Boundaries are asked BEFORE existence: a gone file behind a
     // boundary is still a boundary fact.
     let resolved = display(full_rel);
-    if let Some(boundary) = boundary_for(&resolved, root_real, store_root_real, floor_paths) {
+    if let Some(boundary) = boundary_for(
+        &resolved,
+        root_real,
+        store_root_real,
+        floor_paths,
+        authority.name_semantics(),
+    ) {
         return UnlinkResolution::Protected { resolved, boundary };
     }
 
@@ -231,46 +263,70 @@ pub fn witnessed_identity(rooted: &checkpoint_fs::PlatformRootedDir) -> HandleId
 #[cfg(test)]
 mod tests {
     use super::*;
+    use checkpoint_fs::NameSemantics;
+
+    const POSIX: NameSemantics = NameSemantics {
+        case_insensitive: false,
+        ntfs_names: false,
+    };
+    const NTFS: NameSemantics = NameSemantics {
+        case_insensitive: true,
+        ntfs_names: true,
+    };
 
     /// HAZARDS W23: the executor's own boundary check (the one every delete,
     /// write and husk asks immediately before acting) compared names byte
-    /// for byte, so `.GIT` and `.Checkpoints` were not boundaries.
+    /// for byte, so on a case-insensitive destination `.GIT` and
+    /// `.Checkpoints` were not boundaries. On a case-sensitive one they are
+    /// project data and must stay writable.
     #[test]
-    fn the_executor_boundary_folds_case_for_names_store_and_floors() {
+    fn the_executor_boundary_folds_case_exactly_where_the_destination_does() {
         let root = Path::new("/p");
         let store = PathBuf::from("/p/.checkpoints");
         let floors = vec![PathBuf::from("/p/node_modules/.state")];
-        let ask = |rel: &str| boundary_for(&root.join(rel), root, Some(&store), &floors);
-        assert_eq!(ask(".GIT/hooks/post-checkout").as_deref(), Some(".git"));
-        assert_eq!(ask("a/.Jj/x").as_deref(), Some(".jj"));
-        assert_eq!(
-            ask(".Checkpoint-Workspace").as_deref(),
-            Some(".checkpoint-workspace")
-        );
-        assert_eq!(
-            ask(".Checkpoints/heads/x.json").as_deref(),
-            Some("checkpoint-store")
-        );
-        assert_eq!(
-            ask("Node_Modules/.STATE/s").as_deref(),
-            Some("state-lane-floor")
-        );
-        assert_eq!(ask(".checkpointsx/y"), None);
-        assert_eq!(ask("src/main.rs"), None);
+        let ask =
+            |rel: &str, names| boundary_for(&root.join(rel), root, Some(&store), &floors, names);
+        for (rel, want) in [
+            (".GIT/hooks/post-checkout", ".git"),
+            ("a/.Jj/x", ".jj"),
+            (".Checkpoint-Workspace", ".checkpoint-workspace"),
+            (".Checkpoints/heads/x.json", "checkpoint-store"),
+            ("Node_Modules/.STATE/s", "state-lane-floor"),
+        ] {
+            assert_eq!(ask(rel, NTFS).as_deref(), Some(want), "{rel}");
+            assert_eq!(ask(rel, POSIX), None, "{rel} is project data on POSIX");
+        }
+        for names in [NTFS, POSIX] {
+            assert_eq!(ask(".git/hooks/x", names).as_deref(), Some(".git"));
+            assert_eq!(
+                ask(".checkpoints/heads/x", names).as_deref(),
+                Some("checkpoint-store")
+            );
+            assert_eq!(ask(".checkpointsx/y", names), None);
+            assert_eq!(ask("src/main.rs", names), None);
+        }
         // Containment itself never folds.
         assert!(!is_inside_dir(&store, &root.join(".Checkpoints/x")));
     }
 
     #[test]
-    fn a_write_through_a_short_name_alias_is_a_boundary_where_short_names_exist() {
+    fn a_write_through_an_alias_is_a_boundary_where_the_destination_has_them() {
         let root = Path::new("/p");
-        let got = write_boundary_for(&root.join("GIT~1/hooks/x"), root, None, &[]);
-        if cfg!(windows) {
-            assert_eq!(got.as_deref(), Some("possible-8.3-short-name"));
-        } else {
-            assert_eq!(got, None);
-        }
+        let write = |rel: &str, names| write_boundary_for(&root.join(rel), root, None, &[], names);
+        assert_eq!(
+            write("GIT~1/hooks/x", NTFS).as_deref(),
+            Some("possible-8.3-short-name")
+        );
+        assert_eq!(
+            write(".git./hooks/x", NTFS).as_deref(),
+            Some("name-the-destination-rewrites")
+        );
+        assert_eq!(write("GIT~1/hooks/x", POSIX), None);
+        assert_eq!(write(".git./hooks/x", POSIX), None);
         // A delete names the long name a listing gave it: never refused here.
-        assert_eq!(boundary_for(&root.join("PROGRA~1"), root, None, &[]), None);
+        assert_eq!(
+            boundary_for(&root.join("PROGRA~1"), root, None, &[], NTFS),
+            None
+        );
     }
 }

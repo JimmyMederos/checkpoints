@@ -32,6 +32,7 @@ pub(super) fn normalize_selectors(
     target_root: &Path,
     store_root: &Path,
     floor_paths: &[PathBuf],
+    fold_names: bool,
 ) -> Result<Vec<String>, checkpoint_format::CheckpointError> {
     let mut selectors: Vec<String> = Vec::new();
     for raw in paths {
@@ -70,7 +71,8 @@ pub(super) fn normalize_selectors(
         };
         // `resolved` rather than the raw text: a boundary is a PLACE, and
         // the same check the plan and the executor make decides here.
-        let boundary = lexical_boundary(store_root, floor_paths, target_root, &resolved);
+        let boundary =
+            lexical_boundary(store_root, floor_paths, target_root, &resolved, fold_names);
         if let Some(b) = boundary {
             return Err(refuse(
                 "take/path-in-boundary",
@@ -107,6 +109,7 @@ fn lexical_boundary(
     floor_paths: &[PathBuf],
     root: &Path,
     resolved: &Path,
+    fold_names: bool,
 ) -> Option<String> {
     if let Ok(rest) = resolved.strip_prefix(store_root) {
         if !rest.as_os_str().is_empty() || resolved == store_root && store_root.starts_with(root) {
@@ -120,13 +123,19 @@ fn lexical_boundary(
     }
     // Scan RELATIVE segments only (path.relative(root, resolved)):
     // an ancestor directory literally named .git above the project must
-    // never make every selector refuse. In any case, as the plan (W23).
+    // never make every selector refuse. In any case where the destination folds names, as the plan (W23).
     if let Ok(rel) = resolved.strip_prefix(root) {
         let rel: Vec<String> = rel
             .components()
             .map(|component| component.as_os_str().to_string_lossy().into_owned())
             .collect();
-        if let Some(name) = checkpoint_fs::ntfs::protected_metadata_name_any_case(&rel.join("/")) {
+        let rel = rel.join("/");
+        let protected = if fold_names {
+            checkpoint_fs::ntfs::protected_metadata_name_any_case(&rel)
+        } else {
+            checkpoint_format::layout::protected_metadata_name(&rel)
+        };
+        if let Some(name) = protected {
             return Some(name.to_string());
         }
     }

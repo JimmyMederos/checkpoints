@@ -42,8 +42,8 @@ pub mod profile;
 pub mod rooted;
 
 pub use backend::{
-    DirEntryInfo, EntryKind, EntryMeta, HandleIdentity, ReplaceProbe, SharingConflict, SpecialKind,
-    StatFacts,
+    DirEntryInfo, EntryKind, EntryMeta, HandleIdentity, NameSemantics, ReplaceProbe,
+    SharingConflict, SpecialKind, StatFacts,
 };
 pub use budget::ByteBudget;
 pub use path::{
@@ -65,6 +65,26 @@ pub use rooted::{
 /// writes before the rename that publishes it (`FlushFileBuffers` on
 /// Windows) and every directory it wrote into.
 pub const FILESYSTEM_SYNC_AVAILABLE: bool = cfg!(target_os = "linux");
+
+/// [`NameSemantics`] of the directory at `path`: this platform's, plus what
+/// the filesystem holding it says. A directory that cannot be opened is
+/// judged by the strictest rules (fail closed).
+pub fn name_semantics_at(path: &std::path::Path) -> NameSemantics {
+    match PlatformRootedDir::open(path) {
+        Ok(root) => {
+            let detected = root.name_semantics();
+            NameSemantics {
+                case_insensitive: detected.case_insensitive
+                    || NameSemantics::PLATFORM.case_insensitive,
+                ntfs_names: detected.ntfs_names || NameSemantics::PLATFORM.ntfs_names,
+            }
+        }
+        Err(_) => NameSemantics {
+            case_insensitive: true,
+            ntfs_names: true,
+        },
+    }
+}
 
 /// The std-only `/proc/self/fd` backend — Linux, no unsafe, no libc.
 #[cfg(target_os = "linux")]

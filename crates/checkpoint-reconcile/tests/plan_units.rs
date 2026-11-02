@@ -1242,10 +1242,12 @@ fn the_refusal_lists_twenty_collisions_and_counts_the_rest() {
 /// HAZARDS W23: a protected name compared byte for byte. On NTFS (and in a
 /// Linux casefold directory) `.GIT` opens `.git`, so a manifest entry
 /// `.GIT/hooks/post-checkout` was planned as a create and written into the
-/// real repository. The boundary now folds case on every platform: on a
-/// case-sensitive tree a `.GIT` directory is left alone, which loses nothing.
+/// real repository. Where the destination folds names (`fold_boundaries`,
+/// set from the destination filesystem), the boundary folds too. Where it
+/// does not, `.GIT` is project data that capture saved, and it is restored
+/// (review of W23: folding everywhere made such a checkpoint unrestorable).
 #[test]
-fn a_case_variant_of_a_protected_name_is_protected_on_every_platform() {
+fn a_case_variant_of_a_protected_name_is_protected_where_the_destination_folds() {
     let source = manifest(vec![
         mfile(".GIT/hooks/post-checkout", 'a', 3, None),
         mfile("sub/.Jj/repo/store", 'b', 3, None),
@@ -1255,7 +1257,21 @@ fn a_case_variant_of_a_protected_name_is_protected_on_every_platform() {
         mfile("ok.txt", 'e', 3, None),
     ]);
     let dest = observation(vec![ofile(".Git/config", 1, Some('f'), None)]);
-    let plan = plan(&source, &dest);
+
+    // A case-sensitive destination: every one is project data.
+    let exact = plan(&source, &dest);
+    assert_eq!(exact.summary.creates, 5, "{:?}", exact.effects);
+    assert_eq!(exact.summary.deletes, 1, "{:?}", exact.effects);
+    assert!(!exact
+        .conflicts
+        .iter()
+        .any(|c| matches!(c, Conflict::InertByBoundary { .. })));
+
+    let folding = ReconcilePolicy {
+        fold_boundaries: true,
+        ..posix_policy()
+    };
+    let plan = plan_reconcile(&source, &dest, &folding).unwrap();
     let inert: Vec<(&str, &Boundary)> = plan
         .conflicts
         .iter()
@@ -1296,7 +1312,7 @@ fn a_case_variant_of_a_protected_name_is_protected_on_every_platform() {
 /// `.checkpoints`) was written into the store on a case-insensitive volume.
 #[test]
 fn a_case_variant_of_the_store_or_a_floor_is_protected() {
-    let policy = ReconcilePolicy {
+    let exact = ReconcilePolicy {
         store_prefix: Some(".checkpoints".to_string()),
         floor_prefixes: vec!["node_modules/.state".to_string()],
         ..posix_policy()
@@ -1306,6 +1322,16 @@ fn a_case_variant_of_the_store_or_a_floor_is_protected() {
         mfile("Node_Modules/.STATE/session", 'b', 3, None),
     ]);
     let dest = observation(vec![ofile(".CHECKPOINTS/store.json", 1, Some('c'), None)]);
+    // Case-sensitive: other directories, written and deleted like any.
+    let plain = plan_reconcile(&source, &dest, &exact).unwrap();
+    assert_eq!(plain.summary.creates, 2);
+    assert_eq!(plain.summary.deletes, 1);
+    // A destination that is NTFS, FAT, SMB (detected, `for_destination`):
+    let policy = exact.for_destination(checkpoint_fs::NameSemantics {
+        case_insensitive: true,
+        ntfs_names: true,
+    });
+    assert!(policy.fold_boundaries && policy.case_insensitive && policy.ntfs_names);
     let plan = plan_reconcile(&source, &dest, &policy).unwrap();
     assert!(plan.effects.is_empty(), "{:?}", plan.effects);
     assert_eq!(

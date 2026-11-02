@@ -155,7 +155,10 @@ fn rehearse(
         accept_different_root: true,
         root_override_captured_for: manifest.root_id().map(str::to_string),
         ..ReconcilePolicy::default()
-    };
+    }
+    // Judged by the scratch's own filesystem, as a restore there would be:
+    // a `.GIT` directory proves on a case-sensitive one (HAZARDS W23).
+    .for_destination(checkpoint_fs::name_semantics_at(&target.path));
     let plan =
         plan_reconcile(&manifest, &TreeObservation::empty(), &policy).map_err(Error::Checkpoint)?;
 

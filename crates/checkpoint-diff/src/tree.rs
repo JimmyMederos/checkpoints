@@ -115,6 +115,7 @@ pub(crate) fn diff_tree_with_budget(
 
     // ---- PLANNER INVERSION -------------------------------------------------
     let source_manifest = TreeManifest::from_payload(&from_payload)?;
+    let names = checkpoint_fs::name_semantics_at(&root_path);
     let policy = ReconcilePolicy {
         // NEVER REFUSED FOR A ROOT MISMATCH: this verb
         // writes nothing, so it compares anyway — and SAYS SO below.
@@ -129,6 +130,11 @@ pub(crate) fn diff_tree_with_budget(
         // Nothing is created here, so a name Windows cannot create is only a
         // name to report, never a reason not to compare.
         ntfs_names: false,
+        // The boundaries and the case-renamed-directory matcher follow the
+        // tree's own filesystem (`.GIT` is project data where it does not
+        // open `.git`; HAZARDS W23, W24).
+        fold_boundaries: names.folds_boundaries(),
+        fold_destination_dirs: names.case_insensitive,
         ..Default::default()
     };
     let plan = plan_reconcile(&source_manifest, &view.dest, &policy)?;

@@ -246,6 +246,20 @@ impl LiveTreeAuthority {
         format!("{}:{}", id.device, id.inode)
     }
 
+    /// How the destination filesystem compares and accepts names: the
+    /// platform's, plus whatever the filesystem holding the root says (a FAT,
+    /// exFAT, SMB or NTFS mount, a casefold root on Linux; W24). Every
+    /// boundary the executor checks and every policy the verbs plan with
+    /// takes this one answer.
+    pub fn name_semantics(&self) -> checkpoint_fs::NameSemantics {
+        let detected = self.rooted.name_semantics();
+        let platform = checkpoint_fs::NameSemantics::PLATFORM;
+        checkpoint_fs::NameSemantics {
+            case_insensitive: detected.case_insensitive || platform.case_insensitive,
+            ntfs_names: detected.ntfs_names || platform.ntfs_names,
+        }
+    }
+
     /// The REAL root this authority resolves to.
     pub fn root_real(&self) -> &Path {
         &self.root_real

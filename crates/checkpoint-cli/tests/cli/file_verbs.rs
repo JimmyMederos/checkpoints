@@ -1,5 +1,7 @@
 //! Real compiled-binary evidence for file-bearing CLI verbs.
 
+#[path = "file_verbs/case_names.rs"]
+mod case_names;
 #[path = "file_verbs/interrupted.rs"]
 mod interrupted;
 #[path = "file_verbs/last_look.rs"]

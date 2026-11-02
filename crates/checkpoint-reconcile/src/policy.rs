@@ -50,6 +50,14 @@ pub struct ReconcilePolicy {
     /// REFUSES manifests whose names collide: a read-only comparison folds
     /// without refusing.
     pub fold_destination_dirs: bool,
+    /// Compare the restore boundaries (protected names, the store and floor
+    /// prefixes) under NTFS's case fold. Needed wherever one name opens
+    /// another (`.GIT` opens `.git` on NTFS, FAT, SMB, a casefold directory:
+    /// docs/HAZARDS.md W23); WRONG elsewhere, where `.GIT` is project data
+    /// that capture saves and every restore must bring back. Defaults to
+    /// `cfg!(windows)`; [`Self::for_destination`] sets it from the
+    /// destination filesystem.
+    pub fold_boundaries: bool,
     /// Whether the destination platform exposes observable modes
     /// (`MODE_OBSERVABLE = !win32`). When false the mode
     /// verdict is always `unenforceable` and no chmod is ever planned.
@@ -72,10 +80,27 @@ impl Default for ReconcilePolicy {
             case_insensitive: cfg!(windows),
             ntfs_names: cfg!(windows),
             fold_destination_dirs: cfg!(windows),
+            fold_boundaries: cfg!(windows),
             mode_observable: !cfg!(windows),
             store_prefix: None,
             floor_prefixes: Vec::new(),
         }
+    }
+}
+
+impl ReconcilePolicy {
+    /// Add what the destination filesystem says about names (asked of its
+    /// root handle, `checkpoint_fs::RootedDir::name_semantics`): a
+    /// case-insensitive or Win32-named destination on any OS (a FAT stick,
+    /// an SMB share, NTFS through ntfs3 on Linux) gets the same refusals and
+    /// the same folded boundaries as Windows (docs/HAZARDS.md W24). Only ever
+    /// adds: a platform default of `true` is never turned off.
+    pub fn for_destination(mut self, names: checkpoint_fs::NameSemantics) -> Self {
+        self.case_insensitive |= names.case_insensitive;
+        self.ntfs_names |= names.ntfs_names;
+        self.fold_destination_dirs |= names.case_insensitive;
+        self.fold_boundaries |= names.folds_boundaries();
+        self
     }
 }
 
@@ -114,14 +139,16 @@ pub fn validate_selectors(selectors: &[String]) -> Result<(), CheckpointError> {
 /// first, then floor prefixes, then protected directory names; a prefix equal
 /// to the path, or the empty prefix, protects everything beneath it.
 ///
-/// Every comparison folds case (`checkpoint_fs::ntfs::fold_for_ntfs`), on
-/// every platform: NTFS and a Linux casefold directory open `.git` for
-/// `.GIT` and the store for `.Checkpoints`, and the byte comparison planned
-/// those as ordinary creates (docs/HAZARDS.md W23). On a case-sensitive tree
-/// the fold only leaves a few more names alone, which loses nothing.
+/// Where one name can open another (`fold_boundaries`: NTFS, FAT, SMB, a
+/// casefold directory) every comparison folds case
+/// (`checkpoint_fs::ntfs::fold_for_ntfs`): such a destination opens `.git`
+/// for `.GIT` and the store for `.Checkpoints`, and the byte comparison
+/// planned those as ordinary creates (docs/HAZARDS.md W23). Elsewhere the
+/// comparison is exact: `.GIT` is project data there.
 pub(crate) struct BoundaryPolicy<'a> {
     store_prefix: Option<&'a str>,
     floor_prefixes: &'a [String],
+    fold: bool,
 }
 
 impl<'a> BoundaryPolicy<'a> {
@@ -129,24 +156,30 @@ impl<'a> BoundaryPolicy<'a> {
         Self {
             store_prefix: policy.store_prefix.as_deref(),
             floor_prefixes: &policy.floor_prefixes,
+            fold: policy.fold_boundaries,
         }
     }
 
     /// Classify `rel` against the boundaries; `None` = not protected.
     pub(crate) fn check(&self, rel: &str) -> Option<crate::plan::Boundary> {
         if let Some(store) = self.store_prefix {
-            if prefix_contains(store, rel) {
+            if prefix_contains(store, rel, self.fold) {
                 return Some(crate::plan::Boundary::CheckpointStore);
             }
         }
         for floor in self.floor_prefixes {
-            if prefix_contains(floor, rel) {
+            if prefix_contains(floor, rel, self.fold) {
                 return Some(crate::plan::Boundary::StateFloor);
             }
         }
-        // PROTECTED_DIR_NAMES: any path segment equal to
-        // a protected name, in any case, protects the whole subtree.
-        if let Some(name) = checkpoint_fs::ntfs::protected_metadata_name_any_case(rel) {
+        // PROTECTED_DIR_NAMES: any path segment equal to a protected name
+        // (in any case, where the destination folds) protects the subtree.
+        let protected = if self.fold {
+            checkpoint_fs::ntfs::protected_metadata_name_any_case(rel)
+        } else {
+            checkpoint_format::layout::protected_metadata_name(rel)
+        };
+        if let Some(name) = protected {
             return Some(crate::plan::Boundary::ProtectedName(name.to_string()));
         }
         None
@@ -156,7 +189,12 @@ impl<'a> BoundaryPolicy<'a> {
 /// `prefix` contains `rel` when it is empty, equal to it, or a path prefix of
 /// it — mirroring the ECMAScript string-prefix check after resolve
 /// which is a plan-time *string* comparison, not
-/// a realpath comparison. Components compare under the fold (W23).
-fn prefix_contains(prefix: &str, rel: &str) -> bool {
-    checkpoint_fs::ntfs::prefix_contains_any_case(prefix, rel)
+/// a realpath comparison. Components compare under the fold where the
+/// destination folds (W23).
+fn prefix_contains(prefix: &str, rel: &str, fold: bool) -> bool {
+    if fold {
+        checkpoint_fs::ntfs::prefix_contains_any_case(prefix, rel)
+    } else {
+        prefix.is_empty() || rel == prefix || rel.starts_with(&format!("{prefix}/"))
+    }
 }

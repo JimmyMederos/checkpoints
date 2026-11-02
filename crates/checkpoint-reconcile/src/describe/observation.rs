@@ -142,9 +142,13 @@ pub fn describe_write_set(
             continue;
         }
         let display = root_real.join(path.replace('/', std::path::MAIN_SEPARATOR_STR));
-        if let Some(boundary) =
-            crate::resolve::write_boundary_for(&display, root_real, store_root_real, floor_paths)
-        {
+        if let Some(boundary) = crate::resolve::write_boundary_for(
+            &display,
+            root_real,
+            store_root_real,
+            floor_paths,
+            authority.name_semantics(),
+        ) {
             out.write_refused.push(RefusedWrite {
                 path: path.clone(),
                 kind: RefusalKind::Boundary {

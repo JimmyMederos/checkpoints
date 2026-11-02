@@ -61,8 +61,9 @@ fn component_boundary(
     root_real: &Path,
     store_root_real: Option<&Path>,
     floor_paths: &[PathBuf],
+    names: checkpoint_fs::NameSemantics,
 ) -> Option<String> {
-    write_boundary_for(resolved, root_real, store_root_real, floor_paths)
+    write_boundary_for(resolved, root_real, store_root_real, floor_paths, names)
 }
 
 /// OBSERVE-ONLY resolution (ceremony/dry-run): identical judgement to
@@ -119,6 +120,7 @@ fn resolve_inner(
 ) -> std::io::Result<WriteResolution> {
     let root_real = authority.root_real();
     let rooted = authority.rooted();
+    let names = authority.name_semantics();
     let norm = rel_path.replace('\\', "/");
     let full_rel = norm.trim_matches('/');
     let parent_rel = match full_rel.rfind('/') {
@@ -182,9 +184,13 @@ fn resolve_inner(
                 at: "ancestor",
             });
         }
-        if let Some(boundary) =
-            component_boundary(&ancestor_abs, root_real, store_root_real, floor_paths)
-        {
+        if let Some(boundary) = component_boundary(
+            &ancestor_abs,
+            root_real,
+            store_root_real,
+            floor_paths,
+            names,
+        ) {
             return Ok(WriteResolution::Protected {
                 resolved: ancestor_abs,
                 boundary,
@@ -215,7 +221,9 @@ fn resolve_inner(
             at: "parent",
         });
     }
-    if let Some(boundary) = component_boundary(&resolved, root_real, store_root_real, floor_paths) {
+    if let Some(boundary) =
+        component_boundary(&resolved, root_real, store_root_real, floor_paths, names)
+    {
         return Ok(WriteResolution::Protected {
             resolved,
             boundary,
