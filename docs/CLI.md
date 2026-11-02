@@ -143,6 +143,25 @@ make the next `load` delete what is not in it.
   `save/workspace-tree`, which names `ckpt ws save <name>`. The project directory
   itself may carry the marker and still saves.
 
+**It saves the whole tree or nothing.** What [`.ckptignore`](#ckptignore-what-a-save-leaves-out)
+leaves out is skipped; anything else it cannot record refuses the save, naming
+the path, rather than writing a checkpoint that is silently short:
+
+- a file over **256 MiB**: `files/file-too-large` (`details.size`,
+  `details.limit`). The limit is per file and fixed; leave the file out with
+  `.ckptignore`.
+- a file or directory it cannot read: `files/unreadable-file`,
+  `files/unreadable-directory`.
+- a name it cannot record portably (a colon, as in an ISO timestamp, a trailing
+  dot or space, a reserved device name such as `con`, a backslash, or a name
+  that is not UTF-8): `files/unreadable-directory` with `details.code`
+  `invalid-name`. `details.pattern` is the `.ckptignore` line that leaves exactly
+  that path out (for example `/logs/run-2026-11-02T10:00.log`). A name that is
+  not UTF-8 is shown, and matched by `.ckptignore`, with each invalid byte
+  written `\xNN`: `caf\xe9.txt`.
+- a file that keeps changing while it is read: `files/changed-during-capture`
+  after three attempts. Stop the writer, or leave the file out.
+
 **`-m` / `--message <text>`** stores a note on the checkpoint, shown by `ckpt log`
 and `ckpt show`.
 
@@ -517,6 +536,45 @@ their existing cache bookkeeping. Save and diff keep their existing behavior.
 Because status no longer warms those hints, a later capture may need to write a
 derived cache that it previously found ready; capture still reads current bytes
 and verifies content before deduplication.
+
+## `.ckptignore`: what a save leaves out
+
+Everything in the project directory is saved except what the `.ckptignore` at
+its root names. `ckpt init` writes a starter one when it sees a toolchain at the
+root (`Cargo.toml` means `target/`, `package.json` means `node_modules/`, ...)
+and none exists yet; it never touches an existing file. There is one file per
+project (a workspace tree may have its own, see below): `.ckptignore` files in
+subdirectories, `.gitignore` and global ignore files are not read. `.git`,
+`.jj`, `.sl` and the store itself are never saved, whatever the file says.
+
+One pattern per line. Leading and trailing whitespace is trimmed, and blank
+lines and lines starting with `#` are skipped. **It is not gitignore:**
+
+- A pattern names a path and everything beneath it, at any depth: `build`
+  matches `build`, `src/build` and `src/build/out.o`, but not `builder`. This
+  holds with a slash inside too: `docs/api` also matches `site/docs/api`.
+- A leading `/` anchors the pattern to the project root: `/build` matches
+  `build` but not `src/build`.
+- A trailing `/` changes nothing: `logs/` also matches a *file* named `logs`.
+- `*` matches any run of characters within one name (`*.log`, `src/*.rs`).
+  `**` matches across `/` as well, even inside a name: `a**b` matches `a/x/b`.
+  `**/tmp` does not match a `tmp` at the root.
+- Every other character is literal, so `?`, `[...]` and `\` are not wildcards
+  or escapes; `x[1]` matches only a name spelled `x[1]`.
+- There is no negation: `!keep` matches a path named `!keep`, and nothing can
+  bring an ignored path back.
+- Matching is case-sensitive on every platform.
+
+```
+# .ckptignore
+target/
+node_modules/
+*.log
+/scratch
+```
+
+`ckpt size-report` shows what takes the space and suggests lines for
+directories that look like build output.
 
 ## Which `.ckptignore` a workspace uses
 

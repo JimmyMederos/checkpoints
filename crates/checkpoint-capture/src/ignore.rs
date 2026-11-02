@@ -686,6 +686,17 @@ mod tests {
             ("x[1]", "x[1]", true),
             ("x[1]", "x1", false),
             ("c(a)", "c(a)", true),
+            // so are the glob characters gitignore knows, and `\`
+            ("a?c", "a?c", true),
+            ("a?c", "abc", false),
+            ("x[12]", "x1", false),
+            (r"a\*", r"a\b", true),
+            (r"a\*", "a*", false),
+            // an unanchored pattern with a slash still floats to any depth
+            ("docs/api", "site/docs/api", true),
+            ("docs/api", "site/docs/api/x", true),
+            // case-sensitive
+            ("build", "Build", false),
             // NEGATION ATTEMPTS ARE LITERAL: '!' is an ordinary character,
             // so these can only match paths containing a '!'-prefixed
             // segment — they never re-include anything.
