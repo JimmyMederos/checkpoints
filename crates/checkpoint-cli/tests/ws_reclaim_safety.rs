@@ -1189,6 +1189,47 @@ fn a_file_left_at_a_private_name_stops_the_resumed_delete() {
     }
 }
 
+/// A fresh reclaim: a private name that appears inside an ignored directory
+/// after the move into the trash, when the rescue is final and just before
+/// the first unlink, is seen by the last look, which measures the ignored
+/// paths. Refused, the delete never begins, nothing is deleted.
+#[test]
+fn a_private_name_written_into_an_ignored_directory_before_the_first_unlink_is_refused() {
+    for planted in [
+        "target/deep/er/ckpt-aside-999-deadbeef.tmp",
+        "target/ckpt-recovered-999-deadbeef-out/obj.o",
+    ] {
+        let sb = Sandbox::new("aside-fresh");
+        let tree = sb.tree("alpha");
+        let id = sb.adopt(&tree);
+        let parent = tree.parent().unwrap().to_path_buf();
+        let mut before = Vec::new();
+        let out = reclaim_paused(&sb, || {
+            let trash = trash_of(&parent);
+            write(&trash, planted, "NEW WORK\n");
+            before = snapshot(&trash);
+        });
+        assert_ne!(out.code, 0, "{planted}: {}{}", out.stdout, out.stderr);
+        assert!(
+            out.stderr.contains("ws/aside-entry"),
+            "{planted}: {}",
+            out.stderr
+        );
+        assert!(
+            out.stderr.contains("so nothing saves or deletes it"),
+            "{planted}: refused by the look, not by the delete: {}",
+            out.stderr
+        );
+        assert_eq!(snapshot(&trash_of(&parent)), before, "{planted}");
+        let record = sb.record(&id);
+        assert_eq!(
+            get(&record, &["reclaim", "delete_started"]),
+            &JsonValue::Bool(false),
+            "{planted}: the delete never began"
+        );
+    }
+}
+
 /// The places only a walk of every name sees: a private name deep inside an
 /// ignored directory, and a directory with such a name (in the project and
 /// in an ignored directory). Each is refused before anything is unlinked:

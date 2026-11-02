@@ -1001,8 +1001,10 @@ impl<'a> Run<'a> {
             // stopped: neither ignored output nor project data to save under
             // that name (H136). Nothing is saved or deleted while one is there.
             // Inside the ignored paths too, which this walk does not list: a
-            // fresh run's history check has just looked there; a resumed
-            // delete looks now, before its first unlink.
+            // fresh run's history check has just measured them, and its last
+            // look measures them again immediately before the first unlink
+            // (both refuse through `history_blockers`); a resumed delete,
+            // which makes neither, looks now.
             let aside = crate::observe::aside_names(&trash.path, &check.walked, deleting);
             if !aside.is_empty() {
                 let why = super::delete::aside_message(&aside, &trash.path);
