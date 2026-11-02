@@ -24,6 +24,21 @@ pub struct FileDiff {
     pub final_newline: Option<(bool, bool)>,
 }
 
+/// The answer for a side over [`MAX_DIFF_FILE_BYTES`]. A caller that knows
+/// a side's size before reading it answers this without reading.
+pub fn too_large_diff() -> FileDiff {
+    FileDiff {
+        hunks: Vec::new(),
+        state: HUNKS_TOO_LARGE,
+        more_changes: None,
+        detail: Some(format!(
+            "over the {MAX_DIFF_FILE_BYTES}-byte line-diff ceiling"
+        )),
+        content: None,
+        final_newline: None,
+    }
+}
+
 /// One file's line diff, end to end: classify, split, diff, hunk
 /// The size ceiling is checked against the BYTES rather
 /// than the decoded text, because the bytes are what was read.
@@ -35,16 +50,7 @@ pub fn diff_file_content(
 ) -> FileDiff {
     if from_bytes.len() > MAX_DIFF_FILE_BYTES || to_bytes.len() > MAX_DIFF_FILE_BYTES {
         // MUTANT:diff-reads-any-size
-        return FileDiff {
-            hunks: Vec::new(),
-            state: HUNKS_TOO_LARGE,
-            more_changes: None,
-            detail: Some(format!(
-                "over the {MAX_DIFF_FILE_BYTES}-byte line-diff ceiling"
-            )),
-            content: None,
-            final_newline: None,
-        };
+        return too_large_diff();
     }
     let from_side = classify_content(from_bytes);
     let to_side = classify_content(to_bytes);

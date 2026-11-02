@@ -82,11 +82,11 @@ pub fn overwrite_head<F: VerbClock>(
         let losing = records
             .traverse(&losing_tip, Some(REWIND_CONFIRM_LIMIT))
             .map_err(flatten)?;
-        let rescue = rescue_head_name(
-            &heads,
-            from.head.as_deref().unwrap_or(args.name),
-            now.clone(),
-        )?;
+        // Named for the head whose line it PRESERVES, as a save on a rewound
+        // head names it: `overwrite side main` keeps side's old tip in
+        // `pre-side-*`. (It was named for the incoming head when the target
+        // was one, so `heads --all` showed a `pre-main` head holding side.)
+        let rescue = rescue_head_name(&heads, args.name, now.clone())?;
         let preserved = losing.entries.len();
         let incoming_id = RecordId::new(from.id.clone())?;
         let incoming = records.read(&incoming_id).map_err(flatten)?;
@@ -134,11 +134,16 @@ pub fn overwrite_head<F: VerbClock>(
 
         // §1a ceremony: the SENTENCE is
         // machine-stable prose.
-        let plural = if preserved == 1 { "" } else { "s" };
+        // The head named is the one losing its line, current or not.
+        let (plural, verb) = if preserved == 1 {
+            ("", "stays")
+        } else {
+            ("s", "stay")
+        };
         let sentence = format!(
-            "Overwriting {}: the current line's {} checkpoint{} stay reachable via fork \"{}\", \
+            "Overwriting {}: {}'s {} checkpoint{} {} reachable via fork \"{}\", \
              kept until you delete that head. {} will point at {}.",
-            args.name, preserved, plural, rescue, args.name, incoming_serial
+            args.name, args.name, preserved, plural, verb, rescue, args.name, incoming_serial
         );
         if !args.confirm {
             let mut consequence = JsonObject::new();

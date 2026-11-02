@@ -35,7 +35,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use checkpoint_format::error::refusal;
 use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_workspace::activity::{self, Activity};
-use checkpoint_workspace::reclaim::{self, public_record, Plan, ReclaimOptions, StaleOptions};
+use checkpoint_workspace::reclaim::{
+    self, public_record, Plan, ReclaimOptions, StaleOptions, VcsReclaim,
+};
 use checkpoint_workspace::registry::{
     liveness, Record, Registry, STATE_HELD, STATE_QUARANTINED, STATE_READY,
 };
@@ -238,6 +240,16 @@ pub(crate) fn cmd_ws_reclaim_stale(
         return Err(usage(
             "ws reclaim --stale looks at every workspace and takes no name",
             parsed.positional[1..].join(" "),
+        ));
+    }
+    // A stale reclaim never keeps a branch: a linked worktree with unpushed
+    // commits is left alone. The flag is refused, never ignored.
+    if parsed.flag_bool("keep-branch") {
+        return Err(usage(
+            "--keep-branch is not taken with --stale: a stale reclaim leaves a worktree with \
+             unpushed commits alone. Push them, or reclaim it by hand with \
+             `ckpt ws reclaim <name> --keep-branch`",
+            "--keep-branch".to_string(),
         ));
     }
     let dry_run = parsed.flag_bool("dry-run");
@@ -502,6 +514,15 @@ pub(crate) fn cmd_ws_run(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
             JsonObject::new(),
         )
     })?;
+    // The command's arguments, the start marker's path included, must reach
+    // it as given: a systemd-run that expands `$NAME` is told not to.
+    let verbatim = session::systemd_run_verbatim_args().map_err(|why| {
+        refusal(
+            "ws/run-unsupported",
+            format!("whether systemd-run passes the command's arguments on as given cannot be told: {why}"),
+            JsonObject::new(),
+        )
+    })?;
     // An earlier session must be shown to have ended before a new one.
     let ended = match &record.session {
         None => None,
@@ -551,13 +572,9 @@ pub(crate) fn cmd_ws_run(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
     sweep_start_markers(&opened.root);
     let child = std::process::Command::new("systemd-run")
         .args(["--user", "--scope", "--quiet", "--collect"])
+        .args(&verbatim)
         .arg(format!("--unit={unit}"))
-        .args([
-            "--",
-            "/bin/sh",
-            "-c",
-            "command -v \"$1\" >/dev/null 2>&1 || { echo \"ckpt ws run: $1: command not found\" >&2; exit 127; }; : > \"$0\" && exec \"$@\"",
-        ])
+        .args(["--", "/bin/sh", "-c", START_WRAPPER])
         .arg(&started)
         .args(&parsed.rest)
         .current_dir(&record.path)
@@ -582,15 +599,14 @@ pub(crate) fn cmd_ws_run(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
         std::thread::sleep(Duration::from_millis(if began { 200 } else { 20 }));
     });
     // Never abandon a session whose scope still holds processes, whatever
-    // the marker says.
+    // the marker says. A marker seen is a command started, whatever its
+    // exit status: a shell whose last command was not found exits 127 too.
+    // The wrapper refuses what it can tell would not run (not found, not an
+    // executable file, a missing interpreter) before writing the marker.
     let scope_after = session::scope_state(&unit);
-    let not_started = |status: &std::process::ExitStatus| {
-        scope_after == ScopeState::Ended && (!began || matches!(status.code(), Some(126 | 127)))
-    };
+    let not_started = scope_after == ScopeState::Ended && !began;
     let status = match status {
-        // 126/127 with nothing left in the scope: the shell could not run
-        // the command it found (a bad interpreter, no execute bit).
-        Ok(status) if !not_started(&status) => status,
+        Ok(status) if !not_started => status,
         // Waiting on the command failed while its scope still runs: the
         // session goes on, and is never abandoned (re-review residual).
         Err(err) if scope_after != ScopeState::Ended => {
@@ -640,6 +656,32 @@ pub(crate) fn cmd_ws_run(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
     }
     Ok(status.code().unwrap_or(1))
 }
+
+/// What the scope runs: `/bin/sh -c START_WRAPPER <marker> <command...>`.
+/// It writes the marker just before it execs the command, and only once it
+/// has found the command and, for a file, seen that it is executable and
+/// that a `#!` interpreter it names is too. A failed `exec` cannot be told
+/// from the command's own exit status (both are 126 or 127), so what the
+/// shell can tell will not run is refused before the marker, and a marker
+/// seen means the command started.
+///
+/// systemd-run is told not to expand `$NAME` in its arguments where it would
+/// (see `session::systemd_run_verbatim_args`); the script uses positional
+/// parameters only (`$0`, `$1`.., `$@`) all the same.
+const START_WRAPPER: &str = r##"set -- "$(command -v "$1")" "$@"
+[ -n "$1" ] || { echo "ckpt ws run: $2: command not found" >&2; exit 127; }
+case $1 in
+*/*)
+  [ -f "$1" ] && [ -x "$1" ] || { echo "ckpt ws run: $2: not an executable file" >&2; exit 126; }
+  if [ "$(dd if="$1" bs=2 count=1 2>/dev/null)" = "#!" ]; then
+    set -- "$(sed -n '1s/^#![[:blank:]]*\([^[:blank:]]*\).*/\1/p' "$1")" "$@"
+    [ -f "$1" ] && [ -x "$1" ] || { echo "ckpt ws run: $3: its interpreter $1 cannot be run" >&2; exit 126; }
+    shift
+  fi
+  ;;
+esac
+shift
+: > "$0" && exec "$@""##;
 
 /// Start markers left by a `ws run` that was killed are older than any
 /// start-up: remove those over an hour old (clutter; the registry ignores
@@ -751,7 +793,7 @@ fn judge(
     let reclaiming = record.state == "reclaiming";
     // A purge whose content check passed and whose delete stopped part way:
     // finished as an ordinary reclaim finishes (the timer's job too).
-    if reclaiming && stale_info.is_some_and(|i| i.phase == "deleting") {
+    if reclaiming && stale_info.is_some_and(|i| i.phase == "deleting" && i.delete_started) {
         judged.stage = Some("finish");
         judged.reasons.push(Reason::skip(
             "ws/quarantined",
@@ -761,7 +803,9 @@ fn judge(
         return judged;
     }
     // A purge that stopped part way: purged again, every check repeated.
-    if reclaiming && stale_info.is_some_and(|i| i.phase == "purging") {
+    // An older binary recorded `deleting` before its last look; with no
+    // delete begun, that is a purge that stopped too (H116).
+    if reclaiming && stale_info.is_some_and(reclaim::purge_not_begun) {
         judged.stage = Some("due");
         judged.reasons.push(Reason::skip(
             "ws/quarantined",
@@ -851,9 +895,24 @@ fn judge(
                 judged.sizes = Some((saved_files, saved_bytes, ignored.files, ignored.bytes));
             }
             for blocker in &plan.blockers {
+                // The plan's own text offers --keep-branch, which a stale
+                // run does not take.
+                let message = match (&plan.vcs, blocker.code) {
+                    (VcsReclaim::Git(git), "ws/unpushed-commits") => format!(
+                        "{} commit(s) on {} are not on any remote, and a stale reclaim never \
+                         keeps a branch: push them, or reclaim it by hand with \
+                         `ckpt ws reclaim {} --keep-branch`",
+                        git.unpushed_head,
+                        git.branch
+                            .as_deref()
+                            .map_or("its detached HEAD".to_string(), |b| format!("branch {b}")),
+                        record.name
+                    ),
+                    _ => blocker.message.clone(),
+                };
                 judged.reasons.push(Reason {
                     code: blocker.code,
-                    message: blocker.message.clone(),
+                    message,
                     cannot_tell: blocker.cannot_tell,
                 });
             }

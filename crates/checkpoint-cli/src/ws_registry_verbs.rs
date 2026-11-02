@@ -7,7 +7,7 @@
 //! ckpt ws list  [--status] [--store <dir>] [--json]
 //! ```
 //!
-//! The store is `--store`, else `./.checkpoints`, like every other verb; it
+//! The store is `--store`, else the workspace marker's, else the nearest; it
 //! must already exist (`ckpt init`). `adopt` exits 0 on success and 1 on a
 //! refusal. `list` exits 0 when every record could be read (a missing
 //! workspace is a fact, not a failure), and 3 (`cannot tell`) when a registry

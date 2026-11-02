@@ -18,8 +18,9 @@
 //!   tracked files there;
 //! - a mount point anywhere in the tree refuses it ([`mounts`]), and the
 //!   delete never crosses one;
-//! - deletion checks try to detect changes after rescue, but H75/H76/H101
-//!   remain open. This legacy executor is experimental and cannot guarantee
+//! - every saved file's content is compared with the rescue on the handle
+//!   the delete removes (H75); H101 is an accepted limitation and H76 has residual
+//!   limits. This legacy executor is experimental and cannot guarantee
 //!   preservation against concurrent writers or namespace mutation.
 //!
 //! # The two-part API
@@ -50,7 +51,9 @@ use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 use checkpoint_fs::PlatformRootedDir;
 use checkpoint_store::{random_bytes_from, GetrandomSource};
 
-pub use engine::{execute, move_back, purge, quarantine, ReclaimReport, StaleOptions};
+pub use engine::{
+    execute, move_back, purge, purge_not_begun, quarantine, ReclaimReport, StaleOptions,
+};
 pub use rescue::{
     head_name, save_workspace, ObjectsVerified, SaveNotice, SaveOutcome, SaveReceipt, StoreIdentity,
 };
@@ -73,7 +76,7 @@ pub const RECLAIM_SCHEMA: i64 = 1;
 
 /// Availability is not a concurrency guarantee. Kept in machine receipts as
 /// well as human plans so embeddings cannot confuse this executor with the broker.
-pub const LEGACY_SAFETY_WARNING: &str = "EXPERIMENTAL legacy reclaim: H75/H101 remain open; H76 has documented residual limits. Stop writers and namespace changes before use; neither --dry-run nor a rescue proves concurrency safety. Prefer save and recovery into a fresh directory.";
+pub const LEGACY_SAFETY_WARNING: &str = "EXPERIMENTAL legacy reclaim: H101 (accepted: only a hostile same-user process reaches it) and H76 have documented residual limits. Stop writers and namespace changes before use; neither --dry-run nor a rescue proves concurrency safety. Prefer save and recovery into a fresh directory.";
 
 pub fn legacy_safety() -> JsonValue {
     JsonValue::Object(JsonObject::from([
@@ -82,9 +85,10 @@ pub fn legacy_safety() -> JsonValue {
         ("concurrent_writers_supported", JsonValue::Bool(false)),
         ("quiescence_verified", JsonValue::Bool(false)),
         ("protected_broker", JsonValue::Bool(false)),
+        ("open_hazards", JsonValue::Array(Vec::new())),
         (
-            "open_hazards",
-            JsonValue::Array(["H75", "H101"].into_iter().map(JsonValue::from).collect()),
+            "accepted_hazards",
+            JsonValue::Array(vec![JsonValue::from("H101")]),
         ),
         (
             "residual_hazards",
@@ -488,10 +492,11 @@ pub fn plan(
 
 /// The refusals about HISTORY that exists nowhere else: version-control
 /// metadata hidden under an ignored path, tracked files git was told not to
-/// watch or that have uncommitted edits under an ignored path, and the
-/// repository's own state (unpushed commits and the rest). The plan asks them
-/// before anything is written; a reclaim asks them again after the tree has
-/// moved into the trash, because a commit or an edit can land in between.
+/// watch or that have uncommitted edits under an ignored path, untracked
+/// files git does not ignore under an ignored path, and the repository's own
+/// state (unpushed commits and the rest). The plan asks them before anything is written; a reclaim asks them
+/// again after the tree has moved into the trash, because a commit or an edit
+/// can land in between.
 /// Returns the blockers and the version-control facts behind them.
 pub(crate) fn history_blockers(
     tree: &Path,
@@ -519,6 +524,16 @@ pub(crate) fn history_blockers(
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
+        ));
+    }
+    // An entry left at a private aside name by a removal or a restore that
+    // stopped, anywhere, ignored paths included: its original name is
+    // recorded nowhere, so it can be neither rescued as itself nor deleted
+    // as build output (H136).
+    if !status.aside.is_empty() {
+        blockers.push(Blocker::verdict(
+            "ws/aside-entry",
+            delete::aside_message(&status.aside, tree),
         ));
     }
     // A file git tracks, beneath an ignored path, with uncommitted changes.
@@ -583,6 +598,37 @@ pub(crate) fn history_blockers(
                      would lose them: {}. Commit them, or stop ignoring their directory",
                     edited.len(),
                     edited
+                        .iter()
+                        .take(5)
+                        .copied()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            ));
+        }
+        // An untracked file git does not ignore, beneath a path `.ckptignore`
+        // ignores, is in no commit and in no rescue. `.ckptignore` is looser
+        // than git's rules (an unanchored name matches in any directory, and
+        // a trailing `/` matches a file too), so `build/` can cover a source
+        // package called `build` that git sees as new work (H123).
+        let mut untracked: Vec<&str> = facts
+            .untracked_paths
+            .iter()
+            .map(String::as_str)
+            .filter(|path| under_ignored(path.trim_end_matches('/')))
+            .collect();
+        untracked.sort_unstable();
+        if !untracked.is_empty() {
+            blockers.push(Blocker::verdict(
+                "ws/untracked-ignored",
+                format!(
+                    "{} untracked file(s) under an ignored path are in no commit, and \
+                     `.ckptignore` keeps them out of the rescue, so deleting the tree would \
+                     lose them: {}. `.ckptignore` matches a name in any directory, not only \
+                     at the root. Commit them or move them out of the ignored path; if they \
+                     are build output, add them to `.gitignore` as well",
+                    untracked.len(),
+                    untracked
                         .iter()
                         .take(5)
                         .copied()

@@ -199,8 +199,8 @@ impl JournalReader {
     /// file streams line-by-line under [`JOURNAL_LINE_BUDGET`] (§8); a line
     /// past the budget refuses `fs/budget-exceeded`.
     pub fn scan(&self) -> Result<JournalScan, Error> {
-        let raw_lines = match self.fs.stream_lines(JOURNAL_FILE, JOURNAL_LINE_BUDGET)? {
-            Some(lines) => lines,
+        let streamed = match self.fs.stream_lines(JOURNAL_FILE, JOURNAL_LINE_BUDGET)? {
+            Some(streamed) => streamed,
             None => {
                 return Ok(JournalScan {
                     rows: Vec::new(),
@@ -209,9 +209,25 @@ impl JournalReader {
                 });
             }
         };
-        // Whole-file parity: invalid UTF-8 ANYWHERE is the refusal, checked
-        // before any line is judged torn or intact (all-whitespace lines are
-        // ASCII, so a blank line can never hide invalid bytes).
+        let mut raw_lines = streamed.lines;
+        // The torn-tail law on RAW BYTES (H127): a crash mid-append can cut
+        // a row inside a multi-byte character, so the final UNTERMINATED
+        // line may not be UTF-8 at all. That line is the torn tail —
+        // tolerated and reported (lossily: it is evidence, never a row) —
+        // decided before decoding, or the scan would refuse and the heal
+        // that removes the tail could never run.
+        let mut torn_bytes = None;
+        if streamed.unterminated_tail
+            && raw_lines
+                .last()
+                .is_some_and(|line| std::str::from_utf8(line).is_err())
+        {
+            torn_bytes = raw_lines.pop();
+        }
+        // Whole-file parity everywhere else: invalid UTF-8 in any
+        // terminated line is the refusal, checked before any line is judged
+        // torn or intact (all-whitespace lines are ASCII, so a blank line
+        // can never hide invalid bytes).
         let mut decoded: Vec<String> = Vec::with_capacity(raw_lines.len());
         for line in &raw_lines {
             decoded.push(String::from_utf8(line.clone()).map_err(|_| {
@@ -230,6 +246,27 @@ impl JournalReader {
         let mut rows = Vec::new();
         let mut intact = Vec::new();
         let mut torn = None;
+        if let Some(bytes) = torn_bytes {
+            // Every decoded line now precedes the torn one, so an
+            // unparseable line among them is an interior tear.
+            let tail = String::from_utf8_lossy(&bytes).into_owned();
+            for (index, line) in lines.iter().enumerate() {
+                match checkpoint_format::parse_json(line) {
+                    Ok(row) => {
+                        rows.push(row);
+                        intact.push((*line).to_string());
+                    }
+                    Err(parse_error) => {
+                        return Err(self.torn_interior(index, lines.len() + 1, parse_error));
+                    }
+                }
+            }
+            return Ok(JournalScan {
+                rows,
+                intact,
+                torn: Some(tail),
+            });
+        }
         for (index, line) in lines.iter().enumerate() {
             match checkpoint_format::parse_json(line) {
                 Ok(row) => {
@@ -245,25 +282,35 @@ impl JournalReader {
                         torn = Some((*line).to_string());
                         break;
                     }
-                    return Err(refusal(
-                        "journal/torn-interior",
-                        format!(
-                            "journal at {} has an unparseable line at position {} of {}; a crash can only tear the LAST line, so this file was rewritten",
-                            self.file.display(),
-                            index + 1,
-                            lines.len()
-                        ),
-                        JsonObject::from([
-                            ("file", JsonValue::from(self.file.display().to_string())),
-                            ("line_number", JsonValue::Int(index as i64 + 1)),
-                            ("total_lines", JsonValue::Int(lines.len() as i64)),
-                            ("cause", JsonValue::from(parse_error.message)),
-                        ],
-                    )));
+                    return Err(self.torn_interior(index, lines.len(), parse_error));
                 }
             }
         }
         Ok(JournalScan { rows, intact, torn })
+    }
+
+    /// `journal/torn-interior`: an unparseable line that is not the last.
+    fn torn_interior(
+        &self,
+        index: usize,
+        total: usize,
+        parse_error: checkpoint_format::CheckpointError,
+    ) -> Error {
+        refusal(
+            "journal/torn-interior",
+            format!(
+                "journal at {} has an unparseable line at position {} of {}; a crash can only tear the LAST line, so this file was rewritten",
+                self.file.display(),
+                index + 1,
+                total
+            ),
+            JsonObject::from([
+                ("file", JsonValue::from(self.file.display().to_string())),
+                ("line_number", JsonValue::Int(index as i64 + 1)),
+                ("total_lines", JsonValue::Int(total as i64)),
+                ("cause", JsonValue::from(parse_error.message)),
+            ]),
+        )
     }
 
     /// Every parsed row (`entries`).

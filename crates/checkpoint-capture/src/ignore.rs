@@ -126,6 +126,27 @@ pub fn ignore_matches(rel_path: &str, pattern: &str) -> bool {
     Compiled::new(pattern).matches(rel_path)
 }
 
+/// A `.ckptignore` line that excludes `rel_path`: the path anchored to the
+/// root, for a refusal to quote. Only `*` is special in a pattern, so the
+/// line is the path itself, except where a line cannot spell it: a line
+/// break inside a name becomes `*`, and a `*` is appended after trailing
+/// whitespace that reading the file would trim. Those, and a `*` in the
+/// name, can make the line cover a few neighbors too; it always covers
+/// `rel_path`.
+pub fn exact_ignore_line(rel_path: &str) -> String {
+    let mut line = String::with_capacity(rel_path.len() + 2);
+    line.push('/');
+    line.extend(
+        rel_path
+            .chars()
+            .map(|c| if matches!(c, '\n' | '\r') { '*' } else { c }),
+    );
+    if line.ends_with(char::is_whitespace) {
+        line.push('*');
+    }
+    line
+}
+
 /// Is this path covered by the given ignore set?
 pub fn is_ignored(rel_path: &str, ignore: &IgnoreSet) -> bool {
     ignore
@@ -665,6 +686,17 @@ mod tests {
             ("x[1]", "x[1]", true),
             ("x[1]", "x1", false),
             ("c(a)", "c(a)", true),
+            // so are the glob characters gitignore knows, and `\`
+            ("a?c", "a?c", true),
+            ("a?c", "abc", false),
+            ("x[12]", "x1", false),
+            (r"a\*", r"a\b", true),
+            (r"a\*", "a*", false),
+            // an unanchored pattern with a slash still floats to any depth
+            ("docs/api", "site/docs/api", true),
+            ("docs/api", "site/docs/api/x", true),
+            // case-sensitive
+            ("build", "Build", false),
             // NEGATION ATTEMPTS ARE LITERAL: '!' is an ordinary character,
             // so these can only match paths containing a '!'-prefixed
             // segment — they never re-include anything.
@@ -954,5 +986,36 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The line a refusal quotes, written into `.ckptignore` and read back,
+    /// excludes the very path it was made for.
+    #[test]
+    fn the_exact_line_survives_the_file_and_excludes_its_path() {
+        for rel in [
+            "run-2026-11-02T10:00.log",
+            "logs/notes.",
+            "logs/draft ",
+            "logs/draft\u{a0}",
+            "a\\b",
+            "logs/caf\\xe9.log",
+            "#hash",
+            "!bang",
+            " lead",
+            "line\nbreak",
+            "cr\r",
+            "x*y",
+            "dir:/deep/file",
+        ] {
+            let line = exact_ignore_line(rel);
+            let set = IgnoreSet::from_text(&format!("# header\n{line}\n"));
+            assert_eq!(set.patterns(), [line.as_str()], "{rel:?}");
+            assert!(is_ignored(rel, &set), "{line:?} must exclude {rel:?}");
+        }
+        assert_eq!(exact_ignore_line("a:b"), "/a:b");
+        assert_eq!(exact_ignore_line("logs/draft "), "/logs/draft *");
+        // Anchored: the same name elsewhere is not swept along.
+        let set = IgnoreSet::from_text(&exact_ignore_line("a:b"));
+        assert!(!is_ignored("sub/a:b", &set));
     }
 }

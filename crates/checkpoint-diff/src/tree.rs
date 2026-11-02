@@ -60,12 +60,13 @@ use crate::config::{
     validate, Detail, DiffOptions, DIFF_SCHEMA_VERSION, HUNKS_NOT_REQUESTED, HUNKS_UNREADABLE,
     STATUS_ADDED, STATUS_CHANGED, STATUS_MODE_ONLY, STATUS_REMOVED,
 };
-use crate::content::{blob_bytes, read_files_lane};
+use crate::content::{manifest_side_bytes, read_files_lane, verdict_envelope, SideBytes};
 use crate::model::{
     entry_side, two_way_row, Envelope, ManifestMap, Row, RowBody, SideEntry, SideSource,
 };
 use crate::response::{fit_to_budget, summarize};
 use crate::selection::{in_selection, normalize_selectors, utf16_cmp};
+use crate::text_diff::{too_large_diff, MAX_DIFF_FILE_BYTES};
 
 /// Which question was asked.
 pub const DIFF_FORM_TREE: &str = "tree";
@@ -114,6 +115,7 @@ pub(crate) fn diff_tree_with_budget(
 
     // ---- PLANNER INVERSION -------------------------------------------------
     let source_manifest = TreeManifest::from_payload(&from_payload)?;
+    let names = checkpoint_fs::name_semantics_at(&root_path);
     let policy = ReconcilePolicy {
         // NEVER REFUSED FOR A ROOT MISMATCH: this verb
         // writes nothing, so it compares anyway — and SAYS SO below.
@@ -128,6 +130,11 @@ pub(crate) fn diff_tree_with_budget(
         // Nothing is created here, so a name Windows cannot create is only a
         // name to report, never a reason not to compare.
         ntfs_names: false,
+        // The boundaries and the case-renamed-directory matcher follow the
+        // tree's own filesystem (`.GIT` is project data where it does not
+        // open `.git`; HAZARDS W23, W24).
+        fold_boundaries: names.folds_boundaries(),
+        fold_destination_dirs: names.case_insensitive,
         ..Default::default()
     };
     let plan = plan_reconcile(&source_manifest, &view.dest, &policy)?;
@@ -653,31 +660,23 @@ fn fill_tree_row_hunks(
         return Ok(());
     }
 
-    let mut from_bytes: Option<Vec<u8>> = None;
-    if !matches!(from, SideEntry::Absent) {
-        if let Some(bytes) = from.link_bytes() {
-            from_bytes = Some(bytes);
-        } else {
-            match blob_bytes(store, from.hash_str())? {
-                Ok(bytes) => from_bytes = Some(bytes),
-                Err((state, detail)) => {
-                    holder.assign_envelope(Envelope {
-                        hunks: Vec::new(),
-                        state,
-                        more_changes: None,
-                        detail: Some(detail),
-                        content: None,
-                        final_newline: None,
-                    });
-                    return Ok(());
-                }
-            }
+    // The manifest side first, as before: its verdict answers before the
+    // tree is looked at. A side over the line-diff ceiling is not read.
+    let from_bytes = match manifest_side_bytes(store, from)? {
+        SideBytes::Verdict(state, detail) => {
+            holder.assign_envelope(verdict_envelope(state, detail));
+            return Ok(());
         }
-    }
+        side => side,
+    };
 
-    let mut to_bytes: Option<Vec<u8>> = None;
+    let mut to_bytes = SideBytes::Bytes(Vec::new());
     if let SideEntry::Present {
-        kind, hash, target, ..
+        kind,
+        size,
+        hash,
+        target,
+        ..
     } = &mut holder.to
     {
         // An unreadable tree fact was recorded at observation time: the read
@@ -688,45 +687,64 @@ fn fill_tree_row_hunks(
             )));
             return Ok(());
         }
+        let unreadable = |code: &str| {
+            unreadable_envelope(&format!("{path} could not be read from the tree ({code})"))
+        };
+        let over = |bytes: u64| usize::try_from(bytes).map_or(true, |b| b > MAX_DIFF_FILE_BYTES);
         if kind == "link" {
-            to_bytes = Some(format!("{}\n", target.clone().unwrap_or_default()).into_bytes());
+            to_bytes =
+                SideBytes::Bytes(format!("{}\n", target.clone().unwrap_or_default()).into_bytes());
         } else {
-            match rooted.read_file_bounded(observed, ByteBudget::FILES_CONTENT) {
-                Ok(Some(bytes)) => {
-                    *hash = Some(checkpoint_format::sha256_hex(&bytes));
-                    to_bytes = Some(bytes);
+            if size.is_some_and(|s| u64::try_from(s).is_ok_and(over)) {
+                // Over the ceiling when observed: hashed as it streams, so
+                // its hash is still reported, but never held whole.
+                match rooted.hash_file_streaming(observed, ByteBudget::FILES_CONTENT) {
+                    Ok(Some((streamed, hex))) if over(streamed.bytes) => {
+                        *hash = Some(hex);
+                        to_bytes = SideBytes::TooLarge;
+                    }
+                    // It shrank since the observation: read it below.
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        holder.assign_envelope(unreadable("ENOENT"));
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        holder.assign_envelope(unreadable(error.code));
+                        return Ok(());
+                    }
                 }
-                Ok(None) => {
-                    holder.assign_envelope(unreadable_envelope(&format!(
-                        "{path} could not be read from the tree (ENOENT)"
-                    )));
-                    return Ok(());
-                }
-                Err(error) => {
-                    holder.assign_envelope(unreadable_envelope(&format!(
-                        "{path} could not be read from the tree ({})",
-                        error.code
-                    )));
-                    return Ok(());
+            }
+            if !matches!(to_bytes, SideBytes::TooLarge) {
+                match rooted.read_file_bounded(observed, ByteBudget::FILES_CONTENT) {
+                    Ok(Some(bytes)) => {
+                        *hash = Some(checkpoint_format::sha256_hex(&bytes));
+                        to_bytes = SideBytes::Bytes(bytes);
+                    }
+                    Ok(None) => {
+                        holder.assign_envelope(unreadable("ENOENT"));
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        holder.assign_envelope(unreadable(error.code));
+                        return Ok(());
+                    }
                 }
             }
         }
     }
 
+    let (SideBytes::Bytes(from_bytes), SideBytes::Bytes(to_bytes)) = (from_bytes, to_bytes) else {
+        holder.assign_envelope(Envelope::from(too_large_diff()));
+        return Ok(());
+    };
     let diff = crate::text_diff::diff_file_content(
-        from_bytes.as_deref().unwrap_or_default(),
-        to_bytes.as_deref().unwrap_or_default(),
+        &from_bytes,
+        &to_bytes,
         usize::try_from(options.context.max(0)).unwrap_or(0),
         options.max_rows,
     );
-    holder.assign_envelope(Envelope {
-        hunks: diff.hunks,
-        state: diff.state,
-        more_changes: diff.more_changes.map(|value| value as i64),
-        detail: diff.detail,
-        content: diff.content,
-        final_newline: diff.final_newline,
-    });
+    holder.assign_envelope(Envelope::from(diff));
     Ok(())
 }
 

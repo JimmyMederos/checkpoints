@@ -169,6 +169,101 @@ pub fn refuse_while_restore_open(
     Ok(hold)
 }
 
+/// [`refuse_while_restore_open`] for a command that SAVES ONE TREE onto ONE
+/// HEAD (`save`, `ws save`). An interrupted record protects two things: the
+/// half-restored directory (a save of it, or of a directory inside or around
+/// it, would record the mixture) and the heads its resolution relies on (its
+/// rescue heads; for a `load`, the head whose pointer moves last). A save of
+/// another directory onto another head touches neither, so one crashed
+/// restore into a scratch directory no longer freezes every save in the
+/// store (docs/HAZARDS.md H135). Anything that cannot be proven apart (the
+/// restored directory is gone or replaced, so it could be anywhere, the tree
+/// itself cannot be opened, an unreadable record) refuses as before.
+#[must_use = "the guard must be held for the whole operation, not just checked"]
+pub fn refuse_while_restore_open_unless_beside(
+    store_root: &Path,
+    code: &'static str,
+    tree: &Path,
+    head: &str,
+) -> Result<SharedRestoreGuard, CheckpointError> {
+    let hold = RestoreGuard::acquire_shared(store_root)?;
+    checkpoint_format::seam::pause_point("restore:guard-held-before-record-read");
+    if let RestoreInspection::Incomplete(prior) = inspect(store_root)? {
+        if saves_beside(&prior, tree, head) {
+            return Ok(hold);
+        }
+    }
+    refuse_if_restore_record_open(store_root, code)?;
+    Ok(hold)
+}
+
+/// The identity of the directory at `path`, through the platform's own
+/// handle (device and inode on Linux; volume and file index on Windows).
+fn dir_identity(path: &Path) -> Option<checkpoint_fs::HandleIdentity> {
+    checkpoint_fs::PlatformRootedDir::open(path)
+        .ok()
+        .map(|dir| dir.identity())
+}
+
+/// May a save of `tree` onto `head` run beside the interrupted `prior`?
+/// Fail closed: `false` whenever something cannot be told.
+fn saves_beside(prior: &RestoreIntent, tree: &Path, head: &str) -> bool {
+    let Some(lineage) = &prior.lineage else {
+        return false;
+    };
+    // The heads the resolution reads: every rescue, and a load's target.
+    let mut relied_on: Vec<&str> = prior.rescue_head.iter().map(String::as_str).collect();
+    relied_on.extend(
+        lineage
+            .later_rescues
+            .iter()
+            .filter_map(|note| note.rescue_head.as_deref()),
+    );
+    if lineage.target.verb == checkpoint_reconcile::VERB_LOAD {
+        relied_on.extend(lineage.target.target_head.as_deref());
+    }
+    if relied_on.contains(&head) {
+        return false;
+    }
+    // The restored directory must still be where the record says, as the
+    // same directory (the record's root id is its identity then): if it was
+    // moved, it could now be inside the tree being saved.
+    let restored = Path::new(&prior.root);
+    let Some(restored_id) = dir_identity(restored) else {
+        return false;
+    };
+    if format!("{}:{}", restored_id.device, restored_id.inode) != prior.root_id {
+        return false;
+    }
+    // Both walked by where they REALLY are: an ancestor of the restored
+    // directory moved into the tree, a symlink left at its old name, still
+    // opens the same directory (the identity above matches) while its
+    // lexical ancestors never pass through the tree (H135 review).
+    let Ok(restored) = std::fs::canonicalize(restored) else {
+        return false;
+    };
+    if dir_identity(&restored) != Some(restored_id) {
+        return false;
+    }
+    let restored = restored.as_path();
+    let Ok(tree) = std::fs::canonicalize(tree) else {
+        return false;
+    };
+    let Some(tree_id) = dir_identity(&tree) else {
+        return false;
+    };
+    // Neither may hold the other, by identity (a bind mount or another
+    // spelling of one directory is still the one directory): the tree is no
+    // ancestor-or-self of the restored directory, and the restored directory
+    // is no ancestor-or-self of the tree.
+    let holds = |outer: checkpoint_fs::HandleIdentity, inner: &Path| {
+        inner
+            .ancestors()
+            .any(|dir| dir_identity(dir).is_none_or(|id| id == outer))
+    };
+    !holds(tree_id, restored) && !holds(restored_id, &tree)
+}
+
 /// The record half of [`refuse_while_restore_open`], for a caller that holds or
 /// has just probed the restore guard itself.
 pub fn refuse_if_restore_record_open(

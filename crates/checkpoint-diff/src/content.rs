@@ -10,7 +10,9 @@ use checkpoint_integrity::receipts::{explain_missing_object, why_it_is_gone};
 
 use crate::config::{DiffOptions, HUNKS_CONTENT_GONE, HUNKS_UNREADABLE, STATUS_MODE_ONLY};
 use crate::model::{Envelope, Row, RowBody, SideEntry};
-use crate::text_diff::{diff_file_content, DEFAULT_CONTEXT_LINES};
+use crate::text_diff::{
+    diff_file_content, too_large_diff, FileDiff, DEFAULT_CONTEXT_LINES, MAX_DIFF_FILE_BYTES,
+};
 
 fn short_ref(resolved: &Resolution, label: &str) -> String {
     format!(
@@ -85,72 +87,120 @@ fn hunks_for(
     options: &DiffOptions,
 ) -> Result<Envelope, Error> {
     let _ = path; // kept in the signature to mirror hunksFor({row,...})'s shape
-    let mut from_bytes: Option<Vec<u8>> = None;
-    if !matches!(from, SideEntry::Absent) {
-        if let Some(bytes) = from.link_bytes() {
-            from_bytes = Some(bytes);
-        } else {
-            match blob_bytes(store, from.hash_str())? {
-                Ok(bytes) => from_bytes = Some(bytes),
-                Err((state, detail)) => {
-                    return Ok(Envelope {
-                        hunks: Vec::new(),
-                        state,
-                        more_changes: None,
-                        detail: Some(detail),
-                        content: None,
-                        final_newline: None,
-                    })
-                }
-            }
-        }
-    }
+
+    // Each side in order, as before: a verdict on the first side answers
+    // before the second is looked at.
+    let from_bytes = match manifest_side_bytes(store, from)? {
+        SideBytes::Verdict(state, detail) => return Ok(verdict_envelope(state, detail)),
+        side => side,
+    };
     // (The tree-source and unreadable arms belong to the tree form,
-    // which lives in `tree.rs` and reuses `blob_bytes` for its manifest side.)
-    let mut to_bytes: Option<Vec<u8>> = None;
-    if !matches!(to, SideEntry::Absent) {
-        if let Some(bytes) = to.link_bytes() {
-            to_bytes = Some(bytes);
-        } else {
-            match blob_bytes(store, to.hash_str())? {
-                Ok(bytes) => to_bytes = Some(bytes),
-                Err((state, detail)) => {
-                    return Ok(Envelope {
-                        hunks: Vec::new(),
-                        state,
-                        more_changes: None,
-                        detail: Some(detail),
-                        content: None,
-                        final_newline: None,
-                    })
-                }
-            }
-        }
-    }
+    // which lives in `tree.rs` and reuses `manifest_side_bytes` for its
+    // manifest side.)
+    let to_bytes = match manifest_side_bytes(store, to)? {
+        SideBytes::Verdict(state, detail) => return Ok(verdict_envelope(state, detail)),
+        side => side,
+    };
+    let (SideBytes::Bytes(from_bytes), SideBytes::Bytes(to_bytes)) = (from_bytes, to_bytes) else {
+        return Ok(Envelope::from(too_large_diff()));
+    };
     let diff = diff_file_content(
-        from_bytes.as_deref().unwrap_or_default(),
-        to_bytes.as_deref().unwrap_or_default(),
+        &from_bytes,
+        &to_bytes,
         usize::try_from(options.context.max(0)).unwrap_or(DEFAULT_CONTEXT_LINES.max(0) as usize),
         options.max_rows,
     );
-    Ok(Envelope {
-        hunks: diff.hunks,
-        state: diff.state,
-        more_changes: diff.more_changes.map(|value| value as i64),
-        detail: diff.detail,
-        content: diff.content,
-        final_newline: diff.final_newline,
+    Ok(Envelope::from(diff))
+}
+
+impl From<FileDiff> for Envelope {
+    fn from(diff: FileDiff) -> Envelope {
+        Envelope {
+            hunks: diff.hunks,
+            state: diff.state,
+            more_changes: diff.more_changes.map(|value| value as i64),
+            detail: diff.detail,
+            content: diff.content,
+            final_newline: diff.final_newline,
+        }
+    }
+}
+
+/// The envelope for a side whose bytes are not here.
+pub(crate) fn verdict_envelope(state: &'static str, detail: String) -> Envelope {
+    Envelope {
+        hunks: Vec::new(),
+        state,
+        more_changes: None,
+        detail: Some(detail),
+        content: None,
+        final_newline: None,
+    }
+}
+
+/// One manifest side's bytes for the line diff.
+pub(crate) enum SideBytes {
+    /// The side's bytes: a link's target text, a blob, or nothing for an
+    /// absent side.
+    Bytes(Vec<u8>),
+    /// A blob over [`MAX_DIFF_FILE_BYTES`], answered `too-large` without
+    /// reading it.
+    TooLarge,
+    /// No bytes, and why: the row's hunk verdict.
+    Verdict(&'static str, String),
+}
+
+/// One manifest side's bytes, unless the line diff would refuse them as too
+/// large anyway: a blob whose manifest size is over the ceiling is not
+/// read (two of them could be 512 MiB held only to be refused). Its stored
+/// size is asked for instead, so a missing object still answers
+/// `content-gone` exactly as the read would, and a manifest size that
+/// overstates the object falls back to the read.
+pub(crate) fn manifest_side_bytes(
+    store: &StoreReader,
+    side: &SideEntry,
+) -> Result<SideBytes, Error> {
+    if matches!(side, SideEntry::Absent) {
+        return Ok(SideBytes::Bytes(Vec::new()));
+    }
+    if let Some(bytes) = side.link_bytes() {
+        return Ok(SideBytes::Bytes(bytes));
+    }
+    let over = |size: u64| usize::try_from(size).map_or(true, |size| size > MAX_DIFF_FILE_BYTES);
+    if side
+        .size()
+        .is_some_and(|size| u64::try_from(size).is_ok_and(over))
+    {
+        match blob_lookup(store, side.hash_str(), |address| store.blobs.size(address))? {
+            Ok(stored) if over(stored) => return Ok(SideBytes::TooLarge),
+            Ok(_) => {}
+            Err((state, detail)) => return Ok(SideBytes::Verdict(state, detail)),
+        }
+    }
+    Ok(match blob_bytes(store, side.hash_str())? {
+        Ok(bytes) => SideBytes::Bytes(bytes),
+        Err((state, detail)) => SideBytes::Verdict(state, detail),
     })
 }
 
 /// A blob, or the reason its bytes are not here — never an empty buffer
 /// Outer `Err` propagates; inner
-/// `Err(state, detail)` becomes the row's hunk verdict. Shared with the tree
-/// form's manifest-side reads.
-pub(crate) fn blob_bytes(
+/// `Err(state, detail)` becomes the row's hunk verdict. Read through
+/// [`manifest_side_bytes`] by both forms.
+fn blob_bytes(
     store: &StoreReader,
     hash: Option<&str>,
 ) -> Result<Result<Vec<u8>, (&'static str, String)>, Error> {
+    blob_lookup(store, hash, |address| store.blobs.read_bytes(address))
+}
+
+/// One question about a side's stored object (its bytes, its size), with
+/// the answers [`blob_bytes`] gives when there is no hash or no object.
+fn blob_lookup<T>(
+    store: &StoreReader,
+    hash: Option<&str>,
+    ask: impl FnOnce(&ContentHash) -> Result<T, checkpoint_format::CheckpointError>,
+) -> Result<Result<T, (&'static str, String)>, Error> {
     let Some(hash) = hash.filter(|h| !h.is_empty()) else {
         return Ok(Err((
             HUNKS_UNREADABLE,
@@ -158,8 +208,8 @@ pub(crate) fn blob_bytes(
         )));
     };
     let address = ContentHash::new(hash.to_string())?;
-    match store.blobs.read_bytes(&address) {
-        Ok(bytes) => Ok(Ok(bytes)),
+    match ask(&address) {
+        Ok(answer) => Ok(Ok(answer)),
         // HANDLER: rethrows — only a MISSING object is answered here, and it
         // is answered with the sweep's own explanation.
         Err(error) if error.code == "cas/missing-object" => {

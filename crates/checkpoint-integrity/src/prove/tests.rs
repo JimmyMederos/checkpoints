@@ -135,3 +135,104 @@ fn render_prove_is_the_js_receipt_shape() {
         .unwrap()
         .starts_with("Nothing in your working tree was read for the restore"));
 }
+
+mod judge_failures {
+    use super::super::orchestration::{judge_failures, RehearsalFailure};
+    use checkpoint_format::error::refusal;
+    use checkpoint_format::{CheckpointError, ContentHash, JsonObject, JsonValue};
+    use checkpoint_reconcile::plan::Effect;
+    use checkpoint_reconcile::EntryOutcome;
+
+    fn file(path: &str, hash: &str) -> Effect {
+        Effect::CreateFile {
+            path: path.to_string(),
+            hash: Some(hash.to_string()),
+            size: None,
+            mode: None,
+        }
+    }
+
+    fn failed(path: &str, code: &'static str, errno: Option<&str>) -> EntryOutcome {
+        let mut detail = JsonObject::new();
+        if let Some(errno) = errno {
+            detail.set("code", JsonValue::from(errno));
+        }
+        EntryOutcome::Failed {
+            path: path.to_string(),
+            error: refusal(code, "m", detail),
+        }
+    }
+
+    fn not_attempted(path: &str) -> EntryOutcome {
+        EntryOutcome::NotAttempted {
+            path: path.to_string(),
+        }
+    }
+
+    const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn missing_b(hash: &ContentHash) -> Result<(), CheckpointError> {
+        if hash.as_str() == B {
+            Err(refusal("cas/missing-object", "gone", JsonObject::new()))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// H126: a scratch failure first in the plan (ENOSPC writing the
+    /// rehearsal) says nothing about the store, so a missing object behind
+    /// it is still found and outranks it.
+    #[test]
+    fn damage_behind_a_scratch_failure_is_still_found() {
+        let effects = [file("a", A), file("b", B)];
+        let outcomes = [failed("a", "ENOSPC", None), not_attempted("b")];
+        match judge_failures(&effects, &outcomes, &missing_b) {
+            Some(RehearsalFailure::Damaged(error)) => assert_eq!(error.code, "cas/missing-object"),
+            other => panic!("damage outranks the scratch failure: {other:?}"),
+        }
+        // With nothing damaged, the scratch failure is answered as itself.
+        let outcomes = [failed("a", "ENOSPC", None), not_attempted("b")];
+        match judge_failures(&effects, &outcomes, &|_| Ok(())) {
+            Some(RehearsalFailure::Other(error)) => assert_eq!(error.code, "ENOSPC"),
+            other => panic!("the scratch failure as itself: {other:?}"),
+        }
+        // An object behind it that cannot be read is cannot-tell about the
+        // store, which outranks the scratch failure.
+        let outcomes = [failed("a", "ENOSPC", None), not_attempted("b")];
+        let unreadable_b = |hash: &ContentHash| {
+            if hash.as_str() == B {
+                let detail = JsonObject::from([("code", JsonValue::from("EACCES"))]);
+                Err(refusal("cas/object-unreadable", "denied", detail))
+            } else {
+                Ok(())
+            }
+        };
+        match judge_failures(&effects, &outcomes, &unreadable_b) {
+            Some(RehearsalFailure::CannotTell(error)) => {
+                assert_eq!(error.code, "cas/object-unreadable")
+            }
+            other => panic!("cannot-tell outranks the scratch failure: {other:?}"),
+        }
+    }
+
+    /// Each address is read once, however many entries share it, and an
+    /// address that already failed is not read again.
+    #[test]
+    fn each_object_is_read_once() {
+        let effects = [file("a", A), file("a2", A), file("b", B), file("b2", B)];
+        let outcomes = [
+            failed("a", "cas/object-unreadable", Some("EACCES")),
+            not_attempted("a2"),
+            not_attempted("b"),
+            not_attempted("b2"),
+        ];
+        let reads = std::cell::RefCell::new(Vec::new());
+        let judged = judge_failures(&effects, &outcomes, &|hash| {
+            reads.borrow_mut().push(hash.as_str().to_string());
+            missing_b(hash)
+        });
+        assert_eq!(*reads.borrow(), vec![B.to_string()]);
+        assert!(matches!(judged, Some(RehearsalFailure::Damaged(_))));
+    }
+}

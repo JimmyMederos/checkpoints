@@ -71,7 +71,7 @@ wherever `--store` points).
 | `lock.json` | TRANSIENT. Absent or present (possibly stale or unreadable); presence is never damage. Reclaim rules are in [`FS-THREAT-MODEL.md`](FS-THREAT-MODEL.md) §4.2. |
 | `restore/restore-intent.json` | OPTIONAL. Present only across an interrupted restore. Pretty-printed JSON with a trailing newline, not canonical. |
 | `restore/restore.guard` | Long-lived once a restore has run, empty, never renamed or removed. Its OS advisory lock is held for the length of a restore (V13). Presence is never damage. |
-| `gc/<run>/` | OPTIONAL. Present only after GC runs: `decisions.jsonl`, `swept.jsonl`, `done.json`, and (schema 2.x) `packs.jsonl` and `removals/`. Plain JSON rows, not canonical. |
+| `gc/<run>/` | OPTIONAL. Present only after GC runs: `decisions.jsonl`, `swept.jsonl`, `done.json`, and (schema 2.x) `packs.jsonl` and `removals/`, and `salvage-<pack>.json` only after recovery salvaged a damaged stranded pack (§11.5). Plain JSON rows, not canonical. |
 | `cache/` | Derived and non-authoritative: the stat cache (`cache/stat-<root identity>.bin`). Never evidence about the store; a missing, truncated or foreign cache loads empty. |
 | `workspaces/` | The registry of adopted working trees (§12). |
 
@@ -192,6 +192,12 @@ available; see the README's History section).
   minted_record_verifies_and_decodes`, `content_tamper_fails_id_check`,
   `derived_key_tamper_fails_integrity_check`, `derived_keys_exclusion_is_exact`;
   `salvage/tests/hostile.rs :: tampered_record_fails_id_and_serial_tamper_fails_integrity`.
+- R3a. A read is bound to the id it was asked for: a record that verifies on
+  its own but is filed under another id (`records/<hh>/<X>.json` holding
+  record Y) is `record/misfiled`, which verify reports DAMAGED. Salvage
+  re-files such a record under its verified id. Tests: `history/tests/hostile.rs
+  :: a_record_filed_under_another_id_is_refused_not_served`;
+  `integrity/tests/verify.rs :: a_record_filed_under_another_records_id_is_damaged_not_intact`.
 - R4. Hashes verify over the **parsed** object, not the file bytes: a record
   file with non-canonical whitespace or key order still verifies if its content
   hashes match. Byte-canonicality is a write-side property. **Format-locked
@@ -264,6 +270,15 @@ Tests: `integrity/src/envelope/tests.rs :: sealed_envelope_structure_matches_the
 `truncated_tag_is_malformed_never_reduced_strength_accept`,
 `short_kdf_salt_and_wrong_length_keys_refuse_exactly`.
 
+The passphrase stretch's cost parameters (`settings.env_key_kdf.{N, r, p}`)
+are read from `store.json` and range-checked before any derivation, with the
+limits of `scryptSync` at its 512 MiB `maxmem`: a value that does not fit, `N`
+not a power of two above 1, `r` or `p` zero, or a memory cost past `maxmem` is
+`env/bad-kdf-params`, never a panic or an unbounded allocation. The defaults
+(`N` 2^15, `r` 8, `p` 1, 32 MiB) are unchanged. Tests:
+`integrity/tests/crypto_seal.rs :: out_of_range_scrypt_parameters_refuse_typed_never_panic`;
+`cli/src/store.rs :: out_of_range_kdf_parameters_in_the_config_refuse_typed`.
+
 ## 5. Legacy and retired states a valid store MAY carry
 
 A conforming reader MUST accept all of these. A writer MUST NOT mint the
@@ -313,12 +328,17 @@ retired ones.
   `unreadable_receipts_are_cannot_tell_not_damage`.
 - V9. **Journal rows with unknown kinds or fields**, blank lines anywhere
   (dropped), and a torn **last** line (tolerated, reported as `torn`, healed on
-  the next append). A torn **interior** line is DAMAGED, `journal/torn-interior`.
+  the next append). The rule reads raw bytes: an unterminated last line that is
+  not valid UTF-8 (an append cut inside a character) is the torn line too;
+  invalid UTF-8 in a terminated line is `json/invalid-utf8`. A torn **interior**
+  line is DAMAGED, `journal/torn-interior`.
   Undo and redo consult only `kind` and `target_seq`, so unknown kinds pass
   through. **Format-locked acceptance.** Tests: `store/tests/journal_write.rs ::
   torn_last_line_tolerated_and_reported_as_data`, `torn_interior_refuses_journal_torn_interior`,
   `heal_before_append_converts_torn_tail_to_clean_parseable_journal`,
-  `heal_of_all_torn_journal_writes_empty_file_then_seeds_seq_one`;
+  `heal_of_all_torn_journal_writes_empty_file_then_seeds_seq_one`,
+  `a_torn_tail_cut_inside_a_character_is_tolerated_and_healed`,
+  `invalid_utf8_in_a_terminated_line_still_refuses`;
   `integrity/tests/verify.rs :: a_torn_last_journal_line_is_tolerated_an_interior_tear_is_not`;
   `salvage/src/journal.rs :: blank_lines_drop_anywhere`, `torn_interior_line_is_damage`;
   `history/tests/hostile.rs :: symlinked_journal_is_refused_not_swallowed_as_torn_tail`.
@@ -400,6 +420,13 @@ Three-state honesty is law: uncertainty never collapses into "damaged" or
   `history/tests/reachability_malformed.rs :: every_silently_shortened_head_target_class_is_cannot_tell`,
   `every_silently_shortened_parent_class_blocks_a_compound_walk`;
   `integrity/tests/verify.rs :: an_unreadable_lane_manifest_is_cannot_tell_on_both_legs`.
+- `prove` classifies an object its rehearsal could not read the way `verify`
+  does: an errno from the list above, or our own size budget, is
+  `prove/restore-cannot-tell` (exit 3), never "not proved"; a corrupt or
+  missing object is `prove/restore-refused` (exit 1), and damage outranks
+  cannot-tell. Tests: `integrity/tests/prove.rs ::
+  an_object_the_restore_cannot_read_is_cannot_tell_not_refused`;
+  `cli/tests/cli.rs :: prove_exits_three_when_an_object_cannot_be_read`.
 - A budget breach on read is cannot-tell-class: a statement about our limit, not
   about the bytes. Tests: `integrity/tests/verify.rs :: an_oversized_head_is_cannot_tell_never_damaged`;
   `salvage/tests/budgets.rs :: record_over_calibrated_default_is_cannot_tell_naming_the_override`.
@@ -748,9 +775,21 @@ Tests: `cas/tests/packs.rs :: round_trip_reads_has_size_without_loose`,
   timestamps carried), then moves the old pack to `gc/<run>/removals/pack-<name>`
   with a witnessed no-replace rename. Receipts stay per object. A survivor that
   fails its re-hash refuses the sweep with nothing removed. Recovery puts a
-  stranded old pack back after validating that its name equals its index hash.
-  Tests: `store/tests/gc_packs.rs`, `store/tests/crash_seams_gc.rs` (the
-  `gc:pack-*` seams).
+  stranded old pack back after validating that its name equals its index hash
+  and that its body keeps the index's commitments (every entry header, every
+  entry re-hashed). Any copy that verifies is restored, from whichever pending
+  run holds it. When no copy verifies, each entry intact in some copy is
+  published as a loose object, the copies are left in place, and
+  `gc/<run>/salvage-<pack>.json` in every run that holds a copy (a plain JSON
+  object: `pack`, `copies`, `salvaged`, `unrecoverable`) plus the outcome's `pack_salvage` name the
+  objects no copy held intact; GC then goes on. Receipt retention never counts
+  or removes a run holding such a receipt, so the damaged copies and the
+  receipt stay until an operator releases them: once nothing more is wanted
+  from the copies under `gc/<run>/removals/pack-<pack>` (`ckpt verify` says
+  whether anything still reaches the unrecoverable objects), delete each run's `gc/<run>/salvage-<pack>.json` by
+  hand, and the next GC's retention treats those runs like any other. Tests: `store/tests/gc_packs.rs`,
+  `store/tests/crash_seams_gc.rs` (the `gc:pack-*` seams),
+  `store/tests/gc/receipts.rs :: a_stranded_pack_whose_body_rotted_is_never_restored`.
 - Verify: a full verify re-hashes the first verifying copy; `--quick` answers
   packed presence from the index. The report carries a `packs` key only for a
   store with packs: `{count, objects, unreadable[], unknown[]}`. Tests:

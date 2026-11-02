@@ -318,7 +318,8 @@ fn fully_confirmed_run_deletes_exactly_the_announced_set() {
     assert_eq!(out.code, 0, "{}{}", out.stderr, out.stdout);
     // WHAT WAS ANNOUNCED MATCHES WHAT WAS DONE (byte-exact summary line).
     assert!(
-        out.stdout.contains("deleted 2 file(s)") && out.stdout.contains("announced 2"),
+        out.stdout.contains("deleted 2 file(s)")
+            && out.stdout.contains("the plan listed 2 file(s) to delete"),
         "\n{}",
         out.stdout
     );

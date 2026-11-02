@@ -4,11 +4,12 @@ use super::target::resolve_target;
 use std::path::Path;
 
 use checkpoint_format::value::{JsonObject, JsonValue};
-use checkpoint_format::{CheckpointError, RecordId};
+use checkpoint_format::{CheckpointError, ContentHash, RecordId};
 use checkpoint_fs::PlatformRootedDir;
 use checkpoint_history::error::{refusal, Error};
 use checkpoint_history::lanes::{read_manifest, FILES_LANE};
 use checkpoint_history::store::StoreReader;
+use checkpoint_reconcile::plan::Effect;
 use checkpoint_reconcile::{
     default_write_threads, plan_reconcile, scratch_materialize_parallel, EntryOutcome,
     MaterializeOptions, ReconcilePolicy, ScratchMaterializeAuthority, TreeManifest,
@@ -17,7 +18,8 @@ use checkpoint_reconcile::{
 
 use super::{
     ResolvedTarget, ENTRY_CANNOT_TELL, ENTRY_MATCHED, ENTRY_MISSING, ENTRY_WRONG_BYTES, NOT_PROVED,
-    NO_FILES_LANE, PROVED, PROVE_CANNOT_TELL, PROVE_SCHEMA_VERSION, RESTORE_REFUSED,
+    NO_FILES_LANE, PROVED, PROVE_CANNOT_TELL, PROVE_SCHEMA_VERSION, RESTORE_CANNOT_TELL,
+    RESTORE_REFUSED,
 };
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prove_inner(
@@ -153,7 +155,10 @@ fn rehearse(
         accept_different_root: true,
         root_override_captured_for: manifest.root_id().map(str::to_string),
         ..ReconcilePolicy::default()
-    };
+    }
+    // Judged by the scratch's own filesystem, as a restore there would be:
+    // a `.GIT` directory proves on a case-sensitive one (HAZARDS W23).
+    .for_destination(checkpoint_fs::name_semantics_at(&target.path));
     let plan =
         plan_reconcile(&manifest, &TreeObservation::empty(), &policy).map_err(Error::Checkpoint)?;
 
@@ -197,14 +202,33 @@ fn rehearse(
     // A CORRUPT OBJECT STOPS THE REHEARSAL. The first Failed outcome with a
     // `cas/*` code is the same refusal raised when the executor's read
     // path fails (MUTANT:prove-swallows-the-corrupt-object-refusal); the
-    // cause is carried whole. Anything else propagates as itself.
-    for outcome in &report.outcomes {
-        if let EntryOutcome::Failed { error, .. } = outcome {
-            if error.code.starts_with("cas/") {
-                return Err(restore_refused(id, record, &target.display, error));
-            }
-            return Err(Error::Checkpoint(error.clone()));
+    // cause is carried whole. A failure of the scratch itself (ENOSPC, a
+    // write refusal) propagates as itself only when every object it did not
+    // get past reads intact: damage, then cannot-tell, outrank it.
+    //
+    // A `cas/*` failure is classified the way verify classifies it (H126):
+    // an object we could not READ (EACCES, EIO, our own size budget) says
+    // nothing about its bytes, so it is cannot-tell, not "did not come
+    // back". Damage anywhere outranks cannot-tell, as in the verdict.
+    //
+    // "Anywhere" means every object of the checkpoint, not only the ones
+    // the materializer reached: it stops at its first failure and its file
+    // pool is parallel, so which entries were attempted depends on timing.
+    // Every object it did not get past is read here (the same verifying
+    // read, once per address, in plan order; see `judge_failures`), so the
+    // verdict and the cause it names depend only on the store.
+    let judged = judge_failures(&plan.effects, &report.outcomes, &|hash| {
+        store.blobs.read_bytes(hash).map(|_| ())
+    });
+    match judged {
+        None => {}
+        Some(RehearsalFailure::Damaged(error)) => {
+            return Err(restore_refused(id, record, &target.display, &error));
         }
+        Some(RehearsalFailure::CannotTell(error)) => {
+            return Err(restore_cannot_tell(id, record, &target.display, &error));
+        }
+        Some(RehearsalFailure::Other(error)) => return Err(Error::Checkpoint(error)),
     }
 
     // What the materializer ACTUALLY did, per path. The verdict still comes
@@ -366,4 +390,121 @@ fn restore_refused(
             ),
         ]),
     )
+}
+
+/// `prove/restore-cannot-tell`: the restore could not READ one of the
+/// checkpoint's objects (an errno verify calls cannot-tell, or our own size
+/// budget). Nothing is being claimed about the bytes; the cause is carried
+/// whole.
+fn restore_cannot_tell(
+    id: &str,
+    record: &checkpoint_format::records::CheckpointRecord,
+    target: &str,
+    cause: &CheckpointError,
+) -> Error {
+    let short_serial = record
+        .value()
+        .get("short_serial")
+        .and_then(JsonValue::as_str);
+    refusal(
+        RESTORE_CANNOT_TELL,
+        format!(
+            "cannot tell whether checkpoint {} comes back: the restore could not read one of its objects ({}), so nothing is being claimed about its bytes",
+            short_serial.unwrap_or(id),
+            cause.code
+        ),
+        JsonObject::from([
+            ("id", JsonValue::from(id)),
+            ("target", JsonValue::from(target)),
+            (
+                "cause",
+                JsonValue::Object(JsonObject::from([
+                    ("code", JsonValue::from(cause.code)),
+                    ("message", JsonValue::from(cause.message.as_str())),
+                    ("detail", JsonValue::Object(cause.detail.clone())),
+                ])),
+            ),
+            (
+                "recover",
+                JsonValue::from(
+                    "`ckpt verify` names every object it could not read; make it readable (permissions, the disk) and run this again",
+                ),
+            ),
+        ]),
+    )
+}
+
+/// The object a planned file write reads, when its claim names one. A
+/// missing or malformed claim is the materializer's own typed refusal when
+/// attempted; it is not an object fact to check here.
+fn planned_object(effect: &Effect) -> Option<ContentHash> {
+    match effect {
+        Effect::CreateFile { hash, .. } | Effect::WriteFile { hash, .. } => {
+            hash.as_deref().and_then(|hash| ContentHash::new(hash).ok())
+        }
+        _ => None,
+    }
+}
+
+/// What a failed rehearsal says, once every object it did not get past has
+/// been looked at.
+#[derive(Debug)]
+pub(super) enum RehearsalFailure {
+    /// An object is missing or corrupt: not proved.
+    Damaged(CheckpointError),
+    /// Objects could not be read, and none is damaged: cannot tell.
+    CannotTell(CheckpointError),
+    /// The rehearsal itself failed (the scratch, not the store), and every
+    /// object it did not get past reads intact: that refusal, as itself.
+    Other(CheckpointError),
+}
+
+/// Judge a rehearsal that stopped. `outcomes` are in plan order, one per
+/// effect. Every object the materializer did not finish with (failed, or
+/// never attempted) is read with `read`, once per distinct address, in plan
+/// order, so the verdict and its cause depend only on the store, never on
+/// which entry failed first. Damage outranks cannot-tell, and both outrank
+/// a failure of the scratch. `None` when nothing failed.
+pub(super) fn judge_failures(
+    effects: &[Effect],
+    outcomes: &[EntryOutcome],
+    read: &dyn Fn(&ContentHash) -> Result<(), CheckpointError>,
+) -> Option<RehearsalFailure> {
+    let first = outcomes.iter().find_map(|outcome| match outcome {
+        EntryOutcome::Failed { error, .. } => Some(error),
+        _ => None,
+    })?;
+    let mut seen = std::collections::HashSet::new();
+    let mut causes: Vec<CheckpointError> = Vec::new();
+    for (effect, outcome) in effects.iter().zip(outcomes) {
+        let hash = planned_object(effect);
+        match outcome {
+            EntryOutcome::Failed { error, .. } if error.code.starts_with("cas/") => {
+                if let Some(hash) = &hash {
+                    seen.insert(hash.as_str().to_string());
+                }
+                causes.push(error.clone());
+            }
+            EntryOutcome::Failed { .. } | EntryOutcome::NotAttempted { .. } => {
+                let Some(hash) = hash else { continue };
+                if !seen.insert(hash.as_str().to_string()) {
+                    continue;
+                }
+                if let Err(error) = read(&hash) {
+                    causes.push(error);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(damage) = causes.iter().find(|error| {
+        crate::verify::classify_checkpoint_error(error) != crate::verify::VERIFY_CANNOT_TELL
+    }) {
+        return Some(RehearsalFailure::Damaged(damage.clone()));
+    }
+    // Cannot-tell about the store outranks a failure of the scratch.
+    match causes.into_iter().next() {
+        Some(cause) => Some(RehearsalFailure::CannotTell(cause)),
+        None => Some(RehearsalFailure::Other(first.clone())),
+    }
 }

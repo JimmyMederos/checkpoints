@@ -22,7 +22,7 @@ use checkpoint_format::{JsonObject, JsonValue};
 
 use std::path::{Path, PathBuf};
 
-use super::resolve::{boundary_for, is_inside_dir};
+use super::resolve::{is_inside_dir, write_boundary_for};
 
 /// Why a write at `rel_path` may not proceed, or how it may. `at` names the
 /// guard that spoke (`ancestor` vs `parent`) because the fix differs.
@@ -61,8 +61,17 @@ fn component_boundary(
     root_real: &Path,
     store_root_real: Option<&Path>,
     floor_paths: &[PathBuf],
+    names: checkpoint_fs::NameSemantics,
+    folds_under: &dyn Fn(&str) -> bool,
 ) -> Option<String> {
-    boundary_for(resolved, root_real, store_root_real, floor_paths)
+    write_boundary_for(
+        resolved,
+        root_real,
+        store_root_real,
+        floor_paths,
+        names,
+        folds_under,
+    )
 }
 
 /// OBSERVE-ONLY resolution (ceremony/dry-run): identical judgement to
@@ -119,6 +128,7 @@ fn resolve_inner(
 ) -> std::io::Result<WriteResolution> {
     let root_real = authority.root_real();
     let rooted = authority.rooted();
+    let names = authority.name_semantics();
     let norm = rel_path.replace('\\', "/");
     let full_rel = norm.trim_matches('/');
     let parent_rel = match full_rel.rfind('/') {
@@ -182,9 +192,14 @@ fn resolve_inner(
                 at: "ancestor",
             });
         }
-        if let Some(boundary) =
-            component_boundary(&ancestor_abs, root_real, store_root_real, floor_paths)
-        {
+        if let Some(boundary) = component_boundary(
+            &ancestor_abs,
+            root_real,
+            store_root_real,
+            floor_paths,
+            names,
+            &|rel| authority.folds_under(rel),
+        ) {
             return Ok(WriteResolution::Protected {
                 resolved: ancestor_abs,
                 boundary,
@@ -215,7 +230,14 @@ fn resolve_inner(
             at: "parent",
         });
     }
-    if let Some(boundary) = component_boundary(&resolved, root_real, store_root_real, floor_paths) {
+    if let Some(boundary) = component_boundary(
+        &resolved,
+        root_real,
+        store_root_real,
+        floor_paths,
+        names,
+        &|rel| authority.folds_under(rel),
+    ) {
         return Ok(WriteResolution::Protected {
             resolved,
             boundary,

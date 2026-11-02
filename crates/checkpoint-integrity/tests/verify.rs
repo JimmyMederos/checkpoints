@@ -1020,3 +1020,38 @@ fn an_oversized_head_is_cannot_tell_never_damaged() {
     );
     let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
 }
+
+/// H129: a valid record copied over another record's file is self-consistent
+/// (both hashes verify), so a read that checks only self-consistency serves
+/// the tip's record under the parent's name and verify — which takes the ids
+/// from filenames — calls the parent INTACT. The file is not the record its
+/// name says: DAMAGED, on the record row for the name.
+#[test]
+fn a_record_filed_under_another_records_id_is_damaged_not_intact() {
+    let store_copy = fixture_copy("diff-and-fork", "misfiled-record");
+    let (tip, parent) = tip_and_parent(&store_copy);
+    let path_of = |id: &str| {
+        store_copy
+            .join("records")
+            .join(&id[..2])
+            .join(format!("{id}.json"))
+    };
+    std::fs::copy(path_of(&tip), path_of(&parent)).expect("copy tip over parent");
+
+    let store = StoreReader::new(&store_copy);
+    let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+    assert_eq!(state_of(&verdict), VERIFY_DAMAGED);
+    let rows = findings(&verdict);
+    assert!(
+        rows.iter().any(|row| {
+            field(row, "q").and_then(JsonValue::as_str) == Some("record-verifies")
+                && field(row, "id").and_then(JsonValue::as_str) == Some(parent.as_str())
+                && field(row, "state").and_then(JsonValue::as_str) == Some(VERIFY_DAMAGED)
+                && field(row, "detail")
+                    .and_then(JsonValue::as_str)
+                    .is_some_and(|d| d.starts_with("record/misfiled: "))
+        }),
+        "the misfiled record is a damaged record row: {rows:?}"
+    );
+    let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
+}

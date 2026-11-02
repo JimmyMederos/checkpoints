@@ -42,8 +42,8 @@ pub mod profile;
 pub mod rooted;
 
 pub use backend::{
-    DirEntryInfo, EntryKind, EntryMeta, HandleIdentity, ReplaceProbe, SharingConflict, SpecialKind,
-    StatFacts,
+    DirEntryInfo, EntryKind, EntryMeta, HandleIdentity, NameSemantics, ReplaceProbe,
+    SharingConflict, SpecialKind, StatFacts,
 };
 pub use budget::ByteBudget;
 pub use path::{
@@ -57,6 +57,24 @@ pub use rooted::{
     RemovalWitness, RootedDir, StagedPublication, StagedRemoval, StreamOutcome, SymlinkOutcome,
     MODE_MASK,
 };
+
+/// Whether this platform's production backend ([`PlatformRootedDir`]) makes
+/// a whole filesystem durable in one call ([`RootedDir::sync_filesystem`],
+/// `syncfs` on Linux). Where it does not, a writer that must be durable
+/// before it says so (a restore recording `complete`) syncs every file it
+/// writes before the rename that publishes it (`FlushFileBuffers` on
+/// Windows) and every directory it wrote into.
+pub const FILESYSTEM_SYNC_AVAILABLE: bool = cfg!(target_os = "linux");
+
+/// [`NameSemantics`] of the directory at `path`: this platform's, plus what
+/// the filesystem holding it says. A directory that cannot be opened is
+/// judged by the strictest rules (fail closed).
+pub fn name_semantics_at(path: &std::path::Path) -> NameSemantics {
+    match PlatformRootedDir::open(path) {
+        Ok(root) => root.name_semantics().or(NameSemantics::PLATFORM),
+        Err(_) => NameSemantics::STRICTEST,
+    }
+}
 
 /// The std-only `/proc/self/fd` backend — Linux, no unsafe, no libc.
 #[cfg(target_os = "linux")]

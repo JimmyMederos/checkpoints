@@ -18,7 +18,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use checkpoint_format::JsonValue;
-use ws_sandbox::{get, git, git_available, int, json, repo, text, with_origin, write, Sandbox};
+use ws_sandbox::{
+    get, git, git_available, int, json, repo, snapshot, text, with_origin, write, Sandbox,
+};
 
 fn blocker_codes(doc: &JsonValue) -> Vec<String> {
     get(doc, &["blockers"])
@@ -252,6 +254,82 @@ fn a_committed_unmodified_tracked_file_under_an_ignored_path_is_safe_to_reclaim(
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     assert!(!dir.exists());
     assert_eq!(text(&sb.record(&id), &["state"]), "reclaimed");
+}
+
+// ---------------------------------------------------------------------
+// H123: untracked files beneath an ignored path
+// ---------------------------------------------------------------------
+
+/// `.ckptignore` matches an unanchored name in any directory, so `build/`
+/// ignores a source package called `build` as well as the build output. A
+/// new file there that git does not ignore is in no commit and, being
+/// ignored, in no rescue: it is refused, in a standalone clone and in a
+/// linked worktree alike.
+#[test]
+fn an_untracked_file_under_an_ignored_path_is_refused_not_deleted() {
+    if !git_available() {
+        return;
+    }
+    let new_work = "src/main/java/com/acme/build/NewWork.java";
+    let body = "class NewWork { /* written today, committed nowhere */ }\n";
+    for shape in ["clone", "linked"] {
+        let sb = Sandbox::new("ig-untracked");
+        let main = repo(&sb, "r1");
+        write(&main, ".ckptignore", "target/\nbuild/\n");
+        git(&main, &["add", "-A"]);
+        git(&main, &["commit", "-q", "-m", "ignore build output"]);
+        with_origin(&sb, &main, "r1");
+        let (dir, name) = if shape == "linked" {
+            let wt = sb.ws_dir().join("wt1");
+            git(
+                &main,
+                &["worktree", "add", "-q", "-b", "feat", wt.to_str().unwrap()],
+            );
+            git(&main, &["push", "-q", "origin", "feat"]);
+            (wt, "wt1")
+        } else {
+            (main, "r1")
+        };
+        write(&dir, new_work, body);
+        // Build output git ignores too: deleting it is the point of reclaim.
+        write(&dir, ".gitignore", "target/\n/build/\n");
+        write(&dir, "build/out.class", "compiled\n");
+        let status = git(&dir, &["status", "--porcelain", "--untracked-files=all"]);
+        assert!(status.contains("NewWork.java"), "{shape}: {status}");
+        assert!(!status.contains("out.class"), "{shape}: {status}");
+        let id = sb.adopt(&dir);
+
+        let dry = sb.ckpt(&["ws", "reclaim", name, "--dry-run", "--json"]);
+        let doc = json(&dry);
+        assert_eq!(dry.code, 1, "{shape}: {}{}", dry.stdout, dry.stderr);
+        assert!(
+            blocker_codes(&doc).contains(&"ws/untracked-ignored".to_string()),
+            "{shape}: {}",
+            dry.stdout
+        );
+        assert!(
+            blocker_messages(&doc).contains(new_work),
+            "{shape}: the path is named: {}",
+            dry.stdout
+        );
+        // Git's own ignored output under the same root is not untracked
+        // work and is not named.
+        assert!(!blocker_messages(&doc).contains("out.class"), "{shape}");
+
+        let out = sb.ckpt(&["ws", "reclaim", name, "--yes", "--json"]);
+        assert_eq!(out.code, 1, "{shape}: {}{}", out.stdout, out.stderr);
+        assert!(
+            out.stderr.contains("ws/untracked-ignored"),
+            "{shape}: {}",
+            out.stderr
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join(new_work)).unwrap(),
+            body,
+            "{shape}"
+        );
+        assert_eq!(text(&sb.record(&id), &["state"]), "ready", "{shape}");
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -606,19 +684,14 @@ mod mapped {
     }
 }
 
-/// REPRODUCTION, OPEN (docs/HAZARDS.md H75). `ws reclaim` decides that a
-/// file is unchanged since the rescue by its stat identity (size, times,
-/// inode), with the content hashed only for files modified within the racy
-/// margin or with another name. A program with the file mapped stores into a
-/// page that is already dirty AFTER the last verification: no time moves, the
-/// identity matches, and the reclaim deletes bytes that are in no rescue.
-/// The fix (not in this change: `ws reclaim` is another branch's code) is the
-/// one the restore executor now uses: compare the content of the file, on the
-/// handle, with the digest the saved manifest holds, before the delete. This
-/// test asserts the SAFE behaviour and FAILS on this code, which is why it is
-/// ignored; run it with `--ignored` to see the loss.
+/// H75 (docs/HAZARDS.md). A program with the file mapped stores into a page
+/// that is already dirty AFTER the last verification: no time moves and the
+/// stat identity (size, times, inode) matches. `ws reclaim` used to accept
+/// that identity as proof and deleted bytes that were in no rescue (exit 0,
+/// `db.bin` gone with `SECOND` in it). The delete now compares every saved
+/// file's content, on the handle it removes, with the digest the rescue
+/// manifest holds (the restore executor's last look, H74), and stops.
 #[test]
-#[ignore = "OPEN H75: fails until ws reclaim compares content with the saved manifest before it deletes"]
 fn a_write_through_a_memory_mapping_after_the_last_verification_stops_the_delete() {
     let sb = Sandbox::new("late-mmap");
     let tree = sb.tree("alpha");
@@ -1048,6 +1121,209 @@ fn trash_of(parent: &Path) -> PathBuf {
         .path()
 }
 
+// ---------------------------------------------------------------------
+// H136: a file left at a private name by a stopped guarded removal
+// ---------------------------------------------------------------------
+
+/// The guarded removal moves each file aside to `ckpt-aside-<pid>-<rand>.tmp`
+/// before it unlinks it. A reclaim killed in between (or a file that could
+/// not be put back) leaves that name in the trashed tree, holding bytes no
+/// rescue may hold. The resume refuses, names it, and deletes nothing more:
+/// under a policy that ignores `*.tmp` it would have been deleted as build
+/// output, and under one that does not it would have been saved under its
+/// private name, where a restore would not bring the file back as itself.
+#[test]
+fn a_file_left_at_a_private_name_stops_the_resumed_delete() {
+    for (policy, name) in [
+        ("target/\n*.tmp\n", "src/ckpt-aside-999-deadbeef.tmp"),
+        ("target/\n", "src/ckpt-aside-999-deadbeef.tmp"),
+        ("target/\n*-*\n", "src/ckpt-recovered-999-deadbeef-notes.md"),
+        // Beneath an ignored directory, where only the delete itself looks.
+        ("target/\n", "target/deep/ckpt-aside-999-deadbeef.tmp"),
+    ] {
+        let sb = Sandbox::new("aside-left");
+        let tree = sb.tree("alpha");
+        write(&tree, ".ckptignore", policy);
+        let id = sb.adopt(&tree);
+        let out = sb.ckpt_crash(
+            "ws-reclaim:mid-delete",
+            &["ws", "reclaim", "alpha", "--yes", "--json"],
+        );
+        assert!(
+            out.stdout.contains("CRASH-POINT"),
+            "{policy:?}: {}{}",
+            out.stdout,
+            out.stderr
+        );
+        let trash = trash_of(tree.parent().unwrap());
+        write(&trash, name, "NEW WORK\n");
+
+        let out = sb.ckpt(&["ws", "reclaim", "alpha", "--yes", "--json"]);
+        assert_ne!(out.code, 0, "{policy:?}: {}{}", out.stdout, out.stderr);
+        assert!(
+            out.stderr.contains("ws/aside-entry"),
+            "{policy:?}: {}",
+            out.stderr
+        );
+        assert!(
+            out.stderr.contains(name),
+            "{policy:?}: the path is named: {}",
+            out.stderr
+        );
+        assert_eq!(
+            fs::read_to_string(trash.join(name)).unwrap(),
+            "NEW WORK\n",
+            "{policy:?}"
+        );
+        assert_eq!(
+            text(&sb.record(&id), &["state"]),
+            "reclaiming",
+            "{policy:?}"
+        );
+        // Nothing was saved under the private name either.
+        let back = sb.restored(&id, &sb.0.join("restored"));
+        assert!(
+            back.iter().all(|(p, _)| !p.contains("ckpt-")),
+            "{policy:?}: {back:?}"
+        );
+    }
+}
+
+/// A fresh reclaim: a private name that appears inside an ignored directory
+/// after the move into the trash, when the rescue is final and just before
+/// the first unlink, is seen by the last look, which measures the ignored
+/// paths. Refused, the delete never begins, nothing is deleted.
+#[test]
+fn a_private_name_written_into_an_ignored_directory_before_the_first_unlink_is_refused() {
+    for planted in [
+        "target/deep/er/ckpt-aside-999-deadbeef.tmp",
+        "target/ckpt-recovered-999-deadbeef-out/obj.o",
+    ] {
+        let sb = Sandbox::new("aside-fresh");
+        let tree = sb.tree("alpha");
+        let id = sb.adopt(&tree);
+        let parent = tree.parent().unwrap().to_path_buf();
+        let mut before = Vec::new();
+        let out = reclaim_paused(&sb, || {
+            let trash = trash_of(&parent);
+            write(&trash, planted, "NEW WORK\n");
+            before = snapshot(&trash);
+        });
+        assert_ne!(out.code, 0, "{planted}: {}{}", out.stdout, out.stderr);
+        assert!(
+            out.stderr.contains("ws/aside-entry"),
+            "{planted}: {}",
+            out.stderr
+        );
+        assert!(
+            out.stderr.contains("so nothing saves or deletes it"),
+            "{planted}: refused by the look, not by the delete: {}",
+            out.stderr
+        );
+        assert_eq!(snapshot(&trash_of(&parent)), before, "{planted}");
+        let record = sb.record(&id);
+        assert_eq!(
+            get(&record, &["reclaim", "delete_started"]),
+            &JsonValue::Bool(false),
+            "{planted}: the delete never began"
+        );
+    }
+}
+
+/// The places only a walk of every name sees: a private name deep inside an
+/// ignored directory, and a directory with such a name (in the project and
+/// in an ignored directory). Each is refused before anything is unlinked:
+/// by the plan, and, for one that appears in the trash after the rescue was
+/// final, by the resume before its delete begins. The tree is whole.
+#[test]
+fn a_private_name_anywhere_is_refused_before_anything_is_deleted() {
+    let cases = [
+        "target/deep/er/ckpt-aside-999-deadbeef.tmp",
+        "src/ckpt-aside-999-deadbeef.tmp/lib.rs",
+        "target/ckpt-recovered-999-deadbeef-out/obj.o",
+    ];
+    for planted in cases {
+        // At plan time: the dry run names it, and `--yes` touches nothing.
+        let sb = Sandbox::new("aside-plan");
+        let tree = sb.tree("alpha");
+        let id = sb.adopt(&tree);
+        write(&tree, planted, "NEW WORK\n");
+        let before = snapshot(&tree);
+        let dry = sb.ckpt(&["ws", "reclaim", "alpha", "--dry-run", "--json"]);
+        assert_eq!(dry.code, 1, "{planted}: {}{}", dry.stdout, dry.stderr);
+        assert!(
+            blocker_codes(&json(&dry)).contains(&"ws/aside-entry".to_string()),
+            "{planted}: {}",
+            dry.stdout
+        );
+        let out = sb.ckpt(&["ws", "reclaim", "alpha", "--yes", "--json"]);
+        assert_ne!(out.code, 0, "{planted}: {}{}", out.stdout, out.stderr);
+        assert!(
+            out.stderr.contains("ws/aside-entry"),
+            "{planted}: {}",
+            out.stderr
+        );
+        assert_eq!(snapshot(&tree), before, "{planted}: the tree is whole");
+        assert_eq!(text(&sb.record(&id), &["state"]), "ready", "{planted}");
+
+        // On resume: it appears after the rescue was final, before the
+        // delete began (the last look refuses it) or after it began (the
+        // resume looks inside the ignored paths before its next unlink).
+        for (seam, began) in [
+            ("ws-reclaim:deleting-recorded-nothing-deleted", false),
+            ("ws-reclaim:mid-delete", true),
+        ] {
+            let sb = Sandbox::new("aside-resume");
+            let tree = sb.tree("alpha");
+            let id = sb.adopt(&tree);
+            let out = sb.ckpt_crash(seam, &["ws", "reclaim", "alpha", "--yes", "--json"]);
+            assert!(
+                out.stdout.contains("CRASH-POINT"),
+                "{planted} {seam}: {}",
+                out.stdout
+            );
+            let trash = trash_of(tree.parent().unwrap());
+            write(&trash, planted, "NEW WORK\n");
+            let before = snapshot(&trash);
+            let out = sb.ckpt(&["ws", "reclaim", "alpha", "--yes", "--json"]);
+            assert_ne!(
+                out.code, 0,
+                "{planted} {seam}: {}{}",
+                out.stdout, out.stderr
+            );
+            assert!(
+                out.stderr.contains("ws/aside-entry"),
+                "{planted} {seam}: {}",
+                out.stderr
+            );
+            assert!(
+                out.stderr.contains(planted.rsplit_once('/').unwrap().0),
+                "{planted} {seam}: the path is named: {}",
+                out.stderr
+            );
+            // Refused by the look before the delete, not by the delete
+            // meeting it part way (which says "so it was not deleted").
+            assert!(
+                out.stderr.contains("so nothing saves or deletes it"),
+                "{planted} {seam}: {}",
+                out.stderr
+            );
+            assert_eq!(
+                snapshot(&trash),
+                before,
+                "{planted} {seam}: nothing more was deleted"
+            );
+            let record = sb.record(&id);
+            assert_eq!(text(&record, &["state"]), "reclaiming", "{planted} {seam}");
+            assert_eq!(
+                get(&record, &["reclaim", "delete_started"]),
+                &JsonValue::Bool(began),
+                "{planted} {seam}"
+            );
+        }
+    }
+}
+
 #[test]
 fn history_that_appears_between_the_plan_and_the_delete_moves_the_tree_back() {
     if !git_available() {
@@ -1058,6 +1334,7 @@ fn history_that_appears_between_the_plan_and_the_delete_moves_the_tree_back() {
         ("commit", "ws/clone-unpushed-commits"),
         ("edit-ignored", "ws/modified-tracked-ignored"),
         ("nested-repo", "ws/nested-vcs-ignored"),
+        ("untracked-ignored", "ws/untracked-ignored"),
     ] {
         let (sb, dir, id) = tracked_vendor("h29");
         // The plan said ok; the tree moved into the trash; then it stops.
@@ -1083,6 +1360,7 @@ fn history_that_appears_between_the_plan_and_the_delete_moves_the_tree_back() {
                 git(&trash, &["commit", "-q", "-am", "local only"]);
             }
             "edit-ignored" => write(&trash, "vendor/dep.c", "int dep(void) { return 42; }\n"),
+            "untracked-ignored" => write(&trash, "vendor/new.c", "int new_work(void);\n"),
             _ => {
                 fs::create_dir_all(trash.join("vendor/inner")).unwrap();
                 git(&trash.join("vendor/inner"), &["init", "-q", "-b", "main"]);

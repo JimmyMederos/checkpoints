@@ -532,34 +532,47 @@ fn shrink_mid_hash_is_detected_and_retried() {
 
 // ------------------------------------------------- hostile boundary pins
 
-/// WINDOW (b), DOCUMENTATION PIN — same-length in-place swap injected
-/// between hash end and re-inspection. This is the window the protocol
-/// does NOT detect, BY DESIGN (internal consistency + detected-change
-/// refusal, never an atomic snapshot; double-read would cost 2x I/O).
-///
-/// The test asserts the promise that DOES hold: the published entry is
-/// internally consistent — size equals the stored blob's length and the
-/// manifest hash equals the re-hash of exactly those bytes. It is NOT a
-/// weakness claim about undetected modification; it pins what the entry
-/// means: the bytes present AT THE MOMENT THEY WERE READ, not throughout
-/// the capture.
+/// Rewrite `path` in place with `bytes` (same length) and move its mtime to
+/// `stamp_secs` after the epoch. An ordinary write already moves mtime and
+/// ctime, but only to the filesystem's timestamp granularity; setting mtime
+/// explicitly makes the change visible on every filesystem, so the tests
+/// below are deterministic. A write inside one timestamp tick that leaves
+/// the tuple unchanged is H131's documented residual, not tested here.
+fn rewrite_in_place(path: &Path, bytes: &[u8], stamp_secs: u64) {
+    use std::io::Seek;
+    let mut f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    f.seek(std::io::SeekFrom::Start(0)).unwrap();
+    f.write_all(bytes).unwrap();
+    f.set_modified(UNIX_EPOCH + Duration::from_secs(stamp_secs))
+        .unwrap();
+    f.sync_all().unwrap();
+}
+
+/// WINDOW (b), H131 — a same-length in-place rewrite between the two
+/// observations of one round. Before H131 only dev/ino/len were compared,
+/// so the round counted as stable and its bytes were published: a rewrite
+/// landing part-way through the read published bytes that never existed on
+/// disk together (reproduced 19/20 with a 32 MiB file rewritten
+/// all-'a'/all-'b'). The probe writes after the last byte is hashed and
+/// before the same handle is re-inspected: the same interval a mid-read
+/// write lands in, and the comparison does not care where in the interval
+/// it landed. The changed stat tuple makes the round unstable; the retry
+/// reads the settled content.
 #[test]
-fn same_length_in_place_swap_is_undetected_but_entry_stays_internally_consistent() {
-    struct InPlaceSwapProbe {
+fn same_length_in_place_rewrite_mid_read_is_detected_and_retried() {
+    struct InPlaceRewriteProbe {
         root: PathBuf,
         rel: &'static str,
+        rounds: Cell<u32>,
     }
-    impl RaceProbe for InPlaceSwapProbe {
+    impl RaceProbe for InPlaceRewriteProbe {
         fn on_hashed(&self, rel: &str) {
             if rel == self.rel {
-                let mut f = std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(self.root.join(rel))
-                    .unwrap();
-                use std::io::Seek;
-                f.seek(std::io::SeekFrom::Start(0)).unwrap();
-                f.write_all(b"XXXX").unwrap(); // SAME length: AAAA -> XXXX
-                f.sync_all().unwrap();
+                self.rounds.set(self.rounds.get() + 1);
+                if self.rounds.get() == 1 {
+                    // SAME length: AAAA -> XXXX.
+                    rewrite_in_place(&self.root.join(rel), b"XXXX", 1_000_000);
+                }
             }
         }
     }
@@ -570,9 +583,10 @@ fn same_length_in_place_swap_is_undetected_but_entry_stays_internally_consistent
 
     let root = StdRootedDir::open(root_path).unwrap();
     let mut sink = MemorySink::default();
-    let probe = InPlaceSwapProbe {
+    let probe = InPlaceRewriteProbe {
         root: root_path.to_path_buf(),
         rel: "swap.bin",
+        rounds: Cell::new(0),
     };
     let captured = checkpoint_capture::read_for_capture(
         &root,
@@ -583,45 +597,115 @@ fn same_length_in_place_swap_is_undetected_but_entry_stays_internally_consistent
     )
     .unwrap();
 
-    // The disk file now holds XXXX — the swap was NOT detected. What must
-    // hold instead is internal consistency of the PUBLISHED pair:
-    assert_eq!(captured.size, 4, "{captured:?}");
     assert_eq!(
         captured.hash,
-        sha256_hex(b"AAAA"),
-        "the entry describes the bytes actually read (AAAA), not disk-now"
+        sha256_hex(b"XXXX"),
+        "a round whose stat tuple changed is never published; the retry reads \
+         what is on disk now ({captured:?})"
     );
-    let blob = sink.blobs.get(&captured.hash).expect("blob published");
-    assert_eq!(blob.len() as u64, captured.size, "size == bytes hashed");
-    assert_eq!(sha256_hex(blob), captured.hash, "hash == those bytes");
+    assert_eq!(probe.rounds.get(), 2, "exactly one retry");
+    assert_eq!(captured.size, 4);
+    assert_eq!(
+        sink.blobs.len(),
+        1,
+        "only the stable round reached the sink"
+    );
+    assert_eq!(
+        sink.blobs.get(&captured.hash).map(Vec::as_slice),
+        Some(b"XXXX".as_slice())
+    );
 
-    // And the honest non-detection itself: the on-disk content differs from
-    // the published description RIGHT NOW, with no refusal having fired.
-    assert_eq!(std::fs::read(root_path.join("swap.bin")).unwrap(), b"XXXX");
+    // The buffered read the parallel pipeline uses takes the same decision.
+    probe.rounds.set(0);
+    std::fs::write(root_path.join("swap.bin"), b"AAAA").unwrap();
+    let buffered = checkpoint_capture::stable_read::read_buffered(
+        &root,
+        "swap.bin",
+        MAX_CAPTURE_FILE_BYTES,
+        &probe,
+    )
+    .unwrap();
+    assert_eq!(buffered.bytes, b"XXXX");
+    assert_eq!(buffered.hash, sha256_hex(b"XXXX"));
+    assert_eq!(probe.rounds.get(), 2);
+}
+
+/// H131's bound: a writer that rewrites the file in place, at the same
+/// length, during every round never gets a round published; the capture
+/// refuses after the bounded attempts, naming the path.
+#[test]
+fn same_length_in_place_rewrite_every_round_refuses() {
+    struct EveryRoundProbe {
+        root: PathBuf,
+        rel: &'static str,
+        rounds: Cell<u32>,
+    }
+    impl RaceProbe for EveryRoundProbe {
+        fn on_hashed(&self, rel: &str) {
+            if rel == self.rel {
+                let round = self.rounds.get() + 1;
+                self.rounds.set(round);
+                let bytes: &[u8] = if round % 2 == 1 { b"BBBB" } else { b"AAAA" };
+                rewrite_in_place(&self.root.join(rel), bytes, 1_000_000 + u64::from(round));
+            }
+        }
+    }
+
+    let base = TempDir::new("inplace-every");
+    let root_path = base.path();
+    std::fs::write(root_path.join("busy.bin"), b"AAAA").unwrap();
+
+    let root = StdRootedDir::open(root_path).unwrap();
+    let mut sink = MemorySink::default();
+    let probe = EveryRoundProbe {
+        root: root_path.to_path_buf(),
+        rel: "busy.bin",
+        rounds: Cell::new(0),
+    };
+    let err = checkpoint_capture::read_for_capture(
+        &root,
+        "busy.bin",
+        &mut sink,
+        MAX_CAPTURE_FILE_BYTES,
+        &probe,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "files/changed-during-capture", "{err}");
+    assert_eq!(err.detail.get("path"), Some(&JsonValue::from("busy.bin")));
+    assert_eq!(
+        probe.rounds.get(),
+        checkpoint_capture::stable_read::MAX_STABILITY_ATTEMPTS
+    );
+    assert!(sink.blobs.is_empty(), "{:?}", sink.blobs.keys());
 }
 
 /// Path-level inode swap AFTER open (rename/replace keeping the path),
-/// injected at the same seam. VERIFIED against the actual protocol: the
-/// held descriptor still names the OLD inode, whose stamp cannot change,
-/// so this is invisible to observation 2 BY DESIGN — the module doc's
-/// scope note. The capture succeeds publishing a COMPLETE, internally
-/// consistent image of one inode (the one the handle opened); path-level
-/// identity movement after open is outside the handle-scoped stability
-/// contract. A post-hash lstat-by-path cross-check remains a possible
-/// strengthening, not implemented.
+/// injected at the same seam. The held descriptor still names the OLD
+/// inode, whose dev/ino/len cannot change. Since H131 observation 2 also
+/// compares the full stat tuple, and replacing the name drops the old
+/// inode's link count, which moves its ctime: the round is discarded and
+/// the retry opens the replacement. That ctime move is Linux behavior, not
+/// a POSIX promise — the module doc's scope note still treats path-level
+/// movement after open as outside the handle-scoped contract. Either way
+/// what is published is a COMPLETE, internally consistent image of one
+/// inode.
 #[test]
 fn inode_swap_mid_hash_publishes_one_complete_inode_image() {
     struct InodeSwapProbe {
         root: PathBuf,
         rel: &'static str,
         replacement: &'static [u8],
+        rounds: Cell<u32>,
     }
     impl RaceProbe for InodeSwapProbe {
         fn on_hashed(&self, rel: &str) {
             if rel == self.rel {
-                let tmp = self.root.join(format!("{rel}.replacement"));
-                std::fs::write(&tmp, self.replacement).unwrap();
-                std::fs::rename(&tmp, self.root.join(rel)).unwrap();
+                self.rounds.set(self.rounds.get() + 1);
+                if self.rounds.get() == 1 {
+                    let tmp = self.root.join(format!("{rel}.replacement"));
+                    std::fs::write(&tmp, self.replacement).unwrap();
+                    std::fs::rename(&tmp, self.root.join(rel)).unwrap();
+                }
             }
         }
     }
@@ -636,6 +720,7 @@ fn inode_swap_mid_hash_publishes_one_complete_inode_image() {
         root: root_path.to_path_buf(),
         rel: "live.dat",
         replacement: b"REPLACED!",
+        rounds: Cell::new(0),
     };
     let captured = checkpoint_capture::read_for_capture(
         &root,
@@ -646,17 +731,15 @@ fn inode_swap_mid_hash_publishes_one_complete_inode_image() {
     )
     .unwrap();
 
-    // The path now names a DIFFERENT inode holding REPLACED!; capture
-    // published the complete old-inode image instead — consistent pair:
-    assert_eq!(captured.size, 15, "{captured:?}");
-    assert_eq!(captured.hash, sha256_hex(b"OLD-INODE-BYTES"));
+    // The unlink moved the old inode's ctime; the retry read the inode the
+    // path names now — consistent pair:
+    assert_eq!(probe.rounds.get(), 2, "the swapped round was retried");
+    assert_eq!(captured.size, 9, "{captured:?}");
+    assert_eq!(captured.hash, sha256_hex(b"REPLACED!"));
     let blob = sink.blobs.get(&captured.hash).expect("blob published");
     assert_eq!(blob.len() as u64, captured.size);
     assert_eq!(sha256_hex(blob), captured.hash);
-    assert_eq!(
-        std::fs::read(root_path.join("live.dat")).unwrap(),
-        b"REPLACED!"
-    );
+    assert_eq!(sink.blobs.len(), 1);
 }
 
 /// WINDOW (c): modification AFTER close/publish. The source is overwritten
@@ -811,6 +894,130 @@ fn unreadable_directory_refuses_the_capture() {
     );
     assert_eq!(err.detail.get("code"), Some(&JsonValue::from("EACCES")));
     assert!(sink.blobs.is_empty(), "no partial capture may survive");
+}
+
+/// Capture the tree at `base` with `.ckptignore` holding `ignore_body`.
+fn capture_with_ignore(
+    base: &Path,
+    ignore_body: &str,
+) -> Result<JsonValue, checkpoint_format::CheckpointError> {
+    std::fs::write(base.join(".ckptignore"), ignore_body).unwrap();
+    let root = StdRootedDir::open(base).unwrap();
+    let mut sink = MemorySink::default();
+    capture_files(base, &root, CaptureRequest::default(), &mut sink, &())
+        .map(|outcome| outcome.payload)
+}
+
+fn captured_paths(payload: &JsonValue) -> Vec<String> {
+    field(payload, "entries")
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| field(e, "path").as_str().unwrap().to_string())
+        .collect()
+}
+
+/// The ignore rules apply BEFORE the portability check on names. A colon
+/// (an ISO timestamp in a log name), a trailing dot or a trailing space is
+/// legal on Linux but refused as unportable; when `.ckptignore` excludes
+/// such a path the capture must skip it, or the refusal's own remedy
+/// ("exclude that path in .ckptignore") could never work.
+#[test]
+fn an_ignored_unportable_name_is_skipped_not_refused() {
+    let base = TempDir::new("ignored-unportable");
+    std::fs::write(base.path().join("run-2026-11-02T10:00.log"), b"x").unwrap();
+    std::fs::create_dir(base.path().join("cache.")).unwrap();
+    std::fs::write(base.path().join("cache./a"), b"a").unwrap();
+    std::fs::write(base.path().join("keep.txt"), b"k").unwrap();
+
+    let payload = capture_with_ignore(base.path(), "*.log\ncache./\n").unwrap();
+    assert_eq!(captured_paths(&payload), [".ckptignore", "keep.txt"]);
+}
+
+/// A name that is NOT ignored still refuses, naming the exact path and a
+/// `.ckptignore` line that excludes exactly it; adding that line lets the
+/// capture through.
+#[test]
+fn an_unportable_name_refuses_naming_the_path_and_a_line_that_excludes_it() {
+    for (dir, name) in [
+        ("logs", "run-2026-11-02T10:00.log"),
+        ("logs", "notes."),
+        ("logs", "draft "),
+        ("", "a\\b"),
+    ] {
+        let base = TempDir::new("unportable");
+        let rel = if dir.is_empty() {
+            name.to_string()
+        } else {
+            std::fs::create_dir(base.path().join(dir)).unwrap();
+            format!("{dir}/{name}")
+        };
+        std::fs::write(base.path().join(&rel), b"x").unwrap();
+        std::fs::write(base.path().join("keep.txt"), b"k").unwrap();
+
+        let err = capture_with_ignore(base.path(), "").unwrap_err();
+        assert_eq!(err.code, "files/unreadable-directory", "{err}");
+        assert_eq!(err.detail.get("path"), Some(&JsonValue::from(rel.as_str())));
+        assert_eq!(
+            err.detail.get("code"),
+            Some(&JsonValue::from("invalid-name"))
+        );
+        let line = err
+            .detail
+            .get("pattern")
+            .and_then(JsonValue::as_str)
+            .unwrap_or_else(|| panic!("no suggested pattern: {err:?}"))
+            .to_string();
+        assert!(err.message.contains(&line), "{err}");
+
+        let payload = capture_with_ignore(base.path(), &format!("{line}\n"))
+            .unwrap_or_else(|e| panic!("the suggested line {line:?} did not exclude {rel:?}: {e}"));
+        assert_eq!(captured_paths(&payload), [".ckptignore", "keep.txt"]);
+    }
+}
+
+/// A non-UTF-8 name: the refusal names the entry itself, its invalid bytes
+/// escaped as `\xNN`, not just its parent directory. The ignore rules match
+/// that escaped spelling, so both a wildcard and the suggested exact line
+/// exclude it.
+#[test]
+fn a_non_utf8_name_is_named_escaped_and_can_be_ignored() {
+    use std::os::unix::ffi::OsStrExt;
+    let base = TempDir::new("non-utf8");
+    std::fs::create_dir(base.path().join("logs")).unwrap();
+    let name = std::ffi::OsStr::from_bytes(b"caf\xe9.log");
+    if std::fs::write(base.path().join("logs").join(name), b"x").is_err() {
+        return; // a filesystem that insists on UTF-8 names cannot hold the fixture
+    }
+    std::fs::write(base.path().join("keep.txt"), b"k").unwrap();
+
+    let err = capture_with_ignore(base.path(), "").unwrap_err();
+    assert_eq!(err.code, "files/unreadable-directory", "{err}");
+    assert_eq!(
+        err.detail.get("path"),
+        Some(&JsonValue::from("logs/caf\\xe9.log"))
+    );
+    assert_eq!(
+        err.detail.get("code"),
+        Some(&JsonValue::from("invalid-name"))
+    );
+    assert!(err.message.contains("logs/caf\\xe9.log"), "{err}");
+    let line = err
+        .detail
+        .get("pattern")
+        .and_then(JsonValue::as_str)
+        .unwrap()
+        .to_string();
+    assert_eq!(line, "/logs/caf\\xe9.log");
+
+    for body in ["*.log\n".to_string(), format!("{line}\n")] {
+        let payload = capture_with_ignore(base.path(), &body).unwrap();
+        assert_eq!(
+            captured_paths(&payload),
+            [".ckptignore", "keep.txt"],
+            "{body}"
+        );
+    }
 }
 
 /// An unreadable FILE refuses typed too (`files/unreadable-file`).

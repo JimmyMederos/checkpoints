@@ -506,6 +506,68 @@ fn h64_a_registered_workspace_whose_marker_was_deleted_is_still_a_workspace() {
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
 }
 
+#[test]
+fn ws_verbs_inside_a_sibling_tree_use_the_store_its_marker_names() {
+    // A sibling of the project (a git worktree beside it) has no
+    // `.checkpoints` above it: `ws status` there always found the store
+    // through the marker, and the other `ws` verbs now do too.
+    let w = World::initialised_and_saved("sibling");
+    let tree = w.home().join("proj-agent1");
+    fs::create_dir_all(tree.join("src")).unwrap();
+    fs::write(tree.join("src/lib.rs"), "pub fn agent() {}\n").unwrap();
+    let adopt = w.run(
+        &w.proj(),
+        &["ws", "adopt", tree.to_str().unwrap(), "--name", "agent1"],
+    );
+    assert_eq!(adopt.code, 0, "{}{}", adopt.stdout, adopt.stderr);
+    let store_line = format!("store: {}", w.store().display());
+    for (cwd, args) in [
+        (tree.clone(), vec!["ws", "save", "agent1"]),
+        (tree.clone(), vec!["ws", "save", "."]),
+        (tree.join("src"), vec!["ws", "save", ".."]),
+        (tree.join("src"), vec!["ws", "release", "agent1"]),
+        (tree.join("src"), vec!["ws", "release", "agent1", "--undo"]),
+        (tree.clone(), vec!["ws", "list"]),
+        (tree.clone(), vec!["ws", "reclaim", "agent1", "--dry-run"]),
+    ] {
+        let out = w.run(&cwd, &args);
+        assert!(
+            out.code == 0 && !out.stderr.contains("cli/no-project"),
+            "{args:?}: {}{}",
+            out.stdout,
+            out.stderr
+        );
+        if args[1] != "list" && args[1] != "reclaim" {
+            assert!(out.stdout.contains(&store_line), "{args:?}: {}", out.stdout);
+        }
+    }
+    let json = w.run(&tree, &["ws", "save", "agent1", "--json"]);
+    assert!(
+        json.stdout
+            .contains(&format!("\"store\": \"{}\"", w.store().display())),
+        "{}",
+        json.stdout
+    );
+    // `ckpt save` is not redirected by the marker: nothing is found above
+    // the tree, and it says so.
+    let out = w.run(&tree, &["save"]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.starts_with("REFUSED [cli/no-project]"),
+        "{}",
+        out.stderr
+    );
+    // A marker that cannot be parsed refuses; it is never skipped.
+    fs::write(tree.join(".checkpoint-workspace"), "not json").unwrap();
+    let out = w.run(&tree, &["ws", "save", "agent1"]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.starts_with("REFUSED [ws/status-identity]"),
+        "{}",
+        out.stderr
+    );
+}
+
 // ------------------------------- H65: the directory must be the one that was saved
 
 #[test]

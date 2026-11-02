@@ -215,6 +215,8 @@ pub fn take_files_with(
     // target with no entries (see `RestoreRun::empty_source`).
     let payload = crate::restore_files::run_payload(run, payload);
     let floor_paths = state_floors(&blobs, &registry, &record, &target_root)?;
+    // `.GIT` is a boundary only where the destination opens `.git` for it (W23).
+    let fold_names = checkpoint_fs::name_semantics_at(&target_root).folds_boundaries();
     let selectors = match &run.selectors {
         // Recorded when the take began. NOT trusted as recorded: it is put
         // through the same validation a path typed on the command line gets
@@ -246,14 +248,15 @@ pub fn take_files_with(
                     )]),
                 )
             };
-            let again = normalize_selectors(&refs, &target_root, &store_root, &floor_paths)
-                .map_err(|e| invalid(format!("{}: {}", e.code, e.message)))?;
+            let again =
+                normalize_selectors(&refs, &target_root, &store_root, &floor_paths, fold_names)
+                    .map_err(|e| invalid(format!("{}: {}", e.code, e.message)))?;
             if again != *recorded {
                 return Err(invalid(format!("they normalize to {again:?}")));
             }
             again
         }
-        None => normalize_selectors(paths, &target_root, &store_root, &floor_paths)?,
+        None => normalize_selectors(paths, &target_root, &store_root, &floor_paths, fold_names)?,
     };
     let selection = select_entries(&payload, &selectors, run.lenient_scope)?;
 
@@ -310,7 +313,6 @@ pub fn take_files_with(
     let captured = captured_paths(publisher)?;
     let args = ExecuteArgs {
         control_dir: store_root.join("restore"),
-        resume: false,
         dry_run: true,
     };
     let preview = execute_restore_with(
@@ -427,7 +429,6 @@ pub fn take_files_with(
     };
     let real_args = ExecuteArgs {
         control_dir: store_root.join("restore"),
-        resume: false,
         dry_run: false,
     };
     let taken = execute_restore_with(

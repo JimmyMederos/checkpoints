@@ -368,7 +368,6 @@ fn a_swapped_root_after_acquisition_refuses_before_any_effect() {
         &planned.plan,
         &ExecuteArgs {
             control_dir: store.store_root.join("restore"),
-            resume: false,
             dry_run: false,
         },
         Some(&token),

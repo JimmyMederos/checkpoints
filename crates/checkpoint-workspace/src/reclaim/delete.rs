@@ -23,7 +23,8 @@
 //!
 //! - in the verified rescue (a [`Known`] manifest), with a stat identity (size,
 //!   mtime, ctime, inode and the rest of the walk's stamp) that still matches
-//!   what was verified, checked on the file itself right before the unlink; or
+//!   what was verified AND bytes that are the ones the rescue holds, read on
+//!   the handle the unlink acts on right before it; or
 //! - inside a region the plan measured as not saved on purpose: an ignored
 //!   root, or protected version-control metadata the plan already approved.
 //!
@@ -31,9 +32,25 @@
 //! known file that changed, stops the delete with `ws/changed-after-verify`
 //! and removes nothing further. Directories carry no data of their own (the
 //! save records none) and are removed when they are empty, so an empty
-//! directory created late costs nothing. What remains is the stat-to-unlink
-//! gap of a single file, a few microseconds, and a write by a process that
-//! holds the file open across it.
+//! directory created late costs nothing.
+//!
+//! # The last look is at the content (H75)
+//!
+//! A stat identity that has not moved is NOT proof that the bytes have not:
+//! a program that stores through a writable shared mapping into a page that
+//! is already dirty makes no system call, and neither time moves. So the
+//! stamp only lets a difference be seen without a read. Every project-data
+//! entry is then removed through the guarded removal the restore executor
+//! uses (`remove_entry_no_xdev_guarded`, H74/H76): it is moved aside to a
+//! private name, looked at THERE through the open handle (a file's length and
+//! SHA-256 against the digest the rescue manifest holds for the path, a
+//! link's target against the rescued one), and only then unlinked. A path
+//! with no digest, other bytes, or a read that fails is put back and stops
+//! the delete. Cost: one read of every saved file at delete time. What
+//! remains is H76's residual on Linux (a program that already holds the file
+//! open for writing, a descriptor or a mapping, and writes after the read has
+//! passed the range it writes and before the unlink returns) and H101's, on
+//! the private name itself.
 //!
 //! Directories the owner made read-only (Go's module cache is the common
 //! case) cannot have their entries removed; the owner bits are restored
@@ -42,14 +59,15 @@
 //! stays in the trash area, the record says so, and nothing is silently
 //! skipped.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 use checkpoint_capture::{StatStamp, WalkEntryKind};
 use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
-use checkpoint_fs::{ByteBudget, EntryKind, EntryMeta, HandleIdentity, PlatformRootedDir};
+use checkpoint_fs::{EntryKind, EntryMeta, Existing, HandleIdentity, PlatformRootedDir};
 
-use crate::observe::Walked;
+use crate::observe::{is_aside_name, Walked};
 
 /// What the delete may remove.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -64,15 +82,15 @@ pub struct Removed {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Witness {
     /// The walk's stat tuple (size, mtime, ctime, birth time, inode, device,
-    /// mode): equal means the file was not written or replaced. `hash` is
-    /// the digest the rescue manifest holds for the path, used when the stamp
-    /// alone cannot prove it (see [`still_verified`]). `racy`: the file was
-    /// modified within the racy margin of the verifying walk, so a write in
-    /// the same timestamp tick would have left the stamp as it is.
+    /// mode): different means the file was written, replaced or re-linked,
+    /// seen without a read. Equal proves nothing about the bytes (a store
+    /// through a mapping moves no time, H75), so `hash`, the digest the
+    /// rescue manifest holds for the path, is compared with the content on
+    /// the handle before every unlink (see [`held_is_rescued`]). No digest,
+    /// no delete.
     Stamp {
         stamp: StatStamp,
         hash: Option<String>,
-        racy: bool,
     },
     /// A link, recognised by its target.
     Link { target: String },
@@ -103,18 +121,11 @@ pub struct Known {
 impl Known {
     /// The accounting for a tree that was just proven against its rescue.
     /// `hashes` maps a path to the digest the rescue manifest holds for it:
-    /// the proof for files the platform gives no stat tuple for, and the
-    /// re-check for files whose stamp cannot settle it (a hard link whose
-    /// sibling went, a modification inside the racy margin). A file that
-    /// would need a proof it has none of stops the delete rather than being
-    /// removed blind.
+    /// the content every file is compared with, on its handle, before it is
+    /// unlinked (H75). A file with no digest stops the delete rather than
+    /// being removed blind.
     pub fn from_walk(walked: &Walked, hashes: &HashMap<String, String>) -> Known {
         let mut known = Known::default();
-        // The clock the walk began at (not one read later, after the store
-        // was consulted: that can be seconds after the stats and would let
-        // fewer files count as racy).
-        let walked_at_ns = walked.started_at_ns;
-        let margin_ns = checkpoint_capture::stat_cache::DEFAULT_RACY_MARGIN.as_nanos() as i128;
         for entry in &walked.entries {
             let witness = match &entry.kind {
                 WalkEntryKind::Link { target } => Some(Witness::Link {
@@ -124,9 +135,6 @@ impl Known {
                     Some(stamp) => Some(Witness::Stamp {
                         stamp,
                         hash: hashes.get(&entry.path).cloned(),
-                        // As the stat cache's own rule: the NEWEST of the
-                        // two times within the margin of the walk.
-                        racy: stamp.newest_ns() >= walked_at_ns - margin_ns,
                     }),
                     None => hashes.get(&entry.path).map(|hash| Witness::Content {
                         hash: hash.clone(),
@@ -239,6 +247,28 @@ fn changed(rel: &str, what: &str) -> CheckpointError {
     )
 }
 
+/// What to say about the private aside names `found` in the tree at `tree`
+/// (see [`crate::observe::aside_names`]).
+pub(crate) fn aside_message(found: &[String], tree: &std::path::Path) -> String {
+    format!(
+        "{} entr{} in {} carr{} the private name a removal or a restore moves a file to \
+             before it unlinks or replaces it: {}. It may hold the only copy of what was \
+             there, and its original name is recorded nowhere, so nothing saves or deletes \
+             it. Look at each one: rename it back to the name it had (or move it out of the \
+             tree), then run the reclaim again",
+        found.len(),
+        if found.len() == 1 { "y" } else { "ies" },
+        tree.display(),
+        if found.len() == 1 { "ies" } else { "y" },
+        found
+            .iter()
+            .take(5)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
 /// Remove what `known` accounts for beneath `dir` (not `dir` itself).
 /// `after_each` is called with the running count of removed entries after
 /// every removal; it is where the crash seam sits.
@@ -343,57 +373,97 @@ pub fn remove_contents_with(
     )
 }
 
-/// Is `meta` (the file's stat right now) the file `witness` verified?
-fn still_verified(
-    dir: &PlatformRootedDir,
-    name: &str,
-    meta: &EntryMeta,
-    witness: &Witness,
-) -> Result<bool, CheckpointError> {
-    Ok(match witness {
-        Witness::Stamp { stamp, hash, racy } => {
+/// Can `meta` (the entry's stat right now, by name) still be the one
+/// `witness` verified? A first look that sees a write, a replacement or a
+/// re-link without reading anything. `true` is NOT proof: the content is
+/// compared on the handle afterwards ([`held_is_rescued`]).
+fn may_be_verified(meta: &EntryMeta, witness: &Witness) -> bool {
+    match witness {
+        Witness::Stamp { stamp, .. } => {
             if meta.kind != EntryKind::File {
-                return Ok(false);
+                return false;
             }
             let Some(now) = meta
                 .facts
                 .and_then(|facts| StatStamp::from_facts(meta.len, &facts))
             else {
-                return Ok(false);
+                return false;
             };
-            // Same observation: not written, replaced or re-linked, unless it
-            // was modified inside the racy margin of the walk, where a write
-            // in the same tick leaves the stamp as it was. Different only in
-            // the change time: the time moves when ANOTHER NAME of a hard
-            // link is unlinked (or on a chmod), which says nothing about the
-            // content. Neither is accepted on the stamp alone where the stamp
-            // cannot settle it: the content is re-read against the digest the
-            // rescue holds. No digest, no proof, no delete.
-            let same = now == *stamp;
-            if same && !*racy {
-                return Ok(true);
+            // Different only in the change time: the time moves when ANOTHER
+            // NAME of a hard link is unlinked (or on a chmod), which says
+            // nothing about the content; the content check settles it.
+            now == *stamp || stamp.same_apart_from_ctime(&now)
+        }
+        Witness::Link { .. } => meta.kind == EntryKind::Symlink,
+        Witness::Content { size, .. } => meta.kind == EntryKind::File && meta.len == *size,
+    }
+}
+
+/// THE LAST LOOK, on the entry the unlink acts on (moved aside to a private
+/// name by `remove_entry_no_xdev_guarded`): `Ok` only if it is what the rescue
+/// holds. A regular file must have the rescued length and SHA-256, read
+/// through the open handle; a link the rescued target. A file the rescue has
+/// no digest for, other bytes, or a length or read that fails is a refusal,
+/// never a pass. `seen` records that there was an entry to remove.
+fn held_is_rescued(
+    rel: &str,
+    existing: Existing<'_>,
+    witness: &Witness,
+    seen: &Cell<bool>,
+) -> Result<(), CheckpointError> {
+    let differs = || {
+        changed(
+            rel,
+            "differs from the file that was rescued (its content, read just before the unlink, \
+             is not what the rescue holds: it was written, replaced or re-linked after the tree \
+             was verified)",
+        )
+    };
+    let (file, want_hash, want_size) = match (existing, witness) {
+        // Gone since the listing: that is the goal.
+        (Existing::Absent, _) => return Ok(()),
+        (Existing::Link(now), Witness::Link { target }) => {
+            if now != Some(target.as_str()) {
+                return Err(differs());
             }
-            if !same && !stamp.same_apart_from_ctime(&now) {
-                return Ok(false);
-            }
-            let Some(hash) = hash else {
-                return Ok(false);
-            };
-            dir.hash_file_streaming(name, ByteBudget::FILES_CONTENT)?
-                .is_some_and(|(_, current)| &current == hash)
+            seen.set(true);
+            return Ok(());
         }
-        Witness::Link { target } => {
-            meta.kind == EntryKind::Symlink
-                && dir.symlink_target(name)?.as_deref() == Some(target.as_str())
+        (Existing::File(file), Witness::Stamp { stamp, hash }) => {
+            (file, hash.as_deref(), stamp.size())
         }
-        Witness::Content { hash, size } => {
-            meta.kind == EntryKind::File
-                && meta.len == *size
-                && dir
-                    .hash_file_streaming(name, ByteBudget::FILES_CONTENT)?
-                    .is_some_and(|(_, now)| &now == hash)
+        (Existing::File(file), Witness::Content { hash, size }) => {
+            (file, Some(hash.as_str()), *size)
         }
-    })
+        _ => return Err(differs()),
+    };
+    let Some(want_hash) = want_hash else {
+        return Err(changed(
+            rel,
+            "has no digest in the rescue manifest, so its content cannot be compared with the \
+             rescue before the unlink",
+        ));
+    };
+    match file.metadata() {
+        Ok(stat) if stat.len() == want_size => {}
+        _ => return Err(differs()),
+    }
+    let Ok(now) = checkpoint_reconcile::execute::hash_open_file(file) else {
+        return Err(changed(
+            rel,
+            "could not be read to compare its content with the rescue just before the unlink",
+        ));
+    };
+    let mut hex = String::with_capacity(64);
+    for byte in now {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    if hex != want_hash {
+        return Err(differs());
+    }
+    seen.set(true);
+    Ok(())
 }
 
 fn remove_into(
@@ -439,6 +509,22 @@ fn remove_into(
         };
         let here = format!("{shown}/{name}");
         let rel = here.trim_start_matches('/');
+        // A file left at a private name by a removal or a restore that
+        // stopped, in any region: an ignore rule such as `*.tmp` must never
+        // make it disposable (H136). The listing was taken before this
+        // directory's own removals, so their private names are not in it.
+        if is_aside_name(name) && !known.unrestricted {
+            return Err(refusal(
+                "ws/aside-entry",
+                format!(
+                    "{rel} carries the private name a removal or a restore moves a file to; \
+                     it may hold the only copy of what was there, and its original name is \
+                     recorded nowhere, so it was not deleted. Rename it back to the name it \
+                     had (or move it out of the tree), then run the reclaim again"
+                ),
+                JsonObject::from([("path", JsonValue::from(rel))]),
+            ));
+        }
         let region = known.region(rel, inherited);
         // Ignored-only: everything that is not an ignored root, or on the way
         // to one, is left alone (and so is the repository: no gate).
@@ -547,6 +633,7 @@ fn remove_into(
             if known.only_ignored && region != Region::Ignored {
                 continue;
             }
+            let mut data_witness = None;
             if region == Region::Data && !known.unrestricted {
                 // Project data: only a file the rescue holds, unchanged.
                 match known.files.get(rel) {
@@ -557,13 +644,14 @@ fn remove_into(
                         ))
                     }
                     Some(witness) => {
-                        if !still_verified(dir, name, &meta, witness)? {
+                        if !may_be_verified(&meta, witness) {
                             return Err(changed(
                                 rel,
                                 "differs from the file that was rescued (it was written, \
                                  replaced or re-linked after the tree was verified)",
                             ));
                         }
+                        data_witness = Some(witness);
                     }
                 }
             }
@@ -571,8 +659,30 @@ fn remove_into(
                 EntryKind::File => meta.len,
                 _ => 0,
             };
-            dir.remove_entry(name)
-                .map_err(|err| failure(format!("{here}: {}", err.message), &here))?;
+            match data_witness {
+                // Project data goes only through the last look at its
+                // content, on the entry the unlink removes (H75).
+                Some(witness) => {
+                    let seen = Cell::new(false);
+                    dir.remove_entry_no_xdev_guarded(name, &|existing| {
+                        held_is_rescued(rel, existing, witness, &seen)
+                    })
+                    .map_err(|err| {
+                        if err.code == "ws/changed-after-verify" {
+                            err
+                        } else {
+                            failure(format!("{here}: {}", err.message), &here)
+                        }
+                    })?;
+                    if !seen.get() {
+                        // Gone since the listing: that is the goal.
+                        continue;
+                    }
+                }
+                None => dir
+                    .remove_entry(name)
+                    .map_err(|err| failure(format!("{here}: {}", err.message), &here))?,
+            }
             w.removed.files += 1;
             w.removed.bytes = w.removed.bytes.saturating_add(len);
         }
@@ -894,9 +1004,8 @@ mod known_tests {
         observe_files(&rooted, &policy).unwrap()
     }
 
-    /// The digest of every file under `root` (what the rescue manifest holds).
-    /// Files written moments ago have a fresh change time, which is within the
-    /// racy margin of the walk, so the delete re-reads them against these.
+    /// The digest of every file under `root` (what the rescue manifest holds):
+    /// the delete compares every file's content with these before it unlinks.
     fn digests_of(root: &Path) -> HashMap<String, String> {
         fn visit(root: &Path, here: &Path, out: &mut HashMap<String, String>) {
             for entry in std::fs::read_dir(here).unwrap() {
@@ -1135,7 +1244,7 @@ mod known_tests {
     }
 }
 
-/// Hard links, the change time and the racy margin.
+/// Hard links, the change time, and the content check that decides (H75).
 #[cfg(all(test, unix))]
 mod witness_tests {
     use super::*;
@@ -1237,15 +1346,14 @@ mod witness_tests {
         let known = Known::from_walk(&walk(&t.0), &HashMap::new());
         let err = run(&t, &known).unwrap_err();
         assert_eq!(err.code, "ws/changed-after-verify");
-        // Nothing was removed blind: the files were just written (their
-        // change time is within the racy margin), so each needs its digest.
+        // Nothing was removed blind: every file needs its digest.
         assert_eq!(std::fs::read_dir(&t.0).unwrap().count(), 2);
     }
 
     #[test]
     fn a_same_size_write_that_keeps_the_mtime_is_caught_by_re_reading_the_content() {
-        // Only the change time moves: the stamp alone would have to be
-        // trusted. The digest settles it.
+        // Only the change time moves, which a hard link's sibling going
+        // moves too. The digest settles it.
         let t = Temp::new("same-tick");
         t.write("notes.md", "notes\n", Some(3600));
         let mtime = std::fs::metadata(t.0.join("notes.md"))
@@ -1264,17 +1372,16 @@ mod witness_tests {
     }
 
     #[test]
-    fn a_file_modified_inside_the_racy_margin_is_re_read_and_must_match() {
-        // Fresh files: their mtime is within the margin of the walk.
-        let t = Temp::new("racy");
+    fn a_just_written_file_is_compared_with_its_digest_and_goes_when_it_matches() {
+        let t = Temp::new("fresh");
         t.write("fresh.txt", "fresh\n", None);
         let known = Known::from_walk(&walk(&t.0), &digests(&[("fresh.txt", "fresh\n")]));
-        // Unchanged: the re-read agrees and the file goes.
+        // Unchanged: the content agrees and the file goes.
         run(&t, &known).unwrap();
         assert_eq!(std::fs::read_dir(&t.0).unwrap().count(), 0);
 
-        // No digest to re-read against: a racy file is never removed blind.
-        let t = Temp::new("racy-nohash");
+        // No digest to compare with: never removed blind.
+        let t = Temp::new("fresh-nohash");
         t.write("fresh.txt", "fresh\n", None);
         let known = Known::from_walk(&walk(&t.0), &HashMap::new());
         let err = run(&t, &known).unwrap_err();
@@ -1282,40 +1389,55 @@ mod witness_tests {
         assert!(t.0.join("fresh.txt").exists());
     }
 
-    #[test]
-    fn the_racy_margin_is_measured_from_when_the_walk_began_not_from_when_it_is_used() {
-        // The file's newest time is 1 s after the walk began, so it is within
-        // the margin of the walk. The accounting is built "much later" (as
-        // after verifying objects and reading a manifest): measured from that
-        // later clock the file would look old and unchanged by stamp alone.
-        let t = Temp::new("clock");
-        t.write(
-            "fresh.txt",
-            "fresh
-",
-            Some(3600),
-        );
-        let mut walked = walk(&t.0);
-        let entry = walked
+    /// The walk as the verifying one saw it, made to have begun long after
+    /// every time in it: under the old rule (hash only inside the racy margin
+    /// of the walk) each file here would have been accepted on its stamp.
+    fn walked_long_after(root: &Path) -> Walked {
+        let mut walked = walk(root);
+        let newest = walked
             .entries
             .iter()
-            .find(|e| e.path == "fresh.txt")
+            .filter_map(|e| e.stamp.map(|s| s.newest_ns()))
+            .max()
             .unwrap();
-        let newest = entry.stamp.unwrap().newest_ns();
-        walked.started_at_ns = newest - 1_000_000_000;
-        let known = Known::from_walk(&walked, &HashMap::new());
+        walked.started_at_ns = newest + 3_600_000_000_000;
+        walked
+    }
+
+    /// H75: a stamp that has not moved since the verifying walk is no proof
+    /// that the bytes have not (a store through a shared mapping into a page
+    /// that is already dirty moves neither time). Here the stamp is EXACTLY
+    /// the one the walk recorded, and old; the rescue holds other bytes. The
+    /// content, read on the handle before the unlink, stops the delete, and
+    /// the file is put back as it is.
+    #[test]
+    fn an_unmoved_stamp_is_not_proof_the_bytes_are_the_rescued_ones() {
+        let t = Temp::new("unmoved");
+        t.write("db.bin", "SECOND", Some(3600));
+        let known = Known::from_walk(&walked_long_after(&t.0), &digests(&[("db.bin", "FIRST!")]));
         let err = run(&t, &known).unwrap_err();
         assert_eq!(err.code, "ws/changed-after-verify");
-        assert!(t.0.join("fresh.txt").exists());
-        // With a digest to re-read against it goes, as it should.
-        let known = Known::from_walk(
-            &walked,
-            &digests(&[(
-                "fresh.txt",
-                "fresh
-",
-            )]),
+        assert!(err.message.contains("db.bin"), "{}", err.message);
+        assert_eq!(
+            std::fs::read_to_string(t.0.join("db.bin")).unwrap(),
+            "SECOND"
         );
+        // Nothing is left at a private name: the entry went back.
+        assert_eq!(std::fs::read_dir(&t.0).unwrap().count(), 1);
+    }
+
+    /// However old its stamp, a file the rescue manifest has no digest for is
+    /// never removed on the stamp alone; with its digest it goes.
+    #[test]
+    fn an_old_file_without_a_digest_is_never_removed_on_its_stamp_alone() {
+        let t = Temp::new("old");
+        t.write("old.txt", "old\n", Some(3600));
+        let walked = walked_long_after(&t.0);
+        let err = run(&t, &Known::from_walk(&walked, &HashMap::new())).unwrap_err();
+        assert_eq!(err.code, "ws/changed-after-verify");
+        assert!(t.0.join("old.txt").exists());
+        let known = Known::from_walk(&walked, &digests(&[("old.txt", "old\n")]));
         run(&t, &known).unwrap();
+        assert_eq!(std::fs::read_dir(&t.0).unwrap().count(), 0);
     }
 }

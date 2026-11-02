@@ -77,7 +77,11 @@ pub(crate) fn locate_store(flags: &ParsedArgs) -> Result<StoreLocation, CliError
     }
     let cwd = std::env::current_dir()?;
     let homes = discover::home_dirs();
-    match discover::search(&cwd, &homes)? {
+    let search = discover::search(&cwd, &homes)?;
+    if let Some(location) = marker_store(flags, &search)? {
+        return Ok(location);
+    }
+    match search {
         Search::Found(found) => {
             if let Some(refusal) = discover::home_store_refusal(&found, &cwd, &homes) {
                 return Err(refusal);
@@ -88,12 +92,43 @@ pub(crate) fn locate_store(flags: &ParsedArgs) -> Result<StoreLocation, CliError
                 not_found: None,
             })
         }
-        Search::NotFound { start, stopped } => Ok(StoreLocation {
+        Search::NotFound { start, stopped, .. } => Ok(StoreLocation {
             path: explicit_store_root(flags)?,
             origin: Origin::Default,
             not_found: Some((start, stopped)),
         }),
     }
+}
+
+/// A `ckpt ws` command run inside a workspace tree uses the store that tree's
+/// marker names, as `ckpt ws status` does: a sibling worktree has no
+/// `.checkpoints` above it, and one that does may sit inside some other
+/// project. The marker counts only when the walk passed it before reaching a
+/// store (a marker beside the store is the project directory's own), and only
+/// for the `ws` verbs: `ckpt save` there is refused, not redirected. The walk
+/// that met the marker kept its usual limits (filesystem boundary, home). A
+/// marker that cannot be parsed refuses rather than being skipped.
+fn marker_store(flags: &ParsedArgs, search: &Search) -> Result<Option<StoreLocation>, CliError> {
+    if flags.command != "ws" {
+        return Ok(None);
+    }
+    let tree = match search {
+        Search::Found(found) => found
+            .workspace_tree
+            .as_ref()
+            .filter(|tree| **tree != found.holder),
+        Search::NotFound { workspace_tree, .. } => workspace_tree.as_ref(),
+    };
+    let Some(tree) = tree else {
+        return Ok(None);
+    };
+    Ok(
+        checkpoint_workspace::workspace_store(tree)?.map(|store| StoreLocation {
+            path: store,
+            origin: Origin::Marker(tree.clone()),
+            not_found: None,
+        }),
+    )
 }
 
 /// The store path a command works on (see [`locate_store`]). Never fails for
@@ -111,7 +146,7 @@ pub(crate) fn announced_store(flags: &ParsedArgs) -> Option<PathBuf> {
         | "restore-files" | "gc" | "upgrade" => true,
         "ws" => matches!(
             flags.positional.first().map(String::as_str),
-            Some("adopt" | "save" | "reclaim")
+            Some("adopt" | "save" | "release" | "reclaim")
         ),
         _ => false,
     };
@@ -119,8 +154,10 @@ pub(crate) fn announced_store(flags: &ParsedArgs) -> Option<PathBuf> {
         return None;
     }
     let cwd = std::env::current_dir().ok()?;
-    match locate_store(flags).ok()?.origin {
+    let location = locate_store(flags).ok()?;
+    match location.origin {
         Origin::Found(found) if found.holder != cwd => Some(found.store),
+        Origin::Marker(_) => Some(location.path),
         _ => None,
     }
 }
@@ -426,22 +463,31 @@ fn stretch(passphrase: &str, config: &StoreConfig) -> Result<Vec<u8>, CliError> 
         .and_then(JsonValue::as_str)
         .map(decode_lenient)
         .unwrap_or_default();
-    let n = kdf
-        .get("N")
-        .and_then(JsonValue::as_int)
-        .map(|v| v as u64)
-        .unwrap_or(DEFAULT_SCRYPT_N);
-    let r = kdf
-        .get("r")
-        .and_then(JsonValue::as_int)
-        .map(|v| v as u32)
-        .unwrap_or(DEFAULT_SCRYPT_R);
-    let p = kdf
-        .get("p")
-        .and_then(JsonValue::as_int)
-        .map(|v| v as u32)
-        .unwrap_or(DEFAULT_SCRYPT_P);
+    // The cost parameters are untrusted (H128): a value that does not fit
+    // its type refuses rather than wrapping (`-1 as u64`) or truncating
+    // (`2^32 + 8 as u32` is 8); the derivation range-checks the rest.
+    let n = kdf_param(kdf, "N", DEFAULT_SCRYPT_N)?;
+    let r = kdf_param(kdf, "r", DEFAULT_SCRYPT_R)?;
+    let p = kdf_param(kdf, "p", DEFAULT_SCRYPT_P)?;
     Ok(key_from_passphrase(passphrase, &salt, n, r, p)?)
+}
+
+/// One integer cost parameter of `settings.env_key_kdf`, absent = `default`.
+fn kdf_param<T: TryFrom<i64>>(kdf: &JsonObject, key: &str, default: T) -> Result<T, CliError> {
+    let Some(value) = kdf.get(key).and_then(JsonValue::as_int) else {
+        return Ok(default);
+    };
+    T::try_from(value).map_err(|_| {
+        refusal(
+            "env/bad-kdf-params",
+            format!("the store's key-derivation parameter {key} is out of range: {value}"),
+            JsonObject::from([
+                ("param", JsonValue::from(key)),
+                ("value", JsonValue::Int(value)),
+            ]),
+        )
+        .into()
+    })
 }
 
 /// The CLI's one error type: everything the top-level reporter prints is
@@ -609,5 +655,48 @@ mod tests {
         let text = String::from_utf8(bytes).unwrap();
         let config = decode_config(&text, "probe").unwrap();
         assert_eq!(config.project_id(), Some("probe/project"));
+    }
+
+    /// H128: the scrypt cost parameters in `store.json` are untrusted. A
+    /// value that does not fit its type refuses `env/bad-kdf-params`; it is
+    /// never wrapped (`-1 as u64` asked scrypt for N = 2^64 - 1, a panic)
+    /// or truncated (`2^32 + 8 as u32` silently derived with r = 8).
+    #[test]
+    fn out_of_range_kdf_parameters_in_the_config_refuse_typed() {
+        for (key, value) in [("N", -1_i64), ("r", (1_i64 << 32) + 8), ("p", -1_i64)] {
+            let mut kdf = JsonObject::from([
+                ("algorithm", JsonValue::from("scrypt")),
+                (
+                    "salt",
+                    JsonValue::from(checkpoint_integrity::b64::encode_standard(&[7u8; 16])),
+                ),
+                ("N", JsonValue::Int(1 << 10)),
+                ("r", JsonValue::Int(8)),
+                ("p", JsonValue::Int(1)),
+            ]);
+            kdf.set(key, JsonValue::Int(value));
+            let config = JsonObject::from([
+                ("schema_version", JsonValue::from("1.0")),
+                ("record_schema_version", JsonValue::from("1.0")),
+                ("project_id", JsonValue::from("probe/project")),
+                ("root_id", JsonValue::from("probe/project")),
+                ("created_at", JsonValue::from("2026-08-21T00:00:00.000Z")),
+                (
+                    "settings",
+                    JsonValue::Object(JsonObject::from([("env_key_kdf", JsonValue::Object(kdf))])),
+                ),
+            ]);
+            let text = stringify_json(&JsonValue::Object(stamp_config(&config).unwrap())).unwrap();
+            let config = decode_config(&text, "probe").unwrap();
+            let outcome = std::panic::catch_unwind(|| stretch("a passphrase", &config));
+            let err = outcome
+                .unwrap_or_else(|_| panic!("{key}={value} panicked"))
+                .err()
+                .unwrap_or_else(|| panic!("{key}={value} was accepted"));
+            let CliError::Checkpoint(err) = err else {
+                panic!("a typed refusal");
+            };
+            assert_eq!(err.code, "env/bad-kdf-params", "{key}={value}");
+        }
     }
 }

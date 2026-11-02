@@ -72,6 +72,16 @@ pub(crate) fn verify_outcome(site: &Site<'_>) -> Result<(), CheckpointError> {
             },
             ManifestEntry::Link { target, .. } => match site.rooted.symlink_target(rel) {
                 Ok(Some(now)) if now == *target => {}
+                // The Windows backend creates links but cannot read a target
+                // back (W10). That is no evidence the link is wrong: calling
+                // it wrong kept the record of a restore that had finished,
+                // and the next `--continue` refused on the link it had left.
+                // What this platform can see is checked: a link is there.
+                Err(e) if e.code == "fs/link-unsupported" => match site.rooted.metadata(rel) {
+                    Ok(Some(meta)) if meta.kind == checkpoint_fs::EntryKind::Symlink => {}
+                    Ok(None) => return Err(unverified(rel, "is missing")),
+                    _ => return Err(unverified(rel, "is not the link it should be")),
+                },
                 _ => return Err(unverified(rel, "is not the link it should be")),
             },
         }

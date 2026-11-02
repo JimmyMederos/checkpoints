@@ -23,6 +23,12 @@ mod rescue_intent;
 mod verify;
 mod write_pass;
 
+pub use husk_finalize::tree_durability_barriers;
+
+#[cfg(test)]
+mod durability_tests;
+pub use rescue_check::hash_open_file;
+
 use std::path::PathBuf;
 
 use checkpoint_cas::BlobReader;
@@ -74,7 +80,7 @@ impl RestorePlan {
     /// over the root witness, the exact planned effects, AND every
     /// effect-bearing boundary policy — store/floor boundaries and plan-
     /// known protected/inert rows decide what executes, so they are part
-    /// of the identity. Confirmation and resume bind to THIS.
+    /// of the identity. Confirmation binds to THIS.
     pub fn digest(&self, root_id: &str) -> Result<String, CheckpointError> {
         let int = |v: u64| -> Result<JsonValue, CheckpointError> {
             i64::try_from(v).map(JsonValue::Int).map_err(|_| {
@@ -242,7 +248,13 @@ pub fn confirm_plan(
                 "restore/unusual-delete-set"
             },
             "refusing to confirm without a second confirmation: this delete set is unusual or cannot be assessed",
-            JsonObject::new(),
+            JsonObject::from([(
+                "recover",
+                JsonValue::from(
+                    "look at what it would delete with --dry-run; if that is what you want, run it \
+                     again with --confirm-unusual (beside --yes)",
+                ),
+            )]),
         ));
     }
     Ok(ConsentToken {
@@ -256,7 +268,9 @@ pub fn confirm_plan(
 /// Executor inputs beyond the plan.
 pub struct ExecuteArgs {
     pub control_dir: PathBuf,
-    pub resume: bool,
+    /// There is no `resume`: an interrupted record is superseded by a fresh
+    /// run with its own rescue (`RestoreContext::supersede`), never resumed
+    /// on an earlier process's rescue (docs/HAZARDS.md H133).
     pub dry_run: bool,
 }
 
@@ -279,7 +293,6 @@ pub struct ExecuteOutcome {
     /// The rescue HEAD's name (discoverable identity): a caller can name
     /// it back to the store without scanning every head.
     pub rescue_head: Option<String>,
-    pub resumed: bool,
 }
 
 pub(crate) fn refuse(
@@ -328,12 +341,16 @@ pub(crate) struct Site<'a> {
     pub(crate) root_real: std::path::PathBuf,
     /// What the rescue holds, path by path: a file is deleted or replaced only
     /// if its bytes are the ones recorded here (`rescue_check.rs`). `None`
-    /// until the rescue is taken, and on a resumed run, whose rescue was taken
-    /// by an earlier process.
+    /// only until the rescue is taken; the delete and write passes refuse
+    /// without it rather than act unchecked (H133).
     pub(crate) rescued: Option<&'a crate::RescueDigests>,
     /// How the person finishes or undoes this restore, for the refusal that
     /// stops it at a file that changed after the rescue.
     pub(crate) resolve_with: String,
+    /// Write every file entry from the checkpoint, even one whose bytes read
+    /// as correct: set when this run finishes a restore whose durability
+    /// barrier failed (`Lineage::durability_unconfirmed`, H132).
+    pub(crate) rewrite_files: bool,
 }
 
 /// What a run knows beyond its plan: what it is FOR, and which interrupted
@@ -407,27 +424,16 @@ pub fn execute_restore_with<S: RescueSink>(
         // A rehearsal must not promise what the real run will refuse: an
         // interrupted earlier restore blocks both, and the dry run says so
         // (with the same steps) instead of printing a plan nobody can run.
-        if !args.resume {
-            let existing = inspect_intent(&args.control_dir).map_err(|e| {
-                refusal(
-                    "restore/intent-inspect-failed",
-                    e.to_string(),
-                    JsonObject::new(),
-                )
-            })?;
-            match &ctx.supersede {
-                // The rehearsal of `--continue`/`--abort` stands where the
-                // real run would: behind the exact record it would replace.
-                Some(expected) => admission::check_supersede(&existing, expected)?,
-                None => {
-                    if let Some(blocked) =
-                        admission::blocked_by_record(&existing, &args.control_dir)
-                    {
-                        return Err(blocked);
-                    }
-                }
-            }
-        }
+        let existing = inspect_intent(&args.control_dir).map_err(|e| {
+            refusal(
+                "restore/intent-inspect-failed",
+                e.to_string(),
+                JsonObject::new(),
+            )
+        })?;
+        // The rehearsal of `--continue`/`--abort` stands where the real run
+        // would: behind the exact record it would replace.
+        admission::admit(&existing, ctx.supersede.as_ref(), &args.control_dir)?;
         return phase_dry_run(authority, plan, captured_paths, thresholds);
     }
 
@@ -440,19 +446,10 @@ pub fn execute_restore_with<S: RescueSink>(
             JsonObject::new(),
         )
     })?;
-    // ---- 1 + 1b. ADMISSION, first pass: resume classification AND
-    // binding checks in one typed constructor — PendingAdmission::Resumed
-    // exists ONLY if the recorded root witness and plan digest validated
-    // against this run. A fresh run stays pending: its consent is judged
-    // after measurement, exactly where the ceremony always fired.
-    let pending = admission::admit(
-        authority,
-        &existing,
-        args.resume,
-        ctx.supersede.as_ref(),
-        plan,
-        &args.control_dir,
-    )?;
+    // ---- 1. ADMISSION: a fresh run, or one superseding the exact record the
+    // caller read. Its consent is judged after measurement, exactly where the
+    // ceremony always fired.
+    admission::admit(&existing, ctx.supersede.as_ref(), &args.control_dir)?;
 
     // ---- 0b. ANNOUNCEMENT + ASSESSMENT, from the SAME derivation the
     // dry-run uses — computed BEFORE any consent comparison, so the token
@@ -460,25 +457,14 @@ pub fn execute_restore_with<S: RescueSink>(
     let announcement = build_announcement(authority, plan)?;
     let assessment = assess_delete_set(&announcement, captured_paths, thresholds);
 
-    // ---- 0c. PREFLIGHT (fresh runs): files the OS will refuse to delete or
-    // replace are found NOW, before consent, rescue or any change. A resumed
-    // run is half done already and is not re-judged here.
-    let fresh = matches!(pending, admission::PendingAdmission::Fresh);
-    if fresh {
-        preflight::refuse_if_blocked(authority, &announcement)?;
-    }
+    // ---- 0c. PREFLIGHT: files the OS will refuse to delete or replace are
+    // found NOW, before consent, rescue or any change.
+    preflight::refuse_if_blocked(authority, &announcement)?;
 
-    // AUTHORITY ON A RESUME COMES FROM THE READABLE INTENT: binding was
-    // validated inside admit; the ORIGINAL evidence below is preserved
-    // verbatim. Only a FRESH run re-judges its confirmation receipt — and
-    // verification hands back the VERIFIED receipt, so no phase below ever
-    // re-checks for a missing token.
-    let admission = match pending {
-        admission::PendingAdmission::Fresh => admission::Admission::Fresh(
-            admission::verify_consent(authority, plan, confirmation, &announcement, &assessment)?,
-        ),
-        admission::PendingAdmission::Resumed { prior } => admission::Admission::Resumed { prior },
-    };
+    // ---- 1d. CONSENT: verification hands back the VERIFIED receipt, so no
+    // phase below ever re-checks for a missing token.
+    let verified =
+        admission::verify_consent(authority, plan, confirmation, &announcement, &assessment)?;
 
     let verb = ctx
         .supersede
@@ -492,6 +478,13 @@ pub fn execute_restore_with<S: RescueSink>(
         control_dir: &args.control_dir,
         root_real: authority.root_real().to_path_buf(),
         rescued: None,
+        // A pass after a failed durability barrier rewrites every file
+        // (H132): bytes that read correctly may be cache, not disk.
+        rewrite_files: ctx
+            .supersede
+            .as_ref()
+            .and_then(|prior| prior.lineage.as_ref())
+            .is_some_and(|lineage| lineage.durability_unconfirmed),
         resolve_with: match verb {
             Some(verb) => format!("`ckpt {verb} --continue` (or `--abort`)"),
             None => "`--continue` (or `--abort`) of the same command".to_string(),
@@ -499,11 +492,11 @@ pub fn execute_restore_with<S: RescueSink>(
     };
 
     // ---- 2. RESCUE FIRST. Nothing below this line may run before it.
-    let witnessed = rescue_intent::phase_rescue(&site, rescue, &admission)?;
+    let witnessed = rescue_intent::phase_rescue(&site, rescue)?;
     // From here on a file is deleted or replaced only if it is what that
     // rescue holds.
     let site = Site {
-        rescued: witnessed.digests.as_ref(),
+        rescued: Some(&witnessed.digests),
         ..site
     };
 
@@ -515,14 +508,11 @@ pub fn execute_restore_with<S: RescueSink>(
         // BEFORE the intent is recorded: a refusal here leaves a spare rescue head
         // and no interrupted restore (nothing was changed, and nothing blocks).
         checkpoint_format::seam::pause_point("restore:rescued-before-intent");
-        if fresh {
-            preflight::refuse_if_blocked(authority, &announcement)?;
-        }
+        preflight::refuse_if_blocked(authority, &announcement)?;
 
-        // ---- 3. DURABLE INTENT: minted fresh (bound to this receipt) or
-        // carried verbatim from the interrupted run.
-        let mut intent = rescue_intent::mint_or_carry_intent(
-            &admission,
+        // ---- 3. DURABLE INTENT: minted fresh, bound to this receipt.
+        let mut intent = rescue_intent::mint_intent(
+            &verified,
             &site,
             &witnessed,
             &announcement,
@@ -543,13 +533,11 @@ pub fn execute_restore_with<S: RescueSink>(
 
         // ---- 6. THE HUSKS: after writes, never before.
         crash_point("restore:writes-done-husks-pending");
-        // THE HUSK LIST IS ASKED OF THE PLAN, NOT THE MEASUREMENT: a resumed
-        // run's delete targets are ALREADY GONE,
+        // THE HUSK LIST IS ASKED OF THE PLAN, NOT THE MEASUREMENT: a run that
+        // finishes an interrupted one may find its delete targets ALREADY GONE,
         // so the measured announcement names no delete rows and could never
         // re-derive the remaining husks — an interrupted husk pass would leak
-        // empty directories forever. The binding law guarantees the supplied
-        // plan IS the recorded one, so the planned deletes are exactly what the
-        // interrupted run measured; the derivation's own guards (surviving
+        // empty directories forever. The derivation's own guards (surviving
         // manifest entries, unreadable directories, boundaries) are unchanged.
         let (emptied_for_husks, _kept_derive) = crate::describe::derive_emptied_directories(
             authority,
@@ -573,8 +561,15 @@ pub fn execute_restore_with<S: RescueSink>(
             verify::verify_outcome(&site)?;
         }
 
-        // ---- 7. DONE
-        husk_finalize::finalize_intent(site.control_dir, &mut intent)?;
+        // ---- 7. DONE, once what was written is durable (H132).
+        let written_paths: Vec<String> = plan
+            .entries
+            .iter()
+            .map(|entry| entry.path().to_string())
+            .collect();
+        husk_finalize::finalize_intent(site.control_dir, &mut intent, || {
+            husk_finalize::make_tree_durable(site.rooted, &written_paths)
+        })?;
 
         let lines = render_announcement(&announcement, &assessment);
         Ok(ExecuteOutcome {
@@ -591,7 +586,6 @@ pub fn execute_restore_with<S: RescueSink>(
             kept_dirs: husks.kept_dirs,
             rescue_ref: Some(witnessed.ref_.clone()),
             rescue_head: witnessed.head.clone().filter(|h| !h.is_empty()),
-            resumed: matches!(admission, admission::Admission::Resumed { .. }),
         })
     };
     after_rescue().map_err(|error| name_the_rescue(error, &witnessed, superseding))
@@ -670,7 +664,6 @@ fn phase_dry_run(
         removed_dirs: vec![],
         kept_dirs: vec![],
         rescue_ref: None,
-        resumed: false,
     })
 }
 
@@ -763,7 +756,7 @@ mod name_the_rescue_tests {
             ref_: "pre-load-1022@abcd1234".to_string(),
             head: Some("pre-load-1022".to_string()),
             id: None,
-            digests: None,
+            digests: crate::RescueDigests::empty(),
         }
     }
 

@@ -257,9 +257,9 @@ pub(crate) fn refuse_if_blocked(
     authority: &LiveTreeAuthority,
     announcement: &Announcement,
 ) -> Result<(), CheckpointError> {
-    // The destination is NTFS (case-insensitive) on Windows and nothing else is
-    // assumed elsewhere; the planner's `fold_destination_dirs` default is the same.
-    let known = known_refusals(announcement, cfg!(windows));
+    // Case-insensitive where the destination filesystem says so (NTFS on
+    // Windows; FAT, exFAT, SMB, NTFS or a casefold root on Linux: W24).
+    let known = known_refusals(announcement, authority.name_semantics().case_insensitive);
     if !known.is_empty() {
         return Err(known_refusal_error(&known));
     }

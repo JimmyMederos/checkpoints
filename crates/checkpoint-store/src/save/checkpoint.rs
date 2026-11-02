@@ -127,6 +127,56 @@ pub fn checkpoint_if_changed<F: VerbClock>(
     checkpoint_if_changed_then(publisher, project_id, root_id, now, args, || Ok(()))
 }
 
+/// [`checkpoint`] (or, with `skip_unchanged`, [`checkpoint_if_changed`])
+/// onto the explicit `args.head`, which must STILL EXIST once the store lock
+/// is held. For a caller that judged that head before taking the lock (`ckpt
+/// save` beside an interrupted restore, HAZARDS H135): a head deleted in
+/// between is refused `save/head-vanished`, never silently created again.
+pub fn checkpoint_onto_existing_head<F: VerbClock>(
+    publisher: &Publisher,
+    project_id: &str,
+    root_id: &str,
+    now: F,
+    args: &CheckpointArgs<'_>,
+    skip_unchanged: bool,
+) -> Result<CheckpointReceipt, CheckpointError> {
+    let Some(head) = args.head else {
+        return Err(refusal(
+            "save/head-required",
+            "checkpoint_onto_existing_head needs an explicit head",
+            JsonObject::new(),
+        ));
+    };
+    let root = publisher.paths().root.clone();
+    crate::seam::pause_point("save:captured-before-lock");
+    crate::lock::with_lock(&root, "checkpoint", |lock| {
+        if !HeadStore::new(publisher).exists(head)? {
+            return Err(refusal(
+                "save/head-vanished",
+                format!(
+                    "head \"{head}\" was deleted while this save was being prepared, so nothing \
+                     was saved (it is not created again behind your back); save again to save \
+                     onto the current head as it is now"
+                ),
+                JsonObject::from([("head", JsonValue::from(head))]),
+            ));
+        }
+        let mut receipt = checkpoint_locked(
+            publisher,
+            project_id,
+            root_id,
+            now.clone(),
+            args,
+            skip_unchanged,
+        )?;
+        let _ = publisher.consolidate_packs(lock);
+        let mut notices = lock_notice_rows(lock);
+        notices.append(&mut receipt.notices);
+        receipt.notices = notices;
+        Ok(receipt)
+    })
+}
+
 /// Save and freshly tag an explicit workspace head under one store lock.
 ///
 /// This composition retains the ordinary checkpoint acquisition policy and

@@ -29,8 +29,8 @@ Exit 2, a usage error: `cli/usage`, `cli/flag-missing-value`,
 
 <!-- exit-codes: 3 -->
 Exit 3, cannot tell: `files/mount-table-unreadable`, `store/config-unreadable`,
-`ws/cannot-tell`, `ws/vcs-unknown`, `ws/marker-unreadable`,
-`ws/path-unreadable`, `ws/policy-unreadable`.
+`prove/restore-cannot-tell`, `ws/cannot-tell`, `ws/vcs-unknown`,
+`ws/marker-unreadable`, `ws/path-unreadable`, `ws/policy-unreadable`.
 <!-- /exit-codes -->
 
 <!-- exit-codes: 4 -->
@@ -98,6 +98,13 @@ working directory to the nearest directory that holds a `.checkpoints`.
   carry `store`. The mutating verbs are `save`, `fork`, `delete`, `overwrite`,
   `undo`, `redo`, `load`, `take`, `restore-files`, `gc`, `upgrade`, and
   `ws adopt`, `ws save`, `ws release` and `ws reclaim`.
+- **Inside a workspace tree, `ckpt ws ...` uses the store its marker names.**
+  When the walk passes a `.checkpoint-workspace` marker before it reaches a
+  store (a sibling git worktree has no `.checkpoints` above it at all), the
+  `ws` commands use the store that marker names, as `ws status` always has.
+  A marker that cannot be parsed is refused (`ws/status-identity`), not
+  skipped. Other commands are not redirected: `ckpt save` in a workspace tree
+  is refused `save/workspace-tree` or finds no store.
 - **`init` never discovers.** It creates a store where it stands, or where
   `--store` says, and never adopts one further up.
 - **Restore verbs do not follow the store's directory.** `load`, `take` and
@@ -143,6 +150,25 @@ make the next `load` delete what is not in it.
   `save/workspace-tree`, which names `ckpt ws save <name>`. The project directory
   itself may carry the marker and still saves.
 
+**It saves the whole tree or nothing.** What [`.ckptignore`](#ckptignore-what-a-save-leaves-out)
+leaves out is skipped; anything else it cannot record refuses the save, naming
+the path, rather than writing a checkpoint that is silently short:
+
+- a file over **256 MiB**: `files/file-too-large` (`details.size`,
+  `details.limit`). The limit is per file and fixed; leave the file out with
+  `.ckptignore`.
+- a file or directory it cannot read: `files/unreadable-file`,
+  `files/unreadable-directory`.
+- a name it cannot record portably (a colon, as in an ISO timestamp, a trailing
+  dot or space, a reserved device name such as `con`, a backslash, or a name
+  that is not UTF-8): `files/unreadable-directory` with `details.code`
+  `invalid-name`. `details.pattern` is the `.ckptignore` line that leaves exactly
+  that path out (for example `/logs/run-2026-11-02T10:00.log`). A name that is
+  not UTF-8 is shown, and matched by `.ckptignore`, with each invalid byte
+  written `\xNN`: `caf\xe9.txt`.
+- a file that keeps changing while it is read: `files/changed-during-capture`
+  after three attempts. Stop the writer, or leave the file out.
+
 **`-m` / `--message <text>`** stores a note on the checkpoint, shown by `ckpt log`
 and `ckpt show`.
 
@@ -182,8 +208,10 @@ and `ckpt show`.
   their `--dry-run` too) names the tree that restore was into (`details.root`
   in `--json`), the phase it stopped at, and the head that holds the tree as it
   was (`details.rescue_head`), and says it blocks every restore from this store,
-  into any directory, and `ckpt save` (`save/interrupted-restore-present`, exit
-  1, nothing captured, and `ws save`, `fork`, `overwrite`, `delete`, `undo`, `redo` and a
+  into any directory, and a `ckpt save` or `ws save` of that directory, of one
+  inside it or of one around it, or onto a head the record relies on
+  (`save/interrupted-restore-present`, exit 1, nothing captured; a save of
+  another directory beside it runs), and `fork`, `overwrite`, `delete`, `undo`, `redo` and a
   pointer-only `load`: `ws/interrupted-restore-present`,
   `head/interrupted-restore-present`, `restore/incomplete-restore-present`), until resolved with `--continue` or `--abort`
   (next section). A restore record that cannot be read blocks the same way
@@ -226,8 +254,9 @@ and `ckpt show`.
   Linux: a program that already holds the file open (or mapped) can still write
   through it in the microseconds between the read and the removal (HAZARDS.md
   H74, H76).
-  H101 adds a separate OPEN Linux exposure: another same-user process can
+  H101 is a separate, accepted Linux limitation: another same-user process can
   replace the visible `ckpt-aside-*` name before its name-based final unlink.
+  Only a hostile program does that, and it could delete the files directly.
   The real CLI reproduction was on the separate reclaim candidate; current
   restore callers share the primitive by source review. No current restore CLI
   reproduction is claimed. A dry run or rescue is not a concurrency safety
@@ -389,12 +418,13 @@ person decides. These are the two answers. ckpt never runs either by itself.
 
 ## Help
 
-Destructive-command help names the open Linux H75/H101 hazards and H76 residual limits. Ordinary
+Destructive-command help names the accepted Linux H101 limitation and H76 residual limits. Ordinary
 `ws reclaim` remains an available **experimental legacy executor**, not the
 protected broker prototype. Its fresh and resume plans and completion JSON carry
 an additive `safety` object: `availability: "experimental"`,
 `implementation: "legacy"`, `concurrent_writers_supported: false`,
-`quiescence_verified: false`, `protected_broker: false`, `open_hazards`, and `residual_hazards`.
+`quiescence_verified: false`, `protected_broker: false`, `open_hazards` (`[]`), `accepted_hazards` (`["H101"]`), and
+`residual_hazards` (`["H76"]`).
 A plan's `verdict: "ok"` means its implemented checks found no blocker; it is
 not certification of quiescence or absence of these hazards. Human plans carry
 the same warning. No bypass or new deletion authority is introduced.
@@ -468,6 +498,12 @@ With `--json`, stdout holds **exactly one JSON document and nothing else**,
 for every outcome of every verb, success or refusal. Human text goes to
 stderr. The exit code is still set as above.
 
+The one verb that cannot keep this is `ws run`: the command it runs owns
+stdout, so no document could be all that stdout holds. `ckpt ws run --json`
+is refused (`cli/usage`, exit 2, printed as the envelope below) before
+anything runs or is recorded; `ckpt ws list --json` shows the session and
+the release afterwards. A `--json` after `--` belongs to the command.
+
 **Success** documents keep the shape each verb has always had (several are
 arrays, and the shapes are pinned by the conformance corpus). They do not carry
 an `ok` key; the exit code is the success signal. `ckpt help --json` prints
@@ -517,6 +553,45 @@ their existing cache bookkeeping. Save and diff keep their existing behavior.
 Because status no longer warms those hints, a later capture may need to write a
 derived cache that it previously found ready; capture still reads current bytes
 and verifies content before deduplication.
+
+## `.ckptignore`: what a save leaves out
+
+Everything in the project directory is saved except what the `.ckptignore` at
+its root names. `ckpt init` writes a starter one when it sees a toolchain at the
+root (`Cargo.toml` means `target/`, `package.json` means `node_modules/`, ...)
+and none exists yet; it never touches an existing file. There is one file per
+project (a workspace tree may have its own, see below): `.ckptignore` files in
+subdirectories, `.gitignore` and global ignore files are not read. `.git`,
+`.jj`, `.sl` and the store itself are never saved, whatever the file says.
+
+One pattern per line. Leading and trailing whitespace is trimmed, and blank
+lines and lines starting with `#` are skipped. **It is not gitignore:**
+
+- A pattern names a path and everything beneath it, at any depth: `build`
+  matches `build`, `src/build` and `src/build/out.o`, but not `builder`. This
+  holds with a slash inside too: `docs/api` also matches `site/docs/api`.
+- A leading `/` anchors the pattern to the project root: `/build` matches
+  `build` but not `src/build`.
+- A trailing `/` changes nothing: `logs/` also matches a *file* named `logs`.
+- `*` matches any run of characters within one name (`*.log`, `src/*.rs`).
+  `**` matches across `/` as well, even inside a name: `a**b` matches `a/x/b`.
+  `**/tmp` does not match a `tmp` at the root.
+- Every other character is literal, so `?`, `[...]` and `\` are not wildcards
+  or escapes; `x[1]` matches only a name spelled `x[1]`.
+- There is no negation: `!keep` matches a path named `!keep`, and nothing can
+  bring an ignored path back.
+- Matching is case-sensitive on every platform.
+
+```
+# .ckptignore
+target/
+node_modules/
+*.log
+/scratch
+```
+
+`ckpt size-report` shows what takes the space and suggests lines for
+directories that look like build output.
 
 ## Which `.ckptignore` a workspace uses
 
@@ -577,9 +652,17 @@ only when none of these apply:
   that marks itself not dumpable (`ssh-agent`, `systemd --user`, Codex) cannot
   be inspected without privilege and is listed in `uninspectable`;
   `--sudo-scan` reads those processes' `/proc` links through `sudo -n` (it only
-  reads, and never prompts);
+  reads, and never prompts). It runs the `ckpt-holder-scan` helper when one is
+  installed at `/usr/local/libexec/ckpt-holder-scan` (or the absolute path in
+  `CKPT_HOLDER_SCAN`), owned by root in a root-owned directory and writable by
+  no one else; otherwise it runs a read-only `/bin/sh` script, which only a
+  sudoers rule allowing the shell (in practice `ALL`) lets through. The helper
+  reports only processes of the account that ran sudo, so it can be allowed on
+  its own (see "Installing the holder-scan helper");
 - any blocker of the `ws reclaim` plan (`ws/...`), whose `saves` and `frees`
-  sizes the row also carries.
+  sizes the row also carries. A stale reclaim never keeps a branch: a linked
+  worktree with unpushed commits stays `ws/unpushed-commits` until they are
+  pushed, and `--keep-branch` with `--stale` is refused (`cli/usage`).
 
 `--yes` acts on the same report. Each candidate is rescued and verified,
 moved into the trash area, looked at again (`ws/stale-changed` or
@@ -630,7 +713,8 @@ workspace's tree inside a systemd user scope of its own
 [HAZARDS.md](HAZARDS.md#agent-sessions-ws-run-released-by-the-operating-system)).
 Everything after `--` is the command, verbatim. The command keeps stdin,
 stdout and stderr; ckpt's own lines go to stderr; the exit code is the
-command's (1 when a signal ended it). Before it starts, the record gets
+command's (1 when a signal ended it). There is no `--json` document, since
+stdout is the command's: `--json` before `--` is refused (`cli/usage`). Before it starts, the record gets
 `session` (`unit`, `started_at`) and loses `released_at`.
 
 While systemd has the scope with any process in it, `ws reclaim --stale`
@@ -644,9 +728,12 @@ The session is live from the moment it is recorded: the `ckpt ws run`
 process is part of it (`session.runner`, pid and start time) until its
 command returns, so the moment before systemd has created the scope is in
 session too. A command that never started (systemd-run failed, the command
-was not found: exit 127) records nothing, and the earlier release is put
-back (a script the shell finds but cannot run, exit 126 or 127, counts as
-not started). `ws release --undo` also takes back the release an ended
+was not found: exit 127; a file that is not executable, or whose `#!`
+interpreter is not: exit 126) records nothing, and the earlier release is
+put back unless `ws release` or `--undo` was given meanwhile. A command
+that started is a session whatever its exit status: a shell that exits 127
+because its last command was not found has ended a session, a release.
+`ws release --undo` also takes back the release an ended
 session implies, and during a running session it keeps the workspace after
 the session ends (`session.keep`; `ws release` again undoes that). A stale reclaim that finds the session or the release changed since
 it judged the workspace refuses before writing (`ws/stale-changed`).
@@ -663,6 +750,37 @@ With `--released-only`, a workspace that passes every check except its
 release is reported `approve` (`ASK` in text): `ckpt ws release <workspace>`
 approves it, and the next acting run takes it. The hourly run is
 `ckpt ws reclaim --stale --yes --released-only --sudo-scan`.
+
+### Installing the holder-scan helper
+
+`cargo build --release -p checkpoint-holder-scan` builds `ckpt-holder-scan`.
+Install it root-owned and allow only it, so `--sudo-scan` no longer needs a
+sudoers rule that allows everything:
+
+```sh
+sudo install -o root -g root -m 0755 target/release/ckpt-holder-scan /usr/local/libexec/ckpt-holder-scan
+echo "$USER ALL=(root) NOPASSWD: /usr/local/libexec/ckpt-holder-scan" | sudo tee /etc/sudoers.d/ckpt-holder-scan
+sudo chmod 0440 /etc/sudoers.d/ckpt-holder-scan && sudo visudo -c
+```
+
+The helper only reads `/proc` (`cwd`, `root`, `fd`, `maps`, `status`, `stat`
+of the pids it is given, and its own `status` and `loginuid`), and answers one
+question per pid: does it hold the tree given with `--tree` (its working
+directory, root, an open file or a mapping under it)? It answers only for your
+own processes (every uid is `SUDO_UID`), including setgid ones such as
+`ssh-agent` and ones holding capabilities such as `systemd --user`; for those
+it says how the tree is held but not which path, since the kernel would not
+show you that path either. A setuid program you started and every other
+account's process get no answer (cannot tell). It refuses `SUDO_UID` 0 and a
+`SUDO_UID` that disagrees with a set audit login uid. A pid is answered whole
+or not at all (a list, link or `maps` file it cannot read whole leaves that
+pid cannot tell, never "clear"), and nothing is printed for a pid whose
+credentials or start time changed while it was read (a reused pid). Any
+argument that is not `--tree <absolute path>` followed by plain decimal pids
+refuses the run. `ckpt` uses the helper only when the path's file name is
+`ckpt-holder-scan`, it is a regular root-owned file no one else can write, and
+every directory above it, both as given and resolved, is root-owned and
+writable by no one else (a root-owned symbolic link on the way is accepted).
 
 ## Root identity
 

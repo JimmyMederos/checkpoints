@@ -229,7 +229,27 @@ impl RecordStoreReader {
                 JsonObject::new(),
             )
         })?;
-        Ok(decode_record(&text)?)
+        let record = decode_record(&text)?;
+        // Both hashes are over the record's OWN content, so a valid record
+        // copied to another record's name verifies on its own (H129). The
+        // read is bound to the id it was asked for: a file that is not the
+        // record its name says is a statement about the bytes (verify reads
+        // this code as damaged), never that record.
+        let found = record.id();
+        if id.as_str() != Some(found.as_str()) {
+            return Err(refusal(
+                "record/misfiled",
+                format!(
+                    "the file for checkpoint {} holds checkpoint {found}",
+                    js_string(id)
+                ),
+                JsonObject::from([
+                    ("id", id.clone()),
+                    ("found", JsonValue::from(found.as_str())),
+                ]),
+            ));
+        }
+        Ok(record)
     }
 
     /// Byte length of the record file: lstat

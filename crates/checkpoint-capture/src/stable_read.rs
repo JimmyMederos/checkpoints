@@ -16,7 +16,8 @@
 //!    be outrun by an ordinary `cp` is not a guard;
 //! 4. stream-hash the bytes under the ceiling;
 //! 5. RE-INSPECT THE SAME HANDLE: identity unchanged, type unchanged,
-//!    final size == bytes actually hashed;
+//!    final size == bytes actually hashed, and the full stat tuple
+//!    (mtime, ctime, mode, ...) unchanged (H131);
 //! 6. any divergence → retry, up to [`MAX_STABILITY_ATTEMPTS`] attempts;
 //! 7. still changing → refuse `files/changed-during-capture`, naming the
 //!    path.
@@ -28,8 +29,9 @@
 //!
 //! FILES capture publishes internally consistent entries: size equals the
 //! number of bytes hashed, hash equals those bytes, observed through one
-//! handle with identity+length stability checks and bounded retry. It does
-//! NOT claim a point-in-time snapshot of concurrently-modified files.
+//! handle with identity+length+stat-tuple stability checks and bounded
+//! retry. It does NOT claim a point-in-time snapshot of
+//! concurrently-modified files.
 //!
 //! The promise is INTERNAL CONSISTENCY plus detected-change refusal —
 //! deliberately weaker than an atomic single-instant snapshot.
@@ -46,16 +48,20 @@
 //!     describes, completely and only, the content the handle produced.
 //!
 //! (b) Same-length in-place modification DURING hashing (same dev, inode,
-//!     and length). UNDETECTED — by design, not oversight. Both observations
-//!     bracket the read on one handle; content rewritten in place beneath
-//!     the cursor at unchanged length leaves no observable trace. The entry
-//!     claims exactly: "hash H of the N bytes this handle produced in one
-//!     stable observation round" — i.e. the bytes present AT THE MOMENT THEY
-//!     WERE READ. It does NOT claim "the bytes present throughout the
-//!     capture", nor the file's content at publish time. Closing this
-//!     window needs a second full read (double-hash equality) — 2x I/O on
-//!     EVERY capture — a cost the default does not pay.
-//!     Pinned honestly by the hostile test suite (see tests/capture_lane.rs).
+//!     and length). DETECTED in the common case (H131): a `write` moves the
+//!     inode's mtime and ctime, so the full stat tuple taken at observation
+//!     2 differs from observation 1 and the round is discarded and retried
+//!     like (d). Without that check a rewrite landing part-way through the
+//!     read published a mix of old and new bytes that never existed on disk
+//!     together. RESIDUAL, undetected: a write that leaves the tuple
+//!     unchanged — one landing inside the same timestamp tick as
+//!     observation 1 on a filesystem with coarse timestamps, or a store
+//!     through a shared writable mapping, which does not update the
+//!     timestamps until writeback (H99). For those the entry claims only
+//!     "hash H of the N bytes this handle produced in one round". Closing
+//!     the residual needs a second full read (double-hash equality) — 2x
+//!     I/O on EVERY capture — a cost the default does not pay.
+//!     Pinned by the hostile test suite (see tests/capture_lane.rs).
 //!
 //! (c) Change AFTER close / BEFORE publish (blob write, envelope mint).
 //!     OUT OF SCOPE by construction: once [`CapturedFile`] exists, the bytes
@@ -73,13 +79,14 @@
 //! Both observations run `fstat` on ONE held descriptor: dev, inode, and
 //! type of that descriptor CANNOT change between them, so the stamp equality
 //! at observation 2 is one-inode PROVENANCE documentation whose operative
-//! content is LENGTH agreement (`total == stamp.len`). Consequently a
-//! path-level rename/replace AFTER open is invisible here BY DESIGN — the
-//! protocol is handle-scoped ("inspect the
-//! same handle again"). Path identity movement is caught only when it lands
-//! before/during open (window (a)). A cheap post-hash lstat-by-path identity
-//! cross-check would narrow this residual window; it changes observable
-//! behavior and is not implemented (see the options below).
+//! content is LENGTH agreement (`total == stamp.len`) and the full stat
+//! tuple (H131). A path-level rename/replace AFTER open is outside this
+//! handle-scoped protocol ("inspect the same handle again"): it is caught
+//! for certain only when it lands before/during open (window (a)). On Linux
+//! replacing the name usually moves the held inode's ctime too (its link
+//! count drops), so such a round is retried, but nothing promises that. A
+//! cheap post-hash lstat-by-path identity cross-check would close this
+//! residual window; it is not implemented (see the options below).
 
 //! # Strengthenings considered, none implemented
 //!
@@ -96,10 +103,13 @@
 //!    observable behavior (new refusal class on live-rename workloads), so
 //!    it is not implemented. Best cost/benefit IF a typed refusal is
 //!    acceptable.
-//! 3. mtime/btime heuristics. REJECTED: mtime is coarse (1s–100ns granular
-//!    depending on fs), settable by any writer (utimensat), btime is not
-//!    portably observable, and the GATE2 pins mandate "NO mtime anywhere" —
-//!    adding it would weaken a preserved contract for unreliable evidence.
+//! 3. mtime/btime as evidence of SAMENESS. REJECTED: mtime is coarse
+//!    (1s–100ns granular depending on fs), settable by any writer
+//!    (utimensat), and btime is not portably observable, so an unchanged
+//!    tuple never lets a round skip reading or checks. The tuple is used
+//!    only the other way (H131): a CHANGED tuple across one round proves a
+//!    change and forces a retry. That can only discard rounds, never accept
+//!    one the length check would have refused.
 //! 4. fstat-after-close. REDUNDANT/impossible: observation 2 already fstats
 //!    before drop; after close the descriptor is gone. Adds nothing.
 
@@ -375,23 +385,27 @@ where
         // the round lied and we retry from a fresh open. The identity/type
         // halves of the stamp comparison are PROVENANCE documentation: dev/
         // ino/type of one held descriptor cannot change between two fstats.
-        // Their operative content is the LENGTH agreement below; see the
-        // module scope note for what that means for post-open renames.
-        let mut second_stat = None;
+        // The operative content is the LENGTH agreement and the FULL stat
+        // tuple (H131): a same-length rewrite in place during the read
+        // moves mtime/ctime, and without that check the round would publish
+        // bytes from before and after the write mixed together. See the
+        // module scope note for what this means for post-open renames.
+        let first_tuple = StatStamp::of(&first);
         let second_ok = stable_round
             && match file.metadata() {
                 Ok(second) => {
-                    let ok = second.is_file() && stamp_of(&second) == stamp && total == stamp.len;
-                    second_stat = Some(second);
-                    ok
+                    second.is_file()
+                        && stamp_of(&second) == stamp
+                        && total == stamp.len
+                        && StatStamp::of(&second) == first_tuple
                 }
                 Err(_) => false,
             };
         drop(file);
 
         if second_ok {
-            // The stat-cache row is earned only when the FULL tuple (mtime,
-            // ctime, ... not just dev/ino/len) agrees across the read.
+            // Both observations agree on the full tuple, so the round earns
+            // its stat-cache row too.
             let hash = hasher
                 .map(|h| {
                     const DIGITS: &[u8; 16] = b"0123456789abcdef";
@@ -403,11 +417,8 @@ where
                     hex
                 })
                 .unwrap_or_default();
-            let learned = match (
-                StatStamp::of(&first),
-                second_stat.as_ref().and_then(StatStamp::of),
-            ) {
-                (Some(a), Some(b)) if want_hash && a == b => Learned::new(a, read_at, &hash),
+            let learned = match first_tuple {
+                Some(tuple) if want_hash => Learned::new(tuple, read_at, &hash),
                 _ => None,
             };
             return Ok(Some(BufferedFile {

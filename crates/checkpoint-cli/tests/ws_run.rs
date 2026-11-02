@@ -127,6 +127,40 @@ fn the_command_runs_in_the_tree_returns_its_exit_code_and_its_end_releases_the_w
     assert!(released(&sb, &id));
 }
 
+/// systemd-run (254 and later) expands `$NAME`, `${NAME}` and `$$` in every
+/// argument of a scope's command. The command's arguments reach it as
+/// typed, and a store whose path holds a `$` still gets its start marker.
+#[test]
+fn dollar_signs_reach_the_command_as_typed() {
+    if !user_systemd("run-dollars") {
+        return;
+    }
+    let sb = Sandbox::new("ws-run-$HOME-$$-${USER}");
+    assert!(sb.0.to_str().unwrap().contains("$HOME"));
+    let tree = sb.tree("w1");
+    let id = sb.adopt(&tree);
+    let typed = "$HOME ${USER} $$ $1";
+    let out = sb.ckpt(&[
+        "ws",
+        "run",
+        "w1",
+        "--",
+        "sh",
+        "-c",
+        "printf '%s' \"$1\" > said.txt",
+        "sh",
+        typed,
+    ]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(!out.stderr.contains("did not start"), "{}", out.stderr);
+    assert_eq!(
+        std::fs::read_to_string(tree.join("said.txt")).unwrap(),
+        typed
+    );
+    assert_eq!(session_of(&sb, &id), None);
+    assert!(released(&sb, &id), "its end is a release");
+}
+
 #[test]
 fn a_child_left_running_keeps_the_session_until_it_ends_whatever_the_agent_did() {
     if !user_systemd("run-child") || !sudo_ok("run-child") {
@@ -245,6 +279,33 @@ fn ws_run_needs_the_command_after_a_double_dash() {
     assert_eq!(out.code, 2, "{}{}", out.stdout, out.stderr);
     let out = sb.ckpt(&["ws", "run", "w1", "codex"]);
     assert_eq!(out.code, 2, "{}{}", out.stdout, out.stderr);
+}
+
+/// The command owns stdout, so `--json` (one document and nothing else on
+/// stdout) cannot be kept: it is refused before anything runs or is recorded.
+/// A `--json` after `--` is the command's own argument.
+#[test]
+fn ws_run_refuses_json_and_leaves_one_after_the_double_dash_to_the_command() {
+    let sb = Sandbox::new("ws-run-json");
+    let tree = sb.tree("w1");
+    let id = sb.adopt(&tree);
+    let out: Out = sb.ckpt(&["ws", "run", "w1", "--json", "--", "touch", "ran"]);
+    assert_eq!(out.code, 2, "{}{}", out.stdout, out.stderr);
+    let doc = json(&out);
+    assert_eq!(text(&doc, &["code"]), "cli/usage");
+    assert!(
+        text(&doc, &["message"]).contains("--json"),
+        "{}",
+        out.stdout
+    );
+    assert!(!tree.join("ran").exists(), "the command ran");
+    assert!(session_of(&sb, &id).is_none());
+    if !user_systemd("run-json-after-dash") {
+        return;
+    }
+    let out = sb.ckpt(&["ws", "run", "w1", "--", "echo", "--json"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.stdout, "--json\n");
 }
 
 /// PR #37 review, finding 1: in the gap between the session being recorded
@@ -399,16 +460,137 @@ fn a_script_that_cannot_be_executed_records_nothing() {
         std::fs::Permissions::from_mode(0o755),
     )
     .unwrap();
-    let out = sb.ckpt(&["ws", "run", "w1", "--", "./broken.sh"]);
-    assert!(
-        matches!(out.code, 126 | 127),
-        "{}{}",
-        out.stdout,
-        out.stderr
+    // A script without its execute bit, too: the shell refuses both before
+    // the start marker, so neither reads as a session that ran.
+    ws_sandbox::write(&tree, "plain.sh", "#!/bin/sh\necho never\n");
+    for script in ["./broken.sh", "./plain.sh"] {
+        let out = sb.ckpt(&["ws", "run", "w1", "--", script]);
+        assert!(
+            matches!(out.code, 126 | 127),
+            "{script}: {}{}",
+            out.stdout,
+            out.stderr
+        );
+        assert!(
+            out.stderr.contains("did not start"),
+            "{script}: {}",
+            out.stderr
+        );
+        assert_eq!(session_of(&sb, &id), None);
+        assert!(!released(&sb, &id));
+    }
+}
+
+/// H121: a command that started is a session, whatever its exit status. A
+/// shell whose last command was not found exits 127; that is an ended
+/// session (a release), not one that never started.
+#[test]
+fn a_started_command_that_exits_127_is_a_session_that_ended() {
+    if !user_systemd("started-127") {
+        return;
+    }
+    for code in ["126", "127"] {
+        let sb = Sandbox::new("ws-run-127");
+        let tree = sb.tree("w1");
+        let id = sb.adopt(&tree);
+        let out = sb.ckpt(&["ws", "run", "w1", "--", "sh", "-c", &format!("exit {code}")]);
+        assert_eq!(out.code.to_string(), code, "{}{}", out.stdout, out.stderr);
+        assert!(
+            !out.stderr.contains("did not start"),
+            "{code}: {}",
+            out.stderr
+        );
+        assert!(out.stderr.contains("released"), "{code}: {}", out.stderr);
+        assert_eq!(session_of(&sb, &id), None);
+        assert!(released(&sb, &id), "{code}: its end is a release");
+    }
+}
+
+/// H121: `ws release --undo` during a session whose command then exits 127
+/// keeps the workspace. The session was read as never started and the
+/// release it had replaced was put back, so the undo was lost.
+#[test]
+fn undo_during_a_session_that_ends_127_keeps_the_workspace() {
+    if !user_systemd("undo-127") {
+        return;
+    }
+    let sb = Sandbox::new("ws-run-undo-127");
+    let tree = sb.tree("w1");
+    let id = sb.adopt(&tree);
+    assert_eq!(sb.ckpt(&["ws", "release", "w1"]).code, 0);
+    let stop = sb.0.join("stop");
+    let script = format!(
+        "while [ ! -e {} ]; do sleep 0.1; done; exit 127",
+        ws_sandbox::sh_quote(stop.to_str().unwrap())
     );
-    assert!(out.stderr.contains("did not start"), "{}", out.stderr);
+    let mut run = Command::new(ws_sandbox::BIN)
+        .current_dir(sb.project())
+        .args(["ws", "run", "w1", "--", "sh", "-c", &script])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_until("the session to be recorded", || {
+        session_of(&sb, &id).is_some()
+    });
+    assert!(!released(&sb, &id), "a session is use");
+    let undo = sb.ckpt(&["ws", "release", "w1", "--undo"]);
+    assert_eq!(undo.code, 0, "{}{}", undo.stdout, undo.stderr);
+    std::fs::write(&stop, "").unwrap();
+    assert_eq!(run.wait().unwrap().code(), Some(127));
     assert_eq!(session_of(&sb, &id), None);
-    assert!(!released(&sb, &id));
+    assert!(
+        !released(&sb, &id),
+        "the undo made during the session holds"
+    );
+}
+
+/// A `systemctl` that never answers is stopped after its deadline, and the
+/// session is cannot-tell: never ended, never released. Without the
+/// deadline the run waited for good, holding the stale-run lock.
+#[test]
+fn a_systemctl_that_never_answers_is_cannot_tell_never_ended() {
+    if !user_systemd("systemctl-hang") {
+        return;
+    }
+    let sb = Sandbox::new("ws-run-systemctl-hang");
+    let tree = sb.tree("w1");
+    let id = sb.adopt(&tree);
+    let stop = sb.0.join("stop");
+    let script = format!(
+        "(while [ ! -e {} ]; do sleep 0.1; done) </dev/null >/dev/null 2>&1 & exit 0",
+        ws_sandbox::sh_quote(stop.to_str().unwrap())
+    );
+    let out = sb.ckpt(&["ws", "run", "w1", "--", "sh", "-c", &script]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let unit = session_of(&sb, &id).unwrap();
+    // The session's processes end; only systemd could say so, and it hangs.
+    std::fs::write(&stop, "").unwrap();
+    wait_until("the scope to go", || {
+        !Command::new("systemctl")
+            .args(["--user", "is-active", "--quiet", &unit])
+            .status()
+            .is_ok_and(|s| s.success())
+    });
+    let bin = ws_sandbox::hanging(&sb, "systemctl");
+    let env = [("CKPT_SUBPROCESS_TIMEOUT_SECS", "1")];
+    for mode in ["--dry-run", "--yes"] {
+        let out = ws_sandbox::ckpt_bounded(
+            &sb,
+            &bin,
+            &env,
+            &["ws", "reclaim", "--stale", mode, "--idle", "0s", "--json"],
+            Duration::from_secs(30),
+        );
+        assert_eq!(out.code, 3, "{mode}: {}{}", out.stdout, out.stderr);
+        let doc = json(&out);
+        assert!(
+            codes(row(&doc, "w1")).contains(&"stale/session-unknown".to_string()),
+            "{mode}: {doc:?}"
+        );
+        assert_eq!(session_of(&sb, &id).as_deref(), Some(unit.as_str()));
+        assert!(!released(&sb, &id), "{mode}");
+    }
 }
 
 /// Re-review C: `ws release --undo` while the session runs keeps the

@@ -703,4 +703,21 @@ fn other_vcs_metadata_and_the_root_marker_are_boundaries_too() {
             "{selector}"
         );
     }
+    // HAZARDS W23: a case variant is a boundary exactly where the
+    // destination opens `.git` for it (NTFS, FAT, SMB...); on this
+    // case-sensitive one it is an ordinary path (absent from the checkpoint).
+    let folds = checkpoint_fs::name_semantics_at(&w.project_main).folds_boundaries();
+    for selector in [
+        ".GIT/hooks/post-checkout",
+        "src/.Sl/x",
+        ".Checkpoint-Workspace",
+    ] {
+        let err = take(&w, &[selector], false, true).unwrap_err();
+        assert_eq!(
+            err.code == "take/path-in-boundary",
+            folds,
+            "{selector}: {}",
+            err.code
+        );
+    }
 }

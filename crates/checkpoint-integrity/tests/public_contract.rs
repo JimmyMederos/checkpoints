@@ -247,6 +247,7 @@ fn integrity_owned_refusal_snapshot_is_exact() {
     let expected: BTreeSet<String> = [
         "cli/bad-key",
         "env/authentication-failed",
+        "env/bad-kdf-params",
         "env/bad-kdf-salt",
         "env/bad-key-length",
         "env/envelope-malformed",
@@ -259,6 +260,7 @@ fn integrity_owned_refusal_snapshot_is_exact() {
         "fs/type-mismatch",
         "json/too-deep",
         "prove/no-files-lane",
+        "prove/restore-cannot-tell",
         "prove/restore-refused",
         "prove/target-inside-store",
         "prove/target-not-empty",

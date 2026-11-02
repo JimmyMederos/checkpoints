@@ -57,17 +57,33 @@ File content and ordinary file modes are in scope here; empty directories,
 directory modes, ACLs and extended attributes are not promised.
 
 Destructive commands are implemented, but this workflow does not use them.
-Linux `ws reclaim` still has OPEN H75: a late write through an already-dirty
-mapping can evade its deletion check and be deleted without a rescue. OPEN
-H101 concerns replacement of the visible `ckpt-aside-*` name before a
-name-based final unlink. Its real CLI reproduction used the separate reclaim
-candidate from PR #7; source review also finds the shared primitive in current
-Linux restore deletion and replacement. It is not a demonstrated current
-restore CLI reproduction. H76 additionally records retained writable
-file-descriptor/mapping residuals. A rescue or a successful dry run does not
+H75 (a late write through an already-dirty mapping evading the Linux
+`ws reclaim` deletion check) is closed: the delete now compares each saved
+file's content with the rescue on the handle it unlinks, and stops on any
+difference. H101, an accepted limitation (only a hostile same-user process
+reaches it), concerns replacement of the visible `ckpt-aside-*` name
+before a name-based final unlink. Its real CLI reproduction used the separate
+reclaim candidate from PR #7; source review also finds the shared primitive in
+current Linux restore deletion and replacement and, since H75's fix, in
+ordinary `ws reclaim` deletion. It is not a demonstrated current restore or
+ordinary reclaim CLI reproduction. H76 additionally records retained writable
+file-descriptor/mapping residuals: a program that already holds a file open
+can still write between the content comparison and the unlink. A rescue or a successful dry run does not
 establish safety against concurrent writers or namespace mutation. See
 [the hazard register](HAZARDS.md#the-rescue-before-a-restore) before using
 `ws reclaim`, `load`, `take` or `restore-files`.
+
+The agent-box commands are outside this workflow too. They are Linux-only and
+experimental: `ws run` (an agent in a systemd user scope, released when the
+scope is gone; needs a user systemd), `ws release`, and `ws reclaim --stale`,
+which rescues trees that are idle, unused and (with `--released-only`)
+released, quarantines them for a grace period, and deletes them only if they
+still match the rescue. A stale reclaim deletes trees. Its process scan (H107)
+and idle rule (H111) are open, its final delete carries the H76/H101 window
+(H108), and it needs `--sudo-scan`, where `sudo -n` succeeds, to see into
+your own non-dumpable processes. No timer ships to run it. See the
+[README](../README.md#agent-boxes-ws-run-ws-release-ws-reclaim---stale) and
+[the safety model](HAZARDS.md#agent-box-reclaim-ws-reclaim---stale-the-v1-safety-model).
 
 ## Rehearse with an owned scratch tree
 

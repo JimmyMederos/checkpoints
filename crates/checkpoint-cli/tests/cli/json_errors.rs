@@ -329,7 +329,7 @@ const REFUSALS: &[(&str, &[&str], Option<&str>, i32)] = &[
     (
         "ws status missing path",
         &["ws", "status", "{PROJECT}/nowhere"],
-        Some("ENOENT"),
+        Some("ws/no-such-path"),
         1,
     ),
     (

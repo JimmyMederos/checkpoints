@@ -1,0 +1,14 @@
+# checkpoint-holder-scan — the privileged half of `ckpt ws reclaim --stale
+# --sudo-scan`. A fixed, read-only executable a sudoers rule can allow on its
+# own, so the scan no longer needs `NOPASSWD: ALL`. Deliberately std-only: it
+# runs as root, and every dependency would run as root with it.
+[package]
+name = "checkpoint-holder-scan"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ckpt-holder-scan"
+path = "src/main.rs"

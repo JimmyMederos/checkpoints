@@ -58,6 +58,10 @@ pub struct Walked {
     /// ignored directory above it. Measured, never saved, and its history
     /// exists nowhere else unless the owner says so.
     pub protected_in_ignored: Vec<String>,
+    /// Entries INSIDE an ignored path, files or directories, whose name is
+    /// a private aside name ([`is_aside_name`]), found by the same pass
+    /// (relative, sorted). Empty when the pass did not run.
+    pub aside_in_ignored: Vec<String>,
     /// The wall clock (ns since the epoch) taken BEFORE the walk made its
     /// first stat. This records when the observations began; it never makes
     /// a stat tuple sufficient proof of a file's content.
@@ -125,6 +129,7 @@ fn observe_inner(
         mut cannot_tell,
         metadata: protected_in_ignored,
         mounts: mounts_in_ignored,
+        aside: aside_in_ignored,
     } = match measure_under {
         Some(root) => measure_ignored(root, &observed.ignored),
         None => Measured {
@@ -161,6 +166,7 @@ fn observe_inner(
         cannot_tell,
         mounts,
         protected_in_ignored,
+        aside_in_ignored,
         started_at_ns,
     })
 }
@@ -176,6 +182,8 @@ struct Measured {
     /// neither counted as this tree's bytes nor read (a network mount here
     /// would turn a status into an hours-long crawl).
     mounts: Vec<String>,
+    /// Private aside names beneath an ignored root.
+    aside: Vec<String>,
 }
 
 /// One directory still to be counted.
@@ -199,6 +207,8 @@ struct Shared {
     mount_points: HashSet<String>,
     /// The ones met (a subset of `mount_points`).
     mounts_met: Mutex<Vec<String>>,
+    /// Private aside names met beneath an ignored root.
+    aside: Mutex<Vec<String>>,
 }
 
 /// Version-control directories other than the three the capture boundary
@@ -216,6 +226,47 @@ pub(crate) fn is_metadata_name(name: &str) -> bool {
         .chain(OTHER_VCS_NAMES.iter())
         .chain(std::iter::once(&crate::registry::MARKER_FILE))
         .any(|known| known.eq_ignore_ascii_case(name))
+}
+
+/// A name the guarded removal or a restore gives an entry it has moved
+/// aside (`ckpt-aside-<pid>-<random>.tmp`), or one it could not put back
+/// (`ckpt-recovered-...`). Such an entry holds bytes whose original name is
+/// recorded nowhere, so no rescue may hold them as themselves and no ignore
+/// rule may make them disposable (H136).
+pub(crate) fn is_aside_name(name: &str) -> bool {
+    name.starts_with("ckpt-aside-") || name.starts_with("ckpt-recovered-")
+}
+
+/// Every private aside name in the tree `walked` describes, rooted at
+/// `root`, sorted: any component of a listed file or link (a directory
+/// with such a name holds them), the ignored roots themselves, and,
+/// beneath the ignored roots, what [`Walked::aside_in_ignored`] holds, or
+/// when that pass did not run (`observe_files`), a look at every name there
+/// now (`look_inside`).
+pub(crate) fn aside_names(root: &Path, walked: &Walked, look_inside: bool) -> Vec<String> {
+    let mut found: Vec<String> = walked
+        .entries
+        .iter()
+        .map(|e| e.path.as_str())
+        .chain(walked.ignored_roots.iter().map(|r| r.path.as_str()))
+        .filter(|path| path.split('/').any(is_aside_name))
+        .map(str::to_string)
+        .collect();
+    found.extend(walked.aside_in_ignored.iter().cloned());
+    if look_inside {
+        let rows: Vec<PrunedRow> = walked
+            .ignored_roots
+            .iter()
+            .map(|r| PrunedRow {
+                path: r.path.clone(),
+                kind: EntryKind::Unknown,
+            })
+            .collect();
+        found.extend(measure_ignored(root, &rows).aside);
+    }
+    found.sort_by(|a, b| checkpoint_capture::utf16_code_unit_cmp(a, b));
+    found.dedup();
+    found
 }
 
 /// Does a directory holding these entries look like a BARE git repository
@@ -335,6 +386,7 @@ fn measure_ignored(root: &Path, pruned: &[PrunedRow]) -> Measured {
             cannot_tell,
             metadata: Vec::new(),
             mounts: mounts_met,
+            aside: Vec::new(),
         };
     }
 
@@ -347,6 +399,7 @@ fn measure_ignored(root: &Path, pruned: &[PrunedRow]) -> Measured {
         metadata: Mutex::new(Vec::new()),
         mount_points,
         mounts_met: Mutex::new(mounts_met),
+        aside: Mutex::new(Vec::new()),
     };
     for job in dirs {
         shared.push(job);
@@ -380,11 +433,14 @@ fn measure_ignored(root: &Path, pruned: &[PrunedRow]) -> Measured {
         .mounts_met
         .into_inner()
         .unwrap_or_else(|p| p.into_inner());
+    let mut aside = shared.aside.into_inner().unwrap_or_else(|p| p.into_inner());
+    aside.sort_by(|a, b| checkpoint_capture::utf16_code_unit_cmp(a, b));
     Measured {
         roots,
         cannot_tell,
         metadata,
         mounts,
+        aside,
     }
 }
 
@@ -437,6 +493,13 @@ fn scan_dir(shared: &Shared, job: &Job) {
                 continue;
             }
         };
+        if is_aside_name(&name) {
+            shared
+                .aside
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(rel.clone());
+        }
         if is_metadata_name(&name) {
             shared
                 .metadata

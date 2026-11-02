@@ -6,8 +6,8 @@
 //!                                [--store <dir>] [--json]
 //! ```
 //!
-//! The store is `--store`, else `./.checkpoints`, like `ws adopt` and
-//! `ws list`.
+//! The store is `--store`, else the store the workspace marker of the tree
+//! you are in names, else the nearest `.checkpoints` above (`crate::store`).
 //!
 //! `ws save` captures the workspace's tree (its own `.ckptignore`) onto the
 //! workspace's head in the store with the same machinery as `ckpt save`; a
@@ -79,12 +79,17 @@ fn one_selector<'a>(parsed: &'a ParsedArgs, verb: &str) -> Result<&'a str, CliEr
 pub(crate) fn cmd_ws_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
     let selector = one_selector(parsed, "save")?;
     let opened = resolve_store(parsed)?;
-    let _restore_hold = checkpoint_verbs::interrupted::refuse_while_restore_open(
-        &opened.root,
-        "ws/interrupted-restore-present",
-    )?;
     let registry = Registry::open(&opened.root);
     let record = registry.resolve(selector)?;
+    // Refused only when the workspace is, holds or sits inside the
+    // interrupted restore's directory, or its head is one the record relies
+    // on (HAZARDS H135, R7).
+    let _restore_hold = checkpoint_verbs::interrupted::refuse_while_restore_open_unless_beside(
+        &opened.root,
+        "ws/interrupted-restore-present",
+        std::path::Path::new(&record.path),
+        reclaim::head_name(&record.workspace_id),
+    )?;
     let ident = reclaim::identity_from(opened.config.project_id(), opened.config.root_id());
     let outcome = reclaim::save_workspace(&registry, &ident, &record)?;
     emit(
@@ -732,7 +737,11 @@ pub(crate) fn state_note(record: &Record) -> Option<String> {
                 .as_ref()
                 .is_some_and(|i| i.due_at.is_some()) =>
         {
-            let phase = record.reclaim.as_ref().map_or("", |i| i.phase.as_str());
+            let phase = match record.reclaim.as_ref() {
+                Some(info) if checkpoint_workspace::reclaim::purge_not_begun(info) => "purging",
+                Some(info) => info.phase.as_str(),
+                None => "",
+            };
             Some(match phase {
                 "deleting" => format!(
                     "RECLAIMING: its purge matched the rescue and the delete stopped part way; `ckpt ws reclaim --stale --yes` (or `ckpt ws reclaim {} --yes`) finishes it",

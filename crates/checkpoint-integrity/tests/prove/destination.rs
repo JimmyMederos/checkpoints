@@ -356,3 +356,158 @@ fn prove_reports_a_failed_scratch_cleanup_without_changing_the_verdict() {
     let _ = std::fs::remove_dir_all(&target);
     let _ = std::fs::remove_dir_all(&work);
 }
+
+/// Every loose content object of the store's main head, excluding the FILES
+/// manifest (the rehearsal must reach the restore before it fails).
+#[cfg(unix)]
+fn content_objects(store_root: &Path, store: &StoreReader) -> Vec<std::path::PathBuf> {
+    let head = store.heads.read("main").expect("head");
+    let id = field(&head, "checkpoint_id")
+        .and_then(JsonValue::as_str)
+        .expect("checkpoint_id")
+        .to_string();
+    let record = store
+        .records
+        .read(&RecordId::new(&id).expect("record id"))
+        .expect("record");
+    let manifest = record
+        .value()
+        .get("lanes")
+        .and_then(|lanes| field(lanes, "files"))
+        .and_then(|files| field(files, "manifest_hash"))
+        .and_then(JsonValue::as_str)
+        .expect("files manifest_hash")
+        .to_string();
+    let objects = store_root.join("objects");
+    let mut found = Vec::new();
+    for shard in std::fs::read_dir(&objects).expect("objects") {
+        let shard = shard.expect("shard").path();
+        if shard.file_name().is_some_and(|n| n.len() != 2) {
+            continue;
+        }
+        for entry in std::fs::read_dir(&shard).expect("shard dir") {
+            let path = entry.expect("object").path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if name.len() == 64 && name != manifest {
+                found.push(path);
+            }
+        }
+    }
+    assert!(!found.is_empty(), "a content object");
+    found
+}
+
+/// H126: an object the restore cannot READ (EACCES) is the same fact verify
+/// calls cannot-tell, so prove answers cannot-tell — a typed
+/// `prove/restore-cannot-tell` carrying the cause whole — never the
+/// `prove/restore-refused` (not proved, exit 1) that corrupt or missing
+/// bytes earn.
+#[cfg(unix)]
+#[test]
+fn an_object_the_restore_cannot_read_is_cannot_tell_not_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let corpus = corpus_dir();
+    let work = tempdir("unreadable-object");
+    let store_copy = work.join("store");
+    copy_dir(&corpus.join("fixtures").join("single-files"), &store_copy);
+    let store = StoreReader::new(&store_copy);
+    let objects = content_objects(&store_copy, &store);
+    for object in &objects {
+        std::fs::set_permissions(object, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+    }
+    // Root reads straight through a 000 file; say so rather than pass.
+    if std::fs::read(&objects[0]).is_ok() {
+        eprintln!("SKIP-LOUD: running with a uid that ignores file modes; EACCES not exercised");
+        let _ = std::fs::remove_dir_all(&work);
+        return;
+    }
+    let into = work.join("into");
+
+    let error =
+        prove_checkpoint(&store, None, Some(&into), false, None, || 0.0).expect_err("refuses");
+    let Error::Checkpoint(error) = error else {
+        panic!("a typed refusal, not raw I/O");
+    };
+    for object in &objects {
+        std::fs::set_permissions(object, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod back");
+    }
+    assert_eq!(error.code, "prove/restore-cannot-tell", "{error:?}");
+    let cause = error
+        .detail
+        .get("cause")
+        .and_then(JsonValue::as_object)
+        .expect("cause");
+    assert_eq!(
+        cause.get("code").and_then(JsonValue::as_str),
+        Some("cas/object-unreadable")
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// H126 follow-up: the materializer stops at its first failure (and the file
+/// pool is parallel), so "damage outranks cannot-tell" over only the
+/// ATTEMPTED entries made the answer depend on which object failed first.
+/// One unreadable object plus one missing object is damage — not proved,
+/// `prove/restore-refused` naming the missing one — whichever comes first in
+/// the plan, every time.
+#[cfg(unix)]
+#[test]
+fn a_missing_object_outranks_an_unreadable_one_in_any_order() {
+    use std::os::unix::fs::PermissionsExt;
+    let corpus = corpus_dir();
+    let pairs = [(0, 1), (1, 0), (0, 2), (2, 0), (1, 2), (2, 1)];
+    for (unreadable, missing) in pairs {
+        for attempt in 0..3 {
+            let work = tempdir(&format!("damage-outranks-{unreadable}{missing}-{attempt}"));
+            let store_copy = work.join("store");
+            copy_dir(&corpus.join("fixtures").join("single-files"), &store_copy);
+            let store = StoreReader::new(&store_copy);
+            let mut objects = content_objects(&store_copy, &store);
+            objects.sort();
+            assert!(objects.len() >= 3, "three content objects: {objects:?}");
+            std::fs::set_permissions(&objects[unreadable], std::fs::Permissions::from_mode(0o000))
+                .expect("chmod");
+            if std::fs::read(&objects[unreadable]).is_ok() {
+                eprintln!(
+                    "SKIP-LOUD: running with a uid that ignores file modes; EACCES not exercised"
+                );
+                let _ = std::fs::remove_dir_all(&work);
+                return;
+            }
+            std::fs::remove_file(&objects[missing]).expect("remove");
+            let missing_hash = objects[missing]
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+
+            let outcome =
+                prove_checkpoint(&store, None, Some(&work.join("into")), false, None, || 0.0);
+            std::fs::set_permissions(&objects[unreadable], std::fs::Permissions::from_mode(0o644))
+                .expect("chmod back");
+            let Err(Error::Checkpoint(error)) = outcome else {
+                panic!("a typed refusal: {outcome:?}");
+            };
+            let case = format!("unreadable {unreadable}, missing {missing}, attempt {attempt}");
+            assert_eq!(error.code, "prove/restore-refused", "{case}: {error:?}");
+            let cause = error
+                .detail
+                .get("cause")
+                .and_then(JsonValue::as_object)
+                .expect("cause");
+            assert_eq!(
+                cause.get("code").and_then(JsonValue::as_str),
+                Some("cas/missing-object"),
+                "{case}"
+            );
+            assert!(
+                checkpoint_format::stringify_json(&JsonValue::Object(cause.clone()))
+                    .unwrap()
+                    .contains(&missing_hash),
+                "{case}: the cause names the missing object: {cause:?}"
+            );
+            let _ = std::fs::remove_dir_all(&work);
+        }
+    }
+}

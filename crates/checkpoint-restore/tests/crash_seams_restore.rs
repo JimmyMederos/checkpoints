@@ -5,9 +5,12 @@
 //! dies mid-phase.
 //!
 //! KILL => RECOVER: each killed scenario is then REOPENED
-//! by a fresh child process, RESUMED without re-capture or re-consent, and
-//! proven to reach the intended final tree while RETAINING THE ORIGINAL
-//! RESCUE REFERENCE.
+//! by a fresh child process that SUPERSEDES the interrupted record (what
+//! `--continue` does): a fresh run that asks for consent and takes its OWN
+//! rescue of the tree as it is now. Nothing is ever resumed on the dead
+//! process's rescue (docs/HAZARDS.md H133). Each recovery is proven to reach
+//! the intended final tree while the record RETAINS THE ORIGINAL RESCUE
+//! REFERENCE as its origin and lists the new one beside it.
 //!
 //! Coverage law: RUNTIME-REGISTERED — every scenario pushes its seam name
 //! into the proven set ONLY AFTER its kill AND recovery assertions have
@@ -21,25 +24,26 @@ use std::sync::{Mutex, OnceLock};
 
 use checkpoint_restore::announce::{ManifestEntry, DEFAULT_DELETE_THRESHOLDS};
 use checkpoint_restore::describe::{inspect_intent, RestoreInspection};
+use checkpoint_restore::describe::{RestoreTarget, VERB_RESTORE_FILES};
 use checkpoint_restore::execute::{
-    confirm_plan, execute_restore, ConsentToken, ExecuteArgs, RestorePlan,
+    confirm_plan, execute_restore_with, ExecuteArgs, RestoreContext, RestorePlan,
 };
 use checkpoint_restore::LiveTreeAuthority;
 use checkpoint_verbs::{RescueRef, RescueSink};
 
 const RESCUE_REF: &str = "restore-rescue@deadbeef";
+/// The rescue the RECOVERY run takes of the tree as it found it.
+const RECOVERY_RESCUE_REF: &str = "restore-rescue@feedface";
 
 struct FakeRescue {
-    panic_if_called: bool,
+    /// The ref this capture answers with.
+    ref_: &'static str,
     /// Answer the way the store rescue does for a directory that held
     /// nothing: the named sentinel, and no head.
     nothing_to_rescue: bool,
 }
 impl RescueSink for FakeRescue {
     fn capture(&self, root: &Path) -> Result<RescueRef, checkpoint_format::CheckpointError> {
-        if self.panic_if_called {
-            panic!("resume/recovery must NOT re-capture the rescue");
-        }
         if self.nothing_to_rescue {
             return Ok(RescueRef {
                 ref_: checkpoint_reconcile::NOTHING_TO_RESCUE.to_string(),
@@ -49,7 +53,7 @@ impl RescueSink for FakeRescue {
             });
         }
         Ok(RescueRef {
-            ref_: RESCUE_REF.to_string(),
+            ref_: self.ref_.to_string(),
             head: Some("restore-rescue".to_string()),
             id: None,
             digests: Some(checkpoint_restore::rescue::RescueDigests::scan(root)?),
@@ -62,6 +66,7 @@ impl TempRoot {
     fn new(tag: &str) -> Self {
         let p = std::env::temp_dir().join(format!("ckpt-rkill-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&p);
+        let _ = std::fs::remove_dir_all(blob_store(&p));
         std::fs::create_dir_all(&p).unwrap();
         TempRoot(p)
     }
@@ -69,6 +74,76 @@ impl TempRoot {
 impl Drop for TempRoot {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+        let _ = std::fs::remove_dir_all(blob_store(&self.0));
+    }
+}
+
+/// The bytes a written entry holds where it is a regular file.
+const WRITTEN_BODY: &[u8] = b"restored\n";
+
+/// The blob store of a scenario whose written entries are regular files:
+/// beside the root, never inside the tree the restore works on.
+fn blob_store(root: &Path) -> PathBuf {
+    PathBuf::from(format!("{}-blobs", root.display()))
+}
+
+/// On Windows, a seam the restore can be killed at after it wrote a link
+/// leaves a tree no recovery can rescue: capture refuses any link there
+/// (`fs/link-unsupported`, docs/HAZARDS.md W10), so `--continue` stops until
+/// the link is moved out. Those scenarios write regular files on Windows;
+/// the seams killed before any write keep their links on every platform.
+/// The children see the choice as the scenario's blob store existing.
+fn files_on_windows(t: &TempRoot) {
+    if cfg!(windows) {
+        put_blob(&blob_store(&t.0), WRITTEN_BODY);
+    }
+}
+
+fn put_blob(store: &Path, bytes: &[u8]) {
+    let hash = digest_of(bytes);
+    let shard = checkpoint_format::layout(store)
+        .objects_dir
+        .join(&hash[..2]);
+    std::fs::create_dir_all(&shard).unwrap();
+    std::fs::write(shard.join(&hash), bytes).unwrap();
+}
+
+fn digest_of(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    format!("{:x}", sha2::Sha256::digest(bytes))
+}
+
+/// The entry the plan writes at `path`: a link, or (see `files_on_windows`)
+/// a regular file read from the scenario's blob store.
+fn written_entry(root: &Path, path: &str) -> ManifestEntry {
+    if blob_store(root).exists() {
+        ManifestEntry::File {
+            path: path.into(),
+            digest: digest_of(WRITTEN_BODY),
+            size: WRITTEN_BODY.len() as u64,
+            mode: None,
+        }
+    } else {
+        ManifestEntry::Link {
+            path: path.into(),
+            target: "../elsewhere".into(),
+        }
+    }
+}
+
+/// Is the entry the plan writes at `path` there, as planned?
+fn written_as_planned(root: &Path, path: &str) -> Result<(), String> {
+    if blob_store(root).exists() {
+        return match std::fs::read(root.join(path)) {
+            Ok(bytes) if bytes == WRITTEN_BODY => Ok(()),
+            other => Err(format!(
+                "{path} should hold the written bytes, got {other:?}"
+            )),
+        };
+    }
+    match std::fs::read_link(root.join(path)) {
+        Ok(target) if target.to_str() == Some("../elsewhere") => Ok(()),
+        other => Err(format!("{path} should be the written link, got {other:?}")),
     }
 }
 
@@ -78,7 +153,8 @@ fn authority(root: &Path) -> LiveTreeAuthority {
 }
 
 /// The scenario plan shapes. Links need no blob store, so the recovery
-/// children can complete without one; the TWO-LINK variant gives the
+/// children can complete without one (where the written entries are files,
+/// `files_on_windows`, they read the scenario's); the TWO-LINK variant gives the
 /// mid-write seam two written entries to be killed between; the TWO-HUSKS
 /// variant gives the husk-pass seams two GENUINE emptied directories to be
 /// killed between.
@@ -95,7 +171,7 @@ enum PlanKind {
     TwoHusks,
 }
 
-fn make_plan(kind: PlanKind) -> RestorePlan {
+fn make_plan(root: &Path, kind: PlanKind) -> RestorePlan {
     let delete_paths = match kind {
         PlanKind::TwoDeletes => vec!["doomed.txt".to_string(), "doomed2.txt".to_string()],
         PlanKind::TwoHusks => vec!["empty-a/f.txt".to_string(), "empty-b/f.txt".to_string()],
@@ -103,19 +179,10 @@ fn make_plan(kind: PlanKind) -> RestorePlan {
     };
     let entries = match kind {
         PlanKind::TwoLinks => vec![
-            ManifestEntry::Link {
-                path: "link1.txt".into(),
-                target: "../elsewhere".into(),
-            },
-            ManifestEntry::Link {
-                path: "link2.txt".into(),
-                target: "../elsewhere".into(),
-            },
+            written_entry(root, "link1.txt"),
+            written_entry(root, "link2.txt"),
         ],
-        _ => vec![ManifestEntry::Link {
-            path: "link.txt".into(),
-            target: "../elsewhere".into(),
-        }],
+        _ => vec![written_entry(root, "link.txt")],
     };
     RestorePlan {
         source_tip: None,
@@ -202,9 +269,9 @@ fn seam_rescued_nothing_deleted() -> Result<(), String> {
     if !t.0.join("doomed.txt").exists() {
         return Err("tree was touched before any unlink may run".into());
     }
-    // ...AND IT RECOVERS: a fresh process resumes to completion, retaining
-    // the ORIGINAL rescue reference (re-capture would panic the sink).
-    assert_eq!(spawn("--restore-resume-probe", &t.0, &control, None), 0);
+    // ...AND IT RECOVERS: a fresh process supersedes the record with its own
+    // rescue, and the record keeps the ORIGINAL rescue reference.
+    assert_eq!(spawn("--restore-recover-probe", &t.0, &control, None), 0);
     recovered_final_tree(&t.0, &control, PlanKind::Single)?;
     proven()
         .lock()
@@ -215,8 +282,9 @@ fn seam_rescued_nothing_deleted() -> Result<(), String> {
 
 /// The rescue that was skipped because the directory held nothing is a
 /// reference like any other to the executor: a kill after it leaves an intent
-/// that names it, and a resume carries it forward without capturing again.
-fn nothing_to_rescue_survives_a_kill_and_a_resume() -> Result<(), String> {
+/// that names it, and the recovery keeps it as the record's origin while
+/// taking a rescue of its own.
+fn nothing_to_rescue_survives_a_kill_and_a_recovery() -> Result<(), String> {
     let (t, control) = scenario("nothing-to-rescue");
     assert_eq!(
         spawn(
@@ -243,22 +311,21 @@ fn nothing_to_rescue_survives_a_kill_and_a_resume() -> Result<(), String> {
     if !inspect_intent(&control).unwrap().blocks_fresh_restore() {
         return Err("incomplete intent must block a fresh restore".into());
     }
-    // The resume child panics if it re-captures, and exits 3 unless the
-    // outcome still carries the sentinel.
+    // The recovery child exits 3 unless it took its own rescue.
     assert_eq!(
-        spawn("--restore-resume-probe-nothing", &t.0, &control, None),
+        spawn("--restore-recover-probe-nothing", &t.0, &control, None),
         0
     );
     match inspect_intent(&control).unwrap() {
         RestoreInspection::Complete(intent) => {
             if intent.rescue_ref != checkpoint_reconcile::NOTHING_TO_RESCUE {
-                return Err(format!("sentinel lost on resume: {}", intent.rescue_ref));
+                return Err(format!("sentinel lost on recovery: {}", intent.rescue_ref));
             }
         }
         other => return Err(format!("expected a complete intent, got {other:?}")),
     }
     if t.0.join("doomed.txt").exists() {
-        return Err("resume did not finish the deletes".into());
+        return Err("recovery did not finish the deletes".into());
     }
     Ok(())
 }
@@ -292,10 +359,13 @@ fn seam_mid_delete_stops_between_unlinks() -> Result<(), String> {
     if !inspect_intent(&control).unwrap().blocks_fresh_restore() {
         return Err("incomplete intent must block fresh restore".into());
     }
-    // RECOVERY: the resume finishes the SECOND delete too.
-    assert_eq!(spawn("--restore-resume-probe-two", &t.0, &control, None), 0);
+    // RECOVERY: the superseding run finishes the SECOND delete too.
+    assert_eq!(
+        spawn("--restore-recover-probe-two", &t.0, &control, None),
+        0
+    );
     if t.0.join("doomed2.txt").exists() {
-        return Err("resume must finish the interrupted delete pass".into());
+        return Err("recovery must finish the interrupted delete pass".into());
     }
     recovered_final_tree(&t.0, &control, PlanKind::Single)?;
     proven()
@@ -330,8 +400,8 @@ fn seam_deletes_done_writes_pending() -> Result<(), String> {
         }
         other => return Err(format!("expected writing intent, got {other:?}")),
     }
-    // RECOVERY: the resume drives the write pass to completion.
-    assert_eq!(spawn("--restore-resume-probe", &t.0, &control, None), 0);
+    // RECOVERY: the superseding run drives the write pass to completion.
+    assert_eq!(spawn("--restore-recover-probe", &t.0, &control, None), 0);
     recovered_final_tree(&t.0, &control, PlanKind::Single)?;
     proven()
         .lock()
@@ -344,6 +414,7 @@ fn seam_mid_write_stops_between_writes() -> Result<(), String> {
     // A kill between two entry writes: deletes precede writes (the doomed
     // file is already gone), link#1 has landed, link#2 has NOT.
     let (t, control) = scenario("midwrite");
+    files_on_windows(&t);
     assert_eq!(
         spawn(
             "--restore-crash-probe-links",
@@ -356,10 +427,7 @@ fn seam_mid_write_stops_between_writes() -> Result<(), String> {
     if t.0.join("doomed.txt").exists() {
         return Err("delete pass should have completed before writes".into());
     }
-    match std::fs::read_link(t.0.join("link1.txt")) {
-        Ok(target) if target.to_str() == Some("../elsewhere") => {}
-        other => return Err(format!("first link should be written, got {other:?}")),
-    }
+    written_as_planned(&t.0, "link1.txt").map_err(|e| format!("first write: {e}"))?;
     if t.0.join("link2.txt").symlink_metadata().is_ok() {
         return Err("second link must be absent — killed between writes".into());
     }
@@ -374,9 +442,9 @@ fn seam_mid_write_stops_between_writes() -> Result<(), String> {
         }
         other => return Err(format!("expected writing intent, got {other:?}")),
     }
-    // RECOVERY: the resume finishes the SECOND write too — no re-capture.
+    // RECOVERY: the superseding run finishes the SECOND write too.
     assert_eq!(
-        spawn("--restore-resume-probe-links", &t.0, &control, None),
+        spawn("--restore-recover-probe-links", &t.0, &control, None),
         0
     );
     recovered_final_tree(&t.0, &control, PlanKind::TwoLinks)?;
@@ -390,6 +458,7 @@ fn seam_mid_write_stops_between_writes() -> Result<(), String> {
 fn seam_writes_done_husks_pending() -> Result<(), String> {
     // A kill AFTER every write landed but BEFORE the husk pass runs.
     let (t, control) = scenario("huskspending");
+    files_on_windows(&t);
     assert_eq!(
         spawn(
             "--restore-crash-probe",
@@ -402,10 +471,8 @@ fn seam_writes_done_husks_pending() -> Result<(), String> {
     if t.0.join("doomed.txt").exists() {
         return Err("deletes should have completed".into());
     }
-    match std::fs::read_link(t.0.join("link.txt")) {
-        Ok(target) if target.to_str() == Some("../elsewhere") => {}
-        other => return Err(format!("all writes should have landed, got {other:?}")),
-    }
+    written_as_planned(&t.0, "link.txt")
+        .map_err(|e| format!("all writes should have landed: {e}"))?;
     match inspect_intent(&control).unwrap() {
         RestoreInspection::Incomplete(intent) => {
             if intent.phase.as_str() != "writing" {
@@ -417,8 +484,8 @@ fn seam_writes_done_husks_pending() -> Result<(), String> {
         }
         other => return Err(format!("expected writing intent, got {other:?}")),
     }
-    // RECOVERY: the resume runs husks + finalize to completion.
-    assert_eq!(spawn("--restore-resume-probe", &t.0, &control, None), 0);
+    // RECOVERY: the superseding run runs husks + finalize to completion.
+    assert_eq!(spawn("--restore-recover-probe", &t.0, &control, None), 0);
     recovered_final_tree(&t.0, &control, PlanKind::Single)?;
     proven()
         .lock()
@@ -432,6 +499,7 @@ fn seam_husks_done_complete_pending() -> Result<(), String> {
     // disk — including BOTH emptied directories removed — yet the intent
     // still reads WRITING — never complete.
     let (t, control) = husk_scenario("completepending");
+    files_on_windows(&t);
     assert_eq!(
         spawn(
             "--restore-crash-probe-husks",
@@ -444,10 +512,7 @@ fn seam_husks_done_complete_pending() -> Result<(), String> {
     if t.0.join("empty-a").exists() || t.0.join("empty-b").exists() {
         return Err("the husk pass should have completed before the seam".into());
     }
-    match std::fs::read_link(t.0.join("link.txt")) {
-        Ok(target) if target.to_str() == Some("../elsewhere") => {}
-        other => return Err(format!("writes should have landed, got {other:?}")),
-    }
+    written_as_planned(&t.0, "link.txt").map_err(|e| format!("writes should have landed: {e}"))?;
     match inspect_intent(&control).unwrap() {
         RestoreInspection::Incomplete(intent) => {
             if intent.phase.as_str() != "writing" {
@@ -460,9 +525,9 @@ fn seam_husks_done_complete_pending() -> Result<(), String> {
         RestoreInspection::Complete(_) => return Err("intent must NOT be complete yet".into()),
         other => return Err(format!("expected an intent, got {other:?}")),
     }
-    // RECOVERY: the resume only marks Complete — nothing else to redo.
+    // RECOVERY: the superseding run finds nothing left but to finish.
     assert_eq!(
-        spawn("--restore-resume-probe-husks", &t.0, &control, None),
+        spawn("--restore-recover-probe-husks", &t.0, &control, None),
         0
     );
     recovered_final_tree(&t.0, &control, PlanKind::TwoHusks)?;
@@ -478,6 +543,7 @@ fn seam_mid_husk_stops_between_rmdirs() -> Result<(), String> {
     // emptied directory is GONE, the second is STILL PRESENT, and the
     // durable intent reads WRITING.
     let (t, control) = husk_scenario("midhusk");
+    files_on_windows(&t);
     assert_eq!(
         spawn(
             "--restore-crash-probe-husks",
@@ -504,13 +570,13 @@ fn seam_mid_husk_stops_between_rmdirs() -> Result<(), String> {
         }
         other => return Err(format!("expected writing intent, got {other:?}")),
     }
-    // RECOVERY: the resume removes the SECOND husk too and completes.
+    // RECOVERY: the superseding run removes the SECOND husk too and completes.
     assert_eq!(
-        spawn("--restore-resume-probe-husks", &t.0, &control, None),
+        spawn("--restore-recover-probe-husks", &t.0, &control, None),
         0
     );
     if t.0.join("empty-b").exists() {
-        return Err("resume must finish the interrupted husk pass".into());
+        return Err("recovery must finish the interrupted husk pass".into());
     }
     recovered_final_tree(&t.0, &control, PlanKind::TwoHusks)?;
     proven()
@@ -521,8 +587,8 @@ fn seam_mid_husk_stops_between_rmdirs() -> Result<(), String> {
 }
 
 /// The shared post-recovery end state: every planned effect landed, the
-/// intent reads COMPLETE with the ORIGINAL rescue ref, and it no longer
-/// blocks a future restore.
+/// intent reads COMPLETE with the ORIGINAL rescue ref and the recovery's own
+/// rescue listed beside it, and it no longer blocks a future restore.
 fn recovered_final_tree(root: &Path, control: &Path, kind: PlanKind) -> Result<(), String> {
     if root.join("doomed.txt").exists() || root.join("doomed2.txt").exists() {
         return Err("final tree still holds doomed files".into());
@@ -537,14 +603,7 @@ fn recovered_final_tree(root: &Path, control: &Path, kind: PlanKind) -> Result<(
         _ => vec!["link.txt"],
     };
     for link in links {
-        match std::fs::read_link(root.join(link)) {
-            Ok(target) => {
-                if target.to_str() != Some("../elsewhere") {
-                    return Err(format!("{link} target wrong"));
-                }
-            }
-            Err(e) => return Err(format!("{link} written: {e}")),
-        }
+        written_as_planned(root, link)?;
     }
     match inspect_intent(control).unwrap() {
         RestoreInspection::Complete(intent) => {
@@ -553,6 +612,15 @@ fn recovered_final_tree(root: &Path, control: &Path, kind: PlanKind) -> Result<(
             }
             if intent.finished_at.is_none() {
                 return Err("complete intent has no finished_at".into());
+            }
+            let later: Vec<String> = intent
+                .lineage
+                .map(|l| l.later_rescues.into_iter().map(|r| r.rescue_ref).collect())
+                .unwrap_or_default();
+            if later != [RECOVERY_RESCUE_REF] {
+                return Err(format!(
+                    "the recovery's own rescue is not listed: {later:?}"
+                ));
             }
         }
         other => {
@@ -592,60 +660,81 @@ type CrashCase = (&'static str, fn() -> Result<(), String>);
 
 // ---- crash-child entry points ----------------------------------------------
 
-fn build_args(control: &Path, resume: bool) -> ExecuteArgs {
+fn build_args(control: &Path) -> ExecuteArgs {
     ExecuteArgs {
         control_dir: control.to_path_buf(),
-        resume,
         dry_run: false,
     }
 }
 
-fn run_executor(root: &Path, control: &Path, kind: PlanKind, resume: bool) {
-    run_executor_as(root, control, kind, resume, false)
+fn run_executor(root: &Path, control: &Path, kind: PlanKind, recover: bool) {
+    run_executor_as(root, control, kind, recover, false)
 }
 
+/// A FIRST run records what it is for (so the record can be superseded); a
+/// RECOVERY run supersedes the record it finds, exactly as `--continue`
+/// does: fresh consent, its own rescue, the record's origin kept.
 fn run_executor_as(
     root: &Path,
     control: &Path,
     kind: PlanKind,
-    resume: bool,
+    recover: bool,
     nothing_to_rescue: bool,
 ) {
     let auth = authority(root);
-    let plan = make_plan(kind);
-    // The SAME plan is rebuilt deterministically here, so the token binds
-    // identically across processes — exactly what resume binding demands.
-    // On a RESUME no new confirmation input is reachable: the receipt comes
-    // from the recorded intent. Fresh children DO mint one.
-    // On a RESUME no new confirmation input exists or is reachable: the
-    // receipt lives in the recorded intent. Fresh children mint one.
-    let token: Option<ConsentToken> = if resume {
-        None
+    let plan = make_plan(root, kind);
+    let token = confirm_plan(&auth, &plan, None, DEFAULT_DELETE_THRESHOLDS, true).unwrap();
+    let ctx = if recover {
+        let prior = match inspect_intent(control).unwrap() {
+            RestoreInspection::Incomplete(prior) => *prior,
+            other => {
+                eprintln!("FAILED: recovery found no interrupted record: {other:?}");
+                std::process::exit(5);
+            }
+        };
+        RestoreContext {
+            target: None,
+            supersede: Some(prior),
+        }
     } else {
-        Some(confirm_plan(&auth, &plan, None, DEFAULT_DELETE_THRESHOLDS, true).unwrap())
+        RestoreContext {
+            target: Some(RestoreTarget {
+                verb: VERB_RESTORE_FILES.to_string(),
+                target_id: "1".repeat(64),
+                target_head: None,
+                target_ref: "main".to_string(),
+                scope: None,
+            }),
+            supersede: None,
+        }
     };
-    let args = build_args(control, resume);
-    match execute_restore::<FakeRescue>(
+    let args = build_args(control);
+    let sink = FakeRescue {
+        ref_: if recover {
+            RECOVERY_RESCUE_REF
+        } else {
+            RESCUE_REF
+        },
+        // A recovery takes a real rescue of the tree it finds.
+        nothing_to_rescue: nothing_to_rescue && !recover,
+    };
+    let blobs = blob_store(root)
+        .exists()
+        .then(|| checkpoint_cas::BlobReader::new(&checkpoint_format::layout(blob_store(root))));
+    match execute_restore_with::<FakeRescue>(
         &auth,
         &plan,
         &args,
-        token.as_ref(),
-        Some(&FakeRescue {
-            panic_if_called: resume,
-            nothing_to_rescue,
-        }),
-        None,
+        Some(&token),
+        Some(&sink),
+        blobs.as_ref(),
         None,
         DEFAULT_DELETE_THRESHOLDS,
+        &ctx,
     ) {
         Ok(outcome) => {
-            let expected = if nothing_to_rescue {
-                checkpoint_reconcile::NOTHING_TO_RESCUE
-            } else {
-                RESCUE_REF
-            };
-            if resume && outcome.rescue_ref.as_deref() != Some(expected) {
-                eprintln!("FAILED: original rescue ref not retained");
+            if recover && outcome.rescue_ref.as_deref() != Some(RECOVERY_RESCUE_REF) {
+                eprintln!("FAILED: the recovery did not take its own rescue");
                 std::process::exit(3);
             }
         }
@@ -669,13 +758,19 @@ fn main() {
             "--restore-crash-probe-nothing" => {
                 run_executor_as(root, control, PlanKind::Single, false, true)
             }
-            "--restore-resume-probe-nothing" => {
+            "--restore-recover-probe-nothing" => {
                 run_executor_as(root, control, PlanKind::Single, true, true)
             }
-            "--restore-resume-probe" => run_executor(root, control, PlanKind::Single, true),
-            "--restore-resume-probe-two" => run_executor(root, control, PlanKind::TwoDeletes, true),
-            "--restore-resume-probe-links" => run_executor(root, control, PlanKind::TwoLinks, true),
-            "--restore-resume-probe-husks" => run_executor(root, control, PlanKind::TwoHusks, true),
+            "--restore-recover-probe" => run_executor(root, control, PlanKind::Single, true),
+            "--restore-recover-probe-two" => {
+                run_executor(root, control, PlanKind::TwoDeletes, true)
+            }
+            "--restore-recover-probe-links" => {
+                run_executor(root, control, PlanKind::TwoLinks, true)
+            }
+            "--restore-recover-probe-husks" => {
+                run_executor(root, control, PlanKind::TwoHusks, true)
+            }
             _ => {}
         }
         return;
@@ -683,8 +778,8 @@ fn main() {
 
     let cases: Vec<CrashCase> = vec![
         (
-            "a skipped rescue (nothing to rescue) survives a kill AND a resume",
-            nothing_to_rescue_survives_a_kill_and_a_resume,
+            "a skipped rescue (nothing to rescue) survives a kill AND a recovery",
+            nothing_to_rescue_survives_a_kill_and_a_recovery,
         ),
         (
             "seam rescued-nothing-deleted kills AND recovers",

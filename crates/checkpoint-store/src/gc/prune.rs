@@ -12,8 +12,13 @@
 //! no longer exist.
 //!
 //! Never removed: a run without `done.json` (unfinished — its receipts are
-//! the recovery input of the next run), and a run whose receipts cannot be
-//! read or summarized (we will not destroy evidence we could not copy).
+//! the recovery input of the next run), a run whose receipts cannot be
+//! read or summarized (we will not destroy evidence we could not copy), and
+//! a run holding a `salvage-<pack>.json` receipt: recovery salvaged a pack
+//! none of whose stranded copies was intact, and those damaged copies (which
+//! may still hold most bytes of the objects it names unrecoverable) stay
+//! until an operator removes the receipt (STORE-FORMAT §11.5). Such a run
+//! is neither counted nor removed.
 //! Removal is handle-relative through the store authority, entry by entry;
 //! a plain recursive delete by pathname is exactly what this store's
 //! deletion discipline forbids. `done.json` goes LAST so a crash mid-removal
@@ -113,6 +118,14 @@ fn survey(
         else {
             continue;
         };
+        // Salvage evidence: kept until an operator releases it (not counted).
+        if holds_salvage_evidence(authority, run)? {
+            skipped.push(PruneSkip {
+                run: run.to_string(),
+                reason: SALVAGE_EVIDENCE,
+            });
+            continue;
+        }
         let done = std::str::from_utf8(&bytes)
             .ok()
             .and_then(|text| parse_plain_json(text.trim()).ok())
@@ -134,6 +147,27 @@ fn survey(
         }
     }
     Ok(finished)
+}
+
+/// The skip reason for a run kept for its salvage evidence.
+const SALVAGE_EVIDENCE: &str = "salvage-evidence";
+
+/// Does `gc/<run>/` hold a `salvage-<pack>.json` receipt?
+fn holds_salvage_evidence(
+    authority: &PlatformRootedDir,
+    run: &str,
+) -> Result<bool, CheckpointError> {
+    let Some(entries) =
+        authority.read_dir_bounded(&format!("gc/{run}"), ByteBudget::DIR_ENTRIES)?
+    else {
+        return Ok(false);
+    };
+    Ok(entries.iter().any(|entry| {
+        entry
+            .name
+            .to_str()
+            .is_some_and(|name| name.starts_with("salvage-") && name.ends_with(".json"))
+    }))
 }
 
 /// Everything the ledger records about one run, or a refusal to summarize.
@@ -399,6 +433,13 @@ pub(crate) fn lines(outcome: &PruneOutcome) -> Vec<String> {
         ));
     }
     for skip in &outcome.skipped {
+        if skip.reason == SALVAGE_EVIDENCE {
+            lines.push(format!(
+                "-- kept GC receipt run {}: it holds the damaged copies of a salvaged pack (gc/{}/salvage-*.json names what could not be recovered); remove that receipt by hand to release the run (docs/STORE-FORMAT.md §11.5).",
+                skip.run, skip.run
+            ));
+            continue;
+        }
         lines.push(format!(
             "-- kept GC receipt run {} ({}): receipts are never removed unless they could be summarized first.",
             skip.run, skip.reason

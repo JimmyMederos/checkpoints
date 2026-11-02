@@ -136,7 +136,7 @@ fn the_restore_refusal_tells_the_truth_and_its_steps_work() {
         // review 2, item 6: this sentence could be dropped unnoticed).
         assert!(
             out.stderr
-                .contains("Do not run `ckpt save` until one has finished"),
+                .contains("Do not run `ckpt save` there until one has finished"),
             "{args:?}: {}",
             out.stderr
         );
@@ -203,4 +203,159 @@ fn an_unreadable_restore_record_blocks_restore_and_save_alike() {
     assert_eq!(log_lines(&temp.0), before_log);
     // The record itself is untouched: the evidence is kept.
     assert_eq!(std::fs::read(&record).unwrap(), b"{\"phase\":");
+}
+
+/// A restore into a scratch directory, killed part way.
+fn interrupted_scratch(tag: &str) -> TempDir {
+    interrupted_into(tag, "scratch")
+}
+
+/// A restore into `rel` (under the temp dir), killed part way.
+fn interrupted_into(tag: &str, rel: &str) -> TempDir {
+    let temp = TempDir::new(tag);
+    initialize(&temp.0, false);
+    std::fs::create_dir_all(temp.0.join(rel)).unwrap();
+    std::fs::write(
+        temp.0.join(rel).join("stray.txt"),
+        b"not in the checkpoint\n",
+    )
+    .unwrap();
+    let root = format!("./{rel}");
+    let killed = run_crash(
+        &temp.0,
+        "restore:mid-write",
+        &[
+            "restore-files",
+            "main",
+            "--root",
+            &root,
+            "--accept-different-root",
+            "--confirm-unusual",
+            "--yes",
+        ],
+    );
+    assert_ne!(killed.code, 0, "{}", killed.stderr);
+    assert!(temp
+        .0
+        .join(".checkpoints/restore/restore-intent.json")
+        .exists());
+    temp
+}
+
+/// HAZARDS H135 (review): the restored directory's ancestors were walked by
+/// NAME. Move an ancestor of it into the project and leave a symlink at the
+/// old path: the recorded path still opens the same directory (its identity
+/// matches), but its lexical ancestors never include the project, so a save
+/// of the project was allowed and recorded the half-restored mixture.
+#[cfg(unix)]
+#[test]
+fn a_save_around_a_restored_directory_reached_through_a_symlink_is_refused() {
+    let temp = interrupted_into("interrupted-moved-ancestor", "a/scratch");
+    std::fs::rename(temp.0.join("a"), temp.0.join("work/a")).unwrap();
+    std::os::unix::fs::symlink(temp.0.join("work/a"), temp.0.join("a")).unwrap();
+    assert!(temp.0.join("a/scratch").is_dir());
+    let before_log = log_lines(&temp.0);
+    let out = save(&temp.0, "would hold the half-restored tree");
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.contains("save/interrupted-restore-present"),
+        "{}",
+        out.stderr
+    );
+    assert_eq!(log_lines(&temp.0), before_log, "no checkpoint was written");
+}
+
+/// HAZARDS H135: one killed restore into ANY directory froze every save in
+/// the store. The record blocks a save only for what it protects: the
+/// half-restored directory (a save of it, inside it, or around it would
+/// record the mixture) and the heads the resolution relies on. The project
+/// beside it saves.
+#[test]
+fn a_save_beside_an_interrupted_restore_is_not_blocked_but_one_over_it_is() {
+    let temp = interrupted_scratch("interrupted-beside");
+    std::fs::write(temp.0.join("work/one.txt"), b"edited in the project\n").unwrap();
+    let before_log = log_lines(&temp.0);
+    let out = save(&temp.0, "the project, beside the restore");
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(log_lines(&temp.0), before_log + 1);
+
+    let before_log = log_lines(&temp.0);
+    for root in ["./scratch", "."] {
+        let out = run(
+            &temp.0,
+            &["save", "--root", root, "--store", ".checkpoints", "-m", "x"],
+        );
+        assert_eq!(out.code, 1, "{root}: {}{}", out.stdout, out.stderr);
+        assert!(
+            out.stderr.contains("save/interrupted-restore-present"),
+            "{root}: {}",
+            out.stderr
+        );
+    }
+    assert_eq!(log_lines(&temp.0), before_log, "no checkpoint was written");
+}
+
+/// HAZARDS H135: the refusal was one ~400-word line, and with no ref typed it
+/// spelled the by-hand command `ckpt restore-files ""`. It is a few short
+/// lines that name `--continue` and `--abort` first.
+#[test]
+fn the_interrupted_restore_refusal_is_short_and_names_the_way_out() {
+    let temp = interrupted_scratch("interrupted-words");
+    let out = run(
+        &temp.0,
+        &["save", "--root", "./scratch", "--store", ".checkpoints"],
+    );
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    let text = &out.stderr;
+    assert!(text.contains("ckpt restore-files --continue"), "{text}");
+    assert!(text.contains("ckpt restore-files --abort"), "{text}");
+    assert!(text.contains("pre-restore-"), "{text}");
+    assert!(!text.contains("\"\""), "an empty ref: {text}");
+    assert!(text.lines().count() >= 4, "multi-line: {text}");
+    for line in text.lines() {
+        assert!(
+            line.chars().count() <= 400,
+            "a line of {} characters: {line}",
+            line.chars().count()
+        );
+    }
+}
+
+/// `--continue` refusing a different root named the API field
+/// (`accept_different_root`), and the unusual-delete-set refusal never named
+/// `--confirm-unusual`. Both name the flag the person types.
+#[test]
+fn the_override_refusals_name_the_flags() {
+    let temp = interrupted_scratch("interrupted-flags");
+    let out = run(&temp.0, &["restore-files", "--continue", "--dry-run"]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("files/root-mismatch"), "{}", out.stderr);
+    assert!(
+        out.stderr.contains("--accept-different-root"),
+        "{}",
+        out.stderr
+    );
+
+    let fresh = TempDir::new("unusual-flag");
+    initialize(&fresh.0, false);
+    std::fs::create_dir_all(fresh.0.join("scratch")).unwrap();
+    std::fs::write(fresh.0.join("scratch/stray.txt"), b"x\n").unwrap();
+    let out = run(
+        &fresh.0,
+        &[
+            "restore-files",
+            "main",
+            "--root",
+            "./scratch",
+            "--accept-different-root",
+            "--yes",
+        ],
+    );
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.contains("restore/unusual-delete-set"),
+        "{}",
+        out.stderr
+    );
+    assert!(out.stderr.contains("--confirm-unusual"), "{}", out.stderr);
 }

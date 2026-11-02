@@ -71,11 +71,7 @@ pub fn new_unit(workspace_id: &str) -> Result<String, CheckpointError> {
 
 /// Is a user systemd reachable (what `ws run` needs)? `Err` says why not.
 pub fn user_systemd() -> Result<(), String> {
-    let out = Command::new("systemctl")
-        .args(["--user", "show", "--property=Version", "--value"])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|err| format!("systemctl could not be run: {err}"))?;
+    let out = systemctl(&["--user", "show", "--property=Version", "--value"])?;
     if out.status.success() && !out.stdout.trim_ascii().is_empty() {
         Ok(())
     } else {
@@ -86,24 +82,51 @@ pub fn user_systemd() -> Result<(), String> {
     }
 }
 
+/// The `systemd-run` arguments that make it pass the command's arguments
+/// on as given. systemd 254 and later expand `$NAME`, `${NAME}` and `$$` in
+/// a scope's command line, and gained `--expand-environment=` in the same
+/// release to turn that off; an older one expands nothing and has no such
+/// option. So the option is passed exactly when `systemd-run --help` lists
+/// it. `Err` when systemd-run could not be asked: then whether it expands
+/// cannot be told.
+pub fn systemd_run_verbatim_args() -> Result<Vec<&'static str>, String> {
+    let mut command = Command::new("systemd-run");
+    command
+        .arg("--help")
+        .env("SYSTEMD_PAGER", "cat")
+        .stdin(Stdio::null());
+    let out = crate::git::output_within(&mut command, crate::git::subprocess_timeout_secs())
+        .map_err(|err| err.reason("systemd-run"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "systemd-run --help failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(
+        if String::from_utf8_lossy(&out.stdout).contains("--expand-environment") {
+            vec!["--expand-environment=no"]
+        } else {
+            Vec::new()
+        },
+    )
+}
+
 /// Ask systemd about `unit`. Only "not found" and "inactive or failed with
 /// no process left" read as [`ScopeState::Ended`]; any error, any unknown
-/// state, and an active scope (empty or not) are not.
+/// state, and an active scope (empty or not) are not. A systemctl that does
+/// not answer in time is stopped, and that is cannot-tell too.
 pub fn scope_state(unit: &str) -> ScopeState {
-    let out = match Command::new("systemctl")
-        .args([
-            "--user",
-            "show",
-            "--property=LoadState",
-            "--property=ActiveState",
-            "--property=ControlGroup",
-            unit,
-        ])
-        .stdin(Stdio::null())
-        .output()
-    {
+    let out = match systemctl(&[
+        "--user",
+        "show",
+        "--property=LoadState",
+        "--property=ActiveState",
+        "--property=ControlGroup",
+        unit,
+    ]) {
         Ok(out) => out,
-        Err(err) => return ScopeState::CannotTell(format!("systemctl could not be run: {err}")),
+        Err(why) => return ScopeState::CannotTell(why),
     };
     if !out.status.success() {
         return ScopeState::CannotTell(format!(
@@ -116,6 +139,16 @@ pub fn scope_state(unit: &str) -> ScopeState {
             .map(|text| text.lines().filter(|l| !l.trim().is_empty()).count() as u64)
             .map_err(|err| err.to_string())
     })
+}
+
+/// Run `systemctl <args>` with the subprocess deadline
+/// ([`crate::git::SUBPROCESS_TIMEOUT_ENV`]). `Err` says why there is no
+/// answer.
+fn systemctl(args: &[&str]) -> Result<std::process::Output, String> {
+    let mut command = Command::new("systemctl");
+    command.args(args).stdin(Stdio::null());
+    crate::git::output_within(&mut command, crate::git::subprocess_timeout_secs())
+        .map_err(|err| err.reason("systemctl"))
 }
 
 /// The decision, apart from where its inputs come from (`show` output and a

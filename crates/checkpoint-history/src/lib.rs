@@ -106,7 +106,7 @@ pub use records::{
     assert_acyclic_chain, EntryState, ReadEntry, RecordStoreReader, TraverseResult, TRAVERSE_LIMIT,
 };
 pub use store::{Resolution, ResolutionKind, StoreReader};
-pub use store_fs::StoreFs;
+pub use store_fs::{StoreFs, StreamedLines};
 pub use window::{
     apply_hide_window, classify_age, render_hide_window, AgeVerdict, WindowReceipt,
     HISTORY_HIDE_WINDOW_MS,

@@ -62,8 +62,8 @@ pub use publish::{PublishedReceipt, Publisher, RepairedObject};
 pub use rand::{fill_random_from, random_bytes_from, EntropySource, GetrandomSource};
 pub use record::{MintArgs, MintedRecord, RecordWriter};
 pub use save::{
-    checkpoint, checkpoint_if_changed, save_prefix, CheckpointArgs, CheckpointReceipt, SaveArgs,
-    SaveReceipt,
+    checkpoint, checkpoint_if_changed, checkpoint_onto_existing_head, save_prefix, CheckpointArgs,
+    CheckpointReceipt, SaveArgs, SaveReceipt,
 };
 pub mod verbs;
 pub use travel::{

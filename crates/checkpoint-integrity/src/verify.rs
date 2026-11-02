@@ -79,6 +79,14 @@ pub fn classify_error_code(code: &str) -> &'static str {
     evidence::classify_error_code(code)
 }
 
+/// Verify's verdict for a typed refusal, for the other verdict verb (prove)
+/// to classify the same failure the same way.
+pub(crate) fn classify_checkpoint_error(
+    error: &checkpoint_format::CheckpointError,
+) -> &'static str {
+    evidence::classify_checkpoint_error(error)
+}
+
 pub fn verify_store(
     store: &StoreReader,
     key_provider: Option<&dyn KeyProvider>,

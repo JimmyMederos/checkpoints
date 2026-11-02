@@ -468,6 +468,255 @@ fn duplicate_pending_targets_refuse_before_any_recovery_write() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// H130: two pending runs may claim one target (two interrupted runs), but
+/// stranded copies that disagree byte for byte are not one object restored
+/// twice: refuse before any recovery write, both copies kept as evidence.
+#[test]
+fn two_runs_stranding_conflicting_bytes_for_one_target_refuse() {
+    let root = fixture();
+    let id = current_record(&root);
+    let record_rel = format!("records/{}/{}.json", &id[..2], id);
+    let record_path = root.join(&record_rel);
+    let before = std::fs::read(&record_path).unwrap();
+    // The same record, re-serialized: it still verifies (hashes are over the
+    // parsed object) but its bytes differ.
+    let mut reformatted = before.clone();
+    reformatted.push(b'\n');
+    let row = JsonValue::Object(JsonObject::from([
+        ("verdict", JsonValue::from("collectable")),
+        ("kind", JsonValue::from("record")),
+        ("id", JsonValue::from(id.as_str())),
+    ]));
+    let line = stringify_plain_json(&row).unwrap();
+    let mut staged = Vec::new();
+    for (run, bytes) in [("run-a", &before), ("run-b", &reformatted)] {
+        let dir = root.join("gc").join(run);
+        std::fs::create_dir_all(dir.join("removals")).unwrap();
+        std::fs::write(dir.join("decisions.jsonl"), format!("{line}\n")).unwrap();
+        let path = dir.join("removals").join(format!("record-{id}"));
+        std::fs::write(&path, bytes).unwrap();
+        staged.push((path, bytes.clone()));
+    }
+    std::fs::remove_file(&record_path).unwrap();
+    let error = with_clock("4102444800000", || {
+        garbage_collect(GcRequest {
+            root: root.clone(),
+            consented: true,
+            project_id: None,
+        })
+        .unwrap_err()
+    });
+    assert_eq!(error.code, "gc/cannot-assess");
+    assert_eq!(
+        error.message,
+        "pending GC runs stranded conflicting bytes for the same canonical target"
+    );
+    assert!(!record_path.exists());
+    for (path, bytes) in staged {
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+    assert!(!root.join("gc/run-a/done.json").exists());
+    assert!(!root.join("gc/run-b/done.json").exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// One pending run named `run` that meant to replace pack `name` and was
+/// killed with `bytes` stranded under its transition name.
+fn strand_pack(root: &std::path::Path, run: &str, name: &str, bytes: &[u8]) -> std::path::PathBuf {
+    let dir = root.join("gc").join(run);
+    std::fs::create_dir_all(dir.join("removals")).unwrap();
+    let row = JsonValue::Object(JsonObject::from([
+        ("record_type", JsonValue::from("checkpoint-gc-pack")),
+        ("run", JsonValue::from(run)),
+        ("pack", JsonValue::from(name)),
+    ]));
+    std::fs::write(
+        dir.join("packs.jsonl"),
+        format!("{}\n", stringify_plain_json(&row).unwrap()),
+    )
+    .unwrap();
+    let staged = dir.join("removals").join(format!("pack-{name}"));
+    std::fs::write(&staged, bytes).unwrap();
+    staged
+}
+
+/// H130 follow-up: a pack's name is the hash of its INDEX, so opening a
+/// stranded copy proves its index, not its body. A copy whose entry bytes
+/// rotted still opened, and recovery restored whichever validated copy it
+/// met first — run A's rotted one over run B's good one. Recovery now
+/// verifies every entry (header and content hash): any copy that verifies
+/// is restored (bytes the index does not cover may differ between copies;
+/// every one serves the same verified objects). When none verifies, GC is
+/// not wedged: the entries that verify in any copy are salvaged as loose
+/// objects, the copies stay where they are, and the objects no copy holds
+/// intact are named in a receipt and in the outcome.
+#[test]
+fn a_stranded_pack_whose_body_rotted_is_never_restored() {
+    // The first loose blob of the fixture: REACHABLE from its records.
+    let survivor = |root: &std::path::Path| {
+        std::fs::read_dir(root.join("objects"))
+            .unwrap()
+            .flat_map(|shard| std::fs::read_dir(shard.unwrap().path()).unwrap())
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.is_file())
+            .unwrap()
+    };
+    let gc_once = |root: &std::path::Path| {
+        with_clock("4102444800000", || {
+            garbage_collect(GcRequest {
+                root: root.to_path_buf(),
+                consented: true,
+                project_id: None,
+            })
+        })
+    };
+    let header = checkpoint_cas::pack::HEADER_LEN as usize;
+    let entry_header = checkpoint_cas::pack::ENTRY_HEADER_LEN as usize;
+
+    // Run A's copy rotted, run B's is good: B's is restored.
+    let root = fixture();
+    let bytes = std::fs::read(survivor(&root)).unwrap();
+    let (good, name) = checkpoint_cas::pack::encode_pack(&[(&bytes, 1_000)]);
+    let mut rotted = good.clone();
+    rotted[header + entry_header] ^= 0xff;
+    strand_pack(&root, "run-a", &name, &rotted);
+    strand_pack(&root, "run-b", &name, &good);
+    gc_once(&root).unwrap();
+    let canonical = root.join("objects/pack").join(format!("{name}.pack"));
+    assert!(
+        std::fs::read(&canonical).unwrap() == good,
+        "the verified copy is restored, not the rotted one"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+
+    // The only copy has one rotted entry: the intact entry (the reachable
+    // object, here held only by this pack) is salvaged as a loose object,
+    // the rotted one is named, the copy is kept, and GC goes on.
+    let root = fixture();
+    let survivor_path = survivor(&root);
+    let bytes = std::fs::read(&survivor_path).unwrap();
+    let orphan = b"an orphan the run meant to collect\n".to_vec();
+    let orphan_id = checkpoint_format::sha256_hex(&orphan);
+    let (good, name) = checkpoint_cas::pack::encode_pack(&[(&bytes, 1_000), (&orphan, 1_000)]);
+    let mut rotted = good.clone();
+    rotted[header + entry_header + bytes.len() + entry_header] ^= 0xff;
+    std::fs::remove_file(&survivor_path).unwrap();
+    let staged = strand_pack(&root, "gc-0-old", &name, &rotted);
+    let outcome = gc_once(&root).expect("a rotted entry does not wedge GC");
+    assert!(
+        std::fs::read(&survivor_path).unwrap() == bytes,
+        "the intact entry is back at its loose address"
+    );
+    assert!(!root
+        .join("objects/pack")
+        .join(format!("{name}.pack"))
+        .exists());
+    assert!(
+        std::fs::read(&staged).unwrap() == rotted,
+        "the copy is kept"
+    );
+    let salvage = outcome
+        .payload
+        .get("pack_salvage")
+        .and_then(JsonValue::as_array)
+        .expect("the salvage is reported");
+    assert_eq!(salvage.len(), 1);
+    let row = salvage[0].as_object().unwrap();
+    assert_eq!(row.get("pack"), Some(&JsonValue::from(name.as_str())));
+    assert_eq!(
+        row.get("unrecoverable"),
+        Some(&JsonValue::Array(vec![JsonValue::from(orphan_id.as_str())]))
+    );
+    assert!(root.join("gc/gc-0-old/done.json").exists());
+    assert!(root
+        .join("gc/gc-0-old")
+        .join(format!("salvage-{name}.json"))
+        .is_file());
+    gc_once(&root).expect("and GC stays usable");
+    // The damaged copies (which may still hold most bytes of the objects
+    // named unrecoverable) and the receipt naming them outlive receipt
+    // retention: enough further runs to prune gc-0-old many times over leave
+    // both in place, and the run is reported kept, with the reason.
+    let receipt = root
+        .join("gc/gc-0-old")
+        .join(format!("salvage-{name}.json"));
+    let mut last = None;
+    for _ in 0..12 {
+        last = Some(gc_once(&root).expect("GC keeps working"));
+    }
+    assert!(
+        std::fs::read(&staged).unwrap() == rotted,
+        "the copy outlives retention"
+    );
+    assert!(receipt.is_file(), "the receipt outlives retention");
+    let retention = last
+        .unwrap()
+        .payload
+        .get("sweep")
+        .and_then(|sweep| sweep.as_object()?.get("receipt_retention").cloned())
+        .expect("retention payload");
+    let skipped = retention
+        .as_object()
+        .and_then(|r| r.get("skipped"))
+        .and_then(JsonValue::as_array)
+        .expect("skipped runs");
+    assert!(
+        skipped.iter().any(|row| {
+            let row = row.as_object().unwrap();
+            row.get("run") == Some(&JsonValue::from("gc-0-old"))
+                && row.get("reason") == Some(&JsonValue::from("salvage-evidence"))
+        }),
+        "gc-0-old is kept for its salvage evidence: {skipped:?}"
+    );
+    // Removing the receipt by hand releases the run to ordinary retention.
+    std::fs::remove_file(&receipt).unwrap();
+    gc_once(&root).unwrap();
+    assert!(!root.join("gc/gc-0-old").exists(), "released, then pruned");
+    std::fs::remove_dir_all(root).unwrap();
+
+    // Two runs each hold a rotted copy: every run holding a copy keeps the
+    // receipt, so retention keeps BOTH copies, not only the first run's.
+    let root = fixture();
+    let survivor_path = survivor(&root);
+    let bytes = std::fs::read(&survivor_path).unwrap();
+    let orphan = b"another orphan the runs meant to collect\n".to_vec();
+    let (good, name) = checkpoint_cas::pack::encode_pack(&[(&bytes, 1_000), (&orphan, 1_000)]);
+    let mut rotted = good.clone();
+    rotted[header + entry_header + bytes.len() + entry_header] ^= 0xff;
+    std::fs::remove_file(&survivor_path).unwrap();
+    let staged_a = strand_pack(&root, "gc-0-old-a", &name, &rotted);
+    let staged_b = strand_pack(&root, "gc-0-old-b", &name, &rotted);
+    gc_once(&root).expect("salvage across two runs");
+    for _ in 0..12 {
+        gc_once(&root).expect("GC keeps working");
+    }
+    for (run, staged) in [("gc-0-old-a", &staged_a), ("gc-0-old-b", &staged_b)] {
+        assert!(staged.is_file(), "{run}'s copy outlives retention");
+        assert!(
+            root.join("gc")
+                .join(run)
+                .join(format!("salvage-{name}.json"))
+                .is_file(),
+            "{run} holds the receipt"
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+
+    // Two copies that both verify but differ in a header byte no index
+    // covers: either serves the same verified objects, so one is restored.
+    let root = fixture();
+    let bytes = std::fs::read(survivor(&root)).unwrap();
+    let (good, name) = checkpoint_cas::pack::encode_pack(&[(&bytes, 1_000)]);
+    let mut other = good.clone();
+    other[12] ^= 0x01;
+    strand_pack(&root, "run-a", &name, &good);
+    strand_pack(&root, "run-b", &name, &other);
+    gc_once(&root).unwrap();
+    let restored = std::fs::read(root.join("objects/pack").join(format!("{name}.pack"))).unwrap();
+    assert!(restored == good || restored == other);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn receipt_rows_keep_exact_field_order_and_done_discriminator() {
     let root = fixture();

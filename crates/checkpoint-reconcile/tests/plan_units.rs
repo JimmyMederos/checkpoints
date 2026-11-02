@@ -56,15 +56,18 @@ fn observation(entries: Vec<ObservedEntry>) -> TreeObservation {
 }
 
 /// The planner is pure, so these units pin it under the POSIX policy (a case
-/// sensitive destination whose modes are observable), whatever platform runs
-/// them. The platform default differs on Windows (`ReconcilePolicy::default`:
-/// case-insensitive, modes unobservable) and is pinned by the Windows tests
-/// at the end of this file.
+/// sensitive destination whose modes are observable, whose boundaries compare
+/// exactly and which has no short-name aliases), whatever platform runs them.
+/// Every name rule is spelled out: the platform default differs on Windows
+/// (`ReconcilePolicy::default`: case-insensitive, folded boundaries, aliases
+/// refused, modes unobservable) and is pinned by the Windows test below.
 fn posix_policy() -> ReconcilePolicy {
     ReconcilePolicy {
         case_insensitive: false,
         fold_destination_dirs: false,
         ntfs_names: false,
+        fold_boundaries: false,
+        refuse_aliases: false,
         mode_observable: true,
         ..ReconcilePolicy::default()
     }
@@ -753,13 +756,31 @@ fn other_vcs_metadata_and_the_root_workspace_marker_are_protected_too() {
 
 /// On Windows the default policy is the platform's: names fold case (NTFS) and
 /// a mode claim is never planned (Windows observes no POSIX modes, so a
-/// "differs" verdict would be invented).
+/// "differs" verdict would be invented). It protects at least what a
+/// case-insensitive destination on Linux does: boundaries fold and 8.3
+/// short-name aliases are refused (W23), with no filesystem asked.
 #[cfg(windows)]
 #[test]
 fn the_windows_default_policy_folds_case_and_ignores_modes() {
     let policy = ReconcilePolicy::default();
     assert!(policy.case_insensitive);
     assert!(!policy.mode_observable);
+    assert!(policy.ntfs_names && policy.fold_destination_dirs);
+    assert!(policy.fold_boundaries && policy.refuse_aliases);
+
+    let source = manifest(vec![
+        mfile(".GIT/hooks/post-checkout", 'a', 3, None),
+        mfile("ok.txt", 'b', 3, None),
+    ]);
+    let plan = plan_reconcile(&source, &observation(vec![]), &policy).unwrap();
+    assert_eq!(plan.summary.creates, 1, "{:?}", plan.effects);
+    assert!(plan.conflicts.contains(&Conflict::InertByBoundary {
+        path: ".GIT/hooks/post-checkout".to_string(),
+        boundary: Boundary::ProtectedName(".git".to_string()),
+    }));
+    let source = manifest(vec![mfile("GIT~1/hooks/post-checkout", 'a', 3, None)]);
+    let err = plan_reconcile(&source, &observation(vec![]), &policy).unwrap_err();
+    assert_eq!(err.code, "files/short-name-alias", "{}", err.message);
 
     let source = manifest(vec![
         mfile("README", 'a', 3, None),
@@ -1237,4 +1258,216 @@ fn the_refusal_lists_twenty_collisions_and_counts_the_rest() {
     );
     assert!(!thirty.message.contains("f20"), "{}", thirty.message);
     assert_eq!(collision_kinds(&thirty).len(), 30);
+}
+
+/// HAZARDS W23: a protected name compared byte for byte. On NTFS (and in a
+/// Linux casefold directory) `.GIT` opens `.git`, so a manifest entry
+/// `.GIT/hooks/post-checkout` was planned as a create and written into the
+/// real repository. Where the destination folds names (`fold_boundaries`,
+/// set from the destination filesystem), the boundary folds too. Where it
+/// does not, `.GIT` is project data that capture saved, and it is restored
+/// (review of W23: folding everywhere made such a checkpoint unrestorable).
+#[test]
+fn a_case_variant_of_a_protected_name_is_protected_where_the_destination_folds() {
+    let source = manifest(vec![
+        mfile(".GIT/hooks/post-checkout", 'a', 3, None),
+        mfile("sub/.Jj/repo/store", 'b', 3, None),
+        // The coarse side of the fold: a dotless i is still `.git`.
+        mfile(".g\u{0131}t/config", 'c', 3, None),
+        mfile(".Checkpoint-Workspace", 'd', 3, None),
+        mfile("ok.txt", 'e', 3, None),
+    ]);
+    let dest = observation(vec![ofile(".Git/config", 1, Some('f'), None)]);
+
+    // A case-sensitive destination: every one is project data.
+    let exact = plan(&source, &dest);
+    assert_eq!(exact.summary.creates, 5, "{:?}", exact.effects);
+    assert_eq!(exact.summary.deletes, 1, "{:?}", exact.effects);
+    assert!(!exact
+        .conflicts
+        .iter()
+        .any(|c| matches!(c, Conflict::InertByBoundary { .. })));
+
+    let folding = ReconcilePolicy {
+        fold_boundaries: true,
+        ..posix_policy()
+    };
+    let plan = plan_reconcile(&source, &dest, &folding).unwrap();
+    let inert: Vec<(&str, &Boundary)> = plan
+        .conflicts
+        .iter()
+        .filter_map(|c| match c {
+            Conflict::InertByBoundary { path, boundary } => Some((path.as_str(), boundary)),
+            _ => None,
+        })
+        .collect();
+    let git = Boundary::ProtectedName(".git".to_string());
+    let jj = Boundary::ProtectedName(".jj".to_string());
+    let marker = Boundary::ProtectedName(".checkpoint-workspace".to_string());
+    assert_eq!(
+        inert,
+        vec![
+            (".Checkpoint-Workspace", &marker),
+            (".GIT/hooks/post-checkout", &git),
+            (".g\u{0131}t/config", &git),
+            ("sub/.Jj/repo/store", &jj),
+        ]
+    );
+    assert!(plan.conflicts.contains(&Conflict::ProtectedByBoundary {
+        path: ".Git/config".to_string(),
+        boundary: git.clone(),
+    }));
+    assert_eq!(
+        plan.effects,
+        vec![Effect::CreateFile {
+            path: "ok.txt".to_string(),
+            hash: Some(hash('e')),
+            size: Some(3),
+            mode: None,
+        }]
+    );
+}
+
+/// HAZARDS W23: the store and floor prefixes compared as strings, so a
+/// manifest entry `.Checkpoints/heads/x.json` (the store inside the tree is
+/// `.checkpoints`) was written into the store on a case-insensitive volume.
+#[test]
+fn a_case_variant_of_the_store_or_a_floor_is_protected() {
+    let exact = ReconcilePolicy {
+        store_prefix: Some(".checkpoints".to_string()),
+        floor_prefixes: vec!["node_modules/.state".to_string()],
+        ..posix_policy()
+    };
+    let source = manifest(vec![
+        mfile(".Checkpoints/heads/x.json", 'a', 3, None),
+        mfile("Node_Modules/.STATE/session", 'b', 3, None),
+    ]);
+    let dest = observation(vec![ofile(".CHECKPOINTS/store.json", 1, Some('c'), None)]);
+    // Case-sensitive: other directories, written and deleted like any.
+    let plain = plan_reconcile(&source, &dest, &exact).unwrap();
+    assert_eq!(plain.summary.creates, 2);
+    assert_eq!(plain.summary.deletes, 1);
+    // A destination that is NTFS, FAT, SMB (detected, `for_destination`):
+    let policy = exact.for_destination(checkpoint_fs::NameSemantics {
+        case_insensitive: true,
+        ntfs_names: true,
+        uncertain: false,
+        may_fold_case: false,
+    });
+    assert!(policy.fold_boundaries && policy.case_insensitive && policy.ntfs_names);
+    let plan = plan_reconcile(&source, &dest, &policy).unwrap();
+    assert!(plan.effects.is_empty(), "{:?}", plan.effects);
+    assert_eq!(
+        plan.conflicts,
+        vec![
+            Conflict::ProtectedByBoundary {
+                path: ".CHECKPOINTS/store.json".to_string(),
+                boundary: Boundary::CheckpointStore,
+            },
+            Conflict::InertByBoundary {
+                path: ".Checkpoints/heads/x.json".to_string(),
+                boundary: Boundary::CheckpointStore,
+            },
+            Conflict::InertByBoundary {
+                path: "Node_Modules/.STATE/session".to_string(),
+                boundary: Boundary::StateFloor,
+            },
+        ]
+    );
+}
+
+/// HAZARDS W23: NTFS resolves an 8.3 short name to its long name, so
+/// `GIT~1/hooks/post-checkout` opens `.git/hooks/post-checkout` (the Git
+/// CVE-2014-9390 / CVE-2019-1353 class). Which long name a short name stands
+/// for is the volume's choice, so on an NTFS or case-insensitive destination
+/// every component shaped like a generated short name is refused before
+/// anything changes, a superset of the aliases of protected names.
+#[test]
+fn an_ntfs_destination_refuses_every_possible_short_name_alias() {
+    let source = manifest(vec![
+        mfile("a.txt", 'a', 3, None),
+        mfile("GIT~1/hooks/post-checkout", 'b', 3, None),
+        mfile("CHECKP~1/heads/x.json", 'c', 3, None),
+        mfile("sub/AB12CD~3.TXT", 'd', 3, None),
+        mfile("jj~12/x", 'e', 3, None),
+        // Not short-name shaped: kept.
+        mfile("notes.txt.~1~", 'f', 3, None),
+        mfile("backup~", 'g', 3, None),
+        mfile("LONGERNAME~1", 'h', 3, None),
+    ]);
+    for policy in [
+        ReconcilePolicy {
+            ntfs_names: true,
+            ..posix_policy()
+        },
+        // An unrecognised filesystem (`uncertain`, W24): may resolve aliases.
+        posix_policy().for_destination(checkpoint_fs::NameSemantics {
+            uncertain: true,
+            may_fold_case: false,
+            ..Default::default()
+        }),
+    ] {
+        let err = plan_reconcile(&source, &observation(vec![]), &policy).unwrap_err();
+        assert_eq!(err.code, "files/short-name-alias", "{}", err.message);
+        let paths: Vec<String> = err
+            .detail
+            .get("paths")
+            .and_then(|p| p.as_array())
+            .unwrap()
+            .iter()
+            .map(|row| {
+                row.as_object()
+                    .and_then(|o| o.get("path"))
+                    .and_then(|p| p.as_str())
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                "CHECKP~1/heads/x.json",
+                "GIT~1/hooks/post-checkout",
+                "jj~12/x",
+                "sub/AB12CD~3.TXT"
+            ]
+        );
+        assert!(err.message.contains("GIT~1/hooks/post-checkout"));
+        assert!(err.message.contains("ckpt take"), "{}", err.message);
+    }
+    // A POSIX destination has no short names: every one is planned. Nor
+    // has a case-insensitive one without Win32 rules (a casefold ext4
+    // directory): `doc~1.txt` is just a name there (review, W23 item 3).
+    let plan = plan(&source, &observation(vec![]));
+    assert_eq!(plan.summary.creates, 8);
+    let plan = plan_reconcile(&source, &observation(vec![]), &insensitive()).unwrap();
+    assert_eq!(plan.summary.creates, 8);
+}
+
+/// W24: below a root that does not fold, a `chattr +F` directory does; a
+/// path beneath a listed folding directory is judged by folded boundaries.
+#[test]
+fn a_path_under_a_folding_directory_is_judged_by_folded_boundaries() {
+    let source = manifest(vec![
+        mfile("steam/.GIT/hooks/x", 'a', 3, None),
+        mfile("other/.GIT/hooks/x", 'b', 3, None),
+    ]);
+    let policy = ReconcilePolicy {
+        folding_dirs: vec!["steam".to_string()],
+        ..posix_policy()
+    };
+    let plan = plan_reconcile(&source, &observation(vec![]), &policy).unwrap();
+    assert_eq!(plan.summary.creates, 1, "{:?}", plan.effects);
+    assert!(plan.conflicts.contains(&Conflict::InertByBoundary {
+        path: "steam/.GIT/hooks/x".to_string(),
+        boundary: Boundary::ProtectedName(".git".to_string()),
+    }));
+    assert!(checkpoint_reconcile::boundary_differs_by_case(
+        &posix_policy(),
+        "steam/.GIT/hooks/x"
+    ));
+    assert!(!checkpoint_reconcile::boundary_differs_by_case(
+        &posix_policy(),
+        "steam/.git/hooks/x"
+    ));
 }

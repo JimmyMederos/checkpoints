@@ -544,6 +544,50 @@ impl<D: DirHandle> RootedDir<D> {
         dir.sync_dir().map_err(|e| io_err(e, "sync dir", rel))
     }
 
+    /// How the filesystem holding this root compares and accepts names
+    /// ([`DirHandle::name_semantics`], asked of the held root handle).
+    pub fn name_semantics(&self) -> crate::backend::NameSemantics {
+        self.root.name_semantics()
+    }
+
+    /// [`Self::name_semantics`] of the directory at `rel` (the root itself
+    /// when empty), reached through the authority's no-follow walk: on ext4,
+    /// f2fs or tmpfs a directory below the root may fold case (`chattr +F`)
+    /// where the root does not. A directory that cannot be reached is judged
+    /// by the strictest rules.
+    pub fn dir_name_semantics(&self, rel: &str) -> crate::backend::NameSemantics {
+        if rel.is_empty() {
+            return self.root.name_semantics();
+        }
+        let Ok(components) = validate_rel_path(rel) else {
+            return crate::backend::NameSemantics::STRICTEST;
+        };
+        match self.walk(&components, rel) {
+            Ok(Some(dir)) => dir.name_semantics(),
+            _ => crate::backend::NameSemantics::STRICTEST,
+        }
+    }
+
+    /// Make everything written to the filesystem that holds this root
+    /// durable in one barrier ([`DirHandle::sync_filesystem`]: `syncfs` on
+    /// the root's own handle, never a path). Returns `false` where the
+    /// backend has no such call ([`crate::FILESYSTEM_SYNC_AVAILABLE`]), so
+    /// the caller knows it must have synced each file and directory itself.
+    /// An error (a writeback failure, a root swapped since open) means the
+    /// writes may not survive a power loss: do not report them done.
+    ///
+    /// THE HELD ROOT DESCRIPTOR, never a clone: `syncfs` reports a writeback
+    /// error through the file's `f_sb_err`, which is sampled when the file is
+    /// opened, so a descriptor opened after the writes (a fresh `openat(".")`)
+    /// never sees an EIO or ENOSPC they met. The root handle was opened when
+    /// this authority was, before anything it wrote (H132).
+    pub fn sync_filesystem(&self) -> Result<bool, CheckpointError> {
+        self.revalidate_binding()?;
+        self.root
+            .sync_filesystem()
+            .map_err(|e| io_err(e, "sync filesystem", ""))
+    }
+
     /// Stage bytes for a LATER cross-directory promotion, holding authority
     /// continuously until [`StagedPublication::promote`] or
     /// [`StagedPublication::discard`] — the tmp/-based lifecycle

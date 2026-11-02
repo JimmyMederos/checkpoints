@@ -407,3 +407,73 @@ fn prove_rebuilds_a_directory_that_holds_only_links() {
     );
     let _ = std::fs::remove_dir_all(&work);
 }
+
+/// H126: an object the rehearsal cannot read (EACCES) exits 3, cannot tell —
+/// the exit verify gives the same object — never 1, "not proved".
+#[cfg(unix)]
+#[test]
+fn prove_exits_three_when_an_object_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let corpus = corpus_dir();
+    let work = tempdir("prove-unreadable-object");
+    let store = work.join("store");
+    copy_dir(&corpus.join("fixtures").join("single-files"), &store);
+    let doc = expected_doc(&corpus, "single-files");
+    let now = answer_now_ms(&doc);
+    let parse = |path: &Path| {
+        checkpoint_format::parse_json(&std::fs::read_to_string(path).expect("read")).expect("json")
+    };
+    let head = parse(&store.join("heads").join("main.json"));
+    let tip = field(&head, "checkpoint_id")
+        .and_then(JsonValue::as_str)
+        .expect("tip")
+        .to_string();
+    let record = parse(
+        &store
+            .join("records")
+            .join(&tip[..2])
+            .join(format!("{tip}.json")),
+    );
+    let manifest = field(&record, "lanes")
+        .and_then(|lanes| field(lanes, "files"))
+        .and_then(|files| field(files, "manifest_hash"))
+        .and_then(JsonValue::as_str)
+        .expect("manifest_hash")
+        .to_string();
+    let mut locked = Vec::new();
+    for shard in std::fs::read_dir(store.join("objects")).expect("objects") {
+        let shard = shard.expect("shard").path();
+        if !shard.is_dir() || shard.file_name().is_some_and(|n| n.len() != 2) {
+            continue;
+        }
+        for entry in std::fs::read_dir(&shard).expect("shard dir") {
+            let path = entry.expect("object").path();
+            if path
+                .file_name()
+                .is_some_and(|n| n.len() == 64 && *n != *manifest)
+            {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000))
+                    .expect("chmod");
+                locked.push(path);
+            }
+        }
+    }
+    assert!(!locked.is_empty(), "a content object");
+    if std::fs::read(&locked[0]).is_ok() {
+        eprintln!("SKIP-LOUD: running with a uid that ignores file modes; EACCES not exercised");
+        let _ = std::fs::remove_dir_all(&work);
+        return;
+    }
+
+    let outcome = run_prove_cli(&store, &work.join("into"), now);
+    for path in &locked {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).expect("chmod back");
+    }
+    assert_eq!(outcome.code, 3, "cannot tell exits 3: {}", outcome.stdout);
+    let envelope = json_stdout(&outcome, "prove unreadable object");
+    assert_eq!(
+        field(&envelope, "code").and_then(JsonValue::as_str),
+        Some("prove/restore-cannot-tell")
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
