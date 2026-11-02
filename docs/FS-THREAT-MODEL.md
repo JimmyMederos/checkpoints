@@ -114,6 +114,12 @@ the hostile-writer case is the protected-leaf broker's
   `case_variant_sibling_directories_have_different_root_identities`;
   `fs/tests/torture.rs :: case_and_unicode_colliding_names_are_exactly_addressed`.
   The `prove` fold is **[no test]** that distinguishes it from restore's.
+  The restore **boundaries** (protected names, the store and floor prefixes)
+  fold on every platform, and an NTFS or case-insensitive destination refuses
+  any written component shaped like an 8.3 short name (`GIT~1`), which NTFS
+  resolves to a long name the manifest cannot see (HAZARDS W23). Tests:
+  `reconcile/tests/plan_units.rs :: a_case_variant_of_a_protected_name_is_protected_on_every_platform`,
+  `an_ntfs_destination_refuses_every_possible_short_name_alias`.
 - A7. **Reserved device names and path-length limits.** Windows `CON`, `PRN`,
   `AUX`, `NUL`, `COM1-9`, `LPT1-9`, trailing-dot and trailing-space stripping,
   MAX_PATH versus long-path syntax, UNC and drive-relative paths; POSIX

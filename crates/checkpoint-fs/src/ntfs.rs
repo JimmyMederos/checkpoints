@@ -1,8 +1,8 @@
 //! What NTFS (and Win32 on top of it) will and will not do with a name.
 //!
-//! Two pure functions, no I/O, the same on every OS so the planner can judge a
+//! Pure functions, no I/O, the same on every OS so the planner can judge a
 //! checkpoint captured on Linux before a Windows restore touches anything
-//! (docs/HAZARDS.md W5, W8):
+//! (docs/HAZARDS.md W5, W8, W23):
 //!
 //! - [`fold_for_ntfs`]: the key two names must NOT share if they are to be
 //!   written as two files. NTFS compares names through its `$UpCase` table,
@@ -13,6 +13,9 @@
 //!   passed the old check and wrote one file over the other.
 //! - [`unwritable_reason`]: why a single path component cannot be created on
 //!   NTFS through Win32, or `None`.
+//! - [`protected_metadata_name_any_case`], [`prefix_contains_any_case`] and
+//!   [`may_be_short_name`]: the restore boundaries (`.git`, the store, the
+//!   floors) as NTFS resolves a name, in any case and through an 8.3 alias.
 //!
 //! Direction of error. A fold that pairs names NTFS keeps apart refuses a
 //! restore that would have worked (the person is told which two names and
@@ -115,6 +118,78 @@ pub fn unwritable_reason(component: &str) -> Option<&'static str> {
 /// Every component of a `/`-separated manifest path, first offender wins.
 pub fn unwritable_path_reason(path: &str) -> Option<&'static str> {
     path.split('/').find_map(unwritable_reason)
+}
+
+/// Are `a` and `b` one name under [`fold_for_ntfs`]?
+pub fn same_name_any_case(a: &str, b: &str) -> bool {
+    a == b || fold_for_ntfs(a) == fold_for_ntfs(b)
+}
+
+/// [`checkpoint_format::layout::protected_metadata_name`] under the fold
+/// (docs/HAZARDS.md W23). NTFS, and a Linux directory with the casefold
+/// attribute, open `.git` for `.GIT`, so a restore that compared the names
+/// byte for byte wrote `.GIT/hooks/post-checkout` into the real repository.
+/// The restore boundaries use this on every platform: on a case-sensitive
+/// tree a `.GIT` directory is left alone by a restore, which loses nothing
+/// (capture still saves it, the safe direction for the other side).
+pub fn protected_metadata_name_any_case(rel: &str) -> Option<&'static str> {
+    use checkpoint_format::layout::{VCS_METADATA_NAMES, WORKSPACE_MARKER};
+    if same_name_any_case(rel, WORKSPACE_MARKER) {
+        return Some(WORKSPACE_MARKER);
+    }
+    rel.split('/').find_map(|segment| {
+        VCS_METADATA_NAMES
+            .iter()
+            .copied()
+            .find(|name| same_name_any_case(name, segment))
+    })
+}
+
+/// Does `prefix` (a `/`-separated root-relative boundary such as the store's
+/// place in the tree) contain `rel` under the fold? Empty contains
+/// everything; otherwise `rel` is the prefix or lies beneath it, compared one
+/// component at a time.
+pub fn prefix_contains_any_case(prefix: &str, rel: &str) -> bool {
+    if prefix.is_empty() {
+        return true;
+    }
+    let mut rel_parts = rel.split('/');
+    prefix.split('/').all(|want| {
+        rel_parts
+            .next()
+            .is_some_and(|got| same_name_any_case(want, got))
+    })
+}
+
+/// Could this ONE component be an 8.3 short name that NTFS resolves to some
+/// other, longer name (`GIT~1` for `.git`, `CHECKP~1` for `.checkpoints`)?
+/// The Git CVE-2014-9390 / CVE-2019-1353 class (docs/HAZARDS.md W23).
+///
+/// Which long name a short name stands for is the volume's choice (a counter
+/// after the `~`, or a hash of the long name when many share a prefix, as in
+/// `AB12CD~1`), so no list of protected names can be checked against it.
+/// This is the shape every generated short name has, a deliberate superset:
+/// the part before the first dot is at most eight characters and ends in a
+/// `~` followed by digits, with something before the `~`. A refused name
+/// that was never an alias costs a `take` of the other paths; a missed alias
+/// writes inside `.git` or the store.
+pub fn may_be_short_name(component: &str) -> bool {
+    let base = component.split('.').next().unwrap_or(component);
+    if base.chars().count() > 8 {
+        return false;
+    }
+    match base.rsplit_once('~') {
+        Some((before, digits)) => {
+            !before.is_empty() && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+        }
+        None => false,
+    }
+}
+
+/// Every component of a `/`-separated manifest path through
+/// [`may_be_short_name`].
+pub fn path_may_hold_short_name(path: &str) -> bool {
+    path.split('/').any(may_be_short_name)
 }
 
 #[cfg(test)]
@@ -241,6 +316,79 @@ mod tests {
             assert_eq!(unwritable_reason(good), None, "{good:?} must be accepted");
         }
         assert_eq!(unwritable_reason(&"x".repeat(255)), None);
+    }
+
+    #[test]
+    fn protected_names_match_in_any_case() {
+        assert_eq!(
+            protected_metadata_name_any_case(".GIT/hooks/x"),
+            Some(".git")
+        );
+        assert_eq!(protected_metadata_name_any_case("a/.Jj"), Some(".jj"));
+        assert_eq!(protected_metadata_name_any_case("a/.SL/x"), Some(".sl"));
+        assert_eq!(
+            protected_metadata_name_any_case(".CHECKPOINT-WORKSPACE"),
+            Some(".checkpoint-workspace")
+        );
+        // Only at the root, as the exact check.
+        assert_eq!(
+            protected_metadata_name_any_case("a/.CHECKPOINT-WORKSPACE"),
+            None
+        );
+        assert_eq!(protected_metadata_name_any_case(".gitignore"), None);
+        assert_eq!(protected_metadata_name_any_case("git"), None);
+        // Agrees with the exact check wherever that one speaks.
+        for rel in [".git", "x/.git/y", ".jj/a", ".checkpoint-workspace"] {
+            assert_eq!(
+                protected_metadata_name_any_case(rel),
+                checkpoint_format::layout::protected_metadata_name(rel)
+            );
+        }
+    }
+
+    #[test]
+    fn a_boundary_prefix_contains_its_case_variants_and_nothing_else() {
+        assert!(prefix_contains_any_case("", "anything"));
+        assert!(prefix_contains_any_case(".checkpoints", ".Checkpoints"));
+        assert!(prefix_contains_any_case(
+            ".checkpoints",
+            ".CHECKPOINTS/heads/x"
+        ));
+        assert!(prefix_contains_any_case("a/.state", "A/.State/s"));
+        assert!(!prefix_contains_any_case(".checkpoints", ".checkpointsx/y"));
+        assert!(!prefix_contains_any_case("a/.state", "a"));
+        assert!(!prefix_contains_any_case("a/.state", "b/.state/x"));
+    }
+
+    #[test]
+    fn short_name_shapes_are_named_and_long_names_are_not() {
+        for short in [
+            "GIT~1",
+            "git~1",
+            "CHECKP~1",
+            "CHECKP~1.JSO",
+            "AB12CD~3.TXT",
+            "JJ~12",
+            "A~123456",
+            "PROGRA~1",
+        ] {
+            assert!(may_be_short_name(short), "{short:?} must be named");
+        }
+        for long in [
+            "~1",
+            "GIT~",
+            "GIT~x",
+            "notes.txt.~1~",
+            "backup~",
+            "LONGERNAME~1",
+            ".git",
+            "a~1b",
+            "~tmp",
+        ] {
+            assert!(!may_be_short_name(long), "{long:?} must not be named");
+        }
+        assert!(path_may_hold_short_name("ok/GIT~1/hooks"));
+        assert!(!path_may_hold_short_name("ok/.git/hooks"));
     }
 
     #[test]

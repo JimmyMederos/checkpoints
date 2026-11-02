@@ -694,6 +694,10 @@ fn other_vcs_metadata_and_the_root_marker_are_boundaries_too() {
         (".jj/repo/store", ".jj"),
         ("src/.sl/x", ".sl"),
         (".checkpoint-workspace", ".checkpoint-workspace"),
+        // HAZARDS W23: NTFS opens `.git` for `.GIT`; every platform refuses.
+        (".GIT/hooks/post-checkout", ".git"),
+        ("src/.Sl/x", ".sl"),
+        (".Checkpoint-Workspace", ".checkpoint-workspace"),
     ] {
         let err = take(&w, &[selector], false, true).unwrap_err();
         assert_eq!(err.code, "take/path-in-boundary", "{selector}");
