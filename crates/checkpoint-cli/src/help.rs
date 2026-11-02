@@ -905,9 +905,14 @@ ckpt options accepted by every command that opens a store
                         CKPT_LOCK_TIMEOUT, the flag wins).
   --project <id>        refuse unless the store belongs to this project.
   --key-file <path>     key for sealed environment values (or the variable
-                        CHECKPOINT_ENV_KEY): 32 raw bytes are used as they
-                        are, anything else is stretched with scrypt against
-                        the store's own salt.
+                        CHECKPOINT_ENV_KEY). One rule for both: exactly 32
+                        bytes are the key as they are; otherwise the text,
+                        trimmed of surrounding whitespace, is decoded when
+                        it is strict base64 (standard alphabet, = padding,
+                        nothing else) of exactly 32 bytes; anything else is
+                        a passphrase, stretched with scrypt against the
+                        store's own salt. A store sealed under an older
+                        reading of the same key still opens, with a warning.
   --help                print help for the command instead of running it.
 
 Exit codes: 0 ok, 1 refused (nothing was changed), 2 usage error, 3 cannot

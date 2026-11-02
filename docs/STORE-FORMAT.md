@@ -279,6 +279,26 @@ not a power of two above 1, `r` or `p` zero, or a memory cost past `maxmem` is
 `integrity/tests/crypto_seal.rs :: out_of_range_scrypt_parameters_refuse_typed_never_panic`;
 `cli/src/store.rs :: out_of_range_kdf_parameters_in_the_config_refuse_typed`.
 
+The master key comes from the operator's key input (`--key-file` bytes or
+`CHECKPOINT_ENV_KEY` bytes) by ONE rule (H125): exactly 32 bytes are the key;
+else the input as text, trimmed of surrounding whitespace, that is strict
+canonical standard base64 (with `=` padding) of exactly 32 bytes is decoded to
+the key; else the trimmed text is a passphrase stretched with scrypt over the
+salt and parameters above. The store records no derivation and no key verifier,
+so stores sealed under the retired per-route readings (lenient base64 on the
+variable; raw-at-32-else-scrypt on the file) are opened by trial: when the key
+from the rule fails AEAD authentication on an envelope, the retired readings of
+the same input that give a different key (at most one per input) are tried as
+further candidate master keys through the same HKDF and pinned-tag AES-256-GCM
+check, derived lazily and once per command, and the reader warns. No envelope
+field changes, and a key no candidate authenticates is still damage (§7.1).
+Tests: `integrity/src/envelope/tests.rs :: the_key_rule_is_raw_then_strict_base64_then_scrypt`,
+`each_input_has_at_most_one_retired_reading_that_differs`,
+`a_fallback_key_is_asked_for_only_after_the_first_fails`,
+`a_fallback_never_rescues_tampering_or_malformation`;
+`cli/tests/cli/key_routes.rs`;
+`cli/src/store.rs :: scrypt_runs_only_for_the_documented_key_and_at_most_once_per_fallback`.
+
 ## 5. Legacy and retired states a valid store MAY carry
 
 A conforming reader MUST accept all of these. A writer MUST NOT mint the
@@ -413,8 +433,10 @@ Three-state honesty is law: uncertainty never collapses into "damaged" or
 - Sealed ENV without the key is CANNOT-TELL (exit 3), not damage. This is a
   **correction**: the original engine reported DAMAGED (exit 1) because it
   checked error codes the envelope never throws. A wrong key, by contrast, is
-  damage. Tests: `integrity/tests/verify.rs :: keyless_sealed_values_are_cannot_tell_not_damaged`,
-  `wrong_key_is_damage_not_cannot_tell`.
+  damage: a key under which neither the documented derivation nor a retired
+  one (§4.4) authenticates. Tests: `integrity/tests/verify.rs :: keyless_sealed_values_are_cannot_tell_not_damaged`,
+  `wrong_key_is_damage_not_cannot_tell`; `cli/tests/cli/key_routes.rs ::
+  a_wrong_key_is_still_damage_and_warns_nothing`.
 - Any unreadable input flips a reachability or verify walk to `complete: false`
   / cannot-tell with reasons, never to a confident answer. Tests:
   `history/tests/reachability_malformed.rs :: every_silently_shortened_head_target_class_is_cannot_tell`,
