@@ -649,8 +649,9 @@ no longer has the scope (the last process exited, crashed or was killed,
 or the machine restarted) the workspace is released, whatever the agent
 remembered to do. Releasing still waits for idle time, quarantine and the
 purge's comparison. Needs a user systemd (Linux). One session at a time.
-The command keeps the terminal; ckpt's own lines go to stderr. Exits with
-the command's exit code.",
+The command keeps the terminal; ckpt's own lines go to stderr, and there
+is no --json (stdout is the command's; `ckpt ws list --json` shows the
+session). Exits with the command's exit code.",
         flags: &[],
         exit: "the command's exit code (1 when it was killed by a signal).",
         examples: &[
@@ -860,18 +861,36 @@ window) and the records and objects reachable from them. Writes nothing.",
     },
 ];
 
-/// `ckpt ws` on its own.
-const WS_OVERVIEW: &str = "\
-ckpt ws - work with many working trees that share one store
+/// The workspace subcommands, in page order.
+fn ws_verbs() -> impl Iterator<Item = &'static Verb> {
+    VERBS.iter().filter(|verb| verb.name.starts_with("ws "))
+}
 
-Usage:
-  ckpt ws status [<path>]
-  ckpt ws adopt [<path>] [--name <name>]
-  ckpt ws list [--status]
-  ckpt ws save <name|id|path>
-  ckpt ws reclaim <name|id|path> [--dry-run] [--yes]
-
-`ckpt help ws <subcommand>` describes each one.";
+/// `ckpt ws` on its own: every workspace subcommand's summary and usage,
+/// drawn from the pages themselves so the two cannot drift apart.
+fn ws_overview() -> String {
+    let mut out = String::from("ckpt ws - work with many working trees that share one store\n\n");
+    for verb in ws_verbs() {
+        let sub = verb.name.trim_start_matches("ws ");
+        out.push_str(&format!("  {sub:<10}{}\n", verb.summary));
+    }
+    out.push_str("\nUsage:\n");
+    for verb in ws_verbs() {
+        for line in verb.usage {
+            // The options every command takes are said once, below.
+            let line = line
+                .replace(" [--store <dir>]", "")
+                .replace(" [--json]", "");
+            out.push_str(&format!("  {line}\n"));
+        }
+    }
+    out.push_str(
+        "\nEach also takes --store <dir>, and all but `ws run` take --json (see
+`ckpt help options`). Inside a workspace tree the store is the one its
+marker names. `ckpt help ws <subcommand>` describes each one.",
+    );
+    out
+}
 
 const OPTIONS_PAGE: &str = "\
 ckpt options accepted by every command that opens a store
@@ -982,9 +1001,13 @@ Usage: ckpt <command> [options]       ckpt help <command> for one command
                 if sub != "status" {
                     continue;
                 }
+                let subs: Vec<&str> = ws_verbs()
+                    .map(|verb| verb.name.trim_start_matches("ws "))
+                    .collect();
                 out.push_str(&format!(
-                    "  {:<14}{}\n",
-                    "ws <sub>", "status, adopt, list, save, run, release, reclaim (`ckpt help ws`)"
+                    "  {:<14}{} (`ckpt help ws`)\n",
+                    "ws <sub>",
+                    subs.join(", ")
                 ));
                 continue;
             }
@@ -1079,12 +1102,12 @@ pub(crate) fn help_text(topic: &[String]) -> Result<String, CliError> {
     match topic {
         [] => Ok(overview()),
         [only] if only == "options" => Ok(OPTIONS_PAGE.to_string()),
-        [only] if only == "ws" => Ok(WS_OVERVIEW.to_string()),
+        [only] if only == "ws" => Ok(ws_overview()),
         [first, rest @ ..] => {
             let name = if first == "ws" {
                 match rest.first() {
                     Some(sub) => format!("ws {sub}"),
-                    None => return Ok(WS_OVERVIEW.to_string()),
+                    None => return Ok(ws_overview()),
                 }
             } else {
                 first.clone()
@@ -1336,6 +1359,39 @@ mod tests {
                             );
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_ws_overview_names_every_ws_subcommand_and_every_flag_they_take() {
+        let text = help_text(&topic("ws")).unwrap();
+        let overview = overview();
+        let line = overview
+            .lines()
+            .find(|line| line.trim_start().starts_with("ws <sub>"))
+            .expect("the overview has a ws line");
+        for verb in VERBS.iter().filter(|verb| verb.name.starts_with("ws ")) {
+            let sub = verb.name.trim_start_matches("ws ");
+            assert!(
+                text.contains(&format!("ckpt {}", verb.name)),
+                "{}",
+                verb.name
+            );
+            assert!(text.contains(verb.summary), "{}", verb.name);
+            assert!(line.contains(sub), "the overview's ws line omits {sub}");
+            for (left, _) in verb.flags {
+                for flag in names_in(left) {
+                    // `ws list --stale` is a placeholder that refuses.
+                    if verb.name == "ws list" && flag == "stale" {
+                        continue;
+                    }
+                    assert!(
+                        text.contains(&format!("--{flag}")),
+                        "`ckpt help ws` omits {} --{flag}",
+                        verb.name
+                    );
                 }
             }
         }

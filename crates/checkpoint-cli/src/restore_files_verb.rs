@@ -162,7 +162,7 @@ pub(crate) fn present(
     // ALWAYS (the ECMAScript template interpolates unconditionally), 0/0 included.
     let post = &executed.announcement;
     let summary_line = format!(
-        "deleted {} file(s), wrote {} ({} of them OVERWRITING {} bytes of changed content), verified {} already correct, announced {} delete(s)",
+        "deleted {} file(s), wrote {} ({} of them OVERWRITING {} bytes of changed content), verified {} already correct; the plan listed {} file(s) to delete",
         executed.deleted.len(),
         executed.written.len(),
         post.overwrite_count(),

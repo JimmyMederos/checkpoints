@@ -72,7 +72,13 @@ pub(crate) struct Found {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Search {
     Found(Found),
-    NotFound { start: PathBuf, stopped: Stopped },
+    NotFound {
+        start: PathBuf,
+        stopped: Stopped,
+        /// As [`Found::workspace_tree`]: the nearest workspace marker the
+        /// walk passed before it stopped.
+        workspace_tree: Option<PathBuf>,
+    },
 }
 
 /// Test hook: read this file instead of `/etc/passwd` for the account's home
@@ -231,18 +237,21 @@ pub(crate) fn search(start: &Path, homes: &[PathBuf]) -> Result<Search, CliError
             return Ok(Search::NotFound {
                 start: start.to_path_buf(),
                 stopped: Stopped::TopOfFilesystem,
+                workspace_tree,
             });
         };
         if home_parents.contains(&parent.as_path()) {
             return Ok(Search::NotFound {
                 start: start.to_path_buf(),
                 stopped: Stopped::AboveHome(parent),
+                workspace_tree,
             });
         }
         if let Some(stopped) = top_of_filesystem(&dir, &parent) {
             return Ok(Search::NotFound {
                 start: start.to_path_buf(),
                 stopped,
+                workspace_tree,
             });
         }
         dir = parent;
@@ -307,6 +316,9 @@ pub(crate) enum Origin {
     Flag,
     /// Found by walking up from the working directory.
     Found(Found),
+    /// Named by the marker of the workspace tree (this directory) that a
+    /// `ckpt ws` command was run in.
+    Marker(PathBuf),
     /// Nothing found: the old default, `.checkpoints` in the working
     /// directory, which will then fail to open with `cli/no-project`.
     Default,

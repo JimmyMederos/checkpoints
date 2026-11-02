@@ -98,6 +98,13 @@ working directory to the nearest directory that holds a `.checkpoints`.
   carry `store`. The mutating verbs are `save`, `fork`, `delete`, `overwrite`,
   `undo`, `redo`, `load`, `take`, `restore-files`, `gc`, `upgrade`, and
   `ws adopt`, `ws save`, `ws release` and `ws reclaim`.
+- **Inside a workspace tree, `ckpt ws ...` uses the store its marker names.**
+  When the walk passes a `.checkpoint-workspace` marker before it reaches a
+  store (a sibling git worktree has no `.checkpoints` above it at all), the
+  `ws` commands use the store that marker names, as `ws status` always has.
+  A marker that cannot be parsed is refused (`ws/status-identity`), not
+  skipped. Other commands are not redirected: `ckpt save` in a workspace tree
+  is refused `save/workspace-tree` or finds no store.
 - **`init` never discovers.** It creates a store where it stands, or where
   `--store` says, and never adopts one further up.
 - **Restore verbs do not follow the store's directory.** `load`, `take` and
@@ -488,6 +495,12 @@ With `--json`, stdout holds **exactly one JSON document and nothing else**,
 for every outcome of every verb, success or refusal. Human text goes to
 stderr. The exit code is still set as above.
 
+The one verb that cannot keep this is `ws run`: the command it runs owns
+stdout, so no document could be all that stdout holds. `ckpt ws run --json`
+is refused (`cli/usage`, exit 2, printed as the envelope below) before
+anything runs or is recorded; `ckpt ws list --json` shows the session and
+the release afterwards. A `--json` after `--` belongs to the command.
+
 **Success** documents keep the shape each verb has always had (several are
 arrays, and the shapes are pinned by the conformance corpus). They do not carry
 an `ok` key; the exit code is the success signal. `ckpt help --json` prints
@@ -691,7 +704,8 @@ workspace's tree inside a systemd user scope of its own
 [HAZARDS.md](HAZARDS.md#agent-sessions-ws-run-released-by-the-operating-system)).
 Everything after `--` is the command, verbatim. The command keeps stdin,
 stdout and stderr; ckpt's own lines go to stderr; the exit code is the
-command's (1 when a signal ended it). Before it starts, the record gets
+command's (1 when a signal ended it). There is no `--json` document, since
+stdout is the command's: `--json` before `--` is refused (`cli/usage`). Before it starts, the record gets
 `session` (`unit`, `started_at`) and loses `released_at`.
 
 While systemd has the scope with any process in it, `ws reclaim --stale`

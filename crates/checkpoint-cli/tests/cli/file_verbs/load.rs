@@ -73,7 +73,7 @@ fn load_real_binary_restores_files_moves_pointer_and_reports_json_and_text() {
     assert_eq!(text.code, 0, "{}", text.stderr);
     let lines: Vec<_> = text.stdout.lines().collect();
     assert_eq!(lines.len(), 3, "{}", text.stdout);
-    assert_eq!(lines[0], "now playing main");
+    assert_eq!(lines[0], "current head is main");
     assert!(
         lines[1].starts_with("rescued the pre-load tree as checkpoint pre-load-")
             && lines[1].ends_with(" BEFORE deleting anything"),
@@ -571,7 +571,7 @@ fn load_files_then_pointer_crash_window_is_reopenable_and_rerunnable() {
     let rerun = run(&temp.0, &["load", "main", "--root", "./work", "--yes"]);
     assert_eq!(rerun.code, 0, "{}", rerun.stderr);
     assert_eq!(current(&temp.0), "main");
-    assert!(rerun.stdout.starts_with("now playing main\n"));
+    assert!(rerun.stdout.starts_with("current head is main\n"));
 }
 
 #[test]

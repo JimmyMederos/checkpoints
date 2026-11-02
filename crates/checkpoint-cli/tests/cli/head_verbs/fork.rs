@@ -79,7 +79,7 @@ fn fork_text_and_load_move_only_current() {
     assert_eq!(
         output.stdout,
         format!(
-            "forked main -> head playing at {} (now playing it)\n",
+            "forked main -> head playing at {} (now the current head)\n",
             &id[..8]
         )
     );

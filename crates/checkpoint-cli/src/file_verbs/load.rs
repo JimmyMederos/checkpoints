@@ -149,7 +149,7 @@ pub(super) fn render_load(
         lines
     } else {
         let mut lines = vec![format!(
-            "now playing {}",
+            "current head is {}",
             outcome.current.as_deref().unwrap_or_default()
         )];
         if let Some((_, headline)) = resolving {

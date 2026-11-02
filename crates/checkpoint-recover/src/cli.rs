@@ -134,6 +134,66 @@ pub fn resolve_path(cwd: &Path, input: &str) -> PathBuf {
     resolved
 }
 
+/// `checkpoint-recover --help` (or `-h`).
+pub const HELP: &str = "\
+checkpoint-recover - get a checkpoint's files back without ckpt
+
+Usage:
+  checkpoint-recover --list [--store <dir>]
+  checkpoint-recover --ref <id> [--out <dir>] [--store <dir>]
+
+Reads a checkpoint store directly and writes one checkpoint's files, links
+and modes into a new directory. It never writes to the store, and uses none
+of ckpt's store code (only the shared low-level format and filesystem
+crates), so it still works when ckpt cannot.
+
+Options:
+  --store <dir>    the store, a .checkpoints directory. Default:
+                   ./.checkpoints in the current directory; unlike ckpt it
+                   does not search the directories above.
+  --list           list the store's records: id (first 12 characters),
+                   time, lanes.
+  --ref <id>       the checkpoint to recover: its id or any prefix of it
+                   (the serial ckpt prints works). A prefix that names more
+                   than one record is refused, naming them.
+  --out <dir>      write the files into <dir>, which must not exist yet and
+                   must not be inside the store. Without --out it is a dry
+                   run: every file is read and checked, the receipt is
+                   printed, nothing is written, and stderr says so.
+  --verify-only    with --out: check as a dry run does and write nothing.
+  --allow-privileged-modes
+                   apply setuid/setgid bits as saved (stripped by default).
+  --budget <role=bytes,...>
+                   raise a named read limit (also the environment variable
+                   CHECKPOINT_RS_BUDGET_OVERRIDES); never lowers one.
+  -h, --help       print this help.
+
+The receipt is JSON on stdout; messages go to stderr.
+Exit codes: 0 recovered or listed, 1 something was refused or could not be
+recovered (the receipt's `bad` lists each entry), 2 usage error.
+";
+
+/// Is help asked for: `--help` anywhere, or `-h` where it is not the value
+/// of the flag before it (`--out -h` names a directory called `-h`).
+pub fn wants_help(argv: &[String]) -> bool {
+    let mut index = 0;
+    while index < argv.len() {
+        let arg = &argv[index];
+        if arg == "--help" || arg == "-h" {
+            return true;
+        }
+        if arg.starts_with("--")
+            && argv
+                .get(index + 1)
+                .is_some_and(|next| !next.starts_with("--"))
+        {
+            index += 1;
+        }
+        index += 1;
+    }
+    false
+}
+
 /// The process entry point against the real cwd.
 pub fn run(argv: &[String]) -> i32 {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
@@ -163,6 +223,10 @@ fn budget_policy(args: &Args) -> Result<BudgetPolicy, RecoverError> {
 
 /// The entry point with an explicit cwd (tests; `run` otherwise).
 pub fn run_from(argv: &[String], cwd: &Path) -> i32 {
+    if wants_help(argv) {
+        print!("{HELP}");
+        return 0;
+    }
     let args = parse_args(argv);
     let store = resolve_path(cwd, args.store_raw());
 
@@ -263,6 +327,34 @@ mod tests {
 
     fn argv(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn help_is_asked_for_by_dash_h_or_dash_dash_help_but_not_as_a_flag_value() {
+        assert!(wants_help(&argv(&["--help"])));
+        assert!(wants_help(&argv(&["-h"])));
+        assert!(wants_help(&argv(&["--ref", "ab", "-h"])));
+        assert!(wants_help(&argv(&["--list", "--help"])));
+        assert!(!wants_help(&argv(&["--out", "-h", "--ref", "ab"])));
+        assert!(!wants_help(&argv(&["--ref", "ab"])));
+        assert!(!wants_help(&argv(&[])));
+    }
+
+    #[test]
+    fn the_help_names_every_flag_the_parse_reads() {
+        let source = include_str!("cli.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap();
+        let mut rest = source;
+        let mut read = Vec::new();
+        while let Some(at) = rest.find("get(\"") {
+            rest = &rest[at + 5..];
+            let end = rest.find('"').unwrap();
+            read.push(rest[..end].to_string());
+        }
+        assert!(read.len() >= 7, "{read:?}");
+        for flag in read {
+            assert!(HELP.contains(&format!("--{flag}")), "help omits --{flag}");
+        }
     }
 
     #[test]

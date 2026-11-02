@@ -72,6 +72,18 @@ establish safety against concurrent writers or namespace mutation. See
 [the hazard register](HAZARDS.md#the-rescue-before-a-restore) before using
 `ws reclaim`, `load`, `take` or `restore-files`.
 
+The agent-box commands are outside this workflow too. They are Linux-only and
+experimental: `ws run` (an agent in a systemd user scope, released when the
+scope is gone; needs a user systemd), `ws release`, and `ws reclaim --stale`,
+which rescues trees that are idle, unused and (with `--released-only`)
+released, quarantines them for a grace period, and deletes them only if they
+still match the rescue. A stale reclaim deletes trees. Its process scan (H107)
+and idle rule (H111) are open, its final delete carries the H76/H101 window
+(H108), and it needs `--sudo-scan`, where `sudo -n` succeeds, to see into
+your own non-dumpable processes. No timer ships to run it. See the
+[README](../README.md#agent-boxes-ws-run-ws-release-ws-reclaim---stale) and
+[the safety model](HAZARDS.md#agent-box-reclaim-ws-reclaim---stale-the-v1-safety-model).
+
 ## Rehearse with an owned scratch tree
 
 Build `ckpt` and `checkpoint-recover` from the same revision as described in
