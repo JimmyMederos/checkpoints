@@ -484,6 +484,54 @@ fn undo_during_a_session_that_ends_127_keeps_the_workspace() {
     );
 }
 
+/// A `systemctl` that never answers is stopped after its deadline, and the
+/// session is cannot-tell: never ended, never released. Without the
+/// deadline the run waited for good, holding the stale-run lock.
+#[test]
+fn a_systemctl_that_never_answers_is_cannot_tell_never_ended() {
+    if !user_systemd("systemctl-hang") {
+        return;
+    }
+    let sb = Sandbox::new("ws-run-systemctl-hang");
+    let tree = sb.tree("w1");
+    let id = sb.adopt(&tree);
+    let stop = sb.0.join("stop");
+    let script = format!(
+        "(while [ ! -e {} ]; do sleep 0.1; done) </dev/null >/dev/null 2>&1 & exit 0",
+        ws_sandbox::sh_quote(stop.to_str().unwrap())
+    );
+    let out = sb.ckpt(&["ws", "run", "w1", "--", "sh", "-c", &script]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let unit = session_of(&sb, &id).unwrap();
+    // The session's processes end; only systemd could say so, and it hangs.
+    std::fs::write(&stop, "").unwrap();
+    wait_until("the scope to go", || {
+        !Command::new("systemctl")
+            .args(["--user", "is-active", "--quiet", &unit])
+            .status()
+            .is_ok_and(|s| s.success())
+    });
+    let bin = ws_sandbox::hanging(&sb, "systemctl");
+    let env = [("CKPT_SUBPROCESS_TIMEOUT_SECS", "1")];
+    for mode in ["--dry-run", "--yes"] {
+        let out = ws_sandbox::ckpt_bounded(
+            &sb,
+            &bin,
+            &env,
+            &["ws", "reclaim", "--stale", mode, "--idle", "0s", "--json"],
+            Duration::from_secs(30),
+        );
+        assert_eq!(out.code, 3, "{mode}: {}{}", out.stdout, out.stderr);
+        let doc = json(&out);
+        assert!(
+            codes(row(&doc, "w1")).contains(&"stale/session-unknown".to_string()),
+            "{mode}: {doc:?}"
+        );
+        assert_eq!(session_of(&sb, &id).as_deref(), Some(unit.as_str()));
+        assert!(!released(&sb, &id), "{mode}");
+    }
+}
+
 /// Re-review C: `ws release --undo` while the session runs keeps the
 /// workspace after the session ends.
 #[test]

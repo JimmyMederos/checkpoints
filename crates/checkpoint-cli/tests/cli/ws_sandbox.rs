@@ -298,6 +298,56 @@ pub fn dirty(tree: &Path) {
     write(tree, "target/debug/big.bin", &"z".repeat(300_000));
 }
 
+/// A directory under the sandbox holding one executable `name` that never
+/// answers, to put ahead on PATH.
+pub fn hanging(sb: &Sandbox, name: &str) -> PathBuf {
+    let bin = sb.0.join("hangbin");
+    write(&bin, name, "#!/bin/sh\nexec sleep 300\n");
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
+/// Run ckpt with `bin` ahead on PATH and `env` set, and fail the test if it
+/// has not finished within `limit` (it is killed first): a hang is a
+/// failure, not a test that never ends.
+pub fn ckpt_bounded(
+    sb: &Sandbox,
+    bin: &Path,
+    env: &[(&str, &str)],
+    args: &[&str],
+    limit: std::time::Duration,
+) -> Out {
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut child = sb
+        .command(args)
+        .envs(env.iter().copied())
+        .env("PATH", path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + limit;
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("ckpt {args:?} did not finish within {limit:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let output = child.wait_with_output().unwrap();
+    Out {
+        code: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
 // ---------------------------------------------------------------------
 // Real mounts
 // ---------------------------------------------------------------------
