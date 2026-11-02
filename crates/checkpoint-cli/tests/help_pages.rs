@@ -122,7 +122,9 @@ fn the_workspace_overview_and_the_options_page_exist() {
     let dir = scratch("ws");
     let ws = run(&dir, &["ws", "--help"]);
     assert_eq!(ws.code, 0, "{}", ws.stderr);
-    for sub in ["status", "adopt", "list", "save", "reclaim"] {
+    for sub in [
+        "status", "adopt", "list", "save", "run", "release", "reclaim",
+    ] {
         assert!(
             ws.stdout.contains(&format!("ckpt ws {sub}")),
             "{}",

@@ -38,6 +38,15 @@ pub(crate) fn cmd_ws(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32
         Some("save") => crate::ws_reclaim_verbs::cmd_ws_save(parsed, stdout),
         Some("reclaim") => crate::ws_reclaim_verbs::cmd_ws_reclaim(parsed, stdout),
         Some("release") => crate::ws_stale_verbs::cmd_ws_release(parsed, stdout),
+        // The command's own stdout is passed through untouched, so no single
+        // JSON document could be all that stdout holds: refused, not ignored.
+        Some("run") if parsed.flag_bool("json") => Err(refusal(
+            "cli/usage",
+            "ws run does not take --json: the command it runs owns stdout, and ckpt's \
+             own lines go to stderr; read the outcome with `ckpt ws list --json`",
+            JsonObject::from([("flag", JsonValue::from("json"))]),
+        )
+        .into()),
         Some("run") => crate::ws_stale_verbs::cmd_ws_run(parsed, stdout),
         other => Err(refusal(
             "cli/usage",

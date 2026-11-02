@@ -247,6 +247,33 @@ fn ws_run_needs_the_command_after_a_double_dash() {
     assert_eq!(out.code, 2, "{}{}", out.stdout, out.stderr);
 }
 
+/// The command owns stdout, so `--json` (one document and nothing else on
+/// stdout) cannot be kept: it is refused before anything runs or is recorded.
+/// A `--json` after `--` is the command's own argument.
+#[test]
+fn ws_run_refuses_json_and_leaves_one_after_the_double_dash_to_the_command() {
+    let sb = Sandbox::new("ws-run-json");
+    let tree = sb.tree("w1");
+    let id = sb.adopt(&tree);
+    let out: Out = sb.ckpt(&["ws", "run", "w1", "--json", "--", "touch", "ran"]);
+    assert_eq!(out.code, 2, "{}{}", out.stdout, out.stderr);
+    let doc = json(&out);
+    assert_eq!(text(&doc, &["code"]), "cli/usage");
+    assert!(
+        text(&doc, &["message"]).contains("--json"),
+        "{}",
+        out.stdout
+    );
+    assert!(!tree.join("ran").exists(), "the command ran");
+    assert!(session_of(&sb, &id).is_none());
+    if !user_systemd("run-json-after-dash") {
+        return;
+    }
+    let out = sb.ckpt(&["ws", "run", "w1", "--", "echo", "--json"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.stdout, "--json\n");
+}
+
 /// PR #37 review, finding 1: in the gap between the session being recorded
 /// and systemd creating the scope, the session is live (its runner is), so
 /// a second `ws run` refuses and a report says in session.
