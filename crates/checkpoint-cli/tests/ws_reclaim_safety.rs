@@ -1119,6 +1119,74 @@ fn trash_of(parent: &Path) -> PathBuf {
         .path()
 }
 
+// ---------------------------------------------------------------------
+// H136: a file left at a private name by a stopped guarded removal
+// ---------------------------------------------------------------------
+
+/// The guarded removal moves each file aside to `ckpt-aside-<pid>-<rand>.tmp`
+/// before it unlinks it. A reclaim killed in between (or a file that could
+/// not be put back) leaves that name in the trashed tree, holding bytes no
+/// rescue may hold. The resume refuses, names it, and deletes nothing more:
+/// under a policy that ignores `*.tmp` it would have been deleted as build
+/// output, and under one that does not it would have been saved under its
+/// private name, where a restore would not bring the file back as itself.
+#[test]
+fn a_file_left_at_a_private_name_stops_the_resumed_delete() {
+    for (policy, name) in [
+        ("target/\n*.tmp\n", "src/ckpt-aside-999-deadbeef.tmp"),
+        ("target/\n", "src/ckpt-aside-999-deadbeef.tmp"),
+        ("target/\n*-*\n", "src/ckpt-recovered-999-deadbeef-notes.md"),
+        // Beneath an ignored directory, where only the delete itself looks.
+        ("target/\n", "target/deep/ckpt-aside-999-deadbeef.tmp"),
+    ] {
+        let sb = Sandbox::new("aside-left");
+        let tree = sb.tree("alpha");
+        write(&tree, ".ckptignore", policy);
+        let id = sb.adopt(&tree);
+        let out = sb.ckpt_crash(
+            "ws-reclaim:mid-delete",
+            &["ws", "reclaim", "alpha", "--yes", "--json"],
+        );
+        assert!(
+            out.stdout.contains("CRASH-POINT"),
+            "{policy:?}: {}{}",
+            out.stdout,
+            out.stderr
+        );
+        let trash = trash_of(tree.parent().unwrap());
+        write(&trash, name, "NEW WORK\n");
+
+        let out = sb.ckpt(&["ws", "reclaim", "alpha", "--yes", "--json"]);
+        assert_ne!(out.code, 0, "{policy:?}: {}{}", out.stdout, out.stderr);
+        assert!(
+            out.stderr.contains("ws/aside-entry"),
+            "{policy:?}: {}",
+            out.stderr
+        );
+        assert!(
+            out.stderr.contains(name),
+            "{policy:?}: the path is named: {}",
+            out.stderr
+        );
+        assert_eq!(
+            fs::read_to_string(trash.join(name)).unwrap(),
+            "NEW WORK\n",
+            "{policy:?}"
+        );
+        assert_eq!(
+            text(&sb.record(&id), &["state"]),
+            "reclaiming",
+            "{policy:?}"
+        );
+        // Nothing was saved under the private name either.
+        let back = sb.restored(&id, &sb.0.join("restored"));
+        assert!(
+            back.iter().all(|(p, _)| !p.contains("ckpt-")),
+            "{policy:?}: {back:?}"
+        );
+    }
+}
+
 #[test]
 fn history_that_appears_between_the_plan_and_the_delete_moves_the_tree_back() {
     if !git_available() {

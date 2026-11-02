@@ -992,6 +992,14 @@ impl<'a> Run<'a> {
         };
         for _ in 0..MAX_ROUNDS {
             let check = check_tree(&self.store, &trash.path, &self.head, self.identity, &policy)?;
+            // A file left at a private name by a removal or a restore that
+            // stopped: neither ignored output nor project data to save under
+            // that name (H136). Nothing is saved or deleted while one is there.
+            let aside = super::delete::aside_entries(&check.walked);
+            if !aside.is_empty() {
+                let err = super::delete::aside_refusal(&aside, &trash.path);
+                return Err(self.give_up_as(trash, deleting, &err.message, "ws/aside-entry"));
+            }
             let proven = match &check.saved {
                 Saved::Saved { checkpoint, .. } => Some(checkpoint.clone()),
                 Saved::Unsaved(unsaved)

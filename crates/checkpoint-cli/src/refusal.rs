@@ -394,6 +394,7 @@ mod tests {
             "ws/hidden-changes-ignored",
             "ws/modified-tracked-ignored",
             "ws/untracked-ignored",
+            "ws/aside-entry",
             "ws/nested-mount",
             "ws/nested-subvolume",
             "ws/tree-is-mount",
