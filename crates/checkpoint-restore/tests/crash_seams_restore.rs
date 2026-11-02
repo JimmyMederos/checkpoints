@@ -66,6 +66,7 @@ impl TempRoot {
     fn new(tag: &str) -> Self {
         let p = std::env::temp_dir().join(format!("ckpt-rkill-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&p);
+        let _ = std::fs::remove_dir_all(blob_store(&p));
         std::fs::create_dir_all(&p).unwrap();
         TempRoot(p)
     }
@@ -73,6 +74,76 @@ impl TempRoot {
 impl Drop for TempRoot {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+        let _ = std::fs::remove_dir_all(blob_store(&self.0));
+    }
+}
+
+/// The bytes a written entry holds where it is a regular file.
+const WRITTEN_BODY: &[u8] = b"restored\n";
+
+/// The blob store of a scenario whose written entries are regular files:
+/// beside the root, never inside the tree the restore works on.
+fn blob_store(root: &Path) -> PathBuf {
+    PathBuf::from(format!("{}-blobs", root.display()))
+}
+
+/// On Windows, a seam the restore can be killed at after it wrote a link
+/// leaves a tree no recovery can rescue: capture refuses any link there
+/// (`fs/link-unsupported`, docs/HAZARDS.md W10), so `--continue` stops until
+/// the link is moved out. Those scenarios write regular files on Windows;
+/// the seams killed before any write keep their links on every platform.
+/// The children see the choice as the scenario's blob store existing.
+fn files_on_windows(t: &TempRoot) {
+    if cfg!(windows) {
+        put_blob(&blob_store(&t.0), WRITTEN_BODY);
+    }
+}
+
+fn put_blob(store: &Path, bytes: &[u8]) {
+    let hash = digest_of(bytes);
+    let shard = checkpoint_format::layout(store)
+        .objects_dir
+        .join(&hash[..2]);
+    std::fs::create_dir_all(&shard).unwrap();
+    std::fs::write(shard.join(&hash), bytes).unwrap();
+}
+
+fn digest_of(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    format!("{:x}", sha2::Sha256::digest(bytes))
+}
+
+/// The entry the plan writes at `path`: a link, or (see `files_on_windows`)
+/// a regular file read from the scenario's blob store.
+fn written_entry(root: &Path, path: &str) -> ManifestEntry {
+    if blob_store(root).exists() {
+        ManifestEntry::File {
+            path: path.into(),
+            digest: digest_of(WRITTEN_BODY),
+            size: WRITTEN_BODY.len() as u64,
+            mode: None,
+        }
+    } else {
+        ManifestEntry::Link {
+            path: path.into(),
+            target: "../elsewhere".into(),
+        }
+    }
+}
+
+/// Is the entry the plan writes at `path` there, as planned?
+fn written_as_planned(root: &Path, path: &str) -> Result<(), String> {
+    if blob_store(root).exists() {
+        return match std::fs::read(root.join(path)) {
+            Ok(bytes) if bytes == WRITTEN_BODY => Ok(()),
+            other => Err(format!(
+                "{path} should hold the written bytes, got {other:?}"
+            )),
+        };
+    }
+    match std::fs::read_link(root.join(path)) {
+        Ok(target) if target.to_str() == Some("../elsewhere") => Ok(()),
+        other => Err(format!("{path} should be the written link, got {other:?}")),
     }
 }
 
@@ -82,7 +153,8 @@ fn authority(root: &Path) -> LiveTreeAuthority {
 }
 
 /// The scenario plan shapes. Links need no blob store, so the recovery
-/// children can complete without one; the TWO-LINK variant gives the
+/// children can complete without one (where the written entries are files,
+/// `files_on_windows`, they read the scenario's); the TWO-LINK variant gives the
 /// mid-write seam two written entries to be killed between; the TWO-HUSKS
 /// variant gives the husk-pass seams two GENUINE emptied directories to be
 /// killed between.
@@ -99,7 +171,7 @@ enum PlanKind {
     TwoHusks,
 }
 
-fn make_plan(kind: PlanKind) -> RestorePlan {
+fn make_plan(root: &Path, kind: PlanKind) -> RestorePlan {
     let delete_paths = match kind {
         PlanKind::TwoDeletes => vec!["doomed.txt".to_string(), "doomed2.txt".to_string()],
         PlanKind::TwoHusks => vec!["empty-a/f.txt".to_string(), "empty-b/f.txt".to_string()],
@@ -107,19 +179,10 @@ fn make_plan(kind: PlanKind) -> RestorePlan {
     };
     let entries = match kind {
         PlanKind::TwoLinks => vec![
-            ManifestEntry::Link {
-                path: "link1.txt".into(),
-                target: "../elsewhere".into(),
-            },
-            ManifestEntry::Link {
-                path: "link2.txt".into(),
-                target: "../elsewhere".into(),
-            },
+            written_entry(root, "link1.txt"),
+            written_entry(root, "link2.txt"),
         ],
-        _ => vec![ManifestEntry::Link {
-            path: "link.txt".into(),
-            target: "../elsewhere".into(),
-        }],
+        _ => vec![written_entry(root, "link.txt")],
     };
     RestorePlan {
         source_tip: None,
@@ -351,6 +414,7 @@ fn seam_mid_write_stops_between_writes() -> Result<(), String> {
     // A kill between two entry writes: deletes precede writes (the doomed
     // file is already gone), link#1 has landed, link#2 has NOT.
     let (t, control) = scenario("midwrite");
+    files_on_windows(&t);
     assert_eq!(
         spawn(
             "--restore-crash-probe-links",
@@ -363,10 +427,7 @@ fn seam_mid_write_stops_between_writes() -> Result<(), String> {
     if t.0.join("doomed.txt").exists() {
         return Err("delete pass should have completed before writes".into());
     }
-    match std::fs::read_link(t.0.join("link1.txt")) {
-        Ok(target) if target.to_str() == Some("../elsewhere") => {}
-        other => return Err(format!("first link should be written, got {other:?}")),
-    }
+    written_as_planned(&t.0, "link1.txt").map_err(|e| format!("first write: {e}"))?;
     if t.0.join("link2.txt").symlink_metadata().is_ok() {
         return Err("second link must be absent — killed between writes".into());
     }
@@ -397,6 +458,7 @@ fn seam_mid_write_stops_between_writes() -> Result<(), String> {
 fn seam_writes_done_husks_pending() -> Result<(), String> {
     // A kill AFTER every write landed but BEFORE the husk pass runs.
     let (t, control) = scenario("huskspending");
+    files_on_windows(&t);
     assert_eq!(
         spawn(
             "--restore-crash-probe",
@@ -409,10 +471,8 @@ fn seam_writes_done_husks_pending() -> Result<(), String> {
     if t.0.join("doomed.txt").exists() {
         return Err("deletes should have completed".into());
     }
-    match std::fs::read_link(t.0.join("link.txt")) {
-        Ok(target) if target.to_str() == Some("../elsewhere") => {}
-        other => return Err(format!("all writes should have landed, got {other:?}")),
-    }
+    written_as_planned(&t.0, "link.txt")
+        .map_err(|e| format!("all writes should have landed: {e}"))?;
     match inspect_intent(&control).unwrap() {
         RestoreInspection::Incomplete(intent) => {
             if intent.phase.as_str() != "writing" {
@@ -439,6 +499,7 @@ fn seam_husks_done_complete_pending() -> Result<(), String> {
     // disk — including BOTH emptied directories removed — yet the intent
     // still reads WRITING — never complete.
     let (t, control) = husk_scenario("completepending");
+    files_on_windows(&t);
     assert_eq!(
         spawn(
             "--restore-crash-probe-husks",
@@ -451,10 +512,7 @@ fn seam_husks_done_complete_pending() -> Result<(), String> {
     if t.0.join("empty-a").exists() || t.0.join("empty-b").exists() {
         return Err("the husk pass should have completed before the seam".into());
     }
-    match std::fs::read_link(t.0.join("link.txt")) {
-        Ok(target) if target.to_str() == Some("../elsewhere") => {}
-        other => return Err(format!("writes should have landed, got {other:?}")),
-    }
+    written_as_planned(&t.0, "link.txt").map_err(|e| format!("writes should have landed: {e}"))?;
     match inspect_intent(&control).unwrap() {
         RestoreInspection::Incomplete(intent) => {
             if intent.phase.as_str() != "writing" {
@@ -485,6 +543,7 @@ fn seam_mid_husk_stops_between_rmdirs() -> Result<(), String> {
     // emptied directory is GONE, the second is STILL PRESENT, and the
     // durable intent reads WRITING.
     let (t, control) = husk_scenario("midhusk");
+    files_on_windows(&t);
     assert_eq!(
         spawn(
             "--restore-crash-probe-husks",
@@ -544,14 +603,7 @@ fn recovered_final_tree(root: &Path, control: &Path, kind: PlanKind) -> Result<(
         _ => vec!["link.txt"],
     };
     for link in links {
-        match std::fs::read_link(root.join(link)) {
-            Ok(target) => {
-                if target.to_str() != Some("../elsewhere") {
-                    return Err(format!("{link} target wrong"));
-                }
-            }
-            Err(e) => return Err(format!("{link} written: {e}")),
-        }
+        written_as_planned(root, link)?;
     }
     match inspect_intent(control).unwrap() {
         RestoreInspection::Complete(intent) => {
@@ -630,7 +682,7 @@ fn run_executor_as(
     nothing_to_rescue: bool,
 ) {
     let auth = authority(root);
-    let plan = make_plan(kind);
+    let plan = make_plan(root, kind);
     let token = confirm_plan(&auth, &plan, None, DEFAULT_DELETE_THRESHOLDS, true).unwrap();
     let ctx = if recover {
         let prior = match inspect_intent(control).unwrap() {
@@ -666,13 +718,16 @@ fn run_executor_as(
         // A recovery takes a real rescue of the tree it finds.
         nothing_to_rescue: nothing_to_rescue && !recover,
     };
+    let blobs = blob_store(root)
+        .exists()
+        .then(|| checkpoint_cas::BlobReader::new(&checkpoint_format::layout(blob_store(root))));
     match execute_restore_with::<FakeRescue>(
         &auth,
         &plan,
         &args,
         Some(&token),
         Some(&sink),
-        None,
+        blobs.as_ref(),
         None,
         DEFAULT_DELETE_THRESHOLDS,
         &ctx,
