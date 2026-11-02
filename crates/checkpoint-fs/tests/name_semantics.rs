@@ -37,11 +37,47 @@ fn known_posix_filesystems_are_exact() {
         (0x2FC1_2FC1, "zfs"),
         (0x794C_7630, "overlayfs"),
         (0xCA45_1A4E, "bcachefs"),
+        (0xF15F, "ecryptfs"),
     ] {
         let semantics = NameSemantics::of_linux_magic(magic);
         assert!(!semantics.folds_boundaries(), "{what}");
         assert!(!semantics.refuses_aliases(), "{what}");
     }
+    // Which of them a case probe must confirm (they can fold without a
+    // per-directory flag), and which only a casefold flag can make fold.
+    for (magic, what) in [
+        (0x5846_5342_u32, "xfs (ascii-ci)"),
+        (0x2FC1_2FC1, "zfs (casesensitivity)"),
+        (0x794C_7630, "overlayfs (over either)"),
+    ] {
+        assert!(NameSemantics::linux_type_may_fold(magic), "{what}");
+        assert!(
+            !NameSemantics::linux_type_folds_only_by_flag(magic),
+            "{what}"
+        );
+    }
+    for magic in [
+        0xEF53_u32,
+        0xF2F5_2010,
+        0x9123_683E,
+        0x0102_1994,
+        0x8584_58F6,
+        0xCA45_1A4E,
+        0xF15F,
+    ] {
+        assert!(
+            NameSemantics::linux_type_folds_only_by_flag(magic),
+            "{magic:#x}"
+        );
+        assert!(!NameSemantics::linux_type_may_fold(magic), "{magic:#x}");
+    }
+    // A directory the probe cannot answer for, on a type that may fold,
+    // folds the boundaries and refuses nothing (third review of W24).
+    let unknown_case = NameSemantics {
+        may_fold_case: true,
+        ..NameSemantics::default()
+    };
+    assert!(unknown_case.folds_boundaries() && !unknown_case.refuses_aliases());
 }
 
 /// Review of W24: an unrecognised filesystem was judged by exact names, so a

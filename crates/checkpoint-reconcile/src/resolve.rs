@@ -293,21 +293,25 @@ mod tests {
         case_insensitive: false,
         ntfs_names: false,
         uncertain: false,
+        may_fold_case: false,
     };
     const NTFS: NameSemantics = NameSemantics {
         case_insensitive: true,
         ntfs_names: true,
         uncertain: false,
+        may_fold_case: false,
     };
     const CASEFOLD: NameSemantics = NameSemantics {
         case_insensitive: true,
         ntfs_names: false,
         uncertain: false,
+        may_fold_case: false,
     };
     const UNKNOWN: NameSemantics = NameSemantics {
         case_insensitive: false,
         ntfs_names: false,
         uncertain: true,
+        may_fold_case: false,
     };
     fn never(_: &str) -> bool {
         false

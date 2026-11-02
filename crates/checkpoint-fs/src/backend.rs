@@ -190,6 +190,12 @@ pub struct NameSemantics {
     /// trailing dot or space) are refused; nothing else is (no collision or
     /// Win32-character refusals on what is most often a POSIX export).
     pub uncertain: bool,
+    /// CANNOT TELL, on a known type that can fold case without saying so per
+    /// directory (xfs ascii-ci, zfs casesensitivity, an overlay over either)
+    /// and whose directory gave the case probe nothing to answer with (empty,
+    /// no name with an ASCII letter, entries vanishing under it). The
+    /// boundaries fold; nothing is refused (these have no 8.3 names).
+    pub may_fold_case: bool,
 }
 
 impl NameSemantics {
@@ -198,6 +204,7 @@ impl NameSemantics {
         case_insensitive: cfg!(windows),
         ntfs_names: cfg!(windows),
         uncertain: false,
+        may_fold_case: false,
     };
 
     /// The strictest answer: NTFS rules, for a filesystem that cannot be
@@ -206,12 +213,13 @@ impl NameSemantics {
         case_insensitive: true,
         ntfs_names: true,
         uncertain: true,
+        may_fold_case: true,
     };
 
     /// Compare the restore boundaries (`.git`, the store, the floors) under
     /// the NTFS fold: wherever one name can, or might, open another.
     pub fn folds_boundaries(self) -> bool {
-        self.case_insensitive || self.ntfs_names || self.uncertain
+        self.case_insensitive || self.ntfs_names || self.uncertain || self.may_fold_case
     }
 
     /// Refuse names that may be aliases of other names (8.3 shapes, a
@@ -226,6 +234,7 @@ impl NameSemantics {
             case_insensitive: self.case_insensitive || other.case_insensitive,
             ntfs_names: self.ntfs_names || other.ntfs_names,
             uncertain: self.uncertain || other.uncertain,
+            may_fold_case: self.may_fold_case || other.may_fold_case,
         }
     }
 
@@ -234,12 +243,13 @@ impl NameSemantics {
     /// - Windows-like (vfat, exFAT, SMB, CIFS, NTFS, and FUSE, which carries
     ///   ntfs-3g and exfat-fuse and cannot be told apart from `f_type`):
     ///   case-insensitive with Win32 names.
-    /// - Known POSIX (`Some` of the default): ext2/3/4, f2fs, btrfs, tmpfs,
-    ///   ramfs, xfs, zfs, overlayfs, bcachefs. Several of these CAN fold
-    ///   (ext4/f2fs/tmpfs casefold directories, xfs ascii-ci, zfs
-    ///   casesensitivity, an overlay over any of them): the caller asks the
-    ///   directory itself (`FS_CASEFOLD_FL`, and a case probe) before it
-    ///   trusts this answer.
+    /// - Known POSIX (the default): ext2/3/4, f2fs, btrfs, tmpfs, ramfs,
+    ///   bcachefs, ecryptfs ([`Self::linux_type_folds_only_by_flag`]) and
+    ///   xfs, zfs, overlayfs ([`Self::linux_type_may_fold`]). Several CAN
+    ///   fold (casefold directories; xfs ascii-ci, zfs casesensitivity, an
+    ///   overlay over either): the caller asks the directory itself
+    ///   (`FS_CASEFOLD_FL`, and for the second group a case probe that folds
+    ///   the boundaries when it cannot answer) before it trusts this.
     /// - Anything else (9p, as WSL's drvfs over NTFS; NFS, possibly from a
     ///   macOS, Windows or case-insensitive server; hfsplus; ceph; ...):
     ///   `uncertain`.
@@ -248,6 +258,7 @@ impl NameSemantics {
             case_insensitive: true,
             ntfs_names: true,
             uncertain: false,
+            may_fold_case: false,
         };
         match f_type {
             0x4d44 // MSDOS_SUPER_MAGIC (vfat, msdos: short names, trailing dots)
@@ -259,21 +270,44 @@ impl NameSemantics {
             | 0x5346_544e // NTFS_SB_MAGIC
             | 0x6573_5546 // FUSE_SUPER_MAGIC (fuse and fuseblk)
             => WINDOWS_LIKE,
+            t if Self::linux_type_folds_only_by_flag(t) || Self::linux_type_may_fold(t) => {
+                NameSemantics::default()
+            }
+            _ => NameSemantics {
+                uncertain: true,
+                may_fold_case: false,
+                ..NameSemantics::default()
+            },
+        }
+    }
+
+    /// Known POSIX types that fold case ONLY through a per-directory flag
+    /// (`FS_CASEFOLD_FL`: ext4, f2fs, tmpfs, bcachefs), or never (btrfs,
+    /// ramfs, ecryptfs, which stacks and encrypts names): with the flag
+    /// clear, a directory there is exact.
+    pub fn linux_type_folds_only_by_flag(f_type: u32) -> bool {
+        matches!(
+            f_type,
             0xEF53 // EXT2/3/4_SUPER_MAGIC
             | 0xF2F5_2010 // F2FS_SUPER_MAGIC
             | 0x9123_683E // BTRFS_SUPER_MAGIC
             | 0x0102_1994 // TMPFS_MAGIC
             | 0x8584_58F6 // RAMFS_MAGIC
-            | 0x5846_5342 // XFS_SUPER_MAGIC
+            | 0xCA45_1A4E // BCACHEFS_SUPER_MAGIC
+            | 0xF15F // ECRYPTFS_SUPER_MAGIC
+        )
+    }
+
+    /// Known POSIX types that CAN fold case filesystem-wide without a flag
+    /// to read (xfs ascii-ci, zfs casesensitivity=insensitive|mixed, an
+    /// overlay over either): only a case probe of the directory tells.
+    pub fn linux_type_may_fold(f_type: u32) -> bool {
+        matches!(
+            f_type,
+            0x5846_5342 // XFS_SUPER_MAGIC
             | 0x2FC1_2FC1 // ZFS_SUPER_MAGIC
             | 0x794C_7630 // OVERLAYFS_SUPER_MAGIC
-            | 0xCA45_1A4E // BCACHEFS_SUPER_MAGIC
-            => NameSemantics::default(),
-            _ => NameSemantics {
-                uncertain: true,
-                ..NameSemantics::default()
-            },
-        }
+        )
     }
 }
 

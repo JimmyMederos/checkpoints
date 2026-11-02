@@ -209,14 +209,21 @@ impl StdDir {
 
 impl StdDir {
     /// Does this directory open a name spelled in another case? Asked of
-    /// one existing entry whose name has an ASCII letter: look the name up
-    /// with every ASCII letter's case flipped. Absent, or another file: no.
-    /// The same file: yes. No such entry: `Some(false)`, since nothing here
-    /// can be reached by another spelling. Anything else: `None`.
-    /// Read-only: one directory listing and two lookups, nothing written.
+    /// existing entries whose names have an ASCII letter: look the name up
+    /// with every ASCII letter's case flipped. The same file: yes. Another
+    /// file, or absent while the original is still there: no. An entry that
+    /// vanished between the listing and the lookup is passed over for the
+    /// next (a few are tried). Nothing conclusive (no such entry, an empty
+    /// directory, an error, every candidate vanishing): `None`, never "no".
+    /// Read-only: one directory listing and a few lookups, nothing written.
     fn case_probe(&self) -> Option<bool> {
+        const TRIES: usize = 8;
         let entries = self.entries().ok()?;
-        let Some((name, flipped)) = entries.iter().find_map(|entry| {
+        let inode = |n: &str| {
+            self.symlink_metadata(std::ffi::OsStr::new(n))
+                .map(|meta| meta.facts.and_then(|facts| facts.inode))
+        };
+        let candidates = entries.iter().filter_map(|entry| {
             let name = entry.name.to_str()?;
             let flipped: String = name
                 .chars()
@@ -229,21 +236,26 @@ impl StdDir {
                 })
                 .collect();
             (flipped != name).then(|| (name.to_string(), flipped))
-        }) else {
-            return Some(false);
-        };
-        let inode = |n: &str| {
-            self.symlink_metadata(std::ffi::OsStr::new(n))
-                .map(|meta| meta.facts.and_then(|facts| facts.inode))
-        };
-        match inode(&flipped) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Some(false),
-            Err(_) => None,
-            Ok(other) => match (inode(&name).ok()?, other) {
-                (Some(a), Some(b)) => Some(a == b),
-                _ => None,
-            },
+        });
+        for (name, flipped) in candidates.take(TRIES) {
+            match inode(&flipped) {
+                Ok(other) => {
+                    return match (inode(&name).ok()?, other) {
+                        (Some(a), Some(b)) => Some(a == b),
+                        _ => None,
+                    };
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => match inode(&name) {
+                    // The original is there and its other spelling is not.
+                    Ok(_) => return Some(false),
+                    // Vanished since the listing: ask the next one.
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(_) => return None,
+                },
+                Err(_) => return None,
+            }
         }
+        None
     }
 }
 
@@ -524,7 +536,7 @@ impl DirHandle for StdDir {
         // A known POSIX type can still fold HERE: an ext4 / f2fs / tmpfs `+F`
         // directory (Unicode full folding, which the NTFS fold approximates;
         // HAZARDS W24), xfs ascii-ci, zfs casesensitivity, an overlay over
-        // any of them. Ask this directory: its casefold flag, then a probe.
+        // any of them. Ask this directory: its casefold flag first.
         const FS_CASEFOLD_FL: u32 = 0x4000_0000;
         if rustix::fs::ioctl_getflags(&self.file)
             .is_ok_and(|flags| flags.bits() & FS_CASEFOLD_FL != 0)
@@ -534,6 +546,13 @@ impl DirHandle for StdDir {
                 ..NameSemantics::default()
             };
         }
+        // A type that folds only through that flag (ext4, f2fs, tmpfs,
+        // btrfs, ramfs, bcachefs, ecryptfs) is exact here. One that can fold
+        // filesystem-wide without a flag (xfs ascii-ci, zfs, an overlay) is
+        // probed, and folds the boundaries when the probe cannot answer.
+        if !NameSemantics::linux_type_may_fold(stat.f_type as u32) {
+            return NameSemantics::default();
+        }
         match self.case_probe() {
             Some(false) => NameSemantics::default(),
             Some(true) => NameSemantics {
@@ -541,7 +560,7 @@ impl DirHandle for StdDir {
                 ..NameSemantics::default()
             },
             None => NameSemantics {
-                uncertain: true,
+                may_fold_case: true,
                 ..NameSemantics::default()
             },
         }
@@ -553,5 +572,49 @@ impl DirHandle for StdDir {
             device: md.dev(),
             inode: md.ino(),
         })
+    }
+}
+
+#[cfg(test)]
+mod case_probe_tests {
+    use super::*;
+
+    fn dir(tag: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("ckpt-probe-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    /// W24, third review: the probe answered "exact" when it had nothing to
+    /// ask (an empty directory, names without an ASCII letter), so an empty
+    /// xfs ascii-ci or zfs-insensitive root read as exact. Nothing
+    /// conclusive is now `None`, which folds the boundaries on those types.
+    #[test]
+    fn the_case_probe_never_answers_exact_without_evidence() {
+        let probe = |path: &std::path::Path| StdDir::open_root(path).unwrap().case_probe();
+        let empty = dir("empty");
+        assert_eq!(probe(&empty), None, "an empty directory proves nothing");
+
+        let digits = dir("digits");
+        std::fs::write(digits.join("123"), b"x").unwrap();
+        std::fs::write(digits.join("4-5_6"), b"x").unwrap();
+        assert_eq!(
+            probe(&digits),
+            None,
+            "names without a cased letter prove nothing"
+        );
+
+        // On this case-sensitive temp filesystem, evidence says exact.
+        let lettered = dir("lettered");
+        std::fs::write(lettered.join("Readme.txt"), b"x").unwrap();
+        assert_eq!(probe(&lettered), Some(false));
+        // Both spellings present as two files: still exact.
+        std::fs::write(lettered.join("rEADME.TXT"), b"y").unwrap();
+        assert_eq!(probe(&lettered), Some(false));
+
+        for path in [empty, digits, lettered] {
+            let _ = std::fs::remove_dir_all(path);
+        }
     }
 }

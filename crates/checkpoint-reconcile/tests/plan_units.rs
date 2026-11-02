@@ -1331,6 +1331,7 @@ fn a_case_variant_of_the_store_or_a_floor_is_protected() {
         case_insensitive: true,
         ntfs_names: true,
         uncertain: false,
+        may_fold_case: false,
     });
     assert!(policy.fold_boundaries && policy.case_insensitive && policy.ntfs_names);
     let plan = plan_reconcile(&source, &dest, &policy).unwrap();
@@ -1381,6 +1382,7 @@ fn an_ntfs_destination_refuses_every_possible_short_name_alias() {
         // An unrecognised filesystem (`uncertain`, W24): may resolve aliases.
         posix_policy().for_destination(checkpoint_fs::NameSemantics {
             uncertain: true,
+            may_fold_case: false,
             ..Default::default()
         }),
     ] {
