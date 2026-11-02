@@ -185,7 +185,7 @@ impl StoreFs {
         &self,
         rel: &str,
         line_budget: ByteBudget,
-    ) -> Result<Option<Vec<Vec<u8>>>, CheckpointError> {
+    ) -> Result<Option<StreamedLines>, CheckpointError> {
         self.policy_check()?;
         let line_budget = self.policy.apply(line_budget);
         match (&self.rooted, &self.open_error) {
@@ -216,6 +216,15 @@ impl StoreFs {
             (None, None) => unreachable!("open records one or the other"),
         }
     }
+}
+
+/// The lines of a streamed file, split as `text.split('\n')` splits them,
+/// and whether the last one ended without its newline — the only shape a
+/// crash mid-append can leave (the torn-tail law reads it).
+#[derive(Debug, Clone, Default)]
+pub struct StreamedLines {
+    pub lines: Vec<Vec<u8>>,
+    pub unterminated_tail: bool,
 }
 
 /// The line-splitting sink behind [`StoreFs::stream_lines`]. Completed lines
@@ -251,11 +260,15 @@ impl LineSink {
 
     /// The split of `text.split('\n')`: a trailing newline ends the last
     /// line, so a final empty segment is not a line; an unterminated tail is.
-    fn finish(mut self) -> Vec<Vec<u8>> {
-        if !self.current.is_empty() {
+    fn finish(mut self) -> StreamedLines {
+        let unterminated_tail = !self.current.is_empty();
+        if unterminated_tail {
             self.lines.push(self.current);
         }
-        self.lines
+        StreamedLines {
+            lines: self.lines,
+            unterminated_tail,
+        }
     }
 }
 

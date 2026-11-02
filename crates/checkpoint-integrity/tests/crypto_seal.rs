@@ -546,6 +546,43 @@ fn short_kdf_salt_and_wrong_length_keys_refuse_exactly() {
     assert_eq!(err.code, "env/bad-key-length");
 }
 
+/// H128: the scrypt cost parameters come from `store.json`, which a store
+/// writer controls. Out-of-range values refuse typed `env/bad-kdf-params`
+/// before any derivation runs: never a panic (N not a power of two, r or p
+/// zero), never a request past the 512 MiB `maxmem` the derivation is
+/// specified with (here 1 GiB; a crafted store asked for ~1 TiB).
+#[test]
+fn out_of_range_scrypt_parameters_refuse_typed_never_panic() {
+    let salt = [0u8; 16];
+    for (n, r, p) in [
+        (0, DEFAULT_SCRYPT_R, DEFAULT_SCRYPT_P),
+        (1, DEFAULT_SCRYPT_R, DEFAULT_SCRYPT_P),
+        (3 << 10, DEFAULT_SCRYPT_R, DEFAULT_SCRYPT_P),
+        (u64::MAX, DEFAULT_SCRYPT_R, DEFAULT_SCRYPT_P),
+        (DEFAULT_SCRYPT_N, 0, DEFAULT_SCRYPT_P),
+        (DEFAULT_SCRYPT_N, DEFAULT_SCRYPT_R, 0),
+        (1 << 20, 8, 1),
+        (1 << 30, 8, 1),
+        (DEFAULT_SCRYPT_N, DEFAULT_SCRYPT_R, u32::MAX),
+    ] {
+        let outcome =
+            std::panic::catch_unwind(|| key_material_from_input(b"a passphrase", &salt, n, r, p));
+        let err = outcome
+            .unwrap_or_else(|_| panic!("N={n} r={r} p={p} panicked"))
+            .err()
+            .unwrap_or_else(|| panic!("N={n} r={r} p={p} was accepted"));
+        assert_eq!(err.code, "env/bad-kdf-params", "N={n} r={r} p={p}");
+        assert_eq!(err.detail.get("N"), Some(&JsonValue::from(n.to_string())));
+    }
+    // The defaults (32 MiB) and the largest in-budget cost still derive.
+    for (n, r, p) in [
+        (DEFAULT_SCRYPT_N, DEFAULT_SCRYPT_R, DEFAULT_SCRYPT_P),
+        (2, 1, 1),
+    ] {
+        key_material_from_input(b"a passphrase", &salt, n, r, p).expect("in range");
+    }
+}
+
 /// The retired JS engine, reached only by `#[ignore]`d differential tests.
 fn js_oracle(rel: &str) -> std::path::PathBuf {
     let dir = std::env::var_os("CHECKPOINT_JS_ORACLE")

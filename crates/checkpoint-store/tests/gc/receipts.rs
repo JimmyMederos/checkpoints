@@ -468,6 +468,58 @@ fn duplicate_pending_targets_refuse_before_any_recovery_write() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// H124: two pending runs may claim one target (two interrupted runs), but
+/// stranded copies that disagree byte for byte are not one object restored
+/// twice: refuse before any recovery write, both copies kept as evidence.
+#[test]
+fn two_runs_stranding_conflicting_bytes_for_one_target_refuse() {
+    let root = fixture();
+    let id = current_record(&root);
+    let record_rel = format!("records/{}/{}.json", &id[..2], id);
+    let record_path = root.join(&record_rel);
+    let before = std::fs::read(&record_path).unwrap();
+    // The same record, re-serialized: it still verifies (hashes are over the
+    // parsed object) but its bytes differ.
+    let mut reformatted = before.clone();
+    reformatted.push(b'\n');
+    let row = JsonValue::Object(JsonObject::from([
+        ("verdict", JsonValue::from("collectable")),
+        ("kind", JsonValue::from("record")),
+        ("id", JsonValue::from(id.as_str())),
+    ]));
+    let line = stringify_plain_json(&row).unwrap();
+    let mut staged = Vec::new();
+    for (run, bytes) in [("run-a", &before), ("run-b", &reformatted)] {
+        let dir = root.join("gc").join(run);
+        std::fs::create_dir_all(dir.join("removals")).unwrap();
+        std::fs::write(dir.join("decisions.jsonl"), format!("{line}\n")).unwrap();
+        let path = dir.join("removals").join(format!("record-{id}"));
+        std::fs::write(&path, bytes).unwrap();
+        staged.push((path, bytes.clone()));
+    }
+    std::fs::remove_file(&record_path).unwrap();
+    let error = with_clock("4102444800000", || {
+        garbage_collect(GcRequest {
+            root: root.clone(),
+            consented: true,
+            project_id: None,
+        })
+        .unwrap_err()
+    });
+    assert_eq!(error.code, "gc/cannot-assess");
+    assert_eq!(
+        error.message,
+        "pending GC runs stranded conflicting bytes for the same canonical target"
+    );
+    assert!(!record_path.exists());
+    for (path, bytes) in staged {
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+    assert!(!root.join("gc/run-a/done.json").exists());
+    assert!(!root.join("gc/run-b/done.json").exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn receipt_rows_keep_exact_field_order_and_done_discriminator() {
     let root = fixture();

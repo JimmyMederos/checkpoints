@@ -36,8 +36,8 @@ const USAGE_CODES: [&str; 5] = [
 /// The refusal codes that mean "I could not find out", not "no": reading
 /// version-control state failed, or the mount table could not be read where
 /// the answer decides whether anything may be deleted.
-/// (The workspace crate owns the `ws/` ones, so a blocker and an exit code
-/// can never disagree.)
+/// (The workspace crate owns the `ws/` ones and the integrity crate the
+/// `prove/` one, so a verdict and an exit code can never disagree.)
 const CANNOT_TELL_CODES: [&str; 2] = ["files/mount-table-unreadable", "store/config-unreadable"];
 
 /// The process exit status for a refusal code. `1` unless the code names a
@@ -47,6 +47,7 @@ pub fn exit_code_for(code: &str) -> i32 {
         2
     } else if CANNOT_TELL_CODES.contains(&code)
         || checkpoint_workspace::reclaim::CANNOT_TELL_CODES.contains(&code)
+        || checkpoint_integrity::prove::CANNOT_TELL_CODES.contains(&code)
     {
         3
     } else if code == "lock/timeout" {

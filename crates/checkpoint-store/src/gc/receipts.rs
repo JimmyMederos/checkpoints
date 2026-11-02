@@ -250,14 +250,24 @@ fn canonical_rel(kind: &str, id: &str) -> Option<String> {
     }
 }
 
+/// Put every stranded object of every pending run back at its canonical
+/// address before a fresh mark (recovery restores; it never finishes a
+/// deletion).
+///
+/// One run claiming a target twice is unexplained and refuses. Two runs
+/// claiming the same target is the ordinary shape of two interrupted runs
+/// (H124): the second recovered the first, re-marked, decided to collect
+/// the same unreachable object and was killed before it closed the first.
+/// Each claim is validated on its own; the target is restored once, and
+/// stranded copies that disagree byte for byte refuse.
 pub(crate) fn recover_pending_transitions(
     authority: &PlatformRootedDir,
     pending: &[PendingRun],
 ) -> Result<(), CheckpointError> {
-    let mut canonical_targets = std::collections::BTreeSet::new();
-    let mut restore_plan: Vec<(String, Vec<u8>)> = Vec::new();
-    // (canonical pack path, stranded transition path)
-    let mut pack_restore_plan: Vec<(String, String)> = Vec::new();
+    // canonical path -> validated stranded bytes, first claim wins
+    let mut restore_plan: std::collections::BTreeMap<String, Vec<u8>> = Default::default();
+    // canonical pack path -> stranded transition path, first claim wins
+    let mut pack_restore_plan: std::collections::BTreeMap<String, String> = Default::default();
     for run in pending {
         let mut expected = std::collections::BTreeSet::new();
         for decision in &run.decisions {
@@ -284,7 +294,7 @@ pub(crate) fn recover_pending_transitions(
                         JsonObject::from([("run", JsonValue::from(run.run.as_str()))]),
                     )
                 })?;
-            let Some(canonical) = canonical_rel(kind, id) else {
+            if canonical_rel(kind, id).is_none() {
                 return Err(refusal(
                     "gc/cannot-assess",
                     "a collectable GC decision names an invalid object",
@@ -294,11 +304,12 @@ pub(crate) fn recover_pending_transitions(
                         ("id", JsonValue::from(id)),
                     ]),
                 ));
-            };
-            if !canonical_targets.insert(canonical) {
+            }
+            // (kind, id) names exactly one canonical path.
+            if !expected.insert(format!("{kind}-{id}")) {
                 return Err(refusal(
                     "gc/cannot-assess",
-                    "pending GC decisions claim the same canonical target more than once",
+                    "a pending GC run claims the same canonical target more than once",
                     JsonObject::from([
                         ("run", JsonValue::from(run.run.as_str())),
                         ("kind", JsonValue::from(kind)),
@@ -306,20 +317,18 @@ pub(crate) fn recover_pending_transitions(
                     ]),
                 ));
             }
-            expected.insert(format!("{kind}-{id}"));
         }
         for name in &run.packs {
-            if !canonical_targets.insert(format!("objects/pack/{name}.pack")) {
+            if !expected.insert(format!("pack-{name}")) {
                 return Err(refusal(
                     "gc/cannot-assess",
-                    "pending GC runs claim the same pack more than once",
+                    "a pending GC run claims the same pack more than once",
                     JsonObject::from([
                         ("run", JsonValue::from(run.run.as_str())),
                         ("pack", JsonValue::from(name.as_str())),
                     ]),
                 ));
             }
-            expected.insert(format!("pack-{name}"));
         }
         let removals_rel = format!("gc/{}/removals", run.run);
         if let Some(entries) = authority.read_dir_bounded(&removals_rel, ByteBudget::DIR_ENTRIES)? {
@@ -392,7 +401,23 @@ pub(crate) fn recover_pending_transitions(
                 ));
             }
             crate::seam::pause_point("gc:transition-validated-before-restore");
-            restore_plan.push((rel, bytes));
+            match restore_plan.get(&rel) {
+                // Another pending run stranded the same object: one restore.
+                Some(earlier) if *earlier == bytes => {}
+                Some(_) => {
+                    return Err(refusal(
+                        "gc/cannot-assess",
+                        "pending GC runs stranded conflicting bytes for the same canonical target",
+                        JsonObject::from([
+                            ("run", JsonValue::from(run.run.as_str())),
+                            ("path", JsonValue::from(rel.as_str())),
+                        ]),
+                    ));
+                }
+                None => {
+                    restore_plan.insert(rel, bytes);
+                }
+            }
         }
         for name in &run.packs {
             let staged_rel = pack_transition_rel(&run.run, name);
@@ -423,7 +448,11 @@ pub(crate) fn recover_pending_transitions(
                 ));
             }
             crate::seam::pause_point("gc:transition-validated-before-restore");
-            pack_restore_plan.push((format!("objects/pack/{name}.pack"), staged_rel));
+            // A pack's name is the hash of its index, so two validated
+            // stranded copies of one name are the same pack: one restore.
+            pack_restore_plan
+                .entry(format!("objects/pack/{name}.pack"))
+                .or_insert(staged_rel);
         }
         if let Some(entries) = authority.read_dir_bounded(&removals_rel, ByteBudget::DIR_ENTRIES)? {
             for entry in entries {

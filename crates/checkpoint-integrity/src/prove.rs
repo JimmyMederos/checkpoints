@@ -15,9 +15,12 @@
 //!   over a witnessed-empty directory (`ScratchMaterializeAuthority`), so a
 //!   rehearsal can never touch a byte outside the scratch — a structural
 //!   property of the authority.
-//! - A corrupt or missing object surfaces as the FIRST `Failed` outcome with
-//!   a `cas/*` code and becomes `prove/restore-refused` with the cause
-//!   carried whole.
+//! - A corrupt or missing object surfaces as a `Failed` outcome with a
+//!   `cas/*` code and becomes `prove/restore-refused` (not proved) with the
+//!   cause carried whole. An object the restore could not READ (an errno
+//!   verify calls cannot-tell, or our own size budget) is classified the
+//!   way verify classifies it: `prove/restore-cannot-tell` (exit 3), never
+//!   "not proved" (H126). Damage outranks cannot-tell, as in the verdict.
 //! - **Links and modes EXECUTE in the rehearsal.** Link entries are created
 //!   with their targets
 //!   verbatim (A5) and fresh-write mode claims are chmod'd on
@@ -90,12 +93,17 @@ pub const ENTRY_CANNOT_TELL: &str = "cannot-tell";
 /// rest.
 pub const ENTRY_SAMPLE: usize = 10;
 
-/// The four refusal codes this verb raises on its own authority (the rest
+/// The five refusal codes this verb raises on its own authority (the rest
 /// arrive from the store walk underneath).
 const NO_FILES_LANE: &str = "prove/no-files-lane";
 const RESTORE_REFUSED: &str = "prove/restore-refused";
+const RESTORE_CANNOT_TELL: &str = "prove/restore-cannot-tell";
 const TARGET_INSIDE_STORE: &str = "prove/target-inside-store";
 const TARGET_NOT_EMPTY: &str = "prove/target-not-empty";
+
+/// The refusal codes that mean "could not find out", not "did not come
+/// back": the CLI exits 3 for them.
+pub const CANNOT_TELL_CODES: [&str; 1] = [RESTORE_CANNOT_TELL];
 
 /// Where to rehearse: the absolute target and whether this run made it up
 /// (temporary) or the operator named it (`--into`).

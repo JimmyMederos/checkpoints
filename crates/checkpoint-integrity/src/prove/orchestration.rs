@@ -17,7 +17,8 @@ use checkpoint_reconcile::{
 
 use super::{
     ResolvedTarget, ENTRY_CANNOT_TELL, ENTRY_MATCHED, ENTRY_MISSING, ENTRY_WRONG_BYTES, NOT_PROVED,
-    NO_FILES_LANE, PROVED, PROVE_CANNOT_TELL, PROVE_SCHEMA_VERSION, RESTORE_REFUSED,
+    NO_FILES_LANE, PROVED, PROVE_CANNOT_TELL, PROVE_SCHEMA_VERSION, RESTORE_CANNOT_TELL,
+    RESTORE_REFUSED,
 };
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prove_inner(
@@ -198,13 +199,32 @@ fn rehearse(
     // `cas/*` code is the same refusal raised when the executor's read
     // path fails (MUTANT:prove-swallows-the-corrupt-object-refusal); the
     // cause is carried whole. Anything else propagates as itself.
-    for outcome in &report.outcomes {
-        if let EntryOutcome::Failed { error, .. } = outcome {
-            if error.code.starts_with("cas/") {
-                return Err(restore_refused(id, record, &target.display, error));
-            }
-            return Err(Error::Checkpoint(error.clone()));
+    //
+    // A `cas/*` failure is classified the way verify classifies it (H126):
+    // an object we could not READ (EACCES, EIO, our own size budget) says
+    // nothing about its bytes, so it is cannot-tell, not "did not come
+    // back". Damage anywhere outranks cannot-tell, as in the verdict.
+    let failed: Vec<&CheckpointError> = report
+        .outcomes
+        .iter()
+        .filter_map(|outcome| match outcome {
+            EntryOutcome::Failed { error, .. } => Some(error),
+            _ => None,
+        })
+        .collect();
+    if let Some(first) = failed.first() {
+        if !first.code.starts_with("cas/") {
+            return Err(Error::Checkpoint((*first).clone()));
         }
+        let damage = failed.iter().find(|error| {
+            error.code.starts_with("cas/")
+                && crate::verify::classify_checkpoint_error(error)
+                    != crate::verify::VERIFY_CANNOT_TELL
+        });
+        return Err(match damage {
+            Some(error) => restore_refused(id, record, &target.display, error),
+            None => restore_cannot_tell(id, record, &target.display, first),
+        });
     }
 
     // What the materializer ACTUALLY did, per path. The verdict still comes
@@ -362,6 +382,48 @@ fn restore_refused(
                 "recover",
                 JsonValue::from(
                     "`ckpt verify` reads every object in the store and reports which ones are damaged, gone, or fine — this verb stopped at the first one a restore could not read",
+                ),
+            ),
+        ]),
+    )
+}
+
+/// `prove/restore-cannot-tell`: the restore could not READ one of the
+/// checkpoint's objects (an errno verify calls cannot-tell, or our own size
+/// budget). Nothing is being claimed about the bytes; the cause is carried
+/// whole.
+fn restore_cannot_tell(
+    id: &str,
+    record: &checkpoint_format::records::CheckpointRecord,
+    target: &str,
+    cause: &CheckpointError,
+) -> Error {
+    let short_serial = record
+        .value()
+        .get("short_serial")
+        .and_then(JsonValue::as_str);
+    refusal(
+        RESTORE_CANNOT_TELL,
+        format!(
+            "cannot tell whether checkpoint {} comes back: the restore could not read one of its objects ({}), so nothing is being claimed about its bytes",
+            short_serial.unwrap_or(id),
+            cause.code
+        ),
+        JsonObject::from([
+            ("id", JsonValue::from(id)),
+            ("target", JsonValue::from(target)),
+            (
+                "cause",
+                JsonValue::Object(JsonObject::from([
+                    ("code", JsonValue::from(cause.code)),
+                    ("message", JsonValue::from(cause.message.as_str())),
+                    ("detail", JsonValue::Object(cause.detail.clone())),
+                ])),
+            ),
+            (
+                "recover",
+                JsonValue::from(
+                    "`ckpt verify` names every object it could not read; make it readable (permissions, the disk) and run this again",
                 ),
             ),
         ]),
