@@ -24,6 +24,9 @@ mod verify;
 mod write_pass;
 
 pub use husk_finalize::tree_durability_barriers;
+
+#[cfg(test)]
+mod durability_tests;
 pub use rescue_check::hash_open_file;
 
 use std::path::PathBuf;
@@ -344,6 +347,10 @@ pub(crate) struct Site<'a> {
     /// How the person finishes or undoes this restore, for the refusal that
     /// stops it at a file that changed after the rescue.
     pub(crate) resolve_with: String,
+    /// Write every file entry from the checkpoint, even one whose bytes read
+    /// as correct: set when this run finishes a restore whose durability
+    /// barrier failed (`Lineage::durability_failed`, H132).
+    pub(crate) rewrite_files: bool,
 }
 
 /// What a run knows beyond its plan: what it is FOR, and which interrupted
@@ -471,6 +478,13 @@ pub fn execute_restore_with<S: RescueSink>(
         control_dir: &args.control_dir,
         root_real: authority.root_real().to_path_buf(),
         rescued: None,
+        // A pass after a failed durability barrier rewrites every file
+        // (H132): bytes that read correctly may be cache, not disk.
+        rewrite_files: ctx
+            .supersede
+            .as_ref()
+            .and_then(|prior| prior.lineage.as_ref())
+            .is_some_and(|lineage| lineage.durability_failed),
         resolve_with: match verb {
             Some(verb) => format!("`ckpt {verb} --continue` (or `--abort`)"),
             None => "`--continue` (or `--abort`) of the same command".to_string(),

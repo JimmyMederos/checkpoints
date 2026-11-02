@@ -81,10 +81,30 @@ pub(crate) fn finalize_intent(
     intent: &mut RestoreIntent,
     make_durable: impl FnOnce() -> Result<(), CheckpointError>,
 ) -> Result<(), CheckpointError> {
-    make_durable()?;
+    if let Err(error) = make_durable() {
+        // The record says so, for the pass that finishes this restore: the
+        // error has been seen, so its own `syncfs` will not report it again,
+        // and the tree's cached bytes may read correctly while the disk
+        // holds something else. That pass rewrites every file (H132).
+        if let Some(lineage) = intent.lineage.as_mut() {
+            lineage.durability_failed = true;
+            let _ = crate::describe::record_intent(control_dir, intent);
+        }
+        return Err(error);
+    }
+    if let Some(lineage) = intent.lineage.as_mut() {
+        lineage.durability_failed = false;
+    }
     intent.phase = RestorePhase::Complete;
     intent.finished_at = Some(now_iso());
     crate::describe::record_intent(control_dir, intent)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only fault seam: the next barrier on this thread reports a
+    /// writeback error, as `syncfs` does after an EIO or ENOSPC.
+    pub(crate) static FAIL_NEXT_BARRIER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// How many times a restore has made its tree durable (the barrier before
@@ -111,7 +131,9 @@ pub(crate) fn make_tree_durable(
             "restore/not-durable",
             format!(
                 "the restored files could not be made durable ({}), so the restore is not recorded as \
-                 complete; it stays interrupted: run the same command with --continue to finish it, or \
+                 complete; it stays interrupted: run the same command with --continue to finish it (it \
+                 writes every restored file again from the checkpoint, since what reads back may not be \
+                 what is on disk), or \
                  --abort to put the tree back",
                 e.message
             ),
@@ -119,6 +141,14 @@ pub(crate) fn make_tree_durable(
         )
     };
     TREE_DURABILITY_BARRIERS.fetch_add(1, Ordering::SeqCst);
+    #[cfg(test)]
+    if FAIL_NEXT_BARRIER.with(|fail| fail.replace(false)) {
+        return Err(not_durable(refuse(
+            "EIO",
+            "injected writeback error",
+            JsonObject::new(),
+        )));
+    }
     if rooted.sync_filesystem().map_err(not_durable)? {
         return Ok(());
     }

@@ -370,8 +370,11 @@ fn write_one_file(
         return Ok(FileOutcome::Skipped);
     };
 
-    // INDEPENDENT of any plan: verify by digest at this site too.
-    if let Ok(true) = measure_content(site.rooted, rel, digest) {
+    // INDEPENDENT of any plan: verify by digest at this site too. Not after a
+    // failed durability barrier: the bytes may read correctly from the page
+    // cache while the disk holds something else (H132), so every file is
+    // written again.
+    if !site.rewrite_files && matches!(measure_content(site.rooted, rel, digest), Ok(true)) {
         // THE BYTES AGREE AND THE FILE MAY STILL BE WRONG (mode).
         let meta = site.rooted.metadata(rel).map_err(|e| {
             refusal(
