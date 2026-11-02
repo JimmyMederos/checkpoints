@@ -551,10 +551,16 @@ impl<D: DirHandle> RootedDir<D> {
     /// the caller knows it must have synced each file and directory itself.
     /// An error (a writeback failure, a root swapped since open) means the
     /// writes may not survive a power loss: do not report them done.
+    ///
+    /// THE HELD ROOT DESCRIPTOR, never a clone: `syncfs` reports a writeback
+    /// error through the file's `f_sb_err`, which is sampled when the file is
+    /// opened, so a descriptor opened after the writes (a fresh `openat(".")`)
+    /// never sees an EIO or ENOSPC they met. The root handle was opened when
+    /// this authority was, before anything it wrote (H132).
     pub fn sync_filesystem(&self) -> Result<bool, CheckpointError> {
         self.revalidate_binding()?;
-        let dir = self.root_handle_clone()?;
-        dir.sync_filesystem()
+        self.root
+            .sync_filesystem()
             .map_err(|e| io_err(e, "sync filesystem", ""))
     }
 
