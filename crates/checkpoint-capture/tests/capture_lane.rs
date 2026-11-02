@@ -532,34 +532,47 @@ fn shrink_mid_hash_is_detected_and_retried() {
 
 // ------------------------------------------------- hostile boundary pins
 
-/// WINDOW (b), DOCUMENTATION PIN — same-length in-place swap injected
-/// between hash end and re-inspection. This is the window the protocol
-/// does NOT detect, BY DESIGN (internal consistency + detected-change
-/// refusal, never an atomic snapshot; double-read would cost 2x I/O).
-///
-/// The test asserts the promise that DOES hold: the published entry is
-/// internally consistent — size equals the stored blob's length and the
-/// manifest hash equals the re-hash of exactly those bytes. It is NOT a
-/// weakness claim about undetected modification; it pins what the entry
-/// means: the bytes present AT THE MOMENT THEY WERE READ, not throughout
-/// the capture.
+/// Rewrite `path` in place with `bytes` (same length) and move its mtime to
+/// `stamp_secs` after the epoch. An ordinary write already moves mtime and
+/// ctime, but only to the filesystem's timestamp granularity; setting mtime
+/// explicitly makes the change visible on every filesystem, so the tests
+/// below are deterministic. A write inside one timestamp tick that leaves
+/// the tuple unchanged is H123's documented residual, not tested here.
+fn rewrite_in_place(path: &Path, bytes: &[u8], stamp_secs: u64) {
+    use std::io::Seek;
+    let mut f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    f.seek(std::io::SeekFrom::Start(0)).unwrap();
+    f.write_all(bytes).unwrap();
+    f.set_modified(UNIX_EPOCH + Duration::from_secs(stamp_secs))
+        .unwrap();
+    f.sync_all().unwrap();
+}
+
+/// WINDOW (b), H123 — a same-length in-place rewrite between the two
+/// observations of one round. Before H123 only dev/ino/len were compared,
+/// so the round counted as stable and its bytes were published: a rewrite
+/// landing part-way through the read published bytes that never existed on
+/// disk together (reproduced 19/20 with a 32 MiB file rewritten
+/// all-'a'/all-'b'). The probe writes after the last byte is hashed and
+/// before the same handle is re-inspected: the same interval a mid-read
+/// write lands in, and the comparison does not care where in the interval
+/// it landed. The changed stat tuple makes the round unstable; the retry
+/// reads the settled content.
 #[test]
-fn same_length_in_place_swap_is_undetected_but_entry_stays_internally_consistent() {
-    struct InPlaceSwapProbe {
+fn same_length_in_place_rewrite_mid_read_is_detected_and_retried() {
+    struct InPlaceRewriteProbe {
         root: PathBuf,
         rel: &'static str,
+        rounds: Cell<u32>,
     }
-    impl RaceProbe for InPlaceSwapProbe {
+    impl RaceProbe for InPlaceRewriteProbe {
         fn on_hashed(&self, rel: &str) {
             if rel == self.rel {
-                let mut f = std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(self.root.join(rel))
-                    .unwrap();
-                use std::io::Seek;
-                f.seek(std::io::SeekFrom::Start(0)).unwrap();
-                f.write_all(b"XXXX").unwrap(); // SAME length: AAAA -> XXXX
-                f.sync_all().unwrap();
+                self.rounds.set(self.rounds.get() + 1);
+                if self.rounds.get() == 1 {
+                    // SAME length: AAAA -> XXXX.
+                    rewrite_in_place(&self.root.join(rel), b"XXXX", 1_000_000);
+                }
             }
         }
     }
@@ -570,9 +583,10 @@ fn same_length_in_place_swap_is_undetected_but_entry_stays_internally_consistent
 
     let root = StdRootedDir::open(root_path).unwrap();
     let mut sink = MemorySink::default();
-    let probe = InPlaceSwapProbe {
+    let probe = InPlaceRewriteProbe {
         root: root_path.to_path_buf(),
         rel: "swap.bin",
+        rounds: Cell::new(0),
     };
     let captured = checkpoint_capture::read_for_capture(
         &root,
@@ -583,45 +597,115 @@ fn same_length_in_place_swap_is_undetected_but_entry_stays_internally_consistent
     )
     .unwrap();
 
-    // The disk file now holds XXXX — the swap was NOT detected. What must
-    // hold instead is internal consistency of the PUBLISHED pair:
-    assert_eq!(captured.size, 4, "{captured:?}");
     assert_eq!(
         captured.hash,
-        sha256_hex(b"AAAA"),
-        "the entry describes the bytes actually read (AAAA), not disk-now"
+        sha256_hex(b"XXXX"),
+        "a round whose stat tuple changed is never published; the retry reads \
+         what is on disk now ({captured:?})"
     );
-    let blob = sink.blobs.get(&captured.hash).expect("blob published");
-    assert_eq!(blob.len() as u64, captured.size, "size == bytes hashed");
-    assert_eq!(sha256_hex(blob), captured.hash, "hash == those bytes");
+    assert_eq!(probe.rounds.get(), 2, "exactly one retry");
+    assert_eq!(captured.size, 4);
+    assert_eq!(
+        sink.blobs.len(),
+        1,
+        "only the stable round reached the sink"
+    );
+    assert_eq!(
+        sink.blobs.get(&captured.hash).map(Vec::as_slice),
+        Some(b"XXXX".as_slice())
+    );
 
-    // And the honest non-detection itself: the on-disk content differs from
-    // the published description RIGHT NOW, with no refusal having fired.
-    assert_eq!(std::fs::read(root_path.join("swap.bin")).unwrap(), b"XXXX");
+    // The buffered read the parallel pipeline uses takes the same decision.
+    probe.rounds.set(0);
+    std::fs::write(root_path.join("swap.bin"), b"AAAA").unwrap();
+    let buffered = checkpoint_capture::stable_read::read_buffered(
+        &root,
+        "swap.bin",
+        MAX_CAPTURE_FILE_BYTES,
+        &probe,
+    )
+    .unwrap();
+    assert_eq!(buffered.bytes, b"XXXX");
+    assert_eq!(buffered.hash, sha256_hex(b"XXXX"));
+    assert_eq!(probe.rounds.get(), 2);
+}
+
+/// H123's bound: a writer that rewrites the file in place, at the same
+/// length, during every round never gets a round published; the capture
+/// refuses after the bounded attempts, naming the path.
+#[test]
+fn same_length_in_place_rewrite_every_round_refuses() {
+    struct EveryRoundProbe {
+        root: PathBuf,
+        rel: &'static str,
+        rounds: Cell<u32>,
+    }
+    impl RaceProbe for EveryRoundProbe {
+        fn on_hashed(&self, rel: &str) {
+            if rel == self.rel {
+                let round = self.rounds.get() + 1;
+                self.rounds.set(round);
+                let bytes: &[u8] = if round % 2 == 1 { b"BBBB" } else { b"AAAA" };
+                rewrite_in_place(&self.root.join(rel), bytes, 1_000_000 + u64::from(round));
+            }
+        }
+    }
+
+    let base = TempDir::new("inplace-every");
+    let root_path = base.path();
+    std::fs::write(root_path.join("busy.bin"), b"AAAA").unwrap();
+
+    let root = StdRootedDir::open(root_path).unwrap();
+    let mut sink = MemorySink::default();
+    let probe = EveryRoundProbe {
+        root: root_path.to_path_buf(),
+        rel: "busy.bin",
+        rounds: Cell::new(0),
+    };
+    let err = checkpoint_capture::read_for_capture(
+        &root,
+        "busy.bin",
+        &mut sink,
+        MAX_CAPTURE_FILE_BYTES,
+        &probe,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "files/changed-during-capture", "{err}");
+    assert_eq!(err.detail.get("path"), Some(&JsonValue::from("busy.bin")));
+    assert_eq!(
+        probe.rounds.get(),
+        checkpoint_capture::stable_read::MAX_STABILITY_ATTEMPTS
+    );
+    assert!(sink.blobs.is_empty(), "{:?}", sink.blobs.keys());
 }
 
 /// Path-level inode swap AFTER open (rename/replace keeping the path),
-/// injected at the same seam. VERIFIED against the actual protocol: the
-/// held descriptor still names the OLD inode, whose stamp cannot change,
-/// so this is invisible to observation 2 BY DESIGN — the module doc's
-/// scope note. The capture succeeds publishing a COMPLETE, internally
-/// consistent image of one inode (the one the handle opened); path-level
-/// identity movement after open is outside the handle-scoped stability
-/// contract. A post-hash lstat-by-path cross-check remains a possible
-/// strengthening, not implemented.
+/// injected at the same seam. The held descriptor still names the OLD
+/// inode, whose dev/ino/len cannot change. Since H123 observation 2 also
+/// compares the full stat tuple, and replacing the name drops the old
+/// inode's link count, which moves its ctime: the round is discarded and
+/// the retry opens the replacement. That ctime move is Linux behavior, not
+/// a POSIX promise — the module doc's scope note still treats path-level
+/// movement after open as outside the handle-scoped contract. Either way
+/// what is published is a COMPLETE, internally consistent image of one
+/// inode.
 #[test]
 fn inode_swap_mid_hash_publishes_one_complete_inode_image() {
     struct InodeSwapProbe {
         root: PathBuf,
         rel: &'static str,
         replacement: &'static [u8],
+        rounds: Cell<u32>,
     }
     impl RaceProbe for InodeSwapProbe {
         fn on_hashed(&self, rel: &str) {
             if rel == self.rel {
-                let tmp = self.root.join(format!("{rel}.replacement"));
-                std::fs::write(&tmp, self.replacement).unwrap();
-                std::fs::rename(&tmp, self.root.join(rel)).unwrap();
+                self.rounds.set(self.rounds.get() + 1);
+                if self.rounds.get() == 1 {
+                    let tmp = self.root.join(format!("{rel}.replacement"));
+                    std::fs::write(&tmp, self.replacement).unwrap();
+                    std::fs::rename(&tmp, self.root.join(rel)).unwrap();
+                }
             }
         }
     }
@@ -636,6 +720,7 @@ fn inode_swap_mid_hash_publishes_one_complete_inode_image() {
         root: root_path.to_path_buf(),
         rel: "live.dat",
         replacement: b"REPLACED!",
+        rounds: Cell::new(0),
     };
     let captured = checkpoint_capture::read_for_capture(
         &root,
@@ -646,17 +731,15 @@ fn inode_swap_mid_hash_publishes_one_complete_inode_image() {
     )
     .unwrap();
 
-    // The path now names a DIFFERENT inode holding REPLACED!; capture
-    // published the complete old-inode image instead — consistent pair:
-    assert_eq!(captured.size, 15, "{captured:?}");
-    assert_eq!(captured.hash, sha256_hex(b"OLD-INODE-BYTES"));
+    // The unlink moved the old inode's ctime; the retry read the inode the
+    // path names now — consistent pair:
+    assert_eq!(probe.rounds.get(), 2, "the swapped round was retried");
+    assert_eq!(captured.size, 9, "{captured:?}");
+    assert_eq!(captured.hash, sha256_hex(b"REPLACED!"));
     let blob = sink.blobs.get(&captured.hash).expect("blob published");
     assert_eq!(blob.len() as u64, captured.size);
     assert_eq!(sha256_hex(blob), captured.hash);
-    assert_eq!(
-        std::fs::read(root_path.join("live.dat")).unwrap(),
-        b"REPLACED!"
-    );
+    assert_eq!(sink.blobs.len(), 1);
 }
 
 /// WINDOW (c): modification AFTER close/publish. The source is overwritten
