@@ -203,7 +203,8 @@ fn rehearse(
     // `cas/*` code is the same refusal raised when the executor's read
     // path fails (MUTANT:prove-swallows-the-corrupt-object-refusal); the
     // cause is carried whole. A failure of the scratch itself (ENOSPC, a
-    // write refusal) propagates as itself, unless an object is damaged.
+    // write refusal) propagates as itself only when every object it did not
+    // get past reads intact: damage, then cannot-tell, outrank it.
     //
     // A `cas/*` failure is classified the way verify classifies it (H126):
     // an object we could not READ (EACCES, EIO, our own size budget) says
@@ -453,8 +454,8 @@ pub(super) enum RehearsalFailure {
     Damaged(CheckpointError),
     /// Objects could not be read, and none is damaged: cannot tell.
     CannotTell(CheckpointError),
-    /// The rehearsal itself failed (the scratch, not the store), and no
-    /// object is damaged: that refusal, as itself.
+    /// The rehearsal itself failed (the scratch, not the store), and every
+    /// object it did not get past reads intact: that refusal, as itself.
     Other(CheckpointError),
 }
 
@@ -501,10 +502,9 @@ pub(super) fn judge_failures(
     }) {
         return Some(RehearsalFailure::Damaged(damage.clone()));
     }
-    if !first.code.starts_with("cas/") {
-        return Some(RehearsalFailure::Other(first.clone()));
+    // Cannot-tell about the store outranks a failure of the scratch.
+    match causes.into_iter().next() {
+        Some(cause) => Some(RehearsalFailure::CannotTell(cause)),
+        None => Some(RehearsalFailure::Other(first.clone())),
     }
-    Some(RehearsalFailure::CannotTell(
-        causes.first().unwrap_or(first).clone(),
-    ))
 }

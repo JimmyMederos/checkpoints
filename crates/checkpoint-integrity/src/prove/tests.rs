@@ -197,6 +197,23 @@ mod judge_failures {
             Some(RehearsalFailure::Other(error)) => assert_eq!(error.code, "ENOSPC"),
             other => panic!("the scratch failure as itself: {other:?}"),
         }
+        // An object behind it that cannot be read is cannot-tell about the
+        // store, which outranks the scratch failure.
+        let outcomes = [failed("a", "ENOSPC", None), not_attempted("b")];
+        let unreadable_b = |hash: &ContentHash| {
+            if hash.as_str() == B {
+                let detail = JsonObject::from([("code", JsonValue::from("EACCES"))]);
+                Err(refusal("cas/object-unreadable", "denied", detail))
+            } else {
+                Ok(())
+            }
+        };
+        match judge_failures(&effects, &outcomes, &unreadable_b) {
+            Some(RehearsalFailure::CannotTell(error)) => {
+                assert_eq!(error.code, "cas/object-unreadable")
+            }
+            other => panic!("cannot-tell outranks the scratch failure: {other:?}"),
+        }
     }
 
     /// Each address is read once, however many entries share it, and an
