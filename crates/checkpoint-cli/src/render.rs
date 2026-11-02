@@ -93,9 +93,22 @@ pub fn heads_lines(listing: &JsonValue) -> Vec<String> {
                 let base = d.get("base");
                 let ahead = d.get("ahead").and_then(JsonValue::as_int).unwrap_or(0);
                 let behind = d.get("behind").and_then(JsonValue::as_int).unwrap_or(0);
+                let against = field(listing, "against")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("main");
+                // Only a line that has its own checkpoints past the meeting
+                // point parted from `against` there; a head that is simply
+                // behind (or ahead) names no point, which would be itself.
                 match base {
-                    Some(base) if !base.is_null() && (ahead != 0 || behind != 0) => {
-                        format!("  +{ahead}/-{behind} from {}", serial(base))
+                    Some(base) if !base.is_null() && ahead != 0 && behind != 0 => format!(
+                        "  {ahead} ahead, {behind} behind {against} (parted at {})",
+                        serial(base)
+                    ),
+                    Some(base) if !base.is_null() && ahead != 0 => {
+                        format!("  {ahead} ahead of {against}")
+                    }
+                    Some(base) if !base.is_null() && behind != 0 => {
+                        format!("  {behind} behind {against}")
                     }
                     _ => String::new(),
                 }
@@ -661,5 +674,44 @@ mod message_tests {
             vec!["message: one", "         two"]
         );
         assert_eq!(one_line("one\ntwo"), "one ...");
+    }
+}
+
+#[cfg(test)]
+mod heads_tests {
+    use super::*;
+
+    fn row(id: &str, base: &str, ahead: i64, behind: i64) -> String {
+        let listing = checkpoint_format::parse_json(&format!(
+            r#"{{"against":"main","heads":[{{"name":"side","checkpoint_id":"{id}",
+               "short_serial":"{id}","divergence":{{"base":"{base}","ahead":{ahead},
+               "behind":{behind},"complete":true}}}}]}}"#
+        ))
+        .unwrap();
+        heads_lines(&listing).remove(0)
+    }
+
+    #[test]
+    fn divergence_names_a_parting_point_only_when_both_lines_moved() {
+        // A head that main moved past is behind it; it did not part from
+        // itself ("+0/-1 from <its own serial>").
+        let behind = row("270c4295", "270c4295", 0, 1);
+        assert!(behind.contains("1 behind main"), "{behind}");
+        assert!(
+            !behind.contains("from") && !behind.contains("parted"),
+            "{behind}"
+        );
+        let ahead = row("aaaaaaaa", "270c4295", 2, 0);
+        assert!(ahead.contains("2 ahead of main"), "{ahead}");
+        let both = row("aaaaaaaa", "270c4295", 1, 3);
+        assert!(
+            both.contains("1 ahead, 3 behind main (parted at 270c4295)"),
+            "{both}"
+        );
+        let same = row("270c4295", "270c4295", 0, 0);
+        assert!(
+            !same.contains("ahead") && !same.contains("behind"),
+            "{same}"
+        );
     }
 }

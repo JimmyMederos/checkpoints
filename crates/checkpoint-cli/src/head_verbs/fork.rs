@@ -50,7 +50,7 @@ pub(crate) fn cmd_fork(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i
     let mut lines = vec![format!(
         "forked {raw_target} -> head {name} at {serial}{}",
         if receipt.loaded {
-            " (now playing it)"
+            " (now the current head)"
         } else {
             ""
         }
