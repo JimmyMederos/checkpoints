@@ -22,7 +22,7 @@ use checkpoint_format::{JsonObject, JsonValue};
 
 use std::path::{Path, PathBuf};
 
-use super::resolve::{boundary_for, is_inside_dir};
+use super::resolve::{is_inside_dir, write_boundary_for};
 
 /// Why a write at `rel_path` may not proceed, or how it may. `at` names the
 /// guard that spoke (`ancestor` vs `parent`) because the fix differs.
@@ -62,7 +62,7 @@ fn component_boundary(
     store_root_real: Option<&Path>,
     floor_paths: &[PathBuf],
 ) -> Option<String> {
-    boundary_for(resolved, root_real, store_root_real, floor_paths)
+    write_boundary_for(resolved, root_real, store_root_real, floor_paths)
 }
 
 /// OBSERVE-ONLY resolution (ceremony/dry-run): identical judgement to

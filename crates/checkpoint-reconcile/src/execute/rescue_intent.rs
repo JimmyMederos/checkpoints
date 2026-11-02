@@ -4,18 +4,19 @@
 
 use checkpoint_format::{CheckpointError, JsonObject};
 
-use super::admission::{Admission, WitnessedRescue};
+use super::admission::{VerifiedFresh, WitnessedRescue};
 use super::{now_iso, refuse, RestoreContext, Site};
 use crate::announce::Announcement;
 use crate::describe::{Lineage, RescueNote, RestoreIntent, RestorePhase};
 use crate::RescueSink;
 
-/// Phase 2 — RESCUE FIRST. Nothing below this line may run before it. On
-/// a resume the ORIGINAL ref AND head are carried forward.
+/// Phase 2 — RESCUE FIRST. Nothing below this line may run before it. Every
+/// run takes its own: a run that carried an earlier process's rescue could
+/// not say what is in it, and deleted files edited since with nothing
+/// holding them (docs/HAZARDS.md H133).
 pub(crate) fn phase_rescue<S: RescueSink>(
     site: &Site<'_>,
     rescue: Option<&S>,
-    admission: &Admission<'_>,
 ) -> Result<WitnessedRescue, CheckpointError> {
     // Preflight already refused a rescue-less destructive run; restated
     // for the type system (never unreachable! in a safety path).
@@ -26,53 +27,17 @@ pub(crate) fn phase_rescue<S: RescueSink>(
             JsonObject::new(),
         ));
     };
-    // ---- 1. RESCUE FIRST. Nothing below this line may run before it. On a
-    // resume the rescue already happened; re-capturing now would overwrite
-    // a good rescue with a damaged one.
-    let carried = match admission {
-        // The ORIGINAL ref AND head are carried forward: re-capturing now
-        // would overwrite a good rescue with a damaged one.
-        Admission::Resumed { prior } => (prior.rescue_ref.clone(), prior.rescue_head.clone()),
-        Admission::Fresh(_) => (String::new(), None),
-    };
-    let mut rescue_id: Option<String> = None;
-    let mut digests: Option<crate::RescueDigests> = None;
-    let (rescue_ref, rescue_head) = if !carried.0.is_empty() {
-        carried
-    } else {
-        // RE-WITNESS THE ROOT before handing its NAME to the rescue: the
-        // safety net must capture the SAME directory the handle pins.
-        site.authority.revalidate_binding().map_err(|e| {
-            refuse(
-                "restore/root-identity-changed",
-                e.to_string(),
-                JsonObject::new(),
-            )
-        })?;
-        let r = rescue.capture(&site.root_real)?;
-        rescue_id = r.id;
-        // A directory that held nothing has nothing a restore could lose,
-        // and every path in it is "created after the rescue".
-        digests = match r.digests {
-            Some(digests) => Some(digests),
-            None if r.ref_ == crate::NOTHING_TO_RESCUE => Some(crate::RescueDigests::empty()),
-            // The sink took a copy but cannot say what is in it. The restore
-            // would have to delete and replace on trust: it does not start.
-            None if !r.ref_.is_empty() => {
-                return Err(refuse(
-                    "restore/rescue-unverifiable",
-                    format!(
-                        "the rescue ({}) cannot say what it holds, so the restore cannot check that \
-                         a file is in it before deleting or replacing the file. Nothing was changed",
-                        r.ref_
-                    ),
-                    JsonObject::new(),
-                ));
-            }
-            None => None,
-        };
-        (r.ref_, r.head)
-    };
+    // RE-WITNESS THE ROOT before handing its NAME to the rescue: the
+    // safety net must capture the SAME directory the handle pins.
+    site.authority.revalidate_binding().map_err(|e| {
+        refuse(
+            "restore/root-identity-changed",
+            e.to_string(),
+            JsonObject::new(),
+        )
+    })?;
+    let r = rescue.capture(&site.root_real)?;
+    let (rescue_ref, rescue_head, rescue_id) = (r.ref_, r.head, r.id);
     if rescue_ref.is_empty() {
         return Err(refuse(
             "restore/rescue-failed",
@@ -80,6 +45,24 @@ pub(crate) fn phase_rescue<S: RescueSink>(
             JsonObject::new(),
         ));
     }
+    // A directory that held nothing has nothing a restore could lose, and
+    // every path in it is "created after the rescue".
+    let digests = match r.digests {
+        Some(digests) => digests,
+        None if rescue_ref == crate::NOTHING_TO_RESCUE => crate::RescueDigests::empty(),
+        // The sink took a copy but cannot say what is in it. The restore
+        // would have to delete and replace on trust: it does not start.
+        None => {
+            return Err(refuse(
+                "restore/rescue-unverifiable",
+                format!(
+                    "the rescue ({rescue_ref}) cannot say what it holds, so the restore cannot check that \
+                     a file is in it before deleting or replacing the file. Nothing was changed"
+                ),
+                JsonObject::new(),
+            ));
+        }
+    };
     Ok(WitnessedRescue {
         ref_: rescue_ref,
         head: rescue_head,
@@ -88,28 +71,20 @@ pub(crate) fn phase_rescue<S: RescueSink>(
     })
 }
 
-/// Phase 3 — durable evidence: on a resume the ORIGINAL evidence is
-/// PRESERVED verbatim — consent decision, announced totals, unusual
-/// reasons, start time, rescue identity — and only the phase advances. A
-/// fresh run mints new evidence bound to its own confirmation receipt.
-pub(crate) fn mint_or_carry_intent(
-    admission: &Admission<'_>,
+/// Phase 3 — durable evidence, minted bound to this run's own confirmation
+/// receipt.
+pub(crate) fn mint_intent(
+    verified: &VerifiedFresh<'_>,
     site: &Site<'_>,
     witnessed: &WitnessedRescue,
     announcement: &Announcement,
     assessment: &crate::announce::Assessment,
     ctx: &RestoreContext,
 ) -> Result<RestoreIntent, CheckpointError> {
-    // On a resume the ORIGINAL durable evidence is PRESERVED verbatim —
-    // consent decision, announced totals, unusual reasons, start time,
-    // rescue identity — and only the phase advances. A fresh run mints new
-    // evidence bound to its own confirmation receipt. (Recording the
-    // intent and firing rescued-nothing-deleted stay in the orchestrator.)
     let root_id = site.authority.identity_summary();
-    let intent = match admission {
-        Admission::Resumed { prior } => (**prior).clone(),
-        Admission::Fresh(vf) => {
-            let token = vf.token;
+    let intent = {
+        {
+            let token = verified.token;
             // WHERE THIS RESTORE CAME FROM. A first run records what it is for
             // and the rescue it just took. A run that SUPERSEDES an interrupted
             // record keeps that record's origin: its target, its ORIGINAL

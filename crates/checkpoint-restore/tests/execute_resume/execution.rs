@@ -45,16 +45,23 @@ fn happy_path_deletes_writes_husks_and_completes() {
     };
     let control = t.0.join("control");
     std::fs::create_dir_all(&control).unwrap();
+    let barriers = checkpoint_restore::execute::tree_durability_barriers();
     let outcome = run(
         &t,
         &plan,
-        &args(&control, false),
+        &args(&control),
         &FakeRescue {
             panic_if_called: false,
         },
         None,
     )
     .unwrap();
+    // H132: the tree was made durable before `complete` was recorded
+    // (the order itself is pinned by husk_finalize's unit tests).
+    assert!(
+        checkpoint_restore::execute::tree_durability_barriers() > barriers,
+        "a completed restore ran the durability barrier"
+    );
 
     assert_eq!(outcome.deleted, vec!["doomed.txt", "husk/gone.txt"]);
     assert_eq!(outcome.verified, vec!["kept-verified.txt"]);
@@ -118,7 +125,7 @@ fn consent_gate_refuses_unusual_without_confirmation() {
     let _unused = checkpoint_restore::execute::execute_restore::<FakeRescue>(
         &auth,
         &plan,
-        &args(&control, false),
+        &args(&control),
         None, // confirmation itself refused; nothing reaches execution
         Some(&FakeRescue {
             panic_if_called: true,
@@ -136,7 +143,7 @@ fn consent_gate_refuses_unusual_without_confirmation() {
     let outcome = run(
         &t,
         &plan,
-        &args(&control, false),
+        &args(&control),
         &FakeRescue {
             panic_if_called: false,
         },
@@ -146,10 +153,17 @@ fn consent_gate_refuses_unusual_without_confirmation() {
     assert_eq!(outcome.deleted.len(), 3);
 }
 
+/// H133: an interrupted record is never resumed on the rescue an earlier
+/// process took. The old `ExecuteArgs::resume` carried that rescue forward
+/// and deleted a file edited after the crash with no copy anywhere (the
+/// repro: `f.txt` holding new bytes, a resume over a `rescued` record, the
+/// file gone and the sink never called). The only way past the record is to
+/// supersede it: a fresh run whose own rescue is taken of the tree as it is
+/// now, edits included, and whose deletes are checked against it.
 #[test]
-fn incomplete_intent_refuses_fresh_and_resume_carries_the_rescue() {
-    let t = TempRoot::new("resume");
-    std::fs::write(t.0.join("f.txt"), b"data").unwrap();
+fn an_interrupted_record_is_superseded_with_a_fresh_rescue_never_resumed() {
+    let t = TempRoot::new("h124");
+    std::fs::write(t.0.join("f.txt"), b"edited after the crash").unwrap();
     let plan = RestorePlan {
         source_tip: None,
         root_override: None,
@@ -163,8 +177,7 @@ fn incomplete_intent_refuses_fresh_and_resume_carries_the_rescue() {
     let control = t.0.join("control");
     std::fs::create_dir_all(&control).unwrap();
 
-    // A previous run died after the rescue: durable evidence says rescued,
-    // bound to THIS plan and THIS root witness (as a real run records).
+    // A previous run died after its rescue, bound to THIS plan and root.
     let auth = authority(&t.0);
     let prior = RestoreIntent {
         phase: RestorePhase::Rescued,
@@ -180,16 +193,26 @@ fn incomplete_intent_refuses_fresh_and_resume_carries_the_rescue() {
         plan_digest: Some(plan.digest(&auth.identity_summary()).unwrap()),
         started_at: "t0".into(),
         finished_at: None,
-        lineage: None,
+        lineage: Some(checkpoint_restore::describe::Lineage {
+            target: checkpoint_restore::describe::RestoreTarget {
+                verb: "restore-files".into(),
+                target_id: "1".repeat(64),
+                target_head: None,
+                target_ref: "main".into(),
+                scope: None,
+            },
+            rescue_id: None,
+            later_rescues: vec![],
+            attempt: 1,
+        }),
     };
     record_intent(&control, &prior).unwrap();
 
-    // FRESH restore over it refuses — starting fresh could overwrite the
-    // only recovery evidence.
+    // A FRESH restore over it refuses before it takes a rescue.
     let err = run(
         &t,
         &plan,
-        &args(&control, false),
+        &args(&control),
         &FakeRescue {
             panic_if_called: true,
         },
@@ -199,26 +222,59 @@ fn incomplete_intent_refuses_fresh_and_resume_carries_the_rescue() {
     assert_eq!(err.code, "restore/incomplete-restore-present");
     assert!(t.0.join("f.txt").exists(), "refusal touched nothing");
 
-    // RESUME carries the prior rescue ref (the sink would panic if called),
-    // skips re-asking consent, and drives to completion.
-    let outcome = run(
-        &t,
+    // SUPERSEDING it takes a new rescue of the tree as it is now (the sink is
+    // called, and its table holds the edited bytes), keeps the original as
+    // the record's origin, and lists the new one beside it.
+    struct Counting(std::cell::Cell<u32>);
+    impl RescueSink for Counting {
+        fn capture(&self, root: &Path) -> Result<RescueRef, CheckpointError> {
+            self.0.set(self.0.get() + 1);
+            assert_eq!(
+                std::fs::read(root.join("f.txt")).unwrap(),
+                b"edited after the crash",
+                "the new rescue saw the edit"
+            );
+            Ok(RescueRef {
+                ref_: "pass-two@beef".into(),
+                head: Some("pass-two".into()),
+                id: None,
+                digests: Some(checkpoint_restore::rescue::RescueDigests::scan(root)?),
+            })
+        }
+    }
+    let sink = Counting(std::cell::Cell::new(0));
+    let token = checkpoint_restore::execute::confirm_plan(
+        &auth,
         &plan,
-        &args(&control, true),
-        &FakeRescue {
-            panic_if_called: true,
-        },
         None,
+        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        true,
     )
     .unwrap();
-    assert!(outcome.resumed);
-    assert_eq!(outcome.rescue_ref.as_deref(), Some("carried@rescue"));
+    let outcome = checkpoint_restore::execute::execute_restore_with(
+        &auth,
+        &plan,
+        &args(&control),
+        Some(&token),
+        Some(&sink),
+        None,
+        None,
+        checkpoint_restore::announce::DEFAULT_DELETE_THRESHOLDS,
+        &checkpoint_restore::execute::RestoreContext {
+            target: None,
+            supersede: Some(prior),
+        },
+    )
+    .unwrap();
+    assert_eq!(sink.0.get(), 1, "the superseding run took its own rescue");
+    assert_eq!(outcome.rescue_ref.as_deref(), Some("pass-two@beef"));
     assert!(!t.0.join("f.txt").exists());
     match inspect_intent(&control).unwrap() {
         RestoreInspection::Complete(intent) => {
             assert_eq!(intent.rescue_ref, "carried@rescue");
-            assert_eq!(intent.rescue_head.as_deref(), Some("carried"));
-            assert!(intent.finished_at.is_some());
+            let lineage = intent.lineage.unwrap();
+            assert_eq!(lineage.attempt, 2);
+            assert_eq!(lineage.later_rescues[0].rescue_ref, "pass-two@beef");
         }
         other => panic!("expected complete, got {other:?}"),
     }
@@ -383,7 +439,7 @@ fn an_unreadable_intent_refuses_fresh_runs_and_is_left_untouched() {
     let err = run(
         &t,
         &plan,
-        &args(&control, false),
+        &args(&control),
         &FakeRescue {
             panic_if_called: true,
         },
@@ -399,7 +455,7 @@ fn an_unreadable_intent_refuses_fresh_runs_and_is_left_untouched() {
     assert!(t.0.join("f.txt").exists(), "the refusal touched nothing");
     assert_eq!(std::fs::read(&record).unwrap(), b"{\"phase\":");
 
-    let mut dry = args(&control, false);
+    let mut dry = args(&control);
     dry.dry_run = true;
     let auth = authority(&t.0);
     let err = checkpoint_restore::execute::execute_restore::<FakeRescue>(
@@ -482,7 +538,7 @@ fn run_with<S: RescueSink>(
     execute_restore::<S>(
         &auth,
         plan,
-        &args(control, false),
+        &args(control),
         Some(&token),
         Some(sink),
         None,

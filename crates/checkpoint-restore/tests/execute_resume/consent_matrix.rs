@@ -182,7 +182,7 @@ fn consent_matrix_every_binding_field_stales_independently() {
         let err = checkpoint_restore::execute::execute_restore::<FakeRescue>(
             &auth,
             &mutated,
-            &args(&control, false),
+            &args(&control),
             Some(&token),
             Some(&FakeRescue {
                 panic_if_called: true,
@@ -224,7 +224,7 @@ fn consent_matrix_every_binding_field_stales_independently() {
         checkpoint_restore::execute::execute_restore::<FakeRescue>(
             &auth,
             &base_plan(),
-            &args(&control, false),
+            &args(&control),
             Some(&token),
             Some(&FakeRescue {
                 panic_if_called: true,

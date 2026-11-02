@@ -1,6 +1,6 @@
 //! The §2a RESCUE: an automatic checkpoint
 //! ON A RESCUE HEAD, minted the same way `overwrite` mints
-//! `pre-<incoming>-<MMDD>`.
+//! `pre-<basis>-<MMDD>` (for a restore the basis names the verb).
 //!
 //! WHY A HEAD AND NOT A REF: a durable reference a user cannot DISCOVER is
 //! a backup they will not reach for at the moment they need it. The rescue

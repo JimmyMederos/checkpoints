@@ -585,7 +585,7 @@ pub fn plan_reconcile(
                     (
                         "recover",
                         JsonValue::Str(
-                            "restore into the original root, or pass accept_different_root to override"
+                            "restore into the original root, or add --accept-different-root to restore into this one (ReconcilePolicy::accept_different_root)"
                                 .to_string(),
                         ),
                     ),
@@ -651,6 +651,58 @@ pub fn plan_reconcile(
                      (paths that do not include these; load and restore-files restore everything and cannot be used \
                      on this checkpoint), or rename these on the machine that made it, save there, and restore that save",
                     unwritable.len(),
+                    shown.join("\n"),
+                    more
+                ),
+                JsonObject::from([("paths", JsonValue::Array(rows))]),
+            ));
+        }
+    }
+
+    // --- an 8.3 short name addresses whatever long name the volume gave it:
+    // `GIT~1/hooks/post-checkout` opens `.git/hooks/post-checkout`, past
+    // every boundary below, which compares the name as written (the Git
+    // CVE-2014-9390 / CVE-2019-1353 class, docs/HAZARDS.md W23). Which long
+    // name an alias stands for cannot be known from the manifest, so every
+    // short-name-shaped component is refused, before the first effect.
+    if policy.ntfs_names || policy.case_insensitive {
+        let mut aliases: Vec<&str> = source
+            .entries()
+            .iter()
+            .filter(|e| is_written(e))
+            .map(ManifestEntry::path)
+            .filter(|p| checkpoint_fs::ntfs::path_may_hold_short_name(p))
+            .collect();
+        if !aliases.is_empty() {
+            aliases.sort_by(|a, b| utf16_cmp(a, b));
+            let rows: Vec<JsonValue> = aliases
+                .iter()
+                .map(|path| {
+                    JsonValue::Object(JsonObject::from([(
+                        "path",
+                        JsonValue::Str((*path).to_string()),
+                    )]))
+                })
+                .collect();
+            let shown: Vec<String> = aliases
+                .iter()
+                .take(20)
+                .map(|path| format!("  {}", path.escape_debug()))
+                .collect();
+            let more = if aliases.len() > 20 {
+                format!("\n  ...and {} more (all are in --json)", aliases.len() - 20)
+            } else {
+                String::new()
+            };
+            return Err(error::refusal(
+                "files/short-name-alias",
+                format!(
+                    "this checkpoint holds {} path(s) shaped like a Windows 8.3 short name (`GIT~1`), which this \
+                     filesystem may resolve to a different file that already exists (`.git`, the checkpoint store, \
+                     anything), so nothing was changed:\n{}{}\n\
+                     to go on, either copy out only the other paths with `ckpt take <head> -- <path>...`, or rename \
+                     these on the machine that made it, save there, and restore that save",
+                    aliases.len(),
                     shown.join("\n"),
                     more
                 ),

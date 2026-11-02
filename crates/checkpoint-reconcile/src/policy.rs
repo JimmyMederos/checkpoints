@@ -113,6 +113,12 @@ pub fn validate_selectors(selectors: &[String]) -> Result<(), CheckpointError> {
 /// Checks the store prefix
 /// first, then floor prefixes, then protected directory names; a prefix equal
 /// to the path, or the empty prefix, protects everything beneath it.
+///
+/// Every comparison folds case (`checkpoint_fs::ntfs::fold_for_ntfs`), on
+/// every platform: NTFS and a Linux casefold directory open `.git` for
+/// `.GIT` and the store for `.Checkpoints`, and the byte comparison planned
+/// those as ordinary creates (docs/HAZARDS.md W23). On a case-sensitive tree
+/// the fold only leaves a few more names alone, which loses nothing.
 pub(crate) struct BoundaryPolicy<'a> {
     store_prefix: Option<&'a str>,
     floor_prefixes: &'a [String],
@@ -139,8 +145,8 @@ impl<'a> BoundaryPolicy<'a> {
             }
         }
         // PROTECTED_DIR_NAMES: any path segment equal to
-        // a protected name protects the whole subtree.
-        if let Some(name) = checkpoint_format::layout::protected_metadata_name(rel) {
+        // a protected name, in any case, protects the whole subtree.
+        if let Some(name) = checkpoint_fs::ntfs::protected_metadata_name_any_case(rel) {
             return Some(crate::plan::Boundary::ProtectedName(name.to_string()));
         }
         None
@@ -150,7 +156,7 @@ impl<'a> BoundaryPolicy<'a> {
 /// `prefix` contains `rel` when it is empty, equal to it, or a path prefix of
 /// it — mirroring the ECMAScript string-prefix check after resolve
 /// which is a plan-time *string* comparison, not
-/// a realpath comparison.
+/// a realpath comparison. Components compare under the fold (W23).
 fn prefix_contains(prefix: &str, rel: &str) -> bool {
-    prefix.is_empty() || rel == prefix || rel.starts_with(&format!("{prefix}/"))
+    checkpoint_fs::ntfs::prefix_contains_any_case(prefix, rel)
 }

@@ -668,8 +668,8 @@ pub fn release_record_by_hand(prior: &RestoreIntent, control_dir: &std::path::Pa
             ));
         }
         heads.push(format!(
-            "the restore was moving to checkpoint {} (\"{}\")",
-            lineage.target.target_id, lineage.target.target_ref
+            "the restore was moving to {}",
+            target_words(&lineage.target)
         ));
     }
     // The command that makes the tree consistent again, spelled out. The
@@ -679,12 +679,14 @@ pub fn release_record_by_hand(prior: &RestoreIntent, control_dir: &std::path::Pa
     let began_in = display_root(&prior.root);
     let consistent = if prior.rescue_ref == crate::NOTHING_TO_RESCUE {
         match &prior.lineage {
+            // The full id, never what the person typed: that may have been
+            // nothing (the default head), and a head may have moved since.
             Some(lineage) => format!(
                 "the directory held nothing before the restore began, so there is no earlier \
-                 tree to go back to; to finish the restore instead: `ckpt restore-files \"{}\" \
-                 --root \"<where the directory is now>\" --yes --confirm-unusual \
-                 --accept-different-root`",
-                lineage.target.target_ref
+                 tree to go back to; to finish the restore instead:\n\
+                 \x20      ckpt restore-files {} --root \"<where the directory is now>\" --yes \
+                 --confirm-unusual --accept-different-root",
+                lineage.target.target_id
             ),
             None => "the directory held nothing before the restore began, so there is no earlier \
                      tree to go back to; empty it, or run the restore again"
@@ -697,23 +699,39 @@ pub fn release_record_by_hand(prior: &RestoreIntent, control_dir: &std::path::Pa
             .filter(|h| !h.is_empty())
             .unwrap_or(&prior.rescue_ref);
         format!(
-            "`ckpt restore-files \"{back}\" --root \"<where the directory is now>\" --yes \
-             --confirm-unusual --accept-different-root` puts the tree back as it was before \
-             the restore began (--accept-different-root because the directory is no longer \
-             where the restore began: {began_in})"
+            "this puts the tree back as it was before the restore began \
+             (--accept-different-root: it began in {began_in}):\n\
+             \x20      ckpt restore-files \"{back}\" --root \"<where the directory is now>\" --yes \
+             --confirm-unusual --accept-different-root"
         )
     };
     format!(
-        "By hand, nothing is deleted: rename {} to {} (move it aside and keep it). That one \
-         step clears the block, and `ckpt save` and the restore verbs work again. What is saved: \
-         {}. BEWARE: once the record is aside, nothing stops `ckpt save`, and the directory may \
-         be HALF RESTORED (some files the checkpoint's, some still the earlier ones); a save \
-         would record that mixture as a checkpoint. Make the tree consistent FIRST: {consistent} \
-         (it asks for the rest of the ceremony if it needs it)",
+        "By hand, nothing is deleted:\n\
+         \x20 1. rename {}\n\
+         \x20    to {} (move it aside and keep it). That clears the block.\n\
+         \x20 2. BEWARE: the directory may be HALF RESTORED, and once the record is aside nothing \
+         stops `ckpt save` from recording that mixture. Make it consistent FIRST; {consistent}\n\
+         \x20 What is saved: {}.",
         intent_file.display(),
         kept.display(),
         heads.join("; ")
     )
+}
+
+/// The checkpoint a restore was moving to, as a person reads it: the name they
+/// typed when there was one, and the id.
+fn target_words(target: &RestoreTarget) -> String {
+    let short: String = target.target_id.chars().take(8).collect();
+    let named = if target.target_ref.is_empty() {
+        target.target_head.as_deref().unwrap_or("")
+    } else {
+        target.target_ref.as_str()
+    };
+    if named.is_empty() || named == target.target_id {
+        format!("checkpoint {short}")
+    } else {
+        format!("\"{named}\" (checkpoint {short})")
+    }
 }
 
 fn head_words(head: Option<&str>, checkpoint: &str) -> String {
@@ -752,18 +770,25 @@ pub fn interrupted_restore_advice(
     let progress = match prior.phase {
         RestorePhase::Rescued => "It had saved the tree and not yet changed any file in it",
         _ => {
-            "It was part way through: some files in that directory are now the checkpoint's and \
-             some are still the earlier ones"
+            "It was part way through: some files there are now the checkpoint's, some are still \
+              the earlier ones"
         }
     };
+    let verb = prior
+        .lineage
+        .as_ref()
+        .map_or("restore", |lineage| lineage.target.verb.as_str());
+    // Short lines, most important first (HAZARDS H135: this was one line of
+    // some 400 words). Only that directory is frozen for saving: a save of
+    // another directory, beside it, runs.
     let what = format!(
-        "an earlier restore into {root} stopped at phase \"{}\" and was never completed (started \
-         {}; it meant to write {} file(s) and delete {}). {progress}. {rescue_sentence}. Until \
-         this is resolved it blocks every restore from this store (load, take, restore-files), \
-         into any directory, and the commands that would save the half-switched tree or move \
-         a head under it (save, ws save, fork, overwrite, undo, redo, delete). A restore \
-         that is still running holds the store's restore guard and is refused as running, not \
-         as interrupted; this one is not running",
+        "an earlier {verb} into {root} was interrupted (phase \"{}\", started {}; it meant to \
+         write {} file(s) and delete {}).\n\
+         {progress}. {rescue_sentence}.\n\
+         Until it is resolved it blocks every restore from this store, a save of that \
+         directory (or of one inside or around it), and fork, overwrite, delete, undo and redo. \
+         A running restore holds the restore guard and is refused as running; this one is not \
+         running",
         prior.phase.as_str(),
         prior.started_at,
         prior.planned_writes.len(),
@@ -789,48 +814,46 @@ pub fn interrupted_restore_advice(
                           cannot write)";
     let recover = match &prior.lineage {
         Some(lineage) => {
-            let verb = &lineage.target.verb;
             let scope_words = match &lineage.target.scope {
                 Some(paths) => format!("the {} path(s) it was taking", paths.len()),
                 None => "the tree".to_string(),
             };
             let back = if nothing_saved {
                 format!(
-                    "`ckpt {verb} --abort` takes {scope_words} back to empty: the directory \
-                     held nothing to rescue when the restore began, so what the restore wrote is \
-                     removed (after being saved on a new rescue head)"
+                    "takes {scope_words} back to empty (the directory held nothing when the \
+                     restore began; what the restore wrote is saved on a new rescue head, then \
+                     removed)"
                 )
             } else {
                 format!(
-                    "`ckpt {verb} --abort` puts {scope_words} back as it was before the restore \
-                     began (checkpoint {})",
+                    "puts {scope_words} back as it was before the restore began (checkpoint {})",
                     prior.rescue_ref
                 )
             };
             format!(
-                "(1) find out why it stopped {CAUSES} and fix it; \
-                 (2) `ckpt {verb} --continue --dry-run` shows what finishing the move to \"{}\" \
-                 would do now, and `ckpt {verb} --continue --yes` does it; {back}, with \
-                 `--dry-run` to look first and `--yes` to do it. Either one plans again from the \
-                 files as they are right now, saves whatever it would replace or delete on a \
-                 new rescue head first, and asks the same questions a new {verb} would (add \
-                 --confirm-unusual if it asks), so edits you made since the stop are saved, \
-                 never silently replaced; if it stops again, the same command (or the other \
-                 one) picks the record up. Do not run `ckpt save` until one has finished. If \
-                 the directory itself is gone (moved, deleted, or deleted and created again), \
-                 neither command can act, and the way out is by hand: {}",
-                lineage.target.target_ref,
+                "\n  finish it: `ckpt {verb} --continue --dry-run` shows what moving to {} would \
+                 do now; `ckpt {verb} --continue --yes` does it.\n\
+                 \x20 undo it:   `ckpt {verb} --abort --dry-run`, then `ckpt {verb} --abort --yes`, \
+                 {back}.\n\
+                 \x20 Either plans again from the files as they are now and first saves what it \
+                 would replace or delete on a new rescue head, so edits made since the stop are \
+                 kept; add --confirm-unusual (and --accept-different-root, if the first run \
+                 needed it) when it asks. If it stops again, run either again.\n\
+                 \x20 If it stopped on a file it could not change {CAUSES}, fix that first. Do \
+                 not run `ckpt save` there until one has finished.\n\
+                 \x20 If the directory is gone or was moved, neither can act. {}",
+                target_words(&lineage.target),
                 release_record_by_hand(prior, control_dir),
             )
         }
         None => format!(
             "this record was written without the facts `--continue` and `--abort` need (which \
-             checkpoint it was moving to), so they cannot act on it; by hand: \
-             (1) find out why it stopped {CAUSES} and fix it; \
-             (2) look at the tree; \
-             (3) move {} aside (rename it, keep it: it only records the interruption; saved \
-             heads are not touched). {}; \
-             (4) {go_on}. Do not run `ckpt save` before step 3",
+             checkpoint it was moving to), so they cannot act on it; by hand:\n\
+             \x20 (1) find out why it stopped {CAUSES} and fix it;\n\
+             \x20 (2) look at the tree;\n\
+             \x20 (3) move {} aside (rename it, keep it: it only records the interruption; saved \
+             heads are not touched). {};\n\
+             \x20 (4) {go_on}. Do not run `ckpt save` before step 3",
             intent_file.display(),
             release_record_by_hand(prior, control_dir),
         ),
@@ -910,19 +933,16 @@ mod by_hand_advice_tests {
         );
         assert!(
             said.contains(
-                "`ckpt restore-files \"pre-load-1022\" --root \"<where the directory is now>\" \
-                 --yes --confirm-unusual --accept-different-root`"
+                "ckpt restore-files \"pre-load-1022\" --root \"<where the directory is now>\" \
+                 --yes --confirm-unusual --accept-different-root"
             ),
             "{said}"
         );
         assert!(said.contains("HALF RESTORED"), "{said}");
         assert!(said.contains("`ckpt save`"), "{said}");
-        assert!(said.contains("Make the tree consistent FIRST"), "{said}");
+        assert!(said.contains("Make it consistent FIRST"), "{said}");
         // It says where the restore began, without the verbatim-path prefix.
-        assert!(
-            said.contains("where the restore began: /data/work"),
-            "{said}"
-        );
+        assert!(said.contains("it began in /data/work"), "{said}");
         assert!(!said.contains(r"\?\"), "{said}");
 
         // No head names the rescue: the reference itself.
@@ -940,14 +960,32 @@ mod by_hand_advice_tests {
             said.contains("held nothing before the restore began"),
             "{said}"
         );
+        // The full id of the target, never what was typed (H135: with no ref
+        // typed this spelled `ckpt restore-files ""`).
+        let id = "1".repeat(64);
         assert!(
-            said.contains(
-                "`ckpt restore-files \"main\" --root \"<where the directory is now>\" --yes \
-                 --confirm-unusual --accept-different-root`"
-            ),
+            said.contains(&format!(
+                "ckpt restore-files {id} --root \"<where the directory is now>\" --yes \
+                 --confirm-unusual --accept-different-root"
+            )),
             "{said}"
         );
         assert!(said.contains("HALF RESTORED"), "{said}");
+        let mut typed_nothing = intent(crate::NOTHING_TO_RESCUE, None);
+        if let Some(lineage) = typed_nothing.lineage.as_mut() {
+            lineage.target.target_ref = String::new();
+            lineage.target.target_head = None;
+        }
+        let said = release_record_by_hand(&typed_nothing, control);
+        assert!(!said.contains("\"\""), "an empty ref: {said}");
+        assert!(said.contains("moving to checkpoint 11111111"), "{said}");
+        let advice = interrupted_restore_advice(&typed_nothing, control);
+        assert!(!advice.recover.contains("\"\""), "{}", advice.recover);
+        assert!(
+            advice.recover.contains("ckpt load --continue"),
+            "{}",
+            advice.recover
+        );
 
         let mut bare = intent(crate::NOTHING_TO_RESCUE, None);
         bare.lineage = None;

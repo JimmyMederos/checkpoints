@@ -56,7 +56,7 @@ fn overwrite_ceremony_json_rescue_and_journal_are_exact() {
         .starts_with("REFUSED [ceremony/confirmation-required] Overwriting main:"));
     assert!(refused
         .stderr
-        .contains("stay reachable via fork \"pre-side-"));
+        .contains("main's 2 checkpoints stay reachable via fork \"pre-main-"));
     assert!(refused.stderr.contains("--yes"), "{}", refused.stderr);
     assert!(
         refused.stdout.contains("destructive: yes"),
@@ -92,7 +92,10 @@ fn overwrite_ceremony_json_rescue_and_journal_are_exact() {
         .and_then(JsonValue::as_object)
         .unwrap();
     let rescue_name = rescue.get("name").and_then(JsonValue::as_str).unwrap();
-    assert!(rescue_name.starts_with("pre-side-"));
+    assert!(
+        rescue_name.starts_with("pre-main-"),
+        "named for the head it preserves"
+    );
     assert_eq!(
         rescue.get("checkpoint_id"),
         Some(&JsonValue::from(second.as_str()))
@@ -128,6 +131,52 @@ fn overwrite_ceremony_json_rescue_and_journal_are_exact() {
         assert!(heads.get("main").is_some());
         assert!(heads.get(rescue_name).is_some());
     }
+}
+
+/// The safety head is named for the head it preserves. `ckpt overwrite side
+/// main` keeps SIDE's old tip; it was minted `pre-main-*` (named for the
+/// incoming line), so `heads --all` showed a `pre-main` head holding side's
+/// work, and the ceremony called side "the current line" while main was the
+/// one checked out. A raw-id target and a save on a rewound head already
+/// named it for the overwritten head.
+#[test]
+fn the_safety_head_is_named_for_the_head_it_preserves() {
+    let (world, first, second) = prepare_overwrite_world("overwrite-names-the-loser");
+    let refused = run(&world.cwd, &["overwrite", "side", "main"]);
+    assert_eq!(refused.code, 1);
+    assert!(
+        refused
+            .stderr
+            .contains("side's 1 checkpoint stays reachable via fork \"pre-side-"),
+        "{}",
+        refused.stderr
+    );
+    assert!(
+        !refused.stderr.contains("current line"),
+        "side is not the current line: {}",
+        refused.stderr
+    );
+
+    let result = world.json(&["overwrite", "side", "main", "--yes", "--json"]);
+    let rescue = result
+        .as_object()
+        .and_then(|o| o.get("rescue_head"))
+        .and_then(JsonValue::as_object)
+        .unwrap();
+    let name = rescue.get("name").and_then(JsonValue::as_str).unwrap();
+    assert!(name.starts_with("pre-side-"), "{name}");
+    assert_eq!(
+        rescue.get("checkpoint_id"),
+        Some(&JsonValue::from(first.as_str())),
+        "the safety head holds side's old tip"
+    );
+    assert_eq!(rescue.get("forked_from"), Some(&JsonValue::from("side")));
+    assert_eq!(
+        world
+            .head("side")
+            .and_then(|head| head.as_object()?.get("checkpoint_id").cloned()),
+        Some(JsonValue::from(second.as_str()))
+    );
 }
 
 #[test]
@@ -357,15 +406,27 @@ fn overwrite_real_binary_matches_frozen_javascript_journey() {
         durable_head_fact(Some(&value))
     };
     assert_eq!(head_fact(&rust, "main"), head_fact(&js, "main"));
-    let rescue = std::fs::read_dir(rust.join(".checkpoints/heads"))
-        .unwrap()
-        .filter_map(Result::ok)
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .find(|name| name.starts_with("pre-side-") && name.ends_with(".json"))
-        .unwrap()
-        .trim_end_matches(".json")
-        .to_string();
-    assert_eq!(head_fact(&rust, &rescue), head_fact(&js, &rescue));
+    // A DELIBERATE divergence: the JS engine named the safety head for the
+    // incoming head (`pre-side-*`); this one names it for the head it
+    // preserves (`pre-main-*`, see the_safety_head_is_named_for_the_head_it_preserves).
+    // Same stamp, same fact, different name.
+    let rescue_named = |root: &Path, prefix: &str| {
+        std::fs::read_dir(root.join(".checkpoints/heads"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .find(|name| name.starts_with(prefix) && name.ends_with(".json"))
+            .unwrap()
+            .trim_end_matches(".json")
+            .to_string()
+    };
+    let rust_rescue = rescue_named(&rust, "pre-main-");
+    let js_rescue = rescue_named(&js, "pre-side-");
+    assert_eq!(
+        rust_rescue.trim_start_matches("pre-main-"),
+        js_rescue.trim_start_matches("pre-side-")
+    );
+    assert_eq!(head_fact(&rust, &rust_rescue), head_fact(&js, &js_rescue));
 
     let row_fact = |root: &Path| {
         let journal = std::fs::read_to_string(root.join(".checkpoints/journal.jsonl")).unwrap();

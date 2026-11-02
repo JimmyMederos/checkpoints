@@ -1238,3 +1238,150 @@ fn the_refusal_lists_twenty_collisions_and_counts_the_rest() {
     assert!(!thirty.message.contains("f20"), "{}", thirty.message);
     assert_eq!(collision_kinds(&thirty).len(), 30);
 }
+
+/// HAZARDS W23: a protected name compared byte for byte. On NTFS (and in a
+/// Linux casefold directory) `.GIT` opens `.git`, so a manifest entry
+/// `.GIT/hooks/post-checkout` was planned as a create and written into the
+/// real repository. The boundary now folds case on every platform: on a
+/// case-sensitive tree a `.GIT` directory is left alone, which loses nothing.
+#[test]
+fn a_case_variant_of_a_protected_name_is_protected_on_every_platform() {
+    let source = manifest(vec![
+        mfile(".GIT/hooks/post-checkout", 'a', 3, None),
+        mfile("sub/.Jj/repo/store", 'b', 3, None),
+        // The coarse side of the fold: a dotless i is still `.git`.
+        mfile(".g\u{0131}t/config", 'c', 3, None),
+        mfile(".Checkpoint-Workspace", 'd', 3, None),
+        mfile("ok.txt", 'e', 3, None),
+    ]);
+    let dest = observation(vec![ofile(".Git/config", 1, Some('f'), None)]);
+    let plan = plan(&source, &dest);
+    let inert: Vec<(&str, &Boundary)> = plan
+        .conflicts
+        .iter()
+        .filter_map(|c| match c {
+            Conflict::InertByBoundary { path, boundary } => Some((path.as_str(), boundary)),
+            _ => None,
+        })
+        .collect();
+    let git = Boundary::ProtectedName(".git".to_string());
+    let jj = Boundary::ProtectedName(".jj".to_string());
+    let marker = Boundary::ProtectedName(".checkpoint-workspace".to_string());
+    assert_eq!(
+        inert,
+        vec![
+            (".Checkpoint-Workspace", &marker),
+            (".GIT/hooks/post-checkout", &git),
+            (".g\u{0131}t/config", &git),
+            ("sub/.Jj/repo/store", &jj),
+        ]
+    );
+    assert!(plan.conflicts.contains(&Conflict::ProtectedByBoundary {
+        path: ".Git/config".to_string(),
+        boundary: git.clone(),
+    }));
+    assert_eq!(
+        plan.effects,
+        vec![Effect::CreateFile {
+            path: "ok.txt".to_string(),
+            hash: Some(hash('e')),
+            size: Some(3),
+            mode: None,
+        }]
+    );
+}
+
+/// HAZARDS W23: the store and floor prefixes compared as strings, so a
+/// manifest entry `.Checkpoints/heads/x.json` (the store inside the tree is
+/// `.checkpoints`) was written into the store on a case-insensitive volume.
+#[test]
+fn a_case_variant_of_the_store_or_a_floor_is_protected() {
+    let policy = ReconcilePolicy {
+        store_prefix: Some(".checkpoints".to_string()),
+        floor_prefixes: vec!["node_modules/.state".to_string()],
+        ..posix_policy()
+    };
+    let source = manifest(vec![
+        mfile(".Checkpoints/heads/x.json", 'a', 3, None),
+        mfile("Node_Modules/.STATE/session", 'b', 3, None),
+    ]);
+    let dest = observation(vec![ofile(".CHECKPOINTS/store.json", 1, Some('c'), None)]);
+    let plan = plan_reconcile(&source, &dest, &policy).unwrap();
+    assert!(plan.effects.is_empty(), "{:?}", plan.effects);
+    assert_eq!(
+        plan.conflicts,
+        vec![
+            Conflict::ProtectedByBoundary {
+                path: ".CHECKPOINTS/store.json".to_string(),
+                boundary: Boundary::CheckpointStore,
+            },
+            Conflict::InertByBoundary {
+                path: ".Checkpoints/heads/x.json".to_string(),
+                boundary: Boundary::CheckpointStore,
+            },
+            Conflict::InertByBoundary {
+                path: "Node_Modules/.STATE/session".to_string(),
+                boundary: Boundary::StateFloor,
+            },
+        ]
+    );
+}
+
+/// HAZARDS W23: NTFS resolves an 8.3 short name to its long name, so
+/// `GIT~1/hooks/post-checkout` opens `.git/hooks/post-checkout` (the Git
+/// CVE-2014-9390 / CVE-2019-1353 class). Which long name a short name stands
+/// for is the volume's choice, so on an NTFS or case-insensitive destination
+/// every component shaped like a generated short name is refused before
+/// anything changes, a superset of the aliases of protected names.
+#[test]
+fn an_ntfs_destination_refuses_every_possible_short_name_alias() {
+    let source = manifest(vec![
+        mfile("a.txt", 'a', 3, None),
+        mfile("GIT~1/hooks/post-checkout", 'b', 3, None),
+        mfile("CHECKP~1/heads/x.json", 'c', 3, None),
+        mfile("sub/AB12CD~3.TXT", 'd', 3, None),
+        mfile("jj~12/x", 'e', 3, None),
+        // Not short-name shaped: kept.
+        mfile("notes.txt.~1~", 'f', 3, None),
+        mfile("backup~", 'g', 3, None),
+        mfile("LONGERNAME~1", 'h', 3, None),
+    ]);
+    for policy in [
+        ReconcilePolicy {
+            ntfs_names: true,
+            ..posix_policy()
+        },
+        insensitive(),
+    ] {
+        let err = plan_reconcile(&source, &observation(vec![]), &policy).unwrap_err();
+        assert_eq!(err.code, "files/short-name-alias", "{}", err.message);
+        let paths: Vec<String> = err
+            .detail
+            .get("paths")
+            .and_then(|p| p.as_array())
+            .unwrap()
+            .iter()
+            .map(|row| {
+                row.as_object()
+                    .and_then(|o| o.get("path"))
+                    .and_then(|p| p.as_str())
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                "CHECKP~1/heads/x.json",
+                "GIT~1/hooks/post-checkout",
+                "jj~12/x",
+                "sub/AB12CD~3.TXT"
+            ]
+        );
+        assert!(err.message.contains("GIT~1/hooks/post-checkout"));
+        assert!(err.message.contains("ckpt take"), "{}", err.message);
+    }
+    // A POSIX destination has no short names: every one is planned.
+    let plan = plan(&source, &observation(vec![]));
+    assert_eq!(plan.summary.creates, 8);
+}

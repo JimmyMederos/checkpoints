@@ -208,8 +208,10 @@ and `ckpt show`.
   their `--dry-run` too) names the tree that restore was into (`details.root`
   in `--json`), the phase it stopped at, and the head that holds the tree as it
   was (`details.rescue_head`), and says it blocks every restore from this store,
-  into any directory, and `ckpt save` (`save/interrupted-restore-present`, exit
-  1, nothing captured, and `ws save`, `fork`, `overwrite`, `delete`, `undo`, `redo` and a
+  into any directory, and a `ckpt save` or `ws save` of that directory, of one
+  inside it or of one around it, or onto a head the record relies on
+  (`save/interrupted-restore-present`, exit 1, nothing captured; a save of
+  another directory beside it runs), and `fork`, `overwrite`, `delete`, `undo`, `redo` and a
   pointer-only `load`: `ws/interrupted-restore-present`,
   `head/interrupted-restore-present`, `restore/incomplete-restore-present`), until resolved with `--continue` or `--abort`
   (next section). A restore record that cannot be read blocks the same way

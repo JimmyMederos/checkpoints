@@ -544,6 +544,20 @@ impl<D: DirHandle> RootedDir<D> {
         dir.sync_dir().map_err(|e| io_err(e, "sync dir", rel))
     }
 
+    /// Make everything written to the filesystem that holds this root
+    /// durable in one barrier ([`DirHandle::sync_filesystem`]: `syncfs` on
+    /// the root's own handle, never a path). Returns `false` where the
+    /// backend has no such call ([`crate::FILESYSTEM_SYNC_AVAILABLE`]), so
+    /// the caller knows it must have synced each file and directory itself.
+    /// An error (a writeback failure, a root swapped since open) means the
+    /// writes may not survive a power loss: do not report them done.
+    pub fn sync_filesystem(&self) -> Result<bool, CheckpointError> {
+        self.revalidate_binding()?;
+        let dir = self.root_handle_clone()?;
+        dir.sync_filesystem()
+            .map_err(|e| io_err(e, "sync filesystem", ""))
+    }
+
     /// Stage bytes for a LATER cross-directory promotion, holding authority
     /// continuously until [`StagedPublication::promote`] or
     /// [`StagedPublication::discard`] — the tmp/-based lifecycle

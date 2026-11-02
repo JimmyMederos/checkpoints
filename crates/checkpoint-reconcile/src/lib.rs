@@ -269,7 +269,13 @@ impl LiveTreeAuthority {
             &self.rooted,
             "",
             source,
-            &CoreOptions::default(),
+            // The live tree is made durable before `complete` is recorded:
+            // in one barrier where the platform has one, else file by file
+            // here (H132).
+            &CoreOptions {
+                content_fsync: !checkpoint_fs::FILESYSTEM_SYNC_AVAILABLE,
+                ..CoreOptions::default()
+            },
             effect,
             guard,
         )

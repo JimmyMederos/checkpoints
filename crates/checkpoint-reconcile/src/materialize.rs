@@ -393,6 +393,7 @@ fn core_options_of(options: MaterializeOptions) -> CoreOptions {
     CoreOptions {
         max_blob_bytes: options.max_blob_bytes,
         mode_observable: options.mode_observable,
+        content_fsync: false,
     }
 }
 

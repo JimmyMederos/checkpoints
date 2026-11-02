@@ -142,6 +142,14 @@ pub enum Origin {
 pub struct CoreOptions {
     pub max_blob_bytes: u64,
     pub mode_observable: bool,
+    /// Sync each published file before the rename that publishes it (and
+    /// its directory after). The live restore sets this where the platform
+    /// cannot make the whole tree durable in one barrier
+    /// (`checkpoint_fs::FILESYSTEM_SYNC_AVAILABLE` is false: Windows), so
+    /// that `complete` is never recorded over bytes a power loss could still
+    /// take (docs/HAZARDS.md H132). Default false: a scratch materialization
+    /// promises nothing about power loss.
+    pub content_fsync: bool,
 }
 
 impl Default for CoreOptions {
@@ -149,6 +157,7 @@ impl Default for CoreOptions {
         Self {
             max_blob_bytes: DEFAULT_MAX_BLOB_BYTES,
             mode_observable: MODE_OBSERVABLE,
+            content_fsync: false,
         }
     }
 }
@@ -379,23 +388,21 @@ pub(crate) fn apply_effect_guarded<D: DirHandle, S: ?Sized + BlobSource>(
                 (Some(mode), true) => Some(*mode),
                 _ => None,
             };
+            // Atomic only, unless the caller cannot make the tree durable in
+            // one barrier afterwards (`content_fsync`, H132).
+            let publish = if options.content_fsync {
+                PublishOptions::DURABLE
+            } else {
+                PublishOptions::ATOMIC_ONLY
+            };
             let written = match guard {
                 // The live restore: the last look at what is replaced.
-                Some(guard) => root.durable_write_replacing(
-                    &full(path),
-                    &bytes,
-                    mode_applied,
-                    PublishOptions::ATOMIC_ONLY,
-                    guard,
-                ),
+                Some(guard) => {
+                    root.durable_write_replacing(&full(path), &bytes, mode_applied, publish, guard)
+                }
                 None => match mode_applied {
-                    Some(mode) => root.durable_write_with_mode(
-                        &full(path),
-                        &bytes,
-                        mode,
-                        PublishOptions::ATOMIC_ONLY,
-                    ),
-                    None => root.durable_write(&full(path), &bytes, PublishOptions::ATOMIC_ONLY),
+                    Some(mode) => root.durable_write_with_mode(&full(path), &bytes, mode, publish),
+                    None => root.durable_write(&full(path), &bytes, publish),
                 },
             };
             written.map_err(|e| fail(path, Origin::ContentWrite, e))?;

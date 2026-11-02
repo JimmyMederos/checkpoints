@@ -1,5 +1,5 @@
 //! End-to-end proofs for the destructive restore: the full
-//! happy path, consent gates, resume law, and the StoreRescue minted
+//! happy path, consent gates, the interrupted-record law, and the StoreRescue minted
 //! against a REAL disposable store.
 
 use std::path::{Path, PathBuf};
@@ -43,7 +43,7 @@ pub(super) struct FakeRescue {
 impl RescueSink for FakeRescue {
     fn capture(&self, root: &Path) -> Result<RescueRef, CheckpointError> {
         if self.panic_if_called {
-            panic!("resume must NOT re-capture the rescue");
+            panic!("this run must not take a rescue");
         }
         Ok(RescueRef {
             ref_: "restore-rescue@cafe".to_string(),
@@ -54,10 +54,9 @@ impl RescueSink for FakeRescue {
     }
 }
 
-pub(super) fn args(control: &Path, resume: bool) -> ExecuteArgs {
+pub(super) fn args(control: &Path) -> ExecuteArgs {
     ExecuteArgs {
         control_dir: control.to_path_buf(),
-        resume,
         dry_run: false,
     }
 }

@@ -120,13 +120,13 @@ fn lexical_boundary(
     }
     // Scan RELATIVE segments only (path.relative(root, resolved)):
     // an ancestor directory literally named .git above the project must
-    // never make every selector refuse.
+    // never make every selector refuse. In any case, as the plan (W23).
     if let Ok(rel) = resolved.strip_prefix(root) {
         let rel: Vec<String> = rel
             .components()
             .map(|component| component.as_os_str().to_string_lossy().into_owned())
             .collect();
-        if let Some(name) = checkpoint_format::layout::protected_metadata_name(&rel.join("/")) {
+        if let Some(name) = checkpoint_fs::ntfs::protected_metadata_name_any_case(&rel.join("/")) {
             return Some(name.to_string());
         }
     }

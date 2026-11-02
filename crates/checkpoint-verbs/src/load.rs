@@ -491,7 +491,6 @@ where
     };
     let args = ExecuteArgs {
         control_dir: store_root.join("restore"),
-        resume: false,
         dry_run: true,
     };
     let preview = execute_restore_with(
@@ -584,7 +583,6 @@ where
     };
     let real_args = ExecuteArgs {
         control_dir: store_root.join("restore"),
-        resume: false,
         dry_run: false,
     };
     let executed = execute_restore_with(

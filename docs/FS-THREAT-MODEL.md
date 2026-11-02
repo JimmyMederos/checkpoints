@@ -114,6 +114,12 @@ the hostile-writer case is the protected-leaf broker's
   `case_variant_sibling_directories_have_different_root_identities`;
   `fs/tests/torture.rs :: case_and_unicode_colliding_names_are_exactly_addressed`.
   The `prove` fold is **[no test]** that distinguishes it from restore's.
+  The restore **boundaries** (protected names, the store and floor prefixes)
+  fold on every platform, and an NTFS or case-insensitive destination refuses
+  any written component shaped like an 8.3 short name (`GIT~1`), which NTFS
+  resolves to a long name the manifest cannot see (HAZARDS W23). Tests:
+  `reconcile/tests/plan_units.rs :: a_case_variant_of_a_protected_name_is_protected_on_every_platform`,
+  `an_ntfs_destination_refuses_every_possible_short_name_alias`.
 - A7. **Reserved device names and path-length limits.** Windows `CON`, `PRN`,
   `AUX`, `NUL`, `COM1-9`, `LPT1-9`, trailing-dot and trailing-space stripping,
   MAX_PATH versus long-path syntax, UNC and drive-relative paths; POSIX
@@ -271,7 +277,11 @@ or macOS. Minting a mount needs privilege that A1-A10 do not grant the attacker.
   the parent-directory fsync is a documented **no-op on Windows**.
   **Format-locked** durability claim. Doing more on Windows is permitted only if
   it cannot change observable refusal or error surfaces. Restore content writes
-  are rename-only (atomic, not individually fsynced). Tests:
+  are rename-only (atomic, not individually fsynced) on Linux, and the restore
+  makes the whole tree durable with one `syncfs` on the root's handle before
+  it records `complete`; where no such call exists (Windows) each restored
+  file is synced before its publishing rename instead (HAZARDS H132; test
+  `reconcile/src/execute/husk_finalize.rs :: complete_is_recorded_only_after_the_tree_is_durable`). Tests:
   `fs/tests/torture.rs :: durable_promote_renames_staged_file_and_syncs`;
   `fs/tests/promote_sync_failure.rs`; `store/tests/dedup_receipt_guards.rs`; and
   for the dedup path `store` tests named `dedup_only_save_syncs_the_directories_it_relies_on`,
@@ -538,8 +548,8 @@ U1 and U2 are enforced by the compiler, and `scripts/check-unsafe-policy.sh` (th
 | journal append | bare append; worst case a torn **last** line, healed on the next append | `store/tests/journal_write.rs :: heal_before_append_converts_torn_tail_to_clean_parseable_journal` |
 | lock acquire and release | staging plus `link()` EEXIST under the guard; release only if the stamp matches | `store/tests/lock.rs`, `store/tests/lock_guard.rs` |
 | quarantine | best-effort rename; a failure still refuses and never serves | `store/tests/cas_repair.rs :: unfileable_quarantine_refuses_and_leaves_the_damaged_bytes` |
-| restore content writes | rename-only atomicity, no fsync | `restore/tests/crash_seams_restore.rs` |
-| restore intent | durable rewrite per phase | `restore/tests/execute_resume/execution.rs :: incomplete_intent_refuses_fresh_and_resume_carries_the_rescue` |
+| restore content writes | rename-only atomicity; one `syncfs` before `complete` (H132) | `restore/tests/crash_seams_restore.rs` |
+| restore intent | durable rewrite per phase | `restore/tests/execute_resume/execution.rs :: an_interrupted_record_is_superseded_with_a_fresh_rescue_never_resumed` |
 | GC sweep | receipts before the first unlink; per-unlink receipt after; pack replacement durable before the old pack moves | `store/tests/crash_seams_gc.rs`, `store/tests/gc/receipts.rs` |
 | upgrade | schema rewrite first, loose files removed only after the pack is durable and read back | `cli/tests/upgrade_crash.rs` |
 | workspace reclaim | resumable state machine: rescue, verify, trash, delete, record | `cli/tests/ws_reclaim_crash.rs` |
