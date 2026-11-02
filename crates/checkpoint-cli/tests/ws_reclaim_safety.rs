@@ -18,7 +18,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use checkpoint_format::JsonValue;
-use ws_sandbox::{get, git, git_available, int, json, repo, text, with_origin, write, Sandbox};
+use ws_sandbox::{
+    get, git, git_available, int, json, repo, snapshot, text, with_origin, write, Sandbox,
+};
 
 fn blocker_codes(doc: &JsonValue) -> Vec<String> {
     get(doc, &["blockers"])
@@ -1184,6 +1186,100 @@ fn a_file_left_at_a_private_name_stops_the_resumed_delete() {
             back.iter().all(|(p, _)| !p.contains("ckpt-")),
             "{policy:?}: {back:?}"
         );
+    }
+}
+
+/// The places only a walk of every name sees: a private name deep inside an
+/// ignored directory, and a directory with such a name (in the project and
+/// in an ignored directory). Each is refused before anything is unlinked:
+/// by the plan, and, for one that appears in the trash after the rescue was
+/// final, by the resume before its delete begins. The tree is whole.
+#[test]
+fn a_private_name_anywhere_is_refused_before_anything_is_deleted() {
+    let cases = [
+        "target/deep/er/ckpt-aside-999-deadbeef.tmp",
+        "src/ckpt-aside-999-deadbeef.tmp/lib.rs",
+        "target/ckpt-recovered-999-deadbeef-out/obj.o",
+    ];
+    for planted in cases {
+        // At plan time: the dry run names it, and `--yes` touches nothing.
+        let sb = Sandbox::new("aside-plan");
+        let tree = sb.tree("alpha");
+        let id = sb.adopt(&tree);
+        write(&tree, planted, "NEW WORK\n");
+        let before = snapshot(&tree);
+        let dry = sb.ckpt(&["ws", "reclaim", "alpha", "--dry-run", "--json"]);
+        assert_eq!(dry.code, 1, "{planted}: {}{}", dry.stdout, dry.stderr);
+        assert!(
+            blocker_codes(&json(&dry)).contains(&"ws/aside-entry".to_string()),
+            "{planted}: {}",
+            dry.stdout
+        );
+        let out = sb.ckpt(&["ws", "reclaim", "alpha", "--yes", "--json"]);
+        assert_ne!(out.code, 0, "{planted}: {}{}", out.stdout, out.stderr);
+        assert!(
+            out.stderr.contains("ws/aside-entry"),
+            "{planted}: {}",
+            out.stderr
+        );
+        assert_eq!(snapshot(&tree), before, "{planted}: the tree is whole");
+        assert_eq!(text(&sb.record(&id), &["state"]), "ready", "{planted}");
+
+        // On resume: it appears after the rescue was final, before the
+        // delete began (the last look refuses it) or after it began (the
+        // resume looks inside the ignored paths before its next unlink).
+        for (seam, began) in [
+            ("ws-reclaim:deleting-recorded-nothing-deleted", false),
+            ("ws-reclaim:mid-delete", true),
+        ] {
+            let sb = Sandbox::new("aside-resume");
+            let tree = sb.tree("alpha");
+            let id = sb.adopt(&tree);
+            let out = sb.ckpt_crash(seam, &["ws", "reclaim", "alpha", "--yes", "--json"]);
+            assert!(
+                out.stdout.contains("CRASH-POINT"),
+                "{planted} {seam}: {}",
+                out.stdout
+            );
+            let trash = trash_of(tree.parent().unwrap());
+            write(&trash, planted, "NEW WORK\n");
+            let before = snapshot(&trash);
+            let out = sb.ckpt(&["ws", "reclaim", "alpha", "--yes", "--json"]);
+            assert_ne!(
+                out.code, 0,
+                "{planted} {seam}: {}{}",
+                out.stdout, out.stderr
+            );
+            assert!(
+                out.stderr.contains("ws/aside-entry"),
+                "{planted} {seam}: {}",
+                out.stderr
+            );
+            assert!(
+                out.stderr.contains(planted.rsplit_once('/').unwrap().0),
+                "{planted} {seam}: the path is named: {}",
+                out.stderr
+            );
+            // Refused by the look before the delete, not by the delete
+            // meeting it part way (which says "so it was not deleted").
+            assert!(
+                out.stderr.contains("so nothing saves or deletes it"),
+                "{planted} {seam}: {}",
+                out.stderr
+            );
+            assert_eq!(
+                snapshot(&trash),
+                before,
+                "{planted} {seam}: nothing more was deleted"
+            );
+            let record = sb.record(&id);
+            assert_eq!(text(&record, &["state"]), "reclaiming", "{planted} {seam}");
+            assert_eq!(
+                get(&record, &["reclaim", "delete_started"]),
+                &JsonValue::Bool(began),
+                "{planted} {seam}"
+            );
+        }
     }
 }
 

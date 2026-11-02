@@ -526,6 +526,16 @@ pub(crate) fn history_blockers(
             ),
         ));
     }
+    // An entry left at a private aside name by a removal or a restore that
+    // stopped, anywhere, ignored paths included: its original name is
+    // recorded nowhere, so it can be neither rescued as itself nor deleted
+    // as build output (H136).
+    if !status.aside.is_empty() {
+        blockers.push(Blocker::verdict(
+            "ws/aside-entry",
+            delete::aside_message(&status.aside, tree),
+        ));
+    }
     // A file git tracks, beneath an ignored path, with uncommitted changes.
     // Ignored content is removed without rescue because git (or nobody) has
     // it; a tracked file whose working copy differs from the commit is the

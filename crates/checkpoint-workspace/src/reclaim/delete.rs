@@ -67,7 +67,7 @@ use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 use checkpoint_fs::{EntryKind, EntryMeta, Existing, HandleIdentity, PlatformRootedDir};
 
-use crate::observe::Walked;
+use crate::observe::{is_aside_name, Walked};
 
 /// What the delete may remove.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -247,57 +247,25 @@ fn changed(rel: &str, what: &str) -> CheckpointError {
     )
 }
 
-/// A name the guarded removal or a restore gives a file it has moved aside
-/// (`ckpt-aside-<pid>-<random>.tmp`), or one it could not put back
-/// (`ckpt-recovered-...`). Such a file holds bytes whose original name is
-/// not recorded anywhere, and no rescue may hold them as themselves (H136).
-pub(crate) fn is_aside_name(name: &str) -> bool {
-    name.starts_with("ckpt-aside-") || name.starts_with("ckpt-recovered-")
-}
-
-/// The paths in `walked` (its files and links, and its ignored roots, which
-/// a policy such as `*.tmp` can make of such a name) whose name is an
-/// [`is_aside_name`], sorted.
-pub(crate) fn aside_entries(walked: &Walked) -> Vec<String> {
-    let last = |path: &str| path.rsplit('/').next().unwrap_or(path).to_string();
-    let mut found: Vec<String> = walked
-        .entries
-        .iter()
-        .map(|e| e.path.as_str())
-        .chain(walked.ignored_roots.iter().map(|r| r.path.as_str()))
-        .filter(|path| is_aside_name(&last(path)))
-        .map(str::to_string)
-        .collect();
-    found.sort();
-    found.dedup();
-    found
-}
-
-/// The refusal for [`aside_entries`] found in the tree at `tree`.
-pub(crate) fn aside_refusal(found: &[String], tree: &std::path::Path) -> CheckpointError {
-    refusal(
-        "ws/aside-entry",
-        format!(
-            "{} entr{} in {} carr{} the private name a removal or a restore moves a file to \
+/// What to say about the private aside names `found` in the tree at `tree`
+/// (see [`crate::observe::aside_names`]).
+pub(crate) fn aside_message(found: &[String], tree: &std::path::Path) -> String {
+    format!(
+        "{} entr{} in {} carr{} the private name a removal or a restore moves a file to \
              before it unlinks or replaces it: {}. It may hold the only copy of what was \
              there, and its original name is recorded nowhere, so nothing saves or deletes \
              it. Look at each one: rename it back to the name it had (or move it out of the \
              tree), then run the reclaim again",
-            found.len(),
-            if found.len() == 1 { "y" } else { "ies" },
-            tree.display(),
-            if found.len() == 1 { "ies" } else { "y" },
-            found
-                .iter()
-                .take(5)
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        JsonObject::from([(
-            "paths",
-            JsonValue::Array(found.iter().map(|p| JsonValue::from(p.as_str())).collect()),
-        )]),
+        found.len(),
+        if found.len() == 1 { "y" } else { "ies" },
+        tree.display(),
+        if found.len() == 1 { "ies" } else { "y" },
+        found
+            .iter()
+            .take(5)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
     )
 }
 

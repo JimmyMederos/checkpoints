@@ -1000,10 +1000,13 @@ impl<'a> Run<'a> {
             // A file left at a private name by a removal or a restore that
             // stopped: neither ignored output nor project data to save under
             // that name (H136). Nothing is saved or deleted while one is there.
-            let aside = super::delete::aside_entries(&check.walked);
+            // Inside the ignored paths too, which this walk does not list: a
+            // fresh run's history check has just looked there; a resumed
+            // delete looks now, before its first unlink.
+            let aside = crate::observe::aside_names(&trash.path, &check.walked, deleting);
             if !aside.is_empty() {
-                let err = super::delete::aside_refusal(&aside, &trash.path);
-                return Err(self.give_up_as(trash, deleting, &err.message, "ws/aside-entry"));
+                let why = super::delete::aside_message(&aside, &trash.path);
+                return Err(self.give_up_as(trash, deleting, &why, "ws/aside-entry"));
             }
             let proven = match &check.saved {
                 Saved::Saved { checkpoint, .. } => Some(checkpoint.clone()),

@@ -101,6 +101,10 @@ pub struct WorkspaceStatus {
     /// container volume): not entered, not counted, never saved. Reclaim
     /// refuses a tree that has one.
     pub mounts: Vec<String>,
+    /// Entries anywhere in the tree, ignored paths included, whose name is
+    /// a private aside name a stopped removal or restore left (H136).
+    /// Reclaim refuses a tree that has one.
+    pub aside: Vec<String>,
     pub vcs: Vcs,
     pub saved: Saved,
     /// The `.ckptignore` that governed this look, and where it came from.
@@ -417,6 +421,7 @@ fn workspace_status_impl(
             protected: Vec::new(),
             protected_in_ignored: Vec::new(),
             mounts: Vec::new(),
+            aside: Vec::new(),
             vcs,
             saved: Saved::CannotTell {
                 reason: "the ignore file could not be read".to_string(),
@@ -447,6 +452,7 @@ fn workspace_status_impl(
         Vcs::Git(facts) => Some(&facts.view),
         _ => None,
     };
+    let aside = crate::observe::aside_names(&root, &walked, false);
     let files = walked.files();
     let classification = classify(&files, view, walked.ignored_roots, walked.cannot_tell);
     let protected_in_ignored = walked.protected_in_ignored.clone();
@@ -463,6 +469,7 @@ fn workspace_status_impl(
         protected: walked.protected,
         protected_in_ignored,
         mounts: walked.mounts,
+        aside,
         vcs,
         saved,
         policy: resolved,
