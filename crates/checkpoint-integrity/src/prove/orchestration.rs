@@ -4,11 +4,12 @@ use super::target::resolve_target;
 use std::path::Path;
 
 use checkpoint_format::value::{JsonObject, JsonValue};
-use checkpoint_format::{CheckpointError, RecordId};
+use checkpoint_format::{CheckpointError, ContentHash, RecordId};
 use checkpoint_fs::PlatformRootedDir;
 use checkpoint_history::error::{refusal, Error};
 use checkpoint_history::lanes::{read_manifest, FILES_LANE};
 use checkpoint_history::store::StoreReader;
+use checkpoint_reconcile::plan::Effect;
 use checkpoint_reconcile::{
     default_write_threads, plan_reconcile, scratch_materialize_parallel, EntryOutcome,
     MaterializeOptions, ReconcilePolicy, ScratchMaterializeAuthority, TreeManifest,
@@ -204,26 +205,45 @@ fn rehearse(
     // an object we could not READ (EACCES, EIO, our own size budget) says
     // nothing about its bytes, so it is cannot-tell, not "did not come
     // back". Damage anywhere outranks cannot-tell, as in the verdict.
-    let failed: Vec<&CheckpointError> = report
-        .outcomes
-        .iter()
-        .filter_map(|outcome| match outcome {
-            EntryOutcome::Failed { error, .. } => Some(error),
-            _ => None,
-        })
-        .collect();
-    if let Some(first) = failed.first() {
+    //
+    // "Anywhere" means every object of the checkpoint, not only the ones
+    // the materializer reached: it stops at its first failure and its file
+    // pool is parallel, so which entries were attempted depends on timing.
+    // Every object it did NOT attempt is read here (the same verifying
+    // read, one at a time, in plan order), so the verdict and the cause it
+    // names depend only on the store.
+    let first = report.outcomes.iter().find_map(|outcome| match outcome {
+        EntryOutcome::Failed { error, .. } => Some(error),
+        _ => None,
+    });
+    if let Some(first) = first {
         if !first.code.starts_with("cas/") {
-            return Err(Error::Checkpoint((*first).clone()));
+            return Err(Error::Checkpoint(first.clone()));
         }
-        let damage = failed.iter().find(|error| {
-            error.code.starts_with("cas/")
-                && crate::verify::classify_checkpoint_error(error)
-                    != crate::verify::VERIFY_CANNOT_TELL
+        let mut causes: Vec<CheckpointError> = Vec::new();
+        for (effect, outcome) in plan.effects.iter().zip(&report.outcomes) {
+            match outcome {
+                EntryOutcome::Failed { error, .. } if error.code.starts_with("cas/") => {
+                    causes.push(error.clone());
+                }
+                EntryOutcome::NotAttempted { .. } => {
+                    if let Some(hash) = planned_object(effect) {
+                        if let Err(error) = store.blobs.read_bytes(&hash) {
+                            causes.push(error);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let damage = causes.iter().find(|error| {
+            crate::verify::classify_checkpoint_error(error) != crate::verify::VERIFY_CANNOT_TELL
         });
         return Err(match damage {
             Some(error) => restore_refused(id, record, &target.display, error),
-            None => restore_cannot_tell(id, record, &target.display, first),
+            None => {
+                restore_cannot_tell(id, record, &target.display, causes.first().unwrap_or(first))
+            }
         });
     }
 
@@ -428,4 +448,16 @@ fn restore_cannot_tell(
             ),
         ]),
     )
+}
+
+/// The object a planned file write reads, when its claim names one. A
+/// missing or malformed claim is the materializer's own typed refusal when
+/// attempted; it is not an object fact to check here.
+fn planned_object(effect: &Effect) -> Option<ContentHash> {
+    match effect {
+        Effect::CreateFile { hash, .. } | Effect::WriteFile { hash, .. } => {
+            hash.as_deref().and_then(|hash| ContentHash::new(hash).ok())
+        }
+        _ => None,
+    }
 }
