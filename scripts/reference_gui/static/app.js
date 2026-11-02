@@ -76,12 +76,12 @@ function renderLifecycle(row, model) {
  if(model.linked) {
   history.append(node("h3","","Linked Git recovery needs both archives"));
   if(model.checkpoint)history.append(node("p","subtle","Retained worktree checkpoint"),node("code","path",model.checkpoint));
-  history.append(node("p","lifecycle-note","The registry records the worktree rescue but does not include the common Git checkpoint. Read the operation journal with the documented linked status command to obtain both immutable checkpoint IDs and the worktree ID."));
+  history.append(node("p","lifecycle-note","The registry records the worktree rescue but does not include the common Git checkpoint. The linked prototype tools are not on main: build them from tag archive/prototypes-2026-11-02, then read the operation journal with its linked status command to obtain both immutable checkpoint IDs and the worktree ID."));
   history.append(node("pre","","linked_transaction status /absolute/request.json"));
   history.append(node("p","subtle","Then use the documented independent linked bundle recovery command. Ordinary file recovery does not create a usable linked Git repository. This interface does not run privileged lifecycle or bundle commands."));
   history.append(node("p","subtle","Bundle command template; fill the IDs and worktree name from linked status:"));
   history.append(node("pre","","linked_archive_recover bundle --store STORE --worktree-checkpoint WORKTREE_CHECKPOINT --common-checkpoint COMMON_CHECKPOINT --worktree-id WORKTREE_ID --out NEW_BUNDLE"));
-  history.append(node("code","path","docs/MANAGED-WORKFLOW.md"));
+  history.append(node("code","path","archive/prototypes-2026-11-02: docs/MANAGED-WORKFLOW.md"));
   return;
  }
  if(model.checkpoint) {

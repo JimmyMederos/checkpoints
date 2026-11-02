@@ -34,8 +34,10 @@ save or file-status commands against the original path. An ordinary rescue
 checkpoint can be copied into a fresh directory with explicit file-only scope.
 Linked prototype rows display the recorded worktree rescue; the current registry
 does not contain the common Git checkpoint ID. They direct the operator to the
-linked status journal and documented independent bundle recovery workflow. The
-GUI does not expose those privileged commands or treat a file copy as usable Git.
+linked status journal and independent bundle recovery workflow of the linked
+prototype, which is not on main (it is archived at tag
+`archive/prototypes-2026-11-02`). The GUI does not expose those privileged
+commands or treat a file copy as usable Git.
 An unchanged save is reported without inventing a new checkpoint.
 Current files lists the reported checkpoint policy, protected metadata, excluded
 roots and unreadable paths. A successful save can still have capture notices;
