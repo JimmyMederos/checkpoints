@@ -912,7 +912,9 @@ ckpt options accepted by every command that opens a store
                         nothing else) of exactly 32 bytes; anything else is
                         a passphrase, stretched with scrypt against the
                         store's own salt. A store sealed under an older
-                        reading of the same key still opens, with a warning.
+                        reading of the same key still opens, with a warning
+                        (CHECKPOINT_NO_LEGACY_KEYS=1 turns that off; see
+                        docs/CLI.md).
   --help                print help for the command instead of running it.
 
 Exit codes: 0 ok, 1 refused (nothing was changed), 2 usage error, 3 cannot

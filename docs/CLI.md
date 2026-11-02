@@ -449,10 +449,14 @@ bytes). Both go through one rule:
    against the store's own salt (`settings.env_key_kdf`).
 
 So `openssl rand -base64 32` gives the same key whether it is in a file or in the
-variable, and a passphrase is always stretched, however many base64 characters
-it happens to contain. Note that 32 bytes are taken as they are on both routes:
-32 typed characters (for example `openssl rand -hex 16`) are used unstretched,
-while the same characters followed by a newline in a file are a passphrase.
+variable. Everything else is stretched, with two exceptions that follow from the
+rule: input of exactly 32 bytes is used as it is on both routes (32 typed
+characters, for example `openssl rand -hex 16`, are used unstretched, while the
+same characters followed by a newline in a file are a passphrase), and a
+passphrase that happens to be canonical base64 of 32 bytes (44 characters, the
+last one `=`, with no other character) is decoded and used raw. A passphrase with
+any other character in it, a space included, is stretched however many base64
+characters it contains.
 
 Older versions read the two routes differently (hazard H125): the variable was
 base64-decoded leniently (characters outside the alphabet skipped) and used raw
@@ -462,8 +466,12 @@ was stretched. A store sealed under one of those readings still opens: when the
 key from the rule above fails to authenticate a sealed value, the old readings
 of the same input that give a different key (at most one does, for any input)
 are tried as further candidate keys, each through the full AES-256-GCM check.
-The first that authenticates opens the value and `ckpt` prints one line on
-stderr:
+Both old readings are tried whichever way the key was given, since the same key
+text may have been sealed through the other one; the old variable reading is
+tried only for input a variable could hold (valid UTF-8, no NUL byte), so a
+binary key file has no fallback. Candidates are tried per value, so a store with
+some values under each key opens whole. The first candidate that authenticates
+opens the value and `ckpt` prints one line on stderr:
 
 ```
 ckpt: warning: sealed values opened only under the retired <rule>; to migrate, ...
@@ -471,11 +479,21 @@ ckpt: warning: sealed values opened only under the retired <rule>; to migrate, .
 
 naming the old rule. To stop relying on it, re-seal the values with a key the
 rule above reads the same way, or pass the key the old rule produced as 32 raw
-bytes in a `--key-file`. The fallback is derived only after the first key has
-failed, at most once per command, so a store sealed under the current rule pays
-nothing for it. When no candidate authenticates, the answer is the one for a
+bytes in a `--key-file`; then set `CHECKPOINT_NO_LEGACY_KEYS=1`, which turns the
+fallback off so the old reading (for the lenient variable reading, an
+unstretched key) is no longer accepted. `0`, empty or unset leaves it on; any
+other value refuses `cli/usage`.
+
+The fallback is derived only after the first key has failed, at most once per
+command, so a store sealed under the current rule pays nothing for it. A
+fallback that would need scrypt runs only when the store's cost parameters are
+no higher than the defaults (`N` 2^15, `r` 8, `p` 1); above them the candidate is
+skipped, so a store someone tampered with cannot make a raw-key user pay for an
+expensive stretch. When no candidate authenticates, the answer is the one for a
 wrong key: `verify` reports the sealed values DAMAGED (exit 1), `restore` refuses
 `env/unopenable-entries`. A value sealed under another key id stays cannot-tell.
+`ckpt` itself never seals environment values (no verb writes the ENV lane), so
+nothing it writes can end up under an old reading.
 
 ## Corrupt or missing `store.json`
 

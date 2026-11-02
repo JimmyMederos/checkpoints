@@ -285,19 +285,27 @@ else the input as text, trimmed of surrounding whitespace, that is strict
 canonical standard base64 (with `=` padding) of exactly 32 bytes is decoded to
 the key; else the trimmed text is a passphrase stretched with scrypt over the
 salt and parameters above. The store records no derivation and no key verifier,
-so stores sealed under the retired per-route readings (lenient base64 on the
-variable; raw-at-32-else-scrypt on the file) are opened by trial: when the key
-from the rule fails AEAD authentication on an envelope, the retired readings of
-the same input that give a different key (at most one per input) are tried as
-further candidate master keys through the same HKDF and pinned-tag AES-256-GCM
-check, derived lazily and once per command, and the reader warns. No envelope
-field changes, and a key no candidate authenticates is still damage (§7.1).
+so stores sealed under the two retired readings (the old variable reading:
+lenient base64, raw when that gave 32 bytes, else scrypt; the old file reading:
+raw at exactly 32 bytes, else scrypt) are opened by trial: when the key from the
+rule fails AEAD authentication on an envelope, the retired readings of the same
+input that give a different key (at most one per input; the old variable
+reading only for valid UTF-8 without NUL) are tried, whichever route the input
+came by, as further candidate master keys through the same HKDF and pinned-tag
+AES-256-GCM check, per envelope, derived lazily and once per command, and the
+reader warns. A candidate that needs scrypt is skipped when the stored cost
+parameters exceed the defaults. `CHECKPOINT_NO_LEGACY_KEYS=1` turns the trial
+off. No envelope field changes, and a key no candidate authenticates is still
+damage (§7.1).
 Tests: `integrity/src/envelope/tests.rs :: the_key_rule_is_raw_then_strict_base64_then_scrypt`,
 `each_input_has_at_most_one_retired_reading_that_differs`,
 `a_fallback_key_is_asked_for_only_after_the_first_fails`,
-`a_fallback_never_rescues_tampering_or_malformation`;
+`a_fallback_never_rescues_tampering_or_malformation`,
+`input_no_variable_could_hold_gets_no_environment_reading`;
 `cli/tests/cli/key_routes.rs`;
-`cli/src/store.rs :: scrypt_runs_only_for_the_documented_key_and_at_most_once_per_fallback`.
+`cli/src/store.rs :: scrypt_runs_only_for_the_documented_key_and_at_most_once_per_fallback`,
+`a_fallback_stretch_never_runs_above_the_default_cost`,
+`mixed_keys_open_per_value_and_tampering_still_fails`.
 
 ## 5. Legacy and retired states a valid store MAY carry
 
