@@ -84,3 +84,68 @@ fn a_plan_without_a_status_cannot_start_a_reclaim_and_nothing_is_touched() {
     assert!(!base.join(".ckpt-trash").exists(), "nothing may be moved");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// A registry entry written by the linked-worktree prototype (archived at tag
+/// `archive/prototypes-2026-11-02`, not on main) is refused by ordinary
+/// reclaim in planning and in execution, whatever its state, and nothing is
+/// touched. Users may have registries a prototype build wrote.
+#[test]
+fn a_linked_prototype_record_is_refused_by_plan_and_execute() {
+    let base = std::env::temp_dir().join(format!("ckpt-ws-linkedproto-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let project = base.join("project");
+    let tree = base.join("tree");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(tree.join("src")).unwrap();
+    std::fs::write(project.join("README.md"), "p\n").unwrap();
+    std::fs::write(tree.join("src/a.rs"), "fn a() {}\n").unwrap();
+    let store = project.join(".checkpoints");
+    checkpoint_store::init_store(&store, "demo", "demo", now).unwrap();
+    save_project(&store, &project);
+
+    let registry = Registry::open(&store);
+    let record = registry
+        .adopt(AdoptRequest {
+            tree: &tree,
+            name: None,
+            project_id: Some("demo"),
+        })
+        .unwrap()
+        .record;
+    const LINKED: &str = "broker-linked-prototype";
+
+    for state in ["ready", "reclaiming", "reclaimed", "preserved"] {
+        let mut linked = record.clone();
+        linked.backend = LINKED.to_string();
+        linked.state = state.to_string();
+        let err = reclaim::plan(&registry, linked, &ReclaimOptions::default())
+            .err()
+            .unwrap_or_else(|| panic!("plan must refuse a linked {state} record"));
+        assert_eq!(err.code, "ws/vcs-unsupported", "{}", err.message);
+    }
+
+    let ident = reclaim::identity_from(Some("demo"), Some("demo"));
+    let Plan::Fresh(mut plan) =
+        reclaim::plan(&registry, record.clone(), &ReclaimOptions::default()).unwrap()
+    else {
+        panic!("a fresh plan");
+    };
+    plan.record.backend = LINKED.to_string();
+    let err = reclaim::execute(&registry, &ident, Plan::Fresh(plan)).unwrap_err();
+    assert_eq!(err.code, "ws/vcs-unsupported", "{}", err.message);
+
+    let mut reclaimed = record;
+    reclaimed.backend = LINKED.to_string();
+    reclaimed.state = "reclaimed".to_string();
+    let err = reclaim::execute(
+        &registry,
+        &ident,
+        Plan::AlreadyReclaimed(Box::new(reclaimed)),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "ws/vcs-unsupported", "{}", err.message);
+
+    assert!(tree.join("src/a.rs").exists(), "nothing may be deleted");
+    assert!(!base.join(".ckpt-trash").exists(), "nothing may be moved");
+    let _ = std::fs::remove_dir_all(&base);
+}

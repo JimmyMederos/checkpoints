@@ -178,6 +178,10 @@ pub fn execute(
         Plan::Fresh(plan) => &plan.record,
         Plan::Resume(plan) => &plan.record,
     };
+    // Written by the linked-worktree prototype (archived at tag
+    // `archive/prototypes-2026-11-02`, not on main). Its operations are only resolvable
+    // by that prototype's own tools; ordinary reclaim must never plan or
+    // resume one. Keep this guard: users may have registries it wrote.
     if record.backend == "broker-linked-prototype" {
         return Err(refusal(
             "ws/vcs-unsupported",

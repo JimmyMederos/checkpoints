@@ -58,7 +58,9 @@ pub enum RootKind {
     Journal,
     /// An in-flight restore's rescue ref.
     RestoreIntent,
-    /// An immutable checkpoint pinned by the opt-in protected-leaf broker.
+    /// An immutable checkpoint pinned by the protected-leaf broker prototype
+    /// (archived at tag `archive/prototypes-2026-11-02`; no build on main produces one, and GC
+    /// refuses a store that carries broker pins).
     BrokerPin,
 }
 

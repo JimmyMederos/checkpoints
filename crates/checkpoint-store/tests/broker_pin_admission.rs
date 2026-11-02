@@ -52,7 +52,6 @@ fn mandatory_pin_registry_failure_precedes_pending_recovery_in_both_gc_routes() 
     }
 }
 
-#[cfg(not(feature = "broker-prototype"))]
 #[test]
 fn normal_build_refuses_even_a_valid_empty_managed_registry_without_effects() {
     for consented in [false, true] {

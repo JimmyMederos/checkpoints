@@ -5,13 +5,8 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
-[features]
-# Fixture-only broker transaction work. No ordinary CLI enables this API.
-broker-prototype = []
-
 [dependencies]
 checkpoint-format = { path = "../checkpoint-format" }
-sha2.workspace = true
 # OS-backed randomness for staging-name suffixes (no
 # deterministic fallback anywhere in the write path; entropy failure is
 # typed and fails closed). Per-dep record in
@@ -42,6 +37,10 @@ windows-sys = { version = "0.59", features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
 ] }
+
+[dev-dependencies]
+# Test-only digests of published bytes (tests/promote_hardening.rs).
+sha2.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
 # One test loads a DLL into the test process to prove the replace probe sees a
