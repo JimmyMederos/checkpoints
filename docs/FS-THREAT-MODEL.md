@@ -277,7 +277,11 @@ or macOS. Minting a mount needs privilege that A1-A10 do not grant the attacker.
   the parent-directory fsync is a documented **no-op on Windows**.
   **Format-locked** durability claim. Doing more on Windows is permitted only if
   it cannot change observable refusal or error surfaces. Restore content writes
-  are rename-only (atomic, not individually fsynced). Tests:
+  are rename-only (atomic, not individually fsynced) on Linux, and the restore
+  makes the whole tree durable with one `syncfs` on the root's handle before
+  it records `complete`; where no such call exists (Windows) each restored
+  file is synced before its publishing rename instead (HAZARDS H123; test
+  `reconcile/src/execute/husk_finalize.rs :: complete_is_recorded_only_after_the_tree_is_durable`). Tests:
   `fs/tests/torture.rs :: durable_promote_renames_staged_file_and_syncs`;
   `fs/tests/promote_sync_failure.rs`; `store/tests/dedup_receipt_guards.rs`; and
   for the dedup path `store` tests named `dedup_only_save_syncs_the_directories_it_relies_on`,

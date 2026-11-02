@@ -459,6 +459,16 @@ pub trait DirHandle: Sized {
     /// on Linux this is `Ok(true)` after a real fsync.
     fn sync_dir(&self) -> io::Result<bool>;
 
+    /// Flush everything written to the filesystem that holds this directory
+    /// (`syncfs` on Linux), data and metadata, and report a writeback error
+    /// any earlier write on it met. One barrier for a restore that wrote
+    /// thousands of files with `fsync: false`. Returns `Ok(false)` where the
+    /// platform has no such call; the caller must then have synced each file
+    /// itself (see [`crate::FILESYSTEM_SYNC_AVAILABLE`]).
+    fn sync_filesystem(&self) -> io::Result<bool> {
+        Ok(false)
+    }
+
     /// Witness the identity of this handle (R2).
     fn identity(&self) -> io::Result<HandleIdentity>;
 }

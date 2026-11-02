@@ -58,6 +58,14 @@ pub use rooted::{
     MODE_MASK,
 };
 
+/// Whether this platform's production backend ([`PlatformRootedDir`]) makes
+/// a whole filesystem durable in one call ([`RootedDir::sync_filesystem`],
+/// `syncfs` on Linux). Where it does not, a writer that must be durable
+/// before it says so (a restore recording `complete`) syncs every file it
+/// writes before the rename that publishes it (`FlushFileBuffers` on
+/// Windows) and every directory it wrote into.
+pub const FILESYSTEM_SYNC_AVAILABLE: bool = cfg!(target_os = "linux");
+
 /// The std-only `/proc/self/fd` backend — Linux, no unsafe, no libc.
 #[cfg(target_os = "linux")]
 pub type StdRootedDir = RootedDir<backend::std_impl::StdDir>;

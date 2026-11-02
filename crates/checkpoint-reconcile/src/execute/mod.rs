@@ -23,6 +23,8 @@ mod rescue_intent;
 mod verify;
 mod write_pass;
 
+pub use husk_finalize::tree_durability_barriers;
+
 use std::path::PathBuf;
 
 use checkpoint_cas::BlobReader;
@@ -573,8 +575,15 @@ pub fn execute_restore_with<S: RescueSink>(
             verify::verify_outcome(&site)?;
         }
 
-        // ---- 7. DONE
-        husk_finalize::finalize_intent(site.control_dir, &mut intent)?;
+        // ---- 7. DONE, once what was written is durable (H123).
+        let written_paths: Vec<String> = plan
+            .entries
+            .iter()
+            .map(|entry| entry.path().to_string())
+            .collect();
+        husk_finalize::finalize_intent(site.control_dir, &mut intent, || {
+            husk_finalize::make_tree_durable(site.rooted, &written_paths)
+        })?;
 
         let lines = render_announcement(&announcement, &assessment);
         Ok(ExecuteOutcome {

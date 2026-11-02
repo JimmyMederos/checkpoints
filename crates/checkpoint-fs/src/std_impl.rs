@@ -463,6 +463,14 @@ impl DirHandle for StdDir {
         Ok(true)
     }
 
+    fn sync_filesystem(&self) -> io::Result<bool> {
+        // syncfs(2) on the held descriptor: the filesystem this handle is on,
+        // never one named by a path. Since Linux 5.8 it also reports a
+        // writeback error met by any earlier write on that filesystem.
+        rustix::fs::syncfs(&self.file).map_err(io::Error::from)?;
+        Ok(true)
+    }
+
     fn identity(&self) -> io::Result<HandleIdentity> {
         let md = self.file.metadata()?;
         Ok(HandleIdentity {

@@ -45,6 +45,7 @@ fn happy_path_deletes_writes_husks_and_completes() {
     };
     let control = t.0.join("control");
     std::fs::create_dir_all(&control).unwrap();
+    let barriers = checkpoint_restore::execute::tree_durability_barriers();
     let outcome = run(
         &t,
         &plan,
@@ -55,6 +56,12 @@ fn happy_path_deletes_writes_husks_and_completes() {
         None,
     )
     .unwrap();
+    // H123: the tree was made durable before `complete` was recorded
+    // (the order itself is pinned by husk_finalize's unit tests).
+    assert!(
+        checkpoint_restore::execute::tree_durability_barriers() > barriers,
+        "a completed restore ran the durability barrier"
+    );
 
     assert_eq!(outcome.deleted, vec!["doomed.txt", "husk/gone.txt"]);
     assert_eq!(outcome.verified, vec!["kept-verified.txt"]);
