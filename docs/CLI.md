@@ -29,8 +29,8 @@ Exit 2, a usage error: `cli/usage`, `cli/flag-missing-value`,
 
 <!-- exit-codes: 3 -->
 Exit 3, cannot tell: `files/mount-table-unreadable`, `store/config-unreadable`,
-`ws/cannot-tell`, `ws/vcs-unknown`, `ws/marker-unreadable`,
-`ws/path-unreadable`, `ws/policy-unreadable`.
+`prove/restore-cannot-tell`, `ws/cannot-tell`, `ws/vcs-unknown`,
+`ws/marker-unreadable`, `ws/path-unreadable`, `ws/policy-unreadable`.
 <!-- /exit-codes -->
 
 <!-- exit-codes: 4 -->

@@ -406,6 +406,13 @@ Three-state honesty is law: uncertainty never collapses into "damaged" or
   `history/tests/reachability_malformed.rs :: every_silently_shortened_head_target_class_is_cannot_tell`,
   `every_silently_shortened_parent_class_blocks_a_compound_walk`;
   `integrity/tests/verify.rs :: an_unreadable_lane_manifest_is_cannot_tell_on_both_legs`.
+- `prove` classifies an object its rehearsal could not read the way `verify`
+  does: an errno from the list above, or our own size budget, is
+  `prove/restore-cannot-tell` (exit 3), never "not proved"; a corrupt or
+  missing object is `prove/restore-refused` (exit 1), and damage outranks
+  cannot-tell. Tests: `integrity/tests/prove.rs ::
+  an_object_the_restore_cannot_read_is_cannot_tell_not_refused`;
+  `cli/tests/cli.rs :: prove_exits_three_when_an_object_cannot_be_read`.
 - A budget breach on read is cannot-tell-class: a statement about our limit, not
   about the bytes. Tests: `integrity/tests/verify.rs :: an_oversized_head_is_cannot_tell_never_damaged`;
   `salvage/tests/budgets.rs :: record_over_calibrated_default_is_cannot_tell_naming_the_override`.
