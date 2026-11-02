@@ -12,7 +12,8 @@ use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_history::store::StoreReader;
 use checkpoint_integrity::b64::decode_lenient;
 use checkpoint_integrity::envelope::{
-    key_from_passphrase, StaticKeyProvider, DEFAULT_SCRYPT_N, DEFAULT_SCRYPT_P, DEFAULT_SCRYPT_R,
+    key_from_passphrase, key_recipe, legacy_key_recipes, KeyProvider, KeyRecipe, LegacyKeyRule,
+    StaticKeyProvider, Zeroizing, DEFAULT_SCRYPT_N, DEFAULT_SCRYPT_P, DEFAULT_SCRYPT_R,
 };
 
 use crate::args::ParsedArgs;
@@ -259,11 +260,20 @@ pub(crate) fn preflight_key_input(flags: &ParsedArgs) -> Result<KeyInput, CliErr
 }
 
 impl KeyInput {
-    pub(crate) fn can_derive_before_init(&self, config: &StoreConfig) -> bool {
+    /// The input's bytes: the file's, or the variable's.
+    fn bytes(&self) -> Option<&[u8]> {
         match self {
-            KeyInput::None => true,
-            KeyInput::File(raw) if raw.len() == 32 => true,
-            _ => config
+            KeyInput::None => None,
+            KeyInput::File(raw) => Some(raw),
+            KeyInput::Environment(inline) => Some(inline.as_bytes()),
+        }
+    }
+
+    pub(crate) fn can_derive_before_init(&self, config: &StoreConfig) -> bool {
+        match self.bytes() {
+            None => true,
+            Some(bytes) if matches!(key_recipe(bytes).0, KeyRecipe::Raw(_)) => true,
+            Some(_) => config
                 .settings()
                 .and_then(|settings| settings.get("env_key_kdf"))
                 .and_then(JsonValue::as_object)
@@ -271,25 +281,21 @@ impl KeyInput {
         }
     }
 
-    pub(crate) fn derive(
-        &self,
-        config: &StoreConfig,
-    ) -> Result<Option<StaticKeyProvider>, CliError> {
-        let (material, derivation): (Vec<u8>, &str) = match self {
-            KeyInput::None => return Ok(None),
-            KeyInput::File(raw) if raw.len() == 32 => (raw.clone(), "raw"),
-            KeyInput::File(raw) => {
-                let text = String::from_utf8_lossy(raw).trim().to_string();
-                (stretch(&text, config)?, "scrypt")
-            }
-            KeyInput::Environment(inline) => {
-                let trimmed = inline.trim();
-                let decoded = decode_lenient(trimmed);
-                if decoded.len() == 32 {
-                    (decoded, "raw")
-                } else {
-                    (stretch(trimmed, config)?, "scrypt")
-                }
+    /// The key under the ONE documented rule
+    /// ([`checkpoint_integrity::envelope::key_recipe`], the same for both
+    /// routes), with the input's retired readings held back as lazy
+    /// fallbacks (H125).
+    pub(crate) fn derive(&self, config: &StoreConfig) -> Result<Option<EnvKeyProvider>, CliError> {
+        let Some(bytes) = self.bytes() else {
+            return Ok(None);
+        };
+        let (recipe, derivation) = key_recipe(bytes);
+        let mut scrypt_runs = 0;
+        let material = match &recipe {
+            KeyRecipe::Raw(key) => key.clone(),
+            KeyRecipe::Scrypt(text) => {
+                scrypt_runs += 1;
+                Zeroizing::new(stretch(text, config)?)
             }
         };
         if material.len() != 32 {
@@ -298,16 +304,121 @@ impl KeyInput {
                 format!("derived env key must be 32 bytes; got {}", material.len()),
                 JsonObject::from([
                     ("length", JsonValue::Int(material.len() as i64)),
-                    ("derivation", JsonValue::from(derivation)),
+                    ("derivation", JsonValue::from(derivation.as_str())),
                 ]),
             )
             .into());
         }
-        Ok(Some(StaticKeyProvider::new().insert(
-            KEY_ID,
-            &KEY_VERSION.to_string(),
-            &material,
-        )))
+        Ok(Some(EnvKeyProvider {
+            primary: StaticKeyProvider::new().insert(KEY_ID, &KEY_VERSION.to_string(), &material),
+            legacy: legacy_key_recipes(bytes)
+                .into_iter()
+                .map(|(rule, recipe)| LegacyKey {
+                    rule,
+                    recipe,
+                    key: std::cell::OnceCell::new(),
+                })
+                .collect(),
+            config: config.clone(),
+            scrypt_runs: std::cell::Cell::new(scrypt_runs),
+            warned: std::cell::Cell::new(false),
+        }))
+    }
+}
+
+/// One retired reading of the operator's key input, derived only when asked.
+struct LegacyKey {
+    rule: LegacyKeyRule,
+    recipe: KeyRecipe,
+    /// `None` inside when the derivation refused (a store without a usable
+    /// KDF block): the candidate is then simply absent.
+    key: std::cell::OnceCell<Option<Zeroizing<Vec<u8>>>>,
+}
+
+/// The CLI's key provider: the key the documented rule derives, under
+/// (`checkpoint-env`, `1`), plus the input's retired derivations as
+/// fallback candidates (H125).
+///
+/// The store holds no key verifier, so a key is tested where it is used:
+/// [`checkpoint_integrity::envelope::open_value`] asks for a fallback only
+/// after this provider's key has failed AEAD authentication on a sealed
+/// value. Each retired reading that differs from the documented one (at most
+/// one per input) is derived on the first such ask and cached, so a store
+/// sealed under the documented rule never pays for a fallback, and a wrong
+/// key costs at most one extra scrypt for the whole command. When a fallback
+/// opens a value, one warning line goes to stderr naming the retired rule.
+/// When none does, the open fails exactly as before: a wrong key is damage.
+pub struct EnvKeyProvider {
+    primary: StaticKeyProvider,
+    legacy: Vec<LegacyKey>,
+    config: StoreConfig,
+    scrypt_runs: std::cell::Cell<usize>,
+    warned: std::cell::Cell<bool>,
+}
+
+impl std::fmt::Debug for EnvKeyProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnvKeyProvider")
+            .field("legacy_candidates", &self.legacy.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl EnvKeyProvider {
+    /// How many scrypt stretches this provider has run: the documented
+    /// derivation's (0 or 1) plus every fallback derived so far.
+    pub fn scrypt_runs(&self) -> usize {
+        self.scrypt_runs.get()
+    }
+
+    fn legacy_key(&self, candidate: &LegacyKey) -> Option<Vec<u8>> {
+        candidate
+            .key
+            .get_or_init(|| match &candidate.recipe {
+                KeyRecipe::Raw(key) => Some(key.clone()),
+                KeyRecipe::Scrypt(text) => {
+                    self.scrypt_runs.set(self.scrypt_runs.get() + 1);
+                    stretch(text, &self.config).ok().map(Zeroizing::new)
+                }
+            })
+            .as_ref()
+            .map(|key| key.to_vec())
+    }
+}
+
+impl KeyProvider for EnvKeyProvider {
+    fn get_key(
+        &self,
+        key_id: &JsonValue,
+        key_version: &JsonValue,
+    ) -> Result<Option<Vec<u8>>, CheckpointError> {
+        self.primary.get_key(key_id, key_version)
+    }
+
+    fn fallback_key(
+        &self,
+        key_id: &JsonValue,
+        key_version: &JsonValue,
+        attempt: usize,
+    ) -> Option<Vec<u8>> {
+        // Only for the id/version this provider answers at all: an envelope
+        // sealed under another key id stays key-missing (cannot tell).
+        if !matches!(self.primary.get_key(key_id, key_version), Ok(Some(_))) {
+            return None;
+        }
+        self.legacy_key(self.legacy.get(attempt)?)
+    }
+
+    fn fallback_opened(&self, _key_id: &JsonValue, _key_version: &JsonValue, attempt: usize) {
+        let Some(candidate) = self.legacy.get(attempt) else {
+            return;
+        };
+        if !self.warned.replace(true) {
+            eprintln!(
+                "ckpt: warning: sealed values opened only under {}; to migrate, re-seal them with a key the current rule reads the same way (see `ckpt help options`), or pass the key that rule produced as 32 raw bytes in --key-file",
+                candidate.rule.describe()
+            );
+        }
     }
 }
 
@@ -431,14 +542,15 @@ fn config_unreadable(root: &Path, why: &str) -> CliError {
     .into()
 }
 
-/// `loadKeyProvider(flags, kdf)`: exactly 32 raw bytes is a real key;
-/// anything else is stretched with scrypt against the store's own salt,
-/// because 32 typed characters are not 32 bytes of entropy and using them raw
-/// would be a password wearing a key's clothes.
+/// `loadKeyProvider(flags, kdf)`: the key from `--key-file` or
+/// `CHECKPOINT_ENV_KEY` under the one documented rule (32 raw bytes, else
+/// strict base64 of 32 bytes, else scrypt; see
+/// [`checkpoint_integrity::envelope::key_recipe`]), with the retired
+/// readings as lazy fallbacks ([`EnvKeyProvider`]).
 pub fn load_key_provider(
     flags: &ParsedArgs,
     config: &StoreConfig,
-) -> Result<Option<StaticKeyProvider>, CliError> {
+) -> Result<Option<EnvKeyProvider>, CliError> {
     preflight_key_input(flags)?.derive(config)
 }
 
@@ -698,5 +810,150 @@ mod tests {
             };
             assert_eq!(err.code, "env/bad-kdf-params", "{key}={value}");
         }
+    }
+
+    /// A decoded config whose KDF block is cheap (N = 2^10) so tests can
+    /// stretch freely.
+    fn cheap_kdf_config() -> StoreConfig {
+        let kdf = JsonObject::from([
+            ("algorithm", JsonValue::from("scrypt")),
+            (
+                "salt",
+                JsonValue::from(checkpoint_integrity::b64::encode_standard(&[9u8; 16])),
+            ),
+            ("N", JsonValue::Int(1 << 10)),
+            ("r", JsonValue::Int(8)),
+            ("p", JsonValue::Int(1)),
+        ]);
+        let config = JsonObject::from([
+            ("schema_version", JsonValue::from("1.0")),
+            ("record_schema_version", JsonValue::from("1.0")),
+            ("project_id", JsonValue::from("probe/project")),
+            ("root_id", JsonValue::from("probe/project")),
+            ("created_at", JsonValue::from("2026-08-21T00:00:00.000Z")),
+            (
+                "settings",
+                JsonValue::Object(JsonObject::from([("env_key_kdf", JsonValue::Object(kdf))])),
+            ),
+        ]);
+        let text = stringify_json(&JsonValue::Object(stamp_config(&config).unwrap())).unwrap();
+        decode_config(&text, "probe").unwrap()
+    }
+
+    /// Three values sealed under `master` with the CLI's key id/version.
+    fn sealed_under(master: &[u8]) -> Vec<JsonValue> {
+        let provider = StaticKeyProvider::new().insert(KEY_ID, "1", master);
+        (0..3)
+            .map(|i| {
+                checkpoint_integrity::envelope::seal_value(
+                    &provider,
+                    &JsonValue::from(KEY_ID),
+                    &JsonValue::Int(KEY_VERSION),
+                    &JsonValue::from(format!("NAME_{i}")),
+                    &JsonValue::from("process"),
+                    Some(&JsonValue::from("cap")),
+                    "value",
+                )
+                .unwrap()
+            })
+            .collect()
+    }
+
+    /// How many of `envelopes` the provider opens.
+    fn opens(provider: &EnvKeyProvider, envelopes: &[JsonValue]) -> usize {
+        envelopes
+            .iter()
+            .enumerate()
+            .filter(|(i, envelope)| {
+                checkpoint_integrity::envelope::open_value(
+                    provider,
+                    envelope,
+                    &JsonValue::from(format!("NAME_{i}")),
+                    &JsonValue::from("process"),
+                    Some(&JsonValue::from("cap")),
+                )
+                .is_ok()
+            })
+            .count()
+    }
+
+    /// H125: the retired readings are derived only after the documented key
+    /// failed, at most once each per command, and a store sealed under the
+    /// documented rule never pays for them.
+    #[test]
+    fn scrypt_runs_only_for_the_documented_key_and_at_most_once_per_fallback() {
+        let config = cheap_kdf_config();
+        let stretched = |text: &str| stretch(text, &config).unwrap();
+        let key_b64 = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
+        let file = |text: &str| {
+            KeyInput::File(text.as_bytes().to_vec())
+                .derive(&config)
+                .unwrap()
+                .unwrap()
+        };
+        let env = |text: &str| {
+            KeyInput::Environment(text.to_string())
+                .derive(&config)
+                .unwrap()
+                .unwrap()
+        };
+
+        // Base64 text, store sealed under the documented (decoded) key: no
+        // scrypt at all, from either route.
+        let documented = sealed_under(&[7u8; 32]);
+        for provider in [file(&format!("{key_b64}\n")), env(key_b64)] {
+            assert_eq!(opens(&provider, &documented), 3);
+            assert_eq!(provider.scrypt_runs(), 0);
+        }
+
+        // Base64 text, store sealed under the old file rule (the text
+        // stretched): one scrypt, for the first value only.
+        let old_file = sealed_under(&stretched(key_b64));
+        let provider = file(&format!("{key_b64}\n"));
+        assert_eq!(opens(&provider, &old_file), 3);
+        assert_eq!(provider.scrypt_runs(), 1);
+
+        // A wrong key whose fallback is a stretch: every value fails, the
+        // fallback is stretched once for the whole run.
+        let wrong = sealed_under(&[8u8; 32]);
+        let provider = env(key_b64);
+        assert_eq!(opens(&provider, &wrong), 0);
+        assert_eq!(provider.scrypt_runs(), 1);
+
+        // A lenient passphrase: the documented key is a stretch (1); the
+        // old environment reading is raw and costs nothing more.
+        let lenient = "correct horse battery staple, correct horse batter!";
+        let old_env = sealed_under(&checkpoint_integrity::b64::decode_lenient(lenient));
+        let provider = env(lenient);
+        assert_eq!(opens(&provider, &old_env), 3);
+        assert_eq!(provider.scrypt_runs(), 1);
+        let provider = env(lenient);
+        assert_eq!(opens(&provider, &wrong), 0);
+        assert_eq!(provider.scrypt_runs(), 1);
+
+        // A passphrase every rule reads the same way has no fallback: one
+        // stretch, right key or wrong.
+        let plain = sealed_under(&stretched("a typed passphrase"));
+        let provider = file("a typed passphrase\n");
+        assert_eq!(opens(&provider, &plain), 3);
+        assert_eq!(opens(&provider, &wrong), 0);
+        assert_eq!(provider.scrypt_runs(), 1);
+
+        // An envelope under another key id is key-missing, never a reason
+        // to derive a fallback.
+        let other_id = StaticKeyProvider::new().insert("other", "1", &[7u8; 32]);
+        let envelope = checkpoint_integrity::envelope::seal_value(
+            &other_id,
+            &JsonValue::from("other"),
+            &JsonValue::Int(1),
+            &JsonValue::from("NAME_0"),
+            &JsonValue::from("process"),
+            Some(&JsonValue::from("cap")),
+            "value",
+        )
+        .unwrap();
+        let provider = env(key_b64);
+        assert_eq!(opens(&provider, &[envelope]), 0);
+        assert_eq!(provider.scrypt_runs(), 0);
     }
 }

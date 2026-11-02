@@ -128,13 +128,7 @@ fn parse_limit(flags: &ParsedArgs) -> Result<Option<i64>, CliError> {
 /// provider — every verb does both, and the key is loaded for every command.
 pub(crate) fn open(
     flags: &ParsedArgs,
-) -> Result<
-    (
-        store::OpenedStore,
-        Option<checkpoint_integrity::StaticKeyProvider>,
-    ),
-    CliError,
-> {
+) -> Result<(store::OpenedStore, Option<store::EnvKeyProvider>), CliError> {
     let opened = resolve_store(flags)?;
     let key = load_key_provider(flags, &opened.config)?;
     Ok((opened, key))
