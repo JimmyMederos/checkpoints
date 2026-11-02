@@ -150,7 +150,9 @@ ckpt ws reclaim agent --move-back      # return a quarantined or held tree
   (`ssh-agent`, `systemd --user`, Codex while it works), and their open files
   cannot be read without privilege, so without it every tree reads cannot
   tell. It reads those processes' `/proc` links through `sudo -n`: read-only,
-  never prompts, and works only where `sudo -n` succeeds.
+  never prompts, and works only where `sudo -n` succeeds. Install the
+  `ckpt-holder-scan` helper and allow only it in sudoers, rather than allowing
+  everything ([how](docs/CLI.md#installing-the-holder-scan-helper)).
 - Nothing runs the stale reclaim on a schedule yet: no timer unit ships. The
   intended hourly command is the `--yes --released-only --sudo-scan` line
   above; `--purge-only` only finishes quarantines that are due.

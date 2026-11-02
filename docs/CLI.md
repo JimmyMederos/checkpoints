@@ -650,7 +650,13 @@ only when none of these apply:
   that marks itself not dumpable (`ssh-agent`, `systemd --user`, Codex) cannot
   be inspected without privilege and is listed in `uninspectable`;
   `--sudo-scan` reads those processes' `/proc` links through `sudo -n` (it only
-  reads, and never prompts);
+  reads, and never prompts). It runs the `ckpt-holder-scan` helper when one is
+  installed at `/usr/local/libexec/ckpt-holder-scan` (or the absolute path in
+  `CKPT_HOLDER_SCAN`), owned by root in a root-owned directory and writable by
+  no one else; otherwise it runs a read-only `/bin/sh` script, which only a
+  sudoers rule allowing the shell (in practice `ALL`) lets through. The helper
+  reports only processes of the account that ran sudo, so it can be allowed on
+  its own (see "Installing the holder-scan helper");
 - any blocker of the `ws reclaim` plan (`ws/...`), whose `saves` and `frees`
   sizes the row also carries. A stale reclaim never keeps a branch: a linked
   worktree with unpushed commits stays `ws/unpushed-commits` until they are
@@ -742,6 +748,24 @@ With `--released-only`, a workspace that passes every check except its
 release is reported `approve` (`ASK` in text): `ckpt ws release <workspace>`
 approves it, and the next acting run takes it. The hourly run is
 `ckpt ws reclaim --stale --yes --released-only --sudo-scan`.
+
+### Installing the holder-scan helper
+
+`cargo build --release -p checkpoint-holder-scan` builds `ckpt-holder-scan`.
+Install it root-owned and allow only it, so `--sudo-scan` no longer needs a
+sudoers rule that allows everything:
+
+```sh
+sudo install -o root -g root -m 0755 target/release/ckpt-holder-scan /usr/local/libexec/ckpt-holder-scan
+echo "$USER ALL=(root) NOPASSWD: /usr/local/libexec/ckpt-holder-scan" | sudo tee /etc/sudoers.d/ckpt-holder-scan
+sudo chmod 0440 /etc/sudoers.d/ckpt-holder-scan && sudo visudo -c
+```
+
+The helper only reads `/proc/<pid>/{cwd,root,fd,maps,status,stat}` for the
+pids it is given, reports a pid only when its real uid is `SUDO_UID`, discards
+what it read if the pid's uid or start time changed meanwhile (a reused pid),
+and refuses an argument that is not a plain decimal pid. If it is missing, not
+root-owned, or in a directory others can write, `ckpt` does not use it.
 
 ## Root identity
 

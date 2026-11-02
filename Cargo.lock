@@ -221,6 +221,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "checkpoint-holder-scan"
+version = "0.0.0"
+
+[[package]]
 name = "checkpoint-integrity"
 version = "0.0.0"
 dependencies = [

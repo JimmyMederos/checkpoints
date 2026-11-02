@@ -83,10 +83,7 @@ pub fn legacy_safety() -> JsonValue {
         ("concurrent_writers_supported", JsonValue::Bool(false)),
         ("quiescence_verified", JsonValue::Bool(false)),
         ("protected_broker", JsonValue::Bool(false)),
-        (
-            "open_hazards",
-            JsonValue::Array(Vec::new()),
-        ),
+        ("open_hazards", JsonValue::Array(Vec::new())),
         (
             "accepted_hazards",
             JsonValue::Array(vec![JsonValue::from("H101")]),

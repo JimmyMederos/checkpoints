@@ -21,6 +21,7 @@ members = [
     "crates/checkpoint-verbs",
     "crates/checkpoint-workspace",
     "crates/checkpoint-gitread",
+    "crates/checkpoint-holder-scan",
     "checkpoint-conformance",
 ]
 

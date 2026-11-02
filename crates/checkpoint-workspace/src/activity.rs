@@ -294,6 +294,37 @@ for f in "$d"/fd/*; do t=$(readlink "$f") && printf '%s\0fd\0%s\0' "$p" "$t"; do
 m=$(cat "$d/maps") && printf '%s\0maps\0%s\0' "$p" "$m"
 done"#;
 
+/// Where `ckpt-holder-scan` (crates/checkpoint-holder-scan) is installed
+/// unless `CKPT_HOLDER_SCAN` names another path.
+pub const HOLDER_SCAN_PATH: &str = "/usr/local/libexec/ckpt-holder-scan";
+
+/// The installed holder-scan helper, if it is safe to hand to sudo: a
+/// regular file owned by root that neither group nor others can write, in a
+/// directory owned by root that neither group nor others can write. A helper
+/// the user could replace would be a way to run anything as root, so one
+/// that fails these checks is not used (the shell scan is, and a sudoers
+/// rule that allows only the helper refuses that: cannot tell).
+#[cfg(target_os = "linux")]
+fn trusted_helper() -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("CKPT_HOLDER_SCAN")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(HOLDER_SCAN_PATH));
+    trusted_helper_at(path)
+}
+
+#[cfg(target_os = "linux")]
+fn trusted_helper_at(path: std::path::PathBuf) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    if !path.is_absolute() {
+        return None;
+    }
+    let root_only = |meta: &std::fs::Metadata| meta.uid() == 0 && meta.mode() & 0o022 == 0;
+    let file = std::fs::symlink_metadata(&path).ok()?;
+    let dir = std::fs::symlink_metadata(path.parent()?).ok()?;
+    (file.file_type().is_file() && root_only(&file) && dir.is_dir() && root_only(&dir))
+        .then_some(path)
+}
+
 /// Inspect the processes [`observe`] could not, through `sudo -n` (never a
 /// password prompt). Each one inspected leaves `unreadable_processes`, and
 /// becomes a holder if it holds the tree. `Err` when sudo is not available
@@ -306,12 +337,19 @@ pub fn rescan_with_sudo(tree: &Path, activity: &mut Activity) -> Result<(), Stri
         return Ok(());
     }
     let mut command = std::process::Command::new("sudo");
+    command.arg("-n");
+    match trusted_helper() {
+        // The fixed helper a sudoers rule can allow on its own.
+        Some(helper) => {
+            command.arg(helper);
+        }
+        // No helper installed: the shell scan, which only a sudoers rule
+        // allowing `/bin/sh` (in practice `ALL`) lets through.
+        None => {
+            command.arg("/bin/sh").arg("-c").arg(SUDO_SCAN).arg("sh");
+        }
+    }
     command
-        .arg("-n")
-        .arg("/bin/sh")
-        .arg("-c")
-        .arg(SUDO_SCAN)
-        .arg("sh")
         .args(
             activity
                 .unreadable_processes
@@ -488,6 +526,26 @@ mod tests {
         assert_eq!(map_path(b"7ffd-7ffe rw-p 00000000 00:00 0 [stack]"), None);
         assert_eq!(map_path(b"7ffd-7ffe rw-p 00000000 00:00 0"), None);
         assert_eq!(map_path(b""), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_root_owned_helper_in_a_root_owned_directory_is_handed_to_sudo() {
+        // A root-owned regular file in a root-owned, unwritable directory
+        // (`/usr/bin/*` entries can be symlinks, which are never used).
+        let system = PathBuf::from("/etc/passwd");
+        assert_eq!(trusted_helper_at(system.clone()), Some(system));
+        // A helper the user owns could be replaced with anything: never used.
+        let dir = scratch("helper");
+        let own = dir.join("ckpt-holder-scan");
+        std::fs::write(&own, b"#!/bin/sh\n").unwrap();
+        assert_eq!(trusted_helper_at(own), None);
+        // A relative path, a missing file and a symlink are never used.
+        assert_eq!(trusted_helper_at(PathBuf::from("ckpt-holder-scan")), None);
+        assert_eq!(trusted_helper_at(dir.join("missing")), None);
+        let link = dir.join("link");
+        std::os::unix::fs::symlink("/etc/passwd", &link).unwrap();
+        assert_eq!(trusted_helper_at(link), None);
     }
 
     #[cfg(target_os = "linux")]
