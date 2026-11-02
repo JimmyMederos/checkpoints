@@ -22,9 +22,10 @@ profiles: compare like with like unless that is the question being measured.
 Linux, with two existing binaries (the parent directory must already exist):
 
 ```sh
-mkdir -p /path/on/a/local/disk /path/on/a/local/disk
-rustc --edition=2021 -O -D warnings scripts/perf/main.rs -o /path/on/a/local/disk
-/path/on/a/local/disk /path/on/a/local/disk /absolute/baseline/ckpt /absolute/candidate/ckpt 'BASE_SHA release rustc-1.98.1 clean' 'CANDIDATE_SHA release rustc-1.98.1 clean' 8
+WORK=/path/on/a/local/disk   # outside the repository; results land here
+mkdir -p "$WORK/perf-harness-target" "$WORK/perf-results"
+rustc --edition=2021 -O -D warnings scripts/perf/main.rs -o "$WORK/perf-harness-target/perf-harness"
+"$WORK/perf-harness-target/perf-harness" "$WORK/perf-results" /absolute/baseline/ckpt /absolute/candidate/ckpt 'BASE_SHA release rustc-1.98.1 clean' 'CANDIDATE_SHA release rustc-1.98.1 clean' 8
 ```
 
 The labels are free-form **operator-supplied provenance**, not verified claims.
