@@ -19,7 +19,8 @@ use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 
 use checkpoint_capture::payload::CaptureRequest;
 use checkpoint_store::save::{
-    captured_files_lane_with_notices, checkpoint, checkpoint_if_changed, CheckpointArgs,
+    captured_files_lane_with_notices, checkpoint, checkpoint_if_changed,
+    checkpoint_onto_existing_head, CheckpointArgs,
 };
 use checkpoint_store::Publisher;
 
@@ -210,21 +211,32 @@ fn refuse_over_interrupted_restore(
     store_root: &Path,
     tree: &Path,
     publisher: &Publisher,
-) -> Result<(checkpoint_verbs::restore_guard::SharedRestoreGuard, String), CliError> {
+) -> Result<
+    (
+        checkpoint_verbs::restore_guard::SharedRestoreGuard,
+        String,
+        bool,
+    ),
+    CliError,
+> {
     // The head this save will move: the same choice `checkpoint` makes. The
     // caller saves onto THIS head, by name, so the head that was checked is
     // the head that moves even if the current head changes before the store
     // lock is taken (H135 review).
-    let head = checkpoint_store::HeadStore::new(publisher)
+    let heads = checkpoint_store::HeadStore::new(publisher);
+    let head = heads
         .current()?
         .unwrap_or_else(|| checkpoint_store::DEFAULT_HEAD_NAME.to_string());
+    // A head that exists now must still exist under the lock: one deleted
+    // in between is refused, not created again (H135 review).
+    let existed = heads.exists(&head)?;
     let hold = checkpoint_verbs::interrupted::refuse_while_restore_open_unless_beside(
         store_root,
         "save/interrupted-restore-present",
         tree,
         &head,
     )?;
-    Ok((hold, head))
+    Ok((hold, head, existed))
 }
 
 /// `save --files --root <dir>`: capture a files lane THE SAME WAY the
@@ -243,7 +255,7 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
     let opened = resolve_store(parsed)?;
     let tree = save_root(parsed, &location, &opened)?;
     let publisher = Publisher::open(&opened.root)?;
-    let (_restore_hold, checked_head) =
+    let (_restore_hold, checked_head, head_existed) =
         refuse_over_interrupted_restore(&opened.root, &tree, &publisher)?;
     let project_id = opened.config.project_id().unwrap_or("").to_string();
     let root_id = opened.config.root_id().unwrap_or("").to_string();
@@ -263,28 +275,34 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
     // Like `git commit`, a save that would record exactly the head's tip
     // writes nothing unless asked to (--allow-unchanged).
     let ts = now_iso();
-    let save = if parsed.flag_bool("allow-unchanged") {
-        checkpoint
-    } else {
-        checkpoint_if_changed
+    let skip_unchanged = !parsed.flag_bool("allow-unchanged");
+    let save = |args: &CheckpointArgs<'_>| {
+        if head_existed {
+            checkpoint_onto_existing_head(
+                &publisher,
+                &project_id,
+                &root_id,
+                now_epoch_ms,
+                args,
+                skip_unchanged,
+            )
+        } else if skip_unchanged {
+            checkpoint_if_changed(&publisher, &project_id, &root_id, now_epoch_ms, args)
+        } else {
+            checkpoint(&publisher, &project_id, &root_id, now_epoch_ms, args)
+        }
     };
-    let receipt = save(
-        &publisher,
-        &project_id,
-        &root_id,
-        now_epoch_ms,
-        &CheckpointArgs {
-            lanes: vec![("files".to_string(), files_payload)],
-            producer_app: "ckpt",
-            producer_version: env!("CARGO_PKG_VERSION"),
-            ts: &ts,
-            parent: None,
-            head: Some(&checked_head),
-            promote: false,
-            source_tree: Some(&tree),
-            message: message.as_deref(),
-        },
-    )?;
+    let receipt = save(&CheckpointArgs {
+        lanes: vec![("files".to_string(), files_payload)],
+        producer_app: "ckpt",
+        producer_version: env!("CARGO_PKG_VERSION"),
+        ts: &ts,
+        parent: None,
+        head: Some(&checked_head),
+        promote: false,
+        source_tree: Some(&tree),
+        message: message.as_deref(),
+    })?;
 
     let record = receipt.record;
     let record_id = record.id().as_str().to_string();

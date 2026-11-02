@@ -275,3 +275,26 @@ fn verify_is_damaged_when_a_live_record_reaches_an_object_the_receipts_say_was_s
     let prove = sb.ckpt(&["prove", "--no-tree"]);
     assert_ne!(prove.code, 0, "{}{}", prove.stdout, prove.stderr);
 }
+
+/// HAZARDS H135 (second review): `ckpt save` judges the current head before
+/// the store lock and then saves onto it by name. A head deleted in between
+/// was silently created again; it is refused instead.
+#[test]
+fn a_head_deleted_while_a_save_waits_for_the_lock_is_not_created_again() {
+    let sb = Sandbox::new("save-head-vanished");
+    write(&sb.project(), "README.md", "edited before the save\n");
+    let head_file = sb.store().join("heads/main.json");
+    assert!(head_file.exists());
+    let root = sb.project();
+    let paused = Paused::start(&sb, &["save", "--root", root.to_str().unwrap()]);
+    fs::remove_file(&head_file).unwrap();
+    let out = paused.release();
+    assert_ne!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.contains("save/head-vanished"),
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(!head_file.exists(), "the deleted head was created again");
+}
