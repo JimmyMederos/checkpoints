@@ -650,7 +650,7 @@ fn overwrite_ceremony_refuses_unconfirmed_then_confirmed_flow_rescues_and_moves(
     assert_eq!(
         err.message,
         format!(
-            "Overwriting main: the current line's 2 checkpoints stay reachable via fork \
+            "Overwriting main: main's 2 checkpoints stay reachable via fork \
              \"pre-main-0817\", kept until you delete that head. main will point at \
              {a_serial}."
         )
