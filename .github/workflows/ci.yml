@@ -27,16 +27,23 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_NET_RETRY: "10"
 
-# Runners: while the repository is private, Linux and Windows jobs run on the
-# maintainer's own machines (self-hosted runners labelled `ckpt-linux` and
-# `ckpt-windows`), which cost no Actions minutes and keep a warm `target/`.
-# macOS has no self-hosted runner. Its paid hosted jobs are deferred and run
-# only on a manual dispatch with run_macos explicitly selected. Pushes and
-# pull requests (including ready-for-review PRs) never request those runners.
-# Linux and Windows checks remain mandatory on every normal run.
-# BEFORE THIS REPOSITORY IS MADE PUBLIC: move every job back to GitHub-hosted
-# runners (free for public repositories) and remove the self-hosted ones, or
-# anyone opening a pull request could run code on those machines.
+# Runners: Linux and Windows jobs run on the maintainer's own machines
+# (self-hosted runners labelled `ckpt-linux` and `ckpt-windows`), which cost
+# no Actions minutes and keep a warm `target/`. macOS has no self-hosted
+# runner. Its paid hosted jobs are deferred and run only on a manual dispatch
+# with run_macos explicitly selected. Pushes and pull requests (including
+# ready-for-review PRs) never request those runners. Linux and Windows checks
+# remain mandatory on every normal run.
+#
+# Self-hosted runners must never run code from a fork: the Linux runner has
+# passwordless sudo for the real-mount tests. Every self-hosted job therefore
+# runs only for pushes, manual dispatches and pull requests whose head branch
+# is in this repository (the `if:` on each such job); a
+# fork's pull request skips them, and a maintainer pushes its branch here to
+# test it. Before the repository is made public, also set Settings > Actions >
+# "Fork pull request workflows" to require approval for all outside
+# collaborators. Once public, GitHub-hosted runners are free and are the
+# simpler choice for the non-privileged jobs.
 
 # The toolchain is pinned by rust-toolchain.toml (with clippy and rustfmt), so
 # CI and a developer machine run the same compiler and the same lints. Every
@@ -46,6 +53,7 @@ env:
 jobs:
   fmt:
     name: fmt
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, ckpt-linux]
     timeout-minutes: 10
     steps:
@@ -57,6 +65,7 @@ jobs:
 
   clippy:
     name: clippy (${{ matrix.os }})
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
@@ -93,6 +102,7 @@ jobs:
   # by the compiler; this check keeps the document and the attributes in step.
   unsafe-policy:
     name: unsafe-code policy
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, ckpt-linux]
     timeout-minutes: 10
     steps:
@@ -107,6 +117,7 @@ jobs:
   # so the last step fails the job if any test skipped.
   test-linux:
     name: test (ubuntu, real mounts)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, ckpt-linux]
     timeout-minutes: 90
     steps:
@@ -185,6 +196,7 @@ jobs:
   # below stays so a red run names its tests.
   test-windows:
     name: test (windows, store and save)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, ckpt-windows]
     timeout-minutes: 90
     steps:
