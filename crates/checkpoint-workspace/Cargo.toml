@@ -27,3 +27,6 @@ checkpoint-reconcile = { path = "../checkpoint-reconcile" }
 checkpoint-store = { path = "../checkpoint-store" }
 checkpoint-cas = { path = "../checkpoint-cas" }
 checkpoint-gitread = { path = "../checkpoint-gitread" }
+# The holder-scan helper's path matching, shared so the unprivileged scan and
+# the privileged helper judge "holds the tree" by one rule (std-only crate).
+checkpoint-holder-scan = { path = "../checkpoint-holder-scan" }

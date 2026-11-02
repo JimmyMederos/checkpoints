@@ -1,10 +1,11 @@
 //! The privileged half of `ckpt ws reclaim --stale --sudo-scan`.
 //!
-//! Some of a user's own processes mark themselves not dumpable (`ssh-agent`,
-//! `systemd --user`, Codex while it works). Their `/proc/<pid>/{cwd,root,fd,
-//! maps}` cannot be read without privilege, so the stale reclaim cannot tell
-//! whether they use a tree. This executable reads exactly those links for
-//! the pids it is given and prints them for `ckpt` to judge.
+//! Some of a user's own processes cannot be inspected without privilege:
+//! they mark themselves not dumpable (Codex while it works), run setgid
+//! (`ssh-agent` on Ubuntu runs as group `_ssh`) or hold capabilities
+//! (`systemd --user` keeps `CAP_WAKE_ALARM`). The stale reclaim then cannot
+//! tell whether they use a tree. This executable answers that one question
+//! for the pids it is given: does the process hold the tree, and how?
 //!
 //! It exists so the scan can be allowed in sudoers on its own:
 //!
@@ -18,34 +19,35 @@
 //! - it only reads `/proc`: no writes, no other files, no environment beyond
 //!   `SUDO_UID` and `SUDO_GID` (which sudo sets and the caller cannot), no
 //!   subprocesses;
-//! - it reports a process only when the kernel would let the caller inspect
-//!   it if it were dumpable: every uid (real, effective, saved, filesystem)
-//!   is `SUDO_UID`, every gid is `SUDO_GID`, and it holds no capabilities.
-//!   A setuid, setgid or file-capability program the caller started
-//!   (`passwd`, `su`, `sudo` at its prompt, `ping`) prints nothing, and so
-//!   does every other account's process. The dumpable flag is the only
-//!   check it skips;
+//! - it answers only for the caller's own processes: every uid (real,
+//!   effective, saved, filesystem) is `SUDO_UID`. A setuid program the
+//!   caller started (`passwd`, `su`, `sudo` at its prompt) and every other
+//!   account's process print nothing, which `ckpt` reads as cannot tell;
+//! - it prints a verdict, not the process's files: `clear`, or the first
+//!   way it holds the tree (`hold-cwd`, `hold-root`, `hold-fd`, `hold-map`).
+//!   The path under the tree comes with it only when the kernel would show
+//!   the caller that path anyway if the process were dumpable (every gid is
+//!   `SUDO_GID` and it holds no capabilities); for a setgid or capability
+//!   process the answer is the bare verdict;
 //! - `SUDO_UID` 0 is refused, and so is a `SUDO_UID` that disagrees with
 //!   this process's audit login uid when one is set: under a wrapper that
 //!   lets the caller set the environment, the caller cannot pose as root or
 //!   as another logged-in account;
-//! - a pid reused while it is read is never reported under the old
+//! - a pid reused while it is read is never answered for under the old
 //!   process's name: its credentials and start time are read before and
-//!   after, and any difference discards what was read;
-//! - a pid is reported whole or not at all. A descriptor list that cannot be
-//!   read, a `maps` file that cannot be read or is longer than
-//!   [`MAX_MAPS_BYTES`], or a link that cannot be read while the process
-//!   still runs prints nothing for that pid, which `ckpt` reads as cannot
-//!   tell (it never reads a partial answer as "holds nothing");
-//! - argv is a list of at most [`MAX_PIDS`] decimal pids and nothing else;
-//!   anything else refuses the whole run before anything is read, and a run
-//!   whose output would pass [`MAX_OUTPUT_BYTES`] refuses whole.
+//!   after, and any difference prints nothing;
+//! - a pid is answered whole or not at all: a descriptor list, link or
+//!   `maps` file that cannot be read whole (or a `maps` over
+//!   [`MAX_MAPS_BYTES`]) prints nothing for it (cannot tell), never `clear`;
+//! - argv is `--tree <absolute path>` and at most [`MAX_PIDS`] decimal pids,
+//!   and nothing else; anything else refuses the whole run before anything
+//!   is read.
 //!
-//! Output, per reported pid, is `pid NUL kind NUL text NUL` where kind is
-//! `cwd`, `root`, `fd` (one record per descriptor) or `maps` (the whole
-//! file): the format of the shell scan it replaces, so `ckpt` parses both
-//! the same way. A zombie holds nothing and is reported with an empty `maps`
-//! record only.
+//! Output, per answered pid, is `pid NUL kind NUL path NUL` (the path empty
+//! when not shown, and for `clear`). A zombie holds nothing and is `clear`.
+//!
+//! [`under`] and [`map_path`] are shared with `ckpt`'s own unprivileged scan,
+//! so both judge "holds the tree" by the same rule.
 
 #![forbid(unsafe_code)]
 
@@ -56,13 +58,9 @@ use std::path::PathBuf;
 /// processes, a handful in practice.
 pub const MAX_PIDS: usize = 4096;
 
-/// The most bytes read from one `maps` file. A longer one makes its pid
-/// unreported (cannot tell), never partly reported.
+/// The most bytes read from one `maps` file. A longer one leaves its pid
+/// unanswered (cannot tell), never `clear`.
 pub const MAX_MAPS_BYTES: u64 = 64 << 20;
-
-/// The most bytes one run prints. A run that would print more refuses
-/// whole (cannot tell for every pid).
-pub const MAX_OUTPUT_BYTES: usize = 256 << 20;
 
 /// The audit login uid of a process that has none (`/proc/<pid>/loginuid`).
 pub const NO_LOGIN_UID: u32 = u32::MAX;
@@ -74,9 +72,40 @@ pub struct Caller {
     pub gid: u32,
 }
 
-/// Run the scan for `argv` (pids) on behalf of the account in `sudo_uid` /
+/// Is `path` (as the kernel reports a cwd, root, descriptor or mapping) the
+/// tree or inside it? A path the kernel marks ` (deleted)` still counts.
+pub fn under(tree: &[u8], path: &[u8]) -> bool {
+    let Some(rest) = path.strip_prefix(tree) else {
+        return false;
+    };
+    rest.is_empty() || rest.starts_with(b"/") || rest == b" (deleted)"
+}
+
+/// The path column (the sixth) of a `/proc/<pid>/maps` line, spaces and
+/// all; `None` for an anonymous or pseudo mapping (`[stack]`).
+pub fn map_path(line: &[u8]) -> Option<&[u8]> {
+    let mut rest = line;
+    for _ in 0..5 {
+        let start = rest.iter().position(|b| *b != b' ')?;
+        rest = &rest[start..];
+        let end = rest.iter().position(|b| *b == b' ')?;
+        rest = &rest[end..];
+    }
+    let start = rest.iter().position(|b| *b != b' ')?;
+    let path = &rest[start..];
+    path.first().is_some_and(|b| *b == b'/').then_some(path)
+}
+
+/// What one run was asked: the tree and the pids.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    pub tree: Vec<u8>,
+    pub pids: Vec<u32>,
+}
+
+/// Run the scan for `argv` on behalf of the account in `sudo_uid` /
 /// `sudo_gid`. `Err` refuses the whole run: wrong argv, not run through
-/// sudo, not running as root, or too much output.
+/// sudo, or not running as root.
 pub fn run(
     argv: &[String],
     sudo_uid: Option<&str>,
@@ -85,7 +114,7 @@ pub fn run(
     if argv.iter().any(|a| a == "-h" || a == "--help") {
         return Ok(help().into_bytes());
     }
-    let pids = parse_pids(argv)?;
+    let request = parse_args(argv)?;
     let caller = parse_caller(sudo_uid, sudo_gid)?;
     match own_uid(1) {
         Some(0) => {}
@@ -94,28 +123,42 @@ pub fn run(
     }
     check_login_uid(caller.uid, own_login_uid())?;
     let mut out = Vec::new();
-    for pid in pids {
-        scan_one(pid, caller, &mut out);
-        if out.len() > MAX_OUTPUT_BYTES {
-            return Err(format!("more than {MAX_OUTPUT_BYTES} bytes of output"));
-        }
+    for pid in request.pids {
+        scan_one(pid, caller, &request.tree, &mut out);
     }
     Ok(out)
 }
 
 fn help() -> String {
     format!(
-        "ckpt-holder-scan PID...\n\n\
+        "ckpt-holder-scan --tree PATH PID...\n\n\
          Read-only helper for `ckpt ws reclaim --stale --sudo-scan`. Run as root\n\
-         through `sudo -n`; prints the cwd, root, open files and mappings of the\n\
-         given processes that the account in SUDO_UID/SUDO_GID could inspect if\n\
-         they were dumpable, and nothing for any other process. At most\n\
-         {MAX_PIDS} pids.\n"
+         through `sudo -n`; for each given process of the account in SUDO_UID,\n\
+         says whether it holds PATH (its cwd, root, an open file or a mapping\n\
+         under it), and nothing for any other process. At most {MAX_PIDS} pids.\n"
     )
 }
 
-/// Every argument must be a plain decimal pid (no sign, no leading zero, not
-/// 0) and there must be at least one.
+/// `--tree <absolute path>` first, then plain decimal pids (no sign, no
+/// leading zero, not 0), at least one.
+pub fn parse_args(argv: &[String]) -> Result<Request, String> {
+    let (tree, pids) = match argv {
+        [flag, tree, pids @ ..] if flag == "--tree" => (tree, pids),
+        _ => return Err("usage: ckpt-holder-scan --tree PATH PID...".to_string()),
+    };
+    if !tree.starts_with('/') || tree.len() < 2 || tree.ends_with('/') {
+        return Err(format!(
+            "--tree must be an absolute path other than /: {tree:?}"
+        ));
+    }
+    Ok(Request {
+        tree: tree.as_bytes().to_vec(),
+        pids: parse_pids(pids)?,
+    })
+}
+
+/// Every argument must be a plain decimal pid and there must be at least
+/// one.
 pub fn parse_pids(argv: &[String]) -> Result<Vec<u32>, String> {
     if argv.is_empty() {
         return Err("give at least one pid".to_string());
@@ -214,7 +257,8 @@ pub fn stat_start_time(stat: &str) -> Option<u64> {
     rest.split_whitespace().nth(22 - 3)?.parse().ok()
 }
 
-/// Everything that decides whether a pid may be reported, read together.
+/// Everything that decides whether and how a pid is answered, read
+/// together.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
     pub uids: [u32; 4],
@@ -226,12 +270,17 @@ pub struct Identity {
 }
 
 impl Identity {
-    /// Would the kernel let `caller` inspect this process if it were
-    /// dumpable? (ptrace_may_access: all uids and gids match, and the
-    /// target's permitted capabilities are a subset of the caller's, which
-    /// are none.)
-    pub fn inspectable_by(&self, caller: Caller) -> bool {
+    /// Is this the caller's own process (every uid is the caller's)? Only
+    /// those are answered.
+    pub fn owned_by(&self, caller: Caller) -> bool {
         self.uids.iter().all(|u| *u == caller.uid)
+    }
+
+    /// Would the kernel show the caller this process's files if it were
+    /// dumpable (ptrace_may_access: all uids and gids match, and no
+    /// capabilities the caller lacks)? Only then is the path printed.
+    pub fn paths_visible_to(&self, caller: Caller) -> bool {
+        self.owned_by(caller)
             && self.gids.iter().all(|g| *g == caller.gid)
             && self.cap_permitted == 0
             && self.cap_effective == 0
@@ -250,6 +299,37 @@ pub fn identity_of(status: &str, stat: &str) -> Option<Identity> {
     })
 }
 
+/// How a process holds the tree: the first hold found, or none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    Clear,
+    Holds { how: &'static str, path: Vec<u8> },
+}
+
+/// The record for `pid`'s verdict; the path only when `show_path`.
+pub fn record(pid: u32, verdict: &Verdict, show_path: bool) -> Vec<u8> {
+    let (kind, path): (&str, &[u8]) = match verdict {
+        Verdict::Clear => ("clear", b""),
+        Verdict::Holds { how, path } => {
+            let kind = match *how {
+                "cwd" => "hold-cwd",
+                "root" => "hold-root",
+                "fd" => "hold-fd",
+                _ => "hold-map",
+            };
+            (kind, if show_path { path } else { b"" })
+        }
+    };
+    let mut out = Vec::new();
+    out.extend_from_slice(pid.to_string().as_bytes());
+    out.push(0);
+    out.extend_from_slice(kind.as_bytes());
+    out.push(0);
+    out.extend_from_slice(path);
+    out.push(0);
+    out
+}
+
 /// Who a pid is right now. `None` when it is gone or unreadable.
 #[cfg(target_os = "linux")]
 fn identity(pid: u32) -> Option<Identity> {
@@ -259,31 +339,27 @@ fn identity(pid: u32) -> Option<Identity> {
     identity_of(&status, &stat)
 }
 
+/// Does `pid` hold `tree`? `None` when any part could not be read whole.
 #[cfg(target_os = "linux")]
-fn record(out: &mut Vec<u8>, pid: u32, kind: &str, text: &[u8]) {
-    out.extend_from_slice(pid.to_string().as_bytes());
-    out.push(0);
-    out.extend_from_slice(kind.as_bytes());
-    out.push(0);
-    out.extend_from_slice(text);
-    out.push(0);
-}
-
-/// Everything `pid` holds, or `None` when any part could not be read whole.
-#[cfg(target_os = "linux")]
-fn read_holdings(pid: u32) -> Option<Vec<u8>> {
+fn judge(pid: u32, tree: &[u8]) -> Option<Verdict> {
     use std::io::{ErrorKind, Read};
     use std::os::unix::ffi::OsStrExt;
     let dir = PathBuf::from(format!("/proc/{pid}"));
-    let mut mine = Vec::new();
-    for kind in ["cwd", "root"] {
-        let target = std::fs::read_link(dir.join(kind)).ok()?;
-        record(&mut mine, pid, kind, target.as_os_str().as_bytes());
+    for how in ["cwd", "root"] {
+        let target = std::fs::read_link(dir.join(how)).ok()?;
+        if under(tree, target.as_os_str().as_bytes()) {
+            let path = target.as_os_str().as_bytes().to_vec();
+            return Some(Verdict::Holds { how, path });
+        }
     }
     for entry in std::fs::read_dir(dir.join("fd")).ok()? {
         let entry = entry.ok()?;
         match std::fs::read_link(entry.path()) {
-            Ok(target) => record(&mut mine, pid, "fd", target.as_os_str().as_bytes()),
+            Ok(target) if under(tree, target.as_os_str().as_bytes()) => {
+                let path = target.as_os_str().as_bytes().to_vec();
+                return Some(Verdict::Holds { how: "fd", path });
+            }
+            Ok(_) => {}
             // Closed between the listing and the read: it holds nothing.
             Err(err) if err.kind() == ErrorKind::NotFound => {}
             Err(_) => return None,
@@ -298,31 +374,38 @@ fn read_holdings(pid: u32) -> Option<Vec<u8>> {
     if maps.len() as u64 > MAX_MAPS_BYTES {
         return None;
     }
-    record(&mut mine, pid, "maps", &maps);
-    Some(mine)
+    let held = maps
+        .split(|b| *b == b'\n')
+        .filter_map(map_path)
+        .find(|path| under(tree, path));
+    Some(match held {
+        Some(path) => Verdict::Holds {
+            how: "map",
+            path: path.to_vec(),
+        },
+        None => Verdict::Clear,
+    })
 }
 
 #[cfg(target_os = "linux")]
-fn scan_one(pid: u32, caller: Caller, out: &mut Vec<u8>) {
+fn scan_one(pid: u32, caller: Caller, tree: &[u8], out: &mut Vec<u8>) {
     let Some(before) = identity(pid) else {
         return;
     };
-    if !before.inspectable_by(caller) {
+    if !before.owned_by(caller) {
         return;
     }
-    let mine = if before.zombie {
+    let verdict = if before.zombie {
         // A zombie has released its files and mappings.
-        let mut empty = Vec::new();
-        record(&mut empty, pid, "maps", b"");
-        Some(empty)
+        Some(Verdict::Clear)
     } else {
-        read_holdings(pid)
+        judge(pid, tree)
     };
     // A pid that exited and was reused, or changed credentials, while it was
-    // read must not lend what was read to the process it was before.
-    if let Some(mine) = mine {
+    // read must not lend its answer to the process it was before.
+    if let Some(verdict) = verdict {
         if identity(pid).is_some_and(|after| after == before) {
-            out.extend_from_slice(&mine);
+            out.extend_from_slice(&record(pid, &verdict, before.paths_visible_to(caller)));
         }
     }
 }
@@ -330,7 +413,7 @@ fn scan_one(pid: u32, caller: Caller, out: &mut Vec<u8>) {
 /// Linux only: elsewhere there is no `/proc` to read, and [`run`] refuses
 /// before it gets here (the effective uid cannot be read).
 #[cfg(not(target_os = "linux"))]
-fn scan_one(_pid: u32, _caller: Caller, _out: &mut Vec<u8>) {}
+fn scan_one(_pid: u32, _caller: Caller, _tree: &[u8], _out: &mut Vec<u8>) {}
 
 #[cfg(test)]
 mod tests {
@@ -344,6 +427,11 @@ mod tests {
                           Gid:\t1000\t1000\t1000\t1000\nCapPrm:\t0000000000000000\n\
                           CapEff:\t0000000000000000\n";
 
+    const CALLER: Caller = Caller {
+        uid: 1000,
+        gid: 1000,
+    };
+
     fn stat_with_start(start: u64) -> String {
         let mut fields: Vec<String> = (3..=30).map(|n| n.to_string()).collect();
         fields[0] = "S".to_string();
@@ -352,11 +440,50 @@ mod tests {
     }
 
     #[test]
-    fn only_plain_decimal_pids_are_accepted() {
+    fn under_matches_the_tree_and_its_contents_only() {
+        let tree = b"/w/agent-1";
+        assert!(under(tree, b"/w/agent-1"));
+        assert!(under(tree, b"/w/agent-1/src/lib.rs"));
+        assert!(under(tree, b"/w/agent-1/x (deleted)"));
+        assert!(under(tree, b"/w/agent-1 (deleted)"));
+        assert!(!under(tree, b"/w/agent-10"));
+        assert!(!under(tree, b"/w/agent-1x/y"));
+        assert!(!under(tree, b"/w/agent-1 copy/y"));
+        assert!(!under(tree, b"/w"));
+        assert!(!under(tree, b"/"));
+    }
+
+    #[test]
+    fn map_path_reads_the_sixth_column_spaces_and_all() {
+        let line = b"7f1c2a000000-7f1c2a021000 r--p 00000000 103:02 1311 /w/a b/lib.so";
+        assert_eq!(map_path(line), Some(&b"/w/a b/lib.so"[..]));
+        let padded = b"55d0 rw-p 00000000 00:00 0                          /w/t/x (deleted)";
+        assert_eq!(map_path(padded), Some(&b"/w/t/x (deleted)"[..]));
+        assert_eq!(map_path(b"7ffd-7ffe rw-p 00000000 00:00 0 [stack]"), None);
+        assert_eq!(map_path(b"7ffd-7ffe rw-p 00000000 00:00 0"), None);
+        assert_eq!(map_path(b""), None);
+    }
+
+    #[test]
+    fn argv_is_a_tree_then_plain_decimal_pids() {
         assert_eq!(
-            parse_pids(&args(&["1", "4323", "4294967295"])).unwrap(),
-            vec![1, 4323, u32::MAX]
+            parse_args(&args(&["--tree", "/w/a", "1", "4323"])).unwrap(),
+            Request {
+                tree: b"/w/a".to_vec(),
+                pids: vec![1, 4323]
+            }
         );
+        for bad in [
+            &["1", "2"][..],
+            &["--tree", "/w/a"],
+            &["--tree", "w/a", "1"],
+            &["--tree", "/", "1"],
+            &["--tree", "/w/a/", "1"],
+            &["--tree"],
+            &[],
+        ] {
+            assert!(parse_args(&args(bad)).is_err(), "{bad:?} was accepted");
+        }
         for bad in [
             "",
             "0",
@@ -374,20 +501,13 @@ mod tests {
                 "{bad:?} was accepted"
             );
         }
-        assert!(parse_pids(&[]).is_err());
         let many: Vec<String> = (1..=MAX_PIDS as u32 + 1).map(|p| p.to_string()).collect();
         assert!(parse_pids(&many).is_err());
     }
 
     #[test]
     fn the_caller_comes_from_sudo_and_is_never_root() {
-        assert_eq!(
-            parse_caller(Some("1000"), Some("1000")).unwrap(),
-            Caller {
-                uid: 1000,
-                gid: 1000
-            }
-        );
+        assert_eq!(parse_caller(Some("1000"), Some("1000")).unwrap(), CALLER);
         assert!(parse_caller(None, Some("1000")).is_err());
         assert!(parse_caller(Some("1000"), None).is_err());
         assert!(parse_caller(Some("jimmy"), Some("1000")).is_err());
@@ -408,15 +528,14 @@ mod tests {
         assert_eq!(status_ids("Uid:\t1000\t0\n", "Uid:"), None);
         assert_eq!(status_caps(STATUS, "CapPrm:"), Some(0));
         assert_eq!(
-            status_caps("CapEff:\t0000000000002000\n", "CapEff:"),
-            Some(0x2000)
+            status_caps("CapEff:\t0000000800000000\n", "CapEff:"),
+            Some(0x8_0000_0000)
         );
         assert_eq!(status_state(STATUS), Some('S'));
     }
 
     #[test]
     fn start_time_is_counted_from_the_last_parenthesis() {
-        // A command name with spaces and a `)` must not shift the fields.
         let mut fields: Vec<String> = (3..=30).map(|n| n.to_string()).collect();
         fields[0] = "S".to_string();
         let stat = format!("42 (we ird) name) {}", fields.join(" "));
@@ -424,30 +543,26 @@ mod tests {
     }
 
     #[test]
-    fn only_what_the_kernel_would_show_the_caller_is_inspectable() {
-        let caller = Caller {
-            uid: 1000,
-            gid: 1000,
-        };
-        let plain = identity_of(STATUS, &stat_with_start(7)).unwrap();
-        assert!(plain.inspectable_by(caller));
-        // setuid root (passwd, su, sudo at its prompt): effective uid 0.
-        let setuid = STATUS.replace("Uid:\t1000\t1000\t1000\t1000", "Uid:\t1000\t0\t0\t0");
-        assert!(!identity_of(&setuid, &stat_with_start(7))
-            .unwrap()
-            .inspectable_by(caller));
-        // setgid (crontab, a newgrp shell): another group.
-        let setgid = STATUS.replace("Gid:\t1000\t1000\t1000\t1000", "Gid:\t1000\t104\t104\t104");
-        assert!(!identity_of(&setgid, &stat_with_start(7))
-            .unwrap()
-            .inspectable_by(caller));
-        // File capabilities (ping): permitted capabilities.
-        let caps = STATUS.replace("CapPrm:\t0000000000000000", "CapPrm:\t0000000000002000");
-        assert!(!identity_of(&caps, &stat_with_start(7))
-            .unwrap()
-            .inspectable_by(caller));
+    fn the_callers_own_processes_are_answered_and_paths_shown_only_as_the_kernel_would() {
+        let id = |status: &str| identity_of(status, &stat_with_start(7)).unwrap();
+        let plain = id(STATUS);
+        assert!(plain.owned_by(CALLER) && plain.paths_visible_to(CALLER));
+        // ssh-agent on Ubuntu: setgid _ssh. Answered, path not shown.
+        let setgid = id(&STATUS.replace(
+            "Gid:\t1000\t1000\t1000\t1000",
+            "Gid:\t1000\t1000\t102\t1000",
+        ));
+        assert!(setgid.owned_by(CALLER) && !setgid.paths_visible_to(CALLER));
+        // systemd --user: an ambient CAP_WAKE_ALARM. Answered, path not shown.
+        let caps = id(&STATUS
+            .replace("CapPrm:\t0000000000000000", "CapPrm:\t0000000800000000")
+            .replace("CapEff:\t0000000000000000", "CapEff:\t0000000800000000"));
+        assert!(caps.owned_by(CALLER) && !caps.paths_visible_to(CALLER));
+        // setuid root (passwd, su, sudo at its prompt): not answered at all.
+        let setuid = id(&STATUS.replace("Uid:\t1000\t1000\t1000\t1000", "Uid:\t1000\t0\t0\t0"));
+        assert!(!setuid.owned_by(CALLER));
         // Another account entirely.
-        assert!(!plain.inspectable_by(Caller {
+        assert!(!plain.owned_by(Caller {
             uid: 1001,
             gid: 1001
         }));
@@ -460,11 +575,24 @@ mod tests {
         assert_ne!(a, b);
     }
 
+    #[test]
+    fn records_carry_the_path_only_when_shown() {
+        let holds = Verdict::Holds {
+            how: "fd",
+            path: b"/w/a/db.bin".to_vec(),
+        };
+        assert_eq!(
+            record(9, &holds, true),
+            b"9\0hold-fd\0/w/a/db.bin\0".to_vec()
+        );
+        assert_eq!(record(9, &holds, false), b"9\0hold-fd\0\0".to_vec());
+        assert_eq!(record(9, &Verdict::Clear, true), b"9\0clear\0\0".to_vec());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn this_process_identity_is_readable() {
-        let me = std::process::id();
-        let id = identity(me).expect("own /proc entry");
+        let id = identity(std::process::id()).expect("own /proc entry");
         assert!(id.start_time > 0);
         assert!(!id.zombie);
     }
@@ -475,7 +603,7 @@ mod tests {
         if own_uid(1) == Some(0) {
             return;
         }
-        let err = run(&args(&["1"]), Some("1000"), Some("1000")).unwrap_err();
+        let err = run(&args(&["--tree", "/w", "1"]), Some("1000"), Some("1000")).unwrap_err();
         assert!(err.contains("must run as root"), "{err}");
     }
 }

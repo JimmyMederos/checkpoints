@@ -764,19 +764,23 @@ sudo chmod 0440 /etc/sudoers.d/ckpt-holder-scan && sudo visudo -c
 ```
 
 The helper only reads `/proc` (`cwd`, `root`, `fd`, `maps`, `status`, `stat`
-of the pids it is given, and its own `status` and `loginuid`). It reports a
-pid only when the kernel would let you inspect it if it were dumpable: every
-uid is `SUDO_UID`, every gid is `SUDO_GID`, and it holds no capabilities, so a
-setuid, setgid or file-capability program you started prints nothing, and so
-does every other account's process. It refuses `SUDO_UID` 0 and a `SUDO_UID`
-that disagrees with a set audit login uid. A pid is reported whole or not at
-all (a list, link or `maps` file it cannot read whole leaves that pid cannot
-tell), and what it read is discarded if the pid's credentials or start time
-changed meanwhile (a reused pid). An argument that is not a plain decimal pid
+of the pids it is given, and its own `status` and `loginuid`), and answers one
+question per pid: does it hold the tree given with `--tree` (its working
+directory, root, an open file or a mapping under it)? It answers only for your
+own processes (every uid is `SUDO_UID`), including setgid ones such as
+`ssh-agent` and ones holding capabilities such as `systemd --user`; for those
+it says how the tree is held but not which path, since the kernel would not
+show you that path either. A setuid program you started and every other
+account's process get no answer (cannot tell). It refuses `SUDO_UID` 0 and a
+`SUDO_UID` that disagrees with a set audit login uid. A pid is answered whole
+or not at all (a list, link or `maps` file it cannot read whole leaves that
+pid cannot tell, never "clear"), and nothing is printed for a pid whose
+credentials or start time changed while it was read (a reused pid). Any
+argument that is not `--tree <absolute path>` followed by plain decimal pids
 refuses the run. `ckpt` uses the helper only when the path's file name is
-`ckpt-holder-scan` and it is a regular root-owned file that no one else can
-write, under directories that are all root-owned and writable by no one
-else.
+`ckpt-holder-scan`, it is a regular root-owned file no one else can write, and
+every directory above it, both as given and resolved, is root-owned and
+writable by no one else (a root-owned symbolic link on the way is accepted).
 
 ## Root identity
 

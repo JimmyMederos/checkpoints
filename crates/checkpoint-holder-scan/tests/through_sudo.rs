@@ -47,7 +47,7 @@ fn records(stdout: &[u8]) -> Vec<(String, String, String)> {
 #[test]
 fn without_sudo_it_refuses() {
     let out = Command::new(BIN)
-        .arg("1")
+        .args(["--tree", "/tmp", "1"])
         .env_remove("SUDO_UID")
         .output()
         .unwrap();
@@ -56,61 +56,88 @@ fn without_sudo_it_refuses() {
 }
 
 #[test]
-fn a_non_pid_argument_refuses_the_whole_run() {
+fn a_bad_argument_refuses_the_whole_run() {
     if !sudo_available() {
-        eprintln!("SKIPPED: a_non_pid_argument_refuses_the_whole_run needs passwordless sudo");
+        eprintln!("SKIPPED: a_bad_argument_refuses_the_whole_run needs passwordless sudo");
         return;
     }
-    let out = Command::new("sudo")
-        .args(["-n", BIN, "1", "$(id)"])
-        .stdin(Stdio::null())
-        .output()
+    for args in [
+        &["--tree", "/tmp", "1", "$(id)"][..],
+        &["1", "2"],
+        &["--tree", "/", "1"],
+    ] {
+        let out = Command::new("sudo")
+            .arg("-n")
+            .arg(BIN)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+    }
+}
+
+/// Start `sh -c script` in `cwd` and wait until it holds `file` open (or,
+/// with no file, until it has exec'd sleep).
+fn start(
+    script: &str,
+    cwd: &std::path::Path,
+    file: Option<&std::path::Path>,
+) -> std::process::Child {
+    let child = Command::new("sh")
+        .arg("-c")
+        .arg(script)
+        .arg("sh")
+        .args(file)
+        .current_dir(cwd)
+        .spawn()
         .unwrap();
-    assert_eq!(out.status.code(), Some(2));
-    assert!(out.stdout.is_empty());
+    let ready = (0..200).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let comm =
+            std::fs::read_to_string(format!("/proc/{}/comm", child.id())).unwrap_or_default();
+        comm.trim() == "sleep"
+    });
+    assert!(ready, "child never reached sleep");
+    child
 }
 
 #[test]
-fn it_reports_the_callers_process_and_nothing_of_roots() {
+fn it_answers_for_the_callers_processes_and_nothing_of_roots() {
     if !sudo_available() {
         eprintln!(
-            "SKIPPED: it_reports_the_callers_process_and_nothing_of_roots needs passwordless sudo"
+            "SKIPPED: it_answers_for_the_callers_processes_and_nothing_of_roots needs passwordless sudo"
         );
         return;
     }
     let dir = scratch("holder");
     let held = dir.join("held.bin");
     std::fs::write(&held, b"x").unwrap();
-    // A process of ours working in the tree with a file open.
-    let mut child = Command::new("sh")
-        .arg("-c")
-        .arg("exec 3<held.bin; exec sleep 30")
-        .current_dir(&dir)
-        .spawn()
-        .unwrap();
-    // Let the shell open the file and exec sleep.
-    let fd_ready = (0..100).any(|_| {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        std::fs::read_dir(format!("/proc/{}/fd", child.id()))
-            .map(|d| {
-                d.flatten().any(|e| {
-                    std::fs::read_link(e.path())
-                        .map(|t| t == held)
-                        .unwrap_or(false)
-                })
-            })
-            .unwrap_or(false)
-    });
-    assert!(fd_ready, "child never opened the file");
+    let root = std::path::Path::new("/");
+    // Working in the tree; holding a file in it from elsewhere; neither.
+    let mut in_tree = start("exec sleep 30", &dir, None);
+    let mut holds_file = start("exec 3<\"$1\"; exec sleep 30", root, Some(&held));
+    let mut elsewhere = start("exec sleep 30", root, None);
+    let pids: Vec<String> = [&in_tree, &holds_file, &elsewhere]
+        .iter()
+        .map(|c| c.id().to_string())
+        .collect();
 
-    let pid = child.id().to_string();
     let out = Command::new("sudo")
-        .args(["-n", BIN, &pid, "1"])
+        .arg("-n")
+        .arg(BIN)
+        .arg("--tree")
+        .arg(&dir)
+        .args(&pids)
+        .arg("1")
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    let _ = child.kill();
-    let _ = child.wait();
+    for child in [&mut in_tree, &mut holds_file, &mut elsewhere] {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
     assert!(
         out.status.success(),
         "{}",
@@ -119,21 +146,16 @@ fn it_reports_the_callers_process_and_nothing_of_roots() {
     let recs = records(&out.stdout);
     let dir_text = dir.to_string_lossy().into_owned();
     let held_text = held.to_string_lossy().into_owned();
-    assert!(
-        recs.iter()
-            .any(|(p, k, t)| p == &pid && k == "cwd" && t == &dir_text),
-        "{recs:?}"
-    );
-    assert!(
-        recs.iter()
-            .any(|(p, k, t)| p == &pid && k == "fd" && t == &held_text),
-        "{recs:?}"
-    );
-    assert!(
-        recs.iter().any(|(p, k, _)| p == &pid && k == "maps"),
-        "{recs:?}"
-    );
-    // pid 1 belongs to root: it is never reported to a non-root caller.
+    let expect = [
+        (pids[0].clone(), "hold-cwd".to_string(), dir_text),
+        (pids[1].clone(), "hold-fd".to_string(), held_text),
+        (pids[2].clone(), "clear".to_string(), String::new()),
+    ];
+    for want in &expect {
+        assert!(recs.contains(want), "missing {want:?} in {recs:?}");
+    }
+    // pid 1 belongs to root: never answered for a non-root caller.
     assert!(recs.iter().all(|(p, _, _)| p != "1"), "{recs:?}");
+    assert_eq!(recs.len(), 3, "{recs:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }

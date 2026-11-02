@@ -214,15 +214,9 @@ fn current_uid() -> Option<u32> {
     None
 }
 
-/// Is `path` the tree or something under it? Byte-wise on the path text, as
-/// the kernel prints it (a deleted file keeps its old path with
-/// ` (deleted)` after it, which still counts).
-fn under(tree: &[u8], path: &[u8]) -> bool {
-    let Some(rest) = path.strip_prefix(tree) else {
-        return false;
-    };
-    rest.is_empty() || rest.starts_with(b"/") || rest == b" (deleted)"
-}
+// "Is this path the tree or under it" and "the path column of a maps line"
+// are shared with the privileged helper, so both scans judge holds alike.
+use checkpoint_holder_scan::{map_path, under};
 
 #[cfg(target_os = "linux")]
 fn scan_processes(tree: &Path, activity: &mut Activity) {
@@ -294,6 +288,17 @@ for f in "$d"/fd/*; do t=$(readlink "$f") && printf '%s\0fd\0%s\0' "$p" "$t"; do
 m=$(cat "$d/maps") && printf '%s\0maps\0%s\0' "$p" "$m"
 done"#;
 
+/// The path a helper verdict carries, or a placeholder when it did not
+/// show one (the process runs setgid or holds capabilities).
+#[cfg(target_os = "linux")]
+fn shown_or_hidden(text: &[u8]) -> &[u8] {
+    if text.is_empty() {
+        b"(path not shown)"
+    } else {
+        text
+    }
+}
+
 /// Where `ckpt-holder-scan` (crates/checkpoint-holder-scan) is installed
 /// unless `CKPT_HOLDER_SCAN` names another path.
 pub const HOLDER_SCAN_PATH: &str = "/usr/local/libexec/ckpt-holder-scan";
@@ -322,13 +327,34 @@ fn trusted_helper_at(path: std::path::PathBuf) -> Option<std::path::PathBuf> {
         return None;
     }
     let root_only = |meta: &std::fs::Metadata| meta.uid() == 0 && meta.mode() & 0o022 == 0;
+    // The path as given: the file itself is a regular file (not a link), and
+    // every directory above it is root's and unwritable by others. A
+    // symbolic link above it (`/usr/local -> var/usrlocal`) is accepted only
+    // when root owns it; its own directory is checked as the next ancestor,
+    // and where it leads is checked below.
     let file = std::fs::symlink_metadata(&path).ok()?;
     if !(file.file_type().is_file() && root_only(&file)) {
         return None;
     }
-    // Every directory above it: a user-writable ancestor could swap any
-    // directory below it, and with it the helper.
     for dir in path.ancestors().skip(1) {
+        let meta = std::fs::symlink_metadata(dir).ok()?;
+        let ok = if meta.file_type().is_symlink() {
+            meta.uid() == 0
+        } else {
+            meta.is_dir() && root_only(&meta)
+        };
+        if !ok {
+            return None;
+        }
+    }
+    // Where it really is: the same rules on the resolved path, so a root-owned
+    // link cannot lead into a directory someone else can write.
+    let real = std::fs::canonicalize(&path).ok()?;
+    let real_file = std::fs::symlink_metadata(&real).ok()?;
+    if !(real_file.file_type().is_file() && root_only(&real_file)) {
+        return None;
+    }
+    for dir in real.ancestors().skip(1) {
         let meta = std::fs::symlink_metadata(dir).ok()?;
         if !(meta.is_dir() && root_only(&meta)) {
             return None;
@@ -344,7 +370,6 @@ fn trusted_helper_at(path: std::path::PathBuf) -> Option<std::path::PathBuf> {
 /// then.
 #[cfg(target_os = "linux")]
 pub fn rescan_with_sudo(tree: &Path, activity: &mut Activity) -> Result<(), String> {
-    use std::os::unix::ffi::OsStrExt;
     if activity.unreadable_processes.is_empty() {
         return Ok(());
     }
@@ -352,8 +377,9 @@ pub fn rescan_with_sudo(tree: &Path, activity: &mut Activity) -> Result<(), Stri
     command.arg("-n");
     match trusted_helper() {
         // The fixed helper a sudoers rule can allow on its own.
+        // It answers with verdicts for the given tree.
         Some(helper) => {
-            command.arg("--").arg(helper);
+            command.arg("--").arg(helper).arg("--tree").arg(tree);
         }
         // No helper installed: the shell scan, which only a sudoers rule
         // allowing `/bin/sh` (in practice `ALL`) lets through.
@@ -379,8 +405,18 @@ pub fn rescan_with_sudo(tree: &Path, activity: &mut Activity) -> Result<(), Stri
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
+    apply_scan_output(tree, &out.stdout, activity);
+    Ok(())
+}
+
+/// Fold the privileged scan's records (the helper's verdicts or the shell
+/// scan's raw links) into `activity`. A pid that printed nothing and still
+/// runs stays uninspected: cannot tell, never clear.
+#[cfg(target_os = "linux")]
+fn apply_scan_output(tree: &Path, stdout: &[u8], activity: &mut Activity) {
+    use std::os::unix::ffi::OsStrExt;
     let tree_bytes = tree.as_os_str().as_bytes();
-    let mut fields = out.stdout.split(|b| *b == 0);
+    let mut fields = stdout.split(|b| *b == 0);
     let mut seen: Vec<u32> = Vec::new();
     let mut holds: Vec<(u32, &'static str, String)> = Vec::new();
     while let (Some(pid), Some(kind), Some(text)) = (fields.next(), fields.next(), fields.next()) {
@@ -394,6 +430,14 @@ pub fn rescan_with_sudo(tree: &Path, activity: &mut Activity) -> Result<(), Stri
             seen.push(pid);
         }
         let hit: Option<(&'static str, &[u8])> = match kind {
+            // The helper's verdicts. A path it does not show (a setgid or
+            // capability process) is reported as such.
+            b"clear" => None,
+            b"hold-cwd" => Some(("cwd", shown_or_hidden(text))),
+            b"hold-root" => Some(("root", shown_or_hidden(text))),
+            b"hold-fd" => Some(("fd", shown_or_hidden(text))),
+            b"hold-map" => Some(("map", shown_or_hidden(text))),
+            // The shell scan's raw records, judged here.
             b"cwd" => under(tree_bytes, text).then_some(("cwd", text)),
             b"root" => under(tree_bytes, text).then_some(("root", text)),
             b"fd" => under(tree_bytes, text).then_some(("fd", text)),
@@ -425,7 +469,6 @@ pub fn rescan_with_sudo(tree: &Path, activity: &mut Activity) -> Result<(), Stri
         }
     }
     activity.unreadable_processes = still;
-    Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -495,49 +538,56 @@ fn holds(dir: &Path, tree: &[u8]) -> Probe {
     Probe::Clear
 }
 
-/// The path column of one `/proc/<pid>/maps` line: what follows the five
-/// fixed fields (address, perms, offset, device, inode), or `None` for an
-/// anonymous mapping. The path itself may contain spaces.
-fn map_path(line: &[u8]) -> Option<&[u8]> {
-    let mut rest = line;
-    for _ in 0..5 {
-        let start = rest.iter().position(|b| *b != b' ')?;
-        rest = &rest[start..];
-        let end = rest.iter().position(|b| *b == b' ')?;
-        rest = &rest[end..];
-    }
-    let start = rest.iter().position(|b| *b != b' ')?;
-    let path = &rest[start..];
-    path.first().is_some_and(|b| *b == b'/').then_some(path)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn under_matches_the_tree_and_its_contents_only() {
-        let tree = b"/w/agent-1";
-        assert!(under(tree, b"/w/agent-1"));
-        assert!(under(tree, b"/w/agent-1/src/lib.rs"));
-        assert!(under(tree, b"/w/agent-1/x (deleted)"));
-        assert!(under(tree, b"/w/agent-1 (deleted)"));
-        assert!(!under(tree, b"/w/agent-10"));
-        assert!(!under(tree, b"/w/agent-1x/y"));
-        assert!(!under(tree, b"/w/agent-1 copy/y"));
-        assert!(!under(tree, b"/w"));
-        assert!(!under(tree, b"/"));
-    }
+    fn scan_records_make_holders_clear_pids_or_leave_them_unknown() {
+        // Pids that are certainly running: this test process and its parent.
+        let me = std::process::id();
+        let parent = std::os::unix::process::parent_id();
+        let tree = Path::new("/w/agent");
+        let mut activity = Activity {
+            unreadable_processes: vec![
+                (me, "a".to_string()),
+                (parent, "b".to_string()),
+                (u32::MAX - 1, "gone".to_string()),
+            ],
+            ..Activity::default()
+        };
+        // The helper: `me` holds the tree (path not shown), `parent` printed
+        // nothing; the gone pid printed nothing and no longer runs.
+        let out = format!("{me}\0hold-fd\0\0");
+        apply_scan_output(tree, out.as_bytes(), &mut activity);
+        assert_eq!(activity.holders.len(), 1);
+        assert_eq!(activity.holders[0].pid, me);
+        assert_eq!(activity.holders[0].how, "fd");
+        assert_eq!(activity.holders[0].path, "(path not shown)");
+        assert_eq!(
+            activity.unreadable_processes,
+            vec![(parent, "b".to_string())]
+        );
 
-    #[test]
-    fn map_path_reads_the_sixth_column_spaces_and_all() {
-        let line = b"7f1c2a000000-7f1c2a021000 r--p 00000000 103:02 1311 /w/a b/lib.so";
-        assert_eq!(map_path(line), Some(&b"/w/a b/lib.so"[..]));
-        let padded = b"55d0 rw-p 00000000 00:00 0                          /w/t/x (deleted)";
-        assert_eq!(map_path(padded), Some(&b"/w/t/x (deleted)"[..]));
-        assert_eq!(map_path(b"7ffd-7ffe rw-p 00000000 00:00 0 [stack]"), None);
-        assert_eq!(map_path(b"7ffd-7ffe rw-p 00000000 00:00 0"), None);
-        assert_eq!(map_path(b""), None);
+        // `clear` takes a pid off the unknown list; the shell scan's raw
+        // records are judged here.
+        let mut activity = Activity {
+            unreadable_processes: vec![(me, "a".to_string()), (parent, "b".to_string())],
+            ..Activity::default()
+        };
+        let out = format!("{me}\0clear\0\0{parent}\0cwd\0/w/agent/src\0");
+        apply_scan_output(tree, out.as_bytes(), &mut activity);
+        assert!(activity.unreadable_processes.is_empty());
+        assert_eq!(activity.holders.len(), 1);
+        assert_eq!(
+            (
+                activity.holders[0].pid,
+                activity.holders[0].how,
+                activity.holders[0].path.as_str()
+            ),
+            (parent, "cwd", "/w/agent/src")
+        );
     }
 
     #[cfg(target_os = "linux")]
