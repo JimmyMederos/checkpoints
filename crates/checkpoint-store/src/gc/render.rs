@@ -104,3 +104,43 @@ pub(crate) fn sweep(outcome: &JsonObject) -> Vec<String> {
     }
     lines
 }
+
+/// One loud line per stranded pack recovery could not restore whole: what
+/// was salvaged as loose objects, and the objects no copy held intact.
+pub(super) fn pack_salvage(rows: &[JsonValue]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for row in rows {
+        let Some(row) = row.as_object() else { continue };
+        let count = |key: &str| {
+            row.get(key)
+                .and_then(JsonValue::as_array)
+                .map_or(0, |ids| ids.len())
+        };
+        let ids = |key: &str| {
+            row.get(key)
+                .and_then(JsonValue::as_array)
+                .map(|ids| {
+                    ids.iter()
+                        .filter_map(JsonValue::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default()
+        };
+        let pack = row.get("pack").and_then(JsonValue::as_str).unwrap_or("?");
+        let mut line = format!(
+            "WARNING: no stranded copy of pack {pack} was intact; {} object(s) were salvaged as loose objects",
+            count("salvaged")
+        );
+        if count("unrecoverable") > 0 {
+            line.push_str(&format!(
+                ", and {} could not be recovered: {} (`ckpt verify` says whether anything still needs them)",
+                count("unrecoverable"),
+                ids("unrecoverable")
+            ));
+        }
+        line.push_str(". The copies were left in place under gc/<run>/removals/.");
+        lines.push(line);
+    }
+    lines
+}

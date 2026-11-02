@@ -71,7 +71,7 @@ wherever `--store` points).
 | `lock.json` | TRANSIENT. Absent or present (possibly stale or unreadable); presence is never damage. Reclaim rules are in [`FS-THREAT-MODEL.md`](FS-THREAT-MODEL.md) §4.2. |
 | `restore/restore-intent.json` | OPTIONAL. Present only across an interrupted restore. Pretty-printed JSON with a trailing newline, not canonical. |
 | `restore/restore.guard` | Long-lived once a restore has run, empty, never renamed or removed. Its OS advisory lock is held for the length of a restore (V13). Presence is never damage. |
-| `gc/<run>/` | OPTIONAL. Present only after GC runs: `decisions.jsonl`, `swept.jsonl`, `done.json`, and (schema 2.x) `packs.jsonl` and `removals/`. Plain JSON rows, not canonical. |
+| `gc/<run>/` | OPTIONAL. Present only after GC runs: `decisions.jsonl`, `swept.jsonl`, `done.json`, and (schema 2.x) `packs.jsonl` and `removals/`, and `salvage-<pack>.json` only after recovery salvaged a damaged stranded pack (§11.5). Plain JSON rows, not canonical. |
 | `cache/` | Derived and non-authoritative: the stat cache (`cache/stat-<root identity>.bin`). Never evidence about the store; a missing, truncated or foreign cache loads empty. |
 | `workspaces/` | The registry of adopted working trees (§12). |
 
@@ -775,9 +775,16 @@ Tests: `cas/tests/packs.rs :: round_trip_reads_has_size_without_loose`,
   timestamps carried), then moves the old pack to `gc/<run>/removals/pack-<name>`
   with a witnessed no-replace rename. Receipts stay per object. A survivor that
   fails its re-hash refuses the sweep with nothing removed. Recovery puts a
-  stranded old pack back after validating that its name equals its index hash.
-  Tests: `store/tests/gc_packs.rs`, `store/tests/crash_seams_gc.rs` (the
-  `gc:pack-*` seams).
+  stranded old pack back after validating that its name equals its index hash
+  and that its body keeps the index's commitments (every entry header, every
+  entry re-hashed). Any copy that verifies is restored, from whichever pending
+  run holds it. When no copy verifies, each entry intact in some copy is
+  published as a loose object, the copies are left in place, and
+  `gc/<run>/salvage-<pack>.json` (a plain JSON object: `pack`, `copies`,
+  `salvaged`, `unrecoverable`) plus the outcome's `pack_salvage` name the
+  objects no copy held intact; GC then goes on. Tests: `store/tests/gc_packs.rs`,
+  `store/tests/crash_seams_gc.rs` (the `gc:pack-*` seams),
+  `store/tests/gc/receipts.rs :: a_stranded_pack_whose_body_rotted_is_never_restored`.
 - Verify: a full verify re-hashes the first verifying copy; `--quick` answers
   packed presence from the index. The report carries a `packs` key only for a
   store with packs: `{count, objects, unreadable[], unknown[]}`. Tests:

@@ -324,7 +324,7 @@ pub fn garbage_collect(request: GcRequest) -> Result<GcOutcome, CheckpointError>
         let days = config.workspace_rescue_days(&root_text)?;
         let pins = crate::broker_pins::gc_snapshot(&request.root, &authority, &config)?;
         let pending = receipts::pending_runs(&authority)?;
-        receipts::recover_pending_transitions(&authority, &pending)?;
+        let salvaged_packs = receipts::recover_pending_transitions(&authority, &pending, now_ms())?;
         let run = receipts::new_run_id(now_ms())?;
         receipts::assert_run_free(&authority, &run)?;
         // RESCUE HEADS ARE CLOSED BEFORE THE MARK so the mark sees the heads
@@ -385,7 +385,11 @@ pub fn garbage_collect(request: GcRequest) -> Result<GcOutcome, CheckpointError>
         if !cleaned.is_empty() {
             payload.set("tmp_cleanup", cleaned.payload());
         }
-        let mut lines = render::collection(&plan);
+        if !salvaged_packs.is_empty() {
+            payload.set("pack_salvage", JsonValue::Array(salvaged_packs.clone()));
+        }
+        let mut lines = render::pack_salvage(&salvaged_packs);
+        lines.extend(render::collection(&plan));
         lines.extend(rescue::lines(&rescue_plan, Some(&rescue_outcome)));
         lines.extend(render::sweep(&sweep));
         lines.extend(prune::lines(&pruned));
