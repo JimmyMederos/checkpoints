@@ -1330,6 +1330,7 @@ fn a_case_variant_of_the_store_or_a_floor_is_protected() {
     let policy = exact.for_destination(checkpoint_fs::NameSemantics {
         case_insensitive: true,
         ntfs_names: true,
+        uncertain: false,
     });
     assert!(policy.fold_boundaries && policy.case_insensitive && policy.ntfs_names);
     let plan = plan_reconcile(&source, &dest, &policy).unwrap();
@@ -1377,7 +1378,11 @@ fn an_ntfs_destination_refuses_every_possible_short_name_alias() {
             ntfs_names: true,
             ..posix_policy()
         },
-        insensitive(),
+        // An unrecognised filesystem (`uncertain`, W24): may resolve aliases.
+        posix_policy().for_destination(checkpoint_fs::NameSemantics {
+            uncertain: true,
+            ..Default::default()
+        }),
     ] {
         let err = plan_reconcile(&source, &observation(vec![]), &policy).unwrap_err();
         assert_eq!(err.code, "files/short-name-alias", "{}", err.message);
@@ -1407,7 +1412,39 @@ fn an_ntfs_destination_refuses_every_possible_short_name_alias() {
         assert!(err.message.contains("GIT~1/hooks/post-checkout"));
         assert!(err.message.contains("ckpt take"), "{}", err.message);
     }
-    // A POSIX destination has no short names: every one is planned.
+    // A POSIX destination has no short names: every one is planned. Nor
+    // has a case-insensitive one without Win32 rules (a casefold ext4
+    // directory): `doc~1.txt` is just a name there (review, W23 item 3).
     let plan = plan(&source, &observation(vec![]));
     assert_eq!(plan.summary.creates, 8);
+    let plan = plan_reconcile(&source, &observation(vec![]), &insensitive()).unwrap();
+    assert_eq!(plan.summary.creates, 8);
+}
+
+/// W24: below a root that does not fold, a `chattr +F` directory does; a
+/// path beneath a listed folding directory is judged by folded boundaries.
+#[test]
+fn a_path_under_a_folding_directory_is_judged_by_folded_boundaries() {
+    let source = manifest(vec![
+        mfile("steam/.GIT/hooks/x", 'a', 3, None),
+        mfile("other/.GIT/hooks/x", 'b', 3, None),
+    ]);
+    let policy = ReconcilePolicy {
+        folding_dirs: vec!["steam".to_string()],
+        ..posix_policy()
+    };
+    let plan = plan_reconcile(&source, &observation(vec![]), &policy).unwrap();
+    assert_eq!(plan.summary.creates, 1, "{:?}", plan.effects);
+    assert!(plan.conflicts.contains(&Conflict::InertByBoundary {
+        path: "steam/.GIT/hooks/x".to_string(),
+        boundary: Boundary::ProtectedName(".git".to_string()),
+    }));
+    assert!(checkpoint_reconcile::boundary_differs_by_case(
+        &posix_policy(),
+        "steam/.GIT/hooks/x"
+    ));
+    assert!(!checkpoint_reconcile::boundary_differs_by_case(
+        &posix_policy(),
+        "steam/.git/hooks/x"
+    ));
 }

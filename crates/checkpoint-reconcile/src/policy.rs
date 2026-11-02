@@ -58,6 +58,17 @@ pub struct ReconcilePolicy {
     /// `cfg!(windows)`; [`Self::for_destination`] sets it from the
     /// destination filesystem.
     pub fold_boundaries: bool,
+    /// Refuse, before anything changes, a written path with a component
+    /// that may be an alias of another name: an 8.3 short-name shape
+    /// (`GIT~1`) or a trailing dot or space (`.git.`). Where Win32 rules apply
+    /// or might (`NameSemantics::refuses_aliases`). Defaults to
+    /// `cfg!(windows)`.
+    pub refuse_aliases: bool,
+    /// Root-relative directories that fold names below a root that does not
+    /// (a `chattr +F` directory on ext4, f2fs or tmpfs): a path beneath one
+    /// is judged by folded boundaries. Filled by the caller for the paths it
+    /// matters for ([`boundary_differs_by_case`]).
+    pub folding_dirs: Vec<String>,
     /// Whether the destination platform exposes observable modes
     /// (`MODE_OBSERVABLE = !win32`). When false the mode
     /// verdict is always `unenforceable` and no chmod is ever planned.
@@ -81,6 +92,8 @@ impl Default for ReconcilePolicy {
             ntfs_names: cfg!(windows),
             fold_destination_dirs: cfg!(windows),
             fold_boundaries: cfg!(windows),
+            refuse_aliases: cfg!(windows),
+            folding_dirs: Vec::new(),
             mode_observable: !cfg!(windows),
             store_prefix: None,
             floor_prefixes: Vec::new(),
@@ -100,8 +113,27 @@ impl ReconcilePolicy {
         self.ntfs_names |= names.ntfs_names;
         self.fold_destination_dirs |= names.case_insensitive;
         self.fold_boundaries |= names.folds_boundaries();
+        self.refuse_aliases |= names.refuses_aliases();
         self
     }
+}
+
+/// Is `rel` protected by a folded boundary and not by an exact one? Only
+/// for such a path does it matter whether the directories above it fold
+/// names (the caller then asks them, and lists the ones that do in
+/// [`ReconcilePolicy::folding_dirs`]).
+pub fn boundary_differs_by_case(policy: &ReconcilePolicy, rel: &str) -> bool {
+    let exact = BoundaryPolicy {
+        store_prefix: policy.store_prefix.as_deref(),
+        floor_prefixes: &policy.floor_prefixes,
+        fold: false,
+        folding_dirs: &[],
+    };
+    let folded = BoundaryPolicy {
+        fold: true,
+        ..exact
+    };
+    exact.check(rel).is_none() && folded.check(rel).is_some()
 }
 
 /// Validate scope selectors, porting `normalizeScopeSelectors`
@@ -145,10 +177,12 @@ pub fn validate_selectors(selectors: &[String]) -> Result<(), CheckpointError> {
 /// for `.GIT` and the store for `.Checkpoints`, and the byte comparison
 /// planned those as ordinary creates (docs/HAZARDS.md W23). Elsewhere the
 /// comparison is exact: `.GIT` is project data there.
+#[derive(Clone, Copy)]
 pub(crate) struct BoundaryPolicy<'a> {
     store_prefix: Option<&'a str>,
     floor_prefixes: &'a [String],
     fold: bool,
+    folding_dirs: &'a [String],
 }
 
 impl<'a> BoundaryPolicy<'a> {
@@ -157,11 +191,26 @@ impl<'a> BoundaryPolicy<'a> {
             store_prefix: policy.store_prefix.as_deref(),
             floor_prefixes: &policy.floor_prefixes,
             fold: policy.fold_boundaries,
+            folding_dirs: &policy.folding_dirs,
         }
+    }
+
+    /// Does a directory above `rel` fold names (listed by the caller)?
+    fn under_folding_dir(&self, rel: &str) -> bool {
+        self.folding_dirs.iter().any(|dir| {
+            dir.is_empty() || (rel.len() > dir.len() && rel.starts_with(&format!("{dir}/")))
+        })
     }
 
     /// Classify `rel` against the boundaries; `None` = not protected.
     pub(crate) fn check(&self, rel: &str) -> Option<crate::plan::Boundary> {
+        if !self.fold && self.under_folding_dir(rel) {
+            return Self {
+                fold: true,
+                ..*self
+            }
+            .check(rel);
+        }
         if let Some(store) = self.store_prefix {
             if prefix_contains(store, rel, self.fold) {
                 return Some(crate::plan::Boundary::CheckpointStore);

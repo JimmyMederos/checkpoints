@@ -192,6 +192,19 @@ pub fn path_may_hold_short_name(path: &str) -> bool {
     path.split('/').any(may_be_short_name)
 }
 
+/// Could this ONE component name another one on a filesystem that may apply
+/// Win32 rules: an 8.3 short-name shape, or a trailing dot or space (which
+/// Win32 strips, so `.git.` is `.git`; docs/HAZARDS.md W24).
+pub fn may_be_alias(component: &str) -> bool {
+    may_be_short_name(component) || component.ends_with('.') || component.ends_with(' ')
+}
+
+/// Every component of a `/`-separated manifest path through
+/// [`may_be_alias`].
+pub fn path_may_be_alias(path: &str) -> bool {
+    path.split('/').any(may_be_alias)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

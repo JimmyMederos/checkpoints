@@ -148,6 +148,7 @@ pub fn describe_write_set(
             store_root_real,
             floor_paths,
             authority.name_semantics(),
+            &|rel| authority.folds_under(rel),
         ) {
             out.write_refused.push(RefusedWrite {
                 path: path.clone(),

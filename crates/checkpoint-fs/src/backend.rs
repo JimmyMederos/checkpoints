@@ -170,19 +170,26 @@ pub enum SharingConflict {
     Unknown,
 }
 
-/// How a destination filesystem compares and accepts names. Both answers
-/// err toward `true` when the filesystem cannot be told apart: a `true` that
-/// was not needed refuses a restore the person can route around (`take` of
-/// the other paths) or leaves a `.GIT` directory unrestored; a `false` that
-/// was needed writes into `.git` or the store through `.GIT` or `GIT~1`.
+/// How a destination filesystem compares and accepts names. Every answer
+/// errs toward folding when the filesystem cannot be told apart: a fold that
+/// was not needed leaves a `.GIT` directory unrestored (reported) or refuses
+/// a restore the person can route around (`take` of the other paths); a
+/// missing fold writes into `.git` or the store through `.GIT` or `GIT~1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct NameSemantics {
-    /// Two names that differ only in case open one file (NTFS, FAT, exFAT,
-    /// SMB, a Linux casefold directory).
+    /// KNOWN: two names that differ only in case open one file (NTFS, FAT,
+    /// exFAT, SMB, a casefold directory, a case probe that saw it). Folds the
+    /// boundaries and refuses manifests whose names collide by case.
     pub case_insensitive: bool,
-    /// Win32 name rules apply: 8.3 short names resolve to long names, a
-    /// trailing dot or space is stripped, device names are devices.
+    /// KNOWN: Win32 name rules apply (8.3 short names resolve to long names,
+    /// a trailing dot or space is stripped, device names are devices).
     pub ntfs_names: bool,
+    /// CANNOT TELL: a filesystem this code does not know to be POSIX (9p,
+    /// NFS, hfsplus, an unlisted type). It may fold case and may resolve
+    /// aliases, so the boundaries fold and alias-shaped names (8.3 shapes, a
+    /// trailing dot or space) are refused; nothing else is (no collision or
+    /// Win32-character refusals on what is most often a POSIX export).
+    pub uncertain: bool,
 }
 
 impl NameSemantics {
@@ -190,23 +197,57 @@ impl NameSemantics {
     pub const PLATFORM: NameSemantics = NameSemantics {
         case_insensitive: cfg!(windows),
         ntfs_names: cfg!(windows),
+        uncertain: false,
+    };
+
+    /// The strictest answer: NTFS rules, for a filesystem that cannot be
+    /// asked at all.
+    pub const STRICTEST: NameSemantics = NameSemantics {
+        case_insensitive: true,
+        ntfs_names: true,
+        uncertain: true,
     };
 
     /// Compare the restore boundaries (`.git`, the store, the floors) under
-    /// the NTFS fold: wherever one name can open another.
+    /// the NTFS fold: wherever one name can, or might, open another.
     pub fn folds_boundaries(self) -> bool {
-        self.case_insensitive || self.ntfs_names
+        self.case_insensitive || self.ntfs_names || self.uncertain
     }
 
-    /// The semantics a Linux filesystem magic (`statfs.f_type`) implies, or
-    /// `None` for a filesystem with POSIX names. FUSE is a transport, not a
-    /// filesystem: ntfs-3g, exfat-fuse, an SMB or cloud mount all arrive as
-    /// FUSE and cannot be told apart from `f_type`, so it is treated as the
-    /// strictest (the refusals are visible; a miss writes inside `.git`).
-    pub fn of_linux_magic(f_type: u32) -> Option<NameSemantics> {
+    /// Refuse names that may be aliases of other names (8.3 shapes, a
+    /// trailing dot or space): where Win32 rules apply or might.
+    pub fn refuses_aliases(self) -> bool {
+        self.ntfs_names || self.uncertain
+    }
+
+    /// Both answers, field by field.
+    pub fn or(self, other: NameSemantics) -> NameSemantics {
+        NameSemantics {
+            case_insensitive: self.case_insensitive || other.case_insensitive,
+            ntfs_names: self.ntfs_names || other.ntfs_names,
+            uncertain: self.uncertain || other.uncertain,
+        }
+    }
+
+    /// What a Linux filesystem magic (`statfs.f_type`) alone implies.
+    ///
+    /// - Windows-like (vfat, exFAT, SMB, CIFS, NTFS, and FUSE, which carries
+    ///   ntfs-3g and exfat-fuse and cannot be told apart from `f_type`):
+    ///   case-insensitive with Win32 names.
+    /// - Known POSIX (`Some` of the default): ext2/3/4, f2fs, btrfs, tmpfs,
+    ///   ramfs, xfs, zfs, overlayfs, bcachefs. Several of these CAN fold
+    ///   (ext4/f2fs/tmpfs casefold directories, xfs ascii-ci, zfs
+    ///   casesensitivity, an overlay over any of them): the caller asks the
+    ///   directory itself (`FS_CASEFOLD_FL`, and a case probe) before it
+    ///   trusts this answer.
+    /// - Anything else (9p, as WSL's drvfs over NTFS; NFS, possibly from a
+    ///   macOS, Windows or case-insensitive server; hfsplus; ceph; ...):
+    ///   `uncertain`.
+    pub fn of_linux_magic(f_type: u32) -> NameSemantics {
         const WINDOWS_LIKE: NameSemantics = NameSemantics {
             case_insensitive: true,
             ntfs_names: true,
+            uncertain: false,
         };
         match f_type {
             0x4d44 // MSDOS_SUPER_MAGIC (vfat, msdos: short names, trailing dots)
@@ -217,8 +258,21 @@ impl NameSemantics {
             | 0x7366_746e // NTFS3_SUPER_MAGIC
             | 0x5346_544e // NTFS_SB_MAGIC
             | 0x6573_5546 // FUSE_SUPER_MAGIC (fuse and fuseblk)
-            => Some(WINDOWS_LIKE),
-            _ => None,
+            => WINDOWS_LIKE,
+            0xEF53 // EXT2/3/4_SUPER_MAGIC
+            | 0xF2F5_2010 // F2FS_SUPER_MAGIC
+            | 0x9123_683E // BTRFS_SUPER_MAGIC
+            | 0x0102_1994 // TMPFS_MAGIC
+            | 0x8584_58F6 // RAMFS_MAGIC
+            | 0x5846_5342 // XFS_SUPER_MAGIC
+            | 0x2FC1_2FC1 // ZFS_SUPER_MAGIC
+            | 0x794C_7630 // OVERLAYFS_SUPER_MAGIC
+            | 0xCA45_1A4E // BCACHEFS_SUPER_MAGIC
+            => NameSemantics::default(),
+            _ => NameSemantics {
+                uncertain: true,
+                ..NameSemantics::default()
+            },
         }
     }
 }

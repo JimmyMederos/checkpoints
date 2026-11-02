@@ -94,7 +94,7 @@ pub use plan::{
     plan_reconcile, Boundary, Conflict, DestinationMatcher, Effect, ObservedKind, PlanSummary,
     ReconcilePlan, RootOverride,
 };
-pub use policy::ReconcilePolicy;
+pub use policy::{boundary_differs_by_case, ReconcilePolicy};
 pub use rescued::{RescueDigests, RescuedEntry};
 
 // THE RESCUE SINK CONTRACT (no store dependency): destructive execution is
@@ -181,6 +181,11 @@ pub struct LiveTreeAuthority {
     root_real: PathBuf,
     /// The OWNED witnessed handle. Every mutator runs through THIS.
     rooted: PlatformRootedDir,
+    /// The root's name rules, asked once of the held handle (W24).
+    names: checkpoint_fs::NameSemantics,
+    /// Directories below the root already asked whether they fold names
+    /// (a `chattr +F` directory under a POSIX root; W24).
+    dir_folds: std::sync::Mutex<std::collections::HashMap<String, bool>>,
 }
 
 impl LiveTreeAuthority {
@@ -232,7 +237,15 @@ impl LiveTreeAuthority {
                 "live-tree authority: root identity verification is unimplemented on this platform; refusing to mint (fail closed)",
             ));
         }
-        Ok(LiveTreeAuthority { root_real, rooted })
+        let names = rooted
+            .name_semantics()
+            .or(checkpoint_fs::NameSemantics::PLATFORM);
+        Ok(LiveTreeAuthority {
+            root_real,
+            rooted,
+            names,
+            dir_folds: std::sync::Mutex::new(std::collections::HashMap::new()),
+        })
     }
 
     /// Re-witness the root binding before each destructive phase.
@@ -246,18 +259,70 @@ impl LiveTreeAuthority {
         format!("{}:{}", id.device, id.inode)
     }
 
-    /// How the destination filesystem compares and accepts names: the
-    /// platform's, plus whatever the filesystem holding the root says (a FAT,
-    /// exFAT, SMB or NTFS mount, a casefold root on Linux; W24). Every
-    /// boundary the executor checks and every policy the verbs plan with
-    /// takes this one answer.
+    /// How the destination filesystem compares and accepts names at its
+    /// root: the platform's, plus whatever the filesystem holding the root
+    /// says (a FAT, exFAT, SMB or NTFS mount, an unrecognised filesystem, a
+    /// casefold or case-probed root on Linux; W24), asked once when this
+    /// authority was minted. Every policy the verbs plan with and every
+    /// boundary the executor checks start from this answer.
     pub fn name_semantics(&self) -> checkpoint_fs::NameSemantics {
-        let detected = self.rooted.name_semantics();
-        let platform = checkpoint_fs::NameSemantics::PLATFORM;
-        checkpoint_fs::NameSemantics {
-            case_insensitive: detected.case_insensitive || platform.case_insensitive,
-            ntfs_names: detected.ntfs_names || platform.ntfs_names,
+        self.names
+    }
+
+    /// Does the existing directory `rel_dir` (root-relative, `/`-separated;
+    /// the root when empty) open names in another case? The root's answer
+    /// covers the whole tree where it already folds; below a POSIX root a
+    /// directory may still (`chattr +F` on ext4, f2fs, tmpfs), so it is
+    /// asked of that directory, once. Unreachable: yes (fail closed).
+    pub fn dir_folds(&self, rel_dir: &str) -> bool {
+        if self.names.folds_boundaries() {
+            return true;
         }
+        if rel_dir.is_empty() {
+            return false;
+        }
+        if let Ok(cache) = self.dir_folds.lock() {
+            if let Some(known) = cache.get(rel_dir) {
+                return *known;
+            }
+        }
+        let folds = self.rooted.dir_name_semantics(rel_dir).folds_boundaries();
+        if let Ok(mut cache) = self.dir_folds.lock() {
+            cache.insert(rel_dir.to_string(), folds);
+        }
+        folds
+    }
+
+    /// Does any EXISTING ancestor directory of `rel` fold names? Asked only
+    /// where it changes the answer: for a path that a folded boundary
+    /// protects and an exact one does not.
+    pub fn folds_under(&self, rel: &str) -> bool {
+        if self.names.folds_boundaries() {
+            return true;
+        }
+        let rel = rel.trim_matches('/');
+        let mut dir = String::new();
+        for part in rel
+            .split('/')
+            .take(rel.split('/').count().saturating_sub(1))
+        {
+            if !dir.is_empty() {
+                dir.push('/');
+            }
+            dir.push_str(part);
+            match self.rooted.metadata(&dir) {
+                Ok(Some(meta)) if meta.kind == checkpoint_fs::EntryKind::Dir => {
+                    if self.dir_folds(&dir) {
+                        return true;
+                    }
+                }
+                // The chain ends: what follows is created by the restore
+                // and inherits the last existing directory's rule.
+                Ok(_) => return false,
+                Err(_) => return true,
+            }
+        }
+        false
     }
 
     /// The REAL root this authority resolves to.

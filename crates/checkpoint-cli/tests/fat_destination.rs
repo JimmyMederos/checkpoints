@@ -130,3 +130,89 @@ fn a_restore_onto_fat_never_writes_into_git_through_an_alias() {
         "{all}"
     );
 }
+
+/// W24 review: the casefold flag was read on the root only, so a `chattr +F`
+/// directory below a case-sensitive ext4 root (a Steam / Proton / Wine
+/// prefix) was judged by exact names: `steam/.GIT/hooks/pre-commit` was
+/// written into `steam/.git/hooks`. The directories above such a path are now
+/// asked. Real ext4 image with the casefold feature, private mount namespace.
+#[test]
+fn a_casefold_directory_below_a_posix_root_protects_its_git() {
+    let test = "a_casefold_directory_below_a_posix_root_protects_its_git";
+    if !mounts_available(test) {
+        return;
+    }
+    if !tool_exists("mkfs.ext4") || !tool_exists("chattr") {
+        println!("SKIPPED (needs mkfs.ext4 and chattr): {test}");
+        eprintln!("SKIPPED (needs mkfs.ext4 and chattr): {test}");
+        return;
+    }
+    let sb = Sandbox::new("casefold-dest");
+    let project = sb.project();
+    write(
+        &project,
+        "steam/.GIT/hooks/pre-commit",
+        "#!/bin/sh\necho case\n",
+    );
+    write(&project, "steam/ok.txt", "fine\n");
+    let saved = sb.ckpt(&["save", "--root", project.to_str().unwrap()]);
+    assert_eq!(saved.code, 0, "{}", saved.stderr);
+
+    let ext = sb.0.join("ext");
+    std::fs::create_dir_all(&ext).unwrap();
+    let img = sb.0.join("ext.img");
+    let user = ws_sandbox::user_name();
+    let ext_s = ext.to_str().unwrap();
+    let steam = ext.join("steam");
+    let steam_s = steam.to_str().unwrap();
+    let script = format!(
+        "PATH=$PATH:/usr/sbin:/sbin\n\
+         truncate -s 64M {img} && mkfs.ext4 -q -O casefold {img} && \
+         mount -o loop {img} {ext} && rmdir {ext}/lost+found && chown {user} {ext} || exit 99\n\
+         sudo -n -u {user} sh -c 'mkdir {steam} && chattr +F {steam} && \
+         mkdir -p {steam}/.git/hooks && echo real > {steam}/.git/hooks/sentinel' || exit 98\n\
+         {whole}\n\
+         echo HOOKS-BEGIN; ls -a {steam}/.git/hooks; echo HOOKS-END\n\
+         echo RC=0\n",
+        img = sh_quote(img.to_str().unwrap()),
+        ext = sh_quote(ext_s),
+        steam = sh_quote(steam_s),
+        user = sh_quote(&user),
+        whole = sb.ckpt_as_user_sh(
+            &[],
+            &[
+                "restore-files",
+                "main",
+                "--root",
+                ext_s,
+                "--accept-different-root",
+                "--confirm-unusual",
+                "--yes",
+            ],
+        ),
+    );
+    let (rc, all) = script_result(&in_private_mounts(&script));
+    if rc == 98 || rc == 99 {
+        println!("SKIPPED (casefold ext4 could not be made here, rc {rc}): {test}\n{all}");
+        eprintln!("SKIPPED (casefold ext4 could not be made here, rc {rc}): {test}");
+        return;
+    }
+    assert_eq!(rc, 0, "{all}");
+    let hooks: Vec<&str> = all
+        .split("HOOKS-BEGIN")
+        .nth(1)
+        .and_then(|rest| rest.split("HOOKS-END").next())
+        .unwrap_or("")
+        .split_whitespace()
+        .filter(|name| !name.starts_with('.'))
+        .collect();
+    assert_eq!(
+        hooks,
+        vec!["sentinel"],
+        "something was written into the casefold directory's .git/hooks:\n{all}"
+    );
+    assert!(
+        all.contains("protected boundary"),
+        "reported as skipped:\n{all}"
+    );
+}

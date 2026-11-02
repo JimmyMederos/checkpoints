@@ -313,6 +313,28 @@ pub fn build_restore_plan(
     // is judged like Windows; HAZARDS W23, W24), asked of the same handle the
     // executor acts through.
     .for_destination(authority.name_semantics());
+    // Below a root that does not fold, a directory still may (`chattr +F`
+    // on ext4, f2fs, tmpfs; W24). Asked only for the paths it decides: one
+    // that a folded boundary protects and an exact one does not.
+    let mut policy = policy;
+    if !policy.fold_boundaries {
+        let candidates = manifest
+            .entries()
+            .iter()
+            .map(|entry| entry.path())
+            .chain(observation.entries.iter().map(|entry| entry.path()))
+            .filter(|rel| checkpoint_reconcile::boundary_differs_by_case(&policy, rel));
+        let mut folding: Vec<String> = Vec::new();
+        for rel in candidates {
+            if authority.folds_under(rel) {
+                let parent = rel.rsplit_once('/').map_or("", |(dir, _)| dir);
+                folding.push(parent.to_string());
+            }
+        }
+        folding.sort();
+        folding.dedup();
+        policy.folding_dirs = folding;
+    }
     let rp = plan_reconcile(&manifest, &observation, &policy)?;
 
     // EFFECTIVE SELECTION: caller scope first, then the

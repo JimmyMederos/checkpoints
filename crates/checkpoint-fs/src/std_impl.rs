@@ -207,6 +207,46 @@ impl StdDir {
     }
 }
 
+impl StdDir {
+    /// Does this directory open a name spelled in another case? Asked of
+    /// one existing entry whose name has an ASCII letter: look the name up
+    /// with every ASCII letter's case flipped. Absent, or another file: no.
+    /// The same file: yes. No such entry: `Some(false)`, since nothing here
+    /// can be reached by another spelling. Anything else: `None`.
+    /// Read-only: one directory listing and two lookups, nothing written.
+    fn case_probe(&self) -> Option<bool> {
+        let entries = self.entries().ok()?;
+        let Some((name, flipped)) = entries.iter().find_map(|entry| {
+            let name = entry.name.to_str()?;
+            let flipped: String = name
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_lowercase() {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c.to_ascii_lowercase()
+                    }
+                })
+                .collect();
+            (flipped != name).then(|| (name.to_string(), flipped))
+        }) else {
+            return Some(false);
+        };
+        let inode = |n: &str| {
+            self.symlink_metadata(std::ffi::OsStr::new(n))
+                .map(|meta| meta.facts.and_then(|facts| facts.inode))
+        };
+        match inode(&flipped) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Some(false),
+            Err(_) => None,
+            Ok(other) => match (inode(&name).ok()?, other) {
+                (Some(a), Some(b)) => Some(a == b),
+                _ => None,
+            },
+        }
+    }
+}
+
 impl DirHandle for StdDir {
     fn open_root(path: &Path) -> io::Result<Self> {
         // Authority acquisition: the one absolute-path resolution in the
@@ -475,23 +515,35 @@ impl DirHandle for StdDir {
         use crate::backend::NameSemantics;
         // A filesystem that cannot be asked is not assumed to be POSIX.
         let Ok(stat) = rustix::fs::fstatfs(&self.file) else {
+            return NameSemantics::STRICTEST;
+        };
+        let by_type = NameSemantics::of_linux_magic(stat.f_type as u32);
+        if by_type.folds_boundaries() {
+            return by_type;
+        }
+        // A known POSIX type can still fold HERE: an ext4 / f2fs / tmpfs `+F`
+        // directory (Unicode full folding, which the NTFS fold approximates;
+        // HAZARDS W24), xfs ascii-ci, zfs casesensitivity, an overlay over
+        // any of them. Ask this directory: its casefold flag, then a probe.
+        const FS_CASEFOLD_FL: u32 = 0x4000_0000;
+        if rustix::fs::ioctl_getflags(&self.file)
+            .is_ok_and(|flags| flags.bits() & FS_CASEFOLD_FL != 0)
+        {
             return NameSemantics {
                 case_insensitive: true,
-                ntfs_names: true,
+                ..NameSemantics::default()
             };
-        };
-        if let Some(semantics) = NameSemantics::of_linux_magic(stat.f_type as u32) {
-            return semantics;
         }
-        // ext4 / f2fs `+F`: this directory folds case (Unicode full folding,
-        // which the NTFS fold approximates; HAZARDS W24). Only the root is
-        // asked: a casefold directory deeper in the tree is not seen.
-        const FS_CASEFOLD_FL: u32 = 0x4000_0000;
-        let casefold = rustix::fs::ioctl_getflags(&self.file)
-            .is_ok_and(|flags| flags.bits() & FS_CASEFOLD_FL != 0);
-        NameSemantics {
-            case_insensitive: casefold,
-            ntfs_names: false,
+        match self.case_probe() {
+            Some(false) => NameSemantics::default(),
+            Some(true) => NameSemantics {
+                case_insensitive: true,
+                ..NameSemantics::default()
+            },
+            None => NameSemantics {
+                uncertain: true,
+                ..NameSemantics::default()
+            },
         }
     }
 

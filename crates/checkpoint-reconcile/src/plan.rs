@@ -665,13 +665,13 @@ pub fn plan_reconcile(
     // CVE-2014-9390 / CVE-2019-1353 class, docs/HAZARDS.md W23). Which long
     // name an alias stands for cannot be known from the manifest, so every
     // short-name-shaped component is refused, before the first effect.
-    if policy.ntfs_names || policy.case_insensitive {
+    if policy.refuse_aliases || policy.ntfs_names {
         let mut aliases: Vec<&str> = source
             .entries()
             .iter()
             .filter(|e| is_written(e))
             .map(ManifestEntry::path)
-            .filter(|p| checkpoint_fs::ntfs::path_may_hold_short_name(p))
+            .filter(|p| checkpoint_fs::ntfs::path_may_be_alias(p))
             .collect();
         if !aliases.is_empty() {
             aliases.sort_by(|a, b| utf16_cmp(a, b));
@@ -697,7 +697,7 @@ pub fn plan_reconcile(
             return Err(error::refusal(
                 "files/short-name-alias",
                 format!(
-                    "this checkpoint holds {} path(s) shaped like a Windows 8.3 short name (`GIT~1`), which this \
+                    "this checkpoint holds {} path(s) shaped like a Windows 8.3 short name (`GIT~1`) or ending in a dot or a space (`.git.`), which this \
                      filesystem may resolve to a different file that already exists (`.git`, the checkpoint store, \
                      anything), so nothing was changed:\n{}{}\n\
                      to go on, either copy out only the other paths with `ckpt take <head> -- <path>...`, or rename \

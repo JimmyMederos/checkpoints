@@ -62,8 +62,16 @@ fn component_boundary(
     store_root_real: Option<&Path>,
     floor_paths: &[PathBuf],
     names: checkpoint_fs::NameSemantics,
+    folds_under: &dyn Fn(&str) -> bool,
 ) -> Option<String> {
-    write_boundary_for(resolved, root_real, store_root_real, floor_paths, names)
+    write_boundary_for(
+        resolved,
+        root_real,
+        store_root_real,
+        floor_paths,
+        names,
+        folds_under,
+    )
 }
 
 /// OBSERVE-ONLY resolution (ceremony/dry-run): identical judgement to
@@ -190,6 +198,7 @@ fn resolve_inner(
             store_root_real,
             floor_paths,
             names,
+            &|rel| authority.folds_under(rel),
         ) {
             return Ok(WriteResolution::Protected {
                 resolved: ancestor_abs,
@@ -221,9 +230,14 @@ fn resolve_inner(
             at: "parent",
         });
     }
-    if let Some(boundary) =
-        component_boundary(&resolved, root_real, store_root_real, floor_paths, names)
-    {
+    if let Some(boundary) = component_boundary(
+        &resolved,
+        root_real,
+        store_root_real,
+        floor_paths,
+        names,
+        &|rel| authority.folds_under(rel),
+    ) {
         return Ok(WriteResolution::Protected {
             resolved,
             boundary,

@@ -57,62 +57,83 @@ pub(crate) fn boundary_for(
     store_root_real: Option<&Path>,
     floor_paths: &[PathBuf],
     names: checkpoint_fs::NameSemantics,
+    folds_under: &dyn Fn(&str) -> bool,
 ) -> Option<String> {
-    // Where the destination opens one name for another, boundaries compare
-    // under NTFS's case fold (docs/HAZARDS.md W23), the same rule as the
-    // planner's BoundaryPolicy; elsewhere exactly, since `.GIT` there is
-    // project data. Containment (`is_inside_dir`) never folds: a fold there
-    // would call more places inside, the unsafe direction.
-    let fold = names.folds_boundaries();
-    let inside = |dir: &Path| {
-        if fold {
-            is_inside_dir_any_case(dir, resolved)
-        } else {
-            is_inside_dir(dir, resolved)
-        }
-    };
-    if store_root_real.is_some_and(inside) {
-        return Some("checkpoint-store".to_string());
-    }
-    if floor_paths.iter().any(|floor| inside(floor)) {
-        return Some("state-lane-floor".to_string());
-    }
+    // Where the destination opens (or may open) one name for another,
+    // boundaries compare under NTFS's case fold (docs/HAZARDS.md W23, W24),
+    // the same rule as the planner's BoundaryPolicy; elsewhere exactly, since
+    // `.GIT` there is project data. Below a root that does not fold, a
+    // directory still may (`chattr +F`): for a path only a folded boundary
+    // protects, `folds_under` asks the directories above it. Containment
+    // (`is_inside_dir`) never folds: a fold there would call more places
+    // inside, the unsafe direction.
     let rel = resolved.strip_prefix(root_real).unwrap_or(resolved);
-    let components: Vec<String> = rel
+    let joined: String = rel
         .components()
         .filter_map(|segment| match segment {
             Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
             _ => None,
         })
-        .collect();
-    let joined = components.join("/");
-    let protected = if fold {
-        checkpoint_fs::ntfs::protected_metadata_name_any_case(&joined)
-    } else {
-        checkpoint_format::layout::protected_metadata_name(&joined)
+        .collect::<Vec<_>>()
+        .join("/");
+    let judge = |fold: bool| -> Option<String> {
+        let inside = |dir: &Path| {
+            if fold {
+                is_inside_dir_any_case(dir, resolved)
+            } else {
+                is_inside_dir(dir, resolved)
+            }
+        };
+        if store_root_real.is_some_and(inside) {
+            return Some("checkpoint-store".to_string());
+        }
+        if floor_paths.iter().any(|floor| inside(floor)) {
+            return Some("state-lane-floor".to_string());
+        }
+        let protected = if fold {
+            checkpoint_fs::ntfs::protected_metadata_name_any_case(&joined)
+        } else {
+            checkpoint_format::layout::protected_metadata_name(&joined)
+        };
+        protected.map(str::to_string)
     };
-    protected.map(str::to_string)
+    if names.folds_boundaries() {
+        return judge(true);
+    }
+    match judge(false) {
+        Some(exact) => Some(exact),
+        None => judge(true).filter(|_| folds_under(&joined)),
+    }
 }
 
 /// [`boundary_for`] for a path about to be WRITTEN. A name being created
-/// comes from the manifest, and on a Win32-named destination (Windows, or
-/// FAT, exFAT, SMB, NTFS mounted on Linux) an 8.3 alias in it reaches
-/// whatever the volume named it for (`GIT~1` is `.git`), and a trailing dot
-/// or space is stripped (`.git.` is `.git`; W23, W24). The planner refuses
-/// these before anything changes; this is the executor's own copy of that
-/// rule. Deletes and husks use [`boundary_for`]: their names come from a
-/// directory listing, which spells the long name.
+/// comes from the manifest, and where Win32 rules apply or might
+/// (`NameSemantics::refuses_aliases`: Windows; FAT, exFAT, SMB, NTFS or an
+/// unrecognised filesystem on Linux) an 8.3 alias in it reaches whatever the
+/// volume named it for (`GIT~1` is `.git`), and a trailing dot or space is
+/// stripped (`.git.` is `.git`; W23, W24). The planner refuses these before
+/// anything changes, on the same condition; this is the executor's own copy
+/// of that rule. Deletes and husks use [`boundary_for`]: their names come
+/// from a directory listing, which spells the long name.
 pub(crate) fn write_boundary_for(
     resolved: &Path,
     root_real: &Path,
     store_root_real: Option<&Path>,
     floor_paths: &[PathBuf],
     names: checkpoint_fs::NameSemantics,
+    folds_under: &dyn Fn(&str) -> bool,
 ) -> Option<String> {
-    if let Some(boundary) = boundary_for(resolved, root_real, store_root_real, floor_paths, names) {
+    if let Some(boundary) = boundary_for(
+        resolved,
+        root_real,
+        store_root_real,
+        floor_paths,
+        names,
+        folds_under,
+    ) {
         return Some(boundary);
     }
-    if !names.folds_boundaries() {
+    if !names.refuses_aliases() {
         return None;
     }
     let rel = resolved.strip_prefix(root_real).unwrap_or(resolved);
@@ -121,7 +142,9 @@ pub(crate) fn write_boundary_for(
             let name = name.to_string_lossy();
             if checkpoint_fs::ntfs::may_be_short_name(&name) {
                 Some("possible-8.3-short-name".to_string())
-            } else if names.ntfs_names && checkpoint_fs::ntfs::unwritable_reason(&name).is_some() {
+            } else if checkpoint_fs::ntfs::may_be_alias(&name)
+                || (names.ntfs_names && checkpoint_fs::ntfs::unwritable_reason(&name).is_some())
+            {
                 Some("name-the-destination-rewrites".to_string())
             } else {
                 None
@@ -231,6 +254,7 @@ pub fn resolve_for_unlink(
         store_root_real,
         floor_paths,
         authority.name_semantics(),
+        &|rel| authority.folds_under(rel),
     ) {
         return UnlinkResolution::Protected { resolved, boundary };
     }
@@ -268,11 +292,26 @@ mod tests {
     const POSIX: NameSemantics = NameSemantics {
         case_insensitive: false,
         ntfs_names: false,
+        uncertain: false,
     };
     const NTFS: NameSemantics = NameSemantics {
         case_insensitive: true,
         ntfs_names: true,
+        uncertain: false,
     };
+    const CASEFOLD: NameSemantics = NameSemantics {
+        case_insensitive: true,
+        ntfs_names: false,
+        uncertain: false,
+    };
+    const UNKNOWN: NameSemantics = NameSemantics {
+        case_insensitive: false,
+        ntfs_names: false,
+        uncertain: true,
+    };
+    fn never(_: &str) -> bool {
+        false
+    }
 
     /// HAZARDS W23: the executor's own boundary check (the one every delete,
     /// write and husk asks immediately before acting) compared names byte
@@ -284,8 +323,9 @@ mod tests {
         let root = Path::new("/p");
         let store = PathBuf::from("/p/.checkpoints");
         let floors = vec![PathBuf::from("/p/node_modules/.state")];
-        let ask =
-            |rel: &str, names| boundary_for(&root.join(rel), root, Some(&store), &floors, names);
+        let ask = |rel: &str, names| {
+            boundary_for(&root.join(rel), root, Some(&store), &floors, names, &never)
+        };
         for (rel, want) in [
             (".GIT/hooks/post-checkout", ".git"),
             ("a/.Jj/x", ".jj"),
@@ -312,7 +352,8 @@ mod tests {
     #[test]
     fn a_write_through_an_alias_is_a_boundary_where_the_destination_has_them() {
         let root = Path::new("/p");
-        let write = |rel: &str, names| write_boundary_for(&root.join(rel), root, None, &[], names);
+        let write =
+            |rel: &str, names| write_boundary_for(&root.join(rel), root, None, &[], names, &never);
         assert_eq!(
             write("GIT~1/hooks/x", NTFS).as_deref(),
             Some("possible-8.3-short-name")
@@ -325,8 +366,48 @@ mod tests {
         assert_eq!(write(".git./hooks/x", POSIX), None);
         // A delete names the long name a listing gave it: never refused here.
         assert_eq!(
-            boundary_for(&root.join("PROGRA~1"), root, None, &[], NTFS),
+            boundary_for(&root.join("PROGRA~1"), root, None, &[], NTFS, &never),
             None
+        );
+    }
+
+    /// W24 review: an unrecognised filesystem folds the boundaries and
+    /// refuses aliases; a casefold directory folds without Win32 alias rules
+    /// (review item 3: the 8.3 gate is Win32 rules, not case folding).
+    #[test]
+    fn uncertain_and_casefold_destinations_are_judged_apart() {
+        let root = Path::new("/p");
+        let at =
+            |rel: &str, names| write_boundary_for(&root.join(rel), root, None, &[], names, &never);
+        assert_eq!(at(".GIT/config", UNKNOWN).as_deref(), Some(".git"));
+        assert_eq!(
+            at("GIT~1/config", UNKNOWN).as_deref(),
+            Some("possible-8.3-short-name")
+        );
+        assert_eq!(at(".GIT/config", CASEFOLD).as_deref(), Some(".git"));
+        assert_eq!(at("doc~1.txt", CASEFOLD), None);
+        assert_eq!(at("doc~1.txt", POSIX), None);
+    }
+
+    /// W24 review: below a POSIX root a directory that folds (asked through
+    /// `folds_under`) makes a case variant a boundary there and only there.
+    #[test]
+    fn a_folding_directory_below_the_root_is_asked_for_case_variants_only() {
+        let root = Path::new("/p");
+        let asked = std::cell::RefCell::new(Vec::new());
+        let folds_under = |rel: &str| {
+            asked.borrow_mut().push(rel.to_string());
+            rel.starts_with("steam/")
+        };
+        let ask = |rel: &str| boundary_for(&root.join(rel), root, None, &[], POSIX, &folds_under);
+        assert_eq!(ask("steam/.GIT/hooks/x").as_deref(), Some(".git"));
+        assert_eq!(ask("other/.GIT/hooks/x"), None);
+        assert_eq!(ask("steam/.git/hooks/x").as_deref(), Some(".git"));
+        assert_eq!(ask("steam/src/main.rs"), None);
+        assert_eq!(
+            *asked.borrow(),
+            vec!["steam/.GIT/hooks/x", "other/.GIT/hooks/x"],
+            "asked only where a folded boundary differs from the exact one"
         );
     }
 }

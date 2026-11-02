@@ -119,8 +119,9 @@ the hostile-writer case is the protected-leaf broker's
   written component shaped like an 8.3 short name (`GIT~1`), which it
   resolves to a long name the manifest cannot see (HAZARDS W23). Where the
   destination folds is asked of its filesystem, not the platform: Windows,
-  and on Linux a FAT, exFAT, SMB, NTFS or FUSE mount or a casefold root
-  (`fstatfs`, `FS_IOC_GETFLAGS`; W24, which lists the residuals). Elsewhere
+  and on Linux a FAT, exFAT, SMB, NTFS or FUSE mount, any filesystem not known
+  to be POSIX, or a directory that folds (`fstatfs`, `FS_IOC_GETFLAGS`, a case
+  probe; W24, which lists the residuals). On a known POSIX filesystem
   the comparison is exact, so a `.GIT` directory round-trips. Tests:
   `reconcile/tests/plan_units.rs :: a_case_variant_of_a_protected_name_is_protected_where_the_destination_folds`,
   `an_ntfs_destination_refuses_every_possible_short_name_alias`;

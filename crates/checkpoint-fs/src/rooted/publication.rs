@@ -550,6 +550,24 @@ impl<D: DirHandle> RootedDir<D> {
         self.root.name_semantics()
     }
 
+    /// [`Self::name_semantics`] of the directory at `rel` (the root itself
+    /// when empty), reached through the authority's no-follow walk: on ext4,
+    /// f2fs or tmpfs a directory below the root may fold case (`chattr +F`)
+    /// where the root does not. A directory that cannot be reached is judged
+    /// by the strictest rules.
+    pub fn dir_name_semantics(&self, rel: &str) -> crate::backend::NameSemantics {
+        if rel.is_empty() {
+            return self.root.name_semantics();
+        }
+        let Ok(components) = validate_rel_path(rel) else {
+            return crate::backend::NameSemantics::STRICTEST;
+        };
+        match self.walk(&components, rel) {
+            Ok(Some(dir)) => dir.name_semantics(),
+            _ => crate::backend::NameSemantics::STRICTEST,
+        }
+    }
+
     /// Make everything written to the filesystem that holds this root
     /// durable in one barrier ([`DirHandle::sync_filesystem`]: `syncfs` on
     /// the root's own handle, never a path). Returns `false` where the

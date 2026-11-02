@@ -71,18 +71,8 @@ pub const FILESYSTEM_SYNC_AVAILABLE: bool = cfg!(target_os = "linux");
 /// judged by the strictest rules (fail closed).
 pub fn name_semantics_at(path: &std::path::Path) -> NameSemantics {
     match PlatformRootedDir::open(path) {
-        Ok(root) => {
-            let detected = root.name_semantics();
-            NameSemantics {
-                case_insensitive: detected.case_insensitive
-                    || NameSemantics::PLATFORM.case_insensitive,
-                ntfs_names: detected.ntfs_names || NameSemantics::PLATFORM.ntfs_names,
-            }
-        }
-        Err(_) => NameSemantics {
-            case_insensitive: true,
-            ntfs_names: true,
-        },
+        Ok(root) => root.name_semantics().or(NameSemantics::PLATFORM),
+        Err(_) => NameSemantics::STRICTEST,
     }
 }
 
