@@ -782,7 +782,12 @@ Tests: `cas/tests/packs.rs :: round_trip_reads_has_size_without_loose`,
   published as a loose object, the copies are left in place, and
   `gc/<run>/salvage-<pack>.json` (a plain JSON object: `pack`, `copies`,
   `salvaged`, `unrecoverable`) plus the outcome's `pack_salvage` name the
-  objects no copy held intact; GC then goes on. Tests: `store/tests/gc_packs.rs`,
+  objects no copy held intact; GC then goes on. Receipt retention never counts
+  or removes a run holding such a receipt, so the damaged copies and the
+  receipt stay until an operator releases them: once nothing more is wanted
+  from the copies under `gc/<run>/removals/pack-<pack>` (`ckpt verify` says
+  whether anything still reaches the unrecoverable objects), delete `gc/<run>/salvage-<pack>.json` by
+  hand, and the next GC's retention treats the run like any other. Tests: `store/tests/gc_packs.rs`,
   `store/tests/crash_seams_gc.rs` (the `gc:pack-*` seams),
   `store/tests/gc/receipts.rs :: a_stranded_pack_whose_body_rotted_is_never_restored`.
 - Verify: a full verify re-hashes the first verifying copy; `--quick` answers

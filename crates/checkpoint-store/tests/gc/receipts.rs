@@ -601,7 +601,7 @@ fn a_stranded_pack_whose_body_rotted_is_never_restored() {
     let mut rotted = good.clone();
     rotted[header + entry_header + bytes.len() + entry_header] ^= 0xff;
     std::fs::remove_file(&survivor_path).unwrap();
-    let staged = strand_pack(&root, "run-a", &name, &rotted);
+    let staged = strand_pack(&root, "gc-0-old", &name, &rotted);
     let outcome = gc_once(&root).expect("a rotted entry does not wedge GC");
     assert!(
         std::fs::read(&survivor_path).unwrap() == bytes,
@@ -627,12 +627,51 @@ fn a_stranded_pack_whose_body_rotted_is_never_restored() {
         row.get("unrecoverable"),
         Some(&JsonValue::Array(vec![JsonValue::from(orphan_id.as_str())]))
     );
-    assert!(root.join("gc/run-a/done.json").exists());
+    assert!(root.join("gc/gc-0-old/done.json").exists());
     assert!(root
-        .join("gc/run-a")
+        .join("gc/gc-0-old")
         .join(format!("salvage-{name}.json"))
         .is_file());
     gc_once(&root).expect("and GC stays usable");
+    // The damaged copies (which may still hold most bytes of the objects
+    // named unrecoverable) and the receipt naming them outlive receipt
+    // retention: enough further runs to prune gc-0-old many times over leave
+    // both in place, and the run is reported kept, with the reason.
+    let receipt = root
+        .join("gc/gc-0-old")
+        .join(format!("salvage-{name}.json"));
+    let mut last = None;
+    for _ in 0..12 {
+        last = Some(gc_once(&root).expect("GC keeps working"));
+    }
+    assert!(
+        std::fs::read(&staged).unwrap() == rotted,
+        "the copy outlives retention"
+    );
+    assert!(receipt.is_file(), "the receipt outlives retention");
+    let retention = last
+        .unwrap()
+        .payload
+        .get("sweep")
+        .and_then(|sweep| sweep.as_object()?.get("receipt_retention").cloned())
+        .expect("retention payload");
+    let skipped = retention
+        .as_object()
+        .and_then(|r| r.get("skipped"))
+        .and_then(JsonValue::as_array)
+        .expect("skipped runs");
+    assert!(
+        skipped.iter().any(|row| {
+            let row = row.as_object().unwrap();
+            row.get("run") == Some(&JsonValue::from("gc-0-old"))
+                && row.get("reason") == Some(&JsonValue::from("salvage-evidence"))
+        }),
+        "gc-0-old is kept for its salvage evidence: {skipped:?}"
+    );
+    // Removing the receipt by hand releases the run to ordinary retention.
+    std::fs::remove_file(&receipt).unwrap();
+    gc_once(&root).unwrap();
+    assert!(!root.join("gc/gc-0-old").exists(), "released, then pruned");
     std::fs::remove_dir_all(root).unwrap();
 
     // Two copies that both verify but differ in a header byte no index
