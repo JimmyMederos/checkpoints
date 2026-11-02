@@ -207,10 +207,20 @@ fn an_unreadable_restore_record_blocks_restore_and_save_alike() {
 
 /// A restore into a scratch directory, killed part way.
 fn interrupted_scratch(tag: &str) -> TempDir {
+    interrupted_into(tag, "scratch")
+}
+
+/// A restore into `rel` (under the temp dir), killed part way.
+fn interrupted_into(tag: &str, rel: &str) -> TempDir {
     let temp = TempDir::new(tag);
     initialize(&temp.0, false);
-    std::fs::create_dir_all(temp.0.join("scratch")).unwrap();
-    std::fs::write(temp.0.join("scratch/stray.txt"), b"not in the checkpoint\n").unwrap();
+    std::fs::create_dir_all(temp.0.join(rel)).unwrap();
+    std::fs::write(
+        temp.0.join(rel).join("stray.txt"),
+        b"not in the checkpoint\n",
+    )
+    .unwrap();
+    let root = format!("./{rel}");
     let killed = run_crash(
         &temp.0,
         "restore:mid-write",
@@ -218,7 +228,7 @@ fn interrupted_scratch(tag: &str) -> TempDir {
             "restore-files",
             "main",
             "--root",
-            "./scratch",
+            &root,
             "--accept-different-root",
             "--confirm-unusual",
             "--yes",
@@ -230,6 +240,29 @@ fn interrupted_scratch(tag: &str) -> TempDir {
         .join(".checkpoints/restore/restore-intent.json")
         .exists());
     temp
+}
+
+/// HAZARDS H135 (review): the restored directory's ancestors were walked by
+/// NAME. Move an ancestor of it into the project and leave a symlink at the
+/// old path: the recorded path still opens the same directory (its identity
+/// matches), but its lexical ancestors never include the project, so a save
+/// of the project was allowed and recorded the half-restored mixture.
+#[cfg(unix)]
+#[test]
+fn a_save_around_a_restored_directory_reached_through_a_symlink_is_refused() {
+    let temp = interrupted_into("interrupted-moved-ancestor", "a/scratch");
+    std::fs::rename(temp.0.join("a"), temp.0.join("work/a")).unwrap();
+    std::os::unix::fs::symlink(temp.0.join("work/a"), temp.0.join("a")).unwrap();
+    assert!(temp.0.join("a/scratch").is_dir());
+    let before_log = log_lines(&temp.0);
+    let out = save(&temp.0, "would hold the half-restored tree");
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.contains("save/interrupted-restore-present"),
+        "{}",
+        out.stderr
+    );
+    assert_eq!(log_lines(&temp.0), before_log, "no checkpoint was written");
 }
 
 /// HAZARDS H135: one killed restore into ANY directory froze every save in

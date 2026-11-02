@@ -235,6 +235,17 @@ fn saves_beside(prior: &RestoreIntent, tree: &Path, head: &str) -> bool {
     if format!("{}:{}", restored_id.device, restored_id.inode) != prior.root_id {
         return false;
     }
+    // Both walked by where they REALLY are: an ancestor of the restored
+    // directory moved into the tree, a symlink left at its old name, still
+    // opens the same directory (the identity above matches) while its
+    // lexical ancestors never pass through the tree (H135 review).
+    let Ok(restored) = std::fs::canonicalize(restored) else {
+        return false;
+    };
+    if dir_identity(&restored) != Some(restored_id) {
+        return false;
+    }
+    let restored = restored.as_path();
     let Ok(tree) = std::fs::canonicalize(tree) else {
         return false;
     };

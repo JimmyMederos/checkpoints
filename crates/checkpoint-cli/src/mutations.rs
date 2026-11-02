@@ -210,19 +210,21 @@ fn refuse_over_interrupted_restore(
     store_root: &Path,
     tree: &Path,
     publisher: &Publisher,
-) -> Result<checkpoint_verbs::restore_guard::SharedRestoreGuard, CliError> {
-    // The head this save will move: the same choice `checkpoint` makes.
+) -> Result<(checkpoint_verbs::restore_guard::SharedRestoreGuard, String), CliError> {
+    // The head this save will move: the same choice `checkpoint` makes. The
+    // caller saves onto THIS head, by name, so the head that was checked is
+    // the head that moves even if the current head changes before the store
+    // lock is taken (H135 review).
     let head = checkpoint_store::HeadStore::new(publisher)
         .current()?
         .unwrap_or_else(|| checkpoint_store::DEFAULT_HEAD_NAME.to_string());
-    Ok(
-        checkpoint_verbs::interrupted::refuse_while_restore_open_unless_beside(
-            store_root,
-            "save/interrupted-restore-present",
-            tree,
-            &head,
-        )?,
-    )
+    let hold = checkpoint_verbs::interrupted::refuse_while_restore_open_unless_beside(
+        store_root,
+        "save/interrupted-restore-present",
+        tree,
+        &head,
+    )?;
+    Ok((hold, head))
 }
 
 /// `save --files --root <dir>`: capture a files lane THE SAME WAY the
@@ -241,7 +243,8 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
     let opened = resolve_store(parsed)?;
     let tree = save_root(parsed, &location, &opened)?;
     let publisher = Publisher::open(&opened.root)?;
-    let _restore_hold = refuse_over_interrupted_restore(&opened.root, &tree, &publisher)?;
+    let (_restore_hold, checked_head) =
+        refuse_over_interrupted_restore(&opened.root, &tree, &publisher)?;
     let project_id = opened.config.project_id().unwrap_or("").to_string();
     let root_id = opened.config.root_id().unwrap_or("").to_string();
 
@@ -255,8 +258,8 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
     let (files_payload, file_notices) =
         captured_files_lane_with_notices(&publisher, &tree, &request)?;
 
-    // parent/head/promote: None/None/false — derivation, target selection,
-    // and rescue all live inside checkpoint().
+    // parent/promote: None/false — derivation and rescue live inside
+    // checkpoint(); the head is the current one, checked above.
     // Like `git commit`, a save that would record exactly the head's tip
     // writes nothing unless asked to (--allow-unchanged).
     let ts = now_iso();
@@ -276,7 +279,7 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
             producer_version: env!("CARGO_PKG_VERSION"),
             ts: &ts,
             parent: None,
-            head: None,
+            head: Some(&checked_head),
             promote: false,
             source_tree: Some(&tree),
             message: message.as_deref(),
