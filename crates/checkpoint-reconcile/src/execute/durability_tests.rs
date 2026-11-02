@@ -120,7 +120,10 @@ fn a_pass_after_a_failed_barrier_rewrites_every_file_and_then_completes() {
         other => panic!("a failed barrier must leave an interrupted restore, got {other:?}"),
     };
     assert!(
-        prior.lineage.as_ref().is_some_and(|l| l.durability_failed),
+        prior
+            .lineage
+            .as_ref()
+            .is_some_and(|l| l.durability_unconfirmed),
         "the record says the barrier failed"
     );
 
@@ -138,7 +141,7 @@ fn a_pass_after_a_failed_barrier_rewrites_every_file_and_then_completes() {
     assert!(outcome.verified.is_empty(), "{:?}", outcome.verified);
     match inspect_intent(&control).unwrap() {
         RestoreInspection::Complete(done) => {
-            assert!(!done.lineage.unwrap().durability_failed);
+            assert!(!done.lineage.unwrap().durability_unconfirmed);
         }
         other => panic!("expected complete, got {other:?}"),
     }

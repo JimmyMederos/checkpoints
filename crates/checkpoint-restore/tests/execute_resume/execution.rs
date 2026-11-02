@@ -204,7 +204,7 @@ fn an_interrupted_record_is_superseded_with_a_fresh_rescue_never_resumed() {
             rescue_id: None,
             later_rescues: vec![],
             attempt: 1,
-            durability_failed: false,
+            durability_unconfirmed: false,
         }),
     };
     record_intent(&control, &prior).unwrap();

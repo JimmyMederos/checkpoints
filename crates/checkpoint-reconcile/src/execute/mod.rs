@@ -349,7 +349,7 @@ pub(crate) struct Site<'a> {
     pub(crate) resolve_with: String,
     /// Write every file entry from the checkpoint, even one whose bytes read
     /// as correct: set when this run finishes a restore whose durability
-    /// barrier failed (`Lineage::durability_failed`, H132).
+    /// barrier failed (`Lineage::durability_unconfirmed`, H132).
     pub(crate) rewrite_files: bool,
 }
 
@@ -484,7 +484,7 @@ pub fn execute_restore_with<S: RescueSink>(
             .supersede
             .as_ref()
             .and_then(|prior| prior.lineage.as_ref())
-            .is_some_and(|lineage| lineage.durability_failed),
+            .is_some_and(|lineage| lineage.durability_unconfirmed),
         resolve_with: match verb {
             Some(verb) => format!("`ckpt {verb} --continue` (or `--abort`)"),
             None => "`--continue` (or `--abort`) of the same command".to_string(),

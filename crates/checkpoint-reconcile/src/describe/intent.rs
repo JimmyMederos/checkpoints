@@ -128,14 +128,17 @@ pub struct Lineage {
     /// 1 for the restore as first run; each `--continue`/`--abort` pass that
     /// reaches its own record adds one.
     pub attempt: u64,
-    /// The durability barrier before `complete` FAILED on some pass (a
-    /// writeback error: EIO, ENOSPC). The tree's cached bytes may not be what
-    /// is on disk, and a later `syncfs` will not report that error again
+    /// The durability barrier before `complete` is PENDING or FAILED: set,
+    /// and recorded durably, just before a pass runs the barrier, and cleared
+    /// only in its `complete` record. A record that still carries it is a
+    /// pass stopped at or after the barrier (a writeback error such as EIO or
+    /// ENOSPC, a crash, a signal): the tree's cached bytes may not be what is
+    /// on disk, and a later `syncfs` will not report that error again
     /// (`errseq` has seen it), so the pass that finishes this restore
-    /// rewrites every file from the checkpoint instead of trusting bytes
-    /// that read correctly (docs/HAZARDS.md H132). Carried by every pass
-    /// until one completes. Written only when true (`durability_failed`).
-    pub durability_failed: bool,
+    /// rewrites every file from its source instead of trusting bytes that
+    /// read correctly (docs/HAZARDS.md H132). Carried by every pass until one
+    /// completes. Written only when true (`durability_unconfirmed`).
+    pub durability_unconfirmed: bool,
 }
 
 impl Lineage {
@@ -179,8 +182,8 @@ impl Lineage {
             ),
         );
         o.set("attempt", JsonValue::Int(attempt));
-        if self.durability_failed {
-            o.set("durability_failed", JsonValue::Bool(true));
+        if self.durability_unconfirmed {
+            o.set("durability_unconfirmed", JsonValue::Bool(true));
         }
         Ok(JsonValue::Object(o))
     }
@@ -263,11 +266,11 @@ impl Lineage {
             rescue_id: opt(obj, "rescue_id")?,
             later_rescues: later,
             attempt,
-            durability_failed: match obj.get("durability_failed") {
+            durability_unconfirmed: match obj.get("durability_unconfirmed") {
                 None => false,
                 Some(JsonValue::Bool(failed)) => *failed,
                 Some(_) => {
-                    return Err("intent.lineage.durability_failed is not a boolean".to_string())
+                    return Err("intent.lineage.durability_unconfirmed is not a boolean".to_string())
                 }
             },
         })
@@ -935,7 +938,7 @@ mod by_hand_advice_tests {
                 rescue_id: None,
                 later_rescues: Vec::new(),
                 attempt: 1,
-                durability_failed: false,
+                durability_unconfirmed: false,
             }),
         }
     }

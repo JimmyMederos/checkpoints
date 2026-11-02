@@ -81,19 +81,35 @@ pub(crate) fn finalize_intent(
     intent: &mut RestoreIntent,
     make_durable: impl FnOnce() -> Result<(), CheckpointError>,
 ) -> Result<(), CheckpointError> {
-    if let Err(error) = make_durable() {
-        // The record says so, for the pass that finishes this restore: the
-        // error has been seen, so its own `syncfs` will not report it again,
-        // and the tree's cached bytes may read correctly while the disk
-        // holds something else. That pass rewrites every file (H132).
-        if let Some(lineage) = intent.lineage.as_mut() {
-            lineage.durability_failed = true;
-            let _ = crate::describe::record_intent(control_dir, intent);
-        }
-        return Err(error);
-    }
+    // BARRIER PENDING, recorded durably BEFORE the barrier runs (H132): a
+    // writeback error the barrier meets is marked seen by it, so no later
+    // `syncfs` reports it, and the tree's cached bytes may read correctly
+    // while the disk holds something else. Whatever stops this run from here
+    // on (the barrier failing, a crash, a signal) leaves a record that makes
+    // the pass that finishes the restore rewrite every file. Recorded first,
+    // because the errors that fail a barrier (EIO, ENOSPC) can fail a record
+    // written after it too.
     if let Some(lineage) = intent.lineage.as_mut() {
-        lineage.durability_failed = false;
+        lineage.durability_unconfirmed = true;
+        if let Err(error) = record_pending(control_dir, intent) {
+            return Err(refuse(
+                "restore/not-durable",
+                format!(
+                    "the restore could not record that its files are still to be made durable \
+                     ({}), so it stops before that step and is not recorded as complete. The \
+                     restored files may not be on disk, and the interrupted-restore record does not \
+                     say so: free space or fix the disk first, then run the same command with \
+                     --abort to put the tree back, or --continue (which may trust files that read \
+                     back correctly)",
+                    error.message
+                ),
+                JsonObject::from([("cause", checkpoint_format::JsonValue::from(error.code))]),
+            ));
+        }
+    }
+    make_durable()?;
+    if let Some(lineage) = intent.lineage.as_mut() {
+        lineage.durability_unconfirmed = false;
     }
     intent.phase = RestorePhase::Complete;
     intent.finished_at = Some(now_iso());
@@ -105,6 +121,22 @@ thread_local! {
     /// Test-only fault seam: the next barrier on this thread reports a
     /// writeback error, as `syncfs` does after an EIO or ENOSPC.
     pub(crate) static FAIL_NEXT_BARRIER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test-only fault seam: the next barrier-pending record on this thread
+    /// fails to write, as a record does on a full or failing disk.
+    pub(crate) static FAIL_NEXT_PENDING_RECORD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Write the barrier-pending record (through the test seam).
+fn record_pending(control_dir: &Path, intent: &RestoreIntent) -> Result<(), CheckpointError> {
+    #[cfg(test)]
+    if FAIL_NEXT_PENDING_RECORD.with(|fail| fail.replace(false)) {
+        return Err(refuse(
+            "ENOSPC",
+            "injected record failure",
+            JsonObject::new(),
+        ));
+    }
+    crate::describe::record_intent(control_dir, intent)
 }
 
 /// How many times a restore has made its tree durable (the barrier before
@@ -239,6 +271,100 @@ mod tests {
             inspect_intent(&control).unwrap().blocks_fresh_restore(),
             "a failed barrier leaves an interrupted restore, never complete"
         );
+        let _ = std::fs::remove_dir_all(&control);
+    }
+
+    fn with_lineage() -> RestoreIntent {
+        RestoreIntent {
+            lineage: Some(crate::describe::Lineage {
+                target: crate::describe::RestoreTarget {
+                    verb: crate::describe::VERB_RESTORE_FILES.to_string(),
+                    target_id: "1".repeat(64),
+                    target_head: None,
+                    target_ref: "main".to_string(),
+                    scope: None,
+                },
+                rescue_id: None,
+                later_rescues: Vec::new(),
+                attempt: 1,
+                durability_unconfirmed: false,
+            }),
+            ..writing_intent()
+        }
+    }
+
+    fn unconfirmed_on_disk(control: &Path) -> Option<bool> {
+        match inspect_intent(control).unwrap() {
+            RestoreInspection::Incomplete(i) | RestoreInspection::Complete(i) => {
+                i.lineage.map(|l| l.durability_unconfirmed)
+            }
+            _ => None,
+        }
+    }
+
+    /// H132, third review: the barrier-failed mark was written AFTER the
+    /// failed barrier, and its write error ignored; ENOSPC or EIO fail that
+    /// write too, and a crash between the two loses it, while `errseq` has
+    /// already marked the error seen. It is now on disk BEFORE the barrier
+    /// runs, and cleared only in the `complete` record.
+    #[test]
+    fn the_barrier_is_recorded_pending_before_it_runs_and_cleared_on_complete() {
+        let control = scratch("pending");
+        let mut intent = with_lineage();
+        crate::describe::record_intent(&control, &intent).unwrap();
+        let mut seen = None;
+        finalize_intent(&control, &mut intent, || {
+            seen = unconfirmed_on_disk(&control);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, Some(true), "pending is durable before the barrier");
+        assert_eq!(
+            unconfirmed_on_disk(&control),
+            Some(false),
+            "cleared on complete"
+        );
+
+        // The barrier fails (or the process dies in it): the mark stays.
+        let mut intent = with_lineage();
+        crate::describe::record_intent(&control, &intent).unwrap();
+        let err = finalize_intent(&control, &mut intent, || {
+            Err(refuse("restore/not-durable", "EIO", JsonObject::new()))
+        })
+        .unwrap_err();
+        assert_eq!(err.code, "restore/not-durable");
+        assert_eq!(unconfirmed_on_disk(&control), Some(true));
+        let _ = std::fs::remove_dir_all(&control);
+    }
+
+    /// If the pending mark cannot be written, the barrier does not run and
+    /// the refusal promises no rewrite the record will not ask for.
+    #[test]
+    fn a_pending_mark_that_cannot_be_written_stops_before_the_barrier() {
+        let control = scratch("pending-fails");
+        let mut intent = with_lineage();
+        crate::describe::record_intent(&control, &intent).unwrap();
+        FAIL_NEXT_PENDING_RECORD.with(|fail| fail.set(true));
+        let mut ran = false;
+        let err = finalize_intent(&control, &mut intent, || {
+            ran = true;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(!ran, "the barrier did not run");
+        assert_eq!(err.code, "restore/not-durable");
+        assert!(err.message.contains("does not say so"), "{}", err.message);
+        assert!(
+            !err.message.contains("writes every restored file"),
+            "{}",
+            err.message
+        );
+        assert_eq!(
+            unconfirmed_on_disk(&control),
+            Some(false),
+            "nothing claimed"
+        );
+        assert!(inspect_intent(&control).unwrap().blocks_fresh_restore());
         let _ = std::fs::remove_dir_all(&control);
     }
 

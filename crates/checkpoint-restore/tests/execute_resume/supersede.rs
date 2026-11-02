@@ -55,7 +55,7 @@ fn lineage() -> Lineage {
         rescue_id: Some("0".repeat(64)),
         later_rescues: vec![],
         attempt: 1,
-        durability_failed: false,
+        durability_unconfirmed: false,
     }
 }
 

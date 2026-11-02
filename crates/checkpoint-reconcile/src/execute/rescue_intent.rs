@@ -122,7 +122,7 @@ pub(crate) fn mint_intent(
                         rescue_id: witnessed.id.clone(),
                         later_rescues: Vec::new(),
                         attempt: 1,
-                        durability_failed: false,
+                        durability_unconfirmed: false,
                     }),
                 ),
             };
