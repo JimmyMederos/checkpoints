@@ -98,6 +98,13 @@ working directory to the nearest directory that holds a `.checkpoints`.
   carry `store`. The mutating verbs are `save`, `fork`, `delete`, `overwrite`,
   `undo`, `redo`, `load`, `take`, `restore-files`, `gc`, `upgrade`, and
   `ws adopt`, `ws save`, `ws release` and `ws reclaim`.
+- **Inside a workspace tree, `ckpt ws ...` uses the store its marker names.**
+  When the walk passes a `.checkpoint-workspace` marker before it reaches a
+  store (a sibling git worktree has no `.checkpoints` above it at all), the
+  `ws` commands use the store that marker names, as `ws status` always has.
+  A marker that cannot be parsed is refused (`ws/status-identity`), not
+  skipped. Other commands are not redirected: `ckpt save` in a workspace tree
+  is refused `save/workspace-tree` or finds no store.
 - **`init` never discovers.** It creates a store where it stands, or where
   `--store` says, and never adopts one further up.
 - **Restore verbs do not follow the store's directory.** `load`, `take` and

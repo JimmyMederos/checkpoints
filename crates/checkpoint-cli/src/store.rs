@@ -77,7 +77,11 @@ pub(crate) fn locate_store(flags: &ParsedArgs) -> Result<StoreLocation, CliError
     }
     let cwd = std::env::current_dir()?;
     let homes = discover::home_dirs();
-    match discover::search(&cwd, &homes)? {
+    let search = discover::search(&cwd, &homes)?;
+    if let Some(location) = marker_store(flags, &search)? {
+        return Ok(location);
+    }
+    match search {
         Search::Found(found) => {
             if let Some(refusal) = discover::home_store_refusal(&found, &cwd, &homes) {
                 return Err(refusal);
@@ -88,12 +92,43 @@ pub(crate) fn locate_store(flags: &ParsedArgs) -> Result<StoreLocation, CliError
                 not_found: None,
             })
         }
-        Search::NotFound { start, stopped } => Ok(StoreLocation {
+        Search::NotFound { start, stopped, .. } => Ok(StoreLocation {
             path: explicit_store_root(flags)?,
             origin: Origin::Default,
             not_found: Some((start, stopped)),
         }),
     }
+}
+
+/// A `ckpt ws` command run inside a workspace tree uses the store that tree's
+/// marker names, as `ckpt ws status` does: a sibling worktree has no
+/// `.checkpoints` above it, and one that does may sit inside some other
+/// project. The marker counts only when the walk passed it before reaching a
+/// store (a marker beside the store is the project directory's own), and only
+/// for the `ws` verbs: `ckpt save` there is refused, not redirected. The walk
+/// that met the marker kept its usual limits (filesystem boundary, home). A
+/// marker that cannot be parsed refuses rather than being skipped.
+fn marker_store(flags: &ParsedArgs, search: &Search) -> Result<Option<StoreLocation>, CliError> {
+    if flags.command != "ws" {
+        return Ok(None);
+    }
+    let tree = match search {
+        Search::Found(found) => found
+            .workspace_tree
+            .as_ref()
+            .filter(|tree| **tree != found.holder),
+        Search::NotFound { workspace_tree, .. } => workspace_tree.as_ref(),
+    };
+    let Some(tree) = tree else {
+        return Ok(None);
+    };
+    Ok(
+        checkpoint_workspace::workspace_store(tree)?.map(|store| StoreLocation {
+            path: store,
+            origin: Origin::Marker(tree.clone()),
+            not_found: None,
+        }),
+    )
 }
 
 /// The store path a command works on (see [`locate_store`]). Never fails for
@@ -111,7 +146,7 @@ pub(crate) fn announced_store(flags: &ParsedArgs) -> Option<PathBuf> {
         | "restore-files" | "gc" | "upgrade" => true,
         "ws" => matches!(
             flags.positional.first().map(String::as_str),
-            Some("adopt" | "save" | "reclaim")
+            Some("adopt" | "save" | "release" | "reclaim")
         ),
         _ => false,
     };
@@ -119,8 +154,10 @@ pub(crate) fn announced_store(flags: &ParsedArgs) -> Option<PathBuf> {
         return None;
     }
     let cwd = std::env::current_dir().ok()?;
-    match locate_store(flags).ok()?.origin {
+    let location = locate_store(flags).ok()?;
+    match location.origin {
         Origin::Found(found) if found.holder != cwd => Some(found.store),
+        Origin::Marker(_) => Some(location.path),
         _ => None,
     }
 }

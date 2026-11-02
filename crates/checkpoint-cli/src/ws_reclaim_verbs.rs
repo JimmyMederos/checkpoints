@@ -6,8 +6,8 @@
 //!                                [--store <dir>] [--json]
 //! ```
 //!
-//! The store is `--store`, else `./.checkpoints`, like `ws adopt` and
-//! `ws list`.
+//! The store is `--store`, else the store the workspace marker of the tree
+//! you are in names, else the nearest `.checkpoints` above (`crate::store`).
 //!
 //! `ws save` captures the workspace's tree (its own `.ckptignore`) onto the
 //! workspace's head in the store with the same machinery as `ckpt save`; a
