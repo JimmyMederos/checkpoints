@@ -552,12 +552,7 @@ pub(crate) fn cmd_ws_run(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
     let child = std::process::Command::new("systemd-run")
         .args(["--user", "--scope", "--quiet", "--collect"])
         .arg(format!("--unit={unit}"))
-        .args([
-            "--",
-            "/bin/sh",
-            "-c",
-            "command -v \"$1\" >/dev/null 2>&1 || { echo \"ckpt ws run: $1: command not found\" >&2; exit 127; }; : > \"$0\" && exec \"$@\"",
-        ])
+        .args(["--", "/bin/sh", "-c", START_WRAPPER])
         .arg(&started)
         .args(&parsed.rest)
         .current_dir(&record.path)
@@ -582,15 +577,14 @@ pub(crate) fn cmd_ws_run(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
         std::thread::sleep(Duration::from_millis(if began { 200 } else { 20 }));
     });
     // Never abandon a session whose scope still holds processes, whatever
-    // the marker says.
+    // the marker says. A marker seen is a command started, whatever its
+    // exit status: a shell whose last command was not found exits 127 too.
+    // The wrapper refuses what it can tell would not run (not found, not an
+    // executable file, a missing interpreter) before writing the marker.
     let scope_after = session::scope_state(&unit);
-    let not_started = |status: &std::process::ExitStatus| {
-        scope_after == ScopeState::Ended && (!began || matches!(status.code(), Some(126 | 127)))
-    };
+    let not_started = scope_after == ScopeState::Ended && !began;
     let status = match status {
-        // 126/127 with nothing left in the scope: the shell could not run
-        // the command it found (a bad interpreter, no execute bit).
-        Ok(status) if !not_started(&status) => status,
+        Ok(status) if !not_started => status,
         // Waiting on the command failed while its scope still runs: the
         // session goes on, and is never abandoned (re-review residual).
         Err(err) if scope_after != ScopeState::Ended => {
@@ -640,6 +634,31 @@ pub(crate) fn cmd_ws_run(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
     }
     Ok(status.code().unwrap_or(1))
 }
+
+/// What the scope runs: `/bin/sh -c START_WRAPPER <marker> <command...>`.
+/// It writes the marker just before it execs the command, and only once it
+/// has found the command and, for a file, seen that it is executable and
+/// that a `#!` interpreter it names is too. A failed `exec` cannot be told
+/// from the command's own exit status (both are 126 or 127), so what the
+/// shell can tell will not run is refused before the marker, and a marker
+/// seen means the command started.
+///
+/// systemd-run expands `$NAME` and `${...}` in its arguments, so the script
+/// uses positional parameters only (`$0`, `$1`.., `$@`).
+const START_WRAPPER: &str = r##"set -- "$(command -v "$1")" "$@"
+[ -n "$1" ] || { echo "ckpt ws run: $2: command not found" >&2; exit 127; }
+case $1 in
+*/*)
+  [ -f "$1" ] && [ -x "$1" ] || { echo "ckpt ws run: $2: not an executable file" >&2; exit 126; }
+  if [ "$(dd if="$1" bs=2 count=1 2>/dev/null)" = "#!" ]; then
+    set -- "$(sed -n '1s/^#![[:blank:]]*\([^[:blank:]]*\).*/\1/p' "$1")" "$@"
+    [ -f "$1" ] && [ -x "$1" ] || { echo "ckpt ws run: $3: its interpreter $1 cannot be run" >&2; exit 126; }
+    shift
+  fi
+  ;;
+esac
+shift
+: > "$0" && exec "$@""##;
 
 /// Start markers left by a `ws run` that was killed are older than any
 /// start-up: remove those over an hour old (clutter; the registry ignores

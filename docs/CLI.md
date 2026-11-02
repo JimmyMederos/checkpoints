@@ -644,9 +644,12 @@ The session is live from the moment it is recorded: the `ckpt ws run`
 process is part of it (`session.runner`, pid and start time) until its
 command returns, so the moment before systemd has created the scope is in
 session too. A command that never started (systemd-run failed, the command
-was not found: exit 127) records nothing, and the earlier release is put
-back (a script the shell finds but cannot run, exit 126 or 127, counts as
-not started). `ws release --undo` also takes back the release an ended
+was not found: exit 127; a file that is not executable, or whose `#!`
+interpreter is not: exit 126) records nothing, and the earlier release is
+put back unless `ws release` or `--undo` was given meanwhile. A command
+that started is a session whatever its exit status: a shell that exits 127
+because its last command was not found has ended a session, a release.
+`ws release --undo` also takes back the release an ended
 session implies, and during a running session it keeps the workspace after
 the session ends (`session.keep`; `ws release` again undoes that). A stale reclaim that finds the session or the release changed since
 it judged the workspace refuses before writing (`ws/stale-changed`).

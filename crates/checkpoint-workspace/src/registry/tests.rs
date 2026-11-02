@@ -637,3 +637,50 @@ fn a_session_marks_the_workspace_in_use_and_its_end_releases_it() {
         "ckpt-ws-d.scope"
     );
 }
+
+/// H121: abandoning a session that never started puts back the release it
+/// replaced, unless the person said otherwise during it: `--undo` keeps the
+/// workspace, `ws release` releases it.
+#[test]
+fn abandoning_a_session_keeps_what_was_said_during_it() {
+    let sb = Sandbox::new("session-abandon");
+    let registry = sb.registry();
+    let tree = sb.tree("w1");
+    let id = adopt(&registry, &tree).record.workspace_id;
+
+    // Nothing said: the earlier release comes back.
+    registry.set_released(&id, true).unwrap();
+    let before = registry.resolve(&id).unwrap().released_at;
+    assert!(before.is_some());
+    registry
+        .begin_session(&id, "ckpt-ws-a.scope", None, None)
+        .unwrap();
+    registry
+        .abandon_session(&id, "ckpt-ws-a.scope", before.clone())
+        .unwrap();
+    let now = registry.resolve(&id).unwrap();
+    assert_eq!((now.session, now.released_at), (None, before.clone()));
+
+    // `--undo` during it: kept.
+    registry
+        .begin_session(&id, "ckpt-ws-b.scope", None, None)
+        .unwrap();
+    registry.set_released(&id, false).unwrap();
+    registry
+        .abandon_session(&id, "ckpt-ws-b.scope", before.clone())
+        .unwrap();
+    let now = registry.resolve(&id).unwrap();
+    assert_eq!((now.session, now.released_at), (None, None));
+
+    // `ws release` during it, with no earlier release: released.
+    registry
+        .begin_session(&id, "ckpt-ws-c.scope", None, None)
+        .unwrap();
+    registry.set_released(&id, true).unwrap();
+    registry
+        .abandon_session(&id, "ckpt-ws-c.scope", None)
+        .unwrap();
+    let now = registry.resolve(&id).unwrap();
+    assert_eq!(now.session, None);
+    assert!(now.released_at.is_some());
+}

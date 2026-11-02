@@ -399,16 +399,89 @@ fn a_script_that_cannot_be_executed_records_nothing() {
         std::fs::Permissions::from_mode(0o755),
     )
     .unwrap();
-    let out = sb.ckpt(&["ws", "run", "w1", "--", "./broken.sh"]);
-    assert!(
-        matches!(out.code, 126 | 127),
-        "{}{}",
-        out.stdout,
-        out.stderr
+    // A script without its execute bit, too: the shell refuses both before
+    // the start marker, so neither reads as a session that ran.
+    ws_sandbox::write(&tree, "plain.sh", "#!/bin/sh\necho never\n");
+    for script in ["./broken.sh", "./plain.sh"] {
+        let out = sb.ckpt(&["ws", "run", "w1", "--", script]);
+        assert!(
+            matches!(out.code, 126 | 127),
+            "{script}: {}{}",
+            out.stdout,
+            out.stderr
+        );
+        assert!(
+            out.stderr.contains("did not start"),
+            "{script}: {}",
+            out.stderr
+        );
+        assert_eq!(session_of(&sb, &id), None);
+        assert!(!released(&sb, &id));
+    }
+}
+
+/// H121: a command that started is a session, whatever its exit status. A
+/// shell whose last command was not found exits 127; that is an ended
+/// session (a release), not one that never started.
+#[test]
+fn a_started_command_that_exits_127_is_a_session_that_ended() {
+    if !user_systemd("started-127") {
+        return;
+    }
+    for code in ["126", "127"] {
+        let sb = Sandbox::new("ws-run-127");
+        let tree = sb.tree("w1");
+        let id = sb.adopt(&tree);
+        let out = sb.ckpt(&["ws", "run", "w1", "--", "sh", "-c", &format!("exit {code}")]);
+        assert_eq!(out.code.to_string(), code, "{}{}", out.stdout, out.stderr);
+        assert!(
+            !out.stderr.contains("did not start"),
+            "{code}: {}",
+            out.stderr
+        );
+        assert!(out.stderr.contains("released"), "{code}: {}", out.stderr);
+        assert_eq!(session_of(&sb, &id), None);
+        assert!(released(&sb, &id), "{code}: its end is a release");
+    }
+}
+
+/// H121: `ws release --undo` during a session whose command then exits 127
+/// keeps the workspace. The session was read as never started and the
+/// release it had replaced was put back, so the undo was lost.
+#[test]
+fn undo_during_a_session_that_ends_127_keeps_the_workspace() {
+    if !user_systemd("undo-127") {
+        return;
+    }
+    let sb = Sandbox::new("ws-run-undo-127");
+    let tree = sb.tree("w1");
+    let id = sb.adopt(&tree);
+    assert_eq!(sb.ckpt(&["ws", "release", "w1"]).code, 0);
+    let stop = sb.0.join("stop");
+    let script = format!(
+        "while [ ! -e {} ]; do sleep 0.1; done; exit 127",
+        ws_sandbox::sh_quote(stop.to_str().unwrap())
     );
-    assert!(out.stderr.contains("did not start"), "{}", out.stderr);
+    let mut run = Command::new(ws_sandbox::BIN)
+        .current_dir(sb.project())
+        .args(["ws", "run", "w1", "--", "sh", "-c", &script])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_until("the session to be recorded", || {
+        session_of(&sb, &id).is_some()
+    });
+    assert!(!released(&sb, &id), "a session is use");
+    let undo = sb.ckpt(&["ws", "release", "w1", "--undo"]);
+    assert_eq!(undo.code, 0, "{}{}", undo.stdout, undo.stderr);
+    std::fs::write(&stop, "").unwrap();
+    assert_eq!(run.wait().unwrap().code(), Some(127));
     assert_eq!(session_of(&sb, &id), None);
-    assert!(!released(&sb, &id));
+    assert!(
+        !released(&sb, &id),
+        "the undo made during the session holds"
+    );
 }
 
 /// Re-review C: `ws release --undo` while the session runs keeps the

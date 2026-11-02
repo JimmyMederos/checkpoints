@@ -945,7 +945,9 @@ impl Registry {
 
     /// The session in `unit` never started (its scope never ran the
     /// command): clear it and put back the release it replaced. Nothing is
-    /// recorded as having happened.
+    /// recorded as having happened. A word given during the session is the
+    /// latest and stands: after `ws release --undo` the workspace is kept,
+    /// after `ws release` it is released.
     pub fn abandon_session(
         &self,
         workspace_id: &str,
@@ -953,9 +955,10 @@ impl Registry {
         released_before: Option<String>,
     ) -> Result<(), CheckpointError> {
         self.update("ws run", workspace_id, |record| {
-            if record.session.as_ref().is_some_and(|s| s.unit == unit) {
-                record.session = None;
-                record.released_at = released_before.clone();
+            if let Some(session) = record.session.take_if(|s| s.unit == unit) {
+                if !session.keep && record.released_at.is_none() {
+                    record.released_at = released_before.clone();
+                }
             }
             Ok(())
         })
