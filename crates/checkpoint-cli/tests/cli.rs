@@ -16,6 +16,8 @@ mod init;
 mod init_starter;
 #[path = "cli/json_errors.rs"]
 mod json_errors;
+#[path = "cli/key_routes.rs"]
+mod key_routes;
 #[path = "cli/prove.rs"]
 mod prove;
 #[path = "cli/restore.rs"]

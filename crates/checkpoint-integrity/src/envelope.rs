@@ -21,7 +21,10 @@
 
 use checkpoint_format::error::{key_error, refusal};
 use checkpoint_format::{CheckpointError, ErrorKind, JsonObject, JsonValue};
-use zeroize::Zeroizing;
+/// Re-exported: key material in this API ([`KeyRecipe`],
+/// [`derive_master_key`]) is held in zeroizing buffers, and callers name the
+/// type without depending on `zeroize` themselves.
+pub use zeroize::Zeroizing;
 
 use crate::b64;
 use crate::crypto;
@@ -46,7 +49,34 @@ pub trait KeyProvider {
         key_id: &JsonValue,
         key_version: &JsonValue,
     ) -> Result<Option<Vec<u8>>, CheckpointError>;
+
+    /// Another master key for (`key_id`, `key_version`) to try when the key
+    /// [`get_key`](Self::get_key) answered fails AEAD authentication on an
+    /// envelope: `attempt` counts from 0, and `None` ends the list (at most
+    /// [`MAX_FALLBACK_KEYS`] are asked for). The default offers none.
+    ///
+    /// A candidate is just another key. The envelope is opened with it through
+    /// the same HKDF and pinned-tag AES-256-GCM check; nothing is relaxed, and
+    /// when no candidate authenticates the open fails exactly as it would
+    /// have without them. The CLI uses this for the retired derivations of
+    /// the operator's key input (H125), so a provider can derive candidates
+    /// lazily: none is asked for unless the first key has already failed.
+    fn fallback_key(
+        &self,
+        _key_id: &JsonValue,
+        _key_version: &JsonValue,
+        _attempt: usize,
+    ) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// Told that fallback `attempt` (see [`fallback_key`](Self::fallback_key))
+    /// opened an envelope the first key could not. The default ignores it.
+    fn fallback_opened(&self, _key_id: &JsonValue, _key_version: &JsonValue, _attempt: usize) {}
 }
+
+/// The most fallback keys [`open_value`] asks a provider for, per envelope.
+pub const MAX_FALLBACK_KEYS: usize = 4;
 
 /// `staticKeyProvider(keys)`: the reference in-memory provider.
 /// `keys` is `(key_id, key_version_string) -> 32 bytes`.
@@ -81,6 +111,20 @@ impl StaticKeyProvider {
             Zeroizing::new(key.to_vec()),
         ));
         self
+    }
+}
+
+impl StaticKeyProvider {
+    /// Whether a key is held under (`key_id`, `String(key_version)`), without
+    /// copying it out.
+    pub fn holds(&self, key_id: &JsonValue, key_version: &JsonValue) -> bool {
+        let Some(id) = key_id.as_str() else {
+            return false;
+        };
+        let version = js_string(key_version);
+        self.table
+            .iter()
+            .any(|(kid, ver, _)| kid == id && *ver == version)
     }
 }
 
@@ -259,23 +303,217 @@ pub fn same_secret(a: &str, b: &str) -> bool {
 pub enum KeyDerivation {
     /// Exactly 32 raw bytes used directly as the master key.
     Raw,
+    /// Strict canonical base64 text of exactly 32 bytes, decoded and used
+    /// directly as the master key.
+    Base64,
     /// Anything else, scrypt-stretched against the store's KDF salt.
     Scrypt,
 }
 
-/// The decision core of `loadKeyProvider(flags, kdf)`
-/// exactly 32 raw bytes is a real key
-/// ("raw"); ANYTHING ELSE — a base64 string, a typed passphrase — is
-/// stretched with scrypt against the store's own salt ("scrypt"), because
-/// 32 typed characters are not 32 bytes of entropy. Refusals:
+impl KeyDerivation {
+    /// The name the refusal details and docs use.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            KeyDerivation::Raw => "raw",
+            KeyDerivation::Base64 => "base64",
+            KeyDerivation::Scrypt => "scrypt",
+        }
+    }
+}
+
+/// How one key input becomes a master key, decided before any scrypt work
+/// runs: the key itself, or the passphrase to stretch.
 ///
-/// - `env/bad-kdf-salt` when the stored KDF salt is under 16 bytes
-/// - `cli/bad-key` when derived material is not 32 bytes — unreachable
-///   through this helper (scrypt output length is requested at 32), kept
-///   as a guard.
+/// `Debug` is REDACTED: a recipe holds key material or a passphrase.
+#[derive(Clone)]
+pub enum KeyRecipe {
+    /// These 32 bytes are the master key.
+    Raw(Zeroizing<Vec<u8>>),
+    /// Stretch this passphrase with scrypt against the store's salt.
+    Scrypt(Zeroizing<String>),
+}
+
+impl std::fmt::Debug for KeyRecipe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            KeyRecipe::Raw(_) => "KeyRecipe::Raw(..)",
+            KeyRecipe::Scrypt(_) => "KeyRecipe::Scrypt(..)",
+        })
+    }
+}
+
+impl KeyRecipe {
+    /// Whether both recipes give the same master key without deriving it
+    /// (constant-time over the material).
+    pub fn same_as(&self, other: &KeyRecipe) -> bool {
+        match (self, other) {
+            (KeyRecipe::Raw(a), KeyRecipe::Raw(b)) => crypto::same_secret(a, b),
+            (KeyRecipe::Scrypt(a), KeyRecipe::Scrypt(b)) => {
+                crypto::same_secret(a.as_bytes(), b.as_bytes())
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The text a key input is read as: the bytes as UTF-8 (a byte that is not
+/// becomes U+FFFD) with surrounding whitespace, a trailing newline included,
+/// trimmed.
+fn key_text(input: &[u8]) -> Zeroizing<String> {
+    // The lossy conversion copies the input when it is not UTF-8: hold that
+    // copy in a zeroizing buffer too.
+    let whole = Zeroizing::new(String::from_utf8_lossy(input).into_owned());
+    Zeroizing::new(whole.trim().to_string())
+}
+
+/// Whether `input` could have been the value of an environment variable as
+/// the CLI reads one (valid UTF-8, no NUL): only such input was ever read
+/// by the retired environment rule.
+fn could_be_environment_value(input: &[u8]) -> bool {
+    std::str::from_utf8(input).is_ok() && !input.contains(&0)
+}
+
+/// THE store key rule (H125), the same for `--key-file` (the file's bytes)
+/// and `CHECKPOINT_ENV_KEY` (the variable's bytes):
 ///
-/// Trimming and base64-decoding of operator input stay at the process
-/// boundary (the CLI).
+/// 1. exactly 32 bytes are the key, used as they are ([`KeyDerivation::Raw`]);
+/// 2. otherwise the input is read as text and trimmed of surrounding
+///    whitespace; text that is strict canonical base64 (standard alphabet,
+///    `=` padding, nothing else) of exactly 32 bytes is decoded and those
+///    bytes are the key ([`KeyDerivation::Base64`]);
+/// 3. anything else is a passphrase, stretched with scrypt against the
+///    store's own salt ([`KeyDerivation::Scrypt`]), because typed characters
+///    are not key bytes.
+///
+/// No lenient decoding: a passphrase that merely contains 43 or 44 base64
+/// characters among others is a passphrase.
+pub fn key_recipe(input: &[u8]) -> (KeyRecipe, KeyDerivation) {
+    if input.len() == KEY_BYTES {
+        return (
+            KeyRecipe::Raw(Zeroizing::new(input.to_vec())),
+            KeyDerivation::Raw,
+        );
+    }
+    let text = key_text(input);
+    if let Some(bytes) = b64::decode_strict(&text).filter(|bytes| bytes.len() == KEY_BYTES) {
+        return (KeyRecipe::Raw(bytes), KeyDerivation::Base64);
+    }
+    (KeyRecipe::Scrypt(text), KeyDerivation::Scrypt)
+}
+
+/// A retired key rule, kept only to open stores sealed under it (H125).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyKeyRule {
+    /// The old `CHECKPOINT_ENV_KEY` reading: the trimmed text base64-decoded
+    /// LENIENTLY (characters outside the alphabet skipped) and used raw when
+    /// that gave 32 bytes, else the text stretched with scrypt. So a
+    /// passphrase with 43 or 44 base64 characters was used unstretched, and
+    /// a 32-character passphrase was stretched.
+    EnvironmentLenientBase64,
+    /// The old `--key-file` reading: exactly 32 bytes raw, else the trimmed
+    /// text stretched with scrypt. So base64 key text was stretched as a
+    /// passphrase instead of decoded.
+    KeyFileRawOrScrypt,
+}
+
+impl LegacyKeyRule {
+    /// What the rule did, in the words of a one-line operator warning.
+    pub fn describe(self) -> &'static str {
+        match self {
+            LegacyKeyRule::EnvironmentLenientBase64 => {
+                "the retired CHECKPOINT_ENV_KEY rule (lenient base64: characters outside the alphabet skipped, 32 decoded bytes used raw, everything else stretched)"
+            }
+            LegacyKeyRule::KeyFileRawOrScrypt => {
+                "the retired --key-file rule (only exactly 32 raw bytes used as they are; base64 text stretched with scrypt)"
+            }
+        }
+    }
+
+    fn recipe(self, input: &[u8]) -> KeyRecipe {
+        let text = key_text(input);
+        match self {
+            LegacyKeyRule::EnvironmentLenientBase64 => {
+                let decoded = Zeroizing::new(b64::decode_lenient(&text));
+                if decoded.len() == KEY_BYTES {
+                    KeyRecipe::Raw(decoded)
+                } else {
+                    KeyRecipe::Scrypt(text)
+                }
+            }
+            LegacyKeyRule::KeyFileRawOrScrypt if input.len() == KEY_BYTES => {
+                KeyRecipe::Raw(Zeroizing::new(input.to_vec()))
+            }
+            LegacyKeyRule::KeyFileRawOrScrypt => KeyRecipe::Scrypt(text),
+        }
+    }
+}
+
+/// The retired readings of `input` that give a DIFFERENT key from
+/// [`key_recipe`]'s, each once, in a fixed order: the candidates to try
+/// when the documented key fails to authenticate a sealed value. Nothing is
+/// derived here. Both readings are offered whichever route the input came
+/// by (the same key text may have been sealed through the other route),
+/// except that the old environment reading is offered only for input an
+/// environment variable could hold (valid UTF-8, no NUL), so a binary key
+/// file never gets one. For any input at most one survives (32 bytes differ
+/// only under the old environment rule, strict base64 text only under the
+/// old file rule, other text only under the old environment rule), so the
+/// fallback costs at most one extra scrypt.
+pub fn legacy_key_recipes(input: &[u8]) -> Vec<(LegacyKeyRule, KeyRecipe)> {
+    let (primary, _) = key_recipe(input);
+    let mut out: Vec<(LegacyKeyRule, KeyRecipe)> = Vec::new();
+    let rules: &[LegacyKeyRule] = if could_be_environment_value(input) {
+        &[
+            LegacyKeyRule::EnvironmentLenientBase64,
+            LegacyKeyRule::KeyFileRawOrScrypt,
+        ]
+    } else {
+        &[LegacyKeyRule::KeyFileRawOrScrypt]
+    };
+    for &rule in rules {
+        let recipe = rule.recipe(input);
+        if !recipe.same_as(&primary) && !out.iter().any(|(_, seen)| seen.same_as(&recipe)) {
+            out.push((rule, recipe));
+        }
+    }
+    out
+}
+
+/// Turn a recipe into the master key: raw bytes as they are, a passphrase
+/// through [`key_from_passphrase`] (salt and cost parameters checked first).
+pub fn derive_master_key(
+    recipe: &KeyRecipe,
+    kdf_salt: &[u8],
+    n: u64,
+    r: u32,
+    p: u32,
+) -> Result<Zeroizing<Vec<u8>>, CheckpointError> {
+    let (derived, derivation) = match recipe {
+        KeyRecipe::Raw(bytes) => (bytes.clone(), "raw"),
+        KeyRecipe::Scrypt(text) => (
+            Zeroizing::new(key_from_passphrase(text, kdf_salt, n, r, p)?),
+            "scrypt",
+        ),
+    };
+    if derived.len() != KEY_BYTES {
+        return Err(refusal(
+            "cli/bad-key",
+            format!("derived env key must be 32 bytes; got {}", derived.len()),
+            JsonObject::from([
+                ("length", JsonValue::Int(derived.len() as i64)),
+                ("derivation", JsonValue::from(derivation)),
+            ]),
+        ));
+    }
+    Ok(derived)
+}
+
+/// [`key_recipe`] and [`derive_master_key`] in one call, for a caller that
+/// has the store's KDF salt and cost parameters in hand. (The CLI calls the
+/// two halves itself so it reads `settings.env_key_kdf` only when scrypt
+/// runs.) Refusals: `env/bad-kdf-salt` (stored salt under 16 bytes) and
+/// `env/bad-kdf-params` when the input is stretched, and `cli/bad-key` when
+/// derived material is not 32 bytes (unreachable, kept as a guard).
 pub fn key_material_from_input(
     material: &[u8],
     kdf_salt: &[u8],
@@ -283,27 +521,8 @@ pub fn key_material_from_input(
     r: u32,
     p: u32,
 ) -> Result<(Zeroizing<Vec<u8>>, KeyDerivation), CheckpointError> {
-    if material.len() == KEY_BYTES {
-        return Ok((Zeroizing::new(material.to_vec()), KeyDerivation::Raw));
-    }
-    let derived = Zeroizing::new(key_from_passphrase(
-        &String::from_utf8_lossy(material),
-        kdf_salt,
-        n,
-        r,
-        p,
-    )?);
-    if derived.len() != KEY_BYTES {
-        return Err(refusal(
-            "cli/bad-key",
-            format!("derived env key must be 32 bytes; got {}", derived.len()),
-            JsonObject::from([
-                ("length", JsonValue::Int(derived.len() as i64)),
-                ("derivation", JsonValue::from("scrypt")),
-            ]),
-        ));
-    }
-    Ok((derived, KeyDerivation::Scrypt))
+    let (recipe, derivation) = key_recipe(material);
+    Ok((derive_master_key(&recipe, kdf_salt, n, r, p)?, derivation))
 }
 
 /// `entryLabel(name, scope, captureId)` — feeds BOTH the HKDF info and the
@@ -432,7 +651,7 @@ pub fn open_value(
     // The whole decode body sits inside one try: any structural failure
     // (non-string fields included) is re-raised
     // as env/authentication-failed rather than escaping as a raw error.
-    let open = || -> Result<Vec<u8>, CheckpointError> {
+    let open = |master: &[u8]| -> Result<Vec<u8>, CheckpointError> {
         let (Some(salt_t), Some(nonce_t), Some(tag_t), Some(ct_t)) = (
             field(envelope, "salt").and_then(JsonValue::as_str),
             field(envelope, "nonce").and_then(JsonValue::as_str),
@@ -477,12 +696,6 @@ pub fn open_value(
         }
         let label = entry_label(name, scope, capture_id);
         let info = format!("checkpoint-engine/env/v1|{label}");
-        let key = Zeroizing::new(crypto::hkdf_sha256(
-            &master,
-            &salt,
-            info.as_bytes(),
-            KEY_BYTES,
-        ));
         let aad = additional_data(key_id, key_version, &label, &salt).map_err(|_| {
             authentication_failed(
                 key_id,
@@ -492,23 +705,51 @@ pub fn open_value(
                 "canonical/undefined: envelope key id/version absent",
             )
         })?;
-        let key: [u8; 32] = key.as_slice().try_into().expect("HKDF length");
         let nonce: [u8; 12] = nonce.try_into().expect("checked above");
         let tag: [u8; 16] = tag.try_into().expect("checked above");
         let ciphertext = b64::decode_lenient(ct_t);
-        crypto::gcm256_open(&key, &nonce, &aad, &ciphertext, &tag).ok_or_else(|| {
-            authentication_failed(
-                key_id,
-                key_version,
-                name,
-                scope,
-                // The crypto library's error text is not reproduced (the
-                // code and structured detail are what consumers match on).
-                "aes-256-gcm authentication failed",
-            )
-        })
+        // One AEAD check per candidate master key: the provider's key, then
+        // any fallback it offers once that one fails (H125). Each candidate
+        // goes through the full HKDF and pinned-tag check; the first that
+        // authenticates wins, and none authenticating is the same failure
+        // as without fallbacks.
+        let try_master = |master: &[u8]| -> Option<Vec<u8>> {
+            let key = Zeroizing::new(crypto::hkdf_sha256(
+                master,
+                &salt,
+                info.as_bytes(),
+                KEY_BYTES,
+            ));
+            let key: [u8; 32] = key.as_slice().try_into().expect("HKDF length");
+            crypto::gcm256_open(&key, &nonce, &aad, &ciphertext, &tag)
+        };
+        if let Some(plaintext) = try_master(master) {
+            return Ok(plaintext);
+        }
+        for attempt in 0..MAX_FALLBACK_KEYS {
+            let Some(candidate) = provider.fallback_key(key_id, key_version, attempt) else {
+                break;
+            };
+            let candidate = Zeroizing::new(candidate);
+            if candidate.len() != KEY_BYTES {
+                continue;
+            }
+            if let Some(plaintext) = try_master(&candidate) {
+                provider.fallback_opened(key_id, key_version, attempt);
+                return Ok(plaintext);
+            }
+        }
+        Err(authentication_failed(
+            key_id,
+            key_version,
+            name,
+            scope,
+            // The crypto library's error text is not reproduced (the
+            // code and structured detail are what consumers match on).
+            "aes-256-gcm authentication failed",
+        ))
     };
-    let opened = open()?;
+    let opened = open(&master)?;
     Ok(opened)
 }
 
