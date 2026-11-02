@@ -33,13 +33,13 @@ Replace the example binary paths and SHA labels with the builds being tested.
 To build a CLI, for example:
 
 ```sh
-CARGO_TARGET_DIR=/path/on/a/local/disk cargo build --locked --release -p checkpoint-cli -j2
+CARGO_TARGET_DIR="$WORK/perf-harness-target" cargo build --locked --release -p checkpoint-cli -j2
 ```
 
 For a runnable same-binary correctness check with tiny fixtures:
 
 ```sh
-/path/on/a/local/disk /path/on/a/local/disk /path/on/a/local/disk /path/on/a/local/disk 'same binary control' 'same binary control' 2 --smoke
+"$WORK/perf-harness-target/perf-harness" "$WORK/perf-results" "$WORK/perf-harness-target/release/ckpt" "$WORK/perf-harness-target/release/ckpt" 'same binary control' 'same binary control' 2 --smoke
 ```
 
 Windows PowerShell, keeping build and fixture output on E: (create only these
@@ -197,7 +197,7 @@ median calculation, incomplete samples, refused links, failed child status and
 preserved diagnostic paths. Tests impose no timing threshold.
 
 ```sh
-CARGO_TARGET_DIR=/path/on/a/local/disk cargo test --locked -p checkpoint-cli --test perf_harness -j2 -- --nocapture
+CARGO_TARGET_DIR="$WORK/perf-harness-target" cargo test --locked -p checkpoint-cli --test perf_harness -j2 -- --nocapture
 rustc --edition=2021 --test -D warnings scripts/perf/main.rs -o /path/on/a/local/disk
 /path/on/a/local/disk
 ```
