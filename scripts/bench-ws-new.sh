@@ -131,8 +131,8 @@ run_variant() {
 discard_all() {
   rm -rf "$scratch/src.ws"
   git -C "$scratch/src" worktree prune
-  git -C "$scratch/src" for-each-ref --format='%(refname:short)' refs/heads/ |
-    grep -E '^b[0-9]+$' | xargs -r git -C "$scratch/src" branch -q -D
+  { git -C "$scratch/src" for-each-ref --format='%(refname:short)' refs/heads/ |
+    grep -E '^b[0-9]+$' || true; } | xargs -r git -C "$scratch/src" branch -q -D
   rm -f "$scratch/src/.checkpoints/workspaces/"ws-*.json
 }
 
