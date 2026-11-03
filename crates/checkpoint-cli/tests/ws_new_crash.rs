@@ -27,8 +27,16 @@ fn kill(w: &World, seam: &str, extra: &[&str]) {
     let mut args = vec!["ws", "new", "agent"];
     args.extend_from_slice(extra);
     let out = w.ckpt_crash(seam, &args);
-    assert_ne!(out.code, 0, "{seam}: did not crash: {}{}", out.stdout, out.stderr);
-    assert!(out.stdout.contains(&format!("CRASH-POINT {seam}")), "{seam}: {}", out.stdout);
+    assert_ne!(
+        out.code, 0,
+        "{seam}: did not crash: {}{}",
+        out.stdout, out.stderr
+    );
+    assert!(
+        out.stdout.contains(&format!("CRASH-POINT {seam}")),
+        "{seam}: {}",
+        out.stdout
+    );
 }
 
 fn finish_and_check(w: &World, seam: &str) {
@@ -40,7 +48,11 @@ fn finish_and_check(w: &World, seam: &str) {
     assert_eq!(out.code_word(), "ws/new-interrupted", "{seam}");
     let out = w.ckpt(&["ws", "new", "agent", "--continue", "--json"]);
     assert_eq!(out.code, 0, "{seam}: {}{}", out.stdout, out.stderr);
-    assert_eq!(text(&out.json(), &["workspace", "state"]), "ready", "{seam}");
+    assert_eq!(
+        text(&out.json(), &["workspace", "state"]),
+        "ready",
+        "{seam}"
+    );
     assert_eq!(snapshot(&ws), w.git_checkout_snapshot(&commit), "{seam}");
     assert_eq!(w.git(&ws, &["status", "--porcelain"]), "", "{seam}");
     assert_eq!(w.git(&ws, &["rev-parse", "HEAD"]).trim(), commit, "{seam}");
@@ -93,7 +105,11 @@ fn an_unplaced_run_is_abandoned_without_a_trace() {
         let out = w.ckpt(&["ws", "new", "agent", "--abandon"]);
         assert_eq!(out.code, 0, "{seam}: {}{}", out.stdout, out.stderr);
         assert!(w.records().is_empty(), "{seam}");
-        assert!(w.ws_root_names().is_empty(), "{seam}: {:?}", w.ws_root_names());
+        assert!(
+            w.ws_root_names().is_empty(),
+            "{seam}: {:?}",
+            w.ws_root_names()
+        );
         let branches = w.git(&w.proj(), &["branch", "--list"]);
         assert!(!branches.contains("agent"), "{seam}: {branches}");
         // And the name is free again.
@@ -116,7 +132,10 @@ fn a_placed_run_is_not_abandoned() {
 /// The slow path (a conversion applies) has the same windows.
 #[test]
 fn the_git_path_recovers_too() {
-    for seam in ["ws-new:intent-recorded", "ws-new:attached-record-unfinished"] {
+    for seam in [
+        "ws-new:intent-recorded",
+        "ws-new:attached-record-unfinished",
+    ] {
         let w = World::new("slowcrash");
         write(&w.proj(), ".gitattributes", "*.txt eol=crlf\n");
         write(&w.proj(), "lines.txt", "a\nb\n");

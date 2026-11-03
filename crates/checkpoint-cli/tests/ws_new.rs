@@ -24,18 +24,36 @@ fn method(doc: &checkpoint_format::JsonValue) -> &str {
 /// its index is git's.
 fn assert_exact(w: &World, ws: &std::path::Path, commit: &str) {
     let reference = w.git_checkout_snapshot(commit);
-    assert_eq!(snapshot(ws), reference, "the tree differs from git's checkout");
-    assert_eq!(w.git(ws, &["status", "--porcelain"]), "", "git status is not clean");
+    assert_eq!(
+        snapshot(ws),
+        reference,
+        "the tree differs from git's checkout"
+    );
+    assert_eq!(
+        w.git(ws, &["status", "--porcelain"]),
+        "",
+        "git status is not clean"
+    );
     assert_eq!(w.git(ws, &["diff"]), "");
     assert_eq!(w.git(ws, &["diff", "--cached"]), "");
     let ours = w.staged(ws);
     let dir = w.base.join("reference-index");
     w.git(
         &w.proj(),
-        &["worktree", "add", "-q", "--detach", dir.to_str().unwrap(), commit],
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            dir.to_str().unwrap(),
+            commit,
+        ],
     );
     let theirs = w.staged(&dir);
-    w.git(&w.proj(), &["worktree", "remove", "--force", dir.to_str().unwrap()]);
+    w.git(
+        &w.proj(),
+        &["worktree", "remove", "--force", dir.to_str().unwrap()],
+    );
     assert_eq!(ours, theirs, "the index differs from git's");
 }
 
@@ -45,8 +63,14 @@ fn from_head_it_is_git_s_checkout_clean_and_registered() {
     let head = w.git(&w.proj(), &["rev-parse", "HEAD"]).trim().to_string();
     let doc = w.new_ws(&["agent-1"]);
     assert_eq!(method(&doc), "fast", "{doc:?}");
-    assert_eq!(get(&doc, &["imported"]), &checkpoint_format::JsonValue::Bool(true));
-    assert_eq!(get(&doc, &["index_prepared"]), &checkpoint_format::JsonValue::Bool(true));
+    assert_eq!(
+        get(&doc, &["imported"]),
+        &checkpoint_format::JsonValue::Bool(true)
+    );
+    assert_eq!(
+        get(&doc, &["index_prepared"]),
+        &checkpoint_format::JsonValue::Bool(true)
+    );
     assert_eq!(text(&doc, &["commit"]), head);
     let ws = w.ws("agent-1");
     assert_eq!(text(&doc, &["workspace", "path"]), ws.to_str().unwrap());
@@ -57,7 +81,10 @@ fn from_head_it_is_git_s_checkout_clean_and_registered() {
     assert_eq!(w.git(&ws, &["branch", "--show-current"]).trim(), "agent-1");
     assert_eq!(w.git(&ws, &["rev-parse", "HEAD"]).trim(), head);
     let list = w.git(&w.proj(), &["worktree", "list", "--porcelain"]);
-    assert!(list.contains(&format!("worktree {}", ws.display())), "{list}");
+    assert!(
+        list.contains(&format!("worktree {}", ws.display())),
+        "{list}"
+    );
     // The marker is there and git does not offer it.
     assert!(ws.join(".checkpoint-workspace").is_file());
     // ws list shows it.
@@ -74,22 +101,36 @@ fn from_head_it_is_git_s_checkout_clean_and_registered() {
 fn the_second_workspace_of_a_tree_imports_nothing() {
     let w = World::new("warm");
     let first = w.new_ws(&["a", "--no-sync"]);
-    assert_eq!(get(&first, &["imported"]), &checkpoint_format::JsonValue::Bool(true));
+    assert_eq!(
+        get(&first, &["imported"]),
+        &checkpoint_format::JsonValue::Bool(true)
+    );
     let second = w.new_ws(&["b", "--no-sync"]);
-    assert_eq!(get(&second, &["imported"]), &checkpoint_format::JsonValue::Bool(false));
+    assert_eq!(
+        get(&second, &["imported"]),
+        &checkpoint_format::JsonValue::Bool(false)
+    );
     assert_eq!(
         text(&first, &["checkpoint"]),
         text(&second, &["checkpoint"]),
         "one checkpoint per tree"
     );
-    assert_eq!(get(&second, &["synced"]), &checkpoint_format::JsonValue::Bool(false));
+    assert_eq!(
+        get(&second, &["synced"]),
+        &checkpoint_format::JsonValue::Bool(false)
+    );
     let head = w.git(&w.proj(), &["rev-parse", "HEAD"]).trim().to_string();
     assert_exact(&w, &w.ws("b"), &head);
     // A damaged cache entry is a miss, never a wrong tree.
     let cache = w.store().join("cache");
     for entry in fs::read_dir(&cache).unwrap() {
         let path = entry.unwrap().path();
-        if path.file_name().unwrap().to_string_lossy().starts_with("git-tree-") {
+        if path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("git-tree-")
+        {
             // The binding digest no longer matches what the tree reads.
             let mut text = fs::read_to_string(&path).unwrap();
             let key = text.find("\"binding\"").expect("a binding");
@@ -100,14 +141,20 @@ fn the_second_workspace_of_a_tree_imports_nothing() {
         }
     }
     let third = w.new_ws(&["c", "--no-sync"]);
-    assert_eq!(get(&third, &["imported"]), &checkpoint_format::JsonValue::Bool(true));
+    assert_eq!(
+        get(&third, &["imported"]),
+        &checkpoint_format::JsonValue::Bool(true)
+    );
     assert_exact(&w, &w.ws("c"), &head);
 }
 
 #[test]
 fn another_rev_and_detach() {
     let w = World::new("rev");
-    let one = w.git(&w.proj(), &["rev-parse", "HEAD~1"]).trim().to_string();
+    let one = w
+        .git(&w.proj(), &["rev-parse", "HEAD~1"])
+        .trim()
+        .to_string();
     // A revision the in-process reader leaves to git.
     let doc = w.new_ws(&["old", "--rev", "HEAD~1", "--no-sync"]);
     assert_eq!(text(&doc, &["commit"]), one);
@@ -133,7 +180,10 @@ fn another_rev_and_detach() {
         path.to_str().unwrap(),
     ]);
     assert_eq!(text(&doc, &["branch"]), "feature/x");
-    assert_eq!(w.git(&path, &["branch", "--show-current"]).trim(), "feature/x");
+    assert_eq!(
+        w.git(&path, &["branch", "--show-current"]).trim(),
+        "feature/x"
+    );
     assert_exact(&w, &path, &one);
     // A revision that names nothing.
     let out = w.ckpt(&["ws", "new", "nope", "--rev", "no-such-thing"]);
@@ -168,7 +218,10 @@ fn refusals_write_nothing() {
     assert_eq!(w.records().len(), before);
     assert_eq!(w.ws_root_names(), ["there"]);
     let branches = w.git(&w.proj(), &["branch", "--list"]);
-    assert!(!branches.contains("dry") && !branches.contains("there"), "{branches}");
+    assert!(
+        !branches.contains("dry") && !branches.contains("there"),
+        "{branches}"
+    );
     // A name already registered.
     w.new_ws(&["one", "--no-sync"]);
     let out = w.ckpt(&["ws", "new", "one", "--branch", "other"]);
@@ -183,7 +236,12 @@ fn a_gitlink_is_an_empty_directory_as_git_makes_it() {
     let head = w.git(&proj, &["rev-parse", "HEAD"]).trim().to_string();
     w.git(
         &proj,
-        &["update-index", "--add", "--cacheinfo", &format!("160000,{head},vendor/sub")],
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{head},vendor/sub"),
+        ],
     );
     w.git(&proj, &["commit", "-q", "-m", "with a gitlink"]);
     let commit = w.git(&proj, &["rev-parse", "HEAD"]).trim().to_string();
@@ -221,7 +279,11 @@ fn checkout_conversions_take_the_git_path_and_stay_exact() {
             w.git(&w.proj(), &["config", "filter.upper.clean", "tr A-Z a-z"]);
         }),
         ("global-attributes", &|w: &World| {
-            write(&w.base.join("home"), ".config/git/attributes", "*.rs filter=lfs\n");
+            write(
+                &w.base.join("home"),
+                ".config/git/attributes",
+                "*.rs filter=lfs\n",
+            );
         }),
     ];
     for (tag, setup) in cases {
@@ -284,7 +346,10 @@ fn save_reclaim_restore_round_trip() {
     assert!(!ws.exists());
     let out = w.ckpt(&["ws", "restore", "life", "--yes", "--json"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
-    assert_eq!(fs::read_to_string(ws.join("notes/todo.md")).unwrap(), "keep me\n");
+    assert_eq!(
+        fs::read_to_string(ws.join("notes/todo.md")).unwrap(),
+        "keep me\n"
+    );
     assert_eq!(w.git(&ws, &["status", "--porcelain"]), status);
     assert_eq!(w.git(&ws, &["branch", "--show-current"]).trim(), "life");
 }

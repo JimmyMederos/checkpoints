@@ -22,9 +22,8 @@ pub struct Out {
 
 impl Out {
     pub fn json(&self) -> checkpoint_format::JsonValue {
-        checkpoint_format::parse_json(&self.stdout).unwrap_or_else(|err| {
-            panic!("not json ({err:?}): {}\n{}", self.stdout, self.stderr)
-        })
+        checkpoint_format::parse_json(&self.stdout)
+            .unwrap_or_else(|err| panic!("not json ({err:?}): {}\n{}", self.stdout, self.stderr))
     }
 
     /// The refusal code of a failed run (`[code]` in text, `"code"` in
@@ -99,7 +98,11 @@ impl World {
         write(&proj, "data/blob.bin", &"\u{1}\u{2}binary\n".repeat(1000));
         std::os::unix::fs::symlink("src/main.rs", proj.join("main-link")).unwrap();
         std::os::unix::fs::symlink("../nowhere", proj.join("data/dangling")).unwrap();
-        write(&proj, ".gitattributes", "* text=auto\n*.md text eol=lf\n*.bin binary\n");
+        write(
+            &proj,
+            ".gitattributes",
+            "* text=auto\n*.md text eol=lf\n*.bin binary\n",
+        );
         world.git(&proj, &["add", "-A"]);
         world.git(&proj, &["commit", "-q", "-m", "one"]);
         write(&proj, "src/main.rs", "fn main() { println!(\"two\"); }\n");
@@ -107,7 +110,13 @@ impl World {
         world.git(&proj, &["add", "-A"]);
         world.git(&proj, &["commit", "-q", "-m", "two"]);
         world.git(&proj, &["tag", "-a", "-m", "v1", "v1", "HEAD~1"]);
-        let out = world.ckpt(&["init", "--project", "demo", "--root", proj.to_str().unwrap()]);
+        let out = world.ckpt(&[
+            "init",
+            "--project",
+            "demo",
+            "--root",
+            proj.to_str().unwrap(),
+        ]);
         assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
         // The store and the starter ignore file are not the project's.
         let exclude = proj.join(".git/info/exclude");
@@ -212,10 +221,20 @@ impl World {
         let _ = fs::remove_dir_all(&dir);
         self.git(
             &self.proj(),
-            &["worktree", "add", "-q", "--detach", dir.to_str().unwrap(), commit],
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                dir.to_str().unwrap(),
+                commit,
+            ],
         );
         let snap = snapshot(&dir);
-        self.git(&self.proj(), &["worktree", "remove", "--force", dir.to_str().unwrap()]);
+        self.git(
+            &self.proj(),
+            &["worktree", "remove", "--force", dir.to_str().unwrap()],
+        );
         snap
     }
 
@@ -291,7 +310,11 @@ pub fn snapshot(dir: &Path) -> Vec<(String, Entry)> {
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
             let path = entry.path();
-            let rel = path.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+            let rel = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
             if rel == ".git" || rel == ".checkpoint-workspace" {
                 continue;
             }

@@ -700,9 +700,9 @@ fn install_index(admin: &Path, bytes: &[u8], durable: bool) -> std::io::Result<(
         .write(true)
         .create_new(true)
         .open(&lock)?;
-    let written =
-        file.write_all(bytes)
-            .and_then(|()| if durable { file.sync_all() } else { Ok(()) });
+    let written = file
+        .write_all(bytes)
+        .and_then(|()| if durable { file.sync_all() } else { Ok(()) });
     drop(file);
     if let Err(err) = written {
         let _ = std::fs::remove_file(&lock);

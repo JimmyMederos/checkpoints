@@ -1262,7 +1262,12 @@ impl Registry {
     /// unless its name is taken by a live workspace or its path is claimed by
     /// another record (`ws/name-taken`, `ws/new-path-claimed`).
     pub fn begin_create(&self, record: &Record) -> Result<(), CheckpointError> {
-        self.locked("ws-new", || {
+        self.locked("ws-new", || self.begin_create_locked(record))
+    }
+
+    /// [`Self::begin_create`] for a caller that already holds the store lock.
+    pub fn begin_create_locked(&self, record: &Record) -> Result<(), CheckpointError> {
+        {
             let listing = self.list()?;
             if let Some(other) = listing.records.iter().find(|r| {
                 r.workspace_id != record.workspace_id
@@ -1297,7 +1302,7 @@ impl Registry {
             }
             let authority = PlatformRootedDir::open(&self.store)?;
             self.write_record(&authority, record)
-        })
+        }
     }
 
     /// Remove the record of a `ws new` that never placed a tree (it never

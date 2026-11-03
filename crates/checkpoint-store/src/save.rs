@@ -24,4 +24,4 @@ pub use journey::{
     captured_files_lane, captured_files_lane_with_notices, save_journey, EnvJourneySpec,
     FilesJourneySpec, JourneyReceipt, Notice, SaveJourney, StateJourneySpec,
 };
-pub use prefix::{save_prefix, SaveArgs, SaveReceipt};
+pub use prefix::{save_onto_internal_head, save_prefix, SaveArgs, SaveReceipt};

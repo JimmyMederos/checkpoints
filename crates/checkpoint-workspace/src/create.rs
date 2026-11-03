@@ -757,6 +757,26 @@ pub fn plan(registry: &Registry, request: NewRequest) -> Result<NewPlan, Checkpo
     }
     let mut steps = vec![("plan.git", started.elapsed().as_millis() as u64)];
     let step = Instant::now();
+    // A staging directory a crashed run left before its record was written
+    // is named by no record: inert, and named here with its removal.
+    if let Ok(entries) = std::fs::read_dir(&parent) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(rest) = name.strip_prefix(STAGING_PREFIX) else {
+                continue;
+            };
+            let id: String = rest.chars().take(3 + 16).collect();
+            if !listing.records.iter().any(|r| r.workspace_id == id) {
+                let path = parent.join(&name);
+                notes.push(format!(
+                    "{} was left by an interrupted `ws new` that recorded nothing; nothing \
+                     reads it: `rm -rf -- {}`",
+                    path.display(),
+                    crate::restore::git::q(&path.to_string_lossy())
+                ));
+            }
+        }
+    }
     // 5. Fast or slow.
     let mut tree = None;
     if fallback.is_none() {
@@ -998,18 +1018,24 @@ pub fn execute(registry: &Registry, mut plan: NewPlan) -> Result<NewReport, Chec
     let mut timings: Vec<(&'static str, u64)> = std::iter::once(("plan", plan.plan_ms))
         .chain(plan.plan_steps.iter().copied())
         .collect();
-    let mut notes = plan.notes.clone();
+    let notes = plan.notes.clone();
     // The fast path's checkpoint comes first: the record names it, and an
     // import touches nothing outside the store.
     let mut source = None;
     if plan.method == Method::Fast && !resumed {
         let t = Instant::now();
-        source = Some(checkpoint_for(&mut plan, &mut notes)?);
+        source = Some(source_for(&mut plan)?);
         timings.push(("import", t.elapsed().as_millis() as u64));
     }
     let record = match &plan.resume {
         Some(record) => record.clone(),
-        None => new_record(&plan, source.as_ref().map(|s| s.0.as_str()))?,
+        None => new_record(
+            &plan,
+            match &source {
+                Some(Source::Cached(id, _)) => Some(id.as_str()),
+                _ => None,
+            },
+        )?,
     };
     let mut run = Run {
         registry,
@@ -1054,14 +1080,40 @@ fn checkpoint_for(
         &plan.request.project_root,
         tree,
     )?;
-    notes.push(format!(
+    notes.push(import_note(tree, &done));
+    Ok((done.checkpoint, manifest, true))
+}
+
+/// Where a fresh fast run's files come from.
+enum Source {
+    /// A checkpoint already holding the tree.
+    Cached(String, TreeManifest),
+    /// An import whose objects are stored and whose record is not written
+    /// yet (it is written with the intent, in one store lock).
+    Prepared(Box<import::Prepared>),
+}
+
+fn source_for(plan: &mut NewPlan) -> Result<Source, CheckpointError> {
+    if let Some((id, manifest)) = plan.cached.take() {
+        return Ok(Source::Cached(id, manifest));
+    }
+    let tree = plan.tree.as_ref().expect("a fast plan has its tree");
+    Ok(Source::Prepared(Box::new(import::import_blobs(
+        &plan.request.store,
+        plan.request.root_id.as_deref().unwrap_or(""),
+        &plan.request.project_root,
+        tree,
+    )?)))
+}
+
+fn import_note(tree: &GitTree, done: &import::Imported) -> String {
+    format!(
         "imported tree {} into the store: {} file(s), {} byte(s) in {} ms",
         short(&tree.tree.to_hex()),
         done.files + done.links,
         done.bytes,
         done.elapsed_ms
-    ));
-    Ok((done.checkpoint, manifest, true))
+    )
 }
 
 /// The `creating` record this run will write (not written here).
@@ -1278,7 +1330,7 @@ fn stat_rows(
 fn fast(
     run: &mut Run<'_>,
     resumed: bool,
-    source: Option<(String, TreeManifest, bool)>,
+    source: Option<Source>,
 ) -> Result<NewReport, CheckpointError> {
     let durable = run.plan.request.durability == Durability::Durable;
     let mut imported = false;
@@ -1309,80 +1361,154 @@ fn fast(
                 ),
             ));
         }
-        // 1. The checkpoint (a fresh run resolved it before its record).
-        let (id, manifest, fresh_import) = match source {
+        // 1. The checkpoint. A fresh run found it in the cache, or stored
+        // its objects already (its record is written below, with the
+        // intent); a resumed run looks again.
+        let source = match source {
             Some(source) => source,
             None => {
                 let t = Instant::now();
                 let mut notes = Vec::new();
-                let got = checkpoint_for(&mut run.plan, &mut notes)?;
+                let (id, manifest, fresh) = checkpoint_for(&mut run.plan, &mut notes)?;
                 run.notes.extend(notes);
                 run.timings.push(("import", t.elapsed().as_millis() as u64));
-                got
+                imported = fresh;
+                if run.create().checkpoint.as_deref() != Some(id.as_str()) {
+                    let op = run.create().op.clone();
+                    let (updated, ()) =
+                        run.registry
+                            .update("ws-new", &run.record.workspace_id, |r| {
+                                if r.state != STATE_CREATING
+                                    || r.create.as_ref().map(|c| &c.op) != Some(&op)
+                                {
+                                    return Err(fail(
+                                        "ws/busy",
+                                        "the ws new record changed under this run",
+                                    ));
+                                }
+                                r.base_checkpoint = Some(id.clone());
+                                if let Some(c) = r.create.as_mut() {
+                                    c.checkpoint = Some(id.clone());
+                                }
+                                Ok(())
+                            })?;
+                    run.record = updated;
+                }
+                Source::Cached(id, manifest)
             }
         };
-        imported = fresh_import;
-        checkpoint = Some(id.clone());
-        if resumed && run.create().checkpoint.as_deref() != Some(id.as_str()) {
-            let op = run.create().op.clone();
-            let (updated, ()) = run
-                .registry
-                .update("ws-new", &run.record.workspace_id, |r| {
-                    if r.state != STATE_CREATING || r.create.as_ref().map(|c| &c.op) != Some(&op) {
-                        return Err(fail("ws/busy", "the ws new record changed under this run"));
-                    }
-                    r.base_checkpoint = Some(id.clone());
-                    if let Some(c) = r.create.as_mut() {
-                        c.checkpoint = Some(id.clone());
-                    }
-                    Ok(())
-                })?;
-            run.record = updated;
-        }
-        // 2. Stage, mark, stat, sync; the intent record is written while the
-        // tree is (a fresh run), and must be durable before the rename.
+        let manifest = match &source {
+            Source::Cached(_, manifest) => manifest.clone(),
+            Source::Prepared(prepared) => prepared.manifest.clone(),
+        };
+        // 2. Stage, mark, stat, sync. A fresh run writes its record (and,
+        // after an import, the import's record and head, in the same store
+        // lock) while the tree is written; both are durable before the
+        // rename.
         let t = Instant::now();
         let tree = run.plan.tree.clone().expect("a fast plan has its tree");
         let registry = run.registry.clone();
-        let record = run.record.clone();
-        // With crash seams armed the record is written first, on this
+        let mut record = run.record.clone();
+        let request = run.plan.request.clone();
+        let intent_work = move || -> Result<(Record, Option<import::Imported>), CheckpointError> {
+            match source {
+                Source::Cached(id, _) => {
+                    record.base_checkpoint = Some(id.clone());
+                    if let Some(c) = record.create.as_mut() {
+                        c.checkpoint = Some(id);
+                    }
+                    if !resumed {
+                        registry.begin_create(&record)?;
+                    }
+                    Ok((record, None))
+                }
+                Source::Prepared(prepared) => {
+                    let done = import::publish(
+                        &request.store,
+                        request.project_id.as_deref().unwrap_or(""),
+                        request.root_id.as_deref().unwrap_or(""),
+                        *prepared,
+                        &mut |id| {
+                            record.base_checkpoint = Some(id.to_string());
+                            if let Some(c) = record.create.as_mut() {
+                                c.checkpoint = Some(id.to_string());
+                            }
+                            registry.begin_create_locked(&record)
+                        },
+                    )?;
+                    Ok((record, Some(done)))
+                }
+            }
+        };
+        // With crash seams armed the records are written first, on this
         // thread, so each seam names one state (and a seam never fires on a
         // thread that cannot write its announcement).
         let armed = std::env::var("CHECKPOINT_ALLOW_CRASH_POINTS").as_deref() == Ok("1");
-        let mut serial_ms = None;
-        if armed && !resumed {
+        let mut serial: Option<(
+            Result<(Record, Option<import::Imported>), CheckpointError>,
+            u64,
+        )> = None;
+        let mut pending = Some(intent_work);
+        if armed {
             let t = Instant::now();
-            registry.begin_create(&record)?;
-            serial_ms = Some(t.elapsed().as_millis() as u64);
-            crash_point("ws-new:intent-recorded");
+            let work = pending.take().expect("set above");
+            let done = work();
+            let failed = done.is_err();
+            serial = Some((done, t.elapsed().as_millis() as u64));
+            if failed {
+                let (done, _) = serial.take().expect("set above");
+                done?;
+            }
+            if !resumed {
+                crash_point("ws-new:intent-recorded");
+            }
         }
-        let (written, intent_ms) = std::thread::scope(|scope| {
-            let intent = (!resumed && !armed).then(|| {
+        let (written, intent_done) = std::thread::scope(|scope| {
+            let handle = pending.take().map(|work| {
                 scope.spawn(move || {
                     let t = Instant::now();
-                    let done = registry.begin_create(&record);
+                    let done = work();
                     (done, t.elapsed().as_millis() as u64)
                 })
             });
-            let mut intent = intent;
-            let mut intent_ms = None;
+            let mut handle = handle;
+            let mut intent_done = serial.take();
             let mut before_place = || -> Result<(), CheckpointError> {
-                if let Some(handle) = intent.take() {
-                    let (done, ms) = handle.join().unwrap_or_else(|_| {
+                if let Some(handle) = handle.take() {
+                    intent_done = Some(handle.join().unwrap_or_else(|_| {
                         (Err(fail("ws/new-intent", "the record writer panicked")), 0)
-                    });
-                    intent_ms = Some(ms);
-                    done?;
+                    }));
                 }
-                Ok(())
+                match &intent_done {
+                    Some((Err(err), _)) => Err(err.clone()),
+                    _ => Ok(()),
+                }
             };
             let written = stage_and_place(run, &tree, &manifest, durable, &mut before_place);
             // A failure before the join: still wait for the writer, so its
             // record is known to exist (or not) before it is discarded.
             let _ = before_place();
-            (written, intent_ms)
+            (written, intent_done)
         });
-        if let Some(ms) = intent_ms.or(serial_ms) {
+        let mut intent_ms = None;
+        if let Some((done, ms)) = intent_done {
+            intent_ms = Some(ms);
+            match done {
+                Ok((record, done)) => {
+                    run.record = record;
+                    if let Some(done) = done {
+                        imported = true;
+                        run.notes.push(import_note(&tree, &done));
+                    }
+                }
+                Err(err) => {
+                    let _ = run.remove_staging();
+                    return Err(err);
+                }
+            }
+        }
+        checkpoint = run.create().checkpoint.clone();
+        if let Some(ms) = intent_ms {
             run.timings.push(("intent", ms));
         }
         let (report, index_bytes, laps) = match written {

@@ -44,7 +44,7 @@ use checkpoint_gitread::{GitRepo, Oid, TreeRow, MODE_EXEC, MODE_FILE, MODE_GITLI
 use checkpoint_history::StoreReader;
 use checkpoint_reconcile::manifest::ManifestEntry;
 use checkpoint_reconcile::TreeManifest;
-use checkpoint_store::{CreateOptions, HeadStore, MoveOptions, Publisher, SaveArgs};
+use checkpoint_store::{Publisher, SaveArgs};
 
 /// The head every import is saved on.
 pub const IMPORT_HEAD: &str = "git-imports";
@@ -405,7 +405,20 @@ pub struct Imported {
     pub elapsed_ms: u64,
 }
 
-/// Import `tree` into the store; see the module docs.
+/// An import whose objects are in the store (durable) and whose record is
+/// not written yet: [`publish`] writes it.
+pub struct Prepared {
+    pub manifest: TreeManifest,
+    /// The tree imported.
+    pub tree: GitTree,
+    payload: JsonValue,
+    content: HashMap<String, (String, u64)>,
+    pub report: Imported,
+    started: Instant,
+    now: String,
+}
+
+/// Import `tree` into the store: [`import_blobs`] then [`publish`].
 pub fn import(
     store: &Path,
     project_id: &str,
@@ -413,6 +426,20 @@ pub fn import(
     project_root: &Path,
     tree: &GitTree,
 ) -> Result<(Imported, TreeManifest), CheckpointError> {
+    let prepared = import_blobs(store, root_id, project_root, tree)?;
+    let manifest = prepared.manifest.clone();
+    let report = publish(store, project_id, root_id, prepared, &mut |_| Ok(()))?;
+    Ok((report, manifest))
+}
+
+/// Every blob of `tree` into the store's CAS (one batch, durable before
+/// this returns), and the files manifest that names them.
+pub fn import_blobs(
+    store: &Path,
+    root_id: &str,
+    project_root: &Path,
+    tree: &GitTree,
+) -> Result<Prepared, CheckpointError> {
     let started = Instant::now();
     let publisher = Publisher::open(store)?;
     let gitread_err = |row: &Row, err: checkpoint_gitread::CannotTell| {
@@ -497,27 +524,48 @@ pub fn import(
     payload.set("skipped", JsonValue::Array(Vec::new()));
     let payload = JsonValue::Object(payload);
     let manifest = TreeManifest::from_payload(&payload)?;
+    Ok(Prepared {
+        manifest,
+        tree: tree.clone(),
+        payload,
+        content,
+        report,
+        started,
+        now,
+    })
+}
 
-    // The record: the store's own save prefix (manifests, then the record,
-    // under the lock), the child of the previous import.
-    let heads = HeadStore::new(&publisher);
-    let reader = StoreReader::new(store);
-    let previous = if heads.exists(IMPORT_HEAD)? {
-        reader.heads.read(IMPORT_HEAD).ok().and_then(|h| {
-            h.as_object()?
-                .get("checkpoint_id")
-                .and_then(JsonValue::as_str)
-                .map(str::to_string)
-        })
-    } else {
-        None
-    };
+/// Write the record of a prepared import and move [`IMPORT_HEAD`] onto it,
+/// under one store lock, then `then` (with the record's id) in the same
+/// turn; then the cache entry. Returns what the import did.
+pub fn publish(
+    store: &Path,
+    project_id: &str,
+    root_id: &str,
+    prepared: Prepared,
+    then: &mut dyn FnMut(&str) -> Result<(), CheckpointError>,
+) -> Result<Imported, CheckpointError> {
+    let Prepared {
+        payload,
+        content,
+        mut report,
+        started,
+        now,
+        tree,
+        ..
+    } = prepared;
+    let tree = &tree;
+    let publisher = Publisher::open(store)?;
+
+    // The record: the store's own save prefix (manifests, then the record)
+    // and the move of the import head, under one store lock, each import the
+    // child of the one before. No journal row, no current-head change.
     let message = format!(
         "git tree {} (commit {}), imported by ws new",
         tree.tree.to_hex(),
         tree.commit.to_hex()
     );
-    let saved = checkpoint_store::save_prefix(
+    let saved = checkpoint_store::save_onto_internal_head(
         &publisher,
         project_id,
         root_id,
@@ -526,35 +574,15 @@ pub fn import(
             producer_app: "checkpoint",
             producer_version: env!("CARGO_PKG_VERSION"),
             ts: &now,
-            parent: previous.as_deref(),
+            parent: None,
             source_tree: None,
             message: Some(&message),
         },
+        IMPORT_HEAD,
+        "ws-new-import",
+        then,
     )?;
     let id = saved.record.id().to_string();
-    checkpoint_store::with_lock(store, "ws-new-import", |_| {
-        let heads = HeadStore::new(&publisher);
-        if heads.exists(IMPORT_HEAD)? {
-            heads.move_head(
-                IMPORT_HEAD,
-                &id,
-                &MoveOptions {
-                    reason: "ws-new-import",
-                },
-            )?;
-        } else {
-            heads.create(
-                IMPORT_HEAD,
-                &id,
-                &CreateOptions {
-                    promoted: false,
-                    forked_from: None,
-                    rescue: false,
-                },
-            )?;
-        }
-        Ok(())
-    })?;
     // The cache entry last: until it is written, the next run imports again
     // (and finds every object already stored).
     if let Some(digest) = binding(tree, &|row| content.get(&row.path).cloned()) {
@@ -584,5 +612,5 @@ pub fn import(
     }
     report.checkpoint = id;
     report.elapsed_ms = started.elapsed().as_millis() as u64;
-    Ok((report, manifest))
+    Ok(report)
 }
