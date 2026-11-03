@@ -152,7 +152,10 @@ pub struct RestorePlan {
     pub target: PathBuf,
     pub name: String,
     pub head: String,
+    /// The last of `checkpoints`.
     pub checkpoint: String,
+    /// Every checkpoint the rescue is made of, oldest first.
+    pub checkpoints: Vec<String>,
     pub files: u64,
     pub bytes: u64,
     pub objects_verified: u64,
@@ -250,6 +253,7 @@ impl RestorePlan {
         o.set("name", JsonValue::from(self.name.as_str()));
         o.set("head", JsonValue::from(self.head.as_str()));
         o.set("checkpoint", JsonValue::from(self.checkpoint.as_str()));
+        o.set("checkpoints", strings(&self.checkpoints));
         o.set(
             "target",
             JsonValue::from(self.target.to_string_lossy().as_ref()),
@@ -371,6 +375,137 @@ fn quarantined(record: &Record) -> CheckpointError {
     )
 }
 
+/// Where `path` really leads: its parent made canonical (every link on the
+/// way resolved) with its own name kept as it is (a link AT the path is the
+/// thing found there, never followed), else the path made lexically
+/// absolute.
+fn real_path(path: &Path) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => match std::fs::canonicalize(parent) {
+            Ok(real) => real.join(name),
+            Err(_) => lexical_resolve(path),
+        },
+        _ => lexical_resolve(path),
+    }
+}
+
+fn components(path: &Path, fold: bool) -> Vec<String> {
+    path.components()
+        .map(|c| {
+            let text = c.as_os_str().to_string_lossy().into_owned();
+            if fold {
+                text.to_lowercase()
+            } else {
+                text
+            }
+        })
+        .collect()
+}
+
+/// `inner` is `outer` or lies beneath it, comparing names case-folded where
+/// the filesystem folds them.
+fn within(inner: &Path, outer: &Path, fold: bool) -> bool {
+    let (inner, outer) = (components(inner, fold), components(outer, fold));
+    inner.len() >= outer.len() && inner[..outer.len()] == outer[..]
+}
+
+fn same_path(a: &Path, b: &Path, fold: bool) -> bool {
+    components(a, fold) == components(b, fold)
+}
+
+/// The places another live record holds, each as written and as it really
+/// leads now: its path, the target of a restore it has under way, and the
+/// trash area its tree waits in (a tree restored there would be carried
+/// along by `--move-back` or deleted by a purge, review F8).
+fn claims_of(other: &Record) -> Vec<(PathBuf, &'static str)> {
+    let mut raw: Vec<(PathBuf, &'static str)> = vec![(PathBuf::from(&other.path), "the path")];
+    if let Some(op) = other.restore.as_ref().filter(|op| op.in_progress()) {
+        raw.push((PathBuf::from(&op.target), "the restore target"));
+    }
+    if let Some(info) = &other.reclaim {
+        raw.push((PathBuf::from(&info.trash_path), "the trash area"));
+    }
+    let mut out = Vec::new();
+    for (path, what) in raw {
+        let real = real_path(&path);
+        if real != path {
+            out.push((real, what));
+        }
+        out.push((path, what));
+    }
+    out
+}
+
+/// Files (and links) and bytes `manifest` holds.
+fn totals_of(manifest: &checkpoint_reconcile::TreeManifest) -> (u64, u64) {
+    let mut files = 0_u64;
+    let mut bytes = 0_u64;
+    for entry in manifest.entries() {
+        files += 1;
+        if let checkpoint_reconcile::manifest::ManifestEntry::File { size, .. } = entry {
+            bytes = bytes.saturating_add(size.unwrap_or(0));
+        }
+    }
+    (files, bytes)
+}
+
+/// The tree a rescue made of `parts` (oldest first) stands for: the first
+/// part's entries, each later part's entries replacing or adding to them
+/// (what a delete under way had not yet removed, and what was written
+/// meanwhile). Refuses a combination that is not a tree: a path that is a
+/// file in one part and a directory in another.
+fn source_manifest(
+    reader: &StoreReader,
+    parts: &[String],
+) -> Result<checkpoint_reconcile::TreeManifest, String> {
+    use checkpoint_reconcile::manifest::ManifestEntry;
+    let mut manifests = Vec::new();
+    for part in parts {
+        manifests.push(
+            saved::load_manifest(reader, part)
+                .map_err(|why| format!("checkpoint {}: {why}", short(part)))?,
+        );
+    }
+    let Some(first) = manifests.first() else {
+        return Err("no checkpoint".to_string());
+    };
+    if manifests.len() == 1 {
+        return Ok(first.clone());
+    }
+    let mut merged: std::collections::BTreeMap<String, ManifestEntry> =
+        std::collections::BTreeMap::new();
+    for manifest in &manifests {
+        if manifest.scope().is_some() {
+            return Err("a checkpoint is scoped to part of the tree".to_string());
+        }
+        for entry in manifest.entries() {
+            merged.insert(entry.path().to_string(), entry.clone());
+        }
+    }
+    let paths: HashSet<&str> = merged.keys().map(String::as_str).collect();
+    for path in merged.keys() {
+        let mut ancestor = Path::new(path.as_str()).parent();
+        while let Some(dir) = ancestor.filter(|d| !d.as_os_str().is_empty()) {
+            if paths.contains(dir.to_string_lossy().as_ref()) {
+                return Err(format!(
+                    "{} is a file in one checkpoint and a directory holding {path} in another",
+                    dir.display()
+                ));
+            }
+            ancestor = dir.parent();
+        }
+    }
+    let mut entries: Vec<ManifestEntry> = merged.into_values().collect();
+    entries.sort_by(|a, b| checkpoint_capture::utf16_code_unit_cmp(a.path(), b.path()));
+    checkpoint_reconcile::TreeManifest::new(
+        first.root_id().map(str::to_string),
+        first.ignore_patterns().to_vec(),
+        None,
+        entries,
+    )
+    .map_err(|err| err.message)
+}
+
 /// `--to`, made absolute against the working directory, its parent
 /// resolved (symlinks too) and its own name kept as typed.
 fn resolve_target(raw: &Path) -> Result<PathBuf, CheckpointError> {
@@ -456,8 +591,33 @@ fn parent_blocker(parent: &Path) -> Option<Blocker> {
     None
 }
 
-/// What is at `target`, or why the restore cannot go there.
-fn target_state(target: &Path) -> Result<TargetState, Blocker> {
+/// What is at `target`, or why the restore cannot go there. A directory
+/// there that carries a workspace marker is named as that workspace's tree,
+/// with the way out (review F7: a ckpt that predates `ws restore` can adopt
+/// a tree an interrupted restore placed).
+fn target_state(target: &Path, workspace_id: &str) -> Result<TargetState, Blocker> {
+    if let Some(marker) = PlatformRootedDir::open(target)
+        .ok()
+        .and_then(|dir| read_marker_at(&dir).ok().flatten())
+    {
+        return Err(Blocker::verdict(
+            "ws/restore-target-adopted",
+            format!(
+                "{} holds a workspace tree already: its marker names {}{}. Nothing was \
+                 written. If it is the tree an interrupted restore placed and something (an \
+                 older ckpt's `ws adopt`) registered it since, it is safe where it is: \
+                 `ckpt ws restore {workspace_id} --abandon` lets go of this restore, and the \
+                 rescue stays restorable elsewhere with --to",
+                target.display(),
+                marker.workspace_id,
+                if marker.workspace_id == workspace_id {
+                    " (this workspace, under another nonce: not a tree this restore placed)"
+                } else {
+                    ""
+                }
+            ),
+        ));
+    }
     let exists = |what: String| {
         Blocker::verdict(
             "ws/restore-target-exists",
@@ -520,8 +680,10 @@ pub fn plan(
                     return Err(fail(
                         "ws/restore-record-damaged",
                         format!(
-                            "{} says it is being restored but its record names no operation",
-                            record.name
+                            "{} says it is being restored but its record names no operation (a \
+                             ckpt that predates `ws restore` rewrote it); `ckpt ws restore {} \
+                             --abandon` puts it back to reclaimed with its rescue",
+                            record.name, record.name
                         ),
                         &record,
                     ))
@@ -590,10 +752,22 @@ pub fn plan(
     let mut notes: Vec<String> = Vec::new();
 
     // ---- the target ---------------------------------------------------
-    let target = match (&options.to, &resume) {
-        (Some(to), _) => resolve_target(to)?,
-        (None, Some(op)) => PathBuf::from(&op.target),
-        (None, None) => PathBuf::from(&record.path),
+    // Every target is judged by where it REALLY leads: its parent resolved
+    // (symlinks too), the name kept. The recorded path was canonical when it
+    // was recorded; a symlink put in place of a directory on it since
+    // (H139, review F2) would otherwise carry the tree somewhere else
+    // (inside another workspace, into the store) under checks made on text.
+    let asked = match (&options.to, &resume) {
+        (Some(to), _) => Some(resolve_target(to)?),
+        _ => None,
+    };
+    let recorded_target = match &resume {
+        Some(op) => PathBuf::from(&op.target),
+        None => PathBuf::from(&record.path),
+    };
+    let target = match &asked {
+        Some(asked) => asked.clone(),
+        None => real_path(&recorded_target),
     };
     let placed = resume
         .as_ref()
@@ -610,6 +784,45 @@ pub fn plan(
             ));
         }
     }
+    if asked.is_none() && !placed {
+        if target != recorded_target {
+            blockers.push(Blocker::verdict(
+                "ws/restore-parent-moved",
+                format!(
+                    "{} now leads to {} (a directory on the way was replaced, by a symbolic \
+                     link or otherwise), so it is not the place the workspace was reclaimed \
+                     from. Nothing was written. If {} is where it belongs, say so with --to {}",
+                    recorded_target.display(),
+                    target.display(),
+                    target.display(),
+                    target.display()
+                ),
+            ));
+        } else if let Some(want) = record
+            .reclaim
+            .as_ref()
+            .and_then(|i| i.parent_identity.as_deref())
+        {
+            let now = target
+                .parent()
+                .and_then(|p| PlatformRootedDir::open(p).ok())
+                .map(|dir| crate::reclaim::identity_text(dir.identity()));
+            if now.as_deref() != Some(want) {
+                blockers.push(Blocker::verdict(
+                    "ws/restore-parent-moved",
+                    format!(
+                        "{} is not the directory the workspace was reclaimed from (it was \
+                         replaced since). Nothing was written. If that is where it belongs, \
+                         say so with --to {}",
+                        target
+                            .parent()
+                            .map_or_else(String::new, |p| p.display().to_string()),
+                        target.display()
+                    ),
+                ));
+            }
+        }
+    }
     let leftovers: Vec<String> = resume
         .iter()
         .chain(record.restore.iter())
@@ -619,18 +832,6 @@ pub fn plan(
         .collect::<std::collections::BTreeSet<String>>()
         .into_iter()
         .collect();
-    if !leftovers.is_empty() {
-        notes.push(format!(
-            "an earlier attempt left {} staging director{} (a copy of the rescue, nothing \
-             else unless someone put it there): {}. Nothing removes {} for you: look, then \
-             `{}`",
-            leftovers.len(),
-            if leftovers.len() == 1 { "y" } else { "ies" },
-            leftovers.join(", "),
-            if leftovers.len() == 1 { "it" } else { "them" },
-            leftover_command(&leftovers[0])
-        ));
-    }
 
     let name = match (&options.name, &resume) {
         (Some(name), _) => {
@@ -652,42 +853,47 @@ pub fn plan(
             &record,
         )
     })?;
-    let checkpoint = match (&resume, record.reclaim.as_ref()) {
-        (Some(op), _) => op.checkpoint.clone(),
-        (None, Some(info)) => info.rescue_checkpoint.clone().ok_or_else(|| {
-            fail(
-                "ws/restore-no-rescue",
-                format!(
-                    "the reclaim of {} recorded no rescue checkpoint; there is nothing to \
-                     restore from",
-                    record.name
-                ),
-                &record,
-            )
-        })?,
-        (None, None) => {
-            return Err(fail(
-                "ws/restore-no-rescue",
-                format!("{} has no reclaim recorded", record.name),
-                &record,
-            ))
-        }
+    let info = record.reclaim.as_ref();
+    let checkpoints: Vec<String> = match (&resume, info) {
+        (Some(op), _) if !op.checkpoints.is_empty() => op.checkpoints.clone(),
+        (Some(op), _) => vec![op.checkpoint.clone()],
+        (None, Some(info)) => info.rescue_parts(),
+        (None, None) => Vec::new(),
     };
-    if let Some(note) = record
-        .reclaim
-        .as_ref()
+    let Some(checkpoint) = checkpoints.last().cloned() else {
+        return Err(fail(
+            "ws/restore-no-rescue",
+            format!(
+                "the reclaim of {} recorded no rescue checkpoint; there is nothing to restore \
+                 from",
+                record.name
+            ),
+            &record,
+        ));
+    };
+    let by_hand = |what: &str| {
+        format!(
+            "{what}. Nothing was written. Look at every checkpoint of the head with `ckpt log \
+             {head}`, and restore each by hand into an empty directory with `ckpt \
+             restore-files <checkpoint> --root <empty dir> --accept-different-root --dry-run` \
+             (then --yes)"
+        )
+    };
+    // A record from before the parts were recorded: its note was the only
+    // account of a split, and a later note could replace it (review F1).
+    let legacy = info.is_some_and(|i| i.rescue_checkpoints.is_empty()) && resume.is_none();
+    if let Some(note) = info
         .and_then(|i| i.note.as_deref())
-        .filter(|n| n.starts_with(crate::reclaim::SPLIT_RESCUE_NOTE))
+        .filter(|n| legacy && n.contains(crate::reclaim::SPLIT_RESCUE_NOTE))
     {
         blockers.push(Blocker::verdict(
             "ws/restore-split-rescue",
-            format!(
-                "the rescue of {} is split over two checkpoints ({note}), so restoring one \
-                 would present half the tree as the whole. Restore each by hand into empty \
-                 directories with `ckpt restore-files <checkpoint> --root <empty dir> \
-                 --accept-different-root` and merge them",
+            by_hand(&format!(
+                "the rescue of {} is split over two checkpoints ({note}) and its record \
+                 predates the list of them, so restoring one would present half the tree as \
+                 the whole",
                 record.name
-            ),
+            )),
         ));
     }
     let reader = StoreReader::new(&store);
@@ -712,25 +918,67 @@ pub fn plan(
         }
     }
 
-    let (mut files, mut bytes, mut objects_verified, mut bytes_verified) = (0, 0, 0, 0);
+    let (mut objects_verified, mut bytes_verified) = (0, 0);
     if !placed {
         // Everything the rescue names is read back and re-hashed BEFORE
         // anything is written, by the reclaim's own verification.
-        let proven = crate::reclaim::verify_objects(&store, &checkpoint, &mut HashSet::new())?;
-        objects_verified = proven.objects;
-        bytes_verified = proven.bytes;
+        let mut done = HashSet::new();
+        for part in &checkpoints {
+            let proven = crate::reclaim::verify_objects(&store, part, &mut done)?;
+            objects_verified += proven.objects;
+            bytes_verified += proven.bytes;
+        }
     }
-    let manifest = saved::load_manifest(&reader, &checkpoint).map_err(|why| {
-        fail(
-            "ws/rescue-unverified",
-            format!("the rescue's manifest could not be read: {why}"),
-            &record,
-        )
-    })?;
-    for entry in manifest.entries() {
-        files += 1;
-        if let checkpoint_reconcile::manifest::ManifestEntry::File { size, .. } = entry {
-            bytes += size.unwrap_or(0);
+    let manifest = match source_manifest(&reader, &checkpoints) {
+        Ok(manifest) => manifest,
+        Err(why) => {
+            blockers.push(Blocker::verdict(
+                "ws/restore-split-conflict",
+                by_hand(&format!(
+                    "the rescue's checkpoints cannot be combined into one tree: {why}"
+                )),
+            ));
+            saved::load_manifest(&reader, &checkpoint).map_err(|why| {
+                fail(
+                    "ws/rescue-unverified",
+                    format!("the rescue's manifest could not be read: {why}"),
+                    &record,
+                )
+            })?
+        }
+    };
+    let (files, bytes) = totals_of(&manifest);
+    if checkpoints.len() > 1 {
+        notes.push(format!(
+            "the rescue is split over {} checkpoints ({}): files changed while its delete was \
+             under way, so a later checkpoint saved what was left then. They are restored as \
+             one tree, the later checkpoint winning where both hold a path",
+            checkpoints.len(),
+            checkpoints
+                .iter()
+                .map(|c| short(c))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    // The first part is the tree the reclaim verified whole: its counts are
+    // the ones the reclaim recorded. Anything else is not that rescue.
+    if let (Some(info), Some(first)) = (info.filter(|_| resume.is_none()), checkpoints.first()) {
+        let held = crate::reclaim::manifest_totals(&store, first);
+        if held != Some((info.saved_files, info.saved_bytes)) {
+            blockers.push(Blocker::verdict(
+                "ws/restore-rescue-mismatch",
+                by_hand(&format!(
+                    "checkpoint {} holds {}, but the reclaim recorded saving {} file(s), {} \
+                     byte(s), so it cannot be shown to be the whole rescue",
+                    short(first),
+                    held.map_or("nothing readable".to_string(), |(f, b)| format!(
+                        "{f} file(s), {b} byte(s)"
+                    )),
+                    info.saved_files,
+                    info.saved_bytes
+                )),
+            ));
         }
     }
 
@@ -744,7 +992,7 @@ pub fn plan(
                 format!("{} has no parent directory", target.display()),
             )),
         }
-        match target_state(&target) {
+        match target_state(&target, &record.workspace_id) {
             Ok(found) => state = found,
             Err(blocker) => {
                 state = TargetState::Absent;
@@ -757,9 +1005,25 @@ pub fn plan(
                 "the registry stores paths as UTF-8 text; this target is not",
             ));
         }
+        if target
+            .components()
+            .any(|c| c.as_os_str() == crate::reclaim::TRASH_DIR)
+        {
+            blockers.push(Blocker::verdict(
+                "ws/restore-inside-trash",
+                format!(
+                    "{} is inside a reclaim's trash area; a tree there is moved back or \
+                     deleted with it. Restore it somewhere else with --to",
+                    target.display()
+                ),
+            ));
+        }
     }
-    let store_real = std::fs::canonicalize(&store).unwrap_or_else(|_| store.clone());
-    if store_real.starts_with(&target) || target.starts_with(&store_real) {
+    let fold = target
+        .parent()
+        .is_some_and(|p| checkpoint_fs::name_semantics_at(p).folds_boundaries());
+    let store_real = real_path(&store);
+    if within(&store_real, &target, fold) || within(&target, &store_real, fold) {
         blockers.push(Blocker::verdict(
             "ws/restore-inside-store",
             format!(
@@ -775,17 +1039,28 @@ pub fn plan(
         .iter()
         .filter(|r| r.workspace_id != record.workspace_id && r.state != STATE_RECLAIMED)
     {
-        let mut claims: Vec<&str> = vec![other.path.as_str()];
-        if let Some(op) = other.restore.as_ref().filter(|op| op.in_progress()) {
-            claims.push(op.target.as_str());
-        }
-        for claimed in claims {
-            let claimed = Path::new(claimed);
-            let (code, how) = if claimed == target {
-                ("ws/restore-path-claimed", "is the path of")
-            } else if target.starts_with(claimed) {
+        for (claimed, what) in claims_of(other) {
+            let (code, how) = if same_path(&claimed, &target, fold) {
+                ("ws/restore-path-claimed", "is")
+            } else if within(&target, &claimed, fold) {
+                // The one nesting allowed: back inside the workspace it lay in
+                // when it was reclaimed, at its own recorded path (review F6).
+                let original = asked.is_none()
+                    && resume.is_none()
+                    && target == Path::new(&record.path)
+                    && what == "the path"
+                    && info.and_then(|i| i.inside_workspace.as_deref())
+                        == Some(other.workspace_id.as_str());
+                if original {
+                    notes.push(format!(
+                        "it goes back inside workspace {} ({}), where it was when it was \
+                         reclaimed; that workspace's reclaim refuses while it is there",
+                        other.name, other.workspace_id
+                    ));
+                    continue;
+                }
                 ("ws/restore-inside-workspace", "lies inside")
-            } else if claimed.starts_with(&target) {
+            } else if within(&claimed, &target, fold) {
                 ("ws/restore-contains-workspace", "would hold")
             } else {
                 continue;
@@ -793,8 +1068,9 @@ pub fn plan(
             blockers.push(Blocker::verdict(
                 code,
                 format!(
-                    "{} {how} the {} workspace {} ({}); a workspace inside another is saved by \
-                     the outer one and blocks its reclaim. Restore it somewhere else with --to",
+                    "{} {how} {what} of the {} workspace {} ({}): a workspace inside another \
+                     is saved by the outer one and blocks its reclaim, and a tree in a trash \
+                     area goes wherever that tree goes. Restore it somewhere else with --to",
                     target.display(),
                     other.state,
                     other.name,
@@ -865,6 +1141,7 @@ pub fn plan(
         name,
         head,
         checkpoint,
+        checkpoints,
         files,
         bytes,
         objects_verified,
@@ -960,6 +1237,8 @@ pub fn execute(registry: &Registry, plan: RestorePlan) -> Result<RestoreReport, 
             target: plan.target.to_string_lossy().into_owned(),
             name: plan.name.clone(),
             checkpoint: plan.checkpoint.clone(),
+            checkpoints: plan.checkpoints.clone(),
+            from_reclaim: None,
             marker_nonce: String::new(),
             staging: Vec::new(),
             tree_identity: None,
@@ -1077,11 +1356,6 @@ impl Run<'_> {
                     ));
                 }
             }
-            // The rescue is this restore's only source: unstamped, GC
-            // retention never closes it (a workspace head without the stamp
-            // is a live save line). Put back if the restore is abandoned.
-            let publisher = Publisher::open(&store)?;
-            HeadStore::new(&publisher).unstamp_workspace_rescue(&head, &id)?;
             if let Some(earlier) = &resume {
                 op.staging = earlier.staging.clone();
                 op.started_at = earlier.started_at.clone();
@@ -1110,6 +1384,14 @@ impl Run<'_> {
             record.restore = Some(op.clone());
             record.last_seen_at = now_iso();
             self.registry.write_locked(&record)?;
+            // The rescue is this restore's only source: unstamped, GC
+            // retention never closes it (a workspace head without the stamp
+            // is a live save line). AFTER the record: a crash between the two
+            // leaves a `restoring` record (which `ws list` shows, and whose
+            // next run unstamps), never a reclaimed one whose rescue silently
+            // stopped ageing (review F10). Stamped again if abandoned.
+            let publisher = Publisher::open(&store)?;
+            HeadStore::new(&publisher).unstamp_workspace_rescue(&head, &id)?;
             Ok(record)
         })?;
         let fallback = self.op.clone();
@@ -1184,7 +1466,7 @@ impl Run<'_> {
 
         // 2. Materialize.
         let reader = StoreReader::new(&self.store);
-        let manifest = saved::load_manifest(&reader, &self.plan.checkpoint).map_err(|why| {
+        let manifest = source_manifest(&reader, &self.plan.checkpoints).map_err(|why| {
             refusal(
                 "ws/rescue-unverified",
                 format!("the rescue's manifest could not be read: {why}"),
@@ -1287,9 +1569,12 @@ impl Run<'_> {
                 JsonObject::new(),
             ));
         }
-        let still = PlatformRootedDir::open(&parent_path)
-            .map(|p| p.identity() == parent.identity())
-            .unwrap_or(false);
+        // The parent path still leads, with no link on the way, to the
+        // directory held since the start: the record will name this path.
+        let still = std::fs::canonicalize(&parent_path).ok().as_deref() == Some(&parent_path)
+            && PlatformRootedDir::open(&parent_path)
+                .map(|p| p.identity() == parent.identity())
+                .unwrap_or(false);
         if !still {
             return Err(refusal(
                 "ws/restore-parent-moved",
@@ -1311,7 +1596,7 @@ impl Run<'_> {
                 JsonObject::new(),
             )
         };
-        match target_state(&self.plan.target) {
+        match target_state(&self.plan.target, &self.plan.record.workspace_id) {
             Ok(TargetState::Absent) => {}
             Ok(TargetState::EmptyDir) => parent
                 .remove_empty_dir(&target_name)
@@ -1365,6 +1650,14 @@ impl Run<'_> {
         }
         let git_plan = self.plan.git.clone();
         let git = match &git_plan {
+            // An earlier run put git back and stopped before the record:
+            // nothing is run again (the owner may have staged work since,
+            // review F3).
+            GitPlan::Attach(_) if self.op.git.as_deref() == Some("attached") => GitOutcome {
+                kind: "attached",
+                detail: "registered with the repository again by an earlier run".to_string(),
+                commands: Vec::new(),
+            },
             GitPlan::Attach(attach) => {
                 let scratch = git::Scratch {
                     name: format!("{STAGING_PREFIX}{}-{}-git", self.id(), self.op.op),
@@ -1382,7 +1675,12 @@ impl Run<'_> {
                     self.op.phase = RESTORE_ATTACHING.to_string();
                     self.record_op()?;
                 }
-                git::attach(attach, &parent, &self.plan.target, &scratch)
+                let outcome = git::attach(attach, &parent, &self.plan.target, &scratch);
+                if outcome.kind == "attached" {
+                    self.op.git = Some("attached".to_string());
+                    let _ = self.record_op();
+                }
+                outcome
             }
             other => GitOutcome::from_plan(other),
         };
@@ -1420,6 +1718,9 @@ impl Run<'_> {
             let publisher = Publisher::open(&store)?;
             HeadStore::new(&publisher).unstamp_workspace_rescue(&head, &id)?;
             let mut done = op.clone();
+            // The reclaim it undid stays on the record: its rescue parts
+            // are the only pointer to the earlier checkpoints (review F1).
+            done.from_reclaim = record.reclaim.clone().or(op.from_reclaim.clone());
             done.phase = RESTORE_DONE.to_string();
             done.restored_at = Some(now.clone());
             done.git = Some(git_kind.clone());
@@ -1486,39 +1787,7 @@ impl Run<'_> {
                 left.push(staging.path.to_string_lossy().into_owned());
             }
         }
-        let id = self.id().to_string();
-        let op = self.op.op.clone();
-        let head = self.plan.head.clone();
-        let store = self.store.clone();
-        let rolled = self.registry.with_store_lock("ws-restore", || {
-            let Some(mut record) = self
-                .registry
-                .list()?
-                .records
-                .into_iter()
-                .find(|r| r.workspace_id == id)
-            else {
-                return Ok(());
-            };
-            let Some(mut info) = record
-                .restore
-                .clone()
-                .filter(|r| r.op == op && record.state == STATE_RESTORING)
-            else {
-                return Ok(());
-            };
-            info.phase = RESTORE_ABANDONED.to_string();
-            info.staging
-                .retain(|p| std::fs::symlink_metadata(p).is_ok());
-            info.note = Some(err.message.clone());
-            record.state = STATE_RECLAIMED.to_string();
-            record.restore = Some(info);
-            record.last_seen_at = now_iso();
-            self.registry.write_locked(&record)?;
-            let publisher = Publisher::open(&store)?;
-            HeadStore::new(&publisher).stamp_workspace_rescue(&head, &id)?;
-            Ok(())
-        });
+        let rolled = let_go(self.registry, self.id(), Some(&self.op.op), &err.message);
         let mut message = err.message.clone();
         if !left.is_empty() {
             message.push_str(&format!(
@@ -1535,6 +1804,91 @@ impl Run<'_> {
         }
         CheckpointError { message, ..err }
     }
+}
+
+/// Put a `restoring` record back to `reclaimed` (only while it is still the
+/// operation `op`, when one is named) with its rescue stamped again FIRST:
+/// a crash between the two leaves a `restoring` record with a stamped
+/// rescue, which ages like any rescue and which the next run handles, never
+/// a reclaimed one whose rescue silently stopped ageing (review F10).
+fn let_go(
+    registry: &Registry,
+    id: &str,
+    op: Option<&str>,
+    note: &str,
+) -> Result<(), CheckpointError> {
+    registry.with_store_lock("ws-restore", || {
+        let Some(mut record) = registry
+            .list()?
+            .records
+            .into_iter()
+            .find(|r| r.workspace_id == id)
+        else {
+            return Ok(());
+        };
+        if record.state != STATE_RESTORING
+            || op.is_some_and(|op| record.restore.as_ref().is_none_or(|r| r.op != op))
+        {
+            return Ok(());
+        }
+        if let Some(head) = &record.rescue_head {
+            let publisher = Publisher::open(registry.store())?;
+            let heads = HeadStore::new(&publisher);
+            if heads.exists(head)? {
+                heads.stamp_workspace_rescue(head, id)?;
+            }
+        }
+        if let Some(info) = record.restore.as_mut() {
+            info.phase = RESTORE_ABANDONED.to_string();
+            info.staging
+                .retain(|p| std::fs::symlink_metadata(p).is_ok());
+            info.note = Some(note.to_string());
+        }
+        record.state = STATE_RECLAIMED.to_string();
+        record.last_seen_at = now_iso();
+        registry.write_locked(&record)?;
+        Ok(())
+    })
+}
+
+/// `ckpt ws restore <ws> --abandon`: let go of a restore that stopped and
+/// will not be finished, or of a `restoring` record that lost its operation
+/// (an older ckpt rewrote it). Deletes nothing: the record goes back to
+/// `reclaimed` and its rescue is stamped again (retention ages it from now);
+/// staging an attempt left is named for the owner to remove. Refused while
+/// the tree an earlier run placed stands at the target: that restore is
+/// finished with `--yes` instead. The caller holds the restore lock.
+pub fn abandon(registry: &Registry, record: &Record) -> Result<Record, CheckpointError> {
+    if record.state != STATE_RESTORING {
+        return Err(fail(
+            "ws/not-restoring",
+            format!(
+                "{} is {}, not being restored; there is nothing to abandon",
+                record.name, record.state
+            ),
+            record,
+        ));
+    }
+    if let Some(op) = record.restore.as_ref().filter(|op| op.in_progress()) {
+        if is_placed(Path::new(&op.target), &record.workspace_id, op) {
+            return Err(fail(
+                "ws/restore-placed",
+                format!(
+                    "the restored tree of {} already stands at {}; finish the restore with \
+                     `ckpt ws restore {} --yes` instead",
+                    record.name, op.target, record.name
+                ),
+                record,
+            ));
+        }
+    }
+    let_go(
+        registry,
+        &record.workspace_id,
+        None,
+        "abandoned with `ws restore --abandon`",
+    )?;
+    registry.resolve(&record.workspace_id)
 }
 
 /// The staged tree is the checkpoint exactly: walked with nothing ignored,
